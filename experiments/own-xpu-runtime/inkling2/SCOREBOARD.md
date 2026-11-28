@@ -8,7 +8,7 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-28, commit `b793662905`)
+## Current Best Verified Numbers (as of 2026-11-28, commit `1000a69cb8`)
 
 ### Single-Card Performance (1× B70)
 
@@ -31,6 +31,21 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 | 6 cards (`0–5`, cuts `7,15,23,30,37`) | **3,149 / 5,997** (`+89/+71%`) | **4,793.8** plain / **4,568.2** DSpark (`+3.6%`) | **3,470.7** plain / **3,390.8** DSpark (`+1.7%`) | **65.14 plain / 138.69 DSpark** (post-R11!) | **891.6 tok/s** (**+9.7%** vs 5c) | — | **68.59 tok/s** (**+10.1%** vs 5c) |
 
 *(Serving default: `INK_SHARD_MIN=32768`, cards `0–5` enabled in `serve/config.json`, server stopped during optimization.)*
+
+### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0`, 1× B70 Baseline — Commit `1000a69cb8`)
+
+Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1,4,8,9,15,16,17,31,32` (33 heterogeneous prompts + real EOS `200006`) and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
+
+| Concurrency / Mode (`2K` prompt, `64` gen) | Aggregate (tok/s) | Per-User (tok/s) | Step Time (ms) | Notes / Bottleneck |
+|---|---:|---:|---:|---|
+| `c=1` (`g<=32`) | **88.55** | 88.55 | 11.29 | Matches `ink_run` (`c=1` baseline) |
+| `c=4` (`g<=32`) | **170.86** | 42.71 | 23.41 | Uses `XSmall3` MoE (`<=8`) |
+| `c=8` (`g<=32`) | **233.75** | 29.22 | 34.22 | Uses `XSmall3` MoE (`<=8`) |
+| `c=16` (`g<=32`, Phase 1A naive `XProd2`) | 120.76 | 7.55 | 132.49 | `moe_gate_up+down` = **88.62 ms (66.2%)**, 60.0 distinct experts |
+| `c=16` (`g<=8` chunked control, `2×B=8`) | **234.53** | **14.78** | 34.11×2 | **1.94× faster** than naive `B=16` (`~469 tok/s` on 2×B70 DP `c=32`!) |
+| `c=16 @ 8K` (`ctx=9216`, `pos=8254`, `g<=32`) | 114.55 | 7.16 | 139.67 | Fits 8K × 16/card (`24.71 GiB`) on `R=2048` (`2×B70` = `c=32 @ 8K`) |
+| `c=32` (`g<=32`, Phase 1A naive `XProd2`) | 183.54 | 5.74 | 174.34 | `moe_gate_up+down` = **117.28 ms (66.1%)**, 79.9 distinct experts |
+| `c=32` (`g<=8` chunked control, `4×B=8`) | **236.72** | **7.49** | 33.80×4 | Phase 2 `XSmall3Wide` + Phase 1B `R=1152` targeting `B=16/32` MoE cliff |
 
 ---
 
