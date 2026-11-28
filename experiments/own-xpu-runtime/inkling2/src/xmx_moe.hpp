@@ -956,13 +956,22 @@ inline sycl::event small2(sycl::queue &q, const uint8_t *W, size_t estride, int 
 // 256 H values of its segment for the tile's rows in order, applies SITU and splits them into local memory (as
 // small_fold_act_c), then reads its A tiles from there.
 // DV 2: the B tiles built in registers by joint_matrix_apply from each lane's own decoded column (element e = k e,
-// bench_xm3; the plain apply, after one load of zeros), no local memory for the weights.
+// bench_xm3; the plain apply on a B defined once by joint_matrix_fill with zeros, as XFull), no local memory for the
+// weights: bs is a NoLocal (no local accessor), and so is hs without HIN, so the engine's form (DV 2, HIN off) asks
+// for no local memory at all (bench_xsmall3_slm, isa_xsmall3).
+struct NoLocal {}; // stands in for a local accessor a kernel form never uses: no local memory argument, 0 bytes
+template <bool USE> using LocalBf = std::conditional_t<USE, sycl::local_accessor<bf, 1>, NoLocal>;
+template <bool USE> inline LocalBf<USE> local_bf(sycl::handler &h, size_t n) {
+    if constexpr (USE) return sycl::local_accessor<bf, 1>(n, h);
+    else return NoLocal{};
+}
 template <int MMAX, int MODE, int SR, int PF, int FUSE, int DV = 0, bool HIN = false> struct XSmall3 {
     const uint8_t *W; size_t estride; int cols, nff, ncol;
     MoeGroups g; const uint16_t *P; size_t pp; bool one; float *S; int gridrb;
     int32_t *ctr; ActOp op; uint16_t *Hp; size_t hpp; float *Y; int ldy;
     const float *Sg; int ngu;
-    sycl::local_accessor<bf, 1> bs, hs;
+    LocalBf<DV != 2> bs; // DV 0 / 1: two buffers of two B tiles per sub-group (SR x 1,024 bf16)
+    LocalBf<HIN> hs;     // HIN: the segment's H values in parts (3 x MMAX x 256 bf16)
     int blkof(int rbk, int j) const { return MODE == 1 ? rbk * 2 + j : j * (nff / 16) + rbk; }
     int colof(int rbk, int j) const { return MODE == 1 ? rbk * 32 + j * 16 : j * nff + rbk * 16; }
     template <int M>
@@ -976,17 +985,12 @@ template <int MMAX, int MODE, int SR, int PF, int FUSE, int DV = 0, bool HIN = f
         C c1[2], c23[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) { jm::joint_matrix_fill(sg, c1[j], 0.0f); jm::joint_matrix_fill(sg, c23[j], 0.0f); }
-        uint32_t *bw = reinterpret_cast<uint32_t *>(&bs[0]) + sgi * 512;
-        auto lb = [&](size_t off) { return bs.template get_multi_ptr<sycl::access::decorated::no>() + off; };
         auto gp = [](const bf *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); };
         const bf *pa = HIN ? nullptr : reinterpret_cast<const bf *>(P) + row0 * cols + (size_t)k0 * 16;
-        B rb0, rb1; // DV 2: defined once (zeros), then every element written each step
+        B rb0, rb1; // DV 2: defined once (zeros, as XFull's rb), then every element written each step before its use
         if constexpr (DV == 2) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) bw[j * 16 + ln] = 0u;
-            sycl::group_barrier(sg);
-            jm::joint_matrix_load(sg, rb0, lb((size_t)sgi * 1024), 32);
-            jm::joint_matrix_load(sg, rb1, lb((size_t)sgi * 1024), 32);
+            jm::joint_matrix_fill(sg, rb0, bf(0.0f));
+            jm::joint_matrix_fill(sg, rb1, bf(0.0f));
         }
         for (int b = 0; b < ns; b += PF) {
             Raw n0[PF], n1[PF];
@@ -1005,6 +1009,8 @@ template <int MMAX, int MODE, int SR, int PF, int FUSE, int DV = 0, bool HIN = f
                     jm::joint_matrix_apply(sg, rb0, [&](bf &x) { x = sycl::bit_cast<bf>((uint16_t)(sycl::bit_cast<uint32_t>(v0[e0]) >> 16)); ++e0; });
                     jm::joint_matrix_apply(sg, rb1, [&](bf &x) { x = sycl::bit_cast<bf>((uint16_t)(sycl::bit_cast<uint32_t>(v1[e1]) >> 16)); ++e1; });
                 } else {
+                    uint32_t *bw = reinterpret_cast<uint32_t *>(&bs[0]) + sgi * 512;
+                    auto lb = [&](size_t off) { return bs.template get_multi_ptr<sycl::access::decorated::no>() + off; };
                     if constexpr (DV == 1) {
                         decode_raw16(r0[i], bw + buf * 256 + ln, 16);
                         decode_raw16(r1[i], bw + buf * 256 + 128 + ln, 16);
@@ -1162,7 +1168,8 @@ inline sycl::event small3(sycl::queue &q, const uint8_t *W, size_t estride, int 
     const int steps = cols / 16, nseg = (steps + SEG - 1) / SEG;
     if (cols % 16 || nrb % SR || (steps % SEG) % PF || SEG % PF) throw std::runtime_error("xm::small3: shapes");
     return q.submit([&](sycl::handler &h) {
-        sycl::local_accessor<bf, 1> bs(SR * 1024, h), hs(HIN ? (size_t)3 * MMAX * 256 : 1, h);
+        const auto bs = local_bf<DV != 2>(h, SR * 1024); // DV 2: none (B tiles in registers)
+        const auto hs = local_bf<HIN>(h, (size_t)3 * MMAX * 256);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)tiles, (size_t)(nrb / SR) * nseg * SR * 16), sycl::range<2>(1, SR * 16)),
                        XSmall3<MMAX, MODE, SR, PF, FUSE, DV, HIN>{W, estride, cols, nff, ncol, g, P, pp, one, S, nrb / SR, ctr, op, Hp, hpp, Y, ldy,
                                                              Sg, ngu, bs, hs});
