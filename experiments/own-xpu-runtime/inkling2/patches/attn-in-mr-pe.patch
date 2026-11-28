@@ -1,0 +1,1356 @@
+diff --git a/experiments/own-xpu-runtime/inkling2/src/bfsplit.hpp b/experiments/own-xpu-runtime/inkling2/src/bfsplit.hpp
+index a0b6ae0c75..744d73e0cf 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/bfsplit.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/bfsplit.hpp
+@@ -23,10 +23,11 @@ inline void split3_store(float v, uint16_t *p, size_t ps) {
+     split3(v, a, b, c);
+     p[0] = a; p[ps] = b; p[2 * ps] = c;
+ }
+-// An attention output's PE parts written by the kernel that makes its final values (live_plan.hpp PeOut; engine
+-// INK_WO_MR_PE): the value v of the launch's row t (the step's row t0 + t), input k goes through split3 to its
+-// pe_index(mp, t0 + t, k) place of each part (parts cols * mp apart): the halfwords xd::splite writes from that stored
+-// word. The work item of row 0 also writes input k's zero parts of rows m..mp-1 (splite's split3(0.0f): three zeros).
++// A step's PE parts written by the kernel that makes its final values (live_plan.hpp PeOut; engine INK_WO_MR_PE: the
++// attention output, INK_IN_MR_PE: the attention inputs' norms): the value v of the launch's row t (the step's row
++// t0 + t), input k goes through split3 to its pe_index(mp, t0 + t, k) place of each part (parts cols * mp apart): the
++// halfwords xd::splite writes from that stored word. The work item of row 0 also writes input k's zero parts of rows
++// m..mp-1 (splite's split3(0.0f): three zeros).
+ inline void pe_store(const PeOut &o, int t, int k, float v) {
+     const size_t ps = (size_t)o.cols * o.mp;
+     const int tg = o.t0 + t;
+diff --git a/experiments/own-xpu-runtime/inkling2/src/engine.hpp b/experiments/own-xpu-runtime/inkling2/src/engine.hpp
+index e1782aaa10..c6e3f3c16a 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/engine.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/engine.hpp
+@@ -320,6 +320,13 @@ struct Engine {
+     bool wo_mr_pe = live_env_flag("INK_WO_MR_PE", true);
+     bool wo_mr_tail = live_env_flag("INK_WO_MR_TAIL", true);
+     uint8_t wo_mr_said = 0;
++    // INK_IN_MR_PE (default 1; anything but 0 or 1 is refused): steps of 2-8 tokens (checks, prompts and rows of other
++    // sequences alike), the attention inputs' norm (the table mix's norm fz::mix_fused, or fz::rms_norm_multi) also
++    // writes the PE parts (xd::splite's layout and values) of the inputs the XE launch w:attn_in_xe reads into their
++    // slots of xdPe, so the split launch before it goes; only when every slot the launch reads holds its input's parts
++    // (in_pe_plan, step's in_have), else the split runs as before
++    bool in_mr_pe = live_env_flag("INK_IN_MR_PE", true);
++    uint8_t in_mr_said = 0;
+     float *attl = nullptr;
+     float *ainl = nullptr;
+     bool sb_moe = true;     // INK_SB_MOE=0: steps of 2-8 tokens use the 8-slot grouped expert kernels
+@@ -1021,6 +1028,24 @@ struct Engine {
+     }
+     static int ekind(int kind) { return kind == K_BF16E ? xd::EK_BF : kind == K_Q6_KE ? xd::EK_Q6 : xd::EK_Q8; }
+     static bool is_xe(int kind) { return kind == K_Q8_0E || kind == K_BF16E || kind == K_Q6_KE; }
++    // the attention-input matrices (q, k, v, k / v conv projections, rel, sink, gate; live_plan.hpp XE_IN_OF) in the XE
++    // launch of a step of 1-8 tokens: present, an XE kind, E inputs
++    static void xe_in_mask(const Layer &l, bool swa, int E, bool xe[8]) {
++        const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
++        for (int k = 0; k < 8; ++k) xe[k] = ws[k] && *ws[k] && is_xe(ws[k]->kind) && (int)ws[k]->t->ne[0] == E;
++    }
++    // INK_IN_MR_PE's targets for a norm whose outputs pin[0..nout) are the inputs it leaves in[] (pin[j] = in[j]): the
++    // XE launch's slots of those inputs (xe_in_slots, the launch's own assignment); yp[j] = the slot of xdPe output j's
++    // parts go to (null: no matrix of the launch reads it), have[s] = the input whose parts slot s then holds (null: none)
++    void in_pe_plan(const bool xe[8], const float *const pin[3], int nout, uint16_t *yp[3], const float *have[3]) const {
++        const float *src[3];
++        int ksl[8];
++        const int ns = xe_in_slots(xe, pin, src, ksl);
++        for (int j = 0; j < 3; ++j) { yp[j] = nullptr; have[j] = nullptr; }
++        for (int j = 0; j < nout; ++j)
++            for (int s = 0; s < ns; ++s)
++                if (src[s] == pin[j] && !have[s]) { yp[j] = xdPe + (size_t)s * xe_slot(); have[s] = pin[j]; }
++    }
+     // a Q8E, BFE or Q6E matrix (INK_XMX_DENSE, INK_XMX_Q6) on n tokens
+     void mm_xe(const W &w, const float *x, float *y, int ntok, int dispatch_n) {
+         const int cols = (int)w.t->ne[0], rows = (int)w.t->rows();
+@@ -1264,10 +1289,13 @@ struct Engine {
+         pr("mix_scores", fz::mix_scores(d.q, a, m.hp.n_embd, query, nq, mix_inv, mix_sc, n, n_tok));
+         pr("mix_out", ops::mix_out(d.q, a, m.hp.n_embd, nq, mix_inv, mix_sc, out, n, n_tok));
+     }
+-    // mix() followed by rms_norm (eps of the model) of each query's result: no.y[j] = norm(mix_j) * no.w[j]
+-    void mix_norm(const std::vector<const float *> &blocks, const float *cur, const float *query, int nq, fz::NormOut no, int n,
++    // mix() followed by rms_norm (eps of the model) of each query's result: no.y[j] = norm(mix_j) * no.w[j]. True when the
++    // table form (fz::mix_fused) ran, which writes no.yp's parts for any n_tok (INK_IN_MR_PE); the two-launch form
++    // writes parts of one row only, so for more rows it is given none (false: the caller's split runs)
++    bool mix_norm(const std::vector<const float *> &blocks, const float *cur, const float *query, int nq, fz::NormOut no, int n,
+                   int qi0 = -1, int mk = -1, int t0 = 0) {
+-        if (mix_f(blocks, cur, query, nq, qi0, mk, nullptr, &no, n, "mix_norm", t0)) return;
++        if (mix_f(blocks, cur, query, nq, qi0, mk, nullptr, &no, n, "mix_norm", t0)) return true;
++        if (n_tok > 1) for (auto &p : no.yp) p = nullptr;
+         save_state(cur, mk, t0);
+         ops::MixArgs a;
+         int nb = (int)blocks.size();
+@@ -1277,6 +1305,7 @@ struct Engine {
+         a.ns = nb + 1;
+         pr("mix_scores", fz::mix_scores(d.q, a, m.hp.n_embd, query, nq, mix_inv, mix_sc, n, n_tok));
+         pr("mix_norm", fz::mix_out_norm(d.q, a, m.hp.n_embd, nq, mix_inv, mix_sc, nullptr, no, m.hp.eps, n, n_tok));
++        return false;
+     }
+     // control(cur, msg, layer, module) (inkling2.cpp:237) into y
+     void control(const float *cur, const float *mg, const Layer &l, int mod, float *y) {
+@@ -1491,6 +1520,14 @@ struct Engine {
+             const float *inl[3] = {nullptr, nullptr, nullptr};
+             if (!l.attn_res_query) save_state(cur, mk);
+             if (warm_on && ntok == 1) { wsrc = attn_in_set(il); wcur = 0; pend = take_warm(warm_bytes); }
++            // the XE launch's matrices (below); INK_IN_MR_PE (2-8 tokens): the norm also writes the parts of the inputs
++            // the launch reads (in_pe_plan); in_have[s]: the input whose ntok rows' parts slot s of xdPe holds once that
++            // norm ran (null: none, the split runs)
++            bool xek[8];
++            xe_in_mask(l, swa, E, xek);
++            const bool ipe = in_mr_pe && xdense && multi_proj && xdPe && ntok >= 2 && ntok <= SB_MAX && n_tok == ntok &&
++                             E <= XE_COLS && norm_pe_ok(E, ntok);
++            const float *in_have[3] = {nullptr, nullptr, nullptr};
+             if (l.attn_res_query) {
+                 int nq = (int)l.attn_res_query.t->rows();
+                 if (!mg[0] && (!swa || nq == 1)) { // the norm follows the mix directly: one kernel for both
+@@ -1501,7 +1538,10 @@ struct Engine {
+                         no.w[0] = f32(l.q_inp_norm); no.w[1] = f32(l.k_inp_norm); no.w[2] = f32(l.v_inp_norm);
+                     }
+                     if (sb) for (int j = 0; j < (swa ? 1 : 3); ++j) no.yl[j] = ainl + j * sbs;
+-                    mix_norm(blocks, cur, f32(l.attn_res_query), nq, no, E, qi_attn.empty() ? -1 : qi_attn[ip], mk);
++                    const float *pin[3] = {inp[0], inp[swa ? 0 : 1], inp[swa ? 0 : 2]}, *have[3] = {nullptr, nullptr, nullptr};
++                    if (ipe) in_pe_plan(xek, pin, swa ? 1 : std::min(nq, 3), no.yp, have); // (outputs j < nq only)
++                    if (mix_norm(blocks, cur, f32(l.attn_res_query), nq, no, E, qi_attn.empty() ? -1 : qi_attn[ip], mk))
++                        for (int s = 0; s < 3; ++s) in_have[s] = have[s];
+                     for (int j = 0; j < 3; ++j) in[j] = inp[swa ? 0 : j];
+                     if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + (swa ? 0 : j) * sbs;
+                     normed = true;
+@@ -1529,7 +1569,14 @@ struct Engine {
+                 if (!swa) { wn[0] = f32(l.q_inp_norm); wn[1] = f32(l.k_inp_norm); wn[2] = f32(l.v_inp_norm); }
+                 fz::NormJob jobs[3];
+                 for (int j = 0; j < 3; ++j) jobs[j] = {in[j], inp[j], wn[j], E, E, sb ? ainl + j * sbs : nullptr};
++                const float *pin[3] = {inp[0], inp[1], inp[2]}, *have[3] = {nullptr, nullptr, nullptr};
++                if (ipe && E <= fz::RMS_PE_MAX_COLS) {
++                    uint16_t *yp[3];
++                    in_pe_plan(xek, pin, 3, yp, have);
++                    for (int j = 0; j < 3; ++j) jobs[j].yp = yp[j];
++                }
+                 pr("rms_norm3", fz::rms_norm_multi(d.q, jobs, 3, E, ntok, h.eps));
++                for (int s = 0; s < 3; ++s) in_have[s] = have[s];
+                 in[0] = inp[0]; in[1] = inp[1]; in[2] = inp[2];
+                 if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + j * sbs;
+             }
+@@ -1540,26 +1587,40 @@ struct Engine {
+             float *st_tok = keep_states ? cst + (size_t)il * conv_n : nullptr;
+             const size_t sst = (size_t)h.n_app * conv_n;
+             // INK_XMX_DENSE, steps of 1-8 tokens: the Q8E / BFE / Q6E matrices among the attention inputs in one ESIMD launch (each input
+-            // split once into its slot of xdPe), the others below as before
++            // split once into its slot of xdPe, or its parts written there by the norm: INK_IN_MR_PE), the others below as before
+             bool xe_done[8] = {false, false, false, false, false, false, false, false};
+             if (xdense && ntok <= SB_MAX && multi_proj) {
+                 const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
+                 const float *xs[8] = {in[0], in[1], in[2], in[1], in[2], in[0], in[0], in[0]};
+                 float *ys[8] = {Q, Kr, Vr, dynK, dynV, R, sinks, gate};
+                 xd::EJobs jb;
+-                const float *src[3] = {nullptr, nullptr, nullptr};
+-                int ns = 0;
++                const float *src[3];
++                int ksl[8]; // (xek: the matrices above that are XE kinds of E inputs; xs[k] = in[XE_IN_OF[k]])
++                const int ns = xe_in_slots(xek, in, src, ksl);
+                 for (int k = 0; k < 8; ++k) {
+-                    if (!ws[k] || !*ws[k] || !is_xe(ws[k]->kind) || (int)ws[k]->t->ne[0] != E) continue;
+-                    int sl = 0;
+-                    while (sl < ns && src[sl] != xs[k]) ++sl;
+-                    if (sl == ns) src[ns++] = xs[k];
+-                    xd::ejob_add(jb, ws[k]->p, (int)ws[k]->t->rows(), xe_inside(ntok) ? (const uint16_t *)xs[k] : xdPe + sl * xe_slot(), ys[k], (int)ws[k]->t->rows(),
++                    if (ksl[k] < 0) continue;
++                    xd::ejob_add(jb, ws[k]->p, (int)ws[k]->t->rows(), xe_inside(ntok) ? (const uint16_t *)xs[k] : xdPe + ksl[k] * xe_slot(), ys[k], (int)ws[k]->t->rows(),
+                                  ekind(ws[k]->kind));
+                     xe_done[k] = true;
+                 }
+                 if (!xe_inside(ntok)) {
+-                    if (ns == 3) split_e3(src, E, ntok);
++                    // INK_IN_MR_PE: no split when the norm wrote the parts of every slot's input (in_have), else all of them
++                    bool pe_all = ns > 0;
++                    for (int sl = 0; sl < ns; ++sl) pe_all = pe_all && in_have[sl] == src[sl];
++                    if (jb.nj) {
++                        const int md = (ipe ? 1 : 0) | (in_have[0] || in_have[1] || in_have[2] ? 2 : 0) | (pe_all ? 4 : 0);
++                        if (!(in_mr_said & (1u << md))) { // once per distinct actual mode on this engine
++                            in_mr_said |= (uint8_t)(1u << md);
++                            std::fprintf(stderr, "[in] card %d: INK_IN_MR_PE=%d, %d-token attention inputs (%d slots): %s\n", d.index,
++                                         (int)in_mr_pe, ntok, ns,
++                                         pe_all     ? "PE parts from the norm (no split)"
++                                         : (md & 2) ? "PE parts from the norm incomplete: split"
++                                         : (md & 1) ? "no norm wrote parts: split"
++                                                    : "split");
++                        }
++                    }
++                    if (pe_all) {
++                    } else if (ns == 3) split_e3(src, E, ntok);
+                     else
+                         for (int sl = 0; sl < ns; ++sl) split_e(src[sl], E, ntok, xdPe + sl * xe_slot());
+                 }
+diff --git a/experiments/own-xpu-runtime/inkling2/src/fused.hpp b/experiments/own-xpu-runtime/inkling2/src/fused.hpp
+index e552ad2371..f5ef70efc5 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/fused.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/fused.hpp
+@@ -1529,16 +1529,22 @@ inline sycl::event mix_scores(sycl::queue &q, MixArgs a, size_t ld, const float
+ // ops::mix_out for a whole row per work-group, then ops::rms_norm of the row (the same strided sums, the same weight
+ // multiply): yn[j] (token-major, ntok rows of n) = rms_norm(mix row) * w[j]; out (if not null) gets the mix itself
+ // (query-major as ops::mix_out). Rows up to 12 * 256 values.
+-// yl[j]: output j in lane order (xlane.hpp) too (y[j] null: only); yp[j]: its three bf16 parts too (bfsplit.hpp; one
+-// row: part stride n), the matrix-engine experts' input (xmx_moe.hpp)
++// yl[j]: output j in lane order (xlane.hpp) too (y[j] null: only); yp[j]: its three bf16 parts too (bfsplit.hpp): one
++// row at yp[p n + i] (part stride n), the matrix-engine experts' input (xmx_moe.hpp). mix_fused also takes 2-8 rows
++// (engine INK_IN_MR_PE, the attention inputs): the PE layout of a step of ntok rows (live_plan.hpp pe_index, mp =
++// pe_mp(ntok), parts n mp apart, rows ntok..mp-1 zero), xd::splite's halfwords of y[j]'s rows; one row is that layout
++// too. mix_out_norm takes parts of one row only.
+ struct NormOut { float *y[3]; const float *w[3]; float *yl[3]; uint16_t *yp[3]; };
+ inline sycl::event mix_out_norm(sycl::queue &q, MixArgs a, size_t ld, int nq, const float *inv, const float *sc, float *out,
+                                 NormOut no, float eps, int n, int ntok) {
+     constexpr int MAXV = 12;
+-    if (n > MAXV * OPS_WG || nq > 3) throw std::runtime_error("mix_out_norm: unsupported shape");
++    if (n <= 0 || n > MAXV * OPS_WG || nq <= 0 || nq > 3 || ntok <= 0) throw std::runtime_error("mix_out_norm: unsupported shape");
++    const int64_t ng = (int64_t)nq * ntok;
++    if (ng > INT_MAX) throw std::runtime_error("mix_out_norm: grid overflow");
++    if (ntok > 1 && (no.yp[0] || no.yp[1] || no.yp[2])) throw std::runtime_error("mix_out_norm: parts of one row only");
+     return q.submit([&](sycl::handler &h) {
+         sycl::local_accessor<float, 1> slm(OPS_WG / SG, h);
+-        h.parallel_for(ops::rows_range(nq * ntok), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
++        h.parallel_for(ops::rows_range((int)ng), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+             int g = (int)it.get_group(0), j = g / ntok, t = g % ntok, l = (int)it.get_local_id(0);
+             const float *scr = sc + ((size_t)t * nq + j) * MIX_MAX;
+             const float *iv = inv + (size_t)t * MIX_MAX;
+@@ -1618,10 +1624,21 @@ inline sycl::event mix_fused_v(sycl::queue &q, MixF a, size_t ld, float *out, co
+     // every loop has a constant trip count and is unrolled, so a thread's loads are issued together (these kernels run
+     // as a few work-groups, nothing else hides their latency); the additions keep mix_scores' / mix_out's order
+     constexpr int QG = 8;
+-    if (n <= 0 || n > MAXV * OPS_WG || a.nq > 3 || a.ns < 1 || a.ns > MIX_MAX) throw std::runtime_error("mix_fused: unsupported shape");
++    if (n <= 0 || n > MAXV * OPS_WG || a.nq < 0 || a.nq > 3 || a.ns < 1 || a.ns > MIX_MAX || ntok <= 0 || wm.nwg < 0 ||
++        (a.mk_slot >= 0 && a.NQA < 0))
++        throw std::runtime_error("mix_fused: unsupported shape");
+     const NormOut no = nop ? *nop : NormOut{};
+     const bool norm = nop != nullptr;
+-    const int nA = a.nq * ntok, ngq = (a.NQA + QG - 1) / QG, nB = a.mk_slot >= 0 ? ntok * ngq : 0;
++    if (norm && ntok > 1) // (INK_IN_MR_PE: the PE parts of the ntok rows, all of them from row 0)
++        for (int j = 0; j < a.nq; ++j)
++            if (no.yp[j] && (!no.y[j] || !norm_pe_ok(n, ntok))) throw std::runtime_error("mix_fused: PE parts: 2-8 rows of 256 k values");
++    const int64_t nA64 = (int64_t)a.nq * ntok;
++    const int64_t ngq64 = a.mk_slot >= 0 ? ((int64_t)a.NQA + QG - 1) / QG : 0;
++    const int64_t nB64 = a.mk_slot >= 0 ? (int64_t)ntok * ngq64 : 0;
++    const int64_t ntot64 = nA64 + nB64 + wm.nwg;
++    if (ngq64 > INT_MAX || nA64 > INT_MAX || nB64 > INT_MAX || ntot64 > INT_MAX)
++        throw std::runtime_error("mix_fused: grid overflow");
++    const int nA = (int)nA64, ngq = (int)ngq64, nB = (int)nB64;
+     const WarmSet ws = wm.s;
+     const int nW = wm.nwg;
+     uint32_t *wsink = wm.sink;
+@@ -1915,9 +1932,14 @@ inline sycl::event mix_fused_v(sycl::queue &q, MixF a, size_t ld, float *out, co
+                     const float v = w ? (ov[u] * rs) * wv[u] : ov[u] * rs;
+                     if (yr) yr[i] = v;
+                     if (ylr) ylr[xlane_at(i)] = v;
+-                    if (no.yp[j]) split3_store(v, no.yp[j] + i, (size_t)n);
++                    if (no.yp[j] && ntok == 1) split3_store(v, no.yp[j] + i, (size_t)n);
+                 }
+             }
++            if (no.yp[j] && ntok > 1) { // (rolled L1 pass over stored yr[i]: 1/9th code size, zero 1-token icache bloat)
++                const PeOut po{no.yp[j], pe_mp(ntok), ntok, 0, n};
++#pragma clang loop unroll(disable)
++                for (int i = l; i < n; i += OPS_WG) pe_store(po, t, i, yr[i]);
++            }
+         });
+     });
+ }
+@@ -1926,17 +1948,36 @@ inline sycl::event mix_fused(sycl::queue &q, MixF a, size_t ld, float *out, cons
+     if (n <= 9 * OPS_WG) return mix_fused_v<9>(q, a, ld, out, nop, eps, n, ntok, wm, fast);
+     return mix_fused_v<12>(q, a, ld, out, nop, eps, n, ntok, wm, fast);
+ }
+-// up to 4 ops::rms_norm calls of the same row length in one launch (each with its own input, output and weight)
+-struct NormJob { const float *x; float *y; const float *w; int ldx, ldy; float *yl = nullptr; }; // yl: row r in lane order too
+-// rows of at most 9 * OPS_WG values: the loops are unrolled, so a thread's reads go out together (same order of
++// up to NORM_JOBS ops::rms_norm calls of the same row length in one launch (each with its own input, output and weight).
++// yl: row r in lane order too. yp (engine INK_IN_MR_PE, the attention inputs; rows of a multiple of 256 values, at most
++// 9 * OPS_WG, 1-8 rows): the rows' three bf16 parts too, in the PE layout of a step of nrows rows (live_plan.hpp
++// pe_index, mp = pe_mp(nrows), parts n mp apart, rows nrows..mp-1 zero): xd::splite's halfwords of the stored rows.
++struct NormJob { const float *x; float *y; const float *w; int ldx, ldy; float *yl = nullptr; uint16_t *yp = nullptr; };
++// 6 jobs (control_multi's three modules, the most any caller takes): with yp the launch's job table is 6 x 48 = 288
++// bytes, under the 8 x 40 = 320 it was, so no launch carries a larger argument block for it
++constexpr int NORM_JOBS = 6;
++constexpr int RMS_PE_MAX_COLS = 9 * OPS_WG;
++// rows of at most RMS_PE_MAX_COLS values: the loops are unrolled, so a thread's reads go out together (same order of
+ // additions); wm: warm work-groups (warm.hpp) after the rows' work-groups
+ inline sycl::event rms_norm_multi(sycl::queue &q, const NormJob *jobs, int njobs, int n, int nrows, float eps, const Warm &wm = {}) {
+-    if (njobs < 1 || njobs > 8) throw std::runtime_error("rms_norm_multi: 1 to 8 jobs");
+-    struct J4 { NormJob j[8]; } jb{};
+-    for (int i = 0; i < njobs; ++i) jb.j[i] = jobs[i];
++    if (njobs < 1 || njobs > NORM_JOBS) throw std::runtime_error("rms_norm_multi: 1 to 6 jobs");
++    if (n <= 0 || nrows <= 0 || wm.nwg < 0) throw std::runtime_error("rms_norm_multi: unsupported shape");
++    const int64_t nr64 = (int64_t)njobs * nrows;
++    if (nr64 > INT_MAX || nr64 + wm.nwg > INT_MAX) throw std::runtime_error("rms_norm_multi: grid overflow");
++    struct JT { NormJob j[NORM_JOBS]; } jb{};
++    static_assert(sizeof(NormJob) == 48 && sizeof(JT) <= 8 * 40, "rms_norm_multi: the job table grew");
+     constexpr int MV = 9;
+-    const bool unr = n <= MV * OPS_WG;
+-    const int nr = njobs * nrows, nW = wm.nwg;
++    static_assert(MV * OPS_WG == RMS_PE_MAX_COLS);
++    const bool unr = n <= RMS_PE_MAX_COLS;
++    for (int i = 0; i < njobs; ++i) {
++        jb.j[i] = jobs[i];
++        if (jobs[i].yp) {
++            if (!(unr && norm_pe_ok(n, nrows))) throw std::runtime_error("rms_norm_multi: PE parts: 1-8 rows of 256 k values");
++            if (nrows > 1 && (jobs[i].ldx < 0 || jobs[i].ldy < n))
++                throw std::runtime_error("rms_norm_multi: PE parts: invalid row stride");
++        }
++    }
++    const int nr = (int)nr64, nW = wm.nwg;
+     const WarmSet ws = wm.s;
+     uint32_t *wsink = wm.sink;
+     return q.submit([&](sycl::handler &h) {
+@@ -1948,6 +1989,7 @@ inline sycl::event rms_norm_multi(sycl::queue &q, const NormJob *jobs, int njobs
+             const float *xr = jj.x + (size_t)r * jj.ldx;
+             float *yr = jj.y + (size_t)r * jj.ldy;
+             float *ylr = jj.yl ? jj.yl + (size_t)r * xlane_floats(n) : nullptr;
++            uint16_t *yp = jj.yp;
+             const float *w = jj.w;
+             if (unr) {
+                 float xv[MV], wv[MV];
+@@ -1971,6 +2013,11 @@ inline sycl::event rms_norm_multi(sycl::queue &q, const NormJob *jobs, int njobs
+                         if (ylr) ylr[xlane_at(i)] = v;
+                     }
+                 }
++                if (yp) { // (rolled L1 pass over stored yr[i]: tiny code footprint, zero 1-token icache bloat)
++                    const PeOut po{yp, pe_mp(nrows), nrows, 0, n};
++#pragma clang loop unroll(disable)
++                    for (int i = l; i < n; i += OPS_WG) pe_store(po, r, i, yr[i]);
++                }
+                 return;
+             }
+             float s = 0.0f;
+diff --git a/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp b/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
+index 56d06c0d54..aa337754fd 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
+@@ -45,6 +45,29 @@ inline bool pe_shape_ok(const PeOut &o, int n, int cols) {
+     return !o.pe || (o.m >= 1 && o.m <= 8 && o.mp == pe_mp(o.m) && n >= 1 && n <= o.m && o.t0 >= 0 && o.t0 <= o.m - n &&
+                      o.cols == cols && cols >= 256 && cols % 256 == 0);
+ }
++// PE parts written by a norm (engine INK_IN_MR_PE: fz::mix_fused's NormOut yp, fz::rms_norm_multi's NormJob yp) for a
++// step of nrows rows of n values each, all of them from row 0: 1-8 rows, n a whole number of splite's 256-value groups
++inline bool norm_pe_ok(int n, int nrows) { return nrows >= 1 && nrows <= 8 && n >= 256 && n % 256 == 0; }
++// The XE attention-input launch of a step of 1-8 tokens (engine step, w:attn_in_xe): matrix k of q, k, v, k_conv, v_conv,
++// rel, sink, gate reads input XE_IN_OF[k]; xe[k]: matrix k is in the launch. Each distinct input pointer has a slot of
++// xdPe, in matrix order (the slot of its first matrix): ksl[k] = matrix k's slot (-1: not in the launch), src[s] = slot
++// s's input; returns the number of slots. The launch and the norms that write the slots' parts (INK_IN_MR_PE) both
++// take their slots from here.
++inline constexpr int XE_IN_OF[8] = {0, 1, 2, 1, 2, 0, 0, 0};
++inline int xe_in_slots(const bool xe[8], const float *const in[3], const float *src[3], int ksl[8]) {
++    int ns = 0;
++    for (int s = 0; s < 3; ++s) src[s] = nullptr;
++    for (int k = 0; k < 8; ++k) {
++        ksl[k] = -1;
++        if (!xe[k]) continue;
++        const float *x = in[XE_IN_OF[k]];
++        int sl = 0;
++        while (sl < ns && src[sl] != x) ++sl;
++        if (sl == ns) src[ns++] = x;
++        ksl[k] = sl;
++    }
++    return ns;
++}
+ 
+ inline bool live_parse_flag(const char *name, const char *text, bool def) {
+     if (!text) return def;
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/bench_in_pe.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_in_pe.cpp
+new file mode 100644
+index 0000000000..f5fd9a7f45
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_in_pe.cpp
+@@ -0,0 +1,544 @@
++// bench_in_pe: the engine's INK_IN_MR_PE (steps of 2-8 tokens: the attention inputs' norm writes the PE parts the XE
++// launch w:attn_in_xe reads, so the split before it goes; Engine::in_pe_plan) on the card, bit for bit against the norm
++// + xd::splite / splite3 it replaces, then timed. Exit 1 on any DIFF.
++//  A. fz::mix_fused (the table mix's norm; mix_fused_v<9>, n 2304): 1 or 3 outputs (queries), 2, 3, 5 states (the short
++//     path) and 7 (the other), INK_MIX_FAST 0 / 1, with / without the lane-order copy yl, a weight or none, 1-8 rows:
++//     y and yl the same words as the launch without parts; the parts, in the engine's slots (slot s at s * xe_slot()
++//     halfwords, the three outputs in slots 0-2 or the physical layer 22's order 2, 0, 1), every halfword of the three
++//     slots and the poisoned guards the same as xd::splite<MP> (1 output) / splite3<MP> (3) of the stored rows leave
++//     (rows ntok..MP-1 zero, nothing past a slot's 3 x 2304 x MP). One row: the one-row layout yp[p n + i] as before.
++//  B. fz::rms_norm_multi (n 2304): 3 jobs with parts (the loop passes' norm), 1-2 jobs, and 6 jobs with parts on 3,
++//     1-8 rows, a weight or none, with / without yl, input rows 2304 or 4608 apart: the same checks.
++//  C. the product: xd::dgroupej<MP> of the attention inputs' jobs (8, or 6 of one input; Q8E) on the norm's parts and
++//     on the split's: every output word.
++//  D. speed, per step size 2-8 and producer (mix 1 output + splite + 6 jobs; mix 3 outputs + splite3 + 8 jobs; rms_norm_multi
++//     3 jobs + splite3 + 8 jobs): arm 0 = norm + split + dgroupej (before), arm 1 = norm with parts + dgroupej, weights
++//     cycled over 4 copies, a 16 MB follower read after each chain, the arms in alternating order; wall clock per
++//     application, and with INK_PROF=1 each launch's event time and the norm..product span. Then the norms alone with
++//     and without parts.
++//  E. the one-token guard: the one-token launches whose kernels the patch touches, with no parts (as the engine runs
++//     them): the attention mix_norm (1 / 3 queries, 2-5 states, warm work-groups), the FFN mix_norm (yl + the one-row
++//     parts), rms_norm_multi of one row (2 jobs ctl_norm, 3 jobs rms_norm3, 6 jobs control_multi); each launch's event
++//     time with its inputs cold (a 64 MB read before it), and back to back. Build with INK_CFLAGS=-DBENCH_IN_PE_GUARD_ONLY
++//     (E only; it then compiles against the unpatched src/ too) in a copy of the original tree as well, and compare the
++//     two binaries ABBA on one card: every shape within the card's noise.
++//   bench_in_pe <card>  (BENCH_ITERS: 200)
++#include <cmath>
++#include <cstring>
++#include <random>
++#include <string>
++#include "../../src/fused.hpp"
++#ifndef BENCH_IN_PE_GUARD_ONLY
++#include "../../src/xmx_esimd.hpp"
++#endif
++using namespace ink;
++namespace {
++template <class F> void with_mp(int n, F &&f) { // Engine::with_mp
++    if (n == 1) f.template operator()<1>();
++    else if (n == 2) f.template operator()<2>();
++    else if (n <= 4) f.template operator()<4>();
++    else f.template operator()<8>();
++}
++} // namespace
++
++int main(int argc, char **argv) {
++    if (argc < 2) { std::fprintf(stderr, "usage: bench_in_pe <card>\n"); return 2; }
++    char *ep = nullptr;
++    const long card_l = std::strtol(argv[1], &ep, 10);
++    if (!argv[1][0] || *ep || card_l < 0 || card_l > 15) { std::fprintf(stderr, "bench_in_pe: bad card '%s'\n", argv[1]); return 2; }
++    int iters = 200;
++    if (const char *iv = std::getenv("BENCH_ITERS")) {
++        char *ie = nullptr;
++        const long il = std::strtol(iv, &ie, 10);
++        if (!iv[0] || *ie || il <= 0 || il > 100000) { std::fprintf(stderr, "bench_in_pe: bad BENCH_ITERS '%s'\n", iv); return 2; }
++        iters = (int)il;
++    }
++    [[maybe_unused]] const bool prof = std::getenv("INK_PROF") && std::atoi(std::getenv("INK_PROF"));
++    try {
++        Device d((int)card_l);
++        // every launch on d.q (with timestamps) so Device's destructor drains the active queue even on exception
++        d.q = sycl::queue(d.ctx, d.dev, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
++        sycl::queue &q = d.q;
++        using fz::MIX_MAX;
++        constexpr int E = 2304, T = 8, NQA = 56, NSLOT = MIX_MAX + 2, LX = 2 * E;
++        [[maybe_unused]] constexpr size_t SS = (size_t)3 * T * 3072; // Engine::xe_slot() (3 SB_MAX XE_COLS): halfwords per slot
++        const size_t XL = xlane_floats(E);
++        const float eps = 1e-6f;
++        std::mt19937 rng(20261128);
++        std::normal_distribution<float> nd(0.0f, 1.0f);
++        namespace epi = sycl::info::event_profiling;
++        auto dur = [](const sycl::event &e) { return (e.get_profiling_info<epi::command_end>() - e.get_profiling_info<epi::command_start>()) * 1e-3; };
++        [[maybe_unused]] auto span = [](const sycl::event &a, const sycl::event &b) {
++            return (b.get_profiling_info<epi::command_end>() - a.get_profiling_info<epi::command_start>()) * 1e-3;
++        };
++        auto put = [&](auto *dst, const auto &v) { q.memcpy(dst, v.data(), v.size() * sizeof(v[0])).wait_and_throw(); };
++        [[maybe_unused]] auto words = [&](const void *p, size_t bytes) {
++            std::vector<uint32_t> v((bytes + 3) / 4, 0);
++            q.memcpy(v.data(), p, bytes).wait_and_throw();
++            return v;
++        };
++        [[maybe_unused]] auto ndiff_w = [](const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
++            long n = a.size() != b.size();
++            for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i];
++            return n;
++        };
++
++        // ---- the mix's states, queries, weights and score table (as bench_mix) ----
++        std::vector<float *> stb(MIX_MAX);
++        for (auto &p : stb) p = d.alloc<float>((size_t)T * E);
++        float *qrows = d.alloc<float>((size_t)NQA * E), *wts = d.alloc<float>((size_t)3 * E);
++        uint64_t *qall = d.alloc<uint64_t>(NQA);
++        float *tinv = d.alloc<float>((size_t)NSLOT * T), *tsc = d.alloc<float>((size_t)NSLOT * T * NQA);
++        q.memset(tinv, 0, (size_t)NSLOT * T * sizeof(float)).wait_and_throw();
++        q.memset(tsc, 0, (size_t)NSLOT * T * NQA * sizeof(float)).wait_and_throw();
++        {
++            const float sub = std::ldexp(1.0f, -140);
++            for (int s = 0; s < MIX_MAX; ++s) {
++                std::vector<float> h((size_t)T * E);
++                const float sc = 0.25f + 0.5f * (float)(s % 5);
++                for (int r = 0; r < T; ++r)
++                    for (int c = 0; c < E; ++c) {
++                        float v = nd(rng) * sc;
++                        if (c % 97 == 5) v = -0.0f;                                  // every state -0: the mix +0
++                        else if (c % 97 == 29) v = (s % 3 == 0 ? sub : -sub) * (float)(1 + r); // subnormal states
++                        h[(size_t)r * E + c] = v;
++                    }
++                put(stb[s], h);
++            }
++            std::vector<float> hq((size_t)NQA * E), hw((size_t)3 * E);
++            for (auto &v : hq) v = nd(rng);
++            // the weights: -0, subnormals, +inf, -inf, NaN (exercises device special-value split3), otherwise near 1
++            for (size_t i = 0; i < hw.size(); ++i)
++                hw[i] = i % 89 == 7    ? -0.0f
++                        : i % 89 == 13 ? std::ldexp(1.0f, -130)
++                        : i % 89 == 31 ? std::ldexp(1.0f, -149)
++                        : i % 89 == 41 ? INFINITY
++                        : i % 89 == 47 ? -INFINITY
++                        : i % 89 == 53 ? std::nanf("")
++                                       : 1.0f + 0.1f * nd(rng);
++            put(qrows, hq);
++            put(wts, hw);
++            std::vector<uint64_t> ha(NQA);
++            for (int k = 0; k < NQA; ++k) ha[k] = (uint64_t)(uintptr_t)(qrows + (size_t)k * E);
++            put(qall, ha);
++        }
++        struct MCfg { int ns, nq, fast, qi0; bool yl, wnull, warm; };
++        float *yb[6], *ylb[6];
++        for (int k = 0; k < 6; ++k) { yb[k] = d.alloc<float>((size_t)T * LX); ylb[k] = d.alloc<float>((size_t)T * XL); }
++        fz::WarmSet wset;
++        const size_t FN = (size_t)4 << 20; // a 16 MB read (uint32 words): the follower; 4 of them also the cold flush
++        std::vector<uint32_t *> fb(4);
++        for (auto &b : fb) { b = d.alloc<uint32_t>(FN); q.memset(b, 1, FN * 4).wait_and_throw(); }
++        uint32_t *rdo = d.alloc<uint32_t>(FN / 256);
++        wset.add((const uint8_t *)fb[0], (size_t)3 << 20);
++        auto rd = [&](const uint32_t *buf) {
++            return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(FN / 16), sycl::range<1>(256)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                auto sg = it.get_sub_group();
++                const size_t base = (it.get_group(0) * 256 + sg.get_group_id()[0] * 16) * 16;
++                uint32_t acc = 0;
++                for (int k = 0; k < 16; ++k) acc += buf[base + k * 16 + sg.get_local_id()[0]];
++                acc = sycl::reduce_over_group(sg, acc, sycl::plus<uint32_t>());
++                if (sg.leader()) rdo[it.get_group(0) * 16 + sg.get_group_linear_id()] = acc;
++            });
++        };
++        auto flush = [&] { for (auto *b : fb) rd(b); };
++        // the blocks' table rows 0 .. nt-1 (role B alone, as the engine's save_state), slot s + 1 for block s
++        auto save_blocks = [&](int ns, int nt) {
++            for (int s = 0; s + 1 < ns; ++s) {
++                fz::MixF b{};
++                b.st[0] = stb[s]; b.ns = 1; b.nq = 0;
++                b.tinv = tinv; b.tsc = tsc; b.T = T; b.NQA = NQA; b.mk_slot = s + 1; b.qall = qall; b.t0 = 0;
++                fz::mix_fused(q, b, E, nullptr, nullptr, eps, E, nt, fz::Warm{}, 0);
++            }
++        };
++        // the attention mix_norm: outputs j < nq into yv[j] (+ yl), parts into yp[j] (null: none)
++        auto mix_launch = [&](const MCfg &c, int nt, float *const yv[3], uint16_t *const yp[3], int n = 0) { // n 0: E
++            fz::MixF a{};
++            const int nb = c.ns - 1;
++            for (int s = 0; s < nb; ++s) { a.st[s] = stb[s]; a.slot[s] = s + 1; }
++            a.st[nb] = stb[nb];
++            a.ns = c.ns;
++            a.query = qrows + (size_t)c.qi0 * E; a.nq = c.nq; a.qi0 = c.qi0;
++            a.tinv = tinv; a.tsc = tsc; a.T = T; a.NQA = NQA; a.mk_slot = -1; a.qall = qall; a.t0 = 0;
++            fz::NormOut no{};
++            for (int j = 0; j < c.nq; ++j) {
++                no.y[j] = yv[j];
++                no.w[j] = c.wnull ? nullptr : wts + (size_t)j * E;
++                if (c.yl) no.yl[j] = ylb[j];
++                no.yp[j] = yp[j];
++            }
++            return fz::mix_fused(q, a, E, nullptr, &no, eps, n > 0 ? n : E, nt, c.warm ? fz::Warm{wset, 12, rdo} : fz::Warm{}, c.fast);
++        };
++        // the norm inputs of rms_norm_multi: 6 inputs of T rows, LX apart (crafted channels: -0, subnormal, large)
++        float *xin = d.alloc<float>((size_t)6 * T * LX);
++        {
++            std::vector<float> h((size_t)6 * T * LX);
++            for (size_t i = 0; i < h.size(); ++i) {
++                const int c = (int)(i % LX);
++                h[i] = c % 101 == 3 ? -0.0f : c % 101 == 11 ? std::ldexp(1.0f, -140) : c % 101 == 17 ? 3.0e4f : nd(rng);
++            }
++            put(xin, h);
++        }
++        // rms_norm_multi of nj jobs (input j at xin + j T LX, rows ldx apart; output yb[j], rows ldy apart; weight j % 3 or none)
++        auto rms_launch = [&](int nj, int nt, int ldx, int ldy, bool wnull, bool yl, uint16_t *const yp[6]) {
++            fz::NormJob jobs[6];
++            for (int j = 0; j < nj; ++j) {
++                jobs[j] = fz::NormJob{xin + (size_t)j * T * LX, yb[j], wnull ? nullptr : wts + (size_t)(j % 3) * E, ldx, ldy, yl ? ylb[j] : nullptr};
++#ifndef BENCH_IN_PE_GUARD_ONLY
++                jobs[j].yp = yp ? yp[j] : nullptr;
++#else
++                (void)yp;
++#endif
++            }
++            return fz::rms_norm_multi(q, jobs, nj, E, nt, eps);
++        };
++        int ndiff = 0;
++
++#ifndef BENCH_IN_PE_GUARD_ONLY
++        // ---- the slots (xdPe's first three) with poisoned guards, and the split's reference copy ----
++        constexpr size_t PG = 64, PN = 3 * SS + 2 * PG; // halfwords
++        uint16_t *Pw_raw = d.alloc<uint16_t>(PN), *Pr_raw = d.alloc<uint16_t>(PN);
++        uint16_t *Pw = Pw_raw + PG, *Pr = Pr_raw + PG;
++        auto poison = [&](uint16_t *p) { q.memset(p, 0xa5, PN * 2).wait_and_throw(); };
++        // what the split leaves: inputs src[0..ns) (rows E apart) into slots 0..ns-1 of Pr
++        auto split_ref = [&](const float *const src[3], int ns, int nt) {
++            poison(Pr_raw);
++            with_mp(nt, [&]<int MP>() {
++                if (ns == 3) xd::splite3<MP>(q, src[0], src[1], src[2], E, nt, E, Pr, SS);
++                else for (int s = 0; s < ns; ++s) xd::splite<MP>(q, src[s], E, nt, E, Pr + (size_t)s * SS);
++            });
++            q.wait_and_throw();
++        };
++        auto cmp_parts = [&](const std::string &what, int nt) {
++            const auto a = words(Pw_raw, PN * 2), b = words(Pr_raw, PN * 2);
++            const long n = ndiff_w(a, b);
++            long guard = 0; // (the guards hold the poison in both: any write there is a DIFF already; counted apart too)
++            for (size_t i = 0; i < PG / 2; ++i) guard += a[i] != 0xa5a5a5a5u || a[a.size() - 1 - i] != 0xa5a5a5a5u;
++            if (n || guard) std::printf("  DIFF %s, %d rows: %ld words of the slots differ from the split's, %ld guard words written\n", what.c_str(), nt, n, guard);
++            ndiff += (int)(n + guard);
++        };
++
++        // ---- A. mix_fused ----
++        std::printf("A. mix_fused with parts: y, yl and the slots against the launch without parts + the split\n");
++        long na = 0;
++        {
++            int rot = 0;
++            for (int nt = 1; nt <= 8; ++nt)
++                for (int ns : {2, 3, 5, 7})
++                    for (int nq : {1, 3})
++                        for (int fast : {0, 1})
++                            for (int perm = 0; perm <= (nq == 3 ? 1 : 0); ++perm) {
++                                const int k = rot++;
++                                const MCfg c{ns, nq, fast, (k * 7) % (NQA - nq + 1), (k / 2) % 2 == 1, k % 5 == 3, false};
++                                const int sl[3] = {perm ? 2 : 0, perm ? 0 : 1, perm ? 1 : 2};
++                                save_blocks(ns, nt);
++                                float *const y0[3] = {yb[0], yb[1], yb[2]}, *const y1[3] = {yb[3], yb[4], yb[5]};
++                                uint16_t *const none[3] = {nullptr, nullptr, nullptr};
++                                uint16_t *const yp[3] = {Pw + (size_t)sl[0] * SS, nq == 3 ? Pw + (size_t)sl[1] * SS : nullptr, nq == 3 ? Pw + (size_t)sl[2] * SS : nullptr};
++                                for (int j = 0; j < 6; ++j) { q.memset(yb[j], 0xff, (size_t)T * LX * 4); q.memset(ylb[j], 0xff, (size_t)T * XL * 4); }
++                                poison(Pw_raw);
++                                mix_launch(c, nt, y0, none);
++                                q.wait_and_throw();
++                                std::vector<uint32_t> Y0[3], L0[3];
++                                for (int j = 0; j < nq; ++j) { Y0[j] = words(yb[j], (size_t)nt * E * 4); L0[j] = words(ylb[j], (size_t)nt * XL * 4); }
++                                for (int j = 0; j < 3; ++j) q.memset(ylb[j], 0xff, (size_t)T * XL * 4);
++                                mix_launch(c, nt, y1, yp);
++                                q.wait_and_throw();
++                                long dy = 0;
++                                for (int j = 0; j < nq; ++j) {
++                                    dy += ndiff_w(Y0[j], words(yb[3 + j], (size_t)nt * E * 4));
++                                    if (c.yl) dy += ndiff_w(L0[j], words(ylb[j], (size_t)nt * XL * 4));
++                                }
++                                if (dy) std::printf("  DIFF mix ns %d nq %d fast %d: %ld words of y / yl differ with parts\n", ns, nq, c.fast, dy);
++                                ndiff += (int)dy;
++                                const float *src[3] = {nullptr, nullptr, nullptr};
++                                for (int j = 0; j < nq; ++j) src[sl[j]] = yb[3 + j];
++                                split_ref(src, nq, nt);
++                                cmp_parts("mix ns " + std::to_string(ns) + " nq " + std::to_string(nq) + " fast " + std::to_string(c.fast) +
++                                              (c.yl ? " yl" : "") + (c.wnull ? " no weight" : "") + (perm ? " slots 2,0,1" : ""), nt);
++                                ++na;
++                            }
++        }
++        std::printf("  %ld configurations, %s\n", na, ndiff ? "DIFF" : "the same words and halfwords");
++
++        // ---- B. rms_norm_multi ----
++        std::printf("B. rms_norm_multi with parts: y, yl and the slots against the launch without parts + the split\n");
++        long nb = 0;
++        {
++            int rot = 0;
++            for (int nt = 1; nt <= 8; ++nt)
++                for (int nj : {1, 2, 3, 6})
++                    for (int perm = 0; perm <= (nj >= 3 ? 1 : 0); ++perm) {
++                        const int k = rot++;
++                        const int ldx = k % 2 ? LX : E;
++                        const bool wnull = k % 3 == 2, yl = (k / 2) % 2 == 1;
++                        const int np = std::min(nj, 3); // jobs with parts: the first min(nj, 3)
++                        const int sl[3] = {perm ? 2 : 0, perm ? 0 : 1, perm ? 1 : 2};
++                        uint16_t *yp[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++                        for (int j = 0; j < np; ++j) yp[j] = Pw + (size_t)sl[j] * SS;
++                        for (int j = 0; j < 6; ++j) { q.memset(yb[j], 0xff, (size_t)T * LX * 4); q.memset(ylb[j], 0xff, (size_t)T * XL * 4); }
++                        poison(Pw_raw);
++                        rms_launch(nj, nt, ldx, E, wnull, yl, nullptr);
++                        q.wait_and_throw();
++                        std::vector<uint32_t> Y0[6], L0[6];
++                        for (int j = 0; j < nj; ++j) { Y0[j] = words(yb[j], (size_t)nt * E * 4); L0[j] = words(ylb[j], (size_t)nt * XL * 4); }
++                        for (int j = 0; j < 6; ++j) { q.memset(yb[j], 0xff, (size_t)T * LX * 4); q.memset(ylb[j], 0xff, (size_t)T * XL * 4); }
++                        rms_launch(nj, nt, ldx, E, wnull, yl, yp);
++                        q.wait_and_throw();
++                        long dy = 0;
++                        for (int j = 0; j < nj; ++j) {
++                            dy += ndiff_w(Y0[j], words(yb[j], (size_t)nt * E * 4));
++                            if (yl) dy += ndiff_w(L0[j], words(ylb[j], (size_t)nt * XL * 4));
++                        }
++                        if (dy) std::printf("  DIFF rms nj %d: %ld words of y / yl differ with parts\n", nj, dy);
++                        ndiff += (int)dy;
++                        const float *src[3] = {nullptr, nullptr, nullptr};
++                        for (int j = 0; j < np; ++j) src[sl[j]] = yb[j];
++                        split_ref(src, np, nt);
++                        cmp_parts("rms nj " + std::to_string(nj) + " ldx " + std::to_string(ldx) + (wnull ? " no weight" : "") +
++                                      (yl ? " yl" : "") + (perm ? " slots 2,0,1" : ""), nt);
++                        ++nb;
++                    }
++            // host shape & error-message checks (every case stays inside buffers and validates the intended error)
++            int refused = 0;
++            auto expect_err = [&](auto &&fn, const char *sub) {
++                try { fn(); }
++                catch (const std::exception &e) {
++                    if (std::strstr(e.what(), sub)) ++refused;
++                    else std::printf("  DIFF unexpected err '%s' (wanted '%s')\n", e.what(), sub);
++                }
++            };
++            {
++                fz::NormJob j7[7];
++                for (auto &j : j7) j = fz::NormJob{xin, yb[0], nullptr, E, E, nullptr};
++                j7[0].yp = Pw;
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, 2300, 2, eps); }, "PE parts");
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, 2560, 2, eps); }, "PE parts");
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, E, 9, eps); }, "PE parts");
++                j7[0].ldy = E - 1;
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, E, 2, eps); }, "row stride");
++                j7[0].ldy = E; j7[0].yp = nullptr;
++                expect_err([&] { fz::rms_norm_multi(q, j7, 7, E, 2, eps); }, "1 to 6 jobs");
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, E, 0, eps); }, "unsupported shape");
++                expect_err([&] { fz::rms_norm_multi(q, j7, 1, 0, 2, eps); }, "unsupported shape");
++                save_blocks(2, 2);
++                float *const y1[3] = {yb[0], yb[1], yb[2]};
++                uint16_t *const yp1[3] = {Pw, nullptr, nullptr};
++                expect_err([&] { mix_launch(MCfg{2, 1, 1, 0, false, false, false}, 2, y1, yp1, 2300); }, "PE parts");
++                expect_err([&] { mix_launch(MCfg{2, 1, 1, 0, false, false, false}, 0, y1, yp1, E); }, "unsupported shape");
++                ops::MixArgs ma{};
++                ma.st[0] = stb[0]; ma.ns = 1;
++                fz::NormOut no{};
++                no.y[0] = yb[0]; no.yp[0] = Pw;
++                expect_err([&] { fz::mix_out_norm(q, ma, E, 1, tinv, tsc, nullptr, no, eps, E, 2); }, "parts of one row only");
++                expect_err([&] { fz::mix_out_norm(q, ma, E, 1, tinv, tsc, nullptr, no, eps, E, 0); }, "unsupported shape");
++            }
++            q.wait_and_throw();
++            if (refused != 11) { std::printf("  DIFF the host checks refused %d of 11 bad launches\n", refused); ++ndiff; }
++        }
++        std::printf("  %ld configurations, %s\n", nb, ndiff ? "DIFF" : "the same words and halfwords; 11/11 bad shapes refused");
++
++        // ---- C. the product on the norm's parts and on the split's ----
++        // the attention inputs' matrices (Q8E; the bf16 sink and conv projections as Q8E of 32 rows): q, k, v, k_conv,
++        // v_conv, rel, sink, gate, input XE_IN_OF[k]; NL weight copies (D cycles them)
++        constexpr int NL = 4;
++        const int mrows[8] = {3072, 1024, 1024, 32, 32, 384, 32, 3072};
++        const size_t rb = (size_t)E * 34 / 32;
++        std::vector<std::vector<uint8_t *>> Wq(NL, std::vector<uint8_t *>(8));
++        {
++            for (int k = 0; k < 8; ++k) {
++                const size_t wn = rb * mrows[k];
++                std::vector<uint8_t> h(wn);
++                uint8_t *src = d.alloc<uint8_t>(wn);
++                for (int c = 0; c < NL; ++c) {
++                    for (int r = 0; r < mrows[k]; ++r) {
++                        for (int x = 0; x < E; ++x) h[(size_t)r * rb + x] = (uint8_t)(int8_t)((int)(rng() % 255) - 127);
++                        for (int b = 0; b < E / 32; ++b) {
++                            const uint16_t s = (uint16_t)(0x1800 + rng() % 0x400);
++                            std::memcpy(&h[(size_t)r * rb + E + 2 * b], &s, 2);
++                        }
++                    }
++                    Wq[c][k] = d.alloc<uint8_t>(wn);
++                    put(src, h);
++                    xd::repack_q8e(q, src, rb, mrows[k], E, Wq[c][k]);
++                }
++                q.wait_and_throw();
++                d.release(src);
++            }
++        }
++        float *ys[2][8];
++        for (int a = 0; a < 2; ++a) for (int k = 0; k < 8; ++k) ys[a][k] = d.alloc<float>((size_t)T * mrows[k]);
++        // the launch's jobs on slots P: swa (one input: 6 matrices, slot 0) or all 8 (slots XE_IN_OF[k] of the identity order)
++        auto jobs = [&](int c, bool swa, const uint16_t *P, float *const *y) {
++            xd::EJobs jb{};
++            for (int k = 0; k < 8; ++k) {
++                if (swa && (k == 3 || k == 4)) continue;
++                xd::ejob_add(jb, Wq[c][k], mrows[k], P + (size_t)(swa ? 0 : XE_IN_OF[k]) * SS, y[k], mrows[k], xd::EK_Q8);
++            }
++            return jb;
++        };
++        std::printf("C. dgroupej on the norm's parts against on the split's\n");
++        for (int nt = 2; nt <= 8; ++nt)
++            for (int p = 0; p < 3; ++p) { // 0: mix, 1 output; 1: mix, 3 outputs; 2: rms_norm_multi, 3 jobs
++                const MCfg c{4, p == 0 ? 1 : 3, 1, 3, true, false, false};
++                float *const y1[3] = {yb[0], yb[1], yb[2]};
++                uint16_t *const yp[6] = {Pw, p ? Pw + SS : nullptr, p ? Pw + 2 * SS : nullptr, nullptr, nullptr, nullptr};
++                save_blocks(c.ns, nt);
++                poison(Pw_raw);
++                for (int k = 0; k < 8; ++k) {
++                    q.memset(ys[0][k], 0x55, (size_t)T * mrows[k] * 4);
++                    q.memset(ys[1][k], 0xaa, (size_t)T * mrows[k] * 4);
++                }
++                if (p < 2) mix_launch(c, nt, y1, yp);
++                else rms_launch(3, nt, E, E, false, true, yp);
++                const float *src[3] = {yb[0], yb[1], yb[2]};
++                split_ref(src, p ? 3 : 1, nt);
++                with_mp(nt, [&]<int MP>() {
++                    xd::dgroupej<MP>(q, jobs(0, p == 0, Pw, ys[0]), E, nt);
++                    xd::dgroupej<MP>(q, jobs(0, p == 0, Pr, ys[1]), E, nt);
++                });
++                q.wait_and_throw();
++                long n = 0;
++                for (int k = 0; k < 8; ++k)
++                    if (!(p == 0 && (k == 3 || k == 4))) n += ndiff_w(words(ys[0][k], (size_t)nt * mrows[k] * 4), words(ys[1][k], (size_t)nt * mrows[k] * 4));
++                std::printf("  %d tokens, %-28s %s\n", nt, p == 0 ? "mix 1 output, 6 jobs" : p == 1 ? "mix 3 outputs, 8 jobs" : "rms_norm_multi 3, 8 jobs",
++                            n ? "DIFF" : "the same words");
++                ndiff += (int)n;
++            }
++        if (ndiff) { std::printf("bench_in_pe: %d DIFF\n", ndiff); return 1; }
++
++        // ---- D. speed ----
++        const char *pname[3] = {"mix 1 output + 6 jobs", "mix 3 outputs + 8 jobs", "rms_norm_multi 3 + 8 jobs"};
++        // one application: [norm] [split] dgroupej [follower]
++        auto chain = [&](int a, int p, int nt, int i, std::vector<sycl::event> &ev) {
++            const MCfg c{4, p == 0 ? 1 : 3, 1, 3, true, false, false};
++            float *const y1[3] = {yb[0], yb[1], yb[2]};
++            uint16_t *const none[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++            uint16_t *const yp[6] = {Pw, p ? Pw + SS : nullptr, p ? Pw + 2 * SS : nullptr, nullptr, nullptr, nullptr};
++            ev.clear();
++            if (p < 2) ev.push_back(mix_launch(c, nt, y1, a ? yp : none));
++            else ev.push_back(rms_launch(3, nt, E, E, false, true, a ? yp : none));
++            with_mp(nt, [&]<int MP>() {
++                if (!a) {
++                    if (p == 0) ev.push_back(xd::splite<MP>(q, yb[0], E, nt, E, Pw));
++                    else ev.push_back(xd::splite3<MP>(q, yb[0], yb[1], yb[2], E, nt, E, Pw, SS));
++                }
++                ev.push_back(xd::dgroupej<MP>(q, jobs(i % NL, p == 0, Pw, ys[0]), E, nt));
++            });
++            ev.push_back(rd(fb[i % 4]));
++        };
++        auto timeit = [&](auto &&launch) {
++            for (int i = 0; i < 5; ++i) launch(i);
++            q.wait_and_throw();
++            const double t0 = now_s();
++            for (int i = 0; i < iters; ++i) launch(i + 1);
++            q.wait_and_throw();
++            return (now_s() - t0) / iters * 1e6;
++        };
++        std::printf("D. per application (norm, split, the XE launch, a 16 MB follower), %d iterations; arm 0 split, arm 1 parts\n", iters);
++        double save[3] = {0, 0, 0};
++        for (int p = 0; p < 3; ++p)
++            for (int nt = 2; nt <= 8; ++nt) {
++                if (p < 2) { save_blocks(4, nt); q.wait_and_throw(); }
++                double wall[2] = {0, 0};
++                std::vector<sycl::event> ev;
++                for (int rep = 0; rep < 2; ++rep)
++                    for (int k = 0; k < 2; ++k) {
++                        const int a = (rep + k) % 2;
++                        wall[a] += timeit([&](int i) { chain(a, p, nt, i, ev); }) / 2.0;
++                    }
++                std::printf("  %-28s %d tokens: wall %8.2f -> %8.2f us (%+.2f)", pname[p], nt, wall[0], wall[1], wall[1] - wall[0]);
++                save[p] += wall[0] - wall[1];
++                if (prof)
++                    for (int a = 0; a < 2; ++a) {
++                        const int N = std::min(iters, 300);
++                        std::vector<double> t(4, 0.0);
++                        double sp = 0.0;
++                        size_t ne = 0;
++                        for (int i = 0; i < N + 5; ++i) {
++                            chain(a, p, nt, i, ev);
++                            ev.back().wait_and_throw();
++                            if (i < 5) continue;
++                            ne = ev.size();
++                            for (size_t e = 0; e < ne; ++e) t[e] += dur(ev[e]);
++                            sp += span(ev[0], ev[ne - 2]);
++                        }
++                        std::printf("  | arm %d events:", a);
++                        for (size_t e = 0; e < ne; ++e) std::printf(" %.2f", t[e] / N);
++                        std::printf(" norm..product %.2f", sp / N);
++                    }
++                std::printf("\n");
++            }
++        std::printf("  saved per application, summed over 2-8 tokens: mix 1 output %.2f us, mix 3 outputs %.2f, rms_norm_multi 3 %.2f\n",
++                    save[0], save[1], save[2]);
++        std::printf("  the norms alone, us per launch (wall clock, alternating order), without -> with parts:\n");
++        for (int nt = 2; nt <= 8; ++nt) {
++            const MCfg c1{4, 1, 1, 3, true, false, false}, c3{4, 3, 1, 3, true, false, false};
++            float *const y1[3] = {yb[0], yb[1], yb[2]};
++            uint16_t *const none[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
++            uint16_t *const yp[6] = {Pw, Pw + SS, Pw + 2 * SS, nullptr, nullptr, nullptr};
++            uint16_t *const yp1[3] = {Pw, nullptr, nullptr};
++            save_blocks(4, nt);
++            double m1[2] = {0, 0}, m3[2] = {0, 0}, rr[2] = {0, 0};
++            for (int rep = 0; rep < 2; ++rep)
++                for (int k = 0; k < 2; ++k) {
++                    const int a = (rep + k) % 2;
++                    m1[a] += timeit([&](int) { mix_launch(c1, nt, y1, a ? yp1 : none); }) / 2.0;
++                    m3[a] += timeit([&](int) { mix_launch(c3, nt, y1, a ? yp : none); }) / 2.0;
++                    rr[a] += timeit([&](int) { rms_launch(3, nt, E, E, false, true, a ? yp : none); }) / 2.0;
++                }
++            std::printf("    %d tokens: mix 1 output %.2f -> %.2f (%+.2f), mix 3 outputs %.2f -> %.2f (%+.2f), rms_norm_multi 3 %.2f -> %.2f (%+.2f)\n",
++                        nt, m1[0], m1[1], m1[1] - m1[0], m3[0], m3[1], m3[1] - m3[0], rr[0], rr[1], rr[1] - rr[0]);
++        }
++#endif
++        // ---- E. the one-token guard ----
++        {
++            struct G { const char *name; int kind, ns, nq, nj; }; // kind 0 attention mix_norm, 1 FFN mix_norm (y=null, yl + yp), 2 rms_norm_multi
++            std::vector<G> gs;
++            for (int ns = 2; ns <= 5; ++ns) gs.push_back({"attn mix_norm, 1 query (warm)", 0, ns, 1, 0});
++            for (int ns = 2; ns <= 5; ++ns) gs.push_back({"attn mix_norm, 3 queries (warm)", 0, ns, 3, 0});
++            for (int ns = 2; ns <= 5; ++ns) gs.push_back({"ffn mix_norm (yl + one-row yp)", 1, ns, 1, 0});
++            gs.push_back({"rms_norm_multi ctl_norm (2 jobs)", 2, 0, 0, 2});
++            gs.push_back({"rms_norm_multi rms_norm3 (3 jobs)", 2, 0, 0, 3});
++            gs.push_back({"rms_norm_multi control_multi (6)", 2, 0, 0, 6});
++            uint16_t *ypo = d.alloc<uint16_t>((size_t)3 * E); // the one-row parts (the engine's xP)
++            auto launch1 = [&](const G &g) {
++                if (g.kind == 2) return rms_launch(g.nj, 1, E, g.nj == 3 ? E : LX, g.nj == 2 || g.nj == 6, false, nullptr);
++                const MCfg c{g.ns, g.nq, 1, 3, g.kind == 1, false, g.kind == 0};
++                float *const y1[3] = {g.kind == 1 ? nullptr : yb[0], yb[1], yb[2]};
++                uint16_t *const yp[3] = {g.kind == 1 ? ypo : nullptr, nullptr, nullptr};
++                return mix_launch(c, 1, y1, yp);
++            };
++#ifdef BENCH_IN_PE_GUARD_ONLY
++            std::printf("E. one-token guard (BENCH_IN_PE_GUARD_ONLY build), us per launch, %d launches per shape\n", iters);
++#else
++            std::printf("E. one-token guard, us per launch, %d launches per shape\n", iters);
++#endif
++            std::printf("  %-36s %2s | %8s %8s\n", "shape", "ns", "cold", "b2b");
++            for (const G &g : gs) {
++                if (g.kind < 2) { save_blocks(g.ns, 1); q.wait_and_throw(); }
++                double tc = 0.0;
++                std::vector<sycl::event> em;
++                em.reserve(iters);
++                for (int i = 0; i < iters + 3; ++i) {
++                    flush();
++                    sycl::event e = launch1(g);
++                    if (i >= 3) em.push_back(e);
++                }
++                q.wait_and_throw();
++                for (auto &e : em) tc += dur(e) / iters;
++                for (int i = 0; i < 5; ++i) launch1(g);
++                q.wait_and_throw();
++                const double t0 = now_s();
++                for (int i = 0; i < iters; ++i) launch1(g);
++                q.wait_and_throw();
++                const double b2b = (now_s() - t0) / iters * 1e6;
++                std::printf("  %-36s %2d | %8.2f %8.2f\n", g.name, g.ns, tc, b2b);
++            }
++        }
++        return ndiff ? 1 : 0;
++    } catch (const std::exception &e) {
++        std::fprintf(stderr, "bench_in_pe: %s\n", e.what());
++        return 3;
++    }
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/isa_in_pe.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_in_pe.cpp
+new file mode 100644
+index 0000000000..01a7208e15
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_in_pe.cpp
+@@ -0,0 +1,25 @@
++// isa_in_pe: compiles only the kernels INK_IN_MR_PE touches, for IGC_ShaderDumpEnable machine code (spill / scratch
++// sizes, instruction and send counts; the one-token code paths against the unpatched build's) and to check that they
++// compile alone. The norms carry the parts' stores in their own code (no new kernel): fz::mix_fused_v<9> / <12> (engine
++// labels mix_norm, mix_out, mix_save) and fz::rms_norm_multi (rms_norm3, ctl_norm); the split launches the parts replace,
++// xd::splite<1, 2, 4, 8> / splite3<2, 4, 8>, are listed for the counts. The probe takes only arguments both the patched
++// and the unpatched sources accept, so this file built against a copy of the original src/ gives the before / after
++// pair:
++//   IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=<dir> scripts/build.sh isa_in_pe <out>. Nothing runs.
++#include <cmath>
++#include "../../src/fused.hpp"
++#include "../../src/xmx_esimd.hpp"
++using namespace ink;
++__attribute__((noinline))
++void isa_in_pe_probe(sycl::queue &q, fz::MixF a, const fz::NormOut *no, const fz::NormJob *jobs, int nj, const float *x, uint16_t *pe, int n, int ntok) {
++    fz::mix_fused(q, a, (size_t)n, nullptr, no, 1e-6f, n, ntok);  // mix_fused_v<9> and <12>
++    fz::rms_norm_multi(q, jobs, nj, n, ntok, 1e-6f);             // rms_norm_multi's one kernel
++    xd::splite<1>(q, x, n, ntok, n, pe);
++    xd::splite<2>(q, x, n, ntok, n, pe);
++    xd::splite<4>(q, x, n, ntok, n, pe);
++    xd::splite<8>(q, x, n, ntok, n, pe);
++    xd::splite3<2>(q, x, x, x, n, ntok, n, pe, (size_t)3 * 8 * 3072);
++    xd::splite3<4>(q, x, x, x, n, ntok, n, pe, (size_t)3 * 8 * 3072);
++    xd::splite3<8>(q, x, x, x, n, ntok, n, pe, (size_t)3 * 8 * 3072);
++}
++int main() { return 0; } // (the probe is never called: no device is opened; its kernels are compiled with the file)
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/test_in_pe.cpp b/experiments/own-xpu-runtime/inkling2/tools/test_in_pe.cpp
+new file mode 100644
+index 0000000000..4bcdc4860a
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/test_in_pe.cpp
+@@ -0,0 +1,391 @@
++// Host-only bit-exact model of INK_IN_MR_PE (engine step: the attention inputs' norm writes the PE parts the XE launch
++// w:attn_in_xe reads, so the split before it goes; steps of 2-8 tokens).
++// Build: g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined tools/test_in_pe.cpp -o /tmp/test_in_pe && /tmp/test_in_pe
++// and once more with -DINK_NO_FMA (nothing here multiplies; the build must agree anyway). With -DTEST_IN_PE_REAL_BFSPLIT
++// -Wno-unknown-pragmas and a directory holding sycl/sycl.hpp that defines sycl::bit_cast (std::bit_cast) and sycl::fabs
++// first on the include path, the real bfsplit.hpp split3 / split3_store / pe_store replace the mirrors below. Checks:
++//  1. live_plan.hpp xe_in_slots against the launch's loop before INK_IN_MR_PE (mirrored verbatim below): every subset
++//     of the eight matrices, every way the three inputs can alias (swa layers: one input; the physical layer 22 with
++//     its Q5_K q matrix outside the launch; inputs no launch matrix reads), the same slots, sources and slot count.
++//  2. Engine::in_pe_plan (mirrored) + the launch's "every slot holds its input's parts" test, for the three producers
++//     (the table mix's norm with 1 output, or 1-3 outputs; rms_norm_multi's 3 jobs): the slots after the norm (and the
++//     split, when it still runs) equal the slots the split alone leaves, whole slots as halfwords; the split is skipped
++//     exactly when every slot the launch reads was written; inputs other than the norm's never take the skip.
++//  3. The producers' store loops (fz::mix_fused_v's last loop, fz::rms_norm_multi's unrolled loop; mirrored) with the
++//     parts: every (row, value) in scrambled work-group order against xd::splite<MP> of the stored rows (and, for one
++//     row, the one-row layout yp[p n + i] as before), random and crafted words (signed zeros, subnormals, bf16 ties of
++//     both parities, infinities, NaN), rows of 256, 512, 2304 and 3072 values, 1-8 rows; every halfword written exactly
++//     once, padded rows zero, guards untouched.
++//  4. norm_pe_ok's cases; INK_IN_MR_PE parsing (live_env_flag: unset 1, else exactly "0" or "1").
++// The device code itself (IGC) is checked by tools/benches/bench_in_pe.cpp.
++#include "../src/live_plan.hpp"
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++#ifdef TEST_IN_PE_REAL_BFSPLIT
++#include "../src/bfsplit.hpp"
++#endif
++
++using namespace ink;
++namespace {
++int fails = 0;
++long long hw = 0, configs = 0;
++#define CHECK(c, ...) do { if (!(c)) { ++fails; if (fails < 40) { std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
++template <class F> bool throws(F f) {
++    try { f(); } catch (const std::exception &) { return true; }
++    return false;
++}
++float bf(uint32_t u) { return std::bit_cast<float>(u); }
++
++#ifndef TEST_IN_PE_REAL_BFSPLIT
++// ---- bfsplit.hpp, its expressions (sycl::bit_cast -> std::bit_cast) ----
++uint16_t bf_rn(float f) {
++    const uint32_t u = std::bit_cast<uint32_t>(f);
++    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++float bf_f(uint16_t b) { return std::bit_cast<float>((uint32_t)b << 16); }
++void split3(float x, uint16_t &a, uint16_t &b, uint16_t &c) {
++    a = bf_rn(x);
++    const float r1 = x - bf_f(a);
++    b = bf_rn(r1);
++    c = bf_rn(r1 - bf_f(b));
++}
++void split3_store(float v, uint16_t *p, size_t ps) {
++    uint16_t a, b, c;
++    split3(v, a, b, c);
++    p[0] = a; p[ps] = b; p[2 * ps] = c;
++}
++void pe_store(const PeOut &o, int t, int k, float v) {
++    const size_t ps = (size_t)o.cols * o.mp;
++    const int tg = o.t0 + t;
++    split3_store(v, o.pe + pe_index(o.mp, tg, k), ps);
++    if (tg == 0)
++        for (int u = o.m; u < o.mp; ++u) {
++            uint16_t *p = o.pe + pe_index(o.mp, u, k);
++            p[0] = 0; p[ps] = 0; p[2 * ps] = 0;
++        }
++}
++#endif
++// ---- xmx_esimd.hpp splite<MP> (and splite3: the same body per input), its body per work item (t, k) ----
++void splite(const float *x, int ldx, int M, int cols, int MP, uint16_t *Pe) {
++    const size_t ps = (size_t)cols * MP;
++    for (int t = 0; t < MP; ++t)
++        for (int k = 0; k < cols; ++k) {
++            const int g = k / 256, j = (k % 256) / 32, s = (k % 32) / 16, e = k % 16;
++            const float v = t < M ? x[(size_t)t * ldx + k] : 0.0f;
++            uint16_t a, b, c;
++            split3(v, a, b, c);
++            const size_t o = ((((size_t)g * 8 + j) * 2 + s) * MP + t) * 16 + e;
++            Pe[o] = a; Pe[ps + o] = b; Pe[2 * ps + o] = c;
++        }
++}
++// Engine::with_mp's widths
++int with_mp(int n) { return n == 1 ? 1 : n == 2 ? 2 : n <= 4 ? 4 : 8; }
++
++// ---- 1. the launch's slot loop before INK_IN_MR_PE (engine step at 3eb90365e1; elig[k] = its continue test negated) ----
++int base_slots(const bool elig[8], const float *const in[3], const float *src[3], int sl_of[8]) {
++    const float *xs[8] = {in[0], in[1], in[2], in[1], in[2], in[0], in[0], in[0]};
++    for (int s = 0; s < 3; ++s) src[s] = nullptr;
++    int ns = 0;
++    for (int k = 0; k < 8; ++k) {
++        sl_of[k] = -1;
++        if (!elig[k]) continue;
++        int sl = 0;
++        while (sl < ns && src[sl] != xs[k]) ++sl;
++        if (sl == ns) src[ns++] = xs[k];
++        sl_of[k] = sl;
++    }
++    return ns;
++}
++
++// ---- 2. Engine::in_pe_plan (slot pointers as offsets into one buffer of 4 slots of ss halfwords) ----
++void in_pe_plan(uint16_t *xdPe, size_t ss, const bool xe[8], const float *const pin[3], int nout, uint16_t *yp[3], const float *have[3]) {
++    const float *src[3];
++    int ksl[8];
++    const int ns = xe_in_slots(xe, pin, src, ksl);
++    for (int j = 0; j < 3; ++j) { yp[j] = nullptr; have[j] = nullptr; }
++    for (int j = 0; j < nout; ++j)
++        for (int s = 0; s < ns; ++s)
++            if (src[s] == pin[j] && !have[s]) { yp[j] = xdPe + (size_t)s * ss; have[s] = pin[j]; }
++}
++
++// crafted words (signed zeros, subnormals, bf16 ties of both parities, rounding up to the next binade, infinities, NaN)
++const uint32_t CRAFT[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x00008000u, 0x00018000u,
++                          0x3f808000u, 0x3f818000u, 0x3f807fffu, 0x3f808001u, 0x7f7fffffu, 0xff7fffffu, 0x3fffffffu,
++                          0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u, 0xffc00001u, 0x00800000u, 0x80800000u,
++                          0x33800000u, 0xb3800000u, 0x3effffffu};
++std::vector<float> rows_of(std::mt19937 &rng, int nrow, int n) {
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<float> y((size_t)nrow * n);
++    for (size_t i = 0; i < y.size(); ++i) {
++        const uint32_t r = (uint32_t)rng();
++        if (r % 7 == 0) y[i] = bf(CRAFT[(r >> 3) % (sizeof(CRAFT) / 4)]);
++        else if (r % 11 == 0) y[i] = bf((uint32_t)rng()); // any word
++        else y[i] = nd(rng) * (r % 13 == 0 ? 1e-30f : 1.0f);
++    }
++    return y;
++}
++
++// ---- 3. the producers' store loops, mirrored. A work-group (j, t) / (jn, r) of OPS_WG threads; v = the row's word ----
++constexpr int OPS_WG = 256;
++// fz::mix_fused_v<MAXV>, the norm's last loop (the value v is the row's word: yv + t n + i); no: NormOut's y and yp
++struct NO { float *y[3]; uint16_t *yp[3]; };
++void mix_store(int MAXV, const float *yv, int j, int t, int n, int ntok, const NO &no) {
++    for (int l = 0; l < OPS_WG; ++l)
++        for (int u = 0; u < MAXV; ++u) {
++            int i = l + OPS_WG * u;
++            if (i < n) {
++                const float v = yv[(size_t)t * n + i];
++                float *yr = no.y[j] ? no.y[j] + (size_t)t * n : nullptr;
++                if (yr) yr[i] = v;
++                if (no.yp[j]) { // (the stored word's parts; one row: the layout and code as before)
++                    if (ntok == 1) split3_store(v, no.yp[j] + i, (size_t)n);
++                    else pe_store(PeOut{no.yp[j], pe_mp(ntok), ntok, 0, n}, t, i, v);
++                }
++            }
++        }
++}
++// fz::rms_norm_multi, the unrolled loop (MV 9)
++void rms_store(const float *yv, int r, int n, int nrows, uint16_t *yp, float *yr) {
++    constexpr int MV = 9;
++    for (int l = 0; l < OPS_WG; ++l)
++        for (int u = 0; u < MV; ++u) {
++            const int i = l + OPS_WG * u;
++            if (i < n) {
++                const float v = yv[(size_t)r * n + i];
++                yr[(size_t)r * n + i] = v;
++                if (yp) pe_store(PeOut{yp, pe_mp(nrows), nrows, 0, n}, r, i, v); // (the stored word's parts)
++            }
++        }
++}
++
++// whole-buffer halfword compare; guards = PG halfwords of poison each side
++constexpr size_t PG = 48;
++constexpr uint16_t POISON = 0xa5a5u;
++int cmp_hw(const std::vector<uint16_t> &got, const std::vector<uint16_t> &want, size_t lo, size_t n) {
++    int bad = 0;
++    for (size_t i = 0; i < n; ++i) bad += got[lo + i] != want[i];
++    for (size_t i = 0; i < lo; ++i) bad += got[i] != POISON;
++    for (size_t i = lo + n; i < got.size(); ++i) bad += got[i] != POISON;
++    hw += (long long)n;
++    return bad;
++}
++// "every halfword exactly once": each producer write site counted by the same loops over a counting buffer
++int count_once(int n, int nrow, bool mix, int MAXV) {
++    const int mp = pe_mp(nrow);
++    const size_t ps = (size_t)n * mp;
++    std::vector<int> cnt(3 * ps, 0);
++    auto add = [&](int t, int k) {
++        for (int p = 0; p < 3; ++p) ++cnt[pe_index(mp, t, k) + p * ps];
++        if (t == 0) for (int u = nrow; u < mp; ++u) for (int p = 0; p < 3; ++p) ++cnt[pe_index(mp, u, k) + p * ps];
++    };
++    for (int t = 0; t < nrow; ++t)
++        for (int l = 0; l < OPS_WG; ++l)
++            for (int u = 0; u < (mix ? MAXV : 9); ++u) {
++                const int i = l + OPS_WG * u;
++                if (i < n) add(t, i);
++            }
++    int bad = 0;
++    for (int c : cnt) bad += c != 1;
++    return bad;
++}
++} // namespace
++
++int main() {
++    std::mt19937 rng(20261128);
++    // ---- 1. slots ----
++    {
++        static float buf[3];
++        const float *A = &buf[0], *B = &buf[1], *C = &buf[2];
++        const float *alias[5][3] = {{A, B, C}, {A, A, A}, {A, A, B}, {A, B, A}, {A, B, B}};
++        int n1 = 0;
++        for (int mask = 0; mask < 256; ++mask)
++            for (auto &in : alias) {
++                bool xe[8];
++                for (int k = 0; k < 8; ++k) xe[k] = (mask >> k) & 1;
++                const float *s0[3], *s1[3];
++                int k0[8], k1[8];
++                const int ns0 = base_slots(xe, in, s0, k0), ns1 = xe_in_slots(xe, in, s1, k1);
++                bool same = ns0 == ns1;
++                for (int s = 0; s < 3; ++s) same = same && s0[s] == s1[s];
++                for (int k = 0; k < 8; ++k) same = same && k0[k] == k1[k];
++                for (int k = 0; k < 8; ++k) // xs[k] = in[XE_IN_OF[k]] and a launch matrix's slot holds its input
++                    if (k1[k] >= 0) same = same && s1[k1[k]] == in[XE_IN_OF[k]];
++                CHECK(same, "xe_in_slots mask %02x", mask);
++                ++n1;
++            }
++        std::printf("1. xe_in_slots = the launch's loop before: %d (subset, aliasing) cases\n", n1);
++    }
++    // ---- 2. plan + skip test + slots, every subset and producer ----
++    {
++        const int n = 512; // (two groups of 256: the slots' halfwords; 2304 in part 3)
++        const size_t ss = (size_t)3 * 8 * n + 64; // a slot (the engine's is 3 SB_MAX XE_COLS); +64 between slots
++        long cases = 0, skipped = 0, split = 0;
++        for (int prod = 0; prod < 4; ++prod) // 0: mix swa (1 output, one input), 1: mix 3 outputs, 2: mix non-swa 1 query, 3: rms_norm3
++            for (int mask = 0; mask < 256; ++mask)
++                for (int ntok = 2; ntok <= 8; ++ntok) {
++                    bool xe[8];
++                    for (int k = 0; k < 8; ++k) xe[k] = (mask >> k) & 1;
++                    const bool swa = prod == 0;
++                    if (swa) xe[3] = xe[4] = false; // (no conv projections in a windowed layer)
++                    const int nout = prod == 0 ? 1 : prod == 2 ? 1 : 3;
++                    // the norm outputs inp[0..2]; what the launch reads in[] = pin
++                    const std::vector<float> yall = rows_of(rng, 3 * ntok, n);
++                    const float *inp[3] = {yall.data(), yall.data() + (size_t)ntok * n, yall.data() + (size_t)2 * ntok * n};
++                    const float *pin[3] = {inp[0], inp[swa ? 0 : 1], inp[swa ? 0 : 2]};
++                    for (int other = 0; other < 2; ++other) { // other: the launch reads other buffers (a path the plan did not see)
++                        const int mp = with_mp(ntok);
++                        std::vector<uint16_t> P(4 * ss + 2 * PG, POISON), Pw(4 * ss + 2 * PG, POISON);
++                        uint16_t *xdPe = P.data() + PG, *xdPw = Pw.data() + PG;
++                        // the norm: its parts into the planned slots (outputs j < nout)
++                        uint16_t *yp[3];
++                        const float *have[3];
++                        in_pe_plan(xdPe, ss, xe, pin, nout, yp, have);
++                        std::vector<float> yscr((size_t)ntok * n);
++                        for (int j = 0; j < nout; ++j)
++                            for (int t = 0; t < ntok; ++t) {
++                                if (prod == 3) rms_store(pin[j], t, n, ntok, yp[j], yscr.data());
++                                else mix_store(9, pin[j], 0, t, n, ntok, NO{{nullptr, nullptr, nullptr}, {yp[j], nullptr, nullptr}});
++                            }
++                        // the launch: its inputs, slots; the split unless every slot holds its input's parts
++                        // use distinct row values when `other` is set so a stale-part pass cannot falsely match
++                        std::vector<float> copy(yall.size());
++                        for (size_t i = 0; i < copy.size(); ++i) copy[i] = std::isfinite(yall[i]) ? yall[i] + 1.0f : 2.5f;
++                        const float *oin[3] = {copy.data(), copy.data() + (size_t)ntok * n, copy.data() + (size_t)2 * ntok * n};
++                        const float *lin[3] = {other ? oin[0] : pin[0], other ? oin[swa ? 0 : 1] : pin[1], other ? oin[swa ? 0 : 2] : pin[2]};
++                        const float *src[3];
++                        int ksl[8];
++                        const int ns = xe_in_slots(xe, lin, src, ksl);
++                        bool pe_all = ns > 0;
++                        for (int sl = 0; sl < ns; ++sl) pe_all = pe_all && have[sl] == src[sl];
++                        if (!pe_all) for (int sl = 0; sl < ns; ++sl) splite(src[sl], n, ntok, n, mp, xdPe + (size_t)sl * ss);
++                        // what the launch alone leaves (the split of every slot)
++                        for (int sl = 0; sl < ns; ++sl) splite(src[sl], n, ntok, n, mp, xdPw + (size_t)sl * ss);
++                        int bad = 0;
++                        for (size_t i = 0; i < P.size(); ++i) {
++                            const bool in_used_slot = i >= PG && i < PG + (size_t)ns * ss && ((i - PG) % ss) < (size_t)3 * n * mp;
++                            if (in_used_slot) bad += P[i] != Pw[i];
++                            else if (i < PG || i >= PG + 4 * ss || (i - PG) >= 3 * ss || ((i - PG) % ss) >= (size_t)3 * n * mp) bad += P[i] != POISON;
++                        }
++                        CHECK(!bad, "slots after the norm (+ split): producer %d mask %02x ntok %d other %d: %d halfwords", prod, mask, ntok, other, bad);
++                        hw += (long long)ns * 3 * n * mp;
++                        // the skip: never for other inputs; for the norm's own, exactly when every slot's input is a written output
++                        bool all_out = ns > 0;
++                        for (int sl = 0; sl < ns; ++sl) {
++                            bool w = false;
++                            for (int j = 0; j < nout; ++j) w = w || src[sl] == pin[j];
++                            all_out = all_out && w;
++                        }
++                        CHECK(pe_all == (!other && all_out), "skip: producer %d mask %02x ntok %d other %d: %d vs %d", prod, mask, ntok, other, pe_all, !other && all_out);
++                        if (prod != 2 && !other) CHECK(pe_all == (ns > 0), "producer %d mask %02x: every launch input is the norm's", prod, mask);
++                        for (int j = 0; j < 3; ++j) for (int k = j + 1; k < 3; ++k) CHECK(!yp[j] || yp[j] != yp[k], "two outputs into one slot");
++                        ++cases; skipped += pe_all; split += !pe_all && ns > 0;
++                    }
++                }
++        // synthetic non-SWA no-q case (k, v, conv, rel, sink, gate -> slots 2, 0, 1) + real physical layer 22 (SWA, Q5_K wq -> 1 slot)
++        {
++            bool xe_noq[8] = {false, true, true, true, true, true, true, true};
++            static float b3[3];
++            const float *pin[3] = {&b3[0], &b3[1], &b3[2]}, *src[3];
++            int ksl[8];
++            const int ns = xe_in_slots(xe_noq, pin, src, ksl);
++            CHECK(ns == 3 && src[0] == pin[1] && src[1] == pin[2] && src[2] == pin[0] && ksl[0] == -1 && ksl[5] == 2,
++                  "synthetic non-SWA no-q: the q input's slot is the third");
++            uint16_t base[3]{};
++            uint16_t *yp[3];
++            const float *have[3];
++            in_pe_plan(base, 1, xe_noq, pin, 3, yp, have);
++            CHECK(yp[0] == base + 2 && yp[1] == base && yp[2] == base + 1 && have[0] == pin[1] && have[2] == pin[0], "synthetic non-SWA no-q plan");
++
++            bool xe_l22[8] = {false, true, true, false, false, true, true, true};
++            const float *pin_swa[3] = {&b3[0], &b3[0], &b3[0]};
++            const int ns22 = xe_in_slots(xe_l22, pin_swa, src, ksl);
++            CHECK(ns22 == 1 && src[0] == pin_swa[0] && ksl[0] == -1 && ksl[1] == 0 && ksl[3] == -1 && ksl[4] == -1 && ksl[7] == 0,
++                  "real physical layer 22 (SWA, Q5_K wq): 1 slot");
++            in_pe_plan(base, 1, xe_l22, pin_swa, 1, yp, have);
++            CHECK(yp[0] == base && !yp[1] && !yp[2] && have[0] == pin_swa[0] && !have[1] && !have[2], "real layer 22 plan");
++        }
++        std::printf("2. plan + split skip: %ld cases (%ld skip the split, %ld keep it), slots the same halfwords as the split's\n", cases, skipped, split);
++    }
++    // ---- 3. producer loops: parts against splite of the stored rows ----
++    {
++        long ncfg = 0;
++        for (int n : {256, 512, 2304, 3072})
++            for (int ntok = 1; ntok <= 8; ++ntok) {
++                const int mp = pe_mp(ntok);
++                CHECK(mp == with_mp(ntok), "pe_mp %d", ntok);
++                const std::vector<float> y = rows_of(rng, ntok, n);
++                std::vector<uint16_t> want((size_t)3 * n * mp);
++                splite(y.data(), n, ntok, n, mp, want.data());
++                std::vector<int> order(ntok);
++                for (int t = 0; t < ntok; ++t) order[t] = t;
++                for (int rep = 0; rep < 2; ++rep) {
++                    std::shuffle(order.begin(), order.end(), rng);
++                    // mix_fused_v<9> (n <= 2304) / <12> (n 3072), output j of 3
++                    for (int j = 0; j < 3; ++j) {
++                        const int MAXV = n <= 9 * OPS_WG ? 9 : 12;
++                        std::vector<uint16_t> P((size_t)3 * n * mp + 2 * PG, POISON);
++                        std::vector<float> yo((size_t)ntok * n, -1.0f);
++                        NO no{{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
++                        no.y[j] = yo.data();
++                        no.yp[j] = P.data() + PG;
++                        for (int t : order) mix_store(MAXV, y.data(), j, t, n, ntok, no);
++                        CHECK(!cmp_hw(P, want, PG, want.size()), "mix_fused_v<%d> n %d ntok %d output %d: parts", MAXV, n, ntok, j);
++                        CHECK(std::equal(yo.begin(), yo.end(), y.begin(), [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
++                              "mix rows");
++                        CHECK(!count_once(n, ntok, true, MAXV), "mix exactly once n %d ntok %d", n, ntok);
++                        ++ncfg;
++                    }
++                    if (n <= 9 * OPS_WG) { // rms_norm_multi (unrolled rows only)
++                        std::vector<uint16_t> P((size_t)3 * n * mp + 2 * PG, POISON);
++                        std::vector<float> yo((size_t)ntok * n, -1.0f);
++                        for (int r : order) rms_store(y.data(), r, n, ntok, P.data() + PG, yo.data());
++                        CHECK(!cmp_hw(P, want, PG, want.size()), "rms_norm_multi n %d nrows %d: parts", n, ntok);
++                        CHECK(std::equal(yo.begin(), yo.end(), y.begin(), [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
++                              "rms rows");
++                        CHECK(!count_once(n, ntok, false, 9), "rms exactly once n %d nrows %d", n, ntok);
++                        ++ncfg;
++                    }
++                }
++                if (ntok == 1) { // one row: the layout before (yp[p n + i]) is the PE layout of one row
++                    std::vector<uint16_t> old((size_t)3 * n);
++                    for (int i = 0; i < n; ++i) split3_store(y[i], old.data() + i, (size_t)n);
++                    CHECK(old == want, "one row: PE = the old layout, n %d", n);
++                }
++                // padded rows are zero
++                for (int p = 0; p < 3; ++p)
++                    for (int t = ntok; t < mp; ++t)
++                        for (int k = 0; k < n; ++k) CHECK(want[p * (size_t)n * mp + pe_index(mp, t, k)] == 0, "pad");
++            }
++        configs += ncfg;
++        std::printf("3. producer loops: %ld configurations, parts = splite of the stored rows, exactly once, guards kept\n", ncfg);
++    }
++    // ---- 4. shapes, flag ----
++    CHECK(norm_pe_ok(2304, 2) && norm_pe_ok(2304, 8) && norm_pe_ok(256, 1) && norm_pe_ok(3072, 5), "norm_pe_ok yes");
++    CHECK(!norm_pe_ok(2304, 0) && !norm_pe_ok(2304, 9) && !norm_pe_ok(2300, 4) && !norm_pe_ok(128, 2) && !norm_pe_ok(0, 2), "norm_pe_ok no");
++    CHECK(pe_shape_ok(PeOut{reinterpret_cast<uint16_t *>(8), pe_mp(5), 5, 0, 2304}, 5, 2304), "pe_shape_ok 2304");
++    unsetenv("INK_IN_MR_PE");
++    CHECK(live_env_flag("INK_IN_MR_PE", true), "unset: 1");
++    setenv("INK_IN_MR_PE", "0", 1);
++    CHECK(!live_env_flag("INK_IN_MR_PE", true), "0");
++    setenv("INK_IN_MR_PE", "1", 1);
++    CHECK(live_env_flag("INK_IN_MR_PE", true), "1");
++    for (const char *bad : {"", "2", "yes", "01", " 1", "1 "}) {
++        setenv("INK_IN_MR_PE", bad, 1);
++        CHECK(throws([] { (void)live_env_flag("INK_IN_MR_PE", true); }), "INK_IN_MR_PE='%s' refused", bad);
++    }
++    unsetenv("INK_IN_MR_PE");
++    std::printf("test_in_pe: %s, %lld halfwords compared%s\n", fails ? "FAIL" : "PASS", hw,
++#ifdef TEST_IN_PE_REAL_BFSPLIT
++                " (the real bfsplit.hpp)"
++#else
++                " (bfsplit.hpp mirrored)"
++#endif
++    );
++    return fails ? 1 : 0;
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/test_live_plan.cpp b/experiments/own-xpu-runtime/inkling2/tools/test_live_plan.cpp
+index c05f41baca..3f136af79c 100644
+--- a/experiments/own-xpu-runtime/inkling2/tools/test_live_plan.cpp
++++ b/experiments/own-xpu-runtime/inkling2/tools/test_live_plan.cpp
+@@ -93,6 +93,23 @@ int main() {
+           !pe_shape_ok(PeOut{pe1, 8, 5, 0, 2304}, 5, 3072));
+     CHECK(!pe_shape_ok(PeOut{pe1, 8, 5, INT_MAX, 3072}, 1, 3072) && !pe_shape_ok(PeOut{pe1, 8, 5, 1, 3072}, INT_MAX, 3072));
+ 
++    // the attention inputs' parts (INK_IN_MR_PE; tools/test_in_pe.cpp checks them in full)
++    CHECK(norm_pe_ok(2304, 2) && norm_pe_ok(2304, 8) && !norm_pe_ok(2304, 9) && !norm_pe_ok(2300, 4) && !norm_pe_ok(128, 2));
++    {
++        float b[3];
++        const float *in3[3] = {&b[0], &b[1], &b[2]}, *in1[3] = {&b[0], &b[0], &b[0]}, *src[3];
++        int ksl[8];
++        const bool all[8] = {true, true, true, true, true, true, true, true};
++        const bool no_q_full[8] = {false, true, true, true, true, true, true, true};
++        const bool l22_swa[8] = {false, true, true, false, false, true, true, true}; // physical layer 22: SWA, Q5_K wq
++        const bool none[8] = {};
++        CHECK(xe_in_slots(all, in3, src, ksl) == 3 && src[0] == in3[0] && src[1] == in3[1] && src[2] == in3[2] && ksl[3] == 1 && ksl[7] == 0);
++        CHECK(xe_in_slots(all, in1, src, ksl) == 1 && src[0] == in1[0] && ksl[4] == 0 && !src[1]);
++        CHECK(xe_in_slots(no_q_full, in3, src, ksl) == 3 && src[0] == in3[1] && src[2] == in3[0] && ksl[0] == -1 && ksl[6] == 2);
++        CHECK(xe_in_slots(l22_swa, in1, src, ksl) == 1 && src[0] == in1[0] && !src[1] && ksl[0] == -1 && ksl[3] == -1 && ksl[4] == -1 && ksl[6] == 0);
++        CHECK(xe_in_slots(none, in3, src, ksl) == 0 && !src[0] && ksl[0] == -1 && ksl[7] == -1);
++    }
++
+     if (fails) std::printf("%d checks failed\n", fails);
+     else std::printf("live_plan: PASS\n");
+     return fails != 0;
