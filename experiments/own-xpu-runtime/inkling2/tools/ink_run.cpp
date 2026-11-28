@@ -14,6 +14,9 @@
 #include <deque>
 #include <poll.h>
 #include <unistd.h>
+#ifdef INK_WIDE_MULTI
+#include <iostream>
+#endif
 
 // prompt lookup through an index: for n = 2..4, each n-gram's most recent start among the n-grams that end before the
 // newest token (the guesses are the tokens after it). The same choice as scanning back from the end.
@@ -45,10 +48,182 @@ struct NgramIndex {
     }
 };
 
+#ifdef INK_WIDE_MULTI
+// External multi-sequence oracle and benchmark protocol. No prompt or logits history is retained on the host.
+//   G <request> <slot> <max_new> <T> <top_p> <top_k> <min_p> <seed> <n_prompt> <ids...>
+//   B <n> <slot...>   advance each listed active slot once, in exactly this row order
+//   Q                 report decode totals, by_rows=<width>:<count>, and attn=<actual-group-shape>:<count>, then stop
+// @@READY adds dec_cap and mr_batch so the driver can reconcile every actual full-attention group shape.
+// @@T <request> <slot> <gen> <token> <absolute_position> is followed by V raw FP32 values iff INK_MULTI_LOGITS=1.
+// @@D <request> <slot> <eos|max> <generated> <decode_seconds> marks the slot reusable.
+int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
+    using namespace ink;
+    struct Slot {
+        bool active = false, decoded = false;
+        int request = -1, slot = -1, max_new = 0, gen = 0, last = -1;
+        double decode_start = 0.0;
+    };
+    const int ns = (int)e.seqs.size(), V = e.m.hp.vocab, VP = e.m.hp.vocab_padded;
+    const bool save_logits = live_env_flag("INK_MULTI_LOGITS", false), fixed = live_env_flag("INK_MULTI_FIXED", false);
+    std::vector<Slot> slots(ns);
+    std::set<int> requests;
+    std::vector<float> row(save_logits ? (size_t)V : 0);
+    std::vector<long> by_rows(ns + 1);
+    std::map<std::string, long> attention_groups;
+    double decode_s = 0.0;
+    long decode_tokens = 0, decode_steps = 0;
+    std::fprintf(stdout, "@@READY %d %d %d %d %d %zu %d\n", e.cap, ns, V, VP, e.m.hp.eos, e.dec_cap, e.mr_batch ? 1 : 0);
+    std::fflush(stdout);
+
+    auto finish = [&](Slot &s, const char *why) {
+        const double active_s = s.decoded ? decode_s - s.decode_start : 0.0;
+        std::fprintf(stdout, "@@D %d %d %s %d %.9f\n", s.request, s.slot, why, s.gen, active_s);
+        std::fflush(stdout);
+        s.active = false;
+    };
+    auto emit = [&](Slot &s, int logit_row) {
+        if (save_logits) {
+            d.get(row.data(), e.lg + (size_t)logit_row * VP, V);
+        }
+        std::fprintf(stdout, "@@T %d %d %d %d %d\n", s.request, s.slot, s.gen, s.last, e.seq_past(s.slot));
+        if (save_logits && std::fwrite(row.data(), sizeof(float), V, stdout) != (size_t)V)
+            throw std::runtime_error("multi: short logits write");
+        if (std::fflush(stdout)) throw std::runtime_error("multi: output flush failed");
+    };
+    auto start = [&](int request, int sn, int max_new, ops::SampleArgs samp, uint64_t seed, const std::vector<int32_t> &prompt) {
+        if (request < 0 || !requests.insert(request).second) throw std::runtime_error("multi: duplicate or invalid request");
+        if (sn < 0 || sn >= ns || slots[sn].active) throw std::runtime_error("multi: slot missing or busy");
+        if (max_new < 1 || max_new > n_gen) throw std::runtime_error("multi: max_new outside 1..CLI n_gen");
+        if (prompt.empty() || prompt.size() > (size_t)e.cap || (size_t)max_new > (size_t)e.cap - prompt.size() + 1)
+            throw std::runtime_error("multi: prompt and generation exceed the context");
+        Slot &s = slots[sn];
+        s = Slot{}; s.active = true; s.request = request; s.slot = sn; s.max_new = max_new;
+        e.bind(sn); e.reset(); e.host_logits = false; e.all_logits = false;
+        e.samp = samp; e.samp_seed = seed;
+        e.feed(prompt);
+        s.last = e.next_token();
+        emit(s, e.n_logit_rows - 1);
+        ++s.gen;
+        if (s.last == e.m.hp.eos && !fixed) finish(s, "eos");
+        else if (s.gen == s.max_new) finish(s, "max");
+    };
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream is(line);
+        std::string cmd; is >> cmd;
+        if (cmd == "Q") {
+            std::string hist;
+            for (int k = 1; k <= ns; ++k) if (by_rows[k]) {
+                if (!hist.empty()) hist += ',';
+                hist += std::to_string(k) + ':' + std::to_string(by_rows[k]);
+            }
+            std::string attn;
+            for (const auto &[shape, count] : attention_groups) {
+                if (!attn.empty()) attn += ',';
+                attn += shape + ':' + std::to_string(count);
+            }
+            std::fprintf(stdout, "@@STATS %ld %.9f %ld %.6f by_rows=%s attn=%s\n", decode_tokens, decode_s, decode_steps,
+                         decode_s > 0.0 ? decode_tokens / decode_s : 0.0, hist.c_str(), attn.c_str());
+            std::fflush(stdout);
+            if (e.prof.on) e.prof.report(stderr);
+            return 0;
+        }
+        if (cmd == "G") {
+            int request, sn, max_new, np;
+            ops::SampleArgs samp;
+            unsigned long long seed;
+            is >> request >> sn >> max_new >> samp.T >> samp.topp >> samp.topk >> samp.minp >> seed >> np;
+            if (!is || np < 1 || max_new < 1 || max_new > n_gen)
+                throw std::runtime_error("multi: malformed G command or generation budget");
+            // Python uses the same eight-position margin. Check the CLI budget before allocating or touching the device.
+            constexpr int safety = 8;
+            if (e.cap < safety || n_gen > e.cap - safety || np > e.cap - safety - n_gen)
+                throw std::runtime_error("multi: G prompt plus CLI n_gen and 8-position safety margin exceed the context");
+            std::vector<int32_t> prompt(np);
+            for (int &t : prompt) {
+                is >> t;
+                if (!is) throw std::runtime_error("multi: short G prompt");
+                if (t < 0 || t >= V) throw std::runtime_error("multi: G token ID outside the logical vocabulary");
+            }
+            start(request, sn, max_new, samp, seed, prompt);
+            // next_token() has drained the queue. Drop prefill/next_token events, never fold them into B decode profiles.
+            e.prof.clear();
+            continue;
+        }
+        if (cmd != "B") throw std::runtime_error("multi: expected G, B or Q");
+        int n; is >> n;
+        if (!is || n < 1 || n > ns) throw std::runtime_error("multi: bad B row count");
+        std::vector<int> rs(n);
+        std::vector<int32_t> tk(n), nx(n);
+        for (int t = 0; t < n; ++t) {
+            is >> rs[t];
+            if (!is || rs[t] < 0 || rs[t] >= ns || !slots[rs[t]].active) throw std::runtime_error("multi: inactive B slot");
+            tk[t] = slots[rs[t]].last;
+        }
+        const double t0 = now_s();
+        for (int sn : rs) {
+            Slot &s = slots[sn];
+            if (!s.decoded) { s.decoded = true; s.decode_start = decode_s; }
+        }
+        e.step_rows(tk.data(), rs.data(), n);
+        e.next_rows(rs.data(), n, nx.data());
+        if (e.prof.on) e.prof.collect();
+        decode_s += now_s() - t0;
+        decode_tokens += n; ++decode_steps; ++by_rows[n];
+        if (e.multi_attn_groups.empty()) throw std::runtime_error("multi: B launched no recorded full-attention group");
+        std::string shape;
+        for (int rows : e.multi_attn_groups) {
+            if (!shape.empty()) shape += '+';
+            shape += std::to_string(rows);
+        }
+        ++attention_groups[shape];
+        for (int t = 0; t < n; ++t) {
+            Slot &s = slots[rs[t]];
+            s.last = nx[t];
+            emit(s, t);
+            ++s.gen;
+            if (s.last == e.m.hp.eos && !fixed) finish(s, "eos");
+            else if (s.gen == s.max_new) finish(s, "max");
+        }
+    }
+    throw std::runtime_error("multi: input ended before Q");
+}
+#endif
+
 int main(int argc, char **argv) {
     using namespace ink;
+#ifdef INK_WIDE_MULTI
+    int multi_seqs = 0, multi_n_gen = 0, multi_ctx = 0;
+    if (argc > 1 && std::string(argv[1]) == "-multi-bench") {
+        auto positive = [](const char *s) {
+            if (!s || !*s) return -1;
+            long long v = 0;
+            for (; *s; ++s) {
+                if (*s < '0' || *s > '9') return -1;
+                v = v * 10 + (*s - '0');
+                if (v > INT_MAX) return -1;
+            }
+            return v > 0 ? (int)v : -1;
+        };
+        if (argc != 8 || (multi_seqs = positive(argv[2])) < 1 || multi_seqs > multi::MAX_SEQS ||
+            (multi_n_gen = positive(argv[3])) < 1 || (multi_ctx = positive(argv[4])) < 1) {
+            std::fprintf(stderr, "usage: ink_run_multi -multi-bench <n_seqs> <n_gen> <ctx> <model.gguf> <card> <tokens.txt|/dev/null>\n");
+            return 2;
+        }
+        if (setenv("INK_SEQS", argv[2], 1)) { std::fprintf(stderr, "multi: setenv(INK_SEQS) failed\n"); return 2; }
+        argc -= 4; argv += 4;
+    }
+#endif
     if (argc < 4) { std::fprintf(stderr, "usage: ink_run <model.gguf> <card> <tokens.txt> [n_gen] [ctx]\n"); return 2; }
     try {
+#ifdef INK_WIDE_MULTI
+        if (!multi_seqs && std::getenv("INK_SEQS_TEST")) {
+            const char *configured = std::getenv("INK_SEQS");
+            if (configured && std::atoi(configured) > Engine::SB_MAX)
+                throw std::runtime_error("INK_SEQS_TEST: refusing INK_SEQS > 8 because legacy comparisons retain two host logits histories; use ink_run_multi -multi-bench");
+        }
+#endif
         GGUF g(argv[1]);
         Device d(std::atoi(argv[2]));
         std::vector<int32_t> tok;
@@ -57,11 +232,17 @@ int main(int argc, char **argv) {
             if (!f) throw std::runtime_error(std::string("cannot read the prompt file ") + argv[3]);
             long v;
             while (f >> v) tok.push_back((int32_t)v);
+#ifdef INK_WIDE_MULTI
+            if (tok.empty() && multi_seqs) tok.push_back(0); // the external protocol supplies every prompt through G
+#endif
             // (a missing or misnamed token file used to run an empty prompt; serving reads its prompts from stdin)
             if (tok.empty() && !std::getenv("INK_SERVE") && !std::getenv("INK_LOAD_CACHE"))
                 throw std::runtime_error(std::string("no token ids in ") + argv[3]);
         }
         int n_gen = argc > 4 ? std::atoi(argv[4]) : 0;
+#ifdef INK_WIDE_MULTI
+        if (multi_seqs) n_gen = multi_n_gen;
+#endif
         // INK_TURNS=<file>: follow-up turns, one per line (token ids, e.g. <|message_user|><|content_text|>...<|end_message|>).
         // After an answer, its last token (the end token <|content_model_end_sampling|>, which the chat template keeps at
         // the end of the model's message, thinking included) and the next turn go through the cache as a prompt step,
@@ -82,6 +263,9 @@ int main(int argc, char **argv) {
         size_t turn_tok = 0;
         for (const auto &t : turns) turn_tok += t.size() + 1 + n_gen;
         int ctx = argc > 5 ? std::atoi(argv[5]) : (int)(tok.size() + n_gen + 16 + turn_tok);
+#ifdef INK_WIDE_MULTI
+        if (multi_seqs) ctx = multi_ctx;
+#endif
         // prompt step size (the same bits for every size), by context. Bigger steps fill the expert tiles better; at long
         // contexts the attention takes most of the time and they stop paying (2026-11-25, logits identical; tok/s for
         // steps of 1,024 / 2,048 / 4,096 tokens: 3K 869-884 / 941-945 / 965-967 on card 2, 31K 935-943 / 956-966 /
@@ -106,6 +290,9 @@ int main(int argc, char **argv) {
             if (v < 1 || v > INT_MAX) throw std::runtime_error("INK_UBATCH='" + us + "': out of range");
             ub = (int)v;
         }
+#ifdef INK_WIDE_MULTI
+        if (multi_seqs && !ub_fixed) ub = std::min(ub, 512);
+#endif
         if (!ub_fixed) {
             int need = 512;
             while (need < ctx && need < ub) need *= 2;
@@ -236,6 +423,12 @@ int main(int argc, char **argv) {
         }
         std::fprintf(stderr, "[ink] context %d positions, steps of %d tokens, card memory in use %.2f of %.2f GiB (score rows %d; driver: %.2f GiB free)\n",
                      ctx, ub, d.allocated / 1073741824.0, d.total_mem() / 1073741824.0, e.prow, d.free_mem() / 1073741824.0);
+#ifdef INK_WIDE_MULTI
+        if (multi_seqs)
+            std::fprintf(stderr, "[multi] slots %d, ring %d, dec_rows %d, dec_cap %zu, descriptors %zu, argmax rows %zu\n",
+                         (int)e.seqs.size(), e.ring_w, e.dec_rows, e.dec_cap, e.mrow_host.size(),
+                         std::max((size_t)Engine::SB_MAX, e.seqs.size()));
+#endif
         // INK_BENCH_REAL=1 with INK_BENCH_STEP: the steps take the prompt's last 8 tokens (fed without them), each repeat
         // at the same positions: consecutive real tokens choose their experts as in a check of guesses
         const bool bench_real = std::getenv("INK_BENCH_STEP") && std::getenv("INK_BENCH_REAL") && std::atoi(std::getenv("INK_BENCH_REAL"));
@@ -290,6 +483,9 @@ int main(int argc, char **argv) {
                                   (e.xq ? 1ull << 60 : 0);
         size_t loaded = 0;
         const bool serve = std::getenv("INK_SERVE") && std::atoi(std::getenv("INK_SERVE"));
+#ifdef INK_WIDE_MULTI
+        if (multi_seqs) return multi_protocol(e, d, n_gen);
+#endif
         if (const char *lc = std::getenv("INK_LOAD_CACHE"); lc && !serve) {
             const double tl = now_s();
             size_t fb = 0;
@@ -510,7 +706,11 @@ int main(int argc, char **argv) {
             e.prof.collect(); e.prof.rows.clear(); e.prof.busy_ms = e.prof.span_ms = 0; e.prof.steps = 0; // (the shared steps only)
             const double t0 = now_s();
             long tok_b = 0, steps = 0;
+#ifdef INK_WIDE_MULTI
+            std::vector<long> by_rows(ns + 1);
+#else
             std::vector<long> by_rows(Engine::SB_MAX + 1);
+#endif
             for (;;) {
                 std::vector<int> rs;
                 std::vector<int32_t> tk;
@@ -547,7 +747,11 @@ int main(int argc, char **argv) {
                              rsame, want[s]);
             }
             std::string hist;
+#ifdef INK_WIDE_MULTI
+            for (int k = 1; k <= ns; ++k) if (by_rows[k]) hist += " " + std::to_string(k) + ":" + std::to_string(by_rows[k]);
+#else
             for (int k = 1; k <= Engine::SB_MAX; ++k) if (by_rows[k]) hist += " " + std::to_string(k) + ":" + std::to_string(by_rows[k]);
+#endif
             std::fprintf(stderr, "[seqs] alone %.1f tok/s (%ld tokens, %.3f s); together %.1f tok/s (%ld tokens in %ld steps, %.3f s; steps by rows%s)\n",
                          alone_tok / alone_s, alone_tok, alone_s, tok_b / tb, tok_b, steps, tb, hist.c_str());
             std::fprintf(stderr, "[seqs] %s\n", all ? "ALL IDENTICAL" : "DIFFERENCES");

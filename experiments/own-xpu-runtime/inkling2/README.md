@@ -929,6 +929,13 @@ step makes 842 launches instead of 1,234 with 8 rows; the same values (gate chec
 up to 2,500-token prompts identical). Card 3, 256 shared steps, both orders: 4 conversations 144.4 -> 148.3 tok/s, 8
 conversations 175.8 -> 183.7 (profiled 8-row step 44.3 -> 42.2 ms: the experts 22.2 ms, 39 different experts per layer
 on average against 8 for one token; the expert kernels already run each expert's own number of rows).
+Wide Phase 1A (`tools/ink_run_multi.cpp`, `INK_WIDE_MULTI`) is a separate executable with up to 32 independent slots;
+the ordinary `ink_run` build keeps `SB_MAX=8` and its original translation unit. Build with `scripts/build.sh
+ink_run_multi`, then use `ink_run_multi -multi-bench <slots> <max_new> <ctx> <model.gguf> <card> /dev/null` with the
+G/B/Q stream documented above `multi_protocol`. `tools/bench_c32.py verify` generates frozen-C1 goldens and compares
+streamed logical FP32 rows; `bench` measures fixed and draining occupancy without logits copies. `INK_DEC_ROWS`
+bounds full-attention parts explicitly; otherwise wide mode budgets one row per configured slot. The original
+power-of-two ring is unchanged (the 1,152-position ring and compact experts are not Phase 1A).
 Steps of 2-8 tokens, dense products (2026-11-25, the same values; guess checks and several conversations): the
 attention input matrices and the output layer through `gemv_multi_m` with the large register file and 2 rows per
 sub-group (`INK_MM_BIG`, `INK_MM_R`, `INK_MM_R4`, `INK_MM_OUT_R`; 1 x 8 vectors loaded 8 floats of x per weight), and

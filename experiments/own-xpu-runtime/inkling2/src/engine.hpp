@@ -23,6 +23,9 @@
 #include <thread>
 #include "warm.hpp"
 #include "shard_plan.hpp"
+#ifdef INK_WIDE_MULTI
+#include "multi_plan.hpp"
+#endif
 #include "live_plan.hpp"
 #include "ops.hpp"
 #include <cmath>
@@ -147,6 +150,15 @@ struct Engine {
     std::vector<fz::SeqRow> mrow_host;
     bool mrows = false;               // the step's rows are of different sequences (mrow_host / mrow_dev)
     bool mr_batch = !std::getenv("INK_MR_BATCH") || std::atoi(std::getenv("INK_MR_BATCH")); // their attention in one launch
+#ifdef INK_WIDE_MULTI
+    // Actual full-attention groups launched by the current step_rows, recorded at its first full-attention layer.
+    std::vector<int> multi_attn_groups;
+    int multi_attn_layer = -1;
+    void multi_note_attn(int il, int rows) {
+        if (multi_attn_layer < 0) multi_attn_layer = il;
+        if (multi_attn_layer == il) multi_attn_groups.push_back(rows);
+    }
+#endif
     // per-step buffers
     int32_t *ids = nullptr;
     std::vector<float *> lbuf;        // lbuf[0] = normed embedding, lbuf[il+1] = l_out of application il
@@ -298,6 +310,9 @@ struct Engine {
     // steps of 2-8 tokens (INK_SB=0 off): the attention inputs in lane order (3 inputs x SB_MAX tokens), read by one
     // multi-matrix launch for all tokens (multi.hpp gemv_multi_m)
     static constexpr int SB_MAX = 8;
+#ifdef INK_WIDE_MULTI
+    static constexpr int MAX_SEQS = multi::MAX_SEQS;
+#endif
     bool sb_on = true;
     int sb_r = 2, sb_sgw = 2; // rows per sub-group (INK_SB_R), sub-groups per work-group (INK_SB_SGW)
     // 2-8 tokens, the large register file for the attention inputs and the output layer (multi.hpp GemvMultiM BIG):
@@ -442,7 +457,12 @@ struct Engine {
         conv = d.alloc_zero<float>((size_t)2 * conv_n * h.n_app);
         {   // the other sequences' state (INK_SEQS), sized as the engine's own, before the buffers that take what is left
             const int ns = std::getenv("INK_SEQS") ? std::max(1, std::atoi(std::getenv("INK_SEQS"))) : 1;
+#ifdef INK_WIDE_MULTI
+            multi::validate_admission(ns, T);
+            if (!multi::phase1a_ring_supported(ring_w)) throw std::runtime_error("engine: wide multi needs a power-of-two ring");
+#else
             if (ns > SB_MAX) throw std::runtime_error("engine: INK_SEQS is at most " + std::to_string(SB_MAX));
+#endif
             if (ns > 1 && split()) throw std::runtime_error("engine: INK_SEQS with a split");
             seqs.resize(ns);
             for (int s = 1; s < ns; ++s) {
@@ -455,10 +475,15 @@ struct Engine {
                 }
                 q.conv = d.alloc_zero<float>((size_t)2 * conv_n * h.n_app);
             }
+#ifdef INK_WIDE_MULTI
+            mrow_dev = d.alloc<fz::SeqRow>((size_t)h.n_app * ns);
+            mrow_host.resize((size_t)h.n_app * ns);
+#else
             if (ns > 1) {
                 mrow_dev = d.alloc<fz::SeqRow>((size_t)h.n_app * SB_MAX);
                 mrow_host.resize((size_t)h.n_app * SB_MAX);
             }
+#endif
         }
         ids = d.alloc<int32_t>(T);
         lbuf.assign(h.n_app + 1, nullptr);
@@ -486,7 +511,11 @@ struct Engine {
         if (const char *e = std::getenv("INK_ATT_TILE")) att_tile = std::atoi(e);
         const bool tile_shape = att_tile > 0 && vld > 0 && h.n_head == 3 * h.n_head_kv && h.n_rel == 16;
         const size_t tab_tok = tile_shape ? (size_t)std::min(T, std::max(att_tile - 1, SB_MAX)) : (size_t)T;
+#ifdef INK_WIDE_MULTI
+        tab = d.alloc<float>((size_t)h.rel_extent * h.n_head * std::max(tab_tok, seqs.size()));
+#else
         tab = d.alloc<float>((size_t)h.rel_extent * h.n_head * tab_tok);
+#endif
         if (const char *e = std::getenv("INK_FLASH")) flash = std::atoi(e) != 0;
         if (const char *e = std::getenv("INK_FLASH_MIN")) flash_min = std::atoi(e);
         if (const char *e = std::getenv("INK_FLASH_DEC")) flash_dec = std::atoi(e) != 0;
@@ -495,6 +524,11 @@ struct Engine {
         // positions 4 (0.4 KB; a 5-8 token check takes two launches)
         dec_rows = cap <= 131072 ? 16 : cap <= 491520 ? 8 : 4;
         if (const char *e = std::getenv("INK_DEC_ROWS")) dec_rows = std::max(1, std::min(16, std::atoi(e)));
+#ifdef INK_WIDE_MULTI
+        // Default wide allocations cover every configured slot. An explicit INK_DEC_ROWS is a memory budget;
+        // the full-attention row-group fallback then keeps decode batched up to that bound.
+        if (!std::getenv("INK_DEC_ROWS") && seqs.size() > SB_MAX) dec_rows = std::max(dec_rows, (int)seqs.size());
+#endif
         // past 491,520 positions the buffer holds one row of the context (INK_DEC_MEM rows; 0.1 KB per position), but a
         // check of 2-8 tokens still reads the keys and values once: it goes through the buffer in chunks of whole
         // 128-block groups, the fold's state carried between them (attn_flash_sum b0 / st), the same values
@@ -752,7 +786,12 @@ struct Engine {
         cst = d.alloc<float>((size_t)(SB_MAX - 1) * h.n_app * conv_n);
         cids = d.alloc<int32_t>(SB_MAX);
         finl = d.alloc<float>(SB_MAX * xlane_floats(h.n_embd));
+#ifdef INK_WIDE_MULTI
+        const size_t amx_rows = std::max((size_t)SB_MAX, seqs.size());
+        amx_v = d.alloc<float>(amx_rows * ops::ARGMAX_G); amx_i = d.alloc<int32_t>(amx_rows * ops::ARGMAX_G);
+#else
         amx_v = d.alloc<float>((size_t)SB_MAX * ops::ARGMAX_G); amx_i = d.alloc<int32_t>((size_t)SB_MAX * ops::ARGMAX_G);
+#endif
         if (const char *e = std::getenv("INK_OUT_LANE")) out_lane = std::atoi(e) != 0;
         if (const char *e = std::getenv("INK_ATT_SHARE")) att_share = std::atoi(e) != 0;
         if (const char *e = std::getenv("INK_TILE_SM")) tile_sm = std::atoi(e) != 0;
@@ -780,7 +819,11 @@ struct Engine {
             tab_inv = d.alloc<float>(lbuf.size() * T);
             tab_sc = d.alloc<float>(lbuf.size() * T * (size_t)mix_nqa);
         }
+#ifdef INK_WIDE_MULTI
+        lg = d.alloc<float>((size_t)h.vocab_padded * std::max({(size_t)(all_logits ? T : 1), (size_t)SB_MAX, seqs.size()}));
+#else
         lg = d.alloc<float>((size_t)h.vocab_padded * std::max(all_logits ? T : 1, SB_MAX));
+#endif
         // INK_XMX_DENSE's buffers and copies come last: made earlier they moved the buffers after them, and the expert
         // kernels ran ~2 % slower there (2026-11-26)
         if (xdense) { // the Q8_0 attention matrices in the Q8E layout (xmx_esimd.hpp), in place, once each
@@ -881,6 +924,13 @@ struct Engine {
     // Logits of all rows stay on the card (next_rows()).
     void step_rows(const int32_t *tok, const int *seq, int n) {
         const HParams &h = m.hp;
+#ifdef INK_WIDE_MULTI
+        multi_attn_groups.clear();
+        multi_attn_layer = -1;
+        multi::validate_rows(seq, n, (int)seqs.size(), T, cap, mrow_dev != nullptr, [&](int s) { return seq_past(s); });
+        if (!(flash && flash_dec && dec_attn && fz::att_win_fused_on()))
+            throw std::runtime_error("step_rows: needs the default attention paths (INK_FLASH, INK_FLASH_DEC, INK_DEC_ATTN, INK_ATT_WINF)");
+#else
         if (n < 1 || n > SB_MAX || n > T || !mrow_dev) throw std::runtime_error("step_rows: 1 to " + std::to_string(SB_MAX) + " rows with INK_SEQS > 1");
         if (!(flash && flash_dec && dec_attn && fz::att_win_fused_on()))
             throw std::runtime_error("step_rows: needs the default attention paths (INK_FLASH, INK_FLASH_DEC, INK_DEC_ATTN, INK_ATT_WINF)");
@@ -889,6 +939,7 @@ struct Engine {
             for (int u = 0; u < t; ++u) if (seq[u] == seq[t]) throw std::runtime_error("step_rows: a sequence twice");
             if (seq_past(seq[t]) + 1 > cap) throw std::runtime_error("engine: context full");
         }
+#endif
         for (int il = 0; il < h.n_app; ++il)
             for (int t = 0; t < n; ++t) {
                 const int s = seq[t];
@@ -925,6 +976,17 @@ struct Engine {
     // choose it for that sequence alone; out[t] for row t, which also becomes the sequence's last_tok
     void next_rows(const int *seq, int n, int32_t *out) {
         const HParams &h = m.hp;
+#ifdef INK_WIDE_MULTI
+        bool has_sample = false;
+        for (int t = 0; t < n; ++t) {
+            const int s = seq[t];
+            has_sample |= (s == bound ? samp : seqs[s].samp).T > 0.0f;
+        }
+        if (!has_sample)
+            // argmax_rows2 has two physical passes; pr records only the event returned by pass two.
+            pr("argmax", ops::argmax_rows2(d.q, lg, h.vocab_padded, h.vocab, n, ids, amx_v, amx_i));
+        else
+#endif
         for (int t = 0; t < n; ++t) {
             const int s = seq[t];
             const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
@@ -1689,12 +1751,44 @@ struct Engine {
                     pr("attn_win", fz::attn_win_fused<3, 3, 2>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh, nkvh, hd,
                                                               h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg));
                 else {
+#ifdef INK_WIDE_MULTI
+                    multi_note_attn(il, ntok);
+#endif
                     pr("attn_pv_full", fz::attn_flash_dec<3, 1>(d.q, Q, nullptr, tab, Rc, f32(l.rel_bias), h.n_rel, nullptr, kvl[il], 0, ntok,
                                                                nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, mr_nblk, kmask[il], 0, mr));
                     pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, mr_nblk, 0, ntok, nh, hd, sinks, gate, att, 0, nullptr, 0, 0, mr));
                 }
             } else if (mrows) // (INK_MR_BATCH=0, or past the parts buffer) each row's attention as a one-token step of its sequence
                 for (int t = 0; t < ntok; ++t) {
+#ifdef INK_WIDE_MULTI
+                    // A capacity overflow no longer serializes every full-attention row. Launch contiguous groups once,
+                    // at t == 0; later iterations of this legacy loop only skip to their end. A row longer than the
+                    // entire parts buffer keeps the existing 128-block chunked path below.
+                    if (mr_batch && win == 0 && mr_nblk > 0 && (size_t)mr_nblk <= dec_cap) {
+                        if (t == 0) {
+                            const multi::FlashPlan fp = multi::plan_flash_groups(ntok, mr_nblk, dec_cap);
+                            for (int gi = 0; gi < fp.group_count; ++gi) {
+                                const multi::FlashGroup gr = multi::flash_group(fp, gi);
+                                const int t0 = gr.first, gn = gr.rows;
+                                multi_note_attn(il, gn);
+                                const fz::SeqRow *mr = mrow_dev + (size_t)il * ntok + t0;
+                                const float *Qg = Q + (size_t)t0 * nh * hd, *tg = tab + (size_t)t0 * nh * h.rel_extent;
+                                const float *Rg = Rc + (size_t)t0 * nh * h.n_rel, *sg = sinks + (size_t)t0 * nh;
+                                const float *gg = gate + (size_t)t0 * nh * hd;
+                                float *ag = att + (size_t)t0 * nh * hd;
+                                pr("attn_pv_full", fz::attn_flash_dec<3, 1>(d.q, Qg, nullptr, tg, Rg, f32(l.rel_bias), h.n_rel, nullptr,
+                                                                           kvl[il], 0, gn, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
+                                                                           mr_nblk, kmask[il], 0, mr));
+                                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, mr_nblk, 0, gn, nh, hd, sg, gg, ag, 0,
+                                                                           nullptr, 0, 0, mr));
+                            }
+                        }
+                        continue;
+                    }
+#endif
+#ifdef INK_WIDE_MULTI
+                    if (win == 0) multi_note_attn(il, 1);
+#endif
                     const fz::SeqRow &sr = mrow_host[(size_t)il * ntok + t];
                     const int p = sr.pos;
                     const float *Qt = Q + (size_t)t * nh * hd, *tt = tab + (size_t)t * nh * h.rel_extent, *sct = sinks + (size_t)t * nh;
