@@ -469,8 +469,8 @@ gated bitwise per row against the one-row kernels.
 - Measured upside: these sites are the largest gap at two rows, 2.17 ms (rank 0) / 2.22 ms (rank 1) between the best
   existing tile and the one-row time. Closing it takes a two-row pass from 1.55× to about 1.33× a one-row pass
   (rank 0: 15.5 → ~13.3 ms busy).
-- Why that is the threshold that matters: by the [width-2 falsifier](../pp4-review-2026-10-28/verifier-width2-cost-screen.txt)
-  a two-row block must cost less than 2p = 1.52× one row (p = 0.761) before any start/resolve cost. Best existing
+- The [12-prompt miss analysis](../tp/miss-stall-2026-10-29/ANALYSIS.md) measured a 23.9% miss rate, giving
+  p = 0.761 acceptance. Before start/resolve costs, a two-row block must cost less than 2p = 1.52× one row. Best existing
   tiles (1.55×) fail it; with these kernels there is about 0.19× of a row left for the verifier's own costs; the ideal
   set (1.17×) leaves 0.35×.
 - Immediately available without a build (measured here, exact): for chunks of M ≤ 4 the 1x4 / 1x1 reuse2 tiles and the

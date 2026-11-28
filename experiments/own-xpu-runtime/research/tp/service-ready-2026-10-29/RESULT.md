@@ -118,7 +118,7 @@ so a prompt after decode (a continuation) needs no reverse step.
 
 **Incident on the way (host-side, no device fault).** The first gate run (r3, `2fe1b9a57ada`) read the 1,100 rows
 token by token fine but stopped at the first 256-row chunk with "sticky rank error in batched prefill". The 16-row
-smoke had passed. The trace run ([evidence/step3-r3/](evidence/step3-r3/)) showed card 0's first exchange timing out
+smoke had passed. The [r3 trace log](logs/s3c-trace.log) showed card 0's first exchange timing out
 at the 2^22-poll cap. A drain had run between card 0's and card 1's halves of an exchange pair: the chunk's periodic
 drain every 6,000 submissions, which 256-row chunks cross often. The host then waited on card 0 while card 0 waited on
 card 1's flag, and card 1's half was not yet issued. Fix (r5): no drain while a pair is open, and a check that card 1's
