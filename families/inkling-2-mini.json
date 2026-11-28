@@ -1,0 +1,116 @@
+{
+  "format": "neural-download-model-family-v1",
+  "id": "inkling-2-mini",
+  "name": "Inkling 2",
+  "display_name": "Inkling 2 Mini",
+  "publisher": "Thinking Machines",
+  "updated_at": "2026-11-28",
+  "primary_packet_id": "inkling-2-mini-iq4xs-ownrt-b70",
+  "summary": "On one B70, Inkling-2-Mini generated 92.77–92.80 tokens/s with plain decoding and 121.87–124.79 tokens/s with DSpark on the same 12 cold chat prompts. All 6,144 output tokens matched across the four fresh servers. The lab recipe uses Unsloth’s UD-IQ4_XS weights and the lab’s Xe2 engine.",
+  "architecture": {
+    "class": "Looped mixture of experts",
+    "design": "26.2B parameters, 5.4B active per token, with repeated middle layers",
+    "evidence": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+  },
+  "weight_revisions": [
+    {
+      "id": "inkling-2-mini",
+      "label": "Inkling-2-Mini",
+      "role": "Target model",
+      "model_manifest": "repro/inkling-2-mini-iq4xs-ownrt-b70/manifests/models.json",
+      "quantized_artifacts": [
+        {
+          "id": "inkling-2-mini-ud-iq4-xs",
+          "label": "Unsloth UD-IQ4_XS",
+          "quantization": "UD-IQ4_XS",
+          "quantization_origin": "export",
+          "repository": "unsloth/Inkling-2-Mini-GGUF",
+          "revision": "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+          "evidence": "repro/inkling-2-mini-iq4xs-ownrt-b70/manifests/models.json"
+        }
+      ]
+    }
+  ],
+  "dimensions": {
+    "weight_revision": ["inkling-2-mini"],
+    "weight_quantization": ["UD-IQ4_XS"],
+    "runtime": ["Own Xe2 SYCL/ESIMD/XMX"],
+    "configured_max_context_tokens": [65536]
+  },
+  "transfer_scope": {
+    "status": "Four fresh servers, one 32 GiB B70 per server",
+    "transfers": ["Exact model and draft file identities", "Plain and DSpark output agreement on the recorded chat suite"],
+    "does_not_transfer": ["Other quantizations and runtimes require their own measurements", "Direct CLI and multi-card workloads use different prompts and settings"],
+    "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+  },
+  "model_signals": {
+    "b70_fit": {
+      "band": "one-card measured",
+      "scope": "One 32 GiB B70 with 64K configured context",
+      "basis": "The lab recorded 27,726 MiB with plain decoding and 28,537 MiB with DSpark.",
+      "reviewed_at": "2026-11-28"
+    },
+    "quality_evidence": {
+      "band": "scoped-deployment-evidence",
+      "scope": "All outputs on the 12-prompt suite matched the plain Xe2 engine. Independent reference verification remains pending.",
+      "evidence": ["results/inkling-2-mini-iq4xs-ownrt-b70/README.md"]
+    },
+    "popularity": {
+      "state": "not-scored",
+      "reason": "No family-level popularity measurement is recorded."
+    }
+  },
+  "run_measurements": [
+    {
+      "id": "inkling-mini-plain-cold-chat",
+      "state": "lab-measured",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "variant": "Plain decode",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "config": {"cards": 1, "configured_max_context_tokens": 65536, "kv": "f16"},
+      "workload": "Two fresh one-card servers. Class-balanced median over output tokens 1–100 on 12 cold chat prompts, 512-token response cap.",
+      "metrics": {"decode_tok_s": [92.80216423249749, 92.77462019606163]},
+      "quality": "All 12 token arrays matched across the two plain servers and two DSpark servers.",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    },
+    {
+      "id": "inkling-mini-dspark-cold-chat",
+      "state": "lab-measured",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "variant": "DSpark Q8_0 (INK_SPEC=7)",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "config": {"cards": 1, "configured_max_context_tokens": 65536, "kv": "f16", "draft": "DSpark Q8_0, INK_SPEC=7"},
+      "workload": "Two fresh one-card servers. Class-balanced median over output tokens 1–100 on 12 cold chat prompts, 512-token response cap.",
+      "metrics": {"decode_tok_s": [121.8663111013449, 124.79176843107557]},
+      "quality": "All 12 token arrays matched both plain servers and the other DSpark server.",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    }
+  ],
+  "model_variants": [],
+  "series_measurements": [],
+  "estimates": [],
+  "packets": [
+    {
+      "id": "inkling-2-mini-iq4xs-ownrt-b70",
+      "label": "Inkling-2-Mini UD-IQ4_XS on one B70",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "cards": 1,
+      "status": "candidate",
+      "evidence_level": "Measured in the lab. Clean-host replay pending.",
+      "coverage": ["cold chat decode", "plain and DSpark token identity", "931-token reading probe"],
+      "manifest": "packages/inkling-2-mini-iq4xs-ownrt-b70/package.json",
+      "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    }
+  ],
+  "views": [],
+  "coverage_views": [],
+  "coverage_contracts": [],
+  "family_closures": []
+}

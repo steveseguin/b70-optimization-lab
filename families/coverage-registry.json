@@ -1,8 +1,27 @@
 {
  "format": "neural-download-coverage-registry-v1",
- "reviewed_at": "2026-10-20",
+ "reviewed_at": "2026-11-28",
  "planned_families": [],
  "lanes": [
+  {
+   "id": "inkling-2-mini-iq4xs-ownrt-b70",
+   "disposition": "family",
+   "family_id": "inkling-2-mini",
+   "artifacts": [
+    {
+     "kind": "package",
+     "path": "packages/inkling-2-mini-iq4xs-ownrt-b70/package.json"
+    },
+    {
+     "kind": "repro",
+     "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    },
+    {
+     "kind": "result",
+     "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    }
+   ]
+  },
   {
    "id": "sc117-iq3s-b70-research-draft-20261028",
    "disposition": "family",

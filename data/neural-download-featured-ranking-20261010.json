@@ -297,6 +297,15 @@
       "score": null,
       "score_status": "Not scored; owner-selected distinct video role",
       "evidence": "repro/minimax-h3-pruned-bf16-tp2-b70-20261004/owner-decision.json"
+    },
+    {
+      "family_id": "inkling-2-mini",
+      "popularity": null,
+      "recency_capability": null,
+      "optimization": null,
+      "score": null,
+      "score_status": "Not scored. Inkling joined the catalog on November 28, after the October review.",
+      "evidence": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md"
     }
   ],
   "deployments": [
@@ -883,6 +892,20 @@
       "guide": "repro/sc117-iq3s-b70-research-draft-20261028/README.md",
       "evidence": "repro/sc117-iq3s-b70-research-draft-20261028/RESULTS.md",
       "decision": "Discoverable expert research candidate with separate 3-card alternative; frozen recipe and later measurements retain distinct identities. No certified or editorial score."
+    },
+    {
+      "package_id": "inkling-2-mini-iq4xs-ownrt-b70",
+      "family_id": "inkling-2-mini",
+      "popularity": null,
+      "recency_capability": null,
+      "optimization": null,
+      "score": null,
+      "score_status": "Not scored. The one-card package was added on November 28, after the October review.",
+      "featured_rank": null,
+      "cards": 1,
+      "metric": null,
+      "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
     }
   ],
   "h3": {
