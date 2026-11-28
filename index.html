@@ -519,12 +519,37 @@ Style genome (duotone-hixffp):
 
 <main id="main">
 
+<section id="engine-highlights" aria-labelledby="t-engine-highlights">
+  <div class="wrap">
+    <h2 id="t-engine-highlights">Inside our B70 inference engines</h2>
+    <div class="start-grid">
+      <article class="start-card">
+        <p class="eyebrow">1 B70 · UD-IQ4_XS</p>
+        <h3>Inkling-2-Mini</h3>
+        <p>Across 12 cold prompts, the first 100 output tokens ran at <strong>92.8 tokens/s</strong> plain and <strong>121.9–124.8 tokens/s</strong> with DSpark. All 6,144 output tokens matched across four fresh servers.</p>
+        <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Lab replay guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">Suite results</a>
+      </article>
+      <article class="start-card">
+        <p class="eyebrow">4 B70s · SC117 IQ3_S</p>
+        <h3>Qwen3.8 Flash-Next</h3>
+        <p>Compiling kernels ahead of time brought the server online <strong>142 seconds sooner</strong> in both comparisons. Decode averaged <strong>94.3 tokens/s</strong> across two fresh-server suite medians at 64K context capacity.</p>
+        <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md">Startup and decode measurements</a>
+      </article>
+      <article class="start-card" id="deepseek-v41-highlight">
+        <p class="eyebrow">6 B70s · UD-IQ2_XXS</p>
+        <h3>DeepSeek V4.1 Flash</h3>
+        <p>The engine read a <strong>194,000-token prompt</strong> in 302 seconds, then wrote 1,024 tokens at <strong>130.3 tokens/s</strong> on that request. Every output token matched plain decoding.</p>
+        <a href="own-runtime.html#deepseek-v41">Six-card setup</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Run log</a>
+      </article>
+    </div>
+  </div>
+</section>
+
 <!-- BEGIN GENERATED FEATURED PICKS -->
 <section id="featured">
   <div class="wrap">
     <h2 id="t-featured">What should I run?</h2>
-    <p class="sub"><strong>1 card:</strong> Qwen 27B INT4 for everyday work, Qwen 27B FP8 for longer documents, Gemma 26B for fast replies. <strong>2 cards:</strong> Qwen 27B shared chat; MiniMax-H3 video with audio. <strong>3 cards:</strong> use a tested two-card recipe; our own engine also has a research layout with two target cards plus a draft card. <strong>4 cards:</strong> Flash-Next for demanding tasks, Laguna for code, LTX for video; our own engine runs SC117 Flash-Next with a 262K context.</p>
-    <p class="research-links native-result-link"><span class="status research">Our own engine</span><a href="own-runtime.html#current-sc117">SC117 Flash-Next IQ3_S on four B70s: 87.63–87.76 tok/s</a><span>Each layer split exactly across two cards; two cards: 66.42 tok/s, identical outputs. Fresh servers, 12 cold prompts, 64K context. <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Expert research recipe</a>; no installer yet.</span></p>
+    <p class="sub">On one B70, start with Qwen 27B INT4 for everyday work or Gemma 26B for fast replies. Two cards support shared Qwen chat or MiniMax-H3 video with audio. Four cards open up Flash-Next, Laguna for code, and LTX for video. For six cards, see the <a href="#deepseek-v41-highlight">DeepSeek V4.1 long-prompt run</a>.</p>
     <p class="sub">For owners of 32 GB Intel Arc Pro B70 cards. We weigh public interest in the model family, how recent and capable it is, and our optimization and quality evidence, then choose one setup per need. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-10-10-neural-download-featured-ranking.md">Scores, sources and selection reasons</a>. A certified result does not mean a clean-host installer is ready.</p>
     <p class="sub">Writing speed is in tokens per second (tok/s); a token is about three quarters of a word. Bars compare speed, not capability. Use <a href="#uniform">Same test, every model</a> for the shared test conditions.</p>
 <h3 id="task-picks">Pick the job you want to do</h3>
@@ -611,6 +636,7 @@ Style genome (duotone-hixffp):
       </li>
 </ol>
 <details id="other-picks"><summary>Other models and research options</summary>
+<p class="research-links native-result-link"><span class="status research">October 30 comparison</span><a href="own-runtime.html#current-sc117">SC117 Flash-Next IQ3_S on four B70s: 87.63–87.76 tok/s</a><span>Each layer split exactly across two cards; two cards: 66.42 tok/s, identical outputs. Fresh servers, 12 cold prompts, 64K context. <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Expert research recipe</a>; no installer yet.</span></p>
 <ol class="pick-list">
       <li class="pick-row research" data-pick-id="sc117-iq3s-b70-research-draft-20261028">
         <div class="pick-head"><span class="pick-rank">1</span><div>

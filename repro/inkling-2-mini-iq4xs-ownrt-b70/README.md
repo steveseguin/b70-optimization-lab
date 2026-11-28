@@ -4,7 +4,9 @@
 
 This recipe builds and runs our standalone C++/SYCL/ESIMD/XMX runtime ([`experiments/own-xpu-runtime/inkling2/`](../../experiments/own-xpu-runtime/inkling2/)) for Unsloth's `UD-IQ4_XS` quantization of Thinking Machines' **Inkling-2-Mini** (26.2B MoE, 5.4B active/token, looped middle layers, up to 530K context on one 32 GiB B70 or 1M context across 2–6 cards), with optional lossless **DSpark Q8_0** speculative decoding (`INK_SPEC=7`) that produces 100% bit-identical greedy tokens and logits.
 
-## Verified Realistic-Suite Results (2026-11-28, Commit `e50c0d8a93`)
+## Lab measurements, November 28, 2026
+
+The servers used engine commit `e50c0d8a93`. For a replay, check out `3b9e1f8e25`, which contains the identical engine source tree plus the pinned model manifest and the four server receipts. The package still needs a clean-host rebuild and independent output verification. [Publication manifest](publication-manifest.json)
 
 Measured across **four completely fresh OpenAI-compatible servers** (`serve/server.py`, 64K context tier, `INK_SERVE_SNAP=0`, empty cache library, `cached_tokens == 0` on every row, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, 512-token cap, 0 GPU faults):
 
@@ -13,7 +15,7 @@ Measured across **four completely fresh OpenAI-compatible servers** (`serve/serv
 | **Plain (1× B70)** | **92.80 tok/s** (c0, 1–100 class med; 92.21 full) | **92.77 tok/s** (c2, 1–100 class med; 92.19 full) | **1,438.1 tok/s** (1,482.5 engine, TTFT 0.647 s) | 27,726 MiB |
 | **DSpark `INK_SPEC=7` (1× B70)** | **121.87 tok/s** (c1, 1–100 class med; 108.04 full) | **124.79 tok/s** (c3, 1–100 class med; 110.56 full) | **1,377.8 tok/s** (1,391.6 engine, TTFT 0.676 s) | 28,537 MiB |
 
-**Lossless parity proof:** All **12/12 prompts × 512 tokens (6,144 generated tokens)** are **100% bit-identical (`token_ids` and `sha256`)** across both Plain servers and both DSpark servers. Direct engine CLI decode reaches **93.08 tok/s** plain and **150.55 tok/s** DSpark on `code` 256t, **160.7 tok/s** on 4-sequence shared decode, and **891.6 tok/s prompt / 68.59 tok/s decode** on a 1,042,081-token needle across 6× B70 cards (see [detailed results](../../results/inkling-2-mini-iq4xs-ownrt-b70/README.md) and [SCOREBOARD.md](../../experiments/own-xpu-runtime/inkling2/SCOREBOARD.md)).
+All **6,144 generated tokens** (12 prompts × 512 tokens) matched across the two plain and two DSpark servers. In separate direct engine runs, the short code prompt reached **93.08 tok/s** plain and **150.55 tok/s** with DSpark. Four sequences together reached **160.7 tok/s**. On six B70s, a 1,042,081-token needle test reached **891.6 input tok/s** and **68.59 output tok/s**. [Server results](../../results/inkling-2-mini-iq4xs-ownrt-b70/README.md) · [Scoreboard at the time of the run](evidence/scoreboard.md.txt) · [Measurement CSV](evidence/scoreboard.csv)
 
 ## Requirements and Model Inputs
 

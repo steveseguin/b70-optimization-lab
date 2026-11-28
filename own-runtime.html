@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>The own runtime: a custom Xe engine for Qwen3.8 Flash-Next — neural.download</title>
-<meta name="description" content="What the lab's custom SYCL/Xe inference engine for Intel Arc Pro B70 is, its measured state with every cap labeled, its exactness discipline, and its honest non-goals.">
+<title>Intel Arc Pro B70 engines for Inkling, DeepSeek and Flash-Next — neural.download</title>
+<meta name="description" content="Lab measurements and replay guides for Inkling-2-Mini on one B70, DeepSeek V4.1 Flash on six, and SC117 Flash-Next on four.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -15,8 +15,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/own-runtime.html">
-<meta property="og:title" content="The own runtime: a custom Xe engine for Qwen3.8 Flash-Next — neural.download">
-<meta property="og:description" content="What the lab's custom SYCL/Xe inference engine for Intel Arc Pro B70 is, its measured state with every cap labeled, its exactness discipline, and its honest non-goals.">
+<meta property="og:title" content="Intel Arc Pro B70 engines for Inkling, DeepSeek and Flash-Next — neural.download">
+<meta property="og:description" content="Lab measurements and replay guides for Inkling-2-Mini on one B70, DeepSeek V4.1 Flash on six, and SC117 Flash-Next on four.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -27,12 +27,12 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/own-runtime.html">
-<meta name="twitter:title" content="The own runtime: a custom Xe engine for Qwen3.8 Flash-Next — neural.download">
-<meta name="twitter:description" content="What the lab's custom SYCL/Xe inference engine for Intel Arc Pro B70 is, its measured state with every cap labeled, its exactness discipline, and its honest non-goals.">
+<meta name="twitter:title" content="Intel Arc Pro B70 engines for Inkling, DeepSeek and Flash-Next — neural.download">
+<meta name="twitter:description" content="Lab measurements and replay guides for Inkling-2-Mini on one B70, DeepSeek V4.1 Flash on six, and SC117 Flash-Next on four.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"The own runtime: a custom Xe engine for Qwen3.8 Flash-Next","description":"What the lab's custom SYCL/Xe inference engine for Intel Arc Pro B70 is, its measured state with every cap labeled, its exactness discipline, and its honest non-goals.","url":"https://neural.download/own-runtime.html","dateModified":"2026-10-28","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","custom inference engine","Qwen3.8 Flash-Next"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"Intel Arc Pro B70 engines for Inkling, DeepSeek and Flash-Next","description":"Lab measurements and replay guides for Inkling-2-Mini on one B70, DeepSeek V4.1 Flash on six, and SC117 Flash-Next on four.","url":"https://neural.download/own-runtime.html","dateModified":"2026-11-28","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","custom inference engine","Inkling-2-Mini","DeepSeek V4.1 Flash","Qwen3.8 Flash-Next"]}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"The own runtime","item":"https://neural.download/own-runtime.html"}]}
@@ -60,15 +60,27 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="index.html">Home</a> / The own runtime</p>
   <p class="eyebrow">Lab engine · SYCL/Xe · Intel Arc Pro B70</p>
-  <h1>The own runtime, in plain terms</h1>
-  <p>A custom inference engine the lab built for Qwen3.8 Flash-Next on Arc Pro B70 cards. Its published results retain measured speed, exact output comparisons and the limits of each test. Current work focuses on SC117 in full 32-bit mode and a reusable engine for more models, quantizations and card counts.</p>
+  <h1>Our Intel Arc inference engines</h1>
+  <p>We write model-specific SYCL kernels for Intel Arc Pro B70 cards. Here’s what one card can generate with Inkling-2-Mini, what six can do with a long DeepSeek prompt, and how ahead-of-time compilation cut the wait to start a Flash-Next server.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose">
 
+  <section id="inkling">
+    <h2>Inkling-2-Mini on one card</h2>
+    <p>On twelve cold prompts, the UD-IQ4_XS model generated <strong>92.8 tok/s</strong> with ordinary greedy decoding and <strong>121.9–124.8 tok/s</strong> with DSpark. A small draft model proposed tokens for Inkling to check. All 6,144 generated token IDs matched across the four fresh servers. <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Inkling model guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
+    <p>On a separate short code prompt, the November 28 engine averaged <strong>152.55 tok/s</strong> across six independent, single-card DSpark runs. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Results by context length and card count</a>.</p>
+  </section>
+
+  <section id="deepseek-v41">
+    <h2>DeepSeek V4.1 Flash on six cards</h2>
+    <p>The UD-IQ2_XXS build read a <strong>194,000-token prompt in 302 seconds</strong>, then generated 1,024 tokens at <strong>130.3 tok/s</strong> with DSpark. All 1,024 matched plain decoding on the same request. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Request timings and token comparison</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Six-card server and setup</a>.</p>
+  </section>
+
   <section id="current-sc117">
-    <h2>Current SC117 results (October 28)</h2>
-    <p>The model is <a href="https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF">SC117’s IQ3_S quantization of Qwen3.8 Flash-Next</a> (125B total, about 6B active per token), with the official FP8 multi-token draft. Activations, recurrent state and the attention cache stay in 32-bit floats; decoding is greedy. Splitting each layer exactly across two cards now pays off: <strong>four cards decode at 87.63–87.76 tok/s</strong> on fresh servers, 1.32× two cards (66.42), with identical outputs at a 64K context. The two-card service build reaches 66.21 tok/s at 64K, and a separate four-card layout holds a <strong>262,144-token context</strong>.</p>
+    <h2>SC117 Flash-Next on four cards</h2>
+    <p>Compiling the kernels ahead of time for B70 cut startup by <strong>142 seconds</strong> in both matched comparisons. On two fresh servers with 65,536 positions available, decode averaged <strong>94.26 tok/s</strong> across the two suite medians. The outputs matched the reference. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md">October 31 measurements and build settings</a>.</p>
+    <p>The model is <a href="https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF">SC117’s IQ3_S quantization of Qwen3.8 Flash-Next</a> (125B total, about 6B active per token), with the official FP8 multi-token draft. Activations, recurrent state and the attention cache stay in 32-bit floats; decoding is greedy. In an earlier split-layer configuration, <strong>four cards decoded at 87.63–87.76 tok/s</strong> on fresh servers, 1.32× two cards (66.42), with identical outputs at a 64K context. The two-card service build reaches 66.21 tok/s at 64K, and a separate four-card layout holds a <strong>262,144-token context</strong>.</p>
     <div class="scroller"><table class="data">
       <thead><tr><th>Setup</th><th>Result</th><th>Output checks</th></tr></thead>
       <tbody>
@@ -104,7 +116,7 @@
     <p><strong>Source available; complete portable release pending.</strong> The engine, experiments and build commands are on GitHub. A committed source archive rebuilt successfully in a separate directory on the lab host. Model profiles and local build configuration are now separate, and the installed weights passed full authentication. The generated-header standalone runtime has passed bounded two- and four-card checks on this host. A portable chat service, clean-host reproduction and remaining fidelity checks are still required for a complete service release.</p>
     <p><a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz" download>Download the research engine source (2.28 MB)</a> &middot; <a href="downloads/own-engine/SHA256SUMS">SHA256 checksum</a> &middot; <a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz.manifest.json">Source manifest</a>. This earlier 294-file snapshot predates rolling and persistent-request work. It includes canonical C++ source, build tools, model profiles, deployment preparation and the standalone live-draft controller with its Python dependencies. It rebuilt from a separate extracted tree using authenticated local model configuration. Model weights, tokenizer and Intel runtime dependencies are external; a portable HTTP service and clean-host installation remain pending.</p>
     <p><a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz" download>Latest complete research source (2.90 MB, 485 files)</a> &middot; <a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz.manifest.json">Source manifest</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-capture-replay.md">Capture configuration and replay scope</a>. This snapshot adds capture notifications, persistent rolling and optional provider placement (default stage0). All 484 payload hashes and isolated imports pass; 230 native source hashes match build <code>be61a3b986c2</code>. This extracted snapshot has not been rebuilt or GPU-qualified. The older 9d download and its standalone live proof remain unchanged.</p>
-    <p>We are keeping one reusable engine with separate model descriptions, quantization kernels, device placement and measured tuning. The goal is support for one, two, four and six B70 cards. That is a development goal, not a claim that every configuration runs today. DeepSeek 4 Flash would need its own architecture work.</p>
+    <p>The October snapshots below document the Flash-Next implementation. The later <a href="#deepseek-v41">six-card DeepSeek V4.1 result</a> has its own engine configuration and deployment instructions.</p>
     <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Current results, limitations and four-card plan</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/engine">Engine source and build instructions</a> · <a href="https://skindeep.ai/own-runtime.html">SkinDeep overview</a></p>
     </details>
   </section>

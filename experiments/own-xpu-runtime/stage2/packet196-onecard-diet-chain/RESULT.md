@@ -46,7 +46,7 @@ KV or response reuse contributes to it.
 ## Evidence and patches
 
 - [Prepared result](submission/prepared-a/result.json), [payload](submission/prepared-a/payload-queue.json)
-  and [compressed evidence](submission/prepared-a/evidence.json.gz).
+  and [compressed evidence (41.9 MB download)](https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/c749dfff9b61740e758e5b04de9b8cbdc08b188b/experiments/own-xpu-runtime/stage2/packet196-onecard-diet-chain/submission/prepared-a/evidence.json.gz).
 - [Seven-stage chain receipt](evidence/card0-diet-a/queue.json) and
   [independent audit](evidence/device-chain-independent-audit.json).
 - [Submission receipt](../../../../data/localmaxxing-responses/2026-10-23-packet196-onecard-diet-chain-a-onecard-ws128.txt).

@@ -110,6 +110,24 @@ class RecipePublicationValidationTest(unittest.TestCase):
                 manifest['repository'][field] = saved
             (repo / 'build.py').write_text('# changed source build\n')
             self.assertTrue(any('repository artifact digest mismatch' in x for x in validate()))
+            script = manifest['repository']['build_scripts'][0]
+            snapshot = repo / 'frozen-build.py'
+            snapshot.write_text('# source build\n')
+            script['snapshot_path'] = snapshot.name
+            self.assertTrue(any('not tracked' in x for x in validate()))
+            subprocess.run(['git', '-C', str(repo), 'add', '--', snapshot.name], check=True)
+            self.assertEqual(validate(), [])
+            snapshot.write_text('# changed source build\n')
+            self.assertTrue(any('repository artifact digest mismatch' in x for x in validate()))
+            script['sha256'] = binding('build.py')['sha256']
+            self.assertTrue(any('source-commit artifact digest mismatch' in x for x in validate()))
+            script['snapshot_path'] = '../outside'
+            self.assertTrue(any('must stay inside' in x for x in validate()))
+            alias = repo / 'alias.py'
+            alias.symlink_to(snapshot.name)
+            subprocess.run(['git', '-C', str(repo), 'add', '--', alias.name], check=True)
+            script['snapshot_path'] = alias.name
+            self.assertTrue(any('must not use symlinks' in x for x in validate()))
             manifest['repository']['build_scripts'] = [binding('build.py')]
             self.assertTrue(any('source-commit artifact digest mismatch' in x for x in validate()))
             (repo / 'new.py').write_text('# untracked\n')

@@ -94,9 +94,12 @@ tracked hash-bound `evidence`, a nonempty `missing` list, all three certificatio
 booleans false, and `release` exactly `{ "assets": [], "remote_verified_at": null }`.
 In addition, `repository.source_commit` must be a full available Git commit;
 `repository.build_scripts` and `repository.immutable_inputs` must each be a
-nonempty list of `{ "path": "...", "sha256": "..." }` bindings. Each bound file
-must be tracked and match both the working tree and that source commit. The
-normal v2 `format` and tracked `guide` fields still apply.
+nonempty list of `{ "path": "...", "sha256": "..." }` bindings. The digest must
+match the file at that path in the source commit. By default it must also match
+the tracked file in the current checkout. If a shared build script or input has
+evolved, an optional `snapshot_path` can identify a tracked, byte-identical copy
+in the replay packet for that second check. The original path must remain tracked.
+The normal v2 `format` and tracked `guide` fields still apply.
 
 This mode records a source-pinned expert replay whose host adaptations and
 missing public build/release gates are disclosed. Existing experimental runtime

@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "e50c0d8a930f27be04003cec576e4a82b5c3bc9b",
+    "source_commit": "3b9e1f8e2552ee3061b72d23d6fe2bcca4f41a2b",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -38,8 +38,8 @@
   },
   "validation": {
     "clean_source_build": false,
-    "runtime_smoke": true,
-    "quality_gate": true
+    "runtime_smoke": false,
+    "quality_gate": false
   },
   "evidence": [
     {
@@ -83,11 +83,11 @@
       "sha256": "b606abf104b49ac8a2e76392099a3c11ff230322b0d7ac3db2707103a7dad7bf"
     },
     {
-      "path": "experiments/own-xpu-runtime/inkling2/SCOREBOARD.md",
+      "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
       "sha256": "5aa498380a37303d2c8537bf54027ad1b5d9250654aacf27d790009f5f9fa09c"
     },
     {
-      "path": "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv",
+      "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
       "sha256": "3c673e2db93cd78f412ae7fc6d744156e7c7ac78e1b40a998f3e6dc5b1eea45b"
     }
   ],

@@ -314,8 +314,7 @@ def render(catalog):
     out = [START, '''<section id="featured">
   <div class="wrap">
     <h2 id="t-featured">What should I run?</h2>
-    <p class="sub"><strong>1 card:</strong> Qwen 27B INT4 for everyday work, Qwen 27B FP8 for longer documents, Gemma 26B for fast replies. <strong>2 cards:</strong> Qwen 27B shared chat; MiniMax-H3 video with audio. <strong>3 cards:</strong> use a tested two-card recipe; our own engine also has a research layout with two target cards plus a draft card. <strong>4 cards:</strong> Flash-Next for demanding tasks, Laguna for code, LTX for video; our own engine runs SC117 Flash-Next with a 262K context.</p>
-    <p class="research-links native-result-link"><span class="status research">Our own engine</span><a href="own-runtime.html#current-sc117">SC117 Flash-Next IQ3_S on four B70s: ''' + rate + ''' tok/s</a><span>Each layer split exactly across two cards; two cards: ''' + base + ''' tok/s, identical outputs. Fresh servers, 12 cold prompts, 64K context. <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Expert research recipe</a>; no installer yet.</span></p>
+    <p class="sub">On one B70, start with Qwen 27B INT4 for everyday work or Gemma 26B for fast replies. Two cards support shared Qwen chat or MiniMax-H3 video with audio. Four cards open up Flash-Next, Laguna for code, and LTX for video. For six cards, see the <a href="#deepseek-v41-highlight">DeepSeek V4.1 long-prompt run</a>.</p>
     <p class="sub">For owners of 32 GB Intel Arc Pro B70 cards. We weigh public interest in the model family, how recent and capable it is, and our optimization and quality evidence, then choose one setup per need. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-10-10-neural-download-featured-ranking.md">Scores, sources and selection reasons</a>. A certified result does not mean a clean-host installer is ready.</p>
     <p class="sub">Writing speed is in tokens per second (tok/s); a token is about three quarters of a word. Bars compare speed, not capability. Use <a href="#uniform">Same test, every model</a> for the shared test conditions.</p>''']
     for group_id, title, picks in groups(catalog):
@@ -323,6 +322,8 @@ def render(catalog):
             out.append(f'<details id="{group_id}"><summary>{esc(title)}</summary>')
         else:
             out.append(f'<h3 id="{group_id}">{esc(title)}</h3>')
+        if group_id == 'other-picks':
+            out.append(f'<p class="research-links native-result-link"><span class="status research">October 30 comparison</span><a href="own-runtime.html#current-sc117">SC117 Flash-Next IQ3_S on four B70s: {rate} tok/s</a><span>Each layer split exactly across two cards; two cards: {base} tok/s, identical outputs. Fresh servers, 12 cold prompts, 64K context. <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Expert research recipe</a>; no installer yet.</span></p>')
         out.append('<ol class="pick-list">')
         out.extend(render_pick(p, n) for n, p in enumerate(picks, 1))
         out.append('</ol>')

@@ -461,7 +461,13 @@ def _validate_native_text_lab_replay(repo: Path, manifest: dict[str, Any], label
             if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
                 errors.append(f"{item_label}.sha256 must be a lowercase SHA-256 digest")
                 continue
-            if path is not None and path.is_file() and _sha256(path) != digest:
+            artifact = path
+            if "snapshot_path" in item:
+                artifact = _repo_path(repo, item["snapshot_path"], f"{item_label}.snapshot_path", errors)
+                if artifact is not None and artifact.is_file() and artifact.resolve() != artifact.absolute():
+                    errors.append(f"{item_label}.snapshot_path must not use symlinks")
+                    artifact = None
+            if artifact is not None and artifact.is_file() and _sha256(artifact) != digest:
                 errors.append(f"{item_label}: repository artifact digest mismatch")
             if commit is not None and path is not None:
                 blob = _git_blob(repo, commit, value)

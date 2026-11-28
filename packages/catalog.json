@@ -1021,52 +1021,30 @@
         "External neural.download release asset promotion (requires explicit owner approval)"
       ],
       "text_measurements": {
-        "scope": "Four fresh OpenAI-compatible servers on one B70 each (2 plain, 2 DSpark INK_SPEC=7) at 64K context with INK_SERVE_SNAP=0 and empty cache library (cached_tokens=0 on every row). Decode is the class-balanced median over the first 99 intervals (tokens 1–100) across the fixed 12-prompt realistic suite (--return-token-ids --require-natural-eos --max-tokens 512). Reading row is a distinct uncached 931-input-token request on Batch 1 servers.",
+        "scope": "Writing speed is the class-balanced median for output tokens 1–100 on 12 cold prompts with a 512-token cap. Each first server also handled one separate uncached 931-token reading probe with 16 output tokens. Reading speed divides those 931 input tokens by the probe's wall time to first token. The second servers repeated the writing suite only.",
         "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
         "rows": [
           {
             "label": "Fresh server 1 (1× B70, Plain)",
             "status": "lab replay passed realistic_final_gate; clean-host replay pending",
-            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
+            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
             "decode_tok_s": 92.8,
             "prefill_tok_s": 1438.1,
             "prefill_input_tokens": 931,
-            "ttft_ms": 226.8,
+            "ttft_ms": 647.4,
             "response_cap": 512,
-            "samples": 12
-          },
-          {
-            "label": "Fresh server 2 (1× B70, Plain)",
-            "status": "lab replay passed realistic_final_gate; clean-host replay pending",
-            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server2-c2.json",
-            "decode_tok_s": 92.77,
-            "prefill_tok_s": 1438.1,
-            "prefill_input_tokens": 931,
-            "ttft_ms": 227.1,
-            "response_cap": 512,
-            "samples": 12
+            "samples": 1
           },
           {
             "label": "Fresh server 1 (1× B70, DSpark INK_SPEC=7)",
             "status": "lab replay passed realistic_final_gate; 12/12 bit-identical to Plain",
-            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dspark-server1-c1.json",
+            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
             "decode_tok_s": 121.87,
             "prefill_tok_s": 1377.8,
             "prefill_input_tokens": 931,
-            "ttft_ms": 228.3,
+            "ttft_ms": 675.7,
             "response_cap": 512,
-            "samples": 12
-          },
-          {
-            "label": "Fresh server 2 (1× B70, DSpark INK_SPEC=7)",
-            "status": "lab replay passed realistic_final_gate; 12/12 bit-identical to Plain",
-            "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dspark-server2-c3.json",
-            "decode_tok_s": 124.79,
-            "prefill_tok_s": 1377.8,
-            "prefill_input_tokens": 931,
-            "ttft_ms": 227.7,
-            "response_cap": 512,
-            "samples": 12
+            "samples": 1
           }
         ]
       }
