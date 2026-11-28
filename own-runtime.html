@@ -68,7 +68,7 @@
 
   <section id="inkling">
     <h2>Inkling-2-Mini on one card</h2>
-    <p>On twelve cold prompts, the UD-IQ4_XS model generated <strong>92.8 tok/s</strong> with ordinary greedy decoding and <strong>121.9–124.8 tok/s</strong> with DSpark. A small draft model proposed tokens for Inkling to check. All 6,144 generated token IDs matched across the four fresh servers. <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Inkling model guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
+    <p>Across 12 cold prompts on one B70, the class-balanced median for output tokens 1–100 was <strong>92.8 tok/s</strong> plain and <strong>121.9–124.8 tok/s</strong> with DSpark. Each request had a 512-token cap. A small draft model proposed tokens for Inkling to check. All 6,144 generated token IDs matched across the four fresh servers. <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Inkling model guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
     <p>On a separate short code prompt, the November 28 engine averaged <strong>152.55 tok/s</strong> across six independent, single-card DSpark runs. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Results by context length and card count</a>.</p>
   </section>
 

@@ -920,7 +920,7 @@
         "model_family": "Inkling-2-Mini UD-IQ4_XS",
         "publisher": "Unsloth (quantized Thinking Machines Inkling-2-Mini weights)",
         "variant": "UD-IQ4_XS quantized weights (+ optional lossless DSpark Q8_0 drafter)",
-        "summary": "One B70 (32 GiB): cold uncached 12-prompt realistic suite (512-token cap, cached_tokens=0) reaches 92.77–92.80 tok/s plain and 121.87–124.79 tok/s with lossless DSpark (12/12 prompts bit-identical across all 4 fresh servers; 0 GPU faults). Direct CLI reaches 93.08 tok/s plain / 150.55 tok/s DSpark / 160.7 tok/s 4-seq; 6-card 1M needle reaches 891.6 tok/s prompt / 68.59 tok/s decode.",
+        "summary": "One B70 (32 GiB): across 12 cold prompts, the class-balanced median for output tokens 1–100 was 92.77–92.80 tok/s plain and 121.87–124.79 tok/s with DSpark (512-token cap; token IDs matched across all four runs). Direct CLI reaches 93.08 tok/s plain / 150.55 tok/s DSpark / 160.7 tok/s 4-seq; 6-card 1M needle reaches 891.6 tok/s prompt / 68.59 tok/s decode.",
         "quantization": "UD-IQ4_XS",
         "runtime_label": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + DSpark)",
         "operating_systems": [
