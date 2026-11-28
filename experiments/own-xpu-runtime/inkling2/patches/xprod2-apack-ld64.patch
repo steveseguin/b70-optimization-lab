@@ -1,0 +1,1888 @@
+diff --git a/experiments/own-xpu-runtime/inkling2/scripts/capture-routes.sh b/experiments/own-xpu-runtime/inkling2/scripts/capture-routes.sh
+new file mode 100755
+index 0000000..cd9d292
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/scripts/capture-routes.sh
+@@ -0,0 +1,32 @@
++#!/bin/bash
++# capture-routes.sh <ink_run binary> <card> <out_dir>: the 3K prompt's real expert routes for
++# tools/benches/bench_apack (BENCH_ROUTES=<out_dir>), on one card in one prompt step (the 3K prompt takes ~1.6 s; the
++# load dominates). INK_DUMP with INK_DUMP_ONLY=ffn_moe_topk saves only each application's chosen experts (Engine
++# dump.put_ids, after the router): ffn_moe_topk-<il>.f32 for il 0..47, [3127][8] ids as floats (ref_dump's I32
++# convention), 100,064 bytes each, and index.tsv. tools/routes.py seal then checks applications 0..43 and writes
++# provenance.tsv (the model's size, the prompt's count and sha256), which bench_apack requires.
++# The binary needs Dumper::put_ids (2aa387c767 + round 12c or later). INK_MOE_A_PACK=0: the routes of today's kernels
++# (the router runs before the experts; the packed path gives the same bits anyway).
++# Memory: INK_DUMP turns on ink_run's every-token logits, ~3.3 GB more card memory (8.6 GiB free at 3K) and a 2.50 GB
++# host copy of them (not written), so the host floor is raised to 6 GiB (INK_MIN_MIB). No CPU reference runs, so the
++# 14.65 GiB model is never resident on the host (contrast tools/routes.py from-argsort).
++set -u
++bin=${1:?usage: capture-routes.sh <ink_run> <card> <out_dir>}
++card=${2:?usage: capture-routes.sh <ink_run> <card> <out_dir>}
++out=${3:?usage: capture-routes.sh <ink_run> <card> <out_dir>}
++here=$(cd "$(dirname "$0")/.." && pwd)
++W=/home/steve/inkling-work
++M=${INK_MODEL:-/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf}
++T=${INK_ROUTES_PROMPT:-$W/prompts/long.tokens}
++PY=${INK_PYTHON:-$W/venv/bin/python}
++[ -x "$PY" ] || PY=python3
++[ -x "$bin" ] || { echo "capture-routes: $bin is not executable"; exit 2; }
++[ -f "$M" ] && [ -f "$T" ] || { echo "capture-routes: model $M or prompt $T missing"; exit 2; }
++if [ -e "$out" ] && [ -n "$(ls -A "$out" 2>/dev/null)" ]; then echo "capture-routes: $out is not empty"; exit 2; fi
++mkdir -p "$out" || exit 2
++INK_MIN_MIB=${INK_MIN_MIB:-6144} INK_DUMP=$out INK_DUMP_ONLY=ffn_moe_topk INK_MOE_A_PACK=0 \
++    "$here/scripts/on-card.sh" "$card" "$bin" "$M" "$card" "$T" 0 > "$out/ink_run.out" 2> "$out/ink_run.err"
++rc=$?
++[ "$rc" -eq 0 ] || { echo "capture-routes: ink_run exited $rc (see $out/ink_run.err)"; tail -n 5 "$out/ink_run.err"; exit 1; }
++"$PY" -I "$here/tools/routes.py" seal "$out" "$M" "$T" || exit 1
++echo "capture-routes: BENCH_ROUTES=$out"
+diff --git a/experiments/own-xpu-runtime/inkling2/src/dump.hpp b/experiments/own-xpu-runtime/inkling2/src/dump.hpp
+index 60af1fc..70b2b6b 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/dump.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/dump.hpp
+@@ -1,6 +1,7 @@
+ // dump.hpp: INK_DUMP=<dir> saves named intermediate tensors in the layout of tools/ref_dump.cpp (float32, ggml
+ // order, index.tsv) so tools/compare_dumps.py can line them up with the reference. INK_DUMP_ONLY=<p1,p2,...> limits
+-// it to names starting with one of the prefixes. Dumping waits for the queue: never on for speed runs.
++// it to names starting with one of the prefixes (INK_DUMP_ONLY=ffn_moe_topk: just each application's expert ids, 4 bytes
++// per id, for tools/benches/bench_apack's real routes). Dumping waits for the queue: never on for speed runs.
+ #pragma once
+ #include "device.hpp"
+ #include <cstdio>
+@@ -47,6 +48,20 @@ struct Dumper {
+         std::fprintf(index, "%s\tf32\t%lld\t%lld\t%lld\t%lld\n", name.c_str(), (long long)ne0, (long long)ne1, (long long)ne2, (long long)ne3);
+         std::fflush(index);
+     }
++    // int32 ids (e.g. the chosen experts) as ref_dump writes an I32 tensor: each value as a float, type i32 in the index
++    void put_ids(Device &d, const std::string &name, const int32_t *dev, int64_t ne0, int64_t ne1 = 1) {
++        if (!want(name)) return;
++        const size_t n = (size_t)(ne0 * ne1);
++        std::vector<int32_t> v(n);
++        d.q.wait_and_throw();
++        d.q.memcpy(v.data(), dev, n * sizeof(int32_t)).wait_and_throw();
++        std::vector<float> h(v.begin(), v.end());
++        std::ofstream o(dir + "/" + name + ".f32", std::ios::binary);
++        o.write((const char *)h.data(), n * 4);
++        if (!o) throw std::runtime_error("dump: cannot write " + dir + "/" + name + ".f32");
++        std::fprintf(index, "%s\ti32\t%lld\t%lld\t1\t1\n", name.c_str(), (long long)ne0, (long long)ne1);
++        std::fflush(index);
++    }
+ };
+ 
+ } // namespace ink
+diff --git a/experiments/own-xpu-runtime/inkling2/src/engine.hpp b/experiments/own-xpu-runtime/inkling2/src/engine.hpp
+index f9b2301..266eaba 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/engine.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/engine.hpp
+@@ -178,6 +178,8 @@ struct Engine {
+     bool route_sg = true;
+     bool route_group = live_env_flag("INK_ROUTE_GROUP", true); // 2-8 tokens: route + metadata in one work-group
+     bool moe_split_once = live_env_flag("INK_MOE_SPLIT_ONCE", true); // prompt tiles: split each token once, scatter via sloc
++    // prompt NVFP4 gate|up on split-once passes: P in the packed A layout (split_gather8_apack + XProd2 MODE 3, same bits)
++    bool moe_a_pack = live_env_flag("INK_MOE_A_PACK", true);
+     bool ffn_reuse = live_env_flag("INK_FFN_REUSE", true); // same-sequence 2-8-token tails: each combine once via SLM
+     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
+     // in place); INK_ATT_TILE (0 = never)
+@@ -609,6 +611,8 @@ struct Engine {
+             const size_t np = xnp;
+             xP = reinterpret_cast<uint16_t *>(P);
+             xHp = xP + xnp;
++            if (moe_a_pack && !apack_aligned(reinterpret_cast<std::uintptr_t>(xP))) // (moe_a_path then keeps split-once + MODE 0)
++                std::fprintf(stderr, "[ink] INK_MOE_A_PACK: the expert input parts are not 64-byte aligned; the packed A path stays off\n");
+             const int km = SB_MAX * h.n_used, ngu = (h.n_embd / 16 + xm::SEG - 1) / xm::SEG, ndn = (h.n_ff / 16 + xm::SEG - 1) / xm::SEG;
+             xpp = (size_t)(km + 8) * h.n_embd; xhpp = (size_t)(km + 8) * h.n_ff;
+             // the segment sums (steps of 2-8 tokens) in xP past those steps' input parts, which leave the rest unused
+@@ -2000,6 +2004,8 @@ struct Engine {
+             else
+                 pr("moe_route", (route_sg ? ops::moe_route_sg : ops::moe_route)(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used,
+                                                                                   h.expert_scale, eids, wts, an));
++            // INK_DUMP: the chosen experts, [an][n_used] int32 as floats (the reference's ffn_moe_topk-<il>, tools/ref_dump.cpp)
++            dump.put_ids(d, nm("ffn_moe_topk", il), eids, h.n_used, an);
+             if (route_stats && ntok > 1) { // INK_ROUTE_STATS=1: distinct experts of the step's tokens per layer (stderr)
+                 std::vector<int32_t> hv(K);
+                 d.q.wait();
+@@ -2043,11 +2049,17 @@ struct Engine {
+                             const int tiles = MoeGroups::max_tiles(h.n_expert, kc), stb = xm::Super::bound(h.n_expert, kc, 4);
+                             pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
+                             pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
+-                            if (moe_split_once && nt >= 64)
++                            const int ap = moe_a_path(moe_split_once, moe_a_pack, nt, E, reinterpret_cast<std::uintptr_t>(xP)); // live_plan.hpp
++                            if (ap == 2)
++                                pr("moe_tiles", xm::split_gather8_apack(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
++                            else if (ap == 1)
+                                 pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                             else
+                                 pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+-                            pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
++                            if (ap == 2)
++                                pr("moe_gate_up", xm::prod2<4, 4, 4, 3>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
++                            else
++                                pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+                             pr("moe_down", xm::prod2<4, 4, 4, 1>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
+                                                                  yk + (size_t)c0 * h.n_used * E, E));
+                         }
+diff --git a/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp b/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
+index 56d06c0..8c57fc9 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/live_plan.hpp
+@@ -1,6 +1,6 @@
+ #pragma once
+ // Host-testable planning for final-application live rows, DSpark pipeline carries, the relative-bias distances a
+-// step reads and the ESIMD kernels' PE parts layout. No device state or arithmetic.
++// step reads, the ESIMD kernels' PE parts layout and the prompt experts' packed A layout. No device state or arithmetic.
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+@@ -46,6 +46,28 @@ inline bool pe_shape_ok(const PeOut &o, int n, int cols) {
+                      o.cols == cols && cols >= 256 && cols % 256 == 0);
+ }
+ 
++// The packed prompt A layout of the NVFP4 gate|up product (xmx_moe.hpp split_gather8_apack + XProd2 MODE 3; engine
++// INK_MOE_A_PACK): a tile's [3 parts][16 rows][cols] bf16 parts cut into slices of 64 columns, [cols / 64][3][16][64]
++// (the tile's size unchanged). An 8 x 16 A fragment (step k: columns 16k..16k+15) then has its rows 64 halfwords (128
++// bytes) apart, and XProd2's chunk of 4 steps is one contiguous 6 KiB block holding all three parts of the tile's 16
++// rows. apack_index(p, r, c): part p, row r, column c -> halfword offset inside the tile. A row pitch of 16 halfwords
++// (32 bytes) is not an option: IGC loads A with a 2D block read of width = pitch = 2 x stride bytes, and 2D block reads
++// need a width of at least 64 bytes.
++constexpr int APACK_W = 64, APACK_PS = 16 * APACK_W, APACK_SS = 3 * APACK_PS; // slice width, part stride, slice stride
++inline std::size_t apack_index(int p, int r, int c) {
++    return (std::size_t)(c / APACK_W) * APACK_SS + (std::size_t)p * APACK_PS + (std::size_t)r * APACK_W + (std::size_t)(c % APACK_W);
++}
++// MODE 3's A reads take P's 64-byte alignment as given (each fragment's 2D block then starts on its own row, x 0 or 16)
++inline bool apack_aligned(std::uintptr_t p) { return p % 64 == 0; }
++// The prompt NVFP4 gate|up input path for a pass of nt tokens (engine): 0 split_gather8 + XProd2 MODE 0, 1
++// split_gather8_once + MODE 0, 2 split_gather8_apack + MODE 3. Split-once needs 64 tokens; packing rides on it and
++// needs whole slices and a 64-byte aligned P (address p), decided here before anything is enqueued: a P that the
++// allocator placed off 64 bytes keeps the split-once pair (the same bits).
++inline int moe_a_path(bool split_once, bool a_pack, int nt, int cols, std::uintptr_t p) {
++    if (!split_once || nt < 64) return 0;
++    return a_pack && cols > 0 && cols % APACK_W == 0 && apack_aligned(p) ? 2 : 1;
++}
++
+ inline bool live_parse_flag(const char *name, const char *text, bool def) {
+     if (!text) return def;
+     if (std::strcmp(text, "0") == 0) return false;
+diff --git a/experiments/own-xpu-runtime/inkling2/src/xmx_moe.hpp b/experiments/own-xpu-runtime/inkling2/src/xmx_moe.hpp
+index 7e2af02..a127bdb 100644
+--- a/experiments/own-xpu-runtime/inkling2/src/xmx_moe.hpp
++++ b/experiments/own-xpu-runtime/inkling2/src/xmx_moe.hpp
+@@ -12,7 +12,8 @@
+ // gate|up: H = act(gate total, up total) as SituOp::act; down: y[slot][row] = total.
+ //
+ // Layout: P = a tile's inputs in parts, [tile][3][16 slots][cols] bf16 (slots past the tile's count are zero); the
+-// gate|up kernel writes the down product's P (H in parts, [tile][3][16][nff]) itself.
++// gate|up kernel writes the down product's P (H in parts, [tile][3][16][nff]) itself. The prompt gate|up may instead
++// read P packed per tile as [cols / 64][3][16][64] (live_plan.hpp apack_index; split_gather8_apack, XProd2 MODE 3).
+ #pragma once
+ #include "moe_group.hpp"
+ #include "planar.hpp"
+@@ -145,6 +146,64 @@ inline sycl::event split_gather8_once(sycl::queue &q, MoeGroups g, int tiles, in
+             }
+     });
+ }
++// split_gather8_once into XProd2 MODE 3's packed A layout (live_plan.hpp apack_index): the same work-items, one read
++// and split3 per source element, the same zero-fill owners and the same halfwords; only the store addresses move. A
++// work-item's 8 columns lie in one 64-column slice, so each part is still one aligned 16-byte store, and a sub-group's
++// 16 stores of a part fill two whole 128-byte slice rows. cols > 0, cols % 64 == 0; x, P, sloc, ntiles and tile_n
++// given. The producer itself needs P 16-byte aligned; its consumer (prod2 MODE 3) needs 64 bytes, which the engine
++// checks before it picks this path (live_plan.hpp moe_a_path).
++inline sycl::event split_gather8_apack(sycl::queue &q, MoeGroups g, int tiles, int ntok, const float *x, int ldx, int xdiv,
++                                       int cols, uint16_t *P) {
++    constexpr int WG = 256;
++    if (tiles <= 0 || ntok <= 0 || xdiv <= 0 || cols <= 0 || cols % APACK_W || ldx < cols || !x || !P || !g.sloc ||
++        !g.ntiles || !g.tile_n || (size_t)ntok * (size_t)xdiv > 0x7fffffffu ||
++        reinterpret_cast<uintptr_t>(x) % 16 != 0 || (ntok > 1 && ldx % 4 != 0) ||
++        reinterpret_cast<uintptr_t>(P) % 16 != 0)
++        throw std::runtime_error("xm::split_gather8_apack: shapes, alignment, or missing buffers");
++    const int c8 = cols / 8;
++    const size_t per = (size_t)MOE_TS * cols;
++    return q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)ntok, (size_t)(c8 + WG - 1) / WG * WG),
++                                            sycl::range<2>(1, WG)),
++                          [=](sycl::nd_item<2> it) {
++        const int ntiles = g.ntiles[0];
++        if (ntiles <= 0) return;
++        const int nt_cap = ntiles < tiles ? ntiles : tiles;
++        const int t = (int)it.get_global_id(0);
++        const size_t i = it.get_global_id(1);
++        if (i >= (size_t)c8) return;
++        const int c = (int)i * 8;
++        const float *xr = x + (size_t)t * ldx + c;
++        const sycl::float4 v0 = *reinterpret_cast<const sycl::float4 *>(xr);
++        const sycl::float4 v1 = *reinterpret_cast<const sycl::float4 *>(xr + 4);
++        const float v[8] = {v0.x(), v0.y(), v0.z(), v0.w(), v1.x(), v1.y(), v1.z(), v1.w()};
++        sycl::vec<uint16_t, 8> a, b, d;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            uint16_t p0, p1, p2;
++            split3(v[j], p0, p1, p2);
++            a[j] = p0; b[j] = p1; d[j] = p2;
++        }
++        const size_t oc = apack_index(0, 0, c); // the column's slice and place in it; row r at + r * 64, part p at + p * 1024
++        for (int k = 0; k < xdiv; ++k) {
++            const int loc = g.sloc[(size_t)t * xdiv + k];
++            if (loc < 0) continue;
++            const int tile = loc >> 4, r = loc & 15;
++            if (tile >= nt_cap) continue;
++            uint16_t *o = P + (size_t)tile * 3 * per + oc + (size_t)r * APACK_W;
++            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o) = a;
++            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + APACK_PS) = b;
++            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + 2 * APACK_PS) = d;
++        }
++        for (size_t tile = (size_t)t; tile < (size_t)nt_cap; tile += (size_t)ntok)
++            for (int r = g.tile_n[tile]; r < MOE_TS; ++r) {
++                uint16_t *o = P + tile * 3 * per + oc + (size_t)r * APACK_W;
++                const sycl::vec<uint16_t, 8> z(0);
++                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o) = z;
++                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + APACK_PS) = z;
++                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + 2 * APACK_PS) = z;
++            }
++    });
++}
+ inline sycl::event split_gather(sycl::queue &q, MoeGroups g, int tiles, const float *x, int ldx, int xdiv, int cols, uint16_t *P) {
+     constexpr int WG = 256;
+     const size_t per = (size_t)16 * cols;
+@@ -493,8 +552,16 @@ inline sycl::event prod(sycl::queue &q, const uint8_t *W, size_t rb, size_t estr
+ // bits as XProd.
+ // ABL (timing only, wrong values): 1 no weight decode, 2 inputs loaded once per chunk, 4 no DPAS, 8 weight tiles
+ // loaded once per chunk
++// MODE 3: MODE 0 (gate|up, act, H in parts) reading P in the packed A layout (live_plan.hpp apack_index, written by
++// split_gather8_apack): each A fragment at its slice's address with rows 64 halfwords apart instead of cols. The
++// fragments hold the same halfwords, so the same bits; MODE 0-2 compile exactly as before (if constexpr).
+ template <int SM, int SR, int KC, int MODE, int NM = 2, int ABL = 0> struct XProd2 {
+     static_assert(SEG % KC == 0 && (2 * KC) % SM == 0, "XProd2: shapes");
++    // MODE 3: whole slices per chunk, no ablations, and NM == 2 (the two 8-row A fragments = the tile's 16 rows: NM 1
++    // would leave rows 8-15 of the epilogue's scratch unwritten and read them, NM 3 would read past the part and
++    // store past the sub-group's 256 scratch floats)
++    static_assert(MODE != 3 || (NM == 2 && KC % (APACK_W / 16) == 0 && ABL == 0),
++                  "XProd2: packed A takes NM 2, whole slices per chunk, no ablations");
+     const uint8_t *W; size_t estride; int cols, nff;
+     MoeGroups g; Super st;
+     const uint16_t *P; ActOp op; uint16_t *Hp; float *Y; int ldy;
+@@ -569,10 +636,18 @@ template <int SM, int SR, int KC, int MODE, int NM = 2, int ABL = 0> struct XPro
+ #pragma unroll
+                         for (int m = 0; m < NM; ++m) {
+                             A a0, a1, a2;
++                            if constexpr (MODE == 3) { // step k = slice k / 4, its 16 columns at (k % 4) * 16 in each row
++                                constexpr int SPS = APACK_W / 16; // steps per slice
++                                const bf *pa = Pt + ((size_t)c * (KC / SPS) + kk / SPS) * APACK_SS + (size_t)(m * 8) * APACK_W + (size_t)(kk % SPS) * 16;
++                                jm::joint_matrix_load(sg, a0, gp(pa), APACK_W);
++                                jm::joint_matrix_load(sg, a1, gp(pa + APACK_PS), APACK_W);
++                                jm::joint_matrix_load(sg, a2, gp(pa + 2 * APACK_PS), APACK_W);
++                            } else {
+                             const bf *pa = Pt + (size_t)(m * 8) * cols + (size_t)k * 16;
+                             jm::joint_matrix_load(sg, a0, gp(pa), cols);
+                             jm::joint_matrix_load(sg, a1, gp(pa + per), cols);
+                             jm::joint_matrix_load(sg, a2, gp(pa + 2 * per), cols);
++                            }
+ #pragma unroll
+                             for (int j = 0; j < 2; ++j) {
+                                 jm::joint_matrix_mad(sg, c1[j][m], a0, b[j], c1[j][m]);
+@@ -633,7 +708,7 @@ template <int SM, int SR, int KC, int MODE, int NM = 2, int ABL = 0> struct XPro
+             return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sp + off);
+         };
+         const int rbk = rb0 + rbi;
+-        if constexpr (MODE == 0) {
++        if constexpr (MODE == 0 || MODE == 3) {
+             const bool sc = op.escale != nullptr;
+             const float sv = sc ? op.escale[e] : 1.0f, beta = op.beta, lb = op.lb;
+ #pragma unroll
+@@ -671,6 +746,13 @@ template <int SM, int SR, int KC, int MODE, int NM = 2, int ABL = 0>
+ inline sycl::event prod2(sycl::queue &q, const uint8_t *W, size_t estride, int cols, int nff, int nrb, MoeGroups g, Super st, int stb,
+                          const uint16_t *P, ActOp op, uint16_t *Hp, float *Y, int ldy) {
+     if (cols % (16 * KC) || nrb % SR || st.sm != SM) throw std::runtime_error("xm::prod2: shapes");
++    // packed A: a positive width of whole slices (0 passes the modulus checks, and the kernel fetches its first weight
++    // chunk before the chunk loop), H rows inside nff, every buffer the kernel reads or writes given, and P 64-byte
++    // aligned, so every A fragment's 2D block starts on its own row (x 0 or 16)
++    if (MODE == 3 && (cols <= 0 || cols % APACK_W || nff <= 0 || nff % 16 || nrb <= 0 || nrb > nff / 16 || stb <= 0 || !W || !P ||
++                      !Hp || !g.tile_exp || !g.tile_n || !st.t0 || !st.n || !st.count ||
++                      !apack_aligned(reinterpret_cast<uintptr_t>(P))))
++        throw std::runtime_error("xm::prod2: packed A shapes, alignment, or missing buffers");
+     return q.submit([&](sycl::handler &h) {
+         sycl::local_accessor<bf, 1> bs(2 * SR * 2 * KC * 256, h);
+         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)stb, (size_t)(nrb / SR) * SM * SR * 16), sycl::range<2>(1, SM * SR * 16)),
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/apack_gate.hpp b/experiments/own-xpu-runtime/inkling2/tools/benches/apack_gate.hpp
+new file mode 100644
+index 0000000..63f08b9
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/apack_gate.hpp
+@@ -0,0 +1,242 @@
++#pragma once
++// apack_gate.hpp: the host-only half of tools/benches/bench_apack's Tier-1 gate (round 12c), shared with
++// tools/test_apack.cpp so g++ ASan/UBSan covers it without a card: the real-route reader, the BENCH_* switches, the
++// reciprocal 01 / 10 pair statistics and the verdict / exit-code table. No device code.
++//
++// Real routes (BENCH_ROUTES=<dir>): 44 application-indexed files of the 3K prompt (prompts/long.tokens, 3,127 tokens),
++// il 0..43 (app il on physical layer phys(il)), each [3127][8] expert ids = 100,064 bytes, in one of two formats:
++//   ffn_moe_topk-<il>.f32  ids as floats: the engine's INK_DUMP (Dumper::put_ids; scripts/capture-routes.sh)
++//   eids-<il>.i32          raw int32: tools/routes.py from-argsort (the CPU reference's ffn_moe_argsort, first 8)
++// plus index.tsv (a "<name>\ti32\t8\t3127\t1\t1" line per file) and provenance.tsv (model_bytes, tokens,
++// tokens_sha256; tools/routes.py seal), which must name the model the bench loads and the pre-registered prompt.
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace apack_gate {
++
++constexpr int NE = 128, KU = 8, NAPP = 44, NTOK = 3127;
++constexpr double KILL_US = 150.0; // Codex R12 floor audit: full chain, mean AND median, per application
++// sha256 of /home/steve/inkling-work/prompts/long.tokens (3,127 ids), the prompt the kill bar was registered on
++constexpr const char *PROMPT_SHA256 = "55cbbfe0c07824e9c83c998b637b252e862547ccfc832c0a0124ea8f437d2af2";
++
++// exit codes of bench_apack
++enum Exit : int {
++    PASS = 0,       // speed run: 0 differing bits on every checked application (all 44 real ones) and the bar met;
++                    // BENCH_SPEED=0: every check passed, all 44 real applications included
++    FAIL = 1,       // a differing bit, a guard / tail / pad write, or a device error
++    INPUT = 2,      // a bad switch (e.g. odd BENCH_ITERS), malformed routes or provenance, or a model mismatch
++    KILL = 3,       // exactness passed on all 44 real applications, the full-chain saving missed the bar
++    NO_ROUTES = 4,  // no BENCH_ROUTES: no verdict whatever else ran
++    INCOMPLETE = 5, // no verdict: exactness skipped (BENCH_EXACT=0) or the timing ran on a profiled queue (INK_PROF=1)
++};
++
++struct InputError : std::runtime_error { using std::runtime_error::runtime_error; };
++
++// a whole decimal integer in [lo, hi] (digits with an optional leading '-', nothing else); unset gives def
++inline int env_int(const char *name, const char *v, int def, int lo, int hi) {
++    if (!v) return def;
++    const char *dg = v[0] == '-' ? v + 1 : v;
++    char *end = nullptr;
++    errno = 0;
++    const long x = std::strtol(v, &end, 10);
++    if (!(*dg >= '0' && *dg <= '9') || *end || errno || x < lo || x > hi)
++        throw InputError(std::string("bad ") + name + "='" + v + "' (" + std::to_string(lo) + ".." + std::to_string(hi) + ")");
++    return (int)x;
++}
++// measured passes over the 44 applications: even, so every application has whole 01 / 10 pairs
++inline int bench_iters(const char *v) {
++    const int n = env_int("BENCH_ITERS", v, 2, 2, 50);
++    if (n % 2) throw InputError("BENCH_ITERS=" + std::to_string(n) + ": must be even (whole reciprocal 01 / 10 pairs)");
++    return n;
++}
++// the arm that runs first for application a in pass `pass` (0 = warm); measured passes 2q + 1 and 2q + 2 reverse it
++inline int first_arm(int pass, int a) { return (pass + a) & 1; }
++
++inline std::vector<int32_t> check_ids(std::vector<int32_t> ids, const std::string &what) {
++    if (ids.size() != (size_t)NTOK * KU) throw InputError(what + ": not 3127 x 8 ids");
++    for (int t = 0; t < NTOK; ++t)
++        for (int k = 0; k < KU; ++k) {
++            const int e = ids[(size_t)t * KU + k];
++            if (e < 0 || e >= NE) throw InputError(what + ": expert out of range at token " + std::to_string(t));
++            for (int j = 0; j < k; ++j)
++                if (ids[(size_t)t * KU + j] == e) throw InputError(what + ": repeated expert in token " + std::to_string(t));
++        }
++    return ids;
++}
++inline bool file_exists(const std::string &path) {
++    std::FILE *f = std::fopen(path.c_str(), "rb");
++    if (!f) return false;
++    std::fclose(f);
++    return true;
++}
++inline std::vector<char> read_file(const std::string &path, size_t bytes) {
++    std::FILE *f = std::fopen(path.c_str(), "rb");
++    if (!f) throw InputError("cannot open " + path);
++    std::vector<char> b(bytes);
++    const size_t got = std::fread(b.data(), 1, bytes, f);
++    const bool extra = std::fgetc(f) != EOF;
++    std::fclose(f);
++    if (got != bytes || extra) throw InputError(path + " is not " + std::to_string(bytes) + " bytes");
++    return b;
++}
++inline std::vector<std::string> read_lines(const std::string &path) {
++    std::FILE *f = std::fopen(path.c_str(), "rb");
++    if (!f) throw InputError("cannot open " + path);
++    std::vector<std::string> out;
++    std::string cur;
++    for (int ch; (ch = std::fgetc(f)) != EOF;) {
++        if (ch == '\n') { out.push_back(cur); cur.clear(); }
++        else cur.push_back((char)ch);
++    }
++    std::fclose(f);
++    if (!cur.empty()) out.push_back(cur);
++    return out;
++}
++// "<key>\t<rest>" lines; a key seen twice is an error
++inline std::map<std::string, std::string> read_keyed(const std::string &path) {
++    std::map<std::string, std::string> m;
++    for (const std::string &l : read_lines(path)) {
++        if (l.empty()) continue;
++        const size_t tab = l.find('\t');
++        if (tab == std::string::npos || tab == 0) throw InputError(path + ": malformed line '" + l + "'");
++        if (!m.emplace(l.substr(0, tab), l.substr(tab + 1)).second) throw InputError(path + ": '" + l.substr(0, tab) + "' twice");
++    }
++    return m;
++}
++
++struct Routes {
++    std::string format, source, prompt_sha;
++    std::vector<std::vector<int32_t>> ids; // [44] per application
++};
++// The 44 real route sets of a sealed directory, every check failing with InputError. model_bytes: the size of the
++// GGUF the bench loads (provenance must match it).
++inline Routes read_routes(const std::string &dir, unsigned long long model_bytes) {
++    Routes r;
++    const auto prov = read_keyed(dir + "/provenance.tsv");
++    auto need = [&](const char *k) {
++        auto it = prov.find(k);
++        if (it == prov.end()) throw InputError(dir + "/provenance.tsv: no " + k);
++        return it->second;
++    };
++    if (need("model_bytes") != std::to_string(model_bytes))
++        throw InputError(dir + ": routes of a model of " + need("model_bytes") + " bytes, the bench loads " + std::to_string(model_bytes));
++    if (need("tokens") != std::to_string(NTOK)) throw InputError(dir + ": routes of " + need("tokens") + " tokens, not 3127");
++    r.prompt_sha = need("tokens_sha256");
++    if (r.prompt_sha != PROMPT_SHA256) throw InputError(dir + ": prompt sha256 " + r.prompt_sha + " is not prompts/long.tokens");
++    if (auto it = prov.find("source"); it != prov.end()) r.source = it->second;
++    const auto index = read_keyed(dir + "/index.tsv");
++    const std::string shape = "i32\t" + std::to_string(KU) + "\t" + std::to_string(NTOK) + "\t1\t1";
++    for (int il = 0; il < NAPP; ++il) {
++        const std::string nf = "ffn_moe_topk-" + std::to_string(il), ni = "eids-" + std::to_string(il);
++        const bool hf = file_exists(dir + "/" + nf + ".f32"), hi = file_exists(dir + "/" + ni + ".i32");
++        if (hf == hi) throw InputError(dir + ": application " + std::to_string(il) + (hf ? ": both " : ": neither ") + nf + ".f32 nor " + ni + ".i32");
++        const std::string fmt = hf ? "f32" : "i32";
++        if (il == 0) r.format = fmt;
++        else if (fmt != r.format) throw InputError(dir + ": application " + std::to_string(il) + " in another format than application 0");
++        const std::string name = hf ? nf : ni, path = dir + "/" + name + (hf ? ".f32" : ".i32");
++        auto it = index.find(name);
++        if (it == index.end() || it->second != shape) throw InputError(dir + "/index.tsv: no '" + name + "\\t" + "i32\\t8\\t3127\\t1\\t1' line");
++        const std::vector<char> b = read_file(path, (size_t)NTOK * KU * 4);
++        std::vector<int32_t> ids((size_t)NTOK * KU);
++        for (size_t i = 0; i < ids.size(); ++i) {
++            if (hf) {
++                float f;
++                std::memcpy(&f, b.data() + 4 * i, 4);
++                if (!(f >= 0.0f && f < (float)NE) || f != std::floor(f)) throw InputError(path + ": not expert ids");
++                ids[i] = (int32_t)f;
++            } else std::memcpy(&ids[i], b.data() + 4 * i, 4);
++        }
++        r.ids.push_back(check_ids(std::move(ids), path));
++    }
++    return r;
++}
++
++inline double median(std::vector<double> v) {
++    if (v.empty()) return 0.0;
++    std::sort(v.begin(), v.end());
++    return v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
++}
++struct Stats { double mean = 0, median = 0, min = 0, max = 0; size_t n = 0; };
++inline Stats stats(const std::vector<double> &v) {
++    Stats s;
++    s.n = v.size();
++    if (v.empty()) return s;
++    double sum = 0;
++    for (double x : v) sum += x;
++    s.mean = sum / (double)v.size();
++    s.median = median(v);
++    s.min = *std::min_element(v.begin(), v.end());
++    s.max = *std::max_element(v.begin(), v.end());
++    return s;
++}
++// gains[m][a] = wall(arm 0) - wall(arm 1) of application a in measured pass m (pass m + 1, after the warm pass): the
++// reciprocal pair of measured passes 2q, 2q + 1 (one 01, one 10 for every application) averaged, per application
++inline std::vector<double> reciprocal_pairs(const std::vector<std::vector<double>> &gains) {
++    if (gains.empty() || gains.size() % 2) throw std::logic_error("reciprocal_pairs: an odd number of measured passes");
++    std::vector<double> out;
++    for (size_t m = 0; m < gains.size(); m += 2) {
++        if (gains[m].size() != gains[m + 1].size()) throw std::logic_error("reciprocal_pairs: ragged passes");
++        for (size_t a = 0; a < gains[m].size(); ++a) {
++            if (first_arm((int)m + 1, (int)a) == first_arm((int)m + 2, (int)a)) throw std::logic_error("reciprocal_pairs: same order twice");
++            out.push_back(0.5 * (gains[m][a] + gains[m + 1][a]));
++        }
++    }
++    return out;
++}
++
++struct Evidence {
++    bool have_routes = false; // BENCH_ROUTES read: 44 sealed real route sets
++    int exact = 1;            // BENCH_EXACT
++    bool speed = true;        // BENCH_SPEED
++    bool profiled = false;    // the queue records event times (INK_PROF=1)
++    int apps_checked = 0;     // applications whose P, H and y were compared, every case
++    int real_checked = 0;     // of them on the real routes
++    bool speed_ran = false;   // the real routes' timed passes ran
++    double mean_us = 0, median_us = 0; // real routes: reciprocal-pair saving per application, arm 0 - arm 1
++};
++struct Outcome { int code; std::string exactness, verdict; };
++// Called only when every check that ran passed (a differing bit returns FAIL before this).
++inline Outcome decide(const Evidence &e) {
++    Outcome o{PASS, "", ""};
++    o.exactness = e.exact == 0 ? std::string("EXACTNESS: SKIPPED (BENCH_EXACT=0)")
++                               : "EXACTNESS: PASS (" + std::to_string(e.apps_checked) + " apps checked, " + std::to_string(e.real_checked) +
++                                     " of them on the real routes)";
++    char buf[256];
++    if (!e.have_routes) {
++        o.code = NO_ROUTES;
++        o.verdict = "TIER1 NO VERDICT: no real routes (BENCH_ROUTES=<dir> from scripts/capture-routes.sh)";
++    } else if (e.exact == 0) {
++        o.code = INCOMPLETE;
++        o.verdict = "TIER1 NO VERDICT: exactness skipped (BENCH_EXACT=0)";
++    } else if (e.real_checked != NAPP) {
++        o.code = INCOMPLETE;
++        o.verdict = "TIER1 NO VERDICT: " + std::to_string(e.real_checked) + " of the 44 real applications checked";
++    } else if (!e.speed) {
++        o.code = PASS;
++        o.verdict = "EXACTNESS-ONLY RUN (BENCH_SPEED=0): no speed verdict";
++    } else if (e.profiled) {
++        o.code = INCOMPLETE;
++        o.verdict = "TIER1 NO VERDICT: the queue is profiled (INK_PROF=1); the gate times an unprofiled queue";
++    } else if (!e.speed_ran) {
++        o.code = INCOMPLETE;
++        o.verdict = "TIER1 NO VERDICT: the real routes' timing did not run";
++    } else {
++        const bool pass = e.mean_us >= KILL_US && e.median_us >= KILL_US;
++        o.code = pass ? PASS : KILL;
++        std::snprintf(buf, sizeof buf, "TIER1 %s: %.3f ms/app full-chain bar, reciprocal pairs saved mean %.3f, median %.3f ms/app",
++                      pass ? "PASS" : "KILL", KILL_US / 1000.0, e.mean_us / 1000.0, e.median_us / 1000.0);
++        o.verdict = buf;
++    }
++    return o;
++}
++
++} // namespace apack_gate
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/bench_apack.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_apack.cpp
+new file mode 100644
+index 0000000..5667223
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_apack.cpp
+@@ -0,0 +1,479 @@
++// bench_apack: Tier-1 screen of the packed prompt A layout (engine INK_MOE_A_PACK, round 12c) on one card.
++//   arm 0 = today's split-once path: split_gather8_once -> XProd2<4,4,4,0> (P [tile][3][16][2304]) -> XProd2<4,4,4,1>
++//   arm 1 = the packed path:         split_gather8_apack -> XProd2<4,4,4,3> (P [tile][36][3][16][64]) -> XProd2<4,4,4,1>
++// The model's 20 NVFP4 layers with their F32 [128] gate|up expert scales and the GGUF's SITU betas (model.hpp
++// HParams); every one is required.
++// A. Exactness. P: arm 1's halfwords against arm 0's under apack_index, pad rows zero. H in parts: every halfword of
++//    every written tile, pad rows zero in both arms. y: every float of all K slots. Each buffer is poisoned per arm
++//    (distinct poisons) over its whole allocation, and everything past the case's written part (the unwritten tiles,
++//    the trailing guard, the rest of the allocation) and the leading guard must come back untouched. Any differing
++//    bit or stray write: exit 1.
++// B. Speed (3,127-token cases): the 44 NVFP4 applications of a 3K prompt in order (app il on physical layer phys(il)),
++//    each chain = gather + gate|up + down + a 16 MiB follower read (one of four buffers in turn); the two arms run
++//    back to back on the same application, the order reversed between measured passes 2q + 1 and 2q + 2 (01 / 10),
++//    so every application has BENCH_ITERS / 2 reciprocal pairs. The gate times each chain on the host (steady_clock
++//    from just before the gather's submission, on a drained in-order queue, to the follower's wait_and_throw()) on
++//    an unprofiled queue. INK_PROF=1 adds the kernels' event times as a diagnostic and withholds the verdict.
++//    Pre-registered kill bar (Codex R12 floor audit): >= 0.15 ms saved per application on the full chain, mean AND
++//    median of the reciprocal-pair savings on the real routes; 0 differing bits; 0 added spills / matrix-compiler
++//    failures (isa_apack, build log).
++//   scripts/build.sh bench_apack /tmp/bench_apack                                 (and, for the -DINK_NO_FMA arm,
++//   INK_CFLAGS=-DINK_NO_FMA scripts/build.sh bench_apack /tmp/bench_apack_nofma: build.sh overwrites its output)
++//   /tmp/bench_apack <model.gguf> [card]
++// BENCH_ROUTES=<dir>: the verdict's real routes, 44 application-indexed files of the 3K prompt sealed with provenance
++//   (apack_gate.hpp read_routes; scripts/capture-routes.sh, or tools/routes.py from-argsort on the CPU reference).
++// BENCH_IDS=<file>: 3127 x 8 raw int32 ids (R12b's format), one route set for all 44 applications: a DIAGNOSTIC case
++//   only, timed and checked like the generated ones; it never gives or changes a verdict.
++// BENCH_ITERS: measured passes over the 44 applications (even, 2..50, default 2; plus one warm pass); BENCH_EXACT: 0
++// none (no verdict), 1 (default) applications 0, 22 and 43 of each generated / diagnostic case and all 44 of the real
++// routes, 2 all 44 everywhere; BENCH_SPEED 0 (exactness only) / 1 (default).
++// Exit (apack_gate.hpp Exit): 0 PASS (speed run: bar met; BENCH_SPEED=0: exactness passed on all 44 real
++// applications), 1 differing bits / stray writes / device error, 2 bad switch / routes / provenance / model, 3 KILL
++// (bar missed), 4 no real routes (no verdict), 5 no verdict (BENCH_EXACT=0 or INK_PROF=1).
++#include "../../src/model.hpp"
++#include "../../src/xmx_moe.hpp"
++#include "apack_gate.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using namespace ink;
++namespace ep = sycl::info::event_profiling;
++namespace ag = apack_gate;
++
++namespace {
++constexpr int NE = ag::NE, KU = ag::KU, NAPP = ag::NAPP, NTOK = ag::NTOK, E = 2304, NFF = 1152, NL = 20;
++constexpr size_t GUARD = 64; // halfwords (P, Hp) or floats (y) before each buffer
++// model.hpp phys(): layers 0-5, the loop core 6-17 three times, then 18-23; applications 0-43 are the NVFP4 layers 0-19
++int phys(int il) { return il < 6 ? il : il < 6 + 3 * 12 ? 6 + (il - 6) % 12 : il - 2 * 12; }
++
++enum class Dist { Random, Identical, Skewed, Dispersed };
++const char *dist_name(Dist d) {
++    switch (d) {
++    case Dist::Random: return "random";
++    case Dist::Identical: return "identical";
++    case Dist::Skewed: return "skewed";
++    case Dist::Dispersed: return "dispersed";
++    }
++    return "?";
++}
++std::vector<int32_t> make_ids(int ntok, Dist dist, std::mt19937 &rng) {
++    std::vector<int32_t> ids((size_t)ntok * KU);
++    std::vector<int> pool(NE);
++    std::iota(pool.begin(), pool.end(), 0);
++    if (dist == Dist::Identical) {
++        std::shuffle(pool.begin(), pool.end(), rng);
++        for (int t = 0; t < ntok; ++t) std::copy_n(pool.begin(), KU, ids.begin() + (size_t)t * KU);
++        return ids;
++    }
++    std::vector<double> w(NE);
++    for (int e = 0; e < NE; ++e) w[e] = 1.0 / (5.0 + (e * 53) % NE);
++    std::discrete_distribution<int> pick(w.begin(), w.end());
++    for (int t = 0; t < ntok; ++t) {
++        std::vector<char> used(NE, 0);
++        for (int k = 0; k < KU; ++k) {
++            int e = 0;
++            if (dist == Dist::Dispersed) e = (t * 13 + k * (NE / KU)) % NE;
++            else if (dist == Dist::Random) { const int j = k + (int)(rng() % (NE - k)); std::swap(pool[k], pool[j]); e = pool[k]; }
++            else { do e = pick(rng); while (used[e]); }
++            used[e] = 1;
++            ids[(size_t)t * KU + k] = e;
++        }
++    }
++    return ids;
++}
++// every transfer waits with wait_and_throw, so an asynchronous error surfaces before its values are used
++template <class T> void put_w(Device &d, T *dst, const T *src, size_t n) { d.q.memcpy(dst, src, n * sizeof(T)).wait_and_throw(); }
++template <class T> void get_w(Device &d, T *dst, const T *src, size_t n) { d.q.memcpy(dst, src, n * sizeof(T)).wait_and_throw(); }
++double event_us(const sycl::event &e) {
++    return (e.get_profiling_info<ep::command_end>() - e.get_profiling_info<ep::command_start>()) * 1e-3;
++}
++double span_us(const sycl::event &a, const sycl::event &b) {
++    return (b.get_profiling_info<ep::command_end>() - a.get_profiling_info<ep::command_start>()) * 1e-3;
++}
++// kind: 0 generated, 1 real routes (the verdict), 2 BENCH_IDS diagnostic; ids per application (1 set = all of them)
++struct Case { std::string name; int ntok, kind; bool speed; std::vector<std::vector<int32_t>> ids; };
++} // namespace
++
++int main(int argc, char **argv) {
++    if (argc < 2 || argc > 3) {
++        std::fprintf(stderr, "usage: bench_apack <model.gguf> [card]\n");
++        return ag::INPUT;
++    }
++    try {
++        int card = 0, iters = 2, exact = 1, speed = 1;
++        try {
++            card = argc > 2 ? ag::env_int("card", argv[2], 0, 0, 63) : 0;
++            iters = ag::bench_iters(std::getenv("BENCH_ITERS"));
++            exact = ag::env_int("BENCH_EXACT", std::getenv("BENCH_EXACT"), 1, 0, 2);
++            speed = ag::env_int("BENCH_SPEED", std::getenv("BENCH_SPEED"), 1, 0, 1);
++        } catch (const ag::InputError &e) {
++            std::fprintf(stderr, "bench_apack: %s\n", e.what());
++            return ag::INPUT;
++        }
++        std::error_code fec;
++        const unsigned long long model_bytes = (unsigned long long)std::filesystem::file_size(argv[1], fec);
++        if (fec) { std::fprintf(stderr, "bench_apack: cannot read the size of %s\n", argv[1]); return ag::INPUT; }
++        GGUF gf(argv[1]);
++        HParams hp;
++        hp.load(gf);
++        // INK_PROF is the caller's (Device reads it): 0 / unset = the unprofiled queue the gate times
++        Device d(card);
++        const bool profiled = d.q.has_property<sycl::property::queue::enable_profiling>();
++        Weights weights;
++        weights.upload(d, gf, false);
++        auto views = planarize(d, gf, weights, false);
++        d.q.wait_and_throw();
++        // the checkpoint: the shapes, the application -> layer map, the expert scales and the SITU betas the engine uses
++        if (hp.n_embd != E || hp.n_ff != NFF || hp.n_expert != NE || hp.n_used != KU || hp.n_app < NAPP)
++            throw ag::InputError("model: not Inkling-2-Mini's expert shapes");
++        for (int il = 0; il < NAPP; ++il)
++            if (hp.phys(il) != phys(il)) throw ag::InputError("model: application " + std::to_string(il) + " is not on layer phys(il)");
++        const float situ_beta = hp.situ_beta, situ_lbeta = hp.situ_linear_beta;
++        if (!std::isfinite(situ_beta) || !std::isfinite(situ_lbeta)) throw ag::InputError("model: SITU betas not finite");
++        std::vector<WView> gu(NL), dn(NL);
++        std::vector<const float *> gus(NL, nullptr);
++        for (int l = 0; l < NL; ++l) {
++            const std::string b = "blk." + std::to_string(l) + ".";
++            gu[l] = views.at(b + "ffn_gate_up_exps.weight");
++            dn[l] = views.at(b + "ffn_down_exps.weight");
++            if (gu[l].kind != K_NVFP4P || gu[l].t->ne[0] != E || gu[l].t->ne[1] != 2 * NFF || gu[l].t->ne[2] != NE ||
++                dn[l].kind != K_NVFP4P || dn[l].t->ne[0] != NFF || dn[l].t->ne[1] != E || dn[l].t->ne[2] != NE)
++                throw ag::InputError("model: layer " + std::to_string(l) + " is not the expected NVFP4 gate|up / down shape");
++            // as Engine::f32(l.gate_up_s): an F32 tensor of 128 values (one per expert) in the file layout
++            auto it = views.find(b + "ffn_gate_up_exps.scale");
++            if (it == views.end() || !it->second.t || it->second.t->type != G_F32 || it->second.kind != K_RAW || !it->second.p ||
++                it->second.t->ne[0] != NE || it->second.t->nel() != NE || it->second.t->bytes != (uint64_t)NE * 4 ||
++                reinterpret_cast<uintptr_t>(it->second.p) % 4)
++                throw ag::InputError("model: layer " + std::to_string(l) + " has no F32 [128] ffn_gate_up_exps.scale");
++            gus[l] = (const float *)it->second.p;
++        }
++        const size_t gub = gu[0].rb * (size_t)(2 * NFF), dnb = dn[0].rb * (size_t)E;
++        {
++            uint8_t *tmp = d.alloc<uint8_t>(std::max(gub, dnb));
++            for (int l = 0; l < NL; ++l) {
++                xm::repack_tiles(d.q, const_cast<uint8_t *>(gu[l].p), gu[l].rb, 2 * NFF, E, NE, tmp);
++                xm::repack_tiles(d.q, const_cast<uint8_t *>(dn[l].p), dn[l].rb, E, NFF, NE, tmp);
++            }
++            d.q.wait_and_throw();
++            d.release(tmp);
++        }
++        std::printf("bench_apack: card %d, %d NVFP4 layers with F32 [128] gate|up scales, SITU %g / %g (GGUF), iters %d, exact %d, "
++                    "speed %d, %s queue\n", card, NL, situ_beta, situ_lbeta, iters, exact, speed,
++                    profiled ? "PROFILED (INK_PROF=1: diagnostic, no verdict)" : "unprofiled");
++
++        // cases: small step sizes for exactness only (the device functions are exact at any size; the engine sends
++        // passes of < 64 tokens to split_gather8 + MODE 0), the 3,127-token shape generated four ways, the real routes
++        // (the verdict) and the BENCH_IDS diagnostic
++        std::vector<Case> cases;
++        for (int ntok : {17, 64, 300})
++            for (Dist dist : {Dist::Random, Dist::Identical, Dist::Skewed, Dist::Dispersed}) {
++                std::mt19937 rng(9000 + ntok * 10 + (int)dist);
++                cases.push_back({std::to_string(ntok) + "-" + dist_name(dist), ntok, 0, false, {make_ids(ntok, dist, rng)}});
++            }
++        for (Dist dist : {Dist::Random, Dist::Identical, Dist::Skewed, Dist::Dispersed}) {
++            Case cs{std::string("3127-gen-") + dist_name(dist), NTOK, 0, true, {}};
++            for (int il = 0; il < NAPP; ++il) { // a route set per application, as a prompt has
++                std::mt19937 rng(7000 + il * 10 + (int)dist);
++                cs.ids.push_back(make_ids(NTOK, dist, rng));
++            }
++            cases.push_back(std::move(cs));
++        }
++        bool have_real = false;
++        try {
++            if (const char *dir = std::getenv("BENCH_ROUTES")) {
++                ag::Routes r = ag::read_routes(dir, model_bytes);
++                std::printf("bench_apack: real routes %s: 44 applications (%s files; %s; prompt sha256 %.16s...)\n", dir, r.format.c_str(),
++                            r.source.empty() ? "no source line" : r.source.c_str(), r.prompt_sha.c_str());
++                cases.push_back({"3127-real-routes", NTOK, 1, true, std::move(r.ids)});
++                have_real = true;
++            }
++            if (const char *path = std::getenv("BENCH_IDS")) {
++                const std::vector<char> b = ag::read_file(path, (size_t)NTOK * KU * 4);
++                std::vector<int32_t> ids((size_t)NTOK * KU);
++                std::memcpy(ids.data(), b.data(), b.size());
++                cases.push_back({"3127-ids-DIAGNOSTIC", NTOK, 2, true, {ag::check_ids(std::move(ids), path)}});
++            }
++        } catch (const ag::InputError &e) {
++            std::fprintf(stderr, "bench_apack: %s\n", e.what());
++            return ag::INPUT;
++        }
++
++        const int max_k = NTOK * KU, max_tiles = MoeGroups::max_tiles(NE, max_k);
++        const size_t tsz = (size_t)3 * MOE_TS * E, hsz = (size_t)3 * MOE_TS * NFF;
++        // whole allocations (leading guard + the largest case + trailing guard): every check reads all of it back
++        const size_t p_all = (size_t)max_tiles * tsz + 2 * GUARD, h_all = (size_t)max_tiles * hsz + 2 * GUARD,
++                     y_all = (size_t)max_k * E + 2 * GUARD;
++        float *x = d.alloc<float>((size_t)NTOK * E);
++        uint16_t *P_raw = d.alloc<uint16_t>(p_all), *Hp_raw = d.alloc<uint16_t>(h_all);
++        float *Y_raw = d.alloc<float>(y_all);
++        uint16_t *P = P_raw + GUARD, *Hp = Hp_raw + GUARD;
++        float *Y = Y_raw + GUARD;
++        // (the engine's moe_a_path makes the same check before it picks the packed path; prod2 MODE 3 checks again)
++        if (!apack_aligned(reinterpret_cast<uintptr_t>(P))) throw std::runtime_error("bench_apack: P not 64-byte aligned");
++        // groups per application (a case replays up to 44 route sets; grouping is outside the timed chain)
++        std::vector<MoeGroups> grp(NAPP);
++        std::vector<xm::Super> st(NAPP);
++        int32_t *ids_d = d.alloc<int32_t>(max_k);
++        for (int a = 0; a < NAPP; ++a) {
++            grp[a].alloc(d, NE, max_k);
++            grp[a].sloc = d.alloc<int32_t>(max_k);
++            st[a].alloc(d, NE, max_k, 4);
++        }
++
++        // the follower: the lab's plain 16 MiB read, four buffers so repeated chains do not read one hot buffer
++        const size_t FN = (size_t)4 << 20, nsg = FN / 16 / 16;
++        std::array<uint32_t *, 4> fb{};
++        for (auto &b : fb) { b = d.alloc<uint32_t>(FN); d.q.memset(b, 1, FN * 4).wait_and_throw(); }
++        uint32_t *fo = d.alloc<uint32_t>(nsg);
++        auto follower = [&](uint32_t *buf) {
++            return d.q.parallel_for(sycl::nd_range<1>(sycl::range<1>(FN / 16), sycl::range<1>(256)),
++                                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                auto sg = it.get_sub_group();
++                const size_t base = (it.get_group(0) * 256 + sg.get_group_id()[0] * 16) * 16;
++                uint32_t acc = 0;
++                for (int k = 0; k < 16; ++k) acc += buf[base + k * 16 + sg.get_local_id()[0]];
++                acc = sycl::reduce_over_group(sg, acc, sycl::plus<uint32_t>());
++                if (sg.leader()) fo[it.get_group(0) * 16 + sg.get_group_linear_id()] = acc;
++            });
++        };
++        {
++            d.q.memset(fo, 0, nsg * 4).wait_and_throw();
++            follower(fb[0]).wait_and_throw();
++            std::vector<uint32_t> cs(nsg);
++            get_w(d, cs.data(), fo, nsg);
++            if (std::any_of(cs.begin(), cs.end(), [](uint32_t v) { return v != 0x01010101u * 256u; }))
++                throw std::runtime_error("bench_apack: 16 MiB follower checksum");
++        }
++
++        auto gather = [&](int arm, int a, int ntok) {
++            const int K = ntok * KU, tiles = MoeGroups::max_tiles(NE, K);
++            return arm ? xm::split_gather8_apack(d.q, grp[a], tiles, ntok, x, E, KU, E, P)
++                       : xm::split_gather8_once(d.q, grp[a], tiles, ntok, x, E, KU, E, P);
++        };
++        auto gate_up = [&](int arm, int a, int l, int ntok) {
++            const int stb = xm::Super::bound(NE, ntok * KU, 4);
++            const xm::ActOp op{gus[l], situ_beta, situ_lbeta};
++            return arm ? xm::prod2<4, 4, 4, 3>(d.q, gu[l].p, gub, E, NFF, NFF / 16, grp[a], st[a], stb, P, op, Hp, nullptr, 0)
++                       : xm::prod2<4, 4, 4, 0>(d.q, gu[l].p, gub, E, NFF, NFF / 16, grp[a], st[a], stb, P, op, Hp, nullptr, 0);
++        };
++        auto down = [&](int a, int l, int ntok) {
++            const int stb = xm::Super::bound(NE, ntok * KU, 4);
++            return xm::prod2<4, 4, 4, 1>(d.q, dn[l].p, dnb, NFF, NFF, E / 32, grp[a], st[a], stb, Hp, xm::ActOp{}, nullptr, Y, E);
++        };
++        // the first index in [from, to) whose halfword is not v, or to
++        auto first_not = [](const std::vector<uint16_t> &h, size_t from, size_t to, uint16_t v) {
++            for (size_t i = from; i < to; ++i) if (h[i] != v) return i;
++            return to;
++        };
++
++        ag::Evidence ev;
++        ev.have_routes = have_real;
++        ev.exact = exact;
++        ev.speed = speed != 0;
++        ev.profiled = profiled;
++        std::vector<uint16_t> h0, h1;
++        std::vector<float> y0, y1;
++        for (const Case &cs : cases) {
++            const int ntok = cs.ntok, K = ntok * KU, tiles = MoeGroups::max_tiles(NE, K);
++            const int napp = cs.speed ? NAPP : 1, nsets = (int)cs.ids.size();
++            const char *nm = cs.name.c_str();
++            // inputs: Gaussian rows, 1/64 outliers x 20, signed zeros and tiny values (bench_split_once's mix)
++            {
++                std::mt19937 rng(4242 + ntok);
++                std::normal_distribution<float> nd(0.0f, 1.0f);
++                std::vector<float> hx((size_t)ntok * E);
++                for (size_t i = 0; i < hx.size(); ++i) {
++                    float v = nd(rng) * ((rng() & 63) == 0 ? 20.0f : 1.0f);
++                    if (i % 257 == 3) v = -0.0f;
++                    else if (i % 257 == 11) v = std::ldexp(1.0f, -140);
++                    hx[i] = v;
++                }
++                put_w(d, x, hx.data(), hx.size());
++            }
++            std::vector<int> nts(napp);
++            for (int a = 0; a < napp; ++a) {
++                const std::vector<int32_t> &hid = cs.ids[a % nsets];
++                put_w(d, ids_d, hid.data(), (size_t)K);
++                moe_group(d.q, ids_d, K, NE, grp[a]).wait_and_throw();
++                xm::super_tiles(d.q, grp[a], NE, st[a]).wait_and_throw();
++                get_w(d, &nts[a], grp[a].ntiles, 1);
++                if (nts[a] <= 0 || nts[a] > tiles) throw std::runtime_error("bench_apack: invalid device tile count");
++            }
++            // A. exactness
++            std::vector<int> check_apps;
++            if (exact == 2 || (exact == 1 && cs.kind == 1)) for (int a = 0; a < napp; ++a) check_apps.push_back(a);
++            else if (exact == 1) { check_apps.push_back(0); if (napp > 1) { check_apps.push_back(napp / 2); check_apps.push_back(napp - 1); } }
++            for (int a : check_apps) {
++                const int l = cs.speed ? phys(a) : a % NL, nt = nts[a];
++                const size_t pl = (size_t)nt * tsz, hl = (size_t)nt * hsz, yn = (size_t)K * E;
++                std::vector<int32_t> htn(nt);
++                get_w(d, htn.data(), grp[a].tile_n, (size_t)nt);
++                for (int u = 0; u < nt; ++u)
++                    if (htn[u] < 1 || htn[u] > MOE_TS) throw std::runtime_error("bench_apack: invalid tile_n");
++                // P: arm 0 under poison 0xa5a5, arm 1 under 0x5a5a, the whole allocation
++                h0.assign(p_all, 0); h1.assign(p_all, 0);
++                for (int arm = 0; arm < 2; ++arm) {
++                    d.q.memset(P_raw, arm ? 0x5a : 0xa5, p_all * 2).wait_and_throw();
++                    gather(arm, a, ntok).wait_and_throw();
++                    get_w(d, (arm ? h1 : h0).data(), P_raw, p_all);
++                }
++                if (first_not(h0, 0, GUARD, 0xa5a5) != GUARD || first_not(h1, 0, GUARD, 0x5a5a) != GUARD)
++                    { std::fprintf(stderr, "bench_apack: %s app %d: P leading guard overwritten\n", nm, a); return ag::FAIL; }
++                if (const size_t i0 = first_not(h0, GUARD + pl, p_all, 0xa5a5), i1 = first_not(h1, GUARD + pl, p_all, 0x5a5a); i0 != p_all || i1 != p_all) {
++                    std::fprintf(stderr, "bench_apack: %s app %d: P written past its %d tiles (arm 0 first at %zu, arm 1 at %zu; %zu = none)\n",
++                                 nm, a, nt, i0, i1, p_all);
++                    return ag::FAIL;
++                }
++                size_t pad_bad = 0;
++                for (int u = 0; u < nt; ++u)
++                    for (int p = 0; p < 3; ++p)
++                        for (int r = 0; r < MOE_TS; ++r)
++                            for (int c = 0; c < E; ++c) {
++                                const uint16_t w0 = h0[GUARD + (size_t)u * tsz + (size_t)p * MOE_TS * E + (size_t)r * E + c];
++                                const uint16_t w1 = h1[GUARD + (size_t)u * tsz + apack_index(p, r, c)];
++                                if (w0 != w1) {
++                                    std::fprintf(stderr, "bench_apack: %s app %d P DIFF tile %d part %d row %d col %d: 0x%04x / 0x%04x\n", nm, a, u, p, r, c, w0, w1);
++                                    return ag::FAIL;
++                                }
++                                pad_bad += r >= htn[u] && (w0 != 0 || w1 != 0);
++                            }
++                if (pad_bad) { std::fprintf(stderr, "bench_apack: %s app %d: %zu nonzero P pad halfwords\n", nm, a, pad_bad); return ag::FAIL; }
++                // H: each arm's gather + gate|up into Hp under its poison (0xc3c3 / 0x3c3c), then y from the same down kernel
++                h0.assign(h_all, 0); h1.assign(h_all, 0);
++                y0.assign(y_all, 0.0f); y1.assign(y_all, 0.0f);
++                for (int arm = 0; arm < 2; ++arm) {
++                    d.q.memset(Hp_raw, arm ? 0x3c : 0xc3, h_all * 2).wait_and_throw();
++                    d.q.memset(Y_raw, arm ? 0x7a : 0xa7, y_all * 4).wait_and_throw();
++                    gather(arm, a, ntok);
++                    gate_up(arm, a, l, ntok);
++                    down(a, l, ntok).wait_and_throw();
++                    get_w(d, (arm ? h1 : h0).data(), Hp_raw, h_all);
++                    get_w(d, (arm ? y1 : y0).data(), Y_raw, y_all);
++                }
++                if (first_not(h0, 0, GUARD, 0xc3c3) != GUARD || first_not(h1, 0, GUARD, 0x3c3c) != GUARD)
++                    { std::fprintf(stderr, "bench_apack: %s app %d: H leading guard overwritten\n", nm, a); return ag::FAIL; }
++                if (first_not(h0, GUARD + hl, h_all, 0xc3c3) != h_all || first_not(h1, GUARD + hl, h_all, 0x3c3c) != h_all)
++                    { std::fprintf(stderr, "bench_apack: %s app %d: H written past its %d tiles\n", nm, a, nt); return ag::FAIL; }
++                for (size_t i = 0; i < hl; ++i)
++                    if (h0[GUARD + i] != h1[GUARD + i]) {
++                        std::fprintf(stderr, "bench_apack: %s app %d H DIFF at %zu: 0x%04x / 0x%04x\n", nm, a, i, h0[GUARD + i], h1[GUARD + i]);
++                        return ag::FAIL;
++                    }
++                // H pad rows (rows tile_n..15 of every part): zero in both arms, on their own
++                size_t hpad_bad = 0;
++                for (int u = 0; u < nt; ++u)
++                    for (int p = 0; p < 3; ++p)
++                        for (int r = htn[u]; r < MOE_TS; ++r) {
++                            const size_t o = GUARD + (size_t)u * hsz + (size_t)p * MOE_TS * NFF + (size_t)r * NFF;
++                            for (int c = 0; c < NFF; ++c) hpad_bad += h0[o + c] != 0 || h1[o + c] != 0;
++                        }
++                if (hpad_bad) { std::fprintf(stderr, "bench_apack: %s app %d: %zu nonzero H pad halfwords\n", nm, a, hpad_bad); return ag::FAIL; }
++                auto y_poisoned = [&](const std::vector<float> &y, size_t from, size_t to, uint32_t v) {
++                    for (size_t i = from; i < to; ++i) {
++                        uint32_t u;
++                        std::memcpy(&u, &y[i], 4);
++                        if (u != v) return false;
++                    }
++                    return true;
++                };
++                if (!y_poisoned(y0, 0, GUARD, 0xa7a7a7a7u) || !y_poisoned(y1, 0, GUARD, 0x7a7a7a7au) ||
++                    !y_poisoned(y0, GUARD + yn, y_all, 0xa7a7a7a7u) || !y_poisoned(y1, GUARD + yn, y_all, 0x7a7a7a7au))
++                    { std::fprintf(stderr, "bench_apack: %s app %d: y written outside its %d slots\n", nm, a, K); return ag::FAIL; }
++                if (std::memcmp(y0.data() + GUARD, y1.data() + GUARD, yn * 4)) {
++                    for (size_t i = 0; i < yn; ++i)
++                        if (std::memcmp(&y0[GUARD + i], &y1[GUARD + i], 4)) {
++                            std::fprintf(stderr, "bench_apack: %s app %d y DIFF at slot %zu row %zu\n", nm, a, i / E, i % E);
++                            break;
++                        }
++                    return ag::FAIL;
++                }
++                ++ev.apps_checked;
++                ev.real_checked += cs.kind == 1;
++                std::printf("%s app %d (layer %d): P, H and y same bits, %d tiles; P and H pads zero; guards and the rest of each allocation intact\n",
++                            nm, a, l, nt);
++            }
++            h0.clear(); h0.shrink_to_fit(); h1.clear(); h1.shrink_to_fit(); y0.clear(); y0.shrink_to_fit(); y1.clear(); y1.shrink_to_fit();
++            if (!cs.speed || !speed) continue;
++
++            // B. speed: every application in order, the arms back to back on it; pass 0 warms, the measured passes
++            // 1..iters reverse the order pass by pass (apack_gate.hpp first_arm), so passes 2q + 1, 2q + 2 are a
++            // reciprocal 01 / 10 pair for every application
++            using clk = std::chrono::steady_clock;
++            std::array<double, 2> wall{}, tg{}, tu{}, td{}, tf{}, tspan{};
++            std::array<int, 2> cnt{};
++            std::vector<std::vector<double>> gains(iters, std::vector<double>(NAPP, 0.0));
++            std::vector<double> gains_gu, gains_g;
++            int sub = 0;
++            d.q.wait_and_throw(); // drained: each chain starts on an empty in-order queue
++            for (int pass = 0; pass < 1 + iters; ++pass)
++                for (int a = 0; a < NAPP; ++a) {
++                    const int l = phys(a);
++                    std::array<double, 2> full{}, gu_us{}, g_us{};
++                    for (int j = 0; j < 2; ++j) {
++                        const int arm = ag::first_arm(pass, a) ^ j;
++                        std::array<sycl::event, 4> evs;
++                        const auto t0 = clk::now();
++                        evs[0] = gather(arm, a, ntok);
++                        evs[1] = gate_up(arm, a, l, ntok);
++                        evs[2] = down(a, l, ntok);
++                        evs[3] = follower(fb[sub++ % fb.size()]);
++                        evs[3].wait_and_throw(); // in order: every kernel of the chain has finished
++                        const auto t1 = clk::now();
++                        if (pass == 0) continue; // warm
++                        wall[arm] += full[arm] = std::chrono::duration<double, std::micro>(t1 - t0).count();
++                        ++cnt[arm];
++                        if (profiled) { // diagnostic only
++                            tg[arm] += g_us[arm] = event_us(evs[0]);
++                            tu[arm] += gu_us[arm] = event_us(evs[1]);
++                            td[arm] += event_us(evs[2]);
++                            tf[arm] += event_us(evs[3]);
++                            tspan[arm] += span_us(evs[0], evs[3]);
++                        }
++                    }
++                    if (pass == 0) continue;
++                    gains[pass - 1][a] = full[0] - full[1];
++                    if (profiled) { gains_gu.push_back(gu_us[0] - gu_us[1]); gains_g.push_back(g_us[0] - g_us[1]); }
++                }
++            const ag::Stats raw = ag::stats([&] { std::vector<double> v; for (auto &p : gains) v.insert(v.end(), p.begin(), p.end()); return v; }());
++            const ag::Stats pr = ag::stats(ag::reciprocal_pairs(gains));
++            for (int arm = 0; arm < 2; ++arm)
++                std::printf("  arm%d %-6s full chain %9.2f us/app (host wall clock, %d chains)\n", arm, arm ? "packed" : "today", wall[arm] / cnt[arm], cnt[arm]);
++            std::printf("  %s: saved per application, %zu reciprocal pairs: mean %.2f us, median %.2f us (min %.2f, max %.2f); "
++                        "%zu single measurements: median %.2f us\n", nm, pr.n, pr.mean, pr.median, pr.min, pr.max, raw.n, raw.median);
++            if (profiled) {
++                for (int arm = 0; arm < 2; ++arm)
++                    std::printf("  DIAGNOSTIC (INK_PROF=1 events) arm%d gather %8.2f + gate|up %9.2f + down %8.2f + follower %6.2f us; event span %9.2f us\n",
++                                arm, tg[arm] / cnt[arm], tu[arm] / cnt[arm], td[arm] / cnt[arm], tf[arm] / cnt[arm], tspan[arm] / cnt[arm]);
++                std::printf("  DIAGNOSTIC (INK_PROF=1 events): gate|up median %.2f us, gather median %.2f us saved\n", ag::median(gains_gu),
++                            ag::median(gains_g));
++            }
++            if (cs.kind == 1) {
++                ev.speed_ran = true;
++                ev.mean_us = pr.mean;
++                ev.median_us = pr.median;
++            } else
++                std::printf("  %s: %s, no verdict\n", nm, cs.kind == 2 ? "DIAGNOSTIC (BENCH_IDS: one route set for all 44 applications)" : "generated routes");
++        }
++        const ag::Outcome o = ag::decide(ev);
++        std::printf("bench_apack: %s\nbench_apack: %s\nbench_apack: exit %d\n", o.exactness.c_str(), o.verdict.c_str(), o.code);
++        return o.code;
++    } catch (const ag::InputError &e) {
++        std::fprintf(stderr, "bench_apack: %s\n", e.what());
++        return ag::INPUT;
++    } catch (const std::exception &e) {
++        std::fprintf(stderr, "bench_apack: %s\n", e.what());
++        return ag::FAIL;
++    }
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/isa_apack.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_apack.cpp
+new file mode 100644
+index 0000000..29720e2
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_apack.cpp
+@@ -0,0 +1,48 @@
++// isa_apack: compile-only probe of the round-12c kernels so IGC's dump holds just them (nothing runs). Every XProd2
++// mode the lab builds is in it, on both sides, so the shared kernels' machine code can be compared whole:
++//   BASE (2aa387c767, -DAPACK_BASE_ONLY): split_gather8_once, XProd2<4,4,4,0> (gate|up), XProd2<4,4,4,1> (down) and
++//     XProd2<4,4,4,2> (gate|up raw sums, bench_xsmall's reference): 4 kernels
++//   CAND (2aa387c767 + R12c, default): the same 4, whose .asm must equal BASE's apart from hash / path lines, plus
++//     split_gather8_apack and XProd2<4,4,4,3>: 6 kernels
++// Build each side into its own output and dump folder (build.sh overwrites its output; one dump per build):
++//   IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=<dir>/cand scripts/build.sh isa_apack <out>/isa_apack_cand
++//   IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=<dir>/base INK_CFLAGS=-DAPACK_BASE_ONLY <base tree>/scripts/build.sh isa_apack <out>/isa_apack_base
++// (with -DINK_NO_FMA added on both sides for the no-FMA pair, again into their own outputs). Each expected kernel needs
++// exactly one nonempty .asm (find it by its //.kernel line); read //.instCount, spill lines (and the build's "spilled"
++// warnings), the load_block2d count and its blk2d.pitchM1 (0x7f = 128-byte rows for MODE 3, the stride for MODE 0),
++// and the dpas count (48 per chunk per sub-group).
++// Negative compile checks (g++ -fsyntax-only or icpx): -DAPACK_NEG=1..4 must each fail on XProd2's MODE 3
++// static_assert ("packed A takes NM 2"): 1 NM = 1, 2 NM = 3, 3 KC = 2 (chunks of half a slice), 4 ABL = 1;
++// -DAPACK_NEG=0 instantiates the legal MODE 3 shapes (KC 4 and 8) and must compile.
++#include "../../src/xmx_moe.hpp"
++
++int main(int argc, char **) {
++    using namespace ink;
++#ifdef APACK_NEG
++#if APACK_NEG == 0
++    static_assert(sizeof(xm::XProd2<4, 4, 4, 3>) > 0 && sizeof(xm::XProd2<4, 4, 8, 3>) > 0);
++#elif APACK_NEG == 1
++    static_assert(sizeof(xm::XProd2<4, 4, 4, 3, 1, 0>) > 0);
++#elif APACK_NEG == 2
++    static_assert(sizeof(xm::XProd2<4, 4, 4, 3, 3, 0>) > 0);
++#elif APACK_NEG == 3
++    static_assert(sizeof(xm::XProd2<4, 4, 2, 3, 2, 0>) > 0);
++#elif APACK_NEG == 4
++    static_assert(sizeof(xm::XProd2<4, 4, 4, 3, 2, 1>) > 0);
++#endif
++#endif
++    if (argc < 6) { std::fprintf(stderr, "isa_apack: compile-only\n"); return 0; }
++    sycl::queue q;
++    MoeGroups g;
++    xm::Super st;
++    st.sm = 4;
++    xm::split_gather8_once(q, g, 1, 64, nullptr, 2304, 8, 2304, nullptr);
++    xm::prod2<4, 4, 4, 0>(q, nullptr, 0, 2304, 1152, 72, g, st, 1, nullptr, xm::ActOp{}, nullptr, nullptr, 0);
++    xm::prod2<4, 4, 4, 1>(q, nullptr, 0, 1152, 1152, 72, g, st, 1, nullptr, xm::ActOp{}, nullptr, nullptr, 2304);
++    xm::prod2<4, 4, 4, 2>(q, nullptr, 0, 2304, 1152, 72, g, st, 1, nullptr, xm::ActOp{}, nullptr, nullptr, 2304);
++#ifndef APACK_BASE_ONLY
++    xm::split_gather8_apack(q, g, 1, 64, nullptr, 2304, 8, 2304, nullptr);
++    xm::prod2<4, 4, 4, 3>(q, nullptr, 0, 2304, 1152, 72, g, st, 1, nullptr, xm::ActOp{}, nullptr, nullptr, 0);
++#endif
++    return 0;
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/routes.py b/experiments/own-xpu-runtime/inkling2/tools/routes.py
+new file mode 100644
+index 0000000..276c482
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/routes.py
+@@ -0,0 +1,166 @@
++#!/usr/bin/env python3
++"""routes.py: the 3K prompt's real expert routes for tools/benches/bench_apack (BENCH_ROUTES=<dir>), standard library only.
++
++  routes.py seal <dir> <model.gguf> <tokens.txt>
++      Check an engine capture (scripts/capture-routes.sh: INK_DUMP=<dir> INK_DUMP_ONLY=ffn_moe_topk, Dumper::put_ids
++      writes ffn_moe_topk-<il>.f32) and write <dir>/provenance.tsv.
++  routes.py from-argsort <ref_dir> <out_dir> <model.gguf> <tokens.txt>
++      The CPU reference's routes: tools/ref_dump.cpp cannot save ffn_moe_topk (a view of the sort with a 512-byte
++      token stride, which ref_dump skips as non-contiguous) but saves the contiguous ffn_moe_argsort-<il>.f32
++      ([ntok][128] expert order, descending, I32 as floats). The first 8 of each row = the top 8, written as
++      eids-<il>.i32 (raw int32) with an index.tsv, then sealed. ref_dump runs the 14.65 GiB model on the CPU and keeps
++      every token's logits (2.50 GB at 3,127 tokens): a host with far more than 15 GiB.
++
++Checks, applications il 0..43 (the NVFP4 layers' 44 applications): one file per application, all in one format; its
++index.tsv line "<name>\\ti32\\t8\\t<ntok>\\t1\\t1"; ntok x 8 x 4 bytes (100,064 at 3,127 tokens); integral ids in
++[0, 128); 8 distinct per token (argsort: every row a permutation of 0..127). provenance.tsv: model_bytes (the GGUF's
++size), tokens (the prompt's count), tokens_sha256 (of the prompt file) and source; bench_apack requires it.
++Exit 0 on success, 1 on any failed check, 2 on usage.
++"""
++import array
++import hashlib
++import os
++import sys
++
++NAPP, NE, KU = 44, 128, 8
++
++
++class Bad(Exception):
++    pass
++
++
++def read_index(d):
++    path = os.path.join(d, 'index.tsv')
++    if not os.path.isfile(path):
++        raise Bad(f'{path}: missing')
++    m = {}
++    with open(path) as f:
++        for line in f:
++            p = line.rstrip('\n').split('\t')
++            if not p[0]:
++                continue
++            if p[0] in m:
++                raise Bad(f'{path}: {p[0]} twice')
++            m[p[0]] = p[1:]
++    return m
++
++
++def floats(path, n):
++    if os.path.getsize(path) != n * 4:
++        raise Bad(f'{path}: {os.path.getsize(path)} bytes, not {n * 4}')
++    a = array.array('f')
++    with open(path, 'rb') as f:
++        a.fromfile(f, n)
++    if sys.byteorder != 'little':
++        a.byteswap()
++    return a
++
++
++def int32s(path, n):
++    if os.path.getsize(path) != n * 4:
++        raise Bad(f'{path}: {os.path.getsize(path)} bytes, not {n * 4}')
++    a = array.array('i')
++    if a.itemsize != 4:
++        raise Bad('array("i") is not 4 bytes here')
++    with open(path, 'rb') as f:
++        a.fromfile(f, n)
++    if sys.byteorder != 'little':
++        a.byteswap()
++    return a
++
++
++def as_ids(vals, path):
++    out = []
++    for v in vals:
++        if not (0 <= v < NE) or v != int(v):
++            raise Bad(f'{path}: {v!r} is not an expert id')
++        out.append(int(v))
++    return out
++
++
++def check_rows(ids, ntok, width, path, full):
++    for t in range(ntok):
++        row = ids[t * width:(t + 1) * width]
++        if len(set(row)) != width:
++            raise Bad(f'{path}: token {t}: repeated expert')
++        if full and sorted(row) != list(range(NE)):
++            raise Bad(f'{path}: token {t}: not a permutation of 0..127')
++
++
++def prompt(tokens):
++    with open(tokens, 'rb') as f:
++        raw = f.read()
++    n = len(raw.split())
++    if n <= 0:
++        raise Bad(f'{tokens}: no token ids')
++    return n, hashlib.sha256(raw).hexdigest()
++
++
++def seal(d, model, tokens, source):
++    ntok, sha = prompt(tokens)
++    idx = read_index(d)
++    fmt = None
++    for il in range(NAPP):
++        nf, ni = f'ffn_moe_topk-{il}', f'eids-{il}'
++        hf, hi = os.path.isfile(os.path.join(d, nf + '.f32')), os.path.isfile(os.path.join(d, ni + '.i32'))
++        if hf == hi:
++            raise Bad(f'{d}: application {il}: ' + ('both' if hf else 'neither') + f' {nf}.f32 nor {ni}.i32')
++        f = 'f32' if hf else 'i32'
++        if fmt is None:
++            fmt = f
++        elif f != fmt:
++            raise Bad(f'{d}: application {il} in another format than application 0')
++        name = nf if hf else ni
++        path = os.path.join(d, name + '.' + f)
++        if idx.get(name) != ['i32', str(KU), str(ntok), '1', '1']:
++            raise Bad(f'{d}/index.tsv: {name}: {idx.get(name)} is not i32 {KU} x {ntok}')
++        ids = as_ids(floats(path, ntok * KU), path) if hf else as_ids(int32s(path, ntok * KU), path)
++        check_rows(ids, ntok, KU, path, False)
++    with open(os.path.join(d, 'provenance.tsv'), 'w') as f:
++        f.write(f'model_bytes\t{os.path.getsize(model)}\ntokens\t{ntok}\ntokens_sha256\t{sha}\nsource\t{source}\n')
++    print(f'routes: {d}: {NAPP} applications x {ntok} tokens x {KU} ids ({fmt}) checked; provenance.tsv written '
++          f'(model {os.path.getsize(model)} bytes, prompt sha256 {sha[:16]}...)')
++
++
++def from_argsort(ref, out, model, tokens):
++    ntok, _ = prompt(tokens)
++    idx = read_index(ref)
++    os.makedirs(out, exist_ok=True)
++    if os.listdir(out):
++        raise Bad(f'{out}: not empty')
++    lines = []
++    for il in range(NAPP):
++        name = f'ffn_moe_argsort-{il}'
++        if idx.get(name) != ['i32', str(NE), str(ntok), '1', '1']:
++            raise Bad(f'{ref}/index.tsv: {name}: {idx.get(name)} is not i32 {NE} x {ntok}')
++        path = os.path.join(ref, name + '.f32')
++        order = as_ids(floats(path, ntok * NE), path)
++        check_rows(order, ntok, NE, path, True)
++        top = array.array('i', (order[t * NE + k] for t in range(ntok) for k in range(KU)))
++        if sys.byteorder != 'little':
++            top.byteswap()
++        with open(os.path.join(out, f'eids-{il}.i32'), 'wb') as f:
++            top.tofile(f)
++        lines.append(f'eids-{il}\ti32\t{KU}\t{ntok}\t1\t1\n')
++    with open(os.path.join(out, 'index.tsv'), 'w') as f:
++        f.writelines(lines)
++    seal(out, model, tokens, f'reference ffn_moe_argsort ({os.path.abspath(ref)}), first {KU} of each row')
++
++
++def main(argv):
++    try:
++        if len(argv) == 5 and argv[1] == 'seal':
++            seal(argv[2], argv[3], argv[4], 'engine INK_DUMP ffn_moe_topk')
++        elif len(argv) == 6 and argv[1] == 'from-argsort':
++            from_argsort(argv[2], argv[3], argv[4], argv[5])
++        else:
++            print(__doc__, file=sys.stderr)
++            return 2
++    except (Bad, OSError) as e:
++        print(f'routes: FAIL: {e}', file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main(sys.argv))
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/test_apack.cpp b/experiments/own-xpu-runtime/inkling2/tools/test_apack.cpp
+new file mode 100644
+index 0000000..c6c59a3
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/test_apack.cpp
+@@ -0,0 +1,621 @@
++// Host-only bit-exact model of the packed prompt A layout (engine INK_MOE_A_PACK). Two device-faithful producers:
++// split_gather8_once into today's P ([tile][3][16][cols]) and split_gather8_apack into the packed P
++// ([tile][cols / 64][3][16][64], live_plan.hpp apack_index, the production function). Both loops replay the device
++// work-items: one split3 per (token, 8 columns), the sloc scatter, the tile_n pad rows and the modulo-token pad owner.
++// Then every A fragment XProd2 loads (MODE 0 against MODE 3, the kernels' own address expressions) goes through IGC's
++// 2D block read rule (base & ~63, x = (address >> 1) & 31, width = pitch = 2 x stride bytes, 8 rows) with the 2D block
++// restrictions checked, and the two fragments must hold the same 128 halfwords. Also: each halfword of the packed tile
++// is the image of exactly one (part, row, column), every live halfword equals split3 of its source token, pad rows are
++// zero, nothing outside the written tiles changes (poison and leading/trailing guards), the routed live stores of a
++// 16-lane producer sub-group cover whole 64-byte lines (a model: the gather requests no sub-group size, and the pad
++// stores are not counted), and moe_a_path (P's 64-byte alignment included) / live_parse_flag give the engine's dispatch
++// table. Then bench_apack's host-only gate (tools/benches/apack_gate.hpp): its switches, the reciprocal 01 / 10 pairs,
++// the verdict / exit-code table and the real-route reader against good and broken route folders (written under
++// $TMPDIR or /tmp and removed).
++// Build from inkling2 (and repeat with -DINK_NO_FMA, and with -DTEST_REAL_BFSPLIT -Wno-unknown-pragmas
++// -isystem /opt/intel/oneapi/compiler/2026.1/include for bfsplit.hpp's own split3; all three print the same digests):
++//   g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer
++//     tools/test_apack.cpp -o /tmp/test_apack && /tmp/test_apack
++// TEST_FULL=0 skips the real 3,127-token x 2,304-column shape (about 1.2 GB of host memory under ASan).
++#include "../src/live_plan.hpp"
++#include "benches/apack_gate.hpp"
++#ifdef TEST_REAL_BFSPLIT
++#define SYCL_DISABLE_FSYCL_SYCLHPP_WARNING 1
++#include "../src/bfsplit.hpp"
++#endif
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <functional>
++#include <limits>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++constexpr int TS = 16, KC = 4, SM = 4, NE = 128, KU = 8;
++constexpr size_t GUARD = 64;
++constexpr uint16_t POISON_O = 0xa5a5u, POISON_P = 0x5a5au;
++int fails = 0, cases_run = 0;
++uint64_t words_checked = 0, frags_checked = 0;
++
++#define CHECK(c, ...) do { if (!(c)) { ++fails; if (fails <= 40) { std::printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++    std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
++
++#ifdef TEST_REAL_BFSPLIT
++static void split3(float x, uint16_t &a, uint16_t &b, uint16_t &c) { ink::split3(x, a, b, c); }
++#else
++static uint16_t bf_rn(float f) { // bfsplit.hpp
++    const uint32_t u = std::bit_cast<uint32_t>(f);
++    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++static float bf_f(uint16_t b) { return std::bit_cast<float>((uint32_t)b << 16); }
++static void split3(float x, uint16_t &a, uint16_t &b, uint16_t &c) {
++    a = bf_rn(x);
++    const float r1 = x - bf_f(a);
++    b = bf_rn(r1);
++    c = bf_rn(r1 - bf_f(b));
++}
++#endif
++
++struct Groups {
++    int ne = 0, ntok = 0, xdiv = 0, K = 0, ntiles = 0;
++    std::vector<int32_t> tile_exp, tile_s0, tile_n, slots, sloc, ecount;
++};
++// moe_group: ascending expert, ascending slot; sloc[s] = tile << 4 | row, -1 for an id outside [0, ne)
++static Groups group_reference(const std::vector<int32_t> &ids, int ntok, int ne, int xdiv) {
++    Groups g;
++    g.ne = ne; g.ntok = ntok; g.xdiv = xdiv; g.K = ntok * xdiv;
++    g.ecount.assign(ne, 0); g.sloc.assign(g.K, -1);
++    for (int e = 0; e < ne; ++e) {
++        const int start = (int)g.slots.size();
++        for (int s = 0; s < g.K; ++s) {
++            if (ids[s] != e) continue;
++            const int r = g.ecount[e]++;
++            if (r % TS == 0) { g.tile_exp.push_back(e); g.tile_s0.push_back(start + r); g.tile_n.push_back(0); }
++            const int tile = (int)g.tile_n.size() - 1;
++            g.slots.push_back(s);
++            g.sloc[s] = (tile << 4) | (r & 15);
++            ++g.tile_n.back();
++        }
++    }
++    g.ntiles = (int)g.tile_n.size();
++    return g;
++}
++// super_tiles: up to SM consecutive tiles of one expert
++struct Sup { int t0, n; };
++static std::vector<Sup> super_reference(const Groups &g) {
++    std::vector<Sup> s;
++    int t0 = 0;
++    for (int e = 0; e < g.ne; ++e) {
++        const int nt = (g.ecount[e] + TS - 1) / TS;
++        for (int j = 0; j * SM < nt; ++j) s.push_back({t0 + j * SM, std::min(SM, nt - j * SM)});
++        t0 += nt;
++    }
++    if (t0 != g.ntiles) throw std::runtime_error("super_reference: tile count");
++    return s;
++}
++
++// A buffer with leading and trailing guards; writes are bounds-checked and counted per halfword.
++struct Buf {
++    std::vector<uint16_t> v;
++    std::vector<uint8_t> nw;
++    size_t live = 0;
++    Buf(size_t n, uint16_t poison) : v(n + 2 * GUARD, poison), nw(n, 0), live(n) {}
++    void put(size_t i, uint16_t x) {
++        if (i >= live) { CHECK(false, "store past the buffer: %zu of %zu", i, live); return; }
++        v[GUARD + i] = x;
++        if (nw[i] < 255) ++nw[i];
++    }
++    uint16_t at(size_t i) const { return v[GUARD + i]; }
++};
++
++// Both device producers, work-item by work-item. packed: split_gather8_apack's addresses (o = tile base +
++// apack_index(0, 0, c) + r * 64, parts 1,024 apart), else split_gather8_once's (r * cols + c, parts 16 x cols apart).
++static void produce(const Groups &g, int tiles, int ntok, const float *x, int ldx, int cols, bool packed, Buf &P,
++                    std::vector<uint32_t> *line_hist) {
++    const int nt_cap = std::min(g.ntiles, tiles), c8 = cols / 8;
++    const size_t per = (size_t)TS * cols;
++    if (g.ntiles <= 0) return;
++    // a sub-group = 16 consecutive work-items of one token (the work-group of 256 is 16 sub-groups)
++    for (int t = 0; t < ntok; ++t)
++        for (int s0 = 0; s0 < c8; s0 += 16) {
++            struct LineUse { size_t line; uint64_t mask; }; // the bytes one store instruction writes in a 64-byte line
++            for (int lane = 0; lane < 16; ++lane) {
++                const int i = s0 + lane;
++                if (i >= c8) break;
++                const int c = i * 8;
++                float v[8];
++                for (int j = 0; j < 8; ++j) v[j] = x[(size_t)t * ldx + c + j];
++                uint16_t a[3][8];
++                for (int j = 0; j < 8; ++j) split3(v[j], a[0][j], a[1][j], a[2][j]);
++                const size_t oc = packed ? ink::apack_index(0, 0, c) : (size_t)c;
++                if (packed) {
++                    CHECK(oc % 8 == 0 && (size_t)(c % ink::APACK_W) + 8 <= (size_t)ink::APACK_W, "packed store not one aligned 16-byte vector in a slice row, c %d", c);
++                    for (int p = 0; p < 3; ++p)
++                        for (int r = 0; r < TS; ++r)
++                            for (int j = 0; j < 8; ++j)
++                                CHECK(oc + (size_t)r * ink::APACK_W + (size_t)p * ink::APACK_PS + j == ink::apack_index(p, r, c + j),
++                                      "device address decomposition differs from apack_index at p %d r %d c %d", p, r, c + j);
++                }
++                for (int k = 0; k < g.xdiv; ++k) {
++                    const int loc = g.sloc[(size_t)t * g.xdiv + k];
++                    if (loc < 0) continue;
++                    const int tile = loc >> 4, r = loc & 15;
++                    if (tile >= nt_cap) continue;
++                    const size_t o = (size_t)tile * 3 * per + oc + (size_t)r * (packed ? ink::APACK_W : cols);
++                    for (int p = 0; p < 3; ++p)
++                        for (int j = 0; j < 8; ++j) P.put(o + (size_t)p * (packed ? ink::APACK_PS : per) + j, a[p][j]);
++                }
++                for (size_t tile = (size_t)t; tile < (size_t)nt_cap; tile += (size_t)ntok)
++                    for (int r = g.tile_n[tile]; r < TS; ++r) {
++                        const size_t o = tile * 3 * per + oc + (size_t)r * (packed ? ink::APACK_W : cols);
++                        for (int p = 0; p < 3; ++p)
++                            for (int j = 0; j < 8; ++j) P.put(o + (size_t)p * (packed ? ink::APACK_PS : per) + j, 0);
++                    }
++            }
++            // whole-line check: one store instruction = the sub-group's 16 lanes at one (destination row, part); its
++            // byte ranges, grouped by 64-byte line (P 64-byte aligned), must cover every line they touch completely
++            if (line_hist) {
++                const int nl = std::min(16, c8 - s0);
++                auto store_lines = [&](size_t rowbase, size_t pstride, int p) {
++                    std::vector<LineUse> lines;
++                    for (int lane = 0; lane < nl; ++lane) {
++                        const int c = (s0 + lane) * 8;
++                        const size_t oc = packed ? ink::apack_index(0, 0, c) : (size_t)c;
++                        const size_t b0 = (rowbase + oc + (size_t)p * pstride) * 2;
++                        for (size_t b = b0; b < b0 + 16; ++b) {
++                            const size_t ln = b / 64;
++                            auto it = std::find_if(lines.begin(), lines.end(), [&](const LineUse &u) { return u.line == ln; });
++                            if (it == lines.end()) { lines.push_back({ln, 0}); it = lines.end() - 1; }
++                            it->mask |= 1ull << (b % 64);
++                        }
++                    }
++                    for (const LineUse &u : lines) CHECK(u.mask == ~0ull, "sub-group store leaves line %zu partial", u.line);
++                    (*line_hist)[std::min<size_t>(lines.size(), line_hist->size() - 1)]++;
++                };
++                for (int k = 0; k < g.xdiv; ++k) {
++                    const int loc = g.sloc[(size_t)t * g.xdiv + k];
++                    if (loc < 0 || (loc >> 4) >= nt_cap) continue;
++                    const size_t rowbase = (size_t)(loc >> 4) * 3 * per + (size_t)(loc & 15) * (packed ? ink::APACK_W : cols);
++                    for (int p = 0; p < 3; ++p) store_lines(rowbase, packed ? ink::APACK_PS : per, p);
++                }
++            }
++        }
++}
++
++// IGC's 2D block read for an 8 x 16 bf16 A fragment at halfword offset off (P 64-byte aligned) with stride ld: the
++// halfword offsets of its 128 elements (row i, column j at [i * 16 + j]) and the 2D block restrictions.
++struct Block2D { bool legal; size_t elem[128]; };
++static Block2D block2d(size_t off, size_t ld) {
++    Block2D b{};
++    const size_t addr = off * 2, base = addr & ~(size_t)63, x = (addr >> 1) & 31, width = 2 * ld, pitch = width;
++    // SPV_INTEL_2d_block_io / cl_intel_subgroup_2d_block_io: base 64-byte aligned, width >= 64 bytes and a multiple of
++    // 4, pitch >= width and a multiple of 16, x a multiple of 2 for 2-byte elements; in bounds: x + 16 <= width / 2
++    b.legal = base % 64 == 0 && width >= 64 && width % 4 == 0 && pitch >= width && pitch % 16 == 0 && x % 2 == 0 && x + 16 <= width / 2;
++    for (int i = 0; i < 8; ++i)
++        for (int j = 0; j < 16; ++j) b.elem[i * 16 + j] = (base + (size_t)i * pitch) / 2 + x + (size_t)j;
++    return b;
++}
++
++static uint64_t fnv(uint64_t h, uint16_t w) { for (int s = 0; s < 16; s += 8) { h ^= (w >> s) & 0xffu; h *= 0x100000001b3ull; } return h; }
++
++struct Case { std::string name; int ntok, cols, tiles_cut; std::vector<int32_t> ids; };
++
++static void run_case(const Case &cs, std::mt19937 &rng) {
++    ++cases_run;
++    const int ntok = cs.ntok, cols = cs.cols, K = ntok * KU, steps = cols / 16;
++    const Groups g = group_reference(cs.ids, ntok, NE, KU);
++    const int max_tiles = NE + K / TS; // MoeGroups::max_tiles
++    const int tiles = cs.tiles_cut > 0 ? std::min(cs.tiles_cut, max_tiles) : max_tiles;
++    const int nt_cap = std::min(g.ntiles, tiles);
++    const size_t per = (size_t)TS * cols, tsz = 3 * per;
++    // inputs: Gaussian with 1/64 outliers x 20, signed zeros, subnormals, rounding ties, infinities and NaN
++    std::vector<float> x((size_t)ntok * cols);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    for (size_t i = 0; i < x.size(); ++i) {
++        float v = nd(rng) * ((rng() & 63) == 0 ? 20.0f : 1.0f);
++        switch (i % 509) {
++        case 3: v = -0.0f; break;
++        case 5: v = 0.0f; break;
++        case 11: v = std::ldexp(1.0f, -140); break;
++        case 17: v = -std::ldexp(1.0f, -149); break;
++        case 23: v = std::bit_cast<float>(0x3f808000u); break; // a bf16 tie
++        case 29: v = std::numeric_limits<float>::infinity(); break;
++        case 31: v = -std::numeric_limits<float>::infinity(); break;
++        case 37: v = std::numeric_limits<float>::quiet_NaN(); break;
++        case 41: v = std::numeric_limits<float>::max(); break;
++        default: break;
++        }
++        x[i] = v;
++    }
++    // the whole buffer = the production bound (max_tiles), poisoned; only tiles < nt_cap are written
++    const size_t pn = (size_t)max_tiles * tsz;
++    Buf Po(pn, POISON_O), Pp(pn, POISON_P);
++    std::vector<uint32_t> hist_o(8, 0), hist_p(8, 0);
++    produce(g, tiles, ntok, x.data(), cols, cols, false, Po, &hist_o);
++    produce(g, tiles, ntok, x.data(), cols, cols, true, Pp, &hist_p);
++    // guards and untouched tiles
++    for (size_t i = 0; i < GUARD; ++i) {
++        CHECK(Po.v[i] == POISON_O && Po.v[GUARD + pn + i] == POISON_O, "%s: original guard overwritten", cs.name.c_str());
++        CHECK(Pp.v[i] == POISON_P && Pp.v[GUARD + pn + i] == POISON_P, "%s: packed guard overwritten", cs.name.c_str());
++    }
++    size_t past_bad = 0;
++    for (size_t i = (size_t)nt_cap * tsz; i < pn; ++i) past_bad += Po.nw[i] != 0 || Pp.nw[i] != 0 || Po.at(i) != POISON_O || Pp.at(i) != POISON_P;
++    CHECK(past_bad == 0, "%s: %zu halfwords past the written tiles changed", cs.name.c_str(), past_bad);
++    // the packed tile = the original tile under apack_index, every halfword written exactly once in both
++    std::vector<uint8_t> image(tsz);
++    for (int p = 0; p < 3; ++p)
++        for (int r = 0; r < TS; ++r)
++            for (int c = 0; c < cols; ++c) {
++                const size_t q = ink::apack_index(p, r, c);
++                if (q >= tsz) { CHECK(false, "apack_index out of the tile: %zu", q); continue; }
++                ++image[q];
++            }
++    CHECK(std::all_of(image.begin(), image.end(), [](uint8_t n) { return n == 1; }), "%s: apack_index is not a bijection of the tile", cs.name.c_str());
++    uint64_t dig = 0xcbf29ce484222325ull;
++    size_t bad_perm = 0, bad_once = 0, bad_val = 0, bad_pad = 0;
++    for (int u = 0; u < nt_cap; ++u)
++        for (int p = 0; p < 3; ++p)
++            for (int r = 0; r < TS; ++r) {
++                const bool live = r < g.tile_n[u];
++                const int s = live ? g.slots[g.tile_s0[u] + r] : -1;
++                for (int c = 0; c < cols; ++c) {
++                    const size_t io = (size_t)u * tsz + (size_t)p * per + (size_t)r * cols + c;
++                    const size_t ip = (size_t)u * tsz + ink::apack_index(p, r, c);
++                    bad_perm += Po.at(io) != Pp.at(ip);
++                    bad_once += Po.nw[io] != 1 || Pp.nw[ip] != 1;
++                    if (live) {
++                        uint16_t a[3];
++                        split3(x[(size_t)(s / KU) * cols + c], a[0], a[1], a[2]);
++                        bad_val += Pp.at(ip) != a[p];
++                    } else bad_pad += Pp.at(ip) != 0;
++                    ++words_checked;
++                }
++            }
++    for (size_t i = 0; i < (size_t)nt_cap * tsz; ++i) dig = fnv(dig, Pp.at(i));
++    CHECK(bad_perm == 0, "%s: %zu packed halfwords differ from the original layout's", cs.name.c_str(), bad_perm);
++    CHECK(bad_once == 0, "%s: %zu halfwords not written exactly once", cs.name.c_str(), bad_once);
++    CHECK(bad_val == 0, "%s: %zu live halfwords are not split3 of their token", cs.name.c_str(), bad_val);
++    CHECK(bad_pad == 0, "%s: %zu pad halfwords not zero", cs.name.c_str(), bad_pad);
++    // XProd2's A fragments: MODE 0 (Pt + m * 8 * cols + k * 16, parts per apart, stride cols) against MODE 3
++    // (Pt + (c * (KC / 4) + kk / 4) * 3,072 + m * 512 + (kk % 4) * 16, parts 1,024 apart, stride 64), every super-tile
++    // member that loads (mt < n; an inactive final member loads nothing), both row tiles, every step and part
++    const std::vector<Sup> sup = super_reference(g);
++    size_t bad_frag = 0, illegal = 0, outside = 0, inactive = 0;
++    std::vector<uint8_t> cover(tsz);
++    for (const Sup &w : sup)
++        for (int mt = 0; mt < SM; ++mt) {
++            if (mt >= w.n) { ++inactive; continue; }
++            const int t = w.t0 + mt;
++            if (t >= nt_cap) continue; // tiles_cut cases: the product is not run on capped tiles
++            const size_t Pt = (size_t)t * tsz;
++            std::fill(cover.begin(), cover.end(), 0);
++            for (int m = 0; m < 2; ++m)
++                for (int k = 0; k < steps; ++k) {
++                    const int c = k / KC, kk = k % KC;
++                    constexpr int SPS = ink::APACK_W / 16;
++                    for (int p = 0; p < 3; ++p) {
++                        const Block2D bo = block2d(Pt + (size_t)(m * 8) * cols + (size_t)k * 16 + (size_t)p * per, (size_t)cols);
++                        const Block2D bp = block2d(Pt + ((size_t)c * (KC / SPS) + kk / SPS) * ink::APACK_SS + (size_t)(m * 8) * ink::APACK_W +
++                                                       (size_t)(kk % SPS) * 16 + (size_t)p * ink::APACK_PS, ink::APACK_W);
++                        illegal += !bo.legal + !bp.legal;
++                        for (int e = 0; e < 128; ++e) {
++                            if (bo.elem[e] < Pt || bo.elem[e] >= Pt + tsz || bp.elem[e] < Pt || bp.elem[e] >= Pt + tsz) { ++outside; continue; }
++                            bad_frag += Po.at(bo.elem[e]) != Pp.at(bp.elem[e]);
++                            ++cover[bp.elem[e] - Pt];
++                        }
++                        ++frags_checked;
++                    }
++                }
++            const size_t uncovered = (size_t)std::count_if(cover.begin(), cover.end(), [](uint8_t n) { return n != 1; });
++            CHECK(uncovered == 0, "%s: tile %d: %zu packed halfwords not read exactly once by its A fragments", cs.name.c_str(), t, uncovered);
++        }
++    CHECK(bad_frag == 0, "%s: %zu A-fragment halfwords differ between MODE 0 and MODE 3", cs.name.c_str(), bad_frag);
++    CHECK(illegal == 0, "%s: %zu A loads break the 2D block restrictions", cs.name.c_str(), illegal);
++    CHECK(outside == 0, "%s: %zu A-fragment reads leave their tile", cs.name.c_str(), outside);
++    auto sum = [](const std::vector<uint32_t> &h) { return std::accumulate(h.begin(), h.end(), 0u); };
++    std::printf("%-22s ntok %4d cols %4d tiles %4d/%4d super %4zu (inactive members %3zu) 16-lane stores on 4 whole lines:"
++                " orig %u/%u packed %u/%u  digest %016llx\n", cs.name.c_str(), ntok, cols, nt_cap, g.ntiles, sup.size(), inactive,
++                hist_o[4], sum(hist_o), hist_p[4], sum(hist_p), (unsigned long long)dig);
++}
++
++std::vector<int32_t> make_ids(int ntok, const std::string &dist, std::mt19937 &rng) {
++    std::vector<int32_t> ids((size_t)ntok * KU);
++    std::vector<int> pool(NE);
++    std::iota(pool.begin(), pool.end(), 0);
++    if (dist == "identical") {
++        std::shuffle(pool.begin(), pool.end(), rng);
++        for (int t = 0; t < ntok; ++t) std::copy_n(pool.begin(), KU, ids.begin() + (size_t)t * KU);
++        return ids;
++    }
++    std::vector<double> w(NE);
++    for (int e = 0; e < NE; ++e) w[e] = 1.0 / (5.0 + (e * 53) % NE);
++    std::discrete_distribution<int> pick(w.begin(), w.end());
++    for (int t = 0; t < ntok; ++t) {
++        std::vector<char> used(NE, 0);
++        for (int k = 0; k < KU; ++k) {
++            int e = 0;
++            if (dist == "dispersed") e = (t * 13 + k * (NE / KU)) % NE;
++            else if (dist == "random") { const int j = k + (int)(rng() % (NE - k)); std::swap(pool[k], pool[j]); e = pool[k]; }
++            else if (dist == "partial") e = (t % 9 == 0 ? 3 * k + 1 : (t * 7 + k * 17) % NE); // tile_n 1..16 mixes
++            else { do e = pick(rng); while (used[e]); } // skewed
++            used[e] = 1;
++            ids[(size_t)t * KU + k] = e;
++        }
++    }
++    return ids;
++}
++
++// ---- bench_apack's host-only gate (tools/benches/apack_gate.hpp)
++namespace ag = apack_gate;
++template <class F> static bool throws_input(F &&f) {
++    try { f(); } catch (const ag::InputError &) { return true; }
++    return false;
++}
++static void write_bytes(const std::string &path, const void *p, size_t n) {
++    std::FILE *f = std::fopen(path.c_str(), "wb");
++    if (!f) throw std::runtime_error("test: cannot write " + path);
++    if (n && std::fwrite(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("test: short write " + path); }
++    std::fclose(f);
++}
++static void write_text(const std::string &path, const std::string &s) { write_bytes(path, s.data(), s.size()); }
++// a sealed route folder as scripts/capture-routes.sh (f32) or tools/routes.py from-argsort (i32) leaves it
++static void make_routes(const std::string &dir, bool f32, const std::vector<std::vector<int32_t>> &ids, unsigned long long model_bytes) {
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir);
++    std::string index;
++    for (int il = 0; il < ag::NAPP; ++il) {
++        const std::string name = (f32 ? "ffn_moe_topk-" : "eids-") + std::to_string(il);
++        if (f32) {
++            std::vector<float> v(ids[il].begin(), ids[il].end());
++            write_bytes(dir + "/" + name + ".f32", v.data(), v.size() * 4);
++        } else
++            write_bytes(dir + "/" + name + ".i32", ids[il].data(), ids[il].size() * 4);
++        index += name + "\ti32\t8\t3127\t1\t1\n";
++    }
++    for (int il = ag::NAPP; il < 48 && f32; ++il) index += "ffn_moe_topk-" + std::to_string(il) + "\ti32\t8\t3127\t1\t1\n"; // (the engine dumps 48)
++    write_text(dir + "/index.tsv", index);
++    write_text(dir + "/provenance.tsv", "model_bytes\t" + std::to_string(model_bytes) + "\ntokens\t3127\ntokens_sha256\t" + ag::PROMPT_SHA256 +
++                                            "\nsource\ttest\n");
++}
++static void test_gate() {
++    // switches
++    CHECK(ag::bench_iters(nullptr) == 2 && ag::bench_iters("2") == 2 && ag::bench_iters("4") == 4 && ag::bench_iters("50") == 50, "BENCH_ITERS even values");
++    for (const char *bad : {"1", "3", "49", "0", "-2", "52", "", "2x", " 2", "1e1", "99999999999999999999"})
++        CHECK(throws_input([&] { (void)ag::bench_iters(bad); }), "BENCH_ITERS='%s' accepted", bad);
++    CHECK(ag::env_int("BENCH_EXACT", nullptr, 1, 0, 2) == 1 && ag::env_int("BENCH_EXACT", "0", 1, 0, 2) == 0, "BENCH_EXACT");
++    CHECK(throws_input([] { (void)ag::env_int("BENCH_EXACT", "3", 1, 0, 2); }) && throws_input([] { (void)ag::env_int("BENCH_SPEED", "yes", 1, 0, 1); }),
++          "BENCH_EXACT / BENCH_SPEED out of range accepted");
++    // order balance: every application, every even pass count, has as many 01 as 10 measurements, and the passes
++    // 2q + 1, 2q + 2 of every pair reverse its order
++    for (int iters = 2; iters <= 8; iters += 2)
++        for (int a = 0; a < ag::NAPP; ++a) {
++            int first0 = 0;
++            for (int pass = 1; pass <= iters; ++pass) first0 += ag::first_arm(pass, a) == 0;
++            CHECK(2 * first0 == iters, "iters %d app %d: %d of %d passes start with arm 0", iters, a, first0, iters);
++            for (int pass = 1; pass <= iters; pass += 2) CHECK(ag::first_arm(pass, a) != ag::first_arm(pass + 1, a), "pair %d app %d", pass, a);
++        }
++    // reciprocal pairs: a fixed order bias b (the first arm of a chain d slower) cancels in each pair
++    {
++        const double bias = 37.0, gain = 160.0;
++        std::vector<std::vector<double>> g(4, std::vector<double>(ag::NAPP));
++        for (int m = 0; m < 4; ++m)
++            for (int a = 0; a < ag::NAPP; ++a) g[m][a] = gain + (ag::first_arm(m + 1, a) == 0 ? bias : -bias); // arm 0 first: its wall +bias
++        const std::vector<double> pr = ag::reciprocal_pairs(g);
++        CHECK(pr.size() == (size_t)2 * ag::NAPP, "reciprocal pair count %zu", pr.size());
++        CHECK(std::all_of(pr.begin(), pr.end(), [&](double v) { return v == gain; }), "order bias does not cancel in the pairs");
++        const ag::Stats s = ag::stats(pr);
++        CHECK(s.mean == gain && s.median == gain && s.n == pr.size(), "pair stats");
++        bool threw = false;
++        try { (void)ag::reciprocal_pairs(std::vector<std::vector<double>>(3, std::vector<double>(ag::NAPP))); } catch (const std::logic_error &) { threw = true; }
++        CHECK(threw, "an odd pass count gave pairs");
++        CHECK(ag::median({3, 1, 2}) == 2 && ag::median({4, 1, 3, 2}) == 2.5 && ag::median({}) == 0, "median");
++    }
++    // the verdict table
++    size_t n_verdict = 0;
++    {
++        ag::Evidence full;
++        full.have_routes = true; full.exact = 1; full.speed = true; full.profiled = false; full.apps_checked = 59; full.real_checked = 44;
++        full.speed_ran = true; full.mean_us = 160; full.median_us = 155;
++        struct V { const char *what; ag::Evidence e; int code; const char *needle; };
++        auto with = [&](auto f) { ag::Evidence e = full; f(e); return e; };
++        const V vt[] = {
++            {"pass", full, ag::PASS, "TIER1 PASS"},
++            {"mean short", with([](ag::Evidence &e) { e.mean_us = 149.99; }), ag::KILL, "TIER1 KILL"},
++            {"median short", with([](ag::Evidence &e) { e.median_us = 120; }), ag::KILL, "TIER1 KILL"},
++            {"both at the bar", with([](ag::Evidence &e) { e.mean_us = e.median_us = 150; }), ag::PASS, "TIER1 PASS"},
++            {"negative", with([](ag::Evidence &e) { e.mean_us = e.median_us = -20; }), ag::KILL, "TIER1 KILL"},
++            {"no routes", with([](ag::Evidence &e) { e.have_routes = false; e.real_checked = 0; e.speed_ran = false; }), ag::NO_ROUTES, "no real routes"},
++            {"no routes, exactness only", with([](ag::Evidence &e) { e.have_routes = false; e.real_checked = 0; e.speed = false; e.speed_ran = false; }),
++             ag::NO_ROUTES, "no real routes"},
++            {"no routes, exact 0", with([](ag::Evidence &e) { e.have_routes = false; e.exact = 0; e.apps_checked = e.real_checked = 0; }), ag::NO_ROUTES,
++             "no real routes"},
++            {"exact 0", with([](ag::Evidence &e) { e.exact = 0; e.apps_checked = e.real_checked = 0; }), ag::INCOMPLETE, "exactness skipped"},
++            {"exact 0, fast", with([](ag::Evidence &e) { e.exact = 0; e.apps_checked = e.real_checked = 0; e.mean_us = e.median_us = 900; }),
++             ag::INCOMPLETE, "exactness skipped"},
++            {"exact 0, exactness only", with([](ag::Evidence &e) { e.exact = 0; e.apps_checked = e.real_checked = 0; e.speed = false; e.speed_ran = false; }),
++             ag::INCOMPLETE, "exactness skipped"},
++            {"43 real checked", with([](ag::Evidence &e) { e.real_checked = 43; }), ag::INCOMPLETE, "43 of the 44"},
++            {"exactness only", with([](ag::Evidence &e) { e.speed = false; e.speed_ran = false; }), ag::PASS, "EXACTNESS-ONLY"},
++            {"exactness only, profiled", with([](ag::Evidence &e) { e.speed = false; e.speed_ran = false; e.profiled = true; }), ag::PASS, "EXACTNESS-ONLY"},
++            {"profiled", with([](ag::Evidence &e) { e.profiled = true; }), ag::INCOMPLETE, "profiled"},
++            {"profiled, slow", with([](ag::Evidence &e) { e.profiled = true; e.mean_us = e.median_us = 0; }), ag::INCOMPLETE, "profiled"},
++            {"timing missing", with([](ag::Evidence &e) { e.speed_ran = false; }), ag::INCOMPLETE, "did not run"},
++        };
++        n_verdict = std::size(vt);
++        for (const V &v : vt) {
++            const ag::Outcome o = ag::decide(v.e);
++            CHECK(o.code == v.code && o.verdict.find(v.needle) != std::string::npos, "verdict '%s': %d '%s'", v.what, o.code, o.verdict.c_str());
++            if (v.e.exact == 0)
++                CHECK(o.exactness == "EXACTNESS: SKIPPED (BENCH_EXACT=0)" && o.code != ag::PASS, "verdict '%s': exactness line '%s'", v.what, o.exactness.c_str());
++            else
++                CHECK(o.exactness.rfind("EXACTNESS: PASS (", 0) == 0 && o.exactness.find(std::to_string(v.e.apps_checked) + " apps checked") != std::string::npos,
++                      "verdict '%s': exactness line '%s'", v.what, o.exactness.c_str());
++            CHECK(o.code != ag::PASS || (v.e.have_routes && v.e.exact != 0 && v.e.real_checked == ag::NAPP && (!v.e.speed || !v.e.profiled)),
++                  "verdict '%s': PASS without the evidence", v.what);
++        }
++        CHECK(ag::PASS == 0 && ag::FAIL == 1 && ag::INPUT == 2 && ag::KILL == 3 && ag::NO_ROUTES == 4 && ag::INCOMPLETE == 5, "exit codes");
++    }
++    // the route reader
++    const char *td = std::getenv("TMPDIR");
++    std::string tmpl = std::string(td && td[0] ? td : "/tmp") + "/test_apack_routes.XXXXXX";
++    std::vector<char> tb(tmpl.begin(), tmpl.end());
++    tb.push_back('\0');
++    if (!mkdtemp(tb.data())) { CHECK(false, "mkdtemp %s", tmpl.c_str()); return; }
++    const std::string root = tb.data(), dir = root + "/r";
++    const unsigned long long MB = 15733755232ull;
++    std::mt19937 rng(77);
++    std::vector<std::vector<int32_t>> ids;
++    for (int il = 0; il < ag::NAPP; ++il) ids.push_back(make_ids(ag::NTOK, il % 2 ? "skewed" : "random", rng));
++    for (bool f32 : {true, false}) {
++        make_routes(dir, f32, ids, MB);
++        try {
++            const ag::Routes r = ag::read_routes(dir, MB);
++            CHECK(r.format == (f32 ? "f32" : "i32") && r.ids == ids && r.source == "test" && r.prompt_sha == ag::PROMPT_SHA256, "routes %s: read back", f32 ? "f32" : "i32");
++        } catch (const std::exception &e) { CHECK(false, "routes %s: %s", f32 ? "f32" : "i32", e.what()); }
++    }
++    struct Broken { const char *what; bool f32; std::function<void()> brk; };
++    auto put_f32 = [&](int il, size_t i, float v) {
++        std::vector<float> w(ids[il].begin(), ids[il].end());
++        w[i] = v;
++        write_bytes(dir + "/ffn_moe_topk-" + std::to_string(il) + ".f32", w.data(), w.size() * 4);
++    };
++    auto put_i32 = [&](int il, size_t i, int32_t v) {
++        std::vector<int32_t> w = ids[il];
++        w[i] = v;
++        write_bytes(dir + "/eids-" + std::to_string(il) + ".i32", w.data(), w.size() * 4);
++    };
++    const std::string prov_ok = std::string("model_bytes\t") + std::to_string(MB) + "\ntokens\t3127\ntokens_sha256\t" + ag::PROMPT_SHA256 + "\n";
++    const Broken bt[] = {
++        {"no provenance", true, [&] { std::filesystem::remove(dir + "/provenance.tsv"); }},
++        {"another model", true, [&] { write_text(dir + "/provenance.tsv", "model_bytes\t15733755233\ntokens\t3127\ntokens_sha256\t" + std::string(ag::PROMPT_SHA256) + "\n"); }},
++        {"another length", true, [&] { write_text(dir + "/provenance.tsv", "model_bytes\t" + std::to_string(MB) + "\ntokens\t3126\ntokens_sha256\t" + std::string(ag::PROMPT_SHA256) + "\n"); }},
++        {"another prompt", false, [&] { write_text(dir + "/provenance.tsv", "model_bytes\t" + std::to_string(MB) + "\ntokens\t3127\ntokens_sha256\t" + std::string(64, '0') + "\n"); }},
++        {"no sha line", true, [&] { write_text(dir + "/provenance.tsv", "model_bytes\t" + std::to_string(MB) + "\ntokens\t3127\n"); }},
++        {"key twice", true, [&] { write_text(dir + "/provenance.tsv", prov_ok + "tokens\t3127\n"); }},
++        {"malformed provenance", true, [&] { write_text(dir + "/provenance.tsv", prov_ok + "garbage\n"); }},
++        {"app 17 missing", true, [&] { std::filesystem::remove(dir + "/ffn_moe_topk-17.f32"); }},
++        {"app 43 missing", false, [&] { std::filesystem::remove(dir + "/eids-43.i32"); }},
++        {"both formats", true, [&] { write_bytes(dir + "/eids-5.i32", ids[5].data(), ids[5].size() * 4); }},
++        {"mixed formats", true, [&] { std::filesystem::remove(dir + "/ffn_moe_topk-9.f32"); write_bytes(dir + "/eids-9.i32", ids[9].data(), ids[9].size() * 4); }},
++        {"short file", true, [&] { write_bytes(dir + "/ffn_moe_topk-3.f32", ids[3].data(), ids[3].size() * 4 - 4); }},
++        {"long file", false, [&] { std::vector<int32_t> w = ids[3]; w.push_back(0); write_bytes(dir + "/eids-3.i32", w.data(), w.size() * 4); }},
++        {"no index", true, [&] { std::filesystem::remove(dir + "/index.tsv"); }},
++        {"index shape", true, [&] {
++             std::string ix;
++             for (int il = 0; il < ag::NAPP; ++il) ix += "ffn_moe_topk-" + std::to_string(il) + (il == 30 ? "\ti32\t8\t3000\t1\t1\n" : "\ti32\t8\t3127\t1\t1\n");
++             write_text(dir + "/index.tsv", ix); }},
++        {"index line missing", false, [&] {
++             std::string ix;
++             for (int il = 0; il < ag::NAPP; ++il) if (il != 12) ix += "eids-" + std::to_string(il) + "\ti32\t8\t3127\t1\t1\n";
++             write_text(dir + "/index.tsv", ix); }},
++        {"index name twice (a split prompt)", true, [&] {
++             std::string ix;
++             for (int il = 0; il < ag::NAPP; ++il) ix += "ffn_moe_topk-" + std::to_string(il) + "\ti32\t8\t3127\t1\t1\n";
++             write_text(dir + "/index.tsv", ix + "ffn_moe_topk-0\ti32\t8\t3127\t1\t1\n"); }},
++        {"index f32 type", true, [&] {
++             std::string ix;
++             for (int il = 0; il < ag::NAPP; ++il) ix += "ffn_moe_topk-" + std::to_string(il) + "\tf32\t8\t3127\t1\t1\n";
++             write_text(dir + "/index.tsv", ix); }},
++        {"fractional id", true, [&] { put_f32(7, 100, 3.5f); }},
++        {"NaN id", true, [&] { put_f32(7, 5, std::numeric_limits<float>::quiet_NaN()); }},
++        {"id 128 (f32)", true, [&] { put_f32(20, 8 * 3126 + 7, 128.0f); }},
++        {"negative id (f32)", true, [&] { put_f32(0, 0, -1.0f); }},
++        {"id 128 (i32)", false, [&] { put_i32(20, 11, 128); }},
++        {"negative id (i32)", false, [&] { put_i32(40, 8 * 1000, -1); }},
++        {"repeated expert (f32)", true, [&] { put_f32(2, 8 * 50 + 3, (float)ids[2][8 * 50 + 1]); }},
++        {"repeated expert (i32)", false, [&] { put_i32(2, 8 * 3126 + 7, ids[2][8 * 3126]); }},
++    };
++    for (const Broken &b : bt) {
++        make_routes(dir, b.f32, ids, MB);
++        b.brk();
++        CHECK(throws_input([&] { (void)ag::read_routes(dir, MB); }), "routes '%s' accepted", b.what);
++    }
++    make_routes(dir, true, ids, MB);
++    CHECK(throws_input([&] { (void)ag::read_routes(dir, MB + 1); }), "routes of another model size accepted");
++    CHECK(throws_input([&] { (void)ag::read_routes(root + "/missing", MB); }), "a missing folder accepted");
++    // the BENCH_IDS diagnostic's own checks
++    CHECK(throws_input([&] { std::vector<int32_t> w = ids[0]; w.pop_back(); (void)ag::check_ids(w, "diag"); }), "short BENCH_IDS accepted");
++    CHECK(!throws_input([&] { (void)ag::check_ids(ids[0], "diag"); }), "a good BENCH_IDS matrix refused");
++    std::filesystem::remove_all(root);
++    std::printf("test_apack: gate: switches, %d-app order balance, reciprocal pairs, %zu verdict rows, 2 good + %zu broken route folders checked\n",
++                ag::NAPP, n_verdict, std::size(bt));
++}
++} // namespace
++
++int main() {
++#ifdef INK_NO_FMA
++    const char *mode = "INK_NO_FMA";
++#else
++    const char *mode = "default";
++#endif
++#ifdef TEST_REAL_BFSPLIT
++    const char *sp = "bfsplit.hpp split3";
++#else
++    const char *sp = "mirrored split3";
++#endif
++    std::printf("test_apack (%s, %s)\n", mode, sp);
++    // 1. the layout constants and the 2D block rule
++    CHECK(ink::APACK_W == 64 && ink::APACK_PS == 1024 && ink::APACK_SS == 3072, "layout constants");
++    CHECK(block2d(0, 64).legal && block2d(16, 64).legal && block2d(32, 64).legal && block2d(48, 64).legal, "ld 64 fragments legal");
++    CHECK(block2d(0, 2304).legal && block2d(2288, 2304).legal, "ld 2304 (today) legal");
++    CHECK(!block2d(0, 16).legal, "ld 16 (32-byte rows) must fail the 64-byte width minimum");
++    CHECK(block2d(0, 32).legal && block2d(16, 32).legal, "ld 32 is the smallest legal stride");
++    // 2. dispatch: split-once >= 64 tokens, packing on top of it, whole slices and a 64-byte aligned P only (checked
++    // before anything is enqueued: an off-alignment P keeps split_gather8_once + MODE 0); a short pass (< 64 rows, e.g.
++    // 9-63-token prompts and chunk tails) keeps split_gather8 + MODE 0. (App 47 is physical layer 23, an XQ layer: its
++    // 7-14-row suffix takes the engine's untouched XQ branch, which never calls moe_a_path; nt 7..14 below only pins
++    // the threshold.)
++    struct D { bool once, pack; int nt, cols; std::uintptr_t p; int want; };
++    constexpr std::uintptr_t A64 = 0x7f0000010000u, A32 = A64 + 32, A16 = A64 + 16, A2 = A64 + 2;
++    const D dt[] = {{true, true, 3127, 2304, A64, 2}, {true, true, 64, 2304, A64, 2}, {true, true, 63, 2304, A64, 0},
++                    {true, true, 7, 2304, A64, 0}, {true, true, 14, 2304, A64, 0}, {true, false, 3127, 2304, A64, 1},
++                    {false, true, 3127, 2304, A64, 0}, {false, false, 64, 2304, A64, 0}, {true, true, 3127, 2304 + 32, A64, 1},
++                    {true, true, 3127, 1152, A64, 2}, {true, true, 3127, 0, A64, 1}, {true, true, 9, 64, A64, 0},
++                    {true, true, 3127, 2304, A32, 1}, {true, true, 3127, 2304, A16, 1}, {true, true, 64, 2304, A2, 1},
++                    {true, true, 3127, 2304, A64 + 64, 2}, {true, true, 3127, 2304, A64 + 128, 2}, {true, false, 3127, 2304, A32, 1},
++                    {false, true, 3127, 2304, A32, 0}, {true, true, 63, 2304, A32, 0}};
++    for (const D &d : dt)
++        CHECK(ink::moe_a_path(d.once, d.pack, d.nt, d.cols, d.p) == d.want, "moe_a_path(%d, %d, %d, %d, P %% 64 = %d) != %d", d.once, d.pack,
++              d.nt, d.cols, (int)(d.p % 64), d.want);
++    for (int nt = 7; nt <= 14; ++nt) CHECK(ink::moe_a_path(true, true, nt, 2304, A64) == 0, "short pass nt %d", nt);
++    for (std::uintptr_t off = 0; off < 64; ++off) CHECK(ink::apack_aligned(A64 + off) == (off == 0), "apack_aligned at +%d", (int)off);
++    CHECK(ink::live_parse_flag("INK_MOE_A_PACK", nullptr, true) && !ink::live_parse_flag("INK_MOE_A_PACK", "0", true) &&
++          ink::live_parse_flag("INK_MOE_A_PACK", "1", false), "INK_MOE_A_PACK 0/1/unset");
++    for (const char *bad : {"", "2", "true", "01", " 1"}) {
++        bool threw = false;
++        try { (void)ink::live_parse_flag("INK_MOE_A_PACK", bad, true); } catch (const std::runtime_error &) { threw = true; }
++        CHECK(threw, "INK_MOE_A_PACK='%s' accepted", bad);
++    }
++    // 3. bench_apack's gate (apack_gate.hpp)
++    test_gate();
++    // 4. routes x shapes
++    std::vector<Case> cases;
++    std::mt19937 rng(1234);
++    const bool full = !std::getenv("TEST_FULL") || std::strcmp(std::getenv("TEST_FULL"), "0") != 0;
++    for (const char *dist : {"random", "identical", "skewed", "dispersed", "partial"})
++        for (int ntok : {1, 7, 13, 64, 65, 300}) cases.push_back({std::string(dist) + "-" + std::to_string(ntok), ntok, 2304, 0, make_ids(ntok, dist, rng)});
++    for (const char *dist : {"random", "identical", "skewed", "dispersed", "partial"})
++        cases.push_back({std::string(dist) + "-3127-c192", 3127, 192, 0, make_ids(3127, dist, rng)});
++    for (int cols : {64, 128, 1152})
++        cases.push_back({"random-200-c" + std::to_string(cols), 200, cols, 0, make_ids(200, "random", rng)});
++    { // ids outside [0, ne): moe_group gives them sloc -1, both producers skip them (and so their slots' rows)
++        std::vector<int32_t> ids = make_ids(130, "random", rng);
++        for (size_t i = 0; i < ids.size(); i += 37) ids[i] = (i / 37) % 2 ? NE : -1;
++        cases.push_back({"invalid-ids-130", 130, 2304, 0, ids});
++    }
++    cases.push_back({"capped-tiles-300", 300, 2304, 40, make_ids(300, "skewed", rng)}); // tiles < ntiles: the cap path
++    if (full) cases.push_back({"random-3127-c2304", 3127, 2304, 0, make_ids(3127, "random", rng)});
++    for (const Case &cs : cases) run_case(cs, rng);
++    std::printf("test_apack: %d cases, %llu halfwords, %llu A fragments checked: %s (%d failures)\n", cases_run,
++                (unsigned long long)words_checked, (unsigned long long)frags_checked, fails ? "FAIL" : "PASS", fails);
++    return fails ? 1 : 0;
++}
