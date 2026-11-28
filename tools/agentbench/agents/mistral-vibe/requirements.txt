@@ -15,6 +15,7 @@ anyio==4.15.1 \
     --hash=sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94
     # via
     #   httpx
+    #   httpx2
     #   mcp
     #   mistral-vibe
     #   sse-starlette
@@ -37,9 +38,9 @@ cachetools==7.0.6 \
     --hash=sha256:4e94956cfdd3086f12042cdd29318f5ced3893014f7d0d059bf3ead3f85b7f8b \
     --hash=sha256:e5d524d36d65703a87243a26ff08ad84f73352adbeafb1cde81e207b456aaf24
     # via mistral-vibe
-certifi==2026.7.22 \
-    --hash=sha256:62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775 \
-    --hash=sha256:741e2c3b351ddf169a738da9f2c048608ff7f2c5cc02f1ebc6b118bb090d5d55
+certifi==2026.10.19 \
+    --hash=sha256:035c1e85572b141bf1c3a3eff0e33a8eb74917522f2559075ff8d2fea780a1ae \
+    --hash=sha256:42d35340cc5b9ba78e818ddbff0c5b1c2b779de448a340fd1b989f5fa8670e1b
     # via
     #   httpcore
     #   httpx
@@ -342,17 +343,17 @@ gitdb==4.0.12 \
     # via
     #   gitpython
     #   mistral-vibe
-gitpython==3.1.62 \
-    --hash=sha256:1791de66309bc0c7cfca40bf8d2e3de7ca091cbf94e6051be1ad0722c61062af \
-    --hash=sha256:7002251225e10e29d2e1f49e6532613fe5d5d9f0b6f1f02997a52b38fe56899e
+gitpython==3.2.1 \
+    --hash=sha256:0f1229ec5c057bdabdeeda8bda4f17bda679ab33dbccc00f24e6a480553c8613 \
+    --hash=sha256:d66b0832aa8755c1a84892937282df0befb16c97e5a64aeebd68be9c5e323f53
     # via mistral-vibe
 giturlparse==0.15.0 \
     --hash=sha256:76d2e6983b037356ab99b30683e533ac3db96409b68e2163a20fc3aff6446f10 \
     --hash=sha256:9af3f1fd5c4a0cac94ddb283593635005646393ee0debbe330d1bdff8866bf2c
     # via mistral-vibe
-google-auth==2.49.2 \
-    --hash=sha256:c1ae38500e73065dcae57355adb6278cf8b5c8e391994ae9cbadbcb9631ab409 \
-    --hash=sha256:c2720924dfc82dedb962c9f52cabb2ab16714fd0a6a707e40561d217574ed6d5
+google-auth==2.62.0 \
+    --hash=sha256:0bef0ce54bdf9ce226c5d66e4264413bd918141c31bbe49fb52eac882f513d69 \
+    --hash=sha256:4ff4319aeb4ad128409759d397a9fcafad126d0031d241cc0dd6b9a00b43e3f3
     # via mistral-vibe
 googleapis-common-protos==1.74.0 \
     --hash=sha256:57971e4eeeba6aad1163c1f0fc88543f965bb49129b8bb55b2b7b26ecab084f1 \
@@ -365,6 +366,7 @@ h11==0.16.0 \
     --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
     # via
     #   httpcore
+    #   httpcore2
     #   mistral-vibe
     #   uvicorn
 httpcore==1.0.9 \
@@ -373,19 +375,30 @@ httpcore==1.0.9 \
     # via
     #   httpx
     #   mistral-vibe
+httpcore2==2.16.0 \
+    --hash=sha256:5c4358319f2602d984ad93182c9fee5160f22e9da7babdda870a5e7c4e2dc34f \
+    --hash=sha256:c72cd0413563b17e1cd8354677dff887466f8ec2551679759e93126534428643
+    # via
+    #   httpx2
+    #   mistral-vibe
 httpx==0.28.1 \
     --hash=sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc \
     --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
     # via
     #   mcp
     #   mistral-vibe
-    #   mistralai
 httpx-sse==0.4.3 \
     --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc \
     --hash=sha256:9b1ed0127459a66014aec3c56bebd93da3c1bc8bb6618c8082039a44889a755d
     # via
     #   mcp
     #   mistral-vibe
+httpx2==2.16.0 \
+    --hash=sha256:0d54c98128e8f2ff7fbbde0fca8c359e5f032edeaaaac443cdb7f31f685bcd7f \
+    --hash=sha256:fd2c5d7909e8d86fe92d53020c310ca0e4e431b838c207c5754b9bbf0308d49a
+    # via
+    #   mistral-vibe
+    #   mistralai
 humanize==4.16.0 \
     --hash=sha256:353eb2f34c09d098b2880eee8bef21832eae6d174f48c5762fff7e5fcb74d01d \
     --hash=sha256:7dc2244a2f84a4bfb1d36c37bac80cd78e35cdc5c119206d87b018e1445f3a3f
@@ -396,14 +409,9 @@ idna==3.18 \
     # via
     #   anyio
     #   httpx
+    #   httpx2
     #   mistral-vibe
     #   requests
-importlib-metadata==8.7.1 \
-    --hash=sha256:49fef1ae6440c182052f407c8d34a68f72efc36db9ca90dc0113398f2fdde8bb \
-    --hash=sha256:5a1f80bf1daa489495071efbb095d75a634cf28a8bc299581244063b53176151
-    # via
-    #   mistral-vibe
-    #   opentelemetry-api
 jaraco-classes==3.4.0 \
     --hash=sha256:47a024b51d0239c0dd8c8540c6c7f484be3b8fcf0b2d85c13825780d3b3f3acd \
     --hash=sha256:f662826b6bed8cace05e7ff873ce0f9283b5c924470fe664fff1c2f00f581790
@@ -479,9 +487,9 @@ markdownify==1.2.3 \
     --hash=sha256:1a176f05522c8a2cb1dd3ab9d307dcdadbed5c26ae717855bfc42b3b6d38d937 \
     --hash=sha256:a189a0bedfd14009030fde5f85bb6f77c56897cb839b5c25315dd7d4e3e290ba
     # via mistral-vibe
-mcp==1.28.1 \
-    --hash=sha256:2726bca5e7193f61c5dde8b12500a6de2d9acf6d1a1c0be9e8c2e706437991df \
-    --hash=sha256:d51e36a5f5644faea4f85ea649bfffa6bc6c26770d42798ad6a3de3d2ba69683
+mcp==1.30.0 \
+    --hash=sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4 \
+    --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0
     # via mistral-vibe
 mdit-py-plugins==0.5.0 \
     --hash=sha256:07a08422fc1936a5d26d146759e9155ea466e842f5ab2f7d2266dd084c8dab1f \
@@ -528,17 +536,17 @@ miniaudio==1.71 \
     --hash=sha256:f7042af3a4db5b90e5efaea257b6dfcff9389239ea643e6b0faa80169528e2e6 \
     --hash=sha256:ff51e2887bb673e2e757752b586b3dc924d59aa5fbcae9bbc45f4a111bd3262b
     # via mistral-vibe
-mistral-vibe==2.26.1 \
-    --hash=sha256:0d2c181bf162ac57f0b6a7a9d43c8b0714873099eaf0be2d23bd5cc809350103 \
-    --hash=sha256:1ceb43e38a2e82cb8c54e1032b011874f8422e998cf87b4a3fdf58704133de55 \
-    --hash=sha256:30c6b973d73aff8784b918b5b1d14dc0aade16d15d4ce1dffc868a6f35beb14d \
-    --hash=sha256:515d8b5b10a5a2b10eb4628294d30ca90a27e9314f4d8aaea7514b733179ee36 \
-    --hash=sha256:896a432651b922b7e16f01e26b4fce55b4ebd7a5ca122cf82c1e9d6a8a849821 \
-    --hash=sha256:e92402b2a1705c66463cad9d1f33d549ea2d8fc1bb608ec228c7acaf49ef4332
+mistral-vibe==3.0.3 \
+    --hash=sha256:1410873370a037c78e9bb9522e8188943ac32bb9a48b1b2fa8062efe5af009ea \
+    --hash=sha256:28a2b1f6ae8580853492f2d1aca883901fc4dc062ce484a6057acc0a0bf38521 \
+    --hash=sha256:2e20118807cedde2bc2d96219531b28886df587b166d8a76f7b7179601ee87bf \
+    --hash=sha256:a758705ef28181bcc7a156ed3892cea7a7d879e17a05e7c85a6ae0095d675766 \
+    --hash=sha256:b1c4c276779e31ed0b632519eacddec1ff49b6585236ee62e6c227db2ad73fda \
+    --hash=sha256:b9bd3938e6b494bdf5c3487c384db7fe89d88a07ccdf235432411e8c6b0c1f06
     # via -r requirements.in
-mistralai==2.6.0 \
-    --hash=sha256:4b7202b0cab84ea03f8ff4a933c8cfc615b3057520d9d76467c07aa23939dab2 \
-    --hash=sha256:531a86292ad498fc0fcd6dfcd480a3f4db9e92f558e14ffb22172824831e3a6e
+mistralai==3.5.0 \
+    --hash=sha256:41837ed438d878bd405d09f4650430e023ea7b67a8d44e4e4be86aa1c912e4b6 \
+    --hash=sha256:4543d240dc8b89a7009467fdc1848aaa2421515118983a4474eb9e37bb097bc4
     # via mistral-vibe
 more-itertools==11.0.2 \
     --hash=sha256:392a9e1e362cbc106a2457d37cabf9b36e5e12efd4ebff1654630e76597df804 \
@@ -547,48 +555,62 @@ more-itertools==11.0.2 \
     #   jaraco-classes
     #   jaraco-functools
     #   mistral-vibe
-opentelemetry-api==1.39.1 \
-    --hash=sha256:2edd8463432a7f8443edce90972169b195e7d6a05500cd29e6d13898187c9950 \
-    --hash=sha256:fbde8c80e1b937a2c61f20347e91c0c18a1940cecf012d62e65a7caf08967c9c
+opentelemetry-api==1.45.1 \
+    --hash=sha256:aa38ed19bcc084ba42782a73255b3582283eced7ad6dddbd6695189e69adfb75 \
+    --hash=sha256:b31553efa588ae44bc306f863c785c5333a9ecc091248c6ee68b4b6c87fdedfb
     # via
     #   mistral-vibe
     #   mistralai
+    #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-otlp-proto-common==1.39.1 \
-    --hash=sha256:08f8a5862d64cc3435105686d0216c1365dc5701f86844a8cd56597d0c764fde \
-    --hash=sha256:763370d4737a59741c89a67b50f9e39271639ee4afc999dadfe768541c027464
+opentelemetry-exporter-http-transport==0.66b1 \
+    --hash=sha256:2f95404bdee7f9d2d529c7de56c7bd86d014d774d8fbf137810e0167f8a492bf \
+    --hash=sha256:443080203bf52586ce0b2ad901e8951c61833eab1aa539ae6f1f16fe9e8e7952
     # via
     #   mistral-vibe
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-http==1.39.1 \
-    --hash=sha256:31bdab9745c709ce90a49a0624c2bd445d31a28ba34275951a6a362d16a0b9cb \
-    --hash=sha256:d9f5207183dd752a412c4cd564ca8875ececba13be6e9c6c370ffb752fd59985
+opentelemetry-exporter-otlp-common==0.66b1 \
+    --hash=sha256:00ff8592c3a7cb729ff3fdc7ffa12372c243bdf2163e80c180994d0c7bd83ee9 \
+    --hash=sha256:6b1403487a2185ac1feb45fd5546fdf8630ce71c36bcefaadf51e2130e9e23f9
+    # via
+    #   mistral-vibe
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-common==1.45.1 \
+    --hash=sha256:2e4adcc3a67bcf57804fc49514f0ef64974ca7590aa3491da389852b4a0628f6 \
+    --hash=sha256:2f446183ae7047b036226f1d846c41a834b0e8755ad13b51a51dd38952eb466c
+    # via
+    #   mistral-vibe
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-http==1.45.1 \
+    --hash=sha256:24a97cf3753c7fb52fad44a696e452ff371686339e2acf3309e2eda3d0230700 \
+    --hash=sha256:45c218405ce3fd879596924b1874bf9a8f6880206d61065c5a912c8e5c297fb7
     # via mistral-vibe
-opentelemetry-proto==1.39.1 \
-    --hash=sha256:22cdc78efd3b3765d09e68bfbd010d4fc254c9818afd0b6b423387d9dee46007 \
-    --hash=sha256:6c8e05144fc0d3ed4d22c2289c6b126e03bcd0e6a7da0f16cedd2e1c2772e2c8
+opentelemetry-proto==1.45.1 \
+    --hash=sha256:79e0fb95e4616691a469439238aa9224d75779b3e108e895d1aa125ab29ca77c \
+    --hash=sha256:f38e2a8413053c180cd3d2637fbb279673ec2f6a6e09c995aafa2f452c52b46e
     # via
     #   mistral-vibe
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.39.1 \
-    --hash=sha256:4d5482c478513ecb0a5d938dcc61394e647066e0cc2676bee9f3af3f3f45f01c \
-    --hash=sha256:cf4d4563caf7bff906c9f7967e2be22d0d6b349b908be0d90fb21c8e9c995cc6
+opentelemetry-sdk==1.45.1 \
+    --hash=sha256:63d24a6ca645019a631e6a51999c73e93adcac1196ca640b8ae78a7cc4762bf3 \
+    --hash=sha256:c604c11dc429810812348989115fa44bd558772a3d7442afc43d024f2c250ca4
     # via
     #   mistral-vibe
+    #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-semantic-conventions==0.60b1 \
-    --hash=sha256:87c228b5a0669b748c76d76df6c364c369c28f1c465e50f661e39737e84bc953 \
-    --hash=sha256:9fa8c8b0c110da289809292b0591220d3a7b53c1526a23021e977d68597893fb
+opentelemetry-semantic-conventions==0.66b1 \
+    --hash=sha256:497ca63bf383723411e8eaf60c8779e9877633c936bb641080adab59d0eb6ec8 \
+    --hash=sha256:d4cddeb4315490b35213f55e2bdc9ac54bb1e4d318927475bed62b35545e581b
     # via
     #   mistral-vibe
     #   mistralai
     #   opentelemetry-sdk
-packaging==26.2 \
-    --hash=sha256:5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e \
-    --hash=sha256:ff452ff5a3e828ce110190feff1178bb1f2ea2281fa2075aadb987c2fb221661
+packaging==26.3 \
+    --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
+    --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
     # via mistral-vibe
 pexpect==4.9.0 \
     --hash=sha256:7236d1e080e4936be2dc3e326cec0af72acf9212a7e1d060210e70a47e253523 \
@@ -901,6 +923,7 @@ requests==2.34.2 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
     # via
     #   mistral-vibe
+    #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
 rfc8785==0.1.4 \
     --hash=sha256:520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48 \
@@ -1341,13 +1364,17 @@ tree-sitter-bash==0.25.1 \
 truststore==0.10.4 \
     --hash=sha256:9d91bd436463ad5e4ee4aba766628dd6cd7010cf3e2461756b3303710eebc301 \
     --hash=sha256:adaeaecf1cbb5f4de3b1959b42d41f6fab57b2b1666adb59e89cb0b53361d981
-    # via mistral-vibe
+    # via
+    #   httpcore2
+    #   httpx2
+    #   mistral-vibe
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
     # via
     #   anyio
     #   beautifulsoup4
+    #   httpx2
     #   mcp
     #   mistral-vibe
     #   opentelemetry-api
@@ -1382,6 +1409,102 @@ urllib3==2.8.0 \
     #   mistral-vibe
     #   requests
     #   sentry-sdk
+uuid-utils==1.0.0 \
+    --hash=sha256:0482b3f41f9c9f5c2a59f865de8a9498e0a8d82649955a2b5ec5ceb2793ddb1f \
+    --hash=sha256:0538babadda38ce86196315a710b10c7928697e33cc4ad01573aecadad9043c7 \
+    --hash=sha256:06f5da96427cfb28dc374a212ffe2d9becf5d099be9ee6b06600f77c31acb016 \
+    --hash=sha256:083b21bba1adef508f84f8ef8da3fe2f085bd95988b1c2333618f06a804efd16 \
+    --hash=sha256:0bbc1ea51dfe0cd70c1d1aeb493c70f7f55d3d82eb04fa118c0245715f22a312 \
+    --hash=sha256:0e2e87a57cf1346786cd8067c1ebee1a0991996686a8fd9fa62db0d377a219ce \
+    --hash=sha256:0f2852ae83fd158fbb7b842bdd5119010a3d101b3fc1d80bd6f2353469e3b054 \
+    --hash=sha256:129d2e1245c0f54282cdfcfb9498342808fdf9259782aa01e09d15e4c51b8a83 \
+    --hash=sha256:1501e0aef7e2ea759b6aa3967395896d803e8073d360ef95f62e18c52c5730f4 \
+    --hash=sha256:184b79b46e85c322b537b48d81b750952f6874db8e0662441b176de13b10b0bd \
+    --hash=sha256:1aadb47e436f6624f3d5eccffdb0806dc820df724dbf4d810d0cb3fa9d3e888b \
+    --hash=sha256:20d6b4ea345912ecf2ba0dfc0bee0714c40b092830f814f1b768c33a55a38da0 \
+    --hash=sha256:20d82f23c2879140b5b6338c4e2f8f9e56c8af7dcf5aab24a90c8c3629bc3d67 \
+    --hash=sha256:28696dfacced277762eb76892a6b794b583058efae58e1f036f93b2c7f1d2e45 \
+    --hash=sha256:288690101bb71d79f2d5ca236ffe96306d5c131175e3af21370c0243520c9cf5 \
+    --hash=sha256:288e6a37506e4410183d0038590ce6a37fe7b045e2138a4b778fca458137b7f4 \
+    --hash=sha256:2b6c5661b63ca6b83c5bb4d916b00620883334ee639f61065ef9a6036e4f406f \
+    --hash=sha256:2ca478b10c68b57e47f22c5baf4ffe7c4ac922db776573840efbd4b34dfe4cfe \
+    --hash=sha256:2ee3fbcc187d2b46e1bbac64203fca75b24451f1d39a436b8196d1445bf79014 \
+    --hash=sha256:2f9b1f16576237171e2782390f95d888dd7adce851fc85016e4b7b25d1c89fc0 \
+    --hash=sha256:3318d37b0009d4b5b64aa80c36f9314bdfcfa3283c93819fa60360471f921293 \
+    --hash=sha256:3474e58925c9779012318785a82a0e883b5f99cbf1cde75f60c28b9252a3840a \
+    --hash=sha256:36eb692a959e54815edb0df9b1f566fcf889292f92e810a1019d2fee783ba830 \
+    --hash=sha256:3cbb671f647b80483ba15d1e9f91bae25d34148498bc92d05e5eba738a73d71c \
+    --hash=sha256:3d892757ce2dbe4224a4fe5e589b9d12cefc77765c8d388b8f041433edec63d4 \
+    --hash=sha256:3d9c6ffb566f29d741c6e59a367d4ddf073fbd3decd50c43ef99aa3a3285b691 \
+    --hash=sha256:460c624577d490343df0f35c14bb4871f41738d0584c3afba91f2a8eded8dbe1 \
+    --hash=sha256:4f0bcbaea1199ddc92cb94a0d7df151e4fbed558e6c00d900a214913f67a901f \
+    --hash=sha256:4f401251b95ddb077daed0871d4f43b4a7af88c80da595329206e734b4629e7d \
+    --hash=sha256:5124d050465317c795befc6340210239b33cea034d55271e7a8d6b53e56817b0 \
+    --hash=sha256:55b8912f743b0026aa72a5ff392831610a240fb48eeeccf945db60f74645cd2f \
+    --hash=sha256:570de62607ca78bfb5f5ae09871aaeb7d5d3f41b625663df124fbd1f56a87a98 \
+    --hash=sha256:5876a4ad79124158e60562a6406b5e2d9d4c93c01b6d85c699fbd219ec1e49b0 \
+    --hash=sha256:61ad43743b1b6dd791798c37a5163d236d57705fa32944cee35c5d4f06c23009 \
+    --hash=sha256:64afb1db6f732b9526cda719275922ab9e3a4ff7dd255b89f40709e65c70dbb2 \
+    --hash=sha256:6988755b05dd27af81da59ae1bf15b14226e824d87dd98b60559d116df6826d1 \
+    --hash=sha256:6a1417bb6abce4039a1b4a8a4d83e6ddaa694809297f2d167bffea077cd7e8aa \
+    --hash=sha256:6d94d66a073d76dbb3662baa1a659f4b6f4c87cddb9e5ced611e93a4fd34f55e \
+    --hash=sha256:7126a2b7a43ae6abdb5143aa228ebfefb8e436cc4bcbf91fbf080cf06c26f5cd \
+    --hash=sha256:71bd49db6f19d9dff7dfd560c81b72083455ab22ce2114837fca5b3adb2b790b \
+    --hash=sha256:7217beaa4650030bc225d21583fe6105dbe33271b8cb994bca367cdc32dac47e \
+    --hash=sha256:72db71871915b8048e63444c91587a28c92eb9ac15dba94568bef20ec350e238 \
+    --hash=sha256:73facd346472b56ffec54d6dc05a0506d7ece0e7d9c6bb53e6bf711cab7e7f07 \
+    --hash=sha256:75f132bd55a715d091e8b2e91a118862a203777d34c4b2794caa218de0cd947b \
+    --hash=sha256:7acf1911189491b976c0a55889c8420cf4040c242a3c3d46ce2bf7e654a2398e \
+    --hash=sha256:85152c854e28f9ae66c204ccd003ebad64529c0e3d69f4abd4abb4da81fa6f4a \
+    --hash=sha256:874b4fbb841197d94f256db3058ede8687e5293f3838b988346aad1f9af46b12 \
+    --hash=sha256:878cffe1e21abfa0fd1e363c00ce6ee901ddbf1761e07f0a67a8679068f77a21 \
+    --hash=sha256:87f68b983e73ef8aacb4fbcfabda37d2d6e0431c54a209c1853bc3487e3237cb \
+    --hash=sha256:8a8cc8dbdda2615d4aef270bb0f1a931071b4211a21e18dcbe734143beab1780 \
+    --hash=sha256:8af4a4166e84be69ba78851bcfb529302845f0551d2be87499e6f7c8859f9bc8 \
+    --hash=sha256:8d8b55e9759506f5b5849747f6fef927d3d81970d8c20285a99e797119ae3ca5 \
+    --hash=sha256:8ed2e0156d29c4cfa0f931b4b71b35d2705d84054f63ba07a78f7acc2eb09a5c \
+    --hash=sha256:90c14789ce9e04a03111cfec963d1b5f988a665573b1d94b6fcfe325ea2c3fbe \
+    --hash=sha256:91c2fec6dc8633a1e15f4774e6ba36b3584c15c9b66298dcc4628c2c1009fd94 \
+    --hash=sha256:95b5ec6b070e5e3f3e02f7d195a22b90c1037afbc41006f122fb6d0499938276 \
+    --hash=sha256:98c8f6f8fda6da2e46d29f84f9c6529f19465f3cc4abbd767e04962102a4c7f6 \
+    --hash=sha256:9ab40d7cfbbae6b2f291e597a664d82b8aee38debec9dac83c951adcf2c6c331 \
+    --hash=sha256:9ddba367907dbb0892583dfd6a5989dda9257428b4022c86def98cc164db6096 \
+    --hash=sha256:9fa9ea6eb4f4b47dc5410ec33a84eb817316d9111be7add1fea2c1fcb141ab9a \
+    --hash=sha256:a1c12ee0c50756a35047fcaa7faba50b464462e2eaae65d60b608288a246191e \
+    --hash=sha256:a2eee7e1abd2578988458892d6630bb76118a1495ddc35d88000526ae69a2f7e \
+    --hash=sha256:a33de2ae30c8f5a0b82294ea979f19951c01f39a7800c9806b50d7a1b301253c \
+    --hash=sha256:ab2b2b41690c6207ffafb01d0bc32ef7b3da56342b2b861ff5e03a772e39a928 \
+    --hash=sha256:ac789644b2b50a5fb4c670df304f03259d9c2bec7c3b46facbfed760cd0249a3 \
+    --hash=sha256:ac9e2ed981262301c85e27520b2564d03102bb8be95130e3085f0060add619be \
+    --hash=sha256:ad58a78d06c232f1c817f31d4b974ec59608faeffa4b07b859fc023f8add1d17 \
+    --hash=sha256:b4857774b37bace3f02059e434642bd30915d833427bed44e9ee061e567e69ec \
+    --hash=sha256:b4920f5abfe2c84c5b2fc3e6b6063f8c7032289adb92d578750e0c1937ee77da \
+    --hash=sha256:b74b0247502b3a2a009f01bc97d38e99f589f957a378e68dd8e516a69b1776f3 \
+    --hash=sha256:b87289c3e9e1ce8a6849d8754cbbbe06b96cade7b72261675eb0d5444955d935 \
+    --hash=sha256:b8f6a3a66703943f5cfcd317b77565fe9b7c5d8eeee50282de673bdeff1697f6 \
+    --hash=sha256:bbe412cb4d2d52e0fa7d6bcaffe7985f06f1e97021e180b77a721dcbdb44ca00 \
+    --hash=sha256:c2c3ca406fee6bae70aaed1341ce22d3dc50b34ab2d965174dbd3a69c9e5b770 \
+    --hash=sha256:c59fc1a184b34e00a60ed77e8d2913a1e7f197af912206000f94b53e79d1f64e \
+    --hash=sha256:cda59ab521c0fb1681ca758d1c97ffe24d6982105cd8c888cf31c3871e3caa34 \
+    --hash=sha256:cf29f16b2675a11429576c72922bb9008a5f46b16ad5dc42415c91142fb4554a \
+    --hash=sha256:d1890c89b50a70e3651db7a88aceba2f73c4a00d4bdca6c3c0c777480f69fefc \
+    --hash=sha256:d379ee954edc03653b89b4e3bfa0e1075a5d93220fc6f75e4a449c61467943eb \
+    --hash=sha256:d66cb850461fd4786da6452a8ee1a7efe882de1ebe395ddfb18f27b25ad96646 \
+    --hash=sha256:d826362cacccd6ca52140877c6b84fb0ea6544b9cdf8bd860eb877f76f16ba4d \
+    --hash=sha256:e116657b19aa12724c92de7ec05391fe53a3ebf4a6101469894477afd523f392 \
+    --hash=sha256:e8b27a32095b43eb9e4abcc297afc4d4f4b130e9fcf9c9d09f93eec1382d1f8c \
+    --hash=sha256:ed2a8b86e77bc33a46c54345bb8648c4c6773cce9e20b6cd9e629a8f482718c5 \
+    --hash=sha256:f0938813da8301296bd34bd707cec47bb718f90f9f31aebbef607ebef0f3d5da \
+    --hash=sha256:f18787481b251b700bce778a8906b7683478fd4895878ec4b38e150d481fbaab \
+    --hash=sha256:f2b63bd980bfea99164337b5666d5c5613da27727a078811efffa605be217b8c \
+    --hash=sha256:f4c4bf45ffb105c5a8d701bcbe4c1a0a28a55d29090fc6fcb0d1504cb9bd2b85 \
+    --hash=sha256:f7e78528fdba973fa37110221bdc01df0bce78807496c0898dc384555ba3c9c4 \
+    --hash=sha256:f82137ecd4ffe69134ed632ca865587dd44ddc5caf512cfefe181c0f6eba4cb7 \
+    --hash=sha256:fa81372e1e52bcfb6c68bd77f194a87fec3aa254a5c87034aac71dcd232dd5e4 \
+    --hash=sha256:fcbca750bc45a2447c077d19b77eaa2b9dc89f80c3552cdd0de8d0d0a6194e06 \
+    --hash=sha256:fda1280fdbc110b7e9166796e30974f3400bac8e1fe135c9da00e96acc7c51f5 \
+    --hash=sha256:fe5f9fe3dfd076adc4460d3ede28c9225d47f998f77af77e67cb9d1c1ca935a0
+    # via mistral-vibe
 uvicorn==0.46.0 \
     --hash=sha256:bbebbcbed972d162afca128605223022bedd345b7bc7855ce66deb31487a9048 \
     --hash=sha256:fb9da0926999cc6cb22dc7cd71a94a632f078e6ae47ff683c5c420750fb7413d
@@ -1560,12 +1683,6 @@ websockets==16.0 \
     --hash=sha256:f4a32d1bd841d4bcbffdcb3d2ce50c09c3909fbead375ab28d0181af89fd04da \
     --hash=sha256:fd3cb4adb94a2a6e2b7c0d8d05cb94e6f1c81a0cf9dc2694fb65c7e8d94c42e4
     # via mistral-vibe
-zipp==3.23.1 \
-    --hash=sha256:0b3596c50a5c700c9cb40ba8d86d9f2cc4807e9bedb06bcdf7fac85633e444dc \
-    --hash=sha256:32120e378d32cd9714ad503c1d024619063ec28aad2248dc6672ad13edfa5110
-    # via
-    #   importlib-metadata
-    #   mistral-vibe
 zstandard==0.25.0 \
     --hash=sha256:011d388c76b11a0c165374ce660ce2c8efa8e5d87f34996aa80f9c0816698b64 \
     --hash=sha256:01582723b3ccd6939ab7b3a78622c573799d5d8737b534b86d0e06ac18dbde4a \

@@ -40,7 +40,16 @@ die() { echo "run-agent-job: $*" >&2; exit 2; }
 PORT=${BASH_REMATCH[2]}
 URL_IN="http://127.0.0.1:$PORT${BASH_REMATCH[3]}"
 [ -f "$HERE/agents/$AGENT/Dockerfile" ] || die "no agent $AGENT (see $HERE/agents/)"
-docker image inspect "$IMG" >/dev/null 2>&1 || "$HERE/build-agent-image.sh" "$AGENT" "$TASK" || die "image build failed"
+if [[ $AGENT == mistral-vibe ]]; then
+  # A task tag can outlive a Vibe security update. Compare it to the checked-in package pin.
+  pin=$(<"$HERE/agents/mistral-vibe/requirements.in")
+  image_version=$(docker image inspect --format '{{index .Config.Labels "agentbench.agent.version"}}' "$IMG" 2>/dev/null)
+  if [[ $image_version != "mistral-vibe ${pin#mistral-vibe==} ("* ]]; then
+    "$HERE/build-agent-image.sh" "$AGENT" "$TASK" || die "image build failed"
+  fi
+else
+  docker image inspect "$IMG" >/dev/null 2>&1 || "$HERE/build-agent-image.sh" "$AGENT" "$TASK" || die "image build failed"
+fi
 
 mkdir -p "$TRIAL/agent" "$TRIAL/verifier"
 SOCKDIR="${XDG_RUNTIME_DIR:-/tmp}/agentbench/$JOB"

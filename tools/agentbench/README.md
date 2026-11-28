@@ -18,7 +18,7 @@ minutes at most:
 | Cline CLI | 40 | 40 | 7 | 24 min |
 | Goose | 40 | 40 | 7 | 24 min |
 | OpenHands SDK | 40 | 40 | 6 | 24 min |
-| Mistral Vibe | 40 | 40 | 7 | 26 min |
+| Mistral Vibe 2.26.1 | 40 | 40 | 7 | 26 min |
 | Hermes Agent | 40 | 40 | 7 | 26 min |
 | pi | 39 | 39 | 0 | 28 min |
 | Qwen Code | 40 | 39 | 7 | 33 min |
@@ -345,24 +345,27 @@ consecutive tool calls, a 30-second limit on each command, a stop after 3 consec
 success). Ends only through its `submit_and_exit` tool; a text-only reply gets a reminder to use a tool.
 **Memory: ~410 MiB non-file at a ~1 MB history, ~730 at 7 MB**: borderline beside the two-card server.
 
-### Mistral Vibe 2.26.1
+### Mistral Vibe
 
-`mistral-vibe` 2.26.1 (Apache-2.0, Mistral AI; wheel `mistral_vibe-2.26.1-cp312-abi3-manylinux_2_28_x86_64.whl`, sha256
-`1ceb43e38a2e82cb8c54e1032b011874f8422e998cf87b4a3fdf58704133de55`; git tag v2.26.1 = `4ae5c595`), 97 packages
-hash-pinned (`--no-deps --require-hashes --only-binary :all:`).
+The image now uses **3.0.3** (Apache-2.0, Mistral AI), the first release that pins the patched
+`certifi==2026.10.19` certificate bundle. All 100 packages are hash-pinned for Linux x86-64 and Python 3.12.
+Vibe 3 runs the native CLI and app server. The benchmark runner rebuilds an older cached Vibe image on its next use.
+The [3.0.3 image check](https://github.com/steveseguin/b70-optimization-lab/actions/runs/46173523049)
+built the image, ran `pip check`, and sent one fixture response through ctxkeeper 1.0.1 using the packaged launcher.
+It verified streaming output and the session export. A model-backed repair score for 3.0.3 is pending.
+
+The repair scores, memory measurements, and long-history checks above belong to **2.26.1**. The [original image and lockfile](https://github.com/steveseguin/b70-optimization-lab/tree/7eb92250c9c82f5d3e6d650606df06ad225db592/tools/agentbench/agents/mistral-vibe) preserve that setup.
 Launch: `vibe --prompt-file PROMPT --auto-approve --trust --max-turns 100000 --output streaming --output-dir
 /logs/agent/vibe-run`.
 Settings (`agents/mistral-vibe/config.toml`):
-- `auto_compact_threshold = 0` at the global and the model level ("0 stays the documented way to disable
-  compaction").
+- The client has a 10-million-token history window and a 9-million-token compaction threshold. Vibe 3 requires a
+  positive threshold. These settings keep compaction outside the recorded workloads while ctxkeeper manages
+  the context sent to the model.
 - `--max-turns 100000` (default 1,000 model calls per run); `api_timeout 3600` (default 720).
-- Off: `enable_telemetry`, `enable_update_checks`, `enable_auto_update`, `enable_connectors`, `enable_subagents`,
-  experiments, title generation (`VIBE_TEST_DISABLE_AUTO_TITLE=1`); `disabled_tools = task, web_fetch, web_search`;
-  `VIBE_CLI=python` (the Python CLI, not the bundled Rust TUI).
-Streams; `temperature 0.2`; does not send thinking back. Its bash tool cuts stdout and stderr at 16,000 bytes each
-(default, kept). API retries give up after 300 s (default).
-**Memory grows with the history inside its Python process: ~190 MiB non-file at 0.8 MB, ~530 at 4.6 MB.** Fine for
-this task's ~1 MB histories; give it `AGENT_MEM=1g` to be safe on long ones.
+- Telemetry, update checks, auto-update, connectors, subagents, experiments, and session titles are disabled in
+  [config.toml](agents/mistral-vibe/config.toml).
+
+In the **2.26.1** runs, memory grew from about 190 MiB at 0.8 MB of history to 530 MiB at 4.6 MB.
 
 ### OpenCode 1.19.0
 
