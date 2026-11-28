@@ -177,6 +177,7 @@ struct Engine {
     bool ctl_batch = true;
     bool route_sg = true;
     bool route_group = live_env_flag("INK_ROUTE_GROUP", true); // 2-8 tokens: route + metadata in one work-group
+    bool moe_split_once = live_env_flag("INK_MOE_SPLIT_ONCE", true); // prompt tiles: split each token once, scatter via sloc
     bool ffn_reuse = live_env_flag("INK_FFN_REUSE", true); // same-sequence 2-8-token tails: each combine once via SLM
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
@@ -2038,11 +2039,14 @@ struct Engine {
                         }
                     } else { // super-tiles of up to 4 tiles of 16 slots x 4 blocks of 16 rows per work-group, passes of xch tokens
                         for (int c0 = 0; c0 < an; c0 += xch) {
-                            const int kc = std::min(xch, an - c0) * h.n_used;
+                            const int nt = std::min(xch, an - c0), kc = nt * h.n_used;
                             const int tiles = MoeGroups::max_tiles(h.n_expert, kc), stb = xm::Super::bound(h.n_expert, kc, 4);
                             pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
                             pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
-                            pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            if (moe_split_once && nt >= 64)
+                                pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            else
+                                pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
                             pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
                             pr("moe_down", xm::prod2<4, 4, 4, 1>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
                                                                  yk + (size_t)c0 * h.n_used * E, E));
@@ -2079,7 +2083,10 @@ struct Engine {
                             const int tiles = MoeGroups::max_tiles(h.n_expert, kc), stb = xm::Super::bound(h.n_expert, kc, 4);
                             pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
                             pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
-                            pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            if (moe_split_once && nt >= 64)
+                                pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            else
+                                pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
                             if (kq) {
                                 pr("moe_xsum", xq::xsum(d.q, fx + (size_t)c0 * E, E, nullptr, 0, nt, E, xqX));
                                 pr("moe_xsum", xq::xgather(d.q, grp, tiles, xqX, h.n_used, nb, xqXG));

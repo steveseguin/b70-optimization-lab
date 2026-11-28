@@ -89,6 +89,62 @@ inline sycl::event split_gather8(sycl::queue &q, MoeGroups g, int tiles, const f
         *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + 2 * per) = d;
     });
 }
+// Split each source token once, then scatter its parts through sloc (the inverse of slots). A work-item owns eight
+// columns of token t; sloc[t * xdiv + k] is its k-th routed slot's packed (tile, row). The layout and all vector
+// accesses are identical to split_gather8, but x is read and split3 executed once per source element.
+// Padding has no source slot. Token t owns active tiles t, t + ntok, ... (tile == t modulo ntok), so each padded row
+// and column chunk has exactly one zero-fill owner without a second kernel or writes to live rows.
+inline sycl::event split_gather8_once(sycl::queue &q, MoeGroups g, int tiles, int ntok, const float *x, int ldx, int xdiv,
+                                      int cols, uint16_t *P) {
+    constexpr int WG = 256;
+    if (tiles <= 0 || ntok <= 0 || xdiv <= 0 || cols <= 0 || cols % 8 || ldx < cols || !g.sloc ||
+        (size_t)ntok * (size_t)xdiv > 0x7fffffffu ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || (ntok > 1 && ldx % 4 != 0) ||
+        reinterpret_cast<uintptr_t>(P) % 16 != 0)
+        throw std::runtime_error("xm::split_gather8_once: shapes, alignment, or missing sloc");
+    const int c8 = cols / 8;
+    const size_t per = (size_t)MOE_TS * cols;
+    return q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)ntok, (size_t)(c8 + WG - 1) / WG * WG),
+                                            sycl::range<2>(1, WG)),
+                          [=](sycl::nd_item<2> it) {
+        const int ntiles = g.ntiles[0];
+        if (ntiles <= 0) return;
+        const int nt_cap = ntiles < tiles ? ntiles : tiles;
+        const int t = (int)it.get_global_id(0);
+        const size_t i = it.get_global_id(1);
+        if (i >= (size_t)c8) return;
+        const int c = (int)i * 8;
+        const float *xr = x + (size_t)t * ldx + c;
+        const sycl::float4 v0 = *reinterpret_cast<const sycl::float4 *>(xr);
+        const sycl::float4 v1 = *reinterpret_cast<const sycl::float4 *>(xr + 4);
+        const float v[8] = {v0.x(), v0.y(), v0.z(), v0.w(), v1.x(), v1.y(), v1.z(), v1.w()};
+        sycl::vec<uint16_t, 8> a, b, d;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint16_t p0, p1, p2;
+            split3(v[j], p0, p1, p2);
+            a[j] = p0; b[j] = p1; d[j] = p2;
+        }
+        for (int k = 0; k < xdiv; ++k) {
+            const int loc = g.sloc[(size_t)t * xdiv + k];
+            if (loc < 0) continue;
+            const int tile = loc >> 4, r = loc & 15;
+            if (tile >= nt_cap) continue;
+            uint16_t *o = P + (size_t)tile * 3 * per + (size_t)r * cols + c;
+            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o) = a;
+            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + per) = b;
+            *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + 2 * per) = d;
+        }
+        for (size_t tile = (size_t)t; tile < (size_t)nt_cap; tile += (size_t)ntok)
+            for (int r = g.tile_n[tile]; r < MOE_TS; ++r) {
+                uint16_t *o = P + tile * 3 * per + (size_t)r * cols + c;
+                const sycl::vec<uint16_t, 8> z(0);
+                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o) = z;
+                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + per) = z;
+                *reinterpret_cast<sycl::vec<uint16_t, 8> *>(o + 2 * per) = z;
+            }
+    });
+}
 inline sycl::event split_gather(sycl::queue &q, MoeGroups g, int tiles, const float *x, int ldx, int xdiv, int cols, uint16_t *P) {
     constexpr int WG = 256;
     const size_t per = (size_t)16 * cols;

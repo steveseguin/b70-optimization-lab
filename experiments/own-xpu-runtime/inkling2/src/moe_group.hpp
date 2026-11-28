@@ -37,7 +37,11 @@ inline sycl::event moe_group(sycl::queue &q, const int32_t *ids, int K, int ne, 
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)ne * GW), sycl::range<1>(GW)), [=](sycl::nd_item<1> it) {
         const int e = (int)it.get_group(0), l = (int)it.get_local_id(0);
         int c = 0;
-        for (int s = l; s < K; s += GW) c += ids[s] == e;
+        for (int s = l; s < K; s += GW) {
+            const int id = ids[s];
+            c += id == e;
+            if (g.sloc && e == 0 && (id < 0 || id >= ne)) g.sloc[s] = -1;
+        }
         c = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int>());
         if (l == 0) g.ecount[e] = c;
     });
