@@ -379,7 +379,11 @@ inline sycl::event dense_gather(sycl::queue &q, const float *x, int ldx, int M, 
 // xor butterfly on the same 16 values; the 16 sub-group sums ascending from 0.0f) with lane `lane` holding threads
 // 16 i + lane's sums; then each sub-group writes 1/16 of the columns, 16 tokens per store. One read of the inputs for
 // the sums and one (mostly from the cache) for the values, instead of the norm's write + the gather's read and write.
-inline sycl::event ctl_norm_tiles(sycl::queue &q, const float *a, const float *b, int E, int M, float eps, float *Xd) {
+// reuse_a: a's normalized half already occupies Xd with identical bits (Engine proves the producer/consumer chain);
+// its whole work-groups return before reading a or writing Xd. Every jb = 0 lane takes the same branch, so no barrier
+// is skipped by only part of a work-group.
+inline sycl::event ctl_norm_tiles(sycl::queue &q, const float *a, const float *b, int E, int M, float eps, float *Xd,
+                                  bool reuse_a = false) {
     constexpr int WG = 256, NSG = WG / SG, MV = 9;
     if (E != MV * WG) throw std::runtime_error("ctl_norm_tiles: rows of 9 x 256 values only");
     const int tiles = (M + MOE_TS - 1) / MOE_TS, cps = E / NSG; // columns per sub-group (144)
@@ -389,6 +393,7 @@ inline sycl::event ctl_norm_tiles(sycl::queue &q, const float *a, const float *b
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int lane = (int)sg.get_local_linear_id(), sgi = (int)sg.get_group_linear_id(), jb = (int)it.get_group(1);
+            if (reuse_a && jb == 0) return;
             const int t0 = (int)it.get_group(0) * MOE_TS;
             const float *x = jb ? b : a;
             { // token t0 + sgi's scale

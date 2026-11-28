@@ -1,6 +1,6 @@
 #pragma once
-// Host-testable planning for final-application live rows, DSpark pipeline carries, the relative-bias distances a
-// step reads and the ESIMD kernels' PE parts layout. No device state or arithmetic.
+// Host-testable planning for final-application live rows, DSpark pipeline carries, attention-prep layouts and dump
+// suppression, control-tile reuse, the relative-bias distances a step reads and the ESIMD kernels' PE parts layout.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +30,32 @@ inline int bias_live_dist(int ext, int pmax) { return pmax < 0 || pmax >= ext ? 
 // attn_prep's table segments of seg distances (ext a multiple of seg) that hold [0, live): at least one (the first one
 // also writes the clipped R row); live <= 0 or >= ext: all ext / seg.
 inline int bias_segs(int ext, int live, int seg) { return live <= 0 || live >= ext ? ext / seg : (live + seg - 1) / seg; }
+// Kx / Vx have no inference consumer. Dump-enabled and INK_PREP_OPT=0 runs retain their original FP32 stores.
+inline float *prep_kv_ptr(float *p, bool prep_opt, bool dump_on) { return prep_opt && !dump_on ? nullptr : p; }
+inline void prep_kv_store(float *p, std::size_t i, float x) { if (p) p[i] = x; }
+
+// A first normalized ctl_norm_tiles half is reusable only inside one three-module control loop. take() consumes the
+// proof; control() arms it again only on its dense_t -> ctl_out_r64 path (neither writes Xd). Bitwise eps comparison
+// also distinguishes signed zero and NaN payloads, although the engine currently passes the same 1e-6f constant.
+struct CtlNormReuse {
+    bool valid = false;
+    const float *cur = nullptr, *xd = nullptr;
+    int n = 0, E = 0;
+    std::uint32_t eps = 0;
+    static std::uint32_t bits(float f) { std::uint32_t u; std::memcpy(&u, &f, sizeof(u)); return u; }
+    bool matches(const float *cur_, const float *xd_, int n_, int E_, float eps_) const {
+        return valid && cur == cur_ && xd == xd_ && n == n_ && E == E_ && eps == bits(eps_);
+    }
+    bool take(const float *cur_, const float *xd_, int n_, int E_, float eps_) {
+        const bool ok = matches(cur_, xd_, n_, E_, eps_);
+        reset();
+        return ok;
+    }
+    void arm(const float *cur_, const float *xd_, int n_, int E_, float eps_) {
+        valid = true; cur = cur_; xd = xd_; n = n_; E = E_; eps = bits(eps_);
+    }
+    void reset() { *this = CtlNormReuse{}; }
+};
 
 // The ESIMD kernels' parts layout "PE" (xmx_esimd.hpp splite) for a step of n <= 8 rows: rows padded to pe_mp(n) =
 // 1, 2, 4 or 8 (Engine::with_mp's choice), value (t, k) at pe_index(mp, t, k) in each part, the parts cols * mp apart.

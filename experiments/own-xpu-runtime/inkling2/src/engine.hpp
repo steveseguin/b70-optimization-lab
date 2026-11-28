@@ -175,6 +175,8 @@ struct Engine {
     float *lmix_inv = nullptr, *lmix_sc = nullptr, *lmix_out = nullptr;
     // one-token steps: the three attention controls of a layer in three launches instead of nine (INK_CTL_BATCH=0)
     bool ctl_batch = true;
+    // INK_CTL_REUSE: the three-module ctl_norm_tiles -> dense_t -> ctl_out_r64 chain keeps cur's first half for mods 1,2
+    bool ctl_reuse_on = live_env_flag("INK_CTL_REUSE", true);
     bool route_sg = true;
     bool route_group = live_env_flag("INK_ROUTE_GROUP", true); // 2-8 tokens: route + metadata in one work-group
     bool moe_split_once = live_env_flag("INK_MOE_SPLIT_ONCE", true); // prompt tiles: split each token once, scatter via sloc
@@ -208,6 +210,8 @@ struct Engine {
     bool win_skip_sg = live_env_flag("INK_WIN_SKIP_SG", true);
     // attn_prep's relative-bias table: only the distances the step's keys take (bias_live_dist; INK_BIAS_LIVE=0: all)
     bool bias_live = live_env_flag("INK_BIAS_LIVE", true);
+    // INK_PREP_OPT: dump-off Kx/Vx stores are suppressed in attn_prep / attn_prep_sg
+    bool prep_opt = live_env_flag("INK_PREP_OPT", true);
     int dec_rows = 16;     // rows per attn_flash_dec launch, i.e. per read of the keys and values
     int dec_mem = 16;      // rows of the whole context the parts buffer holds (more rows go through it in chunks)
     size_t dec_cap = 0;    // the parts buffer's (row, block) entries per head
@@ -1279,15 +1283,21 @@ struct Engine {
         pr("mix_scores", fz::mix_scores(d.q, a, m.hp.n_embd, query, nq, mix_inv, mix_sc, n, n_tok));
         pr("mix_norm", fz::mix_out_norm(d.q, a, m.hp.n_embd, nq, mix_inv, mix_sc, nullptr, no, m.hp.eps, n, n_tok));
     }
-    // control(cur, msg, layer, module) (inkling2.cpp:237) into y
-    void control(const float *cur, const float *mg, const Layer &l, int mod, float *y) {
+    // control(cur, msg, layer, module) (inkling2.cpp:237) into y. reuse_state lives for exactly one same-application
+    // control loop: entering any call consumes it, and only a completed ctl_norm_tiles -> dense_t -> ctl_out_r64 path arms it.
+    void control(const float *cur, const float *mg, const Layer &l, int mod, float *y, CtlNormReuse &reuse_state) {
         const HParams &h = m.hp;
         int n = n_tok, E = h.n_embd;
+        constexpr float eps = 1e-6f;
+        const bool reuse_match = reuse_state.take(cur, Xd, n, E, eps); // also invalidates before any fallback can touch Xd
+        bool made_tiles = false;
         DTune dd;
         const W &ld = l.loop_down[mod];
         if (n > 1 && ctl_nt_on() && E == 2304 && (int)ld.t->ne[0] == 2 * E && dense_tiles(ld, n, dd)) {
             // the norms straight into the tiles' input layout (ctl_norm_tiles: rms_norm_multi + dense_gather's values)
-            pr("ctl_norm", ctl_norm_tiles(d.q, cur, mg, E, n, 1e-6f, Xd));
+            // The direct dense_t below only reads Xd. Reuse requires the preceding call to have armed the same cur/shape.
+            made_tiles = true;
+            pr("ctl_norm", ctl_norm_tiles(d.q, cur, mg, E, n, eps, Xd, ctl_reuse_on && reuse_match));
             xd_src = nullptr;
             WView v = ld.view();
             if (v.kind == K_Q6_KP && !q6u.empty()) { auto it = q6u.find(ld.t); if (it != q6u.end()) v = it->second; }
@@ -1304,10 +1314,13 @@ struct Engine {
             // 64-column F32 rows: ctl_out_r64 reads ctl_z as it is (the same values; INK_CTL64=0: the tiles below)
             if (ctl64_on() && h.gate_rank == 64 && ga.kind == K_RAW && fo.kind == K_RAW && ga.t->type == G_F32 && ga.rb == 256 && fo.rb == 256 && E % 16 == 0) {
                 pr("ctl_out", ctl_out_r64(d.q, (const float *)ga.p, (const float *)fo.p, E, ctl_z, n, CtlOp{cur, mg, y, E}));
+                // ctl_out_r64 reads ctl_z/cur/mg and writes y, not Xd: the next same-loop module may reuse half 0.
+                if (made_tiles && ctl_reuse_on) reuse_state.arm(cur, Xd, n, E, eps);
                 return;
             }
             if (ctl64_on() && h.gate_rank == 64 && ga.kind == K_F32H && fo.kind == K_F32H && ga.rb == 128 && fo.rb == 128 && E % 16 == 0) { // (halfwords)
                 pr("ctl_out", ctl_out_r64(d.q, (const uint16_t *)ga.p, (const uint16_t *)fo.p, E, ctl_z, n, CtlOp{cur, mg, y, E}));
+                if (made_tiles && ctl_reuse_on) reuse_state.arm(cur, Xd, n, E, eps);
                 return;
             }
             pr("dense_gather", dense_gather(d.q, ctl_z, h.gate_rank, n, h.gate_rank, Xd));
@@ -1513,9 +1526,10 @@ struct Engine {
             }
             if (mg[0]) {
                 static constexpr int m012[3] = {0, 1, 2};
+                CtlNormReuse reuse_state; // fresh for every application; cannot cross into the later module-3 control
                 if (ctl_batch && control_multi(3, m012, in, mg, msg, l)) {
                 } else {
-                    for (int j = 0; j < 3; ++j) control(in[j], mg[j], l, j, msg[j]);
+                    for (int j = 0; j < 3; ++j) control(in[j], mg[j], l, j, msg[j], reuse_state);
                 }
                 for (int j = 0; j < 3; ++j) in[j] = msg[j];
                 dump.put(d, nm("loop_q_inp", il), msg[0], E, ntok);
@@ -1619,7 +1633,9 @@ struct Engine {
                 a.full = !swa; a.tau = tau;
                 a.Q = Q; a.q_clip = f32(l.q_clip); a.qk_clip = h.qk_clip;
                 a.Kr = Kr; a.Vr = Vr; a.dynK = dynK; a.dynV = dynV; a.k_conv = f32(l.k_conv); a.v_conv = f32(l.v_conv);
-                a.st_in = st_in; a.st_out = st_out; a.st_tok = st_tok; a.sst = sst; a.Kx = Kx; a.Vx = Vx; a.Kc = Kc[il]; a.Vc = Vc[il]; a.vld = kvl[il]; a.km = kmask[il];
+                a.st_in = st_in; a.st_out = st_out; a.st_tok = st_tok; a.sst = sst;
+                a.Kx = prep_kv_ptr(Kx, prep_opt, dump.on()); a.Vx = prep_kv_ptr(Vx, prep_opt, dump.on());
+                a.Kc = Kc[il]; a.Vc = Vc[il]; a.vld = kvl[il]; a.km = kmask[il];
                 a.eps = h.eps; a.kv_scale = fz::conv_scale(!swa);
                 a.R = R; a.Rc = Rc; a.rel_clip = f32(l.rel_clip); a.rel_clip_thr = h.rel_clip; a.rel_bias = f32(l.rel_bias); a.tab = tiles ? nullptr : tab;
                 if (mrows) a.mr = mrow_dev + (size_t)il * ntok;
@@ -1980,7 +1996,8 @@ struct Engine {
                 static constexpr int m3[1] = {3};
                 const float *fx1[1] = {fx}, *mg3[1] = {mg[3]};
                 float *cy1[1] = {ctl_y};
-                if (!(ntok > 1 && ctl_batch && control_multi(1, m3, fx1, mg3, cy1, l))) control(fx, mg[3], l, 3, ctl_y);
+                CtlNormReuse reuse_state; // a one-module control loop never reuses an earlier application's Xd
+                if (!(ntok > 1 && ctl_batch && control_multi(1, m3, fx1, mg3, cy1, l))) control(fx, mg[3], l, 3, ctl_y, reuse_state);
                 dump.put(d, nm("loop_ffn_inp", il), ctl_y, E, an);
                 pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
             } else {

@@ -60,7 +60,8 @@ struct PrepArgs {
     const float *Kr, *Vr, *dynK, *dynV, *k_conv, *v_conv;
     const float *st_in; float *st_out; // this application's states (K at 0, V at kd)
     float *st_tok = nullptr; size_t sst = 0; // checking guesses: token t < ntok - 1 also writes its state at st_tok + t * sst
-    float *Kx, *Vx; sycl::half *Kc, *Vc;
+    float *Kx = nullptr, *Vx = nullptr; // dump-only FP32 rows; null: only the FP16 caches are stored
+    sycl::half *Kc, *Vc;
     int vld;              // > 0: V cache transposed, Vc[(kvh*hd + c) * vld + position] (attn_pv_t)
     int km = 0x7fffffff;  // cache slot of a position: position & km (windowed layers: a ring of km + 1 positions)
     float eps, kv_scale;
@@ -119,8 +120,7 @@ inline sycl::event attn_prep(sycl::queue &q, const PrepArgs a) {
                     float scale = 1.0f / sycl::sqrt(tot / hd + a.eps);
                     x = v * scale;
                 }
-                size_t i = (size_t)t * kd + c;
-                (isv ? a.Vx : a.Kx)[i] = x;
+                prep_kv_store(isv ? a.Vx : a.Kx, (size_t)t * kd + c, x);
                 const int slot = (sr ? sr->pos : a.pos0 + t) & a.km;
                 sycl::half *Kc = sr ? sr->Kc : a.Kc, *Vc = sr ? sr->Vc : a.Vc;
                 if (isv && a.vld > 0) Vc[(size_t)c * a.vld + slot] = sycl::half(x);
@@ -217,8 +217,7 @@ inline sycl::event attn_prep_sg(sycl::queue &q, const PrepArgs a, int sgw) {
             for (int k = 0; k < NK; ++k) {
                 const int c = hh * hd + l + SG * k;
                 const float x = v[k] * f;
-                size_t i = (size_t)t * kd + c;
-                (isv ? a.Vx : a.Kx)[i] = x;
+                prep_kv_store(isv ? a.Vx : a.Kx, (size_t)t * kd + c, x);
                 if (isv && a.vld > 0) a.Vc[(size_t)c * a.vld + slot] = sycl::half(x);
                 else (isv ? a.Vc : a.Kc)[(size_t)slot * kd + c] = sycl::half(x);
                 if (t == a.ntok - 1) conv_save(a.st_out, off, c, win[k]);
