@@ -8,15 +8,15 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-28, commit `ce1f2ea9fa`)
+## Current Best Verified Numbers (as of 2026-11-28, commit `47307db504`)
 
 ### Single-Card Performance (1× B70)
 
 | Context | Prompt (tok/s) | Plain Decode (tok/s) | DSpark Decode (tok/s) | Notes / Evidence |
 |---|---:|---:|---:|---|
-| Short (`haiku`/`code`) | — | **94.2–94.9** (**+1.69%** R11b 6/6 cards!) | **152.6–155.2** (**+0.48%** R11d 6/6 on top of R11a+b!) | R11d (`ce1f2ea9fa`, `−87` launches/check: 6c mean **152.55**, c0 **155.19** / c3 **154.87** DSpark records!); R11b (`11423897cd`: 6c mean **94.18**, c0 **94.55** / `code 128` **94.87** plain; `span 10.547 ms`); 4-seq **160.7 tok/s** |
-| 3K (`3,127` tok) | **1,981** (`+full app 47` pruning) | **87.1–88.1** (**+1.66%** R11b 6/6 cards!) | **139.1–142.4** (`256t`, **+0.63%** R11d 6/6!) / **125.4** (`128t`) | R11d (6c mean **139.12**, c0 **142.39** 3K DSpark record!) + R11b (c0 **88.12** 3K plain record!) + `137fc13c1c` (`long16 1,980.8`) |
-| 31K (`31,270` tok) | **1,548+** (`+0.1–0.6%` SOA + `app 47`) | ~70.5+ | **119.7–124.0+** | Exact XMX + ESIMD pairs + `xd::splite3` + NVFP4 SOA + full `app 47` + `F32_HI16` |
+| Short (`haiku`/`code`) | — | **94.2–94.9** (**+1.69%** R11b 6/6 cards!) | **152.6–155.3** (**+0.48%** R11d 6/6 on top of R11a+b!) | R12b (`47307db504`: c0 DSpark **155.30**, `code 128` **94.85**); R11d (`ce1f2ea9fa`: 6c mean **152.55**, c0 **155.19** / c3 **154.87**); R11b (6c mean **94.18**, c0 **94.55**, `span 10.487 ms`); 4-seq **160.7 tok/s**; OpenAI 4-server cold 12-prompt suite **94.51 plain / 128.51 DSpark** |
+| 3K (`3,127` tok) | **1,989–1,996** (**+0.87%** 6c / **+1.94%** c0 R12b!) | **87.1–88.1** (**+1.66%** R11b 6/6 cards!) | **139.1–142.4** (`256t`, **+0.63%** R11d 6/6!) / **125.4** (`128t`) | R12b (`47307db504`, `INK_MOE_SPLIT_ONCE=1`: `moe_tiles 48.6→34.6 ms`, c0 **1,988.7** / `long16` **1,996.0 tok/s**, 6/6 beat OFF +1.00%!) + R11d (c0 **142.39**) + R11b (c0 **88.12**) |
+| 31K (`31,270` tok) | **1,634–1,720** (**+0.73%** 6/6 cards R12b!) | ~70.5+ | **119.7–124.0+** | R12b (`47307db504`: 6/6 cards won +0.73% vs BASE / +0.79% vs OFF, 6c mean **1,633.8**, c0 **1,720.1**, c3 **1,699.7 tok/s**!) |
 | 100K | **1,110–1,207+** plain (`+0.87%` full `app 47`) / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `137fc13c1c` (6/6 cards +0.87% 100K plain) + `a131fcb7ab` (+5.31%) + `edfd7f95bc` (+3.68% DSpark) |
 | 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |
 | 530K needle | **351.6+** | **22.5** | **45.8** (515K) | Fits on 1 card; both hidden facts exact |
@@ -28,7 +28,7 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 | 2 cards (`0–1` / `1+2`) | **2,233 / 2,838** (`+22/+13%`) | 1,962 tok/s (1.89×) | 1,425 tok/s (1.99×) | 51.9 plain / 77.8 DSpark | 400.9 tok/s | 12.56 (19.37 first 200) | **33.97 tok/s** |
 | 4 cards (`0–3` / `1–4`) | **3,052 / 4,623** (`+74/+38%`) | **3,709 tok/s** (`+3.1%`) | 2,786 tok/s (3.83×) | 59.4 plain / 84.9 DSpark | 795.7 tok/s | 16.01 (28.18 first 200) | **48.18 tok/s** |
 | 5 cards (`1–5`) | — | 3,857 tok/s (3.70×) | **3,076 tok/s** | **58.9 plain** (`59.4` P=3) / **89.3 DSpark** (`+5.6/+3.8%`) | 812.8 tok/s | 16.64 (34.78 first 200) | **62.29 tok/s** |
-| 6 cards (`0–5`, cuts `7,15,23,30,37`) | **3,149 / 5,997** (`+89/+71%`) | **4,793.8** plain / **4,568.2** DSpark (`+3.6%`) | **3,443.0** plain / **3,390.8** DSpark (`+1.7%`) | **62.0 plain / 91.2 DSpark** (`f8cb2ae7e0`) | **891.6 tok/s** (**+9.7%** vs 5c) | — | **68.59 tok/s** (**+10.1%** vs 5c) |
+| 6 cards (`0–5`, cuts `7,15,23,30,37`) | **3,149 / 5,997** (`+89/+71%`) | **4,793.8** plain / **4,568.2** DSpark (`+3.6%`) | **3,470.7** plain / **3,390.8** DSpark (`+1.7%`) | **65.14 plain / 138.69 DSpark** (post-R11!) | **891.6 tok/s** (**+9.7%** vs 5c) | — | **68.59 tok/s** (**+10.1%** vs 5c) |
 
 *(Serving default: `INK_SHARD_MIN=32768`, cards `0–5` enabled in `serve/config.json`, server stopped during optimization.)*
 
