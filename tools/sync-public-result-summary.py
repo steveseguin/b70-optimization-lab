@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the root README's public package headlines synced to package manifests."""
+"""Keep the package directory's Markdown catalog in sync with its JSON catalog."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-README = ROOT / "README.md"
+README = ROOT / "packages" / "README.md"
 CATALOG = ROOT / "packages" / "catalog.json"
 START = "<!-- BEGIN GENERATED PUBLIC PACKAGE HEADLINES -->"
 END = "<!-- END GENERATED PUBLIC PACKAGE HEADLINES -->"
@@ -48,7 +48,7 @@ def render() -> str:
             f"{hardware['cards']}&times; B70 · {library['quantization']} · "
             f"{library['runtime_label']}"
         )
-        detail = f"models/{package['id']}.html"
+        detail = Path(package["manifest"]).parent.relative_to("packages")
         measured = (
             f"**`{format_value(float(metric['value']))} {metric['unit']}`**<br>"
             f"{metric['label']}"
@@ -56,9 +56,9 @@ def render() -> str:
             else f"**{missing_headline_label(library)}**<br>{library['benchmark_status']}"
         )
         lines.append(
-            f"| **[{package['name']}]({detail})**<br>{deployment} | "
+            f"| **[{package['name']}]({detail.as_posix()}/)**<br>{deployment} | "
             f"`{package['status']}` · {clean_host} | "
-            f"{measured} | [reproduction guide]({package['guide']}) |"
+            f"{measured} | [reproduction guide](../{package['guide']}) |"
         )
     lines.append(END)
     return "\n".join(lines)
@@ -67,7 +67,7 @@ def render() -> str:
 def update(check: bool) -> int:
     current = README.read_text(encoding="utf-8")
     if START not in current or END not in current:
-        raise SystemExit("README.md is missing generated package-headline markers")
+        raise SystemExit("packages/README.md is missing generated package-headline markers")
     before, remainder = current.split(START, 1)
     _, after = remainder.split(END, 1)
     expected = before + render() + after

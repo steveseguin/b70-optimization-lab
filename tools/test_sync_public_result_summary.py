@@ -20,7 +20,10 @@ class PublicResultSummaryTests(unittest.TestCase):
         catalog = json.loads(MODULE.CATALOG.read_text(encoding="utf-8"))
         for package in catalog["packages"]:
             with self.subTest(package=package["id"]):
-                self.assertIn(f"models/{package['id']}.html", block)
+                directory = (MODULE.ROOT / package["manifest"]).parent
+                link = directory.relative_to(MODULE.README.parent).as_posix()
+                self.assertIn(f"[{package['name']}]({link}/)", block)
+                self.assertIn(f"[reproduction guide](../{package['guide']})", block)
                 metric = package["library"].get("featured_metric")
                 if metric is None:
                     self.assertIn(
