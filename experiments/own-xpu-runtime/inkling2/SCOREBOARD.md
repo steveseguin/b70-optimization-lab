@@ -8,14 +8,14 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-28, commit `47307db504`)
+## Current Best Verified Numbers (as of 2026-11-28, commit `7b55ad0f3b`)
 
 ### Single-Card Performance (1× B70)
 
 | Context | Prompt (tok/s) | Plain Decode (tok/s) | DSpark Decode (tok/s) | Notes / Evidence |
 |---|---:|---:|---:|---|
-| Short (`haiku`/`code`) | — | **94.2–94.9** (**+1.69%** R11b 6/6 cards!) | **152.6–155.3** (**+0.48%** R11d 6/6 on top of R11a+b!) | R12b (`47307db504`: c0 DSpark **155.30**, `code 128` **94.85**); R11d (`ce1f2ea9fa`: 6c mean **152.55**, c0 **155.19** / c3 **154.87**); R11b (6c mean **94.18**, c0 **94.55**, `span 10.487 ms`); 4-seq **160.7 tok/s**; OpenAI 4-server cold 12-prompt suite **94.51 plain / 128.51 DSpark** |
-| 3K (`3,127` tok) | **1,989–1,996** (**+0.87%** 6c / **+1.94%** c0 R12b!) | **87.1–88.1** (**+1.66%** R11b 6/6 cards!) | **139.1–142.4** (`256t`, **+0.63%** R11d 6/6!) / **125.4** (`128t`) | R12b (`47307db504`, `INK_MOE_SPLIT_ONCE=1`: `moe_tiles 48.6→34.6 ms`, c0 **1,988.7** / `long16` **1,996.0 tok/s**, 6/6 beat OFF +1.00%!) + R11d (c0 **142.39**) + R11b (c0 **88.12**) |
+| Short (`haiku`/`code`) | — | **94.2–94.9** (**+1.69%** R11b 6/6 cards!) | **153.5–155.9** (**+0.66%** R12a 6/6 on top of R11d!) | R12a (`7b55ad0f3b`, zero-SLM `XSmall3`: 6c mean **153.51**, c0 **155.88** / c3 **155.60** all-time records, `dspark_haiku` **+0.67%** c0 **123.58**, 4-seq **161.8 tok/s** record!); R11b (6c mean **94.18**, c0 **94.55**, `span 10.487 ms`); OpenAI 4-server cold 12-prompt suite **94.51 plain / 128.51 DSpark** |
+| 3K (`3,127` tok) | **1,989–1,996** (**+0.87%** 6c / **+1.94%** c0 R12b!) | **87.1–88.1** (**+1.66%** R11b 6/6 cards!) | **139.1–142.4+** (`256t`, R11d) / **123.3–126.2** (`64t`, **+0.61%** R12a 6/6!) | R12a (`7b55ad0f3b`: `long3k+64` 6c **122.52→123.27**, c0 **126.18**); R12b (`47307db504`, `INK_MOE_SPLIT_ONCE=1`: `moe_tiles 48.6→34.6 ms`, c0 **1,988.7** / `long16` **1,996.2 tok/s**, 6/6 beat OFF +1.00%!) + R11d (c0 `256t` **142.39**) + R11b (c0 **88.12**) |
 | 31K (`31,270` tok) | **1,634–1,720** (**+0.73%** 6/6 cards R12b!) | ~70.5+ | **119.7–124.0+** | R12b (`47307db504`: 6/6 cards won +0.73% vs BASE / +0.79% vs OFF, 6c mean **1,633.8**, c0 **1,720.1**, c3 **1,699.7 tok/s**!) |
 | 100K | **1,110–1,207+** plain (`+0.87%` full `app 47`) / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `137fc13c1c` (6/6 cards +0.87% 100K plain) + `a131fcb7ab` (+5.31%) + `edfd7f95bc` (+3.68% DSpark) |
 | 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |
