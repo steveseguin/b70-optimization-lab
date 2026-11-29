@@ -19,6 +19,10 @@
 #include <tuple>
 #include <unistd.h>
 #include <vector>
+#ifdef INK_WIDE_MULTI
+#include <exception>
+#include <mutex>
+#endif
 
 namespace ink {
 
@@ -109,6 +113,22 @@ inline std::vector<sycl::device> cards() {
 struct Device {
     sycl::device dev;
     sycl::context ctx;
+#ifdef INK_WIDE_MULTI
+    // Declared before q so these members outlive queue destruction as well as the explicit destructor drain.
+    std::mutex async_mutex;
+    std::exception_ptr async_error;
+    // Consume the first latched asynchronous error. Recovery must call this after wait_and_throw(), which can itself
+    // trigger the handler, on both devices before either queue can be considered cleanly drained.
+    std::exception_ptr take_async_error() {
+        std::lock_guard<std::mutex> lock(async_mutex);
+        std::exception_ptr error = async_error;
+        async_error = {};
+        return error;
+    }
+    void rethrow_async_error() {
+        if (std::exception_ptr error = take_async_error()) std::rethrow_exception(error);
+    }
+#endif
     sycl::queue q;
     int index = -1;
     std::string pci;
@@ -123,10 +143,29 @@ struct Device {
         dev = all[idx];
         ctx = sycl::context(dev);
         // INK_PROF=1: kernel timestamps for the profiler (the queue stays in order)
+#ifdef INK_WIDE_MULTI
+        const bool profile = std::getenv("INK_PROF") && std::atoi(std::getenv("INK_PROF"));
+        // Only the opted-in decode pipeline changes queue error handling. The handler retains the first asynchronous
+        // error until the coordinator's throwing completion fences can join it to the original cohort failure.
+        if (std::getenv("INK_SPLIT_PIPE") && std::string(std::getenv("INK_SPLIT_PIPE")) == "1") {
+            auto handler = [this](sycl::exception_list errors) {
+                std::lock_guard<std::mutex> lock(async_mutex);
+                for (const auto &error : errors) if (!async_error) async_error = error;
+            };
+            if (profile)
+                q = sycl::queue(ctx, dev, handler, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+            else
+                q = sycl::queue(ctx, dev, handler, sycl::property_list{sycl::property::queue::in_order{}});
+        } else if (profile)
+            q = sycl::queue(ctx, dev, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+        else
+            q = sycl::queue(ctx, dev, sycl::property::queue::in_order{});
+#else
         if (std::getenv("INK_PROF") && std::atoi(std::getenv("INK_PROF")))
             q = sycl::queue(ctx, dev, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
         else
             q = sycl::queue(ctx, dev, sycl::property::queue::in_order{});
+#endif
         if (dev.has(sycl::aspect::ext_intel_pci_address)) pci = dev.get_info<sycl::ext::intel::info::device::pci_address>();
     }
     // the queue drained before its memory is freed (an exception can leave work queued), then 20 ms before the process

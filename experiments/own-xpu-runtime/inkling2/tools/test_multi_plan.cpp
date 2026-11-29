@@ -4,6 +4,7 @@
 #include "../src/xmx_q_wide.hpp"
 
 #include <climits>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -50,7 +51,7 @@ static void test_wide_config() {
     for (const char *v : {"", "3", "9", "-1", "00", "02", "20", "2 ", " 2", "+2", "2x", "auto", "true", "on", "fused"})
         must_throw([&] { (void)parse_wide_dense(v); }, "invalid INK_WIDE_DENSE spelling");
 
-    const char *const keys[] = {"INK_WIDE_MOE", "INK_WIDE_FULLK", "INK_WIDE_XQ", "INK_WIDE_OUT", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
+    const char *const keys[] = {"INK_WIDE_MOE", "INK_WIDE_FULLK", "INK_WIDE_XQ", "INK_WIDE_OUT", "INK_WIDE_PREP", "INK_SPLIT_PIPE", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
     for (const char *k : keys) check(unsetenv(k) == 0, "unset wide env");
     WideConfig c = wide_config_from_env();
     check(c.wide_moe && c.wide_fullk && c.wide_xq && c.wide_out && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2,
@@ -570,6 +571,476 @@ static void test_split_wide_plan() {
     must_throw([&] { (void)split_carry_bytes(1, slots.size(), 2304, 56, false); }, "mix scores without mix table");
 }
 
+static SplitPipeRow pipe_row(int slot, int generation = 0, uint64_t epoch_base = 0) {
+    SplitPipeRow r;
+    r.request = 1000 + (uint64_t)slot;
+    r.slot = slot;
+    r.slot_epoch = (epoch_base ? epoch_base : 1) + (uint64_t)slot;
+    r.generation = (uint64_t)generation;
+    r.input_id = slot + 1;
+    r.pre_position = generation + slot % 3;
+    r.pre_cpar = (slot + generation) & 1;
+    r.remaining_rounds = 8 - generation;
+    return r;
+}
+static std::vector<SplitPipeRow> pipe_rows(const std::vector<int> &slots, int generation = 0, uint64_t epoch_base = 0) {
+    std::vector<SplitPipeRow> rows;
+    rows.reserve(slots.size());
+    for (int slot : slots) rows.push_back(pipe_row(slot, generation, epoch_base));
+    return rows;
+}
+static std::vector<int32_t> pipe_ids(const std::vector<SplitPipeRow> &rows) {
+    std::vector<int32_t> ids;
+    ids.reserve(rows.size());
+    for (const SplitPipeRow &r : rows) ids.push_back((int32_t)(20 + r.slot + (int)r.generation));
+    return ids;
+}
+static std::array<std::vector<bool>, 2> pipe_terminals(const std::array<std::vector<SplitPipeRow>, 2> &rows) {
+    return {std::vector<bool>(rows[0].size(), false), std::vector<bool>(rows[1].size(), false)};
+}
+// A complete physical generation, with both heads filled before either tail. Empty cohorts deliberately make no calls.
+static void run_pipe_round(SplitPipeExecution &x, const std::array<std::vector<SplitPipeRow>, 2> &rows,
+                           const std::array<std::vector<bool>, 2> &terminal, bool logits = false) {
+    const uint64_t old_submissions = x.submissions(), old_tail_submissions = x.tail_submissions(), old_retired = x.retired_tokens();
+    std::array<uint64_t, 2> epochs{};
+    for (SplitPipeCohort c : {SplitPipeCohort::A, SplitPipeCohort::B}) {
+        const size_t k = split_pipe_cohort_index(c);
+        if (rows[k].empty()) continue;
+        check(terminal[k].size() == rows[k].size(), "physical round terminal shape");
+        epochs[k] = x.begin_head(c, rows[k], logits);
+        x.complete_d2h(c, epochs[k]);
+    }
+    for (SplitPipeCohort c : {SplitPipeCohort::A, SplitPipeCohort::B}) {
+        const size_t k = split_pipe_cohort_index(c);
+        if (rows[k].empty()) continue;
+        x.begin_tail(c, epochs[k]);
+        x.complete_h2d(c, epochs[k]);
+        x.complete_sample(c, epochs[k]);
+        if (logits && c == SplitPipeCohort::A) x.complete_logits(c, epochs[k]);
+        x.complete_ids(c, epochs[k], pipe_ids(rows[k]));
+        if (logits && c == SplitPipeCohort::B) x.complete_logits(c, epochs[k]);
+        const auto &feedback = x.feedback(c, epochs[k]);
+        for (size_t i = 0; i < rows[k].size(); ++i)
+            check(feedback[i].slot == rows[k][i].slot && feedback[i].slot_epoch == rows[k][i].slot_epoch &&
+                  feedback[i].generation == rows[k][i].generation &&
+                  feedback[i].post_position == rows[k][i].pre_position + 1 &&
+                  feedback[i].post_cpar == (rows[k][i].pre_cpar ^ 1),
+                  "immutable feedback row order, epoch, position and parity");
+        x.publish(c, epochs[k], terminal[k]);
+    }
+    const uint64_t launched = (uint64_t)(!rows[0].empty()) + (uint64_t)(!rows[1].empty());
+    check(x.submissions() - old_submissions == launched && x.tail_submissions() - old_tail_submissions == launched,
+          "empty cohorts launch nothing and nonempty cohorts launch once");
+    check(x.retired_tokens() - old_retired == rows[0].size() + rows[1].size(), "physical round retires every row once");
+}
+
+static void test_split_pipe_plan() {
+    check(unsetenv("INK_SPLIT_PIPE") == 0 && !split_pipe_enabled_from_env() && !wide_config_from_env().split_pipe,
+          "INK_SPLIT_PIPE defaults off");
+    check(setenv("INK_SPLIT_PIPE", "0", 1) == 0 && !split_pipe_enabled_from_env(), "INK_SPLIT_PIPE exact zero");
+    check(setenv("INK_SPLIT_PIPE", "1", 1) == 0 && split_pipe_enabled_from_env() && wide_config_from_env().split_pipe,
+          "INK_SPLIT_PIPE exact one");
+    for (const char *v : {"", "00", "01", "2", "-1", "true", "auto", " 1", "1 ", "1x"}) {
+        check(setenv("INK_SPLIT_PIPE", v, 1) == 0, "set malformed split-pipe switch");
+        must_throw([] { (void)split_pipe_enabled_from_env(); }, "strict INK_SPLIT_PIPE parsing");
+        must_throw([] { (void)wide_config_from_env(); }, "wide config rejects malformed INK_SPLIT_PIPE");
+    }
+    check(unsetenv("INK_SPLIT_PIPE") == 0, "clear INK_SPLIT_PIPE");
+
+    SplitPipeTopology topology;
+    validate_split_pipe_topology(topology);
+    for (bool SplitPipeTopology::*field : {&SplitPipeTopology::distinct_contexts, &SplitPipeTopology::matching_slot_counts,
+                                           &SplitPipeTopology::head_memory_admitted, &SplitPipeTopology::tail_memory_admitted}) {
+        SplitPipeTopology bad = topology;
+        bad.*field = false;
+        must_throw([&] { validate_split_pipe_topology(bad); }, "split-pipe contexts, slots and both-card admission");
+    }
+    SplitPipeTopology bad = topology;
+    bad.cut = 23;
+    must_throw([&] { validate_split_pipe_topology(bad); }, "split-pipe requires cut 24");
+    bad = topology; bad.head_card = bad.tail_card = 0;
+    must_throw([&] { validate_split_pipe_topology(bad); }, "split-pipe requires distinct ordered cards");
+    bad = topology; bad.ubatch = 16;
+    must_throw([&] { validate_split_pipe_topology(bad); }, "split-pipe validates seqs/T admission");
+    bad = topology; bad.switches.mix_tab = false;
+    must_throw([&] { validate_split_pipe_topology(bad); }, "split-pipe validates required mix switch");
+
+    for (int n = 0; n <= 32; ++n) {
+        std::vector<int> forward((size_t)n), reverse((size_t)n), shuffled((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            forward[(size_t)i] = i;
+            reverse[(size_t)i] = n - 1 - i;
+            shuffled[(size_t)i] = (7 * i) % 32;
+        }
+        for (const std::vector<int> *order : {&forward, &reverse, &shuffled}) {
+            const SplitPipeCohorts p = split_pipe_cohorts(*order, 32);
+            check(p.a.size() == (size_t)std::min(n, 16) && p.b.size() == (size_t)std::max(0, n - 16) && p.size() == (size_t)n,
+                  "first 16 in A and remainder in B for every writer count");
+            std::vector<int> joined = p.a;
+            joined.insert(joined.end(), p.b.begin(), p.b.end());
+            check(joined == *order, "cohorts preserve forward/reverse/shuffled caller order");
+            uint32_t mask = 0;
+            for (int slot : joined) {
+                check(!(mask & (uint32_t{1} << slot)), "cohorts are disjoint");
+                mask |= uint32_t{1} << slot;
+            }
+        }
+    }
+    check(split_pipe_cohorts(std::vector<int>{}, 32).empty(), "zero writers plan no work");
+    std::vector<SplitPipeWriter> readers;
+    for (int s = 0; s < 20; ++s) readers.push_back(SplitPipeWriter{s, true, s < 17});
+    const SplitPipeCohorts with_readers = split_pipe_cohorts(readers, 32);
+    check(with_readers.a.size() == 16 && with_readers.b.size() == 1 && with_readers.b[0] == 16,
+          "active prompt readers do not count as writers");
+    must_throw([] { (void)split_pipe_cohorts(std::vector<SplitPipeWriter>{{0, false, true}}, 32); },
+               "inactive writer candidate is rejected");
+    must_throw([] { (void)split_pipe_cohorts(std::vector<int>{1, 1}, 32); }, "duplicate writer is rejected");
+    must_throw([] { (void)split_pipe_cohorts(std::vector<int>{-1}, 32); }, "negative writer is rejected");
+    must_throw([] { (void)split_pipe_cohorts(std::vector<int>{32}, 32); }, "out-of-range writer is rejected");
+    must_throw([] { (void)split_pipe_cohorts(std::vector<int>{0}, 0); }, "writer planner validates slot count");
+
+    SplitPipeExecution preflight(32, 1000, 128);
+    std::vector<int> first16(16);
+    std::iota(first16.begin(), first16.end(), 0);
+    std::vector<SplitPipeRow> valid = pipe_rows(first16);
+    auto reject = [&](const std::vector<SplitPipeRow> &rows) {
+        must_throw([&] { (void)preflight.begin_head(SplitPipeCohort::A, rows); }, "invalid row rejected before submission");
+        check(preflight.submissions() == 0 && preflight.outstanding_mask() == 0 && preflight.poisoned_mask() == 0 &&
+                  preflight.carry_state(SplitPipeCohort::A) == SplitPipeCarryState::Free,
+              "preflight rejection arms and poisons zero slots");
+    };
+    std::vector<SplitPipeRow> rows = valid;
+    rows[3] = rows[2]; reject(rows);
+    rows = valid; rows[0].slot = 32; reject(rows);
+    rows = valid; rows[0].active = false; reject(rows);
+    rows = valid; rows[0].pending_input = false; reject(rows);
+    rows = valid; rows[0].remaining_rounds = 0; reject(rows);
+    rows = valid; rows[0].pre_position = 128; reject(rows);
+    rows = valid; rows[0].pre_cpar = 2; reject(rows);
+    rows = valid; rows[0].input_id = 1000; reject(rows);
+    rows = valid; rows.push_back(pipe_row(16)); reject(rows);
+    reject({});
+}
+
+static void test_split_pipe_carry() {
+    for (int n = 0; n <= 16; ++n) {
+        const SplitPipeCarryLayout l = split_pipe_carry_layout(n);
+        check(l.part_bytes == (size_t)n * 9444 && l.bytes == (size_t)n * 47220, "compact carry byte equation");
+        for (size_t p = 0; p < SPLIT_PIPE_CARRY_ROWS.size(); ++p) {
+            check(l.part_offset[p] == p * l.part_bytes && l.inverse_offset[p] == l.part_offset[p] + (size_t)n * 9216 &&
+                  l.mix_offset[p] == l.inverse_offset[p] + (size_t)n * 4,
+                  "per-part embedding/inverse/mix offsets");
+            if (n) check(l.part_offset[p] + l.part_bytes <= l.bytes, "carry part stays inside compact buffer");
+        }
+        if (n) check(validate_cut24_carry(std::vector<int>(SPLIT_PIPE_CARRY_ROWS.begin(), SPLIT_PIPE_CARRY_ROWS.end()), 2304, 56, n) == l.bytes,
+                     "carry layout agrees with engine carry ledger");
+    }
+    check(split_pipe_carry_layout(16).bytes == 755520 && 2 * split_pipe_carry_layout(16).bytes == 1511040,
+          "two full host carries total 1,511,040 bytes");
+    must_throw([] { (void)split_pipe_carry_layout(-1); }, "negative compact carry rows");
+    must_throw([] { (void)split_pipe_carry_layout(17); }, "cohort carry exceeds 16 rows");
+
+    for (int n : {1, 7, 16}) {
+        const SplitPipeCarryLayout l = split_pipe_carry_layout(n);
+        std::vector<uint8_t> storage(2 * SPLIT_PIPE_CARRY_BUFFER_BYTES + 32, 0xa5);
+        const size_t bases[2] = {16, 16 + SPLIT_PIPE_CARRY_BUFFER_BYTES};
+        for (int b = 0; b < 2; ++b)
+            for (size_t p = 0; p < 5; ++p) {
+                std::fill(storage.begin() + (std::ptrdiff_t)(bases[b] + l.part_offset[p]),
+                          storage.begin() + (std::ptrdiff_t)(bases[b] + l.inverse_offset[p]), (uint8_t)(0x10 + p));
+                std::fill(storage.begin() + (std::ptrdiff_t)(bases[b] + l.inverse_offset[p]),
+                          storage.begin() + (std::ptrdiff_t)(bases[b] + l.mix_offset[p]), (uint8_t)(0x20 + p));
+                std::fill(storage.begin() + (std::ptrdiff_t)(bases[b] + l.mix_offset[p]),
+                          storage.begin() + (std::ptrdiff_t)(bases[b] + l.part_offset[p] + l.part_bytes), (uint8_t)(0x30 + p));
+            }
+        bool canaries = true;
+        for (size_t i = 0; i < storage.size(); ++i) {
+            bool written = false;
+            for (size_t base : bases)
+                for (size_t p = 0; p < 5; ++p)
+                    written |= i >= base + l.part_offset[p] && i < base + l.part_offset[p] + l.part_bytes;
+            if (!written && storage[i] != 0xa5) canaries = false;
+        }
+        check(canaries, "compact two-buffer writes preserve prefix, suffix, inter-buffer and unused-tail canaries");
+    }
+
+    SplitPipeCarryTracker carries;
+    check(carries.state(SplitPipeCohort::A) == SplitPipeCarryState::Free &&
+              carries.state(SplitPipeCohort::B) == SplitPipeCarryState::Free,
+          "both carries initially free");
+    carries.begin_head(SplitPipeCohort::A, 1);
+    must_throw([&] { carries.begin_head(SplitPipeCohort::A, 2); }, "head cannot refill a filling carry");
+    must_throw([&] { carries.complete_d2h(SplitPipeCohort::A, 2); }, "stale D2H event rejected");
+    check(carries.state(SplitPipeCohort::A) == SplitPipeCarryState::HeadFilling, "stale event leaves carry unchanged");
+    carries.complete_d2h(SplitPipeCohort::A, 1);
+    check(carries.state(SplitPipeCohort::A) == SplitPipeCarryState::Ready, "D2H publishes ready");
+    carries.begin_tail(SplitPipeCohort::A, 1);
+    must_throw([&] { carries.begin_head(SplitPipeCohort::A, 2); }, "H2D fence gates carry reuse");
+    carries.complete_h2d(SplitPipeCohort::A, 1);
+    check(carries.state(SplitPipeCohort::A) == SplitPipeCarryState::Free, "last H2D frees carry");
+    must_throw([&] { carries.complete_h2d(SplitPipeCohort::A, 1); }, "duplicate H2D event rejected");
+    carries.begin_head(SplitPipeCohort::B, 2);
+    check(carries.state(SplitPipeCohort::A) == SplitPipeCarryState::Free &&
+              carries.state(SplitPipeCohort::B) == SplitPipeCarryState::HeadFilling,
+          "carry epochs and states are independent");
+}
+
+static void test_split_pipe_execution() {
+    std::vector<int> order(32);
+    std::iota(order.begin(), order.end(), 0);
+    const SplitPipeCohorts p = split_pipe_cohorts(order, 32);
+    SplitPipeExecution x(32, 1000, 256);
+    std::vector<SplitPipeRow> a0 = pipe_rows(p.a), b0 = pipe_rows(p.b);
+    const uint64_t ae0 = x.begin_head(SplitPipeCohort::A, a0);
+    must_throw([&] { (void)x.begin_head(SplitPipeCohort::B, b0); }, "D2H fence prevents early head scratch reuse");
+    x.complete_d2h(SplitPipeCohort::A, ae0);
+    const uint64_t be0 = x.begin_head(SplitPipeCohort::B, b0);
+    x.complete_d2h(SplitPipeCohort::B, be0);
+    check(x.head_scratch_free() && x.outstanding_mask() == std::numeric_limits<uint32_t>::max(),
+          "both heads outstanding after their D2H fences");
+    must_throw([&] { x.begin_tail(SplitPipeCohort::B, be0); }, "tail cannot overtake earlier cohort");
+    x.begin_tail(SplitPipeCohort::A, ae0);
+    must_throw([&] { x.complete_sample(SplitPipeCohort::A, ae0); }, "sampling cannot complete before tail H2D");
+    must_throw([&] { x.complete_ids(SplitPipeCohort::A, ae0, pipe_ids(a0)); }, "IDs cannot complete before H2D and sampling");
+    must_throw([&] { x.publish(SplitPipeCohort::A, ae0, std::vector<bool>(a0.size(), false)); },
+               "publication and retirement cannot complete before tail H2D");
+    check(x.state(SplitPipeCohort::A) == SplitPipeBatchState::TailRunning &&
+              x.outstanding_mask() == std::numeric_limits<uint32_t>::max(),
+          "rejected early transitions leave the submitted cohort unretired");
+    x.complete_h2d(SplitPipeCohort::A, ae0);
+    x.complete_sample(SplitPipeCohort::A, ae0);
+    x.complete_ids(SplitPipeCohort::A, ae0, pipe_ids(a0));
+    std::vector<SplitPipeRow> a1 = pipe_rows(p.a, 1);
+    must_throw([&] { (void)x.begin_head(SplitPipeCohort::A, a1); }, "A1 forbidden before A0 feedback publication");
+    x.publish(SplitPipeCohort::A, ae0, std::vector<bool>(a0.size(), false));
+    check(x.submitted_unretired_mask() == 0xffff0000, "retired A leaves only B outstanding");
+    const uint64_t ae1 = x.begin_head(SplitPipeCohort::A, a1, true);
+    x.complete_d2h(SplitPipeCohort::A, ae1);
+    check(ae1 != ae0 && x.carry_state(SplitPipeCohort::B) == SplitPipeCarryState::Ready,
+          "A1 launches before B0 tail completes");
+
+    x.begin_tail(SplitPipeCohort::B, be0);
+    must_throw([&] { x.complete_sample(SplitPipeCohort::B, be0); }, "every cohort enforces the H2D sampling gate");
+    x.complete_h2d(SplitPipeCohort::B, be0);
+    x.complete_sample(SplitPipeCohort::B, be0);
+    must_throw([&] { x.begin_tail(SplitPipeCohort::A, ae1); }, "delayed IDs retain tail scratch");
+    x.complete_ids(SplitPipeCohort::B, be0, pipe_ids(b0));
+    check(x.tail_scratch_free(), "IDs without requested logits release B tail scratch");
+    x.begin_tail(SplitPipeCohort::A, ae1);
+    must_throw([&] { x.complete_logits(SplitPipeCohort::A, ae1); }, "requested logits cannot complete before tail H2D");
+    x.complete_h2d(SplitPipeCohort::A, ae1);
+    std::vector<SplitPipeRow> b1 = pipe_rows(p.b, 1);
+    must_throw([&] { (void)x.begin_head(SplitPipeCohort::B, b1); }, "H2D completion alone cannot reuse an unretired cohort");
+    x.publish(SplitPipeCohort::B, be0, std::vector<bool>(b0.size(), false));
+    x.complete_sample(SplitPipeCohort::A, ae1);
+    x.complete_ids(SplitPipeCohort::A, ae1, pipe_ids(a1));
+    check(!x.tail_scratch_free(), "final requested logits independently retain tail scratch after IDs");
+    const uint64_t be1 = x.begin_head(SplitPipeCohort::B, b1);
+    x.complete_d2h(SplitPipeCohort::B, be1);
+    must_throw([&] { x.begin_tail(SplitPipeCohort::B, be1); }, "later tail cannot overtake delayed-logits A1");
+    x.complete_logits(SplitPipeCohort::A, ae1);
+    check(x.tail_scratch_free(), "final logits release tail scratch");
+    x.publish(SplitPipeCohort::A, ae1, std::vector<bool>(a1.size(), false));
+    x.begin_tail(SplitPipeCohort::B, be1);
+    x.complete_h2d(SplitPipeCohort::B, be1);
+    x.complete_sample(SplitPipeCohort::B, be1);
+    x.complete_ids(SplitPipeCohort::B, be1, pipe_ids(b1));
+    x.publish(SplitPipeCohort::B, be1, std::vector<bool>(b1.size(), false));
+    check(x.submissions() == 4 && x.tail_submissions() == 4 && x.retired_tokens() == 64 &&
+              x.outstanding_mask() == 0 && x.submitted_unretired_mask() == 0 &&
+              x.carry_state(SplitPipeCohort::A) == SplitPipeCarryState::Free &&
+              x.carry_state(SplitPipeCohort::B) == SplitPipeCarryState::Free,
+          "overlap scenario retires all work and frees both carries");
+}
+
+static void test_split_pipe_drain_cancel_reuse() {
+    SplitPipeExecution x(32, 1000, 256);
+    const int firsts[4] = {0, 1, 1, 16}, lasts[4] = {31, 17, 16, 16};
+    const int expected_batches[4] = {2, 2, 1, 1};
+    for (int generation = 0; generation < 4; ++generation) {
+        std::vector<int> active;
+        for (int slot = firsts[generation]; slot <= lasts[generation]; ++slot) active.push_back(slot);
+        const SplitPipeCohorts p = split_pipe_cohorts(active, 32);
+        if (generation == 0) check(p.a.size() == 16 && p.b.size() == 16, "drain starts 16+16");
+        if (generation == 1) check(p.a.size() == 16 && p.b.size() == 1, "drain reaches 16+1");
+        if (generation == 2) check(p.a.size() == 16 && p.b.empty(), "drain stops launching B at 16");
+        if (generation == 3) check(p.a.size() == 1 && p.b.empty(), "drain reaches one writer");
+        std::array<std::vector<SplitPipeRow>, 2> rows{pipe_rows(p.a, generation), pipe_rows(p.b, generation)};
+        auto terminal = pipe_terminals(rows);
+        for (size_t k = 0; k < 2; ++k)
+            for (size_t i = 0; i < rows[k].size(); ++i) {
+                const int slot = rows[k][i].slot;
+                terminal[k][i] = generation == 0 ? (slot == 0 || slot >= 18) :
+                                 generation == 1 ? slot == 17 :
+                                 generation == 2 ? slot != 16 : true;
+            }
+        const uint64_t before = x.submissions();
+        run_pipe_round(x, rows, terminal, generation == 0);
+        check(x.submissions() - before == (uint64_t)expected_batches[generation], "drain physical batch count");
+    }
+    check(x.retired_tokens() == 66 && x.outstanding_mask() == 0, "32 to 17 to 16 to 1 to 0 retires 66 tokens with mixed parity");
+    const SplitPipeCohorts empty = split_pipe_cohorts(std::vector<int>{}, 32);
+    std::array<std::vector<SplitPipeRow>, 2> empty_rows;
+    run_pipe_round(x, empty_rows, pipe_terminals(empty_rows));
+    check(x.retired_tokens() == 66 && empty.empty(), "all rows finishing early launches no extra work");
+
+    SplitPipeExecution c(4, 1000, 64);
+    SplitPipeRow r = pipe_row(2, 0, 50);
+    check(c.request_cancel(2, r.slot_epoch), "stop before first submission registers current epoch");
+    must_throw([&] { (void)c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{r}); },
+               "stop before submission prevents launch");
+    r.slot_epoch = 60;
+    const uint64_t e0 = c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{r});
+    check(c.request_cancel(2, 60), "stop after submission tags accepted epoch");
+    c.complete_d2h(SplitPipeCohort::A, e0);
+    c.begin_tail(SplitPipeCohort::A, e0);
+    c.complete_h2d(SplitPipeCohort::A, e0);
+    c.complete_sample(SplitPipeCohort::A, e0);
+    c.complete_ids(SplitPipeCohort::A, e0, pipe_ids({r}));
+    c.publish(SplitPipeCohort::A, e0, {false});
+    check(!c.slot_outstanding(2) && c.slot_cancelled(2), "cancelled accepted row retires once");
+    SplitPipeRow next = r; next.generation = 1; next.pre_position++; next.pre_cpar ^= 1; next.remaining_rounds--;
+    must_throw([&] { (void)c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{next}); },
+               "cancelled epoch cannot launch another token");
+
+    next = pipe_row(2, 0, 70);
+    const uint64_t e1 = c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{next});
+    must_throw([&] { c.complete_d2h(SplitPipeCohort::A, e0); }, "delayed old event cannot complete reused slot epoch");
+    check(!c.request_cancel(2, 60) && !c.slot_cancelled(2), "stale stop cannot cancel reused slot");
+    c.complete_d2h(SplitPipeCohort::A, e1);
+    c.begin_tail(SplitPipeCohort::A, e1);
+    c.complete_h2d(SplitPipeCohort::A, e1);
+    c.complete_sample(SplitPipeCohort::A, e1);
+    c.complete_ids(SplitPipeCohort::A, e1, pipe_ids({next}));
+    c.publish(SplitPipeCohort::A, e1, {true});
+    must_throw([&] { c.publish(SplitPipeCohort::A, e1, {true}); }, "terminal publication is exactly once");
+    SplitPipeRow after_eos = next; after_eos.generation = 1; after_eos.pre_position++; after_eos.pre_cpar ^= 1; after_eos.remaining_rounds--;
+    must_throw([&] { (void)c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{after_eos}); },
+               "early EOS finishes its slot epoch");
+    SplitPipeRow fresh = pipe_row(2, 0, 80);
+    const uint64_t e2 = c.begin_head(SplitPipeCohort::A, std::vector<SplitPipeRow>{fresh});
+    check(e2 != e1 && e2 != e0, "fresh request reuses retired slot with a new immutable epoch");
+}
+
+static void test_split_pipe_recovery() {
+    const SplitPipeFailureStage stages[] = {SplitPipeFailureStage::WorkerStart, SplitPipeFailureStage::HeadSubmit,
+        SplitPipeFailureStage::D2H, SplitPipeFailureStage::H2D, SplitPipeFailureStage::TailSubmit,
+        SplitPipeFailureStage::Sample, SplitPipeFailureStage::Readback, SplitPipeFailureStage::Publication};
+    std::vector<int> slots(32);
+    std::iota(slots.begin(), slots.end(), 0);
+    const SplitPipeCohorts p = split_pipe_cohorts(slots, 32);
+    for (SplitPipeFailureStage stage : stages) {
+        SplitPipeExecution x(32, 1000, 128);
+        std::array<std::vector<SplitPipeRow>, 2> rows{pipe_rows(p.a), pipe_rows(p.b)};
+        std::array<uint64_t, 2> epochs{};
+        if (stage != SplitPipeFailureStage::WorkerStart) {
+            epochs[0] = x.begin_head(SplitPipeCohort::A, rows[0]);
+            x.complete_d2h(SplitPipeCohort::A, epochs[0]);
+            epochs[1] = x.begin_head(SplitPipeCohort::B, rows[1]);
+            if (stage != SplitPipeFailureStage::HeadSubmit && stage != SplitPipeFailureStage::D2H) {
+                x.complete_d2h(SplitPipeCohort::B, epochs[1]);
+                x.begin_tail(SplitPipeCohort::A, epochs[0]);
+                if (stage != SplitPipeFailureStage::H2D) x.complete_h2d(SplitPipeCohort::A, epochs[0]);
+                if (stage == SplitPipeFailureStage::Sample || stage == SplitPipeFailureStage::Readback ||
+                    stage == SplitPipeFailureStage::Publication) {
+                    x.complete_sample(SplitPipeCohort::A, epochs[0]);
+                    if (stage == SplitPipeFailureStage::Readback || stage == SplitPipeFailureStage::Publication)
+                        x.complete_ids(SplitPipeCohort::A, epochs[0], pipe_ids(rows[0]));
+                }
+            }
+        }
+        std::exception_ptr original;
+        try { throw std::runtime_error("original injected failure"); } catch (...) { original = std::current_exception(); }
+        x.fail(stage, original);
+        x.fail(SplitPipeFailureStage::Publication);
+        const uint32_t expected = stage == SplitPipeFailureStage::WorkerStart ? 0 : std::numeric_limits<uint32_t>::max();
+        check(!x.dispatch_open() && x.waiters_released() && x.failure_stage() == stage && x.failure_error() == original &&
+                  x.submitted_unretired_mask() == expected,
+              "first failure closes dispatch, wakes waiters and latches union and original exception");
+        must_throw([&] { x.complete_d2h(SplitPipeCohort::B, epochs[1]); }, "failed coordinator rejects later completion");
+        x.notify_drained(SplitPipeWorker::Head);
+        check(x.drained(SplitPipeWorker::Head) && !x.failure_drained() && x.poisoned_mask() == 0,
+              "poison waits for both worker drains");
+        x.notify_drained(SplitPipeWorker::Tail);
+        check(x.failure_drained() && x.poisoned_mask() == expected && x.outstanding_mask() == 0,
+              "both drains poison exactly submitted unretired participants");
+        must_throw([&] { x.reset_after_failure(expected ^ 1); }, "reset requires every poisoned slot");
+        x.reset_after_failure(expected);
+        check(x.dispatch_open() && !x.waiters_released() && x.poisoned_mask() == 0 && x.outstanding_mask() == 0,
+              "reset clears drained failure without stranded waiters");
+        std::array<std::vector<SplitPipeRow>, 2> fresh{pipe_rows(p.a, 0, 100), pipe_rows(p.b, 0, 100)};
+        run_pipe_round(x, fresh, pipe_terminals(fresh));
+        check(x.retired_tokens() == 32 && x.outstanding_mask() == 0, "every failure stage resets and reuses successfully");
+    }
+
+    SplitPipeExecution x(32, 1000, 128);
+    std::vector<int> active(17);
+    std::iota(active.begin(), active.end(), 0);
+    const SplitPipeCohorts q = split_pipe_cohorts(active, 32);
+    std::array<std::vector<SplitPipeRow>, 2> rows{pipe_rows(q.a), pipe_rows(q.b)};
+    const uint64_t ae = x.begin_head(SplitPipeCohort::A, rows[0]);
+    x.complete_d2h(SplitPipeCohort::A, ae);
+    const uint64_t be = x.begin_head(SplitPipeCohort::B, rows[1]);
+    x.complete_d2h(SplitPipeCohort::B, be);
+    x.begin_tail(SplitPipeCohort::A, ae);
+    x.complete_h2d(SplitPipeCohort::A, ae);
+    x.complete_sample(SplitPipeCohort::A, ae);
+    x.complete_ids(SplitPipeCohort::A, ae, pipe_ids(rows[0]));
+    x.publish(SplitPipeCohort::A, ae, std::vector<bool>(rows[0].size(), false));
+    x.begin_tail(SplitPipeCohort::B, be);
+    x.fail(SplitPipeFailureStage::TailSubmit);
+    x.notify_drained(SplitPipeWorker::Head);
+    x.notify_drained(SplitPipeWorker::Tail);
+    check(x.poisoned_mask() == (uint32_t{1} << 16) && !x.slot_poisoned(0) && !x.slot_poisoned(31),
+          "poison excludes completed A sibling and nonparticipating bound slot 31");
+    x.reset_after_failure(uint32_t{1} << 16);
+    std::vector<SplitPipeRow> next_a = pipe_rows(q.a, 1), fresh_b = pipe_rows(q.b, 0, 200);
+    std::array<std::vector<SplitPipeRow>, 2> resumed{next_a, fresh_b};
+    run_pipe_round(x, resumed, pipe_terminals(resumed));
+    check(!x.slot_poisoned(0) && !x.slot_poisoned(16) && x.outstanding_mask() == 0,
+          "healthy sibling continues and reset B slot reuses without retrying failed generation");
+}
+
+static void test_split_pipe_publication_boundary() {
+    SplitPipeExecution x(17, 1000, 128);
+    std::vector<int> active(17);
+    std::iota(active.begin(), active.end(), 0);
+    const SplitPipeCohorts p = split_pipe_cohorts(active, 17);
+    std::array<std::vector<SplitPipeRow>, 2> rows{pipe_rows(p.a), pipe_rows(p.b)};
+    const uint64_t ae = x.begin_head(SplitPipeCohort::A, rows[0]);
+    x.complete_d2h(SplitPipeCohort::A, ae);
+    const uint64_t be = x.begin_head(SplitPipeCohort::B, rows[1]);
+    x.complete_d2h(SplitPipeCohort::B, be);
+    x.begin_tail(SplitPipeCohort::A, ae);
+    x.complete_h2d(SplitPipeCohort::A, ae);
+    x.complete_sample(SplitPipeCohort::A, ae);
+    x.complete_ids(SplitPipeCohort::A, ae, pipe_ids(rows[0]));
+    check(x.request_cancel(0, rows[0][0].slot_epoch), "stop tags a just-retiring A row");
+    std::vector<bool> terminal(rows[0].size(), false);
+    terminal[0] = true;
+    x.publish(SplitPipeCohort::A, ae, terminal);
+
+    // Admission removes the stopped row before choosing the next wave: 17-1 leaves exactly one 16-row serial cohort.
+    std::vector<int> survivors(active.begin() + 1, active.end());
+    const SplitPipeCohorts boundary = split_pipe_cohorts(survivors, 17);
+    check(boundary.a.size() == 16 && boundary.b.empty() && survivors.size() == 16,
+          "17-to-16 stopped-writer boundary cannot launch another pipelined head");
+
+    // A is already retired (including its terminal row). A later sibling failure may poison only submitted-unretired B.
+    x.begin_tail(SplitPipeCohort::B, be);
+    x.fail(SplitPipeFailureStage::TailSubmit);
+    check(x.submitted_unretired_mask() == (uint32_t{1} << 16),
+          "publication commits A before a later sibling failure");
+    x.notify_drained(SplitPipeWorker::Head);
+    check(x.poisoned_mask() == 0 && !x.failure_drained(), "one clean queue never completes a two-device recovery");
+    x.notify_drained(SplitPipeWorker::Tail);
+    check(x.poisoned_mask() == (uint32_t{1} << 16) && !x.slot_poisoned(0),
+          "later failure cannot retroactively poison published terminal A rows");
+    x.reset_after_failure(uint32_t{1} << 16);
+    check(x.retired_tokens() == 16 && x.outstanding_mask() == 0,
+          "recovery retains the retirement count of the delivered cohort");
+}
+
 static_assert(plan_flash_groups(32, 64, 1024).group_size == 16);
 static_assert(plan_flash_groups(32, 64, 1024).group_count == 2);
 static_assert(plan_flash_groups(32, 65, 1024).group_size == 15);
@@ -591,6 +1062,12 @@ int main() {
         test_swa_slab_plan();
         test_failed_handoff_recovery();
         test_split_wide_plan();
+        test_split_pipe_plan();
+        test_split_pipe_carry();
+        test_split_pipe_execution();
+        test_split_pipe_drain_cancel_reuse();
+        test_split_pipe_recovery();
+        test_split_pipe_publication_boundary();
         test_wide_dense_plan();
         test_wide_scratch();
         test_wide_xq_scratch();

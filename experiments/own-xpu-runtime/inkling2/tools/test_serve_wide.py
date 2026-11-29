@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -82,15 +84,20 @@ class FakeTokenizer:
 class FakeWireProcess:
     """Fake ink_run_multi subprocess speaking the real @@READY / @@P / @@T / @@D protocol over stdout."""
 
-    def __init__(self, card, fail_eof_after=None):
+    def __init__(self, card, fail_eof_after=None, split_pipe_ack=None, honor_stop=False):
         self.card = card
         self.fail_eof_after = fail_eof_after
+        self.honor_stop = honor_stop
         self._out = asyncio.Queue()
         self._out.put_nowait(b"@@READY\n")
+        if split_pipe_ack is not None:
+            ack = "@@SPLIT_PIPE 1" if split_pipe_ack is True else str(split_pipe_ack)
+            self._out.put_nowait((ack + "\n").encode())
         self._done = asyncio.Event()
         self._rc = 0
         self.commands = []
         self.active_rids = set()
+        self.stop_rids = set()
         self.max_concurrent = 0
         self.requests_seen = 0
         self._emitted_done = 0
@@ -128,6 +135,8 @@ class FakeWireProcess:
         cmd = parts[0]
         if cmd == "Q":
             self._finish(0)
+        elif cmd == "S":
+            self.stop_rids.add(parts[1])
         elif cmd == "G":
             rid = parts[1]
             max_new = int(parts[2])
@@ -143,20 +152,33 @@ class FakeWireProcess:
         # Odd request finishes early on token 2, even runs to token 3 (all <= max_new).
         n_tok = min(max_new, 2 if (seq_num % 2 == 1) else 3)
         base_tok = 10 + (self.card * 50) + (seq_num % 40)
+        emitted = 0
+
+        def finish(reason):
+            self._out.put_nowait(f"@@D {rid} {reason} 1 {emitted} 0.001 0.010 {emitted} 0 0 {1 + emitted}\n".encode())
+            self.active_rids.discard(rid)
+            self._emitted_done += 1
+            if self.fail_eof_after is not None and self._emitted_done >= self.fail_eof_after:
+                self._finish(137)
+
         for k in range(n_tok - 1):
             await asyncio.sleep(0.002 * (1 + (seq_num % 3)))
             if self._done.is_set():
                 return
+            if self.honor_stop and rid in self.stop_rids:
+                finish("stop")
+                return
             self._out.put_nowait(f"@@T {rid} {base_tok + k}\n".encode())
+            emitted += 1
         await asyncio.sleep(0.002)
         if self._done.is_set():
             return
+        if self.honor_stop and rid in self.stop_rids:
+            finish("stop")
+            return
         self._out.put_nowait(f"@@T {rid} {EOS}\n".encode())
-        self._out.put_nowait(f"@@D {rid} eos 1 {n_tok} 0.001 0.010 {n_tok} 0 0 {1 + n_tok}\n".encode())
-        self.active_rids.discard(rid)
-        self._emitted_done += 1
-        if self.fail_eof_after is not None and self._emitted_done >= self.fail_eof_after:
-            self._finish(137)
+        emitted += 1
+        finish("eos")
 
     def _finish(self, rc):
         if not self._done.is_set():
@@ -347,6 +369,36 @@ class ServeWideTest(unittest.TestCase):
                 mod.Engine(0)
         mod.CFG["engine_env"].pop("INK_UBATCH", None)
 
+    def test_split_pipe_config_validation_and_topology_scrub(self):
+        split = {"cards": [[0, 1]], "split": "24", "engine_env": {"INK_RING9": "0"}}
+        for bad in ("00", "true", "2", "", " Auto", "1 "):
+            with self.subTest(bad_split_pipe=bad):
+                with self.assertRaisesRegex(SystemExit, r"INK_SPLIT_PIPE: expected exactly 0 or 1"):
+                    self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_SPLIT_PIPE": bad}})
+        with self.assertRaisesRegex(SystemExit, r"INK_SPLIT_PIPE=1 requires wide cards"):
+            self.load_server(seqs=16, extra={"engine_env": {"INK_SPLIT_PIPE": "1"}})
+        with self.assertRaisesRegex(SystemExit, r"INK_SPLIT_PIPE: expected exactly 0 or 1"):
+            self.load_server(seqs=1, env_override={"INK_SPLIT_PIPE": "inherited-bad"})
+
+        # Explicit zero/null override the inherited opt-in, but unsupported workers never receive the variable.
+        for configured in ("0", None):
+            with self.subTest(configured_override=configured):
+                mod, _ = self.load_server(seqs=1, extra={"engine_env": {"INK_SPLIT_PIPE": configured}},
+                                          env_override={"INK_SPLIT_PIPE": "1"})
+                en = mod.ENGINES[0]
+                self.assertFalse(en.split_pipe)
+                self.assertNotIn("INK_SPLIT_PIPE", en._spawn_environment())
+
+        mod, _ = self.load_server(seqs=16, extra={
+            **split, "engine_env": {"INK_RING9": "0", "INK_SPLIT_PIPE": "0", "INK_SPLIT_FUTURE": "bad"},
+        }, env_override={"INK_SPLIT_PIPE": "1", "INK_SPLIT_OTHER": "bad"})
+        en = mod.ENGINES[0]
+        env = en._spawn_environment()
+        self.assertEqual(env["INK_SPLIT_PIPE"], "0")
+        self.assertEqual({k for k in env if k.startswith("INK_SPLIT")},
+                         {"INK_SPLIT", "INK_SPLIT_CARDS", "INK_SPLIT_PIPE"})
+        self.assertFalse(en.split_pipe)
+
     def test_spawn_env_precedence_and_narrow_preservation(self):
         mod, _ = self.load_server(seqs=1)
 
@@ -442,6 +494,49 @@ class ServeWideTest(unittest.TestCase):
                     en.errlog.close()
 
                 asyncio.run(run())
+
+    def test_split_pipe_startup_ack_and_old_worker_rejection(self):
+        mod, _ = self.load_server(seqs=16, extra={
+            "cards": [[0, 1]], "split": "24", "load_timeout_s": 0.02, "max_starts_15min": 20,
+            "engine_env": {"INK_RING9": "0", "INK_SPLIT_PIPE": "1", "INK_SPLIT_FUTURE": "bad"},
+        }, env_override={"INK_SPLIT_OTHER": "inherited"})
+        en = mod.ENGINES[0]
+
+        async def start_with(proc):
+            spawn = mock.AsyncMock(return_value=proc)
+            with mock.patch.dict(os.environ, {"INK_SPLIT_OTHER": "inherited"}, clear=True), \
+                    mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                await en.start()
+            return spawn
+
+        async def run():
+            proc = FakeWireProcess(1, split_pipe_ack=True)
+            spawn = await start_with(proc)
+            self.assertEqual(en.state, "ready")
+            env = spawn.await_args.kwargs["env"]
+            self.assertEqual(env["INK_SPLIT_PIPE"], "1")
+            self.assertEqual({k for k in env if k.startswith("INK_SPLIT")},
+                             {"INK_SPLIT", "INK_SPLIT_CARDS", "INK_SPLIT_PIPE"})
+            await en.stop()
+            await asyncio.gather(en.reader, return_exceptions=True)
+
+            for bad_ack in ("@@SPLIT_PIPE 0", "@@SPLIT_PIPE 1 extra", "@@P stale"):
+                with self.subTest(bad_ack=bad_ack):
+                    with self.assertRaisesRegex(mod.EngineError, "did not acknowledge"):
+                        await start_with(FakeWireProcess(1, split_pipe_ack=bad_ack))
+                    self.assertEqual(en.state, "stopped")
+            # Missing ack at EOF is also rejected rather than silently starting a serial worker.
+            old_eof = FakeWireProcess(1)
+            old_eof._finish(0)
+            with self.assertRaisesRegex(mod.EngineError, "exited while loading"):
+                await start_with(old_eof)
+            # An old worker that remains silent after READY is bounded by the ordinary load timeout.
+            with self.assertRaisesRegex(mod.EngineError, "did not load in time"):
+                await start_with(FakeWireProcess(1))
+            self.assertEqual(en.state, "stopped")
+            en.errlog.close()
+
+        asyncio.run(run())
 
     def test_ring9_host_allocation_policy(self):
         # Independently reproduce the ledger, including requested-T workspace and the transient repack allowance.
@@ -614,10 +709,12 @@ class ServeWideTest(unittest.TestCase):
         tokens = self.base / "tokens.txt"
         tokens.write_text("1 2 3 4\n")
 
-        def parse(mode, widths=None, ubatch=None):
+        def parse(mode, widths=None, ubatch=None, split_pipe=False):
             cmd = [mode, "--model", str(self.base / "model.gguf"), "--card", "1", "--split", "24", "--split-cards", "0",
                    "--ink-run", str(self.legacy), "--ink-run-multi", str(self.multi), "--tokens", str(tokens),
                    "--work-dir", str(self.base / f"bench-{mode}-{self.loads}")]
+            if split_pipe:
+                cmd.append("--split-pipe")
             if widths is not None:
                 cmd += ["--widths", *map(str, widths)]
             if ubatch is not None:
@@ -633,6 +730,18 @@ class ServeWideTest(unittest.TestCase):
         bench.validate_args(bench_args)
         self.assertEqual(bench_args.widths, list(bench.SPLIT_BENCH_WIDTHS))
         self.assertGreaterEqual(bench_args.widths[0], 2)
+        pipe_args = parse("bench", [16, 17], split_pipe=True)
+        bench.validate_args(pipe_args)
+        self.assertTrue(pipe_args.split_pipe)
+        short_verify = parse("verify", [17], split_pipe=True)
+        short_verify.n_gen = 2
+        with self.assertRaisesRegex(bench.Failure, "multi-feature coverage requires --n-gen >= 3"):
+            bench.validate_args(short_verify)
+        no_split = parse("bench", [16], split_pipe=True)
+        no_split.split = None
+        no_split.split_cards = None
+        with self.assertRaisesRegex(bench.Failure, r"--split-pipe requires candidate split 24"):
+            bench.validate_args(no_split)
         with self.assertRaisesRegex(bench.Failure, r"split widths.*before oracle generation"):
             bench.validate_args(parse("verify", [1, 16]))
         for bad_ubatch in (16, 897):
@@ -648,6 +757,342 @@ class ServeWideTest(unittest.TestCase):
             self.assertEqual(bench.main(), 1)
             verify.assert_not_called()
             golden.assert_not_called()
+
+    def test_bench_split_pipe_candidate_env_and_capability_ack(self):
+        spec = importlib.util.spec_from_file_location(f"ink_bench_pipe_env_{self.loads}", ROOT / "tools" / "bench_c32.py")
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        tokens = self.base / "pipe-env.tokens"
+        tokens.write_text("1 2 3 4\n")
+        model = self.base / "model.gguf"
+        model.write_text("host-test")
+        real_popen = subprocess.Popen
+
+        def args_for(opt_in):
+            cmd = ["bench", "--model", str(model), "--card", "1", "--split", "24", "--split-cards", "0",
+                   "--ink-run", str(self.legacy), "--ink-run-multi", str(self.multi), "--tokens", str(tokens),
+                   "--work-dir", str(self.base / f"pipe-env-{opt_in}"), "--widths", "16", "--timeout", "1"]
+            if opt_in:
+                cmd.append("--split-pipe")
+            args = bench.parser().parse_args(cmd)
+            bench.validate_args(args)
+            return args
+
+        def construct(opt_in, old_worker=False):
+            args = args_for(opt_in)
+            ready = f"@@READY {args.ctx} 16 {args.vocab} 200064 {EOS} 544 1\n"
+            if opt_in and not old_worker:
+                ready += "@@SPLIT_PIPE 1\n"
+            # Normal fakes wait for Q; the old worker exits after READY so the required ack observes EOF.
+            script = "import sys;sys.stdout.write(%r);sys.stdout.flush()" % ready
+            if not old_worker:
+                script += ";sys.stdin.readline()"
+            captured = {}
+
+            def fake_popen(cmd, **kwargs):
+                captured.update(kwargs)
+                return real_popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, bufsize=0)
+
+            with mock.patch.dict(os.environ, {"INK_SPLIT_PIPE": "inherited", "INK_SPLIT_FUTURE": "bad"}, clear=True), \
+                    mock.patch.object(bench.subprocess, "Popen", new=fake_popen):
+                try:
+                    mp = bench.MultiProcess(args, 16, self.base, False, None)
+                except bench.Failure:
+                    self.assertTrue(old_worker)
+                    return captured, None
+            return captured, mp
+
+        default_env, mp = construct(False)
+        self.assertNotIn("INK_SPLIT_PIPE", default_env["env"])
+        self.assertNotIn("INK_SPLIT_FUTURE", default_env["env"])
+        mp.abort()
+        opted_env, mp = construct(True)
+        self.assertEqual(opted_env["env"]["INK_SPLIT_PIPE"], "1")
+        self.assertNotIn("INK_SPLIT_FUTURE", opted_env["env"])
+        mp.abort()
+        construct(True, old_worker=True)
+
+    def test_bench_split_pipe_fragmented_binary_and_reconciliation(self):
+        spec = importlib.util.spec_from_file_location(f"ink_bench_wire_{self.loads}", ROOT / "tools" / "bench_c32.py")
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        payload = struct.pack("<II", 0x0A0A0A0A, 0x0A000A00)  # exact 2 * FP32, including newline bytes
+
+        def make_parser(output, specs, stats_reply=None):
+            script = "import os,sys\nsys.stdin.readline()\n"
+            script += f"for b in {output!r}: os.write(1, bytes((b,)))\n"  # deliberately fragmented writes
+            if stats_reply is not None:
+                script += "sys.stdin.readline()\n"
+                script += f"for b in {stats_reply!r}: os.write(1, bytes((b,)))\n"
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+            mp = bench.MultiProcess.__new__(bench.MultiProcess)
+            mp.args = types.SimpleNamespace(vocab=2, timeout=2, split_pipe=True)
+            mp.width = len(specs)
+            mp.fixed = False
+            mp.oracle = None
+            mp.logits = True
+            mp.split_pipe = True
+            mp.requests = {}
+            mp.slot_request = {}
+            mp.used_slots = set()
+            mp.batches = []
+            mp.logical_waves = []
+            mp.pipeline_decode_s = 0.0
+            mp.pipeline_batches = 0
+            mp.pipeline_tokens = 0
+            mp.stats = None
+            mp._stdout_buf = bytearray()
+            mp.padded_vocab = 2
+            mp.eos = EOS
+            mp.dec_cap = 2
+            mp.mr_batch = True
+            mp.log_path = self.base / "host-bench-parser.stderr"
+            mp.log = tempfile.TemporaryFile(mode="w")
+            mp.p = proc
+            os.set_blocking(proc.stdin.fileno(), False)
+            os.set_blocking(proc.stdout.fileno(), False)
+            for rid, slot, prompt_len, max_new in specs:
+                req = bench.Request(rid, [1] * prompt_len, self.base / "unused.tokens", max_new, bench.Sampling())
+                req.slot = slot
+                req.observed = 1  # G already emitted generation zero
+                mp.requests[rid] = req
+                mp.slot_request[slot] = rid
+            sent = []
+            original_send = mp._send
+
+            def send(line, deadline=None):
+                sent.append(line)
+                return original_send(line, deadline)
+
+            mp._send = send
+            return mp, sent
+
+        def close(mp):
+            for stream in (mp.p.stdin, mp.p.stdout, mp.p.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                mp.p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                mp.p.kill()
+                mp.p.wait()
+            try:
+                mp.log.close()
+            except Exception:
+                pass
+
+        def token(rid, slot, gen, position, terminal=False, generated=None, body=payload, token_id=7, reason="max"):
+            out = f"@@T {rid} {slot} {gen} {token_id} {position}\n".encode() + body
+            if terminal:
+                generated = gen + 1 if generated is None else generated
+                out += f"@@D {rid} {slot} {reason} {generated} 0.010\n".encode()
+            return out
+
+        specs = [(10, 3, 4, 3), (11, 1, 256, 2)]
+        wire = b"@@M 2 3 1\n" + token(10, 3, 1, 5) + token(11, 1, 1, 257, True)
+        wire += b"@@M 1 3\n" + token(10, 3, 2, 6, True) + b"@@PD 2 3\n"
+        stats_reply = b"@@STATS 3 0.100 2 30.0 by_rows=2:1,1:1 attn=1+1:1,1:1\n"
+        mp, sent = make_parser(wire, specs, stats_reply)
+        try:
+            mp.pipe([3, 1])
+            self.assertEqual(sent, ["P 2 2 3 1"])
+            stats = mp.finish()
+            self.assertEqual(stats["steps"], 2)
+            self.assertEqual(stats["decode_tokens"], 3)
+            self.assertEqual(stats["by_rows"], {2: 1, 1: 1})
+            self.assertEqual(stats["attention_groups"], {"1+1": 1, "1": 1})
+            self.assertEqual(stats["logical_occupancy"], [2])
+            self.assertEqual(stats["logical_by_rows"], {2: 1})
+            self.assertEqual(stats["max_logical_rows"], 2)
+            self.assertEqual(stats["max_decode_position"], 256)
+            self.assertEqual(mp.pipeline_batches, 2)
+            self.assertEqual(mp.pipeline_tokens, 3)
+            self.assertGreaterEqual(mp.pipeline_decode_s, 0.0)
+            self.assertTrue(all(req.done for req in mp.requests.values()))
+        finally:
+            close(mp)
+
+        early_eos = b"@@M 1 0\n" + token(21, 0, 1, 4, True, generated=2, token_id=EOS, reason="eos") + b"@@PD 1 1\n"
+        mp, _ = make_parser(early_eos, [(21, 0, 3, 4)])
+        try:
+            mp.pipe([0])
+            self.assertEqual(mp.requests[21].end_reason, "eos")
+            self.assertEqual(mp.requests[21].observed, 2)
+        finally:
+            close(mp)
+
+        fixed_eos = b"@@M 1 0\n" + token(22, 0, 1, 4, token_id=EOS)
+        fixed_eos += b"@@M 1 0\n" + token(22, 0, 2, 5, True, generated=3) + b"@@PD 2 2\n"
+        mp, _ = make_parser(fixed_eos, [(22, 0, 3, 3)])
+        mp.fixed = True
+        try:
+            mp.pipe([0])
+            self.assertEqual(mp.requests[22].end_reason, "max")
+            self.assertEqual(mp.requests[22].observed, 3)
+        finally:
+            close(mp)
+
+        one = [(20, 0, 3, 2)]
+        valid_one = b"@@M 1 0\n" + token(20, 0, 1, 4, True)
+        cases = [
+            ("short-payload", b"@@M 1 0\n@@T 20 0 1 7 4\n" + b"\n\n\n", one, [0], "short binary logits row"),
+            ("missing-pd", valid_one, one, [0], "multi stdout EOF"),
+            ("incorrect-pd-count", valid_one + b"@@PD 2 1\n", one, [0], "@@PD counts"),
+            ("duplicate-m-slot", b"@@M 2 0 0\n", one, [0], "duplicate, stale or extra"),
+            ("extra-m-slot", b"@@M 1 1\n", one, [0], "duplicate, stale or extra"),
+            ("incorrect-m-count", b"@@M 2 0\n", one, [0], "illegal physical batch shape"),
+            ("zero-m", b"@@M 0\n", one, [0], "illegal physical batch shape"),
+            ("stale-request", b"@@M 1 0\n" + token(99, 0, 1, 4), one, [0], "row map mismatch"),
+            ("missing-rows", b"@@PD 0 0\n", one, [0], "missing rows or completions"),
+            ("extra-token", valid_one + token(20, 0, 2, 5) + b"@@PD 1 1\n", one, [0], "expected @@M or @@PD"),
+        ]
+        for name, output, request_specs, rows, error in cases:
+            with self.subTest(malformed=name):
+                mp, _ = make_parser(output, request_specs)
+                try:
+                    with self.assertRaisesRegex(bench.Failure, error):
+                        mp.pipe(rows)
+                finally:
+                    close(mp)
+
+        with self.subTest(malformed="caller-order"):
+            mp, _ = make_parser(b"@@M 2 1 0\n", [(30, 0, 3, 2), (31, 1, 3, 2)])
+            try:
+                with self.assertRaisesRegex(bench.Failure, "caller order"):
+                    mp.pipe([0, 1])
+            finally:
+                close(mp)
+
+        with self.subTest(malformed="mixed-pipeline-cohorts"):
+            many = [(100 + i, i, 3, 2) for i in range(17)]
+            mp, _ = make_parser(b"@@M 2 0 16\n", many)
+            try:
+                with self.assertRaisesRegex(bench.Failure, "does not match scheduled"):
+                    mp.pipe(list(range(17)))
+            finally:
+                close(mp)
+
+        with self.subTest(malformed="B-before-initial-A"):
+            many = [(100 + i, i, 3, 2) for i in range(17)]
+            mp, _ = make_parser(b"@@M 1 16\n", many)
+            try:
+                with self.assertRaisesRegex(bench.Failure, "pipelined A cohort.*initial retirement order is A before B"):
+                    mp.pipe(list(range(17)))
+            finally:
+                close(mp)
+
+        # A0 leaves slots 0/1; accepted B0 then finishes. Serial fallback must emit [0,1] together, never [1], [0].
+        with self.subTest(malformed="fragmented-serial-survivors"):
+            specs = [(300 + i, i, 3, 4) for i in range(17)]
+            wire = ("@@M 16 " + " ".join(map(str, range(16))) + "\n").encode()
+            for i in range(16):
+                wire += token(300 + i, i, 1, 4, terminal=i >= 2, token_id=EOS if i >= 2 else 7, reason="eos")
+            wire += b"@@M 1 16\n" + token(316, 16, 1, 4, True, token_id=EOS, reason="eos")
+            wire += b"@@M 1 1\n"
+            mp, _ = make_parser(wire, specs)
+            try:
+                with self.assertRaisesRegex(bench.Failure, "serial fallback must retire the full surviving batch"):
+                    mp.pipe(list(range(17)))
+            finally:
+                close(mp)
+
+        # Positive control: exact A0, B0, A1, B1 is accepted and records second feedback plus EOS in both cohorts.
+        with self.subTest(schedule="A0-B0-A1-B1"):
+            specs = [(400 + i, i, 3, 4) for i in range(17)]
+            wire = ("@@M 16 " + " ".join(map(str, range(16))) + "\n").encode()
+            for i in range(16):
+                wire += token(400 + i, i, 1, 4)
+            wire += b"@@M 1 16\n" + token(416, 16, 1, 4)
+            wire += ("@@M 16 " + " ".join(map(str, range(16))) + "\n").encode()
+            for i in range(16):
+                wire += token(400 + i, i, 2, 5, True, token_id=EOS, reason="eos")
+            wire += b"@@M 1 16\n" + token(416, 16, 2, 5, True, token_id=EOS, reason="eos")
+            wire += b"@@PD 4 34\n"
+            mp, sent = make_parser(wire, specs)
+            try:
+                mp.pipe(list(range(17)))
+                self.assertEqual(sent, ["P 3 17 " + " ".join(map(str, range(17)))])
+                self.assertEqual(mp.pipeline_batches, 4)
+                self.assertEqual(mp.pipeline_tokens, 34)
+                self.assertEqual(mp.logical_waves[0]["second_feedback"], {"A", "B"})
+                self.assertEqual(mp.logical_waves[0]["eos_batches"], 2)
+            finally:
+                close(mp)
+
+    def test_bench_split_pipe_verify_multi_feature_and_timing_gates(self):
+        spec = importlib.util.spec_from_file_location(f"ink_bench_coverage_{self.loads}", ROOT / "tools" / "bench_c32.py")
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+
+        for binary, profile, route, expected in ((False, False, False, True), (True, False, False, False),
+                                                 (False, True, False, False), (False, False, True, False),
+                                                 (True, True, False, False)):
+            with self.subTest(binary_logits=binary, profile=profile, route_stats=route):
+                args = types.SimpleNamespace(profile=profile, route_stats=route)
+                self.assertEqual(bench.clean_timing(args, binary), expected)
+
+        evidence = {
+            "by_rows": {16: 1}, "logical_by_rows": {18: 1}, "reordered_batches": 1,
+            "mixed_reuse_batches": 1, "p_eos_batches": 1, "pipeline_eos_batches": 1, "reuse_survivor_batches": 1,
+            "pipeline_second_feedback_waves": 1, "pipeline_sampled_cohorts": ["A", "B"],
+            "pipeline_mixed_waves": 1,
+        }
+        evidence_args = types.SimpleNamespace(n_gen=8, allow_n_gen_1=False, split_pipe=True, group_limit=32,
+                                              allow_no_eos=False)
+        bench.require_verify_evidence(evidence, 18, evidence_args)
+        for key, value, error in (
+            ("p_eos_batches", 0, "no EOS retirement during P"),
+            ("pipeline_eos_batches", 0, "no EOS retirement in an accepted A or B pipeline cohort"),
+            ("reuse_survivor_batches", 0, "no reused slot decoded alongside"),
+            ("pipeline_second_feedback_waves", 0, "second feedback in both A and B"),
+            ("pipeline_sampled_cohorts", ["A"], "seeded sampling.*both pipeline cohorts"),
+            ("pipeline_mixed_waves", 0, "simultaneous greedy\\+seeded rows in both A and B"),
+        ):
+            with self.subTest(missing_coverage=key):
+                incomplete = dict(evidence)
+                incomplete[key] = value
+                with self.assertRaisesRegex(bench.Failure, error):
+                    bench.require_verify_evidence(incomplete, 18, evidence_args)
+
+        # Drive the generator's request transitions without a GPU. The first P must free the short A slot after two
+        # rounds, then admit sampled reuse while at least one initial survivor is still active.
+        request_args = types.SimpleNamespace(split_pipe=True, n_gen=8, ctx=4096)
+        requests = bench.make_requests([[1 + i % 3] for i in range(19)], self.base, request_args, 17, True, False)
+        self.assertEqual(requests[15].max_new, 2)
+        self.assertTrue(all(r.max_new == 8 for i, r in enumerate(requests[:17]) if i != 15))
+        self.assertGreater(requests[0].sampling.temperature, 0)   # initial B
+        self.assertGreater(requests[16].sampling.temperature, 0)  # initial A, slot 0
+        self.assertGreater(requests[17].sampling.temperature, 0)  # sampled reuse
+        active = {}
+        limits = []
+        reuse_with_survivor = False
+        for action, value, extra in bench.replay(requests, 17, 32, True):
+            if action == "start":
+                req = value
+                req.observed = 1  # G emitted generation zero
+                if req.rid >= 17 and any(r.rid < 17 and not r.done for r in active.values()):
+                    reuse_with_survivor = True
+                active[extra] = req
+                continue
+            self.assertEqual(action, "pipe")
+            limits.append(extra)
+            for slot in value:
+                req = active[slot]
+                rounds = min(req.max_new - req.observed, extra if extra is not None else req.max_new)
+                req.observed += rounds
+                req.done = req.observed == req.max_new
+            for slot in value:
+                if active[slot].done:
+                    active.pop(slot)
+        self.assertEqual(limits[0], 2)
+        self.assertIn(None, limits[1:])
+        self.assertTrue(reuse_with_survivor)
+        self.assertTrue(all(r.done for r in requests))
+        self.assertFalse(active)
 
     def test_two_card_wire_routing_partial_excess_reuse_and_eof(self):
         # 2 cards x 16 seqs/card = 32 slots total, routed through real Engine._read + FakeWireProcess!
@@ -715,6 +1160,84 @@ class ServeWideTest(unittest.TestCase):
                         await asyncio.gather(en.reader, return_exceptions=True)
                     if en.errlog:
                         en.errlog.close()
+
+        asyncio.run(run())
+
+    def test_explicit_shutdown_notifies_active_http_request(self):
+        mod, _ = self.load_server(seqs=16)
+
+        async def run():
+            en = mod.ENGINES[0]
+            proc = FakeWireProcess(0)
+            with mock.patch.object(asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=proc)):
+                await en.start()
+                slot = mod.SLOTS[0]
+                slot.pending += 1
+                request = asyncio.create_task(mod._engine_job(
+                    slot, b"active-during-shutdown", ("raw",), 6,
+                    lambda k, d: asyncio.sleep(0, result=False), {"alive": lambda: True}))
+                while not any(line.startswith("G ") for line in proc.commands):
+                    await asyncio.sleep(0)
+                await en.stop()  # Q -> process EOF -> _read sends X while the HTTP request is still awaiting its queue
+                with self.assertRaisesRegex(mod.EngineError, "stopped during the request"):
+                    await asyncio.wait_for(request, timeout=1)
+                self.assertTrue(en.reader.done())
+                self.assertIsNone(en.proc)
+                self.assertEqual(proc.commands[-1], "Q")
+                self.assertEqual(en.queues, {})
+                self.assertEqual(slot.pending, 0)
+                en.errlog.close()
+
+        asyncio.run(run())
+
+    def test_split_pipe_single_worker_32_slots_drain_and_terminal_stop(self):
+        mod, _ = self.load_server(seqs=32, extra={
+            "cards": [[0, 1]], "split": "24",
+            "engine_env": {"INK_RING9": "0", "INK_SPLIT_PIPE": "1"},
+        })
+        self.assertEqual(len(mod.ENGINES), 1)
+        self.assertEqual(len(mod.SLOTS), 32)
+
+        async def run():
+            en = mod.ENGINES[0]
+            proc = FakeWireProcess(1, split_pipe_ack=True, honor_stop=True)
+            with mock.patch.object(asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=proc)):
+                await en.start()
+
+                async def submit(tag, stop=False, sampled=False):
+                    prompt = f"split-{tag}".encode()
+                    slot, _, _ = mod.pick_slot(None, ("raw",), lambda _: prompt.decode())
+                    seen = []
+
+                    async def on_ev(kind, data):
+                        seen.append((kind, list(data)))
+                        return stop and kind == "T"
+
+                    sampling = ({"temperature": 0.7, "top_p": 0.9, "top_k": 32, "min_p": 0.0, "seed": 123}
+                                if sampled else None)
+                    result = await mod._engine_job(slot, prompt, ("raw",), 6, on_ev, {"alive": lambda: True}, samp=sampling)
+                    return slot, result, seen
+
+                completed = await asyncio.wait_for(asyncio.gather(*(submit(f"w{i}") for i in range(33))), timeout=8)
+                self.assertEqual(len({(s.engine.card, s.seq) for s, _, _ in completed}), 32)
+                self.assertGreaterEqual(proc.max_concurrent, 16)
+                self.assertEqual(proc._emitted_done, 33)
+                for _, (reason, gen, _), _ in completed:
+                    self.assertEqual(reason, "eos")
+                    self.assertEqual(gen[-1], EOS)
+
+                slot, (reason, gen, _), _ = await submit("cancel", stop=True, sampled=True)
+                self.assertEqual(reason, "stop")
+                self.assertNotIn(EOS, gen)
+                rid = next(line.split()[1] for line in proc.commands if line.startswith("S "))
+                sampling_cmd = next(line for line in proc.commands if line.startswith(f"P {rid} "))
+                self.assertEqual(sampling_cmd.split()[2:], ["0.7", "0.9", "32", "0.0", "123"])
+                self.assertIn(rid, proc.stop_rids)
+                self.assertEqual(proc._emitted_done, 34)  # exactly one terminal record for the stopped request
+                self.assertTrue(all(not s.lock.locked() and s.pending == 0 for s in mod.SLOTS))
+                await en.stop()
+                await asyncio.gather(en.reader, return_exceptions=True)
+                en.errlog.close()
 
         asyncio.run(run())
 

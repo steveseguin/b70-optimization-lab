@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <unistd.h>
 #ifdef INK_WIDE_MULTI
+#include <array>
 #include <iostream>
 #endif
 
@@ -61,12 +62,14 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
     struct Slot {
         bool active = false, decoded = false;
         int request = -1, slot = -1, max_new = 0, gen = 0, last = -1;
+        uint64_t epoch = 0;
         double decode_start = 0.0;
     };
     const int ns = (int)e.seqs.size(), V = e.m.hp.vocab, VP = e.m.hp.vocab_padded;
     const bool save_logits = live_env_flag("INK_MULTI_LOGITS", false), fixed = live_env_flag("INK_MULTI_FIXED", false);
     std::vector<Slot> slots(ns);
     std::set<int> requests;
+    uint64_t next_slot_epoch = 0;
     std::vector<float> row(save_logits ? (size_t)V : 0);
     std::vector<long> by_rows(ns + 1);
     std::map<std::string, long> attention_groups;
@@ -74,19 +77,33 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
     long decode_tokens = 0, decode_steps = 0;
     std::fprintf(stdout, "@@READY %d %d %d %d %d %zu %d\n", e.cap, ns, V, VP, e.m.hp.eos, e.dec_cap, e.mr_batch ? 1 : 0);
     std::fflush(stdout);
+    if (e.split_pipe_requested()) {
+        if (!e.split_pipe_admitted()) throw std::runtime_error("multi: INK_SPLIT_PIPE topology is not admitted");
+        std::fprintf(stdout, "@@SPLIT_PIPE 1\n");
+        std::fflush(stdout);
+    }
 
-    auto finish = [&](Slot &s, const char *why) {
-        const double active_s = s.decoded ? decode_s - s.decode_start : 0.0;
+    auto finish = [&](Slot &s, const char *why, double active_s = -1.0) {
+        if (active_s < 0.0) active_s = s.decoded ? decode_s - s.decode_start : 0.0;
         std::fprintf(stdout, "@@D %d %d %s %d %.9f\n", s.request, s.slot, why, s.gen, active_s);
         std::fflush(stdout);
         s.active = false;
     };
-    auto emit = [&](Slot &s, int logit_row) {
+    std::vector<float> staged_logits;
+    bool logits_staged = false;
+    auto emit = [&](Slot &s, int logit_row, int position = -1) {
+        const float *src = row.data();
         if (save_logits) {
-            d.get(row.data(), e.lg + (size_t)logit_row * VP, V);
+            if (logits_staged) {
+                src = staged_logits.data() + (size_t)logit_row * V;
+            } else {
+                d.q.memcpy(row.data(), e.lg + (size_t)logit_row * VP, sizeof(float) * (size_t)V).wait_and_throw();
+                d.rethrow_async_error();
+            }
         }
-        std::fprintf(stdout, "@@T %d %d %d %d %d\n", s.request, s.slot, s.gen, s.last, e.seq_past(s.slot));
-        if (save_logits && std::fwrite(row.data(), sizeof(float), V, stdout) != (size_t)V)
+        std::fprintf(stdout, "@@T %d %d %d %d %d\n", s.request, s.slot, s.gen, s.last,
+                     position >= 0 ? position : e.seq_past(s.slot));
+        if (save_logits && std::fwrite(src, sizeof(float), V, stdout) != (size_t)V)
             throw std::runtime_error("multi: short logits write");
         if (std::fflush(stdout)) throw std::runtime_error("multi: output flush failed");
     };
@@ -97,7 +114,7 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
         if (prompt.empty() || prompt.size() > (size_t)e.cap || (size_t)max_new > (size_t)e.cap - prompt.size() + 1)
             throw std::runtime_error("multi: prompt and generation exceed the context");
         Slot &s = slots[sn];
-        s = Slot{}; s.active = true; s.request = request; s.slot = sn; s.max_new = max_new;
+        s = Slot{}; s.active = true; s.request = request; s.slot = sn; s.max_new = max_new; s.epoch = ++next_slot_epoch;
         e.bind(sn); e.reset(); e.host_logits = false; e.all_logits = false;
         e.samp = samp; e.samp_seed = seed;
         // Never record prefill events into the decode profiler or wipe accumulated B decode totals on slot reuse.
@@ -156,7 +173,165 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
             start(request, sn, max_new, samp, seed, prompt);
             continue;
         }
-        if (cmd != "B") throw std::runtime_error("multi: expected G, B or Q");
+        if (cmd == "P") {
+            int rounds = 0, n = 0;
+            is >> rounds >> n;
+            if (!is || rounds < 1 || rounds > n_gen || n < 1 || n > ns)
+                throw std::runtime_error("multi: malformed P command or generation budget");
+            std::vector<int> rs(n), remaining(ns, 0);
+            std::vector<bool> listed(ns, false);
+            for (int t = 0; t < n; ++t) {
+                is >> rs[t];
+                const int sn = rs[t];
+                if (!is || sn < 0 || sn >= ns || listed[sn] || !slots[sn].active)
+                    throw std::runtime_error("multi: duplicate, inactive or out-of-range P slot");
+                listed[sn] = true;
+                Slot &s = slots[sn];
+                const int quota = std::min(rounds, s.max_new - s.gen);
+                if (s.last < 0 || s.last >= V || quota < 1 || e.seq_past(sn) < 0 || quota > e.cap - e.seq_past(sn))
+                    throw std::runtime_error("multi: P token, quota or remaining context is invalid");
+                remaining[sn] = quota;
+            }
+            is >> std::ws;
+            if (!is.eof()) throw std::runtime_error("multi: trailing fields in P command");
+
+            long pd_batches = 0, pd_tokens = 0;
+            const double command_base = decode_s, command_t0 = now_s();
+            for (int sn : rs) {
+                Slot &s = slots[sn];
+                if (!s.decoded) { s.decoded = true; s.decode_start = decode_s; }
+            }
+            auto publish = [&](const int *batch_slots, const int32_t *nx, const int *positions, int count,
+                               const auto &groups) {
+                if (count < 1 || groups.empty()) throw std::runtime_error("multi: P retired an empty physical batch or attention record");
+                std::fprintf(stdout, "@@M %d", count);
+                for (int t = 0; t < count; ++t) std::fprintf(stdout, " %d", batch_slots[t]);
+                std::fputc('\n', stdout);
+                ++pd_batches; ++decode_steps; ++by_rows[count];
+                pd_tokens += count; decode_tokens += count;
+                std::string shape;
+                for (int rows : groups) {
+                    if (!shape.empty()) shape += '+';
+                    shape += std::to_string(rows);
+                }
+                ++attention_groups[shape];
+                for (int t = 0; t < count; ++t) {
+                    Slot &s = slots[batch_slots[t]];
+                    s.last = nx[t];
+                    emit(s, t, positions ? positions[t] : -1);
+                    ++s.gen;
+                    --remaining[s.slot];
+                    const bool terminal = s.last == e.m.hp.eos && !fixed;
+                    if (terminal || s.gen == s.max_new) {
+                        // D carries this request's current decode total; the command-wide clock is sampled again only
+                        // after every row (including this terminal D) has been emitted and retired below.
+                        const double active_s = s.decoded ? command_base + now_s() - command_t0 - s.decode_start : 0.0;
+                        finish(s, terminal ? "eos" : "max", active_s);
+                    }
+                }
+                decode_s = command_base + now_s() - command_t0;
+            };
+            auto live = [&] {
+                int count = 0;
+                for (int sn : rs) if (slots[sn].active && remaining[sn] > 0) ++count;
+                return count;
+            };
+
+            if (e.split_pipe_requested() && n > 16) {
+                if (!e.split_pipe_admitted()) throw std::runtime_error("multi: INK_SPLIT_PIPE topology is not admitted");
+                std::vector<Engine::SplitPipeRow> initial;
+                initial.reserve(n);
+                for (int sn : rs) {
+                    Slot &s = slots[sn];
+                    auto &r = initial.emplace_back();
+                    r.request = (uint64_t)s.request;
+                    r.slot = sn;
+                    r.slot_epoch = (uint64_t)s.epoch;
+                    r.generation = (uint64_t)s.gen;
+                    r.input_id = s.last;
+                    r.pre_position = e.seq_past(sn);
+                    r.pre_cpar = e.seq_cpar(sn);
+                    r.remaining_rounds = remaining[sn];
+                }
+                Engine::SplitPipeHooks hooks;
+                hooks.readback = [&](const Engine::SplitPipeResult &result) {
+                    logits_staged = false;
+                    if (!save_logits) return;
+                    const size_t nrows = result.rows.size();
+                    staged_logits.resize(nrows * (size_t)V);
+                    for (size_t t = 0; t < nrows; ++t) {
+                        d.q.memcpy(staged_logits.data() + t * (size_t)V, e.lg + t * (size_t)VP, sizeof(float) * (size_t)V).wait_and_throw();
+                        d.rethrow_async_error();
+                    }
+                    logits_staged = true;
+                };
+                hooks.drain = [&] { return live() <= 16; };
+                hooks.next = [&](int, const Engine::SplitPipeResult &result) {
+                    std::vector<Engine::SplitPipeRow> next;
+                    next.reserve(result.rows.size());
+                    for (size_t t = 0; t < result.rows.size(); ++t) {
+                        auto r = result.rows[t];
+                        Slot &s = slots[r.slot];
+                        if (!s.active || remaining[r.slot] <= 0) continue;
+                        r.generation = (uint64_t)s.gen;
+                        r.input_id = s.last;
+                        r.pre_position = result.positions[t];
+                        r.pre_cpar ^= 1;
+                        r.remaining_rounds = remaining[r.slot];
+                        next.push_back(r);
+                    }
+                    return next;
+                };
+                // Validate and classify the complete cohort before its first output byte. No callback here mutates a
+                // slot: split_pipe_run commits these terminal flags before publish emits the corresponding records.
+                hooks.terminal = [&](const Engine::SplitPipeResult &result) {
+                    if (result.rows.empty() || result.rows.size() > 16) throw std::runtime_error("multi: invalid pipeline cohort size");
+                    std::vector<bool> terminal(result.rows.size());
+                    for (size_t t = 0; t < result.rows.size(); ++t) {
+                        const auto &r = result.rows[t];
+                        if (r.slot < 0 || r.slot >= ns || result.ids[t] < 0 || result.ids[t] >= V)
+                            throw std::runtime_error("multi: stale or invalid pipeline result");
+                        Slot &s = slots[r.slot];
+                        if (!s.active || r.request != (uint64_t)s.request || r.slot_epoch != s.epoch ||
+                            r.generation != (uint64_t)s.gen || result.positions[t] != e.seq_past(r.slot))
+                            throw std::runtime_error("multi: pipeline request, epoch, generation or position mismatch");
+                        terminal[t] = remaining[r.slot] <= 1 || (result.ids[t] == e.m.hp.eos && !fixed) || s.gen + 1 >= s.max_new;
+                    }
+                    return terminal;
+                };
+                hooks.publish = [&](const Engine::SplitPipeResult &result) {
+                    std::array<int, 16> batch_slots;
+                    for (size_t t = 0; t < result.rows.size(); ++t) batch_slots[t] = result.rows[t].slot;
+                    if (e.prof.on) e.prof.collect();
+                    publish(batch_slots.data(), result.ids.data(), result.positions.data(), (int)result.rows.size(), result.attention_groups);
+                    logits_staged = false;
+                };
+                e.split_pipe_run(std::move(initial), hooks);
+            }
+
+            // Serial fallback finishes only the quotas left by accepted pipeline work. With pipeline disabled (or at the
+            // 16-writer boundary) this is also the complete P execution path.
+            for (;;) {
+                std::vector<int> wr;
+                std::vector<int32_t> tk, nx;
+                wr.reserve(n); tk.reserve(n);
+                for (int sn : rs) if (slots[sn].active && remaining[sn] > 0) {
+                    wr.push_back(sn);
+                    tk.push_back(slots[sn].last);
+                }
+                if (wr.empty()) break;
+                const int count = (int)wr.size();
+                nx.resize(count);
+                e.step_rows(tk.data(), wr.data(), count);
+                e.next_rows(wr.data(), count, nx.data());
+                if (e.prof.on) e.prof.collect();
+                publish(wr.data(), nx.data(), nullptr, count, e.multi_attn_groups);
+            }
+            std::fprintf(stdout, "@@PD %ld %ld\n", pd_batches, pd_tokens);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd != "B") throw std::runtime_error("multi: expected G, B, P or Q");
         int n; is >> n;
         if (!is || n < 1 || n > ns) throw std::runtime_error("multi: bad B row count");
         std::vector<int> rs(n);
@@ -174,7 +349,6 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
         e.step_rows(tk.data(), rs.data(), n);
         e.next_rows(rs.data(), n, nx.data());
         if (e.prof.on) e.prof.collect();
-        decode_s += now_s() - t0;
         decode_tokens += n; ++decode_steps; ++by_rows[n];
         if (e.multi_attn_groups.empty()) throw std::runtime_error("multi: B launched no recorded full-attention group");
         std::string shape;
@@ -188,9 +362,10 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
             s.last = nx[t];
             emit(s, t);
             ++s.gen;
-            if (s.last == e.m.hp.eos && !fixed) finish(s, "eos");
-            else if (s.gen == s.max_new) finish(s, "max");
+            if (s.last == e.m.hp.eos && !fixed) finish(s, "eos", s.decoded ? decode_s + now_s() - t0 - s.decode_start : 0.0);
+            else if (s.gen == s.max_new) finish(s, "max", s.decoded ? decode_s + now_s() - t0 - s.decode_start : 0.0);
         }
+        decode_s += now_s() - t0;
     }
     throw std::runtime_error("multi: input ended before Q");
 }
@@ -266,6 +441,9 @@ int main(int argc, char **argv) {
 #ifdef INK_WIDE_MULTI
         setenv("ZES_ENABLE_SYSMAN", "1", 0); // Level Zero Sysman telemetry is needed for live free_mem() admission
         const multi::WideConfig wide_cfg = multi::wide_config_from_env(); // strict switches fail before GGUF, weights or Device/GPU work
+        const bool split_pipe = multi::env_bool("INK_SPLIT_PIPE", false);
+        if (split_pipe && !split_multi)
+            throw std::runtime_error("INK_SPLIT_PIPE=1 requires the admitted cut-24 two-card split-wide topology");
 #endif
         ink::validate_r13_env_flags(); // strict 0/1 optimization switches fail before GGUF, weights or Device/GPU work
         GGUF g(argv[1]);
@@ -909,6 +1087,12 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[serve] holding %zu tokens from %s (%.3f s)\n", ft.size(), lc, now_s() - tl);
             }
             sout("@@READY " + std::to_string(e.cap));
+#ifdef INK_WIDE_MULTI
+            if (e.split_pipe_requested()) {
+                if (!e.split_pipe_admitted()) throw std::runtime_error("serve: INK_SPLIT_PIPE topology is not admitted");
+                sout("@@SPLIT_PIPE 1");
+            }
+#endif
         }
         // INK_SHARD_SERVE=1 (serving a split, INK_SPLIT=<cuts>): shared caches (the same values) for long answers. Once an
         // answer has INK_SHARD_AFTER (default 448) tokens and the context holds INK_SHARD_MIN (default 32,768, measured) positions or
@@ -1051,6 +1235,9 @@ int main(int argc, char **argv) {
                 std::vector<int32_t> ids, out;
                 size_t at = 0, fed = 0; // the next prompt token to read; tokens this request reads
                 int max_new = 0;
+#ifdef INK_WIDE_MULTI
+                uint64_t epoch = 0;
+#endif
                 double t0 = 0, t1 = 0;
                 bool live = false, reading = true, stop = false;
             };
@@ -1059,6 +1246,9 @@ int main(int argc, char **argv) {
             std::map<std::string, int> seq_of;
             std::map<std::string, std::pair<ops::SampleArgs, uint64_t>> samp_of;
             int rr = 0;
+#ifdef INK_WIDE_MULTI
+            uint64_t next_job_epoch = 0;
+#endif
             pic_busy = [&](uint32_t k) {
                 const int32_t first = pic_ids(k, 0);
                 for (const Job &j : jobs)
@@ -1081,11 +1271,23 @@ int main(int argc, char **argv) {
                 j = Job{};
             };
 #ifdef INK_WIDE_MULTI
-            auto request_failed = [&](int s, const std::exception &ex) {
+            auto request_failed = [&](int s, const std::exception &ex, bool preserve_history = false) {
                 Job &j = jobs[s];
                 sout("@@E " + j.rid + " engine " + std::string(ex.what()).substr(0, 200));
                 std::fprintf(stderr, "[serve] %s (sequence %d): recoverable engine failure: %s\n", j.rid.c_str(), s, ex.what());
-                convs[s].clear(); // a poisoned slot is reset by its next G; every other slot remains schedulable
+                if (preserve_history) {
+                    const int kept = e.seq_past(s);
+                    if (kept > 0) {
+                        std::vector<int32_t> prefix = j.ids;
+                        prefix.insert(prefix.end(), j.out.begin(), j.out.end());
+                        if (prefix.size() >= (size_t)kept) {
+                            prefix.resize((size_t)kept);
+                            convs[s] = std::move(prefix);
+                        }
+                    }
+                } else {
+                    convs[s].clear(); // only actually poisoned/executing slots discard their history
+                }
                 j = Job{};
             };
 #endif
@@ -1094,7 +1296,13 @@ int main(int argc, char **argv) {
                 bool busy = false;
                 for (const Job &j : jobs) busy |= j.live;
                 pump(busy ? 0 : -1);
+#ifdef INK_WIDE_MULTI
+                // EOF closes admission immediately, including with live jobs. Never turn buffered input into another
+                // prefill/decode launch; accepted device work drains during engine/device destruction and exit wakes readers.
+                if (in_eof) break;
+#else
                 if (!busy && lines.empty() && in_eof) break;
+#endif
                 while (!lines.empty() && !quit) {
                     const std::string ln = lines.front();
                     lines.pop_front();
@@ -1144,6 +1352,9 @@ int main(int argc, char **argv) {
                     Job &j = jobs[sq];
                     j = Job{};
                     j.live = true; j.rid = id; j.ids = ids; j.max_new = (int)mx; j.t0 = now_s();
+#ifdef INK_WIDE_MULTI
+                    j.epoch = ++next_job_epoch;
+#endif
                     e.bind(sq);
                     e.samp = sa; e.samp_seed = sseed;
                     const size_t h = (size_t)e.n_past;
@@ -1207,6 +1418,143 @@ int main(int argc, char **argv) {
                 }
                 if (!wr.empty()) {
                     const int n = (int)wr.size();
+#ifdef INK_WIDE_MULTI
+                    if (rd < 0 && e.split_pipe_requested() && n > 16) {
+                        if (!e.split_pipe_admitted()) throw std::runtime_error("serve: INK_SPLIT_PIPE topology is not admitted");
+                        std::vector<Engine::SplitPipeRow> initial;
+                        initial.reserve(wr.size());
+                        for (int sq : wr) {
+                            Job &j = jobs[sq];
+                            auto &r = initial.emplace_back();
+                            r.request = (uint64_t)j.epoch;
+                            r.slot = sq;
+                            r.slot_epoch = (uint64_t)j.epoch;
+                            r.generation = (uint64_t)j.out.size();
+                            r.input_id = j.out.back();
+                            r.pre_position = e.seq_past(sq);
+                            r.pre_cpar = e.seq_cpar(sq);
+                            r.remaining_rounds = j.max_new - (int)j.out.size();
+                        }
+                        Engine::SplitPipeHooks hooks;
+                        hooks.terminal = [&](const Engine::SplitPipeResult &result) {
+                            std::vector<bool> terminal(result.rows.size());
+                            for (size_t t = 0; t < result.rows.size(); ++t) {
+                                const auto &r = result.rows[t];
+                                if (r.slot < 0 || r.slot >= ns) throw std::runtime_error("serve: invalid pipeline slot");
+                                Job &j = jobs[r.slot];
+                                if (!j.live || j.reading || r.request != j.epoch || r.slot_epoch != j.epoch ||
+                                    r.generation != j.out.size() || result.positions[t] != e.seq_past(r.slot))
+                                    throw std::runtime_error("serve: stale pipeline completion");
+                                terminal[t] = result.ids[t] == eos || j.out.size() + 1 >= (size_t)j.max_new || j.stop;
+                                j.out.reserve(j.out.size() + 1);
+                            }
+                            return terminal;
+                        };
+                        hooks.publish = [&](const Engine::SplitPipeResult &result) {
+                            for (size_t t = 0; t < result.rows.size(); ++t) {
+                                const auto &r = result.rows[t];
+                                Job &j = jobs[r.slot];
+                                const int32_t x = result.ids[t];
+                                j.out.push_back(x);
+                                tok_line(j, x);
+                                if (x == eos) finish(r.slot, "eos");
+                                else if ((int)j.out.size() >= j.max_new) finish(r.slot, "max");
+                                else if (j.stop) finish(r.slot, "stop");
+                            }
+                        };
+                        hooks.drain = [&] {
+                            pump(0);
+                            for (size_t li = 0; li < lines.size();) {
+                                std::istringstream is(lines[li]);
+                                std::string command, id;
+                                is >> command >> id;
+                                if (command == "S") {
+                                    bool found_live = false;
+                                    for (Job &j : jobs) if (j.live && j.rid == id) { j.stop = true; found_live = true; }
+                                    if (!found_live) {
+                                        // G may still be deferred behind the active pipeline. Cancel that exact earlier
+                                        // request rather than erasing its S before any Job exists to hold the stop bit.
+                                        size_t deferred = li;
+                                        for (size_t gi = 0; gi < li; ++gi) {
+                                            std::istringstream gs(lines[gi]);
+                                            std::string gcmd, gid;
+                                            gs >> gcmd >> gid;
+                                            if (gcmd == "G" && gid == id) { deferred = gi; break; }
+                                        }
+                                        if (deferred < li) {
+                                            lines.erase(lines.begin() + (long)deferred);
+                                            --li;
+                                            // Its not-yet-consumed C/P configuration belongs to the cancelled G too.
+                                            for (size_t ci = 0; ci < deferred;) {
+                                                std::istringstream cs(lines[ci]);
+                                                std::string ccmd, cid;
+                                                cs >> ccmd >> cid;
+                                                if ((ccmd == "C" || ccmd == "P") && cid == id) {
+                                                    lines.erase(lines.begin() + (long)ci);
+                                                    --deferred;
+                                                    --li;
+                                                } else ++ci;
+                                            }
+                                            seq_of.erase(id);
+                                            samp_of.erase(id);
+                                            sout("@@D " + id + " stop 0 0 0.000 0.000 0 0 0 0");
+                                        }
+                                    }
+                                    lines.erase(lines.begin() + (long)li);
+                                } else if (command == "Q") {
+                                    quit = true;
+                                    lines.erase(lines.begin() + (long)li);
+                                } else ++li;
+                            }
+                            if (in_eof) quit = true;
+                            int writers_left = 0;
+                            bool readers = false;
+                            for (const Job &j : jobs) if (j.live) {
+                                if (j.reading) readers = true;
+                                // Stopped accepted rows stay live until their already-launched tail drains, but are
+                                // removed from admission now: 17 minus a just-retired/stopped row must not launch A1.
+                                else if (!j.stop) ++writers_left;
+                            }
+                            return quit || readers || !lines.empty() || writers_left <= 16;
+                        };
+                        hooks.next = [&](int, const Engine::SplitPipeResult &result) {
+                            std::vector<Engine::SplitPipeRow> next;
+                            next.reserve(result.rows.size());
+                            for (size_t t = 0; t < result.rows.size(); ++t) {
+                                auto r = result.rows[t];
+                                Job &j = jobs[r.slot];
+                                if (!j.live) continue;
+                                if (j.stop) { finish(r.slot, "stop"); continue; }
+                                r.generation = (uint64_t)j.out.size();
+                                r.input_id = j.out.back();
+                                r.pre_position = result.positions[t];
+                                r.pre_cpar ^= 1;
+                                r.remaining_rounds = j.max_new - (int)j.out.size();
+                                next.push_back(r);
+                            }
+                            return next;
+                        };
+                        hooks.poison = [&](const int *affected, int count, const std::exception &ex) {
+                            for (int t = 0; t < count; ++t) {
+                                const int sq = affected[t];
+                                if (sq >= 0 && sq < ns && jobs[sq].live) {
+                                    request_failed(sq, ex);
+                                }
+                            }
+                        };
+                        try {
+                            e.split_pipe_run(std::move(initial), hooks);
+                        } catch (std::exception &ex) {
+                            // A pure preflight rejection submitted zero rows and poisoned zero slots. Fail those Gs
+                            // without discarding their existing histories; once anything was submitted, poison() names
+                            // exactly the unretired set and healthy completed siblings remain schedulable.
+                            if (!e.split_pipe_submissions)
+                                for (int sq : wr) if (jobs[sq].live) request_failed(sq, ex, true);
+                            if (e.split_pipe_completion_failed) throw; // device completion unknown: retire this worker
+                        }
+                        continue;
+                    }
+#endif
 #ifdef INK_WIDE_MULTI
                     std::vector<int32_t> nx(n);
                     try {

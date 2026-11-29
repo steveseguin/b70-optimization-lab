@@ -33,6 +33,8 @@
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
+#include <iterator>
+#include <span>
 #endif
 #include "live_plan.hpp"
 #include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, true> is called under INK_WIDE_MULTI only
@@ -160,6 +162,8 @@ struct Engine {
     bool mrows = false;               // the step's rows are of different sequences (mrow_host / mrow_dev)
 #ifdef INK_WIDE_MULTI
     multi::WideConfig wide_cfg;
+    bool split_pipe_completion_failed = false;
+    uint64_t split_pipe_submissions = 0; // submissions in the current/most recent run; zero identifies pure preflight failure
     bool ring9_active = false;
     std::vector<char> ring9;          // one flag per application; full-attention applications stay false
     sycl::half *stK = nullptr, *stV = nullptr; // one shared 2,048-position staging pair
@@ -1169,6 +1173,7 @@ struct Engine {
                     int &position = s == x->bound ? x->n_past : x->seqs[s].n_past;
                     int &parity = s == x->bound ? x->cpar : x->seqs[s].cpar;
                     multi::invalidate_split_slot(position, parity);
+                    (s == x->bound ? x->last_tok : x->seqs[s].last_tok) = -1;
                 }
             }
             try { x->d.q.wait(); } catch (...) {}
@@ -1189,6 +1194,12 @@ struct Engine {
 #endif
     int seq_past(int s) const { return s == bound ? n_past : seqs[s].n_past; }
 #ifdef INK_WIDE_MULTI
+    bool split_pipe_requested() const { return multi::env_bool("INK_SPLIT_PIPE", false); }
+    bool split_pipe_admitted() const {
+        return split_pipe_requested() && prev && !prev->prev && prev->next == this && pull && seqs.size() > 1 &&
+               prev->seqs.size() == seqs.size() && prev->T == T && prev->cap == cap && a0 == 24 && a1 == 48 &&
+               prev->a0 == 0 && prev->a1 == 24 && prev->d.index == 0 && d.index == 1 && &prev->d != &d;
+    }
     void split_step_rows(const int32_t *tok, const int *seq, int n) {
         if (!prev || !pull || seqs.size() <= 1) throw std::runtime_error("step_rows: invalid split-wide coordinator");
         sync_seq();
@@ -1214,11 +1225,11 @@ struct Engine {
         bool started = false;
         try {
             started = true;
-            prev->step_rows(tok, seq, n); // exact ordered (slot, token) rows; head advances each once
+            prev->step_rows_local(tok, seq, n); // exact ordered (slot, token) rows; head advances each once
             prev->carry_copy(chost.data(), n, true, cs);
             carry_copy(chost.data(), n, false, cs);
             pull = false;
-            step_rows(tok, seq, n); // tail local rows: no recursive scalar pull, tail advances each once
+            step_rows_local(tok, seq, n); // tail local rows: no recursive scalar pull, tail advances each once
             pull = saved_pull;
         } catch (...) {
             pull = saved_pull;
@@ -1291,14 +1302,17 @@ struct Engine {
             else { seqs[s].n_past += 1; seqs[s].cpar ^= 1; }
         }
     }
-    // the next token of each row of the last step_rows (each sequence's sampling, else greedy), as next_token() would
-    // choose it for that sequence alone; out[t] for row t, which also becomes the sequence's last_tok
-    void next_rows(const int *seq, int n, int32_t *out) {
 #ifdef INK_WIDE_MULTI
-        try {
-#endif
+    // One stage's existing per-slot descriptor construction, launches and host commit. The coordinator keeps pull=false
+    // for the whole pipeline scope, so neither this method nor scalar step() can recursively pull the other engine.
+    void step_rows_local(const int32_t *tok, const int *seq, int n) {
+        if (prev && pull) throw std::runtime_error("step_rows: local tail called with split pull enabled");
+        step_rows(tok, seq, n);
+    }
+    // Tail-local token selection. The pipeline coordinator owns cross-engine feedback and recovery; this primitive never
+    // traverses prev, synchronizes slot states, or poisons a stage while its owner may still be running.
+    void next_rows_local(const int *seq, int n, int32_t *out) {
         const HParams &h = m.hp;
-#ifdef INK_WIDE_MULTI
         bool has_sample = false;
         for (int t = 0; t < n; ++t) {
             const int s = seq[t];
@@ -1308,7 +1322,39 @@ struct Engine {
             // argmax_rows2 has two physical passes; pr records only the event returned by pass two.
             pr("argmax", ops::argmax_rows2(d.q, lg, h.vocab_padded, h.vocab, n, ids, amx_v, amx_i));
         else
+            for (int t = 0; t < n; ++t) {
+                const int s = seq[t];
+                const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
+                const float *row = lg + (size_t)t * h.vocab_padded;
+                if (sa.T > 0.0f) {
+                    ops::SampleArgs a = sa;
+                    a.u[0] = ops::sample_u(s == bound ? samp_seed : seqs[s].samp_seed, seq_past(s));
+                    pr("sample", ops::sample_rows(d.q, row, h.vocab_padded, h.vocab, 1, a, ids + t));
+                } else
+                    pr("argmax", ops::argmax_rows2(d.q, row, h.vocab_padded, h.vocab, 1, ids + t, amx_v, amx_i));
+            }
+        d.q.memcpy(out, ids, sizeof(int32_t) * (size_t)n).wait_and_throw();
+        d.rethrow_async_error();
+        for (int t = 0; t < n; ++t) (seq[t] == bound ? last_tok : seqs[seq[t]].last_tok) = out[t];
+    }
 #endif
+    // the next token of each row of the last step_rows (each sequence's sampling, else greedy), as next_token() would
+    // choose it for that sequence alone; out[t] for row t, which also becomes the sequence's last_tok
+    void next_rows(const int *seq, int n, int32_t *out) {
+#ifdef INK_WIDE_MULTI
+        try {
+            next_rows_local(seq, n, out);
+            if (prev && seqs.size() > 1)
+                for (int t = 0; t < n; ++t) {
+                    const int s = seq[t];
+                    (s == prev->bound ? prev->last_tok : prev->seqs[s].last_tok) = out[t]; // explicit tail IDs, never head sampling
+                }
+        } catch (...) {
+            if (prev && seqs.size() > 1) poison_rows(seq, n);
+            throw;
+        }
+#else
+        const HParams &h = m.hp;
         for (int t = 0; t < n; ++t) {
             const int s = seq[t];
             const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
@@ -1322,18 +1368,338 @@ struct Engine {
         }
         d.get(out, ids, n);
         for (int t = 0; t < n; ++t) (seq[t] == bound ? last_tok : seqs[seq[t]].last_tok) = out[t];
-#ifdef INK_WIDE_MULTI
-        if (prev && seqs.size() > 1)
-            for (int t = 0; t < n; ++t) {
-                const int s = seq[t];
-                (s == prev->bound ? prev->last_tok : prev->seqs[s].last_tok) = out[t]; // explicit tail IDs, never head sampling
-            }
-        } catch (...) {
-            if (prev && seqs.size() > 1) poison_rows(seq, n);
-            throw;
-        }
 #endif
     }
+
+#ifdef INK_WIDE_MULTI
+    using SplitPipeRow = multi::SplitPipeRow;
+    struct SplitPipeResult {
+        uint64_t epoch = 0;
+        std::span<const SplitPipeRow> rows;
+        std::span<const int32_t> ids;
+        std::span<const int> positions;
+        std::span<const int> attention_groups;
+    };
+    struct SplitPipeHooks {
+        // readback() stages optional device->host readbacks (e.g. logits) before retirement so any transfer error
+        // stays recoverable; terminal() validates and classifies without emitting or polling. The planner then commits
+        // retirement while holding the failure-latch lock; only after that commit may publish() write @@T/@@D.
+        std::function<void(const SplitPipeResult &)> readback;
+        std::function<std::vector<bool>(const SplitPipeResult &)> terminal;
+        std::function<void(const SplitPipeResult &)> publish;
+        std::function<bool()> drain;
+        std::function<std::vector<SplitPipeRow>(int, const SplitPipeResult &)> next;
+        std::function<void(const int *, int, const std::exception &)> poison;
+    };
+
+    // One head worker and the calling tail owner. A and B each own one compact host carry; a following head for a slot is
+    // accepted only after that slot's previous tail result publishes. The execution planner is externally synchronized
+    // by mu and is the same transition machine exercised by the host fake-event tests.
+    void split_pipe_run(std::vector<SplitPipeRow> initial, const SplitPipeHooks &hooks) {
+        using Cohort = multi::SplitPipeCohort;
+        split_pipe_completion_failed = false;
+        split_pipe_submissions = 0;
+        if (!hooks.terminal || !hooks.publish || !hooks.drain || !hooks.next)
+            throw std::runtime_error("split-pipe: missing scheduler hooks");
+        if (!split_pipe_admitted()) throw std::runtime_error("split-pipe: topology is not admitted");
+        if (initial.size() < 17 || initial.size() > 32) throw std::runtime_error("split-pipe: continuous decode needs 17..32 writers");
+        Engine &head = *prev;
+        sync_seq();
+        multi::SplitPipeExecution execution((int)seqs.size(), m.hp.vocab, cap);
+        const std::vector<int> cs = carry_set(false);
+        head.validate_carry_pipe(16, true, cs);
+        validate_carry_pipe(16, false, cs);
+
+        std::vector<int> writer_slots;
+        writer_slots.reserve(initial.size());
+        for (const SplitPipeRow &r : initial) {
+            writer_slots.push_back(r.slot);
+            if (r.slot < 0 || r.slot >= (int)seqs.size() || !r.active || !r.pending_input || r.remaining_rounds < 1 ||
+                r.input_id < 0 || r.input_id >= m.hp.vocab || r.pre_position < 0 || r.pre_position >= cap ||
+                r.pre_cpar < 0 || r.pre_cpar > 1 || r.pre_position != seq_past(r.slot) || r.pre_position != head.seq_past(r.slot) ||
+                r.pre_cpar != seq_cpar(r.slot) || r.pre_cpar != head.seq_cpar(r.slot))
+                throw std::runtime_error("split-pipe: invalid immutable launch row");
+        }
+        const multi::SplitPipeCohorts cohorts = multi::split_pipe_cohorts(writer_slots, (int)seqs.size());
+        if (cohorts.a.empty() || cohorts.b.empty()) throw std::runtime_error("split-pipe: both cohorts must be nonempty");
+
+        struct Batch {
+            std::vector<SplitPipeRow> rows;
+            std::vector<int32_t> ids;
+            std::vector<int> positions;
+            std::vector<int> attention_groups;
+            // Queue submissions read these host arrays. They stay alive through worker unwind, join and both recovery
+            // drains; a block-local token array would be destroyed before a throwing H2D wait has drained its copy.
+            std::array<int32_t, 16> tokens{};
+            std::array<int, 16> slots{};
+            std::array<std::pair<int, int32_t>, 16> feedback{};
+            int feedback_n = 0;
+            uint64_t epoch = 0;
+            bool launch = false;
+            bool ready = false;
+        };
+        std::array<Batch, 2> batches;
+        std::array<std::vector<float>, 2> carry;
+        for (Batch &b : batches) {
+            b.rows.reserve(16); b.ids.reserve(16); b.positions.reserve(16); b.attention_groups.reserve(32);
+        }
+        for (auto &buffer : carry) buffer.resize(multi::SPLIT_PIPE_CARRY_BUFFER_BYTES / sizeof(float));
+
+        std::array<std::vector<SplitPipeRow>, 2> pending;
+        pending[0].reserve(cohorts.a.size()); pending[1].reserve(cohorts.b.size());
+        const size_t na = cohorts.a.size();
+        pending[0].insert(pending[0].end(), std::make_move_iterator(initial.begin()),
+                          std::make_move_iterator(initial.begin() + (long)na));
+        pending[1].insert(pending[1].end(), std::make_move_iterator(initial.begin() + (long)na),
+                          std::make_move_iterator(initial.end()));
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool closed = false;
+        int head_queue[4] = {}, head_first = 0, head_count = 0, head_pending = 0;
+        int tail_queue[2] = {}, tail_first = 0, tail_count = 0;
+        std::exception_ptr first_error;
+
+        auto prepare = [&](int c, std::vector<SplitPipeRow> &&rows, bool launch) {
+            if (rows.size() > 16 || (launch && rows.empty())) throw std::runtime_error("split-pipe: invalid cohort size");
+            Batch &b = batches[c];
+            b.rows = std::move(rows);
+            if (launch) for (const SplitPipeRow &r : b.rows) {
+                if (r.slot < 0 || r.slot >= (int)seqs.size() || r.pre_position != seq_past(r.slot) ||
+                    r.pre_position != head.seq_past(r.slot) || r.pre_cpar != seq_cpar(r.slot) ||
+                    r.pre_cpar != head.seq_cpar(r.slot))
+                    throw std::runtime_error("split-pipe: next-row state changed before submission");
+            }
+            b.ids.resize(b.rows.size());
+            b.positions.resize(b.rows.size());
+            b.attention_groups.clear();
+            b.epoch = 0;
+            b.launch = launch;
+            b.ready = false;
+        };
+        auto queue_task = [&](int c, bool launch) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (closed) throw std::runtime_error("split-pipe: dispatch is closed");
+            if (head_count == 4 || (launch && tail_count == 2)) throw std::runtime_error("split-pipe: scheduler queue overflow");
+            Batch &b = batches[c];
+            b.launch = launch;
+            head_queue[(head_first + head_count) % 4] = c;
+            ++head_count;
+            ++head_pending;
+            if (launch) {
+                tail_queue[(tail_first + tail_count) % 2] = c;
+                ++tail_count;
+            }
+            cv.notify_all();
+        };
+        prepare(0, std::move(pending[0]), true);
+        prepare(1, std::move(pending[1]), true);
+
+        const bool saved_pull = pull, saved_head_pull = head.pull;
+        multi::SplitPipeFailureStage main_stage = multi::SplitPipeFailureStage::WorkerStart;
+        std::thread worker;
+        try {
+            pull = false;
+            head.pull = false;
+            worker = std::thread([&] {
+                for (;;) {
+                    int c = -1;
+                    multi::SplitPipeFailureStage stage = multi::SplitPipeFailureStage::WorkerStart;
+                    try {
+                        {
+                            std::unique_lock<std::mutex> lock(mu);
+                            cv.wait(lock, [&] { return closed || head_count != 0; });
+                            if (closed) return;
+                            if (!head_count) continue;
+                            c = head_queue[head_first];
+                            head_first = (head_first + 1) % 4;
+                            --head_count;
+                            Batch &b = batches[c];
+                            if (b.launch) {
+                                stage = multi::SplitPipeFailureStage::HeadSubmit;
+                                b.epoch = execution.begin_head(c == 0 ? Cohort::A : Cohort::B, b.rows, true);
+                            }
+                        }
+                        Batch &b = batches[c];
+                        for (int t = 0; t < b.feedback_n; ++t) {
+                            const auto [slot, id] = b.feedback[t];
+                            (slot == head.bound ? head.last_tok : head.seqs[slot].last_tok) = id;
+                        }
+                        if (b.launch) {
+                            const int n = (int)b.rows.size();
+                            for (int t = 0; t < n; ++t) { b.tokens[t] = b.rows[t].input_id; b.slots[t] = b.rows[t].slot; }
+                            if (prof.on) std::fprintf(stderr, "[pipe] %.9f H%c begin epoch %llu rows %d\n", now_s(), 'A' + c,
+                                                     (unsigned long long)b.epoch, n);
+                            head.step_rows_local(b.tokens.data(), b.slots.data(), n);
+                            stage = multi::SplitPipeFailureStage::D2H;
+                            sycl::event copied = head.carry_copy_pipe(carry[c].data(), n, true, cs);
+                            copied.wait_and_throw();
+                            head.d.rethrow_async_error();
+                            if (prof.on) std::fprintf(stderr, "[pipe] %.9f H%c end epoch %llu\n", now_s(), 'A' + c,
+                                                     (unsigned long long)b.epoch);
+                            std::lock_guard<std::mutex> lock(mu);
+                            execution.complete_d2h(c == 0 ? Cohort::A : Cohort::B, b.epoch);
+                            b.ready = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(mu);
+                            --head_pending;
+                            cv.notify_all();
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        if (!first_error) first_error = std::current_exception();
+                        execution.fail(stage, first_error);
+                        closed = true;
+                        cv.notify_all();
+                        return;
+                    }
+                }
+            });
+
+            queue_task(0, true);
+            queue_task(1, true);
+            while (tail_count) {
+                const int c = tail_queue[tail_first];
+                Batch &b = batches[c];
+                const Cohort cohort = c == 0 ? Cohort::A : Cohort::B;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv.wait(lock, [&] { return closed || b.ready; });
+                    if (closed) throw std::runtime_error("split-pipe: head worker failed");
+                    execution.begin_tail(cohort, b.epoch);
+                }
+                const int n = (int)b.rows.size();
+                for (int t = 0; t < n; ++t) { b.tokens[t] = b.rows[t].input_id; b.slots[t] = b.rows[t].slot; }
+                main_stage = multi::SplitPipeFailureStage::H2D;
+                if (prof.on) std::fprintf(stderr, "[pipe] %.9f T%c begin epoch %llu rows %d\n", now_s(), 'A' + c,
+                                         (unsigned long long)b.epoch, n);
+                sycl::event copied = carry_copy_pipe(carry[c].data(), n, false, cs);
+                copied.wait_and_throw();
+                d.rethrow_async_error();
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (closed) throw std::runtime_error("split-pipe: dispatch closed during tail input");
+                    execution.complete_h2d(cohort, b.epoch);
+                }
+                main_stage = multi::SplitPipeFailureStage::TailSubmit;
+                step_rows_local(b.tokens.data(), b.slots.data(), n);
+                for (const SplitPipeRow &r : b.rows)
+                    if (seq_past(r.slot) != r.pre_position + 1 || seq_cpar(r.slot) != (r.pre_cpar ^ 1))
+                        throw std::runtime_error("split-pipe: tail position or parity does not match the immutable row");
+                main_stage = multi::SplitPipeFailureStage::Sample;
+                next_rows_local(b.slots.data(), n, b.ids.data());
+                if (prof.on) std::fprintf(stderr, "[pipe] %.9f T%c ids epoch %llu\n", now_s(), 'A' + c,
+                                         (unsigned long long)b.epoch);
+                main_stage = multi::SplitPipeFailureStage::Readback;
+                for (int t = 0; t < n; ++t) b.positions[t] = b.rows[t].pre_position + 1;
+                b.attention_groups = multi_attn_groups;
+                if (b.attention_groups.empty()) throw std::runtime_error("split-pipe: tail launched no full-attention group");
+                SplitPipeResult result{b.epoch, b.rows, b.ids, b.positions, b.attention_groups};
+                if (hooks.readback) hooks.readback(result);
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (closed) throw std::runtime_error("split-pipe: dispatch closed during readback");
+                    execution.complete_sample(cohort, b.epoch);
+                    execution.complete_ids(cohort, b.epoch, b.ids);
+                }
+
+                main_stage = multi::SplitPipeFailureStage::Publication;
+                std::vector<bool> terminal = hooks.terminal(result);
+                {
+                    // The sibling worker takes this same lock before latching failure. Commit first, then emit: once
+                    // publish() returns, a sibling failure can never add these delivered rows to its poison mask.
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (closed) throw std::runtime_error("split-pipe: dispatch closed during publication");
+                    execution.complete_logits(cohort, b.epoch);
+                    execution.publish(cohort, b.epoch, terminal);
+                    b.feedback_n = n;
+                    for (int t = 0; t < n; ++t) b.feedback[t] = {b.rows[t].slot, b.ids[t]};
+                }
+                try {
+                    hooks.publish(result);
+                } catch (...) {
+                    split_pipe_completion_failed = true;
+                    throw;
+                }
+                const bool drain = hooks.drain();
+                std::vector<SplitPipeRow> next;
+                if (!drain) next = hooks.next(c, result);
+                tail_first = (tail_first + 1) % 2;
+                --tail_count;
+                const bool launch = !next.empty();
+                prepare(c, std::move(next), launch);
+                queue_task(c, launch); // feedback-only tasks flush terminal mirrors before scalar callers resume
+            }
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&] { return closed || head_pending == 0; });
+                if (closed) throw std::runtime_error("split-pipe: feedback worker failed");
+                closed = true;
+                cv.notify_all();
+            }
+            worker.join();
+            split_pipe_submissions = execution.submissions();
+            pull = saved_pull;
+            head.pull = saved_head_pull;
+            sync_seq();
+        } catch (...) {
+            std::exception_ptr error = std::current_exception();
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!first_error) first_error = error;
+                error = first_error;
+                execution.fail(main_stage, error);
+                split_pipe_submissions = execution.submissions();
+                closed = true;
+                cv.notify_all();
+            }
+            if (worker.joinable()) worker.join();
+            // The head worker has ceased to exist, so ownership returns to the coordinator. Flush the newest feedback
+            // even when dispatch closed before a feedback-only task ran; poisoning below then overrides unretired slots.
+            for (const Batch &b : batches)
+                for (int t = 0; t < b.feedback_n; ++t) {
+                    const auto [slot, id] = b.feedback[t];
+                    (slot == head.bound ? head.last_tok : head.seqs[slot].last_tok) = id;
+                }
+            // Both waits run before either async latch is consumed: a wait can invoke the handler and store an error.
+            // A queue is cleanly drained only when its throwing wait succeeded and its latch was empty afterward.
+            bool head_waited = false, tail_waited = false;
+            try { head.d.q.wait_and_throw(); head_waited = true; } catch (...) {}
+            try { d.q.wait_and_throw(); tail_waited = true; } catch (...) {}
+            const std::exception_ptr head_async = head.d.take_async_error();
+            const std::exception_ptr tail_async = d.take_async_error();
+            const bool head_clean = head_waited && !head_async, tail_clean = tail_waited && !tail_async;
+            if (!head_clean || !tail_clean) split_pipe_completion_failed = true;
+            uint32_t mask = 0;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (head_clean && tail_clean) {
+                    execution.notify_drained(multi::SplitPipeWorker::Head);
+                    execution.notify_drained(multi::SplitPipeWorker::Tail);
+                }
+                // An incomplete drain retires this worker. Still poison/report every submitted unretired row, but never
+                // relabel that failed recovery as a clean planner drain or carry a consumed latch into a later request.
+                mask = execution.failure_drained() ? execution.poisoned_mask() : execution.submitted_unretired_mask();
+            }
+            pull = saved_pull;
+            head.pull = saved_head_pull;
+            std::array<int, 32> affected{};
+            int count = 0;
+            for (int slot = 0; slot < (int)seqs.size(); ++slot) if (mask & (uint32_t{1} << slot)) affected[count++] = slot;
+            if (count) poison_rows(affected.data(), count);
+            try { sync_seq(); } catch (...) {}
+            if (count && hooks.poison) {
+                try {
+                    std::rethrow_exception(error);
+                } catch (const std::exception &ex) {
+                    try { hooks.poison(affected.data(), count, ex); } catch (...) {}
+                } catch (...) {}
+            }
+            std::rethrow_exception(error);
+        }
+    }
+#endif
 
     // launch shapes per layout (tools/bench_gemv, card 3, 2026-11-22): rows per sub-group R, sub-groups per group
     // (honest timing from distinct copies, card 2-4, 2026-11-22: notes in README)
@@ -3670,6 +4036,34 @@ struct Engine {
     }
     size_t carry_floats(int ntok, size_t nslots) const { return nslots * (size_t)ntok * (m.hp.n_embd + (mix_tab ? 1 + mix_nqa : 0)); }
     size_t carry_floats(int ntok) const { return carry_floats(ntok, carry_slots(m.hp, a1 < m.hp.n_app ? a1 : a0).size()); }
+#ifdef INK_WIDE_MULTI
+    // Pipeline-only packed copy: all device storage is admitted up front, no lazy allocation or queue wait is hidden here.
+    // The returned event is the last mix-score copy on the in-order queue; waiting it fences every preceding local launch.
+    void validate_carry_pipe(int ntok, bool out, const std::vector<int> &slots) const {
+        if (out ? a1 == m.hp.n_app : a0 == 0) throw std::runtime_error("engine: carry without a split");
+        if (ntok < 1 || ntok > 16 || !mix_tab || !tab_inv || !tab_sc)
+            throw std::runtime_error("engine: invalid split-pipeline carry");
+        (void)multi::validate_cut24_carry(slots, m.hp.n_embd, mix_nqa, ntok);
+        for (int s : slots) if (!lbuf[s]) throw std::runtime_error("engine: split-pipeline carry storage is missing");
+    }
+    sycl::event carry_copy_pipe(float *host, int ntok, bool out, const std::vector<int> &slots) {
+        if (!host) throw std::runtime_error("engine: missing split-pipeline host carry");
+        validate_carry_pipe(ntok, out, slots);
+        const size_t E = m.hp.n_embd, n = (size_t)ntok, nq = (size_t)mix_nqa;
+        float *hp = host;
+        sycl::event last;
+        auto cp = [&](float *dev, size_t cnt) {
+            last = out ? d.q.memcpy(hp, dev, sizeof(float) * cnt) : d.q.memcpy(dev, hp, sizeof(float) * cnt);
+            hp += cnt;
+        };
+        for (int s : slots) {
+            cp(lbuf[s], n * E);
+            cp(tab_inv + (size_t)s * T, n);
+            cp(tab_sc + (size_t)s * T * nq, n * nq);
+        }
+        return last;
+    }
+#endif
     void carry_copy(float *host, int ntok, bool out, const std::vector<int> &slots) {
         if (out ? a1 == m.hp.n_app : a0 == 0) throw std::runtime_error("engine: carry without a split");
         const size_t E = m.hp.n_embd, n = (size_t)ntok, nq = (size_t)mix_nqa;

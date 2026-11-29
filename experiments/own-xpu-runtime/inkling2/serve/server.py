@@ -534,6 +534,18 @@ class Engine:
         # seq_ubatch (default 896 for narrow <= 8, 512 for wide 9..32) tokens
         raw_seqs = CFG["seqs_per_card"] if "seqs_per_card" in CFG else 1
         self.seqs = max(1, _parse_int_cfg("seqs_per_card", raw_seqs))
+        split_pipe_env = dict(os.environ)
+        configured_env = CFG.get("engine_env") or {}
+        if "INK_SPLIT_PIPE" in configured_env:
+            configured_value = configured_env["INK_SPLIT_PIPE"]
+            if configured_value is None:
+                split_pipe_env.pop("INK_SPLIT_PIPE", None)
+            else:
+                split_pipe_env["INK_SPLIT_PIPE"] = str(configured_value)
+        self.split_pipe_setting = split_pipe_env.get("INK_SPLIT_PIPE")
+        self.split_pipe = _strict_env_bool(split_pipe_env, "INK_SPLIT_PIPE", False)
+        if self.split_pipe and not (self.wide_split and self.seqs > 8):
+            raise SystemExit("config.json: INK_SPLIT_PIPE=1 requires wide cards [[0,1]] and split 24")
         self.engine_bin = CFG["engine_bin"]
         self.wide_ubatch = None
         if self.seqs > 8:
@@ -617,6 +629,8 @@ class Engine:
             env.pop("INK_VISION", None)
             env["INK_SPLIT"] = str(CFG["split"])
             env["INK_SPLIT_CARDS"] = ",".join(str(c) for c in self.split_cards)
+        if self.split_pipe_setting is not None and self.wide_split and self.seqs > 8:
+            env["INK_SPLIT_PIPE"] = self.split_pipe_setting
         return env
 
     async def start(self):
@@ -644,7 +658,7 @@ class Engine:
             CFG["on_card"], card, self.engine_bin, CFG["gguf"], card, "/dev/null", "0", str(self.ctx),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self.errlog, env=env, cwd=str(HERE),
             limit=1 << 24)
-        while True:
+        async def startup_line():
             try:
                 line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=CFG.get("load_timeout_s", 300))
             except asyncio.TimeoutError:
@@ -663,8 +677,18 @@ class Engine:
                     self.last_fatal = ""
                 self.state, self.detail = "stopped", f"the engine exited while loading (code {rc}): {self.last_fatal or f'see logs/engine-c{self.card}-{ts}.log'}"
                 raise EngineError(self.detail)
+            return line
+
+        while True:
+            line = await startup_line()
             if line.startswith(b"@@READY"):
                 break
+        if self.split_pipe:
+            ack = await startup_line()
+            if ack.strip() != b"@@SPLIT_PIPE 1":
+                await self.kill()
+                self.state, self.detail = "stopped", "the engine did not acknowledge split-pipe capability (@@SPLIT_PIPE 1)"
+                raise EngineError(self.detail)
         self.load_s = time.time() - t0
         self.gen += 1
         self.state, self.detail = "ready", ""
@@ -696,7 +720,7 @@ class Engine:
         proc = self.proc
         if not proc:
             return
-        self.proc = None
+        reader = self.reader
         try:
             proc.stdin.write(b"Q\n")
             await proc.stdin.drain()
@@ -708,6 +732,12 @@ class Engine:
         except asyncio.TimeoutError:
             log("engine did not quit in 60 s: terminating it")
             await self._kill_proc(proc)
+        # Keep self.proc bound until _read has observed EOF, delivered X to every active request and cleared it.
+        # Clearing first would suppress exactly the terminal notification that explicit shutdown must deliver.
+        if reader:
+            await asyncio.gather(reader)
+        elif self.proc is proc:
+            self.proc = None
         self.state = "stopped"
         log(f"engine on card {self.card} stopped")
 

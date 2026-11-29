@@ -53,7 +53,13 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   `engine_env` `INK_SPLIT*` variables are cleared before the configured cut/group is applied. The actual stage devices,
   `seqs_per_card <= INK_UBATCH <= 896`, effective ring, default planar/decode layout, and required attention/cache
   switches are validated before weight upload. Drafting, speculation, vision, shared/saved caches and other split cuts
-  or card orders are rejected or disabled for this mode.
+  or card orders are rejected or disabled for this mode. Exact `engine_env.INK_SPLIT_PIPE=1` opts this topology into
+  two-cohort continuous decode (default `0`); the switch is reapplied after the topology scrub and startup must return
+  `@@SPLIT_PIPE 1`, so an older worker cannot silently run serially. Cancellation is polled at cohort retirement; a
+  deferred `G` followed by its `S` is removed and answered with `@@D ... stop`, and stopped rows leave the admission
+  count before the 17-to-16 decision. New prompt/vision work, EOF or shutdown closes dispatch and drains accepted work
+  before engine destruction. Explicit `Q` keeps the process attached to its reader until active requests receive the
+  reader's terminal exit notification.
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds

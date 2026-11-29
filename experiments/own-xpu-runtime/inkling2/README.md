@@ -936,6 +936,16 @@ G/B/Q stream documented above `multi_protocol`. `tools/bench_c32.py verify` gene
 streamed logical FP32 rows; `bench` measures fixed and draining occupancy without logits copies. `INK_DEC_ROWS`
 bounds full-attention parts explicitly; otherwise wide mode budgets one row per configured slot. The original
 power-of-two ring is unchanged (the 1,152-position ring and compact experts are not Phase 1A).
+Split-wide Phase 2 is opt-in with exact `INK_SPLIT_PIPE=1` on the admitted cut-24, card-0/card-1 topology. At 17-32
+writers, `P <rounds> <n> <slot...>` decodes the first 16 rows as cohort A and the remainder as cohort B on two
+independently fenced 755,520-byte host carries, then finishes at most 16 writers through the synchronous path. Each
+physical retirement is framed by `@@M`, existing `@@T`/immediate `@@D` rows and final `@@PD` counts; terminal state is
+committed before any row is emitted or input is polled, and the P clock includes final emission and retirement. `G`,
+`B`, `Q`, `@@READY` and `@@STATS` retain their legacy framing. `bench_c32.py --split-pipe` enables only the candidate
+after its environment scrub, rejects any schedule other than accepted A/B cohorts followed by full serial survivor
+batches, and requires dual-cohort sampling/second feedback, in-P EOS and reuse-with-survivor evidence. `INK_PROF=1`
+additionally emits common-timebase `[pipe]` head/tail epoch spans for overlap diagnostics; profiling or binary-logit
+verification is never labeled clean timing.
 Steps of 2-8 tokens, dense products (2026-11-25, the same values; guess checks and several conversations): the
 attention input matrices and the output layer through `gemv_multi_m` with the large register file and 2 rows per
 sub-group (`INK_MM_BIG`, `INK_MM_R`, `INK_MM_R4`, `INK_MM_OUT_R`; 1 x 8 vectors loaded 8 floats of x per weight), and

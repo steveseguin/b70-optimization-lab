@@ -9,6 +9,9 @@
 #ifdef INK_WIDE_MULTI
 #include <cstddef>
 #include <cstdlib>
+#include <array>
+#include <exception>
+#include <utility>
 #include <vector>
 #include "moe_wide_plan.hpp"
 #include "xmx_dense_wide_plan.hpp"
@@ -464,6 +467,509 @@ inline uint64_t validate_cut24_carry(const std::vector<int> &slots, int n_embd, 
         throw std::runtime_error("multi: cut 24 requires lbuf rows 0,6,12,18,24, 2,304 embeddings and 56 mix scores");
     return split_carry_bytes(rows, slots.size(), n_embd, mix_nqa);
 }
+
+// Phase 2 split pipeline. Candidates are already writers: an inactive candidate is a programming error, while an
+// active request still reading its prompt has no pending input and is not counted. Validation covers the complete list
+// before either cohort is formed, so a rejected command cannot result in a partial submission.
+inline constexpr int SPLIT_PIPE_COHORT_ROWS = 16;
+inline constexpr std::array<int, 5> SPLIT_PIPE_CARRY_ROWS{0, 6, 12, 18, 24};
+enum class SplitPipeCohort : uint8_t { A = 0, B = 1 };
+constexpr size_t split_pipe_cohort_index(SplitPipeCohort c) { return static_cast<size_t>(c); }
+
+struct SplitPipeWriter {
+    int slot = -1;
+    bool active = true;
+    bool pending_input = true;
+};
+struct SplitPipeCohorts {
+    std::vector<int> a;
+    std::vector<int> b;
+    size_t size() const { return a.size() + b.size(); }
+    bool empty() const { return a.empty() && b.empty(); }
+    const std::vector<int> &operator[](SplitPipeCohort c) const { return c == SplitPipeCohort::A ? a : b; }
+};
+inline SplitPipeCohorts split_pipe_cohorts(const std::vector<SplitPipeWriter> &writers, int n_seqs) {
+    validate_slot_count(n_seqs);
+    std::vector<char> seen((size_t)n_seqs, 0);
+    for (const SplitPipeWriter &w : writers) {
+        if (w.slot < 0 || w.slot >= n_seqs) throw std::runtime_error("split-pipe: writer slot out of range");
+        if (seen[(size_t)w.slot]) throw std::runtime_error("split-pipe: duplicate writer slot");
+        if (!w.active) throw std::runtime_error("split-pipe: inactive writer candidate");
+        seen[(size_t)w.slot] = 1;
+    }
+    SplitPipeCohorts p;
+    for (const SplitPipeWriter &w : writers) {
+        if (!w.pending_input) continue;
+        (p.a.size() < SPLIT_PIPE_COHORT_ROWS ? p.a : p.b).push_back(w.slot);
+    }
+    return p;
+}
+inline SplitPipeCohorts split_pipe_cohorts(const std::vector<int> &writers, int n_seqs) {
+    std::vector<SplitPipeWriter> w;
+    w.reserve(writers.size());
+    for (int slot : writers) w.push_back(SplitPipeWriter{slot, true, true});
+    return split_pipe_cohorts(w, n_seqs);
+}
+
+inline bool split_pipe_enabled_from_env() { return env_bool("INK_SPLIT_PIPE", false); }
+struct SplitPipeTopology {
+    int cut = 24;
+    int head_card = 0;
+    int tail_card = 1;
+    int n_app = 48;
+    int seqs = 32;
+    int ubatch = 32;
+    bool distinct_contexts = true;
+    bool matching_slot_counts = true;
+    bool head_memory_admitted = true;
+    bool tail_memory_admitted = true;
+    SplitWideSwitches switches;
+};
+inline void validate_split_pipe_topology(const SplitPipeTopology &t) {
+    validate_split_wide_topology(t.cut, t.head_card, t.tail_card, t.n_app, t.seqs);
+    validate_split_wide_admission(t.seqs, t.ubatch);
+    validate_split_wide_switches(t.switches);
+    if (!t.distinct_contexts || !t.matching_slot_counts)
+        throw std::runtime_error("INK_SPLIT_PIPE: two distinct contexts with matching slot counts are required");
+    if (!t.head_memory_admitted || !t.tail_memory_admitted)
+        throw std::runtime_error("INK_SPLIT_PIPE: memory admission is required on both cards");
+}
+
+// carry_copy() is part-major: n embeddings, n inverse values, then n x 56 mix scores for each of the five rows.
+// A partial cohort uses compact n rather than a 16-row stride. These offsets refer to host storage only.
+struct SplitPipeCarryLayout {
+    int rows = 0;
+    size_t part_bytes = 0;
+    size_t bytes = 0;
+    std::array<size_t, 5> part_offset{};
+    std::array<size_t, 5> inverse_offset{};
+    std::array<size_t, 5> mix_offset{};
+};
+constexpr SplitPipeCarryLayout split_pipe_carry_layout(int rows) {
+    if (rows < 0 || rows > SPLIT_PIPE_COHORT_ROWS) throw std::runtime_error("split-pipe: carry rows must be in 0..16");
+    SplitPipeCarryLayout l;
+    l.rows = rows;
+    l.part_bytes = (size_t)rows * (2304 + 1 + 56) * sizeof(float);
+    l.bytes = l.part_bytes * SPLIT_PIPE_CARRY_ROWS.size();
+    for (size_t p = 0; p < SPLIT_PIPE_CARRY_ROWS.size(); ++p) {
+        l.part_offset[p] = p * l.part_bytes;
+        l.inverse_offset[p] = l.part_offset[p] + (size_t)rows * 2304 * sizeof(float);
+        l.mix_offset[p] = l.inverse_offset[p] + (size_t)rows * sizeof(float);
+    }
+    return l;
+}
+inline constexpr size_t SPLIT_PIPE_CARRY_BUFFER_BYTES = 755520;
+static_assert(split_pipe_carry_layout(16).bytes == SPLIT_PIPE_CARRY_BUFFER_BYTES);
+static_assert(2 * split_pipe_carry_layout(16).bytes == 1511040);
+
+// The two host carries are independently fenced. All completion calls are event transitions: a real queue fence or a
+// deterministic fake event can drive the same production state machine. Epoch mismatch is always rejected in place.
+enum class SplitPipeCarryState : uint8_t { Free, HeadFilling, Ready, TailCopying };
+class SplitPipeCarryTracker {
+    struct Buffer {
+        SplitPipeCarryState state = SplitPipeCarryState::Free;
+        uint64_t epoch = 0;
+    };
+    std::array<Buffer, 2> buffers_;
+    static Buffer &at(std::array<Buffer, 2> &b, SplitPipeCohort c) { return b[split_pipe_cohort_index(c)]; }
+public:
+    void reset() { buffers_ = {}; }
+    SplitPipeCarryState state(SplitPipeCohort c) const { return buffers_[split_pipe_cohort_index(c)].state; }
+    uint64_t epoch(SplitPipeCohort c) const { return buffers_[split_pipe_cohort_index(c)].epoch; }
+    void begin_head(SplitPipeCohort c, uint64_t epoch) {
+        Buffer &b = at(buffers_, c);
+        if (!epoch || epoch <= b.epoch || b.state != SplitPipeCarryState::Free)
+            throw std::runtime_error("split-pipe: carry is not free for this epoch");
+        b.epoch = epoch;
+        b.state = SplitPipeCarryState::HeadFilling;
+    }
+    void complete_d2h(SplitPipeCohort c, uint64_t epoch) {
+        Buffer &b = at(buffers_, c);
+        if (b.epoch != epoch || b.state != SplitPipeCarryState::HeadFilling)
+            throw std::runtime_error("split-pipe: stale or early carry D2H completion");
+        b.state = SplitPipeCarryState::Ready;
+    }
+    void begin_tail(SplitPipeCohort c, uint64_t epoch) {
+        Buffer &b = at(buffers_, c);
+        if (b.epoch != epoch || b.state != SplitPipeCarryState::Ready)
+            throw std::runtime_error("split-pipe: carry is not ready for tail input");
+        b.state = SplitPipeCarryState::TailCopying;
+    }
+    void complete_h2d(SplitPipeCohort c, uint64_t epoch) {
+        Buffer &b = at(buffers_, c);
+        if (b.epoch != epoch || b.state != SplitPipeCarryState::TailCopying)
+            throw std::runtime_error("split-pipe: stale or early carry H2D completion");
+        b.state = SplitPipeCarryState::Free;
+    }
+};
+
+// Immutable launch metadata. pre_position/pre_cpar are captured before either stage advances its slot. A row with no
+// remaining budget or no context room is rejected before the carry or either worker is touched.
+struct SplitPipeRow {
+    uint64_t request = 0;
+    int slot = -1;
+    uint64_t slot_epoch = 0;
+    uint64_t generation = 0;
+    int32_t input_id = -1;
+    int pre_position = -1;
+    int pre_cpar = -1;
+    int remaining_rounds = 0;
+    bool active = true;
+    bool pending_input = true;
+};
+inline void validate_split_pipe_rows(const std::vector<SplitPipeRow> &rows, int n_seqs, int vocab, int context_capacity) {
+    validate_slot_count(n_seqs);
+    if (rows.empty() || rows.size() > SPLIT_PIPE_COHORT_ROWS || vocab < 1 || context_capacity < 1)
+        throw std::runtime_error("split-pipe: a cohort needs 1..16 rows, a vocabulary and context capacity");
+    std::vector<char> seen((size_t)n_seqs, 0);
+    for (const SplitPipeRow &r : rows) {
+        if (r.slot < 0 || r.slot >= n_seqs) throw std::runtime_error("split-pipe: row slot out of range");
+        if (seen[(size_t)r.slot]) throw std::runtime_error("split-pipe: duplicate row slot");
+        seen[(size_t)r.slot] = 1;
+        if (!r.active || !r.pending_input) throw std::runtime_error("split-pipe: row is not a pending active writer");
+        if (r.remaining_rounds < 1) throw std::runtime_error("split-pipe: row has exhausted its round budget");
+        if (r.pre_position < 0 || r.pre_position >= context_capacity) throw std::runtime_error("split-pipe: row context is full");
+        if (r.pre_cpar < 0 || r.pre_cpar > 1) throw std::runtime_error("split-pipe: invalid pre-head convolution parity");
+        if (r.input_id < 0 || r.input_id >= vocab) throw std::runtime_error("split-pipe: input token outside the vocabulary");
+    }
+}
+struct SplitPipeFeedback {
+    uint64_t request = 0;
+    int slot = -1;
+    uint64_t slot_epoch = 0;
+    uint64_t generation = 0;
+    int32_t output_id = -1;
+    int post_position = -1;
+    int post_cpar = -1;
+    bool terminal = false;
+};
+enum class SplitPipeWorker : uint8_t { Head = 0, Tail = 1 };
+enum class SplitPipeFailureStage : uint8_t {
+    WorkerStart, HeadSubmit, D2H, H2D, TailSubmit, Sample, Readback, Publication
+};
+enum class SplitPipeBatchState : uint8_t { Empty, HeadFilling, CarryReady, TailRunning, Retired };
+
+// Single-threaded state, externally synchronized by the engine coordinator. It deliberately contains no queue, event,
+// thread or device type. The head/tail owners call the transitions from their worker loops; fake events use exactly the
+// same calls. A slot may have one outstanding generation across both cohorts, and publication is its sole feedback gate.
+class SplitPipeExecution {
+    struct Slot {
+        bool used = false;
+        bool outstanding = false;
+        bool poisoned = false;
+        bool cancelled = false;
+        bool finished = false;
+        uint64_t slot_epoch = 0;
+        uint64_t generation = 0;
+        SplitPipeCohort cohort = SplitPipeCohort::A;
+        uint64_t batch_epoch = 0;
+    };
+    struct Batch {
+        bool present = false;
+        bool d2h_done = false;
+        bool tail_started = false;
+        bool h2d_done = false;
+        bool sampled = false;
+        bool ids_ready = false;
+        bool logits_requested = false;
+        bool logits_ready = true;
+        bool retired = false;
+        uint64_t epoch = 0;
+        uint64_t order = 0;
+        std::vector<SplitPipeRow> rows;
+        std::vector<SplitPipeFeedback> feedback;
+    };
+    int n_seqs_;
+    int vocab_;
+    int context_capacity_;
+    std::vector<Slot> slots_;
+    std::array<Batch, 2> batches_;
+    SplitPipeCarryTracker carries_;
+    bool head_busy_ = false;
+    bool tail_busy_ = false;
+    uint64_t next_epoch_ = 1;
+    uint64_t next_order_ = 0;
+    uint64_t next_tail_order_ = 0;
+    uint64_t submissions_ = 0;
+    uint64_t tail_submissions_ = 0;
+    uint64_t retired_tokens_ = 0;
+    bool failed_ = false;
+    bool waiters_released_ = false;
+    bool head_drained_ = false;
+    bool tail_drained_ = false;
+    uint32_t failure_mask_ = 0;
+    SplitPipeFailureStage failure_stage_ = SplitPipeFailureStage::WorkerStart;
+    std::exception_ptr failure_error_;
+
+    static constexpr uint32_t bit(int slot) { return uint32_t{1} << slot; }
+    const Batch &batch(SplitPipeCohort c) const { return batches_[split_pipe_cohort_index(c)]; }
+    Batch &batch(SplitPipeCohort c) { return batches_[split_pipe_cohort_index(c)]; }
+    const Batch &live_batch(SplitPipeCohort c, uint64_t epoch) const {
+        const Batch &b = batch(c);
+        if (!b.present || b.epoch != epoch) throw std::runtime_error("split-pipe: stale cohort epoch");
+        return b;
+    }
+    Batch &live_batch(SplitPipeCohort c, uint64_t epoch) {
+        Batch &b = batch(c);
+        if (!b.present || b.epoch != epoch) throw std::runtime_error("split-pipe: stale cohort epoch");
+        return b;
+    }
+    void require_open() const {
+        if (failed_) throw std::runtime_error("split-pipe: dispatch is closed after a failure");
+    }
+    void validate_slot_available(const SplitPipeRow &r) const {
+        const Slot &s = slots_[(size_t)r.slot];
+        if (s.poisoned) throw std::runtime_error("split-pipe: poisoned slot needs bind and reset");
+        if (s.outstanding) throw std::runtime_error("split-pipe: slot already has an outstanding token");
+        if (s.used && s.slot_epoch == r.slot_epoch) {
+            if (s.cancelled) throw std::runtime_error("split-pipe: cancelled slot epoch cannot launch again");
+            if (s.finished) throw std::runtime_error("split-pipe: finished slot epoch cannot launch again");
+            if (s.generation == std::numeric_limits<uint64_t>::max() || r.generation != s.generation + 1)
+                throw std::runtime_error("split-pipe: nonconsecutive generation in slot epoch");
+        }
+    }
+    void maybe_release_tail(Batch &b) {
+        if (b.tail_started && b.sampled && b.ids_ready && b.logits_ready) tail_busy_ = false;
+    }
+    uint32_t unretired_mask() const {
+        uint32_t mask = 0;
+        for (const Batch &b : batches_) if (b.present && !b.retired)
+            for (const SplitPipeRow &r : b.rows) mask |= bit(r.slot);
+        return mask;
+    }
+public:
+    SplitPipeExecution(int n_seqs, int vocab, int context_capacity)
+        : n_seqs_(n_seqs), vocab_(vocab), context_capacity_(context_capacity) {
+        validate_slot_count(n_seqs_);
+        if (vocab_ < 1 || context_capacity_ < 1) throw std::runtime_error("split-pipe: invalid execution geometry");
+        slots_.resize((size_t)n_seqs_);
+    }
+
+    uint64_t begin_head(SplitPipeCohort c, const std::vector<SplitPipeRow> &rows, bool logits_requested = false) {
+        require_open();
+        validate_split_pipe_rows(rows, n_seqs_, vocab_, context_capacity_);
+        if (head_busy_) throw std::runtime_error("split-pipe: head scratch is still in use");
+        Batch &old = batch(c);
+        if (old.present && !(old.retired && old.h2d_done))
+            throw std::runtime_error("split-pipe: cohort still has unretired work or a live carry");
+        if (carries_.state(c) != SplitPipeCarryState::Free)
+            throw std::runtime_error("split-pipe: cohort carry is not free");
+        for (const SplitPipeRow &r : rows) validate_slot_available(r);
+        if (next_epoch_ == 0 || next_order_ == std::numeric_limits<uint64_t>::max())
+            throw std::runtime_error("split-pipe: execution epoch exhausted");
+
+        // Allocate and populate all immutable host metadata before arming either the carry or a participant.
+        Batch prepared;
+        prepared.present = true;
+        prepared.epoch = next_epoch_;
+        prepared.order = next_order_;
+        prepared.logits_requested = logits_requested;
+        prepared.logits_ready = !logits_requested;
+        prepared.rows = rows;
+        prepared.feedback.resize(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const SplitPipeRow &r = rows[i];
+            SplitPipeFeedback &f = prepared.feedback[i];
+            f.request = r.request;
+            f.slot = r.slot;
+            f.slot_epoch = r.slot_epoch;
+            f.generation = r.generation;
+            f.post_position = r.pre_position + 1;
+            f.post_cpar = r.pre_cpar ^ 1;
+        }
+        carries_.begin_head(c, prepared.epoch);
+        old = std::move(prepared);
+        ++next_epoch_;
+        ++next_order_;
+        ++submissions_;
+        head_busy_ = true;
+        for (const SplitPipeRow &r : rows) {
+            Slot &s = slots_[(size_t)r.slot];
+            if (!s.used || s.slot_epoch != r.slot_epoch) {
+                s.cancelled = false;
+                s.finished = false;
+            }
+            s.used = true;
+            s.outstanding = true;
+            s.slot_epoch = r.slot_epoch;
+            s.generation = r.generation;
+            s.cohort = c;
+            s.batch_epoch = old.epoch;
+        }
+        return old.epoch;
+    }
+    void complete_d2h(SplitPipeCohort c, uint64_t epoch) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (b.d2h_done) throw std::runtime_error("split-pipe: duplicate head D2H completion");
+        carries_.complete_d2h(c, epoch);
+        b.d2h_done = true;
+        head_busy_ = false; // the final carry D2H, not merely head kernel completion, releases head scratch
+    }
+    void begin_tail(SplitPipeCohort c, uint64_t epoch) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.d2h_done || b.tail_started) throw std::runtime_error("split-pipe: tail launch is early or duplicated");
+        if (tail_busy_) throw std::runtime_error("split-pipe: tail scratch or logits are still in use");
+        if (b.order != next_tail_order_) throw std::runtime_error("split-pipe: tail cohorts must retire in submission order");
+        carries_.begin_tail(c, epoch);
+        b.tail_started = true;
+        tail_busy_ = true;
+        ++next_tail_order_;
+        ++tail_submissions_;
+    }
+    void complete_h2d(SplitPipeCohort c, uint64_t epoch) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.tail_started || b.h2d_done) throw std::runtime_error("split-pipe: early or duplicate tail H2D completion");
+        carries_.complete_h2d(c, epoch);
+        b.h2d_done = true;
+    }
+    void complete_sample(SplitPipeCohort c, uint64_t epoch) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.h2d_done || b.sampled) throw std::runtime_error("split-pipe: early or duplicate sampling completion");
+        b.sampled = true;
+        maybe_release_tail(b);
+    }
+    void complete_ids(SplitPipeCohort c, uint64_t epoch, const std::vector<int32_t> &ids) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.sampled || b.ids_ready || ids.size() != b.rows.size())
+            throw std::runtime_error("split-pipe: early, duplicate or short ID readback");
+        for (int32_t id : ids)
+            if (id < 0 || id >= vocab_) throw std::runtime_error("split-pipe: sampled token outside the vocabulary");
+        for (size_t i = 0; i < ids.size(); ++i) b.feedback[i].output_id = ids[i];
+        b.ids_ready = true;
+        maybe_release_tail(b);
+    }
+    void complete_logits(SplitPipeCohort c, uint64_t epoch) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.h2d_done || !b.logits_requested || b.logits_ready)
+            throw std::runtime_error("split-pipe: early, duplicate or unrequested logits completion");
+        b.logits_ready = true;
+        maybe_release_tail(b);
+    }
+    // feedback() is complete only after H2D and every tail result fence. publish() atomically retires the planner rows;
+    // the engine calls it before emitting their wire records, polling input or preparing another generation.
+    const std::vector<SplitPipeFeedback> &feedback(SplitPipeCohort c, uint64_t epoch) const {
+        const Batch &b = live_batch(c, epoch);
+        if (!b.h2d_done || !b.ids_ready || !b.logits_ready) throw std::runtime_error("split-pipe: feedback is not complete");
+        return b.feedback;
+    }
+    void publish(SplitPipeCohort c, uint64_t epoch, const std::vector<bool> &terminal) {
+        require_open();
+        Batch &b = live_batch(c, epoch);
+        if (!b.h2d_done || !b.sampled || !b.ids_ready || !b.logits_ready || b.retired || terminal.size() != b.rows.size())
+            throw std::runtime_error("split-pipe: early, duplicate or malformed publication");
+        for (const SplitPipeRow &r : b.rows) {
+            const Slot &s = slots_[(size_t)r.slot];
+            if (!s.outstanding || s.slot_epoch != r.slot_epoch || s.generation != r.generation ||
+                s.cohort != c || s.batch_epoch != epoch)
+                throw std::runtime_error("split-pipe: immutable row identity changed before publication");
+        }
+        for (size_t i = 0; i < b.rows.size(); ++i) {
+            const SplitPipeRow &r = b.rows[i];
+            Slot &s = slots_[(size_t)r.slot];
+            b.feedback[i].terminal = terminal[i];
+            s.outstanding = false;
+            if (terminal[i]) s.finished = true;
+        }
+        b.retired = true;
+        retired_tokens_ += b.rows.size();
+    }
+
+    bool request_cancel(int slot, uint64_t slot_epoch) {
+        require_open();
+        if (slot < 0 || slot >= n_seqs_) throw std::runtime_error("split-pipe: cancel slot out of range");
+        Slot &s = slots_[(size_t)slot];
+        if (!s.used) {
+            s.used = true;
+            s.slot_epoch = slot_epoch;
+            s.cancelled = true;
+            return true;
+        }
+        if (s.slot_epoch != slot_epoch || s.finished) return false;
+        s.cancelled = true;
+        return true;
+    }
+    void fail(SplitPipeFailureStage stage, std::exception_ptr error = {}) {
+        if (failed_) return; // latch the first failure, including an asynchronous queue error
+        failed_ = true;
+        waiters_released_ = true;
+        failure_stage_ = stage;
+        failure_error_ = error;
+        failure_mask_ = unretired_mask();
+    }
+    void notify_drained(SplitPipeWorker worker) {
+        if (!failed_) throw std::runtime_error("split-pipe: drain notification without a failure");
+        bool &drained = worker == SplitPipeWorker::Head ? head_drained_ : tail_drained_;
+        if (drained) return;
+        drained = true;
+        if (!head_drained_ || !tail_drained_) return;
+        for (int slot = 0; slot < n_seqs_; ++slot) if (failure_mask_ & bit(slot)) {
+            Slot &s = slots_[(size_t)slot];
+            s.poisoned = true;
+            s.outstanding = false;
+        }
+    }
+    // The mask states which slots the caller bound and reset on both engines. No partially executed epoch is retried.
+    void reset_after_failure(uint32_t reset_mask) {
+        if (!failed_ || !head_drained_ || !tail_drained_ || reset_mask != poisoned_mask())
+            throw std::runtime_error("split-pipe: reset requires both drains and every poisoned slot");
+        for (int slot = 0; slot < n_seqs_; ++slot) if (reset_mask & bit(slot)) slots_[(size_t)slot] = Slot{};
+        batches_ = {};
+        carries_.reset();
+        head_busy_ = tail_busy_ = false;
+        failed_ = waiters_released_ = head_drained_ = tail_drained_ = false;
+        failure_mask_ = 0;
+        failure_error_ = {};
+        next_tail_order_ = next_order_; // abandoned head orders will never become tail work
+    }
+
+    SplitPipeBatchState state(SplitPipeCohort c) const {
+        const Batch &b = batch(c);
+        if (!b.present) return SplitPipeBatchState::Empty;
+        if (b.retired) return SplitPipeBatchState::Retired;
+        if (b.tail_started) return SplitPipeBatchState::TailRunning;
+        if (b.d2h_done) return SplitPipeBatchState::CarryReady;
+        return SplitPipeBatchState::HeadFilling;
+    }
+    uint64_t batch_epoch(SplitPipeCohort c) const { return batch(c).present ? batch(c).epoch : 0; }
+    const std::vector<SplitPipeRow> &rows(SplitPipeCohort c) const {
+        const Batch &b = batch(c);
+        if (!b.present) throw std::runtime_error("split-pipe: no submitted cohort");
+        return b.rows;
+    }
+    SplitPipeCarryState carry_state(SplitPipeCohort c) const { return carries_.state(c); }
+    bool head_scratch_free() const { return !head_busy_; }
+    bool tail_scratch_free() const { return !tail_busy_; }
+    bool slot_outstanding(int slot) const { return slots_.at((size_t)slot).outstanding; }
+    bool slot_poisoned(int slot) const { return slots_.at((size_t)slot).poisoned; }
+    bool slot_cancelled(int slot) const { return slots_.at((size_t)slot).cancelled; }
+    uint32_t outstanding_mask() const {
+        uint32_t mask = 0;
+        for (int slot = 0; slot < n_seqs_; ++slot) if (slots_[(size_t)slot].outstanding) mask |= bit(slot);
+        return mask;
+    }
+    uint32_t submitted_unretired_mask() const { return failed_ ? failure_mask_ : unretired_mask(); }
+    uint32_t poisoned_mask() const {
+        uint32_t mask = 0;
+        for (int slot = 0; slot < n_seqs_; ++slot) if (slots_[(size_t)slot].poisoned) mask |= bit(slot);
+        return mask;
+    }
+    bool dispatch_open() const { return !failed_; }
+    bool waiters_released() const { return waiters_released_; }
+    bool drained(SplitPipeWorker w) const { return w == SplitPipeWorker::Head ? head_drained_ : tail_drained_; }
+    bool failure_drained() const { return failed_ && head_drained_ && tail_drained_; }
+    SplitPipeFailureStage failure_stage() const { return failure_stage_; }
+    std::exception_ptr failure_error() const { return failure_error_; }
+    uint64_t submissions() const { return submissions_; }
+    uint64_t tail_submissions() const { return tail_submissions_; }
+    uint64_t retired_tokens() const { return retired_tokens_; }
+};
+
 constexpr bool wide_moe_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
 constexpr bool wide_out_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
 constexpr bool wide_out_paired(int ntok) { return ntok > 16; }
@@ -508,6 +1014,7 @@ struct WideConfig {
     bool wide_xq = true;
     bool wide_out = true;
     bool wide_prep = true;
+    bool split_pipe = false;
     Ring9Mode ring9 = Ring9Mode::Auto;
     // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
     bool swa_cs1 = true;
@@ -520,6 +1027,7 @@ inline WideConfig wide_config_from_env() {
     c.wide_xq = env_bool("INK_WIDE_XQ", true);
     c.wide_out = env_bool("INK_WIDE_OUT", true);
     c.wide_prep = env_bool("INK_WIDE_PREP", true);
+    c.split_pipe = split_pipe_enabled_from_env();
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);
     c.swa_cs1 = env_bool("INK_SWA_CS1", true);
