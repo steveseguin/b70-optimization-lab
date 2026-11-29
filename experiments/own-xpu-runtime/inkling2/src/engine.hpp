@@ -12,6 +12,8 @@
 #include "multi.hpp"
 #include "xmx_moe.hpp"
 #include "xmx_moe_down_tail.hpp"
+#include "xmx_nvfp4_dec.hpp"
+#include "attn_win_short.hpp"
 #include "xmx_esimd.hpp"
 #include "xmx_q.hpp"
 #include <unordered_map>
@@ -212,6 +214,12 @@ struct Engine {
     // INK_DOWN_TAIL: one-token NVFP4 steps run the XFull down product and the whole plain ffn_tail in one launch
     // (xmx_moe_down_tail.hpp dt::down_tail<1, 0>: the same words; INK_DOWN_TAIL=0 off, strict 0/1)
     bool down_tail_on = live_env_flag("INK_DOWN_TAIL", true);
+    // INK_NVFP4_PPAIR: one-token NVFP4 moe_gate_up & moe_down_tail use packed-pair UE4M3 decode + direct DPAS builtin
+    // + ALD=1 sub-group block read (xmx_nvfp4_dec.hpp nvd::gate_up/down_tail<1, BI, 1>; INK_NVFP4_PPAIR=0 off, strict 0/1)
+    bool nvfp4_ppair_on = live_env_flag("INK_NVFP4_PPAIR", true);
+    // INK_ATTN_SHORT: single-sequence windowed decode/DSpark steps whose rows have <= 512 keys run WG=512 short geometry
+    // (attn_win_short.hpp fz::attn_win_fused_short<512, CS>, 2 WGs/Xe-core; INK_ATTN_SHORT=0 off, strict 0/1)
+    bool attn_short_on = live_env_flag("INK_ATTN_SHORT", true);
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -2341,12 +2349,22 @@ struct Engine {
                     pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nblk, p, 1, nh, hd, sct, gt, at));
                 }
             if (winf) {
-                if (ntok <= 2)
-                    pr("attn_win", fz::attn_win_fused<3, 3, 2>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
-                                                              h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
-                else
-                    pr("attn_win", fz::attn_win_fused<3, 3, 1>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
-                                                              h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
+                const bool win_short = attn_win_short_ok(attn_short_on, pos0, ntok, win);
+                if (ntok <= 2) {
+                    if (win_short)
+                        pr("attn_win", fz::attn_win_fused_short<512, 2>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
+                                                                        h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
+                    else
+                        pr("attn_win", fz::attn_win_fused<3, 3, 2>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
+                                                                   h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
+                } else {
+                    if (win_short)
+                        pr("attn_win", fz::attn_win_fused_short<512, 1>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
+                                                                        h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
+                    else
+                        pr("attn_win", fz::attn_win_fused<3, 3, 1>(d.q, Q, Kc[il], tab, Vc[il], kvl[il], sinks, gate, pos0, ntok, nh, nkvh, hd,
+                                                                   h.rel_extent, win, kscale, kmask[il], att, 0, nullptr, win_skip_sg, wpe));
+                }
                 if (wpe.pe) pe_rows += ntok;
             }
             // baseline v4, layers without a window: steps of >= flash_min tokens in one launch (bench_attn card 3, 100K keys
@@ -2713,7 +2731,10 @@ struct Engine {
                         }
                         const int tl = one1 ? h.n_used : K, mm = one1 ? 1 : SB_MAX;
                         if (one1) { // a sub-group per (expert, 16 rows) over all inputs (1,152 sub-groups: one wave), L1 prefetch 8 steps ahead
-                            pr("moe_gate_up", xm::full_prod<1, 0, 4, 2, 128, 8, 1>(d.q, gv.p, gs, E, nff, 2 * nff, gg, tl, xP, (size_t)E, true, aop, xHp, xhpp, nullptr, 0));
+                            if (nvfp4_ppair_on && nvd::gate_up_ok(E, nff, xP, (size_t)E))
+                                pr("moe_gate_up", nvd::gate_up<1, nvd::BI, 1>(d.q, gv.p, gs, E, nff, gg, tl, xP, (size_t)E, true, aop, xHp, xhpp));
+                            else
+                                pr("moe_gate_up", xm::full_prod<1, 0, 4, 2, 128, 8, 1>(d.q, gv.p, gs, E, nff, 2 * nff, gg, tl, xP, (size_t)E, true, aop, xHp, xhpp, nullptr, 0));
                             // INK_DOWN_TAIL: 144 work-groups x 8 sub-groups (strip of 16 channels x the 8 slots, the same 1,152
                             // XFull::body<1> sub-groups), 512 B local memory, one local barrier, then ffn_tail's combine,
                             // convolution, stores and state save on the strip: moe_down + ffn_tail bit for bit, no yk
@@ -2723,7 +2744,10 @@ struct Engine {
                                 const dt::TailJob tj{f32(l.down_s), wts, st_in, st_out, 2 * kd + E, f32(l.ffn_post_conv),
                                                      fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao};
                                 if (dt::fused_ok(1, 0, dj, tj)) {
-                                    pr("moe_down_tail", dt::down_tail<1, 0>(d.q, dj, tj));
+                                    if (nvfp4_ppair_on && nvd::a_ok(xHp, xhpp, nff))
+                                        pr("moe_down_tail", nvd::down_tail<1, nvd::BI, 1>(d.q, dj, tj));
+                                    else
+                                        pr("moe_down_tail", dt::down_tail<1, 0>(d.q, dj, tj));
                                     dt_done = true;
                                 }
                             }

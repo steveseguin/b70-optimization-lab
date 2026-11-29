@@ -93,6 +93,25 @@ int main() {
           !pe_shape_ok(PeOut{pe1, 8, 5, 0, 2304}, 5, 3072));
     CHECK(!pe_shape_ok(PeOut{pe1, 8, 5, INT_MAX, 3072}, 1, 3072) && !pe_shape_ok(PeOut{pe1, 8, 5, 1, 3072}, INT_MAX, 3072));
 
+    // R14 short-window planner (INK_ATTN_SHORT): exact 512-key bound, overflow-safe
+    CHECK(attn_win_short_ok(true, 0, 1, 1024) && attn_win_short_ok(true, 511, 1, 1024));
+    CHECK(!attn_win_short_ok(true, 512, 1, 1024) && !attn_win_short_ok(false, 0, 1, 1024));
+    CHECK(attn_win_short_ok(true, 504, 8, 1024) && !attn_win_short_ok(true, 505, 8, 1024));
+    CHECK(attn_win_short_ok(true, 100000, 8, 512) && !attn_win_short_ok(true, 100000, 8, 513));
+    CHECK(!attn_win_short_ok(true, INT_MAX, 8, 1024) && attn_win_short_ok(true, INT_MAX, 8, 512));
+    CHECK(!attn_win_short_ok(true, -1, 1, 1024) && !attn_win_short_ok(true, 0, 0, 1024) && !attn_win_short_ok(true, 0, 9, 1024));
+    CHECK(!attn_win_short_ok(true, 0, 1, 0) && !attn_win_short_ok(true, 0, 1, 1025));
+
+    // Pre-GPU strict 0/1 flag validation includes INK_NVFP4_PPAIR and INK_ATTN_SHORT
+    validate_r13_env_flags();
+    setenv("INK_NVFP4_PPAIR", "2", 1);
+    CHECK(throws([] { validate_r13_env_flags(); }));
+    unsetenv("INK_NVFP4_PPAIR");
+    setenv("INK_ATTN_SHORT", "true", 1);
+    CHECK(throws([] { validate_r13_env_flags(); }));
+    unsetenv("INK_ATTN_SHORT");
+    validate_r13_env_flags();
+
     if (fails) std::printf("%d checks failed\n", fails);
     else std::printf("live_plan: PASS\n");
     return fails != 0;

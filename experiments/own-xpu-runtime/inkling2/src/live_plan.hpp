@@ -151,13 +151,23 @@ inline bool live_parse_flag(const char *name, const char *text, bool def) {
     throw std::runtime_error(std::string(name) + "='" + text + "': expected 0 or 1");
 }
 inline bool live_env_flag(const char *name, bool def) { return live_parse_flag(name, std::getenv(name), def); }
-// Validate strict 0/1 R13 engine switches before GGUF open, Device creation, or weight upload (single-card and split).
+// Validate strict 0/1 R13/R14 engine switches before GGUF open, Device creation, or weight upload (single-card and split).
 inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_DOWN_TAIL", true);
     (void)live_env_flag("INK_PREP_DC", true);
     (void)live_env_flag("INK_APP47_QPRUNE", true);
     (void)live_env_flag("INK_NO_PRUNE", false);
     (void)live_env_flag("INK_APP47_FLASH_DEC", true);
+    (void)live_env_flag("INK_NVFP4_PPAIR", true);
+    (void)live_env_flag("INK_ATTN_SHORT", true);
+}
+// Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step
+// has at most 512 keys (overflow-safe host proof matching attn_win_short.hpp's WG=512 contract).
+inline bool attn_win_short_ok(bool enabled, int pos0, int ntok, int win) {
+    if (!enabled || pos0 < 0 || ntok < 1 || ntok > 8 || win <= 0 || win > 1024) return false;
+    const std::int64_t p = (std::int64_t)pos0 + (std::int64_t)(ntok - 1);
+    const std::int64_t lo = std::max<std::int64_t>(0, p - (std::int64_t)win + 1);
+    return (p - lo + 1) <= 512;
 }
 // INK_WO_TAIL (engine wo_tail): unset 2, else exactly "0", "1" or "2"
 inline int wo_tail_parse(const char *text) {
