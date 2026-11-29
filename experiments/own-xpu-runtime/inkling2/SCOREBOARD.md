@@ -8,7 +8,7 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-28, commit `dbcf66841d`)
+## Current Best Verified Numbers (as of 2026-11-29, commit `4cae2f72ec`)
 
 ### Single-Card Performance (1× B70)
 
@@ -32,19 +32,19 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 *(Serving default: `INK_SHARD_MIN=32768`, cards `0–5` enabled in `serve/config.json`, server stopped during optimization.)*
 
-### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0` — Commit `dbcf66841d`)
+### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0` — Commit `4cae2f72ec`)
 
-Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_MOE=1`, `INK_WIDE_DENSE=2`, `INK_WIDE_XQ=1`, `INK_SWA_CS1=1`, `INK_RING9=auto`, real EOS `200006`, and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
+Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_MOE=1`, `INK_WIDE_FULLK=1`, `INK_WIDE_DENSE=2`, `INK_WIDE_XQ=1`, `INK_WIDE_OUT=1`, `INK_SWA_CS1=1`, `INK_RING9=auto`, real EOS `200006`, and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
 
-| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 1B+2 (`8f2e25bd3a`) | Phase 2B `XWideEJ` (`4eeb4c3f90`) | **Phase 2C `XSmallQWide` (`dbcf66841d`)** | Per-User | Step Time / Measured 2×B70 DP (`cards 0+1`) |
+| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 2B (`4eeb4c3f90`) | Phase 2C (`dbcf66841d`) | **Phase 3A `XFullWide + DenseT2` (`4cae2f72ec`)** | Per-User | Step Time / Measured 2×B70 DP (`cards 0+1`) |
 |---|---:|---:|---:|---:|---:|---|
 | `c=1 @ 2K` (1×B70) | 88.55 | 88.55 | 88.55 | **88.55 tok/s** | 88.55 | 11.29 ms (matches `ink_run` baseline) |
 | `c=4 @ 2K` (1×B70) | 170.86 | 170.86 | 170.86 | **170.86 tok/s** | 42.71 | 23.41 ms (`XSmall3`, `<=8`) |
 | `c=8 @ 2K` (1×B70) | 233.75 | 233.75 | 233.75 | **233.75 tok/s** | 29.22 | 34.22 ms (`XSmall3`, `<=8`) |
-| **`c=16 @ 2K`** (1×B70) | 120.75 | 203.54 | 269.68 | **305.46 tok/s (2.53×!)** | **19.09** | **52.38 ms** (**2×B70 DP `c=32`: `601.80 tok/s`**, `18.81/u`!) |
-| **`c=32 @ 2K`** (1×B70) | 183.44 | 303.33 | 362.42 | **407.36 tok/s (2.22×!)** | **12.73** | **78.55 ms** (**2×B70 DP `c=64`: `799.00 tok/s`**, `12.48/u`!) |
-| **`c=16 @ 8K`** (1×B70, `pos=7742`) | 114.55 | 192.23 | 251.21 | **280.45 tok/s (2.45×!)** | **17.53** | `23.99/31.89 GiB` (**2×B70 DP `c=32 @ 8K`: `552.56 tok/s`**, `17.27/u`!) |
-| **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM (`33.85 GiB`)* | 276.57 | 325.95 | **359.59 tok/s (+30.0%!)** | **11.24** | `28.76/31.89 GiB` (**2×B70 DP `c=64 @ 8K`: `707.16 tok/s`**, 524K KV pos!) |
+| **`c=16 @ 2K`** (1×B70) | 120.75 | 269.68 | 305.46 | **313.54 tok/s (2.60×!)** | **19.60** | **51.03 ms** (**2×B70 DP `c=32`: `614.87 tok/s`**, `19.21/u`!) |
+| **`c=32 @ 2K`** (1×B70) | 183.44 | 362.42 | 407.36 | **444.00 tok/s (2.42×!)** | **13.88** | **72.07 ms** (**2×B70 DP `c=64`: `869.01 tok/s`**, `13.58/u`!) |
+| **`c=16 @ 8K`** (1×B70, `pos=7742`) | 114.55 | 251.21 | 280.45 | **287.59 tok/s (2.51×!)** | **17.97** | `23.99/31.89 GiB` (**2×B70 DP `c=32 @ 8K`: `565.29 tok/s`**, `17.67/u`!) |
+| **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM (`33.85 GiB`)* | 325.95 | 359.59 | **389.21 tok/s (+40.7%!)** | **12.16** | `28.76/31.89 GiB` (**2×B70 DP `c=64 @ 8K`: `762.16 tok/s`**, 524K KV pos!) |
 
 **Live OpenAI HTTP Serving (`serve/server.py`, 2×B70 DP `cards 0+1`, `max_tokens=256`, `temperature=0`, `cached_tokens=0`, `0` faults):**
 - **`c=32` (`seqs_per_card=16`, `seq_ctx=8192`, `23.99 GiB`/card):** **`610.07 tok/s` end-to-end HTTP** (`8,192` tok in `13.43 s`, **`19.77 tok/s/user`** mean, `100%` token-ID exact vs `c=1`).
