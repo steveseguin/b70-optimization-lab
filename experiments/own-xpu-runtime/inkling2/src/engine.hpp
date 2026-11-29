@@ -477,6 +477,15 @@ struct Engine {
         a0 = app_lo;
         a1 = app_hi < 0 ? h.n_app : app_hi;
         if (a0 < 0 || a1 > h.n_app || a0 >= a1) throw std::runtime_error("engine: applications " + std::to_string(a0) + " to " + std::to_string(a1));
+#ifdef INK_WIDE_MULTI
+        const int ns_topology = multi::parse_seq_count(std::getenv("INK_SEQS"));
+        multi::validate_admission(ns_topology, T);
+        if (ns_topology > 1 && split()) {
+            multi::validate_split_wide_admission(ns_topology, T);
+            multi::validate_split_wide_stage(a0, a1, h.n_app, ns_topology, d.index);
+            multi::validate_split_wide_switches(multi::split_wide_switches_from_env());
+        }
+#endif
         if (split()) { // the layers it does not run lose their weights (the upload left them off: unused_tensor)
             if (!views) throw std::runtime_error("engine: a split needs the planar layout");
             const auto need = layers_of(h, a0, a1);
@@ -508,17 +517,75 @@ struct Engine {
         const bool ring = vld && !(std::getenv("INK_RING") && !std::atoi(std::getenv("INK_RING"))) && ring_w < cap;
         kvl.assign(h.n_app, vld); kmask.assign(h.n_app, 0x7fffffff);
 #ifdef INK_WIDE_MULTI
-        const int ns_for_ring = std::getenv("INK_SEQS") ? std::max(1, std::atoi(std::getenv("INK_SEQS"))) : 1;
+        const int ns_for_ring = multi::parse_seq_count(std::getenv("INK_SEQS"));
         multi::validate_admission(ns_for_ring, T); // policy input is validated before the first K/V allocation
-        ring9_active = multi::ring9_enabled(wide_cfg.ring9, ns_for_ring, cap);
+        int local_swa = 0;
+        for (int a = a0; a < a1; ++a) local_swa += h.swa[a] != 0;
+        const int local_full = (a1 - a0) - local_swa;
+        const uint64_t aligned_cap = (uint64_t)(vld ? vld : cap);
+        multi::Ring9Memory ring9_mem;
+        // The live-free query has already paid for d.allocated; add those resident bytes back before pricing their
+        // calibrated final layout. External consumption stays deducted. At pre-upload admission d.allocated is zero.
+        ring9_mem.available_bytes = multi::checked_add((uint64_t)d.free_mem(), (uint64_t)d.allocated);
+        ring9_mem.resident_bytes = d.allocated;
+        if (h.n_app == 48) // calibrated resident weights + repacks/padded arenas; split uses the limiting tail on both stages
+            ring9_mem.resident_bytes = std::max<uint64_t>(ring9_mem.resident_bytes, split() ? 11706444800ull : 15329512448ull);
+        ring9_mem.fixed_bytes = multi::phase1a_fixed_bytes(ns_for_ring, cap, T);
+        ring9_mem.repack_peak_bytes = multi::RING9_REPACK_PEAK_BYTES;
+        ring9_mem.full_kv_per_slot = multi::checked_mul((uint64_t)local_full,
+            multi::checked_mul((uint64_t)kd * sizeof(sycl::half), multi::checked_add((uint64_t)cap, aligned_cap)));
+        const uint64_t full_swa_k = multi::align_up_u64(
+            multi::checked_mul((uint64_t)cap, (uint64_t)kd * sizeof(sycl::half)), 4096ull);
+        const uint64_t full_swa_v = multi::align_up_u64(
+            multi::checked_mul(aligned_cap, (uint64_t)kd * sizeof(sycl::half)), 4096ull);
+        ring9_mem.full_swa_kv_per_slot = multi::checked_mul((uint64_t)local_swa,
+            multi::checked_add(full_swa_k, full_swa_v));
+        ring9_mem.convolution_per_slot = multi::checked_mul((uint64_t)2 * h.n_app * sizeof(float),
+            multi::checked_mul((uint64_t)(2 * kd + 2 * h.n_embd), (uint64_t)(h.n_conv - 1)));
+        ring9_mem.swa_bytes_per_position = multi::checked_mul((uint64_t)local_swa, (uint64_t)2 * kd * sizeof(sycl::half));
+        const bool tight_valid = multi::ring9_geometry_valid(ring, T, ring_w, h.n_swa);
+        const multi::Ring9Estimate ring9_estimate = multi::estimate_ring9(ns_for_ring, ring9_mem, ring ? ring_w : 0, tight_valid);
+        const std::string standard_headroom = multi::ring9_headroom(ring9_estimate, false);
+        const std::string tight_headroom = multi::ring9_headroom(ring9_estimate, true);
+        std::fprintf(stderr, "[ring9] card %d seqs=%d ctx=%d T=%d fit=%s standard R=%d headroom=%s B (%.3Lf GiB), "
+                             "tight R=1152 headroom=%s B (%.3Lf GiB), reserve=%.3f GiB, repack peak=%.3f GiB\n",
+                     d.index, ns_for_ring, cap, T, ring9_estimate.fit == multi::Ring9Fit::Fits ? "fits" : "no_fit",
+                     ring_w, standard_headroom.c_str(),
+                     ((long double)ring9_estimate.available_bytes - (long double)ring9_estimate.standard_total) / (long double)multi::GIB,
+                     tight_headroom.c_str(),
+                     ((long double)ring9_estimate.available_bytes - (long double)ring9_estimate.ring9_total) / (long double)multi::GIB,
+                     ring9_mem.required_free_bytes / (double)multi::GIB, ring9_mem.repack_peak_bytes / (double)multi::GIB);
+        ring9_active = wide_cfg.ring9 == multi::Ring9Mode::On ||
+                       (ns_for_ring > 1 && multi::plan_ring9(wide_cfg.ring9, ring9_estimate));
         ring9.assign(h.n_app, 0);
         if (ring9_active) {
-            if (!ring) throw std::runtime_error("engine: INK_RING9 needs the incumbent ring (INK_RING=0 or ring_w >= ctx is refused)");
-            if (ring_w != swa9::STAGE) throw std::runtime_error("engine: INK_RING9 needs the incumbent 2,048-position staging layout");
-            if (h.n_swa < 1 || h.n_swa > swa9::WIN) throw std::runtime_error("engine: INK_RING9 needs 1 <= sliding_window <= 1,024");
+            multi::validate_effective_ring9(true, ring, T, ring_w, h.n_swa);
             stK = d.alloc_aligned<sycl::half>(32, (size_t)swa9::STAGE * kd);
             stV = d.alloc_aligned<sycl::half>(32, (size_t)swa9::STAGE * kd);
         }
+        multi::SwaSlabPlan swa_slab;
+        if (ns_for_ring > 1) {
+            std::vector<uint64_t> kb(h.n_app, 0), vb(h.n_app, 0);
+            std::vector<char> local(h.n_app, 0);
+            for (int a = a0; a < a1; ++a) if (h.swa[a]) {
+                const bool r9 = ring9_active && ring;
+                const bool r = ring;
+                local[a] = 1;
+                kb[a] = multi::checked_mul((uint64_t)(r9 ? swa9::RING : (r ? ring_w : cap)), (uint64_t)kd * sizeof(sycl::half));
+                vb[a] = multi::checked_mul((uint64_t)(r9 ? swa9::RING : (r ? ring_w : (vld ? vld : cap))),
+                                           (uint64_t)kd * sizeof(sycl::half));
+            }
+            swa_slab = multi::plan_swa_slab(kb, vb, local);
+        }
+        auto carve_swa = [&](std::vector<sycl::half *> &kk, std::vector<sycl::half *> &vv) {
+            if (!swa_slab.bytes) return;
+            sycl::half *base = d.alloc_aligned<sycl::half>(4096, swa_slab.bytes / sizeof(sycl::half));
+            for (int a = a0; a < a1; ++a) if (swa_slab.slices[a].present) {
+                kk[a] = base + swa_slab.slices[a].k_offset / sizeof(sycl::half);
+                vv[a] = base + swa_slab.slices[a].v_offset / sizeof(sycl::half);
+            }
+        };
+        if (ns_for_ring > 1) carve_swa(Kc, Vc);
 #endif
         for (int a = 0; a < h.n_app; ++a) {
             const bool r = ring && h.swa[a];
@@ -528,6 +595,7 @@ struct Engine {
             if (r9) { kvl[a] = swa9::RING; kmask[a] = swa9::RING - 1; }
             else if (r) { kvl[a] = ring_w; kmask[a] = ring_w - 1; }
             if (a < a0 || a >= a1) { Kc[a] = Vc[a] = nullptr; continue; } // (the other engine's application)
+            if (ns_for_ring > 1 && h.swa[a]) continue; // already carved from this slot's one contiguous SWA slab
             Kc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
                        : d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
             Vc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
@@ -550,19 +618,22 @@ struct Engine {
 #else
             if (ns > SB_MAX) throw std::runtime_error("engine: INK_SEQS is at most " + std::to_string(SB_MAX));
 #endif
+#ifndef INK_WIDE_MULTI
             if (ns > 1 && split()) throw std::runtime_error("engine: INK_SEQS with a split");
+#endif
             seqs.resize(ns);
             for (int s = 1; s < ns; ++s) {
                 SeqState &q = seqs[s];
                 q.Kc.resize(h.n_app); q.Vc.resize(h.n_app);
+#ifdef INK_WIDE_MULTI
+                carve_swa(q.Kc, q.Vc);
+#endif
                 for (int a = 0; a < h.n_app; ++a) {
 #ifdef INK_WIDE_MULTI
-                    const bool r9 = ring9[a] != 0;
-                    const bool r = r9 || kmask[a] != 0x7fffffff;
-                    q.Kc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
-                                 : d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
-                    q.Vc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
-                                 : d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+                    if (a < a0 || a >= a1) { q.Kc[a] = q.Vc[a] = nullptr; continue; } // no remote K/V on this stage
+                    if (h.swa[a]) continue; // local SWA K/V are slices of q's one Device-owned slab
+                    q.Kc[a] = d.alloc<sycl::half>((size_t)cap * kd);
+                    q.Vc[a] = d.alloc<sycl::half>((size_t)(vld ? vld : cap) * kd);
 #else
                     const bool r = kmask[a] != 0x7fffffff;
                     q.Kc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
@@ -954,7 +1025,8 @@ struct Engine {
             tab_sc = d.alloc<float>(lbuf.size() * T * (size_t)mix_nqa);
         }
 #ifdef INK_WIDE_MULTI
-        lg = d.alloc<float>((size_t)h.vocab_padded * std::max({(size_t)(all_logits ? T : 1), (size_t)SB_MAX, seqs.size()}));
+        if (a1 == h.n_app)
+            lg = d.alloc<float>((size_t)h.vocab_padded * std::max({(size_t)(all_logits ? T : 1), (size_t)SB_MAX, seqs.size()}));
 #else
         lg = d.alloc<float>((size_t)h.vocab_padded * std::max(all_logits ? T : 1, SB_MAX));
 #endif
@@ -1040,6 +1112,9 @@ struct Engine {
     }
 
     void reset() {
+#ifdef INK_WIDE_MULTI
+        if (prev && seqs.size() > 1) sync_seq();
+#endif
         if (prev) shard_drop(); // (the views of both engines come back; the driver resets the last engine)
         if (prev) prev->reset();
         n_past = 0;
@@ -1055,12 +1130,95 @@ struct Engine {
     }
     void bind(int s) {
         if (s < 0 || s >= (int)seqs.size()) throw std::runtime_error("engine: no sequence " + std::to_string(s));
+#ifdef INK_WIDE_MULTI
+        if (prev && seqs.size() > 1) {
+            if (prev->seqs.size() != seqs.size()) throw std::runtime_error("engine: split stages have different slot counts");
+            sync_seq();
+            prev->bind(s);
+        }
+#endif
         if (s == bound) return;
         swap_state(seqs[bound]); // the bound state goes home; the members hold seqs[bound]'s empty one
         swap_state(seqs[s]);
         bound = s;
     }
+#ifdef INK_WIDE_MULTI
+    int seq_cpar(int s) const { return s == bound ? cpar : seqs[s].cpar; }
+    void sync_seq() const {
+        if (!prev || seqs.size() <= 1) return;
+        if (prev->seqs.size() != seqs.size() || prev->bound != bound)
+            throw std::runtime_error("engine: split stages are bound to different slots");
+        for (int s = 0; s < (int)seqs.size(); ++s)
+            if (!multi::split_slot_state_equal(prev->seq_past(s), prev->seq_cpar(s), seq_past(s), seq_cpar(s)))
+                throw std::runtime_error("engine: split stages disagree about slot position or convolution parity");
+        prev->sync_seq();
+    }
+    void poison_rows(const int *seq, int n) noexcept {
+        for (Engine *x = this; x; x = x->prev) {
+            for (int t = 0; t < n; ++t) {
+                const int s = seq[t];
+                if (s >= 0 && s < (int)x->seqs.size()) {
+                    int &position = s == x->bound ? x->n_past : x->seqs[s].n_past;
+                    int &parity = s == x->bound ? x->cpar : x->seqs[s].cpar;
+                    multi::invalidate_split_slot(position, parity);
+                }
+            }
+            try { x->d.q.wait(); } catch (...) {}
+        }
+    }
+    struct BoundRecovery {
+        Engine &e;
+        int entered;
+        bool armed = false;
+        explicit BoundRecovery(Engine &x) : e(x), entered(std::uncaught_exceptions()) {}
+        ~BoundRecovery() {
+            if (armed && std::uncaught_exceptions() > entered) {
+                const int s = e.bound;
+                e.poison_rows(&s, 1);
+            }
+        }
+    };
+#endif
     int seq_past(int s) const { return s == bound ? n_past : seqs[s].n_past; }
+#ifdef INK_WIDE_MULTI
+    void split_step_rows(const int32_t *tok, const int *seq, int n) {
+        if (!prev || !pull || seqs.size() <= 1) throw std::runtime_error("step_rows: invalid split-wide coordinator");
+        sync_seq();
+        multi::validate_rows(seq, n, (int)seqs.size(), T, cap, mrow_dev != nullptr, [&](int s) { return seq_past(s); });
+        multi::validate_rows(seq, n, (int)prev->seqs.size(), prev->T, prev->cap, prev->mrow_dev != nullptr,
+                             [&](int s) { return prev->seq_past(s); });
+        if (!tok) throw std::runtime_error("step_rows: missing split-wide tokens");
+        for (int t = 0; t < n; ++t) {
+            if (tok[t] < 0 || tok[t] >= m.hp.vocab) throw std::runtime_error("step_rows: split-wide token outside the logical vocabulary");
+            if (seq_past(seq[t]) != prev->seq_past(seq[t])) throw std::runtime_error("step_rows: split stages have different row positions");
+        }
+        if (!mix_tab) throw std::runtime_error("step_rows: split-wide requires the default mix tables");
+        const std::vector<int> cs = carry_set(false);
+        const uint64_t carry_bytes = multi::validate_cut24_carry(cs, m.hp.n_embd, mix_nqa, n);
+        const size_t nf = carry_floats(n, cs.size());
+        if (carry_bytes != nf * sizeof(float)) throw std::runtime_error("step_rows: split carry ledger mismatch");
+        if (chost.size() < nf) chost.resize(nf); // allocate before either stage can commit its batch
+        for (int s : cs) {
+            if (!prev->lbuf[s] || !lbuf[s] || !prev->tab_inv || !tab_inv || !prev->tab_sc || !tab_sc)
+                throw std::runtime_error("step_rows: split carry source or destination is missing");
+        }
+        const bool saved_pull = pull;
+        bool started = false;
+        try {
+            started = true;
+            prev->step_rows(tok, seq, n); // exact ordered (slot, token) rows; head advances each once
+            prev->carry_copy(chost.data(), n, true, cs);
+            carry_copy(chost.data(), n, false, cs);
+            pull = false;
+            step_rows(tok, seq, n); // tail local rows: no recursive scalar pull, tail advances each once
+            pull = saved_pull;
+        } catch (...) {
+            pull = saved_pull;
+            if (started) poison_rows(seq, n);
+            throw;
+        }
+    }
+#endif
     // one token of each of n distinct sequences in one step: row t = tok[t] at the next position of sequence seq[t]. The
     // row-wise parts run as for n tokens (steps of 2-8 tokens give every row its one-token values, as the checks); the
     // convolutions and cache stores take each row's own state (fz::SeqRow tables), and each row's attention runs the
@@ -1069,6 +1227,7 @@ struct Engine {
     void step_rows(const int32_t *tok, const int *seq, int n) {
         const HParams &h = m.hp;
 #ifdef INK_WIDE_MULTI
+        if (prev && pull) { split_step_rows(tok, seq, n); return; }
         multi_attn_groups.clear();
         multi_attn_layer = -1;
         multi::validate_rows(seq, n, (int)seqs.size(), T, cap, mrow_dev != nullptr, [&](int s) { return seq_past(s); });
@@ -1127,6 +1286,9 @@ struct Engine {
     // the next token of each row of the last step_rows (each sequence's sampling, else greedy), as next_token() would
     // choose it for that sequence alone; out[t] for row t, which also becomes the sequence's last_tok
     void next_rows(const int *seq, int n, int32_t *out) {
+#ifdef INK_WIDE_MULTI
+        try {
+#endif
         const HParams &h = m.hp;
 #ifdef INK_WIDE_MULTI
         bool has_sample = false;
@@ -1152,6 +1314,17 @@ struct Engine {
         }
         d.get(out, ids, n);
         for (int t = 0; t < n; ++t) (seq[t] == bound ? last_tok : seqs[seq[t]].last_tok) = out[t];
+#ifdef INK_WIDE_MULTI
+        if (prev && seqs.size() > 1)
+            for (int t = 0; t < n; ++t) {
+                const int s = seq[t];
+                (s == prev->bound ? prev->last_tok : prev->seqs[s].last_tok) = out[t]; // explicit tail IDs, never head sampling
+            }
+        } catch (...) {
+            if (prev && seqs.size() > 1) poison_rows(seq, n);
+            throw;
+        }
+#endif
     }
 
     // launch shapes per layout (tools/bench_gemv, card 3, 2026-11-22): rows per sub-group R, sub-groups per group
@@ -1676,8 +1849,16 @@ struct Engine {
     void step(const int32_t *tok, int ntok) {
         const HParams &h = m.hp;
         const int E = h.n_embd, hd = h.head_dim, nh = h.n_head, nkvh = h.n_head_kv, kd = nkvh * hd;
+#ifdef INK_WIDE_MULTI
+        // step_rows() has already validated its participants; slot 0 may be poisoned while healthy slot 1 decodes.
+        const int pos0 = multi::split_step_position(mrows, mrows ? &mrow_host[0].pos : nullptr, ntok, n_past);
+#else
         const int pos0 = n_past; // (rows of different sequences: their own positions, mrow_host)
+#endif
         n_tok = ntok;
+#ifdef INK_WIDE_MULTI
+        if (prev && pull && seqs.size() > 1) sync_seq();
+#endif
         // 64-bit end; the attention kernels form pos0 + ntok (+ 15 in attn_flash_dec's last key group) in int (Audit #52)
         if (!mrows && ((std::int64_t)pos0 + ntok > cap || (std::int64_t)pos0 + ntok > (std::int64_t)std::numeric_limits<int>::max() - APP47_FLASH_END_MARGIN))
             throw std::runtime_error("engine: context full");
@@ -1686,8 +1867,15 @@ struct Engine {
         if (ntok < 1 || ntok > T) // the buffers hold T tokens: a bigger step writes past them (a card page fault)
             throw std::runtime_error("engine: step of " + std::to_string(ntok) + " tokens, buffers hold " + std::to_string(T));
         tau = tau_all + pos0;
+#ifdef INK_WIDE_MULTI
+        BoundRecovery scalar_recovery{*this};
+#endif
         if (prev && pull) {
             if (!tok && (ntok != 1 || last_tok < 0)) throw std::runtime_error("engine: step(nullptr) needs next_token() first");
+#ifdef INK_WIDE_MULTI
+            // Arm only after step preflight. The guard stays live through the tail as well as carry delivery.
+            scalar_recovery.armed = seqs.size() > 1 && !mrows;
+#endif
             pull_rows(tok ? tok : &last_tok, ntok);
         }
         if (a0 == 0) {
@@ -2705,6 +2893,9 @@ struct Engine {
         }
         if (a1 < h.n_app) { // a split's first engine: no output (its rows go on by carry_out)
             n_logit_rows = 0;
+#ifdef INK_WIDE_MULTI
+            if (mrows) return; // the row wrapper advances only its participating slots, once
+#endif
             n_past += ntok;
             cpar ^= 1;
             return;
@@ -2786,6 +2977,9 @@ struct Engine {
     // INK_FEED_EVEN=0: steps of T and the rest always
     const std::vector<float> &feed(const std::vector<int32_t> &tok) {
         if (T < 1) throw std::runtime_error("engine: step size T must be positive");
+#ifdef INK_WIDE_MULTI
+        if (prev && seqs.size() > 1) sync_seq();
+#endif
         static const bool even = !std::getenv("INK_FEED_EVEN") || std::atoi(std::getenv("INK_FEED_EVEN"));
         const size_t N = tok.size();
         size_t s = (size_t)T;
@@ -2799,6 +2993,10 @@ struct Engine {
         static const bool pipe = !std::getenv("INK_PIPE") || std::atoi(std::getenv("INK_PIPE"));
         std::vector<Engine *> ch;
         for (Engine *e = this; e; e = e->prev) ch.insert(ch.begin(), e);
+#ifdef INK_WIDE_MULTI
+        for (Engine *e : ch) if (e->n_past < 0)
+            throw std::runtime_error("engine: sequence is invalid after a failed split batch; bind and reset it");
+#endif
         for (Engine *e : ch)
             if (!e->mrows && N > (size_t)std::max(0, e->cap - e->n_past)) throw std::runtime_error("engine: context full");
         bool distinct = ch.size() > 1;
@@ -2894,6 +3092,14 @@ struct Engine {
                 if (!err) err = std::current_exception();
                 cv.notify_all();
             };
+#ifdef INK_WIDE_MULTI
+            std::vector<char> saved_pull;
+            saved_pull.reserve(ch.size());
+            for (Engine *e : ch) saved_pull.push_back(e->pull);
+            // All read-only validation and host carry allocation is complete; only execution failures can unwind armed.
+            BoundRecovery pipeline_recovery{*this};
+            pipeline_recovery.armed = prev && seqs.size() > 1;
+#endif
             for (Engine *e : ch) { e->pull = false; e->keep_states = keep_states; }
             // engine k: take step j's rows from link k - 1, run it, leave its rows in link k
             auto run = [&](size_t k) {
@@ -2917,10 +3123,22 @@ struct Engine {
                 } catch (...) { fail(); }
             };
             std::vector<std::thread> th;
+#ifdef INK_WIDE_MULTI
+            try {
+                for (size_t k = 0; k < nl; ++k) th.emplace_back(run, k);
+            } catch (...) {
+                fail(); // wake every already-launched worker; join below before host carry buffers leave scope
+            }
+#else
             for (size_t k = 0; k < nl; ++k) th.emplace_back(run, k);
+#endif
             run(nl);
             for (auto &t : th) t.join();
+#ifdef INK_WIDE_MULTI
+            for (size_t k = 0; k < ch.size(); ++k) ch[k]->pull = saved_pull[k];
+#else
             for (Engine *e : ch) e->pull = true;
+#endif
             if (err) std::rethrow_exception(err);
             if (skipped_chunks && (prof.on || std::getenv("INK_DSPARK_SKIP_LOG")))
                 std::fprintf(stderr, "[dspark] skipped %d dead prefix chunks (%zu tokens, ring %d)\n", skipped_chunks, skipped_toks, drafter_ring);
@@ -3437,6 +3655,9 @@ struct Engine {
             else d.q.memcpy(dev, hp, sizeof(float) * cnt);
             hp += cnt;
         };
+#ifdef INK_WIDE_MULTI
+        try {
+#endif
         for (int s : slots) {
             if (!lbuf[s]) {
                 if (out) throw std::runtime_error("engine: carry of rows " + std::to_string(s) + " this engine does not keep");
@@ -3446,17 +3667,31 @@ struct Engine {
             if (mix_tab) { cp(tab_inv + (size_t)s * T, n); cp(tab_sc + (size_t)s * T * nq, n * nq); }
         }
         d.q.wait();
+#ifdef INK_WIDE_MULTI
+        } catch (...) {
+            // A partial copy may still reference host. Drain it before chost/hb unwinds, preserving the original error.
+            try { d.q.wait(); } catch (...) {}
+            throw;
+        }
+#endif
     }
     void carry_out(float *host, int ntok) { carry_copy(host, ntok, true, carry_slots(m.hp, a1)); }
     void carry_in(const float *host, int ntok) { carry_copy(const_cast<float *>(host), ntok, false, carry_slots(m.hp, a0)); }
     // the first engine's part of a step, its rows into this one's (prev; pull)
     void pull_rows(const int32_t *tok, int ntok) {
         prev->keep_states = keep_states;
+#ifdef INK_WIDE_MULTI
+        const auto cs = carry_set();
+        const size_t nf = carry_floats(ntok, cs.size());
+        if (chost.size() < nf) chost.resize(nf); // allocate carry storage before the head can commit its positions
+#endif
         prev->step(tok, ntok);
         if (keep_states) prev->chk_n = ntok;
+#ifndef INK_WIDE_MULTI
         const auto cs = carry_set();
         const size_t nf = carry_floats(ntok, cs.size());
         if (chost.size() < nf) chost.resize(nf);
+#endif
         prev->carry_copy(chost.data(), ntok, true, cs);
         carry_copy(chost.data(), ntok, false, cs);
     }

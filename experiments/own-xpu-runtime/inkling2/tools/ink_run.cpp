@@ -223,6 +223,40 @@ int main(int argc, char **argv) {
     if (argc < 4) { std::fprintf(stderr, "usage: ink_run <model.gguf> <card> <tokens.txt> [n_gen] [ctx]\n"); return 2; }
     try {
 #ifdef INK_WIDE_MULTI
+        bool split_multi = false;
+        auto strict_positive = [](const char *name, const char *value) {
+            if (!value || !*value) throw std::runtime_error(std::string(name) + ": expected a positive integer");
+            long long v = 0;
+            for (const char *p = value; *p; ++p) {
+                if (*p < '0' || *p > '9') throw std::runtime_error(std::string(name) + ": expected a positive integer");
+                v = v * 10 + (*p - '0');
+                if (v > INT_MAX) throw std::runtime_error(std::string(name) + ": integer overflow");
+            }
+            if (v < 1) throw std::runtime_error(std::string(name) + ": expected a positive integer");
+            return (int)v;
+        };
+        int configured_seqs = multi_seqs;
+        if (!configured_seqs && std::getenv("INK_SEQS")) configured_seqs = multi::parse_seq_count(std::getenv("INK_SEQS"));
+        if (configured_seqs) multi::validate_slot_count(configured_seqs);
+        const char *split_env = std::getenv("INK_SPLIT");
+        if (split_env && std::string(split_env) != "0") {
+            if (configured_seqs <= 1)
+                throw std::runtime_error("INK_SPLIT: the wide binary admits split only with INK_SEQS in 2..32");
+            const int tail_card = strict_positive("split tail card", argv[2]);
+            if (std::string(split_env) != "24" || !std::getenv("INK_SPLIT_CARDS") ||
+                std::string(std::getenv("INK_SPLIT_CARDS")) != "0" || std::getenv("INK_SPLIT_CARD"))
+                throw std::runtime_error("INK_SPLIT: wide multi requires exactly INK_SPLIT=24 and INK_SPLIT_CARDS=0");
+            multi::validate_split_wide_topology(24, 0, tail_card, 48, configured_seqs);
+            multi::validate_split_wide_switches(multi::split_wide_switches_from_env());
+            for (const char *key : {"INK_DRAFT", "INK_VISION", "INK_LOAD_CACHE", "INK_SAVE_CACHE", "INK_SERVE_CACHES"})
+                if (std::getenv(key)) throw std::runtime_error(std::string("INK_SPLIT: split-wide is incompatible with ") + key);
+            for (const char *key : {"INK_SHARD", "INK_SHARD_COPY", "INK_SHARD_SERVE", "INK_SPEC"})
+                if (std::getenv(key) && std::string(std::getenv(key)) != "0")
+                    throw std::runtime_error(std::string("INK_SPLIT: split-wide is incompatible with ") + key);
+            split_multi = true;
+        }
+#endif
+#ifdef INK_WIDE_MULTI
         if (!multi_seqs && std::getenv("INK_SEQS_TEST")) {
             const char *configured = std::getenv("INK_SEQS");
             if (configured && std::atoi(configured) > Engine::SB_MAX)
@@ -230,11 +264,15 @@ int main(int argc, char **argv) {
         }
 #endif
 #ifdef INK_WIDE_MULTI
-        (void)multi::wide_config_from_env(); // strict wide switches fail before GGUF, weights or Device/GPU work
+        setenv("ZES_ENABLE_SYSMAN", "1", 0); // Level Zero Sysman telemetry is needed for live free_mem() admission
+        const multi::WideConfig wide_cfg = multi::wide_config_from_env(); // strict switches fail before GGUF, weights or Device/GPU work
 #endif
         ink::validate_r13_env_flags(); // strict 0/1 optimization switches fail before GGUF, weights or Device/GPU work
         GGUF g(argv[1]);
         Device d(std::atoi(argv[2]));
+#ifdef INK_WIDE_MULTI
+        std::unique_ptr<Device> wide_admission_device; // retained and reused as the split head after preflight
+#endif
         std::vector<int32_t> tok;
         {
             std::ifstream f(argv[3]);
@@ -300,13 +338,50 @@ int main(int argc, char **argv) {
             ub = (int)v;
         }
 #ifdef INK_WIDE_MULTI
-        if (multi_seqs && !ub_fixed) ub = std::min(ub, 512);
+        if (configured_seqs > 1 && !ub_fixed) ub = std::min(ub, 512);
 #endif
         if (!ub_fixed) {
             int need = 512;
             while (need < ctx && need < ub) need *= 2;
             ub = std::min(ub, need);
         }
+#ifdef INK_WIDE_MULTI
+        // Resolve the same admission contract HTTP uses before either split stage uploads weights. In particular, an
+        // unset INK_UBATCH has already been clamped above, and auto no_fit cannot fall through to standard R=2048.
+        if (configured_seqs > 1) {
+            HParams admission_hp;
+            admission_hp.load(g);
+            multi::SplitWideSwitches admission_switches;
+            if (split_multi) {
+                multi::validate_split_wide_admission(configured_seqs, ub);
+                multi::validate_split_wide_topology(24, 0, d.index, 48, configured_seqs);
+                admission_switches = multi::split_wide_switches_from_env();
+                multi::validate_split_wide_switches(admission_switches);
+            } else {
+                admission_switches.vt = multi::env_bool("INK_VT", true);
+                admission_switches.ring = multi::env_bool("INK_RING", true);
+            }
+            const int admission_ring_w = multi::split_ring_width(ub, admission_hp.n_swa);
+            const bool admission_ring = multi::split_ring_active(ctx, admission_ring_w, admission_switches.vt, admission_switches.ring);
+            bool admission_ring9 = wide_cfg.ring9 == multi::Ring9Mode::On;
+            if (wide_cfg.ring9 == multi::Ring9Mode::Auto) {
+                uint64_t admission_available = d.free_mem();
+                if (split_multi) {
+                    wide_admission_device = std::make_unique<Device>(0);
+                    const uint64_t head_free = wide_admission_device->free_mem(), tail_free = admission_available;
+                    admission_available = std::min(head_free, tail_free);
+                    std::fprintf(stderr, "[ring9] pre-upload live free: card 0 %.3f GiB, card 1 %.3f GiB\n",
+                                 head_free / (double)multi::GIB, tail_free / (double)multi::GIB);
+                }
+                const multi::Ring9Memory memory = multi::b70_ring9_memory(configured_seqs, ctx, ub, split_multi,
+                                                                          admission_available, admission_switches.vt);
+                const bool tight_valid = multi::ring9_geometry_valid(admission_ring, ub, admission_ring_w, admission_hp.n_swa);
+                admission_ring9 = multi::plan_ring9(wide_cfg.ring9,
+                    multi::estimate_ring9(configured_seqs, memory, admission_ring ? admission_ring_w : 0, tight_valid));
+            }
+            multi::validate_effective_ring9(admission_ring9, admission_ring, ub, admission_ring_w, admission_hp.n_swa);
+        }
+#endif
         Weights w;
         // INK_PLANAR=0: keep every weight in the file layout (the first version's kernels)
         bool planar = !std::getenv("INK_PLANAR") || std::atoi(std::getenv("INK_PLANAR"));
@@ -364,14 +439,33 @@ int main(int argc, char **argv) {
                 if (cuts[i] < 1 || cuts[i] >= hp.n_app || (i && cuts[i] <= cuts[i - 1]))
                     throw std::runtime_error("INK_SPLIT: rising application numbers from 1 to " + std::to_string(hp.n_app - 1));
             if (!planar || !dec_on() || !q6skip || !embd_host) throw std::runtime_error("INK_SPLIT: the default weight layouts only");
+#ifdef INK_WIDE_MULTI
+            if (!split_multi)
+                for (const char *v : {"INK_VISION", "INK_SEQS"})
+                    if (std::getenv(v)) throw std::runtime_error(std::string("INK_SPLIT: not with ") + v);
+            if (split_multi && std::getenv("INK_VISION")) throw std::runtime_error("INK_SPLIT: not with INK_VISION");
+#else
             for (const char *v : {"INK_VISION", "INK_SEQS"})
                 if (std::getenv(v)) throw std::runtime_error(std::string("INK_SPLIT: not with ") + v);
+#endif
             if (const char *v = std::getenv("INK_SPLIT_CARDS")) ccards = ints(v);
             else if (const char *v1 = std::getenv("INK_SPLIT_CARD")) ccards = ints(v1);
             if (ccards.empty()) ccards.assign(cuts.size(), d.index);
             if (ccards.size() != cuts.size()) throw std::runtime_error("INK_SPLIT_CARDS: one card per engine before this card's");
+#ifdef INK_WIDE_MULTI
+            if (split_multi) {
+                if (cuts.size() != 1) throw std::runtime_error("INK_SPLIT: split-wide admits exactly two stages");
+                multi::validate_split_wide_topology(cuts[0], ccards[0], d.index, hp.n_app, configured_seqs);
+            }
+#endif
             auto dev_of = [&](int c) -> Device & {
                 if (c == d.index) return d;
+#ifdef INK_WIDE_MULTI
+                if (wide_admission_device && wide_admission_device->index == c) {
+                    devs.push_back(std::move(wide_admission_device));
+                    return *devs.back();
+                }
+#endif
                 for (auto &x : devs) if (x->index == c) return *x;
                 devs.push_back(std::make_unique<Device>(c));
                 return *devs.back();
@@ -986,6 +1080,15 @@ int main(int argc, char **argv) {
                              why, e.seq_past(s) + (j.reading ? 0 : 1));
                 j = Job{};
             };
+#ifdef INK_WIDE_MULTI
+            auto request_failed = [&](int s, const std::exception &ex) {
+                Job &j = jobs[s];
+                sout("@@E " + j.rid + " engine " + std::string(ex.what()).substr(0, 200));
+                std::fprintf(stderr, "[serve] %s (sequence %d): recoverable engine failure: %s\n", j.rid.c_str(), s, ex.what());
+                convs[s].clear(); // a poisoned slot is reset by its next G; every other slot remains schedulable
+                j = Job{};
+            };
+#endif
             bool quit = false;
             while (!quit) {
                 bool busy = false;
@@ -1066,6 +1169,9 @@ int main(int argc, char **argv) {
                     Job &j = jobs[rd];
                     if (j.stop) finish(rd, "stop");
                     else {
+#ifdef INK_WIDE_MULTI
+                        try {
+#endif
                         e.bind(rd);
                         e.all_logits = false; e.host_logits = false;
                         const size_t n = std::min(j.ids.size() - j.at, (size_t)(writers ? std::min(chunk, e.T) : e.T));
@@ -1083,6 +1189,11 @@ int main(int argc, char **argv) {
                             tok_line(j, x);
                             if (x == eos || (int)j.out.size() >= j.max_new || j.stop) finish(rd, x == eos ? "eos" : j.stop ? "stop" : "max");
                         }
+#ifdef INK_WIDE_MULTI
+                        } catch (std::exception &ex) {
+                            request_failed(rd, ex); // report this G; do not let a poisoned slot terminate the worker
+                        }
+#endif
                     }
                 }
                 std::vector<int> wr; // writing: one token of every writing sequence
@@ -1096,9 +1207,21 @@ int main(int argc, char **argv) {
                 }
                 if (!wr.empty()) {
                     const int n = (int)wr.size();
+#ifdef INK_WIDE_MULTI
+                    std::vector<int32_t> nx(n);
+                    try {
+                        e.step_rows(tk.data(), wr.data(), n);
+                        e.next_rows(wr.data(), n, nx.data());
+                    } catch (std::exception &ex) {
+                        // split_step_rows/next_rows poison only these participants; fail exactly their request set.
+                        for (int s : wr) request_failed(s, ex);
+                        continue;
+                    }
+#else
                     e.step_rows(tk.data(), wr.data(), n);
                     std::vector<int32_t> nx(n);
                     e.next_rows(wr.data(), n, nx.data());
+#endif
                     for (int t = 0; t < n; ++t) {
                         Job &j = jobs[wr[t]];
                         j.out.push_back(nx[t]);

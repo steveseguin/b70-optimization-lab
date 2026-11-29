@@ -19,6 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_SOURCE = ROOT / "serve" / "server.py"
 EOS = 200006
+GIB = 1 << 30
 
 
 class TemplateError(Exception):
@@ -289,11 +290,14 @@ class ServeWideTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mod.Engine(0)
 
-        # Wide + split fails closed
+        # Only head 0, tail 1, cut 24 supports wide split; every other split topology fails closed.
         mod.CFG["seqs_per_card"] = 16
+        for cards, split in (([1, 0], "24"), ([0, 2], "24"), ([0, 1], "23"), ([0, 1, 2], "24,48")):
+            with self.subTest(cards=cards, split=split):
+                mod.CFG["split"] = split
+                with self.assertRaisesRegex(SystemExit, r"wide split requires"):
+                    mod.Engine(cards)
         mod.CFG["split"] = "24"
-        with self.assertRaisesRegex(SystemExit, r"split engine holds one conversation"):
-            mod.Engine([0, 1])
         mod.CFG.pop("split", None)
 
         # Directory path, missing binary, non-executable binary all fail closed
@@ -331,6 +335,9 @@ class ServeWideTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, r"must be at least seqs_per_card"):
                 mod.Engine(0)
         with mock.patch.dict(os.environ, {"INK_UBATCH": "1024"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, r"no_fit.*R=4096.*geometry=invalid"):
+                mod.Engine(0)
+        with mock.patch.dict(os.environ, {"INK_UBATCH": "1024", "INK_RING9": "1"}, clear=True):
             with self.assertRaisesRegex(SystemExit, r"at most 896.*ring9"):
                 mod.Engine(0)
         # Explicit engine_env.INK_UBATCH overrides inherited env and still gets validated
@@ -378,6 +385,269 @@ class ServeWideTest(unittest.TestCase):
             await check(32, extra_env={"INK_UBATCH": "640"}, exp_ubatch=640)
 
         asyncio.run(run())
+
+    def test_null_engine_env_is_unset_in_final_worker(self):
+        mod, _ = self.load_server(seqs=16, extra={
+            "engine_env": {"INK_SERVE": "1", "INK_RING9": None, "INK_NULL_OPTION": None},
+        })
+
+        async def run():
+            with mock.patch.dict(os.environ, {"INK_RING9": "1", "INK_NULL_OPTION": "inherited"}, clear=True):
+                en = mod.Engine(0)  # null selects auto and must also clear the inherited explicit override
+                proc = FakeWireProcess(0)
+                spawn = mock.AsyncMock(return_value=proc)
+                with mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                    await en.start()
+                    await en.stop()
+                    await asyncio.gather(en.reader, return_exceptions=True)
+            env = spawn.await_args.kwargs["env"]
+            self.assertNotIn("INK_RING9", env)
+            self.assertNotIn("INK_NULL_OPTION", env)
+            self.assertNotIn("None", env.values())
+            en.errlog.close()
+
+        asyncio.run(run())
+
+    def test_valid_wide_split_routing_slots_and_spawn(self):
+        for seqs in (9, 16, 32):
+            with self.subTest(seqs=seqs):
+                mod, _ = self.load_server(seqs=seqs, extra={"cards": [[0, 1]], "split": "24"})
+                self.assertEqual(len(mod.ENGINES), 1)
+                self.assertEqual(len(mod.SLOTS), seqs)  # logical slots are not doubled across the two physical cards
+                en = mod.ENGINES[0]
+                self.assertEqual(en.engine_bin, str(self.multi))
+                self.assertEqual(en.card, 1)
+
+                async def run():
+                    mod.CFG["engine_env"].update(INK_SHARD="16384", INK_SHARD_COPY="16384",
+                                                 INK_SHARD_SERVE="1", INK_SAVE_CACHE="cache")
+                    proc = FakeWireProcess(1)
+                    spawn = mock.AsyncMock(return_value=proc)
+                    with mock.patch.dict(os.environ, {}, clear=True), \
+                            mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                        await en.start()
+                        await en.stop()
+                        await asyncio.gather(en.reader, return_exceptions=True)
+                    args = spawn.await_args.args
+                    env = spawn.await_args.kwargs["env"]
+                    self.assertEqual(args[1], "1")
+                    self.assertEqual(args[2], str(self.multi))
+                    self.assertEqual(args[4], "1")
+                    self.assertEqual(env["INK_SEQS"], str(seqs))
+                    self.assertEqual(env["INK_SPLIT"], "24")
+                    self.assertEqual(env["INK_SPLIT_CARDS"], "0")
+                    for key in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE", "INK_SAVE_CACHE",
+                                "INK_SHARD", "INK_SHARD_COPY", "INK_SHARD_SERVE", "INK_VISION"):
+                        self.assertNotIn(key, env)
+                    en.errlog.close()
+
+                asyncio.run(run())
+
+    def test_ring9_host_allocation_policy(self):
+        # Independently reproduce the ledger, including requested-T workspace and the transient repack allowance.
+        def expected(seqs, ctx, split, ubatch=512):
+            resident = 11_706_444_800 if split else 15_329_512_448
+
+            def headroom(ring):
+                radius = 1152 if ring else 2048
+                swa = (20 if split else 40) * 4096 * radius
+                full = (8192 if split else 16384) * (ctx + ((ctx + 15) // 16 * 16))
+                work = (611_967_416 + 2304 * seqs + 98304 * max(15, seqs) + 804096 * max(8, seqs) + 4 * ctx
+                        + 12480 * max(16, seqs) * (ctx // 128 + 2) + 512 * max(0, seqs - 8)
+                        + max(0, ubatch - 512) * (1 << 20))
+                total = resident + work + (512 << 20) + seqs * (swa + full + 7_667_712) + (8_388_608 if ring else 0)
+                return int(31.89 * (1 << 30)) - total
+
+            standard, tight = headroom(False), headroom(True)
+            if standard < 2 * (1 << 30) and tight < 2 * (1 << 30):
+                return None
+            return tight >= 2 * (1 << 30) and standard < 4 * (1 << 30)
+
+        mod, _ = self.load_server(seqs=1)
+        for split in (False, True):
+            for seqs in (8, 16, 32):
+                for ctx in (2048, 8192, 16384, 20480, 24576, 32768, 49152):
+                    with self.subTest(split=split, seqs=seqs, ctx=ctx):
+                        exp = expected(seqs, ctx, split)
+                        estimate = mod.estimate_ring9(seqs, ctx, split)
+                        self.assertEqual(estimate["fit"], "no_fit" if exp is None else "fits")
+                        if exp is None:
+                            with self.assertRaisesRegex(SystemExit, r"no_fit.*headroom=.*required reserve"):
+                                mod.choose_ring9(seqs, ctx, split, "auto")
+                        else:
+                            self.assertEqual(mod.choose_ring9(seqs, ctx, split, "auto"), exp)
+                        self.assertFalse(mod.choose_ring9(seqs, ctx, split, "0"))
+                        self.assertTrue(mod.choose_ring9(seqs, ctx, split, "1"))
+
+        # Audit #54: disabling the SWA ring prices full-context K/V, 15 GiB more for split 32 x 8192.
+        ringed = mod.estimate_ring9(32, 8192, True)
+        full_swa = mod.estimate_ring9(32, 8192, True, ring_enabled=False)
+        self.assertEqual(full_swa["standard_total"] - ringed["standard_total"], 15 * GIB)
+        self.assertEqual(full_swa["standard_ring"], 0)
+        self.assertEqual(full_swa["fit"], "no_fit")
+        self.assertFalse(full_swa["ring9_valid"])
+        self.assertFalse(full_swa["ring9_required"])
+        with self.assertRaisesRegex(SystemExit, r"no_fit.*tight R=1152 geometry=invalid"):
+            mod.choose_ring9(32, 8192, True, "auto", ring_enabled=False)
+        self.assertFalse(mod.choose_ring9(32, 8192, True, "0", ring_enabled=False))
+        self.assertTrue(mod.choose_ring9(32, 8192, True, "1", ring_enabled=False))
+        limited = mod.estimate_ring9(32, 8192, True, available_bytes=mod.B70_BYTES - 3 * GIB)
+        self.assertEqual(limited["available_bytes"], mod.B70_BYTES - 3 * GIB)
+        self.assertEqual(limited["standard_headroom"], ringed["standard_headroom"] - 3 * GIB)
+        unaligned = mod.estimate_ring9(8, 8191, False, vt=False)
+        self.assertEqual(unaligned["standard_ring"], 0)  # INK_VT=0 disables the incumbent ring
+
+        # Engine construction uses the same policy for DP and split. Auto no_fit is rejected; explicit 0 remains an override.
+        for split in (False, True):
+            for seqs in (9, 16, 32):
+                for ctx in (2048, 8192, 16384, 20480, 24576, 32768, 49152):
+                    with self.subTest(engine_split=split, engine_seqs=seqs, engine_ctx=ctx):
+                        mod.CFG.update(seqs_per_card=seqs, seq_ctx=ctx)
+                        if split:
+                            mod.CFG["split"] = "24"
+                        else:
+                            mod.CFG.pop("split", None)
+                        with mock.patch.dict(os.environ, {"INK_RING9": "auto"}, clear=True):
+                            if expected(seqs, ctx, split) is None:
+                                with self.assertRaisesRegex(SystemExit, r"no_fit"):
+                                    mod.Engine([0, 1] if split else 0)
+                            else:
+                                mod.Engine([0, 1] if split else 0)
+                        with mock.patch.dict(os.environ, {"INK_RING9": "0"}, clear=True):
+                            mod.Engine([0, 1] if split else 0)
+                        with mock.patch.dict(os.environ, {"INK_RING9": "1", "INK_UBATCH": "1024"}, clear=True):
+                            with self.assertRaisesRegex(SystemExit, r"896"):
+                                mod.Engine([0, 1] if split else 0)
+        for bad in ("AUTO", "true", "2", "", " Auto"):
+            with self.subTest(bad_ring9=bad):
+                with mock.patch.dict(os.environ, {"INK_RING9": bad}, clear=True):
+                    with self.assertRaisesRegex(SystemExit, r"INK_RING9: expected exactly 0, 1 or auto"):
+                        mod.Engine(0)
+
+    def test_split_http_cpp_admission_parity(self):
+        split = {"cards": [[0, 1]], "split": "24", "seq_ctx": 8192}
+        with self.assertRaisesRegex(SystemExit, r"split-wide.*896.*INK_RING9=0"):
+            self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_UBATCH": "1024"}})
+        with self.assertRaisesRegex(SystemExit, r"active incumbent 2,048.*ctx=2048"):
+            self.load_server(seqs=16, extra={**split, "seq_ctx": 2048, "engine_env": {"INK_RING9": "1"}})
+        with self.assertRaisesRegex(SystemExit, r"no_fit.*standard R=2048.*tight R=1152"):
+            self.load_server(seqs=32, extra={**split, "seq_ctx": 32768, "engine_env": {"INK_RING9": "auto"}})
+        with self.assertRaisesRegex(SystemExit, r"no_fit.*standard R=0.*tight R=1152 geometry=invalid"):
+            self.load_server(seqs=32, extra={**split, "engine_env": {"INK_RING9": "auto", "INK_RING": "0"}})
+
+        required_off = ("INK_PLANAR", "INK_DEC", "INK_Q6K_SKIP", "INK_EMBD_HOST", "INK_VT", "INK_FLASH",
+                        "INK_FLASH_DEC", "INK_DEC_ATTN", "INK_ATT_WINF", "INK_MIX_TAB")
+        for name in (*required_off, "INK_MIX_V1"):
+            with self.subTest(required_switch=name):
+                value = "1" if name == "INK_MIX_V1" else "0"
+                with self.assertRaisesRegex(SystemExit, name):
+                    self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", name: value}})
+        with self.assertRaisesRegex(SystemExit, r"INK_FLASH: expected exactly 0 or 1"):
+            self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_FLASH": "00"}})
+        with self.assertRaisesRegex(SystemExit, r"at least seqs_per_card"):
+            self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_UBATCH": "15"}})
+        for value in ("0", "1"):
+            with self.subTest(explicit_override=value):
+                mod, _ = self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": value}})
+                self.assertEqual(mod.ENGINES[0].wide_ubatch, 512)
+                self.assertEqual(mod.ENGINES[0]._spawn_environment().get("ZES_ENABLE_SYSMAN"), "1")
+        # Audit #55: JSON INK_UBATCH: null must suppress inherited INK_UBATCH before resolving seq_ubatch
+        with mock.patch.dict(os.environ, {"INK_UBATCH": "1024"}, clear=True):
+            mod, _ = self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_UBATCH": None}})
+            self.assertEqual(mod.ENGINES[0].wide_ubatch, 512)
+            self.assertEqual(mod.ENGINES[0]._spawn_environment().get("INK_UBATCH"), "512")
+        # Audit #55: 4,096-byte alignment per full-context SWA K/V slice on odd ctx (19 x 10197, T=512, INK_RING=0)
+        odd_est = mod.estimate_ring9(19, 10197, False, ubatch=512, ring_enabled=False)
+        self.assertEqual(odd_est["fit"], "no_fit")
+
+    def test_topology_env_and_bench_width_admission(self):
+        # A card-1-only worker must not inherit any split topology, including unknown future INK_SPLIT* keys.
+        mod, _ = self.load_server(seqs=1)
+        mod.CFG["engine_env"].update(INK_SPLIT="24", INK_SPLIT_CARDS="0", INK_SPLIT_PRIVATE="bad")
+
+        async def single_card():
+            en = mod.Engine(1)
+            proc = FakeWireProcess(1)
+            spawn = mock.AsyncMock(return_value=proc)
+            with mock.patch.dict(os.environ, {"INK_SPLIT": "24", "INK_SPLIT_FUTURE": "bad"}, clear=True), \
+                    mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                await en.start()
+                await en.stop()
+                await asyncio.gather(en.reader, return_exceptions=True)
+            env = spawn.await_args.kwargs["env"]
+            self.assertFalse(any(k.startswith("INK_SPLIT") for k in env))
+            en.errlog.close()
+
+        asyncio.run(single_card())
+
+        # Split workers get only the selected cut/head group, even if engine_env tried to supply another topology.
+        mod, _ = self.load_server(seqs=16, extra={
+            "cards": [[0, 1]], "split": "24",
+            "engine_env": {"INK_RING9": "0", "INK_SPLIT": "47", "INK_SPLIT_CARDS": "1", "INK_SPLIT_CARD": "1"},
+        })
+
+        async def configured_split():
+            en = mod.ENGINES[0]
+            proc = FakeWireProcess(1)
+            spawn = mock.AsyncMock(return_value=proc)
+            with mock.patch.dict(os.environ, {"INK_SPLIT_FUTURE": "bad"}, clear=True), \
+                    mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                await en.start()
+                await en.stop()
+                await asyncio.gather(en.reader, return_exceptions=True)
+            env = spawn.await_args.kwargs["env"]
+            self.assertEqual({k for k in env if k.startswith("INK_SPLIT")}, {"INK_SPLIT", "INK_SPLIT_CARDS"})
+            self.assertEqual((env["INK_SPLIT"], env["INK_SPLIT_CARDS"]), ("24", "0"))
+            en.errlog.close()
+
+        asyncio.run(configured_split())
+
+        spec = importlib.util.spec_from_file_location(f"ink_bench_test_{self.loads}", ROOT / "tools" / "bench_c32.py")
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        with mock.patch.dict(os.environ, {"INK_SPLIT": "24", "INK_SPLIT_CARDS": "0", "INK_SPLIT_FUTURE": "bad",
+                                          "UNRELATED": "kept"}, clear=True):
+            env = bench.clean_env(types.SimpleNamespace(ubatch=512))
+        self.assertFalse(any(k.startswith("INK_SPLIT") for k in env))  # frozen single-card oracle
+        self.assertEqual(env["UNRELATED"], "kept")
+
+        tokens = self.base / "tokens.txt"
+        tokens.write_text("1 2 3 4\n")
+
+        def parse(mode, widths=None, ubatch=None):
+            cmd = [mode, "--model", str(self.base / "model.gguf"), "--card", "1", "--split", "24", "--split-cards", "0",
+                   "--ink-run", str(self.legacy), "--ink-run-multi", str(self.multi), "--tokens", str(tokens),
+                   "--work-dir", str(self.base / f"bench-{mode}-{self.loads}")]
+            if widths is not None:
+                cmd += ["--widths", *map(str, widths)]
+            if ubatch is not None:
+                cmd += ["--ubatch", str(ubatch)]
+            return bench.parser().parse_args(cmd)
+
+        (self.base / "model.gguf").write_text("host-test")
+        verify_args = parse("verify")
+        bench.validate_args(verify_args)
+        self.assertEqual(verify_args.widths, list(bench.SPLIT_DEFAULT_WIDTHS))
+        self.assertGreaterEqual(verify_args.widths[0], 2)
+        bench_args = parse("bench")
+        bench.validate_args(bench_args)
+        self.assertEqual(bench_args.widths, list(bench.SPLIT_BENCH_WIDTHS))
+        self.assertGreaterEqual(bench_args.widths[0], 2)
+        with self.assertRaisesRegex(bench.Failure, r"split widths.*before oracle generation"):
+            bench.validate_args(parse("verify", [1, 16]))
+        for bad_ubatch in (16, 897):
+            with self.subTest(bad_split_ubatch=bad_ubatch):
+                with self.assertRaisesRegex(bench.Failure, r"max\(widths\) <= ubatch <= 896 before oracle generation"):
+                    bench.validate_args(parse("verify", [32], bad_ubatch))
+        bench.validate_args(parse("verify", [32], 32))
+        cmd = ["verify", "--model", str(self.base / "model.gguf"), "--card", "1", "--split", "24", "--split-cards", "0",
+               "--ink-run", str(self.legacy), "--ink-run-multi", str(self.multi), "--tokens", str(tokens),
+               "--work-dir", str(self.base / "bench-invalid-main"), "--widths", "1"]
+        with mock.patch.object(bench, "verify") as verify, mock.patch.object(bench, "generate_golden") as golden, \
+                mock.patch.object(sys, "argv", ["bench_c32.py", *cmd]):
+            self.assertEqual(bench.main(), 1)
+            verify.assert_not_called()
+            golden.assert_not_called()
 
     def test_two_card_wire_routing_partial_excess_reuse_and_eof(self):
         # 2 cards x 16 seqs/card = 32 slots total, routed through real Engine._read + FakeWireProcess!

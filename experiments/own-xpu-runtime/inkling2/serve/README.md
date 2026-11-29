@@ -34,10 +34,26 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
 - Wide serving: `"seqs_per_card": 9` through `32` uses `"engine_multi_bin"` when set, else the executable
   `ink_run_multi` beside `"engine_bin"` (resolved relative to the server directory). More than 32 sequences, a
   non-integer width/context/ubatch, a missing or non-executable wide binary, or an effective `INK_UBATCH < seqs_per_card`
-  (or `> 896` when tight SWA ring9 is active) stops startup with a configuration error; widths through 8 always use the
-  original `"engine_bin"`. With `seq_ctx` / `seq_ubatch` unset, wide mode defaults to 8,192 context and 512 ubatch. On
-  one B70 (without vision), 16 slots at 8K use 23.99 GiB and 32 slots use 28.76 GiB with the wide engine's default
-  `INK_RING9=auto`. All ready decoding requests on a card join each shared step, up to the configured slot count.
+  (or `> 896` when tight SWA ring9 is active) stops startup with a configuration error; split-wide applies the 896 limit
+  in every Ring9 mode. Widths through 8 always use the original `"engine_bin"`. With `seq_ctx` / `seq_ubatch` unset, wide
+  mode defaults to 8,192 context and 512 ubatch. On one B70 (without vision), 16 slots at 8K use 23.99 GiB and 32 slots
+  use 28.76 GiB with the wide engine's default `INK_RING9=auto`. All ready decoding requests on a card join each shared
+  step, up to the configured slot count.
+  Auto Ring9 compares complete allocation ledgers (resident weights, full KV, SWA, retained convolution banks, staging,
+  requested-T workspace and the transient repack allowance) using the effective standard ring and full-context SWA K/V
+  when `INK_RING=0`, `INK_VT=0` or the ring does not fit the context. Tight Ring9 is a candidate only with valid active
+  2,048-position ring geometry. Auto keeps standard with at least 4 GiB free and selects Ring9 only when that restores
+  at least 2 GiB free; otherwise it stops with `no_fit` and signed byte headroom. Before weight upload, `ink_run_multi`
+  repeats admission with live free memory, taking the limiting budget across both split cards. Explicit `INK_RING9=0`
+  and `1` remain exact overrides; explicit Ring9 still requires valid incumbent geometry. JSON null `engine_env` values
+  unset the corresponding worker variable instead of passing the literal string `None`.
+- Split-wide Phase 1: `"cards": [[0, 1]]`, `"split": "24"`, and `"seqs_per_card": 9` through `32` use
+  `ink_run_multi` on tail card 1, with applications 0-23 on card 0 and 24-47 on card 1. The server creates each
+  logical slot once (not once per physical card), and `scripts/on-card.sh` holds both card locks. All inherited and
+  `engine_env` `INK_SPLIT*` variables are cleared before the configured cut/group is applied. The actual stage devices,
+  `seqs_per_card <= INK_UBATCH <= 896`, effective ring, default planar/decode layout, and required attention/cache
+  switches are validated before weight upload. Drafting, speculation, vision, shared/saved caches and other split cuts
+  or card orders are rejected or disabled for this mode.
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds

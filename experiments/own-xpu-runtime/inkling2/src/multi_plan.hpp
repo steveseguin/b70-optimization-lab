@@ -9,6 +9,7 @@
 #ifdef INK_WIDE_MULTI
 #include <cstddef>
 #include <cstdlib>
+#include <vector>
 #include "moe_wide_plan.hpp"
 #include "xmx_dense_wide_plan.hpp"
 #endif
@@ -93,6 +94,13 @@ constexpr uint64_t checked_add(uint64_t a, uint64_t b) {
     return a + b;
 }
 
+constexpr uint64_t align_up_u64(uint64_t value, uint64_t alignment) {
+    if (!alignment || (alignment & (alignment - 1))) throw std::runtime_error("multi: alignment must be a power of two");
+    const uint64_t mask = alignment - 1;
+    if (value > std::numeric_limits<uint64_t>::max() - mask) throw std::overflow_error("multi: alignment byte overflow");
+    return (value + mask) & ~mask;
+}
+
 struct SlotBytes {
     uint64_t swa = 0;
     uint64_t full = 0;
@@ -155,6 +163,20 @@ inline bool parse_bool(const char *name, const char *value, bool fallback) {
 }
 inline bool env_bool(const char *name, bool fallback) { return parse_bool(name, std::getenv(name), fallback); }
 
+inline int parse_seq_count(const char *value) {
+    if (!value) return 1;
+    if (!*value) throw std::runtime_error("INK_SEQS: expected an integer in 1..32");
+    int n = 0;
+    for (const char *p = value; *p; ++p) {
+        if (*p < '0' || *p > '9') throw std::runtime_error("INK_SEQS: expected an integer in 1..32");
+        const int digit = *p - '0';
+        if (n > (MAX_SEQS - digit) / 10) throw std::runtime_error("INK_SEQS: expected an integer in 1..32");
+        n = n * 10 + digit;
+    }
+    validate_slot_count(n);
+    return n;
+}
+
 enum class Ring9Mode { Off, On, Auto };
 inline Ring9Mode parse_ring9(const char *value) {
     if (!value || (value[0] == 'a' && value[1] == 'u' && value[2] == 't' && value[3] == 'o' && value[4] == '\0'))
@@ -163,8 +185,284 @@ inline Ring9Mode parse_ring9(const char *value) {
     if (value[0] == '1' && value[1] == '\0') return Ring9Mode::On;
     throw std::runtime_error("INK_RING9: expected exactly 0, 1 or auto");
 }
-constexpr bool ring9_enabled(Ring9Mode mode, int seqs, int ctx) {
-    return mode == Ring9Mode::On || (mode == Ring9Mode::Auto && seqs > 16 && ctx > 4096);
+inline constexpr uint64_t GIB = 1073741824ull;
+inline constexpr int RING9_STANDARD = 2048;
+inline constexpr int RING9_TIGHT = 1152;
+inline constexpr int RING9_STAGE = 2048;
+inline constexpr int RING9_MAX_UBATCH = 896;
+inline constexpr uint64_t RING9_STAGING_BYTES = 8388608;
+inline constexpr int RING9_BASE_UBATCH = 512;
+// The calibrated fixed ledger is for T=512. Larger requested buffers are budgeted conservatively at 1 MiB/token.
+inline constexpr uint64_t RING9_WORKSPACE_BYTES_PER_TOKEN = 1048576;
+// Transient expert/attention layout copies coexist with the final resident copies. Keep a conservative 512 MiB peak
+// allowance separate from the 2 GiB post-construction driver reserve.
+inline constexpr uint64_t RING9_REPACK_PEAK_BYTES = 512 * 1048576ull;
+inline constexpr uint64_t B70_AVAILABLE_BYTES = 34241626767ull; // 31.89 GiB
+
+inline uint64_t phase1a_fixed_bytes(int seqs, uint64_t capacity, int ubatch) {
+    if (ubatch < 1) throw std::runtime_error("multi: workspace ubatch must be positive");
+    const uint64_t extra_tokens = (uint64_t)std::max(0, ubatch - RING9_BASE_UBATCH);
+    return checked_add(phase1a_workspace(seqs, capacity, 611967416).total,
+                       checked_mul(extra_tokens, RING9_WORKSPACE_BYTES_PER_TOKEN));
+}
+
+// A pre-allocation ledger for one stage. fixed_bytes covers activations, descriptors, logits, attention scratch and
+// other non-slot allocations at the requested T; resident_bytes covers resident weights, repacks and padded arenas.
+// repack_peak_bytes is the transient layout-copy allowance. swa_bytes_per_position includes K and V for every local
+// SWA application. The two free-memory thresholds avoid staging prompts when the standard layout is already comfortable,
+// while still selecting the tight layout whenever it restores required headroom. Both thresholds are driver headroom,
+// not memory the engine may allocate.
+struct Ring9Memory {
+    uint64_t available_bytes = 0;
+    uint64_t resident_bytes = 0;
+    uint64_t fixed_bytes = 0;
+    uint64_t repack_peak_bytes = 0;
+    uint64_t full_kv_per_slot = 0;
+    uint64_t full_swa_kv_per_slot = 0; // actual standard layout when INK_RING=0, INK_VT=0 or ring_w >= capacity
+    uint64_t convolution_per_slot = 0;
+    uint64_t swa_bytes_per_position = 0;
+    uint64_t staging_bytes = RING9_STAGING_BYTES;
+    uint64_t required_free_bytes = 2 * GIB;
+    uint64_t preferred_free_bytes = 4 * GIB;
+};
+
+// Host-side pre-upload ledger for the fixed Inkling-2-Mini/B70 shape. split uses the limiting local tail on both stages.
+// available is live free memory before upload; vt selects the aligned full-attention V stride.
+inline Ring9Memory b70_ring9_memory(int seqs, uint64_t ctx, int ubatch, bool split,
+                                    uint64_t available = B70_AVAILABLE_BYTES, bool vt = true) {
+    Ring9Memory m;
+    m.available_bytes = available;
+    m.resident_bytes = split ? 11706444800ull : 15329512448ull;
+    m.fixed_bytes = phase1a_fixed_bytes(seqs, ctx, ubatch);
+    m.repack_peak_bytes = RING9_REPACK_PEAK_BYTES;
+    const uint64_t aligned = vt ? checked_mul(ctx / 16 + (ctx % 16 != 0), 16) : ctx;
+    const uint64_t kv_lengths = checked_add(ctx, aligned);
+    m.full_kv_per_slot = checked_mul(split ? 8192ull : 16384ull, kv_lengths);
+    const uint64_t swa_k = align_up_u64(checked_mul(ctx, 2048ull), 4096ull);
+    const uint64_t swa_v = align_up_u64(checked_mul(aligned, 2048ull), 4096ull);
+    m.full_swa_kv_per_slot = checked_mul(split ? 20ull : 40ull, checked_add(swa_k, swa_v));
+    m.convolution_per_slot = 7667712;
+    m.swa_bytes_per_position = (split ? 20ull : 40ull) * 4096;
+    return m;
+}
+
+enum class Ring9Fit { NoFit, Fits };
+struct Ring9Estimate {
+    uint64_t available_bytes = 0;
+    uint64_t required_free_bytes = 0;
+    uint64_t standard_total = 0;
+    uint64_t ring9_total = 0;
+    uint64_t standard_free = 0;
+    uint64_t ring9_free = 0;
+    int standard_ring = RING9_STANDARD; // zero means full-context SWA, not a ring
+    Ring9Fit fit = Ring9Fit::NoFit;
+    bool standard_required = false;
+    bool ring9_required = false;
+    bool standard_preferred = false;
+    bool ring9_valid = true;
+};
+inline std::string ring9_headroom(const Ring9Estimate &e, bool tight) {
+    const uint64_t total = tight ? e.ring9_total : e.standard_total;
+    if (e.available_bytes >= total) return "+" + std::to_string(e.available_bytes - total);
+    return "-" + std::to_string(total - e.available_bytes);
+}
+inline Ring9Estimate estimate_ring9(int seqs, const Ring9Memory &m, int standard_ring = RING9_STANDARD,
+                                    bool ring9_valid = true) {
+    validate_slot_count(seqs);
+    if ((standard_ring != 0 && standard_ring < RING9_TIGHT) || m.preferred_free_bytes < m.required_free_bytes)
+        throw std::runtime_error("INK_RING9: invalid memory-plan geometry or reserve");
+    auto persistent = [&](int ring, bool staging) {
+        const uint64_t swa = ring ? checked_mul(m.swa_bytes_per_position, (uint64_t)ring) : m.full_swa_kv_per_slot;
+        uint64_t slot = checked_add(m.full_kv_per_slot, m.convolution_per_slot);
+        slot = checked_add(slot, swa);
+        uint64_t total = checked_add(m.resident_bytes, m.fixed_bytes);
+        total = checked_add(total, m.repack_peak_bytes);
+        total = checked_add(total, checked_mul((uint64_t)seqs, slot));
+        return staging ? checked_add(total, m.staging_bytes) : total;
+    };
+    Ring9Estimate e;
+    e.available_bytes = m.available_bytes;
+    e.required_free_bytes = m.required_free_bytes;
+    e.standard_ring = standard_ring;
+    e.ring9_valid = ring9_valid;
+    e.standard_total = persistent(standard_ring, false);
+    e.ring9_total = persistent(RING9_TIGHT, true);
+    e.standard_free = m.available_bytes > e.standard_total ? m.available_bytes - e.standard_total : 0;
+    e.ring9_free = m.available_bytes > e.ring9_total ? m.available_bytes - e.ring9_total : 0;
+    e.standard_required = e.standard_total <= m.available_bytes && e.standard_free >= m.required_free_bytes;
+    e.ring9_required = ring9_valid && e.ring9_total <= m.available_bytes && e.ring9_free >= m.required_free_bytes;
+    e.standard_preferred = e.standard_total <= m.available_bytes && e.standard_free >= m.preferred_free_bytes;
+    e.fit = e.standard_required || e.ring9_required ? Ring9Fit::Fits : Ring9Fit::NoFit;
+    return e;
+}
+inline bool plan_ring9(Ring9Mode mode, const Ring9Estimate &e) {
+    if (mode == Ring9Mode::On) return true;
+    if (mode == Ring9Mode::Off) return false;
+    if (e.fit == Ring9Fit::NoFit) {
+        const std::string tight = e.ring9_valid ? "headroom=" + ring9_headroom(e, true) + " B" : "geometry=invalid";
+        throw std::runtime_error("INK_RING9=auto: no_fit; standard R=" + std::to_string(e.standard_ring) +
+                                 " headroom=" + ring9_headroom(e, false) + " B, tight R=1152 " + tight +
+                                 ", required reserve=" + std::to_string(e.required_free_bytes) + " B");
+    }
+    return e.ring9_required && !e.standard_preferred;
+}
+inline void validate_ring9_geometry(int ubatch, int stage, int sliding_window) {
+    if (ubatch < 1 || ubatch > RING9_MAX_UBATCH)
+        throw std::runtime_error("engine: INK_RING9 needs 1 <= INK_UBATCH <= 896");
+    if (stage != RING9_STAGE)
+        throw std::runtime_error("engine: INK_RING9 needs the incumbent 2,048-position staging layout");
+    if (sliding_window < 1 || sliding_window > 1024)
+        throw std::runtime_error("engine: INK_RING9 needs 1 <= sliding_window <= 1,024");
+}
+
+// One device allocation owns every local SWA K/V slice of a slot. Every slice begins on a 4,096-byte boundary;
+// only the base pointer is registered with Device, so destruction and constructor unwind free it exactly once.
+struct SwaSlabSlice {
+    size_t k_offset = 0;
+    size_t v_offset = 0;
+    bool present = false;
+};
+struct SwaSlabPlan {
+    size_t bytes = 0;
+    std::vector<SwaSlabSlice> slices;
+};
+inline size_t swa_align_up(size_t value, size_t alignment) {
+    if (!alignment || (alignment & (alignment - 1))) throw std::runtime_error("multi: SWA slab alignment must be a power of two");
+    const size_t mask = alignment - 1;
+    if (value > std::numeric_limits<size_t>::max() - mask) throw std::overflow_error("multi: SWA slab alignment overflow");
+    return (value + mask) & ~mask;
+}
+inline SwaSlabPlan plan_swa_slab(const std::vector<uint64_t> &k_bytes, const std::vector<uint64_t> &v_bytes,
+                                 const std::vector<char> &local_swa, size_t alignment = 4096) {
+    if (k_bytes.size() != v_bytes.size() || k_bytes.size() != local_swa.size())
+        throw std::runtime_error("multi: SWA slab shape mismatch");
+    (void)swa_align_up(0, alignment);
+    SwaSlabPlan p;
+    p.slices.resize(local_swa.size());
+    size_t at = 0;
+    auto append = [&](uint64_t bytes) {
+        if (!bytes || bytes > std::numeric_limits<size_t>::max()) throw std::runtime_error("multi: invalid SWA slab slice");
+        at = swa_align_up(at, alignment);
+        const size_t offset = at;
+        if ((size_t)bytes > std::numeric_limits<size_t>::max() - at) throw std::overflow_error("multi: SWA slab byte overflow");
+        at += (size_t)bytes;
+        return offset;
+    };
+    for (size_t a = 0; a < local_swa.size(); ++a) {
+        if (!local_swa[a]) {
+            if (k_bytes[a] || v_bytes[a]) throw std::runtime_error("multi: remote SWA bytes in a local slab");
+            continue;
+        }
+        p.slices[a].present = true;
+        p.slices[a].k_offset = append(k_bytes[a]);
+        p.slices[a].v_offset = append(v_bytes[a]);
+    }
+    p.bytes = swa_align_up(at, alignment);
+    return p;
+}
+
+inline void validate_split_wide_admission(int seqs, int ubatch) {
+    validate_slot_count(seqs);
+    if (seqs < 2 || ubatch < seqs || ubatch > RING9_MAX_UBATCH)
+        throw std::runtime_error("INK_SPLIT: split-wide needs 2 <= seqs <= INK_UBATCH <= 896");
+}
+struct SplitWideSwitches {
+    bool planar = true, dec = true, q6skip = true, embd_host = true, vt = true;
+    bool flash = true, flash_dec = true, dec_attn = true, att_winf = true;
+    bool mix_tab = true, mix_v1 = false, ring = true;
+};
+inline SplitWideSwitches split_wide_switches_from_env() {
+    SplitWideSwitches s;
+    s.planar = env_bool("INK_PLANAR", true);
+    s.dec = env_bool("INK_DEC", true);
+    s.q6skip = env_bool("INK_Q6K_SKIP", true);
+    s.embd_host = env_bool("INK_EMBD_HOST", true);
+    s.vt = env_bool("INK_VT", true);
+    s.flash = env_bool("INK_FLASH", true);
+    s.flash_dec = env_bool("INK_FLASH_DEC", true);
+    s.dec_attn = env_bool("INK_DEC_ATTN", true);
+    s.att_winf = env_bool("INK_ATT_WINF", true);
+    s.mix_tab = env_bool("INK_MIX_TAB", true);
+    s.mix_v1 = env_bool("INK_MIX_V1", false);
+    s.ring = env_bool("INK_RING", true);
+    return s;
+}
+inline void validate_split_wide_switches(const SplitWideSwitches &s) {
+    if (!s.planar || !s.dec || !s.q6skip || !s.embd_host)
+        throw std::runtime_error("INK_SPLIT: split-wide requires INK_PLANAR=1, INK_DEC=1, INK_Q6K_SKIP=1 and INK_EMBD_HOST=1");
+    if (!s.vt || !s.flash || !s.flash_dec || !s.dec_attn || !s.att_winf)
+        throw std::runtime_error("INK_SPLIT: split-wide requires INK_VT/INK_FLASH/INK_FLASH_DEC/INK_DEC_ATTN/INK_ATT_WINF=1");
+    if (!s.mix_tab || s.mix_v1)
+        throw std::runtime_error("INK_SPLIT: split-wide requires INK_MIX_TAB=1 and INK_MIX_V1=0");
+}
+inline int split_ring_width(int ubatch, int sliding_window = 1024) {
+    if (ubatch < 1 || sliding_window < 1 || sliding_window > std::numeric_limits<int>::max() - ubatch - 128)
+        throw std::runtime_error("INK_SPLIT: invalid effective SWA ring inputs");
+    int ring = 128;
+    const int need = sliding_window + ubatch + 128; // h.n_swa + T + fz::PVB
+    while (ring < need) {
+        if (ring > std::numeric_limits<int>::max() / 2) throw std::runtime_error("INK_SPLIT: effective SWA ring overflow");
+        ring <<= 1;
+    }
+    return ring;
+}
+inline bool split_ring_active(int capacity, int ring_width, bool vt, bool ring_enabled) {
+    return vt && ring_enabled && ring_width < capacity;
+}
+constexpr bool ring9_geometry_valid(bool ring, int ubatch, int stage, int sliding_window) {
+    return ring && ubatch >= 1 && ubatch <= RING9_MAX_UBATCH && stage == RING9_STAGE &&
+           sliding_window >= 1 && sliding_window <= 1024;
+}
+inline void validate_effective_ring9(bool active, bool ring, int ubatch, int stage, int sliding_window) {
+    if (!active) return;
+    if (!ring) throw std::runtime_error("engine: INK_RING9 needs the incumbent ring (INK_RING=0, INK_VT=0 or ring_w >= ctx is refused)");
+    validate_ring9_geometry(ubatch, stage, sliding_window);
+}
+inline void invalidate_split_slot(int &position, int &parity) noexcept {
+    position = -1;
+    parity = 0;
+}
+inline bool split_slot_state_equal(int apos, int apar, int bpos, int bpar) {
+    return apos == bpos && apar == bpar;
+}
+// A row-wise step uses a participating row for scalar launch setup; its bound slot may be a different, poisoned slot.
+inline int split_step_position(bool rowwise, const int *participating_positions, int rows, int bound_position) {
+    if (rowwise) {
+        if (!participating_positions || rows < 1 || participating_positions[0] < 0)
+            throw std::runtime_error("step_rows: invalid participating row position");
+        return participating_positions[0];
+    }
+    if (bound_position < 0)
+        throw std::runtime_error("engine: sequence is invalid after a failed split batch; bind and reset it");
+    return bound_position;
+}
+
+// The only Phase-1 split-wide topology: applications [0,24) on card 0 and [24,48) on card 1.
+inline void validate_split_wide_topology(int cut, int head_card, int tail_card, int n_app, int seqs) {
+    validate_slot_count(seqs);
+    if (seqs < 2 || n_app != 48 || cut != 24 || head_card != 0 || tail_card != 1)
+        throw std::runtime_error("INK_SPLIT: wide multi requires exactly cut 24, head card 0, tail card 1 and 2..32 slots");
+}
+inline void validate_split_wide_stage(int app_lo, int app_hi, int n_app, int seqs, int device_index) {
+    validate_split_wide_topology(24, 0, 1, n_app, seqs);
+    if (!((app_lo == 0 && app_hi == 24) || (app_lo == 24 && app_hi == 48)))
+        throw std::runtime_error("engine: wide split stage must own applications [0,24) or [24,48)");
+    const int expected_card = app_lo == 0 ? 0 : 1;
+    if (device_index != expected_card)
+        throw std::runtime_error("engine: wide split stage is on card " + std::to_string(device_index) +
+                                 ", expected card " + std::to_string(expected_card));
+}
+inline uint64_t split_carry_bytes(int rows, size_t carry_slots, int n_embd, int mix_nqa, bool mix_tab = true) {
+    if (rows < 1 || rows > MAX_SEQS || !carry_slots || n_embd < 1 || mix_nqa < 0 || (!mix_tab && mix_nqa))
+        throw std::runtime_error("multi: invalid split carry geometry");
+    const uint64_t values = mix_tab ? checked_add((uint64_t)n_embd, checked_add(1, (uint64_t)mix_nqa)) : (uint64_t)n_embd;
+    return checked_mul(sizeof(float), checked_mul((uint64_t)rows, checked_mul(carry_slots, values)));
+}
+inline uint64_t validate_cut24_carry(const std::vector<int> &slots, int n_embd, int mix_nqa, int rows = 1) {
+    const std::vector<int> expected = {0, 6, 12, 18, 24};
+    if (slots != expected || n_embd != 2304 || mix_nqa != 56)
+        throw std::runtime_error("multi: cut 24 requires lbuf rows 0,6,12,18,24, 2,304 embeddings and 56 mix scores");
+    return split_carry_bytes(rows, slots.size(), n_embd, mix_nqa);
 }
 constexpr bool wide_moe_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
 constexpr bool wide_out_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }

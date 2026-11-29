@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 
 DEFAULT_WIDTHS = (1, 4, 8, 9, 15, 16, 17, 31, 32)
 BENCH_WIDTHS = (1, 4, 8, 16, 32)
+SPLIT_DEFAULT_WIDTHS = tuple(w for w in DEFAULT_WIDTHS if w >= 2)
+SPLIT_BENCH_WIDTHS = tuple(w for w in BENCH_WIDTHS if w >= 2)
 FROZEN_C1_SHA256 = "c0d0c3269b4a8be85c61411420a7033ed6d028f79a45a2ff0fc6edcb12f8c427"
 
 
@@ -111,15 +113,20 @@ def sha256_file(path: Path) -> str:
 
 def clean_env(args) -> dict[str, str]:
     env = os.environ.copy()
+    # The oracle is always frozen single-card; MultiProcess reapplies only the selected candidate topology afterward.
+    for key in list(env):
+        if key.startswith("INK_SPLIT"):
+            env.pop(key, None)
     for key in (
         "INK_DRAFT", "INK_TURNS", "INK_SERVE", "INK_SEQS", "INK_SAMPLE", "INK_SAVE_GEN",
-        "INK_SAVE_LOGITS", "INK_LOAD_CACHE", "INK_SAVE_CACHE", "INK_SHARD", "INK_SPLIT",
+        "INK_SAVE_LOGITS", "INK_LOAD_CACHE", "INK_SAVE_CACHE", "INK_SHARD",
         "INK_MULTI_LOGITS", "INK_MULTI_FIXED", "INK_PROF", "INK_ROUTE_STATS", "INK_DUMP",
         "INK_DUMP_ONLY", "INK_HOST_ARGMAX",
     ):
         env.pop(key, None)
     env["INK_SPEC"] = "0"
     env["INK_UBATCH"] = str(args.ubatch)
+    env.setdefault("ZES_ENABLE_SYSMAN", "1")
     return env
 
 
@@ -243,6 +250,9 @@ class MultiProcess:
         self.stats = None
         self._stdout_buf = bytearray()
         env = clean_env(args)
+        if args.split is not None:
+            env["INK_SPLIT"] = str(args.split)
+            env["INK_SPLIT_CARDS"] = str(args.split_cards)
         if fixed:
             env["INK_MULTI_FIXED"] = "1"
         if self.logits:
@@ -684,6 +694,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("mode", choices=("verify", "bench"))
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--card", type=int, required=True)
+    p.add_argument("--split", type=int, help="candidate-only split cut (the supported wide split is 24)")
+    p.add_argument("--split-cards", type=int, help="candidate-only comma-free head card (the supported wide split uses 0)")
     p.add_argument("--ink-run", type=Path, required=True)
     p.add_argument("--ink-run-multi", type=Path, required=True)
     p.add_argument("--tokens", type=Path, help="base token IDs used to synthesize heterogeneous prompts")
@@ -708,16 +720,24 @@ def parser() -> argparse.ArgumentParser:
 
 
 def validate_args(args) -> None:
+    if (args.split is None) != (args.split_cards is None):
+        raise Failure("--split and --split-cards must be supplied together")
+    if args.split is not None and (args.split != 24 or args.split_cards != 0 or args.card != 1):
+        raise Failure("only candidate split 24 with --split-cards 0 and final --card 1 is supported")
     if not args.tokens and not args.prompts:
         raise Failure("supply --tokens or --prompts")
     if args.mode == "verify" and args.widths is None:
-        args.widths = list(DEFAULT_WIDTHS)
+        args.widths = list(SPLIT_DEFAULT_WIDTHS if args.split is not None else DEFAULT_WIDTHS)
     if args.mode == "bench" and args.widths is None:
-        args.widths = list(BENCH_WIDTHS)
+        args.widths = list(SPLIT_BENCH_WIDTHS if args.split is not None else BENCH_WIDTHS)
     if not args.widths or any(w < 1 or w > 32 for w in args.widths):
         raise Failure("widths must be in 1..32")
+    if args.split is not None and any(w < 2 for w in args.widths):
+        raise Failure("split widths must be in 2..32; width 1 is rejected before oracle generation")
     if args.n_gen < 1 or args.ctx < 1 or args.ubatch < 1 or args.vocab < 1:
         raise Failure("n-gen, ctx, ubatch and vocab must be positive")
+    if args.split is not None and not (max(args.widths) <= args.ubatch <= 896):
+        raise Failure("split requires max(widths) <= ubatch <= 896 before oracle generation")
     if args.mode == "verify" and args.n_gen < 2 and not args.allow_n_gen_1:
         raise Failure("verify requires --n-gen >= 2; explicitly use --allow-n-gen-1 to waive shared-decode coverage")
     if args.timeout < 0:

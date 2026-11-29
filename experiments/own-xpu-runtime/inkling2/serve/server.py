@@ -390,6 +390,122 @@ def _parse_int_cfg(name, val):
     raise SystemExit(f"config.json: {name} must be an integer (got {val!r})")
 
 
+# B70 host-side allocation ledger. Keep these byte counts synchronized with multi_plan.hpp: auto mode must make the
+# same choice before spawning either a single-card or split engine (the split's worst resident allocation is its tail).
+B70_BYTES = int(31.89 * (1 << 30))
+DP_RESIDENT_BYTES = 15_329_512_448
+SPLIT_RESIDENT_BYTES = 11_706_444_800
+FIXED_WORKSPACE_BYTES = 611_967_416
+RING9_STAGING_BYTES = 8_388_608
+RING9_BASE_UBATCH = 512
+RING9_WORKSPACE_BYTES_PER_TOKEN = 1 << 20
+RING9_REPACK_PEAK_BYTES = 512 << 20
+SWA_WINDOW = 1024
+SWA_PVB = 128
+GIB = 1 << 30
+
+
+def estimate_ring9(seqs, ctx, split=False, ubatch=RING9_BASE_UBATCH, ring_enabled=True, vt=True,
+                   available_bytes=B70_BYTES):
+    """Pre-upload ledger using the effective K/V lengths; available_bytes is the limiting live-free budget."""
+    resident = SPLIT_RESIDENT_BYTES if split else DP_RESIDENT_BYTES
+    aligned_ctx = (ctx + 15) // 16 * 16 if vt else ctx
+    kv_lengths = ctx + aligned_ctx
+    full = (8192 if split else 16384) * kv_lengths
+    swa_k = ((ctx * 2048 + 4095) // 4096) * 4096
+    swa_v = ((aligned_ctx * 2048 + 4095) // 4096) * 4096
+    full_swa = (20 if split else 40) * (swa_k + swa_v)
+    workspace = (FIXED_WORKSPACE_BYTES + 2304 * seqs + 98304 * max(15, seqs)
+                 + 804096 * max(8, seqs) + 4 * ctx
+                 + 12480 * max(16, seqs) * (ctx // 128 + 2) + 512 * max(0, seqs - 8)
+                 + max(0, ubatch - RING9_BASE_UBATCH) * RING9_WORKSPACE_BYTES_PER_TOKEN)
+    ring_width = split_ring_width(ubatch)
+    ring_active = vt and ring_enabled and ring_width < ctx
+    standard_ring = ring_width if ring_active else 0  # zero prices full-context SWA slabs
+    ring9_valid = (ring_active and 1 <= ubatch <= 896 and ring_width == 2048 and 1 <= SWA_WINDOW <= 1024)
+
+    def total(ring):
+        swa = (20 if split else 40) * 4096 * ring if ring else full_swa
+        per_slot = swa + full + 7_667_712
+        return (resident + workspace + RING9_REPACK_PEAK_BYTES + seqs * per_slot
+                + (RING9_STAGING_BYTES if ring == 1152 else 0))
+
+    standard_total = total(standard_ring)
+    ring9_total = total(1152)
+    standard_headroom = available_bytes - standard_total
+    ring9_headroom = available_bytes - ring9_total
+    standard_required = standard_headroom >= 2 * GIB
+    ring9_required = ring9_valid and ring9_headroom >= 2 * GIB
+    fits = standard_required or ring9_required
+    return {"fit": "fits" if fits else "no_fit", "available_bytes": available_bytes, "standard_total": standard_total,
+            "ring9_total": ring9_total, "standard_headroom": standard_headroom,
+            "ring9_headroom": ring9_headroom, "standard_required": standard_required,
+            "ring9_required": ring9_required, "standard_preferred": standard_headroom >= 4 * GIB,
+            "standard_ring": standard_ring, "ring9_valid": ring9_valid}
+
+
+def choose_ring9(seqs, ctx, split=False, value=None, ubatch=RING9_BASE_UBATCH, ring_enabled=True, vt=True,
+                 available_bytes=B70_BYTES):
+    """Return the wide-engine Ring9 choice; auto rejects explicitly when neither valid layout has required headroom."""
+    if value is None:
+        value = "auto"
+    value = str(value)
+    if value not in ("0", "1", "auto"):
+        raise SystemExit("INK_RING9: expected exactly 0, 1 or auto")
+    if value == "0":
+        return False
+    if value == "1":
+        return True
+    estimate = estimate_ring9(seqs, ctx, split, ubatch, ring_enabled, vt, available_bytes)
+    if estimate["fit"] == "no_fit":
+        tight = (f"headroom={estimate['ring9_headroom']:+d} B" if estimate["ring9_valid"] else "geometry=invalid")
+        raise SystemExit(f"INK_RING9=auto: no_fit; standard R={estimate['standard_ring']} "
+                         f"headroom={estimate['standard_headroom']:+d} B, tight R=1152 {tight}, "
+                         f"required reserve={2 * GIB} B")
+    return estimate["ring9_required"] and not estimate["standard_preferred"]
+
+
+def _strict_env_bool(env, name, default):
+    value = env.get(name)
+    if value is None:
+        return default
+    if value not in ("0", "1"):
+        raise SystemExit(f"{name}: expected exactly 0 or 1")
+    return value == "1"
+
+
+def split_ring_width(ubatch, sliding_window=SWA_WINDOW):
+    if ubatch < 1 or sliding_window < 1:
+        raise SystemExit("INK_SPLIT: invalid effective SWA ring inputs")
+    ring = 128
+    need = sliding_window + ubatch + SWA_PVB
+    while ring < need:
+        ring <<= 1
+    return ring
+
+
+def validate_wide_admission(seqs, ctx, ubatch, split, ring9_on, env):
+    """Mirror ink_run.cpp/multi_plan.hpp before the subprocess can upload either stage's weights."""
+    if split and not (2 <= seqs <= ubatch <= 896):
+        raise SystemExit("config.json: split-wide needs 2 <= seqs_per_card <= INK_UBATCH <= 896")
+    if split:
+        for name in ("INK_PLANAR", "INK_DEC", "INK_Q6K_SKIP", "INK_EMBD_HOST", "INK_VT", "INK_FLASH",
+                     "INK_FLASH_DEC", "INK_DEC_ATTN", "INK_ATT_WINF", "INK_MIX_TAB"):
+            if not _strict_env_bool(env, name, True):
+                raise SystemExit(f"config.json: split-wide requires {name}=1")
+        if _strict_env_bool(env, "INK_MIX_V1", False):
+            raise SystemExit("config.json: split-wide requires INK_MIX_V1=0")
+    # Parse these for split even in standard mode; for Ring9 they determine whether the incumbent ring really exists.
+    if split or ring9_on:
+        vt = _strict_env_bool(env, "INK_VT", True)
+        ring_enabled = _strict_env_bool(env, "INK_RING", True)
+        ring_width = split_ring_width(ubatch)
+        ring = vt and ring_enabled and ring_width < ctx
+        if ring9_on and (not ring or ring_width != 2048 or not 1 <= SWA_WINDOW <= 1024):
+            raise SystemExit(f"config.json: INK_RING9 needs an active incumbent 2,048-position ring at 1 <= sliding_window <= 1,024 "
+                             f"(ctx={ctx}, INK_UBATCH={ubatch}, effective ring={ring_width}, active={ring})")
+
+
 class Engine:
     def __init__(self, card):
         # a card, or a list of cards: the model split over them ("split": the applications where each next card's part
@@ -398,6 +514,7 @@ class Engine:
         cards = [int(c) for c in card] if isinstance(card, list) else [int(card)]
         self.card = cards[-1]
         self.split_cards = cards[:-1]
+        self.wide_split = cards == [0, 1] and str(CFG.get("split", "")) == "24"
         if self.split_cards and len(str(CFG.get("split", "")).split(",")) != len(self.split_cards):
             raise SystemExit(f"config.json: cards {cards} need \"split\" with {len(self.split_cards)} cut(s)")
         self.proc = None
@@ -422,8 +539,8 @@ class Engine:
         if self.seqs > 8:
             if self.seqs > 32:
                 raise SystemExit(f"config.json: seqs_per_card must be at most 32 (got {self.seqs})")
-            if self.split_cards:
-                raise SystemExit("config.json: a split engine holds one conversation (seqs_per_card 1)")
+            if self.split_cards and not self.wide_split:
+                raise SystemExit("config.json: wide split requires cards [[0,1]] and split 24 (head 0, tail 1)")
             raw_bin = CFG.get("engine_multi_bin")
             cand = Path(str(raw_bin)) if raw_bin else Path(CFG["engine_bin"]).with_name("ink_run_multi")
             resolved = cand if cand.is_absolute() else (HERE / cand)
@@ -439,7 +556,7 @@ class Engine:
             eenv = CFG.get("engine_env") or {}
             if "INK_UBATCH" in eenv and eenv["INK_UBATCH"] is not None:
                 raw_ub, ub_src = eenv["INK_UBATCH"], "engine_env.INK_UBATCH"
-            elif "INK_UBATCH" in os.environ:
+            elif "INK_UBATCH" not in eenv and "INK_UBATCH" in os.environ:
                 raw_ub, ub_src = os.environ["INK_UBATCH"], "INK_UBATCH"
             elif "seq_ubatch" in CFG:
                 raw_ub, ub_src = CFG["seq_ubatch"], "seq_ubatch"
@@ -449,12 +566,18 @@ class Engine:
             if ub < self.seqs:
                 raise SystemExit(f"config.json: {ub_src} ({ub}) must be at least seqs_per_card ({self.seqs})")
             ring9_val = eenv.get("INK_RING9", os.environ.get("INK_RING9"))
-            ring9_on = (str(ring9_val) == "1") or (
-                (ring9_val is None or str(ring9_val) == "auto") and self.seqs > 16 and wide_ctx > 4096)
+            if self.wide_split and ub > 896:
+                raise SystemExit(f"config.json: split-wide requires {ub_src} ({ub}) <= 896, including INK_RING9=0")
+            self.wide_ubatch = ub
+            worker_env = self._spawn_environment()
+            # HTTP uses the conservative B70 budget; the worker repeats this admission with live free memory on both cards.
+            ring9_on = choose_ring9(self.seqs, wide_ctx, self.wide_split, ring9_val, ub,
+                                    ring_enabled=_strict_env_bool(worker_env, "INK_RING", True),
+                                    vt=_strict_env_bool(worker_env, "INK_VT", True))
             if ring9_on and ub > 896:
                 raise SystemExit(f"config.json: {ub_src} ({ub}) must be at most 896 when tight SWA ring9 is active "
                                  f"(seqs_per_card {self.seqs}, seq_ctx {wide_ctx})")
-            self.wide_ubatch = ub
+            validate_wide_admission(self.seqs, wide_ctx, ub, self.wide_split, ring9_on, worker_env)
         elif self.seqs > 1:
             self.tiers = [int(CFG.get("seq_ctx", self.tiers[0]))]
         self.max_ctx = self.tiers[-1]
@@ -465,6 +588,37 @@ class Engine:
         self.errlog = None
         self.last_fatal = ""
 
+    def _spawn_environment(self):
+        env = dict(os.environ)
+        for k, v in CFG["engine_env"].items():
+            if v is None:
+                env.pop(k, None)  # JSON null means unset, never the literal string "None"
+            else:
+                env[k] = str(v)
+        # Inherited or engine_env topology must never override the selected config.json worker/oracle shape.
+        for key in list(env):
+            if key.startswith("INK_SPLIT"):
+                env.pop(key, None)
+        if self.seqs > 1:  # (no guessing, drafter or saved prompts with several conversations)
+            for k in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE"):
+                env.pop(k, None)
+            env["INK_SEQS"] = str(self.seqs)
+            if self.seqs > 8:
+                env.setdefault("ZES_ENABLE_SYSMAN", "1")
+            if self.wide_ubatch is not None:
+                env["INK_UBATCH"] = str(self.wide_ubatch)
+            else:
+                env.setdefault("INK_UBATCH", str(CFG.get("seq_ubatch", 896)))
+        if self.split_cards:  # (no pictures with a split; wide permits only head 0, tail 1, cut 24)
+            wide_split_active = self.wide_split and self.seqs > 8
+            if wide_split_active:
+                for k in ("INK_SHARD", "INK_SHARD_COPY", "INK_SHARD_SERVE", "INK_SAVE_CACHE"):
+                    env.pop(k, None)
+            env.pop("INK_VISION", None)
+            env["INK_SPLIT"] = str(CFG["split"])
+            env["INK_SPLIT_CARDS"] = ",".join(str(c) for c in self.split_cards)
+        return env
+
     async def start(self):
         self.last_fatal = ""
         now = time.time()
@@ -472,22 +626,9 @@ class Engine:
         if len(self.starts) > CFG.get("max_starts_15min", 4):
             self.state, self.detail = "fault", "the engine was started too often in 15 minutes; see logs/ (restart the service after checking)"
             raise EngineError(self.detail)
-        env = dict(os.environ)
-        env.update({k: str(v) for k, v in CFG["engine_env"].items()})
-        if self.seqs > 1:  # (no guessing, drafter or saved prompts with several conversations)
-            for k in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE"):
-                env.pop(k, None)
-            env["INK_SEQS"] = str(self.seqs)
-            if self.wide_ubatch is not None:
-                env["INK_UBATCH"] = str(self.wide_ubatch)
-            else:
-                env.setdefault("INK_UBATCH", str(CFG.get("seq_ubatch", 896)))
-        if self.split_cards:  # (no pictures with a split)
-            if self.seqs > 1:
-                raise SystemExit("config.json: a split engine holds one conversation (seqs_per_card 1)")
-            env.pop("INK_VISION", None)
-            env["INK_SPLIT"] = str(CFG["split"])
-            env["INK_SPLIT_CARDS"] = ",".join(str(c) for c in self.split_cards)
+        env = self._spawn_environment()
+        if self.split_cards and self.seqs > 1 and not (self.wide_split and self.seqs > 8):
+            raise SystemExit("config.json: a split engine holds one conversation (seqs_per_card 1)")
         ts = time.strftime("%Y%m%dT%H%M%S")
         for old in sorted(LOG_DIR.glob(f"engine-c{self.card}-*.log"))[:-30]:
             old.unlink(missing_ok=True)
