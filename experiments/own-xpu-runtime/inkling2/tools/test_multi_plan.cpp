@@ -11,6 +11,7 @@
 
 using namespace ink::multi;
 namespace xw = ink::xw;
+namespace xdw = ink::xdw;
 
 static int checks = 0;
 
@@ -43,21 +44,83 @@ static void test_wide_config() {
             check(ring9_enabled(Ring9Mode::On, seqs, ctx), "ring9 forced on");
         }
     check(!wide_moe_rows(8) && wide_moe_rows(9) && wide_moe_rows(32) && !wide_moe_rows(33), "wide MoE row gate");
+    check(parse_wide_dense(nullptr) == 2, "absent INK_WIDE_DENSE is 2 (fused)");
+    check(parse_wide_dense("0") == 0 && parse_wide_dense("1") == 1 && parse_wide_dense("2") == 2, "exact INK_WIDE_DENSE spellings");
+    for (const char *v : {"", "3", "9", "-1", "00", "02", "20", "2 ", " 2", "+2", "2x", "auto", "true", "on", "fused"})
+        must_throw([&] { (void)parse_wide_dense(v); }, "invalid INK_WIDE_DENSE spelling");
 
-    for (const char *k : {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1"}) check(unsetenv(k) == 0, "unset wide env");
+    const char *const keys[] = {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
+    for (const char *k : keys) check(unsetenv(k) == 0, "unset wide env");
     WideConfig c = wide_config_from_env();
-    check(c.wide_moe && c.ring9 == Ring9Mode::Auto && !c.swa_cs1, "wide env defaults");
-    check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "1", 1) == 0,
+    check(c.wide_moe && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2, "wide env defaults (CS1 on, wide dense 2)");
+    check(WideConfig{}.swa_cs1 && WideConfig{}.wide_dense == 2, "WideConfig member defaults");
+    check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "0", 1) == 0 &&
+              setenv("INK_WIDE_DENSE", "0", 1) == 0,
           "set wide env");
     c = wide_config_from_env();
-    check(!c.wide_moe && c.ring9 == Ring9Mode::On && c.swa_cs1, "wide env values");
+    check(!c.wide_moe && c.ring9 == Ring9Mode::On && !c.swa_cs1 && c.wide_dense == 0, "wide env values (CS2, wide dense off)");
+    check(setenv("INK_SWA_CS1", "1", 1) == 0 && setenv("INK_WIDE_DENSE", "1", 1) == 0, "set CS1 and one-job wide dense");
+    c = wide_config_from_env();
+    check(c.swa_cs1 && c.wide_dense == 1, "explicit CS1, one-job wide dense");
+    check(setenv("INK_WIDE_DENSE", "2", 1) == 0, "set fused wide dense");
+    check(wide_config_from_env().wide_dense == 2, "explicit fused wide dense");
     check(setenv("INK_WIDE_MOE", "", 1) == 0, "set empty wide MoE");
     must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_MOE");
     check(unsetenv("INK_WIDE_MOE") == 0 && setenv("INK_RING9", "AUTO", 1) == 0, "set invalid ring9");
     must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_RING9");
     check(unsetenv("INK_RING9") == 0 && setenv("INK_SWA_CS1", "2", 1) == 0, "set invalid CS1");
     must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_SWA_CS1");
-    for (const char *k : {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1"}) check(unsetenv(k) == 0, "clear wide env");
+    check(setenv("INK_SWA_CS1", "", 1) == 0, "set empty CS1");
+    must_throw([&] { (void)wide_config_from_env(); }, "environment-wide empty INK_SWA_CS1");
+    check(unsetenv("INK_SWA_CS1") == 0, "clear CS1");
+    for (const char *v : {"3", "", " 2", "2 ", "auto"}) {
+        check(setenv("INK_WIDE_DENSE", v, 1) == 0, "set invalid wide dense");
+        must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_DENSE");
+    }
+    for (const char *k : keys) check(unsetenv(k) == 0, "clear wide env");
+}
+
+// INK_WIDE_DENSE's row gate, shapes and the engine's wide parts buffer (engine.hpp xdPw: 4 slots, XE_COLS = 3,072)
+static void test_wide_dense_plan() {
+    constexpr int XE_COLS = 3072, E = 2304, AO = 3072;
+    for (int n = -1; n <= 40; ++n) {
+        check(wide_dense_rows(n) == (n >= 9 && n <= 32), "wide dense row gate 9..32");
+        if (!wide_dense_rows(n)) {
+            check(!wide_pe_fits(n, E, XE_COLS), "no wide parts outside 9..32");
+            continue;
+        }
+        const int s = wide_dense_shape(n);
+        check(s == (n <= 16 ? 0 : 3), "wide16<2,1> to 16 tokens, wide32<2,2> past");
+        check(xdw::SHAPES[s].nt == 2 && xdw::SHAPES[s].ts == (n <= 16 ? 1 : 2), "the Tier-1 shapes");
+        check(xdw::shape_mp(s) == xdw::mp_for(n) && n <= xdw::shape_mp(s), "parts width holds the step");
+        for (int cols = 256; cols <= XE_COLS; cols += 256) check(wide_pe_fits(n, cols, XE_COLS), "every input width fits a slot");
+        check(!wide_pe_fits(n, 3328, XE_COLS) && !wide_pe_fits(n, 2304 + 128, XE_COLS) && !wide_pe_fits(n, AO, E),
+              "wider or unaligned inputs refused");
+    }
+    // the slot: 3 parts x 32 tokens x 3,072 values, 256-byte multiple; 4 slots
+    const size_t slot = wide_pe_slot_elems(XE_COLS);
+    check(slot == 3ull * 32 * 3072 && slot == 294912, "wide parts slot elements");
+    check(slot * 2 == 589824 && slot * 2 % 256 == 0, "wide parts slot bytes, 256-byte aligned slots");
+    check(wide_pe_elems(XE_COLS) == 4 * slot && wide_pe_bytes(XE_COLS) == 2359296, "wide parts buffer: 2.25 MiB");
+    // the three distinct 2,304-input attention inputs at 32 tokens (the windowed applications of the repeated passes and
+    // the full-attention ones): 3 x (2304 / 16) x 32 tokens x 3 parts x 16 values x 2 B = 1,327,104 B, one slot each
+    const size_t pe32 = 3 * xdw::pe_part(32, E) * 2;
+    check(pe32 == (size_t)(E / 16) * 32 * 3 * 16 * 2 && 3 * pe32 == 1327104, "three splite<32> inputs");
+    check(pe32 <= slot * 2 && 3 * pe32 <= 3 * slot * 2, "each input in its own slot");
+    // every value splite<mp> writes and the kernel reads stays inside its slot; splite3's slot stride rule holds
+    for (int mp : {16, 32})
+        for (int cols = 256; cols <= XE_COLS; cols += 256) {
+            const size_t ps = xdw::pe_part(mp, cols), ng = (size_t)cols / 256;
+            size_t hi = 0;
+            for (size_t g = 0; g < ng; ++g)
+                for (int j = 0; j < 8; ++j)
+                    for (int st = 0; st < 2; ++st)
+                        for (int tl = 0; tl < mp / 8; ++tl) // the kernel's A operand: 8 tokens x 16 values from pe_tile
+                            hi = std::max(hi, 2 * ps + xdw::pe_group(mp, (int)g) + xdw::pe_tile(mp, j, st, tl) + 127);
+            check(hi == 2 * ps + xdw::pe_index(mp, (int)ng - 1, 7, 1, mp - 1, 15), "the last value read is the last written");
+            check(hi < slot && slot >= 3 * ps && slot % 8 == 0, "parts inside the slot, splite3 stride");
+        }
+    for (int bad : {0, 128, 255, 3328, 4608}) must_throw([&] { (void)wide_pe_slot_elems(bad); }, "invalid wide parts width");
 }
 
 static void test_wide_scratch() {
@@ -124,6 +187,7 @@ static_assert(phase1a_workspace(32, 8192, 611967416, true).total == 667320760);
 int main() {
     try {
         test_wide_config();
+        test_wide_dense_plan();
         test_wide_scratch();
         for (int s = 1; s <= 32; ++s) {
             validate_admission(s, 32);

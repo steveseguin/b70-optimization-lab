@@ -27,6 +27,7 @@
 #include "multi_plan.hpp"
 #include "xmx_moe_wide.hpp"
 #include "swa_ring_wide.hpp"
+#include "xmx_dense_wide.hpp"
 #endif
 #include "live_plan.hpp"
 #include "ops.hpp"
@@ -302,6 +303,29 @@ struct Engine {
     uint16_t *xdP = nullptr, *xdPe = nullptr;
     bool xe_keep = false; const float *xe_src = nullptr; int xe_n = 0, xe_cols = 0;
     size_t xe_slot() const { return (size_t)3 * SB_MAX * XE_COLS; }
+#ifdef INK_WIDE_MULTI
+    // INK_WIDE_DENSE (wide_cfg.wide_dense; exactly 0, 1 or 2, default 2): the Q8E / BFE / Q6E matrices of unpruned steps
+    // of 9-32 tokens on the compact wide kernels (xmx_dense_wide.hpp XWideEJ: xd::dense's bits for every row; Tier-1
+    // 2026-11-28 card 0: 0 spills, 14/14 cases and 336/336 FMA vs INK_NO_FMA digests identical; the 351 projections of a
+    // step 24.80 -> 5.38 ms at 16 tokens, 24.85 -> 6.77 ms at 32, fused). 9-16 tokens: wide16<2,1> on 16-token parts,
+    // 17-32: wide32<2,2> on 32-token parts (only these two shapes, x local memory for 9 / 12 groups, are instantiated
+    // here). 1: every eligible mm_xe call one job; 2: an application's attention inputs in one launch ("w:attn_in_xe",
+    // each distinct input split once, as steps of 1-8 tokens) and every other mm_xe call one job (the attention output);
+    // 0: xd::dense on 64 padded rows as before. Pruned suffixes, steps past 32 tokens, the other matrices (layer 22's
+    // Q5_K attn_q) and INK_XMX_DENSE=0 keep their paths.
+    // xdPw: the wide parts, multi::WIDE_PE_SLOTS slots of 3 parts x 32 tokens x XE_COLS values (2.25 MiB, 256-byte
+    // aligned; slots 0-2: the distinct attention inputs, slot 3: single products), made last in the constructor
+    uint16_t *xdPw = nullptr;
+    static_assert(XE_COLS == xdw::NGM * 256, "engine: the wide parts hold the widest Q8E / BFE / Q6E input");
+    static size_t xw_slot() { return multi::wide_pe_slot_elems(XE_COLS); }
+    // one-job products under xe_keep (the attention inputs, which do not change there): the inputs split into slots 0-2
+    const float *xw_src[3] = {nullptr, nullptr, nullptr};
+    int xw_ns = 0, xw_n = 0, xw_mp = 0, xw_cols = 0;
+    void xw_keep_reset() { xw_ns = 0; xw_src[0] = xw_src[1] = xw_src[2] = nullptr; }
+    bool wide_dense_at(int ntok, int dispatch_n) const {
+        return wide_cfg.wide_dense != 0 && xdPw && ntok == dispatch_n && multi::wide_dense_rows(ntok);
+    }
+#endif
     int dense_min = 16;        // steps of at least this many tokens use them for the dense matrices (INK_DENSE_MIN)
     bool multi_proj = true;    // one-token steps: the attention-input matrices in one launch (INK_MULTI=0: one each)
     static constexpr int XD_COLS = 4608; // widest dense input (loop down: 2 x 2304)
@@ -960,6 +984,16 @@ struct Engine {
                     }
             }
             std::fprintf(stderr, "[xmx] %d Q8_0 attention matrices in the Q8E layout, %d bf16 ones in BFE copies, %d Q6_K ones in Q6E\n", nrep, nbf, nq6);
+#ifdef INK_WIDE_MULTI
+            // INK_WIDE_DENSE's parts last of all (after every layout copy: no earlier buffer moves; 0: not made)
+            if (wide_cfg.wide_dense && T >= xdw::TOK_MIN) {
+                xdPw = d.alloc_aligned<uint16_t>(256, multi::wide_pe_elems(XE_COLS));
+                std::fprintf(stderr, "[xdw] INK_WIDE_DENSE=%d: steps of 9-16 tokens wide16<2,1>, 17-32 wide32<2,2>%s; parts %.2f MiB\n",
+                             wide_cfg.wide_dense, wide_cfg.wide_dense == 2 ? ", attention inputs in one launch" : ", one job per matrix",
+                             multi::wide_pe_bytes(XE_COLS) / 1048576.0);
+            } else
+                std::fprintf(stderr, "[xdw] INK_WIDE_DENSE=%d: no wide parts (steps of 9-32 tokens on xd::dense, Mpad 64)\n", wide_cfg.wide_dense);
+#endif
         }
     }
 
@@ -1164,6 +1198,51 @@ struct Engine {
     }
     static int ekind(int kind) { return kind == K_BF16E ? xd::EK_BF : kind == K_Q6_KE ? xd::EK_Q6 : xd::EK_Q8; }
     static bool is_xe(int kind) { return kind == K_Q8_0E || kind == K_BF16E || kind == K_Q6_KE; }
+#ifdef INK_WIDE_MULTI
+    // a Q8E / BFE / Q6E matrix the wide kernels take, writing y: xdw::refuse's conditions on this one job (inputs a
+    // multiple of 256 up to 3,072, rows a multiple of 16, BFE 8, below 16,384, row stride = rows, 16-byte aligned weights
+    // and outputs; the parts are xdPw's, 256-byte aligned). Any other goes to xd::dense
+    static bool wide_fits(const W &w, const float *y) {
+        if (!w || !is_xe(w.kind)) return false;
+        const int64_t cols = w.t->ne[0], rows = (int64_t)w.t->rows();
+        if (cols < 256 || cols > XE_COLS || !xdw::cols_ok((int)cols)) return false;
+        if (rows < 1 || rows >= (1 << 14) || rows % (w.kind == K_BF16E ? 8 : 16) != 0) return false;
+        return reinterpret_cast<uintptr_t>(w.p) % 16 == 0 && reinterpret_cast<uintptr_t>(y) % 16 == 0;
+    }
+    // one launch of the jobs on tokens 0 .. ntok - 1 (parts of xdw::shape_mp(shape) tokens): the engine's two shapes only
+    void wide_run(const std::string &lab, const xd::EJobs &jb, int cols, int ntok, int shape) {
+        static_assert(xdw::SHAPES[0].nt == 2 && xdw::SHAPES[0].ts == 1 && xdw::shape_mp(0) == 16, "engine: wide16<2,1>");
+        static_assert(xdw::SHAPES[3].nt == 2 && xdw::SHAPES[3].ts == 2 && xdw::shape_mp(3) == 32, "engine: wide32<2,2>");
+        const bool g9 = xdw::cols_ok(cols) && xdw::ng_class(cols / 256) == 9;
+        if (shape == 0) pr(lab, g9 ? xdw::wide_ej<2, 1, 9>(d.q, jb, cols, ntok) : xdw::wide_ej<2, 1, 12>(d.q, jb, cols, ntok));
+        else if (shape == 3) pr(lab, g9 ? xdw::wide_ej<2, 2, 9>(d.q, jb, cols, ntok) : xdw::wide_ej<2, 2, 12>(d.q, jb, cols, ntok));
+        else throw std::runtime_error("engine: wide dense shape " + std::to_string(shape));
+    }
+    // the wide parts (mp tokens) of ntok rows of x (row stride cols): under xe_keep each distinct input once, into
+    // slots 0-2 (a fourth, never seen, would go to slot 3 each time); every other call into slot 3
+    uint16_t *xw_parts(const float *x, int cols, int ntok, int mp) {
+        int sl = 3;
+        if (xe_keep) {
+            if (xw_n != ntok || xw_mp != mp || xw_cols != cols) { xw_keep_reset(); xw_n = ntok; xw_mp = mp; xw_cols = cols; }
+            int k = 0;
+            while (k < xw_ns && xw_src[k] != x) ++k;
+            if (k < xw_ns) return xdPw + (size_t)k * xw_slot();
+            if (xw_ns < 3) { sl = xw_ns; xw_src[xw_ns++] = x; }
+        }
+        if (!multi::wide_pe_fits(ntok, cols, XE_COLS) || xdw::mp_for(ntok) != mp) throw std::runtime_error("engine: wide parts: shapes");
+        uint16_t *pe = xdPw + (size_t)sl * xw_slot();
+        pr("xw_split", xdw::split(d.q, mp, x, cols, ntok, cols, pe));
+        return pe;
+    }
+    // INK_WIDE_DENSE 1 / 2: one matrix, one job (wide_dense_at and wide_fits hold)
+    void mm_wide(const W &w, const float *x, float *y, int ntok) {
+        const int cols = (int)w.t->ne[0], rows = (int)w.t->rows(), shape = multi::wide_dense_shape(ntok);
+        const uint16_t *pe = xw_parts(x, cols, ntok, xdw::shape_mp(shape));
+        xd::EJobs jb;
+        xd::ejob_add(jb, w.p, rows, pe, y, rows, ekind(w.kind));
+        wide_run(wlabel(w), jb, cols, ntok, shape);
+    }
+#endif
     // a Q8E, BFE or Q6E matrix (INK_XMX_DENSE, INK_XMX_Q6) on n tokens
     void mm_xe(const W &w, const float *x, float *y, int ntok, int dispatch_n) {
         const int cols = (int)w.t->ne[0], rows = (int)w.t->rows();
@@ -1178,6 +1257,9 @@ struct Engine {
         }
         const int Mpad = (ntok + 63) / 64 * 64;
         if (ntok > T) throw std::runtime_error("engine: mm_xe: step larger than the engine's");
+#ifdef INK_WIDE_MULTI
+        if (wide_dense_at(ntok, dispatch_n) && wide_fits(w, y)) { mm_wide(w, x, y, ntok); return; }
+#endif
         if (!(xe_keep && x == xe_src && ntok == xe_n && cols == xe_cols)) {
             pr("xd_split", xd::split(d.q, x, cols, ntok, Mpad, cols, xdP, (size_t)Mpad * cols));
             xe_src = xe_keep ? x : nullptr; xe_n = ntok; xe_cols = cols;
@@ -1750,6 +1832,35 @@ struct Engine {
                 }
                 if (jb.nj) run_ej("w:attn_in_xe", jb, E, ntok);
             }
+#ifdef INK_WIDE_MULTI
+            // INK_WIDE_DENSE=2, unpruned steps of 9-32 tokens: the same matrices in one wide launch, each distinct input
+            // split once into its slot of xdPw (one shared input on the windowed applications of the first pass, three
+            // otherwise: in[] as the norms above left it, the sharing of the 1-8-token launch above), the others below
+            if (xdense && multi_proj && wide_cfg.wide_dense == 2 && wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, E, XE_COLS)) {
+                const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
+                const float *xs[8] = {in[0], in[1], in[2], in[1], in[2], in[0], in[0], in[0]};
+                float *ys[8] = {Q, Kr, Vr, dynK, dynV, R, sinks, gate};
+                const int shape = multi::wide_dense_shape(ntok), mp = xdw::shape_mp(shape);
+                xd::EJobs jb;
+                const float *src[3] = {nullptr, nullptr, nullptr};
+                int ns = 0;
+                for (int k = 0; k < 8; ++k) {
+                    if (!ws[k] || !*ws[k] || !wide_fits(*ws[k], ys[k]) || (int)ws[k]->t->ne[0] != E) continue;
+                    int sl = 0;
+                    while (sl < ns && src[sl] != xs[k]) ++sl;
+                    if (sl == ns) src[ns++] = xs[k];
+                    xd::ejob_add(jb, ws[k]->p, (int)ws[k]->t->rows(), xdPw + (size_t)sl * xw_slot(), ys[k], (int)ws[k]->t->rows(),
+                                 ekind(ws[k]->kind));
+                    xe_done[k] = true;
+                }
+                if (ns == 3) {
+                    if (mp == 16) pr("xw_split", xd::splite3<16>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
+                    else pr("xw_split", xd::splite3<32>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
+                } else
+                    for (int sl = 0; sl < ns; ++sl) pr("xw_split", xdw::split(d.q, mp, src[sl], E, ntok, E, xdPw + (size_t)sl * xw_slot()));
+                if (jb.nj) wide_run("w:attn_in_xe", jb, E, ntok, shape);
+            }
+#endif
             if (ntok == 1 && multi_proj) { // one launch for the matrices that read the attention inputs (multi.hpp)
                 MultiJobs mj;
                 const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
@@ -1785,6 +1896,22 @@ struct Engine {
                 // grouped by input, each gathered once for the dense tiles (xd_keep; the inputs do not change here)
                 xd_keep = xd_keep_on; xd_src = nullptr;
                 xe_keep = true; xe_src = nullptr;
+#ifdef INK_WIDE_MULTI
+                // (past 8 tokens xe_done marks the matrices of the wide attention-input launch above, ws[] order there;
+                // steps of 1-8 tokens run every product here as before)
+                xw_keep_reset();
+                const bool wdone = ntok > SB_MAX;
+                const auto mmk = [&](int k, const W &w, const float *x, float *y) { if (!(wdone && xe_done[k])) mm(w, x, y, ntok); };
+                mmk(0, l.wq, in[0], Q);
+                mmk(5, l.rel, in[0], R);
+                mmk(6, l.sink, in[0], sinks);
+                mmk(7, l.wgate, in[0], gate);
+                mmk(1, l.wk, in[1], Kr);
+                if (!swa) mmk(3, l.k_conv_proj, in[1], dynK);
+                mmk(2, l.wv, in[2], Vr);
+                if (!swa) mmk(4, l.v_conv_proj, in[2], dynV);
+                xw_keep_reset();
+#else
                 mm(l.wq, in[0], Q, ntok);
                 mm(l.rel, in[0], R, ntok);
                 mm(l.sink, in[0], sinks, ntok);
@@ -1793,6 +1920,7 @@ struct Engine {
                 if (!swa) mm(l.k_conv_proj, in[1], dynK, ntok);
                 mm(l.wv, in[2], Vr, ntok);
                 if (!swa) mm(l.v_conv_proj, in[2], dynV, ntok);
+#endif
                 xd_keep = false; xd_src = nullptr;
                 xe_keep = false; xe_src = nullptr;
             }

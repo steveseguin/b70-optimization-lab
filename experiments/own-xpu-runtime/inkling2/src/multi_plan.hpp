@@ -7,8 +7,10 @@
 #include <stdexcept>
 #include <string>
 #ifdef INK_WIDE_MULTI
+#include <cstddef>
 #include <cstdlib>
 #include "moe_wide_plan.hpp"
+#include "xmx_dense_wide_plan.hpp"
 #endif
 
 namespace ink::multi {
@@ -166,17 +168,53 @@ constexpr bool ring9_enabled(Ring9Mode mode, int seqs, int ctx) {
 }
 constexpr bool wide_moe_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
 
+// INK_WIDE_DENSE (the Q8E / BFE / Q6E attention matrices of steps of 9-32 tokens, engine.hpp): 0 = xd::dense on 64
+// padded rows (the control), 1 = XWideEJ one job per matrix, 2 = the attention inputs of an application in one XWideEJ
+// launch and every other product one job. Absent: 2; every other spelling is an error.
+inline int parse_wide_dense(const char *value) {
+    if (!value) return 2;
+    if ((value[0] == '0' || value[0] == '1' || value[0] == '2') && value[1] == '\0') return value[0] - '0';
+    throw std::runtime_error("INK_WIDE_DENSE: expected exactly 0, 1 or 2");
+}
+constexpr bool wide_dense_rows(int ntok) { return ntok >= xdw::TOK_MIN && ntok <= xdw::TOK_MAX; }
+// the kernel shape (xdw::SHAPES index) for a step of n (9-32) tokens: wide16<2,1> up to 16, wide32<2,2> past (the
+// Tier-1 choice, 2026-11-28 card 0); its parts width xdw::shape_mp(shape) is xdw::mp_for(n)
+constexpr int wide_dense_shape(int n) { return n <= 16 ? 0 : 3; }
+// The wide parts buffer (engine.hpp xdPw): WIDE_PE_SLOTS slots, slots 0-2 for an application's distinct attention
+// inputs, slot 3 for single products. A slot holds the three bf16 parts of xdw::TOK_MAX tokens x cols_max inputs in
+// xd::splite<16|32>'s PE layout, rounded up to whole 256-byte units so that every slot starts 256-byte aligned.
+inline constexpr int WIDE_PE_SLOTS = 4;
+constexpr size_t wide_pe_slot_elems(int cols_max) {
+    if (!xdw::cols_ok(cols_max)) throw std::runtime_error("multi: wide parts: inputs a multiple of 256, at most 3,072");
+    return (3 * xdw::pe_part(xdw::TOK_MAX, cols_max) + 127) / 128 * 128;
+}
+constexpr size_t wide_pe_elems(int cols_max) { return (size_t)WIDE_PE_SLOTS * wide_pe_slot_elems(cols_max); }
+constexpr size_t wide_pe_bytes(int cols_max) { return wide_pe_elems(cols_max) * sizeof(uint16_t); }
+// a step of n tokens at cols inputs fits one slot: the last value splite<mp> writes (part 2, last group, block 7, step 1,
+// row mp - 1, value 15), which is also past the last the kernel reads, and splite3's slot-stride rule (ss >= 3 parts, ss
+// a multiple of 8 values)
+constexpr bool wide_pe_fits(int n, int cols, int cols_max) {
+    if (!wide_dense_rows(n) || !xdw::cols_ok(cols) || !xdw::cols_ok(cols_max) || cols > cols_max) return false;
+    const int mp = xdw::mp_for(n);
+    const size_t ps = xdw::pe_part(mp, cols), ss = wide_pe_slot_elems(cols_max);
+    const size_t last = 2 * ps + xdw::pe_index(mp, cols / 256 - 1, 7, 1, mp - 1, 15);
+    return n <= mp && last < ss && ss >= 3 * ps && ss % 8 == 0;
+}
+
 struct WideConfig {
     bool wide_moe = true;
     Ring9Mode ring9 = Ring9Mode::Auto;
-    bool swa_cs1 = false;
+    // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
+    bool swa_cs1 = true;
+    int wide_dense = 2;
 };
 inline WideConfig wide_config_from_env() {
     WideConfig c;
     c.wide_moe = env_bool("INK_WIDE_MOE", true);
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);
-    c.swa_cs1 = env_bool("INK_SWA_CS1", false);
+    c.swa_cs1 = env_bool("INK_SWA_CS1", true);
+    c.wide_dense = parse_wide_dense(std::getenv("INK_WIDE_DENSE"));
     return c;
 }
 
