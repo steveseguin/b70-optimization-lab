@@ -1,55 +1,53 @@
 {
   "plain": {
-    "prompt_tokens": 1370,
+    "prompt_tokens": 1954,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 0.8585,
-    "total_s": 1.0003,
-    "reading_tok_per_s_wall_ttft": 1595.9,
+    "ttft_s": 1.2464,
+    "total_s": 1.2464,
+    "reading_tok_per_s_wall_ttft": 1567.7,
     "engine_timings": {
-      "prompt_tokens": 1370,
-      "read_tokens": 1370,
-      "read_s": 0.817,
+      "prompt_tokens": 1954,
+      "read_tokens": 1954,
+      "read_s": 1.07,
       "answer_tokens": 16,
-      "answer_s": 0.164,
+      "answer_s": 0.156,
       "rounds": 16,
       "guesses": 0,
       "kept_guesses": 0,
-      "context_used": 1386,
-      "total_s": 0.982,
+      "context_used": 1970,
+      "total_s": 1.228,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 91.46,
-      "read_tok_per_s": 1676.9
-    },
-    "token_ids": []
+      "answer_tok_per_s": 96.15,
+      "read_tok_per_s": 1826.2
+    }
   },
   "dspark": {
-    "prompt_tokens": 1370,
+    "prompt_tokens": 1954,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 0.9184,
-    "total_s": 0.9963,
-    "reading_tok_per_s_wall_ttft": 1491.8,
+    "ttft_s": 1.2947,
+    "total_s": 1.2947,
+    "reading_tok_per_s_wall_ttft": 1509.2,
     "engine_timings": {
-      "prompt_tokens": 1370,
-      "read_tokens": 1370,
-      "read_s": 0.89,
+      "prompt_tokens": 1954,
+      "read_tokens": 1954,
+      "read_s": 1.18,
       "answer_tokens": 16,
-      "answer_s": 0.1,
-      "rounds": 5,
-      "guesses": 12,
-      "kept_guesses": 10,
-      "context_used": 1386,
-      "total_s": 0.991,
+      "answer_s": 0.107,
+      "rounds": 6,
+      "guesses": 11,
+      "kept_guesses": 9,
+      "context_used": 1970,
+      "total_s": 1.288,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 150.0,
-      "read_tok_per_s": 1539.3
-    },
-    "token_ids": []
+      "answer_tok_per_s": 140.19,
+      "read_tok_per_s": 1655.9
+    }
   },
-  "token_ids_identical": true
+  "text_identical": true
 }
