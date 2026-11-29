@@ -39,6 +39,9 @@
 #include "live_plan.hpp"
 #include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, true> is called under INK_WIDE_MULTI only
 #include "ops.hpp"
+#include "xmx_small3_ppair.hpp"
+#include "moe_route_opt.hpp"
+#include "xmx_q_direct.hpp"
 #include <cmath>
 
 namespace ink {
@@ -224,6 +227,14 @@ struct Engine {
     // INK_ATTN_SHORT: single-sequence windowed decode/DSpark steps whose rows have <= 512 keys run WG=512 short geometry
     // (attn_win_short.hpp fz::attn_win_fused_short<512, CS>, 2 WGs/Xe-core; INK_ATTN_SHORT=0 off, strict 0/1)
     bool attn_short_on = live_env_flag("INK_ATTN_SHORT", true);
+    // INK_S3P: 2..8-token NVFP4 DSpark/multi-seq steps use PPAIR + direct SG16 DPAS builtins with hybrid A-loads (ABR=0x3:
+    // block reads for M=1,2, 2D joint_matrix_load for M=4,8; xmx_small3_ppair.hpp s3p::small3p; strict 0/1)
+    bool s3p_on = live_env_flag("INK_S3P", true);
+    // INK_ROUTE_OPT: standalone 128-expert K=8 moe_route uses lane-sorted queue + parallel stores (moe_route_opt.hpp; strict 0/1)
+    bool route_opt_on = live_env_flag("INK_ROUTE_OPT", true);
+    // INK_XQ_DIRECT: one-token layers 20-23 XQ experts pass packed 8-word B directly into dpas1 with pipelined us4 A reads
+    // (xmx_q_direct.hpp xqd::full1<MODE, 5>; strict 0/1)
+    bool xq_direct_on = live_env_flag("INK_XQ_DIRECT", true);
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -3042,8 +3053,8 @@ struct Engine {
                 pr("moe_route_group", moe_route_group(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale,
                                                        eids, wts, an, grp));
             else
-                pr("moe_route", (route_sg ? ops::moe_route_sg : ops::moe_route)(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used,
-                                                                                  h.expert_scale, eids, wts, an));
+                pr("moe_route", (route_sg ? (route_opt_on ? ro::moe_route_opt : ops::moe_route_sg) : ops::moe_route)(
+                                    d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale, eids, wts, an));
             if (route_stats && ntok > 1) { // INK_ROUTE_STATS=1: distinct experts of the step's tokens per layer (stderr)
                 std::vector<int32_t> hv(K);
                 d.q.wait();
@@ -3120,9 +3131,15 @@ struct Engine {
                             if (!dt_done)
                                 pr("moe_down", xm::full_prod<1, 1, 4, 2, 128, 8, 1>(d.q, dv.p, ds, nff, nff, E, gg, tl, xHp, xhpp, false, aop, nullptr, 0, yk, E));
                         } else { // segments in parallel, added in order by the fold and by ffn_tail
-                            pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
+                            if (s3p_on && s3p::shape_ok(E, nff / 16, 4, 1) && tl >= 0 && nvd::a_ok(xP, xpp, E))
+                                pr("moe_gate_up", s3p::small3p<SB_MAX, 0, 4, 1, 0x3>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
+                            else
+                                pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
                             pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
-                            pr("moe_down", xm::small3<SB_MAX, 1, 4, 1, 0, 2>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
+                            if (s3p_on && s3p::shape_ok(nff, E / 32, 4, 1) && tl >= 0 && nvd::a_ok(xHp, xhpp, nff))
+                                pr("moe_down", s3p::small3p<SB_MAX, 1, 4, 1, 0x3>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
+                            else
+                                pr("moe_down", xm::small3<SB_MAX, 1, 4, 1, 0, 2>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
                             yseg = fz::YSeg{xS, gg.sloc, ndn, mm}; // ffn_tail adds the down product's segments
                         }
                     } else { // super-tiles of up to 4 tiles of 16 slots x 4 blocks of 16 rows per work-group, passes of xch tokens
@@ -3173,8 +3190,18 @@ struct Engine {
                             if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, an, E, xqX));
                         }
                         if (one1) {
-                            pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
-                            pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            const bool gu_qd = xq_direct_on && (fg == xq::F_Q5_K || fg == xq::F_Q4_K || fg == xq::F_IQ4_XS) &&
+                                               E > 0 && E % 256 == 0 && nff > 0 && nff % 16 == 0 && xqd::a4_ok(xP, (size_t)E, E);
+                            const bool dn_qd = xq_direct_on && (fd == xq::F_Q5_0 || fd == xq::F_IQ4_NL) &&
+                                               nff > 0 && nff % 64 == 0 && E > 0 && E % 64 == 0 && xqd::a4_ok(xHp, xhpp, nff);
+                            if (gu_qd)
+                                pr(INK_MOE_GU_XQ, xqd::full1<0, 5>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+                            else
+                                pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+                            if (dn_qd)
+                                pr(INK_MOE_DN_XQ, xqd::full1<1, 5>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            else
+                                pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                         } else {
                             pr(INK_MOE_GU_XQ, xq::full<SB_MAX, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, K, xP, xpp, false, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
                             pr(INK_MOE_DN_XQ, xq::full<SB_MAX, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, K, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));

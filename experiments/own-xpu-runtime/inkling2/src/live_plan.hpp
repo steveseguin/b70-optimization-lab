@@ -151,7 +151,7 @@ inline bool live_parse_flag(const char *name, const char *text, bool def) {
     throw std::runtime_error(std::string(name) + "='" + text + "': expected 0 or 1");
 }
 inline bool live_env_flag(const char *name, bool def) { return live_parse_flag(name, std::getenv(name), def); }
-// Validate strict 0/1 R13/R14 engine switches before GGUF open, Device creation, or weight upload (single-card and split).
+// Validate strict 0/1 R13/R14/R15 engine switches before GGUF open, Device creation, or weight upload (single-card and split).
 inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_DOWN_TAIL", true);
     (void)live_env_flag("INK_PREP_DC", true);
@@ -160,6 +160,9 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_APP47_FLASH_DEC", true);
     (void)live_env_flag("INK_NVFP4_PPAIR", true);
     (void)live_env_flag("INK_ATTN_SHORT", true);
+    (void)live_env_flag("INK_S3P", true);
+    (void)live_env_flag("INK_ROUTE_OPT", true);
+    (void)live_env_flag("INK_XQ_DIRECT", true);
 }
 // Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step
 // has at most 512 keys (overflow-safe host proof matching attn_win_short.hpp's WG=512 contract).

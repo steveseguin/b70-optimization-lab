@@ -102,14 +102,19 @@ int main() {
     CHECK(!attn_win_short_ok(true, -1, 1, 1024) && !attn_win_short_ok(true, 0, 0, 1024) && !attn_win_short_ok(true, 0, 9, 1024));
     CHECK(!attn_win_short_ok(true, 0, 1, 0) && !attn_win_short_ok(true, 0, 1, 1025));
 
-    // Pre-GPU strict 0/1 flag validation includes INK_NVFP4_PPAIR and INK_ATTN_SHORT
+    // Pre-GPU strict 0/1 flag validation includes R14 (INK_NVFP4_PPAIR, INK_ATTN_SHORT) & R15 (INK_S3P, INK_ROUTE_OPT, INK_XQ_DIRECT)
     validate_r13_env_flags();
-    setenv("INK_NVFP4_PPAIR", "2", 1);
-    CHECK(throws([] { validate_r13_env_flags(); }));
-    unsetenv("INK_NVFP4_PPAIR");
-    setenv("INK_ATTN_SHORT", "true", 1);
-    CHECK(throws([] { validate_r13_env_flags(); }));
-    unsetenv("INK_ATTN_SHORT");
+    for (const char *flag : {"INK_NVFP4_PPAIR", "INK_ATTN_SHORT", "INK_S3P", "INK_ROUTE_OPT", "INK_XQ_DIRECT"}) {
+        setenv(flag, "2", 1);
+        CHECK(throws([] { validate_r13_env_flags(); }));
+        setenv(flag, "true", 1);
+        CHECK(throws([] { validate_r13_env_flags(); }));
+        setenv(flag, "0", 1);
+        validate_r13_env_flags();
+        setenv(flag, "1", 1);
+        validate_r13_env_flags();
+        unsetenv(flag);
+    }
     validate_r13_env_flags();
 
     if (fails) std::printf("%d checks failed\n", fails);
