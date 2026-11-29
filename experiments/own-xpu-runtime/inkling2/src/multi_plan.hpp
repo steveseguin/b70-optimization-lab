@@ -167,6 +167,8 @@ constexpr bool ring9_enabled(Ring9Mode mode, int seqs, int ctx) {
     return mode == Ring9Mode::On || (mode == Ring9Mode::Auto && seqs > 16 && ctx > 4096);
 }
 constexpr bool wide_moe_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
+constexpr bool wide_out_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
+constexpr bool wide_out_paired(int ntok) { return ntok > 16; }
 
 // INK_WIDE_DENSE (the Q8E / BFE / Q6E attention matrices of steps of 9-32 tokens, engine.hpp): 0 = xd::dense on 64
 // padded rows (the control), 1 = XWideEJ one job per matrix, 2 = the attention inputs of an application in one XWideEJ
@@ -203,7 +205,9 @@ constexpr bool wide_pe_fits(int n, int cols, int cols_max) {
 
 struct WideConfig {
     bool wide_moe = true;
+    bool wide_fullk = true;
     bool wide_xq = true;
+    bool wide_out = true;
     Ring9Mode ring9 = Ring9Mode::Auto;
     // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
     bool swa_cs1 = true;
@@ -212,7 +216,9 @@ struct WideConfig {
 inline WideConfig wide_config_from_env() {
     WideConfig c;
     c.wide_moe = env_bool("INK_WIDE_MOE", true);
+    c.wide_fullk = env_bool("INK_WIDE_FULLK", true);
     c.wide_xq = env_bool("INK_WIDE_XQ", true);
+    c.wide_out = env_bool("INK_WIDE_OUT", true);
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);
     c.swa_cs1 = env_bool("INK_SWA_CS1", true);

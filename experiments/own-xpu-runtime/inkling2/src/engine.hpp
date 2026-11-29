@@ -26,6 +26,7 @@
 #ifdef INK_WIDE_MULTI
 #include "multi_plan.hpp"
 #include "xmx_moe_wide.hpp"
+#include "xmx_moe_wide_v2.hpp"
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
@@ -785,7 +786,11 @@ struct Engine {
         }
         if (const char *e = std::getenv("INK_DENSE_MIN")) dense_min = std::atoi(e);
         if (const char *e = std::getenv("INK_MULTI")) multi_proj = std::atoi(e) != 0;
+#ifdef INK_WIDE_MULTI
+        if (T >= dense_min || (wide_cfg.wide_out && T >= 9)) Xd = d.alloc<float>((size_t)((T + MOE_TS - 1) / MOE_TS) * XD_COLS * MOE_TS);
+#else
         if (T >= dense_min) Xd = d.alloc<float>((size_t)((T + MOE_TS - 1) / MOE_TS) * XD_COLS * MOE_TS);
+#endif
         mix_inv = d.alloc<float>((size_t)T * ops::MIX_MAX); mix_sc = d.alloc<float>((size_t)T * 3 * ops::MIX_MAX);
         if (const char *e = std::getenv("INK_LOOP_PRE")) loop_pre = std::atoi(e) != 0;
         if (const char *e = std::getenv("INK_CTL_BATCH")) ctl_batch = std::atoi(e) != 0;
@@ -2429,12 +2434,21 @@ struct Engine {
                         pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
                         pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_moe.p));
                         pr("moe_tiles", xw::split_once_wide(d.q, wide_moe.p, ntok, h.n_used, fx, E, E, wide_moe.P, wide_moe.pp));
-                        pr("moe_gate_up", xw::small3_wide<0>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, wide_moe.p, ch,
-                                                             wide_moe.P, wide_moe.pp, wide_moe.S, prs));
-                        pr("moe_fold", xw::fold_act_wide(d.q, wide_moe.p, ch, ngu, prs, wide_moe.S, nff, aop, wide_moe.Hp, wide_moe.hpp));
-                        pr("moe_down", xw::small3_wide<1>(d.q, dv.p, ds, nff, nff, E, E / 32, wide_moe.p, ch,
-                                                           wide_moe.Hp, wide_moe.hpp, wide_moe.S, prs));
-                        pr("moe_fold_out", xw::fold_out_wide(d.q, wide_moe.p, K, ndn, prs, wide_moe.S, E, yk, E));
+                        if (wide_cfg.wide_fullk &&
+                            xw2::fk_gu_shape_ok(1, gv.p, gs, E, nff, wide_moe.p, ch, wide_moe.P, wide_moe.pp, prs, wide_moe.Hp, wide_moe.hpp) &&
+                            xw2::fk_dn_shape_ok(1, 2, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots, wide_moe.Hp, wide_moe.hpp, prs, yk, E)) {
+                            pr("moe_gate_up", xw2::full_wide_gu<1>(d.q, gv.p, gs, E, nff, wide_moe.p, ch,
+                                                                   wide_moe.P, wide_moe.pp, prs, aop, wide_moe.Hp, wide_moe.hpp));
+                            pr("moe_down", xw2::full_wide_dn<1, 2>(d.q, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots,
+                                                                   wide_moe.Hp, wide_moe.hpp, prs, yk, E));
+                        } else {
+                            pr("moe_gate_up", xw::small3_wide<0>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, wide_moe.p, ch,
+                                                                 wide_moe.P, wide_moe.pp, wide_moe.S, prs));
+                            pr("moe_fold", xw::fold_act_wide(d.q, wide_moe.p, ch, ngu, prs, wide_moe.S, nff, aop, wide_moe.Hp, wide_moe.hpp));
+                            pr("moe_down", xw::small3_wide<1>(d.q, dv.p, ds, nff, nff, E, E / 32, wide_moe.p, ch,
+                                                               wide_moe.Hp, wide_moe.hpp, wide_moe.S, prs));
+                            pr("moe_fold_out", xw::fold_out_wide(d.q, wide_moe.p, K, ndn, prs, wide_moe.S, E, yk, E));
+                        }
                     } else
 #endif
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows, segment); segments added in order by the folds
@@ -2643,8 +2657,22 @@ struct Engine {
                 multi_add(mj, m.output.view(), x1, lg, big ? mm_out_r : 1, lx, h.vocab_padded);
                 pr(wlabel(m.output), gemv_multi_m(d.q, mj, nl, true, 1, big));
             }
+#ifdef INK_WIDE_MULTI
+        } else if (wide_cfg.wide_out && Xd && multi::wide_out_rows(nl) && m.output.view().kind == K_Q6_KP &&
+                   q6u.find(m.output.t) == q6u.end() && (int)m.output.t->ne[0] <= XD_COLS && m.output.t->rows() >= 64) {
+            const int ocols = (int)m.output.t->ne[0], orows = (int)m.output.t->rows();
+            const DTune dt = multi::wide_out_paired(nl) ? DTune{2, 1, true} : DTune{2, 1, false};
+            if (!(xd_keep && xl == xd_src && nl == xd_n && ocols == xd_cols)) {
+                pr("dense_gather", dense_gather(d.q, xl, ocols, nl, ocols, Xd));
+                xd_src = xd_keep ? xl : nullptr; xd_n = nl; xd_cols = ocols;
+            }
+            pr(wlabel(m.output), dense_t(d.q, m.output.view(), nl, Xd, lg, orows, dt));
         } else
             mm(m.output, xl, lg, nl);
+#else
+        } else
+            mm(m.output, xl, lg, nl);
+#endif
         pr("softcap", ops::softcap(d.q, lg, (size_t)nl * h.vocab_padded, h.softcap));
         if (feat) d.q.memcpy(feat + (size_t)3 * T * E, fin, sizeof(float) * (size_t)ntok * E);
         if (on_drafter_step) on_drafter_step(pos0, ntok);
