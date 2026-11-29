@@ -1,0 +1,2605 @@
+diff --git a/experiments/own-xpu-runtime/inkling2/src/xmx_esimd_live.hpp b/experiments/own-xpu-runtime/inkling2/src/xmx_esimd_live.hpp
+new file mode 100644
+index 0000000..6c168a0
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/src/xmx_esimd_live.hpp
+@@ -0,0 +1,304 @@
++#pragma once
++// R14-A3 screen (Tier 1 only; nothing in the engine calls this yet): the attention inputs of a step of 3, 5, 6 or 7
++// tokens ("w:attn_in_xe", Engine::run_ej) with the DPAS repeat count of the live rows.
++//
++// The incumbent xd::dgroupej<MP> (MP = pe_mp(ntok): 4 for 3 tokens, 8 for 5-7) works on MP rows: dpas<8, MP>, MP x 16
++// accumulators and group sums, MP x 16 floats per thread through local memory and the fold, for ntok live rows (DSpark
++// code256: 300 live / 348 issued rows per collection; 3K/128: 162 / 193). XDGroupEJLive<RC, LD> reads the same PE
++// parts (pitch MP, so xd::splite / splite3 / pe_store are unchanged) and works on the RC = ntok live rows only:
++// dpas<8, RC> (repeat counts 1-8: sycl/ext/intel/esimd/xmx/dpas.hpp verify_repeat_count; A = RC x 16 bf16, C = RC x 16
++// floats), RC x 16 accumulators and group sums, RC x 16 floats per thread through local memory and the fold, stores of
++// rows t < mst <= RC.
++// The same bits per live row: row t's A operand is the same 16 PE halfwords per part and step, B the same "pairs" /
++// BFE / Q6E words (XDGroupEJ's code, copied), C the same chain from 0 (both steps of a block for Q8E / BFE, each step
++// for Q6E), then the same fma(scale, block or step sum, group sum), the same fold of the groups in order into a total
++// from 0 and the same 16- or 8-float stores. That a DPAS row reads row t of A and C only (the rows are independent) is
++// the hardware fact the change rests on: tools/benches/bench_esimd_live.cpp checks it on the card with the incumbent's
++// padded rows poisoned; tools/test_esimd_live.cpp runs this file and xmx_esimd.hpp themselves on a host model.
++// LD, how a block's parts reach the registers: 0 = XDGroupEJ's one load of 2 x MP x 16 halfwords per part (the padded
++// rows loaded and never used), 1 = each step's live rows only, in the binary chunks of RC (4 / 2 / 1 rows: 128 / 64 /
++// 32 bytes; fewer bytes, more messages). Local memory goes in the same chunks (64 / 32 / 16 floats: XDGroupEJ<4 / 2 /
++// 1>'s message sizes, so no odd-sized SLM message is asked of the compiler).
++// Separate code from XDGroupEJ: no tail (the attention output's EjTail is another launch), no one-token forms (MR 1,
++// XS), no XWoQ8; XDGroupEJ<1 / 2 / 4 / 8> and the WO kernels are not touched. The functor is EJobs + cm: 272 bytes, as
++// XDGroupEJ<8>'s.
++// G (default xdl::LiveGeom<RC, LD>) holds every address and size; the host test swaps in wrong ones to prove that its
++// checks see them.
++#include "live_plan.hpp"
++#include "xmx_esimd.hpp"
++#include <cstddef>
++#include <cstdint>
++#include <stdexcept>
++
++namespace ink::xdl {
++// live_plan.hpp pe_mp as a constant expression (Engine::with_mp's widths: 1, 2, 4, 8)
++constexpr int rc_mp(int n) { return n <= 1 ? 1 : n == 2 ? 2 : n <= 4 ? 4 : 8; }
++// the step sizes whose PE rows are padded: 3, 5, 6 and 7
++constexpr bool rc_padded(int n) { return n >= 1 && n <= 8 && rc_mp(n) != n; }
++// the binary chunks of r <= 15 rows, largest first: chunk i holds rows [ch_row0(r, i), ch_row0(r, i) + ch_rows(r, i))
++constexpr int ch_count(int r) { return (r & 1) + (r >> 1 & 1) + (r >> 2 & 1) + (r >> 3 & 1); }
++constexpr int ch_rows(int r, int i) {
++    for (int b = 8; b >= 1; b >>= 1)
++        if (r & b) {
++            if (i == 0) return b;
++            --i;
++        }
++    return 0;
++}
++constexpr int ch_row0(int r, int i) {
++    int s = 0;
++    for (int k = 0; k < i; ++k) s += ch_rows(r, k);
++    return s;
++}
++
++template <int RC, int LD> struct LiveGeom {
++    static_assert(RC >= 2 && RC <= 8, "xdl::LiveGeom: 2-8 live rows (one token keeps XDGroupEJ<1>; DPAS repeat counts 1-8)");
++    static_assert(LD == 0 || LD == 1, "xdl::LiveGeom: LD is 0 or 1");
++    static constexpr int MP = rc_mp(RC); // the PE pitch: rows per step in the parts (splite<MP>)
++    static constexpr int NCH = ch_count(RC);
++    static constexpr int ch_n(int i) { return ch_rows(RC, i); }
++    static constexpr int ch_r0(int i) { return ch_row0(RC, i); }
++    // a part's stride and a group's start in it, halfwords (splite: [part][group][block j][step s][token t < MP][16])
++    static constexpr std::size_t part_stride(int cols) { return (std::size_t)cols * MP; }
++    static constexpr std::size_t group_off(int gi) { return (std::size_t)gi * 8 * 2 * MP * 16; }
++    static constexpr std::size_t BLK = 2 * MP * 16; // a block's halfwords in a part (both steps, MP rows each)
++    // one block of one part in registers (pa): [step][RS rows][16]. LD 0: the block as stored (RS = MP); LD 1: the live
++    // rows at an even row pitch (RS = RC rounded up to 2: each step's A operand starts on a 64-byte register, so odd RC
++    // costs no copy before the DPAS; the odd step's last row place is never loaded or read)
++    static constexpr int RS = LD ? (RC + 1) / 2 * 2 : MP;
++    static constexpr int PAW = 2 * RS * 16;
++    // its loads: LD 0 one of PAW halfwords; LD 1 one per step s = i / NCH and chunk c = i % NCH (live rows only)
++    static constexpr int NLD = LD ? 2 * NCH : 1;
++    static constexpr int ld_n(int i) { return LD ? 16 * ch_n(i % NCH) : PAW; }                         // halfwords
++    static constexpr int ld_dst(int i) { return LD ? (i / NCH) * RS * 16 + 16 * ch_r0(i % NCH) : 0; } // place in pa
++    static constexpr std::size_t ld_off(int i) { // first halfword after the block's start: step s, token ch_r0(c)
++        return LD ? (std::size_t)((i / NCH) * MP + ch_r0(i % NCH)) * 16 : 0;
++    }
++    // step s's RC live rows in pa (token t's 16 values at + 16 t): the DPAS A operand
++    static constexpr int step_sel(int s) { return s * RS * 16; }
++    // local memory: thread q's RC x 16 group sums at slot(q) bytes, chunk i at + 64 ch_r0(i)
++    static constexpr int NGM = 12;
++    static constexpr int SLOT = RC * 16 * 4;
++    static constexpr std::uint32_t slot(int q) { return (std::uint32_t)(q * SLOT); }
++    static constexpr int SLM = NGM * SLOT;
++};
++
++// The model's attention inputs per application (notes/inkling2-forward.md 0.4, in Engine's ws[] order: wq, wk, wv,
++// k_conv_proj, v_conv_proj, rel, sink, wgate), for the screen's bench and host test: kind (xd::EK_Q8 / EK_BF / EK_Q6;
++// -1: none, i.e. the windowed applications' convolution projections and layer 22's Q5_K query), rows, and the input
++// in[0..2] the engine gives it (xs[] = in[0], in[1], in[2], in[1], in[2], in[0], in[0], in[0]). One shared input
++// (in[0] = in[1] = in[2]) on the windowed applications outside loop passes 2 and 3; three otherwise (full layers 5, 11,
++// 17, 23: three norms; loop passes 2-3, applications 18-41: the loop control's three outputs).
++struct AttnMat { int kind, rows, input; };
++constexpr int ATTN_E = 2304, ATTN_APPS = 48, ATTN_MATS = 8;
++constexpr int app_phys(int il) { return il < 6 ? il : il < 42 ? 6 + (il - 6) % 12 : il - 24; } // h.phys / loop_layer
++constexpr bool phys_full(int ip) { return ip == 5 || ip == 11 || ip == 17 || ip == 23; }
++constexpr bool app_three_inputs(int il) { return phys_full(app_phys(il)) || (il >= 18 && il < 42); }
++constexpr AttnMat attn_mat(int il, int k) {
++    const int ip = app_phys(il);
++    const bool full = phys_full(ip);
++    constexpr int in_of[ATTN_MATS] = {0, 1, 2, 1, 2, 0, 0, 0};
++    const int in = app_three_inputs(il) ? in_of[k] : 0;
++    switch (k) {
++    case 0: return {ip == 22 ? -1 : (ip == 1 || (ip >= 18 && ip <= 21) || ip == 23) ? (int)xd::EK_Q6 : (int)xd::EK_Q8, 3072, in};
++    case 1: return {ip >= 20 ? (int)xd::EK_Q6 : (int)xd::EK_Q8, 1024, in};
++    case 2: return {(int)xd::EK_Q8, 1024, in};
++    case 3:
++    case 4: return {full ? (int)xd::EK_BF : -1, 32, in};
++    case 5: return {(ip == 2 || ip == 5 || ip == 7 || ip == 13 || ip == 23) ? (int)xd::EK_Q6 : (int)xd::EK_Q8, 384, in};
++    case 6: return {(int)xd::EK_BF, 24, in};
++    default: return {(ip == 20 || ip == 22 || ip == 23) ? (int)xd::EK_Q6 : (int)xd::EK_Q8, 3072, in};
++    }
++}
++// a matrix's bytes in its layout at cols inputs (Q8E TG / Q6E TG6 per 16 rows x 256 inputs, BFE 8192 per 16 padded rows)
++constexpr std::size_t attn_mat_bytes(const AttnMat &m, int cols) {
++    const std::size_t u = m.kind == xd::EK_BF ? 8192 : m.kind == xd::EK_Q6 ? (std::size_t)xd::TG6 : (std::size_t)xd::TG;
++    return m.kind < 0 ? 0 : (std::size_t)(m.rows + 15) / 16 * (std::size_t)(cols / 256) * u;
++}
++} // namespace ink::xdl
++
++namespace ink::xd {
++// what XDGroupEJLive needs of a launch (the incumbent's dgroupej checks less: these are its kernel's preconditions
++// too): 2-8 live rows, inputs a multiple of 256 up to 3,072, 1-8 jobs whose row blocks tile [0, nrb), 16-byte aligned
++// weights, parts and outputs, output row strides a multiple of 4 floats (token t's 16-byte stores at y + t ldy), tokens
++// stored 1..RC
++inline bool live_ok(const EJobs &jb, int rc, int cols, int mst) {
++    if (rc < 2 || rc > 8 || cols < 256 || cols % 256 || cols / 256 > 12 || jb.nj < 1 || jb.nj > EJ_MAX || mst < 1 || mst > rc) return false;
++    const auto a16 = [](const void *p) { return p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
++    int rb = 0;
++    for (int k = 0; k < jb.nj; ++k) {
++        const EJob &J = jb.j[k];
++        const int ldy = J.lk & 0x3fff, rows = (J.lk >> 14) & 0x3fff, kind = (J.lk >> 28) & 3;
++        if (J.rb0 != rb || rows < 1 || ldy % 4 || (kind != EK_Q8 && kind != EK_BF && kind != EK_Q6) || !a16(J.W) || !a16(J.P) || !a16(J.y))
++            return false;
++        rb += (rows + 15) / 16;
++    }
++    return rb == jb.nrb;
++}
++
++template <int RC, int LD = 0, class G = xdl::LiveGeom<RC, LD>> struct XDGroupEJLive {
++    static_assert(G::SLM <= 65536 && G::PAW % 16 == 0, "XDGroupEJLive: local memory or parts shape");
++    EJobs jb; int cm; // cm: the input width | the tokens to store << 16 (XDGroupEJ's)
++    // block j's halfwords of one part (src = the block's start) into pa, G's loads in order
++    template <int I = 0> static SYCL_ESIMD_FUNCTION void load_block(es::simd<uint16_t, G::PAW> &pa, const uint16_t *src) {
++        if constexpr (I < G::NLD) {
++            constexpr auto al = es::properties{es::alignment<16>};
++            if constexpr (G::NLD == 1 && G::ld_n(0) == G::PAW) pa = es::block_load<uint16_t, G::PAW>(src + G::ld_off(0), al);
++            else pa.template select<G::ld_n(I), 1>(G::ld_dst(I)) = es::block_load<uint16_t, G::ld_n(I)>(src + G::ld_off(I), al);
++            load_block<I + 1>(pa, src);
++        }
++    }
++    // rows [0, RC) of v to / from local memory at off, chunk by chunk
++    template <int I = 0> static SYCL_ESIMD_FUNCTION void slm_put(uint32_t off, es::simd<float, RC * 16> &v) {
++        if constexpr (I < G::NCH) {
++            constexpr int r0 = G::ch_r0(I), n = G::ch_n(I);
++            es::simd<float, 16 * n> u = v.template select<16 * n, 1>(16 * r0);
++            es::slm_block_store<float, 16 * n>(off + (uint32_t)(64 * r0), u);
++            slm_put<I + 1>(off, v);
++        }
++    }
++    template <int I = 0> static SYCL_ESIMD_FUNCTION void slm_get(uint32_t off, es::simd<float, RC * 16> &v) {
++        if constexpr (I < G::NCH) {
++            constexpr int r0 = G::ch_r0(I), n = G::ch_n(I);
++            v.template select<16 * n, 1>(16 * r0) = es::slm_block_load<float, 16 * n>(off + (uint32_t)(64 * r0));
++            slm_get<I + 1>(off, v);
++        }
++    }
++    // one group's sums g (RC x 16) of a job of kind K: XDGroupEJ::group (2-8 tokens on parts, UP false) on RC rows
++    template <int K> SYCL_ESIMD_FUNCTION es::simd<float, RC * 16> group(const uint8_t *wp, const uint16_t *pg, size_t ps) const {
++        constexpr bool BF = K == EK_BF, Q6 = K == EK_Q6;
++        constexpr auto al = es::properties{es::alignment<16>};
++        es::simd<uint32_t, (BF ? 16 : 1024)> cw;
++        es::simd<uint16_t, (BF || Q6 ? 16 : 128)> sh;
++        es::simd<float, (Q6 ? 256 : 16)> s6;
++        if constexpr (!BF) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j)
++                cw.template select<128, 1>(128 * j) = es::block_load<uint32_t, 128>(reinterpret_cast<const uint32_t *>(wp + 512 * j), al);
++            if constexpr (Q6) {
++                s6.template select<128, 1>(0) = es::block_load<float, 128>(reinterpret_cast<const float *>(wp + 4096), al);
++                s6.template select<128, 1>(128) = es::block_load<float, 128>(reinterpret_cast<const float *>(wp + 4096 + 512), al);
++            } else sh = es::block_load<uint16_t, 128>(reinterpret_cast<const uint16_t *>(wp + 4096), al);
++        }
++        auto cb = cw.template bit_cast_view<int8_t>();
++        es::simd<float, RC * 16> g = 0.0f;
++        const es::simd<float, RC * 16> zero = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            es::simd<uint16_t, G::PAW> pa[3];
++#pragma unroll
++            for (int p = 0; p < 3; ++p) load_block(pa[p], pg + p * ps + (size_t)j * G::BLK);
++            es::simd<float, RC * 16> c;
++            es::simd<uint32_t, (BF ? 256 : 16)> bw;
++            if constexpr (BF) { // both steps
++                bw.template select<128, 1>(0) = es::block_load<uint32_t, 128>(reinterpret_cast<const uint32_t *>(wp + 1024 * j), al);
++                bw.template select<128, 1>(128) = es::block_load<uint32_t, 128>(reinterpret_cast<const uint32_t *>(wp + 1024 * j + 512), al);
++            }
++#pragma unroll
++            for (int s = 0; s < 2; ++s) {
++                es::simd<sycl::ext::oneapi::bfloat16, 256> B;
++                if constexpr (BF) {
++                    es::simd<uint32_t, 128> b2 = bw.template select<128, 1>(128 * s);
++                    B = b2.template bit_cast_view<sycl::ext::oneapi::bfloat16>();
++                } else { // XDGroupEJ's pairs: dword kk n = bf16(code 2 kk, n) | bf16(code 2 kk + 1, n) << 16
++                    es::simd<uint32_t, 128> bq;
++                    auto bqw = bq.template bit_cast_view<uint16_t>();
++#pragma unroll
++                    for (int kk = 0; kk < 8; ++kk) {
++                        const int o = 512 * j + 64 * (4 * s + kk / 2) + 2 * (kk % 2);
++                        es::simd<float, 16> f1 = cb.template select<16, 4>(o + 1);
++                        es::simd<float, 16> f0 = cb.template select<16, 4>(o);
++                        bq.template select<16, 1>(16 * kk) = f1.template bit_cast_view<uint32_t>();
++                        auto f0w = f0.template bit_cast_view<uint16_t>();
++                        bqw.template select<16, 2>(32 * kk) = f0w.template select<16, 2>(1);
++                    }
++                    B = bq.template bit_cast_view<sycl::ext::oneapi::bfloat16>();
++                }
++#pragma unroll
++                for (int p = 0; p < 3; ++p) {
++                    es::simd<uint16_t, RC * 16> a = pa[p].template select<RC * 16, 1>(G::step_sel(s));
++                    const es::simd<sycl::ext::oneapi::bfloat16, RC * 16> ab = a.template bit_cast_view<sycl::ext::oneapi::bfloat16>();
++                    c = ex::dpas<8, RC, float, float>((Q6 || s == 0) && p == 0 ? zero : c, B, ab);
++                }
++                if constexpr (Q6) { // a chain per step: its scale now
++                    const es::simd<float, 16> ds = s6.template select<16, 1>(16 * (2 * j + s));
++#pragma unroll
++                    for (int t = 0; t < RC; ++t)
++                        g.template select<16, 1>(16 * t) = esx::fma(ds, es::simd<float, 16>(c.template select<16, 1>(16 * t)), es::simd<float, 16>(g.template select<16, 1>(16 * t)));
++                }
++            }
++            if constexpr (Q6) {
++            } else if constexpr (BF) { // bf16 weights: fma(1, block sum, group sum) = their sum, rounded once
++#pragma unroll
++                for (int t = 0; t < RC; ++t)
++                    g.template select<16, 1>(16 * t) = esx::fma(es::simd<float, 16>(1.0f), es::simd<float, 16>(c.template select<16, 1>(16 * t)),
++                                                                es::simd<float, 16>(g.template select<16, 1>(16 * t)));
++            } else {
++                es::simd<uint16_t, 16> s16 = sh.template select<16, 1>(16 * j);
++                const es::simd<float, 16> dj = es::simd<sycl::half, 16>(s16.template bit_cast_view<sycl::half>());
++#pragma unroll
++                for (int t = 0; t < RC; ++t)
++                    g.template select<16, 1>(16 * t) = esx::fma(dj, es::simd<float, 16>(c.template select<16, 1>(16 * t)), es::simd<float, 16>(g.template select<16, 1>(16 * t)));
++            }
++        }
++        return g;
++    }
++    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
++        es::slm_init<G::SLM>();
++        const int cols = cm & 0xffff, mst = cm >> 16;
++        const int ng = cols / 256, gi = (int)it.get_local_id(0), w = (int)it.get_group(0);
++        int jn = 0;
++#pragma unroll
++        for (int k = 1; k < EJ_MAX; ++k) if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
++        const EJob &J = jb.j[jn];
++        const int r16 = w - J.rb0;
++        const int ldy = J.lk & 0x3fff, rv = (J.lk >> 14) & 0x3fff;
++        const int kj = (J.lk >> 28) & 3;
++        const size_t ps = G::part_stride(cols);
++        const uint16_t *pg = J.P + G::group_off(gi);
++        es::simd<float, RC * 16> g;
++        if (kj == EK_BF) g = group<EK_BF>(J.W + ((size_t)r16 * ng + gi) * 8192, pg, ps);
++        else if (kj == EK_Q6) g = group<EK_Q6>(J.W + ((size_t)r16 * ng + gi) * TG6, pg, ps);
++        else g = group<EK_Q8>(J.W + ((size_t)r16 * ng + gi) * TG, pg, ps);
++        slm_put(G::slot(gi), g);
++        es::barrier();
++        if (gi == 0) { // the groups in order into a total from 0 (XDGroupEJ's fold, on RC rows)
++            es::simd<float, RC * 16> tot = 0.0f;
++            for (int q = 0; q < ng; ++q) {
++                es::simd<float, RC * 16> v;
++                slm_get(G::slot(q), v);
++                tot = tot + v;
++            }
++            const bool half = rv - r16 * 16 < 16; // a bf16 job's last block of 8 rows
++#pragma unroll
++            for (int t = 0; t < RC; ++t)
++                if (t < mst) {
++                    if (half) es::block_store<float, 8>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<8, 1>(16 * t));
++                    else es::block_store<float, 16>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<16, 1>(16 * t));
++                }
++        }
++    }
++};
++// XDGroupEJ's grid (a work-group of ng threads per row block of the jobs) on parts of pitch pe_mp(RC); outputs stored
++// for tokens < mst (default all RC)
++template <int RC, int LD = 0, class G = xdl::LiveGeom<RC, LD>>
++inline sycl::event dgroupej_live(sycl::queue &q, const EJobs &jb, int cols, int mst = RC) {
++    if (!live_ok(jb, RC, cols, mst)) throw std::runtime_error("xd::dgroupej_live: shapes or pointers");
++    const int ng = cols / 256;
++    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)jb.nrb * ng), sycl::range<1>((size_t)ng)),
++                          XDGroupEJLive<RC, LD, G>{jb, cols | (mst << 16)});
++}
++// a padded step size (xdl::rc_padded: 3, 5, 6, 7) on its live rows; where Engine::run_ej would call it instead of
++// dgroupej<pe_mp(ntok)> (the parts stay pe_mp(ntok) rows apart)
++template <int LD = 0> inline sycl::event dgroupej_live_n(sycl::queue &q, const EJobs &jb, int cols, int ntok) {
++    switch (ntok) {
++    case 3: return dgroupej_live<3, LD>(q, jb, cols, 3);
++    case 5: return dgroupej_live<5, LD>(q, jb, cols, 5);
++    case 6: return dgroupej_live<6, LD>(q, jb, cols, 6);
++    case 7: return dgroupej_live<7, LD>(q, jb, cols, 7);
++    default: throw std::runtime_error("xd::dgroupej_live_n: not a padded step size");
++    }
++}
++static_assert(sizeof(XDGroupEJLive<3>) == 272 && sizeof(XDGroupEJLive<7, 1>) == 272 && sizeof(XDGroupEJLive<8>) == 272,
++              "XDGroupEJLive: the functor is EJobs + cm (XDGroupEJ<8>'s 272 bytes)");
++} // namespace ink::xd
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/bench_esimd_live.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_esimd_live.cpp
+new file mode 100644
+index 0000000..672b23e
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/bench_esimd_live.cpp
+@@ -0,0 +1,786 @@
++// bench_esimd_live: Tier-1 screen of R14-A3 (src/xmx_esimd_live.hpp) on one card: the attention inputs of a step of
++// 3, 5, 6 or 7 tokens ("w:attn_in_xe", Engine::run_ej: xd::dgroupej<pe_mp(ntok)>) against xd::dgroupej_live (the DPAS
++// repeat count of the live rows), over a rotating pass of the 48 applications (physical layers 0-5, 6-17 three times,
++// 18-23; E 2304; every Q8E / BFE / Q6E attention-input matrix at its real shape and format, xdl::attn_mat: wq, wk, wv,
++// k_conv_proj / v_conv_proj on full layers, rel, sink, wgate), synthetic weights through the production repacks
++// (repack_q8e / q6e / bfe), the engine's input slots (Engine::xe_slot, by first appearance of in[0..2]) and splits.
++//   1. exactness (widths 3 / 5 / 6 / 7, every application, every arm, all tokens stored; also 1 and RC - 1 tokens
++//      stored on applications 0 and 47, and a witness launch): every output word == the incumbent's, bit for bit, every
++//      other word of the output arenas untouched (distinct poisons per run). Then the PE rows the incumbent pads (t >=
++//      ntok, every part and slot) poisoned (random halfwords, Inf, NaN, subnormals, -0): the incumbent's and every arm's
++//      outputs unchanged (the DPAS rows are independent: the hardware fact the candidates rest on). The incumbent vs an
++//      fp64 product on sampled rows of application 47 (the bench's own sanity). Any difference: exit 1. The witnesses'
++//      IEEE values (Q8E / Q6E fma rounding errors, +0 from -0 scales, subnormal results) are printed; a miss in all
++//      kernels alike is a WARNING (the card's arithmetic), not a mismatch.
++//   2. timing per width, unprofiled (in-order queue, host wall clock per pass of 48 applications, each the producer
++//      (xd::splite3 / splite, as Engine::split_e3 / split_e), the attention-input launch and the lab's 16 MiB follower
++//      read from one of 4 buffers): incumbent vs each arm in ABBA / BAAB rounds; deltas of reciprocal pairs (base -
++//      candidate, > 0 = candidate faster): mean, median, range, faster count, per application us and per 48-application
++//      pass ms. A pass without the attention inputs per round gives the kernels' own us per application.
++//   3. verdict per (width, arm): TIER1 PASS = exact AND mean gain >= BENCH_GATE_US x 48 per pass AND faster in >= 75 %
++//      of the pairs, else TIER1 KILL. clone (XDGroupEJLive<pe_mp(RC), 0>: the candidates' code at the incumbent's repeat
++//      count, no EjTail) is the A / A control. Projection per DSpark collection from the traces' step widths.
++//   Exit 0: some candidate PASS; 3: every candidate KILL; 1: a mismatch or an error; 2: usage; 4: diagnostic only
++//   (BENCH_PROF=1, BENCH_ROUNDS=0, or BENCH_EXACT_APPS not all 48).
++// Arms: base (xd::dgroupej<MP>), clone (xd::dgroupej_live<MP, 0>), ld0 (xd::dgroupej_live<RC, 0>), ld1
++//   (xd::dgroupej_live<RC, 1>; -DXDL_NO_LD1 drops it should IGC refuse it).
++//   scripts/build.sh bench_esimd_live <out>; INK_CFLAGS=-DINK_NO_FMA scripts/build.sh bench_esimd_live <out_nofma>
++//   <out> [card]
++// BENCH_ROUNDS=<n> (default 16 timed ABBA rounds per width and arm: 2n pairs; 0: exactness only), BENCH_GATE_US=<us per
++// application> (default 0.5), BENCH_WIDTHS=<list of 3,5,6,7> (widths timed; all are checked), BENCH_ARMS=<list of
++// clone,ld0,ld1> (arms timed; all are checked), BENCH_EXACT_APPS=<list of 0-47> (applications checked; default all),
++// BENCH_PROF=1 (diagnostic: a profiled queue and per-kernel event us instead of the ABBA rounds). INK_PROF must not be
++// set otherwise (the bench refuses a profiled queue unless asked).
++#include "../../src/device.hpp"
++#include "../../src/xmx_esimd.hpp"
++#include "../../src/xmx_esimd_live.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using namespace ink;
++namespace ep = sycl::info::event_profiling;
++
++namespace {
++constexpr int E = xdl::ATTN_E, NAPP = xdl::ATTN_APPS, NM = xdl::ATTN_MATS, NPHYS = 24, NARM = 4;
++constexpr size_t SLOT = (size_t)3 * 8 * 3072; // Engine::xe_slot(): halfwords per input slot of xdPe
++constexpr size_t PG = 64;                     // guard halfwords on each side of the slots
++constexpr size_t RZ = 16;                     // red-zone floats on each side of an output (64 bytes: alignment kept)
++constexpr uint32_t PF0 = 0x7FA5A5A5u, PF1 = 0xFF5A5A5Au; // output poisons (NaN patterns no kernel writes)
++constexpr uint16_t PH = 0xA5A5;                          // PE guard halfword
++constexpr int RCS[4] = {3, 5, 6, 7};
++constexpr int MAXROWS[NM] = {3072, 1024, 1024, 32, 32, 384, 24, 3072};
++const char *MAT_NAME[NM] = {"wq", "wk", "wv", "k_conv_proj", "v_conv_proj", "rel", "sink", "wgate"};
++struct ArmDef { const char *name, *what; bool cand; };
++const ArmDef ARMS[NARM] = {{"base", "incumbent xd::dgroupej<pe_mp(RC)>", false},
++                           {"clone", "xd::dgroupej_live<pe_mp(RC), 0>: the A/A control", false},
++                           {"ld0", "xd::dgroupej_live<RC, 0>: RC rows, the incumbent's loads", true},
++                           {"ld1", "xd::dgroupej_live<RC, 1>: RC rows, live-row loads", true}};
++#ifdef XDL_NO_LD1
++constexpr int NBUILT = 3;
++#else
++constexpr int NBUILT = 4;
++#endif
++// DSpark traces (1c_dspark_code256 / 3k128.prof), steps per collection by width 1..8 (guesses checked + 1)
++constexpr int HIST_SHORT[8] = {8, 30, 18, 12, 5, 5, 5, 5}, HIST_3K[8] = {3, 15, 17, 9, 2, 3, 2, 0};
++
++[[noreturn]] void fail(const std::string &s) { throw std::runtime_error(s); }
++long env_long(const char *name, long def, long lo, long hi) {
++    const char *v = std::getenv(name);
++    if (!v) return def;
++    char *e = nullptr;
++    const long x = std::strtol(v, &e, 10);
++    if (!v[0] || *e || x < lo || x > hi) fail(std::string("bad ") + name);
++    return x;
++}
++std::vector<std::string> env_list(const char *name) { // comma list; empty if unset
++    std::vector<std::string> r;
++    const char *v = std::getenv(name);
++    if (!v) return r;
++    std::string s(v);
++    size_t p0 = 0;
++    while (p0 <= s.size()) {
++        const size_t p1 = std::min(s.find(',', p0), s.size());
++        r.push_back(s.substr(p0, p1 - p0));
++        p0 = p1 + 1;
++    }
++    return r;
++}
++int to_int(const std::string &s, const char *what) {
++    char *e = nullptr;
++    const long x = std::strtol(s.c_str(), &e, 10);
++    if (s.empty() || *e) fail(std::string("bad ") + what + " entry '" + s + "'");
++    return (int)x;
++}
++double median(std::vector<double> v) {
++    std::sort(v.begin(), v.end());
++    const size_t n = v.size();
++    return n ? (n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2])) : 0.0;
++}
++double mean(const std::vector<double> &v) { return v.empty() ? 0.0 : std::accumulate(v.begin(), v.end(), 0.0) / (double)v.size(); }
++
++// ---- host numerics ----
++float h2f(uint16_t h) { // IEEE half -> float, exact
++    const uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31u, m = h & 1023u;
++    if (e == 0) { const float v = std::ldexp((float)m, -24); return s ? -v : v; }
++    if (e == 31) { const uint32_t u = s | 0x7f800000u | m << 13; float f; std::memcpy(&f, &u, 4); return f; }
++    const uint32_t u = s | (e + 112u) << 23 | m << 13;
++    float f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++uint16_t f2bf(float f) { // round to nearest even (bfsplit.hpp bf_rn)
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++float bff(uint16_t b) { const uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
++uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
++struct Rng { // splitmix64
++    uint64_t s;
++    explicit Rng(uint64_t seed) : s(seed) {}
++    uint64_t next() {
++        uint64_t z = (s += 0x9E3779B97F4A7C15ull);
++        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
++        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
++        return z ^ (z >> 31);
++    }
++    double unit() { return (double)(next() >> 11) * 0x1.0p-53; }
++    float normal() {
++        const double u1 = std::max(unit(), 1e-300), u2 = unit();
++        return (float)(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
++    }
++};
++
++// ---- weights: planar sources (the repacks' input) ----
++// Q8: rows x (cols codes | cols / 32 half scales); Q6 (Q6_KU): rows x (cols codes | cols / 16 float scales); BF: rows x cols bf16
++size_t src_rb(int kind, int cols) { return kind == xd::EK_Q8 ? (size_t)cols * 34 / 32 : kind == xd::EK_Q6 ? (size_t)cols + (size_t)cols / 4 : (size_t)cols * 2; }
++uint16_t rand_half(Rng &g) { // scales: mostly 2^-10..2^-5, some 1..4, subnormals and zeros of both signs
++    const uint32_t r = (uint32_t)g.next();
++    const uint16_t sg = (r & 1) ? 0x8000 : 0;
++    switch ((r >> 1) % 32) {
++    case 0: return (uint16_t)(sg | (1 + (r >> 8) % 1023));
++    case 1: return sg;
++    case 2: return (uint16_t)(sg | (0x3c00 + (r >> 8) % 0x800));
++    default: return (uint16_t)(sg | (0x1400 + (r >> 8) % 0x1400));
++    }
++}
++void gen_src(int kind, int rows, int cols, uint64_t seed, std::vector<uint8_t> &src) {
++    Rng g(seed);
++    const size_t rb = src_rb(kind, cols);
++    src.assign((size_t)rows * rb, 0);
++    for (int r = 0; r < rows; ++r) {
++        uint8_t *row = src.data() + (size_t)r * rb;
++        if (kind == xd::EK_BF) {
++            for (int k = 0; k < cols; ++k) {
++                const uint32_t u = (uint32_t)g.next();
++                uint16_t b = f2bf(g.normal() * 0.05f);
++                if (u % 64 == 0) b = (u >> 8) & 1 ? 0x8000 : 0;
++                else if (u % 64 == 1) b = (uint16_t)(((u >> 8) & 0x8000) | (1 + (u >> 9) % 127)); // a bf16 subnormal
++                std::memcpy(row + 2 * (size_t)k, &b, 2);
++            }
++            continue;
++        }
++        for (int k = 0; k < cols; k += 8) {
++            const uint64_t u = g.next();
++            for (int b = 0; b < 8; ++b) {
++                const uint8_t c = (uint8_t)(u >> (8 * b));
++                row[k + b] = kind == xd::EK_Q8 ? c : (uint8_t)(int8_t)((int)(c % 64) - 32);
++            }
++        }
++        if (kind == xd::EK_Q8)
++            for (int b = 0; b < cols / 32; ++b) {
++                const uint16_t h = rand_half(g);
++                std::memcpy(row + cols + 2 * b, &h, 2);
++            }
++        else
++            for (int s = 0; s < cols / 16; ++s) {
++                const float v = h2f(rand_half(g)) * (float)((int)(g.next() % 255) - 127); // d * sc: exact
++                std::memcpy(row + cols + 4 * s, &v, 4);
++            }
++    }
++}
++double src_w(const uint8_t *row, int kind, int cols, int k) {
++    if (kind == xd::EK_Q8) { uint16_t h; std::memcpy(&h, row + cols + 2 * (k / 32), 2); return (double)h2f(h) * (double)(int8_t)row[k]; }
++    if (kind == xd::EK_Q6) { float s; std::memcpy(&s, row + cols + 4 * (k / 16), 4); return (double)s * (double)(int8_t)row[k]; }
++    uint16_t b;
++    std::memcpy(&b, row + 2 * (size_t)k, 2);
++    return (double)bff(b);
++}
++uint64_t mat_seed(int ip, int k) { return 0xA3A3A3A3ull + (uint64_t)(ip * NM + k + 1) * 0x9E3779B97F4A7C15ull; }
++void fill_x(std::vector<float> &x, Rng &g) { // 8 tokens x E: normal values, signed zeros, fp32 subnormals, large / small, bf16 ties
++    x.assign((size_t)8 * E, 0.0f);
++    for (auto &v : x) {
++        const uint32_t u = (uint32_t)g.next();
++        v = g.normal();
++        switch (u % 64) {
++        case 0: v = -0.0f; break;
++        case 1: v = 0.0f; break;
++        case 2: v = std::ldexp((u >> 8) & 1 ? -1.0f : 1.0f, -127 - (int)((u >> 9) % 23)); break;
++        case 3: v *= 1048576.0f; break;
++        case 4: v *= 1.0f / 1048576.0f; break;
++        case 5: v = 1.0f + std::ldexp(1.0f, -8); break;
++        case 6: v = -(1.0f + std::ldexp(1.0f, -8) + std::ldexp(1.0f, -16)); break;
++        default: break;
++        }
++    }
++}
++
++// ---- the set-up on the card ----
++struct Ctx {
++    Device *d = nullptr;
++    uint8_t *W[NPHYS][NM] = {};      // repacked weights per physical layer (nullptr: no such matrix)
++    uint8_t *Ww[3] = {};             // the witness matrices (Q8E 16 rows, Q6E 16 rows, BFE 8 rows)
++    float *X[4] = {};                // in[0..2] and the witness input, 8 x E each
++    std::vector<float> hx[4];        // their host copies
++    uint16_t *pe = nullptr, *Pe = nullptr; // the slots (3 x SLOT) with PG guards on each side
++    float *out[NM] = {};             // output arenas: RZ | 8 x MAXROWS[k] | RZ
++    size_t wbytes = 0;
++};
++size_t out_n(int k) { return RZ + (size_t)8 * MAXROWS[k] + RZ; }
++// one launch: the jobs, each job's arena and rows, the producer's inputs (by first appearance)
++struct Launch {
++    xd::EJobs jb;
++    int nj = 0, arena[NM] = {}, rows[NM] = {}, kind[NM] = {}, mat[NM] = {}, ip = -1;
++    int ns = 0, src[3] = {0, 0, 0};
++};
++Launch app_launch(const Ctx &c, int il) {
++    Launch L;
++    L.ip = xdl::app_phys(il);
++    for (int k = 0; k < NM; ++k) {
++        const xdl::AttnMat m = xdl::attn_mat(il, k);
++        if (m.kind < 0) continue;
++        int sl = 0;
++        while (sl < L.ns && L.src[sl] != m.input) ++sl;
++        if (sl == L.ns) L.src[L.ns++] = m.input;
++        xd::ejob_add(L.jb, c.W[L.ip][k], m.rows, c.Pe + (size_t)sl * SLOT, c.out[k] + RZ, m.rows, m.kind);
++        L.arena[L.nj] = k; L.rows[L.nj] = m.rows; L.kind[L.nj] = m.kind; L.mat[L.nj] = k;
++        ++L.nj;
++    }
++    return L;
++}
++Launch witness_launch(const Ctx &c) {
++    Launch L;
++    const int arena[3] = {0, 7, 6}, rows[3] = {16, 16, 8}, kind[3] = {xd::EK_Q8, xd::EK_Q6, xd::EK_BF};
++    L.ns = 1;
++    L.src[0] = 3;
++    for (int i = 0; i < 3; ++i) {
++        xd::ejob_add(L.jb, c.Ww[i], rows[i], c.Pe, c.out[arena[i]] + RZ, rows[i], kind[i]);
++        L.arena[i] = arena[i]; L.rows[i] = rows[i]; L.kind[i] = kind[i]; L.mat[i] = -1;
++    }
++    L.nj = 3;
++    return L;
++}
++template <int MP> sycl::event produce_t(Ctx &c, const Launch &L, int ntok) {
++    if (L.ns == 3) return xd::splite3<MP>(c.d->q, c.X[L.src[0]], c.X[L.src[1]], c.X[L.src[2]], E, ntok, E, c.Pe, SLOT);
++    sycl::event e;
++    for (int s = 0; s < L.ns; ++s) e = xd::splite<MP>(c.d->q, c.X[L.src[s]], E, ntok, E, c.Pe + (size_t)s * SLOT);
++    return e;
++}
++sycl::event produce(Ctx &c, const Launch &L, int ntok) { return xdl::rc_mp(ntok) == 4 ? produce_t<4>(c, L, ntok) : produce_t<8>(c, L, ntok); }
++template <int RC> sycl::event launch_t(sycl::queue &q, int arm, const xd::EJobs &jb, int mst) {
++    constexpr int MP = xdl::rc_mp(RC);
++    if (arm == 0) return xd::dgroupej<MP>(q, jb, E, mst);
++    if (arm == 1) return xd::dgroupej_live<MP, 0>(q, jb, E, mst);
++    if (arm == 2) return xd::dgroupej_live<RC, 0>(q, jb, E, mst);
++#ifndef XDL_NO_LD1
++    return xd::dgroupej_live<RC, 1>(q, jb, E, mst);
++#else
++    fail("arm ld1 not built (-DXDL_NO_LD1)");
++#endif
++}
++sycl::event launch(sycl::queue &q, int rc, int arm, const xd::EJobs &jb, int mst) {
++    switch (rc) {
++    case 3: return launch_t<3>(q, arm, jb, mst);
++    case 5: return launch_t<5>(q, arm, jb, mst);
++    case 6: return launch_t<6>(q, arm, jb, mst);
++    case 7: return launch_t<7>(q, arm, jb, mst);
++    default: fail("width " + std::to_string(rc));
++    }
++}
++// the padded PE rows t = ntok..MP-1 of every slot and part: random halfwords, +Inf, NaN, the smallest subnormal, -0
++void poison_pad(Ctx &c, int ntok, uint32_t salt) {
++    const int mp = xdl::rc_mp(ntok), np = mp - ntok;
++    if (np <= 0) return;
++    uint16_t *Pe = c.Pe;
++    c.d->q.parallel_for(sycl::range<2>((size_t)9 * np, (size_t)E), [=](sycl::id<2> i) {
++        const int u = (int)i[0], sp = u / np, t = ntok + u % np, k = (int)i[1];
++        const int s = sp / 3, p = sp % 3;
++        uint32_t h = ((uint32_t)u * 7919u + (uint32_t)k) * 2654435761u ^ salt;
++        h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
++        uint16_t v = (uint16_t)h;
++        if (k % 97 == 0) v = 0x7F80;
++        else if (k % 89 == 0) v = 0xFFC1;
++        else if (k % 83 == 0) v = 0x0001;
++        else if (k % 79 == 0) v = 0x8000;
++        Pe[(size_t)s * SLOT + (size_t)p * E * mp + ((size_t)(k >> 4) * mp + t) * 16 + (k & 15)] = v;
++    }).wait_and_throw();
++}
++using Outs = std::vector<std::vector<uint32_t>>;
++Outs run_once(Ctx &c, int rc, int arm, const Launch &L, int mst, uint32_t pf) {
++    for (int k = 0; k < NM; ++k) c.d->q.fill(reinterpret_cast<uint32_t *>(c.out[k]), pf, out_n(k));
++    launch(c.d->q, rc, arm, L.jb, mst).wait_and_throw();
++    Outs o(NM);
++    for (int k = 0; k < NM; ++k) {
++        o[k].resize(out_n(k));
++        c.d->get(o[k].data(), reinterpret_cast<const uint32_t *>(c.out[k]), out_n(k));
++    }
++    return o;
++}
++struct Cmp { size_t inside = 0, diff = 0, outside = 0; std::string first; };
++// a's stored words == b's; every other word of every arena its own run's poison
++Cmp compare(const Launch &L, int mst, const Outs &b, uint32_t pfb, const Outs &a, uint32_t pfa) {
++    Cmp r;
++    for (int k = 0; k < NM; ++k) {
++        std::vector<char> in(out_n(k), 0);
++        int rows = 0;
++        for (int j = 0; j < L.nj; ++j)
++            if (L.arena[j] == k) {
++                std::fill(in.begin() + RZ, in.begin() + RZ + (size_t)mst * L.rows[j], 1);
++                rows = L.rows[j];
++            }
++        for (size_t i = 0; i < in.size(); ++i) {
++            if (in[i]) {
++                ++r.inside;
++                if (b[k][i] != a[k][i]) {
++                    if (!r.diff++) {
++                        char s[160];
++                        const size_t w = i - RZ;
++                        std::snprintf(s, sizeof s, "arena %s token %zu row %zu: 0x%08x vs 0x%08x", MAT_NAME[k], w / (size_t)rows, w % (size_t)rows, b[k][i],
++                                      a[k][i]);
++                        r.first = s;
++                    }
++                }
++            } else {
++                r.outside += (b[k][i] != pfb) + (a[k][i] != pfa);
++            }
++        }
++    }
++    return r;
++}
++uint64_t fnv(uint64_t h, const void *p, size_t n) {
++    const uint8_t *q = static_cast<const uint8_t *>(p);
++    for (size_t i = 0; i < n; ++i) { h ^= q[i]; h *= 0x100000001B3ull; }
++    return h;
++}
++} // namespace
++
++int main(int argc, char **argv) {
++    if (argc > 2 || (argc == 2 && (argv[1][0] < '0' || argv[1][0] > '9'))) {
++        std::fprintf(stderr, "usage: bench_esimd_live [card]   (exit 2: usage)\n");
++        return 2;
++    }
++    try {
++        const int card = argc > 1 ? std::atoi(argv[1]) : 0;
++        const bool prof = env_long("BENCH_PROF", 0, 0, 1) != 0;
++        if (prof) setenv("INK_PROF", "1", 1);
++        else if (const char *ip = std::getenv("INK_PROF"); ip && std::atoi(ip)) fail("INK_PROF is set: unset it (or BENCH_PROF=1 for a profiled diagnostic run)");
++        const int rounds = (int)env_long("BENCH_ROUNDS", 16, 0, 1000);
++        double gate_us = 0.5;
++        if (const char *gv = std::getenv("BENCH_GATE_US")) {
++            char *e = nullptr;
++            gate_us = std::strtod(gv, &e);
++            if (!gv[0] || *e || !(gate_us >= 0.0) || gate_us > 1000.0) fail("bad BENCH_GATE_US");
++        }
++        std::vector<int> widths(RCS, RCS + 4), timed_arms = {1, 2, 3}, apps;
++        if (auto l = env_list("BENCH_WIDTHS"); !l.empty()) {
++            widths.clear();
++            for (auto &s : l) {
++                const int w = to_int(s, "BENCH_WIDTHS");
++                if (w != 3 && w != 5 && w != 6 && w != 7) fail("BENCH_WIDTHS: " + s + " is not a padded width (3, 5, 6, 7)");
++                widths.push_back(w);
++            }
++        }
++        if (auto l = env_list("BENCH_ARMS"); !l.empty()) {
++            timed_arms.clear();
++            for (auto &s : l) {
++                int a = -1;
++                for (int i = 1; i < NARM; ++i)
++                    if (s == ARMS[i].name) a = i;
++                if (a < 0) fail("BENCH_ARMS: unknown arm '" + s + "' (clone, ld0, ld1)");
++                timed_arms.push_back(a);
++            }
++        }
++        timed_arms.erase(std::remove_if(timed_arms.begin(), timed_arms.end(), [](int a) { return a >= NBUILT; }), timed_arms.end());
++        for (int il = 0; il < NAPP; ++il) apps.push_back(il);
++        if (auto l = env_list("BENCH_EXACT_APPS"); !l.empty()) {
++            apps.clear();
++            for (auto &s : l) {
++                const int a = to_int(s, "BENCH_EXACT_APPS");
++                if (a < 0 || a >= NAPP) fail("BENCH_EXACT_APPS: " + s);
++                apps.push_back(a);
++            }
++        }
++        const bool all_apps = (int)apps.size() == NAPP;
++#ifdef INK_NO_FMA
++        std::puts("build mode=INK_NO_FMA");
++#else
++        std::puts("build mode=fma");
++#endif
++        Device d(card);
++        const bool qprof = d.q.has_property<sycl::property::queue::enable_profiling>();
++        std::printf("card %d (%s), queue %s, %d timed ABBA rounds per width and arm, gate %.2f us/app, %s arms built\n", card, d.name().c_str(),
++                    qprof ? "PROFILED (diagnostic)" : "unprofiled", rounds, gate_us, NBUILT == 4 ? "all 4" : "3 (no ld1)");
++        Ctx c;
++        c.d = &d;
++        // weights: 24 physical layers x 8 attention inputs, real shapes and formats, through the production repacks
++        {
++            const double t0 = now_s();
++            size_t stage_n = 0;
++            for (int ip = 0; ip < NPHYS; ++ip)
++                for (int k = 0; k < NM; ++k) {
++                    const auto m = xdl::attn_mat(ip < 18 ? ip : ip + 24, k);
++                    if (m.kind >= 0) stage_n = std::max(stage_n, (size_t)m.rows * src_rb(m.kind, E));
++                }
++            uint8_t *stage = d.alloc<uint8_t>(stage_n);
++            std::vector<uint8_t> src;
++            int nmat[3] = {0, 0, 0};
++            auto upload = [&](int kind, int rows, const std::vector<uint8_t> &s) {
++                const xdl::AttnMat am{kind, rows, 0};
++                uint8_t *W = d.alloc<uint8_t>(xdl::attn_mat_bytes(am, E));
++                d.put(stage, s.data(), s.size());
++                if (kind == xd::EK_Q8) xd::repack_q8e(d.q, stage, src_rb(kind, E), rows, E, W);
++                else if (kind == xd::EK_Q6) xd::repack_q6e(d.q, stage, src_rb(kind, E), rows, E, W);
++                else xd::repack_bfe(d.q, reinterpret_cast<const uint16_t *>(stage), rows, E, (rows + 15) / 16 * 16, reinterpret_cast<uint16_t *>(W));
++                d.q.wait_and_throw();
++                c.wbytes += xdl::attn_mat_bytes(am, E);
++                return W;
++            };
++            for (int ip = 0; ip < NPHYS; ++ip)
++                for (int k = 0; k < NM; ++k) {
++                    const auto m = xdl::attn_mat(ip < 18 ? ip : ip + 24, k);
++                    if (m.kind < 0) continue;
++                    gen_src(m.kind, m.rows, E, mat_seed(ip, k), src);
++                    c.W[ip][k] = upload(m.kind, m.rows, src);
++                    ++nmat[m.kind];
++                }
++            // the witnesses: Q8E row 0 = fma(d, -c, round(d c)) = -2^(t-10) (d = 1 + 2^-10, c = 32769 x 2^t), row 1 zero
++            // codes under -0 scales (+0), row 2 a subnormal scale 2^-24 x 2^(t-120) (2^(t-144)); Q6E row 0 -2^(t-13) (d = 1 +
++            // 2^-13, c = 4097 x 2^t), row 1 +0; BFE row 0 the bf16 subnormal 2^-133 x 2^(t+1) (2^(t-132)), row 1 -0 weights (+0)
++            {
++                gen_src(xd::EK_Q8, 16, E, 0xA3001, src);
++                const size_t rb = src_rb(xd::EK_Q8, E);
++                for (int r = 0; r < 3; ++r)
++                    for (int k = 0; k < E; ++k) {
++                        src[(size_t)r * rb + k] = 0;
++                        if (k % 32 == 0) {
++                            const uint16_t h = r == 0 ? 0x3c01 : r == 1 ? 0x8000 : 0x0001;
++                            std::memcpy(&src[(size_t)r * rb + E + 2 * (k / 32)], &h, 2);
++                        }
++                    }
++                const int8_t w0[6] = {127, 127, 1, -127, -127, -1};
++                const int kk0[6] = {0, 1, 2, 32, 33, 34};
++                for (int i = 0; i < 6; ++i) src[kk0[i]] = (uint8_t)w0[i];
++                src[2 * rb + 64] = 1;
++                c.Ww[0] = upload(xd::EK_Q8, 16, src);
++                gen_src(xd::EK_Q6, 16, E, 0xA3002, src);
++                const size_t rb6 = src_rb(xd::EK_Q6, E);
++                for (int r = 0; r < 2; ++r)
++                    for (int k = 0; k < E; ++k) {
++                        src[(size_t)r * rb6 + k] = 0;
++                        if (k % 16 == 0) {
++                            const float s = r == 0 ? 1.0f + std::ldexp(1.0f, -13) : -0.0f;
++                            std::memcpy(&src[(size_t)r * rb6 + E + 4 * (k / 16)], &s, 4);
++                        }
++                    }
++                const int8_t w6[6] = {16, -1, 1, -16, 1, -1};
++                const int kk6[6] = {0, 1, 2, 16, 17, 18};
++                for (int i = 0; i < 6; ++i) src[kk6[i]] = (uint8_t)w6[i];
++                c.Ww[1] = upload(xd::EK_Q6, 16, src);
++                gen_src(xd::EK_BF, 8, E, 0xA3003, src);
++                for (int r = 0; r < 2; ++r)
++                    for (int k = 0; k < E; ++k) {
++                        const uint16_t b = r == 0 ? (k == 1 ? 0x0001 : 0x0000) : 0x8000;
++                        std::memcpy(&src[(size_t)r * E * 2 + 2 * (size_t)k], &b, 2);
++                    }
++                c.Ww[2] = upload(xd::EK_BF, 8, src);
++            }
++            d.release(stage);
++            std::printf("weights: %d Q8E / %d BFE / %d Q6E matrices of 24 physical layers, %.2f MB (+ witnesses) in %.1f s\n", nmat[0], nmat[1], nmat[2],
++                        c.wbytes * 1e-6, now_s() - t0);
++            size_t pass_bytes = 0;
++            for (int il = 0; il < NAPP; ++il)
++                for (int k = 0; k < NM; ++k) pass_bytes += xdl::attn_mat_bytes(xdl::attn_mat(il, k), E);
++            std::printf("a pass of the 48 applications reads %.2f MB of weights (floor audit: 1,024.84 MB)\n", pass_bytes * 1e-6);
++        }
++        {
++            Rng g(0xA3C0FFEEull);
++            for (int i = 0; i < 4; ++i) {
++                fill_x(c.hx[i], g);
++                c.X[i] = d.alloc<float>((size_t)8 * E);
++            }
++            for (int t = 0; t < 8; ++t) { // the witness input
++                float *x = &c.hx[3][(size_t)t * E];
++                const float sc = std::ldexp(1.0f, t);
++                for (int b : {0, 16, 32}) { x[b] = 256.0f * sc; x[b + 1] = 2.0f * sc; x[b + 2] = 3.0f * sc; }
++                x[64] = std::ldexp(1.0f, t - 120);
++                x[5] = -0.0f;
++                x[9] = std::ldexp(1.0f, -140);
++            }
++            for (int i = 0; i < 4; ++i) d.put(c.X[i], c.hx[i].data(), (size_t)8 * E);
++            c.pe = d.alloc<uint16_t>(PG + 3 * SLOT + PG);
++            c.Pe = c.pe + PG;
++            d.q.fill(c.pe, PH, PG + 3 * SLOT + PG).wait_and_throw();
++            for (int k = 0; k < NM; ++k) c.out[k] = d.alloc<float>(out_n(k));
++        }
++        std::vector<Launch> L(NAPP);
++        for (int il = 0; il < NAPP; ++il) L[il] = app_launch(c, il);
++        const Launch LW = witness_launch(c);
++
++        // ---- 1. exactness ----
++        size_t words = 0, mism = 0, pad_words = 0, pad_mism = 0, hw_pad_mism = 0, launches = 0, ref_rows = 0, ref_bad = 0;
++        int witness_warn = 0;
++        uint64_t digest = 0xcbf29ce484222325ull;
++        auto report = [&](const Cmp &r, const char *what, int rc, int il, int arm, int mst) {
++            if (r.diff || r.outside)
++                std::printf("MISMATCH %s: width %d, application %d, %s, %d stored: %zu / %zu words differ, %zu words outside the stores changed%s%s\n", what,
++                            rc, il, ARMS[arm].name, mst, r.diff, r.inside, r.outside, r.first.empty() ? "" : "; first ", r.first.c_str());
++        };
++        const double t1 = now_s();
++        for (int rc : RCS) {
++            for (int il : apps) {
++                const Launch &A = L[il];
++                produce(c, A, rc).wait_and_throw();
++                const Outs B = run_once(c, rc, 0, A, rc, PF0);
++                ++launches;
++                for (int k = 0; k < NM; ++k) digest = fnv(digest, B[k].data(), B[k].size() * 4);
++                for (int arm = 1; arm < NBUILT; ++arm) {
++                    const Cmp r = compare(A, rc, B, PF0, run_once(c, rc, arm, A, rc, PF1), PF1);
++                    ++launches;
++                    words += r.inside;
++                    mism += r.diff + r.outside;
++                    report(r, "stores", rc, il, arm, rc);
++                }
++                if (il == 0 || il == 47)
++                    for (int mst : {1, rc - 1}) {
++                        const Outs Bm = run_once(c, rc, 0, A, mst, PF0);
++                        for (int arm = 1; arm < NBUILT; ++arm) {
++                            const Cmp r = compare(A, mst, Bm, PF0, run_once(c, rc, arm, A, mst, PF1), PF1);
++                            words += r.inside;
++                            mism += r.diff + r.outside;
++                            report(r, "fewer stores", rc, il, arm, mst);
++                        }
++                        launches += NBUILT;
++                    }
++                if (il == 47 || (il == apps.back() && std::find(apps.begin(), apps.end(), 47) == apps.end())) { // fp64 sanity
++                    std::vector<uint8_t> src;
++                    for (int j = 0; j < A.nj; ++j) {
++                        gen_src(A.kind[j], A.rows[j], E, mat_seed(A.ip, A.mat[j]), src);
++                        const std::vector<float> &x = c.hx[xdl::attn_mat(il, A.mat[j]).input];
++                        const int rs[7] = {0, 1, 7, 15, 16, A.rows[j] / 2, A.rows[j] - 1};
++                        for (int r : rs) {
++                            if (r < 0 || r >= A.rows[j]) continue;
++                            const uint8_t *row = src.data() + (size_t)r * src_rb(A.kind[j], E);
++                            for (int t = 0; t < rc; ++t) {
++                                double ref = 0.0, abs = 0.0;
++                                for (int k = 0; k < E; ++k) {
++                                    const double v = (double)x[(size_t)t * E + k] * src_w(row, A.kind[j], E, k);
++                                    ref += v;
++                                    abs += std::fabs(v);
++                                }
++                                float got;
++                                std::memcpy(&got, &B[A.arena[j]][RZ + (size_t)t * A.rows[j] + r], 4);
++                                ++ref_rows;
++                                if (!std::isfinite(got) || std::fabs((double)got - ref) > 1e-4 * abs + 1e-30) {
++                                    if (!ref_bad++)
++                                        std::printf("FP64 SANITY: width %d application %d %s row %d token %d: %.9g vs fp64 %.9g (abs sum %.3g)\n", rc, il,
++                                                    MAT_NAME[A.mat[j]], r, t, (double)got, ref, abs);
++                                }
++                            }
++                        }
++                    }
++                }
++                // the padded rows poisoned: the incumbent (hardware row independence) and every arm == the stores above
++                poison_pad(c, rc, 0x9E3779B9u * (uint32_t)(rc * 64 + il + 1));
++                for (int arm = 0; arm < NBUILT; ++arm) {
++                    const uint32_t pf = arm == 0 ? PF1 : PF0;
++                    const Cmp r = compare(A, rc, B, PF0, run_once(c, rc, arm, A, rc, pf), pf);
++                    ++launches;
++                    pad_words += r.inside;
++                    pad_mism += r.diff + r.outside;
++                    if (arm == 0) hw_pad_mism += r.diff;
++                    report(r, "padding poisoned", rc, il, arm, rc);
++                }
++            }
++            // the witnesses (one input; every kernel, all tokens)
++            produce(c, LW, rc).wait_and_throw();
++            const Outs B = run_once(c, rc, 0, LW, rc, PF0);
++            std::vector<Outs> all = {B};
++            for (int arm = 1; arm < NBUILT; ++arm) {
++                all.push_back(run_once(c, rc, arm, LW, rc, PF1));
++                const Cmp r = compare(LW, rc, B, PF0, all.back(), PF1);
++                words += r.inside;
++                mism += r.diff + r.outside;
++                report(r, "witnesses", rc, -1, arm, rc);
++            }
++            launches += NBUILT;
++            for (int t = 0; t < rc; ++t) {
++                const uint32_t q8f = B[0][RZ + (size_t)t * 16], q8z = B[0][RZ + (size_t)t * 16 + 1], q8s = B[0][RZ + (size_t)t * 16 + 2];
++                const uint32_t q6f = B[7][RZ + (size_t)t * 16], q6z = B[7][RZ + (size_t)t * 16 + 1];
++                const uint32_t bfs = B[6][RZ + (size_t)t * 8], bfz = B[6][RZ + (size_t)t * 8 + 1];
++                const bool ok8 = q8f == fbits(-std::ldexp(1.0f, t - 10)), ok6 = q6f == fbits(-std::ldexp(1.0f, t - 13));
++                const bool okz = q8z == 0u && q6z == 0u && bfz == 0u, oks = q8s == 1u << (t + 5), okb = bfs == 1u << (t + 17);
++                if (!(ok8 && ok6 && okz && oks && okb)) {
++                    ++witness_warn;
++                    std::printf("WARNING witness width %d token %d (all kernels alike): Q8E fma 0x%08x%s, Q6E fma 0x%08x%s, zeros 0x%08x 0x%08x 0x%08x%s, "
++                                "subnormals Q8E 0x%08x%s BFE 0x%08x%s\n",
++                                rc, t, q8f, ok8 ? "" : " (want -2^(t-10))", q6f, ok6 ? "" : " (want -2^(t-13))", q8z, q6z, bfz, okz ? "" : " (want +0)", q8s,
++                                oks ? "" : " (want 2^(t-144))", bfs, okb ? "" : " (want 2^(t-132))");
++                }
++            }
++        }
++        {
++            std::vector<uint16_t> gd(PG + 3 * SLOT + PG);
++            d.get(gd.data(), c.pe, gd.size());
++            size_t bad = 0;
++            for (size_t i = 0; i < PG; ++i) bad += (gd[i] != PH) + (gd[PG + 3 * SLOT + i] != PH);
++            if (bad) { std::printf("MISMATCH: %zu PE guard halfwords written\n", bad); mism += bad; }
++        }
++        std::printf("exactness: %zu launches in %.1f s; %zu stored words compared (all arms vs the incumbent), %zu differ or stray; padding poisoned: "
++                    "%zu words, %zu differ (the incumbent itself: %zu); fp64 sanity %zu / %zu rows; witnesses %s; digest 0x%016llx (incumbent, unpoisoned)\n",
++                    launches, now_s() - t1, words, mism, pad_words, pad_mism, hw_pad_mism, ref_rows - ref_bad, ref_rows,
++                    witness_warn ? "WARNING (see above)" : "IEEE", (unsigned long long)digest);
++        if (hw_pad_mism) std::printf("HARDWARE: the incumbent's live rows changed with its padded rows poisoned: DPAS rows are not independent here\n");
++        if (mism || pad_mism || ref_bad) {
++            std::printf("EXACT FAIL\n");
++            return 1;
++        }
++        std::printf("EXACT: %s == incumbent on every width, %s, every stored word and every untouched word\n",
++                    NBUILT == 4 ? "clone, ld0, ld1" : "clone, ld0", all_apps ? "all 48 applications" : "the applications of BENCH_EXACT_APPS");
++        if (rounds == 0 && !prof) {
++            std::printf("bench_esimd_live summary: DIAGNOSTIC ONLY (BENCH_ROUNDS=0: exactness only)\n");
++            return 4;
++        }
++
++        // ---- 2. timing ----
++        const size_t FN = (size_t)4 << 20;
++        std::array<uint32_t *, 4> fb{};
++        for (auto &b : fb) { b = d.alloc<uint32_t>(FN); d.q.memset(b, 1, FN * 4).wait_and_throw(); }
++        const size_t nsg = FN / 16 / 16;
++        uint32_t *fo = d.alloc<uint32_t>(nsg);
++        auto follower = [&](uint32_t *buf) {
++            return d.q.parallel_for(sycl::nd_range<1>(sycl::range<1>(FN / 16), sycl::range<1>(256)),
++                                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++                auto sg = it.get_sub_group();
++                const size_t base = (it.get_group(0) * 256 + sg.get_group_id()[0] * 16) * 16;
++                uint32_t acc = 0;
++                for (int k = 0; k < 16; ++k) acc += buf[base + k * 16 + sg.get_local_id()[0]];
++                acc = sycl::reduce_over_group(sg, acc, sycl::plus<uint32_t>());
++                if (sg.leader()) fo[it.get_group(0) * 16 + sg.get_group_linear_id()] = acc;
++            });
++        };
++        d.q.memset(fo, 0, nsg * 4).wait_and_throw();
++        follower(fb[0]).wait_and_throw();
++        {
++            std::vector<uint32_t> cs(nsg);
++            d.get(cs.data(), fo, nsg);
++            if (std::any_of(cs.begin(), cs.end(), [](uint32_t v) { return v != 0x01010101u * 256u; })) fail("16 MiB follower checksum");
++        }
++        int fsub = 0;
++        using clk = std::chrono::steady_clock;
++        // one pass of the 48 applications: producer, the attention inputs (arm; -1: none), follower
++        auto pass = [&](int rc, int arm) {
++            d.q.wait_and_throw();
++            const auto t0 = clk::now();
++            for (int il = 0; il < NAPP; ++il) {
++                produce(c, L[il], rc);
++                if (arm >= 0) launch(d.q, rc, arm, L[il].jb, rc);
++                follower(fb[(size_t)(fsub++) % fb.size()]);
++            }
++            d.q.wait_and_throw();
++            return std::chrono::duration<double, std::micro>(clk::now() - t0).count();
++        };
++        if (prof) { // per-kernel event times (diagnostic, profiled queue)
++            for (int rc : widths)
++                for (int arm = 0; arm < NBUILT; ++arm) {
++                    double tk = 0, tp = 0;
++                    const int reps = 4;
++                    for (int r = 0; r < reps + 1; ++r)
++                        for (int il = 0; il < NAPP; ++il) {
++                            auto e0 = produce(c, L[il], rc);
++                            auto e1 = launch(d.q, rc, arm, L[il].jb, rc);
++                            follower(fb[(size_t)(fsub++) % fb.size()]).wait_and_throw();
++                            if (r == 0) continue;
++                            tk += (double)(e1.get_profiling_info<ep::command_end>() - e1.get_profiling_info<ep::command_start>()) * 1e-3;
++                            tp += (double)(e0.get_profiling_info<ep::command_end>() - e0.get_profiling_info<ep::command_start>()) * 1e-3;
++                        }
++                    std::printf("PROF width %d %-5s attention inputs %.2f us/app (last producer launch %.2f us/app; events)\n", rc, ARMS[arm].name,
++                                tk / (reps * NAPP), tp / (reps * NAPP));
++                }
++            std::printf("bench_esimd_live summary: DIAGNOSTIC ONLY (PROFILED) — non-qualifying\n");
++            return 4;
++        }
++        for (int i = 0; i < 3; ++i) // warm every kernel before any timed pass
++            for (int rc : widths)
++                for (int arm = 0; arm < NBUILT; ++arm) pass(rc, arm);
++        struct Res { double base = 0, cand = 0, mean = 0, med = 0, lo = 0, hi = 0, fol = 0; int faster = 0, pairs = 0; bool pass = false, timed = false; };
++        Res res[8][NARM];
++        int npass = 0, ncand = 0;
++        for (int rc : widths) {
++            std::printf("width %d (pe_mp %d: DPAS rows %d of %d):\n", rc, xdl::rc_mp(rc), rc, xdl::rc_mp(rc));
++            for (int ai : timed_arms) {
++                std::vector<double> dl, tb, tc, tf;
++                constexpr int WARM = 1;
++                for (int r = 0; r < WARM + rounds; ++r) {
++                    const bool abba = (r & 1) == 0; // ABBA, BAAB, ...
++                    double t[4];
++                    for (int s = 0; s < 4; ++s) {
++                        const bool base = abba ? (s == 0 || s == 3) : (s == 1 || s == 2);
++                        t[s] = pass(rc, base ? 0 : ai);
++                    }
++                    const double f = pass(rc, -1);
++                    if (r < WARM) continue;
++                    const double b0 = abba ? t[0] : t[1], c0 = abba ? t[1] : t[0], c1 = abba ? t[2] : t[3], b1 = abba ? t[3] : t[2];
++                    dl.push_back(b0 - c0);
++                    dl.push_back(b1 - c1);
++                    tb.push_back(b0); tb.push_back(b1);
++                    tc.push_back(c0); tc.push_back(c1);
++                    tf.push_back(f);
++                }
++                Res &R = res[rc][ai];
++                R.timed = true;
++                R.base = mean(tb); R.cand = mean(tc); R.mean = mean(dl); R.med = median(dl); R.fol = mean(tf);
++                R.lo = *std::min_element(dl.begin(), dl.end());
++                R.hi = *std::max_element(dl.begin(), dl.end());
++                R.pairs = (int)dl.size();
++                R.faster = (int)std::count_if(dl.begin(), dl.end(), [](double x) { return x > 0.0; });
++                std::printf("  [%d] %-5s base %8.1f us/pass (%6.2f us/app, kernel %6.2f) cand %8.1f (%6.2f, kernel %6.2f); gain mean %+7.3f us/app = "
++                            "%+6.3f ms/48 apps, median %+7.3f us/app, range [%+.3f, %+.3f], faster %d/%d\n",
++                            rc, ARMS[ai].name, R.base, R.base / NAPP, (R.base - R.fol) / NAPP, R.cand, R.cand / NAPP, (R.cand - R.fol) / NAPP,
++                            R.mean / NAPP, R.mean * 1e-3, R.med / NAPP, R.lo / NAPP, R.hi / NAPP, R.faster, R.pairs);
++                const bool qualifying = all_apps;
++                R.pass = qualifying && R.mean >= gate_us * NAPP && 4 * R.faster >= 3 * R.pairs;
++                if (ARMS[ai].cand) {
++                    ++ncand;
++                    npass += R.pass;
++                    std::printf("  %s width %d %s: %+.3f us/app (%+.3f ms per 48 apps), faster %d/%d (gate %.2f us/app, 75%% of pairs)\n",
++                                qualifying ? (R.pass ? "TIER1 PASS" : "TIER1 KILL") : "DIAGNOSTIC (non-qualifying: BENCH_EXACT_APPS)", rc,
++                                ARMS[ai].name, R.mean / NAPP, R.mean * 1e-3, R.faster, R.pairs, gate_us);
++                } else {
++                    std::printf("  A/A width %d %s: %+.3f us/app (the noise floor of this card and run, and the EjTail code's cost), faster %d/%d\n", rc,
++                                ARMS[ai].name, R.mean / NAPP, R.faster, R.pairs);
++                }
++            }
++        }
++        // projection: the DSpark collections' padded steps (48 attention-input launches each) at the measured gains
++        auto project = [&](const int *hist, const char *name) {
++            int steps = 0;
++            for (int n = 0; n < 8; ++n) steps += hist[n];
++            for (int ai = 2; ai < NBUILT; ++ai) {
++                double us = 0, us_pass = 0;
++                bool any = false;
++                for (int rc : widths) {
++                    if (!res[rc][ai].timed) continue;
++                    any = true;
++                    const double g = res[rc][ai].mean * hist[rc - 1]; // us per pass = per padded step of this width
++                    us += g;
++                    if (res[rc][ai].pass) us_pass += g;
++                }
++                if (any)
++                    std::printf("projection %s (%d steps): %s at every timed width %+.3f ms per collection (%+.2f us per step); at its PASS widths only "
++                                "%+.3f ms (%+.2f us per step)\n",
++                                name, steps, ARMS[ai].name, us * 1e-3, us / steps, us_pass * 1e-3, us_pass / steps);
++            }
++        };
++        project(HIST_SHORT, "code256");
++        project(HIST_3K, "3K/128");
++        if (!all_apps) {
++            std::printf("bench_esimd_live summary: DIAGNOSTIC ONLY (BENCH_EXACT_APPS: not every application checked) — non-qualifying\n");
++            return 4;
++        }
++        std::printf("bench_esimd_live summary: %d / %d timed (width, candidate) pairs TIER1 PASS\n", npass, ncand);
++        return npass ? 0 : 3;
++    } catch (const std::exception &e) {
++        std::fprintf(stderr, "bench_esimd_live: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/benches/isa_esimd_live.cpp b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_esimd_live.cpp
+new file mode 100644
+index 0000000..153b3f4
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/benches/isa_esimd_live.cpp
+@@ -0,0 +1,262 @@
++// isa_esimd_live: R14-A3's machine-code probe. Compiles only the attention-input kernels of a padded step (3, 5, 6, 7
++// tokens) for IGC_ShaderDumpEnable: the incumbents XDGroupEJ<4> / <8> (xd::dgroupej<MP>, what Engine::run_ej runs;
++// they carry EjTail code the attention inputs never take), the candidates XDGroupEJLive<RC, LD> for RC 3 / 5 / 6 / 7
++// and LD 0 / 1 (xd::dgroupej_live; -DXDL_NO_LD1 drops LD 1 should IGC refuse it), and the clones XDGroupEJLive<4, 0> /
++// <8, 0> (the candidates' own code at the incumbent's repeat count, no tail: the fair instruction-count baseline).
++// Nothing runs on a card: the launches are reached only with --refuse <card>, on an empty job list, and both launchers
++// refuse it (xd::dgroupej: "shapes", xd::dgroupej_live: live_ok) before any submission.
++//   isa_esimd_live --mode              the build mode (fma / INK_NO_FMA), nothing opened
++//   isa_esimd_live --refuse <card>     the launches (all refused)
++//   isa_esimd_live --list              the kernels and the mangled-name fragments --scan looks for
++//   isa_esimd_live --scan <dump dir>   reads every .asm under the dump (IGC_DumpToCustomDir) and checks, per candidate
++//       (RC, LD) found: no spill / private memory line with a non-zero number (no such line: 0); DPAS rows = RC x the
++//       incumbent's dpas count (the incumbent and the clone of MP = pe_mp(RC): every dpas 8 x MP; the candidate's 8 x RC,
++//       a split into smaller repeat counts is printed); fewer instructions (//.instCount) than the clone. Printed per kernel: numGRF, instCount, spill / private lines, dpas
++//       count and repeat counts, send count (global / local memory by the message's .ugm / .slm suffix), mov count.
++//       Exit 0: ISA PASS (every kernel found, every check met); 1: a check failed; 4: a kernel or a field not found
++//       (diagnostic: the dump's format is not the one assumed; read the printed lines); 2: usage.
++// Build / dump (the Coordinator; ~10 min, a few GB of dump):
++//   D=/tmp/orch-r14/r14a3/isa; rm -rf $D; IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=$D scripts/build.sh isa_esimd_live <out>
++//   <out> --scan $D;   INK_CFLAGS=-DINK_NO_FMA: the same with a second directory (the kernels have no INK_NO_FMA code)
++#ifndef ISA_SCAN_ONLY // (the host build of the scanner alone: g++ -std=c++20 -DISA_SCAN_ONLY, for its own test)
++#include "../../src/device.hpp"
++#include "../../src/xmx_esimd.hpp"
++#include "../../src/xmx_esimd_live.hpp"
++#endif
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace {
++// the probed kernels: role 0 incumbent XDGroupEJ<MP>, 1 candidate XDGroupEJLive<RC, LD>, 2 clone XDGroupEJLive<MP, 0>
++struct Probe { int role, rc, ld; std::string frag; };
++std::vector<Probe> probes() {
++    std::vector<Probe> v;
++    for (int mp : {4, 8}) v.push_back({0, mp, 0, "9XDGroupEJILi" + std::to_string(mp) + "ELi128ELb0ELb0EE"});
++    for (int rc : {3, 5, 6, 7})
++        for (int ld : {0, 1}) {
++#ifdef XDL_NO_LD1
++            if (ld) continue;
++#endif
++            v.push_back({1, rc, ld, "13XDGroupEJLiveILi" + std::to_string(rc) + "ELi" + std::to_string(ld) + "E"});
++        }
++    for (int mp : {4, 8}) v.push_back({2, mp, 0, "13XDGroupEJLiveILi" + std::to_string(mp) + "ELi0E"});
++    return v;
++}
++const char *role_name[3] = {"incumbent", "candidate", "clone"};
++int pmp(int rc) { return rc <= 4 ? 4 : 8; }
++std::string probe_name(const Probe &p) {
++    char b[96];
++    if (p.role == 0) std::snprintf(b, sizeof b, "XDGroupEJ<%d> (dgroupej<%d>)", p.rc, p.rc);
++    else std::snprintf(b, sizeof b, "XDGroupEJLive<%d, %d>%s", p.rc, p.ld, p.role == 2 ? " (clone)" : "");
++    return b;
++}
++struct Asm {
++    std::string file, kernel;
++    long inst = -1, grf = -1, dpas = 0, dpas_rows = 0, sends = 0, sends_ugm = 0, sends_slm = 0, movs = 0;
++    std::map<int, long> rcount; // dpas repeat count -> instructions
++    std::vector<std::string> spill_lines, priv_lines;
++    bool spill_nz = false, priv_nz = false;
++};
++// a number in s (digits not inside a name or a register like r12 / a dotted field like 0.5) other than 0
++bool has_nonzero_number(const std::string &s) {
++    for (size_t i = 0; i < s.size(); ++i) {
++        if (!std::isdigit((unsigned char)s[i])) continue;
++        const bool word = i > 0 && (std::isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_' || s[i - 1] == '.');
++        size_t k = i;
++        bool nz = false;
++        while (k < s.size() && std::isdigit((unsigned char)s[k])) nz |= s[k++] != '0';
++        if (!word && nz) return true;
++        i = k;
++    }
++    return false;
++}
++std::string lower(std::string s) {
++    for (auto &c : s) c = (char)std::tolower((unsigned char)c);
++    return s;
++}
++long number_after(const std::string &s, size_t from) { // the first digits at or after from; -1 if none
++    while (from < s.size() && !std::isdigit((unsigned char)s[from])) ++from;
++    if (from >= s.size()) return -1;
++    long v = 0;
++    while (from < s.size() && std::isdigit((unsigned char)s[from])) v = v * 10 + (s[from++] - '0');
++    return v;
++}
++// an instruction line's opcode: the first token that is not a predicate "(W)", "(W&f0.0)", "(~f1.0)"
++std::string opcode(const std::string &code) {
++    std::istringstream is(code);
++    std::string t;
++    while (is >> t)
++        if (t[0] != '(') return t;
++    return {};
++}
++Asm parse(const std::filesystem::path &f) {
++    Asm a;
++    a.file = f.string();
++    std::ifstream in(f);
++    std::string ln;
++    while (std::getline(in, ln)) {
++        const size_t p = ln.find_first_not_of(" \t");
++        if (p == std::string::npos) continue;
++        if (ln.compare(p, 2, "//") == 0) {
++            if (a.kernel.empty() && ln.compare(p, 9, "//.kernel") == 0) {
++                std::istringstream is(ln.substr(p + 9));
++                is >> a.kernel;
++            }
++            if (a.inst < 0 && ln.compare(p, 12, "//.instCount") == 0) a.inst = number_after(ln, p + 12);
++            if (const size_t g = ln.find("numGRF"); a.grf < 0 && g != std::string::npos) a.grf = number_after(ln, g + 6);
++            const std::string lo = lower(ln);
++            if (lo.find("options") != std::string::npos) continue; // compiler flags (e.g. an abort-on-spill threshold)
++            if (lo.find("spill") != std::string::npos) {
++                a.spill_lines.push_back(ln.substr(p));
++                a.spill_nz |= has_nonzero_number(ln);
++            }
++            if (lo.find("private") != std::string::npos && (lo.find("size") != std::string::npos || lo.find("memory") != std::string::npos)) {
++                a.priv_lines.push_back(ln.substr(p));
++                a.priv_nz |= has_nonzero_number(ln);
++            }
++            continue;
++        }
++        const std::string op = opcode(ln.substr(0, ln.find("//"))); // the trailing comment (the message) apart
++        const size_t dot = op.find('.');
++        const std::string base = op.substr(0, dot), suf = dot == std::string::npos ? std::string() : op.substr(dot + 1);
++        if (base == "dpas" || base == "dpasw") { // dpas.<systolic depth>x<repeat count>
++            const size_t x = suf.find('x');
++            const long rc = x == std::string::npos ? -1 : number_after(suf, x + 1);
++            ++a.dpas;
++            a.dpas_rows += rc > 0 ? rc : 0;
++            ++a.rcount[(int)rc];
++        } else if (base == "send" || base == "sendc" || base == "sendg" || base == "sendgc" || base == "sends" || base == "sendsc") {
++            ++a.sends;
++            a.sends_ugm += suf == "ugm" || suf == "ugml";
++            a.sends_slm += suf == "slm";
++        } else if (base == "mov") {
++            ++a.movs;
++        }
++    }
++    return a;
++}
++int scan(const std::string &dir) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    if (!fs::is_directory(dir, ec)) { std::fprintf(stderr, "isa_esimd_live --scan: %s is not a directory\n", dir.c_str()); return 2; }
++    const auto P = probes();
++    std::vector<std::vector<Asm>> found(P.size());
++    long nasm = 0;
++    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++        if (!it->is_regular_file() || it->path().extension() != ".asm") continue;
++        ++nasm;
++        // cheap filter: only files naming a probed kernel are parsed
++        std::ifstream in(it->path());
++        std::string head, ln;
++        for (int i = 0; i < 400 && std::getline(in, ln); ++i) head += ln + "\n";
++        const bool maybe = head.find("XDGroupEJ") != std::string::npos || it->path().filename().string().find("XDGroupEJ") != std::string::npos;
++        if (!maybe) continue;
++        Asm a = parse(it->path());
++        if (a.kernel.empty()) continue;
++        for (size_t i = 0; i < P.size(); ++i)
++            if (a.kernel.find(P[i].frag) != std::string::npos) found[i].push_back(a);
++    }
++    std::printf("isa_esimd_live --scan %s: %ld .asm files\n", dir.c_str(), nasm);
++    bool missing = false, bad = false;
++    std::map<std::pair<int, int>, const Asm *> ref; // (role, mp) -> the incumbent's / clone's first dump
++    for (size_t i = 0; i < P.size(); ++i) {
++        if (found[i].empty()) {
++            std::printf("  %-34s NOT FOUND (fragment %s)\n", probe_name(P[i]).c_str(), P[i].frag.c_str());
++            missing = true;
++            continue;
++        }
++        for (const Asm &a : found[i]) {
++            std::string rcs;
++            for (auto &[rc, n] : a.rcount) rcs += (rcs.empty() ? "" : " ") + std::to_string(n) + "x" + std::to_string(rc);
++            std::printf("  %-34s %s: numGRF %ld, instCount %ld, dpas %ld (%s; %ld rows), sends %ld (ugm %ld, slm %ld), movs %ld, spill %s, private %s\n",
++                        probe_name(P[i]).c_str(), std::filesystem::path(a.file).filename().string().c_str(), a.grf, a.inst, a.dpas,
++                        rcs.empty() ? "none" : rcs.c_str(), a.dpas_rows, a.sends, a.sends_ugm, a.sends_slm, a.movs,
++                        a.spill_lines.empty() ? "0 (no spill line)" : a.spill_nz ? "NON-ZERO" : "0",
++                        a.priv_lines.empty() ? "0 (no line)" : a.priv_nz ? "NON-ZERO" : "0");
++            for (auto &l : a.spill_lines) std::printf("      %s\n", l.c_str());
++            for (auto &l : a.priv_lines) std::printf("      %s\n", l.c_str());
++            if (a.inst < 0 || a.grf < 0) missing = true;
++            if (a.spill_nz || a.priv_nz) bad = true;
++        }
++        if (P[i].role != 1) ref.emplace(std::make_pair(P[i].role, P[i].rc), &found[i][0]);
++    }
++    std::printf("  checks per candidate (vs the incumbent and the clone of MP = pe_mp(RC)):\n");
++    for (size_t i = 0; i < P.size(); ++i) {
++        if (P[i].role != 1 || found[i].empty()) continue;
++        const int mp = pmp(P[i].rc);
++        const auto ii = ref.find({0, mp}), ic = ref.find({2, mp});
++        for (const Asm &a : found[i]) {
++            // the incumbent and the clone: every dpas 8 x MP; the candidate: RC rows per incumbent dpas (8 x RC each, or
++            // split into smaller repeat counts: reported), fewer instructions than the clone, nothing spilled
++            const auto only = [](const Asm &x, int rc) { return x.dpas > 0 && x.rcount.size() == 1 && x.rcount.begin()->first == rc; };
++            const bool inc_rc = ii != ref.end() && only(*ii->second, mp), cl_rc = ic != ref.end() && only(*ic->second, mp);
++            const bool exact_rc = only(a, P[i].rc);
++            const bool rows_ok = ii != ref.end() && ic != ref.end() && a.dpas > 0 && a.dpas_rows == (long)P[i].rc * ii->second->dpas &&
++                                 ii->second->dpas == ic->second->dpas && a.rcount.rbegin()->first <= P[i].rc;
++            const bool inst_ok = ic != ref.end() && a.inst >= 0 && ic->second->inst >= 0 && a.inst < ic->second->inst;
++            const bool sp_ok = !a.spill_nz && !a.priv_nz;
++            if (!(rows_ok && inc_rc && cl_rc && inst_ok && sp_ok)) bad = true;
++            std::printf("  %-34s dpas %s; incumbent / clone all 8x%d %s; DPAS rows %ld = %d x %ld incumbent dpas %s (incumbent rows %ld); "
++                        "instCount %ld vs clone %ld / incumbent %ld %s; spills %s\n",
++                        probe_name(P[i]).c_str(), exact_rc ? ("all 8x" + std::to_string(P[i].rc)).c_str() : "SPLIT (see repeat counts above)", mp,
++                        inc_rc && cl_rc ? "ok" : "WRONG", a.dpas_rows, P[i].rc, ii != ref.end() ? ii->second->dpas : -1L, rows_ok ? "ok" : "WRONG",
++                        ii != ref.end() ? ii->second->dpas_rows : -1L, a.inst, ic != ref.end() ? ic->second->inst : -1L,
++                        ii != ref.end() ? ii->second->inst : -1L, inst_ok ? "lower ok" : "NOT LOWER", sp_ok ? "0 ok" : "FAIL");
++        }
++    }
++    if (bad) { std::printf("ISA FAIL\n"); return 1; }
++    if (missing) { std::printf("ISA DIAGNOSTIC: a kernel or a field (//.kernel, //.instCount, numGRF) not found\n"); return 4; }
++    std::printf("ISA PASS\n");
++    return 0;
++}
++} // namespace
++
++int main(int argc, char **argv) {
++#ifdef INK_NO_FMA
++    const char *mode = "INK_NO_FMA";
++#else
++    const char *mode = "fma";
++#endif
++    if (argc == 2 && std::strcmp(argv[1], "--mode") == 0) { std::printf("isa_esimd_live build: %s\n", mode); return 0; }
++    if (argc == 2 && std::strcmp(argv[1], "--list") == 0) {
++        for (const auto &p : probes()) std::printf("%-9s %-34s %s\n", role_name[p.role], probe_name(p).c_str(), p.frag.c_str());
++        return 0;
++    }
++    if (argc == 3 && std::strcmp(argv[1], "--scan") == 0) return scan(argv[2]);
++#ifndef ISA_SCAN_ONLY
++    if (argc == 3 && std::strcmp(argv[1], "--refuse") == 0) {
++        using namespace ink;
++        Device dev(std::atoi(argv[2]));
++        xd::EJobs jb; // nj == 0: every launch below throws in its launcher, after the kernels are instantiated
++        int refused = 0;
++        auto refuse = [&](auto &&f) {
++            try {
++                f();
++            } catch (const std::exception &) {
++                ++refused;
++            }
++        };
++        refuse([&] { xd::dgroupej<4>(dev.q, jb, 2304, 3); });
++        refuse([&] { xd::dgroupej<8>(dev.q, jb, 2304, 5); });
++        refuse([&] { xd::dgroupej_live_n<0>(dev.q, jb, 2304, 3); }); // RC 3, 5, 6, 7 (one switch)
++#ifndef XDL_NO_LD1
++        refuse([&] { xd::dgroupej_live_n<1>(dev.q, jb, 2304, 5); });
++#endif
++        refuse([&] { xd::dgroupej_live<4, 0>(dev.q, jb, 2304, 3); }); // the clones
++        refuse([&] { xd::dgroupej_live<8, 0>(dev.q, jb, 2304, 5); });
++        std::printf("isa_esimd_live: %d launches, all refused before submission\n", refused);
++        return 0;
++    }
++#endif
++    std::fprintf(stderr, "usage: isa_esimd_live --mode | --list | --scan <dump dir> | --refuse <card>   (exit 2: usage)\n");
++    return 2;
++}
+diff --git a/experiments/own-xpu-runtime/inkling2/tools/test_esimd_live.cpp b/experiments/own-xpu-runtime/inkling2/tools/test_esimd_live.cpp
+new file mode 100644
+index 0000000..1258733
+--- /dev/null
++++ b/experiments/own-xpu-runtime/inkling2/tools/test_esimd_live.cpp
+@@ -0,0 +1,1229 @@
++// test_esimd_live: R14-A3 (src/xmx_esimd_live.hpp) on a host model. XDGroupEJLive<RC, LD> through xd::dgroupej_live
++// against the incumbent XDGroupEJ<MP> through xd::dgroupej<MP> (MP = pe_mp(RC)), BOTH compiled from their own source
++// text: the build strips only the SYCL / ESIMD include lines of src/bfsplit.hpp, src/xmx_esimd.hpp and
++// src/xmx_esimd_live.hpp, and this file supplies, on the host, the subset of SYCL / ESIMD they use ("mock" below):
++// simd / simd_view with bounds-checked select and bit_cast_view; block_load / block_store with their alignment
++// properties (16 bytes asked: 16 bytes checked); slm_init's declared size bounding every local-memory access, 16-byte
++// aligned offsets, loads only of bytes some work-item stored; a work-group's work-items on threads meeting at a real
++// barrier (the same barrier count required of every work-item); dpas<8, RC> bf16 with ESIMD's operand-size rules
++// (A RC x 16, B 16 x 16 VNNI, C RC x 16, repeat count 1-8); esx::fma as one rounding; range / nd_range launches. The
++// producers (xd::splite / splite3, bfsplit's split3 / pe_store) and the repacks (repack_q8e / q6e / bfe) are the
++// production code too. The DPAS arithmetic is a model (per row t and column n a sequential fp32 fma chain over the 16
++// inputs from C; rows independent), so equal outputs here prove the plumbing (the same operands per live row, the same
++// chains, folds and stores), not the card's arithmetic: tools/benches/bench_esimd_live.cpp checks that on the card.
++// Build (from experiments/own-xpu-runtime/inkling2):
++//   T=/tmp/orch-r14/r14a3/host; mkdir -p $T; grep -qx 'constexpr int TG = 4352;' src/xmx_dense.hpp &&
++//   for f in bfsplit xmx_esimd xmx_esimd_live; do sed -E '/^#include ("xmx_dense.hpp"|"xmx_esimd.hpp"|<sycl\/)/d' src/$f.hpp > $T/$f.mock.hpp; done &&
++//   g++ -std=c++20 -O2 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all
++//       [-DINK_NO_FMA] -I$T -Isrc tools/test_esimd_live.cpp -o $T/test_esimd_live -pthread && $T/test_esimd_live
++// Checks (exit 1 on any failure):
++//  1. geometry (xdl::LiveGeom<RC, LD>, RC 2-8, LD 0 / 1): pitch MP = pe_mp(RC); the binary chunks; every pa place the
++//     DPAS A operand reads is loaded from splite's (part, group, block, step, token t < RC, input) halfword (pe_index),
++//     LD 1 loads no padded row, every load inside its part, 16-byte aligned and of a message size the incumbent uses (or
++//     32 bytes), A operands on 64-byte registers; local memory slots and chunks inside slm_init's size; live_ok's cases.
++//  2. the producers: splite<MP> / splite3<MP> (production) == pe_index + split3 for 3, 5, 6, 7 rows, padding zero.
++//  3. the plan (xdl::attn_mat): the profile's 101 Q8E / 32 BFE / 18 Q6E attention-input matrices, the floor audit's
++//     1,024,837,632 bytes per pass of 48 applications, <= 8 jobs per launch, 28 three-input applications; the DSpark
++//     traces' live / issued DPAS rows (code256 300 / 348, 3K/128 162 / 193).
++//  4. kernels on mixed jobs (Q8E 48 / 16 rows, BFE 24 rows (a last half block) / 8 rows (one), Q6E 32 / 16 rows, three
++//     input slots), inputs 256 / 768 / 2304 / 3072, stores of mst = RC, RC - 1, 1 rows: candidates LD 0, LD 1 and the
++//     clone (XDGroupEJLive<MP, 0>) == the incumbent, every output word and every red-zone word; the incumbent == an fp64
++//     product within 1e-4 of the absolute sum; DPAS calls equal, rows issued RC (live) vs MP; every PE halfword read the
++//     expected number of times (LD 1 never a padded one).
++//  5. two real applications (47: all three kinds, three inputs; 0: Q8E + sink, one input) at 2,304 inputs.
++//  6. witnesses (IEEE results, both kernels): Q8E and Q6E rows whose result is the fma's rounding error (fma(d, -c,
++//     round(d c)) = -2^(t-10) / -2^(t-13); a multiply then add gives +0: VC contraction would show), signed zeros
++//     (-0 scales, -0 bf16 weights, -0 inputs: +0), fp32 subnormal results from half / bf16 subnormal operands.
++//  7. the padded rows poisoned (random halfwords, NaN and Inf patterns included): every kernel's outputs unchanged; with
++//     a model DPAS whose row t also reads row t + 1, the incumbent's last live row changes (the check has teeth: on the
++//     card this is the row-independence test) while zero padding hides it.
++//  8. mutants (G with one wrong address or order each): every one detected (a DIFF or a mock error).
++//  9. one digest of all incumbent outputs: the same in the FMA and the -DINK_NO_FMA builds (no INK_NO_FMA code here).
++#include <algorithm>
++#include <atomic>
++#include <barrier>
++#include <bit>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <initializer_list>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <type_traits>
++#include <utility>
++#include <vector>
++#include "../src/live_plan.hpp"
++
++#pragma GCC diagnostic ignored "-Wunknown-pragmas" // the headers' #pragma unroll (icpx's)
++
++// ==== mock: the SYCL / ESIMD subset the three headers use ====
++namespace mock {
++struct Error : std::logic_error { using std::logic_error::logic_error; };
++inline void need(bool c, const char *what) { if (!c) throw Error(std::string("mock: ") + what); }
++inline float h2f(std::uint16_t h) { // IEEE half -> float, exact (subnormals, signed zeros, Inf / NaN payloads)
++    const std::uint32_t s = (std::uint32_t)(h >> 15) << 31, e = (h >> 10) & 31u, m = h & 1023u;
++    if (e == 0) { const float v = std::ldexp((float)m, -24); return s ? -v : v; }
++    if (e == 31) return std::bit_cast<float>(s | 0x7f800000u | m << 13);
++    return std::bit_cast<float>(s | (e + 112u) << 23 | m << 13);
++}
++inline std::uint16_t f2bf(float f) { // round to nearest even (bfsplit.hpp bf_rn)
++    const std::uint32_t u = std::bit_cast<std::uint32_t>(f);
++    return (std::uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++struct Stats {
++    std::atomic<long> dpas{0}, dpas_rows{0}, gloads{0}, gload_bytes{0}, gstores{0}, slm_ld{0}, slm_st{0}, items{0};
++    void reset() { dpas = 0; dpas_rows = 0; gloads = 0; gload_bytes = 0; gstores = 0; slm_ld = 0; slm_st = 0; items = 0; }
++};
++inline Stats stats;
++// one watched buffer (the PE parts): reads counted per halfword
++struct Watch { const unsigned char *lo = nullptr, *hi = nullptr; std::vector<std::atomic<std::uint32_t>> *cnt = nullptr; };
++inline Watch watch;
++inline void on_read(const void *p, std::size_t n) {
++    const unsigned char *a = static_cast<const unsigned char *>(p);
++    if (!watch.cnt || a >= watch.hi || a + n <= watch.lo) return;
++    need(a >= watch.lo && a + n <= watch.hi && (a - watch.lo) % 2 == 0 && n % 2 == 0, "a load straddles the watched parts");
++    for (std::size_t i = (std::size_t)(a - watch.lo) / 2, e = i + n / 2; i < e; ++i) (*watch.cnt)[i].fetch_add(1, std::memory_order_relaxed);
++}
++inline std::atomic<int> dpas_mode{0}; // 1: row t also reads row t + 1 of A (a mutant model of the hardware)
++struct Group {
++    std::vector<unsigned char> slm = std::vector<unsigned char>(65536, 0xa5);
++    std::vector<char> written = std::vector<char>(65536, 0);
++    std::barrier<> bar;
++    std::vector<int> nbar, decl;
++    explicit Group(int L) : bar(L), nbar(L, 0), decl(L, -1) {}
++};
++struct Item { Group *g; int lid; };
++inline thread_local Item *cur = nullptr;
++} // namespace mock
++
++namespace sycl {
++template <class To, class From> To bit_cast(const From &f) { return std::bit_cast<To>(f); }
++inline float fabs(float x) { return std::fabs(x); }
++struct half { std::uint16_t u; operator float() const { return mock::h2f(u); } };
++namespace ext::oneapi {
++struct bfloat16 { std::uint16_t u; operator float() const { return std::bit_cast<float>((std::uint32_t)u << 16); } };
++namespace experimental {
++struct properties_tag {};
++template <class... P> struct properties { constexpr properties(P...) {} };
++template <class... P> properties(P...) -> properties<P...>;
++} // namespace experimental
++} // namespace ext::oneapi
++namespace ext::intel::experimental {
++template <int G> struct grf_size_t {};
++template <int G> inline constexpr grf_size_t<G> grf_size{};
++} // namespace ext::intel::experimental
++template <int D> struct range {
++    std::size_t v[D];
++    range(std::size_t a) requires(D == 1) : v{a} {}
++    range(std::size_t a, std::size_t b) requires(D == 2) : v{a, b} {}
++    std::size_t operator[](int i) const { return v[i]; }
++};
++template <int D> struct id { std::size_t v[D]; std::size_t operator[](int i) const { return v[i]; } };
++template <int D> struct item { std::size_t v[D]; std::size_t operator[](int i) const { return v[i]; } };
++template <int D> struct nd_range { range<D> g, l; nd_range(range<D> a, range<D> b) : g(a), l(b) {} };
++template <int D> struct nd_item {
++    std::size_t lid, grp;
++    std::size_t get_local_id(int) const { return lid; }
++    std::size_t get_group(int) const { return grp; }
++};
++struct event { void wait() {} void wait_and_throw() {} };
++struct queue {
++    long launches = 0;
++    template <int D, class F> event parallel_for(range<D> r, F f) {
++        if constexpr (D == 1) {
++            for (std::size_t i = 0; i < r[0]; ++i) {
++                if constexpr (std::is_invocable_v<F &, item<1>>) f(item<1>{{i}});
++                else f(id<1>{{i}});
++            }
++        } else {
++            for (std::size_t i = 0; i < r[0]; ++i)
++                for (std::size_t k = 0; k < r[1]; ++k) {
++                    if constexpr (std::is_invocable_v<F &, item<2>>) f(item<2>{{i, k}});
++                    else f(id<2>{{i, k}});
++                }
++        }
++        return {};
++    }
++    // work-groups in batches, each work-group's L work-items on L threads meeting at one std::barrier
++    template <class F> event parallel_for(nd_range<1> r, F f) {
++        const std::size_t G = r.g[0], L = r.l[0];
++        mock::need(L >= 1 && L <= 64 && G % L == 0 && G > 0, "nd_range: a global size that is a positive multiple of the local size");
++        ++launches;
++        const std::size_t nwg = G / L, hw = std::max(1u, std::thread::hardware_concurrency());
++        const std::size_t batch = std::max<std::size_t>(1, hw / L);
++        std::mutex em;
++        std::exception_ptr err;
++        for (std::size_t w0 = 0; w0 < nwg; w0 += batch) {
++            const std::size_t nb = std::min(batch, nwg - w0);
++            std::vector<std::unique_ptr<mock::Group>> gs;
++            for (std::size_t b = 0; b < nb; ++b) gs.push_back(std::make_unique<mock::Group>((int)L));
++            std::vector<std::thread> th;
++            for (std::size_t b = 0; b < nb; ++b)
++                for (std::size_t l = 0; l < L; ++l)
++                    th.emplace_back([&, b, l] {
++                        mock::Item it{gs[b].get(), (int)l};
++                        mock::cur = &it;
++                        try {
++                            f(nd_item<1>{l, w0 + b});
++                        } catch (...) {
++                            std::lock_guard<std::mutex> lk(em);
++                            if (!err) err = std::current_exception();
++                        }
++                        mock::cur = nullptr;
++                        mock::stats.items.fetch_add(1);
++                        gs[b]->bar.arrive_and_drop();
++                    });
++            for (auto &t : th) t.join();
++            if (!err)
++                for (auto &g : gs)
++                    for (std::size_t l = 1; l < L; ++l)
++                        if (g->nbar[l] != g->nbar[0] || g->decl[l] != g->decl[0]) {
++                            err = std::make_exception_ptr(mock::Error("mock: work-items of a work-group differ in barriers or slm_init"));
++                            break;
++                        }
++        }
++        if (err) std::rethrow_exception(err);
++        return {};
++    }
++};
++} // namespace sycl
++
++namespace sycl::ext::intel::esimd {
++enum class cache_hint { none, uncached, cached, write_back, write_through, streaming, read_invalidate };
++template <cache_hint H> struct cache_hint_L1_t {};
++template <cache_hint H> struct cache_hint_L2_t {};
++template <cache_hint H> inline constexpr cache_hint_L1_t<H> cache_hint_L1{};
++template <cache_hint H> inline constexpr cache_hint_L2_t<H> cache_hint_L2{};
++template <int A> struct alignment_t {};
++template <int A> inline constexpr alignment_t<A> alignment{};
++template <class P> struct align_of { static constexpr int value = 0; };
++template <int A> struct align_of<alignment_t<A>> { static constexpr int value = A; };
++template <class... P> struct properties {
++    constexpr properties(P...) {}
++    static constexpr int align = std::max({0, align_of<P>::value...});
++};
++template <class... P> properties(P...) -> properties<P...>;
++template <class X> struct is_props : std::false_type {};
++template <class... P> struct is_props<properties<P...>> : std::true_type {};
++
++template <class T, int N> class simd;
++template <class T, int W> class simd_view;
++template <class X> struct is_simdish : std::false_type {};
++template <class T, int N> struct is_simdish<simd<T, N>> : std::true_type {};
++template <class T, int N> struct is_simdish<simd_view<T, N>> : std::true_type {};
++} // namespace sycl::ext::intel::esimd
++
++namespace mock {
++template <class To, class From> To conv(From x) { // ESIMD's element conversions as used
++    namespace so = sycl::ext::oneapi;
++    if constexpr (std::is_same_v<To, From>) return x;
++    else if constexpr (std::is_same_v<To, so::bfloat16>) {
++        static_assert(std::is_same_v<From, float>, "mock: bf16 from float only");
++        return so::bfloat16{f2bf(x)};
++    } else if constexpr (std::is_same_v<From, sycl::half> || std::is_same_v<From, so::bfloat16>) {
++        static_assert(std::is_same_v<To, float>, "mock: half / bf16 to float only");
++        return (float)x;
++    } else {
++        static_assert(std::is_arithmetic_v<To> && std::is_arithmetic_v<From>, "mock: arithmetic conversion");
++        return static_cast<To>(x);
++    }
++}
++} // namespace mock
++
++namespace sycl::ext::intel::esimd {
++// a register region: N elements of T (bytes, so that bit_cast_view is a view of the same bytes)
++template <class T, int N> class simd {
++    static_assert(N > 0, "simd: N > 0");
++public:
++    using element_type = T;
++    static constexpr int length = N;
++    unsigned char raw[(std::size_t)N * sizeof(T)];
++    simd() { std::memset(raw, 0xcd, sizeof raw); } // registers are not cleared: a poison
++    simd(const simd &) = default;
++    simd &operator=(const simd &) = default;
++    template <class U> requires std::is_arithmetic_v<U> simd(U x) {
++        for (int i = 0; i < N; ++i) set(i, mock::conv<T>(x));
++    }
++    simd(T base, T step) requires std::is_arithmetic_v<T> {
++        for (int i = 0; i < N; ++i) set(i, (T)(base + step * (T)i));
++    }
++    template <class U> requires(!std::is_same_v<U, T>) simd(const simd<U, N> &o) {
++        for (int i = 0; i < N; ++i) set(i, mock::conv<T>(o.get(i)));
++    }
++    template <class U> simd(const simd_view<U, N> &o) {
++        for (int i = 0; i < N; ++i) set(i, mock::conv<T>(o.get(i)));
++    }
++    template <class U> requires std::is_arithmetic_v<U> simd &operator=(U x) { return *this = simd(x); }
++    template <class U> requires(!std::is_same_v<U, T>) simd &operator=(const simd<U, N> &o) { return *this = simd(o); }
++    template <class U> simd &operator=(const simd_view<U, N> &o) { return *this = simd(o); }
++    T get(int i) const {
++        mock::need(i >= 0 && i < N, "simd: element index");
++        T x;
++        std::memcpy(&x, raw + (std::size_t)i * sizeof(T), sizeof(T));
++        return x;
++    }
++    void set(int i, T x) {
++        mock::need(i >= 0 && i < N, "simd: element index");
++        std::memcpy(raw + (std::size_t)i * sizeof(T), &x, sizeof(T));
++    }
++    template <int W, int S> simd_view<T, W> select(int off) { return simd_view<T, W>(raw, N, off, S); }
++    template <int W, int S> simd_view<T, W> select(int off) const { return simd_view<T, W>(const_cast<unsigned char *>(raw), N, off, S); }
++    template <class U> simd_view<U, (int)((std::size_t)N * sizeof(T) / sizeof(U))> bit_cast_view() {
++        static_assert(((std::size_t)N * sizeof(T)) % sizeof(U) == 0, "bit_cast_view: sizes");
++        constexpr int M = (int)((std::size_t)N * sizeof(T) / sizeof(U));
++        return simd_view<U, M>(raw, M, 0, 1);
++    }
++};
++// W elements of T at off, off + stride, ... of a region of cap elements; assignments write the elements
++template <class T, int W> class simd_view {
++    unsigned char *base;
++    int cap, off, str;
++public:
++    using element_type = T;
++    static constexpr int length = W;
++    simd_view(unsigned char *b, int cap_, int o, int s) : base(b), cap(cap_), off(o), str(s) {
++        mock::need(o >= 0 && s >= 1 && o + (W - 1) * s < cap_, "select out of the region");
++    }
++    simd_view(const simd_view &) = default;
++    T get(int i) const {
++        mock::need(i >= 0 && i < W, "view: element index");
++        T x;
++        std::memcpy(&x, base + (std::size_t)(off + i * str) * sizeof(T), sizeof(T));
++        return x;
++    }
++    void set(int i, T x) const {
++        mock::need(i >= 0 && i < W, "view: element index");
++        std::memcpy(base + (std::size_t)(off + i * str) * sizeof(T), &x, sizeof(T));
++    }
++    template <int W2, int S2> simd_view<T, W2> select(int o) const {
++        mock::need(o >= 0 && o + (W2 - 1) * S2 < W, "select of a view out of the view");
++        return simd_view<T, W2>(base, cap, off + o * str, str * S2);
++    }
++    simd_view &operator=(const simd_view &v) { return *this = simd<T, W>(v); }
++    template <class U> simd_view &operator=(const simd<U, W> &v) {
++        for (int i = 0; i < W; ++i) set(i, mock::conv<T>(v.get(i)));
++        return *this;
++    }
++    template <class U> simd_view &operator=(const simd_view<U, W> &v) { return *this = simd<U, W>(v); }
++    template <class U> requires std::is_arithmetic_v<U> simd_view &operator=(U x) { return *this = simd<T, W>(x); }
++};
++template <class X> struct elem { using type = X; static constexpr int n = 0; };
++template <class T, int N> struct elem<simd<T, N>> { using type = T; static constexpr int n = N; };
++template <class T, int N> struct elem<simd_view<T, N>> { using type = T; static constexpr int n = N; };
++template <class X> auto elem_at(const X &x, int i) {
++    if constexpr (is_simdish<X>::value) return x.get(i);
++    else return x;
++}
++#define MOCK_BINOP(OP)                                                                                                 \
++    template <class A, class B> requires(is_simdish<A>::value || is_simdish<B>::value)                                 \
++    auto operator OP(const A &a, const B &b) {                                                                         \
++        constexpr int N = elem<A>::n ? elem<A>::n : elem<B>::n;                                                        \
++        static_assert(!elem<A>::n || !elem<B>::n || elem<A>::n == elem<B>::n, "simd operands of different lengths");  \
++        using R = decltype(std::declval<typename elem<A>::type>() OP std::declval<typename elem<B>::type>());          \
++        simd<R, N> r;                                                                                                  \
++        for (int i = 0; i < N; ++i) r.set(i, elem_at(a, i) OP elem_at(b, i));                                          \
++        return r;                                                                                                      \
++    }
++MOCK_BINOP(+) MOCK_BINOP(-) MOCK_BINOP(*) MOCK_BINOP(&) MOCK_BINOP(|) MOCK_BINOP(^) MOCK_BINOP(<<) MOCK_BINOP(>>)
++#undef MOCK_BINOP
++
++template <class T, int N, class P> requires is_props<P>::value simd<T, N> block_load(const T *p, P) {
++    constexpr int A = P::align ? P::align : 4;
++    mock::need(p != nullptr, "block_load: null");
++    mock::need(reinterpret_cast<std::uintptr_t>(p) % A == 0, "block_load: an address below its alignment property");
++    mock::on_read(p, (std::size_t)N * sizeof(T));
++    mock::stats.gloads.fetch_add(1);
++    mock::stats.gload_bytes.fetch_add((long)((std::size_t)N * sizeof(T)));
++    simd<T, N> r;
++    std::memcpy(r.raw, p, sizeof r.raw);
++    return r;
++}
++template <class T, int N> void block_store(T *p, simd<T, N> v) { // no properties: 16-byte alignment assumed (ESIMD)
++    mock::need(p != nullptr && reinterpret_cast<std::uintptr_t>(p) % 16 == 0, "block_store: not 16-byte aligned");
++    mock::stats.gstores.fetch_add(1);
++    std::memcpy(p, v.raw, sizeof v.raw);
++}
++template <class T, int N, class P> void prefetch(const T *p, P) { mock::need(p != nullptr, "prefetch: null"); }
++template <class T, int N, class O> simd<T, N> gather(const T *p, simd<O, N> off) {
++    simd<T, N> r;
++    for (int i = 0; i < N; ++i) {
++        mock::need(off.get(i) % sizeof(T) == 0, "gather: offset alignment");
++        T x;
++        std::memcpy(&x, reinterpret_cast<const unsigned char *>(p) + off.get(i), sizeof(T));
++        r.set(i, x);
++    }
++    return r;
++}
++template <class T, int N, class O> void scatter(T *p, simd<O, N> off, simd<T, N> v) {
++    for (int i = 0; i < N; ++i) {
++        mock::need(off.get(i) % sizeof(T) == 0, "scatter: offset alignment");
++        const T x = v.get(i);
++        std::memcpy(reinterpret_cast<unsigned char *>(p) + off.get(i), &x, sizeof(T));
++    }
++}
++template <std::uint32_t S> void slm_init() {
++    mock::need(mock::cur && S <= 65536, "slm_init: outside a work-item or above 64 KiB");
++    mock::need(mock::cur->g->decl[mock::cur->lid] < 0, "slm_init twice");
++    mock::cur->g->decl[mock::cur->lid] = (int)S;
++}
++inline void slm_check(std::uint32_t off, std::size_t n) {
++    mock::need(mock::cur != nullptr, "SLM outside a work-item");
++    const int decl = mock::cur->g->decl[mock::cur->lid];
++    mock::need(decl >= 0, "SLM before slm_init");
++    mock::need(off % 16 == 0, "SLM offset not 16-byte aligned");
++    mock::need((std::size_t)off + n <= (std::size_t)decl, "SLM access beyond slm_init's size");
++}
++template <class T, int N> void slm_block_store(std::uint32_t off, simd<T, N> v) {
++    slm_check(off, sizeof v.raw);
++    mock::stats.slm_st.fetch_add(1);
++    std::memcpy(mock::cur->g->slm.data() + off, v.raw, sizeof v.raw);
++    std::memset(mock::cur->g->written.data() + off, 1, sizeof v.raw);
++}
++template <class T, int N> simd<T, N> slm_block_load(std::uint32_t off) {
++    simd<T, N> r;
++    slm_check(off, sizeof r.raw);
++    for (std::size_t i = 0; i < sizeof r.raw; ++i) mock::need(mock::cur->g->written[off + i] != 0, "SLM load of a byte no work-item stored");
++    mock::stats.slm_ld.fetch_add(1);
++    std::memcpy(r.raw, mock::cur->g->slm.data() + off, sizeof r.raw);
++    return r;
++}
++inline void barrier() {
++    mock::need(mock::cur != nullptr, "barrier outside a work-item");
++    ++mock::cur->g->nbar[mock::cur->lid];
++    mock::cur->g->bar.arrive_and_wait();
++}
++} // namespace sycl::ext::intel::esimd
++
++namespace sycl::ext::intel::experimental::esimd {
++template <class T, int N>
++::sycl::ext::intel::esimd::simd<T, N> fma(::sycl::ext::intel::esimd::simd<T, N> a, ::sycl::ext::intel::esimd::simd<T, N> b,
++                                          ::sycl::ext::intel::esimd::simd<T, N> c) {
++    static_assert(std::is_same_v<T, float>, "fma: float");
++    ::sycl::ext::intel::esimd::simd<T, N> r;
++    for (int i = 0; i < N; ++i) r.set(i, std::fma(a.get(i), b.get(i), c.get(i)));
++    return r;
++}
++} // namespace sycl::ext::intel::experimental::esimd
++
++namespace sycl::ext::intel::esimd::xmx {
++// dpas<8, RC> bf16: B 16 x 16 in VNNI (input k, column n at (k / 2) 32 + 2 n + k % 2), A RC x 16, C RC x 16. The model's
++// arithmetic: per row t and column n, acc = C(t, n), then acc = fma(A(t, k), B(k, n), acc) for k = 0..15
++template <int SD, int RCt, class T, class CT, class BT, class AT, int N, int BN, int AN>
++::sycl::ext::intel::esimd::simd<T, N> dpas(::sycl::ext::intel::esimd::simd<CT, N> C, ::sycl::ext::intel::esimd::simd<BT, BN> B,
++                                           ::sycl::ext::intel::esimd::simd<AT, AN> A) {
++    using bf = ::sycl::ext::oneapi::bfloat16;
++    static_assert(SD == 8 && RCt >= 1 && RCt <= 8, "dpas: systolic depth 8, repeat count 1-8");
++    static_assert(std::is_same_v<T, float> && std::is_same_v<CT, float> && std::is_same_v<BT, bf> && std::is_same_v<AT, bf>, "dpas: f = f + bf x bf");
++    static_assert(BN == 256 && AN == RCt * 16 && N == RCt * 16, "dpas<8, RC> bf16: B 16 x 16, A RC x 16, C RC x 16");
++    float b[16][16], a[RCt + 1][16];
++    for (int k = 0; k < 16; ++k)
++        for (int n = 0; n < 16; ++n) b[k][n] = (float)B.get((k / 2) * 32 + 2 * n + k % 2);
++    for (int t = 0; t < RCt; ++t)
++        for (int k = 0; k < 16; ++k) a[t][k] = (float)A.get(t * 16 + k);
++    const int mode = mock::dpas_mode.load();
++    ::sycl::ext::intel::esimd::simd<T, N> r;
++    for (int t = 0; t < RCt; ++t)
++        for (int n = 0; n < 16; ++n) {
++            float acc = C.get(t * 16 + n);
++            for (int k = 0; k < 16; ++k) acc = std::fma(a[t][k], b[k][n], acc);
++            if (mode == 1 && t + 1 < RCt) acc = acc + a[t + 1][n] * 0.5f; // the mutant: a neighbour row leaks in
++            r.set(t * 16 + n, acc);
++        }
++    mock::stats.dpas.fetch_add(1);
++    mock::stats.dpas_rows.fetch_add(RCt);
++    return r;
++}
++} // namespace sycl::ext::intel::esimd::xmx
++
++#define SYCL_ESIMD_KERNEL
++#define SYCL_ESIMD_FUNCTION
++// ==== the production headers (their SYCL / ESIMD includes stripped by the build) ====
++#include "bfsplit.mock.hpp"
++namespace ink::xd { constexpr int TG = 4352; } // xmx_dense.hpp's (the build checks that line)
++#include "xmx_esimd.mock.hpp"
++#include "xmx_esimd_live.mock.hpp"
++
++using namespace ink;
++namespace {
++int fails = 0;
++long long words = 0, configs = 0, detected = 0;
++#define CHECK(c, ...)                                                                                                  \
++    do {                                                                                                               \
++        if (!(c)) {                                                                                                    \
++            ++fails;                                                                                                   \
++            if (fails <= 60) { std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } \
++        }                                                                                                              \
++    } while (0)
++sycl::queue Q;
++uint32_t fb(float f) { return std::bit_cast<uint32_t>(f); }
++float bff(uint16_t b) { return std::bit_cast<float>((uint32_t)b << 16); }
++uint64_t digest = 0xcbf29ce484222325ull;
++void dig(uint32_t w) {
++    for (int i = 0; i < 4; ++i) { digest ^= (w >> (8 * i)) & 0xffu; digest *= 0x100000001b3ull; }
++}
++template <class T> struct ABuf { // 64-byte aligned memory standing for a device allocation
++    T *p = nullptr;
++    size_t n = 0;
++    explicit ABuf(size_t n_ = 0) : n(n_) {
++        if (n) p = static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t(64)));
++    }
++    ABuf(const ABuf &) = delete;
++    ABuf &operator=(const ABuf &) = delete;
++    ABuf(ABuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
++    ABuf &operator=(ABuf &&o) noexcept {
++        std::swap(p, o.p);
++        std::swap(n, o.n);
++        return *this;
++    }
++    ~ABuf() { if (p) ::operator delete(p, std::align_val_t(64)); }
++};
++template <class F> void with_rc(int n, F &&f) {
++    switch (n) {
++    case 3: f.template operator()<3>(); break;
++    case 5: f.template operator()<5>(); break;
++    case 6: f.template operator()<6>(); break;
++    case 7: f.template operator()<7>(); break;
++    default: throw std::runtime_error("with_rc");
++    }
++}
++constexpr int RCS[4] = {3, 5, 6, 7};
++
++// ---- 1. geometry ----
++template <int RC, int LD> void geom() {
++    using G = xdl::LiveGeom<RC, LD>;
++    constexpr int MP = G::MP;
++    CHECK(MP == pe_mp(RC) && xdl::rc_mp(RC) == pe_mp(RC), "RC %d: MP %d, pe_mp %d", RC, MP, pe_mp(RC));
++    CHECK(xdl::rc_padded(RC) == (RC == 3 || RC == 5 || RC == 6 || RC == 7), "RC %d: rc_padded", RC);
++    int sum = 0;
++    for (int i = 0; i < G::NCH; ++i) {
++        const int n = G::ch_n(i);
++        CHECK(n == 1 || n == 2 || n == 4 || n == 8, "RC %d chunk %d: %d rows", RC, i, n);
++        CHECK(G::ch_r0(i) == sum && (i == 0 || n < G::ch_n(i - 1)), "RC %d chunk %d: start / order", RC, i);
++        CHECK(G::ch_r0(i) % 2 == 0, "RC %d chunk %d: an odd first row (registers)", RC, i);
++        sum += n;
++    }
++    CHECK(sum == RC, "RC %d: chunks cover %d rows", RC, sum);
++    for (int cols : {256, 768, 2304, 3072}) {
++        const int ng = cols / 256;
++        const size_t ps = G::part_stride(cols);
++        CHECK(ps == (size_t)cols * MP, "RC %d: part stride", RC);
++        for (int gi = 0; gi < ng; ++gi)
++            for (int j = 0; j < 8; ++j) {
++                std::vector<long> src(G::PAW, -1); // pa place -> halfword in the part
++                for (int i = 0; i < G::NLD; ++i) {
++                    const size_t a = G::group_off(gi) + (size_t)j * G::BLK + G::ld_off(i);
++                    const int n = G::ld_n(i), d = G::ld_dst(i);
++                    CHECK(a % 8 == 0 && (ps * 2) % 16 == 0, "RC %d LD %d: load %d not 16-byte aligned", RC, LD, i);
++                    CHECK(a + n <= ps, "RC %d LD %d: load %d past the part", RC, LD, i);
++                    CHECK(d >= 0 && d + n <= G::PAW && (2 * d) % 64 == 0, "RC %d LD %d: load %d's registers", RC, LD, i);
++                    CHECK(n == 16 || n == 32 || n == 64 || n == 128 || n == 256, "RC %d LD %d: load %d of %d halfwords", RC, LD, i, n);
++                    for (int e = 0; e < n; ++e) {
++                        CHECK(src[d + e] < 0, "RC %d LD %d: a register loaded twice", RC, LD);
++                        src[d + e] = (long)(a + e);
++                    }
++                }
++                for (int s = 0; s < 2; ++s) {
++                    CHECK((2 * G::step_sel(s)) % 64 == 0, "RC %d LD %d: step %d's A operand off a 64-byte register", RC, LD, s);
++                    for (int t = 0; t < RC; ++t)
++                        for (int e = 0; e < 16; ++e) {
++                            const int k = 256 * gi + 32 * j + 16 * s + e;
++                            const long want = (long)pe_index(MP, t, k);
++                            CHECK(src[G::step_sel(s) + 16 * t + e] == want, "RC %d LD %d: A(t %d, k %d) from %ld, splite's %ld", RC, LD, t, k,
++                                  src[G::step_sel(s) + 16 * t + e], want);
++                        }
++                }
++                if (LD == 1)
++                    for (long h : src)
++                        if (h >= 0) CHECK((int)(h % (16 * MP)) / 16 < RC, "RC %d LD 1: a padded row loaded", RC);
++                if (LD == 0) // XDGroupEJ's load: 2 MP x 16 halfwords at gi 8 2 MP 16 + j 2 MP 16
++                    for (int e = 0; e < G::PAW; ++e) CHECK(src[e] == (long)((size_t)gi * 8 * 2 * MP * 16 + (size_t)j * 2 * MP * 16 + e), "RC %d LD 0: incumbent's load", RC);
++            }
++    }
++    for (int q = 0; q < 12; ++q) {
++        CHECK(G::slot(q) % 16 == 0 && G::slot(q) + G::SLOT <= (uint32_t)G::SLM, "RC %d: local memory slot %d", RC, q);
++        for (int i = 0; i < G::NCH; ++i) CHECK((G::slot(q) + 64 * G::ch_r0(i)) % 16 == 0, "RC %d: chunk alignment", RC);
++    }
++    CHECK(G::SLM == 12 * RC * 64 && G::SLM <= 65536, "RC %d: slm size", RC);
++}
++template <int... R> void geom_all(std::integer_sequence<int, R...>) { (geom<R + 2, 0>(), ...); (geom<R + 2, 1>(), ...); }
++
++void live_ok_cases() {
++    alignas(64) static uint8_t w[64];
++    alignas(64) static uint16_t p[64];
++    alignas(64) static float y[64];
++    xd::EJobs jb;
++    xd::ejob_add(jb, w, 32, p, y, 32);
++    xd::ejob_add(jb, w, 24, p, y, 24, xd::EK_BF);
++    CHECK(xd::live_ok(jb, 5, 2304, 5) && xd::live_ok(jb, 3, 256, 1) && xd::live_ok(jb, 7, 3072, 7), "live_ok: good launches refused");
++    CHECK(!xd::live_ok(jb, 5, 0, 5) && !xd::live_ok(jb, 5, 255, 5) && !xd::live_ok(jb, 5, 2304 + 128, 5) && !xd::live_ok(jb, 5, 3328, 5), "live_ok: cols");
++    CHECK(!xd::live_ok(jb, 5, 2304, 0) && !xd::live_ok(jb, 5, 2304, 6) && !xd::live_ok(jb, 1, 2304, 1) && !xd::live_ok(jb, 9, 2304, 1), "live_ok: rows");
++    xd::EJobs e0;
++    CHECK(!xd::live_ok(e0, 5, 2304, 5), "live_ok: no jobs");
++    xd::EJobs b1 = jb;
++    b1.j[1].P = p + 1;
++    CHECK(!xd::live_ok(b1, 5, 2304, 5), "live_ok: misaligned parts");
++    b1 = jb;
++    b1.j[0].y = y + 2;
++    CHECK(!xd::live_ok(b1, 5, 2304, 5), "live_ok: misaligned output");
++    b1 = jb;
++    b1.j[0].lk = (b1.j[0].lk & ~0x3fff) | 34;
++    CHECK(!xd::live_ok(b1, 5, 2304, 5), "live_ok: an output row stride off 16 bytes");
++    b1 = jb;
++    b1.j[1].rb0 = 3;
++    CHECK(!xd::live_ok(b1, 5, 2304, 5), "live_ok: a gap in the row blocks");
++    b1 = jb;
++    b1.nrb = 5;
++    CHECK(!xd::live_ok(b1, 5, 2304, 5), "live_ok: row block count");
++    bool thrown = false;
++    try { xd::dgroupej_live<5>(Q, e0, 2304, 5); } catch (const std::runtime_error &) { thrown = true; }
++    CHECK(thrown, "dgroupej_live: an empty job list launched");
++    thrown = false;
++    try { xd::dgroupej_live_n<0>(Q, jb, 2304, 4); } catch (const std::runtime_error &) { thrown = true; }
++    CHECK(thrown, "dgroupej_live_n: 4 tokens taken");
++}
++
++// ---- weights: planar sources (as the repacks read them), repacked by the production code ----
++struct Mat {
++    int kind = 0, rows = 0, cols = 0;
++    std::vector<uint8_t> src; // Q8: rows x (cols codes | cols / 32 halves); Q6U: rows x (cols codes | cols / 16 floats); BF: rows x cols bf16
++    size_t srb = 0;
++    ABuf<uint8_t> W;
++    double w(int r, int k) const {
++        const uint8_t *row = src.data() + (size_t)r * srb;
++        if (kind == xd::EK_Q8) {
++            uint16_t h;
++            std::memcpy(&h, row + cols + 2 * (k / 32), 2);
++            return (double)mock::h2f(h) * (double)(int8_t)row[k];
++        }
++        if (kind == xd::EK_Q6) {
++            float s;
++            std::memcpy(&s, row + cols + 4 * (k / 16), 4);
++            return (double)s * (double)(int8_t)row[k];
++        }
++        uint16_t b;
++        std::memcpy(&b, row + 2 * (size_t)k, 2);
++        return (double)bff(b);
++    }
++    int8_t &code(int r, int k) { return reinterpret_cast<int8_t &>(src[(size_t)r * srb + k]); }
++    void set_half(int r, int blk, uint16_t h) { std::memcpy(&src[(size_t)r * srb + cols + 2 * blk], &h, 2); }
++    void set_q6s(int r, int st, float s) { std::memcpy(&src[(size_t)r * srb + cols + 4 * st], &s, 4); }
++    void set_bf(int r, int k, uint16_t b) { std::memcpy(&src[(size_t)r * srb + 2 * (size_t)k], &b, 2); }
++};
++uint16_t rand_half(std::mt19937_64 &g) { // scales: mostly normal, some subnormal, zeros of both signs, negatives
++    const uint32_t r = (uint32_t)g();
++    const uint16_t sg = (r & 1) ? 0x8000 : 0;
++    switch ((r >> 1) % 20) {
++    case 0: return (uint16_t)(sg | (1 + (r >> 8) % 1023));    // subnormal
++    case 1: return sg;                                        // +-0
++    case 2: return (uint16_t)(sg | (0x3c00 + (r >> 8) % 0x800)); // 1..4
++    default: return (uint16_t)(sg | (0x1400 + (r >> 8) % 0x1400)); // ~2^-10..2^-5
++    }
++}
++void fill_mat(Mat &m, std::mt19937_64 &g) {
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    for (int r = 0; r < m.rows; ++r) {
++        if (m.kind == xd::EK_BF) {
++            for (int k = 0; k < m.cols; ++k) {
++                const uint32_t u = (uint32_t)g();
++                uint16_t b = mock::f2bf(nd(g) * 0.05f);
++                if (u % 32 == 0) b = (uint16_t)((u >> 8) & 1 ? 0x8000 : 0);              // +-0
++                else if (u % 32 == 1) b = (uint16_t)(((u >> 8) & 0x8000) | (1 + (u >> 9) % 127)); // subnormal
++                m.set_bf(r, k, b);
++            }
++            continue;
++        }
++        for (int k = 0; k < m.cols; ++k) m.code(r, k) = m.kind == xd::EK_Q8 ? (int8_t)(int)(g() % 256 - 128) : (int8_t)(int)(g() % 64 - 32);
++        if (m.kind == xd::EK_Q8)
++            for (int b = 0; b < m.cols / 32; ++b) m.set_half(r, b, rand_half(g));
++        else
++            for (int s = 0; s < m.cols / 16; ++s) {
++                const uint32_t u = (uint32_t)g();
++                float v = mock::h2f(rand_half(g)) * (float)(int)(u % 255 - 127); // d * sc: exact
++                if (u % 40 == 7) v = -0.0f;
++                if (u % 40 == 9) v = std::ldexp(1.0f, -140);
++                m.set_q6s(r, s, v);
++            }
++    }
++}
++Mat make_mat(int kind, int rows, int cols, std::mt19937_64 &g, bool fill = true) {
++    Mat m;
++    m.kind = kind; m.rows = rows; m.cols = cols;
++    m.srb = kind == xd::EK_Q8 ? (size_t)cols * 34 / 32 : kind == xd::EK_Q6 ? (size_t)cols + (size_t)cols / 4 : (size_t)cols * 2;
++    m.src.assign((size_t)rows * m.srb, 0);
++    if (fill) fill_mat(m, g);
++    return m;
++}
++void repack(Mat &m) {
++    const int rp = (m.rows + 15) / 16 * 16;
++    const xdl::AttnMat am{m.kind, m.rows, 0};
++    m.W = ABuf<uint8_t>(xdl::attn_mat_bytes(am, m.cols));
++    if (m.kind == xd::EK_Q8) xd::repack_q8e(Q, m.src.data(), m.srb, m.rows, m.cols, m.W.p);
++    else if (m.kind == xd::EK_Q6) xd::repack_q6e(Q, m.src.data(), m.srb, m.rows, m.cols, m.W.p);
++    else xd::repack_bfe(Q, reinterpret_cast<const uint16_t *>(m.src.data()), m.rows, m.cols, rp, reinterpret_cast<uint16_t *>(m.W.p));
++}
++
++// ---- inputs, parts, outputs ----
++constexpr size_t SLOT = (size_t)3 * 8 * 3072; // Engine::xe_slot()
++constexpr size_t PG = 64;                     // guard halfwords around the parts
++constexpr size_t RZ = 16;                     // red-zone floats around each output
++constexpr uint32_t POISON = 0x7fa5a5a5u;
++void fill_x(std::vector<float> &x, int ntok, int cols, std::mt19937_64 &g) {
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    x.assign((size_t)ntok * cols, 0.0f);
++    for (auto &v : x) {
++        const uint32_t u = (uint32_t)g();
++        v = nd(g);
++        switch (u % 64) {
++        case 0: v = -0.0f; break;
++        case 1: v = 0.0f; break;
++        case 2: v = std::ldexp((u >> 8) & 1 ? -1.0f : 1.0f, -127 - (int)((u >> 9) % 23)); break; // fp32 subnormal
++        case 3: v *= 1048576.0f; break;
++        case 4: v *= 1.0f / 1048576.0f; break;
++        case 5: v = 1.0f + std::ldexp(1.0f, -8); break;                                      // a bf16 tie
++        case 6: v = -(1.0f + std::ldexp(1.0f, -8) + std::ldexp(1.0f, -16)); break;
++        default: break;
++        }
++    }
++}
++struct Out {
++    ABuf<float> a;
++    int rows;
++    float *y() const { return a.p + RZ; }
++    size_t n() const { return a.n; }
++    explicit Out(int r) : a(RZ + (size_t)8 * r + RZ), rows(r) {}
++};
++void poison(std::vector<Out> &outs) {
++    for (auto &o : outs)
++        for (size_t i = 0; i < o.n(); ++i) std::memcpy(o.a.p + i, &POISON, 4);
++}
++std::vector<std::vector<uint32_t>> grab(const std::vector<Out> &outs) {
++    std::vector<std::vector<uint32_t>> v;
++    for (auto &o : outs) {
++        v.emplace_back(o.n());
++        std::memcpy(v.back().data(), o.a.p, o.n() * 4);
++    }
++    return v;
++}
++int ndiff(const std::vector<std::vector<uint32_t>> &a, const std::vector<std::vector<uint32_t>> &b) {
++    int d = 0;
++    for (size_t i = 0; i < a.size(); ++i)
++        for (size_t k = 0; k < a[i].size(); ++k) d += a[i][k] != b[i][k];
++    return d;
++}
++
++// one launch set-up: matrices, their input slots, the parts (3 slots), the outputs
++struct Setup {
++    int cols = 0, ntok = 0, mp = 0;
++    std::vector<Mat *> mats;
++    std::vector<int> slot;
++    std::vector<std::vector<float>> x; // the distinct inputs (ns of them)
++    ABuf<uint16_t> pe{PG + 3 * SLOT + PG};
++    uint16_t *Pe() const { return pe.p + PG; }
++    std::vector<Out> outs;
++    xd::EJobs jb;
++    int nrb_slot[3] = {0, 0, 0};
++    void build(int ntok_) { // parts by the production producers (Engine::split_e3 / split_e), then the jobs
++        ntok = ntok_;
++        mp = pe_mp(ntok);
++        for (size_t i = 0; i < pe.n; ++i) pe.p[i] = 0xa5a5;
++        for (size_t i = PG; i < PG + 3 * SLOT; ++i) pe.p[i] = 0;
++        const int ns = (int)x.size();
++        auto split = [&]<int MP>() {
++            if (ns == 3) xd::splite3<MP>(Q, x[0].data(), x[1].data(), x[2].data(), cols, ntok, cols, Pe(), SLOT);
++            else
++                for (int s = 0; s < ns; ++s) xd::splite<MP>(Q, x[s].data(), cols, ntok, cols, Pe() + s * SLOT);
++        };
++        if (mp == 4) split.template operator()<4>();
++        else split.template operator()<8>();
++        jb = xd::EJobs{};
++        outs.clear();
++        for (int s = 0; s < 3; ++s) nrb_slot[s] = 0;
++        for (size_t k = 0; k < mats.size(); ++k) outs.emplace_back(mats[k]->rows);
++        for (size_t k = 0; k < mats.size(); ++k) {
++            xd::ejob_add(jb, mats[k]->W.p, mats[k]->rows, Pe() + slot[k] * SLOT, outs[k].y(), mats[k]->rows, mats[k]->kind);
++            nrb_slot[slot[k]] += (mats[k]->rows + 15) / 16;
++        }
++    }
++    void poison_padding(std::mt19937_64 &g) { // rows ntok..mp-1 of every slot and part: random halfwords
++        for (int s = 0; s < 3; ++s)
++            for (int p = 0; p < 3; ++p)
++                for (int t = ntok; t < mp; ++t)
++                    for (int k = 0; k < cols; ++k) {
++                        uint16_t h = (uint16_t)g();
++                        if (k % 97 == 0) h = 0x7f80;      // +Inf
++                        else if (k % 89 == 0) h = 0xffc1; // NaN
++                        Pe()[s * SLOT + (size_t)p * cols * mp + pe_index(mp, t, k)] = h;
++                    }
++    }
++    bool guards_ok() const {
++        for (size_t i = 0; i < PG; ++i)
++            if (pe.p[i] != 0xa5a5 || pe.p[PG + 3 * SLOT + i] != 0xa5a5) return false;
++        return true;
++    }
++};
++// the incumbent (what Engine::run_ej runs), the candidates, the clone; each run on poisoned outputs, PE reads counted
++enum Arm { INC = 0, LD0 = 1, LD1 = 2, CLONE = 3 };
++const char *arm_name[4] = {"incumbent dgroupej<MP>", "dgroupej_live<RC, 0>", "dgroupej_live<RC, 1>", "clone dgroupej_live<MP, 0>"};
++struct Run {
++    std::vector<std::vector<uint32_t>> out;
++    long dpas = 0, dpas_rows = 0;
++    std::vector<uint32_t> reads;
++    std::string err;
++};
++template <class G = void> Run run_arm(Setup &S, int arm, int mst) {
++    Run R;
++    poison(S.outs);
++    std::vector<std::atomic<uint32_t>> cnt(3 * SLOT);
++    mock::watch = mock::Watch{reinterpret_cast<const unsigned char *>(S.Pe()), reinterpret_cast<const unsigned char *>(S.Pe() + 3 * SLOT), &cnt};
++    mock::stats.reset();
++    try {
++        with_rc(S.ntok, [&]<int RC>() {
++            constexpr int MP = xdl::rc_mp(RC);
++            if constexpr (!std::is_void_v<G>) xd::dgroupej_live<RC, G::LDV, typename G::template type<RC>>(Q, S.jb, S.cols, mst);
++            else if (arm == INC) xd::dgroupej<MP>(Q, S.jb, S.cols, mst);
++            else if (arm == LD0) xd::dgroupej_live<RC, 0>(Q, S.jb, S.cols, mst);
++            else if (arm == LD1) xd::dgroupej_live<RC, 1>(Q, S.jb, S.cols, mst);
++            else xd::dgroupej_live<MP, 0>(Q, S.jb, S.cols, mst);
++        });
++    } catch (const std::exception &e) {
++        R.err = e.what();
++    }
++    mock::watch = mock::Watch{};
++    R.dpas = mock::stats.dpas;
++    R.dpas_rows = mock::stats.dpas_rows;
++    R.reads.resize(3 * SLOT);
++    for (size_t i = 0; i < 3 * SLOT; ++i) R.reads[i] = cnt[i].load();
++    R.out = grab(S.outs);
++    return R;
++}
++// the incumbent's outputs: exactly rows t < mst of each job written, red zones and later rows untouched; an fp64
++// product within 1e-4 of the absolute sum
++void check_incumbent(const Setup &S, const Run &R, int mst, const char *what) {
++    CHECK(R.err.empty(), "%s: the incumbent failed: %s", what, R.err.c_str());
++    if (!R.err.empty()) return;
++    double worst = 0.0;
++    for (size_t k = 0; k < S.mats.size(); ++k) {
++        const Mat &m = *S.mats[k];
++        const auto &o = R.out[k];
++        int bad = 0;
++        for (size_t i = 0; i < o.size(); ++i) {
++            const bool inside = i >= RZ && i < RZ + (size_t)mst * m.rows;
++            bad += inside == (o[i] == POISON);
++        }
++        CHECK(bad == 0, "%s: job %zu: %d words written outside (or not inside) the %d stored rows", what, k, bad, mst);
++        const std::vector<float> &x = S.x[S.slot[k] < (int)S.x.size() ? S.slot[k] : 0];
++        for (int t = 0; t < mst; ++t)
++            for (int r = 0; r < m.rows; ++r) {
++                double ref = 0.0, abs = 0.0;
++                for (int kk = 0; kk < S.cols; ++kk) {
++                    const double v = (double)x[(size_t)t * S.cols + kk] * m.w(r, kk);
++                    ref += v;
++                    abs += std::fabs(v);
++                }
++                const float got = std::bit_cast<float>(o[RZ + (size_t)t * m.rows + r]);
++                const double err = std::fabs((double)got - ref);
++                CHECK(std::isfinite(got) && err <= 1e-4 * abs + 1e-30, "%s: job %zu token %d row %d: %.9g vs fp64 %.9g (abs sum %.3g)", what, k, t, r,
++                      (double)got, ref, abs);
++                if (abs > 0) worst = std::max(worst, err / abs);
++            }
++    }
++    (void)worst;
++}
++// PE halfwords read: each part, group and token row of a slot as many times as the jobs on that slot have row blocks
++// (each work-group reads its group of its slot once); padded rows only by the arms that load them; nothing else
++void check_reads(const Setup &S, const Run &R, bool pads, const char *what) {
++    long bad = 0;
++    std::vector<char> live(3 * SLOT, 0);
++    for (int s = 0; s < 3; ++s)
++        for (int p = 0; p < 3; ++p)
++            for (int t = 0; t < S.mp; ++t)
++                for (int k = 0; k < S.cols; ++k) {
++                    const size_t i = s * SLOT + (size_t)p * S.cols * S.mp + pe_index(S.mp, t, k);
++                    live[i] = 1;
++                    const uint32_t want = (t < S.ntok || pads) ? (uint32_t)S.nrb_slot[s] : 0u;
++                    bad += R.reads[i] != want;
++                }
++    for (size_t i = 0; i < 3 * SLOT; ++i)
++        if (!live[i]) bad += R.reads[i] != 0;
++    CHECK(bad == 0, "%s: %ld PE halfwords read an unexpected number of times", what, bad);
++}
++long expect_dpas(const Setup &S) {
++    long wi = 0;
++    for (auto *m : S.mats) wi += (long)(m->rows + 15) / 16 * (S.cols / 256);
++    return wi * 8 * 2 * 3;
++}
++// every arm against the incumbent on one set-up and mst; returns the incumbent's run
++Run compare_all(Setup &S, int mst, const char *what, bool reads = true) {
++    char w[200];
++    Run I = run_arm(S, INC, mst);
++    std::snprintf(w, sizeof w, "%s, %d tokens, %d stored, %d inputs", what, S.ntok, mst, S.cols);
++    check_incumbent(S, I, mst, w);
++    const long calls = expect_dpas(S);
++    CHECK(I.dpas == calls && I.dpas_rows == calls * S.mp, "%s: incumbent DPAS %ld calls / %ld rows, want %ld / %ld", w, I.dpas, I.dpas_rows, calls,
++          calls * S.mp);
++    if (reads) check_reads(S, I, true, w);
++    for (int a : {LD0, LD1, CLONE}) {
++        Run C = run_arm(S, a, mst);
++        CHECK(C.err.empty(), "%s: %s failed: %s", w, arm_name[a], C.err.c_str());
++        const int d = ndiff(I.out, C.out);
++        CHECK(d == 0, "%s: %s: %d DIFF words", w, arm_name[a], d);
++        for (auto &v : C.out) words += (long long)v.size();
++        const long rows = a == CLONE ? S.mp : S.ntok;
++        CHECK(C.dpas == calls && C.dpas_rows == calls * rows, "%s: %s DPAS %ld calls / %ld rows, want %ld / %ld", w, arm_name[a], C.dpas, C.dpas_rows,
++              calls, calls * rows);
++        if (reads) check_reads(S, C, a != LD1, (std::string(w) + ", " + arm_name[a]).c_str());
++    }
++    CHECK(S.guards_ok(), "%s: PE guards written", w);
++    ++configs;
++    for (size_t k = 0; k < I.out.size(); ++k)
++        for (size_t i = RZ; i < RZ + (size_t)mst * S.mats[k]->rows; ++i) dig(I.out[k][i]);
++    return I;
++}
++// ---- 8. mutants: geometry with one wrong address or order (LDV: the arm; N0, N1: the token counts tried) ----
++struct MPitch { static constexpr int LDV = 0, N0 = 5, N1 = 3;
++    template <int RC> struct type : xdl::LiveGeom<RC, 0> { static constexpr size_t group_off(int gi) { return (size_t)gi * 8 * 2 * RC * 16; } }; };
++struct MStride { static constexpr int LDV = 1, N0 = 5, N1 = 7;
++    template <int RC> struct type : xdl::LiveGeom<RC, 1> { static constexpr size_t part_stride(int cols) { return (size_t)cols * RC; } }; };
++struct MBlk { static constexpr int LDV = 1, N0 = 6, N1 = 3;
++    template <int RC> struct type : xdl::LiveGeom<RC, 1> { static constexpr size_t BLK = 2 * RC * 16; }; };
++struct MStep { static constexpr int LDV = 1, N0 = 5, N1 = 7;
++    template <int RC> struct type : xdl::LiveGeom<RC, 1> {
++        using B = xdl::LiveGeom<RC, 1>;
++        static constexpr size_t ld_off(int i) { return (size_t)((i / B::NCH) * RC + B::ch_r0(i % B::NCH)) * 16; } }; };
++struct MSel { static constexpr int LDV = 0, N0 = 5, N1 = 3;
++    template <int RC> struct type : xdl::LiveGeom<RC, 0> { static constexpr int step_sel(int s) { return s * RC * 16; } }; };
++struct MSel1 { static constexpr int LDV = 1, N0 = 5, N1 = 7;
++    template <int RC> struct type : xdl::LiveGeom<RC, 1> { static constexpr int step_sel(int s) { return s * RC * 16; } }; };
++struct MOverlap { static constexpr int LDV = 0, N0 = 5, N1 = 6; // each thread's slot half a slot after the previous one's
++    template <int RC> struct type : xdl::LiveGeom<RC, 0> {
++        static constexpr std::uint32_t slot(int q) { return (std::uint32_t)(q * RC * 32); } }; };
++struct MChunk { static constexpr int LDV = 0, N0 = 7, N1 = 3;
++    template <int RC> struct type : xdl::LiveGeom<RC, 0> { static constexpr int ch_r0(int) { return 0; } }; };
++struct MSlot { static constexpr int LDV = 1, N0 = 5, N1 = 6;
++    template <int RC> struct type : xdl::LiveGeom<RC, 1> { static constexpr int SLM = 3 * RC * 64 - 64; }; };
++} // namespace
++
++int main() {
++#ifdef INK_NO_FMA
++    const char *mode = "-DINK_NO_FMA";
++#else
++    const char *mode = "fma";
++#endif
++    std::printf("test_esimd_live (%s build): XDGroupEJLive<RC, LD> vs XDGroupEJ<pe_mp(RC)>, both from their source text on the host model\n", mode);
++    std::mt19937_64 g(20261129);
++    // ---- 1. geometry ----
++    geom_all(std::make_integer_sequence<int, 7>{});
++    live_ok_cases();
++    {
++        using G3 = xdl::LiveGeom<3, 1>;
++        using G7 = xdl::LiveGeom<7, 1>;
++        std::printf("1. geometry: RC 2-8 x LD 0/1 (e.g. RC 3 LD 1: %d loads of", G3::NLD);
++        for (int i = 0; i < G3::NLD; ++i) std::printf(" %d", 2 * G3::ld_n(i));
++        std::printf(" B; RC 7 LD 1: %d loads of", G7::NLD);
++        for (int i = 0; i < G7::NLD; ++i) std::printf(" %d", 2 * G7::ld_n(i));
++        std::printf(" B per part and block), live_ok's cases: %s\n", fails ? "FAIL" : "ok");
++    }
++    // ---- 2. the producers ----
++    {
++        const int f0 = fails;
++        for (int n : RCS)
++            for (int cols : {256, 2304, 3072}) {
++                std::vector<float> x[3];
++                for (auto &v : x) fill_x(v, n, cols, g);
++                const int mp = pe_mp(n);
++                ABuf<uint16_t> a(3 * SLOT), b(3 * SLOT), c((size_t)3 * cols * mp);
++                for (size_t i = 0; i < 3 * SLOT; ++i) a.p[i] = b.p[i] = 0x5a5a;
++                auto split = [&]<int MP>() {
++                    xd::splite3<MP>(Q, x[0].data(), x[1].data(), x[2].data(), cols, n, cols, a.p, SLOT);
++                    for (int s = 0; s < 3; ++s) xd::splite<MP>(Q, x[s].data(), cols, n, cols, b.p + s * SLOT);
++                };
++                if (mp == 4) split.template operator()<4>();
++                else split.template operator()<8>();
++                long bad = 0;
++                for (int s = 0; s < 3; ++s) {
++                    const size_t ps = (size_t)cols * mp;
++                    for (size_t i = 0; i < 3 * ps; ++i) c.p[i] = 0x5a5a;
++                    for (int t = 0; t < n; ++t)
++                        for (int k = 0; k < cols; ++k) pe_store(PeOut{c.p, mp, n, t == 0 ? 0 : 0, cols}, t, k, x[s][(size_t)t * cols + k]);
++                    for (int p = 0; p < 3; ++p)
++                        for (int t = 0; t < mp; ++t)
++                            for (int k = 0; k < cols; ++k) {
++                                const size_t i = (size_t)p * ps + pe_index(mp, t, k);
++                                uint16_t h[3];
++                                split3(t < n ? x[s][(size_t)t * cols + k] : 0.0f, h[0], h[1], h[2]);
++                                bad += a.p[s * SLOT + i] != h[p] || b.p[s * SLOT + i] != h[p] || c.p[i] != h[p];
++                                if (t >= n) bad += h[p] != 0;
++                            }
++                    for (size_t i = 3 * ps; i < SLOT; ++i) bad += a.p[s * SLOT + i] != 0x5a5a || b.p[s * SLOT + i] != 0x5a5a;
++                    words += (long long)3 * ps;
++                }
++                CHECK(bad == 0, "producers: %d rows, %d inputs: %ld halfwords differ", n, cols, bad);
++            }
++        std::printf("2. producers: splite3 / splite / pe_store == pe_index + split3 for 3, 5, 6, 7 rows (padded rows zero, slot tails untouched): %s\n",
++                    fails == f0 ? "ok" : "FAIL");
++    }
++    // ---- 3. the plan ----
++    {
++        const int f0 = fails;
++        int nq8 = 0, nbf = 0, nq6 = 0, three = 0;
++        for (int ip = 0; ip < 24; ++ip) { // the physical tensors: any application of the layer (kinds depend on ip only)
++            int il = ip < 6 ? ip : ip < 18 ? ip : ip + 24;
++            CHECK(xdl::app_phys(il) == ip, "plan: application %d of layer %d", il, ip);
++            for (int k = 0; k < xdl::ATTN_MATS; ++k) {
++                const auto m = xdl::attn_mat(il, k);
++                nq8 += m.kind == xd::EK_Q8; nbf += m.kind == xd::EK_BF; nq6 += m.kind == xd::EK_Q6;
++            }
++        }
++        size_t bytes = 0;
++        for (int il = 0; il < xdl::ATTN_APPS; ++il) {
++            int nj = 0, ins[3] = {0, 0, 0};
++            for (int k = 0; k < xdl::ATTN_MATS; ++k) {
++                const auto m = xdl::attn_mat(il, k);
++                if (m.kind < 0) continue;
++                ++nj;
++                ins[m.input] = 1;
++                bytes += xdl::attn_mat_bytes(m, xdl::ATTN_E);
++                CHECK(m.kind == xd::EK_BF ? m.rows % 8 == 0 : m.rows % 16 == 0 && (m.kind != xd::EK_Q6 || m.rows % 128 == 0), "plan: %d/%d rows", il, k);
++            }
++            const int ns = ins[0] + ins[1] + ins[2];
++            three += ns == 3;
++            CHECK(nj >= 1 && nj <= xd::EJ_MAX && (ns == 1 || ns == 3) && ins[0], "plan: application %d: %d jobs, %d inputs", il, nj, ns);
++            CHECK((ns == 3) == xdl::app_three_inputs(il), "plan: application %d inputs", il);
++        }
++        CHECK(nq8 == 101 && nbf == 32 && nq6 == 18, "plan: %d Q8E / %d BFE / %d Q6E attention-input matrices (profile: 101 + 24 outputs / 32 / 18)", nq8, nbf, nq6);
++        CHECK(bytes == 1024837632ull, "plan: %zu bytes per pass (floor audit: 1,024.84 MB)", bytes);
++        CHECK(three == 28, "plan: %d three-input applications", three);
++        // the DSpark traces' "guesses checked per round" (1c_dspark_code256 / 3k128.prof): ntok = guesses + 1
++        const int hs[8] = {8, 30, 18, 12, 5, 5, 5, 5}, hl[8] = {3, 15, 17, 9, 2, 3, 2, 0};
++        int ls = 0, is = 0, ll = 0, il3 = 0, rs = 0, rl = 0;
++        for (int gq = 0; gq < 8; ++gq) {
++            const int n = gq + 1;
++            ls += hs[gq] * n; is += hs[gq] * pe_mp(n); ll += hl[gq] * n; il3 += hl[gq] * pe_mp(n);
++            rs += xdl::rc_padded(n) ? hs[gq] * n : hs[gq] * pe_mp(n);
++            rl += xdl::rc_padded(n) ? hl[gq] * n : hl[gq] * pe_mp(n);
++        }
++        CHECK(ls == 300 && is == 348 && ll == 162 && il3 == 193 && rs == 300 && rl == 162, "plan: rows %d/%d, %d/%d, live %d/%d", ls, is, ll, il3, rs, rl);
++        std::printf("3. plan: %d Q8E / %d BFE / %d Q6E matrices, %zu bytes per 48-application pass, %d three-input applications; DPAS rows per "
++                    "collection, live / incumbent / candidate: code256 %d / %d / %d, 3K/128 %d / %d / %d: %s\n",
++                    nq8, nbf, nq6, bytes, three, ls, is, rs, ll, il3, rl, fails == f0 ? "ok" : "FAIL");
++    }
++    // ---- 4. kernels on mixed jobs ----
++    std::vector<Mat> small;
++    {
++        const int f0 = fails;
++        const long long w0 = words;
++        for (int cols : {256, 768, 2304, 3072}) {
++            small.clear();
++            small.push_back(make_mat(xd::EK_Q8, 48, cols, g));
++            small.push_back(make_mat(xd::EK_BF, 24, cols, g));
++            small.push_back(make_mat(xd::EK_Q6, 32, cols, g));
++            small.push_back(make_mat(xd::EK_BF, 8, cols, g));
++            small.push_back(make_mat(xd::EK_Q8, 16, cols, g));
++            small.push_back(make_mat(xd::EK_Q6, 16, cols, g));
++            for (auto &m : small) repack(m);
++            for (int n : RCS) {
++                Setup S;
++                S.cols = cols;
++                for (auto &m : small) S.mats.push_back(&m);
++                S.slot = {0, 1, 2, 0, 1, 0};
++                S.x.resize(3);
++                for (auto &v : S.x) fill_x(v, n, cols, g);
++                S.build(n);
++                for (int mst : {n, n - 1, 1}) compare_all(S, mst, "mixed jobs", cols != 3072 || mst == n);
++            }
++        }
++        std::printf("4. mixed jobs (Q8E 48/16, BFE 24/8, Q6E 32/16 rows; 3 slots), 256 / 768 / 2304 / 3072 inputs, 3 / 5 / 6 / 7 tokens, mst RC / RC-1 / 1: "
++                    "LD 0, LD 1, clone == incumbent on %lld words; DPAS rows RC vs MP; PE reads exact: %s\n",
++                    words - w0, fails == f0 ? "ok" : "FAIL");
++    }
++    // ---- 5. two real applications ----
++    {
++        const int f0 = fails;
++        const long long w0 = words;
++        for (int il : {47, 0}) {
++            std::vector<Mat> ms;
++            std::vector<int> slot;
++            std::vector<int> ins;
++            for (int k = 0; k < xdl::ATTN_MATS; ++k) {
++                const auto am = xdl::attn_mat(il, k);
++                if (am.kind < 0) continue;
++                ms.push_back(make_mat(am.kind, am.rows, xdl::ATTN_E, g));
++                int s = 0;
++                while (s < (int)ins.size() && ins[s] != am.input) ++s;
++                if (s == (int)ins.size()) ins.push_back(am.input);
++                slot.push_back(s);
++            }
++            for (auto &m : ms) repack(m);
++            for (int n : (il == 47 ? std::vector<int>{3, 5, 6, 7} : std::vector<int>{5})) {
++                Setup S;
++                S.cols = xdl::ATTN_E;
++                for (auto &m : ms) S.mats.push_back(&m);
++                S.slot = slot;
++                S.x.resize(ins.size());
++                for (auto &v : S.x) fill_x(v, n, S.cols, g);
++                S.build(n);
++                Run I = compare_all(S, n, il == 47 ? "application 47" : "application 0", true);
++                (void)I;
++            }
++        }
++        std::printf("5. real applications 47 (Q6E q/k/rel/gate, Q8E v, BFE convs + sink; 3 inputs; 3 / 5 / 6 / 7 tokens) and 0 (Q8E + sink; 1 input; "
++                    "5 tokens), 2,304 inputs: %lld words equal: %s\n",
++                    words - w0, fails == f0 ? "ok" : "FAIL");
++    }
++    // ---- 6. witnesses ----
++    {
++        const int f0 = fails;
++        const int cols = 2304;
++        Mat q8 = make_mat(xd::EK_Q8, 16, cols, g), q6 = make_mat(xd::EK_Q6, 16, cols, g), bf = make_mat(xd::EK_BF, 8, cols, g);
++        for (int r = 0; r < 4; ++r) // Q8E rows 0-2 crafted (codes zero but where set), row 3: subnormal half scales
++            for (int k = 0; k < cols; ++k) {
++                if (r < 3) q8.code(r, k) = 0;
++                if (k % 32 == 0) q8.set_half(r, k / 32, r == 0 ? 0x3c01 : r == 1 ? 0x8000 : r == 2 ? 0x0001 : (uint16_t)(1 + g() % 1023));
++            }
++        q8.code(0, 0) = 127; q8.code(0, 1) = 127; q8.code(0, 2) = 1; q8.code(0, 32) = -127; q8.code(0, 33) = -127; q8.code(0, 34) = -1;
++        q8.code(2, 64) = 1;
++        for (int r = 0; r < 2; ++r)
++            for (int k = 0; k < cols; ++k) {
++                q6.code(r, k) = 0;
++                if (k % 16 == 0) q6.set_q6s(r, k / 16, r == 0 ? 1.0f + std::ldexp(1.0f, -13) : -0.0f);
++            }
++        q6.code(0, 0) = 16; q6.code(0, 1) = -1; q6.code(0, 2) = 1; q6.code(0, 16) = -16; q6.code(0, 17) = 1; q6.code(0, 18) = -1;
++        for (int r = 0; r < 2; ++r)
++            for (int k = 0; k < cols; ++k) bf.set_bf(r, k, r == 0 ? (uint16_t)0 : (uint16_t)0x8000);
++        bf.set_bf(0, 1, 0x0001); // the smallest bf16 subnormal, 2^-133
++        repack(q8); repack(q6); repack(bf);
++        for (int n : RCS) {
++            Setup S;
++            S.cols = cols;
++            S.mats = {&q8, &q6, &bf};
++            S.slot = {0, 0, 0};
++            S.x.resize(1);
++            fill_x(S.x[0], n, cols, g);
++            for (int t = 0; t < n; ++t) {
++                float *x = &S.x[0][(size_t)t * cols];
++                const float sc = std::ldexp(1.0f, t);
++                for (int b : {0, 16, 32}) { x[b] = 256.0f * sc; x[b + 1] = 2.0f * sc; x[b + 2] = 3.0f * sc; }
++                x[64] = std::ldexp(1.0f, t - 120);
++                x[5] = -0.0f; x[9] = std::ldexp(1.0f, -140);
++            }
++            S.build(n);
++            Run I = compare_all(S, n, "witnesses", true);
++            for (int t = 0; t < n && I.err.empty(); ++t) {
++                const uint32_t q8f = I.out[0][RZ + (size_t)t * 16 + 0], q8z = I.out[0][RZ + (size_t)t * 16 + 1], q8s = I.out[0][RZ + (size_t)t * 16 + 2];
++                const uint32_t q6f = I.out[1][RZ + (size_t)t * 16 + 0], q6z = I.out[1][RZ + (size_t)t * 16 + 1];
++                const uint32_t bfs = I.out[2][RZ + (size_t)t * 8 + 0], bfz = I.out[2][RZ + (size_t)t * 8 + 1];
++                CHECK(q8f == fb(-std::ldexp(1.0f, t - 10)), "witness Q8E fma, token %d: 0x%08x", t, q8f);
++                CHECK(q6f == fb(-std::ldexp(1.0f, t - 13)), "witness Q6E fma, token %d: 0x%08x", t, q6f);
++                CHECK(q8z == 0u && q6z == 0u && bfz == 0u, "witness signed zero, token %d: 0x%08x 0x%08x 0x%08x", t, q8z, q6z, bfz);
++                CHECK(q8s == 1u << (t + 5), "witness Q8E subnormal, token %d: 0x%08x", t, q8s);
++                CHECK(bfs == 1u << (t + 17), "witness BFE subnormal, token %d: 0x%08x", t, bfs);
++            }
++        }
++        // the fma witnesses' teeth: a multiply, a rounding, then the addition gives +0
++        const float d8 = mock::h2f(0x3c01), c8 = 32769.0f, d6 = 1.0f + std::ldexp(1.0f, -13), c6 = 4097.0f;
++        volatile float p8 = d8 * -c8, p6 = d6 * -c6;
++        CHECK(fb(p8 + d8 * c8) == 0u && fb(p6 + d6 * c6) == 0u && std::fma(d8, -c8, d8 * c8) == -std::ldexp(1.0f, -10) &&
++                  std::fma(d6, -c6, d6 * c6) == -std::ldexp(1.0f, -13),
++              "witness: fma and multiply-add do not differ");
++        std::printf("6. witnesses (both kernels, all tokens): Q8E fma(d, -c, round(d c)) = -2^(t-10), Q6E -2^(t-13) (multiply-add: +0), signed zeros +0, "
++                    "subnormal results 2^(t-144) / 2^(t-132): %s\n",
++                    fails == f0 ? "ok" : "FAIL");
++    }
++    // ---- 7. padded rows poisoned ----
++    {
++        const int f0 = fails;
++        for (int n : RCS) {
++            Setup S;
++            S.cols = 768;
++            std::vector<Mat> ms;
++            ms.push_back(make_mat(xd::EK_Q8, 32, 768, g));
++            ms.push_back(make_mat(xd::EK_BF, 24, 768, g));
++            ms.push_back(make_mat(xd::EK_Q6, 16, 768, g));
++            for (auto &m : ms) repack(m);
++            for (auto &m : ms) S.mats.push_back(&m);
++            S.slot = {0, 1, 2};
++            S.x.resize(3);
++            for (auto &v : S.x) fill_x(v, n, 768, g);
++            S.build(n);
++            Run base[4];
++            for (int a = 0; a < 4; ++a) base[a] = run_arm(S, a, n);
++            mock::dpas_mode = 1; // the mutant DPAS on zero padding: nothing shows (the padded row is zero)
++            Run z = run_arm(S, INC, n), zc = run_arm(S, LD0, n);
++            const int dz = ndiff(z.out, zc.out);
++            mock::dpas_mode = 0;
++            S.poison_padding(g);
++            for (int a = 0; a < 4; ++a) {
++                Run P = run_arm(S, a, n);
++                const int d = ndiff(base[a].out, P.out);
++                CHECK(P.err.empty() && d == 0, "padding poisoned, %d tokens, %s: %d DIFF words %s", n, arm_name[a], d, P.err.c_str());
++            }
++            mock::dpas_mode = 1;
++            Run pi = run_arm(S, INC, n), pc = run_arm(S, LD0, n);
++            mock::dpas_mode = 0;
++            const int dp = ndiff(pi.out, pc.out);
++            CHECK(dp > 0, "padding poisoned, %d tokens: the cross-row DPAS mutant not seen (%d words)", n, dp);
++            if (dp > 0) ++detected;
++            if (n == 5)
++                std::printf("7. padding poisoned (random, Inf, NaN halfwords): all 4 kernels unchanged; a DPAS reading row t + 1: %d words differ with "
++                            "zero padding, %d with poisoned padding (%d tokens)\n",
++                            dz, dp, n);
++        }
++        if (fails != f0) std::printf("7. FAIL\n");
++    }
++    // ---- 8. mutants ----
++    {
++        int nm = 0, nd = 0;
++        auto mut = [&](const char *name, auto tag) {
++            using M = decltype(tag);
++            Setup S;
++            S.cols = 768;
++            std::vector<Mat> ms;
++            ms.push_back(make_mat(xd::EK_Q8, 32, 768, g));
++            ms.push_back(make_mat(xd::EK_BF, 24, 768, g));
++            ms.push_back(make_mat(xd::EK_Q6, 16, 768, g));
++            for (auto &m : ms) repack(m);
++            for (auto &m : ms) S.mats.push_back(&m);
++            S.slot = {0, 1, 2};
++            S.x.resize(3);
++            int seen = 0;
++            for (int n : {M::N0, M::N1}) {
++                for (auto &v : S.x) fill_x(v, n, 768, g);
++                S.build(n);
++                Run I = run_arm(S, INC, n);
++                Run C = run_arm<M>(S, 0, n);
++                const int d = ndiff(I.out, C.out);
++                seen += !C.err.empty() || d > 0;
++            }
++            ++nm;
++            nd += seen == 2;
++            CHECK(seen == 2, "mutant %s: not detected", name);
++            std::printf("     mutant %-58s detected %d / 2\n", name, seen);
++        };
++        std::printf("8. mutants (each on 5 and 7 or 3 and 6 tokens, 768 inputs):\n");
++        mut("group start at an RC pitch (parts are MP rows apart)", MPitch{});
++        mut("part stride cols x RC", MStride{});
++        mut("block stride 2 RC 16 (LD 1)", MBlk{});
++        mut("LD 1 step 1 loaded RC rows after step 0 (not MP)", MStep{});
++        mut("LD 0 A operand of step 1 at RC rows (not MP)", MSel{});
++        mut("LD 1 A operand of step 1 at RC rows (not the even pitch)", MSel1{});
++        mut("local memory slots overlapping (pitch half a slot)", MOverlap{});
++        mut("local memory chunks all at row 0", MChunk{});
++        mut("slm_init below the slots used", MSlot{});
++        detected += nd;
++        std::printf("   %d / %d mutants detected\n", nd, nm);
++    }
++    std::printf("9. DIGEST of the incumbent's stored words over sections 4-6: 0x%016llx (expected equal in the FMA and -DINK_NO_FMA builds)\n",
++                (unsigned long long)digest);
++    std::printf("%s: %lld configurations, %lld candidate words compared, %ld kernel launches, %d failures\n", fails ? "FAIL" : "PASS", configs, words, Q.launches,
++                fails);
++    return fails ? 1 : 0;
++}
