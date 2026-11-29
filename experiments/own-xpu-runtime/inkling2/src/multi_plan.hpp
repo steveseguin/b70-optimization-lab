@@ -1011,9 +1011,11 @@ constexpr bool wide_pe_fits(int n, int cols, int cols_max) {
 struct WideConfig {
     bool wide_moe = true;
     bool wide_fullk = true;
+    bool wide_fullk_v3 = true;
     bool wide_xq = true;
     bool wide_out = true;
     bool wide_prep = true;
+    bool wide_ctl3 = true;
     bool split_pipe = false;
     Ring9Mode ring9 = Ring9Mode::Auto;
     // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
@@ -1024,9 +1026,11 @@ inline WideConfig wide_config_from_env() {
     WideConfig c;
     c.wide_moe = env_bool("INK_WIDE_MOE", true);
     c.wide_fullk = env_bool("INK_WIDE_FULLK", true);
+    c.wide_fullk_v3 = env_bool("INK_WIDE_FULLK_V3", true);
     c.wide_xq = env_bool("INK_WIDE_XQ", true);
     c.wide_out = env_bool("INK_WIDE_OUT", true);
     c.wide_prep = env_bool("INK_WIDE_PREP", true);
+    c.wide_ctl3 = env_bool("INK_WIDE_CTL3", true);
     c.split_pipe = split_pipe_enabled_from_env();
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);

@@ -30,6 +30,8 @@
 #include "multi_plan.hpp"
 #include "xmx_moe_wide.hpp"
 #include "xmx_moe_wide_v2.hpp"
+#include "xmx_moe_wide_v3.hpp"
+#include "ctl_wide_batch.hpp"
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
@@ -2197,6 +2199,69 @@ struct Engine {
         pr("ctl_out", gemv_pair(d.q, ga.view(), fo.p, 0, E, nullptr, n, ctl_z, h.gate_rank, 0, CtlOp{cur, mg, y, E}, 2));
     }
 
+#ifdef INK_WIDE_MULTI
+    // INK_WIDE_CTL3: 16..32-token three-module attention controls in 3 launches (ctl_norm_tiles_3 -> dense_t_3 -> ctl_out_3)
+    // using zero extra VRAM by aliasing the idle attention score buffer P for modules 1 and 2 scratch (ctl_wide_batch.hpp).
+    bool control_wide3(const float *const *in, const float *const *mg, float *const *out, const Layer &l) {
+        const HParams &h = m.hp;
+        const int n = n_tok, E = h.n_embd;
+        if (!wide_cfg.wide_ctl3 || n < 16 || n > 32 || !ctl_nt_on() || !ctl64_on() || E != 2304 || XD_COLS < 2 * E ||
+            h.gate_rank != 64 || !Xd || !ctl_z || !P || p_alloc_floats < ctl_wide_alias_floats(E, n))
+            return false;
+        const W &ld0 = l.loop_down[0], &ga0 = l.loop_gain[0], &fo0 = l.loop_forget[0];
+        if (!ld0 || !ga0 || !fo0 || !ld0.p || !ga0.p || !fo0.p) return false;
+        const bool down_f32h = ld0.kind == K_F32H && ld0.t->type == G_F32;
+        const bool down_f32 = ld0.kind == K_RAW && ld0.t->type == G_F32;
+        if (!down_f32h && !down_f32) return false;
+        const size_t down_align = down_f32h ? sizeof(uint16_t) : sizeof(float);
+        const size_t down_min_rb = (size_t)2 * E * down_align;
+        const bool gf_f32h = ga0.kind == K_F32H && fo0.kind == K_F32H && ga0.t->type == G_F32 && fo0.t->type == G_F32 &&
+                             ga0.rb == 128 && fo0.rb == 128;
+        const bool gf_f32 = ga0.kind == K_RAW && fo0.kind == K_RAW && ga0.t->type == G_F32 && fo0.t->type == G_F32 &&
+                            ga0.rb == 256 && fo0.rb == 256;
+        if (!gf_f32h && !gf_f32) return false;
+        const size_t gf_align = gf_f32h ? sizeof(uint16_t) : sizeof(float);
+        const uint64_t want_2e = (uint64_t)2 * (uint64_t)E, want_e = (uint64_t)E, want_r = 64ull;
+        for (int j = 0; j < 3; ++j) {
+            const W &ld = l.loop_down[j], &ga = l.loop_gain[j], &fo = l.loop_forget[j];
+            if (!ld || !ga || !fo || !ld.p || !ga.p || !fo.p || !in[j] || !mg[j] || !out[j]) return false;
+            if (ld.t->ne[0] != want_2e || ld.t->rows() != want_r || ld.kind != ld0.kind || ld.t->type != ld0.t->type ||
+                ld.rb != ld0.rb || ld.rb < down_min_rb || (ld.rb % down_align) != 0 ||
+                (reinterpret_cast<uintptr_t>(ld.p) % down_align) != 0)
+                return false;
+            if (ga.kind != ga0.kind || fo.kind != fo0.kind || ga.t->type != ga0.t->type || fo.t->type != fo0.t->type ||
+                ga.rb != ga0.rb || fo.rb != fo0.rb || ga.t->ne[0] != want_r || fo.t->ne[0] != want_r ||
+                ga.t->rows() != want_e || fo.t->rows() != want_e ||
+                (reinterpret_cast<uintptr_t>(ga.p) % gf_align) != 0 ||
+                (reinterpret_cast<uintptr_t>(fo.p) % gf_align) != 0)
+                return false;
+        }
+        const CtlWideScratch3 sc = ctl_wide_scratch3(Xd, ctl_z, P, p_alloc_floats, E, n);
+        std::array<CtlNormTiles3Module, 3> nm{};
+        std::array<DenseT3Module, 3> dm{};
+        for (int j = 0; j < 3; ++j) {
+            nm[j] = CtlNormTiles3Module{in[j], mg[j], sc.Xd[j]};
+            dm[j] = DenseT3Module{l.loop_down[j].view(), sc.Xd[j], sc.z[j], 64};
+        }
+        pr("ctl_norm", ctl_norm_tiles_3(d.q, nm, E, n, 1e-6f, false));
+        xd_src = nullptr;
+        pr("w:loop_down3", dense_t_3(d.q, dm, n, DTune{4, 2, false}));
+        if (gf_f32h) {
+            std::array<CtlOut3Module<uint16_t>, 3> om{};
+            for (int j = 0; j < 3; ++j)
+                om[j] = CtlOut3Module<uint16_t>{(const uint16_t *)l.loop_gain[j].p, (const uint16_t *)l.loop_forget[j].p,
+                                                sc.z[j], CtlOp{in[j], mg[j], out[j], E}};
+            pr("ctl_out", ctl_out_3<0, uint16_t>(d.q, om, E, n));
+        } else {
+            std::array<CtlOut3Module<float>, 3> om{};
+            for (int j = 0; j < 3; ++j)
+                om[j] = CtlOut3Module<float>{(const float *)l.loop_gain[j].p, (const float *)l.loop_forget[j].p,
+                                             sc.z[j], CtlOp{in[j], mg[j], out[j], E}};
+            pr("ctl_out", ctl_out_3<0, float>(d.q, om, E, n));
+        }
+        return true;
+    }
+#endif
     // control() of modules mods[0..nm) (nm <= 3) for n_tok <= SB_MAX tokens in three launches (norms, down products,
     // gain|forget outputs into out[j]); false (nothing launched) when a weight's format has no multi kernel. Each
     // (token, row) sum is the one-token kernels' (gemv1_rows / gemvM_rows, CtlRows), so the values are control()'s.
@@ -2398,6 +2463,9 @@ struct Engine {
                 static constexpr int m012[3] = {0, 1, 2};
                 CtlNormReuse reuse_state; // fresh for every application; cannot cross into the later module-3 control
                 if (ctl_batch && control_multi(3, m012, in, mg, msg, l)) {
+#ifdef INK_WIDE_MULTI
+                } else if (control_wide3(in, mg, msg, l)) {
+#endif
                 } else {
                     for (int j = 0; j < 3; ++j) control(in[j], mg[j], l, j, msg[j], reuse_state);
                 }
@@ -3081,10 +3149,18 @@ struct Engine {
                         if (wide_cfg.wide_fullk &&
                             xw2::fk_gu_shape_ok(1, gv.p, gs, E, nff, wide_moe.p, ch, wide_moe.P, wide_moe.pp, prs, wide_moe.Hp, wide_moe.hpp) &&
                             xw2::fk_dn_shape_ok(1, 2, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots, wide_moe.Hp, wide_moe.hpp, prs, yk, E)) {
-                            pr("moe_gate_up", xw2::full_wide_gu<1>(d.q, gv.p, gs, E, nff, wide_moe.p, ch,
-                                                                   wide_moe.P, wide_moe.pp, prs, aop, wide_moe.Hp, wide_moe.hpp));
-                            pr("moe_down", xw2::full_wide_dn<1, 2>(d.q, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots,
-                                                                   wide_moe.Hp, wide_moe.hpp, prs, yk, E));
+                            if (wide_cfg.wide_fullk_v3 && nvd::a_ok(wide_moe.P, wide_moe.pp, E) &&
+                                nvd::a_ok(wide_moe.Hp, wide_moe.hpp, nff)) {
+                                pr("moe_gate_up", xw3::full_wide_gu<4>(d.q, gv.p, gs, E, nff, wide_moe.p, ch,
+                                                                       wide_moe.P, wide_moe.pp, prs, aop, wide_moe.Hp, wide_moe.hpp));
+                                pr("moe_down", xw3::full_wide_dn<4>(d.q, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots,
+                                                                    wide_moe.Hp, wide_moe.hpp, prs, yk, E));
+                            } else {
+                                pr("moe_gate_up", xw2::full_wide_gu<1>(d.q, gv.p, gs, E, nff, wide_moe.p, ch,
+                                                                       wide_moe.P, wide_moe.pp, prs, aop, wide_moe.Hp, wide_moe.hpp));
+                                pr("moe_down", xw2::full_wide_dn<1, 2>(d.q, dv.p, ds, nff, E, wide_moe.p, ch, grp.slots,
+                                                                       wide_moe.Hp, wide_moe.hpp, prs, yk, E));
+                            }
                         } else {
                             pr("moe_gate_up", xw::small3_wide<0>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, wide_moe.p, ch,
                                                                  wide_moe.P, wide_moe.pp, wide_moe.S, prs));
