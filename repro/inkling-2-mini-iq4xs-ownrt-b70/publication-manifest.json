@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "ce1f2ea9fa3e8e09ee5eed38851ccd7ed5c76fcc",
+    "source_commit": "16a1b6560b5ce7593c711690ad424e04584f236f",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -22,7 +22,7 @@
       },
       {
         "path": "experiments/own-xpu-runtime/inkling2/serve/server.py",
-        "sha256": "bf7bbf3d88b67147783f4c8a603ff1e24342a7bdc0ac367965231e387021336c"
+        "sha256": "8e2e8763b90ca031160226686dd142ea5c02d655537495f8bca1bf4eac2d8676"
       }
     ],
     "immutable_inputs": [
@@ -44,27 +44,27 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "8e54f4981534fb76efc4dab94e3b6758bfca9773a55a5d6503c3a4983d68716d"
+      "sha256": "2ce252ba51ac421b93bacca6b4569596be5f962b76e61390b0a86b2270925006"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
-      "sha256": "227f420cad9bccfa2d42f5786c2d21c281fc4deaae57c9200757775bd895ea0a"
+      "sha256": "ea73885a0afd8a037eeaf0340dbdb2f4c370bd6ace628879990d1cb476c35b74"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server2-c2.json",
-      "sha256": "44987a70fb3dbad3247fb918e82f1772aca16412440301639f32412d77d6749d"
+      "sha256": "e7d20247c8f92237d0c842ff4f2baa6c6bf8a6e66e0729ff788e951632651d78"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dspark-server1-c1.json",
-      "sha256": "cd5ac2405454bcce9327d15c786b441ef29f8f5898e0574c2bd6d41f9435348b"
+      "sha256": "90e00258ee87d016299dbfa59d239f51082b41cdfd8161cf64bcabc99ef042a8"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dspark-server2-c3.json",
-      "sha256": "bc1c2321a84b15a62e65841cca69c568bdbde7741ad7e56f37cd745f7405604a"
+      "sha256": "6337c5261801513b48648e35a070d18d8a48293c183583c71d9a4acd0973faa6"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
-      "sha256": "1d4a11ce40eb3ae3078e861554f014cccba1073d958f39a61dccd4df459e963a"
+      "sha256": "c7bcbf64eb4ff0a5192e9326f47d816c9e4e7d5f270d7f610d3252350c4498c4"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-plain-c0.json",
@@ -84,11 +84,11 @@
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
-      "sha256": "c8cb3eb86948b15ae70617fc9ef635840d75e0e88536bbb2dc95df3804147e52"
+      "sha256": "aa600d74816b9fb757692cfcf9f428e4cf0fc9b4d3688b124a25437e0eb47b8d"
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
-      "sha256": "e0be116367578ad1da622ad51545f6dc9fdf27c4149104bdf8cbce0bacb26ff9"
+      "sha256": "7b5df955cc41626065cc017b80b3dc86304c2eeb22b27c6a64f9929c77b703f8"
     }
   ],
   "missing": [

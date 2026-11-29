@@ -1,53 +1,53 @@
 {
   "plain": {
-    "prompt_tokens": 1276,
+    "prompt_tokens": 1370,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 0.8281,
-    "total_s": 0.9729,
-    "reading_tok_per_s_wall_ttft": 1540.9,
+    "ttft_s": 0.8585,
+    "total_s": 1.0003,
+    "reading_tok_per_s_wall_ttft": 1595.9,
     "engine_timings": {
-      "prompt_tokens": 1276,
-      "read_tokens": 1276,
-      "read_s": 0.781,
+      "prompt_tokens": 1370,
+      "read_tokens": 1370,
+      "read_s": 0.817,
       "answer_tokens": 16,
-      "answer_s": 0.173,
+      "answer_s": 0.164,
       "rounds": 16,
       "guesses": 0,
       "kept_guesses": 0,
-      "context_used": 1292,
-      "total_s": 0.955,
+      "context_used": 1386,
+      "total_s": 0.982,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 86.71,
-      "read_tok_per_s": 1633.8
+      "answer_tok_per_s": 91.46,
+      "read_tok_per_s": 1676.9
     },
     "token_ids": []
   },
   "dspark": {
-    "prompt_tokens": 1276,
+    "prompt_tokens": 1370,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 0.8717,
-    "total_s": 0.9891,
-    "reading_tok_per_s_wall_ttft": 1463.9,
+    "ttft_s": 0.9184,
+    "total_s": 0.9963,
+    "reading_tok_per_s_wall_ttft": 1491.8,
     "engine_timings": {
-      "prompt_tokens": 1276,
-      "read_tokens": 1276,
-      "read_s": 0.836,
+      "prompt_tokens": 1370,
+      "read_tokens": 1370,
+      "read_s": 0.89,
       "answer_tokens": 16,
-      "answer_s": 0.146,
-      "rounds": 8,
+      "answer_s": 0.1,
+      "rounds": 5,
       "guesses": 12,
-      "kept_guesses": 7,
-      "context_used": 1292,
-      "total_s": 0.983,
+      "kept_guesses": 10,
+      "context_used": 1386,
+      "total_s": 0.991,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 102.74,
-      "read_tok_per_s": 1526.3
+      "answer_tok_per_s": 150.0,
+      "read_tok_per_s": 1539.3
     },
     "token_ids": []
   },

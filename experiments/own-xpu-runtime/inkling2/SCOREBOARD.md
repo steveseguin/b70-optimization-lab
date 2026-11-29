@@ -8,17 +8,17 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-29, Phase 3B Win #24)
+## Current Best Verified Numbers (as of 2026-11-29, Wins #25 & #26: `427dbd9491` / `16a1b6560b`)
 
 ### Single-Card Performance (1× B70)
 
 | Context | Prompt (tok/s) | Plain Decode (tok/s) | DSpark Decode (tok/s) | Notes / Evidence |
 |---|---:|---:|---:|---|
-| Short (`haiku`/`code`) | — | **94.2–94.9** (**+1.69%** R11b 6/6 cards!) | **153.5–155.9** (**+0.66%** R12a 6/6 on top of R11d!) | R12d (`b793662905`: 4-seq **162.8 tok/s** all-time record!); R12a (`7b55ad0f3b`, zero-SLM `XSmall3`: 6c mean **153.51**, c0 **155.88** / c3 **155.60** all-time records, `dspark_haiku` **+0.67%** c0 **123.58**); R11b (6c mean **94.18**, c0 **94.55**, `span 10.487 ms`); OpenAI 4-server cold 12-prompt suite **94.51 plain / 128.51 DSpark** |
-| 3K (`3,127` tok) | **1,989–2,000.4** (**+0.34%** R12d on top of R12b!) | **87.1–88.1** (**+1.66%** R11b 6/6 cards!) | **139.1–142.4+** (`256t`, R11d) / **123.3–126.2** (`64t`, **+0.61%** R12a 6/6!) | R12d (`b793662905`, `INK_PREP_OPT=1 INK_CTL_REUSE=1`: `ctl_norm 25.98→20.26 ms`, `attn_prep 15.92→15.08 ms`, **broke 2,000 tok/s on 1×B70** `long16` **2,000.4 tok/s**, 5/6 cards won +0.34%!) + R12b (`47307db504`: `moe_tiles 48.6→34.6 ms`) + R12a (`7b55ad0f3b`: c0 `64t` **126.18**) + R11d (c0 `256t` **142.39**) |
-| 31K (`31,270` tok) | **1,652–1,738** (**+0.32%** R12d on top of R12b!) | ~70.5+ | **119.7–124.0+** | R12d (`b793662905`: 6c mean **1,651.83**, +0.32% vs BASE / +0.34% vs OFF 5/6, c0 **1,738.4 tok/s** record!) + R12b (`47307db504`: 6/6 cards won +0.73%) |
-| 100K | **1,110–1,207+** plain (`+0.87%` full `app 47`) / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `137fc13c1c` (6/6 cards +0.87% 100K plain) + `a131fcb7ab` (+5.31%) + `edfd7f95bc` (+3.68% DSpark) |
-| 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |
+| Short (`haiku`/`code`) | — | **95.45–95.76** (**+1.44%** Win #25 6/6 cards!) | **153.85–156.49** (**+0.23%** Win #25 on top of R12a!) | Win #25 (`427dbd9491`, `INK_DOWN_TAIL=1 INK_PREP_DC=1 INK_APP47_QPRUNE=1 INK_APP47_FLASH_DEC=1`: 6c mean **95.45** plain, c0 **95.76** all-time record, `code 128t` **96.02**; DSpark 6c mean **153.85**, c0 **156.49**, c3 **156.19**; 4-seq **163.0 tok/s** all-time record!; OpenAI 4-server cold 12-prompt suite **95.53–95.75 plain / 126.08–128.69 DSpark**, 12/12 bit-identical!) |
+| 3K (`3,127` tok) | **1,889–2,000.4** (**+0.24%** Win #25 on top of R12d!) | **89.02–90.08** (**+1.90%** Win #25 6/6 cards!) | **141.09–143.90** (`256t`, **+0.30%** Win #25 6/6!) / **123.3–126.2** (`64t`) | Win #25 (`427dbd9491`: 3K plain broke 90 tok/s on c0 at **90.08**; 3K DSpark `attn_prep 0.777→0.456 ms/check`, 6/6 wins, c0 **143.90**; 3K prompt c0 **1,993.0**, R12d `long16` **2,000.4**) |
+| 31K (`31,270` tok) | **1,651–1,743** (**+0.23%** Win #25 5/6 cards, `−45.7 ms`!) | ~70.5+ | **119.7–124.0+** | Win #25 (`427dbd9491`: 6c mean **1,650.88**, c0 **1,742.6**; App 47 8-row `attn_flash_dec` `3,356→482 µs / −85.6%` & `6.5×` less energy on 32K Tier-1) |
+| 100K | **1,110–1,207+** plain / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `427dbd9491` (App 47 128K Tier-1 `12,119→1,605 µs / −86.8%`, `4.1×` less energy) + `137fc13c1c` + `a131fcb7ab` + `edfd7f95bc` |
+| 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `427dbd9491` + `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |
 | 530K needle | **351.6+** | **22.5** | **45.8** (515K) | Fits on 1 card; both hidden facts exact |
 
 ### Multi-Card Split & Shared-Cache Performance (Host-Staged, 0 Card Faults)
@@ -46,9 +46,17 @@ Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark i
 | **`c=16 @ 8K`** (1×B70) | 114.55 | 280.45 | 287.59 | **295.84 tok/s (2.58×!)** | **18.49** | **`2×B70 DP c=32 @ 8K`: `580.56 tok/s` (`18.14/u`!)** |
 | **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM* | 359.59 | 389.21 | **403.08 tok/s (+45.7%!)** | **12.60** | **`2×B70 DP c=64 @ 8K`: `790.24 tok/s` (524K KV pos!)** |
 
-**Measured `2×B70 DP` Long-Context Envelope (`cards 0+1`, `INK_RING9=1`, Phase 3A bin, `16K` bit-exact `IDENTICAL`, `0` faults):**
-- `c=32 @ 16K` (524K KV pos): **`505.44 tok/s`** (`15.79/u`, `25.82 GiB`, `4.86 GiB` free) | `c=32 @ 20K` (655K KV pos): **`483.35 tok/s`** (`15.10/u`, `27.83 GiB`, `2.85 GiB` free) | `c=32 @ 24K` (786K KV pos): **`450.11 tok/s`** (`14.07/u`, `29.83 GiB`, `0.85–0.97 GiB` free)
-- `c=16 @ 32K` (524K KV pos): **`335.24 tok/s`** (`20.95/u`, `24.38 GiB`, `6.78 GiB` free) | `c=16 @ 48K` (786K KV pos): **`334.66 tok/s`** (`20.92/u`, `28.40 GiB`, `2.75 GiB` free)
+**Measured `2×B70` Long-Context Envelope (Win #26 `16a1b6560b` — SWA Slab Packing + `2×B70` Split+Wide `INK_SPLIT=24`, `0` faults):**
+- **SWA Contiguous Slab Packing VRAM Recovery:** `1×B70 c=32 @ 8K` `0.99 →` **`2.87 GiB` driver-free (`+1.88 GiB` recovered!)**; `2×B70 DP c=32 @ 24K` (`c=16/card`) `0.85–0.97 →` **`1.92 GiB` driver-free (`+0.95–1.07 GiB`/card!)**.
+- **`2×B70 DP` (`cards 0+1`, `INK_RING9=1`, `16K` bit-exact `IDENTICAL`):**
+  - `c=32 @ 16K` (524K KV pos): **`505.44 tok/s`** (`15.79/u`, `25.82 GiB`, `4.86 GiB` free) | `c=32 @ 20K` (655K KV pos): **`483.35 tok/s`** (`15.10/u`, `27.83 GiB`, `2.85 GiB` free) | `c=32 @ 24K` (786K KV pos): **`450.11 tok/s`** (`14.07/u`, `29.83 GiB`, **`1.92 GiB` free w/ slab!**)
+  - `c=16 @ 32K` (524K KV pos): **`335.24 tok/s`** (`20.95/u`, `24.38 GiB`, `6.78 GiB` free) | `c=16 @ 48K` (786K KV pos): **`334.66 tok/s`** (`20.92/u`, `28.40 GiB`, `2.75 GiB` free)
+- **`2×B70` Split+Wide (`INK_SPLIT=24`, `cards 0+1`, `6/6` verifies `IDENTICAL` — breaks `24K` DP VRAM wall up to 1M concurrent KV positions!):**
+  - `c=32 @ 8K` (2K prompt, 262K KV pos): **`441.93 tok/s`** (`13.81/u`, `11.70 / 11.09 GiB` free)
+  - `c=32 @ 16K` (524K KV pos): **`327.96 tok/s`** (`10.25/u`, `7.68 / 7.06 GiB` free)
+  - `c=32 @ 24K` (786K KV pos): **`281.08 tok/s`** (`8.78/u`, `5.83 / 5.22 GiB` free)
+  - **`c=32 @ 28K` (`917,504` KV pos, `INK_RING9=auto`):** **`263.84 tok/s`** (`8.24/u`, **`3.82 / 3.20 GiB` free**)
+  - **`c=32 @ 32K` (`1,048,576` = 1M KV pos!, `INK_RING9=1`):** **`248.56 tok/s`** (`7.77/u`, **`1.81 / 1.19 GiB` free**; `INK_RING9=auto` cleanly rejects `< 2 GiB` reserve)
 
 **Live OpenAI HTTP Serving (`serve/server.py`, 2×B70 DP `cards 0+1`, `max_tokens=256`, `temperature=0`, `cached_tokens=0`, `0` faults):**
 - **`c=32` (`seqs_per_card=16`, `seq_ctx=8192`, `23.99 GiB`/card):** **`610.07 tok/s` end-to-end HTTP** (`8,192` tok in `13.43 s`, **`19.77 tok/s/user`** mean, `100%` token-ID exact vs `c=1`).

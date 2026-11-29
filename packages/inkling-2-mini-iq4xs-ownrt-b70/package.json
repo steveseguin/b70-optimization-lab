@@ -1,7 +1,7 @@
 {
   "format": "b70-model-package-v1",
   "id": "inkling-2-mini-iq4xs-ownrt-b70",
-  "name": "Inkling-2-Mini UD-IQ4_XS \u2014 own Xe runtime, one B70 (Plain & DSpark)",
+  "name": "Inkling-2-Mini UD-IQ4_XS — own Xe runtime, one B70 (Plain & DSpark)",
   "status": "candidate",
   "audience": "expert",
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
@@ -15,9 +15,9 @@
     "model_family": "Inkling-2-Mini UD-IQ4_XS",
     "publisher": "Unsloth (quantized Thinking Machines Inkling-2-Mini weights)",
     "variant": "UD-IQ4_XS quantized weights (+ optional lossless DSpark Q8_0 drafter)",
-    "summary": "One B70 (32 GiB): cold uncached 12-prompt realistic suite (512-token cap, cached_tokens=0) reaches 93.99\u201394.51 tok/s plain and 125.40\u2013128.51 tok/s with lossless DSpark (12/12 prompts bit-identical across all 4 fresh servers; 0 GPU faults). Direct CLI reaches 94.55 tok/s plain / 155.19 tok/s DSpark / 160.7 tok/s 4-seq; 6-card 200K shared decode reaches 65.14 plain / 138.69 DSpark and 1M needle reaches 891.6 prompt / 68.59 decode.",
+    "summary": "One B70 (32 GiB): cold uncached 12-prompt realistic suite (512-token cap, cached_tokens=0) reaches 95.53–95.75 tok/s plain and 126.08–128.69 tok/s with lossless DSpark (12/12 prompts bit-identical across all 4 fresh servers; 0 GPU faults). Direct CLI reaches 95.76 tok/s plain (90.08 at 3K) / 156.49 tok/s DSpark / 2,000.4 tok/s 3K prompt / 163.0 tok/s 4-seq. Lossless wide serving (ink_run_multi) reaches 462.48 tok/s (c=32 @ 2K) & 403.08 tok/s (c=32 @ 8K, 2.87 GiB free) on 1×B70, 641.29 (c=32, 20.04/u) & 903.49 tok/s (c=64) on 2×B70 DP, and 263.84 (28K) / 248.56 tok/s (32K, 1,048,576 KV pos) on 2×B70 Split+Wide.",
     "quantization": "UD-IQ4_XS",
-    "runtime_label": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + DSpark)",
+    "runtime_label": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi + DSpark)",
     "operating_systems": [
       "Linux"
     ],
@@ -43,16 +43,16 @@
       "lossless",
       "lab replay"
     ],
-    "published_at": "2026-11-28",
+    "published_at": "2026-11-29",
     "featured_metric": null,
-    "benchmark_status": "Four fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 12/12 bit-identical Plain==DSpark): 93.99\u201394.51 tok/s plain and 125.40\u2013128.51 tok/s DSpark (1\u2013100 class-balanced median). Clean-host OS replay and external publication attestation remain pending."
+    "benchmark_status": "Four fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 12/12 bit-identical Plain==DSpark): 95.53–95.75 tok/s plain and 126.08–128.69 tok/s DSpark (1–100 class-balanced median). Clean-host OS replay and external publication attestation remain pending."
   },
   "hardware": {
     "accelerator": "Intel Arc Pro B70 32 GiB",
     "cards": 1,
     "host_ram_min_bytes": 16106127360,
     "model_weight_bytes": 15733755232,
-    "note": "Fits entirely on one 32 GiB Intel Arc Pro B70 (27.1 GiB VRAM plain / 27.9 GiB VRAM with DSpark at 64K context) on a 15 GiB host; scales to 2\u20136 cards and 1M context via host-staged pipeline split and shared KV."
+    "note": "Fits entirely on one 32 GiB Intel Arc Pro B70 (27.1 GiB VRAM plain / 27.9 GiB VRAM with DSpark at 64K context) on a 15 GiB host; scales to 2×B70 DP/Split wide concurrency (up to c=64 @ 8K or c=32 @ 32K / 1M KV positions) and 2–6 cards / 1M context via host-staged pipeline split and shared KV."
   },
   "model": {
     "repository": "unsloth/Inkling-2-Mini-GGUF",
@@ -62,12 +62,12 @@
   },
   "runtime": {
     "kind": "native",
-    "engine": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run); strict IEEE -fp-model=precise -ffp-contract=off",
-    "source_commit": "ce1f2ea9fa3e8e09ee5eed38851ccd7ed5c76fcc",
+    "engine": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi); strict IEEE -fp-model=precise -ffp-contract=off",
+    "source_commit": "16a1b6560b5ce7593c711690ad424e04584f236f",
     "build_entrypoint": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
     "compiler": "Intel oneAPI DPC++/C++ Compiler 2026.1 (intel_gpu_bmg_g31)",
     "kv_cache": "FP16",
-    "note": "Bit-exact against baseline v8 across all 15/15 check-exact.sh gates (426/426 tensor dumps, DSpark, 4-seq, vision) with lossless F32_HI16 certification, NVFP4 SOA tiles, fused moe_route_group, XWoQ8+attn_tail, ffn_tail_reuse, short-path mix_fast, and multi-row WO producer PE + fused causal attn_tail."
+    "note": "Bit-exact against baseline v8 across all 15/15 check-exact.sh gates (426/426 tensor dumps, DSpark, 4-seq, vision) with lossless F32_HI16 certification, NVFP4 SOA tiles, zero-SLM XSmall3, WG-local DownTail fusion (SLM-only barrier), DSpark ApoDcK, App 47 Q-prune + 8-row flash decode, wide c=16/32 kernels, SWA slab packing (+1.88 GiB), and 2×B70 Split+Wide."
   },
   "project_patches": {
     "required": false,
@@ -104,8 +104,8 @@
       "name": "neural.download lab",
       "kind": "lab",
       "status": "integrated",
-      "contribution": "Standalone Xe2 SYCL/ESIMD/XMX inference engine, exact BF16-split DPAS, lossless F32_HI16 certification, NVFP4 SOA packing, fused moe_route_group, XWoQ8+attn_tail, DSpark speculative decoding, and OpenAI-compatible HTTP server.",
-      "validated_effect": "Four fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 0 GPU faults): 93.99\u201394.51 tok/s plain and 125.40\u2013128.51 tok/s DSpark with 12/12 prompts (6,144 tokens) 100% bit-identical across all 4 servers.",
+      "contribution": "Standalone Xe2 SYCL/ESIMD/XMX inference engine, exact BF16-split DPAS, lossless F32_HI16 certification, NVFP4 SOA packing, DownTail fusion, zero-SLM XSmall3, wide c=16/32/64 DP & 2×B70 Split+Wide serving, DSpark speculative decoding, and OpenAI-compatible HTTP server.",
+      "validated_effect": "Four fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 0 GPU faults): 95.53–95.75 tok/s plain and 126.08–128.69 tok/s DSpark with 12/12 prompts (6,144 tokens) 100% bit-identical across all 4 servers.",
       "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
       "profile": "https://github.com/steveseguin/b70-optimization-lab"
     }
@@ -116,28 +116,28 @@
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
   "text_measurements": {
-    "scope": "Writing speed is the class-balanced median for output tokens 1\u2013100 on 12 cold prompts with a 512-token cap. Each first server also handled one separate uncached 1,276-token reading probe with 16 output tokens. Reading speed divides those 1,276 input tokens by the probe's wall time to first token. The second servers repeated the writing suite only.",
+    "scope": "Writing speed is the class-balanced median for output tokens 1–100 on 12 cold prompts with a 512-token cap. Each first server also handled one separate uncached 1,370-token reading probe with 16 output tokens. Reading speed divides those 1,370 input tokens by the probe's wall time to first token. The second servers repeated the writing suite only.",
     "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
     "rows": [
       {
-        "label": "Fresh server 1 (1\u00d7 B70, Plain)",
+        "label": "Fresh server 1 (1× B70, Plain)",
         "status": "lab replay passed realistic_final_gate; clean-host replay pending",
         "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-        "decode_tok_s": 94.51,
-        "prefill_tok_s": 1540.9,
-        "prefill_input_tokens": 1276,
-        "ttft_ms": 828.1,
+        "decode_tok_s": 95.75,
+        "prefill_tok_s": 1595.9,
+        "prefill_input_tokens": 1370,
+        "ttft_ms": 858.5,
         "response_cap": 512,
         "samples": 1
       },
       {
-        "label": "Fresh server 1 (1\u00d7 B70, DSpark INK_SPEC=7)",
+        "label": "Fresh server 1 (1× B70, DSpark INK_SPEC=7)",
         "status": "lab replay passed realistic_final_gate; 12/12 bit-identical to Plain",
         "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-        "decode_tok_s": 125.4,
-        "prefill_tok_s": 1463.9,
-        "prefill_input_tokens": 1276,
-        "ttft_ms": 871.7,
+        "decode_tok_s": 126.08,
+        "prefill_tok_s": 1491.8,
+        "prefill_input_tokens": 1370,
+        "ttft_ms": 918.4,
         "response_cap": 512,
         "samples": 1
       }
