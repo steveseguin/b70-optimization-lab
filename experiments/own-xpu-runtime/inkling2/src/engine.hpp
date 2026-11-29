@@ -44,6 +44,11 @@
 #include "xmx_small3_ppair.hpp"
 #include "moe_route_opt.hpp"
 #include "xmx_q_direct.hpp"
+#include "xmx_prod2_ppair.hpp"
+#include "moe_route_group_opt.hpp"
+#include "mix_live_opt.hpp"
+#include "ctl_out_pack64.hpp"
+#include "ctl_down_fused.hpp"
 #include <cmath>
 
 namespace ink {
@@ -237,6 +242,21 @@ struct Engine {
     // INK_XQ_DIRECT: one-token layers 20-23 XQ experts pass packed 8-word B directly into dpas1 with pipelined us4 A reads
     // (xmx_q_direct.hpp xqd::full1<MODE, 5>; strict 0/1)
     bool xq_direct_on = live_env_flag("INK_XQ_DIRECT", true);
+    // Win #31 (R15+R16) strict 0/1 single-card levers (all default 1, 0 extra VRAM, 0 new spills):
+    // INK_PROD2_PPAIR: prompt NVFP4 super-tiles use packed-pair UE4M3 decode (xmx_prod2_ppair.hpp pp2::PROD)
+    bool prod2_ppair_on = live_env_flag("INK_PROD2_PPAIR", true);
+    // INK_ROUTE_GRP_OPT: 2..8-token 128-expert K=8 fused route+group uses lane-sorted + SLM mask (moe_route_group_opt.hpp)
+    bool route_grp_opt_on = live_env_flag("INK_ROUTE_GRP_OPT", true);
+    // INK_MIX_LIVE: live depth-mix specialization NS=2..5 (mix_live_opt.hpp mlo::MIX_NS_RMS)
+    bool mix_live_on = live_env_flag("INK_MIX_LIVE", true);
+    // INK_CTL64_PACK: coalesced rank-64 K_F32H control output (ctl_out_pack64.hpp CTL64_PACK16; packed in-place in 2nd half)
+    bool ctl64_pack_on = live_env_flag("INK_CTL64_PACK", true);
+    // INK_CTL_DOWN_FUSED: fused 1-row ctl_norm + K_F32H loop_down (-48 launches/step; ctl_down_fused.hpp attn RWG=8, mlp RWG=2)
+    bool ctl_down_fused_on = live_env_flag("INK_CTL_DOWN_FUSED", true);
+    std::set<const uint8_t *> ctl64_packed;                              // slots already repacked in-place
+    std::set<std::pair<const uint8_t *, const uint8_t *>> ctl64_pairs;   // validated disjoint (ga.p, fo.p) pairs eligible for PACK16
+    std::unordered_map<const uint8_t *, size_t> cdf_down_bytes;          // verified device byte extents for K_F32H loop_down tensors
+    std::vector<rgo::BufCaps> rgo_caps;     // precomputed Device allocation capacities per physical layer for moe_route_group_opt
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -1133,6 +1153,70 @@ struct Engine {
             } else
                 std::fprintf(stderr, "[xdw] INK_WIDE_DENSE=%d: no wide parts (steps of 9-32 tokens on xd::dense, Mpad 64)\n", wide_cfg.wide_dense);
 #endif
+        }
+        // Win #31 zero-extra-VRAM startup prep:
+        auto owned_rem = [&](const uint8_t *p) -> size_t {
+            if (!p) return 0;
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            for (size_t i = 0; i < d.owned.size(); ++i) {
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(d.owned[i]);
+                const size_t nb = d.owned_bytes[i];
+                if (addr >= lo && addr - lo <= nb) return nb - (addr - lo);
+            }
+            return 0;
+        };
+        // 1. In-place PACK16 copy in the unused 2nd half [294912, 589824) of each certified K_F32H loop_gain/loop_forget slot,
+        // proving exclusive tensor-home ownership via wt[name] == w.p (as certify_half does) and recording accepted pairs.
+        if (ctl64_pack_on && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
+            auto slot_ok = [&](const W &w) -> bool {
+                return w && w.p && w.t && w.kind == K_F32H && w.t->type == G_F32 && w.rb == (size_t)2 * ctl64::COLS &&
+                       w.t->n_dims == 2 && w.t->ne.size() == 4 && w.t->ne[0] == (int64_t)ctl64::COLS &&
+                       w.t->ne[1] == (int64_t)ctl64::ROWS && w.t->ne[2] == 1 && w.t->ne[3] == 1 &&
+                       w.t->rows() == (int64_t)ctl64::ROWS && w.t->bytes == ctl64::F32_BYTES &&
+                       (reinterpret_cast<uintptr_t>(w.p) % 4) == 0 &&
+                       wt.has(w.t->name) && wt[w.t->name] == w.p && owned_rem(w.p) >= ctl64::F32_BYTES;
+            };
+            int nctl64 = 0;
+            for (const Layer &l : m.L) {
+                for (int k = 0; k < 4; ++k) {
+                    const W &ga = l.loop_gain[k], &fo = l.loop_forget[k];
+                    if (!slot_ok(ga) || !slot_ok(fo) || ga.t->name == fo.t->name) continue;
+                    const uintptr_t ga_lo = reinterpret_cast<uintptr_t>(ga.p), fo_lo = reinterpret_cast<uintptr_t>(fo.p);
+                    if (ga_lo < fo_lo + ctl64::F32_BYTES && fo_lo < ga_lo + ctl64::F32_BYTES) continue;
+                    for (const uint8_t *p : {ga.p, fo.p}) {
+                        if (ctl64_packed.insert(p).second) {
+                            ctl64::repack_ctl64_home(d.q, const_cast<uint8_t *>(p), ctl64::F32_BYTES).wait_and_throw();
+                            ++nctl64;
+                        }
+                    }
+                    ctl64_pairs.insert({ga.p, fo.p});
+                }
+            }
+            if (nctl64 > 0) std::fprintf(stderr, "[ctl64] packed %d certified K_F32H loop gain/forget slots in-place (0 extra VRAM)\n", nctl64);
+        }
+        // 2. Verify device-owned readable extent once per certified K_F32H loop_down weight for ctl_down_fused.
+        if (ctl_down_fused_on && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
+            constexpr size_t NEED_DOWN_BYTES = (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H;
+            for (const Layer &l : m.L) {
+                for (int k = 0; k < 4; ++k) {
+                    const W &ld = l.loop_down[k];
+                    if (!ld || !ld.p || !ld.t || ld.kind != K_F32H || ld.t->type != G_F32 ||
+                        ld.rb != cdf::ROW_BYTES_F32H || (reinterpret_cast<uintptr_t>(ld.p) % 16) != 0)
+                        continue;
+                    if (!wt.has(ld.t->name) || wt[ld.t->name] != ld.p) continue;
+                    const size_t rem = owned_rem(ld.p);
+                    const size_t cap_bytes = std::min<size_t>(rem, (size_t)ld.t->bytes);
+                    if (cap_bytes >= NEED_DOWN_BYTES) cdf_down_bytes[ld.p] = cap_bytes;
+                }
+            }
+        }
+        // 3. Precompute Device allocation capacities once per physical layer for moe_route_group_opt (0 per-step overhead).
+        if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used)) {
+            rgo_caps.resize(m.L.size());
+            for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                if (m.L[ip].exp_probs_b)
+                    rgo_caps[ip] = rgo::device_caps(d, rlog, f32(m.L[ip].exp_probs_b), eids, wts, grp);
+            }
         }
     }
 
@@ -2083,7 +2167,7 @@ struct Engine {
     bool mix_f(const std::vector<const float *> &blocks, const float *cur, const float *query, int nq, int qi0, int mk,
                float *out, const fz::NormOut *no, int n, const char *label, int t0 = 0) {
         if (!mix_tab || qi0 < 0) return false;
-        fz::MixF a;
+        fz::MixF a{};
         const int nb = (int)blocks.size();
         if (nb + 1 > ops::MIX_MAX) throw std::runtime_error("engine: too many blocks");
         for (int s = 0; s < nb; ++s) {
@@ -2096,7 +2180,10 @@ struct Engine {
         a.query = query; a.nq = nq; a.qi0 = qi0;
         a.tinv = tab_inv; a.tsc = tab_sc; a.T = T; a.NQA = mix_nqa; a.mk_slot = mk; a.qall = mix_qall; a.t0 = t0;
         if (!pend.sink) pend.sink = warm_sink;
-        pr(label, fz::mix_fused(d.q, a, m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, mix_fast ? 1 : 0));
+        if (mix_live_on && mix_fast)
+            pr(label, mlo::mix_live(d.q, mlo::MIX_NS_RMS, a, (int)lbuf.size(), m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, 1));
+        else
+            pr(label, fz::mix_fused(d.q, a, m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, mix_fast ? 1 : 0));
         pend = {};
         return true;
     }
@@ -2138,6 +2225,22 @@ struct Engine {
         pr("mix_scores", fz::mix_scores(d.q, a, m.hp.n_embd, query, nq, mix_inv, mix_sc, n, n_tok));
         pr("mix_norm", fz::mix_out_norm(d.q, a, m.hp.n_embd, nq, mix_inv, mix_sc, nullptr, no, m.hp.eps, n, n_tok));
     }
+    bool cdf_down_ok(const W &ld, size_t &w_bytes_out) const {
+        if (!ld || !ld.p || !ld.t || ld.kind != K_F32H || ld.t->type != G_F32 || ld.rb != cdf::ROW_BYTES_F32H ||
+            ld.t->n_dims != 2 || ld.t->ne.size() != 4 || ld.t->ne[0] != (int64_t)cdf::COLS ||
+            ld.t->ne[1] != (int64_t)cdf::ROWS || ld.t->ne[2] != 1 || ld.t->ne[3] != 1 ||
+            ld.t->rows() != (int64_t)cdf::ROWS ||
+            ld.t->bytes != (uint64_t)cdf::ROWS * (uint64_t)cdf::COLS * sizeof(float) ||
+            (reinterpret_cast<uintptr_t>(ld.p) % 16) != 0)
+            return false;
+        auto it = cdf_down_bytes.find(ld.p);
+        if (it == cdf_down_bytes.end() || it->second < (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H) return false;
+        w_bytes_out = it->second;
+        return true;
+    }
+    bool ctl64_pair_ok(const W &ga, const W &fo) const {
+        return ctl64_pack_on && ga && fo && ga.p && fo.p && ctl64_pairs.count({ga.p, fo.p}) != 0;
+    }
     // control(cur, msg, layer, module) (inkling2.cpp:237) into y. reuse_state lives for exactly one same-application
     // control loop: entering any call consumes it, and only a completed ctl_norm_tiles -> dense_t -> ctl_out_r64 path arms it.
     void control(const float *cur, const float *mg, const Layer &l, int mod, float *y, CtlNormReuse &reuse_state) {
@@ -2148,6 +2251,7 @@ struct Engine {
         bool made_tiles = false;
         DTune dd;
         const W &ld = l.loop_down[mod];
+        size_t ld_cap_bytes = 0;
         if (n > 1 && ctl_nt_on() && E == 2304 && (int)ld.t->ne[0] == 2 * E && dense_tiles(ld, n, dd)) {
             // the norms straight into the tiles' input layout (ctl_norm_tiles: rms_norm_multi + dense_gather's values)
             // The direct dense_t below only reads Xd. Reuse requires the preceding call to have armed the same cur/shape.
@@ -2157,6 +2261,10 @@ struct Engine {
             WView v = ld.view();
             if (v.kind == K_Q6_KP && !q6u.empty()) { auto it = q6u.find(ld.t); if (it != q6u.end()) v = it->second; }
             pr(wlabel(ld), dense_t(d.q, v, n, Xd, ctl_z, (int)ld.t->rows(), dd));
+        } else if (n == 1 && ctl_down_fused_on && E == cdf::E && h.gate_rank == cdf::ROWS && cur && mg && ctl_z && cdf_down_ok(ld, ld_cap_bytes)) {
+            const cdf::ModuleInput mi = cdf::from_wview(ld.view(), cur, (size_t)E, mg, (size_t)E, ld_cap_bytes, ctl_z, (size_t)h.gate_rank);
+            const auto plan = cdf::Plan<1>::make({mi}, 2, eps);
+            pr("ctl_down_fused", cdf::launch_rwg<2, 1>(d.q, plan));
         } else {
             const fz::NormJob jobs[2] = {{cur, ctl_h, nullptr, E, 2 * E}, {mg, ctl_h + E, nullptr, E, 2 * E}};
             pr("ctl_norm", fz::rms_norm_multi(d.q, jobs, 2, E, n, 1e-6f));
@@ -2194,7 +2302,13 @@ struct Engine {
         if (n == 1 && ctl_batch && ctl_multi_ok(ga.view(), fo.view())) {
             CtlJobs cj;
             ctl_add(cj, ga.view(), fo.view(), ctl_z, CtlOp{cur, mg, y, E});
-            if (ctl_rows_ok(cj)) { pr("ctl_out", ctl_rows(d.q, cj)); return; }
+            if (ctl_rows_ok(cj)) {
+                if (ctl64_pair_ok(ga, fo) && E == ctl64::ROWS && h.gate_rank == ctl64::COLS)
+                    pr("ctl_out", ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16));
+                else
+                    pr("ctl_out", ctl_rows(d.q, cj));
+                return;
+            }
         }
         pr("ctl_out", gemv_pair(d.q, ga.view(), fo.p, 0, E, nullptr, n, ctl_z, h.gate_rank, 0, CtlOp{cur, mg, y, E}, 2));
     }
@@ -2279,17 +2393,36 @@ struct Engine {
         }
         cj.nt = n;
         if (n > 1 && !ctl_rows_ok(cj)) return false; // (ctl_multi takes one token)
-        fz::NormJob jobs[6];
-        for (int j = 0; j < nm; ++j) {
-            jobs[2 * j] = {in[j], ctl_h3 + (size_t)j * SB_MAX * 2 * E, nullptr, E, 2 * E};
-            jobs[2 * j + 1] = {mg[j], ctl_h3 + (size_t)j * SB_MAX * 2 * E + E, nullptr, E, 2 * E};
+        size_t ld3_cap[3] = {0, 0, 0};
+        if (n == 1 && nm == 3 && ctl_down_fused_on && E == cdf::E && R == cdf::ROWS && ctl_z3 &&
+            cdf_down_ok(l.loop_down[mods[0]], ld3_cap[0]) && cdf_down_ok(l.loop_down[mods[1]], ld3_cap[1]) &&
+            cdf_down_ok(l.loop_down[mods[2]], ld3_cap[2]) &&
+            in[0] && in[1] && in[2] && mg[0] && mg[1] && mg[2]) {
+            std::array<cdf::ModuleInput, 3> mis{};
+            for (int j = 0; j < 3; ++j) {
+                const W &ld = l.loop_down[mods[j]];
+                mis[j] = cdf::from_wview(ld.view(), in[j], (size_t)E, mg[j], (size_t)E, ld3_cap[j],
+                                         ctl_z3 + (size_t)j * SB_MAX * R, (size_t)R);
+            }
+            const auto plan = cdf::Plan<3>::make(mis, 8, 1e-6f);
+            pr("ctl_down_fused3", cdf::launch_rwg<8, 3>(d.q, plan));
+        } else {
+            fz::NormJob jobs[6];
+            for (int j = 0; j < nm; ++j) {
+                jobs[2 * j] = {in[j], ctl_h3 + (size_t)j * SB_MAX * 2 * E, nullptr, E, 2 * E};
+                jobs[2 * j + 1] = {mg[j], ctl_h3 + (size_t)j * SB_MAX * 2 * E + E, nullptr, E, 2 * E};
+            }
+            pr("ctl_norm", fz::rms_norm_multi(d.q, jobs, 2 * nm, E, n, 1e-6f));
+            MultiJobs mj; // (gemv_split is slower for these three: multi.hpp split_ok)
+            for (int j = 0; j < nm; ++j)
+                multi_add(mj, l.loop_down[mods[j]].view(), ctl_h3 + (size_t)j * SB_MAX * 2 * E, ctl_z3 + (size_t)j * SB_MAX * R, 1, 2 * E, R);
+            pr(nm == 3 ? "w:loop_down3" : "w:loop_down1", n == 1 ? gemv_multi(d.q, mj, 2) : gemv_multi_m(d.q, mj, n, false, 2));
         }
-        pr("ctl_norm", fz::rms_norm_multi(d.q, jobs, 2 * nm, E, n, 1e-6f));
-        MultiJobs mj; // (gemv_split is slower for these three: multi.hpp split_ok)
-        for (int j = 0; j < nm; ++j)
-            multi_add(mj, l.loop_down[mods[j]].view(), ctl_h3 + (size_t)j * SB_MAX * 2 * E, ctl_z3 + (size_t)j * SB_MAX * R, 1, 2 * E, R);
-        pr(nm == 3 ? "w:loop_down3" : "w:loop_down1", n == 1 ? gemv_multi(d.q, mj, 2) : gemv_multi_m(d.q, mj, n, false, 2));
-        pr("ctl_out", n > 1 || ctl_rows_ok(cj) ? ctl_rows(d.q, cj) : ctl_multi(d.q, cj, 2));
+        bool use_ctl64 = ctl64_pack_on && E == ctl64::ROWS && R == ctl64::COLS && cj.nt <= ctl64::MAX_TOK && ctl_rows_ok(cj);
+        for (int j = 0; j < nm && use_ctl64; ++j)
+            use_ctl64 = ctl64_pair_ok(l.loop_gain[mods[j]], l.loop_forget[mods[j]]);
+        pr("ctl_out", use_ctl64 ? ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16)
+                                : (n > 1 || ctl_rows_ok(cj) ? ctl_rows(d.q, cj) : ctl_multi(d.q, cj, 2)));
         return true;
     }
 
@@ -3117,10 +3250,16 @@ struct Engine {
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
-            if (route_grouped)
-                pr("moe_route_group", moe_route_group(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale,
-                                                       eids, wts, an, grp));
-            else
+            if (route_grouped) {
+                if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used) && ip >= 0 && ip < (int)rgo_caps.size() &&
+                    rgo_caps[ip].bias >= (size_t)h.n_expert)
+                    pr("moe_route_group", rgo::moe_route_group_opt(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used,
+                                                                   h.expert_scale, eids, wts, an, grp, rgo_caps[ip],
+                                                                   rgo::Arm::SORT_PLUS_MASK));
+                else
+                    pr("moe_route_group", moe_route_group(d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale,
+                                                          eids, wts, an, grp));
+            } else
                 pr("moe_route", (route_sg ? (route_opt_on ? ro::moe_route_opt : ops::moe_route_sg) : ops::moe_route)(
                                     d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale, eids, wts, an));
             if (route_stats && ntok > 1) { // INK_ROUTE_STATS=1: distinct experts of the step's tokens per layer (stderr)
@@ -3228,9 +3367,19 @@ struct Engine {
                                 pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
                             else
                                 pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
-                            pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
-                            pr("moe_down", xm::prod2<4, 4, 4, 1>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
-                                                                 yk + (size_t)c0 * h.n_used * E, E));
+                            const bool use_prod2pp = prod2_ppair_on && E > 0 && E % 64 == 0 && nff > 0 && nff % 64 == 0 &&
+                                                     (nff / 16) % 4 == 0 && (E / 32) % 4 == 0 && xst.sm == 4 && stb >= 0 &&
+                                                     gv.p && dv.p && xP && xHp && yk && grp.tile_exp && grp.tile_s0 &&
+                                                     grp.tile_n && grp.slots && xst.t0 && xst.n && xst.count;
+                            if (use_prod2pp) {
+                                pr("moe_gate_up", pp2::prod2pp<4, 4, 4, 0, pp2::PROD>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+                                pr("moe_down", pp2::prod2pp<4, 4, 4, 1, pp2::PROD>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
+                                                                                    yk + (size_t)c0 * h.n_used * E, E));
+                            } else {
+                                pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+                                pr("moe_down", xm::prod2<4, 4, 4, 1>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
+                                                                     yk + (size_t)c0 * h.n_used * E, E));
+                            }
                         }
                     }
                 } else if (xq && gv.kind == K_XQ && dv.kind == K_XQ) { // layers 20-23 on the matrix engines (xmx_q.hpp), every step size the same bits
