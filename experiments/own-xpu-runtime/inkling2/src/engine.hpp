@@ -11,6 +11,7 @@
 #include "tok_tiles.hpp"
 #include "multi.hpp"
 #include "xmx_moe.hpp"
+#include "xmx_moe_down_tail.hpp"
 #include "xmx_esimd.hpp"
 #include "xmx_q.hpp"
 #include <unordered_map>
@@ -29,10 +30,10 @@
 #include "xmx_moe_wide_v2.hpp"
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
-#include "attn_prep_opt.hpp"
 #include "xmx_dense_wide.hpp"
 #endif
 #include "live_plan.hpp"
+#include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, true> is called under INK_WIDE_MULTI only
 #include "ops.hpp"
 #include <cmath>
 
@@ -208,6 +209,9 @@ struct Engine {
     bool route_group = live_env_flag("INK_ROUTE_GROUP", true); // 2-8 tokens: route + metadata in one work-group
     bool moe_split_once = live_env_flag("INK_MOE_SPLIT_ONCE", true); // prompt tiles: split each token once, scatter via sloc
     bool ffn_reuse = live_env_flag("INK_FFN_REUSE", true); // same-sequence 2-8-token tails: each combine once via SLM
+    // INK_DOWN_TAIL: one-token NVFP4 steps run the XFull down product and the whole plain ffn_tail in one launch
+    // (xmx_moe_down_tail.hpp dt::down_tail<1, 0>: the same words; INK_DOWN_TAIL=0 off, strict 0/1)
+    bool down_tail_on = live_env_flag("INK_DOWN_TAIL", true);
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -230,8 +234,16 @@ struct Engine {
     bool flash = true;
     bool flash_dec = true; // INK_FLASH_DEC=0: steps below flash_min keep scores in P (attn_scores_* + attn_flash_part)
     bool flash_lean = true; // INK_FLASH_LEAN=0: the prompt kernel without constant Q offsets, local block loads, rows' maxima
-    // the last application's prompt tiles: only the query tiles the output needs (live_q0; INK_ATT_LIVE=0 off)
+    // the last application's prompt tiles: only the query tiles the output needs (app47_live_q0; INK_ATT_LIVE=0 off)
     bool att_live = live_env_flag("INK_ATT_LIVE", true);
+    // App 47's Q / R / sink / gate products and prep follow that same suffix. Both kill switches are strict 0/1;
+    // INK_NO_PRUNE=1 also disables the incumbent downstream suffix pruning. Splits and multi-sequence configurations
+    // fail closed even when their current step happens to contain one sequence.
+    bool no_prune = live_env_flag("INK_NO_PRUNE", false);
+    bool app47_qprune_on = live_env_flag("INK_APP47_QPRUNE", true);
+    // App 47's live suffix of at most eight rows (the same lq0): block parts + fold instead of attn_flash_tile
+    // (strict planner app47_flash_dec_blocks; INK_APP47_FLASH_DEC=0 off, strict 0/1)
+    bool app47_flash_dec = live_env_flag("INK_APP47_FLASH_DEC", true);
     // the windowed writing steps' attention (attn_win_fused): sub-groups of 16 keys all past the row's position leave
     // out the score products, whose scores the mask replaces anyway (INK_WIN_SKIP_SG=0 off)
     bool win_skip_sg = live_env_flag("INK_WIN_SKIP_SG", true);
@@ -239,6 +251,10 @@ struct Engine {
     bool bias_live = live_env_flag("INK_BIAS_LIVE", true);
     // INK_PREP_OPT: dump-off Kx/Vx stores are suppressed in attn_prep / attn_prep_sg
     bool prep_opt = live_env_flag("INK_PREP_OPT", true);
+    // INK_PREP_DC: steps of 2..SB_MAX tokens with a relative-bias table (DSpark checks, small multi-sequence steps) run
+    // attn_prep_opt.hpp's arm A (8 table segments per R work-group: one clip, one wg_sum per row) instead of fz::attn_prep,
+    // the same words; one-token steps and >= 9 rows keep their incumbent prep (INK_PREP_DC=0 off, strict 0/1)
+    bool prep_dc_on = live_env_flag("INK_PREP_DC", true);
     int dec_rows = 16;     // rows per attn_flash_dec launch, i.e. per read of the keys and values
     int dec_mem = 16;      // rows of the whole context the parts buffer holds (more rows go through it in chunks)
     size_t dec_cap = 0;    // the parts buffer's (row, block) entries per head
@@ -1427,21 +1443,22 @@ struct Engine {
         ~Ring9Stage() { if (active) restore(); }
     };
 #endif
-    // the last application (full attention) of a plain step: the first query row whose attention a later value reads,
-    // rounded down to attn_flash_tile's 8 queries (0: every row). The step's output is the last row's logits; the
-    // rows that live on are the K/V cache (attn_prep, every row as before) and the convolution states (the last 3 rows
-    // of wo's output, attn_tail; the last 3 expert combines, ffn_tail). l_out[t] reads combines t-3..t, combine
-    // u reads attn_out[u] through ffn_inp and the MoE (each row its own), and attn_out[u] reads wo rows u-3..u.
-    // Thus attention rows ntok-7..ntok-1 cover the last l_out and both states. The tails run on that aligned suffix:
-    // their first three relative rows are dead scaffolding, while every surviving window is wholly inside the suffix.
-    // The suffix's product calls keep the unpruned step's dispatch family; only their row counts and base pointers move.
-    // Every row is needed by all-logit steps, the drafter (feat: every final normed row; on_step), checks
-    // (keep_states: every row's states), rows of different sequences, and dumps.
-    int live_q0(int il, int ntok) const {
-        if (!att_live || il != m.hp.n_app - 1 || m.hp.swa[il] || all_logits || feat || on_drafter_step || on_step || keep_states || mrows ||
-            route_stats || dump.on())
-            return 0;
-        return live_tail_q0(ntok);
+    // The last application (physical layer 23): the first query row whose attention a later value reads, rounded down
+    // to attn_flash_tile's 8 queries (0: every row). The step's output is the last row's logits; the rows that live on
+    // are the K/V cache (attn_prep, every row as before) and the convolution states (the last 3 rows of wo's output,
+    // attn_tail; the last 3 expert combines, ffn_tail). l_out[t] reads combines t-3..t, combine u reads attn_out[u]
+    // through ffn_inp and the MoE (each row its own), and attn_out[u] reads wo rows u-3..u. Thus attention rows
+    // ntok-7..ntok-1 cover the last l_out and both states. The suffix's product calls keep the unpruned step's dispatch
+    // family; only their row counts and base pointers move. Every row is needed by all-logit steps, the drafter,
+    // observers, checks, rows of different sequences and dumps. The spec is shared by downstream and upstream pruning.
+    App47LiveSpec app47_live_spec(int il, int ntok, bool flash_tile, bool loop_message) const {
+        App47LiveSpec s{};
+        s.ntok = ntok; s.app = il; s.n_app = m.hp.n_app; s.physical = m.hp.phys(il);
+        s.att_live = att_live; s.no_prune = no_prune; s.flash_tile = flash_tile; s.loop_message = loop_message;
+        s.swa = m.hp.swa[il]; s.all_logits = all_logits; s.drafter_features = feat; s.drafter_hook = !!on_drafter_step;
+        s.observer = !!on_step; s.keep_states = keep_states; s.multi_sequence = mrows;
+        s.route_stats = route_stats; s.dump = dump.on();
+        return s;
     }
     // the token embedding table in host memory (ink_run leaves it off the card: m.tok_embd.p null; INK_EMBD_HOST=0 keeps
     // it there): each step's rows are decoded on the host with the kernel's expressions (F<type>::decode32: Q8_0 y = q * d,
@@ -1661,7 +1678,9 @@ struct Engine {
         const int E = h.n_embd, hd = h.head_dim, nh = h.n_head, nkvh = h.n_head_kv, kd = nkvh * hd;
         const int pos0 = n_past; // (rows of different sequences: their own positions, mrow_host)
         n_tok = ntok;
-        if (!mrows && pos0 + ntok > cap) throw std::runtime_error("engine: context full");
+        // 64-bit end; the attention kernels form pos0 + ntok (+ 15 in attn_flash_dec's last key group) in int (Audit #52)
+        if (!mrows && ((std::int64_t)pos0 + ntok > cap || (std::int64_t)pos0 + ntok > (std::int64_t)std::numeric_limits<int>::max() - APP47_FLASH_END_MARGIN))
+            throw std::runtime_error("engine: context full");
         if (shard_S > 0 && !shard_copy && (ntok > dec_rows || pos0 < shard_S + m.hp.rel_extent || !flash || !flash_dec || mrows))
             throw std::runtime_error("engine: a shared cache takes writing steps past S only (shard_end first)");
         if (ntok < 1 || ntok > T) // the buffers hold T tokens: a bigger step writes past them (a card page fault)
@@ -1832,6 +1851,22 @@ struct Engine {
             float *st_out = conv + ((size_t)(cpar ^ 1) * h.n_app + il) * conv_n;
             float *st_tok = keep_states ? cst + (size_t)il * conv_n : nullptr;
             const size_t sst = (size_t)h.n_app * conv_n;
+            // The incumbent app-47 fused flash path consumes only this suffix. Decide before the projections so Q, R,
+            // sink and gate can be produced at their original suffix offsets; K/V and dynamic taps never use qp0.
+            const bool tiles = !mrows && att_tile > 0 && ntok >= att_tile && vld > 0 && nh == 3 * nkvh && h.n_rel == 16;
+            const bool fl = flash && (swa ? h.n_swa : 0) == 0; // HEAD's flash && win == 0 (win is defined below)
+            const bool fl_tile = !mrows && fl && tiles && ntok >= flash_min && (shard_S == 0 || shard_copy);
+            const App47LiveSpec live_spec = app47_live_spec(il, ntok, fl_tile, mg[3] != nullptr);
+            const int lq0 = app47_live_q0(live_spec);
+            bool qprune_allow = app47_qprune_on && seqs.size() <= 1 && drafter_ring == 0;
+#ifdef INK_WIDE_MULTI
+            if (wide_dense_at(ntok, ntok)) qprune_allow = false;
+#endif
+            const App47QPrunePlan qprune = app47_qprune_plan_from_lq0(ntok, lq0, qprune_allow, split());
+            const int qp0 = qprune.q0, qn = qprune.rows;
+            const float *q_in = in[0] + (size_t)qp0 * E;
+            float *q_Q = Q + (size_t)qp0 * nh * hd, *q_R = R + (size_t)qp0 * nh * h.n_rel;
+            float *q_sinks = sinks + (size_t)qp0 * nh, *q_gate = gate + (size_t)qp0 * nh * hd;
             // INK_XMX_DENSE, steps of 1-8 tokens: the Q8E / BFE / Q6E matrices among the attention inputs in one ESIMD launch (each input
             // split once into its slot of xdPe), the others below as before
             bool xe_done[8] = {false, false, false, false, false, false, false, false};
@@ -1927,21 +1962,21 @@ struct Engine {
                 // steps of 1-8 tokens run every product here as before)
                 xw_keep_reset();
                 const bool wdone = ntok > SB_MAX;
-                const auto mmk = [&](int k, const W &w, const float *x, float *y) { if (!(wdone && xe_done[k])) mm(w, x, y, ntok); };
-                mmk(0, l.wq, in[0], Q);
-                mmk(5, l.rel, in[0], R);
-                mmk(6, l.sink, in[0], sinks);
-                mmk(7, l.wgate, in[0], gate);
-                mmk(1, l.wk, in[1], Kr);
-                if (!swa) mmk(3, l.k_conv_proj, in[1], dynK);
-                mmk(2, l.wv, in[2], Vr);
-                if (!swa) mmk(4, l.v_conv_proj, in[2], dynV);
+                const auto mmk = [&](int k, const W &w, const float *x, float *y, int n) { if (!(wdone && xe_done[k])) mm(w, x, y, n, ntok); };
+                mmk(0, l.wq, q_in, q_Q, qn);
+                mmk(5, l.rel, q_in, q_R, qn);
+                mmk(6, l.sink, q_in, q_sinks, qn);
+                mmk(7, l.wgate, q_in, q_gate, qn);
+                mmk(1, l.wk, in[1], Kr, ntok);
+                if (!swa) mmk(3, l.k_conv_proj, in[1], dynK, ntok);
+                mmk(2, l.wv, in[2], Vr, ntok);
+                if (!swa) mmk(4, l.v_conv_proj, in[2], dynV, ntok);
                 xw_keep_reset();
 #else
-                mm(l.wq, in[0], Q, ntok);
-                mm(l.rel, in[0], R, ntok);
-                mm(l.sink, in[0], sinks, ntok);
-                mm(l.wgate, in[0], gate, ntok);
+                mm(l.wq, q_in, q_Q, qn, ntok);
+                mm(l.rel, q_in, q_R, qn, ntok);
+                mm(l.sink, q_in, q_sinks, qn, ntok);
+                mm(l.wgate, q_in, q_gate, qn, ntok);
                 mm(l.wk, in[1], Kr, ntok);
                 if (!swa) mm(l.k_conv_proj, in[1], dynK, ntok);
                 mm(l.wv, in[2], Vr, ntok);
@@ -1953,10 +1988,9 @@ struct Engine {
 #ifdef INK_WIDE_MULTI
             Ring9Stage rs(*this, il, pos0, ntok, kd, h.n_swa); // before tiles: remains live through every attention path
 #endif
-            const bool tiles = !mrows && att_tile > 0 && ntok >= att_tile && vld > 0 && nh == 3 * nkvh && h.n_rel == 16;
             {   // convolutions, clips, positions, cache store, bias table (one launch)
                 fz::PrepArgs a{};
-                a.ntok = ntok; a.pos0 = pos0; a.nh = nh; a.nkvh = nkvh; a.hd = hd; a.nr = h.n_rel; a.ext = h.rel_extent;
+                a.ntok = ntok; a.q0 = qp0; a.pos0 = pos0; a.nh = nh; a.nkvh = nkvh; a.hd = hd; a.nr = h.n_rel; a.ext = h.rel_extent;
                 a.full = !swa; a.tau = tau;
                 a.Q = Q; a.q_clip = f32(l.q_clip); a.qk_clip = h.qk_clip;
                 a.Kr = Kr; a.Vr = Vr; a.dynK = dynK; a.dynV = dynV; a.k_conv = f32(l.k_conv); a.v_conv = f32(l.v_conv);
@@ -1974,6 +2008,10 @@ struct Engine {
                     }
                     a.tab_live = bias_live_dist(h.rel_extent, pl);
                 }
+                // INK_PREP_DC (2..SB_MAX rows; q0 > 0 only on app 47's prompt tiles, which have no table, guarded anyway);
+                // Ring9 rows and the >= 9-row C.TR8.S2 path below keep precedence in ink_run_multi
+                const bool pdc = prep_dc_on && ntok >= 2 && ntok <= SB_MAX && a.tab && a.q0 == 0 && a.hd == fz::PREP_WG &&
+                                 a.nr == SG && a.ext > 0 && a.ext % fz::PREP_WG == 0;
 #ifdef INK_WIDE_MULTI
                 const bool wp = wide_cfg.wide_prep && a.tab && a.hd == fz::PREP_WG && a.nr == SG && a.ext % fz::PREP_WG == 0 &&
                                 multi::wide_prep_rows(ntok);
@@ -1984,7 +2022,8 @@ struct Engine {
                     pr("attn_prep", apo::attn_prep_tiles<8, true>(d.q, a, 2, true));
                 } else
 #endif
-                if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
+                if (pdc) pr("attn_prep", apo::attn_prep_dc(d.q, a, 8));
+                else if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
                 else pr("attn_prep", fz::attn_prep(d.q, a));
             }
             dump.put(d, nm("Qcur", il), Q, hd, nh, ntok);
@@ -2123,18 +2162,27 @@ struct Engine {
                 if (wpe.pe) pe_rows += ntok;
             }
             // baseline v4, layers without a window: steps of >= flash_min tokens in one launch (bench_attn card 3, 100K keys
-            // x 256 rows: 33.5 -> 23.1 ms against scores + softmax + P.V; 128 rows 17.9 -> 14.9 with <4,3,2>)
-            const bool fl = flash && win == 0, fl_tile = !mrows && fl && tiles && ntok >= flash_min && (shard_S == 0 || shard_copy);
-            // lean (VAR 1052; bench_attn card 3, 100K keys x 256 rows: 20.46-21.05 -> 20.06-20.12 ms, 5.86-6.21 -> 5.53-5.60
-            // J, values the same): Q rows at constant offsets, the exponentials as local block loads, each sub-group the
-            // block maximum of its own 3 rows (3 reductions, not 24)
-            // the last application of a plain step: rows lq0.. only (live_q0; the keys, values and positions unchanged;
-            // !mg[3] also guards models whose final application sits inside a loop core and reads unshifted loop messages)
-            const int lq0 = fl_tile && !mg[3] ? live_q0(il, ntok) : 0;
+            // x 256 rows: 33.5 -> 23.1 ms against scores + softmax + P.V; 128 rows 17.9 -> 14.9 with <4,3,2>). Lean VAR 1052
+            // keeps Q rows at constant offsets, exponentials as local block loads and each sub-group's own rows' maxima.
+            // lq0 was fixed before the products: attention, wo, MoE, logits and both convolution tails all use that
+            // same suffix. !mg[3] is in live_spec, guarding a final application inside a loop core.
             const size_t lqo = (size_t)lq0 * nh * hd;
             const float *lQ = Q + lqo, *lRc = Rc + (size_t)lq0 * nh * h.n_rel, *lsk = sinks + (size_t)lq0 * nh, *lgt = gate + lqo;
             float *lat = att + lqo;
-            if (fl_tile && flash_lean)
+            const int app47_nblk = app47_flash_dec_blocks(App47FlashDecArgs{
+                .enabled = app47_flash_dec && flash_dec, .tile = fl_tile, .split = split(), .mrows = mrows, .shard_S = shard_S,
+                .pos0 = pos0, .ntok = ntok, .lq0 = lq0, .dec_cap = dec_cap,
+                .have_parts = pvpart != nullptr && pml != nullptr, .pe_active = wpe.pe != nullptr, .pvb = fz::PVB});
+            if (app47_nblk) {
+                // The proven eight-row suffix split reuses the existing parts and fold kernels (attn_flash_dec<3, 8, 1> is
+                // launch_dec's 8-row instantiation) and their exact bias, cache and output arguments. The planner rejects PE
+                // output, so pe_rows stays on the incumbent path.
+                pr("attn_pv_full", fz::attn_flash_dec<3, 8, 1>(d.q, lQ, Kc[il], nullptr, lRc, f32(l.rel_bias), h.n_rel, Vc[il], kvl[il],
+                                                               pos0 + lq0, ntok - lq0, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
+                                                               app47_nblk, kmask[il]));
+                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, app47_nblk, pos0 + lq0, ntok - lq0, nh, hd,
+                                                          lsk, lgt, lat));
+            } else if (fl_tile && flash_lean)
                 pr("attn_flash_full", fz::attn_flash_tile<8, 3, 1, 1052>(d.q, lQ, Kc[il], lRc, f32(l.rel_bias), h.n_rel, lsk, Vc[il], kvl[il],
                                                                      pos0 + lq0, ntok - lq0, nh, nkvh, hd, h.rel_extent, kscale, lgt, lat,
                                                                      kmask[il]));
@@ -2385,6 +2433,13 @@ struct Engine {
             // one token: the norm writes the input only in lane order (fxl), which the router and gate|up read
             float *fxl1 = ntok == 1 && xl_on ? fxl : nullptr;
             fz::YSeg yseg{}; // set when the expert outputs are left as segment sums (INK_XMX, steps of 1-8 tokens)
+            float *lo = lbuf[il + 1];
+            // INK_DOWN_TAIL (one1 NVFP4 below): exactly the steps whose tail is the plain fz::ffn_tail of one same-sequence
+            // row with flat yk (not ffn_tail_s: >= 64 rows; not ffn_tail_reuse: 2-8 rows; no SeqRow, no st_tok, no YSeg);
+            // checks (keep_states) keep the separate launches. The XQ layers 20-23 take their own branch.
+            const bool dt_try = down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
+                                h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
+            bool dt_done = false; // moe_down_tail wrote ffn_out, lo and st_out: no ffn_tail launch
             // INK_XMX, one token: the norm writes the experts' input parts too (xP, part stride E)
             uint16_t *xp1 = xmx && ntok == 1 && ((gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
                                                  (gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ)) ? xP : nullptr;
@@ -2471,7 +2526,21 @@ struct Engine {
                         const int tl = one1 ? h.n_used : K, mm = one1 ? 1 : SB_MAX;
                         if (one1) { // a sub-group per (expert, 16 rows) over all inputs (1,152 sub-groups: one wave), L1 prefetch 8 steps ahead
                             pr("moe_gate_up", xm::full_prod<1, 0, 4, 2, 128, 8, 1>(d.q, gv.p, gs, E, nff, 2 * nff, gg, tl, xP, (size_t)E, true, aop, xHp, xhpp, nullptr, 0));
-                            pr("moe_down", xm::full_prod<1, 1, 4, 2, 128, 8, 1>(d.q, dv.p, ds, nff, nff, E, gg, tl, xHp, xhpp, false, aop, nullptr, 0, yk, E));
+                            // INK_DOWN_TAIL: 144 work-groups x 8 sub-groups (strip of 16 channels x the 8 slots, the same 1,152
+                            // XFull::body<1> sub-groups), 512 B local memory, one local barrier, then ffn_tail's combine,
+                            // convolution, stores and state save on the strip: moe_down + ffn_tail bit for bit, no yk
+                            if (dt_try && yseg.ys == nullptr && tl == dt::NU) {
+                                // the moe_down operands (x1: tile k = slot k = eids[k], Hp row k) and the ffn_tail call's below
+                                const dt::DownJob dj{dv.p, ds, nff, E, eids, xHp, xhpp, h.n_expert};
+                                const dt::TailJob tj{f32(l.down_s), wts, st_in, st_out, 2 * kd + E, f32(l.ffn_post_conv),
+                                                     fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao};
+                                if (dt::fused_ok(1, 0, dj, tj)) {
+                                    pr("moe_down_tail", dt::down_tail<1, 0>(d.q, dj, tj));
+                                    dt_done = true;
+                                }
+                            }
+                            if (!dt_done)
+                                pr("moe_down", xm::full_prod<1, 1, 4, 2, 128, 8, 1>(d.q, dv.p, ds, nff, nff, E, gg, tl, xHp, xhpp, false, aop, nullptr, 0, yk, E));
                         } else { // segments in parallel, added in order by the fold and by ffn_tail
                             pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
                             pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
@@ -2610,14 +2679,16 @@ struct Engine {
             }
 #undef INK_MOE_GU_XQ
 #undef INK_MOE_DN_XQ
-            float *lo = lbuf[il + 1];
             // Short same-sequence checks only. Flat L20-23 y and the five-segment NVFP4 YSeg use the same reuse kernel;
             // other counts/layouts and every multi-sequence row keep their original tail. dump.on() also forces lq0 = 0,
             // so an == ntok here and the unchanged dump.put calls below observe the reused path's words.
             const bool reuse_ffn = ffn_reuse && !mrows && ntok >= 2 && ntok <= SB_MAX && an == ntok && E > 0 &&
                                    h.n_used > 0 && h.n_used <= 8 &&
                                    (!yseg.ys || (yseg.sloc && yseg.nseg == 5 && yseg.mmax >= an));
-            if (!mrows && ntok >= 64 && fz::ffn_tail_tt() > 0)
+            if (dt_done) {
+                // moe_down_tail already stored the plain ffn_tail's words; it is taken only where that tail would run
+                if (ntok != 1 || mr || yseg.ys || reuse_ffn) throw std::logic_error("engine: moe_down_tail outside the plain one-token ffn_tail");
+            } else if (!mrows && ntok >= 64 && fz::ffn_tail_tt() > 0)
                 pr("ffn_tail", fz::ffn_tail_s(d.q, yk, f32(l.down_s), eids, wts, h.n_used, st_in, st_out, 2 * kd + E,
                                               f32(l.ffn_post_conv), fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao, E, an, fz::ffn_tail_tt(),
                                               st_tok, sst));
@@ -2784,7 +2855,7 @@ struct Engine {
             skipped_toks += (size_t)n;
             float *ft = feat;
             auto ds = std::exchange(on_drafter_step, nullptr);
-            feat = nullptr; // also lets live_q0 prune app-47: no drafter row or observer needs the dead queries
+            feat = nullptr; // also lets app47_live_q0 prune app-47: no drafter row or observer needs the dead queries
             try { step(t, n); } catch (...) { feat = ft; on_drafter_step = std::move(ds); throw; }
             feat = ft;
             on_drafter_step = std::move(ds);

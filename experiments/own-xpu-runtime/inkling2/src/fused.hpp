@@ -54,6 +54,7 @@ struct SeqRow {
 
 struct PrepArgs {
     int ntok, pos0, nh, nkvh, hd, nr, ext;
+    int q0 = 0;             // app 47: Q and R/Rc rows [q0, ntok) only; K/V, caches and states still cover every row
     bool full;            // full attention: dynamic K/V taps and log-scaled positions
     const float *tau;     // [ntok]
     float *Q; const float *q_clip; float qk_clip;
@@ -73,11 +74,22 @@ struct PrepArgs {
     const SeqRow *mr = nullptr; // rows of different sequences (ntok rows): states, caches and positions per row
 };
 
-inline sycl::event attn_prep(sycl::queue &q, const PrepArgs a) {
-    if (a.hd != PREP_WG || a.nr > SG || a.ext % PREP_WG) throw std::runtime_error("attn_prep: unsupported shape");
-    // R rows: ext / PREP_WG groups per row (tab_live: the ceil(tab_live / PREP_WG) holding the live distances), one table
-    // entry per thread (each group clips the row itself; the first writes it to Rc)
-    const int nq = a.ntok * a.nh, nk = a.ntok * a.nkvh, nch = a.tab ? bias_segs(a.ext, a.tab_live, PREP_WG) : 1,
+inline sycl::event attn_prep(sycl::queue &q, PrepArgs a) {
+    if (a.hd != PREP_WG || a.nr > SG || a.ext % PREP_WG || a.q0 < 0 || a.q0 > a.ntok || (a.q0 && a.mr))
+        throw std::runtime_error("attn_prep: unsupported shape");
+    // Host pre-offset for live Q/R suffix [q0, ntok): kernel body stays identical to unpruned HEAD!
+    // K/V branches never read Q, R, Rc, tab, or tau.
+    if (a.q0 > 0) {
+        const size_t qrows = (size_t)a.q0 * a.nh;
+        a.Q += qrows * a.hd;
+        a.R += qrows * a.nr;
+        a.Rc += qrows * a.nr;
+        if (a.tab) a.tab += qrows * a.ext;
+        if (a.tau) a.tau += a.q0;
+    }
+    // Live Q/R rows: ext / PREP_WG groups per R row (tab_live: the ceil(tab_live / PREP_WG) holding the live distances),
+    // one table entry per thread (each group clips the row itself; the first writes it to Rc). K/V retain all ntok rows.
+    const int nq = (a.ntok - a.q0) * a.nh, nk = a.ntok * a.nkvh, nch = a.tab ? bias_segs(a.ext, a.tab_live, PREP_WG) : 1,
               ngroups = nq + 2 * nk + nq * nch;
     return q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> slm(PREP_WG / SG, h), rs(SG, h);
@@ -161,10 +173,18 @@ inline sycl::event attn_prep(sycl::queue &q, const PrepArgs a) {
 // (k = 0..7), i.e. lane l of attn_prep's sub-group k, so each k's sg_sum is that sub-group's and the 8 partial sums are
 // added in wg_sum's order (the R rows: sub-group 0's sum, then 7 zeros): the same values without local memory or
 // barriers, and an R row (16 values) takes one sub-group instead of 8. sgw sub-groups (rows) per work-group.
-inline sycl::event attn_prep_sg(sycl::queue &q, const PrepArgs a, int sgw) {
-    if (a.hd != PREP_WG || a.nr != SG || a.tab || a.mr) throw std::runtime_error("attn_prep_sg: unsupported shape");
+inline sycl::event attn_prep_sg(sycl::queue &q, PrepArgs a, int sgw) {
+    if (a.hd != PREP_WG || a.nr != SG || a.tab || a.mr || a.q0 < 0 || a.q0 > a.ntok)
+        throw std::runtime_error("attn_prep_sg: unsupported shape");
+    if (a.q0 > 0) {
+        const size_t qrows = (size_t)a.q0 * a.nh;
+        a.Q += qrows * a.hd;
+        a.R += qrows * a.nr;
+        a.Rc += qrows * a.nr;
+        if (a.tau) a.tau += a.q0;
+    }
     constexpr int NK = PREP_WG / SG;
-    const int nq = a.ntok * a.nh, nk = a.ntok * a.nkvh, nrows = 2 * nq + 2 * nk, ngr = (nrows + sgw - 1) / sgw;
+    const int nq = (a.ntok - a.q0) * a.nh, nk = a.ntok * a.nkvh, nrows = 2 * nq + 2 * nk, ngr = (nrows + sgw - 1) / sgw;
     return q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)ngr * sgw * SG), sycl::range<1>((size_t)sgw * SG)),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         auto sg = it.get_sub_group();

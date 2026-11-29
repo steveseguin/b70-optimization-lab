@@ -787,10 +787,30 @@ void test_sensitivity() {
 }
 } // namespace
 
+// INK_PREP_DC: engine.hpp sends every step of 2..SB_MAX (8) tokens with a table (one or several sequences) to arm A at
+// D = 8. Its exact shapes at ext 1,024: B 2..8 x live segments 1..8 (segment-exact and mid-segment live ends), full and
+// windowed, single-sequence (st_tok) and SeqRow rows, against the production model word for word.
+void test_prep_dc_dispatch() {
+    u32 salt = 7001;
+    for (int ntok = 2; ntok <= 8; ++ntok)
+        for (int segs = 1; segs <= 8; ++segs)
+            for (bool mr : {false, true}) {
+                Case c;
+                c.ntok = ntok; c.ext = 1024; c.full = (ntok + segs) % 2 != 0; c.km = 1023;
+                c.tab_live = segs * 128 - (segs % 2 ? 0 : 37);
+                c.mr = mr; c.stok = !mr; c.pos0 = mr ? 600 + 13 * segs : 3127 - ntok;
+                c.name = "INK_PREP_DC B" + std::to_string(ntok) + " segs " + std::to_string(segs) + (mr ? " SeqRow" : "");
+                const Geo g{ntok, 24, 8, 128, 16, 1024, c.tab_live, true};
+                CHECK(nseg(g) == segs && dc_plan(g, 8).ncg == 1, "%s: plan", c.name.c_str());
+                run_case(c, {{'A', 8, 0, false, {}}}, salt += 101);
+            }
+}
+
 int main() {
     test_geometry();
     test_sensitivity();
     test_arithmetic();
+    test_prep_dc_dispatch();
     // Audit #49: focused C.TR8.S2 parity across widths 9..32 x live segments 1..8 + Ring9 wrap (1151 -> 0, vld=1152)
     {
         for (int ntok : {9, 15, 16, 17, 31, 32}) {

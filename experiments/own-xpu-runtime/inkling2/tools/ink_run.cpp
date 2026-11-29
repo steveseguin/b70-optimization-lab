@@ -232,6 +232,7 @@ int main(int argc, char **argv) {
 #ifdef INK_WIDE_MULTI
         (void)multi::wide_config_from_env(); // strict wide switches fail before GGUF, weights or Device/GPU work
 #endif
+        ink::validate_r13_env_flags(); // strict 0/1 optimization switches fail before GGUF, weights or Device/GPU work
         GGUF g(argv[1]);
         Device d(std::atoi(argv[2]));
         std::vector<int32_t> tok;

@@ -1,5 +1,9 @@
-// attn_prep_opt.hpp: R13 standalone study arms for attn_prep's relative-bias table (fused.hpp attn_prep). Included strictly under #ifdef INK_WIDE_MULTI (INK_WIDE_PREP=1); non-wide ink_run
-// does not include this header and is byte-identical. Every arm takes fz::PrepArgs and writes exactly what
+// attn_prep_opt.hpp: R13 study arms for attn_prep's relative-bias table (fused.hpp attn_prep). engine.hpp includes it in
+// every build. Production instantiates only: arm A attn_prep_dc (ApoDcK; INK_PREP_DC=1, steps of 2..SB_MAX tokens, D = 8) in
+// ink_run and ink_run_multi, and arm C attn_prep_tiles<8, true> (ApoRtK<8, true>; INK_WIDE_PREP=1) under #ifdef
+// INK_WIDE_MULTI only. attn_prep_part and attn_prep_tiles_rt (the TR 16 / 24 tiles) stay under #ifdef INK_APO_BENCH.
+// None of the arms handles PrepArgs::q0 (app 47's upstream Q / R pruning): need_geo rejects q0 != 0.
+// Every arm takes fz::PrepArgs and writes exactly what
 // fz::attn_prep writes (Q in place, Kx / Vx when non-null, the FP16 K / V cache slots, the convolution states incl.
 // st_tok and the per-row SeqRow states, Rc, and the table segments [0, bias_segs(ext, tab_live, 128)) of tab), bit for
 // bit, in FMA and -DINK_NO_FMA builds.
@@ -191,6 +195,8 @@ inline Geo geo_of(const PrepArgs &a) {
 }
 inline void need_geo(const PrepArgs &a, const char *who) {
     if (const char *e = geo_err(geo_of(a))) throw std::runtime_error(std::string(who) + ": " + e);
+    // fz::attn_prep's host pre-offset for a Q / R suffix has no counterpart here: every Q / R row from 0 (fail closed)
+    if (a.q0 != 0) throw std::runtime_error(std::string(who) + ": q0 != 0 (app 47 Q / R suffix) unsupported");
 }
 // lane 0's butterfly sum for every lane (what wg_sum stores and every thread then reads)
 inline float sg_sum0(sycl::sub_group sg, float v) { return sycl::group_broadcast(sg, sg_sum(sg, v), 0); }
@@ -394,8 +400,9 @@ inline sycl::event attn_prep_part(sycl::queue &q, const PrepArgs a, int g0, int 
         });
     });
 }
+#endif // INK_APO_BENCH
 
-// ---- arm A ----
+// ---- arm A (production: INK_PREP_DC, D = 8) ----
 inline sycl::event attn_prep_dc(sycl::queue &q, const PrepArgs a, int D) {
     need_geo(a, "attn_prep_dc");
     const DcPlan p = dc_plan(geo_of(a), D);
@@ -434,8 +441,6 @@ inline sycl::event attn_prep_dc(sycl::queue &q, const PrepArgs a, int D) {
         });
     });
 }
-
-#endif // INK_APO_BENCH
 
 // ---- arms B (SGR false) / C (SGR true) ----
 template <int TR, bool SGR>
