@@ -8,7 +8,7 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-28, commit `4eeb4c3f90`)
+## Current Best Verified Numbers (as of 2026-11-28, commit `dbcf66841d`)
 
 ### Single-Card Performance (1× B70)
 
@@ -32,19 +32,19 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 *(Serving default: `INK_SHARD_MIN=32768`, cards `0–5` enabled in `serve/config.json`, server stopped during optimization.)*
 
-### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0`, 1× B70 — Commit `4eeb4c3f90`)
+### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0` — Commit `dbcf66841d`)
 
-Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_DENSE=0/1/2`, `INK_SWA_CS1=1`, `INK_MR_BATCH=0`, real EOS `200006`, and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
+Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_MOE=1`, `INK_WIDE_DENSE=2`, `INK_WIDE_XQ=1`, `INK_SWA_CS1=1`, `INK_RING9=auto`, real EOS `200006`, and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
 
-| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 1B+2 (`8f2e25bd3a`) | **Phase 2B `XWideEJ` (`4eeb4c3f90`)** | Per-User | Step Time | Notes / 2×B70 DP Projection |
+| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 1B+2 (`8f2e25bd3a`) | Phase 2B `XWideEJ` (`4eeb4c3f90`) | **Phase 2C `XSmallQWide` (`dbcf66841d`)** | Per-User | Step Time / Measured 2×B70 DP (`cards 0+1`) |
 |---|---:|---:|---:|---:|---:|---|
-| `c=1 @ 2K` | 88.55 | 88.55 | **88.55 tok/s** | 88.55 | 11.29 ms | Matches `ink_run` baseline |
-| `c=4 @ 2K` | 170.86 | 170.86 | **170.86 tok/s** | 42.71 | 23.41 ms | Uses `XSmall3` (`<=8`) |
-| `c=8 @ 2K` | 233.75 | 233.75 | **233.75 tok/s** | 29.22 | 34.22 ms | Uses `XSmall3` (`<=8`) |
-| `c=16 @ 2K` (`g<=32`) | 120.75 | 203.54 | **269.68 tok/s (2.23×!)** | **16.86** | **59.33 ms** | Beats `g<=8` (`234.5`) by **+15%**! **`~539 tok/s` on 2×B70 DP `c=32`!** |
-| `c=32 @ 2K` (`g<=32`) | 183.44 | 303.33 | **362.42 tok/s (1.98×!)** | **11.33** | **88.30 ms** | `w:attn_*` `22.85→5.08 ms`; next: `XSmallQWide` (`12.7 ms` → ~`400 tok/s`!) |
-| `c=16 @ 8K` (`ctx=8192`, `pos=7742`) | 114.55 | 192.23 | **251.21 tok/s (2.19×!)** | **15.70** | **63.69 ms** | `23.99/31.89 GiB`; **`~502 tok/s` on 2×B70 DP `c=32 @ 8K`!** |
-| `c=32 @ 8K` **ON 1×B70** (`auto ring 1152`) | *OOM (`33.85 GiB`)* | 276.57 | **325.95 tok/s (+17.9%!)** | **10.19** | **98.17 ms** | **262K KV pos on 1 card** (`28.76/31.89 GiB`, `0.99 GiB` free!) |
+| `c=1 @ 2K` (1×B70) | 88.55 | 88.55 | 88.55 | **88.55 tok/s** | 88.55 | 11.29 ms (matches `ink_run` baseline) |
+| `c=4 @ 2K` (1×B70) | 170.86 | 170.86 | 170.86 | **170.86 tok/s** | 42.71 | 23.41 ms (`XSmall3`, `<=8`) |
+| `c=8 @ 2K` (1×B70) | 233.75 | 233.75 | 233.75 | **233.75 tok/s** | 29.22 | 34.22 ms (`XSmall3`, `<=8`) |
+| **`c=16 @ 2K`** (1×B70) | 120.75 | 203.54 | 269.68 | **305.46 tok/s (2.53×!)** | **19.09** | **52.38 ms** (**2×B70 DP `c=32`: `601.80 tok/s`**, `18.81/u`!) |
+| **`c=32 @ 2K`** (1×B70) | 183.44 | 303.33 | 362.42 | **407.36 tok/s (2.22×!)** | **12.73** | **78.55 ms** (**2×B70 DP `c=64`: `799.00 tok/s`**, `12.48/u`!) |
+| **`c=16 @ 8K`** (1×B70, `pos=7742`) | 114.55 | 192.23 | 251.21 | **280.45 tok/s (2.45×!)** | **17.53** | `23.99/31.89 GiB` (**2×B70 DP `c=32 @ 8K`: `552.56 tok/s`**, `17.27/u`!) |
+| **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM (`33.85 GiB`)* | 276.57 | 325.95 | **359.59 tok/s (+30.0%!)** | **11.24** | `28.76/31.89 GiB` (**2×B70 DP `c=64 @ 8K`: `707.16 tok/s`**, 524K KV pos!) |
 
 ---
 
