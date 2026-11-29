@@ -26,6 +26,7 @@
 #ifdef INK_WIDE_MULTI
 #include "multi_plan.hpp"
 #include "xmx_moe_wide.hpp"
+#include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
 #endif
@@ -264,6 +265,7 @@ struct Engine {
     size_t xnp = 0, xnh = 0; // xP / xHp sizes (uint16 values); both live in P's memory (see the P allocation)
 #ifdef INK_WIDE_MULTI
     xw::Wide wide_moe; // P, Hp, S and plan all carved from P once, for unpruned NVFP4 steps of 9-32 rows
+    xqw::WideQ wide_xq; // compact P, Hp and plan for unpruned XQ steps; xqX / xqXG stay disjoint after the carve
 #endif
     xm::Super xst;
     MoeGroups x1;
@@ -525,6 +527,7 @@ struct Engine {
             const int ns = std::getenv("INK_SEQS") ? std::max(1, std::atoi(std::getenv("INK_SEQS"))) : 1;
 #ifdef INK_WIDE_MULTI
             multi::validate_admission(ns, T);
+            (void)multi::checked_routed_slots(T, h.n_used);
             if (!multi::phase1a_ring_supported(ring_w)) throw std::runtime_error("engine: wide multi needs a power-of-two ring");
 #else
             if (ns > SB_MAX) throw std::runtime_error("engine: INK_SEQS is at most " + std::to_string(SB_MAX));
@@ -667,18 +670,20 @@ struct Engine {
             xqg = ((size_t)MoeGroups::max_tiles(h.n_expert, tx * h.n_used) * (h.n_embd / 32) * 16 + 63) / 64 * 64;
         }
 #ifdef INK_WIDE_MULTI
-        size_t wide_floats = 0;
-        if (xmx && wide_cfg.wide_moe && T >= 9) {
-            const size_t bytes = xw::wide_scratch_layout(h.n_expert, std::min(T, xw::TOK_MAX) * h.n_used, h.n_embd, h.n_ff).total;
-            wide_floats = bytes / 4 + (bytes % 4 != 0);
-        }
-        p_alloc_floats = std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg,
-                                   xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0, wide_floats});
+        const int wide_kmax = T >= 9 ? multi::checked_routed_slots(std::min(T, xw::TOK_MAX), h.n_used) : 0;
+        const size_t wide_moe_bytes = (xmx && wide_cfg.wide_moe && T >= 9)
+            ? xw::wide_scratch_layout(h.n_expert, wide_kmax, h.n_embd, h.n_ff).total : 0;
+        const size_t wide_q_bytes = (xq && wide_cfg.wide_xq && T >= 9)
+            ? xqw::scratch_layout(h.n_expert, wide_kmax, h.n_embd, h.n_ff).total : 0;
+        const size_t xdense_floats = xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0;
+        const multi::WidePScratch p_plan = multi::plan_wide_p_scratch(
+            xq, p_floats, xdense_floats, xnp, xnh, xqx, xqg, wide_moe_bytes, wide_q_bytes);
+        p_alloc_floats = p_plan.p_alloc_floats;
         P = d.alloc_aligned<float>(256, p_alloc_floats);
 #else
         P = d.alloc<float>(std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg, xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0}));
-#endif
         if (xq) { xqX = P + (xnp + xnh) / 2; xqXG = xqX + xqx; }
+#endif
         if (xdense) xdP = reinterpret_cast<uint16_t *>(P); // (xdPe and the Q8E / BFE work: last, see the end of the constructor)
         nsgmax = ldp / 16 + 2;
         // rows: 16 (writing steps) or the score rows (prompt tiles of layers without a window, INK_TILE_SM)
@@ -751,9 +756,24 @@ struct Engine {
             d.put(x1.ntiles, &h.n_used, 1);
         }
 #ifdef INK_WIDE_MULTI
-        if (xmx && wide_cfg.wide_moe && T >= 9)
-            wide_moe.carve_all(h.n_expert, std::min(T, xw::TOK_MAX) * h.n_used, h.n_embd, h.n_ff, P,
-                               p_alloc_floats * sizeof(float));
+        const size_t p_alloc_bytes = xw::wide_bytes(p_alloc_floats, sizeof(float));
+        if (wide_moe_bytes > 0)
+            wide_moe.carve_all(h.n_expert, wide_kmax, h.n_embd, h.n_ff, P, p_alloc_bytes);
+        if (wide_q_bytes > 0) {
+            const size_t bytes = xqw::WideQ::ledger(h.n_expert, wide_kmax, h.n_embd, h.n_ff).total;
+            const size_t xq_x_byte = xw::wide_bytes(p_plan.xq_x_off, sizeof(float));
+            if (bytes != p_plan.wide_q_bytes || p_alloc_bytes < bytes || xq_x_byte < bytes ||
+                p_plan.xq_end_floats > p_alloc_floats)
+                throw std::runtime_error("engine: INK_WIDE_XQ scratch exceeds P or overlaps xqX");
+            wide_xq.carve_all(h.n_expert, wide_kmax, h.n_embd, h.n_ff, P, p_alloc_bytes);
+        }
+        if (xq) {
+            if (p_plan.xq_end_floats > p_alloc_floats || p_plan.xq_g_off < p_plan.xq_x_off ||
+                p_plan.xq_end_floats < p_plan.xq_g_off)
+                throw std::runtime_error("engine: XQ sum scratch exceeds P");
+            xqX = P + p_plan.xq_x_off;
+            xqXG = P + p_plan.xq_g_off;
+        }
 #endif
         if (T >= tile_min) {
             tile_bound = MoeGroups::max_tiles(h.n_expert, T * h.n_used);
@@ -2458,6 +2478,20 @@ struct Engine {
                     const int nff = h.n_ff, fg = xq::fmt_of(gw.t->type), fd = xq::fmt_of(l.down.t->type), nb = E / 32;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
                     const bool kq = fg == xq::F_Q4_K || fg == xq::F_Q5_K;
+#ifdef INK_WIDE_MULTI
+                    const bool use_wide_q = wide_cfg.wide_xq && an == ntok && multi::wide_moe_rows(ntok);
+                    if (use_wide_q) {
+                        const int ch = xw::chunk_bound(K, h.n_expert), prs = xw::padded_bound(K);
+                        pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
+                        pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_xq.p));
+                        pr("moe_tiles", xw::split_once_wide(d.q, wide_xq.p, ntok, h.n_used, fx, E, E, wide_xq.P, wide_xq.pp));
+                        if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, ntok, E, xqX));
+                        pr(INK_MOE_GU_XQ, xqw::small_q_wide<0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, grp, wide_xq.p, ch, prs,
+                                                               wide_xq.P, wide_xq.pp, xqX, h.n_used, aop, wide_xq.Hp, wide_xq.hpp, nullptr, 0));
+                        pr(INK_MOE_DN_XQ, xqw::small_q_wide<1>(d.q, fd, dv.p, ds, nff, nff, E, grp, wide_xq.p, ch, prs,
+                                                               wide_xq.Hp, wide_xq.hpp, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                    } else
+#endif
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows) over all inputs
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;

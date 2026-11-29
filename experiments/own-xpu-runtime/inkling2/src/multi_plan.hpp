@@ -203,6 +203,7 @@ constexpr bool wide_pe_fits(int n, int cols, int cols_max) {
 
 struct WideConfig {
     bool wide_moe = true;
+    bool wide_xq = true;
     Ring9Mode ring9 = Ring9Mode::Auto;
     // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
     bool swa_cs1 = true;
@@ -211,6 +212,7 @@ struct WideConfig {
 inline WideConfig wide_config_from_env() {
     WideConfig c;
     c.wide_moe = env_bool("INK_WIDE_MOE", true);
+    c.wide_xq = env_bool("INK_WIDE_XQ", true);
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);
     c.swa_cs1 = env_bool("INK_SWA_CS1", true);
@@ -224,6 +226,62 @@ using xw::WideScratchLayout;
 using xw::wide_plan_carve;
 using xw::wide_scratch_carve;
 using xw::wide_scratch_layout;
+
+inline int checked_routed_slots(int tokens, int n_used) {
+    if (tokens < 1 || n_used < 1) throw std::runtime_error("multi: routed slot counts must be positive");
+    if (tokens > std::numeric_limits<int>::max() / n_used)
+        throw std::overflow_error("multi: routed slot count overflow");
+    return tokens * n_used;
+}
+
+struct WidePScratch {
+    size_t wide_moe_bytes = 0;
+    size_t wide_moe_floats = 0;
+    size_t wide_q_bytes = 0;
+    size_t wide_q_floats = 0;
+    size_t xq_x_off = 0;       // float offset of xqX from P
+    size_t xq_g_off = 0;       // float offset of xqXG from P
+    size_t xq_end_floats = 0;  // exclusive float end of xqXG from P
+    size_t p_alloc_floats = 0; // total float allocation for P
+};
+
+// Checked P sizing and XQ sum-buffer offsets for wide builds.
+// xnp/xnh are uint16_t element counts (even); p_floats/xdense_floats/xqx/xqg are float counts.
+inline WidePScratch plan_wide_p_scratch(bool xq, size_t p_floats, size_t xdense_floats,
+                                        size_t xnp, size_t xnh, size_t xqx, size_t xqg,
+                                        size_t wide_moe_bytes, size_t wide_q_bytes) {
+    if (wide_q_bytes > 0 && !xq) throw std::runtime_error("multi: wide XQ scratch requires XQ");
+    WidePScratch s;
+    s.wide_moe_bytes = wide_moe_bytes;
+    if (wide_moe_bytes > 0)
+        s.wide_moe_floats = xw::wide_add(wide_moe_bytes, sizeof(float) - 1) / sizeof(float);
+    s.wide_q_bytes = wide_q_bytes;
+    if (wide_q_bytes > 0) s.wide_q_floats = xw::wide_align256(wide_q_bytes) / sizeof(float);
+
+    const size_t prompt_u16 = xw::wide_add(xnp, xnh);
+    if (prompt_u16 % 2 != 0) throw std::runtime_error("multi: prompt scratch uint16 count must be even");
+    const size_t prompt_floats = prompt_u16 / 2;
+
+    if (xq) {
+        s.xq_x_off = std::max(prompt_floats, s.wide_q_floats);
+        s.xq_g_off = xw::wide_add(s.xq_x_off, xqx);
+        s.xq_end_floats = xw::wide_add(s.xq_g_off, xqg);
+    }
+
+    const size_t base_need = xq ? s.xq_end_floats : prompt_floats;
+    s.p_alloc_floats = std::max({p_floats, base_need, xdense_floats, s.wide_moe_floats, s.wide_q_floats});
+    const size_t p_bytes = xw::wide_bytes(s.p_alloc_floats, sizeof(float));
+    if (s.wide_moe_bytes > 0 && p_bytes < s.wide_moe_bytes)
+        throw std::runtime_error("multi: wide MoE scratch exceeds P");
+    if (s.wide_q_bytes > 0) {
+        const size_t xq_x_bytes = xw::wide_bytes(s.xq_x_off, sizeof(float));
+        if (p_bytes < s.wide_q_bytes || xq_x_bytes < s.wide_q_bytes)
+            throw std::runtime_error("multi: wide XQ scratch exceeds P or overlaps xqX");
+    }
+    if (xq && (s.xq_x_off > s.xq_g_off || s.xq_g_off > s.xq_end_floats || s.xq_end_floats > s.p_alloc_floats))
+        throw std::runtime_error("multi: XQ sum offsets exceed P");
+    return s;
+}
 #endif
 
 } // namespace ink::multi

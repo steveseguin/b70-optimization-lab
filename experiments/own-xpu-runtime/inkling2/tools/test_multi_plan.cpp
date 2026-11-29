@@ -1,5 +1,7 @@
 #define INK_WIDE_MULTI 1
 #include "../src/multi_plan.hpp"
+#define INK_XQ_WIDE_HOST_ONLY
+#include "../src/xmx_q_wide.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -12,6 +14,7 @@
 using namespace ink::multi;
 namespace xw = ink::xw;
 namespace xdw = ink::xdw;
+namespace xqw = ink::xqw;
 
 static int checks = 0;
 
@@ -43,22 +46,28 @@ static void test_wide_config() {
             check(ring9_enabled(Ring9Mode::Off, seqs, ctx) == false, "ring9 forced off");
             check(ring9_enabled(Ring9Mode::On, seqs, ctx), "ring9 forced on");
         }
-    check(!wide_moe_rows(8) && wide_moe_rows(9) && wide_moe_rows(32) && !wide_moe_rows(33), "wide MoE row gate");
+    check(!wide_moe_rows(8) && wide_moe_rows(9) && wide_moe_rows(32) && !wide_moe_rows(33), "wide MoE/XQ row gate");
+    for (int n = -1; n <= 40; ++n)
+        check(wide_moe_rows(n) == (n >= 9 && n <= 32), "INK_WIDE_XQ eligible row gate 9..32");
     check(parse_wide_dense(nullptr) == 2, "absent INK_WIDE_DENSE is 2 (fused)");
     check(parse_wide_dense("0") == 0 && parse_wide_dense("1") == 1 && parse_wide_dense("2") == 2, "exact INK_WIDE_DENSE spellings");
     for (const char *v : {"", "3", "9", "-1", "00", "02", "20", "2 ", " 2", "+2", "2x", "auto", "true", "on", "fused"})
         must_throw([&] { (void)parse_wide_dense(v); }, "invalid INK_WIDE_DENSE spelling");
 
-    const char *const keys[] = {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
+    const char *const keys[] = {"INK_WIDE_MOE", "INK_WIDE_XQ", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
     for (const char *k : keys) check(unsetenv(k) == 0, "unset wide env");
     WideConfig c = wide_config_from_env();
-    check(c.wide_moe && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2, "wide env defaults (CS1 on, wide dense 2)");
-    check(WideConfig{}.swa_cs1 && WideConfig{}.wide_dense == 2, "WideConfig member defaults");
-    check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "0", 1) == 0 &&
+    check(c.wide_moe && c.wide_xq && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2,
+          "wide env defaults (MoE/XQ/CS1 on, wide dense 2)");
+    check(WideConfig{}.wide_xq && WideConfig{}.swa_cs1 && WideConfig{}.wide_dense == 2, "WideConfig member defaults");
+    check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_WIDE_XQ", "0", 1) == 0 &&
+              setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "0", 1) == 0 &&
               setenv("INK_WIDE_DENSE", "0", 1) == 0,
           "set wide env");
     c = wide_config_from_env();
-    check(!c.wide_moe && c.ring9 == Ring9Mode::On && !c.swa_cs1 && c.wide_dense == 0, "wide env values (CS2, wide dense off)");
+    check(!c.wide_moe && !c.wide_xq && c.ring9 == Ring9Mode::On && !c.swa_cs1 && c.wide_dense == 0,
+          "wide env values (MoE/XQ off, CS2, wide dense off)");
+    check(setenv("INK_WIDE_XQ", "1", 1) == 0 && wide_config_from_env().wide_xq, "explicit INK_WIDE_XQ=1");
     check(setenv("INK_SWA_CS1", "1", 1) == 0 && setenv("INK_WIDE_DENSE", "1", 1) == 0, "set CS1 and one-job wide dense");
     c = wide_config_from_env();
     check(c.swa_cs1 && c.wide_dense == 1, "explicit CS1, one-job wide dense");
@@ -73,6 +82,11 @@ static void test_wide_config() {
     check(setenv("INK_SWA_CS1", "", 1) == 0, "set empty CS1");
     must_throw([&] { (void)wide_config_from_env(); }, "environment-wide empty INK_SWA_CS1");
     check(unsetenv("INK_SWA_CS1") == 0, "clear CS1");
+    for (const char *v : {"", "00", "01", "2", "-1", "true", "auto", " 1", "1 ", "1x"}) {
+        check(setenv("INK_WIDE_XQ", v, 1) == 0, "set invalid wide XQ");
+        must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_XQ");
+    }
+    check(unsetenv("INK_WIDE_XQ") == 0, "clear wide XQ");
     for (const char *v : {"3", "", " 2", "2 ", "auto"}) {
         check(setenv("INK_WIDE_DENSE", v, 1) == 0, "set invalid wide dense");
         must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_DENSE");
@@ -170,6 +184,106 @@ static void test_wide_scratch() {
     must_throw([] { (void)xw::wide_align256(std::numeric_limits<size_t>::max()); }, "scratch alignment overflow");
 }
 
+static void test_wide_xq_scratch() {
+    constexpr int NE = 128, NU = 8, E = 2304, NFF = 1152;
+    auto disjoint = [](uintptr_t a, size_t an, uintptr_t b, size_t bn) { return a + an <= b || b + bn <= a; };
+
+    // Checked routed-slot overflow guard (including T = 268,435,456 x 8 = 2^31 > INT_MAX).
+    check(checked_routed_slots(1, 1) == 1 && checked_routed_slots(32, NU) == 256 &&
+              checked_routed_slots(INT_MAX / NU, NU) == (INT_MAX / NU) * NU,
+          "valid routed slot counts");
+    must_throw([] { (void)checked_routed_slots(268435456, 8); }, "268435456 * 8 overflows int");
+    must_throw([] { (void)checked_routed_slots(INT_MAX / 8 + 1, 8); }, "routed slot overflow at INT_MAX/8 + 1");
+    must_throw([] { (void)checked_routed_slots(INT_MAX, 2); }, "INT_MAX * 2 overflows int");
+    for (int bad : {0, -1, INT_MIN}) {
+        must_throw([&] { (void)checked_routed_slots(bad, 8); }, "non-positive token count");
+        must_throw([&] { (void)checked_routed_slots(8, bad); }, "non-positive n_used");
+    }
+
+    // Exercise the production offset planner across all 4 (wide_moe, wide_xq) combinations at T = 9..512.
+    for (int T : {9, 16, 32, 64, 512}) {
+        const int kmax = checked_routed_slots(std::min(T, xw::TOK_MAX), NU);
+        const WideScratchLayout lm = wide_scratch_layout(NE, kmax, E, NFF);
+        const xqw::ScratchLayout lq = xqw::scratch_layout(NE, kmax, E, NFF);
+
+        const int tb = NE + checked_routed_slots(T, NU) / 16;
+        const int tbo = T >= 128 ? tb : 0;
+        auto round128 = [](size_t v) { return (v + 127) / 128 * 128; };
+        const size_t xnp = round128(std::max((size_t)tb * 3 * 16 * E, (size_t)tbo * 16 * E * 2));
+        const size_t xnh = round128(std::max((size_t)tb * 3 * 16 * NFF, (size_t)tbo * 16 * NFF * 2));
+        const size_t xqx = ((size_t)T * (E / 32) + 63) / 64 * 64;
+        const size_t xqg = ((size_t)tb * (E / 32) * 16 + 63) / 64 * 64;
+        const size_t prompt_floats = (xnp + xnh) / 2;
+
+        for (bool use_moe : {false, true}) {
+            for (bool use_xq : {false, true}) {
+                const size_t wm = use_moe ? lm.total : 0;
+                const size_t wq = use_xq ? lq.total : 0;
+                const WidePScratch p = plan_wide_p_scratch(true, 0, 0, xnp, xnh, xqx, xqg, wm, wq);
+                check(p.xq_x_off == std::max(prompt_floats, p.wide_q_floats), "xqX offset matches max(prompt, wide_q)");
+                check(p.xq_g_off == p.xq_x_off + xqx && p.xq_end_floats == p.xq_g_off + xqg, "xqXG offset and end");
+                check(p.p_alloc_floats >= p.xq_end_floats, "P covers xqXG exclusive end");
+                check(p.p_alloc_floats * sizeof(float) >= wm && p.p_alloc_floats * sizeof(float) >= wq,
+                      "P covers active wide MoE and XQ spans");
+                if (use_xq) {
+                    check(p.xq_x_off * sizeof(float) >= lq.total && p.xq_x_off * sizeof(float) % 256 == 0,
+                          "xqX starts past WideQ on a 256-byte boundary");
+                    check(disjoint(0, lq.total, p.xq_x_off * sizeof(float), xqx * sizeof(float)) &&
+                              disjoint(0, lq.total, p.xq_g_off * sizeof(float), xqg * sizeof(float)),
+                          "WideQ is disjoint from xqX and xqXG");
+                }
+            }
+        }
+        // Also verify xq=false with wide_moe on/off leaves xq offsets zeroed.
+        for (bool use_moe : {false, true}) {
+            const WidePScratch p = plan_wide_p_scratch(false, 0, 0, xnp, xnh, 0, 0, use_moe ? lm.total : 0, 0);
+            check(p.xq_x_off == 0 && p.xq_g_off == 0 && p.xq_end_floats == 0 && p.wide_q_floats == 0,
+                  "xq disabled keeps xq offsets zero");
+            check(p.p_alloc_floats >= prompt_floats && p.p_alloc_floats * sizeof(float) >= (use_moe ? lm.total : 0),
+                  "xq disabled still sizes P for prompt and wide MoE");
+        }
+    }
+
+    // WideQ-dominant case where WideQ exceeds the prompt span (xnp/xnh smaller than WideQ): xqX must relocate past WideQ.
+    {
+        const int kmax = checked_routed_slots(32, NU);
+        const xqw::ScratchLayout lq = xqw::scratch_layout(NE, kmax, E, NFF);
+        const size_t xqx = 4096, xqg = 16384;
+        const WidePScratch dom = plan_wide_p_scratch(true, 0, 0, 256, 256, xqx, xqg, 0, lq.total);
+        check(dom.wide_q_floats == xw::wide_align256(lq.total) / sizeof(float), "WideQ-dominant float span");
+        check(dom.xq_x_off == dom.wide_q_floats && dom.xq_x_off > 256, "xqX relocates strictly past WideQ");
+        check(dom.xq_g_off == dom.xq_x_off + xqx && dom.xq_end_floats == dom.xq_g_off + xqg,
+              "WideQ-dominant xqXG bounds");
+        check(dom.p_alloc_floats == dom.xq_end_floats, "P grows to cover relocated xqXG end");
+
+        std::vector<uint8_t> raw(dom.p_alloc_floats * sizeof(float) + 512);
+        uint8_t *base = raw.data() + ((256 - reinterpret_cast<uintptr_t>(raw.data()) % 256) % 256);
+        const xqw::ScratchCarve c = xqw::scratch_carve(NE, kmax, E, NFF, base, dom.p_alloc_floats * sizeof(float));
+        const uintptr_t wide_addr = reinterpret_cast<uintptr_t>(c.P);
+        const uintptr_t xq_x_addr = reinterpret_cast<uintptr_t>(base) + dom.xq_x_off * sizeof(float);
+        const uintptr_t xq_g_addr = reinterpret_cast<uintptr_t>(base) + dom.xq_g_off * sizeof(float);
+        const uintptr_t end_addr = reinterpret_cast<uintptr_t>(base) + dom.xq_end_floats * sizeof(float);
+        check(c.P == base && xq_x_addr % 256 == 0 && end_addr <= reinterpret_cast<uintptr_t>(base) + dom.p_alloc_floats * sizeof(float),
+              "WideQ-dominant host carve stays in bounds and 256-byte aligned");
+        check(disjoint(wide_addr, lq.total, xq_x_addr, xqx * sizeof(float)) &&
+                  disjoint(wide_addr, lq.total, xq_g_addr, xqg * sizeof(float)) &&
+                  disjoint(xq_x_addr, xqx * sizeof(float), xq_g_addr, xqg * sizeof(float)),
+              "WideQ-dominant carve and relocated sum spans are disjoint");
+    }
+
+    // Boundary and overflow cases that must throw before pointer formation.
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    must_throw([&] { (void)plan_wide_p_scratch(false, 0, 0, 0, 0, 0, 0, 0, 256); }, "wide_q_bytes without xq");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, max_sz, 2, 0, 0, 0, 0); }, "xnp + xnh overflow");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, 1, 0, 0, 0, 0, 0); }, "odd xnp + xnh");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, 0, 0, 0, 0, max_sz, 0); }, "wide_moe_bytes pad overflow");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, 0, 0, 0, 0, 0, max_sz); }, "wide_q_bytes align overflow");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, 256, 256, max_sz, 0, 0, 0); }, "xq_x_off + xqx overflow");
+    must_throw([&] { (void)plan_wide_p_scratch(true, 0, 0, 256, 256, 64, max_sz, 0, 0); }, "xq_g_off + xqg overflow");
+    must_throw([&] { (void)plan_wide_p_scratch(true, max_sz / sizeof(float) + 1, 0, 0, 0, 0, 0, 0, 0); },
+               "p_alloc_floats * sizeof(float) byte overflow");
+}
+
 static_assert(plan_flash_groups(32, 64, 1024).group_size == 16);
 static_assert(plan_flash_groups(32, 64, 1024).group_count == 2);
 static_assert(plan_flash_groups(32, 65, 1024).group_size == 15);
@@ -189,6 +303,7 @@ int main() {
         test_wide_config();
         test_wide_dense_plan();
         test_wide_scratch();
+        test_wide_xq_scratch();
         for (int s = 1; s <= 32; ++s) {
             validate_admission(s, 32);
             for (int b = 1; b <= 32; ++b) {
