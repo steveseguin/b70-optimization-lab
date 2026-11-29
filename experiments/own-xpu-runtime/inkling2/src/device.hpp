@@ -199,6 +199,29 @@ struct Device {
         allocated += bytes;
         return (T *)p;
     }
+#ifdef INK_WIDE_MULTI
+    template <class T = uint8_t> T *alloc_aligned(size_t align, size_t count) {
+        if (!align || (align & (align - 1))) throw std::runtime_error("device: invalid alignment");
+        if (count && sizeof(T) > SIZE_MAX / count) throw std::runtime_error("device: allocation byte overflow");
+        size_t bytes = count * sizeof(T);
+        const size_t limit = this->limit();
+        if (allocated + bytes + hold > limit)
+            throw std::runtime_error("device: " + std::to_string(bytes >> 20) + " MiB more would pass the card's memory (" +
+                                     std::to_string(allocated >> 20) + " MiB in use, limit " + std::to_string(limit >> 20) +
+                                     " MiB" + (hold ? ", " + std::to_string(hold >> 20) + " MiB held" : std::string()) + ")");
+        owned.reserve(owned.size() + 1);
+        owned_bytes.reserve(owned_bytes.size() + 1);
+        void *p = sycl::aligned_alloc_device(align, bytes ? bytes : 1, dev, ctx);
+        if (!p) throw std::runtime_error("device: aligned allocation of " + std::to_string(bytes) + " bytes failed");
+        static const long log_mib = std::getenv("INK_MEM_LOG") ? std::atol(std::getenv("INK_MEM_LOG")) : -1;
+        if (log_mib >= 0 && (long)(bytes >> 20) >= log_mib)
+            std::fprintf(stderr, "[mem] %8.1f MiB  (in use %8.1f MiB)\n", bytes / 1048576.0, (allocated + bytes) / 1048576.0);
+        owned.push_back(p);
+        owned_bytes.push_back(bytes);
+        allocated += bytes;
+        return (T *)p;
+    }
+#endif
     // free one allocation made by alloc()
     void release(void *p) {
         auto it = std::find(owned.begin(), owned.end(), p);

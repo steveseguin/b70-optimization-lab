@@ -7,6 +7,9 @@
 // The file is written and read with O_DIRECT in 64 MiB pieces (no page cache; host memory 64 MiB), card copies of at
 // most a piece each.
 #include "dspark.hpp"
+#ifdef INK_WIDE_MULTI
+#include "swa_ring_plan.hpp"
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
@@ -130,6 +133,11 @@ class CacheIO {
 };
 
 namespace cache_detail {
+#ifdef INK_WIDE_MULTI
+inline void refuse_ring9_mask(int64_t mask) {
+    if (mask == swa9::RING - 1) throw std::runtime_error("cache file: INK_RING9 state is not supported");
+}
+#endif
 // positions [p0, p1) of a cache whose slot is position & mask, as runs of consecutive slots
 template <class F> void runs(int64_t p0, int64_t p1, int64_t mask, F f) {
     for (int64_t p = p0; p < p1;) {
@@ -139,15 +147,31 @@ template <class F> void runs(int64_t p0, int64_t p1, int64_t mask, F f) {
     }
 }
 // rows of w halfs per slot ([slot][w]), positions [p1 - cnt, p1)
+#ifdef INK_WIDE_MULTI
+inline void save_rows(CacheIO &io, const sycl::half *c, int64_t w, int64_t mask, int64_t cnt, int64_t p1) {
+    refuse_ring9_mask(mask);
+    runs(p1 - cnt, p1, mask, [&](int64_t s, int64_t n) { io.put_dev(c + s * w, sizeof(sycl::half) * (size_t)(n * w)); });
+}
+#else
 inline void save_rows(CacheIO &io, const sycl::half *c, int64_t w, int64_t mask, int64_t cnt, int64_t p1) {
     runs(p1 - cnt, p1, mask, [&](int64_t s, int64_t n) { io.put_dev(c + s * w, sizeof(sycl::half) * (size_t)(n * w)); });
 }
+#endif
 // the file holds cnt positions ending at p1; the cache takes the last min(cnt, room) of them
+#ifdef INK_WIDE_MULTI
+inline void load_rows(CacheIO &io, sycl::half *c, int64_t w, int64_t mask, int64_t cnt, int64_t room, int64_t p1) {
+    refuse_ring9_mask(mask);
+    const int64_t k = std::min(cnt, room);
+    io.skip(sizeof(sycl::half) * (size_t)((cnt - k) * w));
+    runs(p1 - k, p1, mask, [&](int64_t s, int64_t n) { io.get_dev(c + s * w, sizeof(sycl::half) * (size_t)(n * w)); });
+}
+#else
 inline void load_rows(CacheIO &io, sycl::half *c, int64_t w, int64_t mask, int64_t cnt, int64_t room, int64_t p1) {
     const int64_t k = std::min(cnt, room);
     io.skip(sizeof(sycl::half) * (size_t)((cnt - k) * w));
     runs(p1 - k, p1, mask, [&](int64_t s, int64_t n) { io.get_dev(c + s * w, sizeof(sycl::half) * (size_t)(n * w)); });
 }
+#endif
 // a transposed cache ([w][ld]): row by row, positions [p1 - cnt, p1)
 inline void save_t(CacheIO &io, const sycl::half *c, int64_t w, int64_t ld, int64_t mask, int64_t cnt, int64_t p1) {
     for (int64_t r = 0; r < w; ++r)
@@ -160,7 +184,14 @@ inline void load_t(CacheIO &io, sycl::half *c, int64_t w, int64_t ld, int64_t ma
         runs(p1 - k, p1, mask, [&](int64_t s, int64_t n) { io.get_dev(c + r * ld + s, sizeof(sycl::half) * (size_t)n); });
     }
 }
+#ifdef INK_WIDE_MULTI
+inline int64_t room_of(int mask, int64_t n) {
+    refuse_ring9_mask(mask);
+    return mask == 0x7fffffff ? n : std::min<int64_t>(n, (int64_t)mask + 1);
+}
+#else
 inline int64_t room_of(int mask, int64_t n) { return mask == 0x7fffffff ? n : std::min<int64_t>(n, (int64_t)mask + 1); }
+#endif
 // the engine of a chain (e and its prev engines) that runs application a
 inline Engine &owner_of(Engine &e, int a) {
     for (Engine *x = &e; x; x = x->prev) if (a >= x->a0 && a < x->a1) return *x;
@@ -174,6 +205,10 @@ inline size_t save_cache(const std::string &path, Engine &e, Drafter *dr, const 
                          int lg_row = -1) {
     using namespace cache_detail;
     const HParams &h = e.m.hp;
+#ifdef INK_WIDE_MULTI
+    for (Engine *x = &e; x; x = x->prev)
+        if (x->ring9_active) throw std::runtime_error("cache file: INK_RING9 state is not supported");
+#endif
     if ((size_t)e.n_past != tok.size()) throw std::runtime_error("save_cache: the cache does not hold exactly the prompt");
     if (h.n_app > 64 || (dr && Drafter::NL > 8)) throw std::runtime_error("save_cache: too many layers for the header");
     for (Engine *x = &e; x; x = x->prev) x->d.q.wait();
@@ -237,6 +272,10 @@ inline size_t load_cache(const std::string &path, Engine &e, Drafter *dr, const 
                          size_t *file_bytes = nullptr, std::vector<int32_t> *file_tok = nullptr) {
     using namespace cache_detail;
     const HParams &h = e.m.hp;
+#ifdef INK_WIDE_MULTI
+    for (Engine *x = &e; x; x = x->prev)
+        if (x->ring9_active) throw std::runtime_error("cache file: INK_RING9 state is not supported");
+#endif
     for (Engine *x = &e; x; x = x->prev)
         if (x->n_past != 0) throw std::runtime_error("load_cache: the engine has read something already");
     CacheIO io(path, false, e.d.q);

@@ -100,6 +100,13 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
         s = Slot{}; s.active = true; s.request = request; s.slot = sn; s.max_new = max_new;
         e.bind(sn); e.reset(); e.host_logits = false; e.all_logits = false;
         e.samp = samp; e.samp_seed = seed;
+        // Never record prefill events into the decode profiler or wipe accumulated B decode totals on slot reuse.
+        struct ProfPause {
+            bool &on;
+            bool saved;
+            explicit ProfPause(bool &o) : on(o), saved(o) { on = false; }
+            ~ProfPause() { on = saved; }
+        } prof_pause(e.prof.on);
         e.feed(prompt);
         s.last = e.next_token();
         emit(s, e.n_logit_rows - 1);
@@ -147,8 +154,6 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
                 if (t < 0 || t >= V) throw std::runtime_error("multi: G token ID outside the logical vocabulary");
             }
             start(request, sn, max_new, samp, seed, prompt);
-            // next_token() has drained the queue. Drop prefill/next_token events, never fold them into B decode profiles.
-            e.prof.clear();
             continue;
         }
         if (cmd != "B") throw std::runtime_error("multi: expected G, B or Q");
@@ -223,6 +228,9 @@ int main(int argc, char **argv) {
             if (configured && std::atoi(configured) > Engine::SB_MAX)
                 throw std::runtime_error("INK_SEQS_TEST: refusing INK_SEQS > 8 because legacy comparisons retain two host logits histories; use ink_run_multi -multi-bench");
         }
+#endif
+#ifdef INK_WIDE_MULTI
+        (void)multi::wide_config_from_env(); // strict wide switches fail before GGUF, weights or Device/GPU work
 #endif
         GGUF g(argv[1]);
         Device d(std::atoi(argv[2]));
@@ -424,10 +432,13 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "[ink] context %d positions, steps of %d tokens, card memory in use %.2f of %.2f GiB (score rows %d; driver: %.2f GiB free)\n",
                      ctx, ub, d.allocated / 1073741824.0, d.total_mem() / 1073741824.0, e.prow, d.free_mem() / 1073741824.0);
 #ifdef INK_WIDE_MULTI
-        if (multi_seqs)
+        if (multi_seqs) {
+            const int shown_ring = e.ring9_active ? swa9::RING : e.ring_w;
+            const size_t descriptors = (size_t)e.m.hp.n_app * e.seqs.size(); // live rows; exclude ring9's appended slot table
             std::fprintf(stderr, "[multi] slots %d, ring %d, dec_rows %d, dec_cap %zu, descriptors %zu, argmax rows %zu\n",
-                         (int)e.seqs.size(), e.ring_w, e.dec_rows, e.dec_cap, e.mrow_host.size(),
+                         (int)e.seqs.size(), shown_ring, e.dec_rows, e.dec_cap, descriptors,
                          std::max((size_t)Engine::SB_MAX, e.seqs.size()));
+        }
 #endif
         // INK_BENCH_REAL=1 with INK_BENCH_STEP: the steps take the prompt's last 8 tokens (fed without them), each repeat
         // at the same positions: consecutive real tokens choose their experts as in a check of guesses

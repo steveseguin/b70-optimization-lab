@@ -6,6 +6,10 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef INK_WIDE_MULTI
+#include <cstdlib>
+#include "moe_wide_plan.hpp"
+#endif
 
 namespace ink::multi {
 
@@ -138,5 +142,50 @@ constexpr Workspace phase1a_workspace(int slots, uint64_t capacity, uint64_t bas
         w.total = checked_add(w.total, bytes);
     return w;
 }
+
+#ifdef INK_WIDE_MULTI
+// Strict wide-only switches: absent means the documented default; every other spelling is an error.
+inline bool parse_bool(const char *name, const char *value, bool fallback) {
+    if (!value) return fallback;
+    if (value[0] == '0' && value[1] == '\0') return false;
+    if (value[0] == '1' && value[1] == '\0') return true;
+    throw std::runtime_error(std::string(name) + ": expected exactly 0 or 1");
+}
+inline bool env_bool(const char *name, bool fallback) { return parse_bool(name, std::getenv(name), fallback); }
+
+enum class Ring9Mode { Off, On, Auto };
+inline Ring9Mode parse_ring9(const char *value) {
+    if (!value || (value[0] == 'a' && value[1] == 'u' && value[2] == 't' && value[3] == 'o' && value[4] == '\0'))
+        return Ring9Mode::Auto;
+    if (value[0] == '0' && value[1] == '\0') return Ring9Mode::Off;
+    if (value[0] == '1' && value[1] == '\0') return Ring9Mode::On;
+    throw std::runtime_error("INK_RING9: expected exactly 0, 1 or auto");
+}
+constexpr bool ring9_enabled(Ring9Mode mode, int seqs, int ctx) {
+    return mode == Ring9Mode::On || (mode == Ring9Mode::Auto && seqs > 16 && ctx > 4096);
+}
+constexpr bool wide_moe_rows(int ntok) { return ntok >= 9 && ntok <= xw::TOK_MAX; }
+
+struct WideConfig {
+    bool wide_moe = true;
+    Ring9Mode ring9 = Ring9Mode::Auto;
+    bool swa_cs1 = false;
+};
+inline WideConfig wide_config_from_env() {
+    WideConfig c;
+    c.wide_moe = env_bool("INK_WIDE_MOE", true);
+    const char *r = std::getenv("INK_RING9");
+    c.ring9 = parse_ring9(r);
+    c.swa_cs1 = env_bool("INK_SWA_CS1", false);
+    return c;
+}
+
+// Expose the new header's host-only arithmetic through this planner for the wide integration tests.
+using xw::WideScratchCarve;
+using xw::WideScratchLayout;
+using xw::wide_plan_carve;
+using xw::wide_scratch_carve;
+using xw::wide_scratch_layout;
+#endif
 
 } // namespace ink::multi

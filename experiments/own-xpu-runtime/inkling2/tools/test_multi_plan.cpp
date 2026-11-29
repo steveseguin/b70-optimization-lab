@@ -1,3 +1,4 @@
+#define INK_WIDE_MULTI 1
 #include "../src/multi_plan.hpp"
 
 #include <climits>
@@ -9,6 +10,7 @@
 #include <vector>
 
 using namespace ink::multi;
+namespace xw = ink::xw;
 
 static int checks = 0;
 
@@ -21,6 +23,88 @@ template <class F> static void must_throw(F &&f, const std::string &what) {
     bool caught = false;
     try { f(); } catch (const std::exception &) { caught = true; }
     check(caught, what);
+}
+
+static void test_wide_config() {
+    check(parse_bool("INK_WIDE_MOE", nullptr, true) && parse_bool("INK_WIDE_MOE", nullptr, false) == false,
+          "absent bool uses its default");
+    check(!parse_bool("INK_WIDE_MOE", "0", true) && parse_bool("INK_WIDE_MOE", "1", false), "exact bool spellings");
+    for (const char *v : {"", "00", "01", "2", "-1", "true", "auto", " 1", "1 ", "1x"})
+        must_throw([&] { (void)parse_bool("INK_WIDE_MOE", v, true); }, "invalid INK_WIDE_MOE spelling");
+    check(parse_ring9(nullptr) == Ring9Mode::Auto && parse_ring9("auto") == Ring9Mode::Auto, "default ring9 auto");
+    check(parse_ring9("0") == Ring9Mode::Off && parse_ring9("1") == Ring9Mode::On, "exact ring9 spellings");
+    for (const char *v : {"", "00", "01", "2", "-1", "true", "AUTO", " automatic", "auto ", "1x"})
+        must_throw([&] { (void)parse_ring9(v); }, "invalid INK_RING9 spelling");
+    for (int seqs : {1, 16, 17, 32})
+        for (int ctx : {4095, 4096, 4097, 9216}) {
+            const bool automatic = seqs > 16 && ctx > 4096;
+            check(ring9_enabled(Ring9Mode::Auto, seqs, ctx) == automatic, "ring9 auto boundary");
+            check(ring9_enabled(Ring9Mode::Off, seqs, ctx) == false, "ring9 forced off");
+            check(ring9_enabled(Ring9Mode::On, seqs, ctx), "ring9 forced on");
+        }
+    check(!wide_moe_rows(8) && wide_moe_rows(9) && wide_moe_rows(32) && !wide_moe_rows(33), "wide MoE row gate");
+
+    for (const char *k : {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1"}) check(unsetenv(k) == 0, "unset wide env");
+    WideConfig c = wide_config_from_env();
+    check(c.wide_moe && c.ring9 == Ring9Mode::Auto && !c.swa_cs1, "wide env defaults");
+    check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "1", 1) == 0,
+          "set wide env");
+    c = wide_config_from_env();
+    check(!c.wide_moe && c.ring9 == Ring9Mode::On && c.swa_cs1, "wide env values");
+    check(setenv("INK_WIDE_MOE", "", 1) == 0, "set empty wide MoE");
+    must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_MOE");
+    check(unsetenv("INK_WIDE_MOE") == 0 && setenv("INK_RING9", "AUTO", 1) == 0, "set invalid ring9");
+    must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_RING9");
+    check(unsetenv("INK_RING9") == 0 && setenv("INK_SWA_CS1", "2", 1) == 0, "set invalid CS1");
+    must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_SWA_CS1");
+    for (const char *k : {"INK_WIDE_MOE", "INK_RING9", "INK_SWA_CS1"}) check(unsetenv(k) == 0, "clear wide env");
+}
+
+static void test_wide_scratch() {
+    constexpr int NE = 128, NU = 8, E = 2304, NFF = 1152;
+    const WideScratchLayout l16 = wide_scratch_layout(NE, 16 * NU, E, NFF);
+    check(l16.p_bytes == 2820096 && l16.hp_bytes == 1410048 && l16.s_bytes == 16920576 && l16.plan_bytes == 3084,
+          "B16 wide scratch pieces");
+    check(l16.total == 21153804, "B16 wide scratch total");
+    const WideScratchLayout l = wide_scratch_layout(NE, 32 * NU, E, NFF);
+    check(l.p_bytes == 5654016 && l.hp_bytes == 2827008 && l.s_bytes == 33924096 && l.plan_bytes == 4364,
+          "B32 wide scratch pieces");
+    check(l.p_off == 0 && l.hp_off == 5654016 && l.s_off == 8481024 && l.plan_off == 42405120,
+          "B32 wide scratch offsets");
+    check(l.total == 42409484, "B32 wide scratch total");
+    check(l.total <= 50728960, "B32 wide scratch fits the existing 48.4 MiB P budget");
+    auto disjoint = [](size_t a, size_t an, size_t b, size_t bn) { return a + an <= b || b + bn <= a; };
+    check(disjoint(l.p_off, l.p_bytes, l.hp_off, l.hp_bytes) && disjoint(l.p_off, l.p_bytes, l.s_off, l.s_bytes) &&
+              disjoint(l.p_off, l.p_bytes, l.plan_off, l.plan_bytes) && disjoint(l.hp_off, l.hp_bytes, l.s_off, l.s_bytes) &&
+              disjoint(l.hp_off, l.hp_bytes, l.plan_off, l.plan_bytes) && disjoint(l.s_off, l.s_bytes, l.plan_off, l.plan_bytes),
+          "wide scratch ranges are disjoint");
+    check(l.p_off % 256 == 0 && l.hp_off % 256 == 0 && l.s_off % 256 == 0 && l.plan_off % 256 == 0 &&
+              l.p_off + l.p_bytes <= l.total && l.hp_off + l.hp_bytes <= l.total && l.s_off + l.s_bytes <= l.total &&
+              l.plan_off + l.plan_bytes == l.total,
+          "wide scratch alignment and bounds");
+
+    std::vector<uint8_t> raw(l.total + 512);
+    uint8_t *base = raw.data() + ((256 - reinterpret_cast<uintptr_t>(raw.data()) % 256) % 256);
+    WideScratchCarve c = wide_scratch_carve(NE, 32 * NU, E, NFF, base, l.total);
+    check(c.P == base + l.p_off && c.Hp == base + l.hp_off && c.S == base + l.s_off, "carved P/Hp/S addresses");
+    check(reinterpret_cast<uint8_t *>(c.plan.count) == base + l.plan_off, "carved plan address");
+    check(c.plan.cexp == c.plan.count + xw::C_N && c.plan.cs0 == c.plan.cexp + 144 && c.plan.cn == c.plan.cs0 + 144 &&
+              c.plan.cp0 == c.plan.cn + 144 && c.plan.spad == c.plan.cp0 + 144 && c.plan.spos == c.plan.spad + 256,
+          "plan array carving");
+    check(reinterpret_cast<uint8_t *>(c.plan.spos + 256) == base + l.total, "plan arrays end at the allocation bound");
+    must_throw([&] { (void)wide_scratch_carve(NE, 32 * NU, E, NFF, base + 1, l.total); }, "unaligned scratch base");
+    must_throw([&] { (void)wide_scratch_carve(NE, 32 * NU, E, NFF, base, l.total - 1); }, "short scratch allocation");
+    must_throw([&] { (void)wide_scratch_carve(NE, 32 * NU, E, NFF, nullptr, l.total); }, "null scratch allocation");
+    must_throw([&] { (void)wide_plan_carve(NE, 32 * NU, base + l.plan_off, l.plan_bytes - 1); }, "short plan allocation");
+    must_throw([&] { (void)wide_plan_carve(NE, -1, base + l.plan_off, l.plan_bytes); }, "negative plan kmax");
+    must_throw([&] { (void)wide_plan_carve(0, 256, base + l.plan_off, l.plan_bytes); }, "zero plan expert count");
+    const WideScratchLayout huge = wide_scratch_layout(NE, 1 << 28, E, NFF);
+    check(huge.total > huge.plan_off && huge.p_bytes > 0, "large K=1<<28 layout widens without signed overflow");
+    for (int ne : {0, 257}) must_throw([&] { (void)wide_scratch_layout(ne, 256, E, NFF); }, "invalid expert count");
+    must_throw([] { (void)wide_scratch_layout(NE, 0, E, NFF); }, "zero slot capacity");
+    must_throw([] { (void)wide_scratch_layout(NE, 256, 127, NFF); }, "invalid embedding width");
+    must_throw([] { (void)wide_scratch_layout(NE, 256, E, 60); }, "invalid expert FFN width");
+    must_throw([] { (void)xw::wide_align256(std::numeric_limits<size_t>::max()); }, "scratch alignment overflow");
 }
 
 static_assert(plan_flash_groups(32, 64, 1024).group_size == 16);
@@ -39,6 +123,8 @@ static_assert(phase1a_workspace(32, 8192, 611967416, true).total == 667320760);
 
 int main() {
     try {
+        test_wide_config();
+        test_wide_scratch();
         for (int s = 1; s <= 32; ++s) {
             validate_admission(s, 32);
             for (int b = 1; b <= 32; ++b) {

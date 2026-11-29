@@ -25,6 +25,8 @@
 #include "shard_plan.hpp"
 #ifdef INK_WIDE_MULTI
 #include "multi_plan.hpp"
+#include "xmx_moe_wide.hpp"
+#include "swa_ring_wide.hpp"
 #endif
 #include "live_plan.hpp"
 #include "ops.hpp"
@@ -149,6 +151,12 @@ struct Engine {
     fz::SeqRow *mrow_dev = nullptr;   // step_rows: [n_app][rows] on the card
     std::vector<fz::SeqRow> mrow_host;
     bool mrows = false;               // the step's rows are of different sequences (mrow_host / mrow_dev)
+#ifdef INK_WIDE_MULTI
+    multi::WideConfig wide_cfg;
+    bool ring9_active = false;
+    std::vector<char> ring9;          // one flag per application; full-attention applications stay false
+    sycl::half *stK = nullptr, *stV = nullptr; // one shared 2,048-position staging pair
+#endif
     bool mr_batch = !std::getenv("INK_MR_BATCH") || std::atoi(std::getenv("INK_MR_BATCH")); // their attention in one launch
 #ifdef INK_WIDE_MULTI
     // Actual full-attention groups launched by the current step_rows, recorded at its first full-attention layer.
@@ -171,6 +179,9 @@ struct Engine {
     int32_t *eids = nullptr;
     int ldp = 0;
     size_t p_floats = 0; // P's size (the score rows, or attn_win_tile's slices if more)
+#ifdef INK_WIDE_MULTI
+    size_t p_alloc_floats = 0; // the whole P allocation, including the dense/expert aliases
+#endif
     int prow = 0; // score rows (tokens) P holds; a step's attention runs in chunks of prow tokens
     float *mix_inv = nullptr, *mix_sc = nullptr;
     // the loop mixes of a whole pass at its start (their states are fixed for the pass): INK_LOOP_PRE=0 one per layer
@@ -250,6 +261,9 @@ struct Engine {
     // not depend on the other rows of its tile, so the same bits (passes of 256 in steps of 512: 1,095 -> 888 tok/s)
     int xch = 0;
     size_t xnp = 0, xnh = 0; // xP / xHp sizes (uint16 values); both live in P's memory (see the P allocation)
+#ifdef INK_WIDE_MULTI
+    xw::Wide wide_moe; // P, Hp, S and plan all carved from P once, for unpruned NVFP4 steps of 9-32 rows
+#endif
     xm::Super xst;
     MoeGroups x1;
     int tile_bound = 0;
@@ -411,6 +425,9 @@ struct Engine {
     Engine(Device &dev, const GGUF &gg, const Weights &wt, int capacity, int ubatch = 512, bool every_logit = false,
            const std::map<std::string, WView> *views = nullptr, int app_lo = 0, int app_hi = -1)
         : d(dev), g(gg), T(ubatch), cap(capacity), all_logits(every_logit) {
+#ifdef INK_WIDE_MULTI
+        wide_cfg = multi::wide_config_from_env(); // also validated by ink_run_multi before Device construction
+#endif
         m.bind(g, wt, views);
         const HParams &h = m.hp;
         a0 = app_lo;
@@ -446,12 +463,37 @@ struct Engine {
         while (ring_w < h.n_swa + T + fz::PVB) ring_w <<= 1;
         const bool ring = vld && !(std::getenv("INK_RING") && !std::atoi(std::getenv("INK_RING"))) && ring_w < cap;
         kvl.assign(h.n_app, vld); kmask.assign(h.n_app, 0x7fffffff);
+#ifdef INK_WIDE_MULTI
+        const int ns_for_ring = std::getenv("INK_SEQS") ? std::max(1, std::atoi(std::getenv("INK_SEQS"))) : 1;
+        multi::validate_admission(ns_for_ring, T); // policy input is validated before the first K/V allocation
+        ring9_active = multi::ring9_enabled(wide_cfg.ring9, ns_for_ring, cap);
+        ring9.assign(h.n_app, 0);
+        if (ring9_active) {
+            if (!ring) throw std::runtime_error("engine: INK_RING9 needs the incumbent ring (INK_RING=0 or ring_w >= ctx is refused)");
+            if (ring_w != swa9::STAGE) throw std::runtime_error("engine: INK_RING9 needs the incumbent 2,048-position staging layout");
+            if (h.n_swa < 1 || h.n_swa > swa9::WIN) throw std::runtime_error("engine: INK_RING9 needs 1 <= sliding_window <= 1,024");
+            stK = d.alloc_aligned<sycl::half>(32, (size_t)swa9::STAGE * kd);
+            stV = d.alloc_aligned<sycl::half>(32, (size_t)swa9::STAGE * kd);
+        }
+#endif
         for (int a = 0; a < h.n_app; ++a) {
             const bool r = ring && h.swa[a];
+#ifdef INK_WIDE_MULTI
+            const bool r9 = ring9_active && r;
+            ring9[a] = r9;
+            if (r9) { kvl[a] = swa9::RING; kmask[a] = swa9::RING - 1; }
+            else if (r) { kvl[a] = ring_w; kmask[a] = ring_w - 1; }
+            if (a < a0 || a >= a1) { Kc[a] = Vc[a] = nullptr; continue; } // (the other engine's application)
+            Kc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
+                       : d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
+            Vc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
+                       : d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+#else
             if (r) { kvl[a] = ring_w; kmask[a] = ring_w - 1; }
             if (a < a0 || a >= a1) { Kc[a] = Vc[a] = nullptr; continue; } // (the other engine's application)
             Kc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
             Vc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+#endif
         }
         conv_n = (2 * kd + 2 * h.n_embd) * (h.n_conv - 1);
         conv = d.alloc_zero<float>((size_t)2 * conv_n * h.n_app);
@@ -469,15 +511,25 @@ struct Engine {
                 SeqState &q = seqs[s];
                 q.Kc.resize(h.n_app); q.Vc.resize(h.n_app);
                 for (int a = 0; a < h.n_app; ++a) {
+#ifdef INK_WIDE_MULTI
+                    const bool r9 = ring9[a] != 0;
+                    const bool r = r9 || kmask[a] != 0x7fffffff;
+                    q.Kc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
+                                 : d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
+                    q.Vc[a] = r9 ? d.alloc_aligned<sycl::half>(32, (size_t)swa9::RING * kd)
+                                 : d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+#else
                     const bool r = kmask[a] != 0x7fffffff;
                     q.Kc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
                     q.Vc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+#endif
                 }
                 q.conv = d.alloc_zero<float>((size_t)2 * conv_n * h.n_app);
             }
 #ifdef INK_WIDE_MULTI
-            mrow_dev = d.alloc<fz::SeqRow>((size_t)h.n_app * ns);
-            mrow_host.resize((size_t)h.n_app * ns);
+            // Live rows plus the ring9 slot table. MAX_SEQS, not Engine::SB_MAX (8): step_rows accepts 32 rows.
+            mrow_dev = d.alloc<fz::SeqRow>((size_t)2 * h.n_app * multi::MAX_SEQS);
+            mrow_host.resize((size_t)2 * h.n_app * multi::MAX_SEQS);
 #else
             if (ns > 1) {
                 mrow_dev = d.alloc<fz::SeqRow>((size_t)h.n_app * SB_MAX);
@@ -590,7 +642,18 @@ struct Engine {
             xqx = ((size_t)std::max(T, 1) * (h.n_embd / 32) + 63) / 64 * 64;
             xqg = ((size_t)MoeGroups::max_tiles(h.n_expert, tx * h.n_used) * (h.n_embd / 32) * 16 + 63) / 64 * 64;
         }
+#ifdef INK_WIDE_MULTI
+        size_t wide_floats = 0;
+        if (xmx && wide_cfg.wide_moe && T >= 9) {
+            const size_t bytes = xw::wide_scratch_layout(h.n_expert, std::min(T, xw::TOK_MAX) * h.n_used, h.n_embd, h.n_ff).total;
+            wide_floats = bytes / 4 + (bytes % 4 != 0);
+        }
+        p_alloc_floats = std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg,
+                                   xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0, wide_floats});
+        P = d.alloc_aligned<float>(256, p_alloc_floats);
+#else
         P = d.alloc<float>(std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg, xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0}));
+#endif
         if (xq) { xqX = P + (xnp + xnh) / 2; xqXG = xqX + xqx; }
         if (xdense) xdP = reinterpret_cast<uint16_t *>(P); // (xdPe and the Q8E / BFE work: last, see the end of the constructor)
         nsgmax = ldp / 16 + 2;
@@ -663,6 +726,11 @@ struct Engine {
             d.put(x1.sloc, loc.data(), h.n_used);
             d.put(x1.ntiles, &h.n_used, 1);
         }
+#ifdef INK_WIDE_MULTI
+        if (xmx && wide_cfg.wide_moe && T >= 9)
+            wide_moe.carve_all(h.n_expert, std::min(T, xw::TOK_MAX) * h.n_used, h.n_embd, h.n_ff, P,
+                               p_alloc_floats * sizeof(float));
+#endif
         if (T >= tile_min) {
             tile_bound = MoeGroups::max_tiles(h.n_expert, T * h.n_used);
             if (xmx) { Xt = reinterpret_cast<float *>(xP); Ht = reinterpret_cast<float *>(xHp); } // 6 bytes per value there
@@ -955,6 +1023,14 @@ struct Engine {
                 r.pad = 0;
             }
         // (no wait: the queue runs in order, and mrow_host is not written again before next_rows() has waited)
+#ifdef INK_WIDE_MULTI
+        if (ring9_active) {
+            const size_t nr = (size_t)h.n_app * n;
+            if (!swa9::ring9_prep_rows(mrow_host.data(), mrow_host.data() + nr, (int)nr))
+                throw std::runtime_error("engine: a row position past MAX_ATTN_POS");
+            d.q.memcpy(mrow_dev, mrow_host.data(), sizeof(fz::SeqRow) * 2 * nr); // live rows + packed slot table
+        } else
+#endif
         d.q.memcpy(mrow_dev, mrow_host.data(), sizeof(fz::SeqRow) * (size_t)h.n_app * n);
         float *ft = feat;
         auto os = std::exchange(on_step, nullptr);
@@ -1211,6 +1287,38 @@ struct Engine {
     }
     Prof prof;
     void pr(const std::string &label, sycl::event e) { prof.add(label, e); }
+#ifdef INK_WIDE_MULTI
+    // A single-sequence ring9 step runs the incumbent prep/attention kernels on the shared staging ring. The tight-ring
+    // members are restored immediately after commit is queued; on any earlier exception the destructor restores without a commit.
+    struct Ring9Stage {
+        Engine &e;
+        int il, pos0, ntok, kd, win;
+        sycl::half *Kt, *Vt;
+        int old_vld, old_mask;
+        bool active = false;
+        Ring9Stage(Engine &e_, int il_, int pos0_, int ntok_, int kd_, int win_)
+            : e(e_), il(il_), pos0(pos0_), ntok(ntok_), kd(kd_), win(win_), Kt(e.Kc[il]), Vt(e.Vc[il]),
+              old_vld(e.kvl[il]), old_mask(e.kmask[il]) {
+            if (e.mrows || !e.ring9[il]) return;
+            if (!e.stK || !e.stV) throw std::runtime_error("engine: ring9 staging ring is not allocated");
+            (void)fz::stage_gather_swa(e.d.q, Kt, Vt, e.stK, e.stV, kd, pos0, ntok, win);
+            e.Kc[il] = e.stK; e.Vc[il] = e.stV; e.kvl[il] = swa9::STAGE; e.kmask[il] = swa9::STAGE - 1;
+            active = true;
+        }
+        Ring9Stage(const Ring9Stage &) = delete;
+        Ring9Stage &operator=(const Ring9Stage &) = delete;
+        void restore() {
+            e.Kc[il] = Kt; e.Vc[il] = Vt; e.kvl[il] = old_vld; e.kmask[il] = old_mask;
+        }
+        void finish() {
+            if (!active) return;
+            (void)fz::stage_commit_swa(e.d.q, e.stK, e.stV, Kt, Vt, kd, pos0, ntok, win);
+            restore();
+            active = false;
+        }
+        ~Ring9Stage() { if (active) restore(); }
+    };
+#endif
     // the last application (full attention) of a plain step: the first query row whose attention a later value reads,
     // rounded down to attn_flash_tile's 8 queries (0: every row). The step's output is the last row's logits; the
     // rows that live on are the K/V cache (attn_prep, every row as before) and the convolution states (the last 3 rows
@@ -1688,6 +1796,9 @@ struct Engine {
                 xd_keep = false; xd_src = nullptr;
                 xe_keep = false; xe_src = nullptr;
             }
+#ifdef INK_WIDE_MULTI
+            Ring9Stage rs(*this, il, pos0, ntok, kd, h.n_swa); // before tiles: remains live through every attention path
+#endif
             const bool tiles = !mrows && att_tile > 0 && ntok >= att_tile && vld > 0 && nh == 3 * nkvh && h.n_rel == 16;
             {   // convolutions, clips, positions, cache store, bias table (one launch)
                 fz::PrepArgs a{};
@@ -1709,6 +1820,11 @@ struct Engine {
                     }
                     a.tab_live = bias_live_dist(h.rel_extent, pl);
                 }
+#ifdef INK_WIDE_MULTI
+                if (mrows && ring9[il])
+                    pr("attn_prep", fz::attn_prep_ring9(d.q, a, mrow_dev + (size_t)h.n_app * ntok + (size_t)il * ntok));
+                else
+#endif
                 if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
                 else pr("attn_prep", fz::attn_prep(d.q, a));
             }
@@ -1747,10 +1863,25 @@ struct Engine {
             const bool mr_one = mrows && mr_batch && (win > 0 || (size_t)ntok * mr_nblk <= dec_cap);
             if (mr_one) {
                 const fz::SeqRow *mr = mrow_dev + (size_t)il * ntok;
+#ifdef INK_WIDE_MULTI
+                if (win > 0) {
+                    auto launch = [&]<int CS>() {
+                        if (ring9[il])
+                            pr("attn_win", fz::attn_win_fused_ring9<3, 3, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok,
+                                                                               nh, nkvh, hd, h.rel_extent, win, kscale, att, 0, mr, win_skip_sg));
+                        else
+                            pr("attn_win", fz::attn_win_fused<3, 3, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh,
+                                                                       nkvh, hd, h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg));
+                    };
+                    if (wide_cfg.swa_cs1 && ntok >= 9) launch.operator()<1>();
+                    else launch.operator()<2>();
+                } else {
+#else
                 if (win > 0)
                     pr("attn_win", fz::attn_win_fused<3, 3, 2>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh, nkvh, hd,
                                                               h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg));
                 else {
+#endif
 #ifdef INK_WIDE_MULTI
                     multi_note_attn(il, ntok);
 #endif
@@ -1795,6 +1926,12 @@ struct Engine {
                     const float *gt = gate + (size_t)t * nh * hd, *Rt = Rc + (size_t)t * nh * h.n_rel;
                     float *at = att + (size_t)t * nh * hd;
                     if (win > 0) {
+#ifdef INK_WIDE_MULTI
+                        if (ring9[il])
+                            pr("attn_win", fz::attn_win_fused_ring9<3, 3, 2>(d.q, Qt, sr.Kc, tt, sr.Vc, kvl[il], sct, gt, p, 1, nh,
+                                                                              nkvh, hd, h.rel_extent, win, kscale, at, 0, nullptr, win_skip_sg));
+                        else
+#endif
                         pr("attn_win", fz::attn_win_fused<3, 3, 2>(d.q, Qt, sr.Kc, tt, sr.Vc, kvl[il], sct, gt, p, 1, nh, nkvh, hd,
                                                                   h.rel_extent, win, kscale, kmask[il], at, 0, nullptr, win_skip_sg));
                         continue;
@@ -2013,6 +2150,9 @@ struct Engine {
             const size_t ao = (size_t)lq0 * E;
             n_tok = an;
             out_q0 = lq0;
+#ifdef INK_WIDE_MULTI
+            rs.finish(); // queue the tight-ring commit before wo and before the next application reuses staging
+#endif
             // wo, post conv (inkling2.cpp:595-597), then block start or residual (inkling2.cpp:600-605)
             const bool bstart = ip % h.res_block == 0;
             // INK_WO_TAIL (wo_tail_at): one token through xd::wo_q8; 2: with attn_tail's values (states at attn_tail's 2 kd)
@@ -2076,6 +2216,13 @@ struct Engine {
             }
             dump.put(d, nm("ffn_inp", il), fi + ao, E, an);
             // MoE (inkling2.cpp:609-634)
+#ifdef INK_WIDE_MULTI
+#define INK_MOE_GU_XQ (prof.on ? "moe_gate_up_xq" : "moe_gate_up")
+#define INK_MOE_DN_XQ (prof.on ? "moe_down_xq" : "moe_down")
+#else
+#define INK_MOE_GU_XQ "moe_gate_up"
+#define INK_MOE_DN_XQ "moe_down"
+#endif
             // one token: the norm writes the input only in lane order (fxl), which the router and gate|up read
             float *fxl1 = ntok == 1 && xl_on ? fxl : nullptr;
             fz::YSeg yseg{}; // set when the expert outputs are left as segment sums (INK_XMX, steps of 1-8 tokens)
@@ -2127,6 +2274,21 @@ struct Engine {
                     const xm::ActOp aop{f32(l.gate_up_s), h.situ_beta, h.situ_linear_beta};
                     const int nff = h.n_ff, ngu = (E / 16 + xm::SEG - 1) / xm::SEG, ndn = (nff / 16 + xm::SEG - 1) / xm::SEG;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
+#ifdef INK_WIDE_MULTI
+                    const bool use_wide = wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
+                    if (use_wide) {
+                        const int ch = xw::chunk_bound(K, h.n_expert), prs = xw::Wide::prs_of(K);
+                        pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
+                        pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_moe.p));
+                        pr("moe_tiles", xw::split_once_wide(d.q, wide_moe.p, ntok, h.n_used, fx, E, E, wide_moe.P, wide_moe.pp));
+                        pr("moe_gate_up", xw::small3_wide<0>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, wide_moe.p, ch,
+                                                             wide_moe.P, wide_moe.pp, wide_moe.S, prs));
+                        pr("moe_fold", xw::fold_act_wide(d.q, wide_moe.p, ch, ngu, prs, wide_moe.S, nff, aop, wide_moe.Hp, wide_moe.hpp));
+                        pr("moe_down", xw::small3_wide<1>(d.q, dv.p, ds, nff, nff, E, E / 32, wide_moe.p, ch,
+                                                           wide_moe.Hp, wide_moe.hpp, wide_moe.S, prs));
+                        pr("moe_fold_out", xw::fold_out_wide(d.q, wide_moe.p, K, ndn, prs, wide_moe.S, E, yk, E));
+                    } else
+#endif
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows, segment); segments added in order by the folds
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
@@ -2182,11 +2344,11 @@ struct Engine {
                             if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, an, E, xqX));
                         }
                         if (one1) {
-                            pr("moe_gate_up", xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
-                            pr("moe_down", xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+                            pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                         } else {
-                            pr("moe_gate_up", xq::full<SB_MAX, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, K, xP, xpp, false, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
-                            pr("moe_down", xq::full<SB_MAX, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, K, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            pr(INK_MOE_GU_XQ, xq::full<SB_MAX, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, K, xP, xpp, false, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+                            pr(INK_MOE_DN_XQ, xq::full<SB_MAX, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, K, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                         }
                     } else { // xmx_moe's super-tiles and passes, the XQ prompt kernel
                         for (int c0 = 0; c0 < an; c0 += xch) {
@@ -2202,8 +2364,8 @@ struct Engine {
                                 pr("moe_xsum", xq::xsum(d.q, fx + (size_t)c0 * E, E, nullptr, 0, nt, E, xqX));
                                 pr("moe_xsum", xq::xgather(d.q, grp, tiles, xqX, h.n_used, nb, xqXG));
                             }
-                            pr("moe_gate_up", xq::prod<0>(d.q, fg, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, xqXG, aop, xHp, nullptr, 0));
-                            pr("moe_down", xq::prod<1>(d.q, fd, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, nullptr, aop, nullptr,
+                            pr(INK_MOE_GU_XQ, xq::prod<0>(d.q, fg, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, xqXG, aop, xHp, nullptr, 0));
+                            pr(INK_MOE_DN_XQ, xq::prod<1>(d.q, fd, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, nullptr, aop, nullptr,
                                                        yk + (size_t)c0 * h.n_used * E, E));
                         }
                     }
@@ -2264,6 +2426,8 @@ struct Engine {
                     pr("moe_down", grouped_rows(d.q, dv, grp, amax, hb, h.n_ff, yk, E, 2));
                 }
             }
+#undef INK_MOE_GU_XQ
+#undef INK_MOE_DN_XQ
             float *lo = lbuf[il + 1];
             // Short same-sequence checks only. Flat L20-23 y and the five-segment NVFP4 YSeg use the same reuse kernel;
             // other counts/layouts and every multi-sequence row keep their original tail. dump.on() also forces lq0 = 0,
