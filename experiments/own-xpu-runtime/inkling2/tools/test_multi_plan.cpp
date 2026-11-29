@@ -418,6 +418,22 @@ int main() {
         must_throw([] { phase1a_workspace(33, 8192); }, "wide workspace overflow slots");
         must_throw([] { phase1a_workspace(32, 0); }, "zero workspace capacity");
         must_throw([] { phase1a_workspace(32, std::numeric_limits<uint64_t>::max()); }, "workspace overflow");
+
+        // Phase 3B: INK_WIDE_PREP env + wide_prep_rows
+        unsetenv("INK_WIDE_PREP");
+        check(wide_config_from_env().wide_prep, "INK_WIDE_PREP default true");
+        setenv("INK_WIDE_PREP", "0", 1);
+        check(!wide_config_from_env().wide_prep, "INK_WIDE_PREP=0");
+        setenv("INK_WIDE_PREP", "1", 1);
+        check(wide_config_from_env().wide_prep, "INK_WIDE_PREP=1");
+        for (const char *bad : {"", "2", "true", "auto", " 1"}) {
+            setenv("INK_WIDE_PREP", bad, 1);
+            must_throw([] { (void)wide_config_from_env(); }, "INK_WIDE_PREP invalid");
+        }
+        unsetenv("INK_WIDE_PREP");
+        check(!wide_prep_rows(0) && !wide_prep_rows(8) && wide_prep_rows(9) && wide_prep_rows(16) && wide_prep_rows(32) &&
+                  !wide_prep_rows(33),
+              "wide_prep_rows bounds");
         must_throw([] { checked_mul(std::numeric_limits<uint64_t>::max(), 2); }, "multiply overflow");
         must_throw([] { checked_add(std::numeric_limits<uint64_t>::max(), 1); }, "add overflow");
 

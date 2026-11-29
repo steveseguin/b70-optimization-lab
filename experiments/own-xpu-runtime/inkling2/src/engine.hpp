@@ -29,6 +29,7 @@
 #include "xmx_moe_wide_v2.hpp"
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
+#include "attn_prep_opt.hpp"
 #include "xmx_dense_wide.hpp"
 #endif
 #include "live_plan.hpp"
@@ -1974,9 +1975,14 @@ struct Engine {
                     a.tab_live = bias_live_dist(h.rel_extent, pl);
                 }
 #ifdef INK_WIDE_MULTI
-                if (mrows && ring9[il])
-                    pr("attn_prep", fz::attn_prep_ring9(d.q, a, mrow_dev + (size_t)h.n_app * ntok + (size_t)il * ntok));
-                else
+                const bool wp = wide_cfg.wide_prep && a.tab && a.hd == fz::PREP_WG && a.nr == SG && a.ext % fz::PREP_WG == 0 &&
+                                multi::wide_prep_rows(ntok);
+                if (mrows && ring9[il]) {
+                    const fz::PrepArgs r9a = fz::prep_ring9_args(a, mrow_dev + (size_t)h.n_app * ntok + (size_t)il * ntok);
+                    pr("attn_prep", wp ? apo::attn_prep_tiles<8, true>(d.q, r9a, 2, true) : fz::attn_prep(d.q, r9a));
+                } else if (wp) {
+                    pr("attn_prep", apo::attn_prep_tiles<8, true>(d.q, a, 2, true));
+                } else
 #endif
                 if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
                 else pr("attn_prep", fz::attn_prep(d.q, a));

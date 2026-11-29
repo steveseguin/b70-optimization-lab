@@ -67,7 +67,7 @@ inline sycl::event stage_commit_swa(sycl::queue &q, const sycl::half *Ks, const 
 // (a.mr: the rows with their positions, as the attention gets them) with a.vld = RING; mr_slot: the same rows with pos =
 // ring_slot_mod9(pos) (swa9::ring9_prep_rows, on the card; the caller checks its result). Without rows: one token, pos0
 // its position
-inline sycl::event attn_prep_ring9(sycl::queue &q, PrepArgs a, const SeqRow *mr_slot) {
+inline PrepArgs prep_ring9_args(PrepArgs a, const SeqRow *mr_slot) {
     if (a.vld != swa9::RING || a.full) throw std::runtime_error("attn_prep_ring9: a windowed application on a tight ring (vld 1152)");
     if (a.mr) {
         if (!mr_slot) throw std::runtime_error("attn_prep_ring9: rows without their slot table (ring9_prep_rows)");
@@ -78,7 +78,10 @@ inline sycl::event attn_prep_ring9(sycl::queue &q, PrepArgs a, const SeqRow *mr_
         a.pos0 = swa9::ring_slot_mod9(a.pos0);
     }
     a.km = 0x7fffffff;
-    return attn_prep(q, a);
+    return a;
+}
+inline sycl::event attn_prep_ring9(sycl::queue &q, PrepArgs a, const SeqRow *mr_slot) {
+    return attn_prep(q, prep_ring9_args(a, mr_slot));
 }
 
 // ---- attn_win_fused_ad: fused.hpp attn_win_fused, the cache addresses "x & km" written "ad(x)" (test_swa_ring checks the
