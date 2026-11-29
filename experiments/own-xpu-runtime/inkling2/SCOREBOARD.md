@@ -46,6 +46,10 @@ Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark i
 | **`c=16 @ 8K`** (1×B70, `pos=7742`) | 114.55 | 192.23 | 251.21 | **280.45 tok/s (2.45×!)** | **17.53** | `23.99/31.89 GiB` (**2×B70 DP `c=32 @ 8K`: `552.56 tok/s`**, `17.27/u`!) |
 | **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM (`33.85 GiB`)* | 276.57 | 325.95 | **359.59 tok/s (+30.0%!)** | **11.24** | `28.76/31.89 GiB` (**2×B70 DP `c=64 @ 8K`: `707.16 tok/s`**, 524K KV pos!) |
 
+**Live OpenAI HTTP Serving (`serve/server.py`, 2×B70 DP `cards 0+1`, `max_tokens=256`, `temperature=0`, `cached_tokens=0`, `0` faults):**
+- **`c=32` (`seqs_per_card=16`, `seq_ctx=8192`, `23.99 GiB`/card):** **`610.07 tok/s` end-to-end HTTP** (`8,192` tok in `13.43 s`, **`19.77 tok/s/user`** mean, `100%` token-ID exact vs `c=1`).
+- **`c=64` (`seqs_per_card=32`, `seq_ctx=8192`, `28.76 GiB`/card):** **`753.62 tok/s` end-to-end HTTP** (`16,384` tok in `21.74 s`, **`12.36 tok/s/user`** mean, `100%` token-ID exact vs `c=1`).
+
 ---
 
 ## Active Bottleneck Budget & Floors (Single Card)

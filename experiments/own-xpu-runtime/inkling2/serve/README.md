@@ -26,10 +26,18 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   3.3 s for the largest).
 - Several conversations per card: `"seqs_per_card": 4` in config.json runs one engine per card holding 4
   conversations (each card then serves up to 4 requests at once; answers are the same as one at a time). They share
-  one context size, `seq_ctx` (default the smallest of `ctx_tiers`), which does not grow; prompts are read in steps of
-  `seq_ubatch` (896) tokens. Guessing, the drafter, saved prompts and /admin/save are off in this mode. A card holds 4
-  conversations of 16K in 18.6 GiB; 8 requests on 2 cards x 4 took 6.4 s against 13.5 s one by one. Default 1 (one
-  conversation per card, with guessing and context growth up to 515K).
+  one context size, `seq_ctx` (default the smallest of `ctx_tiers`; 8,192 for the wide engine), which does not grow;
+  prompts are read in steps of `seq_ubatch` (896) tokens. Keep `seq_ubatch >= seqs_per_card`: the engine's shared
+  decode steps have that same upper bound. Guessing, the drafter, saved prompts and /admin/save are off in this mode.
+  A card holds 4 conversations of 16K in 18.6 GiB; 8 requests on 2 cards x 4 took 6.4 s against 13.5 s one by one.
+  Default 1 (one conversation per card, with guessing and context growth up to 515K).
+- Wide serving: `"seqs_per_card": 9` through `32` uses `"engine_multi_bin"` when set, else the executable
+  `ink_run_multi` beside `"engine_bin"` (resolved relative to the server directory). More than 32 sequences, a
+  non-integer width/context/ubatch, a missing or non-executable wide binary, or an effective `INK_UBATCH < seqs_per_card`
+  (or `> 896` when tight SWA ring9 is active) stops startup with a configuration error; widths through 8 always use the
+  original `"engine_bin"`. With `seq_ctx` / `seq_ubatch` unset, wide mode defaults to 8,192 context and 512 ubatch. On
+  one B70 (without vision), 16 slots at 8K use 23.99 GiB and 32 slots use 28.76 GiB with the wide engine's default
+  `INK_RING9=auto`. All ready decoding requests on a card join each shared step, up to the configured slot count.
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds

@@ -378,6 +378,18 @@ class EngineError(Exception):
     pass
 
 
+def _parse_int_cfg(name, val):
+    if isinstance(val, bool) or val is None:
+        raise SystemExit(f"config.json: {name} must be an integer (got {val!r})")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in "+-" and len(s) > 1 and s[1:].isdigit())):
+            return int(s)
+    raise SystemExit(f"config.json: {name} must be an integer (got {val!r})")
+
+
 class Engine:
     def __init__(self, card):
         # a card, or a list of cards: the model split over them ("split": the applications where each next card's part
@@ -401,9 +413,49 @@ class Engine:
         if self.split_cards and CFG.get("split_ctx_tiers"):  # (a split engine's own sizes, e.g. up to 1,048,576)
             self.tiers = sorted(int(t) for t in CFG["split_ctx_tiers"])
         # several conversations per card (seqs_per_card > 1): one engine (INK_SEQS) holds them all at one context size
-        # (seq_ctx, default the smallest tier), so it never grows; prompts in steps of seq_ubatch (default 896) tokens
-        self.seqs = max(1, int(CFG.get("seqs_per_card", 1)))
-        if self.seqs > 1:
+        # (seq_ctx, default the smallest tier, or 8K for the wide engine), so it never grows; prompts in steps of
+        # seq_ubatch (default 896 for narrow <= 8, 512 for wide 9..32) tokens
+        raw_seqs = CFG["seqs_per_card"] if "seqs_per_card" in CFG else 1
+        self.seqs = max(1, _parse_int_cfg("seqs_per_card", raw_seqs))
+        self.engine_bin = CFG["engine_bin"]
+        self.wide_ubatch = None
+        if self.seqs > 8:
+            if self.seqs > 32:
+                raise SystemExit(f"config.json: seqs_per_card must be at most 32 (got {self.seqs})")
+            if self.split_cards:
+                raise SystemExit("config.json: a split engine holds one conversation (seqs_per_card 1)")
+            raw_bin = CFG.get("engine_multi_bin")
+            cand = Path(str(raw_bin)) if raw_bin else Path(CFG["engine_bin"]).with_name("ink_run_multi")
+            resolved = cand if cand.is_absolute() else (HERE / cand)
+            if not resolved.is_file() or not os.access(resolved, os.X_OK):
+                raise SystemExit(f"config.json: seqs_per_card {self.seqs} needs executable {resolved}; "
+                                 "set engine_multi_bin or install ink_run_multi beside engine_bin")
+            self.engine_bin = str(resolved)
+            raw_ctx = CFG["seq_ctx"] if "seq_ctx" in CFG else 8192
+            wide_ctx = _parse_int_cfg("seq_ctx", raw_ctx)
+            if wide_ctx < 18:
+                raise SystemExit(f"config.json: seq_ctx must be at least 18 for wide serving (got {wide_ctx})")
+            self.tiers = [wide_ctx]
+            eenv = CFG.get("engine_env") or {}
+            if "INK_UBATCH" in eenv and eenv["INK_UBATCH"] is not None:
+                raw_ub, ub_src = eenv["INK_UBATCH"], "engine_env.INK_UBATCH"
+            elif "INK_UBATCH" in os.environ:
+                raw_ub, ub_src = os.environ["INK_UBATCH"], "INK_UBATCH"
+            elif "seq_ubatch" in CFG:
+                raw_ub, ub_src = CFG["seq_ubatch"], "seq_ubatch"
+            else:
+                raw_ub, ub_src = 512, "seq_ubatch"
+            ub = _parse_int_cfg(ub_src, raw_ub)
+            if ub < self.seqs:
+                raise SystemExit(f"config.json: {ub_src} ({ub}) must be at least seqs_per_card ({self.seqs})")
+            ring9_val = eenv.get("INK_RING9", os.environ.get("INK_RING9"))
+            ring9_on = (str(ring9_val) == "1") or (
+                (ring9_val is None or str(ring9_val) == "auto") and self.seqs > 16 and wide_ctx > 4096)
+            if ring9_on and ub > 896:
+                raise SystemExit(f"config.json: {ub_src} ({ub}) must be at most 896 when tight SWA ring9 is active "
+                                 f"(seqs_per_card {self.seqs}, seq_ctx {wide_ctx})")
+            self.wide_ubatch = ub
+        elif self.seqs > 1:
             self.tiers = [int(CFG.get("seq_ctx", self.tiers[0]))]
         self.max_ctx = self.tiers[-1]
         self.ctx = self.tiers[0]
@@ -426,7 +478,10 @@ class Engine:
             for k in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE"):
                 env.pop(k, None)
             env["INK_SEQS"] = str(self.seqs)
-            env.setdefault("INK_UBATCH", str(CFG.get("seq_ubatch", 896)))
+            if self.wide_ubatch is not None:
+                env["INK_UBATCH"] = str(self.wide_ubatch)
+            else:
+                env.setdefault("INK_UBATCH", str(CFG.get("seq_ubatch", 896)))
         if self.split_cards:  # (no pictures with a split)
             if self.seqs > 1:
                 raise SystemExit("config.json: a split engine holds one conversation (seqs_per_card 1)")
@@ -445,7 +500,7 @@ class Engine:
         where = f"cards {self.split_cards + [self.card]} split at {CFG['split']}" if self.split_cards else f"card {card}"
         log(f"engine start ({where}, context {self.ctx}), log engine-c{card}-{ts}.log")
         self.proc = await asyncio.create_subprocess_exec(
-            CFG["on_card"], card, CFG["engine_bin"], CFG["gguf"], card, "/dev/null", "0", str(self.ctx),
+            CFG["on_card"], card, self.engine_bin, CFG["gguf"], card, "/dev/null", "0", str(self.ctx),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self.errlog, env=env, cwd=str(HERE),
             limit=1 << 24)
         while True:
@@ -1018,10 +1073,9 @@ async def chat_completions(request: web.Request):
     else:
         raw_msgs = norm_messages(msgs)
     try:
-        slot, msgs, prompt = pick_slot(raw_msgs, mode, lambda m: render_marked(m, effort, tools))
-    except jinja2.exceptions.TemplateError as e:
-        raise jerr(web.HTTPBadRequest, f"template: {e}")
-    max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or CFG.get("default_max_tokens", 32768))
+        max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or CFG.get("default_max_tokens", 32768))
+    except (TypeError, ValueError):
+        raise jerr(web.HTTPBadRequest, "max_tokens must be an integer")
     samp = parse_sampling(body)
     think_budget = parse_think_budget(body)
     stops = body.get("stop") or []
@@ -1029,6 +1083,10 @@ async def chat_completions(request: web.Request):
         stops = [stops]
     stops = [s for s in stops if isinstance(s, str) and s]
     stream = bool(body.get("stream"))
+    try:
+        slot, msgs, prompt = pick_slot(raw_msgs, mode, lambda m: render_marked(m, effort, tools))
+    except jinja2.exceptions.TemplateError as e:
+        raise jerr(web.HTTPBadRequest, f"template: {e}")
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
     parts = Parts()
