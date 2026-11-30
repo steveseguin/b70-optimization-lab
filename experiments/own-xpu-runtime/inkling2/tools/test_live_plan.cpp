@@ -102,10 +102,11 @@ int main() {
     CHECK(!attn_win_short_ok(true, -1, 1, 1024) && !attn_win_short_ok(true, 0, 0, 1024) && !attn_win_short_ok(true, 0, 9, 1024));
     CHECK(!attn_win_short_ok(true, 0, 1, 0) && !attn_win_short_ok(true, 0, 1, 1025));
 
-    // Pre-GPU strict 0/1 flag validation includes R14, R15, and R16/Win #31 switches
+    // Pre-GPU strict 0/1 flag validation includes R14, R15, R16/Win #31, and R17/Win #32 switches
     validate_r13_env_flags();
     for (const char *flag : {"INK_NVFP4_PPAIR", "INK_ATTN_SHORT", "INK_S3P", "INK_ROUTE_OPT", "INK_XQ_DIRECT",
-                             "INK_PROD2_PPAIR", "INK_ROUTE_GRP_OPT", "INK_MIX_LIVE", "INK_CTL64_PACK", "INK_CTL_DOWN_FUSED"}) {
+                             "INK_PROD2_PPAIR", "INK_ROUTE_GRP_OPT", "INK_MIX_LIVE", "INK_CTL64_PACK", "INK_CTL_DOWN_FUSED",
+                             "INK_CTL_DOWN_M", "INK_MOE_FOLD_OPT", "INK_ATTN_IN_PE", "INK_ROUTER_WIDE", "INK_XQ_DOWN_TAIL"}) {
         setenv(flag, "2", 1);
         CHECK(throws([] { validate_r13_env_flags(); }));
         setenv(flag, "true", 1);

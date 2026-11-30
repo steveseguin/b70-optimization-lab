@@ -8,14 +8,14 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-29, Win #31 single-card R15+R16 mega-bundle + Win #30 `ink_run_multi` wide turbo)
+## Current Best Verified Numbers (as of 2026-11-29, Win #32 single-card R17 mega-bundle + Win #30 `ink_run_multi` wide turbo)
 
 ### Single-Card Performance (1× B70)
 
 | Context | Prompt (tok/s) | Plain Decode (tok/s) | DSpark Decode (tok/s) | Notes / Evidence |
 |---|---:|---:|---:|---|
-| Short (`haiku`/`code`) | — | **101.84–102.19** (**+4.18%..+4.26%** Win #31 6/6 cards!) | **160.03–162.54** (**+2.59%** Win #31 6/6 cards!) | Win #31 (`INK_MIX_LIVE=1` + `INK_CTL64_PACK=1` + `INK_CTL_DOWN_FUSED=1` + `INK_ROUTE_GRP_OPT=1` + `INK_PROD2_PPAIR=1`, `0` new spills `16→16`, `0` extra VRAM; 6c mean **101.94/101.84** plain, solo c0 **`102.19` (`code 128t`) / `102.15` (`code 256t`)** — **broke 100+ tok/s plain!**; DSpark 6c mean **`160.03`**, solo c0 **`162.54`** — **broke 160+ tok/s DSpark!**; 4-seq **`163.6 tok/s`**!) |
-| 3K (`3,127` tok) | **1,901.5–2,002.5** (**+0.55%** Win #31 6/6 cards!) | **93.85–94.41** (**+3.61%..+3.82%** Win #31 6/6 cards!) | **146.03–148.81** (**+2.37%..+2.46%** Win #31 6/6 cards!) | Win #31 (3K DSpark 6c mean **146.03** `6/6` wins, solo c0 **`148.81`** all-time record!; 3K plain 6c mean **93.85**, solo c0 **`94.41`** all-time record!; 3K prompt 6c mean **`1,901.5`** `6/6` wins, solo c0 **`2,002.5`**!) |
+| Short (`haiku`/`code`) | — | **101.88–102.15** (cold `code 256t`; **102.74** steady-state `+17 µs/tok`!) | **165.81–168.69** (**+3.76%** Win #32 6/6 cards!) | Win #32 (`INK_CTL_DOWN_M=1` + `INK_MOE_FOLD_OPT=1` + `INK_ATTN_IN_PE=1` + `INK_ROUTER_WIDE=1` + `INK_XQ_DOWN_TAIL=1`, `0` new spills `16→16`, `0` extra VRAM; DSpark 6c med **`164.94`** / mean **`165.81`** `6/6` cards, solo c0 **`168.69 tok/s` (+6.11 tok/s!)**; plain `ON vs OFF` `6/6` on `code 256t`, steady-state **`102.74 tok/s`**, cold c0 `102.15`; 4-seq **`171.0 tok/s`** record!) |
+| 3K (`3,127` tok) | **1,901.5–2,002.5** (Win #32 solo c0 **2,000.1**) | **93.65–95.34** (`long 256t` c0 **95.34**; `long 64t` c0 94.16) | **151.43–154.59** (**+3.81%** Win #32 6/6 cards!) | Win #32 (3K DSpark 6c med **`150.52`** / mean **`151.43`** `6/6` cards, solo c0 **`154.59 tok/s` (+5.68 tok/s!)** — **smashed 150+ tok/s at 3K!**; 3K plain `ON vs OFF` `6/6` cards, `long 256t` c0 `95.34 vs 95.32` BASE!) |
 | 31K (`31,270` tok) | **1,651–1,743** (**+0.23%** Win #25 5/6 cards, `−45.7 ms`!) | ~70.5+ | **119.7–124.0+** | Win #25 (`427dbd9491`: 6c mean **1,650.88**, c0 **1,742.6**; App 47 8-row `attn_flash_dec` `3,356→482 µs / −85.6%` & `6.5×` less energy on 32K Tier-1) |
 | 100K | **1,110–1,207+** plain / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `427dbd9491` (App 47 128K Tier-1 `12,119→1,605 µs / −86.8%`, `4.1×` less energy) + `137fc13c1c` + `a131fcb7ab` + `edfd7f95bc` |
 | 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `427dbd9491` + `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |

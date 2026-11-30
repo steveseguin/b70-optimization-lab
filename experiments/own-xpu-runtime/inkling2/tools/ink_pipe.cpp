@@ -23,6 +23,7 @@ using namespace ink;
 int main(int argc, char **argv) {
     if (argc < 5) { std::fprintf(stderr, "usage: ink_pipe <model.gguf> <cardA> <cardB> <tokens.txt> [n_gen] [ctx]\n"); return 2; }
     try {
+        ink::validate_r13_env_flags();
         GGUF g(argv[1]);
         const int ca = std::atoi(argv[2]), cb = std::atoi(argv[3]);
         std::vector<int32_t> tok;

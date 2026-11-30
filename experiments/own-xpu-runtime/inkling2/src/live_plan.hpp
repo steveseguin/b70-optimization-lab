@@ -168,6 +168,11 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_MIX_LIVE", true);
     (void)live_env_flag("INK_CTL64_PACK", true);
     (void)live_env_flag("INK_CTL_DOWN_FUSED", true);
+    (void)live_env_flag("INK_CTL_DOWN_M", true);
+    (void)live_env_flag("INK_MOE_FOLD_OPT", true);
+    (void)live_env_flag("INK_ATTN_IN_PE", true);
+    (void)live_env_flag("INK_ROUTER_WIDE", true);
+    (void)live_env_flag("INK_XQ_DOWN_TAIL", true);
 }
 // Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step
 // has at most 512 keys (overflow-safe host proof matching attn_win_short.hpp's WG=512 contract).

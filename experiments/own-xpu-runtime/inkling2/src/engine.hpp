@@ -49,6 +49,11 @@
 #include "mix_live_opt.hpp"
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
+#include "ctl_down_fused_m.hpp"
+#include "xmx_moe_fold_opt.hpp"
+#include "attn_in_pe_only.hpp"
+#include "router_wide_plan.hpp"
+#include "xmx_q_down_tail.hpp"
 #include <cmath>
 
 namespace ink {
@@ -253,10 +258,29 @@ struct Engine {
     bool ctl64_pack_on = live_env_flag("INK_CTL64_PACK", true);
     // INK_CTL_DOWN_FUSED: fused 1-row ctl_norm + K_F32H loop_down (-48 launches/step; ctl_down_fused.hpp attn RWG=8, mlp RWG=2)
     bool ctl_down_fused_on = live_env_flag("INK_CTL_DOWN_FUSED", true);
+    // Win #32 (R17) strict 0/1 single-card levers (all default 1, 0 extra VRAM, 0 new spills):
+    // INK_CTL_DOWN_M: fused multi-row (M=2..8) ctl_norm + K_F32H loop_down (-48 launches/check; TOK1 attn RWG=8, mlp RWG=4)
+    bool ctl_down_m_on = live_env_flag("INK_CTL_DOWN_M", true);
+    // INK_MOE_FOLD_OPT: live-slot-parallel NVFP4 gate/up fold (xmx_moe_fold_opt.hpp ROW_C2, 0 SLM, 0 barriers)
+    bool moe_fold_opt_on = live_env_flag("INK_MOE_FOLD_OPT", true);
+    // INK_ATTN_IN_PE: PE-only multi-row (M=2..8) attention-input norms suppressing dead y/yl stores (-47 xe_split/check)
+    bool attn_in_pe_on = live_env_flag("INK_ATTN_IN_PE", true);
+    // INK_ROUTER_WIDE: single-pass certified K_F32H router GEMV at M=5..7 (router_wide_plan.hpp MR_IL, 0 new kernels)
+    bool router_wide_on = live_env_flag("INK_ROUTER_WIDE", true);
+    // INK_XQ_DOWN_TAIL: fused 1-token layers 20-23 XQ (Q5_0/IQ4_NL) moe_down + ffn_tail (-4 launches/plain step)
+    bool xq_down_tail_on = live_env_flag("INK_XQ_DOWN_TAIL", true);
     std::set<const uint8_t *> ctl64_packed;                              // slots already repacked in-place
     std::set<std::pair<const uint8_t *, const uint8_t *>> ctl64_pairs;   // validated disjoint (ga.p, fo.p) pairs eligible for PACK16
     std::unordered_map<const uint8_t *, size_t> cdf_down_bytes;          // verified device byte extents for K_F32H loop_down tensors
     std::vector<rgo::BufCaps> rgo_caps;     // precomputed Device allocation capacities per physical layer for moe_route_group_opt
+    // Win #32 verified device-owned extents (computed once in constructor, 0 per-step scan overhead):
+    size_t xS_floats = 0, xHp_u16 = 0, grp_tiles_cap = 0, grp_slots_cap = 0, xdPe_u16 = 0;
+    std::vector<uint64_t> mix_qall_host;
+    std::vector<size_t> mix_qall_ext;
+    std::vector<size_t> mfo_escale_floats;
+    std::unordered_map<const uint8_t *, size_t> xq_down_bytes;
+    std::vector<size_t> xq_down_s_floats, xq_conv_w_floats;
+    std::vector<size_t> aip_attn_q_floats, aip_attn_norm_floats, aip_q_norm_floats, aip_k_norm_floats, aip_v_norm_floats;
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -868,6 +892,8 @@ struct Engine {
         }
         next_id = d.alloc<int32_t>(1);
         grp.alloc(d, h.n_expert, T * h.n_used);
+        grp_tiles_cap = (size_t)MoeGroups::max_tiles(h.n_expert, T * h.n_used);
+        grp_slots_cap = (size_t)T * (size_t)h.n_used;
         if (xmx) {
             const int tx = std::max(std::min(xch, T), SB_MAX);
             const size_t np = xnp;
@@ -879,6 +905,8 @@ struct Engine {
             const size_t nsf = std::max((size_t)km * ngu * SB_MAX * 2 * h.n_ff, (size_t)km * ndn * SB_MAX * h.n_embd);
             const size_t soff = (3 * xpp + 127) / 128 * 128;
             xS = np > soff && (np - soff) * 2 >= nsf * 4 ? reinterpret_cast<float *>(xP + soff) : d.alloc<float>(nsf);
+            xS_floats = nsf;
+            xHp_u16 = (size_t)3 * xhpp;
             grp.sloc = d.alloc<int32_t>((size_t)T * h.n_used);
             xst.alloc(d, h.n_expert, tx * h.n_used, 4);
             std::vector<int32_t> iota(h.n_used), ones(h.n_used, 1), loc(h.n_used);
@@ -1053,11 +1081,36 @@ struct Engine {
         if (const char *e = std::getenv("INK_SB_DR")) sb_dr = std::atoi(e);
         if (mix_v1) mix_tab = false;
         if (mix_tab) { // every mix query row of the model (attention, MoE, output), in one index
+            auto q_owned_rem = [&](const void *p) -> size_t {
+                if (!p) return 0;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+                for (size_t i = 0; i < d.owned.size(); ++i) {
+                    const uintptr_t lo = reinterpret_cast<uintptr_t>(d.owned[i]);
+                    const size_t nb = d.owned_bytes[i];
+                    if (addr >= lo && addr - lo < nb) return nb - (addr - lo);
+                }
+                return 0;
+            };
             std::vector<uint64_t> qa;
+            std::vector<size_t> qext;
             auto add = [&](const W &w) {
                 if (!w) return -1;
                 const int i0 = (int)qa.size();
-                for (int64_t r = 0; r < w.t->rows(); ++r) qa.push_back((uint64_t)(uintptr_t)(f32(w) + (size_t)r * h.n_embd));
+                const float *base = f32(w);
+                const size_t row_bytes = h.n_embd > 0 ? (size_t)h.n_embd * sizeof(float) : 0;
+                const size_t base_rem_bytes = q_owned_rem(base);
+                if (h.n_embd <= 0 || !base || !w.t || w.t->rows() < 0 || w.t->ne[0] != (int64_t)h.n_embd || w.rb != row_bytes ||
+                    (reinterpret_cast<uintptr_t>(base) % alignof(float)) != 0 ||
+                    (uint64_t)w.t->rows() > w.t->bytes / row_bytes ||
+                    (uint64_t)w.t->rows() > base_rem_bytes / row_bytes)
+                    throw std::runtime_error("engine: malformed mix query tensor " + (w.t ? w.t->name : std::string("<null>")));
+                const size_t cap_floats = std::min<size_t>((size_t)(w.t->bytes / sizeof(float)), base_rem_bytes / sizeof(float));
+                for (int64_t r = 0; r < w.t->rows(); ++r) {
+                    const size_t off_f = (size_t)r * (size_t)h.n_embd;
+                    const size_t ext = cap_floats - off_f;
+                    qa.push_back((uint64_t)(uintptr_t)(base + off_f));
+                    qext.push_back(ext);
+                }
                 return i0;
             };
             qi_attn.resize(m.L.size()); qi_ffn.resize(m.L.size());
@@ -1066,6 +1119,8 @@ struct Engine {
             mix_nqa = (int)qa.size();
             mix_qall = d.alloc<uint64_t>(qa.size());
             d.put(mix_qall, qa.data(), qa.size());
+            mix_qall_host = std::move(qa);
+            mix_qall_ext = std::move(qext);
             tab_inv = d.alloc<float>(lbuf.size() * T);
             tab_sc = d.alloc<float>(lbuf.size() * T * (size_t)mix_nqa);
         }
@@ -1161,7 +1216,7 @@ struct Engine {
             for (size_t i = 0; i < d.owned.size(); ++i) {
                 const uintptr_t lo = reinterpret_cast<uintptr_t>(d.owned[i]);
                 const size_t nb = d.owned_bytes[i];
-                if (addr >= lo && addr - lo <= nb) return nb - (addr - lo);
+                if (addr >= lo && addr - lo < nb) return nb - (addr - lo);
             }
             return 0;
         };
@@ -1194,8 +1249,8 @@ struct Engine {
             }
             if (nctl64 > 0) std::fprintf(stderr, "[ctl64] packed %d certified K_F32H loop gain/forget slots in-place (0 extra VRAM)\n", nctl64);
         }
-        // 2. Verify device-owned readable extent once per certified K_F32H loop_down weight for ctl_down_fused.
-        if (ctl_down_fused_on && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
+        // 2. Verify device-owned readable extent once per certified K_F32H loop_down weight for ctl_down_fused / ctl_down_fused_m.
+        if ((ctl_down_fused_on || ctl_down_m_on) && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
             constexpr size_t NEED_DOWN_BYTES = (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H;
             for (const Layer &l : m.L) {
                 for (int k = 0; k < 4; ++k) {
@@ -1216,6 +1271,42 @@ struct Engine {
             for (size_t ip = 0; ip < m.L.size(); ++ip) {
                 if (m.L[ip].exp_probs_b)
                     rgo_caps[ip] = rgo::device_caps(d, rlog, f32(m.L[ip].exp_probs_b), eids, wts, grp);
+            }
+        }
+        // 4. Win #32 verified device-owned extents (0 per-step scan overhead, 0 extra VRAM).
+        auto owned_f32 = [&](const W &w) -> size_t {
+            if (!w || !w.p || !w.t || w.kind != K_RAW || w.t->type != G_F32) return 0;
+            const size_t rem = owned_rem(w.p);
+            return std::min<size_t>(rem, (size_t)w.t->bytes) / sizeof(float);
+        };
+        if (xS) xS_floats = std::min<size_t>(xS_floats, owned_rem(reinterpret_cast<const uint8_t *>(xS)) / sizeof(float));
+        if (xHp) xHp_u16 = std::min<size_t>(xHp_u16, owned_rem(reinterpret_cast<const uint8_t *>(xHp)) / sizeof(uint16_t));
+        if (xdPe) xdPe_u16 = std::min<size_t>((size_t)4 * xe_slot(), owned_rem(reinterpret_cast<const uint8_t *>(xdPe)) / sizeof(uint16_t));
+        for (size_t i = 0; i < mix_qall_host.size(); ++i) {
+            const size_t rem_f = owned_rem(reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(mix_qall_host[i]))) / sizeof(float);
+            mix_qall_ext[i] = std::min<size_t>(mix_qall_ext[i], rem_f);
+        }
+        mfo_escale_floats.assign(m.L.size(), 0);
+        xq_down_s_floats.assign(m.L.size(), 0);
+        xq_conv_w_floats.assign(m.L.size(), 0);
+        aip_attn_q_floats.assign(m.L.size(), 0);
+        aip_attn_norm_floats.assign(m.L.size(), 0);
+        aip_q_norm_floats.assign(m.L.size(), 0);
+        aip_k_norm_floats.assign(m.L.size(), 0);
+        aip_v_norm_floats.assign(m.L.size(), 0);
+        for (size_t ip = 0; ip < m.L.size(); ++ip) {
+            const Layer &l = m.L[ip];
+            mfo_escale_floats[ip] = owned_f32(l.gate_up_s);
+            xq_down_s_floats[ip] = owned_f32(l.down_s);
+            xq_conv_w_floats[ip] = owned_f32(l.ffn_post_conv);
+            aip_attn_q_floats[ip] = owned_f32(l.attn_res_query);
+            aip_attn_norm_floats[ip] = owned_f32(l.attn_norm);
+            aip_q_norm_floats[ip] = owned_f32(l.q_inp_norm);
+            aip_k_norm_floats[ip] = owned_f32(l.k_inp_norm);
+            aip_v_norm_floats[ip] = owned_f32(l.v_inp_norm);
+            if (ip < dn_dec.size() && dn_dec[ip].kind == K_XQ && dn_dec[ip].p) {
+                const size_t rem = owned_rem(dn_dec[ip].p);
+                if (rem > 0) xq_down_bytes[dn_dec[ip].p] = rem;
             }
         }
     }
@@ -2406,6 +2497,31 @@ struct Engine {
             }
             const auto plan = cdf::Plan<3>::make(mis, 8, 1e-6f);
             pr("ctl_down_fused3", cdf::launch_rwg<8, 3>(d.q, plan));
+        } else if (n >= cdfm::M_MIN && n <= cdfm::M_MAX && (nm == 1 || nm == 3) && ctl_down_m_on &&
+                   E == cdfm::E && R == cdfm::ROWS && ctl_z3 &&
+                   [&] {
+                       for (int j = 0; j < nm; ++j)
+                           if (!in[j] || !mg[j] || !cdf_down_ok(l.loop_down[mods[j]], ld3_cap[j])) return false;
+                       return true;
+                   }()) {
+            const size_t ab_f = (size_t)n * (size_t)E;
+            const size_t z_f = (size_t)SB_MAX * (size_t)R;
+            if (nm == 3) {
+                std::array<cdfm::ModuleInput, 3> mis{};
+                for (int j = 0; j < 3; ++j) {
+                    const W &ld = l.loop_down[mods[j]];
+                    mis[j] = cdfm::from_wview(ld.view(), in[j], ab_f, mg[j], ab_f, ld3_cap[j],
+                                              ctl_z3 + (size_t)j * SB_MAX * R, z_f, R);
+                }
+                const auto plan = cdfm::Plan<3>::make(mis, n, 8, cdfm::Arm::TOK1, 1e-6f);
+                pr("ctl_down_fused3", cdfm::launch_cfg<8, 3, cdfm::Arm::TOK1>(d.q, plan));
+            } else {
+                const W &ld = l.loop_down[mods[0]];
+                const cdfm::ModuleInput mi = cdfm::from_wview(ld.view(), in[0], ab_f, mg[0], ab_f, ld3_cap[0],
+                                                              ctl_z3, z_f, R);
+                const auto plan = cdfm::Plan<1>::make({mi}, n, 4, cdfm::Arm::TOK1, 1e-6f);
+                pr("ctl_down_fused1", cdfm::launch_cfg<4, 1, cdfm::Arm::TOK1>(d.q, plan));
+            }
         } else {
             fz::NormJob jobs[6];
             for (int j = 0; j < nm; ++j) {
@@ -2567,23 +2683,90 @@ struct Engine {
             // attention inputs (inkling2.cpp:418-444)
             const float *in[3] = {cur, cur, cur};
             bool normed = false;
+            bool pe_ready = false; // INK_ATTN_IN_PE: norm wrote xdPe directly (suppressing dead y/yl & xe_split)
             // a step of 2-8 tokens: the norms also write their outputs in lane order (inl), for gemv_multi_m
             const bool sb = sb_on && multi_proj && ntok >= 2 && ntok <= SB_MAX;
             const size_t sbs = (size_t)SB_MAX * xlane_floats(E);
             const float *inl[3] = {nullptr, nullptr, nullptr};
+            auto make_aip_consumer = [&](const float *in0, const float *in1, const float *in2) -> aip::Consumer {
+                aip::Consumer kc{};
+                const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
+                for (int k = 0; k < 8; ++k) {
+                    kc.present[k] = ws[k] && *ws[k];
+                    kc.xe[k] = kc.present[k] && is_xe(ws[k]->kind) && (int)ws[k]->t->ne[0] == E;
+                }
+                kc.in[0] = in0; kc.in[1] = in1; kc.in[2] = in2;
+                kc.launch = xdense && multi_proj && sb && ntok >= aip::M_MIN && ntok <= aip::M_MAX && !xe_inside(ntok);
+                kc.other_reader = dump.on();
+                kc.xdPe = xdPe;
+                kc.pe_cap = xdPe_u16;
+                return kc;
+            };
             if (!l.attn_res_query) save_state(cur, mk);
             if (warm_on && ntok == 1) { wsrc = attn_in_set(il); wcur = 0; pend = take_warm(warm_bytes); }
             if (l.attn_res_query) {
                 int nq = (int)l.attn_res_query.t->rows();
                 if (!mg[0] && (!swa || nq == 1)) { // the norm follows the mix directly: one kernel for both
-                    fz::NormOut no{};
-                    if (swa) { no.y[0] = inp[0]; no.w[0] = f32(l.attn_norm); }
-                    else {
-                        no.y[0] = inp[0]; no.y[1] = inp[1]; no.y[2] = inp[2];
-                        no.w[0] = f32(l.q_inp_norm); no.w[1] = f32(l.k_inp_norm); no.w[2] = f32(l.v_inp_norm);
+                    if (attn_in_pe_on && sb && xdense && multi_proj && !xe_inside(ntok) && !dump.on() &&
+                        mix_tab && mix_fast && mix_qall && !qi_attn.empty() && qi_attn[ip] >= 0 &&
+                        nq == (swa ? 1 : 3) && (int)blocks.size() + 1 <= aip::MIXN) {
+                        const int nb = (int)blocks.size();
+                        bool slots_ok = true;
+                        aip::MixDesc md{};
+                        md.ns = nb + 1;
+                        const size_t row_cap = (size_t)ntok * (size_t)E;
+                        for (int s = 0; s < nb; ++s) {
+                            md.st[s] = blocks[nb - 1 - s];
+                            md.st_cap[s] = row_cap;
+                            md.slot[s] = slot_of(md.st[s]);
+                            if (md.slot[s] < 0) slots_ok = false;
+                        }
+                        if (slots_ok) {
+                            md.st[nb] = cur;
+                            md.st_cap[nb] = row_cap;
+                            md.ld = (size_t)E;
+                            md.t0 = 0; md.m = ntok; md.mp = pe_mp(ntok); md.cols = E;
+                            md.query = f32(l.attn_res_query);
+                            md.q_cap = aip_attn_q_floats[ip];
+                            md.nq = nq; md.qi0 = qi_attn[ip];
+                            md.tinv = tab_inv; md.tsc = tab_sc; md.T = T; md.NQA = mix_nqa; md.slot_cap = (int)lbuf.size();
+                            md.mk_slot = mk;
+                            md.qall = mix_qall; md.qall_cap = mix_qall_host.size();
+                            md.qall_host = mix_qall_host.data(); md.qall_ext = mix_qall_ext.data();
+                            if (swa) {
+                                md.w[0] = f32(l.attn_norm); md.w_cap[0] = aip_attn_norm_floats[ip];
+                                md.y[0] = inp[0]; md.y_cap[0] = row_cap;
+                                md.yl[0] = ainl; md.yl_cap[0] = sbs;
+                            } else {
+                                md.w[0] = f32(l.q_inp_norm); md.w_cap[0] = aip_q_norm_floats[ip];
+                                md.w[1] = f32(l.k_inp_norm); md.w_cap[1] = aip_k_norm_floats[ip];
+                                md.w[2] = f32(l.v_inp_norm); md.w_cap[2] = aip_v_norm_floats[ip];
+                                for (int j = 0; j < 3; ++j) {
+                                    md.y[j] = inp[j]; md.y_cap[j] = row_cap;
+                                    md.yl[j] = ainl + j * sbs; md.yl_cap[j] = sbs;
+                                }
+                            }
+                            md.eps = h.eps;
+                            md.nW = pend.nwg;
+                            const aip::Consumer kc = make_aip_consumer(inp[0], inp[swa ? 0 : 1], inp[swa ? 0 : 2]);
+                            const aip::MixPlan mp = aip::admit_mix(md, kc);
+                            if (mp.route() == aip::ROUTE_PE) {
+                                pr("mix_norm_pe", aip::mix_live_pe_m(d.q, mp));
+                                pend = {};
+                                pe_ready = true;
+                            }
+                        }
                     }
-                    if (sb) for (int j = 0; j < (swa ? 1 : 3); ++j) no.yl[j] = ainl + j * sbs;
-                    mix_norm(blocks, cur, f32(l.attn_res_query), nq, no, E, qi_attn.empty() ? -1 : qi_attn[ip], mk);
+                    if (!pe_ready) {
+                        fz::NormOut no{};
+                        if (swa) { no.y[0] = inp[0]; no.w[0] = f32(l.attn_norm); }
+                        else {
+                            no.y[0] = inp[0]; no.y[1] = inp[1]; no.y[2] = inp[2];
+                            no.w[0] = f32(l.q_inp_norm); no.w[1] = f32(l.k_inp_norm); no.w[2] = f32(l.v_inp_norm);
+                        }
+                        if (sb) for (int j = 0; j < (swa ? 1 : 3); ++j) no.yl[j] = ainl + j * sbs;
+                        mix_norm(blocks, cur, f32(l.attn_res_query), nq, no, E, qi_attn.empty() ? -1 : qi_attn[ip], mk);
+                    }
                     for (int j = 0; j < 3; ++j) in[j] = inp[swa ? 0 : j];
                     if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + (swa ? 0 : j) * sbs;
                     normed = true;
@@ -2607,15 +2790,46 @@ struct Engine {
             }
             if (normed) {
             } else if (swa && !mg[0]) {
-                pr("rms_norm", ops::rms_norm(d.q, in[0], inp[0], f32(l.attn_norm), E, ntok, h.eps, -1, -1, sb ? ainl : nullptr));
+                if (attn_in_pe_on && sb && xdense && multi_proj && !xe_inside(ntok) && !dump.on()) {
+                    const size_t row_cap = (size_t)ntok * (size_t)E;
+                    aip::NormDesc nd{};
+                    nd.nj = 1; nd.m = ntok; nd.mp = pe_mp(ntok); nd.cols = E; nd.eps = h.eps;
+                    nd.j[0] = {in[0], (size_t)E, row_cap, f32(l.attn_norm), aip_attn_norm_floats[ip],
+                               inp[0], (size_t)E, row_cap, ainl, sbs};
+                    const aip::NormPlan np = aip::admit_norm(nd, make_aip_consumer(inp[0], inp[0], inp[0]));
+                    if (np.route() == aip::ROUTE_PE) {
+                        pr("rms_norm_pe", aip::rms_norm_pe_m(d.q, np));
+                        pe_ready = true;
+                    }
+                }
+                if (!pe_ready)
+                    pr("rms_norm", ops::rms_norm(d.q, in[0], inp[0], f32(l.attn_norm), E, ntok, h.eps, -1, -1, sb ? ainl : nullptr));
                 in[0] = in[1] = in[2] = inp[0];
                 if (sb) inl[0] = inl[1] = inl[2] = ainl;
             } else {
                 const float *wn[3] = {f32(l.attn_norm), f32(l.attn_norm), f32(l.attn_norm)};
-                if (!swa) { wn[0] = f32(l.q_inp_norm); wn[1] = f32(l.k_inp_norm); wn[2] = f32(l.v_inp_norm); }
-                fz::NormJob jobs[3];
-                for (int j = 0; j < 3; ++j) jobs[j] = {in[j], inp[j], wn[j], E, E, sb ? ainl + j * sbs : nullptr};
-                pr("rms_norm3", fz::rms_norm_multi(d.q, jobs, 3, E, ntok, h.eps));
+                size_t wc[3] = {aip_attn_norm_floats[ip], aip_attn_norm_floats[ip], aip_attn_norm_floats[ip]};
+                if (!swa) {
+                    wn[0] = f32(l.q_inp_norm); wn[1] = f32(l.k_inp_norm); wn[2] = f32(l.v_inp_norm);
+                    wc[0] = aip_q_norm_floats[ip]; wc[1] = aip_k_norm_floats[ip]; wc[2] = aip_v_norm_floats[ip];
+                }
+                if (attn_in_pe_on && sb && xdense && multi_proj && !xe_inside(ntok) && !dump.on()) {
+                    const size_t row_cap = (size_t)ntok * (size_t)E;
+                    aip::NormDesc nd{};
+                    nd.nj = 3; nd.m = ntok; nd.mp = pe_mp(ntok); nd.cols = E; nd.eps = h.eps;
+                    for (int j = 0; j < 3; ++j)
+                        nd.j[j] = {in[j], (size_t)E, row_cap, wn[j], wc[j], inp[j], (size_t)E, row_cap, ainl + j * sbs, sbs};
+                    const aip::NormPlan np = aip::admit_norm(nd, make_aip_consumer(inp[0], inp[1], inp[2]));
+                    if (np.route() == aip::ROUTE_PE) {
+                        pr("rms_norm_pe", aip::rms_norm_pe_m(d.q, np));
+                        pe_ready = true;
+                    }
+                }
+                if (!pe_ready) {
+                    fz::NormJob jobs[3];
+                    for (int j = 0; j < 3; ++j) jobs[j] = {in[j], inp[j], wn[j], E, E, sb ? ainl + j * sbs : nullptr};
+                    pr("rms_norm3", fz::rms_norm_multi(d.q, jobs, 3, E, ntok, h.eps));
+                }
                 in[0] = inp[0]; in[1] = inp[1]; in[2] = inp[2];
                 if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + j * sbs;
             }
@@ -2660,7 +2874,7 @@ struct Engine {
                                  ekind(ws[k]->kind));
                     xe_done[k] = true;
                 }
-                if (!xe_inside(ntok)) {
+                if (!xe_inside(ntok) && !pe_ready) {
                     if (ns == 3) split_e3(src, E, ntok);
                     else
                         for (int sl = 0; sl < ns; ++sl) split_e(src[sl], E, ntok, xdPe + sl * xe_slot());
@@ -3245,6 +3459,10 @@ struct Engine {
                 mix_norm(blocks, fi, f32(l.ffn_res_query), 1, no, E, qi_ffn.empty() ? -1 : qi_ffn[ip], -1, lq0);
             }
             if (fxl1) pr(wlabel(l.gate_inp), gemv_v(d.q, l.gate_inp.view(), fxl1, E, rlog, (int)l.gate_inp.t->rows(), 1, tune(l.gate_inp), true));
+            else if (router_wide_on && mm_multi == 0 && ntok >= rwp::MIN_WIDE_M && ntok <= 7 && an == ntok &&
+                     rwp::router_wide_ok(l.gate_inp.kind, (int)l.gate_inp.t->rows(), E, an, 7))
+                pr(wlabel(l.gate_inp), gemv_v(d.q, l.gate_inp.view(), fx, E, rlog, (int)l.gate_inp.t->rows(), an,
+                                              rwp::router_wide_tune(an, rwp::DEFAULT_SGW, true).to<Tune>()));
             else mm(l.gate_inp, fx, rlog, an, ntok);
             const int K = an * h.n_used;
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
@@ -3350,7 +3568,43 @@ struct Engine {
                                 pr("moe_gate_up", s3p::small3p<SB_MAX, 0, 4, 1, 0x3>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
                             else
                                 pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
-                            pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
+                            const bool mfo_ok = [&] {
+                                if (!moe_fold_opt_on || K <= 0 || tl <= 0 || ngu <= 0 || mm <= 0 || mm > mfo::MOE_TILE_MAX ||
+                                    nff <= 0 || (nff % 2) != 0 || (xhpp % 2u) != 0u || !xS || !xHp ||
+                                    !std::isfinite(aop.beta) || aop.beta <= 0.0f || !std::isfinite(aop.lb) ||
+                                    grp_tiles_cap < (size_t)tl || grp_slots_cap < (size_t)K ||
+                                    (aop.escale && (h.n_expert <= 0 || mfo_escale_floats[ip] < (size_t)h.n_expert)))
+                                    return false;
+                                size_t s_need = 0, t1 = 0, t2 = 0, t3 = 0, hp_plane = 0, hp_need = 0;
+                                if (!mfo::detail::checked_mul((size_t)tl, (size_t)ngu, t1) ||
+                                    !mfo::detail::checked_mul(t1, (size_t)mm, t2) ||
+                                    !mfo::detail::checked_mul(t2, 2u, t3) ||
+                                    !mfo::detail::checked_mul(t3, (size_t)nff, s_need) ||
+                                    !mfo::detail::checked_mul((size_t)K, (size_t)nff, hp_plane) ||
+                                    xhpp < hp_plane ||
+                                    !mfo::detail::checked_mul(xhpp, 3u, hp_need))
+                                    return false;
+                                return xS_floats >= s_need && xHp_u16 >= hp_need;
+                            }();
+                            if (mfo_ok) {
+                                mfo::FoldInput fi_mfo{};
+                                fi_mfo.ntiles = gg.ntiles; fi_mfo.tile_exp = gg.tile_exp;
+                                fi_mfo.tile_s0 = gg.tile_s0; fi_mfo.tile_n = gg.tile_n;
+                                fi_mfo.slots = gg.slots; fi_mfo.sloc = gg.sloc;
+                                fi_mfo.S = xS; fi_mfo.escale = aop.escale; fi_mfo.Hp = xHp;
+                                fi_mfo.K = K; fi_mfo.tiles = tl; fi_mfo.nseg = ngu; fi_mfo.mmax = mm;
+                                fi_mfo.nff = nff; fi_mfo.n_expert = h.n_expert; fi_mfo.hpp = xhpp;
+                                fi_mfo.beta = aop.beta; fi_mfo.lb = aop.lb;
+                                fi_mfo.ntiles_i32 = 1;
+                                fi_mfo.tile_exp_i32 = grp_tiles_cap; fi_mfo.tile_s0_i32 = grp_tiles_cap; fi_mfo.tile_n_i32 = grp_tiles_cap;
+                                fi_mfo.slots_i32 = grp_slots_cap; fi_mfo.sloc_i32 = grp_slots_cap;
+                                fi_mfo.s_floats = xS_floats;
+                                fi_mfo.escale_floats = aop.escale ? mfo_escale_floats[ip] : 0;
+                                fi_mfo.hp_u16 = xHp_u16;
+                                const auto plan = mfo::Plan::make(fi_mfo, mfo::Arm::ROW_C2);
+                                pr("moe_fold", mfo::launch_arm<mfo::Arm::ROW_C2>(d.q, plan));
+                            } else
+                                pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
                             if (s3p_on && s3p::shape_ok(nff, E / 32, 4, 1) && tl >= 0 && nvd::a_ok(xHp, xhpp, nff))
                                 pr("moe_down", s3p::small3p<SB_MAX, 1, 4, 1, 0x3>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
                             else
@@ -3423,10 +3677,41 @@ struct Engine {
                                 pr(INK_MOE_GU_XQ, xqd::full1<0, 5>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
                             else
                                 pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
-                            if (dn_qd)
-                                pr(INK_MOE_DN_XQ, xqd::full1<1, 5>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
-                            else
-                                pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            const bool xqdt_try = xq_down_tail_on && ntok == 1 && an == 1 && ao == 0 && !mrows && !keep_states &&
+                                                  st_tok == nullptr && yseg.ys == nullptr &&
+                                                  (fd == xqdt::F_Q5_0 || fd == xqdt::F_IQ4_NL) &&
+                                                  h.n_used == xqdt::NU && h.n_conv == xqdt::CONV_W &&
+                                                  h.n_expert >= 1 && h.n_expert <= xqdt::NEXP_MAX;
+                            if (xqdt_try) {
+                                auto wit = xq_down_bytes.find(dv.p);
+                                xqdt::PlanInput pi{};
+                                pi.fmt = fd; pi.ntok = ntok; pi.n_used = h.n_used; pi.n_expert = h.n_expert;
+                                pi.E = E; pi.nff = nff; pi.conv_w = h.n_conv; pi.off = 2 * kd + E;
+                                pi.W = dv.p; pi.estride = ds; pi.w_bytes = wit != xq_down_bytes.end() ? wit->second : 0;
+                                pi.ids = eids; pi.ids_elems = (size_t)h.n_used * (size_t)T;
+                                pi.Hp = xHp; pi.hpp = xhpp; pi.hp_elems = xHp_u16;
+                                pi.escale = f32(l.down_s); pi.escale_elems = pi.escale ? xq_down_s_floats[ip] : 0;
+                                pi.wts = wts; pi.wts_elems = (size_t)h.n_used * (size_t)T;
+                                pi.st_in = st_in; pi.st_in_elems = (size_t)conv_n;
+                                pi.st_out = st_out; pi.st_out_elems = (size_t)conv_n;
+                                pi.cw = f32(l.ffn_post_conv); pi.cw_elems = xq_conv_w_floats[ip];
+                                pi.scale = fz::conv_scale(false);
+                                pi.ffn_out = ffn_out + ao; pi.ffn_out_elems = (size_t)T * (size_t)E - ao;
+                                pi.fi = fi + ao; pi.fi_elems = (size_t)T * (size_t)E - ao;
+                                pi.out = lo + ao; pi.out_elems = (size_t)T * (size_t)E - ao;
+                                pi.mr = mr; pi.st_tok = st_tok; pi.sst = sst;
+                                if (xqdt::Plan::validate(pi)) {
+                                    const auto plan = xqdt::Plan::make(pi);
+                                    pr("moe_down_tail_xq", xqdt::launch(d.q, plan));
+                                    dt_done = true;
+                                }
+                            }
+                            if (!dt_done) {
+                                if (dn_qd)
+                                    pr(INK_MOE_DN_XQ, xqd::full1<1, 5>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                                else
+                                    pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                            }
                         } else {
                             pr(INK_MOE_GU_XQ, xq::full<SB_MAX, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, K, xP, xpp, false, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
                             pr(INK_MOE_DN_XQ, xq::full<SB_MAX, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, K, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
