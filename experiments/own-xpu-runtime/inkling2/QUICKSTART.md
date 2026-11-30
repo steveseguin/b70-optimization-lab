@@ -2,31 +2,49 @@
 
 A standalone, **bit-exact lossless** C++/SYCL/ESIMD/XMX inference engine and OpenAI-compatible HTTP server for **Thinking Machines Inkling-2-Mini** (`UD-IQ4_XS`, 26.2B MoE / 5.4B active, text + vision) on **1× to 6× Intel Arc Pro B70 (32 GiB)** GPUs.
 
-Every optimization in this engine preserves **strict IEEE FP32 bit-exactness** (`-fp-model=precise -ffp-contract=off`) — optional **DSpark Q8_0** speculative decoding (`INK_SPEC=7`) and high-concurrency wide serving (`c=1..32/card`, `c=64` on 2×B70 DP, `c=32 @ 32K` / 1M KV positions on 2×B70 Split+Wide) produce **100% bit-identical** greedy tokens and FP32 logits compared to single-request plain decoding.
+Every optimization in this engine preserves **strict IEEE FP32 bit-exactness** (`-fp-model=precise -ffp-contract=off`) — optional lossless **DFlash2 Q8_0** (Win #36, up to **218.7 tok/s** on code / **160.1 tok/s** on 12-prompt cold realistic chat) or **DSpark Q8_0** speculative decoding (`INK_DRAFT=<gguf> INK_SPEC=7`, auto-detected from GGUF metadata) and high-concurrency wide serving (`c=1..32/card`, `c=64` on 2×B70 DP, `c=32 @ 32K` / 1M KV positions on 2×B70 Split+Wide) produce **100% bit-identical** greedy tokens and FP32 logits compared to single-request plain decoding.
 
 ---
 
-## Verified Performance Highlights (Win #35 / #36, `53a779e27e`)
+## Verified Performance Highlights (Win #36 `a3518b1dfb` `ink_run` + `53a779e27e` `ink_run_multi`)
 
-### LocalMaxxing Verified Submissions (`lmx v0.1.69`, `verifiedRun: true`)
+### LocalMaxxing Verified Submissions (`lmx v0.1.69`, `verifiedRun: true`, `7/7` APPROVED)
 
-| Configuration | Prompt | Output (tok/s) | Prefill (tok/s) | TTFT (ms) | LocalMaxxing ID |
+| Configuration | Prompt | Output (tok/s) | Prefill (tok/s) | TTFT (ms) | Notes / LocalMaxxing ID |
 |---|---|---:|---:|---:|---|
-| **1× B70 · DSpark (`INK_SPEC=7`)** | `code-v1` (1024t) | **174.1** | 700.0 | 343.4 | `cmx31qg420008ny01gis9m6kb` |
-| **1× B70 · DSpark (`INK_SPEC=7`)** | `reasoning-v1` (1024t) | **170.0** | 802.3 | 367.3 | `cmx31qgda000bny010obvsj2l` |
-| **1× B70 · Plain (no drafter)** | `reasoning-v1` (1024t) | **100.5** | 819.3 | 360.1 | `cmx31qgkc000fny01kv16x3eh` |
-| **2× B70 Split (cut 25, 1M-capable) · DSpark** | `reasoning-v1` (1024t) | **159.7** | 861.1 | 342.6 | `cmx31qgrj000jny01nvcwtxmp` |
+| **1× B70 · DFlash2 (`INK_SPEC=7`, Win #36)** | `code-v1` (1024t) | **181.8** *(peak 187.9)* | 684.6 | 352.0 | `78.1%` accept, `3.724` meanLen · `cmx39koeq0026ny01slozp0z3` |
+| **1× B70 · DFlash2 (`INK_SPEC=7`, Win #36)** | `reasoning-v1` (1024t) | **180.5** *(peak 183.7)* | 791.7 | 370.4 | `73.8%` accept, `3.657` meanLen · `cmx39l7ok0029ny01pu7mdteq` |
+| **2× B70 Split (cut 25, 1M) · DFlash2 (Win #36)** | `reasoning-v1` (1024t) | **171.6** *(peak 178.2)* | 845.3 | 348.1 | `74.6%` accept, `3.531` meanLen · `cmx39lxjr002cny01x32heuru` |
+| **1× B70 · DSpark (`INK_SPEC=7`, Win #35)** | `code-v1` (1024t) | **174.1** | 700.0 | 343.4 | `cmx31qg420008ny01gis9m6kb` |
+| **1× B70 · DSpark (`INK_SPEC=7`, Win #35)** | `reasoning-v1` (1024t) | **170.0** | 802.3 | 367.3 | `cmx31qgda000bny010obvsj2l` |
+| **1× B70 · Plain (no drafter, Win #35)** | `reasoning-v1` (1024t) | **100.5** | 819.3 | 360.1 | `cmx31qgkc000fny01kv16x3eh` |
+| **2× B70 Split (cut 25, 1M) · DSpark (Win #35)** | `reasoning-v1` (1024t) | **159.7** | 861.1 | 342.6 | `cmx31qgrj000jny01nvcwtxmp` |
 
 ### Direct CLI, Cold 12-Prompt OpenAI Suite & Concurrency Matrices
 
 | Mode | Hardware | Verified Performance |
 |---|---|---|
-| **Single-User Plain (`ink_run`)** | 1× B70 (32 GiB) | **103.91 tok/s** (`code 319t` EOS) · **103.67 tok/s** cold 12-prompt OpenAI suite · **97.12 tok/s** @ 3K · **2,015 tok/s** 3K prompt |
-| **Single-User DSpark (`ink_run`, `INK_SPEC=7`)** | 1× B70 (32 GiB) | **184.03 tok/s** (`code 319t` EOS) · **165.30 tok/s** @ 3K (`768t`) · **138.59–141.44 tok/s** cold 12-prompt OpenAI suite (12/12 bit-identical to Plain) |
+| **Single-User DFlash2 (`ink_run`, `INK_SPEC=7`)** | 1× B70 (32 GiB) | **218.68 tok/s** (`code 319t` EOS, `+18.3%` vs DSpark, `2.10×` plain, `4.50` tok/chk) · **169.56 tok/s** (`haiku 64t`, `+28.3%` vs DSpark) · **149.85 tok/s** (`long1900 <2K`, `+9.5%` vs DSpark) · **155.76–160.10 tok/s** cold 12-prompt OpenAI suite (`+13.2%` vs DSpark, `+54.4%` vs Plain, 12/12 bit-identical!) |
+| **Single-User DSpark (`ink_run`, `INK_SPEC=7`)** | 1× B70 (32 GiB) | **184.80 tok/s** (`code 319t` EOS) · **165.28 tok/s** @ 3K doc-start summary (`768t` — **best >2K back!**) · **138.59–141.44 tok/s** cold 12-prompt OpenAI suite (12/12 bit-identical) |
+| **Single-User Plain (`ink_run`)** | 1× B70 (32 GiB) | **103.95 tok/s** (`code 319t` EOS) · **103.67 tok/s** cold 12-prompt OpenAI suite · **97.12 tok/s** @ 3K · **2,015 tok/s** 3K prompt |
 | **High-Concurrency Wide (`ink_run_multi`, `INK_RING9=1`)** | 1× B70 (32 GiB) | **205.3 tok/s** (`c=4`) · **403.1 tok/s** (`c=16 @ 2K`, `25.2/u`) · **581.4–582.0 tok/s** (`c=32 @ 2K`, `18.2/u`) · **468.2 tok/s** (`c=32 @ 8K`, 2K prompt) |
 | **Data-Parallel Wide (`ink_run_multi`, `cards: [0, 1]`)** | 2× B70 (64 GiB) | **770.4–808.4 tok/s** (`c=32 @ 0`, `24.1/u`) · **1,013.5–1,126.8 tok/s** (`c=64 @ 0`, `15.8–17.6/u`) · **610.0–679.8 tok/s** (`c=32 @ 4K`) |
 | **Split+Wide Pipeline (`ink_run_multi`, `split=24`, `INK_SPLIT_PIPE=1`)** | 2× B70 (64 GiB) | **575.1–669.2 tok/s** (`c=32 @ 0..8K`, `18.0–20.9/u`) · **2,294 tok/s** 16K prefill · scales up to **`c=32 @ 32K` (1,048,576 KV positions @ 366.2 tok/s)**! |
 | **6-Card Long Context (`ink_run`, cuts `7,15,23,30,37`)** | 6× B70 (192 GiB) | **4,794 tok/s** 100K prompt · **138.7 tok/s** 200K shared DSpark · **1,042,081-token needle** @ 891.6 prefill / **68.6 tok/s** DSpark |
+
+### Choosing a Lossless Drafter: DFlash2 vs DSpark
+
+`ink_run` automatically detects whether `INK_DRAFT=<gguf>` points to a **DFlash2** or **DSpark** GGUF (`0` configuration flags to flip — both are 100% bit-identical to Plain decode!):
+
+| Property | **DFlash2** (`dflash2-Inkling-2-Mini-Q8_0.gguf`) | **DSpark** (`dspark-Inkling-2-Mini-Q8_0.gguf`) |
+|---|---|---|
+| **Source / Architecture** | Converted from `incoai/Inkling-2-Mini-DFlash2` (`514 MiB`); 5 SWA-2048 layers, `block_size=8`, grouped 2-tap dynamic depthwise conv, top-16 bilinear lattice selector (`after_correction` softcap `30.0`) | `unsloth/Inkling-2-Mini-GGUF` (`402 MiB`); 3 layers with full-attention layer 1 |
+| **Extra VRAM** | `+645 MiB` total (constant `80 MiB` KV ring even at 1M ctx!) | `~+450 MiB` + linear KV cache on full-attention layer 1 |
+| **`code 319t` (EOS) / `haiku 64t`** | **218.68 tok/s** (`4.50` tok/chk, `84.8%` acc) / **169.56 tok/s** (`+28.3%`) | 184.80 tok/s (`3.41` tok/chk) / 132.17 tok/s (`2.26` tok/chk) |
+| **Cold 12-Prompt OpenAI Suite** | **155.76–160.10 tok/s** (`+13.2%` vs DSpark, `+54.4%` vs Plain) | 138.59–141.44 tok/s (`+36.4%` vs Plain) |
+| **`long1900` (`< 2K`, inside SWA-2048)** | **149.85 tok/s** (`+9.5%` vs DSpark) | 136.90 tok/s |
+| **`long3127` (`3K → 768t`, start of doc >2K back)** | 121.01 tok/s (`2.37` tok/chk; pure SWA-2048) | **165.28 tok/s** (`3.19` tok/chk; full layer 1 sees >2K back!) |
+| **Best For** | **Code, reasoning, math, chat, and recent-2K tasks** (fastest overall) | **Long-document needle / summarization referencing >2K tokens back** |
 
 ---
 
@@ -46,7 +64,7 @@ Every optimization in this engine preserves **strict IEEE FP32 bit-exactness** (
 git clone https://github.com/steveseguin/b70-optimization-lab.git
 cd b70-optimization-lab
 
-# Download Inkling-2-Mini UD-IQ4_XS (15.73 GB) + optional lossless DSpark Q8_0 drafter (0.40 GB) + optional vision projector
+# Download Inkling-2-Mini UD-IQ4_XS (15.73 GB) + optional lossless DSpark Q8_0 drafter (402 MiB) + optional vision projector
 mkdir -p ~/models/Inkling-2-Mini-GGUF
 hf download unsloth/Inkling-2-Mini-GGUF \
   --revision 45fd08764f2b0bf16b03a5483a80e5c7aaec8772 \
@@ -54,6 +72,11 @@ hf download unsloth/Inkling-2-Mini-GGUF \
   Inkling-2-Mini-UD-IQ4_XS.gguf \
   dspark-Inkling-2-Mini-Q8_0.gguf \
   mmproj-BF16.gguf
+
+# Optional (fastest overall for code/reasoning/math/chat/recent-2K):
+# Download incoai/Inkling-2-Mini-DFlash2 and convert to Q8_0 GGUF -> dflash2-Inkling-2-Mini-Q8_0.gguf (514 MiB)
+hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ~/models/Inkling-2-Mini-DFlash2
+# Convert ~/models/Inkling-2-Mini-DFlash2 to ~/models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf (Q8_0 GGUF)
 ```
 
 ---
@@ -84,25 +107,32 @@ source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
 
 ## 4. Direct CLI Quick Test
 
-### 1× B70 Plain vs Lossless DSpark (`ink_run`)
+### 1× B70 Plain vs Lossless DFlash2 / DSpark (`ink_run`)
+
+`INK_DRAFT=<gguf>` automatically detects whether the GGUF is **DFlash2** or **DSpark** — no extra flag needed:
 
 ```bash
 MODEL=~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf
-DRAFT=~/models/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf
+DFLASH2=~/models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf
+DSPARK=~/models/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf
 
 # Plain decode on card 0 (128 tokens)
 ~/inkling-bin/ink_run "$MODEL" 0 <prompt.tokens> 128 65536
 
-# Lossless DSpark speculative decode on card 0 (bit-identical tokens & logits, ~170-184 tok/s on code/reasoning!)
-INK_DRAFT="$DRAFT" INK_SPEC=7 \
+# Lossless DFlash2 speculative decode on card 0 (bit-identical tokens & logits, up to 218.7 tok/s on code!)
+INK_DRAFT="$DFLASH2" INK_SPEC=7 \
+  ~/inkling-bin/ink_run "$MODEL" 0 <prompt.tokens> 128 65536
+
+# Lossless DSpark speculative decode on card 0 (best for >2K long-doc needle/summarization)
+INK_DRAFT="$DSPARK" INK_SPEC=7 \
   ~/inkling-bin/ink_run "$MODEL" 0 <prompt.tokens> 128 65536
 ```
 
 ### 2× B70 Split Mode (`ink_run`, 128K–1M Context)
 
 ```bash
-# Split across cards 0 and 1 at layer cut 25 with lossless DSpark
-INK_SPLIT=25 INK_SPLIT_CARDS=0 INK_DRAFT="$DRAFT" INK_SPEC=7 \
+# Split across cards 0 and 1 at layer cut 25 with lossless DFlash2 (or swap DFLASH2 -> DSPARK for >2K needle)
+INK_SPLIT=25 INK_SPLIT_CARDS=0 INK_DRAFT="$DFLASH2" INK_SPEC=7 \
   ~/inkling-bin/ink_run "$MODEL" 1 <prompt.tokens> 128 131072
 ```
 
@@ -122,7 +152,9 @@ cp ~/inkling-bin/ink_run_multi /home/steve/inkling-serve/bin/ink_run_multi   # f
 
 ### Example Configurations (`INK_SERVE_CONFIG=/path/to/config.json`)
 
-#### A. 1× B70 Interactive Chat + Lossless DSpark (Fastest Single User, 64K–515K Auto-Tier)
+#### A. 1× B70 Interactive Chat + Lossless DFlash2 / DSpark (Fastest Single User, 64K–515K Auto-Tier)
+
+Point `"INK_DRAFT"` to `dflash2-Inkling-2-Mini-Q8_0.gguf` (fastest for code, reasoning, math, chat & recent-2K tasks; `+645 MiB` VRAM with a constant `80 MiB` KV ring even at 1M ctx) or `dspark-Inkling-2-Mini-Q8_0.gguf` (best for long-document needle/summarization `>2K` back) — `ink_run` auto-detects the drafter type:
 
 ```json
 {
@@ -139,7 +171,7 @@ cp ~/inkling-bin/ink_run_multi /home/steve/inkling-serve/bin/ink_run_multi   # f
   "load_at_start": true,
   "engine_env": {
     "INK_SERVE": "1",
-    "INK_DRAFT": "/path/to/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "INK_DRAFT": "/path/to/dflash2-Inkling-2-Mini-Q8_0.gguf",
     "INK_SPEC": "7",
     "INK_VISION": "/path/to/mmproj-BF16.gguf"
   }
@@ -206,7 +238,7 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 
 ## 6. Concurrency × Context Benchmark Matrices (`llm-decode-bench v0.7.7`, Cold `INK_SERVE_SNAP=0`)
 
-Measured on `steve-TURIND8-2L2T` (Intel Arc Pro B70 32 GiB, `0` GPU faults) using the LocalMaxxing `llm-decode-bench v0.7.7` harness against `serve/server.py` (Win #35 `ink_run` + synced Win #36 `ink_run_multi`). We report honest steady-state stream ITL throughput (`per_user_p50 × concurrency`) alongside prefill rates:
+Measured on `steve-TURIND8-2L2T` (Intel Arc Pro B70 32 GiB, `0` GPU faults) using the LocalMaxxing `llm-decode-bench v0.7.7` harness against `serve/server.py` (wide `ink_run_multi` on `53a779e27e`; single-seq `ink_run` is now Win #36 `a3518b1dfb`). We report honest steady-state stream ITL throughput (`per_user_p50 × concurrency`) alongside prefill rates:
 
 ### 1× B70 Wide (`seqs_per_card=32`, `seq_ctx=8192`, `INK_RING9=1`)
 
@@ -239,7 +271,7 @@ Measured on `steve-TURIND8-2L2T` (Intel Arc Pro B70 32 GiB, `0` GPU faults) usin
 
 | Variable | Default | Description |
 |---|---|---|
-| `INK_DRAFT=<path>` | unset | Path to `dspark-Inkling-2-Mini-Q8_0.gguf` lossless drafter (`ink_run` single-seq) |
+| `INK_DRAFT=<path>` | unset | Path to lossless drafter GGUF (`dflash2-Inkling-2-Mini-Q8_0.gguf` or `dspark-Inkling-2-Mini-Q8_0.gguf`, auto-detected by `ink_run`) |
 | `INK_SPEC=7` | `0` | Max speculative draft tokens per round (bit-exact lossless verification) |
 | `INK_NVSP=1` | `1` | NVFP4 residual scale packing + load-time `RAW8` prompt sidecar (`ink_run`; auto-skips if free VRAM `< 2.5 GiB`) |
 | `INK_Q6C=1` | `1` | Compact Q6_K attention layout (`-33.33 MB` VRAM, `ink_run`) |

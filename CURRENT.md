@@ -1,5 +1,28 @@
 # Current Workspace State
 
+- Nov 30 07:46: **Win #36 — Native DFlash2 Block-Diffusion Lossless Drafter (`a3518b1dfb`, `16→16` spills / `0` new spills across all 16 DFlash2 kernels, `0` GPU faults) + 3 New LocalMaxxing Verified Submissions (`181.8` / `180.5` / `171.6 tok/s`, `7/7` total `verifiedRun: true`) + Cold 12-Prompt OpenAI Suite (`160.10 tok/s`, `+13.2%` over DSpark, `+54.4%` over Plain, 12/12 Bit-Identical!) + Round 19 `XWideQD` Tier-1 Kill Logged:**
+  - **Installed Binaries:** `/home/steve/inkling-serve/bin/ink_run` updated to Win #36 `a3518b1dfb` (`SHA-256 7f800e50d6b47ae1be1a97ba323673a00e1b518f5fe460c7b520b3f4b9d55026`, `16→16` spills / `0` new spills from all 16 DFlash2 kernels); `/home/steve/inkling-serve/bin/ink_run_multi` remains on `53a779e27e` (`SHA-256 abc8d8c259284b26761d6d406c41549e4ad5d038245dd9fb1c2d59cc1dfdf7b2`).
+  - **Drafter Auto-Detection (`INK_DRAFT=<gguf>`):** Automatically detects **DFlash2** (`incoai/Inkling-2-Mini-DFlash2` converted to `dflash2-Inkling-2-Mini-Q8_0.gguf`, `514 MiB`, 5 SWA-2048 layers, `block_size=8`, grouped 2-tap dynamic depthwise conv, top-16 bilinear lattice selector with `after_correction` softcap `30.0`, `+645 MiB` VRAM, constant `80 MiB` KV ring even at 1M ctx) vs **DSpark** (`dspark-Inkling-2-Mini-Q8_0.gguf`, `402 MiB`, 3 layers with full-attention layer 1).
+  - **Exactness Gates (`0` GPU faults):**
+    - `15/15` `scripts/check-exact.sh` ALL PASS (`426/426` `s5` & `p300` dumps, Plain, DSpark, 4-seq, vision — 100% bit-identical to baseline v8).
+    - `13/13` `1×B70` DFlash2 checks ALL PASS (haiku 64t fixed & adaptive FP32 logits, code 128t shortlist & full vocab, long 3K 16t SWA>2048 FP32 logits, cache save/load & plain-mode reload & truncated-cache fail-closed rejection, `ctx=7` plain fallback).
+    - `5/5` `2×B70` split (`INK_SPLIT=25`) DFlash2 checks ALL PASS (haiku 64t + long 3K 16t FP32 logits + code 128t — 100% bit-identical).
+  - **Direct `1×B70` Card 0 Benchmarks (`a3518b1dfb`):**
+    - **`code 319t` (full EOS):** Plain `103.95 tok/s` | DSpark `184.80 tok/s` (`3.41` tok/check) | **DFlash2 `218.68 tok/s`** (**`+18.3%` over DSpark, `2.10×` plain**; `4.50` tok/check, `84.8%` accept; fixed `k=7` reaches `5.05` tok/check).
+    - **`haiku 64t`:** DSpark `132.17 tok/s` (`2.26` tok/check) | **DFlash2 `169.56 tok/s`** (**`+28.3%` over DSpark**; `3.10` tok/check, `82.4%` accept).
+    - **`long1900` (`< 2K`, inside SWA-2048):** DSpark `136.90 tok/s` | **DFlash2 `149.85 tok/s`** (**`+9.5%` over DSpark**).
+    - **`long3127` (`3K → 768t`, summarizing start of doc outside SWA-2048):** **DSpark `165.28 tok/s`** (`3.19` tok/check, full layer 1) vs DFlash2 `121.01 tok/s` (`2.37` tok/check, pure SWA-2048) — pick **DFlash2** for code, reasoning, math, chat, and recent-2K tasks; pick **DSpark** for long-document needle/summarization `> 2K` tokens back.
+  - **Realistic Cold 12-Prompt OpenAI Suite (`INK_SERVE_SNAP=0`, `cached_tokens == 0`, `gate=True`, `0` GPU faults):**
+    - Saved in `results/inkling-2-mini-iq4xs-ownrt-b70/{realistic-dflash2-server1-c1.json, realistic-dflash2-server2-c3.json, health-dflash2-c1.json}`.
+    - **DFlash2 Server 1 (card 1):** **`155.76 tok/s`** class-balanced 1–100 (`156.43` med 1–100, `132.25` full after-TTFT, `125.03` wall, `227.0 ms` TTFT).
+    - **DFlash2 Server 2 (card 3):** **`160.10 tok/s`** class-balanced 1–100 (**`+13.2%` over DSpark `141.44`, `+54.4%` over Plain `103.67`**; `160.58` med 1–100, `135.61` full after-TTFT, `128.04` wall, `226.1 ms` TTFT).
+    - **12/12 `token_ids` & 12/12 `output_sha256` (`6,144` tokens/server) 100% BIT-IDENTICAL** to Plain & DSpark!
+  - **3 New LocalMaxxing Verified Submissions (`lmx v0.1.69`, `status: APPROVED`, `verifiedRun: true`, `issues: []`, commit `a3518b1dfb`):**
+    - `1×B70` DFlash2 (`code-v1`, 1024t): **`181.8 tok/s`** out (peak iter `187.9`, `684.6` prefill, `352.0 ms` TTFT, `78.1%` accept, `3.724` meanLen) — ID `cmx39koeq0026ny01slozp0z3`
+    - `1×B70` DFlash2 (`reasoning-v1`, 1024t): **`180.5 tok/s`** out (peak iter `183.7`, `791.7` prefill, `370.4 ms` TTFT, `73.8%` accept, `3.657` meanLen) — ID `cmx39l7ok0029ny01pu7mdteq`
+    - `2×B70` Split (cut 25, 1M-capable) DFlash2 (`reasoning-v1`, 1024t): **`171.6 tok/s`** out (peak iter `178.2`, `845.3` prefill, `348.1 ms` TTFT, `74.6%` accept, `3.531` meanLen) — ID `cmx39lxjr002cny01x32heuru`
+  - **Closed Experiment (`DO-NOT-REPEAT.md`):** Logged Round 19 Tier-1 Gate #11 **`XWideQD`** (fused gate+up Q6_K/Q4_K wide kernel for layers 20–23 — exact `332/332`, `0` spills, `0` faults, but `TIER1 KILL` `−3.8%..−29.7%` slower than incumbent `XSmallQWide` because fusing `gate+up` in 1 SG (`NB=2`, `PB=1` vs `PB=2`) halves SG parallelism on Xe2).
+
 - Nov 30 05:18: **LocalMaxxing 4/4 Verified Submissions (`verifiedRun: true`, Verified User Badge Unlocked!) + Synced Wide `ink_run_multi` (`53a779e27e`) + 4-Mode `llm-decode-bench v0.7.7` Matrices + Refreshed Win #35 4-Server Realistic Suite (`141.44 tok/s` DSpark / `103.67 tok/s` Plain!) + User `QUICKSTART.md` & `neural.download` Package Refresh (`0` GPU faults):**
   - **LocalMaxxing Verified Submissions (`lmx v0.1.69`, `status: APPROVED`, `verifiedRun: true`, `issues: []`, user `steveseguin` badge `verified: true` unlocked!):**
     - `1×B70` DSpark (`code-v1`): **`174.1 tok/s`** out (`700.0` prefill, `343.4 ms` TTFT) — ID `cmx31qg420008ny01gis9m6kb`
