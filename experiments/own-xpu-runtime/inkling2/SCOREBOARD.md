@@ -8,7 +8,7 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-29, Win #32 single-card R17 mega-bundle + Win #30 `ink_run_multi` wide turbo)
+## Current Best Verified Numbers (as of 2026-11-29, Win #32 single-card R17 mega-bundle + Win #33 `ink_run_multi` wide upgrade)
 
 ### Single-Card Performance (1× B70)
 
@@ -32,19 +32,15 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 *(Serving default: `INK_SHARD_MIN=32768`, cards `0–5` enabled in `serve/config.json`, server stopped during optimization.)*
 
-### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0` — Phase 3B Win #24)
+### High-Concurrency Lossless Serving (`ink_run_multi`, `INK_SPEC=0` — Win #33)
 
-Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_MOE=1`, `INK_WIDE_FULLK=1`, `INK_WIDE_DENSE=2`, `INK_WIDE_XQ=1`, `INK_WIDE_OUT=1`, `INK_WIDE_PREP=1`, `INK_SWA_CS1=1`, `INK_RING9=auto`/`1`, real EOS `200006`, and grouped attention `30+2` / `11+5` against frozen Win #19 `ink_run` (`0` GPU faults):
+Separate `-DINK_WIDE_MULTI` target (`ink_run` byte-identical, `0` `c=1`/DSpark impact). Verified 100% FP32-logit & ID `IDENTICAL` across `c=1..32`, `INK_WIDE_FULLK_V3=1`, `INK_WIDE_CTL3=1`, `MIX_NS_RMS` (`NTOK_MAX=32`), wide `WG=512` short-window attention, `INK_RING9=auto`/`1`, and `2×B70` Split+Wide (`INK_SPLIT=24`, `INK_SPLIT_PIPE=1`) against frozen Win #19 `ink_run` (`0` GPU faults, `0` extra VRAM, `0` new spills `16→16`):
 
-| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 2C (`dbcf66841d`) | Phase 3A (`4cae2f72ec`) | **Phase 3B `C.TR8.S2` (`INK_WIDE_PREP=1`)** | Per-User | Measured `2×B70 DP` (`cards 0+1`) |
+| Concurrency / Mode (`n_gen=64`, fixed occupancy) | Phase 1A (`1000a69cb8`) | Phase 3B (`Win #24`) | Win #30 (`fe9680a730`) | **Win #33 (`ink_run_multi`)** | Per-User | Measured `2×B70` (`cards 0+1`) |
 |---|---:|---:|---:|---:|---:|---|
-| `c=1 @ 2K` (1×B70) | 88.55 | 88.55 | 88.55 | **88.55 tok/s** | 88.55 | matches `ink_run` baseline |
-| `c=4 @ 2K` (1×B70) | 170.86 | 170.86 | 170.86 | **170.86 tok/s** | 42.71 | `XSmall3`, `<=8` |
-| `c=8 @ 2K` (1×B70) | 233.75 | 233.75 | 233.75 | **233.75 tok/s** | 29.22 | `XSmall3`, `<=8` |
-| **`c=16 @ 2K`** (1×B70) | 120.75 | 305.46 | 313.54 | **327.04 tok/s (2.71×!)** | **20.44** | **`2×B70 DP c=32`: `641.29 tok/s` (`20.04/u`!)** |
-| **`c=32 @ 2K`** (1×B70) | 183.44 | 407.36 | 444.00 | **462.48 tok/s (2.52×!)** | **14.45** | **`2×B70 DP c=64`: `903.49 tok/s` (`14.12/u`!)** |
-| **`c=16 @ 8K`** (1×B70) | 114.55 | 280.45 | 287.59 | **295.84 tok/s (2.58×!)** | **18.49** | **`2×B70 DP c=32 @ 8K`: `580.56 tok/s` (`18.14/u`!)** |
-| **`c=32 @ 8K` ON 1×B70** (`auto ring 1152`) | *OOM* | 359.59 | 389.21 | **403.08 tok/s (+45.7%!)** | **12.60** | **`2×B70 DP c=64 @ 8K`: `790.24 tok/s` (524K KV pos!)** |
+| **`c=16 @ 2K`** (`256p`, 1×B70) | 120.75 | 327.04 | 399.51 | **403.15 tok/s (+0.91%!)** | **25.20** | `2×B70 DP c=32`: `780.98+ tok/s` |
+| **`c=32 @ 2K`** (`256p`, 1×B70) | 183.44 | 462.48 | 577.56 | **581.50 tok/s (+0.68%!)** | **18.17** | **`2×B70 DP c=64`: `1,135.94 tok/s` (`17.75/u`!)** |
+| **`c=32 @ 8K`** (`INK_RING9=1`, `256p`, 1×B70) | *OOM* | 403.08 | 576.30 | **577.96 tok/s (+0.29%!)** | **18.06** | **`2×B70 Split+Wide c=32 @ 8K`: `574.54 tok/s` (`2K`p!)** |
 
 **Measured `2×B70` Long-Context Envelope (Win #26 `16a1b6560b` — SWA Slab Packing + `2×B70` Split+Wide `INK_SPLIT=24`, `0` faults):**
 - **SWA Contiguous Slab Packing VRAM Recovery:** `1×B70 c=32 @ 8K` `0.99 →` **`2.87 GiB` driver-free (`+1.88 GiB` recovered!)**; `2×B70 DP c=32 @ 24K` (`c=16/card`) `0.85–0.97 →` **`1.92 GiB` driver-free (`+0.95–1.07 GiB`/card!)**.

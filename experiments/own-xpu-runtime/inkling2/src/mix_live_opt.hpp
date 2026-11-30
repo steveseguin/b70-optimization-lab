@@ -86,7 +86,11 @@ constexpr int N4 = E / 4;               // float4 chunks per row
 constexpr int NC4 = (N4 + WG - 1) / WG; // chunk slots per lane (3: chunk 2 only for lanes 0..63)
 constexpr int NC4F = N4 / WG;           // slots every lane fills (2)
 constexpr int NS_MIN = 2, NS_MAX = 5;   // live states (fz::MIX_LIVE = 5)
+#ifdef INK_WIDE_MULTI
+constexpr int NTOK_MAX = 32, NQ_MAX = 3;
+#else
 constexpr int NTOK_MAX = 8, NQ_MAX = 3;
+#endif
 constexpr int WARM_MAX = 10;            // fz::WarmSet::MAX
 constexpr int MIXN = 12;                // fz::MIX_MAX: the states (and slot entries) of a fz::MixF
 constexpr int N_INC_MAX = 12 * WG;      // the longest row fz::mix_fused takes (mix_fused_v<12>)
@@ -286,7 +290,11 @@ inline const char *live_domain(const LiveDesc &d) {
     if (d.arm != MIX_NS_EXACT && d.arm != MIX_NS_RMS) return "arm: incumbent";
     if (d.n != E) return "row length is not 2304";
     if (d.ns < NS_MIN || d.ns > NS_MAX) return "live states outside 2..5";
+#ifdef INK_WIDE_MULTI
+    if (d.ntok > NTOK_MAX) return "tokens outside 1..32";
+#else
     if (d.ntok > NTOK_MAX) return "tokens outside 1..8";
+#endif
     if (d.mk_slot >= 0) return "save role (mk_slot >= 0)";
     if (d.ld < (size_t)E || d.ld % 4) return "row stride (ld < 2304 or ld % 4)";
     for (int s = 0; s < d.ns; ++s)

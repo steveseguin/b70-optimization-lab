@@ -3051,10 +3051,25 @@ struct Engine {
                 const fz::SeqRow *mr = mrow_dev + (size_t)il * ntok;
 #ifdef INK_WIDE_MULTI
                 if (win > 0) {
+                    int mr_nk_max = 0;
+                    bool mr_short_ok = attn_short_on && !ring9[il] && win <= 1024 && ntok >= 1;
+                    if (mr_short_ok) {
+                        for (int t = 0; t < ntok; ++t) {
+                            const int p = mrow_host[(size_t)il * ntok + t].pos;
+                            if (p < 0) { mr_short_ok = false; break; }
+                            const int lo = std::max(0, p - win + 1);
+                            const int nk = p - lo + 1;
+                            if (nk > 512) { mr_short_ok = false; break; }
+                            if (nk > mr_nk_max) mr_nk_max = nk;
+                        }
+                    }
                     auto launch = [&]<int CS>() {
                         if (ring9[il])
                             pr("attn_win", fz::attn_win_fused_ring9<3, 3, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok,
                                                                                nh, nkvh, hd, h.rel_extent, win, kscale, att, 0, mr, win_skip_sg));
+                        else if (mr_short_ok && mr_nk_max >= 1)
+                            pr("attn_win", fz::attn_win_fused_short<512, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh,
+                                                                             nkvh, hd, h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg, {}, mr_nk_max));
                         else
                             pr("attn_win", fz::attn_win_fused<3, 3, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh,
                                                                        nkvh, hd, h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg));
