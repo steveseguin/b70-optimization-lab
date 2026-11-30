@@ -598,8 +598,10 @@ struct DFlash2Drafter {
     static constexpr int NCH_MAX = 1024;
 
     // API parity with Drafter (src/dspark.hpp) for adaptive speculation in ink_run.cpp.
-    // DFlash2 probs are top-16 lattice softmax probabilities (higher slot 4-6 survival than DSpark's 3-layer head).
-    static constexpr KeepTable QK{{0.12f, 0.15f, 0.22f, 0.32f, 0.42f, 0.52f, 0.62f, 0.72f, 0.82f, 0.94f}};
+    // Calibrated (Win #44) from 4,904 real checked DFlash2 guesses on the 12-prompt realistic suite
+    // (0.3+: 0.365, 0.4+: 0.410, 0.5+: 0.477, 0.6+: 0.577, 0.7+: 0.638, 0.8+: 0.744, 0.9+: 0.935).
+    static constexpr KeepTable QK_LEGACY{{0.12f, 0.15f, 0.22f, 0.32f, 0.42f, 0.52f, 0.62f, 0.72f, 0.82f, 0.94f}};
+    static constexpr KeepTable QK{{0.12f, 0.16f, 0.25f, 0.35f, 0.41f, 0.48f, 0.58f, 0.64f, 0.74f, 0.935f}};
     KeepTable keep = QK;
     float stop_thr = 0.0f;
     float stop_hi = 0.0f;
@@ -2102,9 +2104,11 @@ struct AnyDrafter {
     }
 
     // Shared speculation metadata accessed by ink_run.cpp
-    KeepTable default_keep() const noexcept {
+    KeepTable default_keep(bool legacy = false) const noexcept {
 #ifndef INK_WIDE_MULTI
-        if (dflash2) return DFlash2Drafter::QK;
+        if (dflash2) return legacy ? DFlash2Drafter::QK_LEGACY : DFlash2Drafter::QK;
+#else
+        (void)legacy;
 #endif
         return Drafter::QK;
     }

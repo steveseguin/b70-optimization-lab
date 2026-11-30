@@ -6,7 +6,9 @@
 #include "../src/snapshot.hpp"
 #include "../src/vision.hpp"
 #include <memory>
+#include <cerrno>
 #include <cstring>
+#include <limits>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -1831,7 +1833,66 @@ int main(int argc, char **argv) {
             // (ms; the cache read of a step) and INK_SPEC_KVX (ms, each further token's attention), so long contexts
             // check more guesses (2026-11-24, card 3 profile at 200K: 1 token 12.5 ms of attention, 4 tokens 14.8)
             const bool adapt = dr && (!std::getenv("INK_SPEC_ADAPT") || std::atoi(std::getenv("INK_SPEC_ADAPT")));
-            const KeepTable base_qk = dr ? dr->default_keep() : Drafter::QK;
+            // Strict env parsers for Win #44 adaptive speculation parameters (reject NaN/Inf/overflow/trailing junk).
+            auto parse_strict_double = [](const char *s, double lo, double hi, double fallback) -> double {
+                if (!s || !*s) return fallback;
+                errno = 0;
+                char *end = nullptr;
+                const double v = std::strtod(s, &end);
+                if (end == s || errno == ERANGE || !std::isfinite(v) || v < lo || v > hi) return fallback;
+                while (*end == ' ' || *end == '\t') ++end;
+                return *end == '\0' ? v : fallback;
+            };
+            auto parse_strict_int = [](const char *s, int lo, int hi, int fallback) -> int {
+                if (!s || !*s) return fallback;
+                errno = 0;
+                char *end = nullptr;
+                const long long v = std::strtoll(s, &end, 10);
+                if (end == s || errno == ERANGE || v < lo || v > hi) return fallback;
+                while (*end == ' ' || *end == '\t') ++end;
+                return *end == '\0' ? (int)v : fallback;
+            };
+            auto parse_strict_int_clamp_lo = [](const char *s, int lo, int hi, int fallback) -> int {
+                if (!s || !*s) return fallback;
+                errno = 0;
+                char *end = nullptr;
+                const long long v = std::strtoll(s, &end, 10);
+                if (end == s || errno == ERANGE || v > hi) return fallback;
+                while (*end == ' ' || *end == '\t') ++end;
+                if (*end != '\0') return fallback;
+                return v < lo ? lo : (int)v;
+            };
+            auto parse_csv_doubles = [](const char *s, double *out_arr, int min_n, int max_n, double lo, double hi, bool strict_lo = false) -> bool {
+                if (!s || !*s) return false;
+                double tmp[16];
+                const char *p = s;
+                int count = 0;
+                while (count < max_n) {
+                    errno = 0;
+                    char *end = nullptr;
+                    const double v = std::strtod(p, &end);
+                    if (end == p || !std::isfinite(v) || (strict_lo ? !(v > lo) : (v < lo)) || v > hi) return false;
+                    tmp[count++] = v;
+                    p = end;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    if (*p == '\0') break;
+                    if (*p != ',' || count == max_n) return false;
+                    ++p;
+                }
+                if (*p != '\0' || count < min_n) return false;
+                for (int i = 0; i < count; ++i) out_arr[i] = tmp[i];
+                return true;
+            };
+            // Win #44: calibrated DFlash2 adaptive speculation defaults (measured Win #41 step costs, empirical 4,904-guess
+            // QK keep table, qmin=2048 matching DFlash2's 2048-token SWA ring, kvx=4e-4). INK_SPEC_DF2_CAL=0 reverts to Win #41.
+            const bool is_df2 = dr && dr->is_dflash2();
+            const bool df2_cal = is_df2 && (parse_strict_int(std::getenv("INK_SPEC_DF2_CAL"), 0, 1, 1) != 0);
+            KeepTable base_qk = dr ? dr->default_keep(is_df2 && !df2_cal) : Drafter::QK;
+            if (df2_cal) {
+                double qtmp[10];
+                if (parse_csv_doubles(std::getenv("INK_SPEC_QK"), qtmp, 10, 10, 0.0, 1.0))
+                    for (int b = 0; b < 10; ++b) base_qk.v[b] = (float)qtmp[b];
+            }
             float qk[10];
             for (int b = 0; b < 10; ++b) qk[b] = base_qk.v[b];
             auto prob_bucket = [](float p) {
@@ -1839,16 +1900,18 @@ int main(int argc, char **argv) {
                 if (p >= 0.9f) return 9;
                 return (int)(p * 10.0f);
             };
-            // INK_SPEC_QLEARN=0 disables the default calibration at >=100K context: update each probability bucket
+            // INK_SPEC_QLEARN=0 disables the default calibration at >=qmin context: update each probability bucket
             // from this request's checked guesses, with four prior observations. Short contexts keep the static table.
             const bool qlearn = adapt && (!std::getenv("INK_SPEC_QLEARN") || std::atoi(std::getenv("INK_SPEC_QLEARN")));
-            const int qmin = std::getenv("INK_SPEC_QMIN") ? std::max(0, std::atoi(std::getenv("INK_SPEC_QMIN"))) : 100000;
+            const int qmin = parse_strict_int_clamp_lo(std::getenv("INK_SPEC_QMIN"), 0, std::numeric_limits<int>::max(), df2_cal ? 2048 : 100000);
             double cost0[8] = {11.4, 14.9, 17.4, 20.4, 23.9, 27.5, 30.5, 33.1}, cost[8]; // (5-8: card 3 2026-11-24 + 4 tokens)
-            if (const char *ce = std::getenv("INK_SPEC_COST"))
-                std::sscanf(ce, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &cost0[0], &cost0[1], &cost0[2], &cost0[3], &cost0[4], &cost0[5], &cost0[6],
-                            &cost0[7]);
-            const double kv1 = std::getenv("INK_SPEC_KV") ? std::atof(std::getenv("INK_SPEC_KV")) : 6.2e-5,
-                         kvx = std::getenv("INK_SPEC_KVX") ? std::atof(std::getenv("INK_SPEC_KVX")) : 3.85e-6;
+            if (df2_cal) {
+                static constexpr double df2_cost0[8] = {10.8, 13.7, 16.0, 17.8, 19.2, 20.9, 22.5, 23.2};
+                for (int k = 0; k < 8; ++k) cost0[k] = df2_cost0[k];
+            }
+            parse_csv_doubles(std::getenv("INK_SPEC_COST"), cost0, 1, 8, 0.0, std::numeric_limits<double>::max(), true);
+            const double kv1 = parse_strict_double(std::getenv("INK_SPEC_KV"), 0.0, 1e3, 6.2e-5),
+                         kvx = parse_strict_double(std::getenv("INK_SPEC_KVX"), 0.0, 1e3, df2_cal ? 4.0e-4 : 3.85e-6);
             long kchose[8] = {};
             // INK_SPEC_LOOKUP (default 1 with the drafter): also guess by prompt lookup (the tokens after the most recent
             // earlier occurrence of the last 4, 3 or 2 tokens) and check whichever of the drafter's guesses, lookup's,
@@ -1892,8 +1955,11 @@ int main(int argc, char **argv) {
                 const int H = (int)hist.size();
                 const int room = n_gen - (int)out.size() - 1; // guesses past the end would never be shown
                 if (adapt || lk) {
-                    for (int k = 0; k < 8; ++k) // (a check of more rows than the engine's dec_rows reads the cache again)
-                        cost[k] = cost0[k] + e.n_past * (kv1 * ((k + e.dec_rows) / e.dec_rows) + kvx * k);
+                    const double np = (double)std::max(0, e.n_past);
+                    for (int k = 0; k < 8; ++k) { // (a check of more rows than the engine's dec_rows reads the cache again)
+                        const double ck = cost0[k] + np * (kv1 * ((k + e.dec_rows) / e.dec_rows) + kvx * k);
+                        cost[k] = (std::isfinite(ck) && ck > 0.0) ? ck : cost0[k];
+                    }
                 }
                 if (adapt && !dr->is_dflash2()) {
                     // the drafter's slots 4-7 are worth reading only if a 4th guess could be checked: with r the 5-token
