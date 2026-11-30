@@ -16,7 +16,7 @@
     "model_family": "Inkling-2-Mini UD-IQ4_XS",
     "publisher": "Unsloth (quantized Thinking Machines Inkling-2-Mini weights)",
     "variant": "UD-IQ4_XS quantized weights (+ optional lossless DFlash2 Q8_0 or DSpark Q8_0 drafter, auto-detected)",
-    "summary": "One B70 (32 GiB), Wins #37–#40 (ink_run Win #39 0cafe6a303 + ink_run_multi Win #40 e70b94ba56): cold uncached 12-prompt realistic suite (512-token cap, cached_tokens=0) reaches 102.94–103.67 tok/s plain, 138.59–141.44 tok/s with lossless DSpark, and 163.71–167.06 tok/s with lossless Win #39 DFlash2 (+4.35%..+5.10% vs Win #36 155.76–160.10, +18.1% vs DSpark, +61.1% vs Plain; 12/12 prompts bit-identical across all 6 fresh servers; 0 GPU faults). Ten LocalMaxxing verified submissions (10/10 verifiedRun=true): Win #39 DFlash2 191.2 tok/s (2xB70 Split reasoning-v1), 190.2 tok/s (1xB70 code-v1), 187.7 tok/s (1xB70 reasoning-v1); Win #36 DFlash2 181.8 / 180.5 / 171.6 tok/s; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7 tok/s. Direct CLI reaches 226.19 tok/s DFlash2 on code 319t (2.18× plain 103.89, 176.41 haiku, 149.85 long1900, 125.35 long3127; DSpark 189.90 code / 165.28 at 3K >2K back), 2,015.2 tok/s 3K prompt, and 180.0 tok/s 4-seq. Lossless wide serving (ink_run_multi, Win #37+#40 e70b94ba56) reaches 654.35 tok/s (peak 654.89 tok/s, 20.47/u, c=32 @ code/2K), 449.83/450.04 tok/s (c=16), 400.76 tok/s (c=9), 485.78 tok/s (c=32 @ 3000t/8K RING9=1), and 1,622.3 tok/s 3K wide prefill on 1×B70, scaling to ~1,309 tok/s (c=64) on 2×B70 DP, and 575.1–669.2 tok/s (8K, 2,294 tok/s 16K prefill) up to 366.21 tok/s (32K, 1,048,576 KV pos) on 2×B70 Split+Wide.",
+    "summary": "One B70 (32 GiB), Wins #41–#44 (ink_run Win #44 d45cfe8a7f + ink_run_multi Win #43 586f898204): cold uncached 12-prompt realistic suite (512-token cap, cached_tokens=0) reaches 102.94–103.67 tok/s plain, 138.59–141.44 tok/s with lossless DSpark, and 174.82–178.11 tok/s with lossless Win #44 DFlash2 (+6.61%..+6.79% vs Win #39 163.71–167.06, +25.9%..+26.1% vs DSpark, +68.6%..+71.8% vs Plain; 12/12 prompts bit-identical across all 6 fresh servers; 0 GPU faults). Sixteen LocalMaxxing verified submissions (16/16 verifiedRun=true): Win #44 DFlash2 1024t 197.7 tok/s (1xB70 reasoning-v1, 107.4% BW-normalized efficiency vs #1 Blackwell RTX PRO 6000), 191.7 tok/s (2xB70 Split reasoning-v1), 189.0 tok/s (1xB70 code-v1), plus 256t 230.9 / 229.5 / 219.2 tok/s; Win #39 DFlash2 191.2 / 190.2 / 187.7 tok/s; Win #36 DFlash2 181.8 / 180.5 / 171.6 tok/s; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7 tok/s. Direct CLI reaches 233.38/233.73 tok/s DFlash2 on code 319t (2.25× plain 103.89, -148.6 MB VRAM, 176.41 haiku, 149.85 long1900, 129.56 long3127; DSpark 189.90 code / 165.28 at 3K >2K back), 2,015.2 tok/s 3K prompt, and 180.0 tok/s 4-seq. Lossless wide serving (ink_run_multi, Wins #37/#40/#42/#43 586f898204, 25/25 oracle IDENTICAL) reaches 662.78 tok/s (peak 663.32 tok/s, 20.73/u, c=32 @ code/2K), 452.81/453.13 tok/s (c=16), 313.77/400.76 tok/s (c=9), 495.37/495.41 tok/s (c=32 @ 1600t/2K), 492.27/492.57 tok/s (c=32 @ 3000t/8K RING9=1), and 1,622.3 tok/s 3K wide prefill on 1×B70, scaling to ~1,327 tok/s (c=64) on 2×B70 DP, and 575.1–669.2 tok/s (8K, 2,294 tok/s 16K prefill) up to 366.21 tok/s (32K, 1,048,576 KV pos) on 2×B70 Split+Wide.",
     "quantization": "UD-IQ4_XS",
     "runtime_label": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi + DFlash2/DSpark)",
     "operating_systems": [
@@ -48,14 +48,14 @@
     ],
     "published_at": "2026-11-30",
     "featured_metric": null,
-    "benchmark_status": "Six fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 12/12 bit-identical Plain==DSpark==DFlash2): 102.94–103.67 tok/s plain, 138.59–141.44 tok/s DSpark, and 163.71–167.06 tok/s Win #39 DFlash2 (1–100 class-balanced median), plus 10/10 LocalMaxxing verifiedRun=true submissions (Win #39 DFlash2 191.2 / 190.2 / 187.7; Win #36 DFlash2 181.8 / 180.5 / 171.6; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7). Clean-host OS replay and external publication attestation remain pending."
+    "benchmark_status": "Six fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 12/12 bit-identical Plain==DSpark==DFlash2): 102.94–103.67 tok/s plain, 138.59–141.44 tok/s DSpark, and 174.82–178.11 tok/s Win #44 DFlash2 (1–100 class-balanced median), plus 16/16 LocalMaxxing verifiedRun=true submissions (Win #44 DFlash2 1024t 197.7 / 191.7 / 189.0 & 256t 230.9 / 229.5 / 219.2; Win #39 DFlash2 191.2 / 190.2 / 187.7; Win #36 DFlash2 181.8 / 180.5 / 171.6; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7). Clean-host OS replay and external publication attestation remain pending."
   },
   "hardware": {
     "accelerator": "Intel Arc Pro B70 32 GiB",
     "cards": 1,
     "host_ram_min_bytes": 16106127360,
     "model_weight_bytes": 15733755232,
-    "note": "Fits entirely on one 32 GiB Intel Arc Pro B70 (64K–515K context; INK_Q6C saves -33.33 MB VRAM, INK_NVSP auto-skips its 1.2 GiB RAW8 sidecar if free headroom < 2.5 GiB, and DFlash2 adds +645 MiB VRAM with a constant 80 MiB KV ring even at 1M ctx) on a 15 GiB host; scales to 2×B70 DP/Split wide concurrency (up to c=64 @ 8K or c=32 @ 32K / 1M KV positions) and 2–6 cards / 1M context via host-staged pipeline split and shared KV."
+    "note": "Fits entirely on one 32 GiB Intel Arc Pro B70 (64K–515K context; INK_Q6C saves -33.33 MB VRAM, INK_NVSP auto-skips its 1.2 GiB RAW8 sidecar if free headroom < 2.5 GiB, and DFlash2 adds ~+496 MiB net VRAM after Win #41's -148.6 MB Q4_0 FFN/LM head savings with a constant 80 MiB KV ring even at 1M ctx) on a 15 GiB host; scales to 2×B70 DP/Split wide concurrency (up to c=64 @ 8K or c=32 @ 32K / 1M KV positions) and 2–6 cards / 1M context via host-staged pipeline split and shared KV."
   },
   "model": {
     "repository": "unsloth/Inkling-2-Mini-GGUF",
@@ -66,11 +66,11 @@
   "runtime": {
     "kind": "native",
     "engine": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi); strict IEEE -fp-model=precise -ffp-contract=off",
-    "source_commit": "e70b94ba56",
+    "source_commit": "d45cfe8a7f",
     "build_entrypoint": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
     "compiler": "Intel oneAPI DPC++/C++ Compiler 2026.1 (intel_gpu_bmg_g31)",
     "kv_cache": "FP16",
-    "note": "Bit-exact against baseline v8 across all 15/15 check-exact.sh gates (426/426 tensor dumps, Plain, DSpark, 4-seq, vision), 13/13 1×B70 DFlash2 checks, 5/5 2×B70 split (INK_SPLIT=25) DFlash2 checks, and 4/4 bench_c32.py wide oracle gates (0 new spills 16→16, 0 GPU faults). Production ink_run (Win #39 0cafe6a303, SHA-256 d9d169ccd89d8b723fe605693025f247b142cfd88a550b9c3f433eec67b7706d) includes Win #39 xmx_esimd_m28 (M=2..8 grf_size<128> rolled streaming + transposed SLM fold + zero-spill MR=8 fused EjTail -48 launches + df2_lm_head R=2), Win #38 df2fast (repacked selector_hidden 15.4×, AttnSpanFastK<32/64,8> 1.75×, fused DspFfnGateUpSiluK), Win #36 native DFlash2 block-diffusion drafter (auto-detected via INK_DRAFT), Win #35 INK_NVSP=1, and Win #34 INK_Q6C=1/XDenseQ6C. Production ink_run_multi (Win #40 e70b94ba56, SHA-256 d889d63df2f036a6d02bb6477f5079617e87a0575247bc067a944a34142fc5e0) adds Win #40 wide c=32 turbo (Q6KTileR4K + CtlDownWideTok2K + PACK16_T1, 4 new kernels, 0 B extra VRAM, -48 launches/step) on top of Win #37 (8aeb0a8298 moe_route_plan_wide.hpp 48L -192 launches + auto wide ub 512→896 w/ live-VRAM fallback), SWA slab packing, and 2×B70 Split+Wide continuous pipeline."
+    "note": "Bit-exact against baseline v8 across all 15/15 check-exact.sh gates (426/426 tensor dumps, Plain, DSpark, 4-seq, vision), 9/9–13/13 1×/2×B70 DFlash2 checks, and 25/25 bench_c32.py wide oracle gates (0 new spills 16→16, 0 GPU faults). Production ink_run (Win #44 d45cfe8a7f, SHA-256 cbf81dfc4c53e3b62556f5dc588655626b9f88423a0873f45ec1549dfce44e27) combines Win #44 calibrated DFlash2 adaptive speculation (0 new kernels, 0 B VRAM, INK_SPEC_DF2_CAL=0 rollback, QK/cost0/qmin=2048/kvx=4e-4), Win #41 df2_q4_xmx (DFlash2 Q4_0 FFN + 48K LM head -148.6 MB VRAM + coalesced XMX AttnSpanXmxK<32>), Win #39 xmx_esimd_m28 + MR=8 fused EjTail + df2_lm_head R=2, Win #38 df2fast, Win #36 native DFlash2 drafter, Win #35 INK_NVSP=1, and Win #34 INK_Q6C=1/XDenseQ6C. Production ink_run_multi (Win #43 586f898204, SHA-256 1b03b1665edfe7007e851108423d36e2a9c8b80d5ee44d317024a157d0d44cd6) combines Win #43 wide_attn_win_norm + zero-SLM wide_attn_prep TR16_S2 (INK_WIDE_ATTN_WIN/PREP=1), Win #42 wide_router_f32h TOK2_R16 + wide_ej_tail, Win #40 wide c=32 turbo (Q6KTileR4K + CtlDownWideTok2K + PACK16_T1), Win #37 moe_route_plan_wide.hpp 48L + auto wide ub 512→896, SWA slab packing, and 2×B70 Split+Wide continuous pipeline."
   },
   "project_patches": {
     "required": false,
@@ -111,8 +111,8 @@
       "name": "neural.download lab",
       "kind": "lab",
       "status": "integrated",
-      "contribution": "Standalone Xe2 SYCL/ESIMD/XMX inference engine, exact BF16-split DPAS, lossless F32_HI16 certification, NVFP4 SEP_PACK + RAW8 sidecar, Q6C compact decode & dense prefill, DownTail fusion, zero-SLM XSmall3, xmx_esimd_m28 + MR=8 fused EjTail, df2fast DFlash2 kernels, wide RoutePlan + auto T=896 prefill + wide c=32 turbo (Q6KTileR4K/CtlDownWideTok2K/PACK16_T1) & 2×B70 Split+Wide serving, native DFlash2 block-diffusion & DSpark lossless speculative decoding, and OpenAI-compatible HTTP server.",
-      "validated_effect": "Six fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 0 GPU faults): 102.94–103.67 tok/s plain, 138.59–141.44 tok/s DSpark, and 163.71–167.06 tok/s Win #39 DFlash2 with 12/12 prompts (6,144 tokens) 100% bit-identical across all 6 servers; 10/10 LocalMaxxing verifiedRun=true submissions (Win #39 DFlash2 191.2 / 190.2 / 187.7; Win #36 DFlash2 181.8 / 180.5 / 171.6; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7).",
+      "contribution": "Standalone Xe2 SYCL/ESIMD/XMX inference engine, exact BF16-split DPAS, lossless F32_HI16 certification, NVFP4 SEP_PACK + RAW8 sidecar, Q6C compact decode & dense prefill, DownTail fusion, zero-SLM XSmall3, xmx_esimd_m28 + MR=8 fused EjTail, df2fast + df2_q4_xmx (-148.6 MB VRAM) + calibrated DFlash2 adaptive speculation, wide RoutePlan + auto T=896 prefill + wide c=32 turbo (Q6KTileR4K/CtlDownWideTok2K/PACK16_T1/wide_router_f32h/wide_ej_tail/wide_attn_win_norm/wide_attn_prep TR16_S2) & 2×B70 Split+Wide serving, native DFlash2 block-diffusion & DSpark lossless speculative decoding, and OpenAI-compatible HTTP server.",
+      "validated_effect": "Six fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 0 GPU faults): 102.94–103.67 tok/s plain, 138.59–141.44 tok/s DSpark, and 174.82–178.11 tok/s Win #44 DFlash2 with 12/12 prompts (6,144 tokens) 100% bit-identical across all 6 servers; 16/16 LocalMaxxing verifiedRun=true submissions (Win #44 DFlash2 1024t 197.7 / 191.7 / 189.0 & 256t 230.9 / 229.5 / 219.2; Win #39 DFlash2 191.2 / 190.2 / 187.7; Win #36 DFlash2 181.8 / 180.5 / 171.6; Win #35 DSpark & Plain 174.1 / 170.0 / 100.5 / 159.7).",
       "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
       "profile": "https://github.com/steveseguin/b70-optimization-lab"
     }
@@ -123,7 +123,7 @@
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
   "text_measurements": {
-    "scope": "Writing speed is the class-balanced median for output tokens 1–100 on 12 cold prompts with a 512-token cap. Plain and DSpark first servers also handled one separate uncached 1,933-token reading probe with 16 output tokens. Reading speed divides those 1,933 input tokens by the probe's wall time to first token. Second servers and Win #39 DFlash2 servers repeated the writing suite only.",
+    "scope": "Writing speed is the class-balanced median for output tokens 1–100 on 12 cold prompts with a 512-token cap. Plain and DSpark first servers also handled one separate uncached 1,933-token reading probe with 16 output tokens. Reading speed divides those 1,933 input tokens by the probe's wall time to first token. Second servers and Win #44 DFlash2 servers repeated the writing suite only.",
     "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
     "rows": [
       {
@@ -157,18 +157,18 @@
         "samples": 1
       },
       {
-        "label": "Fresh server 1 (1× B70, DFlash2 INK_SPEC=7, Win #39)",
+        "label": "Fresh server 1 (1× B70, DFlash2 INK_SPEC=7, Win #44)",
         "status": "lab replay passed realistic_final_gate; 12/12 bit-identical to Plain & DSpark",
         "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-        "decode_tok_s": 163.71,
+        "decode_tok_s": 174.82,
         "response_cap": 512,
         "samples": 1
       },
       {
-        "label": "Fresh server 2 (1× B70, DFlash2 INK_SPEC=7, Win #39)",
+        "label": "Fresh server 2 (1× B70, DFlash2 INK_SPEC=7, Win #44)",
         "status": "lab replay passed realistic_final_gate; 12/12 bit-identical to Plain & DSpark",
         "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-        "decode_tok_s": 167.06,
+        "decode_tok_s": 178.11,
         "response_cap": 512,
         "samples": 1
       }
