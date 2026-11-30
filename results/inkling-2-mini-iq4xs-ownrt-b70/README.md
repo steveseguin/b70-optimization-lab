@@ -6,7 +6,9 @@ Step-by-step build and usage guide (including DFlash2 vs DSpark selection): [`ex
 
 ## 1. Realistic Cold 12-Prompt Suite (One B70, OpenAI `/v1/chat/completions`, 512-Token Cap)
 
-Six completely fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `ctx_tiers=[65536]`, `INK_SERVE_SNAP=0`, empty cache library, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, `--max-tokens 512`) — 2 Plain, 2 DSpark (`INK_SPEC=7`), and **2 Win #36 DFlash2 (`INK_SPEC=7`, `dflash2-Inkling-2-Mini-Q8_0.gguf`)**. Every request verified `cached_tokens == 0`, `realistic_final_gate.passed == true`, and **0 GPU fault lines** in the kernel journal.
+Six completely fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `ctx_tiers=[65536]`, `INK_SERVE_SNAP=0`, empty cache library, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, `--max-tokens 512`) — 2 Plain, 2 DSpark (`INK_SPEC=7`), and **2 Win #36 DFlash2 (`INK_SPEC=7`, `dflash2-Inkling-2-Mini-Q8_0.gguf`)**. Every request reported `cached_tokens == 0` and the performance-workload gate passed on all six servers, with **0 GPU fault lines** reported in the kernel journal. Despite the `--require-natural-eos` flag, all 72 requests reached the 512-token cap (`finish_reason: length`); the gate does not establish natural completion.
+
+The 1–100 columns use the 99 intervals between the first 100 streamed generated token-ID events. TTFT is time to the first such event, not time to the first visible answer text. The rates do not measure full-answer completion.
 
 | Fresh Server | Mode | Class-Balanced 1–100 (tok/s) | Median 1–100 (tok/s) | Full After-TTFT Median (tok/s) | Wall Median (tok/s) | Median TTFT (ms) | Evidence |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -17,7 +19,7 @@ Six completely fresh OpenAI-compatible server processes (`serve/server.py` + `in
 | **Server 1 (card 1)** | **DFlash2 (`INK_SPEC=7`, Win #36) 1× B70** | **155.76** | **156.43** | **132.25** | **125.03** | **227.0** | [realistic-dflash2-server1-c1.json](realistic-dflash2-server1-c1.json) ([health](health-dflash2-c1.json)) |
 | **Server 2 (card 3)** | **DFlash2 (`INK_SPEC=7`, Win #36) 1× B70** | **160.10** | **160.58** | **135.61** | **128.04** | **226.1** | [realistic-dflash2-server2-c3.json](realistic-dflash2-server2-c3.json) |
 
-**Exact bit-identity across all 6 servers and prior baselines:** All **12/12 prompts × 512 generated tokens (6,144 tokens per server)** produced **100% identical `token_ids` and `output_sha256`** across Plain, DSpark, **DFlash2**, and all prior baselines (Win #35 `53a779e27e`, Win #31 `a233d4a2ff`, Win #25 `427dbd9491`, R11 `ce1f2ea9fa`). Win #36 DFlash2 reaches **`160.10 tok/s`** class-balanced 1–100 (**`+13.2%` over DSpark `141.44 tok/s`**, **`+54.4%` over Plain `103.67 tok/s`**) with zero quality loss!
+**Exact bit-identity across all 6 servers and prior baselines:** All **12/12 prompts × 512 generated tokens (6,144 tokens per server)** produced **100% identical `token_ids` and `output_sha256`** across Plain, DSpark, **DFlash2**, and all prior baselines (Win #35 `53a779e27e`, Win #31 `a233d4a2ff`, Win #25 `427dbd9491`, R11 `ce1f2ea9fa`). Win #36 DFlash2 reaches **`160.10 tok/s`** class-balanced 1–100 (**`+13.2%` over DSpark `141.44 tok/s`**, **`+54.4%` over Plain `103.67 tok/s`**) with token-for-token parity over this capped workload. This is not an independent quality or full-answer test.
 
 ## 2. Uncached Reading-Rate & TTFT Probe (`1,933` Input Tokens, `cached_tokens == 0`)
 
