@@ -6,15 +6,18 @@
 // position: a run with another context size (another step size, ring size or V row length) loads the same file.
 // The file is written and read with O_DIRECT in 64 MiB pieces (no page cache; host memory 64 MiB), card copies of at
 // most a piece each.
-#include "dspark.hpp"
+#include "dflash2.hpp"
 #ifdef INK_WIDE_MULTI
 #include "swa_ring_plan.hpp"
 #endif
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace ink {
 
@@ -80,6 +83,12 @@ class CacheIO {
         if (buf) { q->wait(); std::free(buf); }
         if (fd >= 0) ::close(fd);
     }
+    uint64_t file_size() const {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) throw std::runtime_error(std::string("cache file: fstat failed: ") + std::strerror(errno));
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) throw std::runtime_error("cache file: not a regular file");
+        return (uint64_t)st.st_size;
+    }
     void finish() {
         if (wr && used) flush();
         if (wr && ::fsync(fd) != 0) throw std::runtime_error(std::string("cache file: fsync failed: ") + std::strerror(errno));
@@ -133,6 +142,16 @@ class CacheIO {
 };
 
 namespace cache_detail {
+inline bool add_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+inline bool mul_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
 #ifdef INK_WIDE_MULTI
 inline void refuse_ring9_mask(int64_t mask) {
     if (mask == swa9::RING - 1) throw std::runtime_error("cache file: INK_RING9 state is not supported");
@@ -201,7 +220,7 @@ inline Engine &owner_of(Engine &e, int a) {
 
 // the state after the prompt tok (n_past == tok.size()); lg_row: the logits row of its last token (default: the last
 // row the last step left, a prompt's; after a check of guesses, the kept row)
-inline size_t save_cache(const std::string &path, Engine &e, Drafter *dr, const std::vector<int32_t> &tok, uint64_t model_id,
+inline size_t save_cache(const std::string &path, Engine &e, AnyDrafter *dr, const std::vector<int32_t> &tok, uint64_t model_id,
                          int lg_row = -1) {
     using namespace cache_detail;
     const HParams &h = e.m.hp;
@@ -210,7 +229,7 @@ inline size_t save_cache(const std::string &path, Engine &e, Drafter *dr, const 
         if (x->ring9_active) throw std::runtime_error("cache file: INK_RING9 state is not supported");
 #endif
     if ((size_t)e.n_past != tok.size()) throw std::runtime_error("save_cache: the cache does not hold exactly the prompt");
-    if (h.n_app > 64 || (dr && Drafter::NL > 8)) throw std::runtime_error("save_cache: too many layers for the header");
+    if (h.n_app > 64 || (dr && dr->nl() > 8)) throw std::runtime_error("save_cache: too many layers for the header");
     for (Engine *x = &e; x; x = x->prev) x->d.q.wait();
     CacheHdr hd{};
     std::memcpy(hd.magic, "INKC0001", 8);
@@ -219,9 +238,9 @@ inline size_t save_cache(const std::string &path, Engine &e, Drafter *dr, const 
     hd.vocab_padded = h.vocab_padded; hd.model_id = model_id;
     for (int a = 0; a < h.n_app; ++a) hd.eng_cnt[a] = (uint64_t)room_of(owner_of(e, a).kmask[a], n);
     if (dr) {
-        hd.has_dr = 1; hd.dr_nl = Drafter::NL; hd.dr_kd = dr->kd; hd.dr_E = dr->E;
-        for (int l = 0; l < Drafter::NL; ++l) hd.dr_cnt[l] = (uint64_t)room_of(dr->kmask[l], n);
-        if (dr->r_last < 0) throw std::runtime_error("save_cache: the drafter has no context row");
+        hd.has_dr = dr->cache_tag(); hd.dr_nl = (uint64_t)dr->nl(); hd.dr_kd = (uint64_t)dr->kd(); hd.dr_E = (uint64_t)dr->E();
+        for (int l = 0; l < dr->nl(); ++l) hd.dr_cnt[l] = (uint64_t)room_of(dr->kmask(l), n);
+        if (!dr->ready_to_save()) throw std::runtime_error("save_cache: the drafter has no context");
     }
     CacheIO io(path, true, e.d.q);
     io.put(&hd, sizeof(hd));
@@ -244,23 +263,32 @@ inline size_t save_cache(const std::string &path, Engine &e, Drafter *dr, const 
     }
     io.set_queue(e.d.q);
     if (dr) {
-        for (int l = 0; l < Drafter::NL; ++l) {
-            save_rows(io, dr->Kc[l], dr->kd, dr->kmask[l], (int64_t)hd.dr_cnt[l], n);
-            save_rows(io, dr->Vc[l], dr->kd, dr->kmask[l], (int64_t)hd.dr_cnt[l], n);
+        for (int l = 0; l < dr->nl(); ++l) {
+            save_rows(io, dr->Kc(l), dr->kd(), dr->kmask(l), (int64_t)hd.dr_cnt[l], n);
+            save_rows(io, dr->Vc(l), dr->kd(), dr->kmask(l), (int64_t)hd.dr_cnt[l], n);
         }
-        io.put_dev(dr->rrows + (size_t)dr->r_last * dr->E, sizeof(float) * dr->E);
+        if (dr->has_rrows()) io.put_dev(dr->rrows_live(), sizeof(float) * (size_t)dr->E());
     }
     io.finish();
     return io.bytes;
 }
 
-// the tokens of a saved prompt (empty if the file is not one of this model's)
-inline std::vector<int32_t> cache_tokens(const std::string &path, sycl::queue &q, uint64_t model_id) {
+// the tokens of a saved prompt (empty if the file is not one of this model's, or has another drafter when want_dr != 0)
+inline std::vector<int32_t> cache_tokens(const std::string &path, sycl::queue &q, uint64_t model_id, uint64_t want_dr = 0,
+                                         size_t max_tok = std::numeric_limits<size_t>::max()) {
+    using namespace cache_detail;
     CacheIO io(path, false, q);
+    const uint64_t fsz = io.file_size();
+    if (fsz < sizeof(CacheHdr)) return {};
     CacheHdr hd{};
     io.get(&hd, sizeof(hd));
     if (std::memcmp(hd.magic, "INKC0001", 8) || hd.model_id != model_id) return {};
-    std::vector<int32_t> t(hd.n_tok);
+    if (want_dr && hd.has_dr != want_dr) return {};
+    if (hd.n_tok > (uint64_t)max_tok) return {};
+    uint64_t tok_bytes = 0, need = 0;
+    if (!mul_u64(hd.n_tok, sizeof(int32_t), tok_bytes) || !add_u64(sizeof(CacheHdr), tok_bytes, need) || need > fsz) return {};
+    if (hd.n_tok > (uint64_t)(std::numeric_limits<size_t>::max() / sizeof(int32_t))) return {};
+    std::vector<int32_t> t((size_t)hd.n_tok);
     io.get(t.data(), sizeof(int32_t) * t.size());
     return t;
 }
@@ -268,7 +296,7 @@ inline std::vector<int32_t> cache_tokens(const std::string &path, sycl::queue &q
 // loads a file whose prompt is tok or a prefix of it into a fresh engine (and drafter); returns the positions loaded.
 // With the whole prompt loaded, its logits row is restored (next_token() works); else the caller feeds the rest.
 // file_tok: the file's tokens (and tok may then be empty: any saved prompt is taken)
-inline size_t load_cache(const std::string &path, Engine &e, Drafter *dr, const std::vector<int32_t> &tok, uint64_t model_id,
+inline size_t load_cache(const std::string &path, Engine &e, AnyDrafter *dr, const std::vector<int32_t> &tok, uint64_t model_id,
                          size_t *file_bytes = nullptr, std::vector<int32_t> *file_tok = nullptr) {
     using namespace cache_detail;
     const HParams &h = e.m.hp;
@@ -278,24 +306,84 @@ inline size_t load_cache(const std::string &path, Engine &e, Drafter *dr, const 
 #endif
     for (Engine *x = &e; x; x = x->prev)
         if (x->n_past != 0) throw std::runtime_error("load_cache: the engine has read something already");
+    if (h.n_app < 0 || h.n_app > 64) throw std::runtime_error("load_cache: too many layers for the header");
+    if (e.cap <= 0 || e.conv_n < 0 || h.vocab_padded <= 0) throw std::runtime_error("load_cache: invalid engine geometry");
     CacheIO io(path, false, e.d.q);
+    const uint64_t fsz = io.file_size();
+    if (fsz < sizeof(CacheHdr)) throw std::runtime_error("load_cache: file is shorter than its header");
     CacheHdr hd{};
     io.get(&hd, sizeof(hd));
     const int64_t kd = (int64_t)h.n_head_kv * h.head_dim;
     if (std::memcmp(hd.magic, "INKC0001", 8) || hd.n_app != (uint64_t)h.n_app || hd.kd != (uint64_t)kd || hd.E != (uint64_t)h.n_embd ||
         hd.conv_n != (uint64_t)e.conv_n || hd.vocab_padded != (uint64_t)h.vocab_padded || hd.model_id != model_id)
         throw std::runtime_error("load_cache: " + path + " was saved by another model or engine");
-    const int64_t n = (int64_t)hd.n_tok;
     const bool any = file_tok && tok.empty();
-    if (!any && n > (int64_t)tok.size()) throw std::runtime_error("load_cache: the file's prompt is longer than this run's");
-    if (n + 1 > e.cap) throw std::runtime_error("load_cache: the context is too small for the file");
-    std::vector<int32_t> ft(n);
+    if (!any && hd.n_tok > (uint64_t)tok.size()) throw std::runtime_error("load_cache: the file's prompt is longer than this run's");
+    if (hd.n_tok > (uint64_t)(e.cap - 1)) throw std::runtime_error("load_cache: the context is too small for the file");
+    const int64_t n = (int64_t)hd.n_tok;
+    // Validate drafter metadata, ALL engine/drafter KV counts, and full checked payload extent BEFORE any host alloc or device write.
+    if (dr && !hd.has_dr) throw std::runtime_error("load_cache: the file has no drafter state (save it with INK_DRAFT, or load without)");
+    if (dr && (hd.has_dr != dr->cache_tag() || hd.dr_nl != (uint64_t)dr->nl() || hd.dr_kd != (uint64_t)dr->kd() || hd.dr_E != (uint64_t)dr->E()))
+        throw std::runtime_error("load_cache: the file's drafter is another one");
+    if (dr) {
+        if (n <= 0) throw std::runtime_error("load_cache: empty drafter cache");
+        if (dr->nl() <= 0 || dr->nl() > 8 || dr->kd() <= 0 || dr->E() <= 0)
+            throw std::runtime_error("load_cache: invalid drafter geometry");
+    }
+    uint64_t need = sizeof(CacheHdr);
+    auto add_bytes = [&](uint64_t elems, uint64_t elem_sz) {
+        uint64_t prod = 0;
+        if (!mul_u64(elems, elem_sz, prod) || !add_u64(need, prod, need))
+            throw std::runtime_error("load_cache: payload size overflow");
+    };
+    add_bytes(hd.n_tok, sizeof(int32_t));
+    add_bytes((uint64_t)h.vocab_padded, sizeof(float));
+    for (int a = 0; a < h.n_app; ++a) {
+        Engine &o = owner_of(e, a);
+        if (o.conv_n != e.conv_n) throw std::runtime_error("load_cache: mismatched conv_n across split engines");
+        (void)room_of(o.kmask[a], n); // refuses INK_RING9 before any device write
+        const int64_t eng_need = (h.swa[a] && h.n_swa > 0) ? std::min<int64_t>(n, h.n_swa) : n;
+        if (hd.eng_cnt[a] < (uint64_t)eng_need || hd.eng_cnt[a] > (uint64_t)n)
+            throw std::runtime_error("load_cache: invalid engine position count");
+        add_bytes((uint64_t)o.conv_n, sizeof(float));
+        uint64_t row_elems = 0;
+        if (!mul_u64(hd.eng_cnt[a], (uint64_t)kd, row_elems))
+            throw std::runtime_error("load_cache: engine KV size overflow");
+        add_bytes(row_elems, 2u * sizeof(sycl::half)); // K + V
+    }
+    if (dr) {
+        for (int l = 0; l < dr->nl(); ++l) {
+            (void)room_of(dr->kmask(l), n);
+            const int64_t dr_need = dr->min_cache_cnt(l, n);
+            if (hd.dr_cnt[l] < (uint64_t)dr_need || hd.dr_cnt[l] > (uint64_t)n)
+                throw std::runtime_error("load_cache: invalid drafter position count");
+            uint64_t row_elems = 0;
+            if (!mul_u64(hd.dr_cnt[l], (uint64_t)dr->kd(), row_elems))
+                throw std::runtime_error("load_cache: drafter KV size overflow");
+            add_bytes(row_elems, 2u * sizeof(sycl::half)); // K + V
+        }
+        if (dr->has_rrows()) add_bytes((uint64_t)dr->E(), sizeof(float));
+    } else if (hd.has_dr) {
+        if (hd.has_dr != 1u && hd.has_dr != 2u)
+            throw std::runtime_error("load_cache: unrecognized on-disk drafter tag");
+        if (n <= 0 || hd.dr_nl == 0 || hd.dr_nl > 8 || hd.dr_kd == 0 || hd.dr_E == 0)
+            throw std::runtime_error("load_cache: invalid on-disk drafter metadata");
+        for (uint64_t l = 0; l < hd.dr_nl; ++l) {
+            if (hd.dr_cnt[l] == 0 || hd.dr_cnt[l] > (uint64_t)n)
+                throw std::runtime_error("load_cache: invalid on-disk drafter position count");
+            uint64_t row_elems = 0;
+            if (!mul_u64(hd.dr_cnt[l], hd.dr_kd, row_elems))
+                throw std::runtime_error("load_cache: on-disk drafter KV size overflow");
+            add_bytes(row_elems, 2u * sizeof(sycl::half)); // K + V
+        }
+        if (hd.has_dr == 1u) add_bytes(hd.dr_E, sizeof(float)); // DSpark rrows
+    }
+    if (need > fsz) throw std::runtime_error("load_cache: file is shorter than its header says");
+
+    std::vector<int32_t> ft((size_t)n);
     io.get(ft.data(), sizeof(int32_t) * (size_t)n);
     if (!any && !std::equal(ft.begin(), ft.end(), tok.begin())) throw std::runtime_error("load_cache: this run's prompt does not start with the file's");
     if (file_tok) *file_tok = ft;
-    if (dr && !hd.has_dr) throw std::runtime_error("load_cache: the file has no drafter state (save it with INK_DRAFT, or load without)");
-    if (dr && (hd.dr_nl != (uint64_t)Drafter::NL || hd.dr_kd != (uint64_t)dr->kd || hd.dr_E != (uint64_t)dr->E))
-        throw std::runtime_error("load_cache: the file's drafter is another one");
     io.get_dev(e.lg, sizeof(float) * h.vocab_padded); // row 0
     for (int a = 0; a < h.n_app; ++a) { // copy 0, each application's on its engine
         Engine &o = owner_of(e, a);
@@ -312,13 +400,13 @@ inline size_t load_cache(const std::string &path, Engine &e, Drafter *dr, const 
     }
     io.set_queue(e.d.q);
     if (dr) {
-        for (int l = 0; l < Drafter::NL; ++l) {
-            const int64_t cnt = (int64_t)hd.dr_cnt[l], room = room_of(dr->kmask[l], n);
-            load_rows(io, dr->Kc[l], dr->kd, dr->kmask[l], cnt, room, n);
-            load_rows(io, dr->Vc[l], dr->kd, dr->kmask[l], cnt, room, n);
+        for (int l = 0; l < dr->nl(); ++l) {
+            const int64_t cnt = (int64_t)hd.dr_cnt[l], room = room_of(dr->kmask(l), n);
+            load_rows(io, dr->Kc(l), dr->kd(), dr->kmask(l), cnt, room, n);
+            load_rows(io, dr->Vc(l), dr->kd(), dr->kmask(l), cnt, room, n);
         }
-        io.get_dev(dr->rrows, sizeof(float) * dr->E);
-        dr->r_last = 0;
+        if (dr->has_rrows()) io.get_dev(dr->rrows_base(), sizeof(float) * (size_t)dr->E());
+        dr->mark_restored(n > 0);
     }
     for (Engine *x = &e; x; x = x->prev) {
         x->d.q.wait();

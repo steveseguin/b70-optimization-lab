@@ -722,15 +722,23 @@ int main(int argc, char **argv) {
             tail.assign(tok.end() - 8, tok.end());
             tok.resize(tok.size() - 8);
         }
-        // INK_DRAFT=<dspark gguf>: the DSpark drafter guesses for INK_SPEC (it reads every step's rows from here on)
-        std::unique_ptr<Drafter> dr;
+        // INK_DRAFT=<dspark or dflash2 gguf>: auto-detects DFlash2 vs DSpark from GGUF metadata (reads every step's rows)
+        std::unique_ptr<AnyDrafter> dr;
         if (const char *dp = std::getenv("INK_DRAFT")) {
-            const double tl = now_s();
-            dr = std::make_unique<Drafter>(e, dp, &tok);
-            // a split: the engines before this card's carry the drafter's feature rows of their applications along
-            for (auto &c : chain) c->extra_rows = {e.feat_vis[0], e.feat_vis[1], e.feat_vis[2]};
-            std::fprintf(stderr, "[ink] DSpark drafter loaded in %.2f s, card memory in use %.2f GiB\n", now_s() - tl,
-                         d.allocated / 1073741824.0);
+#ifndef INK_WIDE_MULTI
+            if (e.cap < DFlash2Drafter::B && is_dflash2_file(dp)) {
+                std::fprintf(stderr, "[ink] DFlash2 drafter skipped (ctx=%d < block_size=%d); running plain\n", e.cap,
+                             DFlash2Drafter::B);
+            } else
+#endif
+            {
+                const double tl = now_s();
+                dr = std::make_unique<AnyDrafter>(e, dp, &tok);
+                // a split: the engines before this card's carry the drafter's feature rows of their applications along
+                for (auto &c : chain) c->extra_rows = {e.feat_vis[0], e.feat_vis[1], e.feat_vis[2]};
+                std::fprintf(stderr, "[ink] %s drafter loaded in %.2f s, card memory in use %.2f GiB\n", dr->kind_name(),
+                             now_s() - tl, d.allocated / 1073741824.0);
+            }
         }
         // INK_SHARD_COPY (below, after the prompt) and its switches are checked here, before the prompt is read and before
         // the lookup thread starts: a malformed value stops the run at once (the layout itself is chosen at the prompt's
@@ -1647,10 +1655,12 @@ int main(int argc, char **argv) {
                 size_t best_n = 0;
                 if (lib_dir) {
                     std::error_code ec;
+                    const uint64_t want_dr = dr ? dr->cache_tag() : 0u;
                     for (const auto &f : std::filesystem::directory_iterator(lib_dir, ec)) {
                         if (f.path().extension() != ".inkc") continue;
                         try {
-                            const std::vector<int32_t> ft = cache_tokens(f.path().string(), d.q, model_id);
+                            const size_t max_tok = ids.size() > 0 ? ids.size() - 1 : 0;
+                            const std::vector<int32_t> ft = cache_tokens(f.path().string(), d.q, model_id, want_dr, max_tok);
                             if (ft.size() > best_n && ft.size() < ids.size() && std::equal(ft.begin(), ft.end(), ids.begin())) {
                                 best = f.path().string(); best_n = ft.size();
                             }
@@ -1677,7 +1687,7 @@ int main(int argc, char **argv) {
                     snap.pos = -1;
                     snapb.pos = -1;
                     e.reset();
-                    if (dr) dr->r_last = -1;
+                    if (dr) dr->reset();
                     conv.clear();
                     if (!best.empty()) {
                         try {
@@ -1688,7 +1698,7 @@ int main(int argc, char **argv) {
                         } catch (std::exception &ex) {
                             std::fprintf(stderr, "[serve] %s not loaded (%s): reading from position 0\n", best.c_str(), ex.what());
                             e.reset();
-                            if (dr) dr->r_last = -1;
+                            if (dr) dr->reset();
                         }
                     }
                 }
@@ -1792,8 +1802,14 @@ int main(int argc, char **argv) {
             // (ms; the cache read of a step) and INK_SPEC_KVX (ms, each further token's attention), so long contexts
             // check more guesses (2026-11-24, card 3 profile at 200K: 1 token 12.5 ms of attention, 4 tokens 14.8)
             const bool adapt = dr && (!std::getenv("INK_SPEC_ADAPT") || std::atoi(std::getenv("INK_SPEC_ADAPT")));
+            const KeepTable base_qk = dr ? dr->default_keep() : Drafter::QK;
             float qk[10];
-            for (int b = 0; b < 10; ++b) qk[b] = Drafter::QK.v[b];
+            for (int b = 0; b < 10; ++b) qk[b] = base_qk.v[b];
+            auto prob_bucket = [](float p) {
+                if (!(p > 0.0f)) return 0;
+                if (p >= 0.9f) return 9;
+                return (int)(p * 10.0f);
+            };
             // INK_SPEC_QLEARN=0 disables the default calibration at >=100K context: update each probability bucket
             // from this request's checked guesses, with four prior observations. Short contexts keep the static table.
             const bool qlearn = adapt && (!std::getenv("INK_SPEC_QLEARN") || std::atoi(std::getenv("INK_SPEC_QLEARN")));
@@ -1839,7 +1855,7 @@ int main(int argc, char **argv) {
                 for (int v; of >> v;) oracle.push_back(v);
                 dlog = std::fopen(std::getenv("INK_DRAFT_LOG"), "w");
                 if (const char *l2 = std::getenv("INK_DRAFT_LOG2")) dlog2 = std::fopen(l2, "w");
-                dr->stop_thr = 0.0f; // every guess computed for the study
+                dr->stop_thr_ref() = 0.0f; // every guess computed for the study
             }
             while (x != e.m.hp.eos && (int)out.size() < n_gen && !(serve && poll_stop())) {
                 if (shard_serve && (int)out.size() >= shard_after) shard_try();
@@ -1850,12 +1866,12 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < 8; ++k) // (a check of more rows than the engine's dec_rows reads the cache again)
                         cost[k] = cost0[k] + e.n_past * (kv1 * ((k + e.dec_rows) / e.dec_rows) + kvx * k);
                 }
-                if (adapt) {
+                if (adapt && !dr->is_dflash2()) {
                     // the drafter's slots 4-7 are worth reading only if a 4th guess could be checked: with r the 5-token
                     // step's extra cost over 4 tokens, that needs the chain c of guesses 1-3 above r / (0.93 - 3 r)
                     // (0.93 c > (1 + 3 c) r: the 4th guess adds at most 0.93 c expected tokens, the 3 before at least c each)
                     const double r = cost[4] / cost[3] - 1.0, den = 0.93 - 3.0 * r;
-                    if (!dlog) dr->stop_hi = den > 0.0 ? (float)(r / den) : 1.0f;
+                    if (!dlog) dr->stop_hi_ref() = den > 0.0 ? (float)(r / den) : 1.0f;
                 }
                 // this round's lookup guesses (INK_SPEC_LOOKUP), before drafting: with a 4-token match, at least 4 guesses
                 // and a learned keep chance of INK_SPEC_LK_SKIP (default 0.8) or more, the drafter is not run this round
@@ -1879,25 +1895,27 @@ int main(int argc, char **argv) {
                 if (dr && qlearn && e.n_past >= qmin && skip_drafts > 0) {
                     skipd = true; --skip_drafts; ++draft_skipped;
                 }
+                if (dr && dr->is_dflash2() && e.cap - e.n_past < 8) skipd = true;
                 const bool drafted = dr && room > 0 && !skipd;
                 if (dr) {
-                    for (int b = 0; b < 10; ++b) dr->keep.v[b] = qk[b];
+                    for (int b = 0; b < 10; ++b) dr->keep_ref().v[b] = qk[b];
                     if (room > 0 && !skipd) {
                         const double td = now_s();
                         if (dlog) {
                             const int o0 = (int)out.size(), nd = std::min(7, (int)oracle.size() - o0);
                             if (nd > 0) {
                                 g = dr->draft(e.n_past, xdev, nd, x);
+                                const int ng = (int)std::min(g.size(), dr->probs().size());
                                 int m = 0;
-                                while (m < nd && g[m] == oracle[o0 + m]) ++m;
+                                while (m < ng && g[m] == oracle[o0 + m]) ++m;
                                 std::fprintf(dlog, "%d", m);
-                                for (int j = 0; j < nd; ++j) std::fprintf(dlog, " %.4f", dr->probs[j]);
+                                for (int j = 0; j < ng; ++j) std::fprintf(dlog, " %.4f", dr->probs()[j]);
                                 std::fprintf(dlog, "\n");
                                 if (dlog2) { // INK_DRAFT_LOG2: output index, lead count, the guesses, their probabilities
                                     std::fprintf(dlog2, "%d %d |", o0, m);
-                                    for (int j = 0; j < nd; ++j) std::fprintf(dlog2, " %d", g[j]);
+                                    for (int j = 0; j < ng; ++j) std::fprintf(dlog2, " %d", g[j]);
                                     std::fprintf(dlog2, " |");
-                                    for (int j = 0; j < nd; ++j) std::fprintf(dlog2, " %.4f", dr->probs[j]);
+                                    for (int j = 0; j < ng; ++j) std::fprintf(dlog2, " %.4f", dr->probs()[j]);
                                     std::fprintf(dlog2, "\n");
                                 }
                                 g.resize(std::min(spec, (int)g.size()));
@@ -1929,7 +1947,7 @@ int main(int argc, char **argv) {
                         return best;
                     };
                     std::vector<float> cd(g.size());
-                    for (size_t j = 0; j < g.size(); ++j) cd[j] = qk[std::min(9, (int)(dr->probs[j] * 10.0f))];
+                    for (size_t j = 0; j < g.size(); ++j) cd[j] = qk[prob_bucket(dr->probs()[j])];
                     int bd = 0, bl = 0;
                     const double rd = rate(cd, bd);
                     double rl = -1;
@@ -1955,7 +1973,7 @@ int main(int argc, char **argv) {
                     double best = 1.0 / cost[0], ex = 1.0, pr = 1.0;
                     int bk = 0;
                     for (int j = 0; j < (int)g.size(); ++j) {
-                        pr *= qk[std::min(9, (int)(dr->probs[j] * 10.0f))];
+                        pr *= qk[prob_bucket(dr->probs()[j])];
                         ex += pr;
                         if (ex / cost[j + 1] > best) { best = ex / cost[j + 1]; bk = j + 1; }
                     }
@@ -1997,10 +2015,10 @@ int main(int argc, char **argv) {
                             if (j < a) ++lk_kept;
                             continue;
                         }
-                        const int b = std::min(9, (int)(dr->probs[j] * 10.0f));
+                        const int b = prob_bucket(dr->probs()[j]);
                         ++pb_n[b];
                         if (j < a) ++pb_k[b];
-                        if (qlearn && e.n_past >= qmin) qk[b] = (float)((pb_k[b] + 4.0 * Drafter::QK.v[b]) / (pb_n[b] + 4.0));
+                        if (qlearn && e.n_past >= qmin) qk[b] = (float)((pb_k[b] + 4.0 * base_qk.v[b]) / (pb_n[b] + 4.0));
                     }
                 e.accept(a + 1);
                 if (lk && lnn_round) { // lookup's guesses of this round against the model's tokens y[0..a]
@@ -2011,7 +2029,7 @@ int main(int argc, char **argv) {
                         lk_k[lnn_round] += 1;
                     }
                 }
-                if (dr) dr->r_last = a; // r(P0') = the row of the last kept token
+                if (dr) dr->on_accept(a); // DSpark updates r_last; DFlash2 has no recurrent head state
                 xdev = e.cids + a;
                 if (gen_out.is_open()) save_rows(a + 1);
                 const size_t o0 = out.size();

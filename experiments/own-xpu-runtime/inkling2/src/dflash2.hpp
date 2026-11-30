@@ -1,0 +1,1908 @@
+#pragma once
+// dflash2.hpp: Native DFlash2 speculative drafter for Inkling-2 (incoai/Inkling-2-Mini-DFlash2) on Intel Arc Pro B70.
+//
+// Architecture (verified against config.json, sglang_inkling_dflash2.py, dflash.cpp, dflash2.cpp):
+//   - 5-layer non-causal Qwen3 SWA-2048 backbone (E=2304, F=6912, HQ=32, HKV=8, HD=128, B=8, WIN=2048,
+//     conv_k=2, conv_g=16, R=256, top_k=16, RoPE theta=10000.0, rms_eps=1e-6, softcap=30.0 AfterCorrection).
+//   - Target feature taps (Engine::feat [4][T][E]): visits {5, 23, 41} + final normed row (visit 48).
+//     Normalizes 1-based GGUF dflash.target_layers = [6, 24, 42, 49] -> [5, 23, 41, 48] with an explicit log warning
+//     and fails closed on any other mismatch.
+//   - Shares target's token_embd + tok_norm (mask_token_id=200056 precomputed once at load) and output.weight
+//     (full valid_vocab_size=200058 OR optional 48K dsp_vocab hsub shortlist via INK_DSP_VOCAB).
+//   - All 5x9 = 45 8-slot Q8_0 projections repacked once at load into ink::dspreg (FP16-DPAS, 0 spills, 4 KiB SLM).
+//   - 5x 4096-slot FP16 SWA KV rings (80 MiB total, e.drafter_ring=4096), preserving Engine's dead-prefix pruning.
+//   - Selector (topk16 -> selector_gate -> selector_score[AfterCorrection] -> 7.6 KB D2H -> CPU walk_lattice)
+//     uses raw GGUF Q8_0 (or F32) weights without planarization.
+//   - Every custom SYCL kernel is pinned to grf_size<128> and reqd_sub_group_size(16) with fail-closed validation.
+
+#include "dspark.hpp"
+#ifndef INK_WIDE_MULTI
+#include "dflash2_kernels.hpp"
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+// Detect whether a GGUF is a DFlash2 drafter (matches llama.cpp dflash.cpp:40-45).
+inline bool is_dflash2_gguf(const GGUF &g) {
+    return g.has("general.architecture") && g.s("general.architecture") == "dflash" &&
+           g.find("selector_hidden.weight") != nullptr;
+}
+
+inline bool is_dflash2_file(const std::string &path) {
+    GGUF g(path);
+    return is_dflash2_gguf(g);
+}
+
+#ifndef INK_WIDE_MULTI
+namespace df2_detail {
+
+inline constexpr int GRF = 128;
+
+// Concatenate 4 Engine::feat planes [4][T][E] at offset c0 into [nc][4*E].
+struct ConcatFeatK {
+    static constexpr int WG = 128;
+    const float *feat;
+    float *out;
+    int T;
+    int E;
+    int c0;
+    int nc;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        const size_t row_w = static_cast<size_t>(4) * static_cast<size_t>(E);
+        const size_t total = static_cast<size_t>(nc) * row_w;
+        if (idx >= total) return;
+        const size_t t = idx / row_w;
+        const size_t rem = idx % row_w;
+        const size_t j = rem / static_cast<size_t>(E);
+        const size_t c = rem % static_cast<size_t>(E);
+        out[idx] = feat[(j * static_cast<size_t>(T) + static_cast<size_t>(c0) + t) * static_cast<size_t>(E) + c];
+    }
+};
+
+// Per-head RMSNorm over HD=128 + NeoX RoPE (pairs j, j+64) helper shared by context injection and block Q/K.
+template <int HD>
+inline void head_norm_rope_df2(sycl::nd_item<1> it, float xv, const float *wn, int pos, float theta, float eps,
+                               float *slm, float &out) {
+    const int dd = static_cast<int>(it.get_local_id(0));
+    const float ss = ops::wg_sum<HD>(it, xv * xv, slm);
+    const float xn = xv * (1.0f / sycl::sqrt(ss / static_cast<float>(HD) + eps)) * wn[dd];
+    slm[HD / SG + dd] = xn;
+    sycl::group_barrier(it.get_group());
+    const int j = dd & (HD / 2 - 1);
+    const float fr = sycl::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(HD)) * static_cast<float>(pos);
+    const float c = sycl::cos(fr);
+    const float sn = sycl::sin(fr);
+    const float a = slm[HD / SG + j];
+    const float b = slm[HD / SG + j + HD / 2];
+    out = (dd < HD / 2) ? (a * c - b * sn) : (a * sn + b * c);
+}
+
+// Context K/V injection: per-head k_norm + NeoX RoPE at pos0 + t, cast K and V to FP16 in ring [(pos0+t) & km].
+template <int HKV, int HD>
+struct CtxKvK {
+    const float *kc;
+    const float *vc;
+    const float *kn;
+    sycl::half *K;
+    sycl::half *V;
+    int p0;
+    int km;
+    int kd;
+    float theta;
+    float eps;
+    sycl::local_accessor<float, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int t = gi / HKV;
+        const int hh = gi % HKV;
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const size_t i = static_cast<size_t>(t) * static_cast<size_t>(kd) + static_cast<size_t>(hh * HD + dd);
+        float ko = 0.0f;
+        head_norm_rope_df2<HD>(it, kc[i], kn, p0 + t, theta, eps, &slm[0], ko);
+        const size_t o =
+            static_cast<size_t>((p0 + t) & km) * static_cast<size_t>(kd) + static_cast<size_t>(hh * HD + dd);
+        K[o] = static_cast<sycl::half>(ko);
+        V[o] = static_cast<sycl::half>(vc[i]);
+    }
+};
+
+// Fill block slots 1..B-1 of x with precomputed tok_norm-normalized mask_vec.
+struct MaskFillK {
+    static constexpr int WG = 128;
+    float *x;
+    const float *mask_vec;
+    int B;
+    int E;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        const size_t total = static_cast<size_t>(B - 1) * static_cast<size_t>(E);
+        if (idx >= total) return;
+        const size_t s = idx / static_cast<size_t>(E) + 1u;
+        const size_t c = idx % static_cast<size_t>(E);
+        x[s * static_cast<size_t>(E) + c] = mask_vec[c];
+    }
+};
+
+// RMSNorm [B][E] writing BOTH exact FP32 (for dflash2_conv) and FP16 (for dspreg conv_proj) in one launch.
+struct NormBothK {
+    static constexpr int WG = 256;
+    const float *x;
+    const float *wn;
+    float *out_f32;
+    sycl::half *out_h16;
+    int E;
+    float eps;
+    sycl::local_accessor<float, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_group(0));
+        const int li = static_cast<int>(it.get_local_id(0));
+        const float *xr = x + static_cast<size_t>(t) * static_cast<size_t>(E);
+        float *of = out_f32 + static_cast<size_t>(t) * static_cast<size_t>(E);
+        sycl::half *oh = out_h16 + static_cast<size_t>(t) * static_cast<size_t>(E);
+        float ss = 0.0f;
+        for (int i = li; i < E; i += WG) {
+            const float xv = xr[i];
+            ss += xv * xv;
+        }
+        const float tot = ops::wg_sum<WG>(it, ss, &slm[0]);
+        const float scale = 1.0f / sycl::sqrt(tot / static_cast<float>(E) + eps);
+        for (int i = li; i < E; i += WG) {
+            const float v = (xr[i] * scale) * wn[i];
+            of[i] = v;
+            oh[i] = static_cast<sycl::half>(v);
+        }
+    }
+};
+
+// In-place per-head Q/K RMSNorm + NeoX RoPE for the B block slots at positions P0 + slot.
+template <int HQ, int HKV, int HD>
+struct QkNormRopeK {
+    float *q;
+    float *k;
+    const float *qn;
+    const float *kn;
+    int P0;
+    float theta;
+    float eps;
+    sycl::local_accessor<float, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const int t = gi / (HQ + HKV);
+        const int hh = gi % (HQ + HKV);
+        const bool isq = hh < HQ;
+        float *p = isq ? (q + (static_cast<size_t>(t) * HQ + static_cast<size_t>(hh)) * HD)
+                       : (k + (static_cast<size_t>(t) * HKV + static_cast<size_t>(hh - HQ)) * HD);
+        const float xv = p[dd];
+        float o = 0.0f;
+        head_norm_rope_df2<HD>(it, xv, isq ? qn : kn, P0 + t, theta, eps, &slm[0], o);
+        sycl::group_barrier(it.get_group());
+        p[dd] = o;
+    }
+};
+
+// Parameterized non-causal SWA span attention for DFlash2 (HQ=32, HKV=8, G=4, B=8, NR=32).
+// Splits NR=32 rows per KV head into NRH=2 row-halves of RH=16 rows per WG (WG=128, 8 SG16s) so peak GRF usage stays
+// well below grf_size<128> (0 spills) and SLM is only 16.2 KiB (or 48.2 KiB with VAR&1 value staging).
+// Output partials keep the exact [HKV][NR][nch][HD] layout expected by AttnCombK.
+template <int VAR, int HQ = 32, int HKV = 8, int HD = 128, int B = 8>
+struct AttnSpanK {
+    static constexpr int G = HQ / HKV;
+    static constexpr int NR = B * G;
+    static constexpr int RH = 16;
+    static constexpr int NRH = NR / RH;
+    static constexpr int CH = 128;
+    static constexpr int WG = 128;
+    static constexpr int NSG = WG / SG;
+    static_assert(HQ % HKV == 0 && NR % RH == 0 && WG == HD && CH == NSG * SG, "AttnSpanK: geometry mismatch");
+
+    const float *q;
+    const float *k;
+    const float *v;
+    const sycl::half *K;
+    const sycl::half *Vv;
+    int P0;
+    int win;
+    int lo;
+    int nctx;
+    int nk;
+    int km;
+    int kd;
+    int span;
+    int nch;
+    float scale;
+    float *pO;
+    float *pM;
+    float *pL;
+    sycl::local_accessor<float, 1> qs;                  // [RH * HD]
+    sycl::local_accessor<float, 1> ps;                  // [RH * CH]
+    sycl::local_accessor<float, 1> rs;                  // [3 * RH]
+    sycl::local_accessor<sycl::vec<sycl::half, 8>, 1> vs; // [CH * (HD/8)] when VAR&1, else 1
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int rh = gi % NRH;
+        const int tmp = gi / NRH;
+        const int kvh = tmp / nch;
+        const int c = tmp % nch;
+        const int r_base = rh * RH;
+        const int li = static_cast<int>(it.get_local_id(0));
+        const auto sg = it.get_sub_group();
+        const int sgi = static_cast<int>(sg.get_group_linear_id());
+        const int ln = static_cast<int>(sg.get_local_linear_id());
+
+        for (int i = li; i < RH * HD; i += WG) {
+            const int r = i / HD;
+            const int dd = i % HD;
+            const int rg = r_base + r;
+            qs[i] = q[(static_cast<size_t>(rg / G) * HQ + static_cast<size_t>(kvh * G + (rg % G))) * HD + dd] * scale;
+        }
+        if (li < RH) {
+            rs[li] = -INFINITY;
+            rs[RH + li] = 0.0f;
+            rs[2 * RH + li] = 0.0f;
+        }
+
+        float acc[RH];
+#pragma unroll
+        for (int r = 0; r < RH; ++r) acc[r] = 0.0f;
+
+        const int j0 = c * span;
+        const int j1 = sycl::min(nk, j0 + span);
+
+        for (int sb = j0; sb < j1; sb += CH) {
+            const int nkc = sycl::min(CH, j1 - sb);
+            sycl::group_barrier(it.get_group());
+
+            if constexpr ((VAR & 1) != 0) {
+                const int j = sb + sycl::min(li, nkc - 1);
+                if (j < nctx) {
+                    const sycl::half *vp =
+                        Vv + static_cast<size_t>((lo + j) & km) * static_cast<size_t>(kd) + kvh * HD;
+#pragma unroll 4
+                    for (int u = 0; u < HD / 8; ++u) {
+                        sycl::vec<sycl::half, 8> h8;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w) h8[w] = vp[8 * u + w];
+                        vs[li * (HD / 8) + u] = h8;
+                    }
+                }
+            }
+
+            { // Scores: lane ln computes key sb + 16*sgi + ln against the RH=16 rows of this half-WG.
+                const int kk = SG * sgi + ln;
+                const int j = sb + sycl::min(kk, nkc - 1);
+                const bool cache = j < nctx;
+                const sycl::half *kp = K + static_cast<size_t>((lo + j) & km) * static_cast<size_t>(kd) + kvh * HD;
+                const float *kf = k + (static_cast<size_t>(cache ? 0 : j - nctx) * HKV + kvh) * HD;
+
+                float sv[RH];
+#pragma unroll
+                for (int r = 0; r < RH; ++r) sv[r] = 0.0f;
+
+                for (int d0 = 0; d0 < HD; d0 += SG) {
+                    float kv[SG];
+                    if (cache) {
+#pragma unroll
+                        for (int w = 0; w < SG; ++w) kv[w] = static_cast<float>(kp[d0 + w]);
+                    } else {
+#pragma unroll
+                        for (int w = 0; w < SG; ++w) kv[w] = kf[d0 + w];
+                    }
+#pragma unroll
+                    for (int rb = 0; rb < RH; rb += 8) {
+                        float qv[8];
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) qv[r] = qs[(rb + r) * HD + d0 + ln];
+#pragma unroll
+                        for (int u = 0; u < SG; ++u) {
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                const float q_val = sycl::select_from_group(sg, qv[r], static_cast<uint32_t>(u));
+                                if constexpr ((VAR & 2) != 0) sv[rb + r] = sycl::fma(q_val, kv[u], sv[rb + r]);
+                                else sv[rb + r] += q_val * kv[u];
+                            }
+                        }
+                    }
+                }
+                // Per-query standard SWA cutoff (llama-hparams.h:598): mask cached key kp when (P0 + slot) - kp >= win.
+                // All 8 non-causal block keys (j_raw >= nctx) are ALWAYS admitted.
+                // Widen to int64 and evaluate kp_pos ONLY for valid cached lanes (zero signed overflow on padded lanes).
+                const bool valid_key = (kk < nkc);
+                const int64_t j_raw64 = static_cast<int64_t>(sb) + static_cast<int64_t>(kk);
+                const bool is_cached = valid_key && (j_raw64 < static_cast<int64_t>(nctx));
+                const int64_t kp_pos = is_cached ? (static_cast<int64_t>(lo) + j_raw64) : 0;
+#pragma unroll
+                for (int r = 0; r < RH; ++r) {
+                    const int slot = (r_base + r) / G;
+                    const bool swa_masked =
+                        is_cached &&
+                        ((static_cast<int64_t>(P0) + static_cast<int64_t>(slot) - kp_pos) >= static_cast<int64_t>(win));
+                    ps[r * CH + kk] = (valid_key && !swa_masked) ? sv[r] : -INFINITY;
+                }
+            }
+
+            sycl::group_barrier(it.get_group());
+
+            // Running max and sum per row (2 rows per SG16, zero idle sub-groups).
+            for (int r = sgi; r < RH; r += NSG) {
+                float m = -INFINITY;
+                for (int i = ln; i < CH; i += SG) m = sycl::max(m, ps[r * CH + i]);
+                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                const float mo = rs[r];
+                const float mn = sycl::max(mo, m);
+                float su = 0.0f;
+                for (int i = ln; i < CH; i += SG) {
+                    const float pv = (mn > -INFINITY) ? sycl::exp(ps[r * CH + i] - mn) : 0.0f;
+                    ps[r * CH + i] = pv;
+                    su += pv;
+                }
+                su = sycl::reduce_over_group(sg, su, sycl::plus<float>());
+                if (ln == 0) {
+                    const float f = (mo > -INFINITY && mn > -INFINITY) ? sycl::exp(mo - mn) : 0.0f;
+                    rs[r] = mn;
+                    rs[RH + r] = rs[RH + r] * f + su;
+                    rs[2 * RH + r] = f;
+                }
+            }
+
+            sycl::group_barrier(it.get_group());
+
+            // P.V for dimension li across RH=16 rows.
+#pragma unroll
+            for (int r = 0; r < RH; ++r) acc[r] *= rs[2 * RH + r];
+
+            for (int k0 = 0; k0 < nkc; k0 += SG) {
+                float pv[RH];
+#pragma unroll
+                for (int r = 0; r < RH; ++r) pv[r] = ps[r * CH + k0 + ln];
+#pragma unroll
+                for (int u = 0; u < SG; ++u) {
+                    const int ku = sycl::min(k0 + u, nkc - 1);
+                    const int j = sb + ku;
+                    float vv;
+                    if constexpr ((VAR & 1) != 0) {
+                        if (j < nctx) {
+                            const sycl::vec<sycl::half, 8> v8 = vs[ku * (HD / 8) + (li >> 3)];
+                            vv = static_cast<float>(v8[li & 7]);
+                        } else {
+                            vv = v[(static_cast<size_t>(j - nctx) * HKV + kvh) * HD + li];
+                        }
+                    } else {
+                        vv = (j < nctx) ? static_cast<float>(
+                                              Vv[static_cast<size_t>((lo + j) & km) * static_cast<size_t>(kd) +
+                                                 kvh * HD + li])
+                                        : v[(static_cast<size_t>(j - nctx) * HKV + kvh) * HD + li];
+                    }
+#pragma unroll
+                    for (int r = 0; r < RH; ++r) {
+                        const float p_val = sycl::select_from_group(sg, pv[r], static_cast<uint32_t>(u));
+                        if constexpr ((VAR & 2) != 0) acc[r] = sycl::fma(p_val, vv, acc[r]);
+                        else acc[r] += p_val * vv;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < RH; ++r) {
+            const int rg = r_base + r;
+            pO[((static_cast<size_t>(kvh) * NR + static_cast<size_t>(rg)) * static_cast<size_t>(nch) +
+                static_cast<size_t>(c)) *
+                   HD +
+               li] = acc[r];
+        }
+        if (li < RH) {
+            const int rg = r_base + li;
+            pM[(static_cast<size_t>(kvh) * NR + static_cast<size_t>(rg)) * static_cast<size_t>(nch) +
+               static_cast<size_t>(c)] = rs[li];
+            pL[(static_cast<size_t>(kvh) * NR + static_cast<size_t>(rg)) * static_cast<size_t>(nch) +
+               static_cast<size_t>(c)] = rs[RH + li];
+        }
+    }
+};
+
+// Combine attention spans per (kvh, rg) directly into FP16 ah[B][HQ*HD] for dspreg wo.
+template <int HQ = 32, int HKV = 8, int HD = 128, int B = 8>
+struct AttnCombK {
+    static constexpr int G = HQ / HKV;
+    static constexpr int NR = B * G;
+
+    const float *pO;
+    const float *pM;
+    const float *pL;
+    sycl::half *ah;
+    int nch;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int kvh = gi / NR;
+        const int rg = gi % NR;
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const float *m = pM + static_cast<size_t>(gi) * static_cast<size_t>(nch);
+        const float *lsum = pL + static_cast<size_t>(gi) * static_cast<size_t>(nch);
+        const float *o = pO + static_cast<size_t>(gi) * static_cast<size_t>(nch) * HD;
+
+        float mx = -INFINITY;
+        for (int cc = 0; cc < nch; ++cc) mx = sycl::max(mx, m[cc]);
+        float su = 0.0f;
+        float ov = 0.0f;
+        for (int cc = 0; cc < nch; ++cc) {
+            const float f = (m[cc] > -INFINITY && mx > -INFINITY) ? sycl::exp(m[cc] - mx) : 0.0f;
+            su += lsum[cc] * f;
+            ov += o[static_cast<size_t>(cc) * HD + dd] * f;
+        }
+        const float out_v = (su > 0.0f) ? (ov / su) : 0.0f;
+        ah[static_cast<size_t>(rg / G) * (HQ * HD) + static_cast<size_t>(kvh * G + (rg % G)) * HD + dd] =
+            static_cast<sycl::half>(out_v);
+    }
+};
+
+// In-place residual add: a[i] += b[i].
+struct AddInplaceK {
+    static constexpr int WG = 128;
+    float *a;
+    const float *b;
+    size_t n;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < n) a[i] += b[i];
+    }
+};
+
+// SiLU(gt[i]) * up[i] -> FP16 gh[i] for dspreg ffn_down.
+struct SiluMulH16K {
+    static constexpr int WG = 128;
+    const float *gt;
+    const float *up;
+    sycl::half *gh;
+    size_t n;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const float gv = gt[i];
+        gh[i] = static_cast<sycl::half>((gv / (1.0f + sycl::exp(-gv))) * up[i]);
+    }
+};
+
+// Shortlist row gather for hsub (word-copy when row_bytes % 4 == 0, byte-copy otherwise).
+template <bool WORD>
+struct GatherRowsK {
+    static constexpr int WG = 128;
+    const uint8_t *src;
+    uint8_t *dst;
+    const int32_t *hmap;
+    size_t nrows;
+    size_t row_units;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(SG)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        const size_t total = nrows * row_units;
+        if (idx >= total) return;
+        const size_t r = idx / row_units;
+        const size_t u = idx % row_units;
+        const size_t sr = static_cast<size_t>(hmap[r]);
+        if constexpr (WORD) {
+            const auto *s32 = reinterpret_cast<const uint32_t *>(src);
+            auto *d32 = reinterpret_cast<uint32_t *>(dst);
+            d32[r * row_units + u] = s32[sr * row_units + u];
+        } else {
+            dst[r * row_units + u] = src[sr * row_units + u];
+        }
+    }
+};
+
+} // namespace df2_detail
+
+template <int VAR, int HQ = 32, int HKV = 8, int HD = 128, int B = 8>
+inline sycl::event dflash2_attn_span(sycl::queue &dq, const float *q_, const float *k_, const float *v_,
+                                     const sycl::half *K, const sycl::half *Vv, int P0, int win, int lo, int nctx,
+                                     int km, int kd_, int span, int nch, float *pO_, float *pM_, float *pL_) {
+    using KTy = df2_detail::AttnSpanK<VAR, HQ, HKV, HD, B>;
+    const int nk = nctx + B;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(KTy::NRH);
+    return dq.submit([&](sycl::handler &hd) {
+        sycl::local_accessor<float, 1> qs(KTy::RH * HD, hd);
+        sycl::local_accessor<float, 1> ps(KTy::RH * KTy::CH, hd);
+        sycl::local_accessor<float, 1> rs(3 * KTy::RH, hd);
+        sycl::local_accessor<sycl::vec<sycl::half, 8>, 1> vs((VAR & 1) ? KTy::CH * (HD / 8) : 1, hd);
+        hd.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(ngroups * KTy::WG), sycl::range<1>(KTy::WG)),
+            KTy{q_, k_, v_, K, Vv, P0, win, lo, nctx, nk, km, kd_, span, nch, scale, pO_, pM_, pL_, qs, ps, rs, vs});
+    });
+}
+
+struct DFlash2Drafter {
+    static constexpr int B = 8;
+    static constexpr int NL = 5;
+    static constexpr int HQ = 32;
+    static constexpr int HKV = 8;
+    static constexpr int HD = 128;
+    static constexpr int WIN = 2048;
+    static constexpr int RING = 4096; // Power-of-2 ring >= WIN + B; 5 x 2 x 4096 x 1024 x 2B = 80 MiB
+    static constexpr int CONV_K = 2;
+    static constexpr int CONV_G = 16;
+    static constexpr int R = 256;
+    static constexpr int TOP_K = 16;
+    static constexpr int NPROJ = 9; // attn_cproj, wq, wk, wv, wo, ffn_cproj, gate, up, down
+    static constexpr int NR = B * (HQ / HKV); // 32
+    static constexpr int CH = 128;
+    static constexpr int NCH_MAX = 1024;
+
+    // API parity with Drafter (src/dspark.hpp) for adaptive speculation in ink_run.cpp.
+    // DFlash2 probs are top-16 lattice softmax probabilities (higher slot 4-6 survival than DSpark's 3-layer head).
+    static constexpr KeepTable QK{{0.12f, 0.15f, 0.22f, 0.32f, 0.42f, 0.52f, 0.62f, 0.72f, 0.82f, 0.94f}};
+    KeepTable keep = QK;
+    float stop_thr = 0.0f;
+    float stop_hi = 0.0f;
+    std::vector<float> probs;
+
+    Engine &e;
+    Device &d;
+    GGUF g;
+    Weights w;
+    std::map<std::string, WView> views;
+
+    struct DL {
+        W attn_norm, attn_conv_base, attn_conv_proj, wq, wk, wv, q_norm, k_norm, wo;
+        W ffn_norm, ffn_conv_base, ffn_conv_proj, gate, up, down;
+    };
+    DL L[NL];
+    W fc, enc_onorm, onorm;
+
+    // Raw (non-planar) selector weights (Q8_0 or F32) for ink::dflash2 kernels.
+    uint8_t *sel_hidden_p = nullptr;
+    uint8_t *sel_prev_p = nullptr;
+    uint8_t *sel_next_p = nullptr;
+    size_t sel_hidden_bytes = 0, sel_prev_bytes = 0, sel_next_bytes = 0;
+    bool sel_hidden_q8 = false, sel_cb_q8 = false;
+    int sel_vocab = 0;
+
+    // 5 x 9 dspreg repacked 8-slot Q8_0 matrices (544 B/tile, 0 extra VRAM, 0 spills).
+    uint8_t *X8[NL][NPROJ] = {};
+    size_t x8_bytes[NL][NPROJ] = {};
+    int x8_ks[NL][NPROJ] = {};
+    int x8_N[NL][NPROJ] = {};
+    int x8_K[NL][NPROJ] = {};
+
+    // Model geometry & runtime config.
+    int E = 0, F = 0, Vp = 0, V = 0, cap = 0, T = 0, kd = 0;
+    int n_groups = 0, conv_proj_dim = 0;
+    int32_t mask_token_id = -1;
+    float eps = 1e-6f;
+    float theta = 10000.0f;
+    float softcap_val = 30.0f;
+    dflash2::SoftcapMode softcap_mode = dflash2::SoftcapMode::AfterCorrection;
+    float p_min = 0.0f;
+    int inj = 128;
+    int NCH = 64;
+    int attn_var = 2; // bit 0: stage V in SLM, bit 1: FMA (default 2: FMA, 16.2 KiB SLM, high occupancy)
+
+    // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
+    std::vector<int32_t> extra_ids;
+    size_t head_nx = 0;
+    int Vh = 0, Vs = 0;
+    int32_t *hmap = nullptr;
+    size_t hmap_elems = 0;
+    Tensor hsub_t{};
+    uint8_t *hsub = nullptr;
+    bool hsub_word_copy = false;
+    WView hv{};
+
+    // 5 x 4096-slot FP16 SWA KV rings (80 MiB total).
+    sycl::half *Kc[NL] = {};
+    sycl::half *Vc[NL] = {};
+    int kmask[NL] = {};
+
+    // Precomputed tok_norm-normalized mask embedding [E] + 1-int device staging for anchor token.
+    float *mask_vec = nullptr;
+    int32_t *anchor_dev = nullptr;
+
+    // Injection buffers.
+    float *fcat = nullptr;  // [inj][4 * E]
+    float *inp_g = nullptr; // [inj][E]
+    float *kc = nullptr;    // [inj][kd]
+    float *vc = nullptr;    // [inj][kd]
+
+    // 8-slot forward buffers + verified capacities.
+    float *x = nullptr, *hh = nullptr, *hh2 = nullptr, *conv_dyn = nullptr;
+    float *q = nullptr, *k = nullptr, *v = nullptr, *ao = nullptr;
+    float *gt = nullptr, *upb = nullptr, *y = nullptr, *yl = nullptr;
+    sycl::half *xh16 = nullptr, *ah = nullptr, *gh = nullptr;
+    float *pO = nullptr, *pM = nullptr, *pL = nullptr;
+    float *base = nullptr; // [B - 1][Vh] un-softcapped unary logits
+
+    size_t hh_elems = 0, hh2_elems = 0, conv_dyn_elems = 0;
+    size_t q_elems = 0, k_elems = 0, v_elems = 0, ao_elems = 0;
+    size_t gt_elems = 0, upb_elems = 0, y_elems = 0;
+    size_t xh16_elems = 0, ah_elems = 0, gh_elems = 0;
+    size_t base_elems = 0;
+
+    // Selector scratch & outputs on device.
+    float *topk_sv = nullptr;    // [(B-1) * TOPK_AG * 16]
+    int32_t *topk_si = nullptr;  // [(B-1) * TOPK_AG * 16]
+    int32_t *cand_ids = nullptr; // [(B-1) * 16]
+    float *unary = nullptr;      // [(B-1) * 16]
+    float *sel_gate = nullptr;   // [(B-1) * R]
+    float *sel_scores = nullptr; // [(B-1) * 16 * 16]
+
+    size_t topk_sv_elems = 0, topk_si_elems = 0;
+    size_t cand_ids_elems = 0, unary_elems = 0;
+    size_t sel_gate_elems = 0, sel_scores_elems = 0;
+
+    static constexpr int CANON_E = 2304;
+    static constexpr int CANON_F = 6912;
+    static constexpr int CANON_N_APP = 48;
+    static constexpr int CANON_V = 200058;
+    static constexpr int CANON_VP = 201024;
+    static constexpr int32_t CANON_MASK_ID = 200056;
+    static constexpr float CANON_EPS = 1e-6f;
+    static constexpr float CANON_THETA = 10000.0f;
+    static constexpr float CANON_SOFTCAP = 30.0f;
+
+    // Exact expected row stride (bytes) for any supported WView layout kind.
+    static size_t expected_row_stride(const WView &v) {
+        if (!v.t) throw std::runtime_error("dflash2: null tensor descriptor in WView");
+        const Tensor &t = *v.t;
+        switch (v.kind) {
+        case K_RAW:
+            return static_cast<size_t>(t.row_bytes());
+        case K_Q8_0P:
+        case K_NVFP4P:
+        case K_Q6_KP:
+            if (planar_kind(t) != v.kind) throw std::runtime_error("dflash2: WView planar kind/type mismatch");
+            return planar_stride(t);
+        case K_Q5_0P:
+        case K_IQ4_NLP:
+        case K_IQ4_XSP:
+        case K_Q4_KP:
+        case K_Q5_KP:
+            if (dec_kind(t) != v.kind) throw std::runtime_error("dflash2: WView dec kind/type mismatch");
+            return dec_stride(t);
+        case K_F32H:
+            if (t.type != G_F32) throw std::runtime_error("dflash2: K_F32H requires F32 tensor");
+            return static_cast<size_t>(t.ne[0]) * 2u;
+        default:
+            throw std::runtime_error("dflash2: unsupported output.weight layout kind " + std::to_string(v.kind));
+        }
+    }
+
+    bool has_injected = false;
+    int saved_vis[3] = {-1, -1, -1};
+    std::vector<void *> owned_ptrs;
+
+    // Exception-safe RAII chunked upload (<= 32 MiB/copy) for raw non-planar GGUF tensors (zero raw malloc / fd leaks).
+    static void upload_raw_tensor(Device &d, const GGUF &g, const Tensor &t, uint8_t *dst) {
+        constexpr size_t CHUNK = static_cast<size_t>(32) << 20;
+        const size_t total = static_cast<size_t>(t.bytes);
+        if (total == 0) return;
+        std::vector<uint8_t> stage(std::min(CHUNK, total));
+        for (size_t done = 0; done < total;) {
+            const size_t n = std::min(stage.size(), total - done);
+            g.read_at(stage.data(), n, g.data_off + t.off + static_cast<uint64_t>(done));
+            d.q.memcpy(dst + done, stage.data(), n).wait_and_throw();
+            done += n;
+        }
+    }
+
+    static W wof(const WView &v) {
+        W r;
+        r.t = v.t;
+        r.p = v.p;
+        r.rb = v.rb;
+        r.kind = v.kind;
+        return r;
+    }
+
+    W get(const std::string &n) const {
+        auto it = views.find(n);
+        if (it == views.end()) throw std::runtime_error("dflash2: missing tensor " + n);
+        return wof(it->second);
+    }
+
+    const float *f32(const W &t) const { return e.f32(t); }
+
+    void check_usm(const void *p, const char *name) const {
+        if (!p) throw std::runtime_error(std::string("dflash2: null device pointer: ") + name);
+        if (sycl::get_pointer_type(p, d.ctx) != sycl::usm::alloc::device) {
+            throw std::runtime_error(std::string("dflash2: non-device USM pointer: ") + name);
+        }
+        if (d.owned_rem(p) == 0) {
+            throw std::runtime_error(std::string("dflash2: pointer not tracked by Device: ") + name);
+        }
+    }
+
+    template <class Elem>
+    size_t verified_elems(const Elem *p, size_t expected, const char *name) const {
+        check_usm(p, name);
+        const size_t avail = d.owned_rem(p) / sizeof(Elem);
+        if (avail < expected) {
+            throw std::runtime_error(std::string("dflash2: undersized device buffer: ") + name);
+        }
+        return expected;
+    }
+
+    size_t verified_bytes(const void *p, size_t expected, const char *name) const {
+        check_usm(p, name);
+        const size_t avail = d.owned_rem(p);
+        if (avail < expected) {
+            throw std::runtime_error(std::string("dflash2: undersized device byte buffer: ") + name);
+        }
+        return expected;
+    }
+
+    static int choose_ks(int N, int K) {
+        const int KB = K / dspreg::TILE_K;
+        const int pref = dspreg::ks_for_shape(N);
+        if (dspreg::ks_ok(pref) && (KB % pref) == 0) return pref;
+        if ((KB % 8) == 0) return 8;
+        if ((KB % 2) == 0) return 2;
+        throw std::runtime_error("dflash2: K/32 not divisible by supported dspreg KS (2 or 8)");
+    }
+
+    static dflash2::SoftcapMode parse_softcap_mode_env() {
+        const char *ev = std::getenv("INK_DFLASH2_SOFTCAP_MODE");
+        if (!ev || !*ev) return dflash2::SoftcapMode::AfterCorrection;
+        if (std::strcmp(ev, "after") == 0 || std::strcmp(ev, "after_correction") == 0)
+            return dflash2::SoftcapMode::AfterCorrection;
+        if (std::strcmp(ev, "before") == 0 || std::strcmp(ev, "before_correction") == 0)
+            return dflash2::SoftcapMode::BeforeCorrection;
+        if (std::strcmp(ev, "none") == 0 || std::strcmp(ev, "0") == 0)
+            return dflash2::SoftcapMode::None;
+        throw std::runtime_error(std::string("dflash2: invalid INK_DFLASH2_SOFTCAP_MODE=") + ev);
+    }
+
+    DFlash2Drafter(const DFlash2Drafter &) = delete;
+    DFlash2Drafter &operator=(const DFlash2Drafter &) = delete;
+    DFlash2Drafter(DFlash2Drafter &&) = delete;
+    DFlash2Drafter &operator=(DFlash2Drafter &&) = delete;
+
+    DFlash2Drafter(Engine &eng, const std::string &path, const std::vector<int32_t> *extra = nullptr)
+        : e(eng), d(eng.d), g(path) {
+        if (extra) extra_ids = *extra;
+        if (e.feat != nullptr || e.on_drafter_step) {
+            throw std::runtime_error("dflash2: engine already has an attached drafter");
+        }
+
+        // ---- 1. Strict GGUF metadata validation (fail-closed before any device allocation) --------------------
+        if (!is_dflash2_gguf(g)) {
+            throw std::runtime_error("dflash2: file is not a DFlash2 GGUF (missing arch=dflash or selector_hidden.weight)");
+        }
+        const HParams &h = e.m.hp;
+        E = h.n_embd;
+        Vp = h.vocab_padded;
+        V = h.vocab;
+        cap = e.cap;
+        T = e.T;
+        kd = HKV * HD;
+        Vh = Vp;
+        Vs = V;
+        hv = e.m.output.view();
+
+        if (E != CANON_E || h.n_app != CANON_N_APP)
+            throw std::runtime_error("dflash2: target model must have n_embd=2304 and n_app=48");
+        if (V != CANON_V || Vp != CANON_VP)
+            throw std::runtime_error("dflash2: target vocab must be canonical 200058 / 201024");
+        if (T <= 0 || cap < B || cap > INT_MAX - B)
+            throw std::runtime_error("dflash2: invalid engine capacity for block_size=8");
+
+        // Validate borrowed target tensors (token_embd, token_embd_norm, output.weight) shapes, strides & USM extents.
+        if (!e.m.tok_norm.t || e.m.tok_norm.t->type != G_F32 || e.m.tok_norm.kind != K_RAW ||
+            e.m.tok_norm.t->n_dims != 1 || e.m.tok_norm.t->ne[0] != E || e.m.tok_norm.t->nel() != E) {
+            throw std::runtime_error("dflash2: incompatible target token_embd_norm.weight (expected 1D F32 [2304])");
+        }
+        (void)verified_elems(e.f32(e.m.tok_norm), static_cast<size_t>(E), "target.tok_norm");
+
+        if (!e.m.tok_embd.t || e.m.tok_embd.t->n_dims != 2 || e.m.tok_embd.t->ne[0] != E ||
+            e.m.tok_embd.t->rows() != Vp) {
+            throw std::runtime_error("dflash2: incompatible target token_embd.weight shape (expected [2304, 201024])");
+        }
+        {
+            size_t embd_bytes = 0;
+            const size_t embd_rb = e.m.tok_embd.t->row_bytes();
+            if (embd_rb == 0 ||
+                !dflash2::detail::mul_ok(static_cast<size_t>(e.m.tok_embd.t->rows()), embd_rb, embd_bytes)) {
+                throw std::runtime_error("dflash2: target token_embd byte size overflow");
+            }
+            if (e.m.tok_embd.p != nullptr) {
+                if (e.m.tok_embd.kind != K_RAW) {
+                    throw std::runtime_error("dflash2: device token_embd must be K_RAW for get_rows");
+                }
+                (void)verified_bytes(e.m.tok_embd.p, embd_bytes, "target.tok_embd");
+            } else {
+                const Engine *te = &e;
+                while (te->embd_tab.empty() && te->prev) te = te->prev;
+                if (te->embd_tab.size() < embd_bytes) {
+                    throw std::runtime_error("dflash2: host token_embd table missing or undersized");
+                }
+            }
+        }
+
+        if (!hv.t || !hv.p || hv.t->n_dims != 2 || hv.t->ne[0] != E || hv.t->rows() != Vp) {
+            throw std::runtime_error("dflash2: incompatible target output.weight shape (expected 2D [2304, 201024])");
+        }
+        {
+            const size_t want_rb = expected_row_stride(hv);
+            if (want_rb == 0 || hv.rb != want_rb) {
+                throw std::runtime_error("dflash2: target output.weight row stride mismatch for layout kind");
+            }
+            size_t out_bytes = 0;
+            if (!dflash2::detail::mul_ok(static_cast<size_t>(hv.t->rows()), hv.rb, out_bytes)) {
+                throw std::runtime_error("dflash2: target output.weight byte size overflow");
+            }
+            (void)verified_bytes(hv.p, out_bytes, "target.output");
+        }
+
+        if (g.i("dflash.block_count") != NL ||
+            g.i("dflash.embedding_length") != CANON_E ||
+            g.i("dflash.feed_forward_length") != CANON_F ||
+            g.i("dflash.block_size") != B ||
+            g.i("dflash.attention.head_count") != HQ ||
+            g.i("dflash.attention.head_count_kv") != HKV ||
+            g.i("dflash.attention.key_length") != HD ||
+            g.i("dflash.attention.value_length") != HD ||
+            g.i("dflash.attention.sliding_window") != WIN ||
+            g.i("dflash.conv_kernel_size") != CONV_K ||
+            g.i("dflash.conv_group_size") != CONV_G ||
+            g.i("dflash.selector_rank") != R ||
+            g.i("dflash.selector_top_k") != TOP_K) {
+            throw std::runtime_error("dflash2: unexpected model hyperparameters");
+        }
+        if (g.has("dflash.attention.causal") && g.i("dflash.attention.causal") != 0) {
+            throw std::runtime_error("dflash2: causal attention is not supported");
+        }
+        F = CANON_F;
+        n_groups = E / CONV_G;
+        conv_proj_dim = 2 * CONV_K * n_groups;
+        if ((conv_proj_dim % dspreg::TILE_ROWS) != 0) {
+            throw std::runtime_error("dflash2: conv_proj output dim must be a multiple of 16");
+        }
+
+        const double eps_d = g.f("dflash.attention.layer_norm_rms_epsilon");
+        const double theta_d = g.f("dflash.rope.freq_base");
+        if (!g.has("dflash.final_logit_softcapping")) {
+            throw std::runtime_error("dflash2: missing dflash.final_logit_softcapping");
+        }
+        const double softcap_d = g.f("dflash.final_logit_softcapping");
+        softcap_mode = parse_softcap_mode_env();
+        if (!std::isfinite(eps_d) || eps_d != static_cast<double>(CANON_EPS))
+            throw std::runtime_error("dflash2: unexpected rms epsilon (expected exact 1e-6f)");
+        if (!std::isfinite(theta_d) || theta_d != static_cast<double>(CANON_THETA))
+            throw std::runtime_error("dflash2: unexpected rope freq_base (expected exact 10000.0f)");
+        if (!std::isfinite(softcap_d) || softcap_d != static_cast<double>(CANON_SOFTCAP))
+            throw std::runtime_error("dflash2: unexpected final_logit_softcapping (expected exact 30.0f)");
+        eps = static_cast<float>(eps_d);
+        theta = static_cast<float>(theta_d);
+        softcap_val = static_cast<float>(softcap_d);
+
+        if (const char *ev = std::getenv("INK_DFLASH2_P_MIN")) {
+            char *end = nullptr;
+            const float pm = std::strtof(ev, &end);
+            if (!end || *end != '\0' || !std::isfinite(pm) || pm < 0.0f || pm > 1.0f)
+                throw std::runtime_error(std::string("dflash2: invalid INK_DFLASH2_P_MIN=") + ev);
+            p_min = pm;
+        }
+        if (const char *ev = std::getenv("INK_DSP_AVAR")) {
+            const int av = std::atoi(ev);
+            if (av < 0 || av > 3) throw std::runtime_error("dflash2: INK_DSP_AVAR must be in 0..3");
+            attn_var = av;
+        }
+        if (const char *ev = std::getenv("INK_DSP_NCH")) {
+            NCH = std::max(1, std::min(NCH_MAX, std::atoi(ev)));
+        }
+
+        const int64_t raw_mask_id = g.i("tokenizer.ggml.mask_token_id");
+        if (raw_mask_id != CANON_MASK_ID || raw_mask_id >= V) {
+            throw std::runtime_error("dflash2: unexpected mask_token_id (expected 200056)");
+        }
+        mask_token_id = static_cast<int32_t>(raw_mask_id);
+
+        // Sliding window pattern: all NL=5 layers must be SWA-2048.
+        const auto &swp = g.arr<std::vector<int64_t>>("dflash.attention.sliding_window_pattern");
+        if (static_cast<int>(swp.size()) != NL) {
+            throw std::runtime_error("dflash2: sliding_window_pattern length mismatch");
+        }
+        for (int l = 0; l < NL; ++l) {
+            if (swp[l] == 0) {
+                throw std::runtime_error("dflash2: expected all layers to use sliding_window=2048");
+            }
+        }
+
+        // Pin target_layers strictly to canonical {5, 23, 41, 48} OR 1-based GGUF {6, 24, 42, 49} (refuse all others).
+        const auto &tl_raw = g.arr<std::vector<int64_t>>("dflash.target_layers");
+        static constexpr int64_t CANON_TL0[4] = {5, 23, 41, 48};
+        static constexpr int64_t CANON_TL1[4] = {6, 24, 42, 49};
+        const bool is_tl0 = (tl_raw.size() == 4 &&
+                             tl_raw[0] == CANON_TL0[0] && tl_raw[1] == CANON_TL0[1] &&
+                             tl_raw[2] == CANON_TL0[2] && tl_raw[3] == CANON_TL0[3]);
+        const bool is_tl1 = (tl_raw.size() == 4 &&
+                             tl_raw[0] == CANON_TL1[0] && tl_raw[1] == CANON_TL1[1] &&
+                             tl_raw[2] == CANON_TL1[2] && tl_raw[3] == CANON_TL1[3]);
+        if (!is_tl0 && !is_tl1) {
+            throw std::runtime_error("dflash2: dflash.target_layers must be [5,23,41,48] or [6,24,42,49]");
+        }
+        const int64_t tl[4] = {CANON_TL0[0], CANON_TL0[1], CANON_TL0[2], CANON_TL0[3]};
+        if (is_tl1) {
+            std::fprintf(stderr,
+                         "[dflash2] WARNING: normalizing 1-based GGUF dflash.target_layers "
+                         "[6, 24, 42, 49] -> [5, 23, 41, 48] (n_app=%d)\n",
+                         h.n_app);
+        }
+
+        // Validate all 81 tensors' presence, types, and exact shapes before allocating device memory.
+        auto req_tensor = [&](const std::string &name, uint32_t want_type, int64_t ne0, int64_t nrows) -> const Tensor & {
+            const Tensor &t = g.at(name);
+            if (t.type != want_type) {
+                throw std::runtime_error("dflash2: unexpected tensor type for " + name);
+            }
+            if (t.ne[0] != ne0 || t.rows() != nrows) {
+                throw std::runtime_error("dflash2: unexpected tensor shape for " + name);
+            }
+            return t;
+        };
+        auto req_conv_base = [&](const std::string &name) {
+            const Tensor &t = g.at(name);
+            if (t.type != G_F32 || t.ne[0] != E || t.ne[1] != CONV_K || t.ne[2] != 2 ||
+                t.nel() != static_cast<int64_t>(2) * CONV_K * E) {
+                throw std::runtime_error("dflash2: unexpected conv_base tensor " + name);
+            }
+        };
+
+        req_tensor("fc.weight", G_Q8_0, 4 * E, E);
+        req_tensor("enc.output_norm.weight", G_F32, E, 1);
+        req_tensor("output_norm.weight", G_F32, E, 1);
+
+        const Tensor &t_sel_h = g.at("selector_hidden.weight");
+        if ((t_sel_h.type != G_Q8_0 && t_sel_h.type != G_F32) || t_sel_h.ne[0] != E || t_sel_h.rows() != R) {
+            throw std::runtime_error("dflash2: unexpected selector_hidden.weight type/shape");
+        }
+        sel_hidden_q8 = (t_sel_h.type == G_Q8_0);
+
+        const Tensor &t_sel_p = g.at("selector_predecessor.weight");
+        const Tensor &t_sel_n = g.at("selector_successor.weight");
+        if ((t_sel_p.type != G_Q8_0 && t_sel_p.type != G_F32) || t_sel_p.type != t_sel_n.type ||
+            t_sel_p.ne[0] != R || t_sel_n.ne[0] != R || t_sel_p.rows() != t_sel_n.rows() ||
+            t_sel_p.rows() < V || t_sel_p.rows() > INT_MAX) {
+            throw std::runtime_error("dflash2: unexpected selector codebook type/shape");
+        }
+        sel_cb_q8 = (t_sel_p.type == G_Q8_0);
+        sel_vocab = static_cast<int>(t_sel_p.rows());
+
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            req_tensor(p + "attn_norm.weight", G_F32, E, 1);
+            req_conv_base(p + "attn_conv_base");
+            req_tensor(p + "attn_conv_proj.weight", G_Q8_0, E, conv_proj_dim);
+            req_tensor(p + "attn_q.weight", G_Q8_0, E, HQ * HD);
+            req_tensor(p + "attn_k.weight", G_Q8_0, E, kd);
+            req_tensor(p + "attn_v.weight", G_Q8_0, E, kd);
+            req_tensor(p + "attn_q_norm.weight", G_F32, HD, 1);
+            req_tensor(p + "attn_k_norm.weight", G_F32, HD, 1);
+            req_tensor(p + "attn_output.weight", G_Q8_0, HQ * HD, E);
+            req_tensor(p + "ffn_norm.weight", G_F32, E, 1);
+            req_conv_base(p + "ffn_conv_base");
+            req_tensor(p + "ffn_conv_proj.weight", G_Q8_0, E, conv_proj_dim);
+            req_tensor(p + "ffn_gate.weight", G_Q8_0, E, F);
+            req_tensor(p + "ffn_up.weight", G_Q8_0, E, F);
+            req_tensor(p + "ffn_down.weight", G_Q8_0, F, E);
+        }
+
+        // ---- 2. Exception-safe device upload, repacking, and workspace allocation -----------------------------
+        const size_t mark0 = d.mark();
+        for (int j = 0; j < 3; ++j) saved_vis[j] = e.feat_vis[j];
+        bool committed = false;
+        struct RollbackGuard {
+            DFlash2Drafter *self;
+            size_t mark0;
+            bool &committed;
+            ~RollbackGuard() {
+                if (!committed) {
+                    try { self->d.q.wait(); } catch (...) {}
+                    self->e.on_drafter_step = nullptr;
+                    self->e.drafter_ring = 0;
+                    self->e.feat = nullptr;
+                    for (int j = 0; j < 3; ++j) self->e.feat_vis[j] = self->saved_vis[j];
+                    self->d.release_to(mark0);
+                }
+            }
+        } guard{this, mark0, committed};
+
+        // Only upload & planarize fc, attn_k, attn_v (for inject() e.mm) plus F32 norms/conv_base.
+        // Skip the 7 draft-only Q8_0 projections per layer (repacked into X8 via dspreg) AND skip the 3 selector
+        // tensors (uploaded raw below so planarize NEVER mutates their GGUF Q8_0 block layout!).
+        static const char *const skip_layer_projs[7] = {
+            "attn_conv_proj", "attn_q", "attn_output", "ffn_conv_proj", "ffn_gate", "ffn_up", "ffn_down"
+        };
+        std::set<std::string> own_names = {
+            "selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight"
+        };
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            for (const char *s : skip_layer_projs) own_names.insert(p + s + ".weight");
+        }
+        auto own = [&](const Tensor &t) { return own_names.count(t.name) != 0; };
+
+        // RAII chunked arena upload for non-skipped tensors (avoids legacy Weights::copy_in raw-malloc/fd leak paths).
+        {
+            struct Slot {
+                const Tensor *t;
+                size_t arena;
+                size_t off;
+            };
+            std::vector<Slot> slots;
+            std::vector<size_t> arena_sz;
+            for (const auto &t : g.tensors) {
+                if (own(t)) continue;
+                const size_t padded = (static_cast<size_t>(t.bytes) + 255u) & ~static_cast<size_t>(255u);
+                if (padded > Weights::ARENA) {
+                    throw std::runtime_error("dflash2: tensor larger than arena: " + t.name);
+                }
+                if (arena_sz.empty() || arena_sz.back() + padded > Weights::ARENA) arena_sz.push_back(0);
+                slots.push_back({&t, arena_sz.size() - 1u, arena_sz.back()});
+                arena_sz.back() += padded;
+            }
+            std::vector<uint8_t *> arenas;
+            arenas.reserve(arena_sz.size());
+            for (size_t sz : arena_sz) arenas.push_back(d.alloc_aligned<uint8_t>(256, sz));
+            for (const auto &s : slots) {
+                uint8_t *dst = arenas[s.arena] + s.off;
+                upload_raw_tensor(d, g, *s.t, dst);
+                w.ptr[s.t->name] = dst;
+                w.bytes += static_cast<size_t>(s.t->bytes);
+            }
+        }
+        views = planarize(d, g, w, false, own);
+
+        fc = get("fc.weight");
+        enc_onorm = get("enc.output_norm.weight");
+        onorm = get("output_norm.weight");
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            DL &a = L[l];
+            a.attn_norm = get(p + "attn_norm.weight");
+            a.attn_conv_base = get(p + "attn_conv_base");
+            a.attn_conv_proj = get(p + "attn_conv_proj.weight");
+            a.wq = get(p + "attn_q.weight");
+            a.wk = get(p + "attn_k.weight");
+            a.wv = get(p + "attn_v.weight");
+            a.q_norm = get(p + "attn_q_norm.weight");
+            a.k_norm = get(p + "attn_k_norm.weight");
+            a.wo = get(p + "attn_output.weight");
+            a.ffn_norm = get(p + "ffn_norm.weight");
+            a.ffn_conv_base = get(p + "ffn_conv_base");
+            a.ffn_conv_proj = get(p + "ffn_conv_proj.weight");
+            a.gate = get(p + "ffn_gate.weight");
+            a.up = get(p + "ffn_up.weight");
+            a.down = get(p + "ffn_down.weight");
+        }
+
+        // Upload selector weights in RAW GGUF layout via RAII chunked <= 32 MiB transfers (0 leaks on throw).
+        sel_hidden_p = d.alloc_aligned<uint8_t>(64, t_sel_h.bytes);
+        upload_raw_tensor(d, g, t_sel_h, sel_hidden_p);
+        sel_hidden_bytes = verified_bytes(sel_hidden_p, t_sel_h.bytes, "selector_hidden");
+
+        sel_prev_p = d.alloc_aligned<uint8_t>(64, t_sel_p.bytes);
+        upload_raw_tensor(d, g, t_sel_p, sel_prev_p);
+        sel_prev_bytes = verified_bytes(sel_prev_p, t_sel_p.bytes, "selector_predecessor");
+
+        sel_next_p = d.alloc_aligned<uint8_t>(64, t_sel_n.bytes);
+        upload_raw_tensor(d, g, t_sel_n, sel_next_p);
+        sel_next_bytes = verified_bytes(sel_next_p, t_sel_n.bytes, "selector_successor");
+
+        // Repack all 5 x 9 = 45 Q8_0 projections into dspreg (register-fed FP16 DPAS, 0 spills).
+        size_t x8_tot = 0;
+        for (int l = 0; l < NL; ++l) {
+            const W *ws[NPROJ] = {
+                &L[l].attn_conv_proj, &L[l].wq, &L[l].wk, &L[l].wv, &L[l].wo,
+                &L[l].ffn_conv_proj,  &L[l].gate, &L[l].up, &L[l].down
+            };
+            for (int m = 0; m < NPROJ; ++m) {
+                const Tensor &t = *ws[m]->t;
+                const int N = static_cast<int>(t.rows());
+                const int K = static_cast<int>(t.ne[0]);
+                const int ks = choose_ks(N, K);
+                std::vector<uint8_t> raw(t.bytes);
+                g.read_at(raw.data(), t.bytes, g.data_off + t.off);
+                const size_t nb = dspreg::repack_q8_bytes(N, K);
+                std::vector<uint8_t> rp(nb);
+                dspreg::repack_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), N, K);
+                X8[l][m] = d.alloc_aligned<uint8_t>(dspreg::ALIGN_W, rp.size());
+                d.put(X8[l][m], rp.data(), rp.size());
+                x8_bytes[l][m] = verified_bytes(X8[l][m], rp.size(), "X8");
+                x8_ks[l][m] = ks;
+                x8_N[l][m] = N;
+                x8_K[l][m] = K;
+                x8_tot += rp.size();
+            }
+        }
+
+        // Allocate 5 x 4096-slot 16-byte-aligned FP16 SWA KV rings (80 MiB total).
+        const size_t ring_elems = static_cast<size_t>(RING) * static_cast<size_t>(kd);
+        for (int l = 0; l < NL; ++l) {
+            kmask[l] = RING - 1;
+            Kc[l] = d.alloc_aligned<sycl::half>(16, ring_elems);
+            Vc[l] = d.alloc_aligned<sycl::half>(16, ring_elems);
+            d.q.memset(Kc[l], 0, ring_elems * sizeof(sycl::half)).wait_and_throw();
+            d.q.memset(Vc[l], 0, ring_elems * sizeof(sycl::half)).wait_and_throw();
+        }
+
+        // Optional 48K vocab shortlist (matches dspark.hpp INK_DSP_VOCAB semantics).
+        build_vocab_shortlist();
+
+        // Precompute tok_norm-normalized mask_vec once on device.
+        mask_vec = d.alloc<float>(E);
+        anchor_dev = d.alloc<int32_t>(1);
+        if (e.m.tok_embd.p) {
+            d.q.memcpy(anchor_dev, &mask_token_id, sizeof(int32_t)).wait_and_throw();
+            ops::get_rows(d.q, *e.m.tok_embd.t, e.m.tok_embd.p, anchor_dev, mask_vec, 1).wait_and_throw();
+        } else {
+            e.embed(&mask_token_id, 1, mask_vec);
+            d.q.wait_and_throw();
+        }
+        ops::rms_norm(d.q, mask_vec, mask_vec, e.f32(e.m.tok_norm), E, 1, h.eps).wait_and_throw();
+
+        // Target feature capture + injection scratch.
+        e.feat = d.alloc<float>(static_cast<size_t>(4) * static_cast<size_t>(T) * static_cast<size_t>(E));
+        inj = std::getenv("INK_DSP_INJ") ? std::max(1, std::atoi(std::getenv("INK_DSP_INJ"))) : 128;
+        inj = std::min(inj, std::min(T, RING));
+        fcat = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(4) * static_cast<size_t>(E));
+        inp_g = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(E));
+        kc = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(kd));
+        vc = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(kd));
+
+        // 8-slot forward activations (16-byte aligned FP16 buffers for dspreg).
+        x = d.alloc<float>(static_cast<size_t>(B) * E);
+        hh = d.alloc<float>(static_cast<size_t>(B) * E);
+        hh2 = d.alloc<float>(static_cast<size_t>(B) * E);
+        conv_dyn = d.alloc<float>(static_cast<size_t>(B) * conv_proj_dim);
+        q = d.alloc<float>(static_cast<size_t>(B) * HQ * HD);
+        k = d.alloc<float>(static_cast<size_t>(B) * kd);
+        v = d.alloc<float>(static_cast<size_t>(B) * kd);
+        ao = d.alloc<float>(static_cast<size_t>(B) * E);
+        gt = d.alloc<float>(static_cast<size_t>(B) * F);
+        upb = d.alloc<float>(static_cast<size_t>(B) * F);
+        y = d.alloc<float>(static_cast<size_t>(B) * E);
+        yl = d.alloc<float>(static_cast<size_t>(B) * xlane_floats(E));
+
+        xh16 = d.alloc_aligned<sycl::half>(dspreg::ALIGN_X, static_cast<size_t>(B) * E);
+        ah = d.alloc_aligned<sycl::half>(dspreg::ALIGN_X, static_cast<size_t>(B) * HQ * HD);
+        gh = d.alloc_aligned<sycl::half>(dspreg::ALIGN_X, static_cast<size_t>(B) * F);
+
+        pO = d.alloc<float>(static_cast<size_t>(HKV) * NR * NCH * HD);
+        pM = d.alloc<float>(static_cast<size_t>(HKV) * NR * NCH);
+        pL = d.alloc<float>(static_cast<size_t>(HKV) * NR * NCH);
+
+        base = d.alloc<float>(static_cast<size_t>(B - 1) * static_cast<size_t>(Vh));
+
+        // Selector scratch and outputs.
+        const size_t sc_elems = dflash2::TopKPlan::scratch_elems_for(B - 1);
+        topk_sv = d.alloc<float>(sc_elems);
+        topk_si = d.alloc<int32_t>(sc_elems);
+        cand_ids = d.alloc<int32_t>(static_cast<size_t>(B - 1) * TOP_K);
+        unary = d.alloc<float>(static_cast<size_t>(B - 1) * TOP_K);
+        sel_gate = d.alloc<float>(static_cast<size_t>(B - 1) * R);
+        sel_scores = d.alloc<float>(static_cast<size_t>(B - 1) * TOP_K * TOP_K);
+
+        // Verify device USM ownership & capacities for every plan input.
+        for (int l = 0; l < NL; ++l) {
+            const size_t cb_need = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+            (void)verified_elems(f32(L[l].attn_conv_base), cb_need, "attn_conv_base");
+            (void)verified_elems(f32(L[l].ffn_conv_base), cb_need, "ffn_conv_base");
+        }
+        hh_elems = verified_elems(hh, static_cast<size_t>(B) * E, "hh");
+        hh2_elems = verified_elems(hh2, static_cast<size_t>(B) * E, "hh2");
+        conv_dyn_elems = verified_elems(conv_dyn, static_cast<size_t>(B) * conv_proj_dim, "conv_dyn");
+        q_elems = verified_elems(q, static_cast<size_t>(B) * HQ * HD, "q");
+        k_elems = verified_elems(k, static_cast<size_t>(B) * kd, "k");
+        v_elems = verified_elems(v, static_cast<size_t>(B) * kd, "v");
+        ao_elems = verified_elems(ao, static_cast<size_t>(B) * E, "ao");
+        gt_elems = verified_elems(gt, static_cast<size_t>(B) * F, "gt");
+        upb_elems = verified_elems(upb, static_cast<size_t>(B) * F, "upb");
+        y_elems = verified_elems(y, static_cast<size_t>(B) * E, "y");
+        xh16_elems = verified_elems(xh16, static_cast<size_t>(B) * E, "xh16");
+        ah_elems = verified_elems(ah, static_cast<size_t>(B) * HQ * HD, "ah");
+        gh_elems = verified_elems(gh, static_cast<size_t>(B) * F, "gh");
+        base_elems = verified_elems(base, static_cast<size_t>(B - 1) * static_cast<size_t>(Vh), "base");
+        topk_sv_elems = verified_elems(topk_sv, sc_elems, "topk_sv");
+        topk_si_elems = verified_elems(topk_si, sc_elems, "topk_si");
+        cand_ids_elems = verified_elems(cand_ids, static_cast<size_t>(B - 1) * TOP_K, "cand_ids");
+        unary_elems = verified_elems(unary, static_cast<size_t>(B - 1) * TOP_K, "unary");
+        sel_gate_elems = verified_elems(sel_gate, static_cast<size_t>(B - 1) * R, "sel_gate");
+        sel_scores_elems = verified_elems(sel_scores, static_cast<size_t>(B - 1) * TOP_K * TOP_K, "sel_scores");
+
+        // Record every live Device allocation created by this drafter for leak-free destruction.
+        for (size_t i = mark0; i < d.owned.size(); ++i) owned_ptrs.push_back(d.owned[i]);
+
+        // Clear any load-time profiler entries (e.g. mask_vec embed) before hooking the engine.
+        e.prof.rows.clear();
+        e.prof.ev.clear();
+        e.prof.busy_ms = e.prof.span_ms = 0;
+        e.prof.steps = 0;
+
+        // Wire target Engine hooks last (atomic commit).
+        for (int j = 0; j < 3; ++j) e.feat_vis[j] = static_cast<int>(tl[j]);
+        e.drafter_ring = RING;
+        e.on_drafter_step = [this](int pos0, int n) { inject(pos0, n); };
+        committed = true;
+
+        std::fprintf(stderr,
+                     "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
+                     "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d)\n",
+                     NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
+                     x8_tot / 1e6, Vs, hmap ? " shortlist" : " full",
+                     softcap_val, static_cast<int>(softcap_mode));
+    }
+
+    ~DFlash2Drafter() {
+        try { d.q.wait(); } catch (...) {}
+        e.on_drafter_step = nullptr;
+        e.drafter_ring = 0;
+        e.feat = nullptr;
+        for (int j = 0; j < 3; ++j) e.feat_vis[j] = saved_vis[j];
+        for (auto it = owned_ptrs.rbegin(); it != owned_ptrs.rend(); ++it) {
+            if (std::find(d.owned.begin(), d.owned.end(), *it) != d.owned.end()) {
+                d.release(*it);
+            }
+        }
+    }
+
+    void build_vocab_shortlist() {
+        const char *vf = std::getenv("INK_DSP_VOCAB");
+        if (vf && std::strcmp(vf, "0") == 0) {
+            return; // Full valid_vocab_size (Vs = V = 200058, hmap = nullptr, 0 extra VRAM)
+        }
+        std::set<int32_t> ids;
+        if (vf && std::strcmp(vf, "1") != 0) {
+            const int K_lim = std::getenv("INK_DSP_VOCAB_K") ? std::atoi(std::getenv("INK_DSP_VOCAB_K")) : V;
+            if (K_lim < 1) throw std::runtime_error("dflash2: INK_DSP_VOCAB_K must be positive");
+            std::ifstream f(vf);
+            if (!f) throw std::runtime_error(std::string("dflash2: cannot read INK_DSP_VOCAB file ") + vf);
+            std::string line;
+            while (static_cast<int>(ids.size()) < K_lim && std::getline(f, line)) {
+                char *end = nullptr;
+                const long v = std::strtol(line.c_str(), &end, 10);
+                if (end != line.c_str() && v >= 0 && v < V) ids.insert(static_cast<int32_t>(v));
+            }
+        } else {
+            if (DSP_VOCAB_BITS < V) {
+                if (vf) throw std::runtime_error("dflash2: built-in token list is smaller than target vocab");
+                std::fprintf(stderr, "[dflash2] built-in token list smaller than vocab (%d < %d); using full vocab\n",
+                             DSP_VOCAB_BITS, V);
+                return;
+            }
+            for (int v = 0; v < V; ++v) {
+                if ((dsp_vocab_bits[v >> 5] >> (v & 31)) & 1u) ids.insert(v);
+            }
+        }
+        const size_t nl = ids.size();
+        for (const int32_t v : extra_ids) {
+            if (v >= 0 && v < V) ids.insert(v);
+        }
+        head_nx = ids.size() - nl;
+        for (int v = 199990; v < V; ++v) ids.insert(v);
+        if (ids.empty()) {
+            throw std::runtime_error("dflash2: vocab shortlist is empty");
+        }
+        std::vector<int32_t> hs(ids.begin(), ids.end());
+        Vs = static_cast<int>(hs.size());
+        Vh = ((Vs + 63) / 64) * 64;
+        hs.resize(static_cast<size_t>(Vh), hs.back());
+
+        hmap = d.alloc<int32_t>(Vh);
+        d.put(hmap, hs.data(), hs.size());
+        hmap_elems = verified_elems(hmap, static_cast<size_t>(Vh), "hmap");
+
+        const WView ov = e.m.output.view();
+        if (!ov.t || !ov.p || ov.t->n_dims != 2 || ov.t->ne[0] != E || ov.t->rows() != Vp) {
+            throw std::runtime_error("dflash2: target output.weight incompatible for shortlist");
+        }
+        const size_t want_rb = expected_row_stride(ov);
+        if (want_rb == 0 || ov.rb != want_rb) {
+            throw std::runtime_error("dflash2: target output.weight stride mismatch for shortlist");
+        }
+        size_t ov_bytes = 0;
+        if (!dflash2::detail::mul_ok(static_cast<size_t>(ov.t->rows()), ov.rb, ov_bytes)) {
+            throw std::runtime_error("dflash2: target output.weight byte size overflow");
+        }
+        (void)verified_bytes(ov.p, ov_bytes, "target.output");
+        size_t hsub_bytes = 0;
+        if (!dflash2::detail::mul_ok(static_cast<size_t>(Vh), ov.rb, hsub_bytes)) {
+            throw std::runtime_error("dflash2: shortlist output byte size overflow");
+        }
+        hsub = d.alloc_aligned<uint8_t>(16, hsub_bytes);
+        (void)verified_bytes(hsub, hsub_bytes, "hsub");
+        hsub_word_copy = (ov.rb % 4) == 0 && dflash2::detail::aligned_ok(ov.p, 4) &&
+                         dflash2::detail::aligned_ok(hsub, 4);
+        if (hsub_word_copy) {
+            const size_t rw = ov.rb / 4;
+            const size_t total = static_cast<size_t>(Vh) * rw;
+            const size_t nwg = (total + df2_detail::GatherRowsK<true>::WG - 1u) / df2_detail::GatherRowsK<true>::WG;
+            d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<true>::WG),
+                                      sycl::range<1>(df2_detail::GatherRowsK<true>::WG)),
+                    df2_detail::GatherRowsK<true>{ov.p, hsub, hmap, static_cast<size_t>(Vh), rw});
+            }).wait_and_throw();
+        } else {
+            const size_t total = static_cast<size_t>(Vh) * ov.rb;
+            const size_t nwg = (total + df2_detail::GatherRowsK<false>::WG - 1u) / df2_detail::GatherRowsK<false>::WG;
+            d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<false>::WG),
+                                      sycl::range<1>(df2_detail::GatherRowsK<false>::WG)),
+                    df2_detail::GatherRowsK<false>{ov.p, hsub, hmap, static_cast<size_t>(Vh), ov.rb});
+            }).wait_and_throw();
+        }
+        hsub_t = *ov.t;
+        hsub_t.name = "output.weight.df2_subset";
+        hsub_t.ne = {ov.t->ne[0], static_cast<int64_t>(Vh), 1, 1};
+        hsub_t.bytes = static_cast<uint64_t>(Vh) * static_cast<uint64_t>(ov.rb);
+        hv = WView{&hsub_t, hsub, ov.rb, ov.kind};
+
+        std::fprintf(stderr, "[dflash2] head over %d tokens (%d cols; list %s, %zu from prompt): %.0f MB output rows\n",
+                     Vs, Vh, (vf && std::strcmp(vf, "1") != 0) ? vf : "built-in", head_nx,
+                     static_cast<double>(Vh) * static_cast<double>(ov.rb) / 1e6);
+    }
+
+    // No per-step recurrent state: rejected KV positions are overwritten by the next inject().
+    void on_accept(int /*a*/) noexcept {}
+
+    void reset() {
+        const size_t nbytes = sizeof(sycl::half) * static_cast<size_t>(RING) * static_cast<size_t>(kd);
+        for (int l = 0; l < NL; ++l) {
+            d.q.memset(Kc[l], 0, nbytes);
+            d.q.memset(Vc[l], 0, nbytes);
+        }
+        d.q.wait_and_throw();
+        has_injected = false;
+        probs.clear();
+    }
+
+    void mm_reg(int l, int m, const sycl::half *xh, size_t x_elems, float *yout, size_t y_elems, const char *label) {
+        const int ks = x8_ks[l][m];
+        const dspreg::Plan plan = dspreg::Plan::make(
+            dspreg::make_plan_input(x8_N[l][m], x8_K[l][m], ks, X8[l][m], x8_bytes[l][m], xh, x_elems, yout, y_elems));
+        if (ks == 2) e.pr(label, dspreg::launch_ks<2>(d.q, plan));
+        else e.pr(label, dspreg::launch_ks<8>(d.q, plan));
+    }
+
+    void norm_both(const float *xin, const W &wn, float *of32, sycl::half *oh16) {
+        const float *w_ = f32(wn);
+        const int E_ = E;
+        const float ep = eps;
+        e.pr("df2_norm", d.q.submit([&](sycl::handler &hd) {
+            sycl::local_accessor<float, 1> slm(df2_detail::NormBothK::WG / SG, hd);
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(B) * df2_detail::NormBothK::WG),
+                                  sycl::range<1>(df2_detail::NormBothK::WG)),
+                df2_detail::NormBothK{xin, w_, of32, oh16, E_, ep, slm});
+        }));
+    }
+
+    void add_inplace(float *a, const float *b, size_t n) {
+        const size_t nwg = (n + df2_detail::AddInplaceK::WG - 1u) / df2_detail::AddInplaceK::WG;
+        e.pr("df2_add", d.q.submit([&](sycl::handler &hd) {
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::AddInplaceK::WG),
+                                  sycl::range<1>(df2_detail::AddInplaceK::WG)),
+                df2_detail::AddInplaceK{a, b, n});
+        }));
+    }
+
+    void silu_mul_h16(const float *gt_, const float *up_, sycl::half *gh_, size_t n) {
+        const size_t nwg = (n + df2_detail::SiluMulH16K::WG - 1u) / df2_detail::SiluMulH16K::WG;
+        e.pr("df2_silu", d.q.submit([&](sycl::handler &hd) {
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::SiluMulH16K::WG),
+                                  sycl::range<1>(df2_detail::SiluMulH16K::WG)),
+                df2_detail::SiluMulH16K{gt_, up_, gh_, n});
+        }));
+    }
+
+    void run_conv(const float *hidden, size_t hidden_elems, const W &base_w, int side,
+                  float *out, size_t out_elems, sycl::half *out_h16_sycl, size_t out_h16_elems, const char *label) {
+        dflash2::ConvPlanInput ci{};
+        ci.block_size = B;
+        ci.hidden_size = E;
+        ci.kernel_size = CONV_K;
+        ci.group_size = CONV_G;
+        ci.side = side;
+        ci.hidden = hidden;
+        ci.hidden_elems = hidden_elems;
+        ci.dynamic = conv_dyn;
+        ci.dynamic_elems = conv_dyn_elems;
+        ci.base = f32(base_w);
+        ci.base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+        ci.out = out;
+        ci.out_elems = out_elems;
+        ci.out_h16 = out_h16_sycl ? reinterpret_cast<uint16_t *>(out_h16_sycl) : nullptr;
+        ci.out_h16_elems = out_h16_sycl ? out_h16_elems : 0;
+        const dflash2::ConvPlan plan = dflash2::ConvPlan::make(ci);
+        e.pr(label, dflash2::launch_conv(d.q, plan));
+    }
+
+    void attend_split2(int l, int P0) {
+        // Standard SWA cutoff: earliest cached key admitted for slot 0 (query_pos = P0) is max(0, P0 - WIN + 1).
+        // Per-slot cutoffs for slots 1..7 (kp <= P0 + slot - WIN) are masked inside AttnSpanK.
+        const int lo = std::max(0, P0 - WIN + 1);
+        const int nctx = P0 - lo;
+        const int nk = nctx + B;
+        const int span = CH * std::max(1, (nk + CH * NCH - 1) / (CH * NCH));
+        const int nch = (nk + span - 1) / span;
+        if (nch < 1 || nch > NCH) {
+            throw std::runtime_error("dflash2: attention span count out of range");
+        }
+        auto go = [&](auto fn) {
+            return fn(d.q, q, k, v, Kc[l], Vc[l], P0, WIN, lo, nctx, kmask[l], kd, span, nch, pO, pM, pL);
+        };
+        e.pr("df2_attn",
+             attn_var == 3 ? go(dflash2_attn_span<3, HQ, HKV, HD, B>)
+             : attn_var == 2 ? go(dflash2_attn_span<2, HQ, HKV, HD, B>)
+             : attn_var == 1 ? go(dflash2_attn_span<1, HQ, HKV, HD, B>)
+                             : go(dflash2_attn_span<0, HQ, HKV, HD, B>));
+        e.pr("df2_attn_comb", d.q.submit([&](sycl::handler &hd) {
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
+                df2_detail::AttnCombK<HQ, HKV, HD, B>{pO, pM, pL, ah, nch});
+        }));
+    }
+
+    // Called automatically after every Engine::step via e.on_drafter_step(pos0, ntok).
+    void inject(int pos0, int n) {
+        if (n == 0) return;
+        if (pos0 < 0 || n < 0 || n > T || pos0 > cap - n || pos0 > INT_MAX - n || !e.feat) {
+            throw std::runtime_error("dflash2: invalid inject(pos0, n) arguments");
+        }
+        // If a single step exceeds the 4096-slot ring, only the last RING tokens survive in the ring.
+        const int c_start = (n > RING) ? (n - RING) : 0;
+        for (int c0 = c_start; c0 < n;) {
+            const int nc = std::min(inj, n - c0);
+            const size_t total = static_cast<size_t>(nc) * static_cast<size_t>(4) * static_cast<size_t>(E);
+            const size_t nwg = (total + df2_detail::ConcatFeatK::WG - 1u) / df2_detail::ConcatFeatK::WG;
+            e.pr("df2_fcat", d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::ConcatFeatK::WG),
+                                      sycl::range<1>(df2_detail::ConcatFeatK::WG)),
+                    df2_detail::ConcatFeatK{e.feat, fcat, T, E, c0, nc});
+            }));
+            e.mm(fc, fcat, inp_g, nc);
+            e.pr("df2_enc_norm", ops::rms_norm(d.q, inp_g, inp_g, f32(enc_onorm), E, nc, eps));
+            for (int l = 0; l < NL; ++l) {
+                e.mm(L[l].wk, inp_g, kc, nc);
+                e.mm(L[l].wv, inp_g, vc, nc);
+                const float *kn = f32(L[l].k_norm);
+                e.pr("df2_ctx_kv", d.q.submit([&](sycl::handler &hd) {
+                    sycl::local_accessor<float, 1> slm(HD / SG + HD, hd);
+                    hd.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(nc) * HKV * HD), sycl::range<1>(HD)),
+                        df2_detail::CtxKvK<HKV, HD>{kc, vc, kn, Kc[l], Vc[l], pos0 + c0, kmask[l], kd, theta, eps, slm});
+                }));
+            }
+            c0 += nc;
+        }
+        has_injected = true;
+    }
+
+    // Draft up to n (1..7) speculative tokens for positions P0+1..P0+n given anchor token t0 at P0.
+    // Returns draft tokens and populates this->probs[0..draft.size()-1].
+    std::vector<int32_t> draft(int P0, const int32_t *t0, int n, int32_t t0h = -1) {
+        if (n < 1 || n > B - 1) throw std::runtime_error("dflash2: draft n must be in 1..7");
+        if (P0 < 0 || P0 > cap - B || P0 > INT_MAX - B)
+            throw std::runtime_error("dflash2: context full or invalid P0");
+        if (P0 > 0 && !has_injected) throw std::runtime_error("dflash2: no context injected");
+
+        // Resolve and validate ONE single anchor token ID used for BOTH embedding and selector scoring.
+        int32_t anchor_id = t0h;
+        if (anchor_id < 0) {
+            if (!t0) throw std::runtime_error("dflash2: both t0 and t0h are missing");
+            check_usm(t0, "t0");
+            if (!dflash2::detail::aligned_ok(t0, alignof(int32_t)) || d.owned_rem(t0) < sizeof(int32_t)) {
+                throw std::runtime_error("dflash2: t0 pointer misaligned or undersized");
+            }
+            d.q.memcpy(&anchor_id, t0, sizeof(int32_t)).wait_and_throw();
+        }
+        if (anchor_id < 0 || anchor_id >= V) {
+            throw std::runtime_error("dflash2: anchor token out of valid vocab range");
+        }
+
+        const HParams &h = e.m.hp;
+
+        // 1. Slot 0: RMSNorm(E_tgt[anchor_id], h.eps) * tok_norm; slots 1..7: cached mask_vec.
+        // Always stage the single validated anchor_id in anchor_dev when tok_embd is on device (never index raw t0).
+        if (e.m.tok_embd.p) {
+            d.q.memcpy(anchor_dev, &anchor_id, sizeof(int32_t)).wait_and_throw();
+            e.pr("df2_embd", ops::get_rows(d.q, *e.m.tok_embd.t, e.m.tok_embd.p, anchor_dev, x, 1));
+        } else {
+            e.embed(&anchor_id, 1, x);
+        }
+        e.pr("df2_embd", ops::rms_norm(d.q, x, x, e.f32(e.m.tok_norm), E, 1, h.eps));
+        {
+            const size_t total = static_cast<size_t>(B - 1) * static_cast<size_t>(E);
+            const size_t nwg = (total + df2_detail::MaskFillK::WG - 1u) / df2_detail::MaskFillK::WG;
+            e.pr("df2_mask", d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::MaskFillK::WG),
+                                      sycl::range<1>(df2_detail::MaskFillK::WG)),
+                    df2_detail::MaskFillK{x, mask_vec, B, E});
+            }));
+        }
+
+        // 2. Single parallel B=8 pass through all 5 SWA-2048 layers with pre/post grouped dynamic depthwise conv.
+        for (int l = 0; l < NL; ++l) {
+            const DL &a = L[l];
+
+            // Pre-attention norm -> dynamic conv proj -> conv(side=0, fused FP16) -> Q/K/V.
+            norm_both(x, a.attn_norm, hh, xh16);
+            mm_reg(l, 0, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_attn_cproj");
+            run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
+
+            mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
+            mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
+            mm_reg(l, 3, xh16, xh16_elems, v, v_elems, "df2_v");
+
+            // Per-head Q/K RMSNorm + NeoX RoPE at P0 + slot.
+            {
+                const float *qn = f32(a.q_norm);
+                const float *kn = f32(a.k_norm);
+                e.pr("df2_qk", d.q.submit([&](sycl::handler &hd) {
+                    sycl::local_accessor<float, 1> slm(HD / SG + HD, hd);
+                    hd.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(B) * (HQ + HKV) * HD), sycl::range<1>(HD)),
+                        df2_detail::QkNormRopeK<HQ, HKV, HD>{q, k, qn, kn, P0, theta, eps, slm});
+                }));
+            }
+
+            // Non-causal SWA-2048 attention -> wo -> conv(side=1) + residual.
+            attend_split2(l, P0);
+            mm_reg(l, 4, ah, ah_elems, ao, ao_elems, "df2_o");
+            run_conv(ao, ao_elems, a.attn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_attn_conv1");
+            add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+
+            // Pre-FFN norm -> dynamic conv proj -> conv(side=0, fused FP16) -> SwiGLU -> conv(side=1) + residual.
+            norm_both(x, a.ffn_norm, hh, xh16);
+            mm_reg(l, 5, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_ffn_cproj");
+            run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
+
+            mm_reg(l, 6, xh16, xh16_elems, gt, gt_elems, "df2_gate");
+            mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
+            silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
+            mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
+            run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
+            add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+        }
+
+        // 3. Final RMSNorm -> both contiguous y ([B][E], for selector_gate) and lane-order yl (for batched LM head).
+        e.pr("df2_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, yl));
+
+        // 4. Batched unary LM head over draft slots 1..n ONLY (UN-SOFTCAPPED: SoftcapMode::AfterCorrection!).
+        const int lx = static_cast<int>(xlane_floats(E));
+        if (multi_ok(hv)) {
+            if (n == 1) {
+                e.pr("df2_lm_head", gemv_v(d.q, hv, yl + static_cast<size_t>(lx), lx, base, Vh, 1, Tune{1, 1}, true));
+            } else {
+                MultiJobs mj;
+                multi_add(mj, hv, yl + static_cast<size_t>(lx), base, 1, lx, Vh);
+                e.pr("df2_lm_head", gemv_multi_m(d.q, mj, n, true, 1));
+            }
+        } else {
+            const W hw{hv.t, hv.p, hv.rb, hv.kind};
+            e.mm(hw, y + static_cast<size_t>(E), base, n);
+        }
+
+        // 5. Selector pipeline: topk16 -> selector_gate -> selector_score (AfterCorrection, cap=30.0).
+        {
+            dflash2::TopKPlanInput ti{};
+            ti.n_rows = n;
+            ti.Vs = Vs;
+            ti.ld = Vh;
+            ti.logits = base;
+            ti.logits_elems = base_elems;
+            ti.hmap = hmap;
+            ti.hmap_elems = hmap ? hmap_elems : 0;
+            ti.cand_ids = cand_ids;
+            ti.cand_ids_elems = cand_ids_elems;
+            ti.unary = unary;
+            ti.unary_elems = unary_elems;
+            ti.scratch_val = topk_sv;
+            ti.scratch_val_elems = topk_sv_elems;
+            ti.scratch_id = topk_si;
+            ti.scratch_id_elems = topk_si_elems;
+            const dflash2::TopKPlan topk_plan = dflash2::TopKPlan::make(ti, /*require_scratch=*/true);
+            e.pr("df2_topk16", dflash2::launch_topk16(d.q, topk_plan));
+        }
+        {
+            dflash2::GatePlanInput gi{};
+            gi.n_draft = n;
+            gi.hidden_size = E;
+            gi.rank = R;
+            gi.weight_is_q8 = sel_hidden_q8;
+            gi.W = sel_hidden_p;
+            gi.w_bytes = sel_hidden_bytes;
+            gi.y = y + static_cast<size_t>(E);
+            gi.y_elems = y_elems - static_cast<size_t>(E);
+            gi.gate = sel_gate;
+            gi.gate_elems = sel_gate_elems;
+            const dflash2::GatePlan gate_plan = dflash2::GatePlan::make(gi);
+            e.pr("df2_sel_gate", dflash2::launch_selector_gate(d.q, gate_plan));
+        }
+        {
+            dflash2::ScorePlanInput si{};
+            si.n_draft = n;
+            si.rank = R;
+            si.vocab_cb = sel_vocab;
+            si.anchor_id = anchor_id;
+            si.codebook_is_q8 = sel_cb_q8;
+            si.softcap = softcap_val;
+            si.softcap_mode = softcap_mode;
+            si.gate = sel_gate;
+            si.gate_elems = sel_gate_elems;
+            si.cand_ids = cand_ids;
+            si.cand_ids_elems = cand_ids_elems;
+            si.unary = unary;
+            si.unary_elems = unary_elems;
+            si.prev_cb = sel_prev_p;
+            si.prev_cb_bytes = sel_prev_bytes;
+            si.next_cb = sel_next_p;
+            si.next_cb_bytes = sel_next_bytes;
+            si.scores = sel_scores;
+            si.scores_elems = sel_scores_elems;
+            const dflash2::ScorePlan score_plan = dflash2::ScorePlan::make(si);
+            e.pr("df2_sel_score", dflash2::launch_selector_score(d.q, score_plan));
+        }
+
+        // 6. Exception-safe tiny D2H copy (<= 448 B cand_ids + <= 7,168 B scores = 7.6 KB total) + CPU lattice walk.
+        int32_t h_cand[dflash2::MAX_DRAFT * TOP_K];
+        float h_scores[dflash2::MAX_DRAFT * TOP_K * TOP_K];
+        const size_t cand_n = static_cast<size_t>(n) * TOP_K;
+        const size_t score_n = static_cast<size_t>(n) * TOP_K * TOP_K;
+        {
+            sycl::event ev_cand = d.q.memcpy(h_cand, cand_ids, sizeof(int32_t) * cand_n);
+            struct EventFenceGuard {
+                sycl::event *ev = nullptr;
+                ~EventFenceGuard() {
+                    if (ev) {
+                        try { ev->wait(); } catch (...) {}
+                    }
+                }
+            } cand_guard{&ev_cand};
+            sycl::event ev_scores = d.q.memcpy(h_scores, sel_scores, sizeof(float) * score_n);
+            ev_scores.wait_and_throw();
+            ev_cand.wait_and_throw();
+            cand_guard.ev = nullptr;
+        }
+
+        const dflash2::WalkParams wp{n, /*n_min=*/0, p_min, /*temp=*/1.0f, /*vocab_limit=*/V};
+        const dflash2::WalkResult wr = dflash2::walk_lattice(h_cand, cand_n, h_scores, score_n, wp);
+        probs.assign(wr.probs, wr.probs + wr.n_out);
+        return std::vector<int32_t>(wr.draft, wr.draft + wr.n_out);
+    }
+};
+#endif // !INK_WIDE_MULTI
+
+// Auto-dispatches DFlash2 vs DSpark from the GGUF header (matches llama.cpp dflash.cpp:40-45).
+// Under INK_WIDE_MULTI, DFlash2 kernels are compiled out completely (zero extra kernels in ink_run_multi).
+struct AnyDrafter {
+    std::unique_ptr<Drafter> dspark;
+#ifndef INK_WIDE_MULTI
+    std::unique_ptr<DFlash2Drafter> dflash2;
+#endif
+
+    AnyDrafter(Engine &e, const std::string &path, const std::vector<int32_t> *extra = nullptr) {
+        if (is_dflash2_file(path)) {
+#ifndef INK_WIDE_MULTI
+            dflash2 = std::make_unique<DFlash2Drafter>(e, path, extra);
+#else
+            throw std::runtime_error("dflash2: DFlash2 drafter is not compiled in INK_WIDE_MULTI builds; use ink_run");
+#endif
+        } else {
+            dspark = std::make_unique<Drafter>(e, path, extra);
+        }
+    }
+
+    const char *kind_name() const noexcept {
+#ifndef INK_WIDE_MULTI
+        return dflash2 ? "DFlash2" : "DSpark";
+#else
+        return "DSpark";
+#endif
+    }
+    bool is_dflash2() const noexcept {
+#ifndef INK_WIDE_MULTI
+        return dflash2 != nullptr;
+#else
+        return false;
+#endif
+    }
+    uint64_t cache_tag() const noexcept { return is_dflash2() ? 2u : 1u; }
+
+    std::vector<int32_t> draft(int P0, const int32_t *t0, int n, int32_t t0h = -1) {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->draft(P0, t0, n, t0h);
+#endif
+        return dspark->draft(P0, t0, n, t0h);
+    }
+    void on_accept(int a) noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) { dflash2->on_accept(a); return; }
+#endif
+        dspark->r_last = a;
+    }
+    void reset() {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) { dflash2->reset(); return; }
+#endif
+        dspark->r_last = -1;
+    }
+
+    // Shared speculation metadata accessed by ink_run.cpp
+    KeepTable default_keep() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return DFlash2Drafter::QK;
+#endif
+        return Drafter::QK;
+    }
+    KeepTable &keep_ref() noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->keep;
+#endif
+        return dspark->keep;
+    }
+    const std::vector<float> &probs() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->probs;
+#endif
+        return dspark->probs;
+    }
+    float &stop_thr_ref() noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->stop_thr;
+#endif
+        return dspark->stop_thr;
+    }
+    float &stop_hi_ref() noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->stop_hi;
+#endif
+        return dspark->stop_hi;
+    }
+
+    // Cache / snapshot accessors (DSpark: NL=3 + rrows; DFlash2: NL=5, no rrows)
+    int nl() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return DFlash2Drafter::NL;
+#endif
+        return Drafter::NL;
+    }
+    int kd() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->kd;
+#endif
+        return dspark->kd;
+    }
+    int E() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->E;
+#endif
+        return dspark->E;
+    }
+    int kmask(int l) const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->kmask[l];
+#endif
+        return dspark->kmask[l];
+    }
+    int64_t min_cache_cnt(int l, int64_t n) const noexcept {
+        if (n <= 0) return 0;
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return std::min<int64_t>(n, DFlash2Drafter::WIN);
+#endif
+        if (!dspark->full_l[l]) return std::min<int64_t>(n, Drafter::WIN);
+        if (dspark->win_full > 0) {
+            const int64_t lo = std::max<int64_t>(0, n - dspark->win_full) / 128 * 128;
+            return n - lo;
+        }
+        return n;
+    }
+    sycl::half *Kc(int l) const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->Kc[l];
+#endif
+        return dspark->Kc[l];
+    }
+    sycl::half *Vc(int l) const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->Vc[l];
+#endif
+        return dspark->Vc[l];
+    }
+    bool has_rrows() const noexcept { return dspark != nullptr; }
+    bool ready_to_save() const noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) return dflash2->has_injected;
+#endif
+        return dspark->r_last >= 0;
+    }
+    const float *rrows_live() const noexcept {
+        return (dspark && dspark->r_last >= 0)
+                   ? (dspark->rrows + static_cast<size_t>(dspark->r_last) * static_cast<size_t>(dspark->E))
+                   : nullptr;
+    }
+    float *rrows_base() const noexcept { return dspark ? dspark->rrows : nullptr; }
+    void mark_restored(bool has_ctx = true) noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) {
+            dflash2->has_injected = has_ctx;
+            dflash2->probs.clear();
+            return;
+        }
+#endif
+        dspark->r_last = has_ctx ? 0 : -1;
+    }
+};
+
+} // namespace ink

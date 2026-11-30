@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include "dspark.hpp"
+#include "dflash2.hpp"
 #include "engine.hpp"
 
 namespace ink {
@@ -25,7 +25,7 @@ struct Snapshot {
     bool ok = false;
 
     // allocates the copy when it fits with INK_SNAP_ROOM_MB (default 256) to spare on every card; INK_SNAP=0: never
-    void init(Engine &e, Drafter *dr) {
+    void init(Engine &e, AnyDrafter *dr) {
         if (const char *s = std::getenv("INK_SNAP"); s && !std::atoi(s)) return;
         const size_t spare = (size_t)(std::getenv("INK_SNAP_ROOM_MB") ? std::atol(std::getenv("INK_SNAP_ROOM_MB")) : 256) << 20;
         struct Plan { Engine *x; std::vector<std::pair<sycl::half *, size_t>> live; size_t conv_floats, bytes; };
@@ -41,13 +41,13 @@ struct Snapshot {
                 p.live.push_back({x->Vc[a], n});
             }
             if (x == &e && dr)
-                for (int l = 0; l < Drafter::NL; ++l) {
-                    if (dr->kmask[l] == 0x7fffffff) continue;
-                    const size_t n = (size_t)(dr->kmask[l] + 1) * dr->kd;
-                    p.live.push_back({dr->Kc[l], n});
-                    p.live.push_back({dr->Vc[l], n});
+                for (int l = 0; l < dr->nl(); ++l) {
+                    if (dr->kmask(l) == 0x7fffffff) continue;
+                    const size_t n = (size_t)(dr->kmask(l) + 1) * (size_t)dr->kd();
+                    p.live.push_back({dr->Kc(l), n});
+                    p.live.push_back({dr->Vc(l), n});
                 }
-            p.bytes = p.conv_floats * sizeof(float) + (x == &e && dr ? (size_t)dr->E * sizeof(float) : 0);
+            p.bytes = p.conv_floats * sizeof(float) + (x == &e && dr && dr->has_rrows() ? (size_t)dr->E() * sizeof(float) : 0);
             for (auto &l : p.live) p.bytes += l.second * sizeof(sycl::half);
             // (engines sharing a card: the copies of all of them on it)
             size_t on_card = 0;
@@ -66,7 +66,7 @@ struct Snapshot {
             g.conv = p.x->d.alloc<float>(p.conv_floats);
             es.push_back(std::move(g));
         }
-        E = dr ? dr->E : 0;
+        E = (dr && dr->has_rrows()) ? dr->E() : 0;
         if (E) row = e.d.alloc<float>(E);
         ok = true;
         size_t nb = 0;
@@ -75,16 +75,16 @@ struct Snapshot {
     }
 
     // the state now (position e.n_past; ids starts with the tokens read)
-    void take(Engine &e, Drafter *dr, const std::vector<int32_t> &ids) {
+    void take(Engine &e, AnyDrafter *dr, const std::vector<int32_t> &ids) {
         pos = -1;
-        if (!ok || e.n_past <= 0 || (size_t)e.n_past > ids.size() || (dr && dr->r_last < 0)) return;
+        if (!ok || e.n_past <= 0 || (size_t)e.n_past > ids.size() || (dr && !dr->ready_to_save())) return;
         for (auto &g : es) {
             sycl::queue &q = g.x->d.q;
             for (auto &p : g.parts) q.memcpy(p.copy, p.live, p.n * sizeof(sycl::half));
             q.memcpy(g.conv, g.x->conv, g.conv_floats * sizeof(float));
             g.cpar = g.x->cpar;
         }
-        if (dr) e.d.q.memcpy(row, dr->rrows + (size_t)dr->r_last * E, (size_t)E * sizeof(float));
+        if (dr && dr->has_rrows()) e.d.q.memcpy(row, dr->rrows_live(), (size_t)E * sizeof(float));
         pos = e.n_past;
         tok.assign(ids.begin(), ids.begin() + pos);
     }
@@ -94,7 +94,7 @@ struct Snapshot {
         return pos > 0 && ids.size() > (size_t)pos && std::equal(tok.begin(), tok.end(), ids.begin());
     }
 
-    void restore(Engine &e, Drafter *dr) {
+    void restore(Engine &e, AnyDrafter *dr) {
         for (auto &g : es) {
             sycl::queue &q = g.x->d.q;
             for (auto &p : g.parts) q.memcpy(p.live, p.copy, p.n * sizeof(sycl::half));
@@ -103,8 +103,8 @@ struct Snapshot {
             g.x->n_past = (int)pos;
         }
         if (dr) {
-            e.d.q.memcpy(dr->rrows, row, (size_t)E * sizeof(float));
-            dr->r_last = 0;
+            if (dr->has_rrows()) e.d.q.memcpy(dr->rrows_base(), row, (size_t)E * sizeof(float));
+            dr->mark_restored(pos > 0);
         }
     }
 };
