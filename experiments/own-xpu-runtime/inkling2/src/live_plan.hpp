@@ -178,6 +178,9 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_DSP_FFN_REG", true);
     (void)live_env_flag("INK_FFN_TAIL_PAR", true);
     (void)live_env_flag("INK_ATTN_WIN_NORM", true);
+#ifndef INK_WIDE_MULTI
+    (void)live_env_flag("INK_NVSP", true);
+#endif
 }
 // Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step
 // has at most 512 keys (overflow-safe host proof matching attn_win_short.hpp's WG=512 contract).

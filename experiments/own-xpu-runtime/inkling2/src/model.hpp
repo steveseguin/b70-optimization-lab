@@ -69,6 +69,7 @@ struct HParams {
 // one physical layer's tensors (pointers into the card arenas plus the tensor descriptions)
 struct W {
     const Tensor *t = nullptr; const uint8_t *p = nullptr; size_t rb = 0; int kind = 0;
+    size_t w_bytes = 0; // verified device-owned byte capacity (populated at load/repack/cert time)
     explicit operator bool() const { return t; }
     WView view() const { return WView{t, p, rb, kind}; }
 };

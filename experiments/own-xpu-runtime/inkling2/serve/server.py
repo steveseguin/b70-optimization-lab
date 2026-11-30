@@ -1535,14 +1535,15 @@ async def admin_library(request):
 
 async def tokenize(request):
     body = await request.json()
-    ids = await asyncio.get_running_loop().run_in_executor(None, TOK.encode, str(body.get("content", "")).encode())
-    return web.json_response({"tokens": ids})
+    text = body.get("prompt") if body.get("prompt") is not None else body.get("content", "")
+    ids = await asyncio.get_running_loop().run_in_executor(None, TOK.encode, str(text).encode())
+    return web.json_response({"tokens": ids, "count": len(ids)})
 
 
 async def models(request):
     return web.json_response({"object": "list", "data": [
-        {"id": MODEL, "object": "model", "owned_by": "local", "context_length": MAX_CTX},
-        {"id": MODEL + "-chat", "object": "model", "owned_by": "local", "context_length": MAX_CTX}]})
+        {"id": MODEL, "object": "model", "owned_by": "local", "context_length": MAX_CTX, "max_model_len": MAX_CTX},
+        {"id": MODEL + "-chat", "object": "model", "owned_by": "local", "context_length": MAX_CTX, "max_model_len": MAX_CTX}]})
 
 
 async def health(request):

@@ -8,14 +8,14 @@ Single-page operational summary for `experiments/own-xpu-runtime/inkling2/` (so 
 
 ---
 
-## Current Best Verified Numbers (as of 2026-11-30, Win #34 single-card R18 mega-bundle + `XDenseQ6C` + Win #33 `ink_run_multi` wide upgrade)
+## Current Best Verified Numbers (as of 2026-11-30, Win #35 single-card `INK_NVSP=1` + flat `W::w_bytes` + Win #33 `ink_run_multi` wide upgrade)
 
 ### Single-Card Performance (1× B70)
 
 | Context | Prompt (tok/s) | Plain Decode (tok/s) | DSpark Decode (tok/s) | Notes / Evidence |
 |---|---:|---:|---:|---|
-| Short (`haiku`/`code`) | — | **102.30–102.50** (cold `code 256t` c0 `102.30`; `code 319t` **102.50**; steady-state **102.9+**) | **166.38–168.89** (cold `256t`; **180.28** `code 319t` full EOS!) | Win #34 (`INK_Q6C=1` + `XDenseQ6C` **`−33.33 MB` VRAM** + `INK_S3P_SCALE4=1` + `INK_DSP_FFN_REG=1` + `INK_FFN_TAIL_PAR=1` + `INK_ATTN_WIN_NORM=1`, `0` new spills `16→16`, `−242 µs/step` live GPU busy, **`175.2 tok/s` 4-seq record (+2.5%!)**; 6c cold `code 256t` DSpark `166.38` mean / c0 `168.89`, `code 319t` full EOS **`180.28 tok/s`**) |
-| 3K (`3,127` tok) | **1,903–2,003** (`long_dspark` `+0.08%`, `XDenseQ6C` eliminates Q6C prompt dip!) | **95.32–95.82** (`long 512t` c0 **95.82**; 6c cold `long 256t` `95.32`, `6/6` vs OFF) | **151.92–154.77** (cold `256t`; **162.52 tok/s** `long 768t`, **`+1.26 tok/s` / `−257 µs/step` steady-state!**) | Win #34 (6c cold `long 256t` DSpark `151.92` mean / c0 `154.77`, `5/6` vs Win #32 / `6/6` vs OFF; `long 768t` c0 **`162.52 vs 161.26 tok/s` (+1.26 tok/s!)**, `−257 µs/step` pure steady-state speedup) |
+| Short (`haiku`/`code`) | — | **103.37–103.91** (6c cold `256t` **103.37** `6/6` +1.21%, c0 **103.73**; `code 319t` **103.91**!) | **169.96–172.45** (6c cold `256t` **169.96** `6/6` +2.24%, c0 **172.45**; **184.03** `code 319t` full EOS!) | Win #35 (`INK_NVSP=1` `40/40` NVFP4 `SEP_PACK` 58.3% scale bytes + pre-unpacked `RAW8` prompt sidecar + zero-alloc `CertView` + flat `W::w_bytes` + live `O(log N)` `Device::owned_rem`; `0` new spills `16→16`, `515K` auto-skip `0 B` extra VRAM, **`176.1 tok/s` 4-seq record!**) |
+| 3K (`3,127` tok) | **1,913–2,015** (`+0.48%` 6c plain, `+0.47%` 6c DSpark; solo c0 **2,015.2**!) | **96.50–97.12** (6c cold `256t` **96.50** `6/6` +1.22%, c0 **96.85**; `long 512t` **97.12**!) | **154.94–157.09** (6c cold `256t` **154.94** `6/6` +1.99%, c0 **157.09**; **165.30 tok/s** `long 768t`!) | Win #35 (`24/24` 6-card Latin-square wins vs Win #34 & `INK_NVSP=0`; `long 768t` c0 **`165.30 vs 162.53 tok/s` (+2.77 tok/s / +1.71%!)**, `0` GPU faults) |
 | 31K (`31,270` tok) | **1,651–1,743** (**+0.23%** Win #25 5/6 cards, `−45.7 ms`!) | ~70.5+ | **119.7–124.0+** | Win #25 (`427dbd9491`: 6c mean **1,650.88**, c0 **1,742.6**; App 47 8-row `attn_flash_dec` `3,356→482 µs / −85.6%` & `6.5×` less energy on 32K Tier-1) |
 | 100K | **1,110–1,207+** plain / **1,089–1,185+** DSpark | ~52.8–54.8+ | **55.0–57.3** (`+F32_HI16`) | `427dbd9491` (App 47 128K Tier-1 `12,119→1,605 µs / −86.8%`, `4.1×` less energy) + `137fc13c1c` + `a131fcb7ab` + `edfd7f95bc` |
 | 200K | **777–834+** plain / **769–825+** DSpark (**+5.77%**) | ~40.9–41.1+ | **81.2–84.2+** (`c200k` 256t) / **98.4–99.6** | `427dbd9491` + `137fc13c1c` + `a131fcb7ab` (+6.75% plain) + `edfd7f95bc` (+5.77% DSpark skip) + `9485a273ed` |

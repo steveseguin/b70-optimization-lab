@@ -134,6 +134,7 @@ struct Device {
     std::string pci;
     std::vector<void *> owned;
     std::vector<size_t> owned_bytes; // the size of each owned allocation
+    std::map<uintptr_t, size_t> owned_spans; // live (base -> byte_size) index for O(log N) owned_rem()
     size_t allocated = 0;            // bytes in use (alloc minus release)
 
     explicit Device(int idx) : index(idx) {
@@ -197,10 +198,20 @@ struct Device {
         unsigned long long uj = 0;
         return (f >> uj) ? (double)uj * 1e-6 : -1.0;
     }
+    // Distinguishes a real measured 0 free bytes (returns true, out = 0) from unavailable/unsupported query (returns false).
+    bool free_mem_opt(size_t &out) const {
+        try {
+            if (!dev.has(sycl::aspect::ext_intel_free_memory)) return false;
+            out = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
     // free card memory; needs ZES_ENABLE_SYSMAN=1, else returns 0
     size_t free_mem() const {
-        if (!dev.has(sycl::aspect::ext_intel_free_memory)) return 0;
-        return dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        size_t out = 0;
+        return free_mem_opt(out) ? out : 0;
     }
 
     // xe does not fail an allocation past the card's memory: it moves memory out to host RAM. alloc() refuses to go
@@ -233,6 +244,12 @@ struct Device {
         static const long log_mib = std::getenv("INK_MEM_LOG") ? std::atol(std::getenv("INK_MEM_LOG")) : -1; // allocations >= this many MiB
         if (log_mib >= 0 && (long)(bytes >> 20) >= log_mib)
             std::fprintf(stderr, "[mem] %8.1f MiB  (in use %8.1f MiB)\n", bytes / 1048576.0, (allocated + bytes) / 1048576.0);
+        try {
+            if (bytes > 0) owned_spans[reinterpret_cast<uintptr_t>(p)] = bytes;
+        } catch (...) {
+            sycl::free(p, ctx);
+            throw;
+        }
         owned.push_back(p);
         owned_bytes.push_back(bytes);
         allocated += bytes;
@@ -254,16 +271,34 @@ struct Device {
         static const long log_mib = std::getenv("INK_MEM_LOG") ? std::atol(std::getenv("INK_MEM_LOG")) : -1;
         if (log_mib >= 0 && (long)(bytes >> 20) >= log_mib)
             std::fprintf(stderr, "[mem] %8.1f MiB  (in use %8.1f MiB)\n", bytes / 1048576.0, (allocated + bytes) / 1048576.0);
+        try {
+            if (bytes > 0) owned_spans[reinterpret_cast<uintptr_t>(p)] = bytes;
+        } catch (...) {
+            sycl::free(p, ctx);
+            throw;
+        }
         owned.push_back(p);
         owned_bytes.push_back(bytes);
         allocated += bytes;
         return (T *)p;
+    }
+    // O(log N) live remaining extent from p inside any active owned allocation (always consistent across alloc/release/snapshots)
+    size_t owned_rem(const void *p) const {
+        if (!p || owned_spans.empty()) return 0;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        auto it = owned_spans.upper_bound(addr);
+        if (it == owned_spans.begin()) return 0;
+        --it;
+        const uintptr_t lo = it->first;
+        const size_t nb = it->second;
+        return (addr >= lo && addr - lo < nb) ? (nb - (addr - lo)) : 0;
     }
     // free one allocation made by alloc()
     void release(void *p) {
         auto it = std::find(owned.begin(), owned.end(), p);
         if (it == owned.end()) throw std::runtime_error("device: release of a pointer it does not own");
         sycl::free(p, ctx);
+        owned_spans.erase(reinterpret_cast<uintptr_t>(p));
         allocated -= owned_bytes[it - owned.begin()];
         owned_bytes.erase(owned_bytes.begin() + (it - owned.begin()));
         owned.erase(it);

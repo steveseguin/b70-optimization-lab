@@ -107,7 +107,11 @@ int main() {
     for (const char *flag : {"INK_NVFP4_PPAIR", "INK_ATTN_SHORT", "INK_S3P", "INK_ROUTE_OPT", "INK_XQ_DIRECT",
                              "INK_PROD2_PPAIR", "INK_ROUTE_GRP_OPT", "INK_MIX_LIVE", "INK_CTL64_PACK", "INK_CTL_DOWN_FUSED",
                              "INK_CTL_DOWN_M", "INK_MOE_FOLD_OPT", "INK_ATTN_IN_PE", "INK_ROUTER_WIDE", "INK_XQ_DOWN_TAIL",
-                             "INK_Q6C", "INK_S3P_SCALE4", "INK_DSP_FFN_REG", "INK_FFN_TAIL_PAR", "INK_ATTN_WIN_NORM"}) {
+                             "INK_Q6C", "INK_S3P_SCALE4", "INK_DSP_FFN_REG", "INK_FFN_TAIL_PAR", "INK_ATTN_WIN_NORM"
+#ifndef INK_WIDE_MULTI
+                             , "INK_NVSP"
+#endif
+                             }) {
         for (const char *bad : {"", "2", "true", " 1"}) {
             setenv(flag, bad, 1);
             CHECK(throws([] { validate_r13_env_flags(); }));
@@ -118,6 +122,12 @@ int main() {
         validate_r13_env_flags();
         unsetenv(flag);
     }
+#ifdef INK_WIDE_MULTI
+    // Confirm complete INK_WIDE_MULTI isolation: INK_NVSP is not validated in wide builds
+    setenv("INK_NVSP", "bogus", 1);
+    validate_r13_env_flags();
+    unsetenv("INK_NVSP");
+#endif
     validate_r13_env_flags();
 
     if (fails) std::printf("%d checks failed\n", fails);

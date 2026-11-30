@@ -57,6 +57,8 @@
 #ifndef INK_WIDE_MULTI
 #include "xmx_q6e_compact.hpp"
 #include "xmx_q6c_dense.hpp"
+#include "xmx_nvfp4_scale_pack.hpp"
+#include "xmx_nvfp4_scale_pack_ext.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
@@ -287,26 +289,29 @@ struct Engine {
     bool attn_win_norm_on = live_env_flag("INK_ATTN_WIN_NORM", true);
     std::set<const uint8_t *> ctl64_packed;                              // slots already repacked in-place
     std::set<std::pair<const uint8_t *, const uint8_t *>> ctl64_pairs;   // validated disjoint (ga.p, fo.p) pairs eligible for PACK16
-    std::unordered_map<const uint8_t *, size_t> cdf_down_bytes;          // verified device byte extents for K_F32H loop_down tensors
     std::vector<rgo::BufCaps> rgo_caps;     // precomputed Device allocation capacities per physical layer for moe_route_group_opt
-    // Win #32 verified device-owned extents (computed once in constructor, 0 per-step scan overhead):
+    // Win #32/#34/#35 verified device-owned extents (flat per-layer / W::w_bytes / sorted d.owned spans; 0 hot-loop hash/linear scans):
     size_t xS_floats = 0, xHp_u16 = 0, grp_tiles_cap = 0, grp_slots_cap = 0, xdPe_u16 = 0;
     std::vector<uint64_t> mix_qall_host;
     std::vector<size_t> mix_qall_ext;
     std::vector<size_t> mfo_escale_floats;
-    std::unordered_map<const uint8_t *, size_t> xq_down_bytes;
     std::vector<size_t> xq_down_s_floats, xq_conv_w_floats;
     std::vector<size_t> aip_attn_q_floats, aip_attn_norm_floats, aip_q_norm_floats, aip_k_norm_floats, aip_v_norm_floats;
-    // Win #34 verified device-owned extents (computed once in constructor, 0 per-step scan overhead):
-    size_t xP_u16 = 0, eids_cap = 0, wts_cap = 0, cst_floats = 0, conv_slot_floats = 0, act_e_bytes = 0;
+    size_t xP_u16 = 0, xnp_u16 = 0, xnh_u16 = 0, xst_cap = 0, yk_floats = 0;
+    size_t eids_cap = 0, wts_cap = 0, cst_floats = 0, conv_slot_floats = 0, act_e_bytes = 0;
     size_t tab_floats = 0, q_floats = 0, sinks_floats = 0, gate_floats = 0, att_floats = 0;
 #ifndef INK_WIDE_MULTI
+    // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
+    // INK_NVSP: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8 prompt sidecar
+    bool nvsp_on = live_env_flag("INK_NVSP", true);
     size_t xdP_bytes = 0;
+    std::vector<nvsp::CertView> nvsp_view_gu, nvsp_view_dn;
+    std::vector<uint32_t *> nvsp_raw8_gu, nvsp_raw8_dn;
+    std::vector<size_t> nvsp_raw8_gu_u32, nvsp_raw8_dn_u32;
 #endif
     size_t xe_y_bytes[8] = {};
     std::vector<size_t> swa_k_halves, swa_v_halves;
-    std::unordered_map<const uint8_t *, size_t> nvfp4_w_bytes;
-    std::unordered_map<const uint8_t *, size_t> xe_w_bytes;
+    std::vector<size_t> gu_w_bytes, dn_w_bytes;
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
     int att_tile = 16;
@@ -529,13 +534,11 @@ struct Engine {
     int gu_sgw = std::getenv("INK_GU_SGW") ? std::atoi(std::getenv("INK_GU_SGW")) : 1; // gate|up pair kernel, one token (1 < 2 by ~0.5 us)
     uint32_t *warm_sink = nullptr;
     void warm_add(fz::WarmSet &s, const W &w) {
-        if (!w) return;
+        if (!w || !w.p || !w.t) return;
         size_t nb = w.rb * (size_t)w.t->rows();
-        if (is_xe(w.kind)) {
-            const auto it = xe_w_bytes.find(w.p);
-            if (it != xe_w_bytes.end()) nb = std::min(nb, it->second);
-        }
-        if (nb) s.add(w.p, nb);
+        if (is_xe(w.kind)) nb = std::min(nb, w.w_bytes);
+        if (!nb) return;
+        s.add(w.p, nb);
     }
     fz::WarmSet attn_in_set(int il) {
         const HParams &h = m.hp;
@@ -873,7 +876,7 @@ struct Engine {
         p_alloc_floats = p_plan.p_alloc_floats;
         P = d.alloc_aligned<float>(256, p_alloc_floats);
 #else
-        P = d.alloc<float>(std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg, xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0}));
+        P = d.alloc_aligned<float>(256, std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg, xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0}));
         if (xq) { xqX = P + (xnp + xnh) / 2; xqXG = xqX + xqx; }
 #endif
         if (xdense) xdP = reinterpret_cast<uint16_t *>(P); // (xdPe and the Q8E / BFE work: last, see the end of the constructor)
@@ -944,6 +947,7 @@ struct Engine {
             xHp_u16 = (size_t)3 * xhpp;
             grp.sloc = d.alloc<int32_t>((size_t)T * h.n_used);
             xst.alloc(d, h.n_expert, tx * h.n_used, 4);
+            xst_cap = (size_t)xm::Super::bound(h.n_expert, tx * h.n_used, 4);
             std::vector<int32_t> iota(h.n_used), ones(h.n_used, 1), loc(h.n_used);
             for (int i = 0; i < h.n_used; ++i) { iota[i] = i; loc[i] = i << 4; }
             x1.slots = d.alloc<int32_t>(h.n_used); x1.tile_s0 = d.alloc<int32_t>(h.n_used); x1.tile_n = d.alloc<int32_t>(h.n_used);
@@ -1323,16 +1327,16 @@ struct Engine {
         // 2. Verify device-owned readable extent once per certified K_F32H loop_down weight for ctl_down_fused / ctl_down_fused_m.
         if ((ctl_down_fused_on || ctl_down_m_on) && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
             constexpr size_t NEED_DOWN_BYTES = (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H;
-            for (const Layer &l : m.L) {
+            for (Layer &l : m.L) {
                 for (int k = 0; k < 4; ++k) {
-                    const W &ld = l.loop_down[k];
+                    W &ld = l.loop_down[k];
                     if (!ld || !ld.p || !ld.t || ld.kind != K_F32H || ld.t->type != G_F32 ||
                         ld.rb != cdf::ROW_BYTES_F32H || (reinterpret_cast<uintptr_t>(ld.p) % 16) != 0)
                         continue;
                     if (!wt.has(ld.t->name) || wt[ld.t->name] != ld.p) continue;
                     const size_t rem = owned_rem(ld.p);
                     const size_t cap_bytes = std::min<size_t>(rem, (size_t)ld.t->bytes);
-                    if (cap_bytes >= NEED_DOWN_BYTES) cdf_down_bytes[ld.p] = cap_bytes;
+                    if (cap_bytes >= NEED_DOWN_BYTES) ld.w_bytes = cap_bytes;
                 }
             }
         }
@@ -1365,6 +1369,8 @@ struct Engine {
         aip_q_norm_floats.assign(m.L.size(), 0);
         aip_k_norm_floats.assign(m.L.size(), 0);
         aip_v_norm_floats.assign(m.L.size(), 0);
+        gu_w_bytes.assign(m.L.size(), 0);
+        dn_w_bytes.assign(m.L.size(), 0);
         for (size_t ip = 0; ip < m.L.size(); ++ip) {
             const Layer &l = m.L[ip];
             mfo_escale_floats[ip] = owned_f32(l.gate_up_s);
@@ -1377,11 +1383,26 @@ struct Engine {
             aip_v_norm_floats[ip] = owned_f32(l.v_inp_norm);
             if (ip < dn_dec.size() && dn_dec[ip].kind == K_XQ && dn_dec[ip].p) {
                 const size_t rem = owned_rem(dn_dec[ip].p);
-                if (rem > 0) xq_down_bytes[dn_dec[ip].p] = rem;
+                const size_t exact = dn_dec[ip].t ? dn_dec[ip].rb * (size_t)dn_dec[ip].t->rows() : rem;
+                dn_w_bytes[ip] = std::min<size_t>(exact, rem);
             }
         }
-        // 5. Win #34 verified device-owned extents (0 per-step scan overhead, 0 extra VRAM).
-        if (xP) xP_u16 = std::min<size_t>(xP_u16, owned_rem(reinterpret_cast<const uint8_t *>(xP)) / sizeof(uint16_t));
+        // 5. Win #34/#35 verified device-owned extents (flat per-layer / W::w_bytes / sorted fixed buffer spans; 0 per-step hash/linear scan).
+        if (xP) {
+            const size_t rem_u16 = owned_rem(reinterpret_cast<const uint8_t *>(xP)) / sizeof(uint16_t);
+            xP_u16 = std::min<size_t>({xP_u16, xnp, rem_u16});
+            xnp_u16 = std::min<size_t>(xnp, rem_u16);
+        }
+        if (xHp) xnh_u16 = std::min<size_t>(xnh, owned_rem(reinterpret_cast<const uint8_t *>(xHp)) / sizeof(uint16_t));
+        if (xst.t0 && xst.n) {
+            xst_cap = std::min<size_t>({xst_cap,
+                                        owned_rem(reinterpret_cast<const uint8_t *>(xst.t0)) / sizeof(int32_t),
+                                        owned_rem(reinterpret_cast<const uint8_t *>(xst.n)) / sizeof(int32_t)});
+        } else {
+            xst_cap = 0;
+        }
+        if (yk) yk_floats = std::min<size_t>((size_t)h.n_used * (size_t)T * (size_t)h.n_embd,
+                                             owned_rem(reinterpret_cast<const uint8_t *>(yk)) / sizeof(float));
 #ifndef INK_WIDE_MULTI
         if (xdP) xdP_bytes = owned_rem(reinterpret_cast<const uint8_t *>(xdP));
 #endif
@@ -1442,17 +1463,15 @@ struct Engine {
         for (size_t ip = 0; ip < gu_dec.size(); ++ip) {
             if (gu_dec[ip].kind == K_NVFP4P && gu_dec[ip].p && gu_dec[ip].t) {
                 const size_t exact = gu_dec[ip].rb * (size_t)gu_dec[ip].t->rows();
-                const size_t cap_b = std::min<size_t>(exact, owned_rem(gu_dec[ip].p));
-                if (cap_b > 0) nvfp4_w_bytes[gu_dec[ip].p] = cap_b;
+                gu_w_bytes[ip] = std::min<size_t>(exact, owned_rem(gu_dec[ip].p));
             }
             if (ip < dn_dec.size() && dn_dec[ip].kind == K_NVFP4P && dn_dec[ip].p && dn_dec[ip].t) {
                 const size_t exact = dn_dec[ip].rb * (size_t)dn_dec[ip].t->rows();
-                const size_t cap_b = std::min<size_t>(exact, owned_rem(dn_dec[ip].p));
-                if (cap_b > 0) nvfp4_w_bytes[dn_dec[ip].p] = cap_b;
+                dn_w_bytes[ip] = std::min<size_t>(exact, owned_rem(dn_dec[ip].p));
             }
         }
-        for (const Layer &l : m.L)
-            for (const W *w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.rel, &l.sink, &l.k_conv_proj, &l.v_conv_proj})
+        for (Layer &l : m.L)
+            for (W *w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.rel, &l.sink, &l.k_conv_proj, &l.v_conv_proj})
                 if (*w && w->p && w->t && is_xe(w->kind)) {
                     const size_t rows = (size_t)w->t->rows(), cols = (size_t)w->t->ne[0];
                     size_t exact = 0;
@@ -1462,9 +1481,212 @@ struct Engine {
 #ifndef INK_WIDE_MULTI
                     else if (w->kind == K_Q6_KC) exact = q6c::Geo::make((int)rows, (int)cols).bytes(q6c::V_Q6C);
 #endif
-                    const size_t cap_b = std::min<size_t>(exact, owned_rem(w->p));
-                    if (cap_b > 0) xe_w_bytes[w->p] = cap_b;
+                    w->w_bytes = std::min<size_t>(exact, owned_rem(w->p));
                 }
+#ifndef INK_WIDE_MULTI
+        // 6. Win #35 INK_NVSP=1: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8
+        // prompt sidecar (auto-skips with 0 B extra VRAM when headroom < 2.5 GiB or INK_NVSP=0).
+        nvsp_view_gu.assign(m.L.size(), nvsp::CertView{});
+        nvsp_view_dn.assign(m.L.size(), nvsp::CertView{});
+        nvsp_raw8_gu.assign(m.L.size(), nullptr);
+        nvsp_raw8_dn.assign(m.L.size(), nullptr);
+        nvsp_raw8_gu_u32.assign(m.L.size(), 0);
+        nvsp_raw8_dn_u32.assign(m.L.size(), 0);
+        if (xmx && !split() && nvsp_on) {
+            const bool nvsp_shape_ok =
+                h.n_embd > 0 && h.n_embd % 128 == 0 && h.n_embd <= 4096 &&
+                h.n_ff > 0 && h.n_ff % 128 == 0 && h.n_ff <= 4096 &&
+                h.n_expert > 0 && h.n_used > 0 &&
+                xP && xHp && xS && yk && xst.t0 && xst.n && xst.count && xst.sm == 4 &&
+                (reinterpret_cast<uintptr_t>(xP) % 64) == 0 && (reinterpret_cast<uintptr_t>(xHp) % 64) == 0 &&
+                nvsp::gate_up_shape_ok(h.n_embd, h.n_ff, xP, (size_t)h.n_embd) &&
+                nvsp::a_ok(xP, xpp, h.n_embd) && nvsp::a_ok(xHp, xhpp, h.n_ff) &&
+                s3p::shape_ok(h.n_embd, h.n_ff / 16, nvsp::S3_SR, nvsp::S3_PF) &&
+                s3p::shape_ok(h.n_ff, h.n_embd / 32, nvsp::S3_SR, nvsp::S3_PF) &&
+                ((h.n_ff / 16) % 4) == 0 && ((h.n_embd / 32) % 4) == 0;
+            // Exclude any weight pointer shared with any non-eligible / mixed-format layer or non-MoE weight slot.
+            std::set<const uint8_t *> forbidden_ptrs;
+            auto forbid_ptr = [&](const uint8_t *p) { if (p) forbidden_ptrs.insert(p); };
+            for (const W *mw : {&m.tok_embd, &m.tok_norm, &m.output, &m.output_norm,
+                                &m.output_res_query, &m.loop_res_query, &m.loop_kv_res_query})
+                forbid_ptr(mw->p);
+            auto layer_eligible = [&](size_t ip) {
+                return ip < gu_dec.size() && ip < dn_dec.size() &&
+                       gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P;
+            };
+            for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                const Layer &l = m.L[ip];
+                for (const W *w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.q_clip, &l.sink,
+                                   &l.rel, &l.rel_bias, &l.rel_clip, &l.k_conv, &l.v_conv,
+                                   &l.attn_post_conv, &l.ffn_post_conv, &l.attn_norm,
+                                   &l.q_inp_norm, &l.k_inp_norm, &l.v_inp_norm,
+                                   &l.k_conv_proj, &l.v_conv_proj, &l.attn_res_query, &l.ffn_res_query,
+                                   &l.ffn_norm, &l.gate_inp, &l.exp_probs_b, &l.gate_up_s, &l.down_s})
+                    forbid_ptr(w->p);
+                for (int k = 0; k < 4; ++k) {
+                    forbid_ptr(l.loop_down[k].p);
+                    forbid_ptr(l.loop_gain[k].p);
+                    forbid_ptr(l.loop_forget[k].p);
+                }
+                if (!layer_eligible(ip)) {
+                    forbid_ptr(l.gate_up.p);
+                    forbid_ptr(l.down.p);
+                    if (ip < gu_dec.size()) forbid_ptr(gu_dec[ip].p);
+                    if (ip < dn_dec.size()) forbid_ptr(dn_dec[ip].p);
+                }
+            }
+            struct NvspItem {
+                const uint8_t *ptr = nullptr;
+                nvsp::Geo geo;
+                size_t raw8_u32 = 0;
+                uint32_t *raw8 = nullptr;
+                nvsp::CertView view;
+            };
+            std::vector<NvspItem> raw_items;
+            std::map<const uint8_t *, size_t> raw_ptr_to_item;
+            auto consider = [&](const WView &v, size_t cap_b, int rows, int cols) {
+                if (!v.p || !v.t || v.kind != K_NVFP4P) return;
+                if (forbidden_ptrs.count(v.p)) return;
+                if ((reinterpret_cast<uintptr_t>(v.p) % 64) != 0) { forbid_ptr(v.p); return; }
+                if (v.t->ne[0] != (int64_t)cols || v.t->ne[1] != (int64_t)rows ||
+                    v.t->rows() != (int64_t)h.n_expert * (int64_t)rows) {
+                    forbid_ptr(v.p);
+                    return;
+                }
+                const size_t estride = v.rb * (size_t)v.t->ne[1];
+                nvsp::Geo geo;
+                if (nvsp::Geo::make(rows, cols, h.n_expert, estride, geo) != nullptr ||
+                    geo.steps % nvsp::TP != 0 || cap_b < geo.tensor_bytes) {
+                    forbid_ptr(v.p);
+                    return;
+                }
+                const int nwg_blk = (geo.nblk + nvsp::UNPACK_SG_PER_WG - 1) / nvsp::UNPACK_SG_PER_WG;
+                if ((size_t)nwg_blk * (size_t)(nvsp::UNPACK_SG_PER_WG * 16) > (size_t)INT_MAX ||
+                    (size_t)geo.ne > (size_t)INT_MAX) {
+                    forbid_ptr(v.p);
+                    return;
+                }
+                auto pit = raw_ptr_to_item.find(v.p);
+                if (pit != raw_ptr_to_item.end()) {
+                    if (!raw_items[pit->second].geo.same(geo)) forbid_ptr(v.p);
+                    return;
+                }
+                const size_t need_u32 = nvsp::sc_scratch_need_u32(geo);
+                if (need_u32 == 0) { forbid_ptr(v.p); return; }
+                raw_ptr_to_item[v.p] = raw_items.size();
+                raw_items.push_back(NvspItem{v.p, geo, need_u32, nullptr, {}});
+            };
+            if (nvsp_shape_ok) {
+                for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                    if (!layer_eligible(ip)) continue;
+                    consider(gu_dec[ip], gu_w_bytes[ip], 2 * h.n_ff, h.n_embd);
+                    consider(dn_dec[ip], dn_w_bytes[ip], h.n_embd, h.n_ff);
+                }
+            }
+            // Finalize non-forbidden items and compute exact sidecar/temp budgets.
+            std::vector<NvspItem> items;
+            std::map<const uint8_t *, size_t> ptr_to_item;
+            bool overflow = false;
+            size_t sidecar_bytes = 0, max_estride = 0, max_scr_words = 0;
+            for (const auto &it : raw_items) {
+                if (forbidden_ptrs.count(it.ptr)) continue;
+                size_t need_b = 0, nd = 0, n_desc = 0;
+                if (!dt::mul_ok(it.raw8_u32, sizeof(uint32_t), need_b) ||
+                    !dt::mul_ok((size_t)it.geo.nblk, (size_t)it.geo.ngroups, nd) ||
+                    !dt::mul_ok((size_t)it.geo.ne, nd, n_desc) || n_desc > SIZE_MAX - 2u ||
+                    sidecar_bytes > SIZE_MAX - need_b) {
+                    overflow = true;
+                    break;
+                }
+                sidecar_bytes += need_b;
+                max_estride = std::max(max_estride, it.geo.estride);
+                max_scr_words = std::max(max_scr_words, n_desc + 2u);
+                ptr_to_item[it.ptr] = items.size();
+                items.push_back(it);
+            }
+            if (!items.empty() && !overflow) {
+                constexpr size_t NVSP_MIN_HEADROOM = (size_t)5 << 29; // 2.5 GiB post-sidecar headroom
+                size_t scr_bytes = 0, tmp_need = 0;
+                const bool tmp_ok = dt::mul_ok(max_scr_words, sizeof(uint32_t), scr_bytes) &&
+                                    max_estride <= SIZE_MAX - scr_bytes;
+                if (tmp_ok) tmp_need = max_estride + scr_bytes;
+                const size_t reserve_need = std::max(NVSP_MIN_HEADROOM, tmp_need);
+                const size_t budget_rem = d.limit() > d.allocated + d.hold ? d.limit() - d.allocated - d.hold : 0;
+                size_t live_free = 0;
+                const bool has_live_free = d.free_mem_opt(live_free);
+                const size_t avail = has_live_free ? std::min(budget_rem, live_free) : budget_rem;
+                if (!tmp_ok || sidecar_bytes > SIZE_MAX - reserve_need || avail < sidecar_bytes + reserve_need) {
+                    std::fprintf(stderr, "[nvsp] auto-skipped: need %.1f MiB sidecar + %.1f MiB headroom, %.1f MiB available (0 extra VRAM)\n",
+                                 sidecar_bytes / 1048576.0, reserve_need / 1048576.0, avail / 1048576.0);
+                } else {
+                    const size_t nvsp_mark = d.mark();
+                    uint8_t *tmp_p = nullptr;
+                    uint32_t *scr_p = nullptr;
+                    bool alloc_ok = true;
+                    try {
+                        for (auto &it : items) it.raw8 = d.alloc_aligned<uint32_t>(64, it.raw8_u32);
+                        tmp_p = d.alloc_aligned<uint8_t>(64, max_estride);
+                        scr_p = d.alloc_aligned<uint32_t>(64, max_scr_words);
+                    } catch (const std::exception &e) {
+                        d.release_to(nvsp_mark);
+                        alloc_ok = false;
+                        std::fprintf(stderr, "[nvsp] auto-skipped: allocation failed (%s) (0 extra VRAM)\n", e.what());
+                    }
+                    if (alloc_ok) {
+                        struct TempGuard {
+                            Device &dev; uint8_t *t; uint32_t *s;
+                            ~TempGuard() {
+                                try { dev.q.wait(); } catch (...) {}
+                                if (s) try { dev.release(s); } catch (...) {}
+                                if (t) try { dev.release(t); } catch (...) {}
+                            }
+                        } tmp_guard{d, tmp_p, scr_p};
+                        int n_ok = 0;
+                        size_t kept_sidecar_bytes = 0;
+                        uint64_t tot_pay = 0, tot_raw = 0;
+                        for (auto &it : items) {
+                            nvsp::Cert c = nvsp::pack_tensor(d.q, const_cast<uint8_t *>(it.ptr), it.geo,
+                                                             nvsp::Arm::SEP_PACK, tmp_p, max_estride, scr_p, max_scr_words);
+                            if (c.ok) {
+                                const nvsp::CertView cv = nvsp::CertView::from(c);
+                                const nvsp::UnpackScalesPlan up = nvsp::UnpackScalesPlan::make(
+                                    nvsp::UnpackScalesViewArgs{cv, it.raw8, it.raw8_u32});
+                                nvsp::launch_unpack_scales(d.q, up).wait_and_throw();
+                                tot_pay += c.payload_bytes + (uint64_t)c.geo.ne * (uint64_t)c.geo.desc_bytes;
+                                tot_raw += (uint64_t)c.geo.ne * (uint64_t)c.geo.scale_bytes;
+                                kept_sidecar_bytes += it.raw8_u32 * sizeof(uint32_t);
+                                it.view = cv;
+                                ++n_ok;
+                            } else {
+                                d.release(it.raw8);
+                                it.raw8 = nullptr;
+                                it.raw8_u32 = 0;
+                                std::fprintf(stderr, "[nvsp] tensor fallback to incumbent: %s\n", c.why.c_str());
+                            }
+                        }
+                        for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                            if (!layer_eligible(ip)) continue;
+                            auto git = ptr_to_item.find(gu_dec[ip].p);
+                            if (git != ptr_to_item.end() && items[git->second].view.ok()) {
+                                nvsp_view_gu[ip] = items[git->second].view;
+                                nvsp_raw8_gu[ip] = items[git->second].raw8;
+                                nvsp_raw8_gu_u32[ip] = items[git->second].raw8_u32;
+                            }
+                            auto dit = ptr_to_item.find(dn_dec[ip].p);
+                            if (dit != ptr_to_item.end() && items[dit->second].view.ok()) {
+                                nvsp_view_dn[ip] = items[dit->second].view;
+                                nvsp_raw8_dn[ip] = items[dit->second].raw8;
+                                nvsp_raw8_dn_u32[ip] = items[dit->second].raw8_u32;
+                            }
+                        }
+                        std::fprintf(stderr, "[nvsp] packed %d/%zu NVFP4 tensors in-place (SEP_PACK, %.1f%% scale bytes) + pre-unpacked RAW8 sidecar %.1f MiB\n",
+                                     n_ok, items.size(), tot_raw ? 100.0 * (double)tot_pay / (double)tot_raw : 0.0,
+                                     kept_sidecar_bytes / 1048576.0);
+                    }
+                }
+            }
+        }
+#endif
     }
 
     void reset() {
@@ -2123,16 +2345,7 @@ struct Engine {
         with_mp(ntok, [&]<int MP>() { pr("xe_split", xd::splite3<MP>(d.q, src[0], src[1], src[2], cols, ntok, cols,
                                                                        xdPe, xe_slot())); });
     }
-    size_t owned_rem_of(const void *p) const {
-        if (!p) return 0;
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        for (size_t i = 0; i < d.owned.size(); ++i) {
-            const uintptr_t lo = reinterpret_cast<uintptr_t>(d.owned[i]);
-            const size_t nb = d.owned_bytes[i];
-            if (addr >= lo && addr - lo < nb) return nb - (addr - lo);
-        }
-        return 0;
-    }
+    size_t owned_rem_of(const void *p) const { return d.owned_rem(p); }
     // one token: the jobs' P are the fp32 inputs (split inside the kernel); 2-8: PE parts from split_e
     bool xe_inside(int ntok) const { return ntok == 1; }
     void run_ej(const std::string &lab, const xd::EJobs &jb, int cols, int ntok) {
@@ -2209,8 +2422,7 @@ struct Engine {
         if (dispatch_n <= SB_MAX) {
 #ifndef INK_WIDE_MULTI
             if (w.kind == K_Q6_KC) {
-                const auto wit = xe_w_bytes.find(w.p);
-                if (wit == xe_w_bytes.end()) throw std::runtime_error("engine: mm_xe: unverified Q6C weight");
+                if (w.w_bytes == 0) throw std::runtime_error("engine: mm_xe: unverified Q6C weight");
                 const bool inside = xe_inside(ntok);
                 uint16_t *pe = inside ? nullptr : (xdPe + 3 * xe_slot());
                 if (!inside) split_e(x, cols, ntok, pe);
@@ -2218,7 +2430,7 @@ struct Engine {
                     xdPe_u16 > 3 * xe_slot() ? std::min(xe_slot(), xdPe_u16 - 3 * xe_slot()) * sizeof(uint16_t) : 0;
                 q6c::JobSpec js{};
                 js.w = w.p;
-                js.w_bytes = wit->second;
+                js.w_bytes = w.w_bytes;
                 js.kind = q6c::K_Q6;
                 js.rows = rows;
                 js.p = inside ? static_cast<const void *>(x) : static_cast<const void *>(pe);
@@ -2244,8 +2456,7 @@ struct Engine {
 #endif
 #ifndef INK_WIDE_MULTI
         if (w.kind == K_Q6_KC) {
-            const auto wit = xe_w_bytes.find(w.p);
-            if (wit == xe_w_bytes.end()) throw std::runtime_error("engine: mm_xe: unverified Q6C weight");
+            if (w.w_bytes == 0) throw std::runtime_error("engine: mm_xe: unverified Q6C weight");
             const size_t pp = (size_t)Mpad * (size_t)cols;
             const size_t p_need = (size_t)3 * pp * sizeof(uint16_t);
             const bool dense_ok = xdP != nullptr && ntok >= 1 && ntok <= Mpad &&
@@ -2258,7 +2469,7 @@ struct Engine {
                     throw std::runtime_error("engine: mm_xe: Q6C dense input extent too small");
                 q6c::DenseSpec ds{};
                 ds.w = w.p;
-                ds.w_bytes = wit->second;
+                ds.w_bytes = w.w_bytes;
                 ds.rows = rows;
                 ds.cols = cols;
                 ds.p = xdP;
@@ -2292,7 +2503,7 @@ struct Engine {
                 const size_t y_off = (size_t)t0 * rows * sizeof(float);
                 q6c::JobSpec js{};
                 js.w = w.p;
-                js.w_bytes = wit->second;
+                js.w_bytes = w.w_bytes;
                 js.kind = q6c::K_Q6;
                 js.rows = rows;
                 js.p = inside ? static_cast<const void *>(xc) : static_cast<const void *>(pe);
@@ -2592,9 +2803,8 @@ struct Engine {
             ld.t->bytes != (uint64_t)cdf::ROWS * (uint64_t)cdf::COLS * sizeof(float) ||
             (reinterpret_cast<uintptr_t>(ld.p) % 16) != 0)
             return false;
-        auto it = cdf_down_bytes.find(ld.p);
-        if (it == cdf_down_bytes.end() || it->second < (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H) return false;
-        w_bytes_out = it->second;
+        if (ld.w_bytes < (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H) return false;
+        w_bytes_out = ld.w_bytes;
         return true;
     }
     bool ctl64_pair_ok(const W &ga, const W &fo) const {
@@ -3149,11 +3359,10 @@ struct Engine {
                     xd::ejob_add(jb, ws[k]->p, r, pin, ys[k], r, ek);
 #ifndef INK_WIDE_MULTI
                     if (ws[k]->kind == K_Q6_KC) has_q6c = true;
-                    const auto wit = xe_w_bytes.find(ws[k]->p);
                     const size_t pe_bytes = xdPe_u16 > (size_t)sl * xe_slot()
                                                 ? std::min(xe_slot(), xdPe_u16 - (size_t)sl * xe_slot()) * sizeof(uint16_t)
                                                 : 0;
-                    qjs[qnj++] = q6c::JobSpec{ws[k]->p, wit != xe_w_bytes.end() ? wit->second : 0, ek, r,
+                    qjs[qnj++] = q6c::JobSpec{ws[k]->p, ws[k]->w_bytes, ek, r,
                                               xe_inside(ntok) ? static_cast<const void *>(xs[k]) : static_cast<const void *>(pin),
                                               xe_inside(ntok) ? act_e_bytes : pe_bytes, ys[k], xe_y_bytes[k], r};
 #endif
@@ -3903,8 +4112,22 @@ struct Engine {
                             if (!route_grouped) pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
                             pr("moe_tiles", xm::split_gather_c(d.q, grp, K, fx, E, h.n_used, E, xP, xpp));
                         }
-                        const int tl = one1 ? h.n_used : K, mm = one1 ? 1 : SB_MAX;
+                        const int tl = one1 ? h.n_used : std::min(K, (int)grp_tiles_cap), mm = one1 ? 1 : SB_MAX;
                         if (one1) { // a sub-group per (expert, 16 rows) over all inputs (1,152 sub-groups: one wave), L1 prefetch 8 steps ahead
+#ifndef INK_WIDE_MULTI
+                            if (nvsp_view_gu[ip].ok()) {
+                                nvsp::GateViewArgs ga{};
+                                ga.cert = nvsp_view_gu[ip];
+                                ga.cols = E; ga.nff = nff; ga.tiles = tl;
+                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, (size_t)h.n_used};
+                                ga.P = xP; ga.pp = (size_t)E; ga.p_cap = xP_u16; ga.one = true; ga.p_rows = 1;
+                                ga.escale = aop.escale; ga.escale_cap = aop.escale ? mfo_escale_floats[ip] : 0;
+                                ga.beta = aop.beta; ga.lb = aop.lb;
+                                ga.Hp = xHp; ga.hpp = xhpp; ga.hp_cap = xHp_u16; ga.hp_rows = h.n_used;
+                                const nvsp::GatePlan gp = nvsp::GatePlan::make(ga);
+                                pr("moe_gate_up", nvsp::launch_gate_up<nvsp::Arm::SEP_PACK>(d.q, gp));
+                            } else
+#endif
                             if (nvfp4_ppair_on && nvd::gate_up_ok(E, nff, xP, (size_t)E))
                                 pr("moe_gate_up", nvd::gate_up<1, nvd::BI, 1>(d.q, gv.p, gs, E, nff, gg, tl, xP, (size_t)E, true, aop, xHp, xhpp));
                             else
@@ -3918,6 +4141,28 @@ struct Engine {
                                 const dt::TailJob tj{f32(l.down_s), wts, st_in, st_out, 2 * kd + E, f32(l.ffn_post_conv),
                                                      fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao};
                                 if (dt::fused_ok(1, 0, dj, tj)) {
+#ifndef INK_WIDE_MULTI
+                                    if (nvsp_view_dn[ip].ok()) {
+                                        const size_t act_e_floats = act_e_bytes / sizeof(float);
+                                        const size_t rem_e = (size_t)ao <= act_e_floats ? act_e_floats - (size_t)ao : 0;
+                                        nvsp::DownTailViewArgs da{};
+                                        da.cert = nvsp_view_dn[ip];
+                                        da.d = dj;
+                                        da.t = tj;
+                                        da.hp_cap = xHp_u16;
+                                        da.ids_cap = eids_cap;
+                                        da.escale_cap = tj.escale ? xq_down_s_floats[ip] : 0;
+                                        da.w_cap = wts_cap;
+                                        da.st_in_cap = conv_slot_floats;
+                                        da.st_out_cap = conv_slot_floats;
+                                        da.cw_cap = xq_conv_w_floats[ip];
+                                        da.fi_cap = rem_e;
+                                        da.ffn_out_cap = rem_e;
+                                        da.out_cap = rem_e;
+                                        const nvsp::DownTailPlan dp = nvsp::DownTailPlan::make(da);
+                                        pr("moe_down_tail", nvsp::launch_down_tail<nvsp::Arm::SEP_PACK>(d.q, dp));
+                                    } else
+#endif
                                     if (nvfp4_ppair_on && nvd::a_ok(xHp, xhpp, nff))
                                         pr("moe_down_tail", nvd::down_tail<1, nvd::BI, 1>(d.q, dj, tj));
                                     else
@@ -3925,36 +4170,64 @@ struct Engine {
                                     dt_done = true;
                                 }
                             }
-                            if (!dt_done)
-                                pr("moe_down", xm::full_prod<1, 1, 4, 2, 128, 8, 1>(d.q, dv.p, ds, nff, nff, E, gg, tl, xHp, xhpp, false, aop, nullptr, 0, yk, E));
+                            if (!dt_done) {
+#ifndef INK_WIDE_MULTI
+                                if (nvsp_view_dn[ip].ok()) {
+                                    nvsp::DownOnlyViewArgs doa{};
+                                    doa.cert = nvsp_view_dn[ip];
+                                    doa.cols = nff; doa.rows = E; doa.tiles = tl;
+                                    doa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gg.slots,
+                                             (size_t)h.n_used, (size_t)h.n_used};
+                                    doa.P = xHp; doa.pp = xhpp; doa.p_cap = xHp_u16; doa.one = false; doa.p_rows = h.n_used;
+                                    doa.Y = yk; doa.ldy = E; doa.y_rows = h.n_used; doa.y_cap = yk_floats;
+                                    const nvsp::DownOnlyPlan dop = nvsp::DownOnlyPlan::make(doa);
+                                    pr("moe_down", nvsp::launch_down_only(d.q, dop));
+                                } else
+#endif
+                                    pr("moe_down", xm::full_prod<1, 1, 4, 2, 128, 8, 1>(d.q, dv.p, ds, nff, nff, E, gg, tl, xHp, xhpp, false, aop, nullptr, 0, yk, E));
+                            }
                         } else { // segments in parallel, added in order by the fold and by ffn_tail
                             const int s3_p_rows = SB_MAX * h.n_used + 8;
-                            const auto gu_wit = nvfp4_w_bytes.find(gv.p);
-                            const bool s3s4_gu_ok = s3p_on && s3p_scale4_on &&
-                                                    s3s4::shape_ok(E, nff / 16, s3s4::SR_DEF) &&
-                                                    tl >= 0 && h.n_expert > 0 && nff > 0 && (nff % 16) == 0 &&
-                                                    (gs % alignof(uint64_t)) == 0 &&
-                                                    (reinterpret_cast<uintptr_t>(gv.p) % alignof(uint64_t)) == 0 &&
-                                                    s3s4::a_ok(xP, xpp, E) && gu_wit != nvfp4_w_bytes.end() &&
-                                                    gu_wit->second >= (size_t)h.n_expert * gs &&
-                                                    grp_tiles_cap >= (size_t)tl && xP_u16 >= (size_t)3 * xpp &&
-                                                    xS_floats >= (size_t)tl * (size_t)ngu * (size_t)SB_MAX * (size_t)(2 * nff);
-                            if (s3s4_gu_ok) {
-                                s3s4::Input in{};
-                                in.W = gv.p; in.estride = gs; in.cols = E; in.nff = nff; in.ncol = 2 * nff;
-                                in.nrb = nff / 16; in.n_expert = h.n_expert; in.tiles = tl;
-                                in.mmax = SB_MAX; in.mode = 0; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
-                                in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
-                                in.P = xP; in.pp = xpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
-                                in.w_bytes = gu_wit->second; in.ntiles_i32 = 1;
-                                in.tile_n_i32 = grp_tiles_cap; in.tile_s0_i32 = grp_tiles_cap; in.tile_exp_i32 = grp_tiles_cap;
-                                in.p_u16 = xP_u16; in.s_floats = xS_floats;
-                                const s3s4::Plan plan = s3s4::Plan::make(in);
-                                pr("moe_gate_up", s3s4::launch_exact<SB_MAX, 0, s3s4::SR_DEF, s3s4::ABR_DEF>(d.q, plan));
-                            } else if (s3p_on && s3p::shape_ok(E, nff / 16, 4, 1) && tl >= 0 && nvd::a_ok(xP, xpp, E))
-                                pr("moe_gate_up", s3p::small3p<SB_MAX, 0, 4, 1, 0x3>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
-                            else
-                                pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
+#ifndef INK_WIDE_MULTI
+                            if (nvsp_view_gu[ip].ok()) {
+                                nvsp::Small3ViewArgs sa{};
+                                sa.cert = nvsp_view_gu[ip];
+                                sa.mode = 0; sa.cols = E; sa.nff = nff; sa.ncol = 2 * nff; sa.nrb = nff / 16; sa.tiles = tl;
+                                sa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+                                sa.P = xP; sa.pp = xpp; sa.p_cap = xP_u16; sa.p_rows = s3_p_rows; sa.one = false;
+                                sa.S = xS; sa.s_cap = xS_floats;
+                                const nvsp::Small3Plan sp = nvsp::Small3Plan::make(sa);
+                                pr("moe_gate_up", nvsp::launch_small3<nvsp::Arm::SEP_PACK, 0>(d.q, sp));
+                            } else
+#endif
+                            {
+                                const size_t gu_wb = gu_w_bytes[ip];
+                                const bool s3s4_gu_ok = s3p_on && s3p_scale4_on &&
+                                                        s3s4::shape_ok(E, nff / 16, s3s4::SR_DEF) &&
+                                                        tl >= 0 && h.n_expert > 0 && nff > 0 && (nff % 16) == 0 &&
+                                                        (gs % alignof(uint64_t)) == 0 &&
+                                                        (reinterpret_cast<uintptr_t>(gv.p) % alignof(uint64_t)) == 0 &&
+                                                        s3s4::a_ok(xP, xpp, E) &&
+                                                        gu_wb >= (size_t)h.n_expert * gs &&
+                                                        grp_tiles_cap >= (size_t)tl && xP_u16 >= (size_t)3 * xpp &&
+                                                        xS_floats >= (size_t)tl * (size_t)ngu * (size_t)SB_MAX * (size_t)(2 * nff);
+                                if (s3s4_gu_ok) {
+                                    s3s4::Input in{};
+                                    in.W = gv.p; in.estride = gs; in.cols = E; in.nff = nff; in.ncol = 2 * nff;
+                                    in.nrb = nff / 16; in.n_expert = h.n_expert; in.tiles = tl;
+                                    in.mmax = SB_MAX; in.mode = 0; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
+                                    in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
+                                    in.P = xP; in.pp = xpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
+                                    in.w_bytes = gu_wb; in.ntiles_i32 = 1;
+                                    in.tile_n_i32 = grp_tiles_cap; in.tile_s0_i32 = grp_tiles_cap; in.tile_exp_i32 = grp_tiles_cap;
+                                    in.p_u16 = xP_u16; in.s_floats = xS_floats;
+                                    const s3s4::Plan plan = s3s4::Plan::make(in);
+                                    pr("moe_gate_up", s3s4::launch_exact<SB_MAX, 0, s3s4::SR_DEF, s3s4::ABR_DEF>(d.q, plan));
+                                } else if (s3p_on && s3p::shape_ok(E, nff / 16, 4, 1) && tl >= 0 && nvd::a_ok(xP, xpp, E))
+                                    pr("moe_gate_up", s3p::small3p<SB_MAX, 0, 4, 1, 0x3>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
+                                else
+                                    pr("moe_gate_up", xm::small3<SB_MAX, 0, 4, 1, 0, 2>(d.q, gv.p, gs, E, nff, 2 * nff, nff / 16, gg, tl, xP, xpp, false, xS));
+                            }
                             const bool mfo_ok = [&] {
                                 if (!moe_fold_opt_on || K <= 0 || tl <= 0 || ngu <= 0 || mm <= 0 || mm > mfo::MOE_TILE_MAX ||
                                     nff <= 0 || (nff % 2) != 0 || (xhpp % 2u) != 0u || !xS || !xHp ||
@@ -3992,32 +4265,46 @@ struct Engine {
                                 pr("moe_fold", mfo::launch_arm<mfo::Arm::ROW_C2>(d.q, plan));
                             } else
                                 pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
-                            const auto dn_wit = nvfp4_w_bytes.find(dv.p);
-                            const bool s3s4_dn_ok = s3p_on && s3p_scale4_on &&
-                                                    s3s4::shape_ok(nff, E / 32, s3s4::SR_DEF) &&
-                                                    tl >= 0 && h.n_expert > 0 && E > 0 && (E % 32) == 0 &&
-                                                    (ds % alignof(uint64_t)) == 0 &&
-                                                    (reinterpret_cast<uintptr_t>(dv.p) % alignof(uint64_t)) == 0 &&
-                                                    s3s4::a_ok(xHp, xhpp, nff) && dn_wit != nvfp4_w_bytes.end() &&
-                                                    dn_wit->second >= (size_t)h.n_expert * ds &&
-                                                    grp_tiles_cap >= (size_t)tl && xHp_u16 >= (size_t)3 * xhpp &&
-                                                    xS_floats >= (size_t)tl * (size_t)ndn * (size_t)SB_MAX * (size_t)E;
-                            if (s3s4_dn_ok) {
-                                s3s4::Input in{};
-                                in.W = dv.p; in.estride = ds; in.cols = nff; in.nff = nff; in.ncol = E;
-                                in.nrb = E / 32; in.n_expert = h.n_expert; in.tiles = tl;
-                                in.mmax = SB_MAX; in.mode = 1; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
-                                in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
-                                in.P = xHp; in.pp = xhpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
-                                in.w_bytes = dn_wit->second; in.ntiles_i32 = 1;
-                                in.tile_n_i32 = grp_tiles_cap; in.tile_s0_i32 = grp_tiles_cap; in.tile_exp_i32 = grp_tiles_cap;
-                                in.p_u16 = xHp_u16; in.s_floats = xS_floats;
-                                const s3s4::Plan plan = s3s4::Plan::make(in);
-                                pr("moe_down", s3s4::launch_exact<SB_MAX, 1, s3s4::SR_DEF, s3s4::ABR_DEF>(d.q, plan));
-                            } else if (s3p_on && s3p::shape_ok(nff, E / 32, 4, 1) && tl >= 0 && nvd::a_ok(xHp, xhpp, nff))
-                                pr("moe_down", s3p::small3p<SB_MAX, 1, 4, 1, 0x3>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
-                            else
-                                pr("moe_down", xm::small3<SB_MAX, 1, 4, 1, 0, 2>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
+#ifndef INK_WIDE_MULTI
+                            if (nvsp_view_dn[ip].ok()) {
+                                nvsp::Small3ViewArgs sa{};
+                                sa.cert = nvsp_view_dn[ip];
+                                sa.mode = 1; sa.cols = nff; sa.nff = nff; sa.ncol = E; sa.nrb = E / 32; sa.tiles = tl;
+                                sa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+                                sa.P = xHp; sa.pp = xhpp; sa.p_cap = xHp_u16; sa.p_rows = s3_p_rows; sa.one = false;
+                                sa.S = xS; sa.s_cap = xS_floats;
+                                const nvsp::Small3Plan sp = nvsp::Small3Plan::make(sa);
+                                pr("moe_down", nvsp::launch_small3<nvsp::Arm::SEP_PACK, 1>(d.q, sp));
+                            } else
+#endif
+                            {
+                                const size_t dn_wb = dn_w_bytes[ip];
+                                const bool s3s4_dn_ok = s3p_on && s3p_scale4_on &&
+                                                        s3s4::shape_ok(nff, E / 32, s3s4::SR_DEF) &&
+                                                        tl >= 0 && h.n_expert > 0 && E > 0 && (E % 32) == 0 &&
+                                                        (ds % alignof(uint64_t)) == 0 &&
+                                                        (reinterpret_cast<uintptr_t>(dv.p) % alignof(uint64_t)) == 0 &&
+                                                        s3s4::a_ok(xHp, xhpp, nff) &&
+                                                        dn_wb >= (size_t)h.n_expert * ds &&
+                                                        grp_tiles_cap >= (size_t)tl && xHp_u16 >= (size_t)3 * xhpp &&
+                                                        xS_floats >= (size_t)tl * (size_t)ndn * (size_t)SB_MAX * (size_t)E;
+                                if (s3s4_dn_ok) {
+                                    s3s4::Input in{};
+                                    in.W = dv.p; in.estride = ds; in.cols = nff; in.nff = nff; in.ncol = E;
+                                    in.nrb = E / 32; in.n_expert = h.n_expert; in.tiles = tl;
+                                    in.mmax = SB_MAX; in.mode = 1; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
+                                    in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
+                                    in.P = xHp; in.pp = xhpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
+                                    in.w_bytes = dn_wb; in.ntiles_i32 = 1;
+                                    in.tile_n_i32 = grp_tiles_cap; in.tile_s0_i32 = grp_tiles_cap; in.tile_exp_i32 = grp_tiles_cap;
+                                    in.p_u16 = xHp_u16; in.s_floats = xS_floats;
+                                    const s3s4::Plan plan = s3s4::Plan::make(in);
+                                    pr("moe_down", s3s4::launch_exact<SB_MAX, 1, s3s4::SR_DEF, s3s4::ABR_DEF>(d.q, plan));
+                                } else if (s3p_on && s3p::shape_ok(nff, E / 32, 4, 1) && tl >= 0 && nvd::a_ok(xHp, xhpp, nff))
+                                    pr("moe_down", s3p::small3p<SB_MAX, 1, 4, 1, 0x3>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
+                                else
+                                    pr("moe_down", xm::small3<SB_MAX, 1, 4, 1, 0, 2>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
+                            }
                             yseg = fz::YSeg{xS, gg.sloc, ndn, mm}; // ffn_tail adds the down product's segments
                         }
                     } else { // super-tiles of up to 4 tiles of 16 slots x 4 blocks of 16 rows per work-group, passes of xch tokens
@@ -4034,15 +4321,52 @@ struct Engine {
                                                      (nff / 16) % 4 == 0 && (E / 32) % 4 == 0 && xst.sm == 4 && stb >= 0 &&
                                                      gv.p && dv.p && xP && xHp && yk && grp.tile_exp && grp.tile_s0 &&
                                                      grp.tile_n && grp.slots && xst.t0 && xst.n && xst.count;
-                            if (use_prod2pp) {
+#ifndef INK_WIDE_MULTI
+                            const size_t chunk_tiles_cap = std::min<size_t>((size_t)tiles, grp_tiles_cap);
+                            const size_t chunk_slots_cap = std::min<size_t>((size_t)kc, grp_slots_cap);
+                            const size_t chunk_y_off = (size_t)c0 * (size_t)h.n_used * (size_t)E;
+                            const size_t chunk_y_cap = chunk_y_off <= yk_floats ? yk_floats - chunk_y_off : 0;
+                            if (nvsp_view_gu[ip].ok()) {
+                                nvsp::Prod2ViewArgs pa{};
+                                pa.cert = nvsp_view_gu[ip];
+                                pa.sm = 4; pa.sr = 4; pa.kc = 4; pa.mode = 0;
+                                pa.cols = E; pa.nff = nff; pa.nrb = nff / 16; pa.stb = stb;
+                                pa.g = {grp.tile_exp, grp.tile_s0, grp.tile_n, grp.slots, chunk_tiles_cap, chunk_slots_cap};
+                                pa.st = {xst.t0, xst.n, xst.count, xst.sm, xst_cap};
+                                pa.P = xP; pa.p_cap = xnp_u16;
+                                pa.escale = aop.escale; pa.escale_cap = aop.escale ? mfo_escale_floats[ip] : 0;
+                                pa.beta = aop.beta; pa.lb = aop.lb;
+                                pa.Hp = xHp; pa.hp_cap = xnh_u16;
+                                const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                    nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_gu[ip], nvsp_raw8_gu_u32[ip], nullptr, 0});
+                                pr("moe_gate_up", nvsp::launch_prod2_raw8_only<4, 4, 4, 0>(d.q, rp));
+                            } else
+#endif
+                            if (use_prod2pp)
                                 pr("moe_gate_up", pp2::prod2pp<4, 4, 4, 0, pp2::PROD>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+                            else
+                                pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+#ifndef INK_WIDE_MULTI
+                            if (nvsp_view_dn[ip].ok()) {
+                                nvsp::Prod2ViewArgs pa{};
+                                pa.cert = nvsp_view_dn[ip];
+                                pa.sm = 4; pa.sr = 4; pa.kc = 4; pa.mode = 1;
+                                pa.cols = nff; pa.nff = nff; pa.nrb = E / 32; pa.stb = stb;
+                                pa.g = {grp.tile_exp, grp.tile_s0, grp.tile_n, grp.slots, chunk_tiles_cap, chunk_slots_cap};
+                                pa.st = {xst.t0, xst.n, xst.count, xst.sm, xst_cap};
+                                pa.P = xHp; pa.p_cap = xnh_u16;
+                                pa.Y = yk + chunk_y_off; pa.ldy = E; pa.y_rows = kc; pa.y_cap = chunk_y_cap;
+                                const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                    nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_dn[ip], nvsp_raw8_dn_u32[ip], nullptr, 0});
+                                pr("moe_down", nvsp::launch_prod2_raw8_only<4, 4, 4, 1>(d.q, rp));
+                            } else
+#endif
+                            if (use_prod2pp)
                                 pr("moe_down", pp2::prod2pp<4, 4, 4, 1, pp2::PROD>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
                                                                                     yk + (size_t)c0 * h.n_used * E, E));
-                            } else {
-                                pr("moe_gate_up", xm::prod2<4, 4, 4, 0>(d.q, gv.p, gs, E, nff, nff / 16, grp, xst, stb, xP, aop, xHp, nullptr, 0));
+                            else
                                 pr("moe_down", xm::prod2<4, 4, 4, 1>(d.q, dv.p, ds, nff, nff, E / 32, grp, xst, stb, xHp, aop, nullptr,
                                                                      yk + (size_t)c0 * h.n_used * E, E));
-                            }
                         }
                     }
                 } else if (xq && gv.kind == K_XQ && dv.kind == K_XQ) { // layers 20-23 on the matrix engines (xmx_q.hpp), every step size the same bits
@@ -4092,11 +4416,10 @@ struct Engine {
                                                   h.n_used == xqdt::NU && h.n_conv == xqdt::CONV_W &&
                                                   h.n_expert >= 1 && h.n_expert <= xqdt::NEXP_MAX;
                             if (xqdt_try) {
-                                auto wit = xq_down_bytes.find(dv.p);
                                 xqdt::PlanInput pi{};
                                 pi.fmt = fd; pi.ntok = ntok; pi.n_used = h.n_used; pi.n_expert = h.n_expert;
                                 pi.E = E; pi.nff = nff; pi.conv_w = h.n_conv; pi.off = 2 * kd + E;
-                                pi.W = dv.p; pi.estride = ds; pi.w_bytes = wit != xq_down_bytes.end() ? wit->second : 0;
+                                pi.W = dv.p; pi.estride = ds; pi.w_bytes = dn_w_bytes[ip];
                                 pi.ids = eids; pi.ids_elems = (size_t)h.n_used * (size_t)T;
                                 pi.Hp = xHp; pi.hpp = xhpp; pi.hp_elems = xHp_u16;
                                 pi.escale = f32(l.down_s); pi.escale_elems = pi.escale ? xq_down_s_floats[ip] : 0;
