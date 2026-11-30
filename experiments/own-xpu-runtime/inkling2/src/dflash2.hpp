@@ -19,6 +19,8 @@
 #ifndef INK_WIDE_MULTI
 #include "dflash2_kernels.hpp"
 #include "dflash2_fast.hpp"
+#include "df2_q4_reg.hpp"
+#include "df2_attn_xmx.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
@@ -625,12 +627,13 @@ struct DFlash2Drafter {
     bool sel_hidden_q8 = false, sel_cb_q8 = false;
     int sel_vocab = 0;
 
-    // 5 x 9 dspreg repacked 8-slot Q8_0 matrices (544 B/tile, 0 extra VRAM, 0 spills).
+    // 5 x 9 dspreg repacked 8-slot matrices (Q8_0 544 B/tile or Win #41 Q4_0 288 B/tile, 0 spills).
     uint8_t *X8[NL][NPROJ] = {};
     size_t x8_bytes[NL][NPROJ] = {};
     int x8_ks[NL][NPROJ] = {};
     int x8_N[NL][NPROJ] = {};
     int x8_K[NL][NPROJ] = {};
+    bool x_is_q4[NL][NPROJ] = {};
 
     // Model geometry & runtime config.
     int E = 0, F = 0, Vp = 0, V = 0, cap = 0, T = 0, kd = 0;
@@ -646,6 +649,9 @@ struct DFlash2Drafter {
     int attn_var = df2fast::DEFAULT_USE_FMA ? 2 : 0; // bit 0: stage V in SLM, bit 1: FMA (default 2 in FMA builds, 0 in INK_NO_FMA builds)
     bool attn_var_explicit = false;
     bool df2_fast_on = live_env_flag("INK_DF2_FAST", true); // Win #38 kill-switch (default 1; 0 = Win #36 path)
+    bool df2_attn_xmx_on = df2_fast_on && live_env_flag("INK_DF2_ATTN_XMX", true); // Win #41 coalesced XMX attn (nk > 320)
+    bool df2_lm_q4_on = df2_fast_on && live_env_flag("INK_DF2_LM_Q4", true);       // Win #41 48K Q4_0 LM head (-29 MB)
+    int df2_q4_mode = 0; // Win #41 backbone Q4 mode (0=Q8, 1=FFN-only Q4 default, 2=all-45 Q4; forced 0 if !df2_fast_on)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
     std::vector<int32_t> extra_ids;
@@ -655,6 +661,8 @@ struct DFlash2Drafter {
     size_t hmap_elems = 0;
     Tensor hsub_t{};
     uint8_t *hsub = nullptr;
+    uint8_t *hsub_q4 = nullptr;
+    size_t hsub_q4_bytes = 0;
     bool hsub_word_copy = false;
     WView hv{};
 
@@ -810,6 +818,15 @@ struct DFlash2Drafter {
         throw std::runtime_error("dflash2: K/32 not divisible by supported dspreg KS (2 or 8)");
     }
 
+    static int parse_df2_q4_mode_env() {
+        const char *ev = std::getenv("INK_DF2_Q4");
+        if (!ev) return 1; // Win #41 default: FFN-only Q4 (15 matrices, -119.4 MB VRAM)
+        if (std::strcmp(ev, "0") == 0) return 0;
+        if (std::strcmp(ev, "1") == 0) return 1;
+        if (std::strcmp(ev, "2") == 0) return 2;
+        throw std::runtime_error(std::string("dflash2: invalid INK_DF2_Q4=") + ev + " (expected 0, 1, or 2)");
+    }
+
     static dflash2::SoftcapMode parse_softcap_mode_env() {
         const char *ev = std::getenv("INK_DFLASH2_SOFTCAP_MODE");
         if (!ev || !*ev) return dflash2::SoftcapMode::AfterCorrection;
@@ -935,6 +952,7 @@ struct DFlash2Drafter {
         }
         const double softcap_d = g.f("dflash.final_logit_softcapping");
         softcap_mode = parse_softcap_mode_env();
+        df2_q4_mode = df2_fast_on ? parse_df2_q4_mode_env() : 0;
         if (!std::isfinite(eps_d) || eps_d != static_cast<double>(CANON_EPS))
             throw std::runtime_error("dflash2: unexpected rms epsilon (expected exact 1e-6f)");
         if (!std::isfinite(theta_d) || theta_d != static_cast<double>(CANON_THETA))
@@ -1180,7 +1198,7 @@ struct DFlash2Drafter {
         upload_raw_tensor(d, g, t_sel_n, sel_next_p);
         sel_next_bytes = verified_bytes(sel_next_p, t_sel_n.bytes, "selector_successor");
 
-        // Repack all 5 x 9 = 45 Q8_0 projections into dspreg (register-fed FP16 DPAS, 0 spills).
+        // Repack all 5 x 9 = 45 projections into dspreg Q8_0 (544 B/tile) or Win #41 df2q4 Q4_0 (288 B/tile, 0 spills).
         size_t x8_tot = 0;
         for (int l = 0; l < NL; ++l) {
             const W *ws[NPROJ] = {
@@ -1192,18 +1210,32 @@ struct DFlash2Drafter {
                 const int N = static_cast<int>(t.rows());
                 const int K = static_cast<int>(t.ne[0]);
                 const int ks = choose_ks(N, K);
+                const bool want_q4 = (df2_q4_mode == 2) || (df2_q4_mode == 1 && m >= 6);
                 std::vector<uint8_t> raw(t.bytes);
                 g.read_at(raw.data(), t.bytes, g.data_off + t.off);
-                const size_t nb = dspreg::repack_q8_bytes(N, K);
-                std::vector<uint8_t> rp(nb);
-                dspreg::repack_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), N, K);
-                X8[l][m] = d.alloc_aligned<uint8_t>(dspreg::ALIGN_W, rp.size());
-                d.put(X8[l][m], rp.data(), rp.size());
-                x8_bytes[l][m] = verified_bytes(X8[l][m], rp.size(), "X8");
+                if (want_q4) {
+                    const size_t nb = df2q4::repack_q4_bytes(N, K);
+                    std::vector<uint8_t> rp(nb);
+                    df2q4::repack_q4_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), N, K,
+                                                  df2q4::Q4Rule::LS_MSE);
+                    X8[l][m] = d.alloc_aligned<uint8_t>(df2q4::ALIGN_W, rp.size());
+                    d.q.memcpy(X8[l][m], rp.data(), rp.size()).wait_and_throw();
+                    x8_bytes[l][m] = verified_bytes(X8[l][m], rp.size(), "X4");
+                    x_is_q4[l][m] = true;
+                    x8_tot += rp.size();
+                } else {
+                    const size_t nb = dspreg::repack_q8_bytes(N, K);
+                    std::vector<uint8_t> rp(nb);
+                    dspreg::repack_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), N, K);
+                    X8[l][m] = d.alloc_aligned<uint8_t>(dspreg::ALIGN_W, rp.size());
+                    d.q.memcpy(X8[l][m], rp.data(), rp.size()).wait_and_throw();
+                    x8_bytes[l][m] = verified_bytes(X8[l][m], rp.size(), "X8");
+                    x_is_q4[l][m] = false;
+                    x8_tot += rp.size();
+                }
                 x8_ks[l][m] = ks;
                 x8_N[l][m] = N;
                 x8_K[l][m] = K;
-                x8_tot += rp.size();
             }
         }
 
@@ -1329,10 +1361,12 @@ struct DFlash2Drafter {
 
         std::fprintf(stderr,
                      "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
-                     "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d)\n",
+                     "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d, "
+                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d)\n",
                      NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
-                     x8_tot / 1e6, Vs, hmap ? " shortlist" : " full",
-                     softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0);
+                     x8_tot / 1e6, Vs, hmap ? (hsub_q4 ? " shortlist-q4" : " shortlist") : " full",
+                     softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0,
+                     df2_q4_mode, hsub_q4 ? 1 : 0, df2_attn_xmx_on ? 1 : 0);
     }
 
     ~DFlash2Drafter() {
@@ -1411,39 +1445,84 @@ struct DFlash2Drafter {
         if (!dflash2::detail::mul_ok(static_cast<size_t>(Vh), ov.rb, hsub_bytes)) {
             throw std::runtime_error("dflash2: shortlist output byte size overflow");
         }
-        hsub = d.alloc_aligned<uint8_t>(16, hsub_bytes);
-        (void)verified_bytes(hsub, hsub_bytes, "hsub");
-        hsub_word_copy = (ov.rb % 4) == 0 && dflash2::detail::aligned_ok(ov.p, 4) &&
-                         dflash2::detail::aligned_ok(hsub, 4);
-        if (hsub_word_copy) {
-            const size_t rw = ov.rb / 4;
-            const size_t total = static_cast<size_t>(Vh) * rw;
-            const size_t nwg = (total + df2_detail::GatherRowsK<true>::WG - 1u) / df2_detail::GatherRowsK<true>::WG;
-            d.q.submit([&](sycl::handler &hd) {
-                hd.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<true>::WG),
-                                      sycl::range<1>(df2_detail::GatherRowsK<true>::WG)),
-                    df2_detail::GatherRowsK<true>{ov.p, hsub, hmap, static_cast<size_t>(Vh), rw});
-            }).wait_and_throw();
-        } else {
-            const size_t total = static_cast<size_t>(Vh) * ov.rb;
-            const size_t nwg = (total + df2_detail::GatherRowsK<false>::WG - 1u) / df2_detail::GatherRowsK<false>::WG;
-            d.q.submit([&](sycl::handler &hd) {
-                hd.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<false>::WG),
-                                      sycl::range<1>(df2_detail::GatherRowsK<false>::WG)),
-                    df2_detail::GatherRowsK<false>{ov.p, hsub, hmap, static_cast<size_t>(Vh), ov.rb});
-            }).wait_and_throw();
-        }
-        hsub_t = *ov.t;
-        hsub_t.name = "output.weight.df2_subset";
-        hsub_t.ne = {ov.t->ne[0], static_cast<int64_t>(Vh), 1, 1};
-        hsub_t.bytes = static_cast<uint64_t>(Vh) * static_cast<uint64_t>(ov.rb);
-        hv = WView{&hsub_t, hsub, ov.rb, ov.kind};
+        const bool use_lm_q4 = df2_lm_q4_on && ov.t->type == G_Q6_K && (ov.kind == K_Q6_KP || ov.kind == K_RAW) &&
+                               (Vh % df2q4::TILE_ROWS) == 0 && (E % (df2q4::TILE_K * 8)) == 0 && (E % 256) == 0;
 
-        std::fprintf(stderr, "[dflash2] head over %d tokens (%d cols; list %s, %zu from prompt): %.0f MB output rows\n",
-                     Vs, Vh, (vf && std::strcmp(vf, "1") != 0) ? vf : "built-in", head_nx,
-                     static_cast<double>(Vh) * static_cast<double>(ov.rb) / 1e6);
+        auto gather_to_dev = [&](uint8_t *dst_dev) {
+            hsub_word_copy = (ov.rb % 4) == 0 && dflash2::detail::aligned_ok(ov.p, 4) &&
+                             dflash2::detail::aligned_ok(dst_dev, 4);
+            if (hsub_word_copy) {
+                const size_t rw = ov.rb / 4;
+                const size_t total = static_cast<size_t>(Vh) * rw;
+                const size_t nwg = (total + df2_detail::GatherRowsK<true>::WG - 1u) / df2_detail::GatherRowsK<true>::WG;
+                d.q.submit([&](sycl::handler &hd) {
+                    hd.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<true>::WG),
+                                          sycl::range<1>(df2_detail::GatherRowsK<true>::WG)),
+                        df2_detail::GatherRowsK<true>{ov.p, dst_dev, hmap, static_cast<size_t>(Vh), rw});
+                }).wait_and_throw();
+            } else {
+                const size_t total = static_cast<size_t>(Vh) * ov.rb;
+                const size_t nwg = (total + df2_detail::GatherRowsK<false>::WG - 1u) / df2_detail::GatherRowsK<false>::WG;
+                d.q.submit([&](sycl::handler &hd) {
+                    hd.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::GatherRowsK<false>::WG),
+                                          sycl::range<1>(df2_detail::GatherRowsK<false>::WG)),
+                        df2_detail::GatherRowsK<false>{ov.p, dst_dev, hmap, static_cast<size_t>(Vh), ov.rb});
+                }).wait_and_throw();
+            }
+        };
+
+        if (use_lm_q4) {
+            // Win #41: gather Q6 shortlist temporarily, copy D2H, immediately free 91 MB temp VRAM, then upload 62 MB Q4_0!
+            uint8_t *hsub_tmp = d.alloc_aligned<uint8_t>(16, hsub_bytes);
+            struct TmpRelease {
+                Device &dev;
+                uint8_t *&ptr;
+                ~TmpRelease() {
+                    if (ptr) {
+                        try { dev.q.wait(); } catch (...) {}
+                        dev.release(ptr);
+                        ptr = nullptr;
+                    }
+                }
+            } tmp_guard{d, hsub_tmp};
+            (void)verified_bytes(hsub_tmp, hsub_bytes, "hsub_tmp");
+            gather_to_dev(hsub_tmp);
+            std::vector<uint8_t> h_sub(hsub_bytes);
+            d.q.memcpy(h_sub.data(), hsub_tmp, hsub_bytes).wait_and_throw();
+            d.release(hsub_tmp);
+            hsub_tmp = nullptr;
+
+            const size_t q4_bytes = df2q4::repack_q4_bytes(Vh, E);
+            std::vector<uint8_t> h_q4(q4_bytes);
+            df2q4::repack_q4_from_q6_rows(h_sub.data(), h_sub.size(), ov.rb, Vh, /*planar=*/(ov.kind == K_Q6_KP),
+                                          nullptr, Vs, Vh, E, h_q4.data(), h_q4.size(), df2q4::Q4Rule::LS_MSE);
+            hsub_q4 = d.alloc_aligned<uint8_t>(df2q4::ALIGN_W, q4_bytes);
+            d.q.memcpy(hsub_q4, h_q4.data(), q4_bytes).wait_and_throw();
+            hsub_q4_bytes = verified_bytes(hsub_q4, q4_bytes, "hsub_q4");
+
+            std::fprintf(stderr,
+                         "[dflash2] head over %d tokens (%d cols; list %s, %zu from prompt): "
+                         "%.1f MB dspreg_q4 (saved %.1f MB vs %.1f MB Q6)\n",
+                         Vs, Vh, (vf && std::strcmp(vf, "1") != 0) ? vf : "built-in", head_nx,
+                         static_cast<double>(q4_bytes) / 1e6,
+                         static_cast<double>(hsub_bytes - q4_bytes) / 1e6,
+                         static_cast<double>(hsub_bytes) / 1e6);
+        } else {
+            hsub = d.alloc_aligned<uint8_t>(16, hsub_bytes);
+            (void)verified_bytes(hsub, hsub_bytes, "hsub");
+            gather_to_dev(hsub);
+            hsub_t = *ov.t;
+            hsub_t.name = "output.weight.df2_subset";
+            hsub_t.ne = {ov.t->ne[0], static_cast<int64_t>(Vh), 1, 1};
+            hsub_t.bytes = static_cast<uint64_t>(Vh) * static_cast<uint64_t>(ov.rb);
+            hv = WView{&hsub_t, hsub, ov.rb, ov.kind};
+
+            std::fprintf(stderr, "[dflash2] head over %d tokens (%d cols; list %s, %zu from prompt): %.0f MB output rows\n",
+                         Vs, Vh, (vf && std::strcmp(vf, "1") != 0) ? vf : "built-in", head_nx,
+                         static_cast<double>(Vh) * static_cast<double>(ov.rb) / 1e6);
+        }
     }
 
     // No per-step recurrent state: rejected KV positions are overwritten by the next inject().
@@ -1462,6 +1541,22 @@ struct DFlash2Drafter {
 
     void mm_reg(int l, int m, const sycl::half *xh, size_t x_elems, float *yout, size_t y_elems, const char *label) {
         const int ks = x8_ks[l][m];
+        if (x_is_q4[l][m]) {
+            df2q4::GemmPlanInput gi{};
+            gi.N = x8_N[l][m];
+            gi.K = x8_K[l][m];
+            gi.KS = ks;
+            gi.W = X8[l][m];
+            gi.w_bytes = x8_bytes[l][m];
+            gi.X = reinterpret_cast<const uint16_t *>(xh);
+            gi.x_elems = x_elems;
+            gi.Y_f32 = yout;
+            gi.y_elems = y_elems;
+            const df2q4::GemmPlan plan = df2q4::GemmPlan::make(gi);
+            if (ks == 2) e.pr(label, df2q4::launch_gemm_ks<2, false>(d.q, plan));
+            else e.pr(label, df2q4::launch_gemm_ks<8, false>(d.q, plan));
+            return;
+        }
         const dspreg::Plan plan = dspreg::Plan::make(
             dspreg::make_plan_input(x8_N[l][m], x8_K[l][m], ks, X8[l][m], x8_bytes[l][m], xh, x_elems, yout, y_elems));
         if (ks == 2) e.pr(label, dspreg::launch_ks<2>(d.q, plan));
@@ -1570,6 +1665,41 @@ struct DFlash2Drafter {
                 hd.parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
                     df2_detail::AttnCombK<HQ, HKV, HD, B>{pO, pM, pL, ah, fast_nch});
+            }));
+            return;
+        }
+        // Win #41 coalesced XMX FP16-DPAS long-context attention (nk > 320; RH=32 halves KV reads, 16/16 wins):
+        if (df2_attn_xmx_on && !attn_var_explicit && nk > 320) {
+            df2ax::AttnXmxPlanInput ai{};
+            ai.P0 = P0;
+            ai.win = WIN;
+            ai.km = kmask[l];
+            ai.ch = 32;
+            ai.nch_cap = NCH;
+            ai.use_fma = df2ax::DEFAULT_USE_FMA;
+            ai.q = q;
+            ai.q_elems = q_elems;
+            ai.k = k;
+            ai.k_elems = k_elems;
+            ai.v = v;
+            ai.v_elems = v_elems;
+            ai.K = reinterpret_cast<const uint16_t *>(Kc[l]);
+            ai.K_elems = ring_elems_v;
+            ai.Vv = reinterpret_cast<const uint16_t *>(Vc[l]);
+            ai.Vv_elems = ring_elems_v;
+            ai.pO = pO;
+            ai.pO_elems = pO_elems;
+            ai.pM = pM;
+            ai.pM_elems = pM_elems;
+            ai.pL = pL;
+            ai.pL_elems = pL_elems;
+            const df2ax::AttnXmxPlan plan = df2ax::AttnXmxPlan::make(ai);
+            e.pr("df2_attn", df2ax::launch_attn_span_xmx_cfg<32, df2ax::DEFAULT_USE_FMA>(d.q, plan));
+            const int xmx_nch = plan.nch();
+            e.pr("df2_attn_comb", d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
+                    df2_detail::AttnCombK<HQ, HKV, HD, B>{pO, pM, pL, ah, xmx_nch});
             }));
             return;
         }
@@ -1720,7 +1850,20 @@ struct DFlash2Drafter {
             mm_reg(l, 5, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_ffn_cproj");
             run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
 
-            if (df2_fast_on) {
+            if (df2_fast_on && x_is_q4[l][6] && x_is_q4[l][7]) {
+                df2q4::GateUpSiluPlanInput gusi{};
+                gusi.N = F;
+                gusi.K = E;
+                gusi.W_gate = X8[l][6];
+                gusi.w_gate_bytes = x8_bytes[l][6];
+                gusi.W_up = X8[l][7];
+                gusi.w_up_bytes = x8_bytes[l][7];
+                gusi.X = reinterpret_cast<const uint16_t *>(xh16);
+                gusi.x_elems = xh16_elems;
+                gusi.GH = reinterpret_cast<uint16_t *>(gh);
+                gusi.gh_elems = gh_elems;
+                e.pr("df2_ffn_gus", df2q4::launch_gate_up_silu(d.q, df2q4::GateUpSiluPlan::make(gusi)));
+            } else if (df2_fast_on) {
                 df2fast::GateUpSiluPlanInput gusi{};
                 gusi.N = F;
                 gusi.K = E;
@@ -1743,12 +1886,42 @@ struct DFlash2Drafter {
             add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
         }
 
-        // 3. Final RMSNorm -> both contiguous y ([B][E], for selector_gate) and lane-order yl (for batched LM head).
-        e.pr("df2_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, yl));
+        // 3. Final RMSNorm -> contiguous y ([B][E]) and (when Q6 LM head is active) lane-order yl.
+        e.pr("df2_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, hsub_q4 ? nullptr : yl));
 
         // 4. Batched unary LM head over draft slots 1..n ONLY (UN-SOFTCAPPED: SoftcapMode::AfterCorrection!).
-        const int lx = static_cast<int>(xlane_floats(E));
-        if (multi_ok(hv)) {
+        bool lm_cast_ready = false;
+        if (hsub_q4 != nullptr) {
+            // Win #41: cast y[1..n] -> xh16[0..n-1] (zero-padded to 8 slots), shared by BOTH df2_lm_head and df2_sel_gate!
+            const size_t active = static_cast<size_t>(n) * static_cast<size_t>(E);
+            const size_t total = static_cast<size_t>(B) * static_cast<size_t>(E);
+            const size_t nwg = (total + df2fast::CastPadF32ToH16K::WG - 1u) / df2fast::CastPadF32ToH16K::WG;
+            e.pr("df2_lm_cast", d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(nwg * df2fast::CastPadF32ToH16K::WG),
+                                      sycl::range<1>(df2fast::CastPadF32ToH16K::WG)),
+                    df2fast::CastPadF32ToH16K{y + static_cast<size_t>(E), xh16, active, total});
+            }));
+            lm_cast_ready = true;
+
+            df2q4::GemmPlanInput lmi{};
+            lmi.N = Vh;
+            lmi.K = E;
+            lmi.KS = 8;
+            lmi.out_slots = n;
+            lmi.slot0 = 0;
+            lmi.n_rows_out = Vs;
+            lmi.ldy = Vh;
+            lmi.out_f16 = false;
+            lmi.W = hsub_q4;
+            lmi.w_bytes = hsub_q4_bytes;
+            lmi.X = reinterpret_cast<const uint16_t *>(xh16);
+            lmi.x_elems = xh16_elems;
+            lmi.Y_f32 = base;
+            lmi.y_elems = base_elems;
+            e.pr("df2_lm_head", df2q4::launch_gemm_ks<8, false>(d.q, df2q4::GemmPlan::make(lmi)));
+        } else if (multi_ok(hv)) {
+            const int lx = static_cast<int>(xlane_floats(E));
             if (n == 1) {
                 e.pr("df2_lm_head", gemv_v(d.q, hv, yl + static_cast<size_t>(lx), lx, base, Vh, 1, Tune{1, 1}, true));
             } else {
@@ -1790,18 +1963,19 @@ struct DFlash2Drafter {
             sgi.E = E;
             sgi.R = R;
             sgi.KS = 8;
-            sgi.preconverted_h16 = false;
+            sgi.preconverted_h16 = lm_cast_ready;
             sgi.W_repacked = sel_hidden_rp;
             sgi.w_bytes = sel_hidden_rp_bytes;
-            sgi.y_f32 = y + static_cast<size_t>(E);
-            sgi.y_f32_elems = y_elems - static_cast<size_t>(E);
+            sgi.y_f32 = lm_cast_ready ? nullptr : (y + static_cast<size_t>(E));
+            sgi.y_f32_elems = lm_cast_ready ? 0 : (y_elems - static_cast<size_t>(E));
             sgi.yh16 = reinterpret_cast<uint16_t *>(xh16);
             sgi.yh16_elems = xh16_elems;
             sgi.gate_out = sel_gate;
             sgi.gate_out_elems = sel_gate_elems;
             sycl::event cast_ev;
-            sycl::event gate_ev = df2fast::launch_sel_gate_fast(d.q, df2fast::SelGateFastPlan::make(sgi), &cast_ev);
-            e.pr("df2_sel_cast", cast_ev);
+            sycl::event gate_ev = df2fast::launch_sel_gate_fast(
+                d.q, df2fast::SelGateFastPlan::make(sgi), lm_cast_ready ? nullptr : &cast_ev);
+            if (!lm_cast_ready) e.pr("df2_sel_cast", cast_ev);
             e.pr("df2_sel_gate", gate_ev);
         } else {
             dflash2::GatePlanInput gi{};
