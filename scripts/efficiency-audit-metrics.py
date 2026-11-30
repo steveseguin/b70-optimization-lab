@@ -9,6 +9,7 @@ Metrics per window (default: last 7 days):
 - commits by Git author name and per day, with separate co-author counts
 - campaigns: prereg-to-result latency, outcome class from the result's
   ``status``/``decision`` text, arms per lane per day
+- published Inkling measurement rows by UTC date (not campaigns or attempts)
 - infrastructure events mentioned in results/notes (fault, reset, lockup,
   freeze, coredump, reboot)
 - process-rule signals: speed verdicts from a single server, oracle-gated
@@ -20,6 +21,7 @@ import argparse
 import collections
 import datetime as dt
 import json
+import math
 import re
 import subprocess
 import sys
@@ -188,6 +190,54 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
     return campaigns
 
 
+
+INKLING_SCOREBOARD = "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+SCOREBOARD_COLUMNS = (
+    "date", "commit", "baseline_ver", "cards", "prompt_3k_tps", "prompt_31k_tps",
+    "prompt_100k_tps", "prompt_200k_tps", "decode_short_plain_tps",
+    "decode_short_dspark_tps", "decode_100k_dspark_tps", "decode_200k_dspark_tps",
+    "decode_1m_dspark_tps", "notes",
+)
+
+
+def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict:
+    """Count committed measurements, not campaign starts, retries or outcomes."""
+    lines = source.splitlines()
+    if not lines or tuple(lines[0].split(",")) != SCOREBOARD_COLUMNS:
+        raise ValueError("unrecognized Inkling scoreboard header")
+    first_day = today - dt.timedelta(days=days - 1)
+    by_day: collections.Counter[str] = collections.Counter()
+    malformed = 0
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        # The fixed columns never contain commas. Legacy notes can be unquoted.
+        fields = line.split(",", len(SCOREBOARD_COLUMNS) - 1)
+        if len(fields) != len(SCOREBOARD_COLUMNS):
+            malformed += 1
+            continue
+        date, commit, baseline, cards, *values, _notes = fields
+        try:
+            day = dt.date.fromisoformat(date)
+            speeds = [float(value) for value in values if value.strip()]
+            valid = (day.isoformat() == date and bool(commit.strip()) and bool(baseline.strip())
+                     and int(cards) > 0 and bool(speeds)
+                     and all(math.isfinite(speed) and speed >= 0 for speed in speeds))
+        except ValueError:
+            valid = False
+        if not valid:
+            malformed += 1
+            continue
+        if first_day <= day <= today:
+            by_day[date] += 1
+    return {
+        "source": INKLING_SCOREBOARD,
+        "start_utc_date": first_day.isoformat(), "end_utc_date": today.isoformat(),
+        "total": sum(by_day.values()), "by_utc_date": dict(sorted(by_day.items())),
+        "malformed_rows_in_source": malformed,
+    }
+
+
 def commit_age(repo: Path, now: dt.datetime, path: str | None = None) -> float | None:
     timestamp = git(repo, "log", "-1", "--format=%cI", *(["--", path] if path else [])).strip()
     return round((now - dt.datetime.fromisoformat(timestamp)).total_seconds() / 86400, 3) if timestamp else None
@@ -202,6 +252,8 @@ def main() -> int:
     ap.add_argument("--unshallow", action="store_true", help="allow git fetch --unshallow when history is shallow")
     ap.add_argument("--allow-shallow", action="store_true", help="allow incomplete history, with a JSON warning")
     a = ap.parse_args()
+    if a.days < 1:
+        ap.error("--days must be positive")
     repo = a.repo
     shallow = git(repo, "rev-parse", "--is-shallow-repository").strip() == "true"
     if shallow and a.unshallow:
@@ -247,6 +299,18 @@ def main() -> int:
         lanes[campaign["lane"]][campaign["outcome"]] += 1
     lat = [c["latency_hours"] for c in campaigns if c["latency_hours"] is not None]
 
+    # Use the committed snapshot, not local edits. This day-level count cannot
+    # fill campaign latency or distinguish attempts from repeated measurements.
+    scoreboard = None
+    if INKLING_SCOREBOARD in tracked:
+        try:
+            scoreboard = summarize_inkling_scoreboard(
+                git(repo, "show", f"HEAD:{INKLING_SCOREBOARD}"), now.date(), a.days)
+        except (subprocess.CalledProcessError, ValueError) as error:
+            message = f"Inkling scoreboard unavailable: {error}"
+            warnings.append(message)
+            print(f"warning: {message}", file=sys.stderr)
+
     # infra events in notes/results within window
     infra = []
     for p in list(repo.glob("experiments/*/notes/*.md")) + list(repo.glob("experiments/*/data/*result*.json")):
@@ -271,6 +335,7 @@ def main() -> int:
         "days_since_last_commit_by_lane": {lane: commit_age(repo, now, f"experiments/{lane}")
                                            for lane in sorted({Path(p).parts[1] for p in tracked if len(Path(p).parts) >= 3})},
         "longest_commit_gaps_hours": [round(g, 1) for g in long_gaps],
+        "inkling_published_measurement_rows": scoreboard,
         "campaigns_total": len(campaigns), "campaigns_by_lane_outcome": {k: dict(v) for k, v in lanes.items()},
         "prereg_to_result_latency_hours": {"median": round(sorted(lat)[len(lat) // 2], 2) if lat else None,
                                            "max": round(max(lat), 2) if lat else None, "n": len(lat)},
@@ -290,6 +355,10 @@ def main() -> int:
                  f"- infra-event files: {len(infra)}",
                  f"- single-server speed verdicts: {summary['rule_signals']['single_server_speed_verdicts']}",
                  f"- frozen-oracle gates on changed kernels: {summary['rule_signals']['frozen_oracle_gates']}", ""]
+        if scoreboard is not None:
+            lines.insert(3, f"- Inkling published measurement rows: {scoreboard['total']} "
+                         f"({scoreboard['start_utc_date']} through {scoreboard['end_utc_date']} UTC dates; "
+                         "not campaigns or total attempts)")
         a.markdown.write_text("\n".join(lines) + "\n")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
