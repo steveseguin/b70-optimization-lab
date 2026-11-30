@@ -4,6 +4,9 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined tools/test_df2_fast.cpp -o /tmp/test_df2_fast_fma
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DINK_NO_FMA -fsanitize=address,undefined tools/test_df2_fast.cpp -o /tmp/test_df2_fast_nofma
 
+// Run WITH a GGUF path (or no arguments for the existing lab default) for the full suite.
+// Run with --synthetic-only on a clean host to skip only the checks that read real drafter weights.
+
 #define INK_DF2FAST_HOST_ONLY 1
 #define INK_DFLASH2_HOST_ONLY 1
 #include "../src/dflash2_fast.hpp"
@@ -19,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -327,7 +331,7 @@ std::vector<double> oracle_swa_attn_f64(const float *q, const float *k, const fl
 }
 
 // ---- Test 1: Target 1 (SelGateFastPlan validation, exactness vs dspreg, precision on real GGUF) ---------------
-void test_sel_gate_fast(const std::string &gguf_path) {
+void test_sel_gate_fast(const std::optional<std::string> &gguf_path) {
     std::printf("[Test 1] Target 1: SelGateFastPlan & dspreg<8> selector gate...\n");
 
     // 1A. Fail-closed plan validation tests
@@ -389,7 +393,11 @@ void test_sel_gate_fast(const std::string &gguf_path) {
     }
 
     // 1B. Real GGUF selector_hidden.weight + selector codebooks precision & lattice agreement test
-    ink::GGUF g(gguf_path);
+    if (!gguf_path) {
+        std::printf("  SKIP real GGUF selector/codebook checks (--synthetic-only)\n");
+        return;
+    }
+    ink::GGUF g(*gguf_path);
     const ink::Tensor &t_sh = g.at("selector_hidden.weight");
     const ink::Tensor &t_sp = g.at("selector_predecessor.weight");
     const ink::Tensor &t_sn = g.at("selector_successor.weight");
@@ -1022,7 +1030,7 @@ void test_attn_fast() {
 }
 
 // ---- Test 3: Target 3 (Bonus) Fused GateUpSiluPlan validation & real-weight accuracy ---------------------------
-void test_gate_up_silu(const std::string &gguf_path) {
+void test_gate_up_silu(const std::optional<std::string> &gguf_path) {
     std::printf("[Test 3] Target 3 (Bonus): GateUpSiluPlan & DspFfnGateUpSiluK (KS=4+4)...\n");
 
     // 3A. Fail-closed plan validation
@@ -1053,7 +1061,11 @@ void test_gate_up_silu(const std::string &gguf_path) {
     }
 
     // 3B. Verify on slice of real blk.0.ffn_gate.weight & blk.0.ffn_up.weight (N=256 rows, K=2304)
-    ink::GGUF g(gguf_path);
+    if (!gguf_path) {
+        std::printf("  SKIP real GGUF FFN gate/up checks (--synthetic-only)\n");
+        return;
+    }
+    ink::GGUF g(*gguf_path);
     const ink::Tensor &tg = g.at("blk.0.ffn_gate.weight");
     const ink::Tensor &tu = g.at("blk.0.ffn_up.weight");
     CHECK(tg.type == ink::G_Q8_0 && tg.ne[0] == df::SEL_E && tg.rows() == df::FFN_F);
@@ -1113,18 +1125,31 @@ void test_gate_up_silu(const std::string &gguf_path) {
 } // namespace
 
 int main(int argc, char **argv) {
-    const std::string gguf_path =
-        (argc > 1) ? std::string(argv[1])
-                   : std::string("/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf");
+    const bool synthetic_only = argc == 2 && std::strcmp(argv[1], "--synthetic-only") == 0;
+    if (argc > 2 || (argc == 2 && argv[1][0] == '-' && !synthetic_only)) {
+        std::fprintf(stderr, "Usage: %s [DFlash2.gguf | --synthetic-only]\n", argv[0]);
+        return 2;
+    }
+    std::optional<std::string> gguf_path;
+    if (!synthetic_only) {
+        gguf_path = argc == 2 ? argv[1]
+            : "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf";
+    }
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else
     const char *mode = "FMA";
 #endif
-    std::printf("=== test_df2_fast [%s] ===\n", mode);
-    test_sel_gate_fast(gguf_path);
-    test_attn_fast();
-    test_gate_up_silu(gguf_path);
+    std::printf("=== test_df2_fast [%s, %s] ===\n", mode,
+                synthetic_only ? "synthetic-only" : "full GGUF suite");
+    try {
+        test_sel_gate_fast(gguf_path);
+        test_attn_fast();
+        test_gate_up_silu(gguf_path);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "test_df2_fast could not complete: %s\n", e.what());
+        return 1;
+    }
 
     std::printf("=== SUMMARY [%s]: %d passed, %d failed ===\n", mode, g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
