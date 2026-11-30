@@ -398,6 +398,7 @@ SPLIT_RESIDENT_BYTES = 11_706_444_800
 FIXED_WORKSPACE_BYTES = 611_967_416
 RING9_STAGING_BYTES = 8_388_608
 RING9_BASE_UBATCH = 512
+RING9_MAX_UBATCH = 896
 RING9_WORKSPACE_BYTES_PER_TOKEN = 1 << 20
 RING9_REPACK_PEAK_BYTES = 512 << 20
 SWA_WINDOW = 1024
@@ -506,6 +507,35 @@ def validate_wide_admission(seqs, ctx, ubatch, split, ring9_on, env):
                              f"(ctx={ctx}, INK_UBATCH={ubatch}, effective ring={ring_width}, active={ring})")
 
 
+def resolve_wide_admission(seqs, ctx, split, ring9_val, worker_env, ub=None, ub_src="seq_ubatch",
+                           available_bytes=B70_BYTES):
+    """Validate wide ubatch and Ring9 admission; when ub is None (unset), try 896 (512 if ctx <= 512) and fall back to 512."""
+    def _admit(cand_ub, src):
+        if cand_ub < seqs:
+            raise SystemExit(f"config.json: {src} ({cand_ub}) must be at least seqs_per_card ({seqs})")
+        if split and cand_ub > RING9_MAX_UBATCH:
+            raise SystemExit(f"config.json: split-wide requires {src} ({cand_ub}) <= 896, including INK_RING9=0")
+        ring9_on = choose_ring9(seqs, ctx, split, ring9_val, cand_ub,
+                                ring_enabled=_strict_env_bool(worker_env, "INK_RING", True),
+                                vt=_strict_env_bool(worker_env, "INK_VT", True),
+                                available_bytes=available_bytes)
+        if ring9_on and cand_ub > RING9_MAX_UBATCH:
+            raise SystemExit(f"config.json: {src} ({cand_ub}) must be at most 896 when tight SWA ring9 is active "
+                             f"(seqs_per_card {seqs}, seq_ctx {ctx})")
+        validate_wide_admission(seqs, ctx, cand_ub, split, ring9_on, worker_env)
+        return cand_ub, ring9_on
+
+    if ub is not None:
+        return _admit(ub, ub_src)
+    auto_cap = RING9_BASE_UBATCH if ctx <= RING9_BASE_UBATCH else RING9_MAX_UBATCH
+    if auto_cap <= RING9_BASE_UBATCH:
+        return _admit(auto_cap, ub_src)
+    try:
+        return _admit(auto_cap, ub_src)
+    except SystemExit:
+        return _admit(RING9_BASE_UBATCH, ub_src)
+
+
 class Engine:
     def __init__(self, card):
         # a card, or a list of cards: the model split over them ("split": the applications where each next card's part
@@ -531,7 +561,7 @@ class Engine:
             self.tiers = sorted(int(t) for t in CFG["split_ctx_tiers"])
         # several conversations per card (seqs_per_card > 1): one engine (INK_SEQS) holds them all at one context size
         # (seq_ctx, default the smallest tier, or 8K for the wide engine), so it never grows; prompts in steps of
-        # seq_ubatch (default 896 for narrow <= 8, 512 for wide 9..32) tokens
+        # seq_ubatch (default 896 for narrow <= 8; 896 with fallback to 512 for wide 9..32) tokens
         raw_seqs = CFG["seqs_per_card"] if "seqs_per_card" in CFG else 1
         self.seqs = max(1, _parse_int_cfg("seqs_per_card", raw_seqs))
         split_pipe_env = dict(os.environ)
@@ -548,6 +578,7 @@ class Engine:
             raise SystemExit("config.json: INK_SPLIT_PIPE=1 requires wide cards [[0,1]] and split 24")
         self.engine_bin = CFG["engine_bin"]
         self.wide_ubatch = None
+        self.wide_ubatch_explicit = False
         if self.seqs > 8:
             if self.seqs > 32:
                 raise SystemExit(f"config.json: seqs_per_card must be at most 32 (got {self.seqs})")
@@ -567,29 +598,20 @@ class Engine:
             self.tiers = [wide_ctx]
             eenv = CFG.get("engine_env") or {}
             if "INK_UBATCH" in eenv and eenv["INK_UBATCH"] is not None:
-                raw_ub, ub_src = eenv["INK_UBATCH"], "engine_env.INK_UBATCH"
+                explicit_ub, ub_src = _parse_int_cfg("engine_env.INK_UBATCH", eenv["INK_UBATCH"]), "engine_env.INK_UBATCH"
             elif "INK_UBATCH" not in eenv and "INK_UBATCH" in os.environ:
-                raw_ub, ub_src = os.environ["INK_UBATCH"], "INK_UBATCH"
+                explicit_ub, ub_src = _parse_int_cfg("INK_UBATCH", os.environ["INK_UBATCH"]), "INK_UBATCH"
             elif "seq_ubatch" in CFG:
-                raw_ub, ub_src = CFG["seq_ubatch"], "seq_ubatch"
+                explicit_ub, ub_src = _parse_int_cfg("seq_ubatch", CFG["seq_ubatch"]), "seq_ubatch"
             else:
-                raw_ub, ub_src = 512, "seq_ubatch"
-            ub = _parse_int_cfg(ub_src, raw_ub)
-            if ub < self.seqs:
-                raise SystemExit(f"config.json: {ub_src} ({ub}) must be at least seqs_per_card ({self.seqs})")
+                explicit_ub, ub_src = None, "seq_ubatch"
+            self.wide_ubatch_explicit = explicit_ub is not None
             ring9_val = eenv.get("INK_RING9", os.environ.get("INK_RING9"))
-            if self.wide_split and ub > 896:
-                raise SystemExit(f"config.json: split-wide requires {ub_src} ({ub}) <= 896, including INK_RING9=0")
-            self.wide_ubatch = ub
             worker_env = self._spawn_environment()
             # HTTP uses the conservative B70 budget; the worker repeats this admission with live free memory on both cards.
-            ring9_on = choose_ring9(self.seqs, wide_ctx, self.wide_split, ring9_val, ub,
-                                    ring_enabled=_strict_env_bool(worker_env, "INK_RING", True),
-                                    vt=_strict_env_bool(worker_env, "INK_VT", True))
-            if ring9_on and ub > 896:
-                raise SystemExit(f"config.json: {ub_src} ({ub}) must be at most 896 when tight SWA ring9 is active "
-                                 f"(seqs_per_card {self.seqs}, seq_ctx {wide_ctx})")
-            validate_wide_admission(self.seqs, wide_ctx, ub, self.wide_split, ring9_on, worker_env)
+            ub, _ring9_on = resolve_wide_admission(self.seqs, wide_ctx, self.wide_split, ring9_val, worker_env,
+                                                   ub=explicit_ub, ub_src=ub_src)
+            self.wide_ubatch = ub
         elif self.seqs > 1:
             self.tiers = [int(CFG.get("seq_ctx", self.tiers[0]))]
         self.max_ctx = self.tiers[-1]
@@ -618,7 +640,12 @@ class Engine:
             if self.seqs > 8:
                 env.setdefault("ZES_ENABLE_SYSMAN", "1")
             if self.wide_ubatch is not None:
-                env["INK_UBATCH"] = str(self.wide_ubatch)
+                if self.wide_ubatch_explicit:
+                    env["INK_UBATCH"] = str(self.wide_ubatch)
+                else:
+                    env.pop("INK_UBATCH", None)
+            elif self.seqs > 8:
+                env.pop("INK_UBATCH", None)
             else:
                 env.setdefault("INK_UBATCH", str(CFG.get("seq_ubatch", 896)))
         if self.split_cards:  # (no pictures with a split; wide permits only head 0, tail 1, cut 24)

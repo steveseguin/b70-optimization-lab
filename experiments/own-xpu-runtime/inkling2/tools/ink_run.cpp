@@ -516,7 +516,7 @@ int main(int argc, char **argv) {
             ub = (int)v;
         }
 #ifdef INK_WIDE_MULTI
-        if (configured_seqs > 1 && !ub_fixed) ub = std::min(ub, 512);
+        if (configured_seqs > 1 && !ub_fixed) ub = std::min(ub, multi::RING9_MAX_UBATCH);
 #endif
         if (!ub_fixed) {
             int need = 512;
@@ -525,7 +525,8 @@ int main(int argc, char **argv) {
         }
 #ifdef INK_WIDE_MULTI
         // Resolve the same admission contract HTTP uses before either split stage uploads weights. In particular, an
-        // unset INK_UBATCH has already been clamped above, and auto no_fit cannot fall through to standard R=2048.
+        // unset INK_UBATCH has already been clamped above (default up to 896 with automatic fallback to 512 if 896 does
+        // not fit admission), and auto no_fit cannot fall through to standard R=2048.
         if (configured_seqs > 1) {
             HParams admission_hp;
             admission_hp.load(g);
@@ -536,14 +537,14 @@ int main(int argc, char **argv) {
                 admission_switches = multi::split_wide_switches_from_env();
                 multi::validate_split_wide_switches(admission_switches);
             } else {
+                if (ub < configured_seqs)
+                    throw std::runtime_error("INK_UBATCH must be at least INK_SEQS (" + std::to_string(configured_seqs) + ")");
                 admission_switches.vt = multi::env_bool("INK_VT", true);
                 admission_switches.ring = multi::env_bool("INK_RING", true);
             }
-            const int admission_ring_w = multi::split_ring_width(ub, admission_hp.n_swa);
-            const bool admission_ring = multi::split_ring_active(ctx, admission_ring_w, admission_switches.vt, admission_switches.ring);
-            bool admission_ring9 = wide_cfg.ring9 == multi::Ring9Mode::On;
+            uint64_t admission_available = 0;
             if (wide_cfg.ring9 == multi::Ring9Mode::Auto) {
-                uint64_t admission_available = d.free_mem();
+                admission_available = d.free_mem();
                 if (split_multi) {
                     wide_admission_device = std::make_unique<Device>(0);
                     const uint64_t head_free = wide_admission_device->free_mem(), tail_free = admission_available;
@@ -551,13 +552,36 @@ int main(int argc, char **argv) {
                     std::fprintf(stderr, "[ring9] pre-upload live free: card 0 %.3f GiB, card 1 %.3f GiB\n",
                                  head_free / (double)multi::GIB, tail_free / (double)multi::GIB);
                 }
-                const multi::Ring9Memory memory = multi::b70_ring9_memory(configured_seqs, ctx, ub, split_multi,
-                                                                          admission_available, admission_switches.vt);
-                const bool tight_valid = multi::ring9_geometry_valid(admission_ring, ub, admission_ring_w, admission_hp.n_swa);
-                admission_ring9 = multi::plan_ring9(wide_cfg.ring9,
-                    multi::estimate_ring9(configured_seqs, memory, admission_ring ? admission_ring_w : 0, tight_valid));
             }
-            multi::validate_effective_ring9(admission_ring9, admission_ring, ub, admission_ring_w, admission_hp.n_swa);
+            auto check_admission = [&](int cand_ub) {
+                if (split_multi) multi::validate_split_wide_admission(configured_seqs, cand_ub);
+                else if (cand_ub < configured_seqs)
+                    throw std::runtime_error("INK_UBATCH must be at least INK_SEQS (" + std::to_string(configured_seqs) + ")");
+                const int admission_ring_w = multi::split_ring_width(cand_ub, admission_hp.n_swa);
+                const bool admission_ring = multi::split_ring_active(ctx, admission_ring_w, admission_switches.vt, admission_switches.ring);
+                bool admission_ring9 = wide_cfg.ring9 == multi::Ring9Mode::On;
+                if (wide_cfg.ring9 == multi::Ring9Mode::Auto) {
+                    const multi::Ring9Memory memory = multi::b70_ring9_memory(configured_seqs, ctx, cand_ub, split_multi,
+                                                                              admission_available, admission_switches.vt);
+                    const bool tight_valid = multi::ring9_geometry_valid(admission_ring, cand_ub, admission_ring_w, admission_hp.n_swa);
+                    admission_ring9 = multi::plan_ring9(wide_cfg.ring9,
+                        multi::estimate_ring9(configured_seqs, memory, admission_ring ? admission_ring_w : 0, tight_valid));
+                }
+                multi::validate_effective_ring9(admission_ring9, admission_ring, cand_ub, admission_ring_w, admission_hp.n_swa);
+            };
+            if (!ub_fixed && ub > multi::RING9_BASE_UBATCH) {
+                try {
+                    check_admission(ub);
+                } catch (const std::runtime_error &) {
+                    const int fallback_ub = multi::RING9_BASE_UBATCH;
+                    std::fprintf(stderr, "[ink] auto wide ubatch %d did not fit admission for seqs=%d ctx=%d; falling back to %d\n",
+                                 ub, configured_seqs, ctx, fallback_ub);
+                    ub = fallback_ub;
+                    check_admission(ub);
+                }
+            } else {
+                check_admission(ub);
+            }
         }
 #endif
         Weights w;
@@ -1237,7 +1261,12 @@ int main(int argc, char **argv) {
         // @@D's rounds = tokens written, guessed and kept 0
         if (serve && e.seqs.size() > 1) {
             const int ns = (int)e.seqs.size(), eos = e.m.hp.eos;
+#ifdef INK_WIDE_MULTI
+            // Wide serving defaults INK_SEQS_CHUNK to min(ubatch, 896) so prefill matches auto wide ubatch.
+            const int chunk = std::getenv("INK_SEQS_CHUNK") ? std::max(16, std::atoi(std::getenv("INK_SEQS_CHUNK"))) : std::min(e.T, 896);
+#else
             const int chunk = std::getenv("INK_SEQS_CHUNK") ? std::max(16, std::atoi(std::getenv("INK_SEQS_CHUNK"))) : 512;
+#endif
             struct Job {
                 std::string rid;
                 std::vector<int32_t> ids, out;

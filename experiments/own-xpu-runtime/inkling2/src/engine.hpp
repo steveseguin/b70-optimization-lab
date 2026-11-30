@@ -43,6 +43,9 @@
 #include "ops.hpp"
 #include "xmx_small3_ppair.hpp"
 #include "moe_route_opt.hpp"
+#ifdef INK_WIDE_MULTI
+#include "moe_route_plan_wide.hpp"
+#endif
 #include "xmx_q_direct.hpp"
 #include "xmx_prod2_ppair.hpp"
 #include "moe_route_group_opt.hpp"
@@ -300,6 +303,12 @@ struct Engine {
     size_t xP_u16 = 0, xnp_u16 = 0, xnh_u16 = 0, xst_cap = 0, yk_floats = 0;
     size_t eids_cap = 0, wts_cap = 0, cst_floats = 0, conv_slot_floats = 0, act_e_bytes = 0;
     size_t tab_floats = 0, q_floats = 0, sinks_floats = 0, gate_floats = 0, att_floats = 0;
+#ifdef INK_WIDE_MULTI
+    // Win #37 (R19) strict 0/1 wide lever: single-launch fused wide-MoE route + group + chunk plan (moe_route_plan_wide.hpp)
+    bool route_plan_wide_on = live_env_flag("INK_ROUTE_PLAN_WIDE", true);
+    mrpw::BufBytes mrpw_base_caps{};
+    std::vector<size_t> mrpw_bias_bytes;
+#endif
 #ifndef INK_WIDE_MULTI
     // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
     // INK_NVSP: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8 prompt sidecar
@@ -1408,6 +1417,28 @@ struct Engine {
 #endif
         if (eids) eids_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(eids)) / sizeof(int32_t));
         if (wts) wts_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(wts)) / sizeof(float));
+#ifdef INK_WIDE_MULTI
+        mrpw_bias_bytes.assign(m.L.size(), 0);
+        for (size_t ip = 0; ip < m.L.size(); ++ip)
+            mrpw_bias_bytes[ip] = owned_f32(m.L[ip].exp_probs_b) * sizeof(float);
+        mrpw_base_caps = mrpw::BufBytes{};
+        if (rlog) mrpw_base_caps.logits = std::min<size_t>((size_t)h.n_expert * (size_t)T * sizeof(float),
+                                                           owned_rem(reinterpret_cast<const uint8_t *>(rlog)));
+        mrpw_base_caps.ids = eids_cap * sizeof(int32_t);
+        mrpw_base_caps.wts = wts_cap * sizeof(float);
+        if (grp.slots) mrpw_base_caps.slots = std::min<size_t>(grp_slots_cap * sizeof(int32_t),
+                                                               owned_rem(reinterpret_cast<const uint8_t *>(grp.slots)));
+        if (wide_kmax > 0) {
+            const size_t wide_cb = (size_t)xw::chunk_bound(wide_kmax, h.n_expert);
+            mrpw_base_caps.count = (size_t)xw::C_N * sizeof(int32_t);
+            mrpw_base_caps.cexp = wide_cb * sizeof(int32_t);
+            mrpw_base_caps.cs0 = wide_cb * sizeof(int32_t);
+            mrpw_base_caps.cn = wide_cb * sizeof(int32_t);
+            mrpw_base_caps.cp0 = wide_cb * sizeof(int32_t);
+            mrpw_base_caps.spad = (size_t)wide_kmax * sizeof(int32_t);
+            mrpw_base_caps.spos = (size_t)wide_kmax * sizeof(int32_t);
+        }
+#endif
         if (cst) cst_floats = std::min<size_t>((size_t)(SB_MAX - 1) * h.n_app * conv_n, owned_rem(reinterpret_cast<const uint8_t *>(cst)) / sizeof(float));
         {
             const size_t conv_tot = (size_t)2 * conv_n * h.n_app;
@@ -4041,6 +4072,29 @@ struct Engine {
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
+#ifdef INK_WIDE_MULTI
+            const bool want_wide_nvfp4 = xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P &&
+                                         wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
+            const bool want_wide_xq = !want_wide_nvfp4 && xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ &&
+                                      wide_cfg.wide_xq && an == ntok && multi::wide_moe_rows(ntok);
+            bool mrpw_done = false;
+            if ((want_wide_nvfp4 || want_wide_xq) && route_sg && route_plan_wide_on && !route_stats &&
+                mrpw::domain_ok(h.n_expert, h.n_used, an) &&
+                d.q.get_context() == d.ctx && d.q.get_device() == d.dev) {
+                const xw::Plan &wplan = want_wide_nvfp4 ? wide_moe.p : wide_xq.p;
+                const float *bias_p = f32(l.exp_probs_b);
+                mrpw::BufBytes sub_caps = mrpw_base_caps;
+                sub_caps.bias = (bias_p && ip >= 0 && ip < (int)mrpw_bias_bytes.size()) ? mrpw_bias_bytes[ip] : 0;
+                const mrpw::BufBytes actual = mrpw::device_caps(d, rlog, bias_p, eids, wts, grp.slots, wplan);
+                const mrpw::BufBytes eff = mrpw::min_caps(actual, sub_caps);
+                if (mrpw::launch_check(rlog, bias_p, h.n_expert, h.n_used, an, eids, wts, grp.slots, wplan, eff).what == nullptr) {
+                    pr("moe_route_plan", mrpw::moe_route_plan_wide(d, d.q, rlog, bias_p, h.n_expert, h.n_used,
+                                                                   h.expert_scale, eids, wts, an, grp.slots, wplan, &sub_caps));
+                    mrpw_done = true;
+                }
+            }
+            if (!mrpw_done) {
+#endif
             if (route_grouped) {
                 if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used) && ip >= 0 && ip < (int)rgo_caps.size() &&
                     rgo_caps[ip].bias >= (size_t)h.n_expert)
@@ -4053,6 +4107,9 @@ struct Engine {
             } else
                 pr("moe_route", (route_sg ? (route_opt_on ? ro::moe_route_opt : ops::moe_route_sg) : ops::moe_route)(
                                     d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale, eids, wts, an));
+#ifdef INK_WIDE_MULTI
+            }
+#endif
             if (route_stats && ntok > 1) { // INK_ROUTE_STATS=1: distinct experts of the step's tokens per layer (stderr)
                 std::vector<int32_t> hv(K);
                 d.q.wait();
@@ -4073,8 +4130,10 @@ struct Engine {
                     const bool use_wide = wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
                     if (use_wide) {
                         const int ch = xw::chunk_bound(K, h.n_expert), prs = xw::Wide::prs_of(K);
-                        pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
-                        pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_moe.p));
+                        if (!mrpw_done) {
+                            pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
+                            pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_moe.p));
+                        }
                         pr("moe_tiles", xw::split_once_wide(d.q, wide_moe.p, ntok, h.n_used, fx, E, E, wide_moe.P, wide_moe.pp));
                         if (wide_cfg.wide_fullk &&
                             xw2::fk_gu_shape_ok(1, gv.p, gs, E, nff, wide_moe.p, ch, wide_moe.P, wide_moe.pp, prs, wide_moe.Hp, wide_moe.hpp) &&
@@ -4378,8 +4437,10 @@ struct Engine {
                     const bool use_wide_q = wide_cfg.wide_xq && an == ntok && multi::wide_moe_rows(ntok);
                     if (use_wide_q) {
                         const int ch = xw::chunk_bound(K, h.n_expert), prs = xw::padded_bound(K);
-                        pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
-                        pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_xq.p));
+                        if (!mrpw_done) {
+                            pr("moe_group", moe_group(d.q, eids, K, h.n_expert, grp));
+                            pr("moe_plan", xw::plan_wide(d.q, eids, K, h.n_expert, grp, wide_xq.p));
+                        }
                         pr("moe_tiles", xw::split_once_wide(d.q, wide_xq.p, ntok, h.n_used, fx, E, E, wide_xq.P, wide_xq.pp));
                         if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, ntok, E, xqX));
                         pr(INK_MOE_GU_XQ, xqw::small_q_wide<0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, grp, wide_xq.p, ch, prs,

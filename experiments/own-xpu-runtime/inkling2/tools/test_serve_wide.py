@@ -273,7 +273,7 @@ class ServeWideTest(unittest.TestCase):
                 self.assertEqual(en.engine_bin, str(self.legacy))
                 self.assertIsNone(en.wide_ubatch)
 
-        # Wide widths 9, 16, 32 select sibling ink_run_multi, default ctx 8192 and ubatch 512
+        # Wide widths 9, 16, 32 select sibling ink_run_multi, default ctx 8192 and ubatch 896
         mod.CFG.pop("engine_multi_bin", None)
         for seqs in (9, 16, 32):
             with self.subTest(seqs=seqs):
@@ -282,7 +282,7 @@ class ServeWideTest(unittest.TestCase):
                     en = mod.Engine(0)
                 self.assertEqual(en.engine_bin, str(self.multi))
                 self.assertEqual(en.tiers, [8192])
-                self.assertEqual(en.wide_ubatch, 512)
+                self.assertEqual(en.wide_ubatch, 896)
 
         # Explicit override precedence + relative path resolved against HERE (even when cwd differs)
         mod2, sdir = self.load_server(seqs=1)
@@ -402,8 +402,12 @@ class ServeWideTest(unittest.TestCase):
     def test_spawn_env_precedence_and_narrow_preservation(self):
         mod, _ = self.load_server(seqs=1)
 
-        async def check(seqs, extra_env=None, exp_ubatch=None):
+        async def check(seqs, extra_env=None, exp_ubatch=None, cfg_ubatch=None):
             mod.CFG["seqs_per_card"] = seqs
+            if cfg_ubatch is None:
+                mod.CFG.pop("seq_ubatch", None)
+            else:
+                mod.CFG["seq_ubatch"] = cfg_ubatch
             with mock.patch.dict(os.environ, extra_env or {}, clear=True):
                 en = mod.Engine(0)
                 proc = FakeWireProcess(0)
@@ -423,7 +427,13 @@ class ServeWideTest(unittest.TestCase):
                 self.assertEqual(env["INK_VISION"], "mmproj.gguf")
             else:
                 self.assertEqual(env["INK_SEQS"], str(seqs))
-                self.assertEqual(env["INK_UBATCH"], str(exp_ubatch))
+                if exp_ubatch is None:
+                    self.assertNotIn("INK_UBATCH", env)
+                    self.assertFalse(en.wide_ubatch_explicit)
+                else:
+                    self.assertEqual(env["INK_UBATCH"], str(exp_ubatch))
+                    if seqs > 8:
+                        self.assertTrue(en.wide_ubatch_explicit)
                 for k in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE"):
                     self.assertNotIn(k, env)
                 self.assertEqual(env["INK_VISION"], "mmproj.gguf")
@@ -433,7 +443,8 @@ class ServeWideTest(unittest.TestCase):
         async def run():
             await check(1)
             await check(8, exp_ubatch=896)
-            await check(16, exp_ubatch=512)
+            await check(16, exp_ubatch=None)  # automatic wide omits INK_UBATCH so worker keeps live-VRAM fallback
+            await check(16, cfg_ubatch=512, exp_ubatch=512)
             await check(32, extra_env={"INK_UBATCH": "640"}, exp_ubatch=640)
 
         asyncio.run(run())
@@ -644,16 +655,35 @@ class ServeWideTest(unittest.TestCase):
         for value in ("0", "1"):
             with self.subTest(explicit_override=value):
                 mod, _ = self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": value}})
-                self.assertEqual(mod.ENGINES[0].wide_ubatch, 512)
+                self.assertEqual(mod.ENGINES[0].wide_ubatch, 896)
                 self.assertEqual(mod.ENGINES[0]._spawn_environment().get("ZES_ENABLE_SYSMAN"), "1")
         # Audit #55: JSON INK_UBATCH: null must suppress inherited INK_UBATCH before resolving seq_ubatch
         with mock.patch.dict(os.environ, {"INK_UBATCH": "1024"}, clear=True):
             mod, _ = self.load_server(seqs=16, extra={**split, "engine_env": {"INK_RING9": "0", "INK_UBATCH": None}})
-            self.assertEqual(mod.ENGINES[0].wide_ubatch, 512)
-            self.assertEqual(mod.ENGINES[0]._spawn_environment().get("INK_UBATCH"), "512")
+            self.assertEqual(mod.ENGINES[0].wide_ubatch, 896)
+            self.assertFalse(mod.ENGINES[0].wide_ubatch_explicit)
+            self.assertNotIn("INK_UBATCH", mod.ENGINES[0]._spawn_environment())
         # Audit #55: 4,096-byte alignment per full-context SWA K/V slice on odd ctx (19 x 10197, T=512, INK_RING=0)
         odd_est = mod.estimate_ring9(19, 10197, False, ubatch=512, ring_enabled=False)
         self.assertEqual(odd_est["fit"], "no_fit")
+
+        # Win #37: resolve_wide_admission tries 896 (>512) / 512 (<=512) when unset, falls back to 512 on tight VRAM/ctx, strict when explicit.
+        self.assertEqual(mod.resolve_wide_admission(32, 8192, False, "auto", {}), (896, True))
+        self.assertEqual(mod.resolve_wide_admission(32, 24576, True, "auto", {}), (896, True))
+        self.assertEqual(mod.resolve_wide_admission(9, 128, False, "0", {}), (512, False))
+        self.assertEqual(mod.resolve_wide_admission(9, 512, False, "0", {}), (512, False))
+        self.assertEqual(mod.resolve_wide_admission(9, 128, False, "0", {}, ub=896), (896, False))
+        with self.assertRaisesRegex(SystemExit, r"no_fit"):
+            mod.resolve_wide_admission(32, 32768, True, "auto", {})
+        # Tight split-wide ctx where 896 fails auto fit but 512 fits -> auto falls back to 512, explicit 896 fails closed.
+        self.assertEqual(mod.resolve_wide_admission(32, 29696, True, "auto", {}), (512, True))
+        with self.assertRaisesRegex(SystemExit, r"no_fit"):
+            mod.resolve_wide_admission(32, 29696, True, "auto", {}, ub=896)
+        # Tight single-card free memory where 896 fails reserve but 512 fits -> auto falls back to 512.
+        tight_avail = mod.B70_BYTES - (350 << 20)
+        self.assertEqual(mod.resolve_wide_admission(32, 8192, False, "auto", {}, available_bytes=tight_avail), (512, True))
+        with self.assertRaisesRegex(SystemExit, r"no_fit"):
+            mod.resolve_wide_admission(32, 8192, False, "auto", {}, ub=896, available_bytes=tight_avail)
 
     def test_topology_env_and_bench_width_admission(self):
         # A card-1-only worker must not inherit any split topology, including unknown future INK_SPLIT* keys.
