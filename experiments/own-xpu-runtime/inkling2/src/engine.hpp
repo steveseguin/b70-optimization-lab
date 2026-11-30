@@ -57,7 +57,10 @@
 #include "wide_q6_out.hpp"
 #include "ctl_down_fused_wide.hpp"
 #include "ctl_out_pack64_wide.hpp"
+#include <optional>
 #include "wide_router_f32h.hpp"
+#include "wide_attn_win_norm.hpp"
+#include "wide_attn_prep.hpp"
 #ifndef INK_NO_FMA
 #include "wide_ej_tail.hpp"
 #endif
@@ -322,6 +325,10 @@ struct Engine {
     std::vector<size_t> mrpw_bias_bytes;
     // Win #42 verified device-owned extents for wide_router_f32h & wide_ej_tail (0 per-step scans, 0 extra VRAM)
     size_t fx_floats = 0, rlog_floats = 0, xdPw_u16 = 0, mrow_dev_count = 0;
+    // Round 24-B verified device-owned extents for wide_attn_win_norm & wide_attn_prep (0 per-step scans, 0 extra VRAM)
+    size_t rc_floats = 0, tau_all_floats = 0;
+    std::vector<size_t> awp_k_halves, awp_v_halves;
+    std::vector<size_t> awp_q_clip_f, awp_k_conv_f, awp_v_conv_f, awp_rel_clip_f, awp_rel_bias_f;
 #ifndef INK_NO_FMA
     std::vector<size_t> xwt_wo_bytes, xwt_conv_w_floats;
 #endif
@@ -1594,6 +1601,46 @@ struct Engine {
             swa_k_halves[a] = kc;
             swa_v_halves[a] = vc;
         }
+#ifdef INK_WIDE_MULTI
+        rc_floats = Rc ? std::min<size_t>((size_t)T * (size_t)h.n_head * (size_t)h.n_rel,
+                                          owned_rem(reinterpret_cast<const uint8_t *>(Rc)) / sizeof(float))
+                       : 0;
+        tau_all_floats = tau_all ? std::min<size_t>((size_t)cap,
+                                                    owned_rem(reinterpret_cast<const uint8_t *>(tau_all)) / sizeof(float))
+                                 : 0;
+        awp_k_halves.assign(h.n_app, 0);
+        awp_v_halves.assign(h.n_app, 0);
+        for (int a = a0; a < a1; ++a) {
+            if (h.swa[a]) {
+                awp_k_halves[a] = swa_k_halves[a];
+                awp_v_halves[a] = swa_v_halves[a];
+            } else {
+                const size_t k_exp = (size_t)cap * (size_t)kd;
+                const size_t v_exp = (size_t)(vld ? vld : cap) * (size_t)kd;
+                size_t kc = Kc[a] ? std::min<size_t>(k_exp, owned_rem(reinterpret_cast<const uint8_t *>(Kc[a])) / sizeof(sycl::half)) : 0;
+                size_t vc = Vc[a] ? std::min<size_t>(v_exp, owned_rem(reinterpret_cast<const uint8_t *>(Vc[a])) / sizeof(sycl::half)) : 0;
+                for (size_t s = 1; s < seqs.size(); ++s) {
+                    kc = seqs[s].Kc[a] ? std::min<size_t>(kc, owned_rem(reinterpret_cast<const uint8_t *>(seqs[s].Kc[a])) / sizeof(sycl::half)) : 0;
+                    vc = seqs[s].Vc[a] ? std::min<size_t>(vc, owned_rem(reinterpret_cast<const uint8_t *>(seqs[s].Vc[a])) / sizeof(sycl::half)) : 0;
+                }
+                awp_k_halves[a] = kc;
+                awp_v_halves[a] = vc;
+            }
+        }
+        awp_q_clip_f.assign(m.L.size(), 0);
+        awp_k_conv_f.assign(m.L.size(), 0);
+        awp_v_conv_f.assign(m.L.size(), 0);
+        awp_rel_clip_f.assign(m.L.size(), 0);
+        awp_rel_bias_f.assign(m.L.size(), 0);
+        for (size_t ip = 0; ip < m.L.size(); ++ip) {
+            const Layer &l = m.L[ip];
+            awp_q_clip_f[ip] = owned_f32(l.q_clip);
+            awp_k_conv_f[ip] = owned_f32(l.k_conv);
+            awp_v_conv_f[ip] = owned_f32(l.v_conv);
+            awp_rel_clip_f[ip] = owned_f32(l.rel_clip);
+            awp_rel_bias_f[ip] = owned_f32(l.rel_bias);
+        }
+#endif
         for (size_t ip = 0; ip < gu_dec.size(); ++ip) {
             if (gu_dec[ip].kind == K_NVFP4P && gu_dec[ip].p && gu_dec[ip].t) {
                 const size_t exact = gu_dec[ip].rb * (size_t)gu_dec[ip].t->rows();
@@ -3871,9 +3918,99 @@ struct Engine {
                 const bool pdc = prep_dc_on && ntok >= 2 && ntok <= SB_MAX && a.tab && a.q0 == 0 && a.hd == fz::PREP_WG &&
                                  a.nr == SG && a.ext > 0 && a.ext % fz::PREP_WG == 0;
 #ifdef INK_WIDE_MULTI
-                const bool wp = wide_cfg.wide_prep && a.tab && a.hd == fz::PREP_WG && a.nr == SG && a.ext % fz::PREP_WG == 0 &&
-                                multi::wide_prep_rows(ntok);
-                if (mrows && ring9[il]) {
+                bool wide_prep_tr16_done = false;
+                if (wide_cfg.wide_attn_prep && mrows && !dump.on() && !keep_states && st_tok == nullptr &&
+                    a.Kx == nullptr && a.Vx == nullptr && a.q0 == 0 && a.tab != nullptr &&
+                    multi::wide_attn_prep_rows(ntok) &&
+                    nh == awp::NH_REQ && nkvh == awp::NKVH_REQ && hd == awp::WG &&
+                    h.n_rel == awp::LN && h.rel_extent == awp::EXT_REQ && h.n_conv == awp::CONV_W &&
+                    a.tab_live >= 0 && a.tab_live <= awp::EXT_REQ &&
+                    std::isfinite(a.qk_clip) && a.qk_clip > 0.0f &&
+                    std::isfinite(a.rel_clip_thr) && a.rel_clip_thr > 0.0f &&
+                    std::isfinite(a.eps) && a.eps >= 0.0f &&
+                    std::isfinite(a.kv_scale) && a.kv_scale > 0.0f &&
+                    kvl[il] >= awp::LN && (kvl[il] % awp::LN) == 0 &&
+                    conv_slot_floats >= awp::PROD_ST_SLOT_F &&
+                    mrow_dev != nullptr && (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_dev_count &&
+                    (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_host.size() &&
+                    il < (int)awp_k_halves.size() && awp_k_halves[il] > 0 && awp_v_halves[il] > 0 &&
+                    q_floats >= (size_t)ntok * (size_t)awp::NH_REQ * (size_t)awp::WG &&
+                    xe_y_bytes[1] >= (size_t)ntok * (size_t)awp::KD_REQ * sizeof(float) &&
+                    xe_y_bytes[2] >= (size_t)ntok * (size_t)awp::KD_REQ * sizeof(float) &&
+                    xe_y_bytes[5] >= (size_t)ntok * (size_t)awp::NH_REQ * (size_t)awp::LN * sizeof(float) &&
+                    rc_floats >= (size_t)ntok * (size_t)awp::NH_REQ * (size_t)awp::LN &&
+                    tab_floats >= (size_t)ntok * (size_t)awp::NH_REQ * (size_t)awp::EXT_REQ &&
+                    awp_q_clip_f[ip] >= (size_t)awp::NH_REQ * awp::WG &&
+                    awp_k_conv_f[ip] >= (size_t)awp::KD_REQ * awp::CONV_W &&
+                    awp_v_conv_f[ip] >= (size_t)awp::KD_REQ * awp::CONV_W &&
+                    awp_rel_clip_f[ip] >= (size_t)awp::NH_REQ * awp::LN &&
+                    awp_rel_bias_f[ip] >= (size_t)awp::EXT_REQ * awp::LN) {
+                    const bool is_r9 = ring9[il] != 0;
+                    const bool is_lin = !is_r9 && kmask[il] == std::numeric_limits<int>::max();
+                    const int k_cap_pos = is_r9 ? swa9::RING : (is_lin ? cap : kvl[il]);
+                    const int km_awp = is_r9 ? 0 : kmask[il];
+                    bool prep_ok = (!is_r9 || (!a.full && kvl[il] == swa9::RING)) &&
+                                   (is_r9 || is_lin
+                                        ? (k_cap_pos >= 1)
+                                        : (awp::km_mask_ok(km_awp) && k_cap_pos >= 128 &&
+                                           (uint64_t)k_cap_pos >= (uint64_t)(uint32_t)km_awp + 1ull &&
+                                           kvl[il] >= 128 &&
+                                           (uint64_t)kvl[il] >= (uint64_t)(uint32_t)km_awp + 1ull)) &&
+                                   awp_k_halves[il] >= (size_t)k_cap_pos * (size_t)awp::KD_REQ &&
+                                   awp_v_halves[il] >= (size_t)kvl[il] * (size_t)awp::KD_REQ &&
+                                   (!a.full || (dynK != nullptr && dynV != nullptr && tau_all != nullptr &&
+                                                xe_y_bytes[3] >= (size_t)ntok * (size_t)awp::NKVH_REQ * (size_t)awp::CONV_W * sizeof(float) &&
+                                                xe_y_bytes[4] >= (size_t)ntok * (size_t)awp::NKVH_REQ * (size_t)awp::CONV_W * sizeof(float)));
+                    const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
+                    const int p_max = is_r9 ? swa9::MAX_ATTN_POS : (std::numeric_limits<int>::max() - 1);
+                    for (int t = 0; t < ntok && prep_ok; ++t) {
+                        const fz::SeqRow &sr = mr_host_il[t];
+                        if (sr.pos < 0 || sr.pos > p_max ||
+                            (is_lin && (sr.pos >= k_cap_pos || sr.pos >= kvl[il])) ||
+                            !sr.st_in || !sr.st_out || !sr.Kc || !sr.Vc ||
+                            (reinterpret_cast<uintptr_t>(sr.Kc) % awp::ALIGN_KV) != 0 ||
+                            (reinterpret_cast<uintptr_t>(sr.Vc) % awp::ALIGN_KV) != 0 ||
+                            (a.full && (static_cast<size_t>(sr.pos) >= tau_all_floats || sr.tau != tau_all + sr.pos)))
+                            prep_ok = false;
+                    }
+                    if (prep_ok) {
+                        awp::Spec sp{};
+                        sp.ntok = ntok; sp.nh = nh; sp.nkvh = nkvh; sp.hd = hd;
+                        sp.nr = h.n_rel; sp.ext = h.rel_extent; sp.tab_live = a.tab_live;
+                        sp.k_cap_pos = k_cap_pos; sp.vld = kvl[il]; sp.km = km_awp;
+                        sp.full = a.full; sp.is_ring9 = is_r9;
+                        sp.qk_clip = a.qk_clip; sp.rel_clip_thr = a.rel_clip_thr;
+                        sp.eps = a.eps; sp.kv_scale = a.kv_scale;
+                        sp.Q = a.Q; sp.q_clip = a.q_clip;
+                        sp.Kr = a.Kr; sp.Vr = a.Vr;
+                        sp.dynK = a.full ? a.dynK : nullptr; sp.dynV = a.full ? a.dynV : nullptr;
+                        sp.k_conv = a.k_conv; sp.v_conv = a.v_conv;
+                        sp.R = a.R; sp.Rc = a.Rc;
+                        sp.rel_clip = a.rel_clip; sp.rel_bias = a.rel_bias; sp.tab = a.tab;
+                        sp.mr = mrow_dev + (size_t)il * (size_t)ntok;
+                        sp.mr_host = mr_host_il; sp.mr_count = (size_t)ntok;
+                        sp.q_floats = q_floats; sp.q_clip_floats = awp_q_clip_f[ip];
+                        sp.kr_floats = xe_y_bytes[1] / sizeof(float);
+                        sp.vr_floats = xe_y_bytes[2] / sizeof(float);
+                        sp.dynk_floats = a.full ? xe_y_bytes[3] / sizeof(float) : 0;
+                        sp.dynv_floats = a.full ? xe_y_bytes[4] / sizeof(float) : 0;
+                        sp.k_conv_floats = awp_k_conv_f[ip]; sp.v_conv_floats = awp_v_conv_f[ip];
+                        sp.r_floats = xe_y_bytes[5] / sizeof(float); sp.rc_floats = rc_floats;
+                        sp.rel_clip_floats = awp_rel_clip_f[ip]; sp.rel_bias_floats = awp_rel_bias_f[ip];
+                        sp.tab_floats = tab_floats; sp.st_slot_floats = conv_slot_floats;
+                        sp.k_slot_halves = awp_k_halves[il]; sp.v_slot_halves = awp_v_halves[il];
+                        std::optional<awp::Plan> plan;
+                        try { plan.emplace(awp::Plan::make(sp)); } catch (const std::exception &) { plan.reset(); }
+                        if (plan.has_value()) {
+                            pr("attn_prep", awp::launch_wide_prep_tr16_s2(d.q, *plan));
+                            wide_prep_tr16_done = true;
+                        }
+                    }
+                }
+                const bool wp = !wide_prep_tr16_done && wide_cfg.wide_prep && a.tab && a.hd == fz::PREP_WG && a.nr == SG &&
+                                a.ext % fz::PREP_WG == 0 && multi::wide_prep_rows(ntok);
+                if (wide_prep_tr16_done) {
+                } else if (mrows && ring9[il]) {
                     const fz::PrepArgs r9a = fz::prep_ring9_args(a, mrow_dev + (size_t)h.n_app * ntok + (size_t)il * ntok);
                     pr("attn_prep", wp ? apo::attn_prep_tiles<8, true>(d.q, r9a, 2, true) : fz::attn_prep(d.q, r9a));
                 } else if (wp) {
@@ -3944,8 +4081,71 @@ struct Engine {
                             pr("attn_win", fz::attn_win_fused<3, 3, CS>(d.q, Q, nullptr, tab, nullptr, kvl[il], sinks, gate, 0, ntok, nh,
                                                                        nkvh, hd, h.rel_extent, win, kscale, kmask[il], att, 0, mr, win_skip_sg));
                     };
-                    if (wide_cfg.swa_cs1 && ntok >= 9) launch.operator()<1>();
-                    else launch.operator()<2>();
+                    bool wide_win_done = false;
+                    const bool is_r9 = ring9[il] != 0;
+                    if (wide_cfg.swa_cs1 && wide_cfg.wide_attn_win && mrows && !dump.on() && !wpe.pe &&
+                        !(mr_short_ok && mr_nk_max >= 1) && multi::wide_attn_win_rows(ntok, is_r9) &&
+                        hd == awnw::HD && nkvh >= 1 && nkvh <= awnw::NKVH_MAX && nh == nkvh * awnw::G &&
+                        win >= 1 && win <= awnw::WIN_MAX && h.rel_extent >= 1 && h.rel_extent <= awnw::EXT_MAX &&
+                        std::isfinite(kscale) &&
+                        (is_r9 ? (kvl[il] == swa9::RING)
+                               : (awnw::km_mask_ok(kmask[il]) && kvl[il] >= awnw::PVB && (kvl[il] % awnw::SG_SIZE) == 0)) &&
+                        conv_slot_floats >= awnw::PROD_ST_SLOT_F &&
+                        il < (int)swa_k_halves.size() && swa_k_halves[il] > 0 && swa_v_halves[il] > 0 &&
+                        q_floats >= (size_t)ntok * (size_t)nh * (size_t)awnw::HD &&
+                        tab_floats >= (size_t)ntok * (size_t)nh * (size_t)h.rel_extent &&
+                        sinks_floats >= (size_t)ntok * (size_t)nh &&
+                        gate_floats >= (size_t)ntok * (size_t)nh * (size_t)awnw::HD &&
+                        att_floats >= (size_t)ntok * (size_t)nh * (size_t)awnw::HD &&
+                        mrow_dev != nullptr && (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_dev_count &&
+                        (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_host.size()) {
+                        const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
+                        const int p_max = awnw::safe_pos_max(is_r9);
+                        const int km_w = is_r9 ? 0 : kmask[il];
+                        bool win_ok = swa_v_halves[il] >= (size_t)nkvh * (size_t)awnw::HD * (size_t)kvl[il];
+                        for (int t = 0; t < ntok && win_ok; ++t) {
+                            const fz::SeqRow &sr = mr_host_il[t];
+                            if (sr.pos < 0 || sr.pos > p_max || !sr.Kc || !sr.Vc ||
+                                (reinterpret_cast<uintptr_t>(sr.Kc) % awnw::ALIGN_HV16) != 0 ||
+                                (reinterpret_cast<uintptr_t>(sr.Vc) % awnw::ALIGN_HV16) != 0) {
+                                win_ok = false;
+                                break;
+                            }
+                            size_t need_slots = is_r9 ? (size_t)swa9::RING : 0u;
+                            if (!is_r9) {
+                                const int lo = std::max(0, sr.pos - win + 1);
+                                const uint64_t span = (uint64_t)sr.pos - (uint64_t)lo;
+                                const uint64_t lo_s = (uint64_t)(lo & km_w);
+                                const uint64_t hi_s = (uint64_t)(sr.pos & km_w);
+                                const uint64_t ms = (span >= (uint64_t)km_w || lo_s > hi_s) ? (uint64_t)km_w : hi_s;
+                                if (ms + 1u > (uint64_t)kvl[il]) { win_ok = false; break; }
+                                need_slots = (size_t)(ms + 1u);
+                            }
+                            if (swa_k_halves[il] < need_slots * (size_t)nkvh * (size_t)awnw::HD) win_ok = false;
+                        }
+                        if (win_ok) {
+                            awnw::Input in{};
+                            in.Q = Q; in.tab = tab; in.sink = sinks; in.gate = gate; in.out = att;
+                            in.mr = mr; in.mr_host = mr_host_il; in.mr_count = (size_t)ntok;
+                            in.vld = kvl[il]; in.ntok = ntok; in.nh = nh; in.nkvh = nkvh; in.hd = hd;
+                            in.ext = h.rel_extent; in.win = win; in.scale = kscale;
+                            in.km = km_w; in.is_ring9 = is_r9; in.skip = win_skip_sg;
+                            in.q_floats = q_floats; in.tab_floats = tab_floats; in.sink_floats = sinks_floats;
+                            in.gate_floats = gate_floats; in.out_floats = att_floats;
+                            in.k_slot_halves = swa_k_halves[il]; in.v_slot_halves = swa_v_halves[il];
+                            in.st_slot_floats = conv_slot_floats;
+                            std::optional<awnw::Plan> plan;
+                            try { plan.emplace(awnw::Plan::make(in)); } catch (const std::exception &) { plan.reset(); }
+                            if (plan.has_value()) {
+                                pr("attn_win", awnw::launch_wide_attn_win_norm(d.q, *plan));
+                                wide_win_done = true;
+                            }
+                        }
+                    }
+                    if (!wide_win_done) {
+                        if (wide_cfg.swa_cs1 && ntok >= 9) launch.operator()<1>();
+                        else launch.operator()<2>();
+                    }
                 } else {
 #else
                 if (win > 0)
