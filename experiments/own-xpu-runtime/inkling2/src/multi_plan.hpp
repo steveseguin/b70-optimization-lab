@@ -1019,6 +1019,8 @@ struct WideConfig {
     bool wide_q6_out = true;
     bool ctl_wide_fused = true;
     bool ctl_wide_pack16 = true;
+    bool wide_router = true;
+    bool wide_ej_tail = true;
     bool split_pipe = false;
     Ring9Mode ring9 = Ring9Mode::Auto;
     // default 1 since 8f2e25bd3a (B=32: bit-identical, -1.47 ms per step); INK_SWA_CS1=0 = CS2
@@ -1037,6 +1039,8 @@ inline WideConfig wide_config_from_env() {
     c.wide_q6_out = env_bool("INK_WIDE_Q6_OUT", true);
     c.ctl_wide_fused = env_bool("INK_CTL_WIDE_FUSED", true);
     c.ctl_wide_pack16 = env_bool("INK_CTL_WIDE_PACK16", true);
+    c.wide_router = env_bool("INK_WIDE_ROUTER", true);
+    c.wide_ej_tail = env_bool("INK_WIDE_EJ_TAIL", true);
     c.split_pipe = split_pipe_enabled_from_env();
     const char *r = std::getenv("INK_RING9");
     c.ring9 = parse_ring9(r);

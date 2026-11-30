@@ -57,6 +57,10 @@
 #include "wide_q6_out.hpp"
 #include "ctl_down_fused_wide.hpp"
 #include "ctl_out_pack64_wide.hpp"
+#include "wide_router_f32h.hpp"
+#ifndef INK_NO_FMA
+#include "wide_ej_tail.hpp"
+#endif
 #endif
 #include "xmx_moe_fold_opt.hpp"
 #include "attn_in_pe_only.hpp"
@@ -316,6 +320,11 @@ struct Engine {
     bool route_plan_wide_on = live_env_flag("INK_ROUTE_PLAN_WIDE", true);
     mrpw::BufBytes mrpw_base_caps{};
     std::vector<size_t> mrpw_bias_bytes;
+    // Win #42 verified device-owned extents for wide_router_f32h & wide_ej_tail (0 per-step scans, 0 extra VRAM)
+    size_t fx_floats = 0, rlog_floats = 0, xdPw_u16 = 0, mrow_dev_count = 0;
+#ifndef INK_NO_FMA
+    std::vector<size_t> xwt_wo_bytes, xwt_conv_w_floats;
+#endif
 #endif
 #ifndef INK_WIDE_MULTI
     // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
@@ -1382,6 +1391,55 @@ struct Engine {
             const size_t need = (size_t)m.output.t->ne[1] * m.output.rb;
             m.output.w_bytes = std::min<size_t>(owned_rem(m.output.p), need);
         }
+        // 2c. Win #42: verify device-owned readable extents once for wide_router_f32h (K_F32H l.gate_inp) and
+        //     wide_ej_tail (K_Q8_0E l.wo + F32 l.attn_post_conv), plus scratch extents (0 hot-loop scans, 0 extra VRAM).
+        if (wide_cfg.wide_router && h.n_embd == wrf::COLS && h.n_expert == wrf::ROWS) {
+            for (Layer &l : m.L) {
+                W &gi = l.gate_inp;
+                if (!gi || !gi.p || !gi.t || gi.kind != K_F32H || gi.t->type != G_F32 ||
+                    gi.t->ne.size() != 4 ||
+                    !wrf::tensor_2d_ok(gi.t->n_dims, gi.t->ne[0], gi.t->ne[1], gi.t->ne[2], gi.t->ne[3]) ||
+                    gi.t->rows() != (int64_t)wrf::ROWS ||
+                    gi.rb != wrf::ROW_BYTES_F32H || (reinterpret_cast<uintptr_t>(gi.p) % wrf::ALIGN_W) != 0)
+                    continue;
+                if (!wt.has(gi.t->name) || wt[gi.t->name] != gi.p) continue;
+                const size_t cap_bytes = std::min<size_t>(owned_rem(gi.p), (size_t)gi.t->bytes);
+                if (cap_bytes >= wrf::W_BYTES_F32H) gi.w_bytes = cap_bytes;
+            }
+        }
+        fx_floats = fx ? std::min<size_t>((size_t)T * (size_t)h.n_embd,
+                                          owned_rem(reinterpret_cast<const uint8_t *>(fx)) / sizeof(float))
+                       : 0;
+        rlog_floats = rlog ? std::min<size_t>((size_t)T * (size_t)h.n_expert,
+                                              owned_rem(reinterpret_cast<const uint8_t *>(rlog)) / sizeof(float))
+                           : 0;
+        xdPw_u16 = xdPw ? std::min<size_t>(multi::wide_pe_elems(XE_COLS),
+                                           owned_rem(reinterpret_cast<const uint8_t *>(xdPw)) / sizeof(uint16_t))
+                        : 0;
+        mrow_dev_count = mrow_dev ? std::min<size_t>((size_t)2 * (size_t)h.n_app * (size_t)multi::MAX_SEQS,
+                                                     owned_rem(reinterpret_cast<const uint8_t *>(mrow_dev)) / sizeof(fz::SeqRow))
+                                  : 0;
+#ifndef INK_NO_FMA
+        xwt_wo_bytes.assign(m.L.size(), 0);
+        xwt_conv_w_floats.assign(m.L.size(), 0);
+        if (wide_cfg.wide_ej_tail && h.n_embd == xwt::ROWS && h.n_head * h.head_dim == xwt::COLS && h.n_conv == xwt::CONV_W) {
+            for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                const Layer &l = m.L[ip];
+                if (l.wo && l.wo.p && l.wo.t && l.wo.kind == K_Q8_0E && l.wo.t->type == G_Q8_0 &&
+                    l.wo.t->n_dims == 2 && l.wo.t->ne.size() == 4 &&
+                    l.wo.t->ne[0] == (int64_t)xwt::COLS && l.wo.t->ne[1] == (int64_t)xwt::ROWS &&
+                    l.wo.t->ne[2] == 1 && l.wo.t->ne[3] == 1 && l.wo.t->rows() == (int64_t)xwt::ROWS) {
+                    const size_t rem = owned_rem(l.wo.p);
+                    if (rem >= xwt::W_BYTES_Q8) xwt_wo_bytes[ip] = rem;
+                }
+                if (l.attn_post_conv && l.attn_post_conv.p && l.attn_post_conv.t &&
+                    l.attn_post_conv.kind == K_RAW && l.attn_post_conv.t->type == G_F32) {
+                    const size_t rem = owned_rem(l.attn_post_conv.p);
+                    xwt_conv_w_floats[ip] = std::min<size_t>(rem, (size_t)l.attn_post_conv.t->bytes) / sizeof(float);
+                }
+            }
+        }
+#endif
 #endif
         // 3. Precompute Device allocation capacities once per physical layer for moe_route_group_opt (0 per-step overhead).
         if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used)) {
@@ -4274,6 +4332,42 @@ struct Engine {
                                  wtl ? "dgroupej with the convolution tail inside (no attn_tail launch)" : "dgroupej, then attn_tail");
                 }
             }
+#if defined(INK_WIDE_MULTI) && !defined(INK_NO_FMA)
+            bool w_ej_tail_done = false;
+            if (wide_cfg.wide_ej_tail && mrows && !xe_keep && !keep_states && st_tok == nullptr && !dump.on() &&
+                wot == 0 && !wpe_ok && !wtl && lq0 == 0 && ao == 0 && wide_dense_at(an, ntok) &&
+                E == xwt::ROWS && nh * hd == xwt::COLS && h.n_conv == xwt::CONV_W &&
+                xwt_wo_bytes[ip] >= xwt::W_BYTES_Q8 &&
+                xwt_conv_w_floats[ip] >= (size_t)xwt::ROWS * xwt::CONV_W &&
+                conv_slot_floats >= (size_t)(2 * kd + E) * xwt::CONV_ST &&
+                act_e_bytes >= (size_t)ntok * (size_t)xwt::ROWS * sizeof(float) &&
+                mrow_dev != nullptr && (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_dev_count &&
+                (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_host.size()) {
+                const int mp = xwt::mp_for(ntok);
+                const size_t pe_off = (size_t)3 * xw_slot();
+                const size_t pe_cap = xdPw_u16 > pe_off ? std::min<size_t>(xw_slot(), xdPw_u16 - pe_off) : 0;
+                if (pe_cap >= xwt::pe_need_u16(mp)) {
+                    const uint16_t *pe_slot3 = xdPw + pe_off;
+                    const size_t act_f = act_e_bytes / sizeof(float);
+                    const fz::SeqRow *mr_dev_il = mrow_dev + (size_t)il * (size_t)ntok;
+                    const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
+                    const xwt::Spec xsp = xwt::make_spec(
+                        l.wo.view(), xwt_wo_bytes[ip], pe_slot3, pe_cap,
+                        f32(l.attn_post_conv), xwt_conv_w_floats[ip],
+                        mr_dev_il, mr_host_il, (size_t)ntok,
+                        conv_slot_floats, 2 * kd, fz::conv_scale(false),
+                        attn_out, act_f,
+                        bstart ? nullptr : inpSA, bstart ? 0 : act_f,
+                        bstart ? nullptr : ffn_inp, bstart ? 0 : act_f, ntok);
+                    const xwt::Plan xplan = xwt::Plan::make(xsp);
+                    const uint16_t *pe_used = xw_parts(att, xwt::COLS, ntok, mp);
+                    if (pe_used != pe_slot3) throw std::runtime_error("engine: wide_ej_tail: unexpected PE slot");
+                    pr(wlabel(l.wo), xwt::launch_wo_tail(d.q, xplan));
+                    w_ej_tail_done = true;
+                }
+            }
+            if (!w_ej_tail_done) {
+#endif
             if (wot == 2)
                 pr(wlabel(l.wo), xd::wo_q8<true>(d.q, l.wo.p, E, att, attn_out, f32(l.attn_post_conv), st_in + size_t{6} * kd,
                                                   st_out + size_t{6} * kd, bstart ? nullptr : inpSA, ffn_inp, fz::conv_scale(false)));
@@ -4300,7 +4394,13 @@ struct Engine {
                 multi_add(mj, l.wo.view(), attl, obt, mm_wo, lx, rows);
                 pr(wlabel(l.wo), gemv_multi_m(d.q, mj, an, true, 2, true));
             } else mm(l.wo, att + (size_t)lq0 * nh * hd, ob + ao, an, ntok);
+#if defined(INK_WIDE_MULTI) && !defined(INK_NO_FMA)
+            }
+#endif
             const fz::SeqRow *mr = mrows ? mrow_dev + (size_t)il * ntok : nullptr;
+#if defined(INK_WIDE_MULTI) && !defined(INK_NO_FMA)
+            if (!w_ej_tail_done)
+#endif
             if (wot != 2 && !wtl)
                 pr("attn_tail", fz::attn_tail(d.q, ob + ao, st_in, st_out, 2 * kd, f32(l.attn_post_conv), fz::conv_scale(false),
                                               attn_out + ao, bstart ? nullptr : inpSA + ao, ffn_inp + ao, E, an, st_tok, sst, mr));
@@ -4354,6 +4454,18 @@ struct Engine {
                      rwp::router_wide_ok(l.gate_inp.kind, (int)l.gate_inp.t->rows(), E, an, 7))
                 pr(wlabel(l.gate_inp), gemv_v(d.q, l.gate_inp.view(), fx, E, rlog, (int)l.gate_inp.t->rows(), an,
                                               rwp::router_wide_tune(an, rwp::DEFAULT_SGW, true).to<Tune>()));
+#ifdef INK_WIDE_MULTI
+            else if (wide_cfg.wide_router && mrows && an == ntok && ntok >= wrf::M_MIN && ntok <= wrf::M_MAX &&
+                     E == wrf::COLS && h.n_expert == wrf::ROWS &&
+                     l.gate_inp && l.gate_inp.kind == K_F32H && l.gate_inp.w_bytes >= wrf::W_BYTES_F32H &&
+                     fx_floats >= (size_t)ntok * (size_t)wrf::COLS &&
+                     rlog_floats >= (size_t)ntok * (size_t)wrf::ROWS) {
+                const wrf::Spec wsp = wrf::make_spec(l.gate_inp.view(), l.gate_inp.w_bytes,
+                                                     fx, wrf::COLS, fx_floats,
+                                                     rlog, wrf::ROWS, rlog_floats, ntok);
+                pr(wlabel(l.gate_inp), wrf::launch<wrf::Arm::TOK2_R16>(d.q, wrf::Plan::make(wsp, wrf::Arm::TOK2_R16)));
+            }
+#endif
             else mm(l.gate_inp, fx, rlog, an, ntok);
             const int K = an * h.n_used;
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
