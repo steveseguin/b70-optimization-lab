@@ -60,6 +60,7 @@
 #ifndef INK_WIDE_MULTI
 #include "xmx_q6e_compact.hpp"
 #include "xmx_q6c_dense.hpp"
+#include "xmx_esimd_m28.hpp"
 #include "xmx_nvfp4_scale_pack.hpp"
 #include "xmx_nvfp4_scale_pack_ext.hpp"
 #endif
@@ -313,7 +314,11 @@ struct Engine {
     // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
     // INK_NVSP: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8 prompt sidecar
     bool nvsp_on = live_env_flag("INK_NVSP", true);
-    size_t xdP_bytes = 0;
+    // Win #39 (R21-B) strict 0/1 single-card lever (default 1, 0 new spills):
+    // INK_XDM28: 1-block rolled streaming + parallel-row SLM fold + MR=8 fused EjTail for M=2..8 ESIMD dense & WO
+    bool xdm28_on = live_env_flag("INK_XDM28", true);
+    size_t xdP_bytes = 0, ob_bytes = 0;
+    std::vector<size_t> wo_conv_w_floats;
     std::vector<nvsp::CertView> nvsp_view_gu, nvsp_view_dn;
     std::vector<uint32_t *> nvsp_raw8_gu, nvsp_raw8_dn;
     std::vector<size_t> nvsp_raw8_gu_u32, nvsp_raw8_dn_u32;
@@ -1373,6 +1378,9 @@ struct Engine {
         mfo_escale_floats.assign(m.L.size(), 0);
         xq_down_s_floats.assign(m.L.size(), 0);
         xq_conv_w_floats.assign(m.L.size(), 0);
+#ifndef INK_WIDE_MULTI
+        wo_conv_w_floats.assign(m.L.size(), 0);
+#endif
         aip_attn_q_floats.assign(m.L.size(), 0);
         aip_attn_norm_floats.assign(m.L.size(), 0);
         aip_q_norm_floats.assign(m.L.size(), 0);
@@ -1385,6 +1393,9 @@ struct Engine {
             mfo_escale_floats[ip] = owned_f32(l.gate_up_s);
             xq_down_s_floats[ip] = owned_f32(l.down_s);
             xq_conv_w_floats[ip] = owned_f32(l.ffn_post_conv);
+#ifndef INK_WIDE_MULTI
+            wo_conv_w_floats[ip] = owned_f32(l.attn_post_conv);
+#endif
             aip_attn_q_floats[ip] = owned_f32(l.attn_res_query);
             aip_attn_norm_floats[ip] = owned_f32(l.attn_norm);
             aip_q_norm_floats[ip] = owned_f32(l.q_inp_norm);
@@ -1452,6 +1463,11 @@ struct Engine {
             act_e_bytes = std::min<size_t>(act_e_bytes, owned_rem(reinterpret_cast<const uint8_t *>(p)));
         for (const float *p : lbuf)
             if (p) act_e_bytes = std::min<size_t>(act_e_bytes, owned_rem(reinterpret_cast<const uint8_t *>(p)));
+#ifndef INK_WIDE_MULTI
+        ob_bytes = ob ? std::min<size_t>((size_t)T * (size_t)h.n_embd * sizeof(float),
+                                         owned_rem(reinterpret_cast<const uint8_t *>(ob)))
+                      : 0;
+#endif
         {
             const size_t qd_f = (size_t)T * (size_t)h.n_head * (size_t)h.head_dim;
             const size_t kd_f = (size_t)T * (size_t)h.n_head_kv * (size_t)h.head_dim;
@@ -2384,10 +2400,31 @@ struct Engine {
         with_mp(ntok, [&]<int MP>() { pr(lab, xd::dgroupej<MP>(d.q, jb, cols, ntok)); });
     }
 #ifndef INK_WIDE_MULTI
+    template <bool HAS_Q6C>
+    void run_xdm28_jobs(const std::string &lab, const q6c::JobSpec *js, int nj, int cols, int ntok) {
+        if (nj < 1 || nj > xdm28::JOBS_MAX) throw std::runtime_error("engine: run_xdm28_jobs: job count");
+        xdm28::JobSpec mjs[xdm28::JOBS_MAX]{};
+        for (int k = 0; k < nj; ++k) {
+            mjs[k] = xdm28::JobSpec{js[k].w, js[k].w_bytes, js[k].kind, js[k].rows,
+                                    static_cast<const uint16_t *>(js[k].p), js[k].p_bytes,
+                                    js[k].y, js[k].y_bytes, js[k].ldy};
+        }
+        auto run_mp = [&]<int MP>() {
+            const xdm28::EjPlan p = xdm28::EjPlan::make(MP, HAS_Q6C, cols, ntok, mjs, nj);
+            pr(lab, xdm28::launch_ej_fast<MP, HAS_Q6C, false>(d.q, p));
+        };
+        if (ntok <= 2) run_mp.template operator()<2>();
+        else if (ntok <= 4) run_mp.template operator()<4>();
+        else run_mp.template operator()<8>();
+    }
     void run_q6c(const std::string &lab, const q6c::JobSpec *js, int nj, int cols, int ntok) {
         if (ntok == 1) {
             const q6c::Plan p = q6c::Plan::make(q6c::V_Q6C, 1, true, cols, 1, js, nj);
             pr(lab, q6c::dgroupej_c<1, 128, true, true, q6c::V_Q6C>(d.q, p));
+            return;
+        }
+        if (xdm28_on) {
+            run_xdm28_jobs<true>(lab, js, nj, cols, ntok);
             return;
         }
         auto run_mp = [&]<int MP>() {
@@ -2475,6 +2512,28 @@ struct Engine {
 #endif
             uint16_t *pe = xe_inside(ntok) ? (uint16_t *)x : xdPe + 3 * xe_slot();
             if (!xe_inside(ntok)) split_e(x, cols, ntok, pe);
+#ifndef INK_WIDE_MULTI
+            if (xdm28_on && ntok >= 2 && w.w_bytes > 0) {
+                const size_t pe_slot_bytes =
+                    xdPe_u16 > 3 * xe_slot() ? std::min(xe_slot(), xdPe_u16 - 3 * xe_slot()) * sizeof(uint16_t) : 0;
+                const size_t y_rem = owned_rem_of(y);
+                if (cols == xdm28::WO_COLS && w.kind == K_Q8_0E) {
+                    auto run_wo = [&]<int MP>() {
+                        const xdm28::WoPlan wp = xdm28::WoPlan::make(MP, rows, ntok, rows, w.p, w.w_bytes, pe, pe_slot_bytes, y, y_rem);
+                        pr(wlabel(w), xdm28::launch_wo_fast<MP, false>(d.q, wp));
+                    };
+                    if (ntok <= 2) run_wo.template operator()<2>();
+                    else if (ntok <= 4) run_wo.template operator()<4>();
+                    else run_wo.template operator()<8>();
+                    return;
+                }
+                q6c::JobSpec js{};
+                js.w = w.p; js.w_bytes = w.w_bytes; js.kind = ekind(w.kind); js.rows = rows;
+                js.p = pe; js.p_bytes = pe_slot_bytes; js.y = y; js.y_bytes = y_rem; js.ldy = rows;
+                run_xdm28_jobs<false>(wlabel(w), &js, 1, cols, ntok);
+                return;
+            }
+#endif
             xd::EJobs jb;
             xd::ejob_add(jb, w.p, rows, pe, y, rows, ekind(w.kind));
             run_ej(wlabel(w), jb, cols, ntok);
@@ -2585,7 +2644,11 @@ struct Engine {
         if (cols != xd::WO_COLS || att_w != xd::WO_COLS || rows != m.hp.n_embd || rows < 16 || rows % 16 != 0 || rows >= 16384)
             return false;
         if (!tail) return true;
+#ifndef INK_WIDE_MULTI
+        if ((!xdm28_on && ntok > 4) || dump.on()) return false; // xdm28 enables zero-spill MR=8 EjTail; INK_XDM28=0 keeps MR<=4
+#else
         if (ntok > 4 || dump.on()) return false; // MR=8 keeps zero-spill EjNone (PE parts still run for 2..8 tokens)
+#endif
         if (m.hp.n_conv != 4 || !post_conv.t || post_conv.t->ne[0] != 4 || post_conv.t->rows() != rows) return false;
 #ifdef INK_NO_FMA
         return false; // (the tail inside is not checked in this build)
@@ -2607,6 +2670,48 @@ struct Engine {
             pr(wlabel(w), xd::dgroupej<MP>(d.q, jb, cols, ntok, tl));
         });
     }
+#ifndef INK_WIDE_MULTI
+    // Win #39 (INK_XDM28=1): single-job XWoQ8Fast (STRM_1, PAR_RED=true, PA_STEP, grf_size<128>, 0 spills),
+    // including zero-spill fused EjTail for M=2..8 (MR=2, 4, AND 8!).
+    void wo_mr_fast(const W &w, int ip, int il, const float *x, float *y, int ntok, bool pe, const xd::EjTail &tl) {
+        const int cols = (int)w.t->ne[0], rows = (int)w.t->rows();
+        if (cols != xdm28::WO_COLS || w.w_bytes == 0) throw std::runtime_error("engine: wo_mr_fast: unexpected shape");
+        uint16_t *P = xdPe + 3 * xe_slot();
+        if (!pe) split_e(x, cols, ntok, P);
+        const size_t pe_bytes =
+            xdPe_u16 > 3 * xe_slot() ? std::min(xe_slot(), xdPe_u16 - 3 * xe_slot()) * sizeof(uint16_t) : 0;
+        const size_t y_bytes = (y == ob) ? ob_bytes : act_e_bytes;
+        xdm28::TailSpec ts{};
+        const xdm28::TailSpec *tsp = nullptr;
+        if (tl.cv) {
+            const size_t kd_off = size_t{6} * (size_t)m.hp.n_head_kv * (size_t)m.hp.head_dim;
+            const size_t cv_f = (ip >= 0 && (size_t)ip < wo_conv_w_floats.size()) ? wo_conv_w_floats[ip] : 0;
+            const size_t st_f = conv_slot_floats > kd_off ? conv_slot_floats - kd_off : 0;
+            const size_t stok_off = (size_t)il * (size_t)conv_n + kd_off;
+            const size_t stok_f = (tl.stok && cst_floats > stok_off) ? (cst_floats - stok_off) : 0;
+            const size_t act_f = act_e_bytes / sizeof(float);
+            ts.cv = tl.cv; ts.cv_floats = cv_f;
+            ts.si = tl.si; ts.si_floats = st_f;
+            ts.so = tl.so; ts.so_floats = st_f;
+            ts.stok = tl.stok; ts.stok_floats = stok_f; ts.sst = tl.sst;
+            ts.res = tl.res; ts.res_floats = tl.res ? act_f : 0;
+            ts.fo = tl.fo; ts.fo_floats = tl.res ? act_f : 0;
+            ts.sc = tl.sc;
+            tsp = &ts;
+        }
+        auto run_mp = [&]<int MP>() {
+            if (pe && MP != pe_mp(ntok)) throw std::runtime_error("engine: wo_mr_fast: parts width");
+            const xdm28::WoPlan wp = xdm28::WoPlan::make(MP, rows, ntok, rows, w.p, w.w_bytes, P, pe_bytes, y, y_bytes, tsp);
+#ifndef INK_NO_FMA
+            if (tsp) { pr(wlabel(w), xdm28::launch_wo_fast<MP, true>(d.q, wp)); return; }
+#endif
+            pr(wlabel(w), xdm28::launch_wo_fast<MP, false>(d.q, wp));
+        };
+        if (ntok <= 2) run_mp.template operator()<2>();
+        else if (ntok <= 4) run_mp.template operator()<4>();
+        else run_mp.template operator()<8>();
+    }
+#endif
     // dispatch_n preserves the unpruned step's kernel family when app 47 evaluates only a live suffix.
     void mm(const W &w, const float *x, float *y, int ntok, int dispatch_n = 0) {
         if (dispatch_n < 1) dispatch_n = ntok;
@@ -3406,6 +3511,7 @@ struct Engine {
                 }
 #ifndef INK_WIDE_MULTI
                 if (has_q6c) run_q6c("w:attn_in_xe", qjs, qnj, E, ntok);
+                else if (xdm28_on && ntok >= 2 && qnj > 0) run_xdm28_jobs<false>("w:attn_in_xe", qjs, qnj, E, ntok);
                 else
 #endif
                 if (jb.nj) run_ej("w:attn_in_xe", jb, E, ntok);
@@ -4001,6 +4107,10 @@ struct Engine {
                     tl = xd::EjTail{f32(l.attn_post_conv), st_in + size_t{6} * kd, st_out + size_t{6} * kd,
                                     st_tok ? st_tok + size_t{6} * kd : nullptr, bstart ? nullptr : inpSA, ffn_inp, sst,
                                     fz::conv_scale(false)};
+#ifndef INK_WIDE_MULTI
+                if (xdm28_on) wo_mr_fast(l.wo, ip, il, att, wtl ? attn_out : ob, ntok, wpe_ok, tl);
+                else
+#endif
                 wo_mr(l.wo, att, wtl ? attn_out : ob, ntok, wpe_ok, tl);
             } else if (mm_wo > 0 && ntok >= 2 && ntok <= SB_MAX && multi_ok(l.wo.view()) && (int)l.wo.t->ne[0] == h.n_head * h.head_dim) {
                 const int cols = (int)l.wo.t->ne[0], rows = (int)l.wo.t->rows(), lx = (int)xlane_floats(cols);

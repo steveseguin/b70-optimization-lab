@@ -1753,8 +1753,10 @@ struct DFlash2Drafter {
                 e.pr("df2_lm_head", gemv_v(d.q, hv, yl + static_cast<size_t>(lx), lx, base, Vh, 1, Tune{1, 1}, true));
             } else {
                 MultiJobs mj;
-                multi_add(mj, hv, yl + static_cast<size_t>(lx), base, 1, lx, Vh);
-                e.pr("df2_lm_head", gemv_multi_m(d.q, mj, n, true, 1));
+                const bool big = df2_fast_on && n > 4;
+                const int r_sg = (big && (Vh % 2 == 0)) ? 2 : 1;
+                multi_add(mj, hv, yl + static_cast<size_t>(lx), base, r_sg, lx, Vh);
+                e.pr("df2_lm_head", gemv_multi_m(d.q, mj, n, true, 1, big));
             }
         } else {
             const W hw{hv.t, hv.p, hv.rb, hv.kind};
