@@ -53,6 +53,11 @@
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
 #include "ctl_down_fused_m.hpp"
+#ifdef INK_WIDE_MULTI
+#include "wide_q6_out.hpp"
+#include "ctl_down_fused_wide.hpp"
+#include "ctl_out_pack64_wide.hpp"
+#endif
 #include "xmx_moe_fold_opt.hpp"
 #include "attn_in_pe_only.hpp"
 #include "router_wide_plan.hpp"
@@ -220,6 +225,8 @@ struct Engine {
     size_t p_floats = 0; // P's size (the score rows, or attn_win_tile's slices if more)
 #ifdef INK_WIDE_MULTI
     size_t p_alloc_floats = 0; // the whole P allocation, including the dense/expert aliases
+    size_t xd_alloc_floats = 0;
+    size_t lg_alloc_floats = 0;
 #endif
     int prow = 0; // score rows (tokens) P holds; a step's attention runs in chunks of prow tokens
     float *mix_inv = nullptr, *mix_sc = nullptr;
@@ -1001,7 +1008,10 @@ struct Engine {
         if (const char *e = std::getenv("INK_DENSE_MIN")) dense_min = std::atoi(e);
         if (const char *e = std::getenv("INK_MULTI")) multi_proj = std::atoi(e) != 0;
 #ifdef INK_WIDE_MULTI
-        if (T >= dense_min || (wide_cfg.wide_out && T >= 9)) Xd = d.alloc<float>((size_t)((T + MOE_TS - 1) / MOE_TS) * XD_COLS * MOE_TS);
+        if (T >= dense_min || (wide_cfg.wide_out && T >= 9)) {
+            xd_alloc_floats = (size_t)((T + MOE_TS - 1) / MOE_TS) * XD_COLS * MOE_TS;
+            Xd = d.alloc<float>(xd_alloc_floats);
+        }
 #else
         if (T >= dense_min) Xd = d.alloc<float>((size_t)((T + MOE_TS - 1) / MOE_TS) * XD_COLS * MOE_TS);
 #endif
@@ -1178,8 +1188,10 @@ struct Engine {
             tab_sc = d.alloc<float>(lbuf.size() * T * (size_t)mix_nqa);
         }
 #ifdef INK_WIDE_MULTI
-        if (a1 == h.n_app)
-            lg = d.alloc<float>((size_t)h.vocab_padded * std::max({(size_t)(all_logits ? T : 1), (size_t)SB_MAX, seqs.size()}));
+        if (a1 == h.n_app) {
+            lg_alloc_floats = (size_t)h.vocab_padded * std::max({(size_t)(all_logits ? T : 1), (size_t)SB_MAX, seqs.size()});
+            lg = d.alloc<float>(lg_alloc_floats);
+        }
 #else
         lg = d.alloc<float>((size_t)h.vocab_padded * std::max(all_logits ? T : 1, SB_MAX));
 #endif
@@ -1311,7 +1323,11 @@ struct Engine {
         };
         // 1. In-place PACK16 copy in the unused 2nd half [294912, 589824) of each certified K_F32H loop_gain/loop_forget slot,
         // proving exclusive tensor-home ownership via wt[name] == w.p (as certify_half does) and recording accepted pairs.
+#ifdef INK_WIDE_MULTI
+        if ((ctl64_pack_on || wide_cfg.ctl_wide_pack16) && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
+#else
         if (ctl64_pack_on && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
+#endif
             auto slot_ok = [&](const W &w) -> bool {
                 return w && w.p && w.t && w.kind == K_F32H && w.t->type == G_F32 && w.rb == (size_t)2 * ctl64::COLS &&
                        w.t->n_dims == 2 && w.t->ne.size() == 4 && w.t->ne[0] == (int64_t)ctl64::COLS &&
@@ -1339,7 +1355,11 @@ struct Engine {
             if (nctl64 > 0) std::fprintf(stderr, "[ctl64] packed %d certified K_F32H loop gain/forget slots in-place (0 extra VRAM)\n", nctl64);
         }
         // 2. Verify device-owned readable extent once per certified K_F32H loop_down weight for ctl_down_fused / ctl_down_fused_m.
+#ifdef INK_WIDE_MULTI
+        if ((ctl_down_fused_on || ctl_down_m_on || wide_cfg.ctl_wide_fused) && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
+#else
         if ((ctl_down_fused_on || ctl_down_m_on) && h.n_embd == cdf::E && h.gate_rank == cdf::ROWS) {
+#endif
             constexpr size_t NEED_DOWN_BYTES = (size_t)cdf::ROWS * cdf::ROW_BYTES_F32H;
             for (Layer &l : m.L) {
                 for (int k = 0; k < 4; ++k) {
@@ -1354,6 +1374,15 @@ struct Engine {
                 }
             }
         }
+#ifdef INK_WIDE_MULTI
+        // 2b. Win #40: verify device-owned readable extent once for K_Q6_KP m.output (0 hot-loop scans, 0 extra VRAM).
+        if (m.output && m.output.p && m.output.t && m.output.kind == K_Q6_KP && m.output.t->type == G_Q6_K &&
+            m.output.t->n_dims == 2 && m.output.t->ne.size() == 4 && m.output.t->ne[2] == 1 && m.output.t->ne[3] == 1 &&
+            m.output.t->ne[1] >= 1 && m.output.t->ne[1] <= wq6o::ROWS_MAX && m.output.t->rows() == m.output.t->ne[1]) {
+            const size_t need = (size_t)m.output.t->ne[1] * m.output.rb;
+            m.output.w_bytes = std::min<size_t>(owned_rem(m.output.p), need);
+        }
+#endif
         // 3. Precompute Device allocation capacities once per physical layer for moe_route_group_opt (0 per-step overhead).
         if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used)) {
             rgo_caps.resize(m.L.size());
@@ -2946,6 +2975,32 @@ struct Engine {
     bool ctl64_pair_ok(const W &ga, const W &fo) const {
         return ctl64_pack_on && ga && fo && ga.p && fo.p && ctl64_pairs.count({ga.p, fo.p}) != 0;
     }
+#ifdef INK_WIDE_MULTI
+    bool ctl64w_pair_ok(const W &ga, const W &fo) const {
+        return wide_cfg.ctl_wide_pack16 && ga && fo && ga.p && fo.p &&
+               (reinterpret_cast<uintptr_t>(ga.p) % ctl64w::W_ALIGN) == 0 &&
+               (reinterpret_cast<uintptr_t>(fo.p) % ctl64w::W_ALIGN) == 0 &&
+               ctl64_pairs.count({ga.p, fo.p}) != 0;
+    }
+    static ctl64w::ModT<CtlOp> make_ctl64w_mod(const W &ga, const W &fo, const float *z, size_t z_floats,
+                                               const float *cur, const float *mg, float *y, int n, int E, int R) {
+        ctl64w::ModT<CtlOp> mo{};
+        mo.g = ga.p;
+        mo.f = fo.p;
+        mo.x = z;
+        mo.ldx = R;
+        mo.op = CtlOp{cur, mg, y, E};
+        mo.g_bytes = ctl64w::F32_BYTES;
+        mo.f_bytes = ctl64w::F32_BYTES;
+        mo.x_floats = z_floats;
+        const size_t vf = (size_t)n * (size_t)E;
+        mo.out_floats = vf;
+        mo.cur_floats = vf;
+        mo.msg_floats = vf;
+        mo.packed_verified = true;
+        return mo;
+    }
+#endif
     // control(cur, msg, layer, module) (inkling2.cpp:237) into y. reuse_state lives for exactly one same-application
     // control loop: entering any call consumes it, and only a completed ctl_norm_tiles -> dense_t -> ctl_out_r64 path arms it.
     void control(const float *cur, const float *mg, const Layer &l, int mod, float *y, CtlNormReuse &reuse_state) {
@@ -2957,6 +3012,17 @@ struct Engine {
         DTune dd;
         const W &ld = l.loop_down[mod];
         size_t ld_cap_bytes = 0;
+#ifdef INK_WIDE_MULTI
+        if (n >= cdfw::M_MIN && n <= cdfw::M_MAX && wide_cfg.ctl_wide_fused && E == cdfw::E &&
+            h.gate_rank == cdfw::ROWS && cur && mg && ctl_z && cdf_down_ok(ld, ld_cap_bytes)) {
+            const size_t ab_f = (size_t)n * (size_t)E;
+            const size_t z_f = (size_t)T * (size_t)h.gate_rank;
+            const cdfw::ModuleInput mi = cdfw::from_wview(ld.view(), cur, ab_f, mg, ab_f, ld_cap_bytes,
+                                                          ctl_z, z_f, h.gate_rank);
+            const auto plan = cdfw::Plan<1>::make({mi}, n, eps);
+            pr("ctl_down_fused1_w", cdfw::launch_tok2<1>(d.q, plan));
+        } else
+#endif
         if (n > 1 && ctl_nt_on() && E == 2304 && (int)ld.t->ne[0] == 2 * E && dense_tiles(ld, n, dd)) {
             // the norms straight into the tiles' input layout (ctl_norm_tiles: rms_norm_multi + dense_gather's values)
             // The direct dense_t below only reads Xd. Reuse requires the preceding call to have armed the same cur/shape.
@@ -2977,6 +3043,20 @@ struct Engine {
         }
         const W &ga = l.loop_gain[mod], &fo = l.loop_forget[mod];
         if (ga.t->type != fo.t->type || ga.rb != fo.rb || ga.kind != fo.kind) throw std::runtime_error("engine: gain/forget layouts differ");
+#ifdef INK_WIDE_MULTI
+        if (n >= 9 && n <= ctl64w::MAX_TOK && E == ctl64w::ROWS && h.gate_rank == ctl64w::COLS &&
+            cur && mg && y && ctl_z && (reinterpret_cast<uintptr_t>(ctl_z) % ctl64w::X_ALIGN) == 0 &&
+            ctl64w_pair_ok(ga, fo)) {
+            ctl64w::JobsT<CtlOp> jb{};
+            jb.nm = 1;
+            jb.nt = n;
+            jb.wg = ctl64w::WG_DEFAULT;
+            jb.m[0] = make_ctl64w_mod(ga, fo, ctl_z, (size_t)T * (size_t)h.gate_rank, cur, mg, y, n, E, h.gate_rank);
+            pr("ctl_out", ctl64w::launch_pack16_t1(d.q, ctl64w::Plan<CtlOp>::make(jb)));
+            if (made_tiles && ctl_reuse_on) reuse_state.arm(cur, Xd, n, E, eps);
+            return;
+        }
+#endif
         DTune dt;
         if (n > 1 && dense_tiles(ga, n, dt)) {
             // 64-column F32 rows: ctl_out_r64 reads ctl_z as it is (the same values; INK_CTL64=0: the tiles below)
@@ -3019,6 +3099,87 @@ struct Engine {
     }
 
 #ifdef INK_WIDE_MULTI
+    // Win #40 (INK_CTL_WIDE_FUSED + INK_CTL_WIDE_PACK16): 9..32-token three-module attention controls in 2 launches
+    // (ctl_down_fused3_w -> ctl_out PACK16_T1) using zero extra VRAM by aliasing <=16 KiB of idle P for z[1..2].
+    bool control_wide_attn(const float *const *in, const float *const *mg, float *const *out, const Layer &l) {
+        const HParams &h = m.hp;
+        const int n = n_tok, E = h.n_embd, R = h.gate_rank;
+        if (!wide_cfg.ctl_wide_fused || n < cdfw::M_MIN || n > cdfw::M_MAX || E != cdfw::E || R != cdfw::ROWS ||
+            !ctl_z || !P || p_alloc_floats < (size_t)2 * (size_t)n * (size_t)R)
+            return false;
+        size_t ld_cap[3] = {0, 0, 0};
+        for (int j = 0; j < 3; ++j) {
+            const W &ga = l.loop_gain[j], &fo = l.loop_forget[j];
+            if (!in[j] || !mg[j] || !out[j] || !ga || !fo || !ga.p || !fo.p ||
+                ga.t->type != fo.t->type || ga.rb != fo.rb || ga.kind != fo.kind ||
+                !cdf_down_ok(l.loop_down[j], ld_cap[j]))
+                return false;
+        }
+        const size_t zn = (size_t)n * (size_t)R;
+        float *z3[3] = {ctl_z, P, P + zn};
+        const size_t z_cap[3] = {(size_t)T * (size_t)R, zn, zn};
+        const size_t ab_f = (size_t)n * (size_t)E;
+        std::array<cdfw::ModuleInput, 3> mis{};
+        for (int j = 0; j < 3; ++j)
+            mis[j] = cdfw::from_wview(l.loop_down[j].view(), in[j], ab_f, mg[j], ab_f, ld_cap[j], z3[j], z_cap[j], R);
+        pr("ctl_down_fused3_w", cdfw::launch_tok2<3>(d.q, cdfw::Plan<3>::make(mis, n, 1e-6f)));
+        if ((reinterpret_cast<uintptr_t>(z3[0]) % ctl64w::X_ALIGN) == 0 &&
+            (reinterpret_cast<uintptr_t>(z3[1]) % ctl64w::X_ALIGN) == 0 &&
+            (reinterpret_cast<uintptr_t>(z3[2]) % ctl64w::X_ALIGN) == 0 &&
+            ctl64w_pair_ok(l.loop_gain[0], l.loop_forget[0]) &&
+            ctl64w_pair_ok(l.loop_gain[1], l.loop_forget[1]) &&
+            ctl64w_pair_ok(l.loop_gain[2], l.loop_forget[2])) {
+            ctl64w::JobsT<CtlOp> jb{};
+            jb.nm = 3;
+            jb.nt = n;
+            jb.wg = ctl64w::WG_DEFAULT;
+            for (int j = 0; j < 3; ++j)
+                jb.m[j] = make_ctl64w_mod(l.loop_gain[j], l.loop_forget[j], z3[j], z_cap[j],
+                                          in[j], mg[j], out[j], n, E, R);
+            pr("ctl_out", ctl64w::launch_pack16_t1(d.q, ctl64w::Plan<CtlOp>::make(jb)));
+            return true;
+        }
+        if (n >= 16 && ctl64_on()) {
+            const W &ga0 = l.loop_gain[0], &fo0 = l.loop_forget[0];
+            const bool gf_f32h = ga0.kind == K_F32H && fo0.kind == K_F32H && ga0.t->type == G_F32 &&
+                                 fo0.t->type == G_F32 && ga0.rb == 128 && fo0.rb == 128;
+            const bool gf_f32 = ga0.kind == K_RAW && fo0.kind == K_RAW && ga0.t->type == G_F32 &&
+                                fo0.t->type == G_F32 && ga0.rb == 256 && fo0.rb == 256;
+            bool all_same = gf_f32h || gf_f32;
+            const size_t gf_align = gf_f32h ? sizeof(uint16_t) : sizeof(float);
+            for (int j = 0; j < 3 && all_same; ++j) {
+                const W &ga = l.loop_gain[j], &fo = l.loop_forget[j];
+                all_same = ga.kind == ga0.kind && fo.kind == fo0.kind && ga.t->type == ga0.t->type &&
+                           fo.t->type == fo0.t->type && ga.rb == ga0.rb && fo.rb == fo0.rb &&
+                           ga.t->ne[0] == (int64_t)R && fo.t->ne[0] == (int64_t)R &&
+                           ga.t->rows() == (int64_t)E && fo.t->rows() == (int64_t)E &&
+                           (reinterpret_cast<uintptr_t>(ga.p) % gf_align) == 0 &&
+                           (reinterpret_cast<uintptr_t>(fo.p) % gf_align) == 0;
+            }
+            if (all_same) {
+                if (gf_f32h) {
+                    std::array<CtlOut3Module<uint16_t>, 3> om{};
+                    for (int j = 0; j < 3; ++j)
+                        om[j] = CtlOut3Module<uint16_t>{(const uint16_t *)l.loop_gain[j].p,
+                                                        (const uint16_t *)l.loop_forget[j].p,
+                                                        z3[j], CtlOp{in[j], mg[j], out[j], E}};
+                    pr("ctl_out", ctl_out_3<0, uint16_t>(d.q, om, E, n));
+                } else {
+                    std::array<CtlOut3Module<float>, 3> om{};
+                    for (int j = 0; j < 3; ++j)
+                        om[j] = CtlOut3Module<float>{(const float *)l.loop_gain[j].p,
+                                                     (const float *)l.loop_forget[j].p,
+                                                     z3[j], CtlOp{in[j], mg[j], out[j], E}};
+                    pr("ctl_out", ctl_out_3<0, float>(d.q, om, E, n));
+                }
+                return true;
+            }
+        }
+        for (int j = 0; j < 3; ++j)
+            pr("ctl_out", gemv_pair(d.q, l.loop_gain[j].view(), l.loop_forget[j].p, 0, E, nullptr, n,
+                                    z3[j], R, 0, CtlOp{in[j], mg[j], out[j], E}, 2));
+        return true;
+    }
     // INK_WIDE_CTL3: 16..32-token three-module attention controls in 3 launches (ctl_norm_tiles_3 -> dense_t_3 -> ctl_out_3)
     // using zero extra VRAM by aliasing the idle attention score buffer P for modules 1 and 2 scratch (ctl_wide_batch.hpp).
     bool control_wide3(const float *const *in, const float *const *mg, float *const *out, const Layer &l) {
@@ -3065,7 +3226,22 @@ struct Engine {
         pr("ctl_norm", ctl_norm_tiles_3(d.q, nm, E, n, 1e-6f, false));
         xd_src = nullptr;
         pr("w:loop_down3", dense_t_3(d.q, dm, n, DTune{4, 2, false}));
-        if (gf_f32h) {
+        if ((reinterpret_cast<uintptr_t>(sc.z[0]) % ctl64w::X_ALIGN) == 0 &&
+            (reinterpret_cast<uintptr_t>(sc.z[1]) % ctl64w::X_ALIGN) == 0 &&
+            (reinterpret_cast<uintptr_t>(sc.z[2]) % ctl64w::X_ALIGN) == 0 &&
+            ctl64w_pair_ok(l.loop_gain[0], l.loop_forget[0]) &&
+            ctl64w_pair_ok(l.loop_gain[1], l.loop_forget[1]) &&
+            ctl64w_pair_ok(l.loop_gain[2], l.loop_forget[2])) {
+            ctl64w::JobsT<CtlOp> jb{};
+            jb.nm = 3;
+            jb.nt = n;
+            jb.wg = ctl64w::WG_DEFAULT;
+            const size_t zn = (size_t)n * 64;
+            for (int j = 0; j < 3; ++j)
+                jb.m[j] = make_ctl64w_mod(l.loop_gain[j], l.loop_forget[j], sc.z[j], zn,
+                                          in[j], mg[j], out[j], n, E, 64);
+            pr("ctl_out", ctl64w::launch_pack16_t1(d.q, ctl64w::Plan<CtlOp>::make(jb)));
+        } else if (gf_f32h) {
             std::array<CtlOut3Module<uint16_t>, 3> om{};
             for (int j = 0; j < 3; ++j)
                 om[j] = CtlOut3Module<uint16_t>{(const uint16_t *)l.loop_gain[j].p, (const uint16_t *)l.loop_forget[j].p,
@@ -3394,6 +3570,7 @@ struct Engine {
                 CtlNormReuse reuse_state; // fresh for every application; cannot cross into the later module-3 control
                 if (ctl_batch && control_multi(3, m012, in, mg, msg, l)) {
 #ifdef INK_WIDE_MULTI
+                } else if (control_wide_attn(in, mg, msg, l)) {
                 } else if (control_wide3(in, mg, msg, l)) {
 #endif
                 } else {
@@ -4798,7 +4975,23 @@ struct Engine {
                 pr("dense_gather", dense_gather(d.q, xl, ocols, nl, ocols, Xd));
                 xd_src = xd_keep ? xl : nullptr; xd_n = nl; xd_cols = ocols;
             }
-            pr(wlabel(m.output), dense_t(d.q, m.output.view(), nl, Xd, lg, orows, dt));
+            if (wide_cfg.wide_q6_out && nl >= wq6o::M_MIN && nl <= wq6o::M_MAX &&
+                m.output.t && m.output.t->type == G_Q6_K && m.output.t->n_dims == 2 && m.output.t->ne.size() == 4 &&
+                m.output.t->ne[2] == 1 && m.output.t->ne[3] == 1 &&
+                ocols >= wq6o::COLS_MIN && ocols <= wq6o::COLS_MAX && (ocols % 256) == 0 &&
+                orows >= 1 && orows <= wq6o::ROWS_MAX &&
+                m.output.rb >= wq6o::q6kp_min_rb(ocols) && (m.output.rb % wq6o::ALIGN_W) == 0 &&
+                (reinterpret_cast<uintptr_t>(m.output.p) % wq6o::ALIGN_W) == 0 &&
+                (reinterpret_cast<uintptr_t>(Xd) % wq6o::ALIGN_XD) == 0 &&
+                m.output.w_bytes >= (size_t)orows * m.output.rb &&
+                xd_alloc_floats >= wq6o::xd_tile_floats(ocols) &&
+                lg_alloc_floats >= (size_t)nl * (size_t)orows) {
+                const wq6o::Spec sp = wq6o::make_spec(m.output.view(), m.output.w_bytes, nullptr, 0, 0,
+                                                      Xd, xd_alloc_floats, lg, orows, lg_alloc_floats, nl);
+                pr(wlabel(m.output), wq6o::launch_tile_r4_256(d.q, wq6o::Plan::make(sp)));
+            } else {
+                pr(wlabel(m.output), dense_t(d.q, m.output.view(), nl, Xd, lg, orows, dt));
+            }
         } else
             mm(m.output, xl, lg, nl);
 #else

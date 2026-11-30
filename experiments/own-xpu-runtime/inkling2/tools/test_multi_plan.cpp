@@ -51,12 +51,15 @@ static void test_wide_config() {
     for (const char *v : {"", "3", "9", "-1", "00", "02", "20", "2 ", " 2", "+2", "2x", "auto", "true", "on", "fused"})
         must_throw([&] { (void)parse_wide_dense(v); }, "invalid INK_WIDE_DENSE spelling");
 
-    const char *const keys[] = {"INK_WIDE_MOE", "INK_WIDE_FULLK", "INK_WIDE_FULLK_V3", "INK_WIDE_XQ", "INK_WIDE_OUT", "INK_WIDE_PREP", "INK_WIDE_CTL3", "INK_SPLIT_PIPE", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
+    const char *const keys[] = {"INK_WIDE_MOE", "INK_WIDE_FULLK", "INK_WIDE_FULLK_V3", "INK_WIDE_XQ", "INK_WIDE_OUT", "INK_WIDE_PREP", "INK_WIDE_CTL3", "INK_WIDE_Q6_OUT", "INK_CTL_WIDE_FUSED", "INK_CTL_WIDE_PACK16", "INK_SPLIT_PIPE", "INK_RING9", "INK_SWA_CS1", "INK_WIDE_DENSE"};
     for (const char *k : keys) check(unsetenv(k) == 0, "unset wide env");
     WideConfig c = wide_config_from_env();
-    check(c.wide_moe && c.wide_fullk && c.wide_fullk_v3 && c.wide_xq && c.wide_out && c.wide_ctl3 && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2,
-          "wide env defaults (MoE/FullK/FullKV3/XQ/Out/Ctl3/CS1 on, wide dense 2)");
-    check(WideConfig{}.wide_fullk && WideConfig{}.wide_fullk_v3 && WideConfig{}.wide_xq && WideConfig{}.wide_out && WideConfig{}.wide_ctl3 && WideConfig{}.swa_cs1 && WideConfig{}.wide_dense == 2,
+    check(c.wide_moe && c.wide_fullk && c.wide_fullk_v3 && c.wide_xq && c.wide_out && c.wide_ctl3 &&
+              c.wide_q6_out && c.ctl_wide_fused && c.ctl_wide_pack16 && c.ring9 == Ring9Mode::Auto && c.swa_cs1 && c.wide_dense == 2,
+          "wide env defaults (MoE/FullK/FullKV3/XQ/Out/Ctl3/Q6Out/CtlWideFused/CtlWidePack16/CS1 on, wide dense 2)");
+    check(WideConfig{}.wide_fullk && WideConfig{}.wide_fullk_v3 && WideConfig{}.wide_xq && WideConfig{}.wide_out &&
+              WideConfig{}.wide_ctl3 && WideConfig{}.wide_q6_out && WideConfig{}.ctl_wide_fused &&
+              WideConfig{}.ctl_wide_pack16 && WideConfig{}.swa_cs1 && WideConfig{}.wide_dense == 2,
           "WideConfig member defaults");
     for (int n = -1; n <= 40; ++n) {
         check(wide_out_rows(n) == (n >= 9 && n <= 32), "INK_WIDE_OUT eligible row gate 9..32");
@@ -65,23 +68,31 @@ static void test_wide_config() {
     check(setenv("INK_WIDE_MOE", "0", 1) == 0 && setenv("INK_WIDE_FULLK", "0", 1) == 0 &&
               setenv("INK_WIDE_FULLK_V3", "0", 1) == 0 && setenv("INK_WIDE_XQ", "0", 1) == 0 &&
               setenv("INK_WIDE_OUT", "0", 1) == 0 && setenv("INK_WIDE_CTL3", "0", 1) == 0 &&
+              setenv("INK_WIDE_Q6_OUT", "0", 1) == 0 && setenv("INK_CTL_WIDE_FUSED", "0", 1) == 0 &&
+              setenv("INK_CTL_WIDE_PACK16", "0", 1) == 0 &&
               setenv("INK_RING9", "1", 1) == 0 && setenv("INK_SWA_CS1", "0", 1) == 0 &&
               setenv("INK_WIDE_DENSE", "0", 1) == 0,
           "set wide env");
     c = wide_config_from_env();
-    check(!c.wide_moe && !c.wide_fullk && !c.wide_fullk_v3 && !c.wide_xq && !c.wide_out && !c.wide_ctl3 && c.ring9 == Ring9Mode::On && !c.swa_cs1 && c.wide_dense == 0,
-          "wide env values (MoE/FullK/FullKV3/XQ/Out/Ctl3 off, CS2, wide dense off)");
+    check(!c.wide_moe && !c.wide_fullk && !c.wide_fullk_v3 && !c.wide_xq && !c.wide_out && !c.wide_ctl3 &&
+              !c.wide_q6_out && !c.ctl_wide_fused && !c.ctl_wide_pack16 && c.ring9 == Ring9Mode::On && !c.swa_cs1 && c.wide_dense == 0,
+          "wide env values (MoE/FullK/FullKV3/XQ/Out/Ctl3/Q6Out/CtlWideFused/CtlWidePack16 off, CS2, wide dense off)");
     check(setenv("INK_WIDE_FULLK", "1", 1) == 0 && setenv("INK_WIDE_FULLK_V3", "1", 1) == 0 &&
               setenv("INK_WIDE_OUT", "1", 1) == 0 && setenv("INK_WIDE_CTL3", "1", 1) == 0 &&
+              setenv("INK_WIDE_Q6_OUT", "1", 1) == 0 && setenv("INK_CTL_WIDE_FUSED", "1", 1) == 0 &&
+              setenv("INK_CTL_WIDE_PACK16", "1", 1) == 0 &&
               wide_config_from_env().wide_fullk && wide_config_from_env().wide_fullk_v3 &&
-              wide_config_from_env().wide_out && wide_config_from_env().wide_ctl3,
-          "explicit INK_WIDE_FULLK=1, INK_WIDE_FULLK_V3=1, INK_WIDE_OUT=1 and INK_WIDE_CTL3=1");
-    for (const char *bad_key : {"INK_WIDE_FULLK", "INK_WIDE_FULLK_V3", "INK_WIDE_OUT", "INK_WIDE_CTL3"}) {
+              wide_config_from_env().wide_out && wide_config_from_env().wide_ctl3 &&
+              wide_config_from_env().wide_q6_out && wide_config_from_env().ctl_wide_fused &&
+              wide_config_from_env().ctl_wide_pack16,
+          "explicit INK_WIDE_FULLK/V3/OUT/CTL3/Q6_OUT/CTL_WIDE_FUSED/CTL_WIDE_PACK16=1");
+    for (const char *bad_key : {"INK_WIDE_FULLK", "INK_WIDE_FULLK_V3", "INK_WIDE_OUT", "INK_WIDE_CTL3",
+                                "INK_WIDE_Q6_OUT", "INK_CTL_WIDE_FUSED", "INK_CTL_WIDE_PACK16"}) {
         for (const char *v : {"", "00", "01", "2", "-1", "true", "auto", " 1", "1 "}) {
-            check(setenv(bad_key, v, 1) == 0, "set invalid wide fullk/v3/out/ctl3");
-            must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid INK_WIDE_FULLK/V3/OUT/CTL3");
+            check(setenv(bad_key, v, 1) == 0, "set invalid wide bool flag");
+            must_throw([&] { (void)wide_config_from_env(); }, "environment-wide invalid wide bool flag");
         }
-        check(unsetenv(bad_key) == 0, "clear wide fullk/v3/out/ctl3");
+        check(unsetenv(bad_key) == 0, "clear wide bool flag");
     }
     check(setenv("INK_WIDE_XQ", "1", 1) == 0 && wide_config_from_env().wide_xq, "explicit INK_WIDE_XQ=1");
     check(setenv("INK_SWA_CS1", "1", 1) == 0 && setenv("INK_WIDE_DENSE", "1", 1) == 0, "set CS1 and one-job wide dense");
