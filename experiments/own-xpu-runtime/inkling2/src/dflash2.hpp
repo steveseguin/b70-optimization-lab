@@ -18,6 +18,7 @@
 #include "dspark.hpp"
 #ifndef INK_WIDE_MULTI
 #include "dflash2_kernels.hpp"
+#include "dflash2_fast.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
@@ -615,11 +616,12 @@ struct DFlash2Drafter {
     DL L[NL];
     W fc, enc_onorm, onorm;
 
-    // Raw (non-planar) selector weights (Q8_0 or F32) for ink::dflash2 kernels.
+    // Selector weights: raw GGUF Q8_0/F32 (fallback / codebooks) OR dspreg-repacked selector_hidden (Win #38).
     uint8_t *sel_hidden_p = nullptr;
+    uint8_t *sel_hidden_rp = nullptr;
     uint8_t *sel_prev_p = nullptr;
     uint8_t *sel_next_p = nullptr;
-    size_t sel_hidden_bytes = 0, sel_prev_bytes = 0, sel_next_bytes = 0;
+    size_t sel_hidden_bytes = 0, sel_hidden_rp_bytes = 0, sel_prev_bytes = 0, sel_next_bytes = 0;
     bool sel_hidden_q8 = false, sel_cb_q8 = false;
     int sel_vocab = 0;
 
@@ -641,7 +643,9 @@ struct DFlash2Drafter {
     float p_min = 0.0f;
     int inj = 128;
     int NCH = 64;
-    int attn_var = 2; // bit 0: stage V in SLM, bit 1: FMA (default 2: FMA, 16.2 KiB SLM, high occupancy)
+    int attn_var = df2fast::DEFAULT_USE_FMA ? 2 : 0; // bit 0: stage V in SLM, bit 1: FMA (default 2 in FMA builds, 0 in INK_NO_FMA builds)
+    bool attn_var_explicit = false;
+    bool df2_fast_on = live_env_flag("INK_DF2_FAST", true); // Win #38 kill-switch (default 1; 0 = Win #36 path)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
     std::vector<int32_t> extra_ids;
@@ -681,6 +685,7 @@ struct DFlash2Drafter {
     size_t q_elems = 0, k_elems = 0, v_elems = 0, ao_elems = 0;
     size_t gt_elems = 0, upb_elems = 0, y_elems = 0;
     size_t xh16_elems = 0, ah_elems = 0, gh_elems = 0;
+    size_t ring_elems_v = 0, pO_elems = 0, pM_elems = 0, pL_elems = 0;
     size_t base_elems = 0;
 
     // Selector scratch & outputs on device.
@@ -948,9 +953,18 @@ struct DFlash2Drafter {
             p_min = pm;
         }
         if (const char *ev = std::getenv("INK_DSP_AVAR")) {
-            const int av = std::atoi(ev);
-            if (av < 0 || av > 3) throw std::runtime_error("dflash2: INK_DSP_AVAR must be in 0..3");
-            attn_var = av;
+            char *end = nullptr;
+            const long av = std::strtol(ev, &end, 10);
+            if (!*ev || !end || *end != '\0' || av < 0 || av > 3) {
+                throw std::runtime_error("dflash2: INK_DSP_AVAR must be in 0..3");
+            }
+#ifdef INK_NO_FMA
+            if (av >= 2) {
+                throw std::runtime_error("dflash2: INK_DSP_AVAR=2/3 (FMA) is forbidden in INK_NO_FMA builds");
+            }
+#endif
+            attn_var = static_cast<int>(av);
+            attn_var_explicit = true;
         }
         if (const char *ev = std::getenv("INK_DSP_NCH")) {
             NCH = std::max(1, std::min(NCH_MAX, std::atoi(ev)));
@@ -1141,10 +1155,22 @@ struct DFlash2Drafter {
             a.down = get(p + "ffn_down.weight");
         }
 
-        // Upload selector weights in RAW GGUF layout via RAII chunked <= 32 MiB transfers (0 leaks on throw).
-        sel_hidden_p = d.alloc_aligned<uint8_t>(64, t_sel_h.bytes);
-        upload_raw_tensor(d, g, t_sel_h, sel_hidden_p);
-        sel_hidden_bytes = verified_bytes(sel_hidden_p, t_sel_h.bytes, "selector_hidden");
+        // Upload selector weights (Win #38: repack Q8_0 selector_hidden directly into dspreg, 0 extra VRAM;
+        // fallback / codebooks stay in raw GGUF layout via RAII chunked <= 32 MiB transfers, 0 leaks on throw).
+        if (df2_fast_on && sel_hidden_q8) {
+            std::vector<uint8_t> raw(t_sel_h.bytes);
+            g.read_at(raw.data(), t_sel_h.bytes, g.data_off + t_sel_h.off);
+            const size_t nb = dspreg::repack_q8_bytes(R, E);
+            std::vector<uint8_t> rp(nb);
+            dspreg::repack_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), R, E);
+            sel_hidden_rp = d.alloc_aligned<uint8_t>(dspreg::ALIGN_W, rp.size());
+            d.q.memcpy(sel_hidden_rp, rp.data(), rp.size()).wait_and_throw();
+            sel_hidden_rp_bytes = verified_bytes(sel_hidden_rp, rp.size(), "selector_hidden_rp");
+        } else {
+            sel_hidden_p = d.alloc_aligned<uint8_t>(64, t_sel_h.bytes);
+            upload_raw_tensor(d, g, t_sel_h, sel_hidden_p);
+            sel_hidden_bytes = verified_bytes(sel_hidden_p, t_sel_h.bytes, "selector_hidden");
+        }
 
         sel_prev_p = d.alloc_aligned<uint8_t>(64, t_sel_p.bytes);
         upload_raw_tensor(d, g, t_sel_p, sel_prev_p);
@@ -1224,8 +1250,10 @@ struct DFlash2Drafter {
         k = d.alloc<float>(static_cast<size_t>(B) * kd);
         v = d.alloc<float>(static_cast<size_t>(B) * kd);
         ao = d.alloc<float>(static_cast<size_t>(B) * E);
-        gt = d.alloc<float>(static_cast<size_t>(B) * F);
-        upb = d.alloc<float>(static_cast<size_t>(B) * F);
+        if (!df2_fast_on) {
+            gt = d.alloc<float>(static_cast<size_t>(B) * F);
+            upb = d.alloc<float>(static_cast<size_t>(B) * F);
+        }
         y = d.alloc<float>(static_cast<size_t>(B) * E);
         yl = d.alloc<float>(static_cast<size_t>(B) * xlane_floats(E));
 
@@ -1239,13 +1267,15 @@ struct DFlash2Drafter {
 
         base = d.alloc<float>(static_cast<size_t>(B - 1) * static_cast<size_t>(Vh));
 
-        // Selector scratch and outputs.
+        // Selector scratch and outputs (Win #38 dspreg selector_gate writes 8 slots -> B * R floats).
         const size_t sc_elems = dflash2::TopKPlan::scratch_elems_for(B - 1);
+        const size_t sel_gate_cap =
+            (df2_fast_on && sel_hidden_q8) ? (static_cast<size_t>(B) * R) : (static_cast<size_t>(B - 1) * R);
         topk_sv = d.alloc<float>(sc_elems);
         topk_si = d.alloc<int32_t>(sc_elems);
         cand_ids = d.alloc<int32_t>(static_cast<size_t>(B - 1) * TOP_K);
         unary = d.alloc<float>(static_cast<size_t>(B - 1) * TOP_K);
-        sel_gate = d.alloc<float>(static_cast<size_t>(B - 1) * R);
+        sel_gate = d.alloc<float>(sel_gate_cap);
         sel_scores = d.alloc<float>(static_cast<size_t>(B - 1) * TOP_K * TOP_K);
 
         // Verify device USM ownership & capacities for every plan input.
@@ -1253,6 +1283,8 @@ struct DFlash2Drafter {
             const size_t cb_need = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
             (void)verified_elems(f32(L[l].attn_conv_base), cb_need, "attn_conv_base");
             (void)verified_elems(f32(L[l].ffn_conv_base), cb_need, "ffn_conv_base");
+            ring_elems_v = verified_elems(Kc[l], ring_elems, "Kc");
+            (void)verified_elems(Vc[l], ring_elems, "Vc");
         }
         hh_elems = verified_elems(hh, static_cast<size_t>(B) * E, "hh");
         hh2_elems = verified_elems(hh2, static_cast<size_t>(B) * E, "hh2");
@@ -1261,18 +1293,23 @@ struct DFlash2Drafter {
         k_elems = verified_elems(k, static_cast<size_t>(B) * kd, "k");
         v_elems = verified_elems(v, static_cast<size_t>(B) * kd, "v");
         ao_elems = verified_elems(ao, static_cast<size_t>(B) * E, "ao");
-        gt_elems = verified_elems(gt, static_cast<size_t>(B) * F, "gt");
-        upb_elems = verified_elems(upb, static_cast<size_t>(B) * F, "upb");
+        if (!df2_fast_on) {
+            gt_elems = verified_elems(gt, static_cast<size_t>(B) * F, "gt");
+            upb_elems = verified_elems(upb, static_cast<size_t>(B) * F, "upb");
+        }
         y_elems = verified_elems(y, static_cast<size_t>(B) * E, "y");
         xh16_elems = verified_elems(xh16, static_cast<size_t>(B) * E, "xh16");
         ah_elems = verified_elems(ah, static_cast<size_t>(B) * HQ * HD, "ah");
         gh_elems = verified_elems(gh, static_cast<size_t>(B) * F, "gh");
+        pO_elems = verified_elems(pO, static_cast<size_t>(HKV) * NR * NCH * HD, "pO");
+        pM_elems = verified_elems(pM, static_cast<size_t>(HKV) * NR * NCH, "pM");
+        pL_elems = verified_elems(pL, static_cast<size_t>(HKV) * NR * NCH, "pL");
         base_elems = verified_elems(base, static_cast<size_t>(B - 1) * static_cast<size_t>(Vh), "base");
         topk_sv_elems = verified_elems(topk_sv, sc_elems, "topk_sv");
         topk_si_elems = verified_elems(topk_si, sc_elems, "topk_si");
         cand_ids_elems = verified_elems(cand_ids, static_cast<size_t>(B - 1) * TOP_K, "cand_ids");
         unary_elems = verified_elems(unary, static_cast<size_t>(B - 1) * TOP_K, "unary");
-        sel_gate_elems = verified_elems(sel_gate, static_cast<size_t>(B - 1) * R, "sel_gate");
+        sel_gate_elems = verified_elems(sel_gate, sel_gate_cap, "sel_gate");
         sel_scores_elems = verified_elems(sel_scores, static_cast<size_t>(B - 1) * TOP_K * TOP_K, "sel_scores");
 
         // Record every live Device allocation created by this drafter for leak-free destruction.
@@ -1292,10 +1329,10 @@ struct DFlash2Drafter {
 
         std::fprintf(stderr,
                      "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
-                     "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d)\n",
+                     "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d)\n",
                      NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
                      x8_tot / 1e6, Vs, hmap ? " shortlist" : " full",
-                     softcap_val, static_cast<int>(softcap_mode));
+                     softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0);
     }
 
     ~DFlash2Drafter() {
@@ -1488,10 +1525,55 @@ struct DFlash2Drafter {
 
     void attend_split2(int l, int P0) {
         // Standard SWA cutoff: earliest cached key admitted for slot 0 (query_pos = P0) is max(0, P0 - WIN + 1).
-        // Per-slot cutoffs for slots 1..7 (kp <= P0 + slot - WIN) are masked inside AttnSpanK.
+        // Per-slot cutoffs for slots 1..7 (kp <= P0 + slot - WIN) are masked inside AttnSpanK / AttnSpanFastK.
         const int lo = std::max(0, P0 - WIN + 1);
         const int nctx = P0 - lo;
         const int nk = nctx + B;
+
+        // Win #38 adaptive attention policy (Card 0 Tier-1 Gate #14 verified):
+        //   nk <= 128        -> AttnSpanFastK<CH=32, RH=8> (1.65x faster at nk=64)
+        //   128 < nk <= 320  -> AttnSpanFastK<CH=64, RH=8> (1.20-1.33x faster at nk=256)
+        //   320 < nk <= 768  -> AttnSpanK<3/1> (RH=16, V-staged)
+        //   nk > 768         -> AttnSpanK<2/0> (RH=16, un-staged, +89..142 us/round vs VAR=3)
+        if (df2_fast_on && !attn_var_explicit && nk <= 320) {
+            const int fast_ch = (nk <= 128) ? 32 : 64;
+            df2fast::AttnFastPlanInput ai{};
+            ai.P0 = P0;
+            ai.win = WIN;
+            ai.km = kmask[l];
+            ai.ch = fast_ch;
+            ai.rh = 8;
+            ai.nch_cap = NCH;
+            ai.use_fma = df2fast::DEFAULT_USE_FMA;
+            ai.q = q;
+            ai.q_elems = q_elems;
+            ai.k = k;
+            ai.k_elems = k_elems;
+            ai.v = v;
+            ai.v_elems = v_elems;
+            ai.K = reinterpret_cast<const uint16_t *>(Kc[l]);
+            ai.K_elems = ring_elems_v;
+            ai.Vv = reinterpret_cast<const uint16_t *>(Vc[l]);
+            ai.Vv_elems = ring_elems_v;
+            ai.pO = pO;
+            ai.pO_elems = pO_elems;
+            ai.pM = pM;
+            ai.pM_elems = pM_elems;
+            ai.pL = pL;
+            ai.pL_elems = pL_elems;
+            const df2fast::AttnFastPlan plan = df2fast::AttnFastPlan::make(ai, /*require_ah=*/false);
+            e.pr("df2_attn",
+                 fast_ch == 32 ? df2fast::launch_attn_span_fast_cfg<32, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan)
+                               : df2fast::launch_attn_span_fast_cfg<64, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan));
+            const int fast_nch = plan.nch();
+            e.pr("df2_attn_comb", d.q.submit([&](sycl::handler &hd) {
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
+                    df2_detail::AttnCombK<HQ, HKV, HD, B>{pO, pM, pL, ah, fast_nch});
+            }));
+            return;
+        }
+
         const int span = CH * std::max(1, (nk + CH * NCH - 1) / (CH * NCH));
         const int nch = (nk + span - 1) / span;
         if (nch < 1 || nch > NCH) {
@@ -1500,11 +1582,21 @@ struct DFlash2Drafter {
         auto go = [&](auto fn) {
             return fn(d.q, q, k, v, Kc[l], Vc[l], P0, WIN, lo, nctx, kmask[l], kd, span, nch, pO, pM, pL);
         };
+        const int eff_var = (df2_fast_on && !attn_var_explicit)
+                                ? ((nk <= 768) ? (df2fast::DEFAULT_USE_FMA ? 3 : 1)
+                                               : (df2fast::DEFAULT_USE_FMA ? 2 : 0))
+                                : attn_var;
+#ifdef INK_NO_FMA
         e.pr("df2_attn",
-             attn_var == 3 ? go(dflash2_attn_span<3, HQ, HKV, HD, B>)
-             : attn_var == 2 ? go(dflash2_attn_span<2, HQ, HKV, HD, B>)
-             : attn_var == 1 ? go(dflash2_attn_span<1, HQ, HKV, HD, B>)
-                             : go(dflash2_attn_span<0, HQ, HKV, HD, B>));
+             (eff_var & 1) ? go(dflash2_attn_span<1, HQ, HKV, HD, B>)
+                           : go(dflash2_attn_span<0, HQ, HKV, HD, B>));
+#else
+        e.pr("df2_attn",
+             eff_var == 3 ? go(dflash2_attn_span<3, HQ, HKV, HD, B>)
+             : eff_var == 2 ? go(dflash2_attn_span<2, HQ, HKV, HD, B>)
+             : eff_var == 1 ? go(dflash2_attn_span<1, HQ, HKV, HD, B>)
+                            : go(dflash2_attn_span<0, HQ, HKV, HD, B>));
+#endif
         e.pr("df2_attn_comb", d.q.submit([&](sycl::handler &hd) {
             hd.parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
@@ -1628,9 +1720,24 @@ struct DFlash2Drafter {
             mm_reg(l, 5, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_ffn_cproj");
             run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
 
-            mm_reg(l, 6, xh16, xh16_elems, gt, gt_elems, "df2_gate");
-            mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
-            silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
+            if (df2_fast_on) {
+                df2fast::GateUpSiluPlanInput gusi{};
+                gusi.N = F;
+                gusi.K = E;
+                gusi.W_gate = X8[l][6];
+                gusi.w_gate_bytes = x8_bytes[l][6];
+                gusi.W_up = X8[l][7];
+                gusi.w_up_bytes = x8_bytes[l][7];
+                gusi.X = reinterpret_cast<const uint16_t *>(xh16);
+                gusi.x_elems = xh16_elems;
+                gusi.GH = reinterpret_cast<uint16_t *>(gh);
+                gusi.gh_elems = gh_elems;
+                e.pr("df2_ffn_gus", df2fast::launch_gate_up_silu(d.q, df2fast::GateUpSiluPlan::make(gusi)));
+            } else {
+                mm_reg(l, 6, xh16, xh16_elems, gt, gt_elems, "df2_gate");
+                mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
+                silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
+            }
             mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
             run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
             add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
@@ -1675,7 +1782,26 @@ struct DFlash2Drafter {
             const dflash2::TopKPlan topk_plan = dflash2::TopKPlan::make(ti, /*require_scratch=*/true);
             e.pr("df2_topk16", dflash2::launch_topk16(d.q, topk_plan));
         }
-        {
+        if (df2_fast_on && sel_hidden_q8) {
+            df2fast::SelGateFastPlanInput sgi{};
+            sgi.n_draft = n;
+            sgi.E = E;
+            sgi.R = R;
+            sgi.KS = 8;
+            sgi.preconverted_h16 = false;
+            sgi.W_repacked = sel_hidden_rp;
+            sgi.w_bytes = sel_hidden_rp_bytes;
+            sgi.y_f32 = y + static_cast<size_t>(E);
+            sgi.y_f32_elems = y_elems - static_cast<size_t>(E);
+            sgi.yh16 = reinterpret_cast<uint16_t *>(xh16);
+            sgi.yh16_elems = xh16_elems;
+            sgi.gate_out = sel_gate;
+            sgi.gate_out_elems = sel_gate_elems;
+            sycl::event cast_ev;
+            sycl::event gate_ev = df2fast::launch_sel_gate_fast(d.q, df2fast::SelGateFastPlan::make(sgi), &cast_ev);
+            e.pr("df2_sel_cast", cast_ev);
+            e.pr("df2_sel_gate", gate_ev);
+        } else {
             dflash2::GatePlanInput gi{};
             gi.n_draft = n;
             gi.hidden_size = E;
