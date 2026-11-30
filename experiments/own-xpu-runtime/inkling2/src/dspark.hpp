@@ -12,6 +12,7 @@
 #pragma once
 #include "engine.hpp"
 #include "dsp_vocab.hpp"
+#include "dspark_ffn_reg.hpp"
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -474,8 +475,14 @@ struct Drafter {
     // INK_DSP_MMX (default 1): the 8-slot products (q, k, v, o, gate, up, down) on the matrix engines (dsp_mm_x) from
     // repacked copies X8 of the Q8_0 weights; their inputs as fp16 rows (xh16: the norms, ah: the attention, gh: SiLU)
     bool mmx = true;
+    // INK_DSP_FFN_REG (default 1, strict 0/1): register-fed FP16 DPAS for gate/up (KS=2) and down (KS=8), 0 extra VRAM,
+    // 4,096 B SLM (dspark_ffn_reg.hpp dspreg::launch_ks<2/8>)
+    bool dsp_ffn_reg_on = live_env_flag("INK_DSP_FFN_REG", true);
     uint8_t *X8[NL][7] = {};
+    bool x8_reg[NL][7] = {};
+    size_t x8_bytes[NL][7] = {};
     sycl::half *xh16 = nullptr, *ah = nullptr, *gh = nullptr;
+    size_t xh16_elems = 0, gh_elems = 0, gt_elems = 0, upb_elems = 0, ao_elems = 0;
     float *Ps = nullptr;
     int32_t *gids;
     float *yl = nullptr, *amv = nullptr, *ams = nullptr, *gp = nullptr; int32_t *ami = nullptr; // argmax scratch; guess probabilities
@@ -561,20 +568,42 @@ struct Drafter {
         }
         if (mmx) {
             size_t tot = 0;
+            int nreg = 0;
             for (int l = 0; l < NL; ++l) {
                 const W *ws[7] = {&L[l].wq, &L[l].wk, &L[l].wv, &L[l].wo, &L[l].gate, &L[l].up, &L[l].down};
                 for (int m = 0; m < 7; ++m) {
                     if (m == 3 && !o_mx()) continue; // splits 0/1: the output product reads the uploaded copy
                     const Tensor &t = *ws[m]->t;
+                    const int N = (int)t.rows(), K = (int)t.ne[0];
+                    const int F0 = (int)L[0].gate.t->rows();
+                    const int ks = dspreg::ks_for_shape(N);
+                    const bool shape_match = (m == 4 || m == 5) ? (N == F0 && K == E) : (m == 6 && N == E && K == F0);
+                    const bool use_reg = dsp_ffn_reg_on && shape_match && B == dspreg::SLOTS &&
+                                         dspreg::ks_ok(ks) && N > 0 && (N % dspreg::TILE_ROWS) == 0 &&
+                                         K > 0 && (K % dspreg::TILE_K) == 0 && ((K / dspreg::TILE_K) % ks) == 0;
                     std::vector<uint8_t> raw(t.bytes);
                     g.read_at(raw.data(), t.bytes, g.data_off + t.off);
-                    const std::vector<uint8_t> rp = dsp_x8_repack(raw.data(), (int)t.rows(), (int)t.ne[0]);
-                    X8[l][m] = d.alloc<uint8_t>(rp.size());
-                    d.put(X8[l][m], rp.data(), rp.size());
-                    tot += rp.size();
+                    if (use_reg) {
+                        const size_t nb = dspreg::repack_q8_bytes(N, K);
+                        std::vector<uint8_t> rp(nb);
+                        dspreg::repack_from_gguf_q8(raw.data(), raw.size(), rp.data(), rp.size(), N, K);
+                        X8[l][m] = d.alloc_aligned<uint8_t>(dspreg::ALIGN_W, rp.size());
+                        d.put(X8[l][m], rp.data(), rp.size());
+                        x8_bytes[l][m] = rp.size();
+                        x8_reg[l][m] = true;
+                        tot += rp.size();
+                        ++nreg;
+                    } else {
+                        const std::vector<uint8_t> rp = dsp_x8_repack(raw.data(), N, K);
+                        X8[l][m] = d.alloc<uint8_t>(rp.size());
+                        d.put(X8[l][m], rp.data(), rp.size());
+                        x8_bytes[l][m] = rp.size();
+                        tot += rp.size();
+                    }
                 }
             }
-            std::fprintf(stderr, "[dspark] 8-slot products on the matrix engines (%.0f MB of repacked weights)\n", tot / 1e6);
+            std::fprintf(stderr, "[dspark] 8-slot products on the matrix engines (%.0f MB of repacked weights%s)\n",
+                         tot / 1e6, nreg ? ", FFN reg-DPAS" : "");
         }
         dnorm = get("dspark_norm.weight"); mask = get("mask_embd.weight"); onorm = get("output_norm.weight");
         w1 = get("markov_w1.weight"); jp = get("joint_proj.weight"); jpb = get("joint_proj.bias");
@@ -621,8 +650,10 @@ struct Drafter {
         x = d.alloc<float>((size_t)B * E); hh = d.alloc<float>((size_t)B * E); y = d.alloc<float>((size_t)B * E);
         q = d.alloc<float>((size_t)B * HQ * HD); k = d.alloc<float>((size_t)B * kd); v = d.alloc<float>((size_t)B * kd);
         att = d.alloc<float>((size_t)B * HQ * HD); ao = d.alloc<float>((size_t)B * E);
+        ao_elems = (size_t)B * E;
         const int F = (int)L[0].gate.t->rows();
         gt = d.alloc<float>((size_t)B * F); upb = d.alloc<float>((size_t)B * F);
+        gt_elems = (size_t)B * F; upb_elems = (size_t)B * F;
         sc_keys = (size_t)cap + B; // (attend(): INK_DSP_SPLIT=0 only)
         sc = split == 0 ? d.alloc<float>((size_t)B * HQ * sc_keys) : nullptr;
         cat = d.alloc<float>((size_t)2 * R + 2 * E); uu = d.alloc<float>(3 * R); s = d.alloc<float>(R); z = d.alloc<float>(R);
@@ -636,9 +667,11 @@ struct Drafter {
         attl = d.alloc<float>((size_t)B * xlane_floats(HQ * HD));
         gl = d.alloc<float>((size_t)B * xlane_floats((int)L[0].gate.t->rows()));
         if (mmx) {
-            xh16 = d.alloc<sycl::half>((size_t)B * E);
+            xh16_elems = (size_t)B * E;
+            gh_elems = (size_t)B * L[0].gate.t->rows();
+            xh16 = d.alloc_aligned<sycl::half>(dspreg::ALIGN_X, xh16_elems);
             ah = d.alloc<sycl::half>((size_t)B * HQ * HD);
-            gh = d.alloc<sycl::half>((size_t)B * L[0].gate.t->rows());
+            gh = d.alloc_aligned<sycl::half>(dspreg::ALIGN_X, gh_elems);
         }
         amv = d.alloc<float>(ops::ARGMAX_G); ami = d.alloc<int32_t>(ops::ARGMAX_G); ams = d.alloc<float>(ops::ARGMAX_G);
         gp = d.alloc<float>(B);
@@ -799,9 +832,18 @@ struct Drafter {
     // write attl themselves (split 1 also through attn_combine, which then writes attl too)
     bool o_mx() const { return mmx && split == 2; }
     // product m of layer l (0 q, 1 k, 2 v, 3 o, 4 gate, 5 up, 6 down): the matrix engines from the fp16 rows xh, else lmm
-    void mm(int l, int m, const W &wt, const float *xl, const sycl::half *xh, float *yout, const char *label) {
+    void mm(int l, int m, const W &wt, const float *xl, const sycl::half *xh, float *yout, const char *label,
+            size_t x_elems = 0, size_t y_elems = 0) {
         if (!mmx || (m == 3 && !o_mx())) { lmm(wt, xl, yout, label); return; }
         const int N = (int)wt.t->rows(), K = (int)wt.t->ne[0];
+        if (x8_reg[l][m]) {
+            const int ks = dspreg::ks_for_shape(N);
+            const dspreg::Plan plan = dspreg::Plan::make(
+                dspreg::make_plan_input(N, K, ks, X8[l][m], x8_bytes[l][m], xh, x_elems, yout, y_elems));
+            if (ks == 2) e.pr(label, dspreg::launch_ks<2>(d.q, plan));
+            else e.pr(label, dspreg::launch_ks<8>(d.q, plan));
+            return;
+        }
         if (N >= 8192) e.pr(label, dsp_mm_x<2, true, true>(d.q, X8[l][m], N, K, xh, 0, yout));
         else e.pr(label, dsp_mm_x<8, true, true>(d.q, X8[l][m], N, K, xh, 0, yout));
     }
@@ -960,8 +1002,8 @@ struct Drafter {
             add(x, ao, (size_t)B * E);
             if (mmx) norm_h(x, a.ffn_norm, xh16);
             else e.pr("dsp_norm", ops::rms_norm(d.q, x, nullptr, f32(a.ffn_norm), E, B, eps, -1, -1, hl));
-            mm(l, 4, a.gate, hl, xh16, gt, "dsp_gate_w");
-            mm(l, 5, a.up, hl, xh16, upb, "dsp_up_w");
+            mm(l, 4, a.gate, hl, xh16, gt, "dsp_gate_w", xh16_elems, gt_elems);
+            mm(l, 5, a.up, hl, xh16, upb, "dsp_up_w", xh16_elems, upb_elems);
             {
                 const float *g_ = gt, *u_ = upb;
                 float *gl_ = gl;
@@ -976,7 +1018,7 @@ struct Drafter {
                     else gl_[id[0] * lf + xlane_at((int)id[1])] = o;
                 }));
             }
-            mm(l, 6, a.down, gl, gh, ao, "dsp_down_w");
+            mm(l, 6, a.down, gl, gh, ao, "dsp_down_w", gh_elems, ao_elems);
             add(x, ao, (size_t)B * E);
         }
         e.pr("dsp_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, yl));

@@ -238,7 +238,6 @@ struct Device {
         allocated += bytes;
         return (T *)p;
     }
-#ifdef INK_WIDE_MULTI
     template <class T = uint8_t> T *alloc_aligned(size_t align, size_t count) {
         if (!align || (align & (align - 1))) throw std::runtime_error("device: invalid alignment");
         if (count && sizeof(T) > SIZE_MAX / count) throw std::runtime_error("device: allocation byte overflow");
@@ -260,7 +259,6 @@ struct Device {
         allocated += bytes;
         return (T *)p;
     }
-#endif
     // free one allocation made by alloc()
     void release(void *p) {
         auto it = std::find(owned.begin(), owned.end(), p);

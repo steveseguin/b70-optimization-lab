@@ -408,7 +408,8 @@ enum Kind { K_RAW = 0, K_Q8_0P = 1, K_NVFP4P = 2, K_Q6_KP = 3, K_Q5_0P = 4, K_IQ
             K_Q6_KE = 13 /* Q6_K in the Q6E layout (xmx_esimd.hpp): likewise (INK_XMX_Q6) */,
             K_XQ = 14 /* layers 20-23's experts in the XQ layout (xmx_q.hpp; the format from the tensor type): only its kernels (INK_XMX_Q) */,
             K_F32H = 15 /* F32 certified lossless as its upper halfwords (cert_layout.hpp, pl::F32H; rows of 2 x cols bytes; the
-                           tensor type stays F32): every kernel that reads it restores the exact FP32 bits */ };
+                           tensor type stays F32): every kernel that reads it restores the exact FP32 bits */,
+            K_Q6_KC = 16 /* Q6_K in the compact Q6C layout (xmx_q6e_compact.hpp, 3,360 B/tile; INK_Q6C) */ };
 struct WView {
     const Tensor *t = nullptr;
     const uint8_t *p = nullptr;
