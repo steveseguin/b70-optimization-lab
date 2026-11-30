@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "408b225e5a7e07ba0238786e61aa43957a588c1ec42c751298b081872ab6f4f6"
+      "sha256": "025b22ac521e4e3a34800cdcc2d308969f6eb84f50abbb1a0c9d0217e6f4c054"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -108,5 +108,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Six fresh OpenAI-compatible servers (2 plain on cards 0 & 2, 2 DSpark INK_SPEC=7 on cards 1 & 3, and 2 Win #36 DFlash2 INK_SPEC=7 on cards 1 & 3) ran the full 12-prompt realistic suite with 512-token cap, cached_tokens=0 on every row, --return-token-ids, and --require-natural-eos. All 6 servers passed realistic_final_gate with 12/12 bit-identical outputs (6,144 tokens each) and 0 GPU faults."
+  "measurement_scope": "Six fresh OpenAI-compatible servers (2 plain on cards 0 & 2, 2 DSpark INK_SPEC=7 on cards 1 & 3, and 2 Win #36 DFlash2 INK_SPEC=7 on cards 1 & 3) ran the full 12-prompt realistic suite with 512-token cap, cached_tokens=0 on every row, --return-token-ids, and --require-natural-eos. All 6 servers passed the performance-workload gate with 12/12 matching token sequences (6,144 tokens each) and 0 reported GPU faults. All 72 responses finished at the cap (finish_reason: length), not natural EOS. The primary rate covers the 99 intervals between generated token-ID events 1-100, not visible-answer or full-completion speed."
 }

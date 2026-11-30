@@ -43,6 +43,8 @@ hf download unsloth/Inkling-2-Mini-GGUF \
   Inkling-2-Mini-UD-IQ4_XS.gguf dspark-Inkling-2-Mini-Q8_0.gguf mmproj-BF16.gguf
 ```
 
+The optional Win #36 DFlash2 run used a separate Q8_0 GGUF. The manifest above does not pin that file, so these downloads reproduce the Plain and DSpark inputs, not the exact benchmarked DFlash2 artifact.
+
 ## Build, Exactness Gate, and Launch
 
 ```bash
@@ -65,6 +67,8 @@ python3 scripts/bench-openai-realistic-suite.py \
   --max-tokens 512 --return-token-ids --require-natural-eos \
   --out /tmp/inkling2-realistic.json
 ```
+
+Here `--require-natural-eos` rejects `ignore_eos=true` and requires a recorded `stop` or `length` reason. A `length` result reached the 512-token cap; it is not evidence of natural completion.
 
 ## Current Status and Remaining Gates
 
