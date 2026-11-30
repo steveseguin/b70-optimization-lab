@@ -1,52 +1,52 @@
 {
   "plain": {
-    "prompt_tokens": 1954,
+    "prompt_tokens": 1933,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 1.2464,
-    "total_s": 1.2464,
-    "reading_tok_per_s_wall_ttft": 1567.7,
+    "ttft_s": 1.1432,
+    "total_s": 1.2972,
+    "reading_tok_per_s_wall_ttft": 1690.8,
     "engine_timings": {
-      "prompt_tokens": 1954,
-      "read_tokens": 1954,
-      "read_s": 1.07,
+      "prompt_tokens": 1933,
+      "read_tokens": 1933,
+      "read_s": 1.118,
       "answer_tokens": 16,
-      "answer_s": 0.156,
+      "answer_s": 0.154,
       "rounds": 16,
       "guesses": 0,
       "kept_guesses": 0,
-      "context_used": 1970,
-      "total_s": 1.228,
+      "context_used": 1949,
+      "total_s": 1.273,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 96.15,
-      "read_tok_per_s": 1826.2
+      "answer_tok_per_s": 97.4,
+      "read_tok_per_s": 1729.0
     }
   },
   "dspark": {
-    "prompt_tokens": 1954,
+    "prompt_tokens": 1933,
     "cached_tokens": 0,
     "completion_tokens": 16,
-    "ttft_s": 1.2947,
-    "total_s": 1.2947,
-    "reading_tok_per_s_wall_ttft": 1509.2,
+    "ttft_s": 1.2204,
+    "total_s": 1.2974,
+    "reading_tok_per_s_wall_ttft": 1584.0,
     "engine_timings": {
-      "prompt_tokens": 1954,
-      "read_tokens": 1954,
-      "read_s": 1.18,
+      "prompt_tokens": 1933,
+      "read_tokens": 1933,
+      "read_s": 1.211,
       "answer_tokens": 16,
-      "answer_s": 0.107,
-      "rounds": 6,
+      "answer_s": 0.077,
+      "rounds": 4,
       "guesses": 11,
-      "kept_guesses": 9,
-      "context_used": 1970,
-      "total_s": 1.288,
+      "kept_guesses": 11,
+      "context_used": 1949,
+      "total_s": 1.289,
       "sampling": {
         "temperature": 0
       },
-      "answer_tok_per_s": 140.19,
-      "read_tok_per_s": 1655.9
+      "answer_tok_per_s": 194.81,
+      "read_tok_per_s": 1596.2
     }
   },
   "text_identical": true

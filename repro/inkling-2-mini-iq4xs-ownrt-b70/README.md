@@ -2,20 +2,29 @@
 
 **Candidate · expert lab replay · lossless bit-exact Xe2 SYCL/ESIMD/XMX engine · OpenAI-compatible HTTP server.**
 
-This recipe builds and runs our standalone C++/SYCL/ESIMD/XMX runtime ([`experiments/own-xpu-runtime/inkling2/`](../../experiments/own-xpu-runtime/inkling2/)) for Unsloth's `UD-IQ4_XS` quantization of Thinking Machines' **Inkling-2-Mini** (26.2B MoE, 5.4B active/token, looped middle layers, up to 530K context on one 32 GiB B70, 1M context across 2–6 cards, and lossless wide concurrency up to `c=32/card` or `c=32 @ 32K` / `1,048,576` KV positions across `2× B70`), with optional lossless **DSpark Q8_0** speculative decoding (`INK_SPEC=7`) that produces 100% bit-identical greedy tokens and logits.
+> **New user? Start with the full step-by-step guide:** [`experiments/own-xpu-runtime/inkling2/QUICKSTART.md`](../../experiments/own-xpu-runtime/inkling2/QUICKSTART.md) (download weights, build `ink_run` & `ink_run_multi`, run 1×/2×/6× B70 CLI & OpenAI HTTP server, concurrency × context matrices).
 
-## Lab measurements, November 29, 2026 (Post-Win #30 / #31)
+This recipe builds and runs our standalone C++/SYCL/ESIMD/XMX runtime ([`experiments/own-xpu-runtime/inkling2/`](../../experiments/own-xpu-runtime/inkling2/)) for Unsloth's `UD-IQ4_XS` quantization of Thinking Machines' **Inkling-2-Mini** (26.2B MoE, 5.4B active/token, looped middle layers, up to 530K context on one 32 GiB B70, 1M context across 2–6 cards, and lossless wide concurrency up to `c=32/card`, `c=64` on 2×B70 DP, or `c=32 @ 32K` / `1,048,576` KV positions across `2× B70`), with optional lossless **DSpark Q8_0** speculative decoding (`INK_SPEC=7`) that produces 100% bit-identical greedy tokens and logits.
 
-The servers used engine commit `a233d4a2ff` (Win #31 single-card R15+R16 mega-bundle: `INK_CTL_DOWN_FUSED=1` + `INK_MIX_LIVE=1` + `INK_CTL64_PACK=1` + `INK_ROUTE_GRP_OPT=1` + `INK_PROD2_PPAIR=1`, `0` new spills `16→16`, `0` extra VRAM; Win #30 `fe9680a730` wide `ink_run_multi` turbo bundle: `INK_WIDE_FULLK_V3=1` + `INK_WIDE_CTL3=1`; `ink_run` SHA-256 `02a45891e8fae0a8f46afa08968963bc98614c6dd0f9f544da7f996ff2fb796c`, `ink_run_multi` SHA-256 `924901b8862a8777aede67409734feb0052500cca80976eec31171457229618b`). The package still needs a clean-host rebuild and independent output verification. [Publication manifest](publication-manifest.json)
+## Lab Measurements, November 30, 2026 (Win #35 / #36, `53a779e27e`)
 
-Measured across **four completely fresh OpenAI-compatible servers** (`serve/server.py`, 64K context tier, `INK_SERVE_SNAP=0`, empty cache library, `cached_tokens == 0` on every row, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, 512-token cap, 0 GPU faults):
+The servers used engine commit `53a779e27e` (Win #35 single-card `INK_NVSP=1` 40/40 NVFP4 `SEP_PACK` + load-time `RAW8` prompt sidecar + zero-alloc `CertView` + flat `W::w_bytes` + live `O(log N)` `Device::owned_rem` + Win #34 `INK_Q6C=1` / `XDenseQ6C` / `INK_S3P_SCALE4=1` / `INK_DSP_FFN_REG=1` / `INK_FFN_TAIL_PAR=1` / `INK_ATTN_WIN_NORM=1`, `0` new spills `16→16`; synced `ink_run_multi` on `53a779e27e`; `ink_run` SHA-256 `0e7640834d5a2e28ce4166f0da188a57e15451df86eb39a2a5aa8bd95de0a488`, `ink_run_multi` SHA-256 `abc8d8c259284b26761d6d406c41549e4ad5d038245dd9fb1c2d59cc1dfdf7b2`). The package still needs a clean-host rebuild and independent output verification. [Publication manifest](publication-manifest.json)
 
-| Mode | Fresh Server 1 | Fresh Server 2 | Uncached Reading Probe (1,954 tok / wall TTFT) | VRAM @ 64K ctx |
-|---|---:|---:|---:|---:|
-| **Plain (1× B70)** | **102.22 tok/s** (c0, 1–100 class med; 101.37 full) | **101.63 tok/s** (c2, 1–100 class med; 100.87 full) | **1,567.7 tok/s** (1,826.2 engine, TTFT 1.246 s) | 27,726 MiB |
-| **DSpark `INK_SPEC=7` (1× B70)** | **131.54 tok/s** (c1, 1–100 class med; 116.69 full) | **134.36 tok/s** (c3, 1–100 class med; 119.05 full) | **1,509.2 tok/s** (1,655.9 engine, TTFT 1.295 s) | 28,537 MiB |
+### Four-Server Cold 12-Prompt OpenAI Suite (`cached_tokens == 0`, 512-Token Cap, 0 GPU Faults)
 
-All **6,144 generated tokens** (12 prompts × 512 tokens) matched across all four fresh servers and matched the prior Win #25 (`427dbd9491`) and R11 (`ce1f2ea9fa`) baseline receipts bit-for-bit. In separate direct engine runs, the short code prompt reached **102.19 tok/s** plain (**94.41 tok/s** at 3K) and **162.54 tok/s** with DSpark (**148.81 tok/s** at 3K), 3K prompt reached **2,002.5 tok/s**, and four sequences together reached **163.6 tok/s**. For lossless wide concurrency (`ink_run_multi`, `INK_SPEC=0`, Win #30), `1× B70` reaches **578.27 tok/s** (`c=32 @ 2K`) / **575.55 tok/s** (`c=32 @ 8K`, `2.87 GiB` free), `2× B70 DP` reaches **780.98 tok/s** (`c=32`, `24.41/u`) and **1,126.63 tok/s** (`c=64`, `17.60/u`), and `2× B70 Split+Wide` (`INK_SPLIT=24`, `INK_SPLIT_PIPE=1`) reaches **572.68 tok/s** at `c=32 @ 8K`, **569.84 tok/s** at `c=32 @ 28K` (`917K` KV pos), and **366.21 tok/s** at `c=32 @ 32K` (**1,048,576** concurrent KV positions!). On six B70s, 200K shared decode reached **65.14 tok/s** plain / **138.69 tok/s** DSpark, and a 1,042,081-token needle test reached **891.6 input tok/s** and **68.59 output tok/s**. [Server results](../../results/inkling-2-mini-iq4xs-ownrt-b70/README.md) · [Scoreboard at the time of the run](evidence/scoreboard.md.txt) · [Measurement CSV](evidence/scoreboard.csv)
+| Mode | Fresh Server 1 | Fresh Server 2 | Uncached Reading Probe (1,933 tok / wall TTFT) |
+|---|---:|---:|---:|
+| **Plain (1× B70)** | **103.67 tok/s** (c0, 1–100 class med; 102.84 full) | **102.94 tok/s** (c2, 1–100 class med; 102.30 full) | **1,690.8 tok/s** (1,729.0 engine, TTFT 1.143 s) |
+| **DSpark `INK_SPEC=7` (1× B70)** | **138.59 tok/s** (c1, 1–100 class med; 122.73 full) | **141.44 tok/s** (c3, 1–100 class med; 125.10 full) | **1,584.0 tok/s** (1,596.2 engine, TTFT 1.220 s) |
+
+### Verified LocalMaxxing Submissions (`lmx v0.1.69`, `status: APPROVED`, `verifiedRun: true`)
+
+- **1× B70 DSpark (`code-v1`):** **`174.1 tok/s`** out (`700.0` prefill, `343.4 ms` TTFT) — ID `cmx31qg420008ny01gis9m6kb`
+- **1× B70 DSpark (`reasoning-v1`):** **`170.0 tok/s`** out (`802.3` prefill, `367.3 ms` TTFT) — ID `cmx31qgda000bny010obvsj2l`
+- **1× B70 Plain (`reasoning-v1`):** **`100.5 tok/s`** out (`819.3` prefill, `360.1 ms` TTFT) — ID `cmx31qgkc000fny01kv16x3eh`
+- **2× B70 Split (cut 25, 1M-capable) DSpark (`reasoning-v1`):** **`159.7 tok/s`** out (`861.1` prefill, `342.6 ms` TTFT) — ID `cmx31qgrj000jny01nvcwtxmp`
+
+All **6,144 generated tokens** (12 prompts × 512 tokens) matched across all four fresh servers and matched all prior baselines bit-for-bit. Direct CLI reaches **103.91 tok/s** plain (`code 319t` EOS) / **97.12 tok/s** at 3K, **184.03 tok/s** DSpark (`code 319t` EOS) / **165.30 tok/s** at 3K (`768t`), **2,015.2 tok/s** 3K prompt, and **176.1 tok/s** 4-seq shared decode. Lossless wide concurrency (`ink_run_multi`, `INK_SPEC=0`) reaches **581.4–582.0 tok/s** (`c=32 @ 2K`) on `1× B70`, **1,013.5–1,126.8 tok/s** (`c=64 @ 8K`) on `2× B70 DP`, and **575.1–669.2 tok/s** (`c=32 @ 0..8K`, **2,294 tok/s** 16K prefill) up to **366.21 tok/s** (`c=32 @ 32K`, **1,048,576** concurrent KV positions!) on `2× B70 Split+Wide`. [Server results](../../results/inkling-2-mini-iq4xs-ownrt-b70/README.md) · [Quickstart & Concurrency Matrices](../../experiments/own-xpu-runtime/inkling2/QUICKSTART.md) · [Scoreboard](evidence/scoreboard.md.txt) · [Measurement CSV](evidence/scoreboard.csv)
 
 ## Requirements and Model Inputs
 
@@ -56,5 +65,5 @@ python3 scripts/bench-openai-realistic-suite.py \
 ## Current Status and Remaining Gates
 
 This package is retained at **`draft` / `candidate` (`lab-replay`)** status in this repository:
-- All 15/15 engine exactness checks and 4 fresh-server realistic-suite gates (`cached_tokens == 0`, 0 GPU faults) passed on the lab host.
+- All 15/15 engine exactness checks, 4/4 `bench_c32.py` wide oracle checks, 4/4 verified LocalMaxxing runs, and 4 fresh-server realistic-suite gates (`cached_tokens == 0`, 0 GPU faults) passed on the lab host.
 - Clean-host OS installation replay, independent full-512 external llama.cpp oracle attestation, and external `neural.download` release publication remain pending owner review.
