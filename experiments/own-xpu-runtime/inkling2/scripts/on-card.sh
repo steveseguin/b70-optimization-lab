@@ -45,15 +45,21 @@ for c in $([ -n "${INK_SPLIT:-}" ] && echo "${INK_SPLIT_CARDS:-${INK_SPLIT_CARD:
   owned="$owned $c"
   echo "$$ $(date +%FT%T) (split part) $*" > "$LOCKS/card$c.owner"
 done
-# a TP=2 engine (INK_TP2=<c0>,<c1>) holds both cards' locks for its whole run
-for c in $([ -n "${INK_TP2:-}" ] && [ "${INK_TP2:-}" != "0" ] && echo "${INK_TP2}" | tr ',' ' '); do
-  case " $owned " in *" $c "*) continue ;; esac
-  case "$c" in [0-9]) ;; *) echo "on-card: tp2 card '$c' is not a card number"; cleanup_locks; exit 2 ;; esac
-  exec {fd}> "$LOCKS/card$c.lock"
-  flock -n $fd || { echo "on-card: card $c is busy"; cleanup_locks; exit 4; }
-  owned="$owned $c"
-  echo "$$ $(date +%FT%T) (tp2 peer) $*" > "$LOCKS/card$c.owner"
-done
+# a TP=2 or TP=4 engine (INK_TP2=<c0>,<c1> or INK_TP4=<c0>,<c1>,<c2>,<c3>) holds all its cards' locks for its whole run
+# (skip for ink_run_multi, which compiles out INK_TP2/INK_TP4 so inherited TP vars must not lock unrelated GPUs)
+cmd_base=$(basename "${1:-}")
+if [ "$cmd_base" != "ink_run_multi" ]; then
+  for tp_val in "${INK_TP2:-}" "${INK_TP4:-}"; do
+    for c in $([ -n "$tp_val" ] && [ "$tp_val" != "0" ] && echo "$tp_val" | tr ',' ' '); do
+      case " $owned " in *" $c "*) continue ;; esac
+      case "$c" in [0-9]) ;; *) echo "on-card: tp card '$c' is not a card number"; cleanup_locks; exit 2 ;; esac
+      exec {fd}> "$LOCKS/card$c.lock"
+      flock -n $fd || { echo "on-card: card $c is busy"; cleanup_locks; exit 4; }
+      owned="$owned $c"
+      echo "$$ $(date +%FT%T) (tp peer) $*" > "$LOCKS/card$c.owner"
+    done
+  done
+fi
 set +u # setvars.sh reads unset variables
 source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
 set -u

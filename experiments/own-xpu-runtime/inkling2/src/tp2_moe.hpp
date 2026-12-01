@@ -34,6 +34,7 @@
 #include <bit>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -67,9 +68,10 @@
 namespace ink::tp2m {
 
 inline constexpr int SG_SIZE = 16;
+inline constexpr int TP_MAX = 4;               // max supported symmetric tensor-parallel world size (2 or 4)
 inline constexpr int NE_EXPERTS = 128;
 inline constexpr int NU_SLOTS = 8;
-inline constexpr int CUT_DEFAULT = 64; // Card 0: [0, 64), Card 1: [64, 128)
+inline constexpr int CUT_DEFAULT = 64;         // TP=2 default split: Card 0 [0, 64), Card 1 [64, 128)
 inline constexpr int M_MIN = 1;
 inline constexpr int M_MAX = 8;
 inline constexpr int K_MAX = M_MAX * NU_SLOTS; // 64
@@ -79,13 +81,15 @@ inline constexpr int NSEG_MAX = 16;
 inline constexpr int CONV_W = 4;
 inline constexpr int CONV_ST = 3;
 inline constexpr int WG_COMBINE = 128;
-inline constexpr int WG_ADD_CONV = 32;         // 2D TP2AddConvTailK WG=(1,32): 72 WGs @ M=1, 576 WGs @ M=8 (full B70 occupancy)
+inline constexpr int WG_ADD_CONV = 32;         // 2D TP2AddConvTailK/TP2ConvTailK WG=(1,32): 72 WGs @ M=1, 576 WGs @ M=8
 inline constexpr int WG_COMB_1 = 32;           // TP2LocalCombine at M=1: 72 WGs across 32 Xe2-cores
 inline constexpr int WG_COMB_M = 64;           // TP2LocalCombine at M=2..8: 72..288 WGs
-inline constexpr int PF_CHUNK = 2048;          // tokens per prefill host-staging chunk (18.9 MB/buf, 75.5 MB total, 4x fewer syncs)
+inline constexpr int PF_CHUNK = 2048;          // tokens per prefill host-staging chunk (18.9 MB/buf, 4x fewer syncs)
 inline constexpr int PF_TT = 64;               // token stripe size for TP2ConvTailLargeK
 inline constexpr int PF_MAX_TOK = 65536;       // upper bound on prefill tokens per step
 inline constexpr int PF_MOE_TS = 16;           // slots per tile in prefill (matches MOE_TS)
+inline constexpr uint32_t SPIN_BARRIER_ITERS = 8192u; // ~130-200 us Zen-5 spin before yield (avoids mid-step syscall jitter)
+inline constexpr uint32_t SPIN_WORKER_ITERS = 8192u;  // ~130-200 us Zen-5 spin before futex park (0% idle server CPU)
 
 // ---- shared scalar arithmetic helpers --------------------------------------------------------------------------
 
@@ -112,51 +116,103 @@ inline int32_t merge_argmax_pair(float v0, int32_t i0, float v1, int32_t i1, int
     return (v1 > v0) ? (i1 + r1_off) : i0;
 }
 
-// Alternates double-buffered host staging slot per actual TP2 exchange (race-free even under mixed TP/replicated layers).
+// Generalized N-way exact tie-breaking greedy argmax merge across ranks [0, tp_world) owning contiguous
+// [r * chunk_vocab, (r + 1) * chunk_vocab) chunks. Lower global token ID strictly wins ties.
+inline int32_t merge_argmax_n(const float *vals, const int32_t *idxs, int tp_world, int32_t chunk_vocab) noexcept {
+    float best_v = vals[0];
+    int32_t best_id = idxs[0];
+    for (int r = 1; r < tp_world; ++r) {
+        if (vals[r] > best_v) {
+            best_v = vals[r];
+            best_id = idxs[r] + r * chunk_vocab;
+        }
+    }
+    return best_id;
+}
+
+// Exact pairwise-tree 4-way FP32 host reduction: out[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]).
+// Executed identically on every rank's Zen-5 core with strict IEEE-754 order (no -ffast-math reassociation),
+// guaranteeing 0-ULP Card0==Card1==Card2==Card3 lockstep, 0-ULP M=1..8 batch-invariance, and 1x PCIe H2D traffic.
+inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
+                             const float *__restrict__ p2, const float *__restrict__ p3,
+                             float *__restrict__ out, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        const float s01 = add_f32(p0[i], p1[i]);
+        const float s23 = add_f32(p2[i], p3[i]);
+        out[i] = add_f32(s01, s23);
+    }
+}
+
+// Alternates double-buffered host staging slot per actual TP exchange (race-free even under mixed TP/replicated layers).
 inline constexpr int next_exchange_slot(int &exch_idx) noexcept {
     return (exch_idx++) & 1;
 }
 
-// Strict parser for INK_TP2=<card0>,<card1> (no silent atoi -> 0).
-// Returns false if env is nullptr or empty or "0"; throws std::invalid_argument on any malformed/invalid value.
-inline bool parse_tp2_cards(const char *env, int n_gpus, int &c0, int &c1) {
-    c0 = -1;
-    c1 = -1;
+// Strict parser for INK_TP2=<c0>,<c1> (expected_world=2) and INK_TP4=<c0>,<c1>,<c2>,<c3> (expected_world=4).
+// Returns false if env is nullptr, empty, or "0"; throws std::invalid_argument on any malformed/duplicate/OOB value.
+inline bool parse_tp_cards(const char *env, int expected_world, int n_gpus, int *cards_out) {
+    if (expected_world != 2 && expected_world != 4)
+        throw std::invalid_argument("parse_tp_cards: expected_world must be 2 or 4");
+    if (!cards_out)
+        throw std::invalid_argument("parse_tp_cards: null cards_out");
+    for (int i = 0; i < expected_world; ++i) cards_out[i] = -1;
     if (!env || env[0] == '\0') return false;
     if (std::strcmp(env, "0") == 0) return false;
-    const char *comma = std::strchr(env, ',');
-    if (!comma || comma == env || comma[1] == '\0' || std::strchr(comma + 1, ',') != nullptr) {
-        throw std::invalid_argument(std::string("INK_TP2: expected '<card0>,<card1>', got '") + env + "'");
-    }
-    auto parse_one = [&](const char *beg, const char *end_exp) -> int {
-        if (beg == end_exp) throw std::invalid_argument(std::string("INK_TP2: empty card id in '") + env + "'");
-        for (const char *p = beg; p < end_exp; ++p) {
-            if (*p < '0' || *p > '9')
-                throw std::invalid_argument(std::string("INK_TP2: non-digit card id in '") + env + "'");
+    const char *tag = (expected_world == 4) ? "INK_TP4" : "INK_TP2";
+    const char *fmt = (expected_world == 4) ? "'<c0>,<c1>,<c2>,<c3>'" : "'<card0>,<card1>'";
+    const char *p = env;
+    const char *end = env + std::strlen(env);
+    for (int k = 0; k < expected_world; ++k) {
+        const char *comma = std::strchr(p, ',');
+        const char *tok_end = (k < expected_world - 1) ? comma : end;
+        if (k < expected_world - 1 && !comma) {
+            throw std::invalid_argument(std::string(tag) + ": expected " + fmt + " (expected " +
+                                        std::to_string(expected_world) + " comma-separated card ids), got '" + env + "'");
+        }
+        if (k == expected_world - 1 && comma != nullptr) {
+            throw std::invalid_argument(std::string(tag) + ": too many card ids (expected " + fmt + "), got '" + env + "'");
+        }
+        if (p == tok_end) {
+            throw std::invalid_argument(std::string(tag) + ": empty card id in '" + env + "'");
+        }
+        for (const char *q = p; q < tok_end; ++q) {
+            if (*q < '0' || *q > '9')
+                throw std::invalid_argument(std::string(tag) + ": non-digit card id in '" + env + "'");
         }
         errno = 0;
         char *ep = nullptr;
-        const long v = std::strtol(beg, &ep, 10);
-        if (errno != 0 || ep != end_exp || v < 0 || v >= n_gpus) {
-            throw std::invalid_argument(std::string("INK_TP2: card id out of range [0, ") +
+        const long v = std::strtol(p, &ep, 10);
+        if (errno != 0 || ep != tok_end || v < 0 || v >= n_gpus) {
+            throw std::invalid_argument(std::string(tag) + ": card id out of range [0, " +
                                         std::to_string(n_gpus - 1) + "] in '" + env + "'");
         }
-        return static_cast<int>(v);
-    };
-    const int a = parse_one(env, comma);
-    const int b = parse_one(comma + 1, env + std::strlen(env));
-    if (a == b) {
-        throw std::invalid_argument(std::string("INK_TP2: card0 and card1 must be distinct in '") + env + "'");
+        const int cid = static_cast<int>(v);
+        for (int prev = 0; prev < k; ++prev) {
+            if (cards_out[prev] == cid)
+                throw std::invalid_argument(std::string(tag) + ": card ids must be distinct in '" + env + "'");
+        }
+        cards_out[k] = cid;
+        if (comma) p = comma + 1;
     }
-    c0 = a;
-    c1 = b;
     return true;
 }
 
-// ---- host-side 2-thread coordinator & abort-safe spin barrier (ordinary host memory ONLY) ----------------------
+inline bool parse_tp2_cards(const char *env, int n_gpus, int &c0, int &c1) {
+    int tmp[2] = {-1, -1};
+    const bool ok = parse_tp_cards(env, 2, n_gpus, tmp);
+    c0 = tmp[0];
+    c1 = tmp[1];
+    return ok;
+}
 
-inline void spin_pause(uint32_t &spins) noexcept {
-    if (spins < 1024u) {
+inline bool parse_tp4_cards(const char *env, int n_gpus, int cards[4]) {
+    return parse_tp_cards(env, 4, n_gpus, cards);
+}
+
+// ---- host-side N-thread coordinator (hybrid spin-then-futex-park) & abort-safe spin barrier --------------------
+
+inline void spin_pause_n(uint32_t &spins, uint32_t limit) noexcept {
+    if (spins < limit) {
         ++spins;
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
@@ -168,17 +224,34 @@ inline void spin_pause(uint32_t &spins) noexcept {
     }
 }
 
-// Dedicated secondary abort exception thrown by TwoThreadBarrier::arrive() so Card1Worker::run_pair() always
-// rethrows the originating root-cause exception rather than masking rank 1's failure with rank 0's PeerAbortedError.
+inline void spin_pause(uint32_t &spins) noexcept {
+    spin_pause_n(spins, SPIN_BARRIER_ITERS);
+}
+
+// Dedicated secondary abort exception thrown by SyncBarrier::arrive() so WorkerPool always rethrows the
+// originating root-cause exception rather than masking a peer's failure with another rank's PeerAbortedError.
 struct PeerAbortedError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Reusable 2-thread acquire/release spin-barrier with immediate abort-on-error (deadlock-impossible).
-struct TwoThreadBarrier {
+// Reusable N-thread (2 or 4) acquire/release spin-barrier with immediate abort-on-error (deadlock-impossible).
+struct SyncBarrier {
     std::atomic<uint64_t> phase{0};
     std::atomic<int> arrived{0};
     std::atomic<bool> aborted{false};
+    int n_ranks = 2;
+
+    SyncBarrier() = default;
+    explicit SyncBarrier(int ranks) { init(ranks); }
+    SyncBarrier(const SyncBarrier &) = delete;
+    SyncBarrier &operator=(const SyncBarrier &) = delete;
+
+    void init(int ranks) {
+        if (ranks != 2 && ranks != 4)
+            throw std::invalid_argument("tp2m::SyncBarrier: ranks must be 2 or 4");
+        n_ranks = ranks;
+        reset();
+    }
 
     void reset() noexcept {
         aborted.store(false, std::memory_order_relaxed);
@@ -193,7 +266,7 @@ struct TwoThreadBarrier {
     bool wait() noexcept {
         const uint64_t cur = phase.load(std::memory_order_acquire);
         if (aborted.load(std::memory_order_acquire)) return false;
-        if (arrived.fetch_add(1, std::memory_order_acq_rel) == 1) {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) == n_ranks - 1) {
             arrived.store(0, std::memory_order_relaxed);
             phase.store(cur + 1ull, std::memory_order_release);
             return !aborted.load(std::memory_order_acquire);
@@ -201,26 +274,38 @@ struct TwoThreadBarrier {
         uint32_t spins = 0;
         while (phase.load(std::memory_order_acquire) == cur) {
             if (aborted.load(std::memory_order_acquire)) return false;
-            spin_pause(spins);
+            spin_pause_n(spins, SPIN_BARRIER_ITERS);
         }
         return !aborted.load(std::memory_order_acquire);
     }
 
-    void arrive(const char *msg = "tp2: peer aborted at barrier") {
+    void arrive(const char *msg = "tp: peer aborted at barrier") {
         if (!wait()) throw PeerAbortedError(msg);
     }
 };
+using TwoThreadBarrier = SyncBarrier;
 
-// Persistent worker thread driving Card 1 concurrently with main thread (Card 0).
-// Zero per-call heap allocations, RAII join on destruction, originating exception propagation from both threads.
-struct Card1Worker {
-    std::atomic<uint64_t> req_seq{0};
-    std::atomic<uint64_t> done_seq{0};
-    std::atomic<bool> stop{false};
-    void (*thunk)(void *) = nullptr;
-    void *ctx = nullptr;
-    std::exception_ptr err;
-    std::thread thr;
+// Persistent worker pool driving peer cards (1 worker for TP=2, 3 workers for TP=4) concurrently with Rank 0.
+// Hybrid spin-then-futex-park: spins SPIN_WORKER_ITERS (~130-200 us) on hot paths (<0.5 us dispatch, 0 syscalls),
+// then parks on condition_variable (0% idle CPU between server requests). Lost wakeups prevented via Dekker seq_cst.
+// RAII join on destruction, originating root-cause exception propagation across all ranks.
+struct WorkerPool {
+    struct alignas(64) Slot {
+        std::atomic<uint64_t> req_seq{0};
+        std::atomic<uint64_t> done_seq{0};
+        std::atomic<bool> parked{false};
+        std::atomic<bool> stop{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+        void (*thunk)(void *, int) = nullptr;
+        void *ctx = nullptr;
+        int rank = 0;
+        std::exception_ptr err;
+        std::thread thr;
+    };
+
+    std::array<std::unique_ptr<Slot>, TP_MAX - 1> slots{};
+    int n_workers = 0;
 
     static bool is_peer_abort(const std::exception_ptr &ep) noexcept {
         if (!ep) return false;
@@ -233,78 +318,176 @@ struct Card1Worker {
         }
     }
 
-    Card1Worker() {
-        thr = std::thread([this]() {
-            uint64_t seen = 0;
-            while (true) {
-                uint32_t spins = 0;
-                uint64_t cur = req_seq.load(std::memory_order_acquire);
-                while (cur == seen) {
-                    if (stop.load(std::memory_order_acquire)) return;
-                    spin_pause(spins);
-                    cur = req_seq.load(std::memory_order_acquire);
-                }
-                seen = cur;
-                err = nullptr;
-                try {
-                    thunk(ctx);
-                } catch (...) {
-                    err = std::current_exception();
-                }
-                done_seq.store(seen, std::memory_order_release);
+    WorkerPool() = default;
+    explicit WorkerPool(int workers) { init(workers); }
+
+    void shutdown() noexcept {
+        for (int w = 0; w < n_workers; ++w) {
+            if (!slots[w]) continue;
+            Slot &s = *slots[w];
+            {
+                std::lock_guard<std::mutex> lk(s.mtx);
+                s.stop.store(true, std::memory_order_seq_cst);
             }
-        });
+            s.cv.notify_one();
+            if (s.thr.joinable()) s.thr.join();
+            slots[w].reset();
+        }
+        n_workers = 0;
     }
 
-    ~Card1Worker() {
-        stop.store(true, std::memory_order_release);
-        if (thr.joinable()) thr.join();
+    void init(int workers) {
+        if (workers < 1 || workers > TP_MAX - 1)
+            throw std::invalid_argument("tp2m::WorkerPool: workers must be in [1, 3]");
+        if (n_workers == workers) return;
+        shutdown();
+        int started = 0;
+        try {
+            for (int w = 0; w < workers; ++w) {
+                slots[w] = std::make_unique<Slot>();
+                Slot *sp = slots[w].get();
+                sp->rank = w + 1;
+                sp->thr = std::thread([sp]() {
+                    uint64_t seen = 0;
+                    while (true) {
+                        uint32_t spins = 0;
+                        uint64_t cur = sp->req_seq.load(std::memory_order_acquire);
+                        while (cur == seen) {
+                            if (sp->stop.load(std::memory_order_acquire)) return;
+                            if (spins < SPIN_WORKER_ITERS) {
+                                spin_pause_n(spins, SPIN_WORKER_ITERS);
+                            } else {
+                                std::unique_lock<std::mutex> lk(sp->mtx);
+                                sp->parked.store(true, std::memory_order_seq_cst);
+                                cur = sp->req_seq.load(std::memory_order_seq_cst);
+                                if (cur != seen || sp->stop.load(std::memory_order_seq_cst)) {
+                                    sp->parked.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                sp->cv.wait(lk, [sp, seen]() {
+                                    return sp->req_seq.load(std::memory_order_acquire) != seen ||
+                                           sp->stop.load(std::memory_order_acquire);
+                                });
+                                sp->parked.store(false, std::memory_order_relaxed);
+                            }
+                            cur = sp->req_seq.load(std::memory_order_acquire);
+                        }
+                        if (sp->stop.load(std::memory_order_acquire) && cur == seen) return;
+                        seen = cur;
+                        sp->err = nullptr;
+                        try {
+                            sp->thunk(sp->ctx, sp->rank);
+                        } catch (...) {
+                            sp->err = std::current_exception();
+                        }
+                        sp->done_seq.store(seen, std::memory_order_release);
+                    }
+                });
+                ++started;
+            }
+        } catch (...) {
+            for (int w = 0; w < workers; ++w) {
+                if (!slots[w]) continue;
+                Slot &s = *slots[w];
+                if (w < started) {
+                    {
+                        std::lock_guard<std::mutex> lk(s.mtx);
+                        s.stop.store(true, std::memory_order_seq_cst);
+                    }
+                    s.cv.notify_one();
+                    if (s.thr.joinable()) s.thr.join();
+                }
+                slots[w].reset();
+            }
+            n_workers = 0;
+            throw;
+        }
+        n_workers = workers;
     }
-    Card1Worker(const Card1Worker &) = delete;
-    Card1Worker &operator=(const Card1Worker &) = delete;
+
+    ~WorkerPool() { shutdown(); }
+    WorkerPool(const WorkerPool &) = delete;
+    WorkerPool &operator=(const WorkerPool &) = delete;
+
+    template <class F>
+    void run_all(int tp_world, F &&fn_by_rank) {
+        if (tp_world < 2 || tp_world > TP_MAX || tp_world - 1 > n_workers)
+            throw std::invalid_argument("tp2m::WorkerPool::run_all: invalid tp_world or uninitialized pool");
+        using FT = std::remove_reference_t<F>;
+        FT &ref = fn_by_rank;
+        uint64_t next_seq[TP_MAX - 1]{};
+        for (int w = 0; w < tp_world - 1; ++w) {
+            Slot &s = *slots[w];
+            s.ctx = &ref;
+            s.thunk = [](void *p, int r) { (*static_cast<FT *>(p))(r); };
+            const uint64_t next = s.req_seq.load(std::memory_order_relaxed) + 1ull;
+            next_seq[w] = next;
+            s.req_seq.store(next, std::memory_order_seq_cst);
+            if (s.parked.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lk(s.mtx);
+                s.cv.notify_one();
+            }
+        }
+
+        std::exception_ptr errs[TP_MAX]{};
+        try {
+            ref(0);
+        } catch (...) {
+            errs[0] = std::current_exception();
+        }
+
+        for (int w = 0; w < tp_world - 1; ++w) {
+            Slot &s = *slots[w];
+            uint32_t spins = 0;
+            while (s.done_seq.load(std::memory_order_acquire) != next_seq[w]) {
+                spin_pause_n(spins, SPIN_BARRIER_ITERS);
+            }
+            errs[w + 1] = s.err;
+            s.err = nullptr;
+        }
+        // Always prefer the first originating root-cause exception over any secondary PeerAbortedError.
+        for (int r = 0; r < tp_world; ++r) {
+            if (errs[r] && !is_peer_abort(errs[r])) std::rethrow_exception(errs[r]);
+        }
+        for (int r = 0; r < tp_world; ++r) {
+            if (errs[r]) std::rethrow_exception(errs[r]);
+        }
+    }
 
     template <class F0, class F1>
     void run_pair(F0 &&f0, F1 &&f1) {
-        using F1T = std::remove_reference_t<F1>;
-        F1T &ref1 = f1;
-        ctx = &ref1;
-        thunk = [](void *p) { (*static_cast<F1T *>(p))(); };
-        const uint64_t next = req_seq.load(std::memory_order_relaxed) + 1ull;
-        req_seq.store(next, std::memory_order_release);
-
-        std::exception_ptr e0;
-        try {
-            f0();
-        } catch (...) {
-            e0 = std::current_exception();
-        }
-
-        uint32_t spins = 0;
-        while (done_seq.load(std::memory_order_acquire) != next) {
-            spin_pause(spins);
-        }
-        std::exception_ptr e1 = err;
-        err = nullptr;
-        if (e0 && !is_peer_abort(e0)) std::rethrow_exception(e0);
-        if (e1 && !is_peer_abort(e1)) std::rethrow_exception(e1);
-        if (e0) std::rethrow_exception(e0);
-        if (e1) std::rethrow_exception(e1);
+        if (n_workers < 1) init(1);
+        run_all(2, [&](int r) {
+            if (r == 0) f0();
+            else f1();
+        });
     }
 };
 
-// Pure 64-bit overflow-checked byte-range slicer for Win #46 Pillar 2 half-weight upload:
+struct Card1Worker : WorkerPool {
+    Card1Worker() : WorkerPool(1) {}
+};
+
+// Pure 64-bit overflow-checked byte-range slicer for Win #46 / Win #48 TP=2 & TP=4 weight upload:
 //   - 3D MoE expert tensors (.ffn_gate_up_exps.weight / .ffn_down_exps.weight, ne[2]==128):
-//       rank 0 gets [0, cut), rank 1 gets [cut, 128).
+//       tp_world==2: rank 0 gets [0, cut), rank 1 gets [cut, 128).
+//       tp_world==4: cut must be 32 (128/4); rank r gets [r*32, (r+1)*32).
 //   - 2D output.weight (ne[1]==vocab_padded):
 //       rank 0 keeps full output.weight (for DFlash2/DSpark shortlist & fallback),
-//       rank 1 gets upper half [vocab_padded/2, vocab_padded).
+//       rank r >= 1 gets chunk [r * (vocab_padded/tp_world), (r+1) * (vocab_padded/tp_world)).
 // Returns true iff the tensor should be sliced; throws std::invalid_argument on corrupted dimensions/overflow.
 inline bool slice_tensor_bounds(const std::string &name, int n_dims, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                                 uint64_t row_bytes, uint64_t total_bytes, int rank, int cut, int vocab_padded,
-                                uint64_t &out_off, uint64_t &out_len, int64_t &out_ne1, int64_t &out_ne2) {
+                                uint64_t &out_off, uint64_t &out_len, int64_t &out_ne1, int64_t &out_ne2,
+                                int tp_world = 2) {
     out_off = 0; out_len = total_bytes; out_ne1 = ne1; out_ne2 = ne2;
-    if (rank != 0 && rank != 1) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid rank");
-    if (cut < 1 || cut >= NE_EXPERTS) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid cut");
+    if (tp_world != 2 && tp_world != 4) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid tp_world");
+    if (rank < 0 || rank >= tp_world) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid rank");
+    if (tp_world == 2) {
+        if (cut < 1 || cut >= NE_EXPERTS) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid cut");
+    } else {
+        if (cut != NE_EXPERTS / 4) throw std::invalid_argument("tp2m::slice_tensor_bounds: TP=4 requires cut=32");
+    }
     auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
         if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
         r = a * b;
@@ -321,32 +504,38 @@ inline bool slice_tensor_bounds(const std::string &name, int n_dims, int64_t ne0
         if (!mul64(static_cast<uint64_t>(ne1), row_bytes, exp_bytes) ||
             !mul64(exp_bytes, static_cast<uint64_t>(NE_EXPERTS), full_bytes) || full_bytes != total_bytes)
             throw std::invalid_argument("tp2m::slice_tensor_bounds: expert byte size mismatch/overflow for " + name);
-        const uint64_t e_lo = static_cast<uint64_t>(rank == 0 ? 0 : cut);
-        const uint64_t ne_loc = static_cast<uint64_t>(rank == 0 ? cut : (NE_EXPERTS - cut));
+        const uint64_t e_lo = (tp_world == 2)
+            ? static_cast<uint64_t>(rank == 0 ? 0 : cut)
+            : static_cast<uint64_t>(rank) * static_cast<uint64_t>(cut);
+        const uint64_t ne_loc = (tp_world == 2)
+            ? static_cast<uint64_t>(rank == 0 ? cut : (NE_EXPERTS - cut))
+            : static_cast<uint64_t>(cut);
         if (!mul64(e_lo, exp_bytes, out_off) || !mul64(ne_loc, exp_bytes, out_len) ||
             out_off > total_bytes || out_len == 0 || out_len > total_bytes - out_off)
             throw std::invalid_argument("tp2m::slice_tensor_bounds: expert slice out of bounds for " + name);
         out_ne2 = static_cast<int64_t>(ne_loc);
         return true;
     }
-    if (rank == 1 && name == "output.weight") {
-        if (n_dims != 2 || ne0 <= 0 || vocab_padded <= 0 || (vocab_padded % 2) != 0 ||
+    if (rank > 0 && name == "output.weight") {
+        if (n_dims != 2 || ne0 <= 0 || vocab_padded <= 0 || (vocab_padded % tp_world) != 0 ||
             ne1 != vocab_padded || ne2 != 1 || ne3 != 1 || row_bytes == 0)
             throw std::invalid_argument("tp2m::slice_tensor_bounds: unexpected output.weight shape");
-        const uint64_t half_v = static_cast<uint64_t>(vocab_padded / 2);
-        uint64_t half_bytes = 0, full_bytes = 0;
-        if (!mul64(half_v, row_bytes, half_bytes) ||
-            !mul64(static_cast<uint64_t>(vocab_padded), row_bytes, full_bytes) || full_bytes != total_bytes)
+        const uint64_t chunk_v = static_cast<uint64_t>(vocab_padded / tp_world);
+        uint64_t chunk_bytes = 0, full_bytes = 0, off_bytes = 0;
+        if (!mul64(chunk_v, row_bytes, chunk_bytes) ||
+            !mul64(static_cast<uint64_t>(rank), chunk_bytes, off_bytes) ||
+            !mul64(static_cast<uint64_t>(vocab_padded), row_bytes, full_bytes) || full_bytes != total_bytes ||
+            off_bytes > total_bytes || chunk_bytes == 0 || chunk_bytes > total_bytes - off_bytes)
             throw std::invalid_argument("tp2m::slice_tensor_bounds: output.weight byte size mismatch/overflow");
-        out_off = half_bytes;
-        out_len = half_bytes;
-        out_ne1 = static_cast<int64_t>(half_v);
+        out_off = off_bytes;
+        out_len = chunk_bytes;
+        out_ne1 = static_cast<int64_t>(chunk_v);
         return true;
     }
     return false;
 }
 
-// Win #47 Part B: 8-Full-App-Only Head-Parallel Attention TP=2 slicer config (derived dynamically from !h.swa[il]).
+// Win #47 / #48: 8-Full-App-Only Head-Parallel Attention TP=2/TP=4 slicer config (derived dynamically from !h.swa[il]).
 struct FullAttnSliceCfg {
     bool enabled = false;
     uint64_t full_phys_mask = 0; // bitmask of physical layers ip in [0, 63] that are exclusively full-context (!swa)
@@ -355,6 +544,7 @@ struct FullAttnSliceCfg {
     int n_head_kv = 0;
     int head_dim = 0;
     int n_conv = 0;
+    int tp_world = 2;            // 2 (TP=2) or 4 (TP=4)
 };
 
 enum class AttnSliceKind : int { NONE = 0, ROW_HALF = 1, COL_Q8_HALF = 2 };
@@ -376,10 +566,10 @@ inline bool parse_blk_layer(const std::string &name, int &out_ip, std::string_vi
     return true;
 }
 
-// Pure 64-bit overflow-checked slicer for exclusive full-context physical layers under Win #47:
-//   - Row-sliced (ROW_HALF): attn_q, attn_gate, attn_k, attn_v, attn_k_conv_proj, attn_v_conv_proj (half rows per rank).
-//   - Column-sliced (COL_Q8_HALF): Q8_0 attn_output.weight (half columns per rank, ne[0] % 512 == 0).
-//   - Kept unsliced (NONE): attn_sink_proj (12%8!=0), attn_rel (192%128!=0), F32 clips/convs/norms/rel_bias.
+// Pure 64-bit overflow-checked slicer for exclusive full-context physical layers under Win #47/#48 (tp_world in {2, 4}):
+//   - Row-sliced (ROW_HALF): attn_q, attn_gate, attn_k, attn_v, attn_k_conv_proj, attn_v_conv_proj (1/tp_world rows per rank).
+//   - Column-sliced (COL_Q8_HALF): Q8_0 attn_output.weight (1/tp_world columns per rank, ne[0] % (256 * tp_world) == 0).
+//   - Kept unsliced (NONE): attn_sink_proj, attn_rel, F32 clips/convs/norms/rel_bias.
 inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_0, int n_dims,
                                             int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                                             uint64_t row_bytes, uint64_t total_bytes, int rank,
@@ -390,7 +580,9 @@ inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_
     out_off = 0; out_len = total_bytes; out_ne0 = ne0; out_ne1 = ne1;
     out_src_rb = row_bytes; out_col_off = 0; out_dst_rb = row_bytes;
     if (!cfg.enabled) return AttnSliceKind::NONE;
-    if (rank != 0 && rank != 1) throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid rank");
+    if (cfg.tp_world != 2 && cfg.tp_world != 4)
+        throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid tp_world");
+    if (rank < 0 || rank >= cfg.tp_world) throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid rank");
     int ip = -1;
     std::string_view suf;
     if (!parse_blk_layer(name, ip, suf)) return AttnSliceKind::NONE;
@@ -401,8 +593,9 @@ inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_
         r = a * b;
         return true;
     };
-    if (cfg.n_embd <= 0 || cfg.n_head <= 0 || (cfg.n_head % 2) != 0 ||
-        cfg.n_head_kv <= 0 || (cfg.n_head_kv % 2) != 0 || cfg.head_dim <= 0 || cfg.n_conv <= 0)
+    const int tw = cfg.tp_world;
+    if (cfg.n_embd <= 0 || cfg.n_head <= 0 || (cfg.n_head % tw) != 0 ||
+        cfg.n_head_kv <= 0 || (cfg.n_head_kv % tw) != 0 || cfg.head_dim <= 0 || cfg.n_conv <= 0)
         throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid FullAttnSliceCfg");
 
     int64_t exp_rows = 0;
@@ -414,80 +607,119 @@ inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_
         exp_rows = static_cast<int64_t>(cfg.n_head_kv) * static_cast<int64_t>(cfg.n_conv);
     }
     if (exp_rows > 0) {
-        if (n_dims != 2 || ne0 != cfg.n_embd || ne1 != exp_rows || (exp_rows % 2) != 0 ||
+        if (n_dims != 2 || ne0 != cfg.n_embd || ne1 != exp_rows || (exp_rows % tw) != 0 ||
             ne2 != 1 || ne3 != 1 || row_bytes == 0)
             throw std::invalid_argument("tp2m::slice_full_attn_bounds: unexpected row-slice shape for " + name);
-        const uint64_t half_r = static_cast<uint64_t>(exp_rows / 2);
-        uint64_t half_b = 0, full_b = 0;
-        if (!mul64(half_r, row_bytes, half_b) || !mul64(static_cast<uint64_t>(exp_rows), row_bytes, full_b) ||
-            full_b != total_bytes || half_b == 0)
+        const uint64_t chunk_r = static_cast<uint64_t>(exp_rows / tw);
+        uint64_t chunk_b = 0, full_b = 0, off_b = 0;
+        if (!mul64(chunk_r, row_bytes, chunk_b) || !mul64(static_cast<uint64_t>(rank), chunk_b, off_b) ||
+            !mul64(static_cast<uint64_t>(exp_rows), row_bytes, full_b) || full_b != total_bytes ||
+            chunk_b == 0 || off_b > total_bytes || chunk_b > total_bytes - off_b)
             throw std::invalid_argument("tp2m::slice_full_attn_bounds: row-slice byte mismatch/overflow for " + name);
-        out_off = (rank == 0) ? 0u : half_b;
-        out_len = half_b;
-        out_ne1 = static_cast<int64_t>(half_r);
+        out_off = off_b;
+        out_len = chunk_b;
+        out_ne1 = static_cast<int64_t>(chunk_r);
         return AttnSliceKind::ROW_HALF;
     }
 
     if (suf == "attn_output.weight") {
         const int64_t exp_cols = static_cast<int64_t>(cfg.n_head) * static_cast<int64_t>(cfg.head_dim);
         if (!is_q8_0 || n_dims != 2 || ne0 != exp_cols || ne1 != cfg.n_embd || ne2 != 1 || ne3 != 1 ||
-            (exp_cols % 512) != 0)
+            (exp_cols % (256LL * tw)) != 0)
             throw std::invalid_argument("tp2m::slice_full_attn_bounds: unexpected Q8_0 attn_output shape for " + name);
         const uint64_t exp_rb = static_cast<uint64_t>(exp_cols / 32) * 34u;
-        uint64_t full_b = 0, dst_b = 0;
-        if (row_bytes != exp_rb || (row_bytes % 2u) != 0u ||
+        uint64_t full_b = 0, dst_b = 0, col_off = 0;
+        if (row_bytes != exp_rb || (row_bytes % static_cast<uint64_t>(tw)) != 0u ||
             !mul64(static_cast<uint64_t>(ne1), row_bytes, full_b) || full_b != total_bytes)
             throw std::invalid_argument("tp2m::slice_full_attn_bounds: attn_output byte mismatch/overflow for " + name);
-        const uint64_t half_rb = row_bytes / 2u;
-        if (!mul64(static_cast<uint64_t>(ne1), half_rb, dst_b) || dst_b == 0)
+        const uint64_t chunk_rb = row_bytes / static_cast<uint64_t>(tw);
+        if (!mul64(static_cast<uint64_t>(rank), chunk_rb, col_off) ||
+            !mul64(static_cast<uint64_t>(ne1), chunk_rb, dst_b) || dst_b == 0 ||
+            col_off > row_bytes || chunk_rb > row_bytes - col_off)
             throw std::invalid_argument("tp2m::slice_full_attn_bounds: attn_output dst overflow for " + name);
-        out_ne0 = exp_cols / 2;
+        out_ne0 = exp_cols / tw;
         out_ne1 = ne1;
         out_src_rb = row_bytes;
-        out_dst_rb = half_rb;
-        out_col_off = (rank == 0) ? 0u : half_rb;
+        out_dst_rb = chunk_rb;
+        out_col_off = col_off;
         out_len = dst_b;
         return AttnSliceKind::COL_Q8_HALF;
     }
     return AttnSliceKind::NONE;
 }
 
-// Shared ordinary-pageable-host staging bridge owned by the driver (declared AFTER both Engines so ~Bridge joins
-// Card1Worker BEFORE either Engine or Device destructs!).
+// Shared ordinary-pageable-host staging bridge owned by the driver (declared AFTER all Engines so ~Bridge joins
+// WorkerPool BEFORE any Engine or Device destructs!). Supports tp_world in {2, 4}.
 struct Bridge {
-    TwoThreadBarrier bar;
-    std::vector<float> h_y[2][2];    // [rank][buf = next_exchange_slot], pre-allocated to M_MAX * E (ordinary pageable RAM)
-    std::vector<float> h_y_pf[2][2]; // [rank][buf = next_exchange_slot], pre-allocated to PF_CHUNK * E for prefill exchange
-    std::vector<float> h_lg_peer;    // pre-allocated to M_MAX * half_vocab for sampled/host_logits stitch
-    float h_amx_v[2][M_MAX]{};       // 64 B greedy argmax values
-    int32_t h_amx_i[2][M_MAX]{};     // 64 B greedy argmax indices
-    int32_t merged_ids[M_MAX]{};     // merged greedy tokens [0..nl-1]
-    int cut = CUT_DEFAULT;
-    int half_vocab = 0;
-    Card1Worker worker;              // declared LAST so worker joins FIRST during destruction!
+    SyncBarrier bar;
+    std::vector<float> h_y[TP_MAX][2];      // [rank][buf], pre-allocated to M_MAX * E (ordinary pageable RAM)
+    std::vector<float> h_sum[TP_MAX][2];    // [rank][buf], TP=4 host pairwise-tree reduced sum (M_MAX * E)
+    std::vector<float> h_y_pf[TP_MAX][2];   // [rank][buf], pre-allocated to PF_CHUNK * E for prefill exchange
+    std::vector<float> h_sum_pf[TP_MAX][2]; // [rank][buf], TP=4 host pairwise-tree reduced sum (PF_CHUNK * E)
+    std::vector<float> h_lg_peer[TP_MAX];   // [rank >= 1], pre-allocated to M_MAX * chunk_vocab for full-logits stitch
+    float h_amx_v[TP_MAX][M_MAX]{};         // per-rank greedy argmax values
+    int32_t h_amx_i[TP_MAX][M_MAX]{};       // per-rank greedy argmax indices
+    int32_t merged_ids[M_MAX]{};            // merged greedy tokens [0..nl-1]
+    int tp_world = 2;                       // 2 (INK_TP2) or 4 (INK_TP4)
+    int cut = CUT_DEFAULT;                  // 64 for TP=2 (or custom 1..127), 32 for TP=4
+    int chunk_vocab = 0;                    // vocab_padded / tp_world (100512 for TP=2, 50256 for TP=4)
+    int half_vocab = 0;                     // backwards-compat alias for chunk_vocab
+    WorkerPool worker;                      // declared LAST so workers join FIRST during destruction!
 
     Bridge() = default;
-    void init(int E, int half_v, int expert_cut = CUT_DEFAULT) {
+    void init(int E, int chunk_v, int expert_cut = CUT_DEFAULT, int world = 2) {
+        if (world != 2 && world != 4) throw std::invalid_argument("tp2m::Bridge: tp_world must be 2 or 4");
         if (E < E_MIN || E > E_MAX || (E % 16) != 0) throw std::invalid_argument("tp2m::Bridge: invalid E");
-        if (half_v < 1) throw std::invalid_argument("tp2m::Bridge: invalid half_vocab");
-        if (expert_cut < 1 || expert_cut >= NE_EXPERTS) throw std::invalid_argument("tp2m::Bridge: invalid expert_cut");
+        if (chunk_v < 1) throw std::invalid_argument("tp2m::Bridge: invalid chunk_vocab");
+        if (world == 2) {
+            if (expert_cut < 1 || expert_cut >= NE_EXPERTS) throw std::invalid_argument("tp2m::Bridge: invalid expert_cut");
+        } else {
+            if (expert_cut != NE_EXPERTS / 4) throw std::invalid_argument("tp2m::Bridge: TP=4 requires expert_cut=32");
+        }
+        tp_world = world;
         cut = expert_cut;
-        half_vocab = half_v;
+        chunk_vocab = chunk_v;
+        half_vocab = chunk_v;
         const size_t y_cap = static_cast<size_t>(M_MAX) * static_cast<size_t>(E);
         const size_t pf_cap = static_cast<size_t>(PF_CHUNK) * static_cast<size_t>(E);
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < TP_MAX; ++r) {
             for (int b = 0; b < 2; ++b) {
-                h_y[r][b].assign(y_cap, 0.0f);
-                h_y_pf[r][b].assign(pf_cap, 0.0f);
+                if (r < tp_world) {
+                    h_y[r][b].assign(y_cap, 0.0f);
+                    h_y_pf[r][b].assign(pf_cap, 0.0f);
+                    if (tp_world == 4) {
+                        h_sum[r][b].assign(y_cap, 0.0f);
+                        h_sum_pf[r][b].assign(pf_cap, 0.0f);
+                    } else {
+                        h_sum[r][b].clear();
+                        h_sum_pf[r][b].clear();
+                    }
+                } else {
+                    h_y[r][b].clear();
+                    h_y_pf[r][b].clear();
+                    h_sum[r][b].clear();
+                    h_sum_pf[r][b].clear();
+                }
+            }
+            if (r >= 1 && r < tp_world) {
+                h_lg_peer[r].assign(static_cast<size_t>(M_MAX) * static_cast<size_t>(chunk_v), 0.0f);
+            } else {
+                h_lg_peer[r].clear();
             }
         }
-        h_lg_peer.assign(static_cast<size_t>(M_MAX) * static_cast<size_t>(half_v), 0.0f);
-        bar.reset();
+        bar.init(tp_world);
+        worker.init(tp_world - 1);
     }
 
     void merge_greedy(int nl) noexcept {
         for (int t = 0; t < nl; ++t) {
-            merged_ids[t] = merge_argmax_pair(h_amx_v[0][t], h_amx_i[0][t], h_amx_v[1][t], h_amx_i[1][t], half_vocab);
+            float vs[TP_MAX];
+            int32_t is[TP_MAX];
+            for (int r = 0; r < tp_world; ++r) {
+                vs[r] = h_amx_v[r][t];
+                is[r] = h_amx_i[r][t];
+            }
+            merged_ids[t] = merge_argmax_n(vs, is, tp_world, chunk_vocab);
         }
     }
 };
@@ -1718,13 +1950,17 @@ inline void sync_queue(Device &dev, AsyncErrState *st) {
 }
 
 #ifndef INK_WIDE_MULTI
-inline SliceFn make_tp2_slice_fn(int rank, int cut, int vocab_padded, FullAttnSliceCfg attn_cfg = {}) {
-    return [rank, cut, vocab_padded, attn_cfg](const Tensor &t, TensorSlice &sl) -> bool {
+inline SliceFn make_tp2_slice_fn(int rank, int cut, int vocab_padded, FullAttnSliceCfg attn_cfg = {}, int tp_world = 2) {
+    if (tp_world != 2 && tp_world != 4)
+        throw std::invalid_argument("tp2m::make_tp2_slice_fn: invalid tp_world");
+    if (attn_cfg.enabled && attn_cfg.tp_world != tp_world)
+        throw std::invalid_argument("tp2m::make_tp2_slice_fn: attn_cfg.tp_world mismatch");
+    return [rank, cut, vocab_padded, attn_cfg, tp_world](const Tensor &t, TensorSlice &sl) -> bool {
         if (t.ne.size() < 4) return false;
         uint64_t off = 0, len = 0;
         int64_t new_ne0 = t.ne[0], new_ne1 = t.ne[1], new_ne2 = t.ne[2];
         if (slice_tensor_bounds(t.name, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
-                                t.row_bytes(), t.bytes, rank, cut, vocab_padded, off, len, new_ne1, new_ne2)) {
+                                t.row_bytes(), t.bytes, rank, cut, vocab_padded, off, len, new_ne1, new_ne2, tp_world)) {
             sl.strided = false;
             sl.byte_off = off;
             sl.byte_len = len;
@@ -2452,12 +2688,10 @@ struct TP2ConvTailK {
             sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
     }
 
-    void operator()(sycl::nd_item<1> it) const {
-        const int idx = static_cast<int>(it.get_global_id(0));
-        const int total = ntok * E;
-        if (idx >= total) return;
-        const int t = idx / E;
-        const int c = idx - t * E;
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1));
+        if (t >= ntok || c >= E) return;
 
         const float *ms = gptr(moe_sum);
         const float *si = gptr(st_in);
@@ -2633,9 +2867,9 @@ inline sycl::event launch_conv_tail_large(sycl::queue &q, const ConvTailLargePla
 inline sycl::event launch_conv_tail(sycl::queue &q, const ConvTailPlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_conv_tail: invalid plan");
     const auto &s = p.spec();
-    const size_t total = static_cast<size_t>(s.ntok) * static_cast<size_t>(s.E);
-    const size_t nwg = (total + WG_COMBINE - 1u) / WG_COMBINE;
-    const sycl::nd_range<1> nr(nwg * WG_COMBINE, WG_COMBINE);
+    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_ADD_CONV - 1u) / WG_ADD_CONV;
+    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * WG_ADD_CONV),
+                               sycl::range<2>(1u, WG_ADD_CONV));
     return q.submit([&](sycl::handler &h) {
         if (dep) h.depends_on(*dep);
         h.parallel_for(nr, TP2ConvTailK{s.moe_sum, s.st_in, s.st_out, s.cw, s.fi, s.ffn_out, s.out,

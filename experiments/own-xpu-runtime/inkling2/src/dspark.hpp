@@ -626,9 +626,8 @@ struct Drafter {
         // default: a ring of 16,384 slots (64 MiB) once the full cache would be larger (100K prompt, 256 tokens with
         // guessing: 2.54 tokens per check seeing every position, 2.49 / 2.46 / 2.53 with 64K / 32K / 8K; drafting 0.32 ->
         // 0.24 s with 8K; the text identical, as always)
-        win_full = cap + B + CH > 16384 ? 16384 - (128 + T + B + CH) : 0;
-        if (const char *ev = std::getenv("INK_DSP_WIN")) win_full = std::max(0, std::atoi(ev));
-        if (win_full >= cap) win_full = 0;
+        static_assert(B == Engine::DSP_B && CH == Engine::DSP_CH, "DSpark KV sizing constants out of sync with Engine");
+        win_full = Engine::dspark_resolve_win_full(cap, T);
         for (int l = 0; l < NL; ++l) { // the windowed layers' rings here; the full layer's cache at the end (full_cache)
             const bool win = swp.at(l) != 0;
             full_l[l] = !win;
@@ -716,24 +715,23 @@ struct Drafter {
         const bool fixed = std::getenv("INK_DSP_WIN") != nullptr;
         for (int l = 0; l < NL; ++l) {
             if (!full_l[l]) continue;
-            int slots = cap + B + CH; // room for the block rows and one pass past them
-            bool bounded = false;
-            if (win_full) {
-                const int head = 128 + T + B + CH;
-                int ringf = 128; // the window from a multiple of 128, a step, a block and one pass past
-                while (ringf < win_full + head) ringf *= 2;
+            uint64_t slots_u = Engine::dspark_full_kv_slots(cap, T, win_full);
+            const bool bounded = win_full > 0;
+            if (bounded) {
+                const uint64_t head = 128u + (uint64_t)T + (uint64_t)B + (uint64_t)CH;
+                uint64_t ringf = slots_u;
                 const double room = (double)d.limit() - (double)d.allocated - 16.0 * 1048576.0;
-                while (!fixed && ringf > 2048 && ringf / 2 > head && 2.0 * ringf * kd * sizeof(sycl::half) > room) ringf /= 2;
-                if (ringf - head < win_full) {
-                    win_full = ringf - head;
-                    std::fprintf(stderr, "[dspark] full layer ring %d slots (%d positions) to fit the card\n", ringf, win_full);
+                while (!fixed && ringf > 2048u && ringf / 2u > head && 2.0 * (double)ringf * (double)kd * (double)sizeof(sycl::half) > room) ringf /= 2u;
+                if (ringf > head && ringf - head < (uint64_t)win_full) {
+                    win_full = (int)(ringf - head);
+                    std::fprintf(stderr, "[dspark] full layer ring %llu slots (%d positions) to fit the card\n",
+                                 (unsigned long long)ringf, win_full);
                 }
-                slots = ringf;
-                bounded = true;
+                slots_u = ringf;
             }
-            kmask[l] = bounded ? slots - 1 : 0x7fffffff;
-            Kc[l] = d.alloc_zero<sycl::half>((size_t)slots * kd);
-            Vc[l] = d.alloc_zero<sycl::half>((size_t)slots * kd);
+            kmask[l] = bounded ? (int)(slots_u - 1u) : 0x7fffffff;
+            Kc[l] = d.alloc_zero<sycl::half>((size_t)slots_u * (size_t)kd);
+            Vc[l] = d.alloc_zero<sycl::half>((size_t)slots_u * (size_t)kd);
         }
         int ring = 0;
         for (int l = 0; l < NL; ++l) {

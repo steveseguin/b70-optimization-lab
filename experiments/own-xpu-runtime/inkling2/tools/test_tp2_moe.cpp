@@ -1532,6 +1532,620 @@ static void test_win47_full_attn_and_bstart() {
     }
 }
 
+static void test_win48_tp4() {
+    // 1. SyncBarrier(4) + WorkerPool(3) multi-chunk prefill (PF_CHUNK=2048, 3 chunks = 4500 tokens: 2048+2048+404),
+    //    deterministic delayed reader (rank 3 waits until rank 0 stages chunk 1 before reading chunk 0),
+    //    hybrid spin-then-futex-park wakeup test, 48-layer mixed alternation, and 4-rank root-cause abort propagation.
+    {
+        tp2m::Bridge br;
+        const int E = 64;
+        br.init(E, 50256, 32, 4);
+        check(br.tp_world == 4 && br.chunk_vocab == 50256 && br.half_vocab == 50256 &&
+              br.h_lg_peer[0].empty() && br.h_lg_peer[1].size() == (size_t)tp2m::M_MAX * 50256u &&
+              br.h_lg_peer[2].size() == (size_t)tp2m::M_MAX * 50256u &&
+              br.h_lg_peer[3].size() == (size_t)tp2m::M_MAX * 50256u &&
+              br.h_sum[3][1].size() == (size_t)tp2m::M_MAX * E &&
+              br.h_sum_pf[3][1].size() == (size_t)tp2m::PF_CHUNK * E,
+              "Win #48 Bridge::init(world=4) allocates all 4 ranks & h_sum/h_sum_pf/h_lg_peer[1..3]");
+
+        // 1a. Multi-chunk prefill 4-thread single-rendezvous double-buffered exchange with deterministic delayed reader
+        const int total_tok = 2 * tp2m::PF_CHUNK + 404; // 4500 = 2048 + 2048 + 404
+        std::vector<float> got[4];
+        for (int r = 0; r < 4; ++r) got[r].assign(static_cast<size_t>(total_tok) * E, 0.0f);
+        std::atomic<bool> rank0_staged_chunk1{false};
+        br.bar.reset();
+        br.worker.run_all(4, [&](int r) {
+            int exch = 0;
+            for (int p0 = 0; p0 < total_tok; p0 += tp2m::PF_CHUNK) {
+                const int pn = std::min(tp2m::PF_CHUNK, total_tok - p0);
+                const int buf = tp2m::next_exchange_slot(exch);
+                const size_t elems = static_cast<size_t>(pn) * E;
+                for (size_t i = 0; i < elems; ++i)
+                    br.h_y_pf[r][buf][i] = static_cast<float>((r + 1) * 1000000 + p0 * 17 + static_cast<int>(i % 97u));
+                if (r == 0 && p0 == tp2m::PF_CHUNK)
+                    rank0_staged_chunk1.store(true, std::memory_order_release);
+                br.bar.arrive("win48_pf_4rank");
+                // Deterministic delayed reader: rank 3 waits until rank 0 has already staged chunk 1 (buf=1)
+                // before reading chunk 0 (buf=0) — proving chunk 1 staging never clobbers chunk 0!
+                if (r == 3 && p0 == 0) {
+                    while (!rank0_staged_chunk1.load(std::memory_order_acquire)) std::this_thread::yield();
+                }
+                tp2m::reduce_sum_f32_4(br.h_y_pf[0][buf].data(), br.h_y_pf[1][buf].data(),
+                                       br.h_y_pf[2][buf].data(), br.h_y_pf[3][buf].data(),
+                                       br.h_sum_pf[r][buf].data(), elems);
+                std::memcpy(got[r].data() + static_cast<size_t>(p0) * E, br.h_sum_pf[r][buf].data(), elems * sizeof(float));
+            }
+        });
+        bool pf4_ok = true;
+        for (int r = 1; r < 4; ++r)
+            if (std::memcmp(got[0].data(), got[r].data(), got[0].size() * sizeof(float)) != 0) pf4_ok = false;
+        for (int t = 0; t < total_tok && pf4_ok; ++t) {
+            const int p0 = (t / tp2m::PF_CHUNK) * tp2m::PF_CHUNK;
+            const size_t base = static_cast<size_t>(t - p0) * E;
+            for (int c = 0; c < E; ++c) {
+                const size_t i = base + static_cast<size_t>(c);
+                const float v0 = static_cast<float>(1000000 + p0 * 17 + static_cast<int>(i % 97u));
+                const float v1 = static_cast<float>(2000000 + p0 * 17 + static_cast<int>(i % 97u));
+                const float v2 = static_cast<float>(3000000 + p0 * 17 + static_cast<int>(i % 97u));
+                const float v3 = static_cast<float>(4000000 + p0 * 17 + static_cast<int>(i % 97u));
+                const float exp_v = tp2m::add_f32(tp2m::add_f32(v0, v1), tp2m::add_f32(v2, v3));
+                if (std::bit_cast<uint32_t>(got[0][static_cast<size_t>(t) * E + c]) != std::bit_cast<uint32_t>(exp_v)) {
+                    pf4_ok = false;
+                    break;
+                }
+            }
+        }
+        check(pf4_ok, "Win #48 4-rank 3-chunk PF_CHUNK=2048 delayed-reader single-rendezvous pairwise-tree 0-ULP");
+
+        // 1b. Hybrid spin-then-futex-park test: let workers genuinely park on cv (> 15 ms idle), then wake & verify
+        bool parked_ok = true;
+        for (int round = 0; round < 3; ++round) {
+            // Wait up to 200 ms for all 3 workers to exhaust SPIN_WORKER_ITERS and enter parked=true
+            const auto t0 = std::chrono::steady_clock::now();
+            while (true) {
+                bool all_parked = true;
+                for (int w = 0; w < 3; ++w)
+                    if (!br.worker.slots[w]->parked.load(std::memory_order_acquire)) all_parked = false;
+                if (all_parked) break;
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(500)) {
+                    parked_ok = false;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::atomic<int> sum_ranks{0};
+            br.bar.reset();
+            br.worker.run_all(4, [&](int r) {
+                br.bar.arrive("win48_wake_from_park");
+                sum_ranks.fetch_add((r + 1) * (round + 1), std::memory_order_relaxed);
+            });
+            if (sum_ranks.load() != 10 * (round + 1)) parked_ok = false;
+        }
+        check(parked_ok, "Win #48 WorkerPool(3) hybrid spin-then-futex-park parks idle & wakes cleanly across 3 rounds");
+
+        // 1c. 48-layer mixed TP/replicated 1-barrier alternation stress test on 4 ranks (per-rank status, zero race)
+        bool mix4_ok[4] = {true, true, true, true};
+        br.bar.reset();
+        br.worker.run_all(4, [&](int r) {
+            int exch = 0;
+            for (int l = 0; l < 48; ++l) {
+                if ((l % 3) == 1 || l == 10 || l == 27) continue;
+                const int buf = tp2m::next_exchange_slot(exch);
+                for (int c = 0; c < E; ++c) br.h_y[r][buf][c] = static_cast<float>(l * 10 + r + 1 + c * 0.25f);
+                br.bar.arrive("win48_mixed48");
+                tp2m::reduce_sum_f32_4(br.h_y[0][buf].data(), br.h_y[1][buf].data(),
+                                       br.h_y[2][buf].data(), br.h_y[3][buf].data(),
+                                       br.h_sum[r][buf].data(), E);
+                const float a0 = static_cast<float>(l * 10 + 1);
+                const float a1 = static_cast<float>(l * 10 + 2);
+                const float a2 = static_cast<float>(l * 10 + 3);
+                const float a3 = static_cast<float>(l * 10 + 4);
+                const float exp0 = tp2m::add_f32(tp2m::add_f32(a0, a1), tp2m::add_f32(a2, a3));
+                if (std::bit_cast<uint32_t>(br.h_sum[r][buf][0]) != std::bit_cast<uint32_t>(exp0)) mix4_ok[r] = false;
+            }
+        });
+        check(mix4_ok[0] && mix4_ok[1] && mix4_ok[2] && mix4_ok[3],
+              "Win #48 48-layer mixed TP/replicated 4-rank 1-barrier alternation + reduce_sum_f32_4");
+
+        // 1c2. Explicit SyncBarrier(4) constructor & rounding-sensitive pairwise-tree order check
+        {
+            tp2m::SyncBarrier b4(4);
+            check(b4.n_ranks == 4 && b4.phase.load() == 0 && b4.arrived.load() == 0 && !b4.aborted.load(),
+                  "Win #48 explicit SyncBarrier(4) initializes n_ranks=4 (not phase=4)");
+            must_throw_msg([&]() { tp2m::SyncBarrier bad_b(3); (void)bad_b; }, "2 or 4",
+                           "Win #48 SyncBarrier(3) throws");
+
+            // Rounding-sensitive pairwise-tree order check:
+            //   ((2^30 + 1.0f) + (-2^30 + 1.0f)) == 0.0f  vs  left-fold (((2^30 + 1.0f) - 2^30) + 1.0f) == 1.0f
+            constexpr float big = 1073741824.0f; // 2^30
+            const float p0[3] = {big,  1.0f, big};
+            const float p1[3] = {1.0f, big,  -big};
+            const float p2[3] = {-big, 1.0f, 1.0f};
+            const float p3[3] = {1.0f, -big, 1.0f};
+            float out[3] = {-99.0f, -99.0f, -99.0f};
+            tp2m::reduce_sum_f32_4(p0, p1, p2, p3, out, 3);
+            const float left_fold_0 = tp2m::add_f32(tp2m::add_f32(tp2m::add_f32(p0[0], p1[0]), p2[0]), p3[0]);
+            check(std::bit_cast<uint32_t>(out[0]) == std::bit_cast<uint32_t>(0.0f) &&
+                  std::bit_cast<uint32_t>(left_fold_0) == std::bit_cast<uint32_t>(1.0f) &&
+                  std::bit_cast<uint32_t>(out[1]) == std::bit_cast<uint32_t>(0.0f) &&
+                  std::bit_cast<uint32_t>(out[2]) == std::bit_cast<uint32_t>(2.0f),
+                  "Win #48 reduce_sum_f32_4 enforces strict pairwise tree ((p0+p1)+(p2+p3)) vs left-fold");
+        }
+
+        // 1d. 4-rank root-cause abort propagation: Rank 2 throws, then Rank 3 throws (must NOT be masked by PeerAbortedError)
+        br.bar.reset();
+        must_throw_msg([&]() {
+            br.worker.run_all(4, [&](int r) {
+                if (r == 2) {
+                    br.bar.abort();
+                    throw std::runtime_error("win48_rank2_root_cause");
+                }
+                br.bar.arrive("win48_secondary_abort_r2");
+            });
+        }, "win48_rank2_root_cause", "Win #48 4-rank abort propagates Rank 2 originating root cause");
+
+        br.bar.reset();
+        must_throw_msg([&]() {
+            br.worker.run_all(4, [&](int r) {
+                if (r == 3) {
+                    br.bar.abort();
+                    throw std::runtime_error("win48_rank3_root_cause");
+                }
+                br.bar.arrive("win48_secondary_abort_r3");
+            });
+        }, "win48_rank3_root_cause", "Win #48 4-rank abort propagates Rank 3 originating root cause");
+    }
+
+    // 2. slice_tensor_bounds & slice_full_attn_bounds for tp_world = 4 (r = 0..3) + adversarial negatives
+    {
+        const uint64_t rb_gu = 1224u, rows_gu = 1536u, tot_gu = rb_gu * rows_gu * 128u;
+        const uint64_t rb_dn = 528u, rows_dn = 2304u, tot_dn = rb_dn * rows_dn * 128u;
+        const uint64_t rb_out = 1890u;
+        const int vpad = 201024, chunk_v = 50256;
+        const uint64_t tot_out = rb_out * static_cast<uint64_t>(vpad);
+
+        uint64_t off = 0, len = 0, srb = 0, cbo = 0, drb = 0;
+        int64_t ne0 = 0, ne1 = 0, ne2 = 0;
+
+        for (int r = 0; r < 4; ++r) {
+            check(tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 128, 1, rb_gu, tot_gu,
+                                            r, 32, vpad, off, len, ne1, ne2, 4) &&
+                  off == static_cast<uint64_t>(r) * 32u * rows_gu * rb_gu &&
+                  len == 32u * rows_gu * rb_gu && ne2 == 32,
+                  "Win #48 slice_tensor_bounds TP=4 gate_up [r*32, (r+1)*32)");
+
+            check(tp2m::slice_tensor_bounds("blk.20.ffn_down_exps.weight", 3, 768, rows_dn, 128, 1, rb_dn, tot_dn,
+                                            r, 32, vpad, off, len, ne1, ne2, 4) &&
+                  off == static_cast<uint64_t>(r) * 32u * rows_dn * rb_dn &&
+                  len == 32u * rows_dn * rb_dn && ne2 == 32,
+                  "Win #48 slice_tensor_bounds TP=4 down [r*32, (r+1)*32)");
+
+            const bool out_sl = tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                                          r, 32, vpad, off, len, ne1, ne2, 4);
+            if (r == 0) {
+                check(!out_sl && off == 0 && len == tot_out && ne1 == vpad,
+                      "Win #48 slice_tensor_bounds TP=4 rank 0 keeps full output.weight");
+            } else {
+                check(out_sl && off == static_cast<uint64_t>(r) * static_cast<uint64_t>(chunk_v) * rb_out &&
+                      len == static_cast<uint64_t>(chunk_v) * rb_out && ne1 == chunk_v,
+                      "Win #48 slice_tensor_bounds TP=4 peer rank slices 50256-row output.weight");
+            }
+        }
+
+        // Full-app attention slicing for tp_world = 4
+        const uint64_t mask = (1ull << 5) | (1ull << 11) | (1ull << 17) | (1ull << 23);
+        const tp2m::FullAttnSliceCfg cfg4{true, mask, 2304, 24, 8, 128, 4, 4};
+        for (int r = 0; r < 4; ++r) {
+            auto k = tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                                  2448u, 2448ull * 3072u, r, cfg4,
+                                                  off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == static_cast<uint64_t>(r) * 2448ull * 768u &&
+                  len == 2448ull * 768u && ne0 == 2304 && ne1 == 768,
+                  "Win #48 slice_full_attn_bounds TP=4 ROW_HALF attn_q (768 rows)");
+
+            k = tp2m::slice_full_attn_bounds("blk.23.attn_gate.weight", false, 2, 2304, 3072, 1, 1,
+                                             1890u, 1890ull * 3072u, r, cfg4,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == static_cast<uint64_t>(r) * 1890ull * 768u &&
+                  len == 1890ull * 768u && ne0 == 2304 && ne1 == 768,
+                  "Win #48 slice_full_attn_bounds TP=4 ROW_HALF Q6_K attn_gate (768 rows)");
+
+            k = tp2m::slice_full_attn_bounds("blk.11.attn_k.weight", false, 2, 2304, 1024, 1, 1,
+                                             2448u, 2448ull * 1024u, r, cfg4,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == static_cast<uint64_t>(r) * 2448ull * 256u &&
+                  len == 2448ull * 256u && ne0 == 2304 && ne1 == 256,
+                  "Win #48 slice_full_attn_bounds TP=4 ROW_HALF attn_k (256 rows)");
+
+            k = tp2m::slice_full_attn_bounds("blk.17.attn_v_conv_proj.weight", false, 2, 2304, 32, 1, 1,
+                                             4608u, 4608ull * 32u, r, cfg4,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == static_cast<uint64_t>(r) * 4608ull * 8u &&
+                  len == 4608ull * 8u && ne0 == 2304 && ne1 == 8,
+                  "Win #48 slice_full_attn_bounds TP=4 ROW_HALF attn_v_conv_proj (8 rows)");
+
+            k = tp2m::slice_full_attn_bounds("blk.23.attn_output.weight", true, 2, 3072, 2304, 1, 1,
+                                             3264u, 3264ull * 2304u, r, cfg4,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::COL_Q8_HALF && ne0 == 768 && ne1 == 2304 &&
+                  srb == 3264u && drb == 816u && cbo == static_cast<uint64_t>(r) * 816u &&
+                  len == 816ull * 2304u,
+                  "Win #48 slice_full_attn_bounds TP=4 COL_Q8_HALF attn_output (768 cols, 816 B/row)");
+        }
+        check(tp2m::slice_full_attn_bounds("blk.5.attn_sink_proj.weight", false, 2, 2304, 24, 1, 1,
+                                           4608u, 4608ull * 24u, 3, cfg4,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "Win #48 TP=4 keeps attn_sink_proj unsliced");
+        check(tp2m::slice_full_attn_bounds("blk.5.attn_rel.weight", false, 2, 2304, 384, 1, 1,
+                                           1890u, 1890ull * 384u, 3, cfg4,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "Win #48 TP=4 keeps attn_rel unsliced");
+        check(tp2m::slice_full_attn_bounds("blk.0.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                           2448u, 2448ull * 3072u, 3, cfg4,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "Win #48 TP=4 keeps SWA blk.0 attn_q unsliced");
+
+        // Adversarial negatives
+        must_throw_msg([&]() {
+            (void)tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 128, 1, rb_gu, tot_gu,
+                                            0, 64, vpad, off, len, ne1, ne2, 4);
+        }, "cut=32", "Win #48 slice_tensor_bounds rejects TP=4 with cut!=32");
+        must_throw_msg([&]() {
+            (void)tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                            4, 32, vpad, off, len, ne1, ne2, 4);
+        }, "invalid rank", "Win #48 slice_tensor_bounds rejects rank==4");
+        must_throw_msg([&]() {
+            (void)tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                            0, 32, vpad, off, len, ne1, ne2, 3);
+        }, "invalid tp_world", "Win #48 slice_tensor_bounds rejects tp_world==3");
+        must_throw_msg([&]() {
+            (void)tp2m::slice_tensor_bounds("output.weight", 2, 2304, 201022, 1, 1, rb_out, rb_out * 201022u,
+                                            1, 32, 201022, off, len, ne1, ne2, 4);
+        }, "unexpected output", "Win #48 slice_tensor_bounds rejects vocab_padded % 4 != 0");
+        must_throw_msg([&]() {
+            auto bad = cfg4; bad.n_head = 20; // 20*128=2560, 2560 % 1024 != 0
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_output.weight", true, 2, 2560, 2304, 1, 1,
+                                               2720u, 2720ull * 2304u, 0, bad,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "unexpected Q8_0", "Win #48 slice_full_attn_bounds rejects TP=4 exp_cols % 1024 != 0");
+        must_throw_msg([&]() {
+            auto bad = cfg4; bad.n_head = 22; // 22 % 4 != 0
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 22 * 128, 1, 1,
+                                               2448u, 2448ull * 22u * 128u, 0, bad,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "invalid FullAttnSliceCfg", "Win #48 slice_full_attn_bounds rejects TP=4 n_head % 4 != 0");
+        must_throw_msg([&]() {
+            auto bad = cfg4; bad.tp_world = 3;
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                               2448u, 2448ull * 3072u, 0, bad,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "invalid tp_world", "Win #48 slice_full_attn_bounds rejects tp_world==3");
+        must_throw_msg([&]() {
+            tp2m::Bridge bad_br;
+            bad_br.init(64, 50256, 64, 4);
+        }, "expert_cut=32", "Win #48 Bridge::init rejects world=4 with cut!=32");
+        must_throw_msg([&]() {
+            tp2m::Bridge bad_br;
+            bad_br.init(64, 50256, 32, 3);
+        }, "2 or 4", "Win #48 Bridge::init rejects world=3");
+    }
+
+    // 3. End-to-end 4-way Q8_0 3072->4x768 column-split + strided byte-pack (816 B/row) + reduce_sum_f32_4
+    //    + TP2ConvTail (decode) / TP2ConvTailLarge (prefill) across bstart=0/1 and ALL M=1..8 on shared fixed inputs
+    {
+        Rng rng(0x48485034ull);
+        const int E = 64, kd_full = 32, off = 2 * kd_full;
+        const int cols_full = 3072, cols_q = 768, nblk_full = cols_full / 32, nblk_q = cols_q / 32;
+        const size_t q8_blk_b = 34u;
+        const size_t full_rb = static_cast<size_t>(nblk_full) * q8_blk_b; // 3264 B
+        const size_t q_rb = static_cast<size_t>(nblk_q) * q8_blk_b;       // 816 B
+        const size_t st_need = static_cast<size_t>(off + E) * 3u;
+        const float scale = 0.70710678f;
+
+        auto f16_to_f32 = [](uint16_t h) -> float {
+            const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+            const uint32_t e = (h >> 10) & 0x1fu;
+            const uint32_t m = h & 0x3ffu;
+            uint32_t bits = (e == 0) ? s : (s | ((e + 112u) << 23) | (m << 13));
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            return f;
+        };
+        const uint16_t fp16_scales[4] = {0x2c00u, 0x3000u, 0x3400u, 0x3800u};
+        std::vector<uint8_t> w_full(static_cast<size_t>(E) * full_rb);
+        for (int r = 0; r < E; ++r) {
+            for (int b = 0; b < nblk_full; ++b) {
+                uint8_t *dst = w_full.data() + static_cast<size_t>(r) * full_rb + static_cast<size_t>(b) * q8_blk_b;
+                const uint16_t sc = fp16_scales[rng.next() & 3u];
+                dst[0] = static_cast<uint8_t>(sc & 0xffu);
+                dst[1] = static_cast<uint8_t>(sc >> 8);
+                for (int j = 0; j < 32; ++j)
+                    dst[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng.next() % 17u) - 8));
+            }
+        }
+        const tp2m::FullAttnSliceCfg wcfg4{true, (uint64_t{1} << 5), E, 24, 8, 128, 4, 4};
+        std::vector<uint8_t> w_rank[4];
+        for (int rank = 0; rank < 4; ++rank) {
+            uint64_t s_off = 0, s_len = 0, s_srb = 0, s_cbo = 0, s_drb = 0;
+            int64_t s_ne0 = 0, s_ne1 = 0;
+            const auto sk = tp2m::slice_full_attn_bounds("blk.5.attn_output.weight", true, 2,
+                                                         cols_full, E, 1, 1, full_rb, static_cast<uint64_t>(w_full.size()),
+                                                         rank, wcfg4, s_off, s_len, s_ne0, s_ne1, s_srb, s_cbo, s_drb);
+            check(sk == tp2m::AttnSliceKind::COL_Q8_HALF && s_ne0 == cols_q && s_ne1 == E &&
+                  s_srb == full_rb && s_drb == q_rb && s_cbo == static_cast<uint64_t>(rank) * q_rb,
+                  "Win #48 4-way Q8_0 column-split slice_full_attn_bounds geometry");
+            w_rank[rank].resize(static_cast<size_t>(s_len));
+            for (int r = 0; r < E; ++r)
+                std::memcpy(w_rank[rank].data() + static_cast<size_t>(r) * static_cast<size_t>(s_drb),
+                            w_full.data() + static_cast<size_t>(r) * static_cast<size_t>(s_srb) + static_cast<size_t>(s_cbo),
+                            static_cast<size_t>(s_drb));
+        }
+
+        auto q8_matvec = [&](const std::vector<uint8_t> &w, int cols, size_t rb,
+                             const float *x, int x_stride, int x_off, int ntok, std::vector<float> &y) {
+            y.assign(static_cast<size_t>(ntok) * E, 0.0f);
+            const int nb = cols / 32;
+            for (int t = 0; t < ntok; ++t) {
+                const float *xt = x + static_cast<size_t>(t) * x_stride + x_off;
+                for (int r = 0; r < E; ++r) {
+                    float acc = 0.0f;
+                    const uint8_t *row = w.data() + static_cast<size_t>(r) * rb;
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t *blk = row + static_cast<size_t>(b) * q8_blk_b;
+                        const uint16_t sc_bits = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+                        const float d = f16_to_f32(sc_bits);
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 32; ++j)
+                            bsum = tp2m::mac_f32(bsum, static_cast<float>(static_cast<int8_t>(blk[2 + j])), xt[b * 32 + j]);
+                        acc = tp2m::mac_f32(acc, d, bsum);
+                    }
+                    y[static_cast<size_t>(t) * E + r] = acc;
+                }
+            }
+        };
+
+        const int M_MAX_T = tp2m::M_MAX;
+        const int PF_NTOK = 16; // > SB_MAX (= 8) prefill path coverage
+        std::vector<float> att_all(static_cast<size_t>(PF_NTOK) * cols_full);
+        std::vector<float> st_in(st_need), cw(E * 4), fi_all(static_cast<size_t>(PF_NTOK) * E);
+        for (auto &x : att_all) x = rng.uniform(-1.0f, 1.0f);
+        for (auto &x : st_in) x = rng.uniform(-1.0f, 1.0f);
+        for (auto &x : cw) x = rng.uniform(-0.5f, 0.5f);
+        for (auto &x : fi_all) x = rng.uniform(-2.0f, 2.0f);
+
+        std::vector<float> yr_all[4], yfull_all, ysum_all(static_cast<size_t>(PF_NTOK) * E);
+        for (int rank = 0; rank < 4; ++rank)
+            q8_matvec(w_rank[rank], cols_q, q_rb, att_all.data(), cols_full, rank * cols_q, PF_NTOK, yr_all[rank]);
+        q8_matvec(w_full, cols_full, full_rb, att_all.data(), cols_full, 0, PF_NTOK, yfull_all);
+        tp2m::reduce_sum_f32_4(yr_all[0].data(), yr_all[1].data(), yr_all[2].data(), yr_all[3].data(),
+                               ysum_all.data(), ysum_all.size());
+        float max_err4 = 0.0f;
+        for (size_t i = 0; i < yfull_all.size(); ++i)
+            max_err4 = std::max(max_err4, std::fabs(ysum_all[i] - yfull_all[i]));
+        check(max_err4 < 1e-4f, "Win #48 3072->4x768 Q8_0 column-split reduce_sum_f32_4 matches full 3072-col matmul (16 tok)");
+
+        for (int bstart = 0; bstart <= 1; ++bstart) {
+            std::vector<float> m8_fo, m8_o, m8_so, m8_stk;
+            for (int ntok = M_MAX_T; ntok >= 1; --ntok) {
+                const size_t n = static_cast<size_t>(ntok) * E;
+                const size_t sst = st_need + 16u;
+                std::vector<float> yr_n[4], rsum[4];
+                for (int rank = 0; rank < 4; ++rank)
+                    q8_matvec(w_rank[rank], cols_q, q_rb, att_all.data(), cols_full, rank * cols_q, ntok, yr_n[rank]);
+                for (int rank = 0; rank < 4; ++rank) {
+                    rsum[rank].resize(n);
+                    tp2m::reduce_sum_f32_4(yr_n[0].data(), yr_n[1].data(), yr_n[2].data(), yr_n[3].data(),
+                                           rsum[rank].data(), n);
+                }
+                bool r_eq = true;
+                for (int rank = 1; rank < 4; ++rank)
+                    if (std::memcmp(rsum[0].data(), rsum[rank].data(), n * sizeof(float)) != 0) r_eq = false;
+                check(r_eq, "Win #48 TP=4 reduce_sum_f32_4 rank0==rank1==rank2==rank3 0-ULP");
+
+                // Decode path: TP2ConvTailPlan (2D WG=32) on rank 0..3
+                std::vector<float> dec_fo(n), dec_o(bstart ? 0u : n, 0.0f), dec_so(st_need, 0.0f);
+                std::vector<float> dec_stk(ntok > 1 ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+                tp2m::ConvTailSpec ct{rsum[0].data(), n, st_in.data(), st_need, dec_so.data(), st_need,
+                                      cw.data(), cw.size(),
+                                      bstart ? nullptr : fi_all.data(), bstart ? 0u : n,
+                                      dec_fo.data(), n,
+                                      bstart ? nullptr : dec_o.data(), bstart ? 0u : n,
+                                      ntok > 1 ? dec_stk.data() : nullptr, dec_stk.size(),
+                                      ntok > 1 ? sst : 0u, off, E, ntok, scale};
+                tp2m::eval_conv_tail_host(tp2m::ConvTailPlan::make(ct));
+
+                // Prefill path: TP2ConvTailLargePlan on rank 3's reduced buffer
+                std::vector<float> pf_fo(n), pf_o(bstart ? 0u : n, 0.0f), pf_so(st_need, 0.0f);
+                std::vector<float> pf_stk(ntok > 1 ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+                tp2m::ConvTailLargeSpec ctl{rsum[3].data(), n, st_in.data(), st_need, pf_so.data(), st_need,
+                                            cw.data(), cw.size(),
+                                            bstart ? nullptr : fi_all.data(), bstart ? 0u : n,
+                                            pf_fo.data(), n,
+                                            bstart ? nullptr : pf_o.data(), bstart ? 0u : n,
+                                            ntok > 1 ? pf_stk.data() : nullptr, pf_stk.size(),
+                                            ntok > 1 ? sst : 0u, off, E, ntok, scale};
+                tp2m::eval_conv_tail_large_host(tp2m::ConvTailLargePlan::make(ctl));
+
+                bool ok = (std::memcmp(dec_fo.data(), pf_fo.data(), n * sizeof(float)) == 0) &&
+                          (std::memcmp(dec_so.data(), pf_so.data(), st_need * sizeof(float)) == 0) &&
+                          (bstart || std::memcmp(dec_o.data(), pf_o.data(), n * sizeof(float)) == 0) &&
+                          (ntok == 1 || std::memcmp(dec_stk.data(), pf_stk.data(), dec_stk.size() * sizeof(float)) == 0);
+                if (ntok == M_MAX_T) {
+                    m8_fo = dec_fo;
+                    m8_o = dec_o;
+                    m8_so = dec_so;
+                    m8_stk = dec_stk;
+                } else {
+                    ok = ok && (std::memcmp(dec_fo.data(), m8_fo.data(), n * sizeof(float)) == 0) &&
+                         (bstart || std::memcmp(dec_o.data(), m8_o.data(), n * sizeof(float)) == 0);
+                }
+                check(ok, "Win #48 TP=4 decode==prefill & M=1..8 prefix batch-invariance (bstart=0/1) 0-ULP");
+            }
+
+            // Explicit ntok = 16 (> SB_MAX = 8) prefill test: 4-way Q8_0 + reduce_sum_f32_4 + TP2ConvTailLarge + st_tok
+            const size_t n16 = static_cast<size_t>(PF_NTOK) * E;
+            const size_t sst16 = st_need + 16u;
+            std::vector<float> rsum16[4], pf16_fo[4], pf16_o[4], pf16_so[4], pf16_stk[4];
+            for (int rank = 0; rank < 4; ++rank) {
+                rsum16[rank].resize(n16);
+                tp2m::reduce_sum_f32_4(yr_all[0].data(), yr_all[1].data(), yr_all[2].data(), yr_all[3].data(),
+                                       rsum16[rank].data(), n16);
+                pf16_fo[rank].assign(n16, 0.0f);
+                pf16_o[rank].assign(bstart ? 0u : n16, 0.0f);
+                pf16_so[rank].assign(st_need, 0.0f);
+                pf16_stk[rank].assign(static_cast<size_t>(PF_NTOK - 1) * sst16, 0.0f);
+                tp2m::ConvTailLargeSpec ctl16{rsum16[rank].data(), n16, st_in.data(), st_need,
+                                              pf16_so[rank].data(), st_need, cw.data(), cw.size(),
+                                              bstart ? nullptr : fi_all.data(), bstart ? 0u : n16,
+                                              pf16_fo[rank].data(), n16,
+                                              bstart ? nullptr : pf16_o[rank].data(), bstart ? 0u : n16,
+                                              pf16_stk[rank].data(), pf16_stk[rank].size(), sst16,
+                                              off, E, PF_NTOK, scale};
+                tp2m::eval_conv_tail_large_host(tp2m::ConvTailLargePlan::make(ctl16));
+            }
+            bool pf16_ok = true;
+            for (int rank = 1; rank < 4; ++rank) {
+                if (std::memcmp(pf16_fo[0].data(), pf16_fo[rank].data(), n16 * sizeof(float)) != 0 ||
+                    std::memcmp(pf16_so[0].data(), pf16_so[rank].data(), st_need * sizeof(float)) != 0 ||
+                    std::memcmp(pf16_stk[0].data(), pf16_stk[rank].data(), pf16_stk[0].size() * sizeof(float)) != 0 ||
+                    (!bstart && std::memcmp(pf16_o[0].data(), pf16_o[rank].data(), n16 * sizeof(float)) != 0))
+                    pf16_ok = false;
+            }
+            // Verify exact 0-ULP prefix match against M=8 decode (first 8 tokens, st_tok[0..6], and st_tok[7] == m8_so!)
+            const size_t n8 = static_cast<size_t>(M_MAX_T) * E;
+            pf16_ok = pf16_ok &&
+                      std::memcmp(pf16_fo[0].data(), m8_fo.data(), n8 * sizeof(float)) == 0 &&
+                      (bstart || std::memcmp(pf16_o[0].data(), m8_o.data(), n8 * sizeof(float)) == 0) &&
+                      std::memcmp(pf16_stk[0].data(), m8_stk.data(), m8_stk.size() * sizeof(float)) == 0 &&
+                      std::memcmp(pf16_stk[0].data() + static_cast<size_t>(M_MAX_T - 1) * sst16 + static_cast<size_t>(off) * 3u,
+                                  m8_so.data() + static_cast<size_t>(off) * 3u,
+                                  static_cast<size_t>(E) * 3u * sizeof(float)) == 0;
+            // Verify remaining tokens 8..15 by feeding m8_so as st_in into a second M=8 ConvTailPlan!
+            {
+                std::vector<float> second8_fo(n8), second8_o(bstart ? 0u : n8, 0.0f), second8_so(st_need, 0.0f);
+                std::vector<float> second8_stk(static_cast<size_t>(M_MAX_T - 1) * sst16, 0.0f);
+                tp2m::ConvTailSpec ct2{rsum16[0].data() + n8, n8, m8_so.data(), st_need,
+                                       second8_so.data(), st_need, cw.data(), cw.size(),
+                                       bstart ? nullptr : (fi_all.data() + n8), bstart ? 0u : n8,
+                                       second8_fo.data(), n8,
+                                       bstart ? nullptr : second8_o.data(), bstart ? 0u : n8,
+                                       second8_stk.data(), second8_stk.size(), sst16,
+                                       off, E, M_MAX_T, scale};
+                tp2m::eval_conv_tail_host(tp2m::ConvTailPlan::make(ct2));
+                pf16_ok = pf16_ok &&
+                          std::memcmp(pf16_fo[0].data() + n8, second8_fo.data(), n8 * sizeof(float)) == 0 &&
+                          (bstart || std::memcmp(pf16_o[0].data() + n8, second8_o.data(), n8 * sizeof(float)) == 0) &&
+                          std::memcmp(pf16_so[0].data(), second8_so.data(), st_need * sizeof(float)) == 0 &&
+                          std::memcmp(pf16_stk[0].data() + static_cast<size_t>(M_MAX_T) * sst16,
+                                      second8_stk.data(), second8_stk.size() * sizeof(float)) == 0;
+            }
+            check(pf16_ok, "Win #48 TP=4 ntok=16 (>SB_MAX) prefill rank0==1==2==3 & exact 8+8 decode state continuity (bstart=0/1) 0-ULP");
+        }
+
+        // 4-way sink_stride & r_head_off/r_head_stride disjoint union parity (nh=24 -> 4x6)
+        const int nh_full = 24, nh_loc = 6, nr = 16;
+        for (int ntok : {1, 4, 8}) {
+            for (int q0 : {0, 3}) {
+                if (q0 >= ntok) continue;
+                std::vector<float> full_sinks((size_t)ntok * nh_full), full_R((size_t)ntok * nh_full * nr);
+                for (size_t i = 0; i < full_sinks.size(); ++i) full_sinks[i] = static_cast<float>(i + 1);
+                for (size_t i = 0; i < full_R.size(); ++i) full_R[i] = static_cast<float>(i + 1000);
+                std::vector<float> recon_sinks((size_t)(ntok - q0) * nh_full, -1.0f);
+                std::vector<float> recon_R((size_t)(ntok - q0) * nh_full * nr, -1.0f);
+                for (int rank = 0; rank < 4; ++rank) {
+                    const int sink_off = rank * nh_loc;
+                    const int r_off = rank * nh_loc;
+                    const float *lsk = full_sinks.data() + (size_t)q0 * nh_full + sink_off;
+                    const float *R_q0 = full_R.data() + (size_t)q0 * nh_full * nr;
+                    for (int t = 0; t < ntok - q0; ++t) {
+                        for (int hh = 0; hh < nh_loc; ++hh) {
+                            recon_sinks[(size_t)t * nh_full + (size_t)(rank * nh_loc + hh)] =
+                                lsk[(size_t)t * nh_full + (size_t)hh];
+                            for (int l = 0; l < nr; ++l)
+                                recon_R[((size_t)t * nh_full + (size_t)(rank * nh_loc + hh)) * nr + l] =
+                                    R_q0[((size_t)t * nh_full + (size_t)(r_off + hh)) * nr + l];
+                        }
+                    }
+                }
+                check(std::memcmp(recon_sinks.data(), full_sinks.data() + (size_t)q0 * nh_full,
+                                  recon_sinks.size() * sizeof(float)) == 0 &&
+                      std::memcmp(recon_R.data(), full_R.data() + (size_t)q0 * nh_full * nr,
+                                  recon_R.size() * sizeof(float)) == 0,
+                      "Win #48 TP=4 sink_stride & r_head_off/stride 4-way disjoint union parity");
+            }
+        }
+    }
+
+    // 4. merge_argmax_n 4-way tie-breaking & boundary (vocab=200960, vpad=201024, chunk=50256, rank3 valid=50192)
+    //    + parse_tp4_cards / parse_tp_cards positive & negative tests
+    {
+        constexpr int32_t chunk_v = 50256; // 201024 / 4; rank 3 owns [150768, 200960) (50192 valid rows)
+        {
+            const float v[4] = {1.5f, 1.5f, 1.5f, 1.5f};
+            const int32_t i[4] = {7, 3, 2, 1};
+            check(tp2m::merge_argmax_n(v, i, 4, chunk_v) == 7,
+                  "Win #48 merge_argmax_n 4-way tie prefers rank 0 (lowest global ID)");
+        }
+        {
+            const float v[4] = {1.0f, 2.5f, 2.5f, 2.5f};
+            const int32_t i[4] = {99, 123, 0, 0};
+            check(tp2m::merge_argmax_n(v, i, 4, chunk_v) == chunk_v + 123,
+                  "Win #48 merge_argmax_n tie among ranks 1/2/3 prefers rank 1");
+        }
+        {
+            const float v[4] = {1.0f, 2.0f, 3.5f, 3.5f};
+            const int32_t i[4] = {1, 2, 40000, 10};
+            check(tp2m::merge_argmax_n(v, i, 4, chunk_v) == 2 * chunk_v + 40000,
+                  "Win #48 merge_argmax_n tie between ranks 2/3 prefers rank 2");
+        }
+        {
+            const float v[4] = {-1.0f, -0.5f, 0.25f, 4.0f};
+            const int32_t i[4] = {0, 0, 0, 50191}; // last valid token = 150768 + 50191 = 200959 = vocab - 1
+            check(tp2m::merge_argmax_n(v, i, 4, chunk_v) == 200959,
+                  "Win #48 merge_argmax_n rank 3 last valid vocab boundary (200959)");
+        }
+        {
+            // Verify Bridge::merge_greedy(nl=8) with world=4
+            tp2m::Bridge br;
+            br.init(64, chunk_v, 32, 4);
+            for (int t = 0; t < tp2m::M_MAX; ++t) {
+                for (int r = 0; r < 4; ++r) {
+                    br.h_amx_v[r][t] = (r == (t % 4)) ? 9.0f : 1.0f;
+                    br.h_amx_i[r][t] = 100 + t;
+                }
+            }
+            br.merge_greedy(tp2m::M_MAX);
+            bool mg_ok = true;
+            for (int t = 0; t < tp2m::M_MAX; ++t)
+                if (br.merged_ids[t] != (t % 4) * chunk_v + 100 + t) mg_ok = false;
+            check(mg_ok, "Win #48 Bridge::merge_greedy(world=4) across M=8 tokens");
+        }
+
+        // parse_tp4_cards / parse_tp_cards positive & negative tests
+        int cards[4] = {-1, -1, -1, -1};
+        check(!tp2m::parse_tp4_cards(nullptr, 6, cards), "parse_tp4_cards nullptr disables");
+        check(!tp2m::parse_tp4_cards("", 6, cards), "parse_tp4_cards empty disables");
+        check(!tp2m::parse_tp4_cards("0", 6, cards), "parse_tp4_cards '0' disables");
+        check(tp2m::parse_tp4_cards("0,1,2,3", 6, cards) &&
+              cards[0] == 0 && cards[1] == 1 && cards[2] == 2 && cards[3] == 3,
+              "parse_tp4_cards accepts '0,1,2,3'");
+        check(tp2m::parse_tp4_cards("5,3,1,0", 6, cards) &&
+              cards[0] == 5 && cards[1] == 3 && cards[2] == 1 && cards[3] == 0,
+              "parse_tp4_cards accepts '5,3,1,0'");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2,1", 6, cards); }, "distinct", "parse_tp4_cards rejects duplicate");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2", 6, cards); }, "expected 4", "parse_tp4_cards rejects 3 cards");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2,3,4", 6, cards); }, "too many", "parse_tp4_cards rejects 5 cards");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2,3,", 6, cards); }, "too many", "parse_tp4_cards rejects trailing comma");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,,2,3", 6, cards); }, "empty", "parse_tp4_cards rejects empty slot");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,a,2,3", 6, cards); }, "non-digit", "parse_tp4_cards rejects non-digit");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("-1,1,2,3", 6, cards); }, "non-digit", "parse_tp4_cards rejects negative");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2,6", 6, cards); }, "out of range", "parse_tp4_cards rejects card >= n_gpus");
+        must_throw_msg([&] { (void)tp2m::parse_tp4_cards("0,1,2,3", 3, cards); }, "out of range", "parse_tp4_cards rejects card >= 3 GPUs");
+        must_throw_msg([&] { (void)tp2m::parse_tp_cards("0,1,2", 3, 6, cards); }, "2 or 4", "parse_tp_cards rejects world=3");
+        must_throw_msg([&] { (void)tp2m::parse_tp_cards("0,1,2,3", 4, 6, nullptr); }, "null", "parse_tp_cards rejects null cards_out");
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
@@ -1544,6 +2158,7 @@ int main() {
     test_slice_tensor_bounds();
     test_win46_negative_plans_and_prefill_bridge();
     test_win47_full_attn_and_bstart();
+    test_win48_tp4();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else

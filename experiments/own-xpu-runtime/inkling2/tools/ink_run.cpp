@@ -450,43 +450,69 @@ int main(int argc, char **argv) {
         ink::validate_r13_env_flags(); // strict 0/1 optimization switches fail before GGUF, weights or Device/GPU work
 #ifndef INK_WIDE_MULTI
         bool tp2_on = false;
-        int tp2_c0 = -1, tp2_c1 = -1;
-        if (const char *tp2_env = std::getenv("INK_TP2"); tp2_env && tp2_env[0] != '\0' && std::strcmp(tp2_env, "0") != 0) {
-            for (const char *k : {"INK_DUMP", "INK_VISION", "INK_SEQS_TEST", "INK_LOAD_CACHE", "INK_SAVE_CACHE",
-                                  "INK_SERVE_CACHES", "INK_SPLIT_CARDS", "INK_SPLIT_CARD", "INK_P_MB",
-                                  "INK_SHARD", "INK_SHARD_SERVE", "INK_SHARD_MIN",
-                                  "INK_SHARD_SPLIT", "INK_SHARD_END"})
-                if (std::getenv(k) != nullptr)
-                    throw std::runtime_error(std::string("INK_TP2: incompatible with ") + k);
-            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC", "INK_XMX", "INK_XMX_Q", "INK_XMX_DENSE", "INK_XMX_Q6", "INK_VT", "INK_ROUTE_SG"})
-                if (const char *v = std::getenv(fk); v && std::strcmp(v, "1") != 0)
-                    throw std::runtime_error(std::string("INK_TP2: incompatible with ") + fk + "!=1");
-            if (const char *v = std::getenv("INK_SPLIT"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
-                throw std::runtime_error("INK_TP2: incompatible with INK_SPLIT");
-            if (const char *v = std::getenv("INK_SHARD_COPY"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
-                throw std::runtime_error("INK_TP2: incompatible with INK_SHARD_COPY");
-            if (const char *v = std::getenv("INK_SEQS")) {
-                errno = 0;
-                char *ep_seq = nullptr;
-                const long nseq = std::strtol(v, &ep_seq, 10);
-                if (errno != 0 || !ep_seq || ep_seq == v || *ep_seq != '\0' || nseq != 1)
-                    throw std::runtime_error("INK_TP2: incompatible with INK_SEQS (only unset or 1 is supported)");
+        int tp_world = 1;
+        int tp_cut = tp2m::CUT_DEFAULT;
+        int tp_cards[tp2m::TP_MAX] = {-1, -1, -1, -1};
+        {
+            const char *tp2_env = std::getenv("INK_TP2");
+            const char *tp4_env = std::getenv("INK_TP4");
+            const bool tp2_set = tp2_env && tp2_env[0] != '\0' && std::strcmp(tp2_env, "0") != 0;
+            const bool tp4_set = tp4_env && tp4_env[0] != '\0' && std::strcmp(tp4_env, "0") != 0;
+            if (tp2_set && tp4_set)
+                throw std::runtime_error("INK_TP2 and INK_TP4 are mutually exclusive");
+            if (tp2_set || tp4_set) {
+                const char *tag = tp4_set ? "INK_TP4" : "INK_TP2";
+                for (const char *k : {"INK_DUMP", "INK_VISION", "INK_SEQS_TEST",
+                                      "INK_LOAD_CACHE", "INK_SAVE_CACHE",
+                                      "INK_SERVE_CACHES", "INK_SPLIT_CARDS", "INK_SPLIT_CARD", "INK_P_MB",
+                                      "INK_SHARD", "INK_SHARD_SERVE", "INK_SHARD_MIN",
+                                      "INK_SHARD_SPLIT", "INK_SHARD_END"})
+                    if (std::getenv(k) != nullptr)
+                        throw std::runtime_error(std::string(tag) + ": incompatible with " + k);
+                if (std::getenv("INK_BENCH_STEP") && std::getenv("INK_BENCH_REAL") && std::atoi(std::getenv("INK_BENCH_REAL")))
+                    throw std::runtime_error(std::string(tag) + ": incompatible with INK_BENCH_REAL");
+                for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC", "INK_XMX", "INK_XMX_Q", "INK_XMX_DENSE", "INK_XMX_Q6", "INK_VT", "INK_ROUTE_SG"})
+                    if (const char *v = std::getenv(fk); v && std::strcmp(v, "1") != 0)
+                        throw std::runtime_error(std::string(tag) + ": incompatible with " + fk + "!=1");
+                if (const char *v = std::getenv("INK_SPLIT"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
+                    throw std::runtime_error(std::string(tag) + ": incompatible with INK_SPLIT");
+                if (const char *v = std::getenv("INK_SHARD_COPY"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
+                    throw std::runtime_error(std::string(tag) + ": incompatible with INK_SHARD_COPY");
+                if (const char *v = std::getenv("INK_SEQS")) {
+                    errno = 0;
+                    char *ep_seq = nullptr;
+                    const long nseq = std::strtol(v, &ep_seq, 10);
+                    if (errno != 0 || !ep_seq || ep_seq == v || *ep_seq != '\0' || nseq != 1)
+                        throw std::runtime_error(std::string(tag) + ": incompatible with INK_SEQS (only unset or 1 is supported)");
+                }
+                setenv("ZES_ENABLE_SYSMAN", "1", 0);
+                const int n_gpus = (int)ink::cards().size();
+                if (tp4_set) {
+                    tp2_on = tp2m::parse_tp4_cards(tp4_env, n_gpus, tp_cards);
+                    tp_world = 4;
+                    tp_cut = tp2m::NE_EXPERTS / 4;
+                } else {
+                    tp2_on = tp2m::parse_tp2_cards(tp2_env, n_gpus, tp_cards[0], tp_cards[1]);
+                    tp_world = 2;
+                    tp_cut = tp2m::CUT_DEFAULT;
+                }
             }
-            setenv("ZES_ENABLE_SYSMAN", "1", 0);
-            const int n_gpus = (int)ink::cards().size();
-            tp2_on = tp2m::parse_tp2_cards(tp2_env, n_gpus, tp2_c0, tp2_c1);
         }
 #endif
         GGUF g(argv[1]);
 #ifndef INK_WIDE_MULTI
-        Device d(tp2_on ? tp2_c0 : std::atoi(argv[2]));
-        std::unique_ptr<Device> d_tp2;
-        std::shared_ptr<tp2m::AsyncErrState> tp2_async0, tp2_async1;
+        Device d(tp2_on ? tp_cards[0] : std::atoi(argv[2]));
+        std::vector<std::unique_ptr<Device>> d_tp_peers;
+        std::vector<std::shared_ptr<tp2m::AsyncErrState>> tp_async;
         if (tp2_on) {
-            d_tp2 = std::make_unique<Device>(tp2_c1);
-            // Install latching async_handler queues BEFORE any weight upload, repacking, or Engine construction!
-            tp2_async0 = tp2m::attach_latching_queue(d);
-            tp2_async1 = tp2m::attach_latching_queue(*d_tp2);
+            tp_async.resize((size_t)tp_world);
+            tp_async[0] = tp2m::attach_latching_queue(d);
+            d_tp_peers.reserve((size_t)(tp_world - 1));
+            for (int r = 1; r < tp_world; ++r) {
+                d_tp_peers.push_back(std::make_unique<Device>(tp_cards[r]));
+                // Install latching async_handler queues BEFORE any weight upload, repacking, or Engine construction!
+                tp_async[r] = tp2m::attach_latching_queue(*d_tp_peers.back());
+            }
         }
 #else
         Device d(std::atoi(argv[2]));
@@ -637,47 +663,60 @@ int main(int argc, char **argv) {
         // the kernel's expressions; INK_EMBD_HOST=0: on the card)
         const bool embd_host = planar && (!std::getenv("INK_EMBD_HOST") || std::atoi(std::getenv("INK_EMBD_HOST")));
 #ifndef INK_WIDE_MULTI
-        SliceFn tp2_slice0, tp2_slice1;
+        std::array<SliceFn, tp2m::TP_MAX> tp_slices;
         if (tp2_on) {
+            const char *tag = (tp_world == 4) ? "INK_TP4" : "INK_TP2";
             if (!planar || !dec_on() || !q6skip || !embd_host)
-                throw std::runtime_error("INK_TP2: requires default weight layouts (INK_PLANAR=1, INK_DEC=1, INK_Q6K_SKIP=1, INK_EMBD_HOST=1)");
+                throw std::runtime_error(std::string(tag) + ": requires default weight layouts (INK_PLANAR=1, INK_DEC=1, INK_Q6K_SKIP=1, INK_EMBD_HOST=1)");
             HParams tp2_hp;
             tp2_hp.load(g);
-            size_t res0_b = 0, res1_b = 0;
-            const size_t req0_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, std::getenv("INK_DRAFT") != nullptr, res0_b, false);
-            const size_t req1_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, false, res1_b, true);
-            size_t f0 = 0, f1 = 0;
-            if (!d.free_mem_opt(f0) || !d_tp2->free_mem_opt(f1))
-                throw std::runtime_error("INK_TP2: live free VRAM telemetry unavailable (export ZES_ENABLE_SYSMAN=1 before launch)");
-            std::fprintf(stderr, "[tp2] cards %d,%d: req %.2f / %.2f GiB (ctx=%d ub=%d), limit %.2f / %.2f GiB, driver free %.2f / %.2f GiB\n",
-                         d.index, d_tp2->index, req0_b / 1073741824.0, req1_b / 1073741824.0, ctx, ub,
-                         d.limit() / 1073741824.0, d_tp2->limit() / 1073741824.0,
-                         f0 / 1073741824.0, f1 / 1073741824.0);
-            if (d.limit() < req0_b - res0_b || d_tp2->limit() < req1_b - res1_b)
-                throw std::runtime_error("INK_TP2: card VRAM limit below required budget for ctx=" + std::to_string(ctx));
-            if (f0 < req0_b || f1 < req1_b)
-                throw std::runtime_error("INK_TP2: insufficient live free VRAM on card " +
-                                         std::to_string((f0 < req0_b) ? d.index : d_tp2->index));
-            const tp2m::FullAttnSliceCfg tp2_attn_cfg = Engine::tp2_full_attn_cfg(tp2_hp);
+            const char *draft_env = std::getenv("INK_DRAFT");
+            const bool has_draft = draft_env != nullptr;
+            const bool draft_is_dspark = has_draft && !is_dflash2_file(draft_env);
+            size_t req_b[tp2m::TP_MAX]{}, res_b[tp2m::TP_MAX]{};
+            for (int r = 0; r < tp_world; ++r) {
+                Device &dev_r = (r == 0) ? d : *d_tp_peers[r - 1];
+                req_b[r] = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, r == 0 && has_draft,
+                                                           res_b[r], r > 0, tp_world, dev_r.limit(), draft_is_dspark);
+            }
+            size_t free_b[tp2m::TP_MAX]{};
+            if (!d.free_mem_opt(free_b[0]))
+                throw std::runtime_error(std::string(tag) + ": live free VRAM telemetry unavailable (export ZES_ENABLE_SYSMAN=1 before launch)");
+            for (int r = 1; r < tp_world; ++r)
+                if (!d_tp_peers[r - 1]->free_mem_opt(free_b[r]))
+                    throw std::runtime_error(std::string(tag) + ": live free VRAM telemetry unavailable (export ZES_ENABLE_SYSMAN=1 before launch)");
+            std::fprintf(stderr, "[tp%d] cards ", tp_world);
+            for (int r = 0; r < tp_world; ++r) std::fprintf(stderr, "%s%d", r ? "," : "", tp_cards[r]);
+            std::fprintf(stderr, ": req %.2f / %.2f GiB (ctx=%d ub=%d), driver free", req_b[0] / 1073741824.0, req_b[1] / 1073741824.0, ctx, ub);
+            for (int r = 0; r < tp_world; ++r) std::fprintf(stderr, " %.2f", free_b[r] / 1073741824.0);
+            std::fprintf(stderr, " GiB\n");
+            for (int r = 0; r < tp_world; ++r) {
+                Device &dev_r = (r == 0) ? d : *d_tp_peers[r - 1];
+                if (dev_r.limit() < req_b[r] - res_b[r])
+                    throw std::runtime_error(std::string(tag) + ": card VRAM limit below required budget for ctx=" + std::to_string(ctx));
+                if (free_b[r] < req_b[r])
+                    throw std::runtime_error(std::string(tag) + ": insufficient live free VRAM on card " + std::to_string(dev_r.index));
+            }
+            const tp2m::FullAttnSliceCfg tp2_attn_cfg = Engine::tp2_full_attn_cfg(tp2_hp, tp_world);
             Engine::tp2_validate_gguf_full_attn(g, tp2_hp, tp2_attn_cfg);
-            tp2_slice0 = tp2m::make_tp2_slice_fn(0, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded, tp2_attn_cfg);
-            tp2_slice1 = tp2m::make_tp2_slice_fn(1, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded, tp2_attn_cfg);
+            for (int r = 0; r < tp_world; ++r)
+                tp_slices[r] = tp2m::make_tp2_slice_fn(r, tp_cut, tp2_hp.vocab_padded, tp2_attn_cfg, tp_world);
         }
 #endif
         const auto host_t = [embd_host](const Tensor &t) { return embd_host && t.name == "token_embd.weight"; };
         const size_t mw = d.mark(); // (a retry with a smaller step loads the weights again from here)
         std::map<std::string, WView> views;
 #ifndef INK_WIDE_MULTI
-        Weights w_tp2;
-        std::map<std::string, WView> views_tp2;
+        std::vector<Weights> w_tp_peers;
+        std::vector<std::map<std::string, WView>> views_tp_peers;
 #endif
         const auto load = [&]() {
 #ifndef INK_WIDE_MULTI
             if (planar && dec_on())
-                w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); }, tp2_slice0);
-            else if (embd_host) w.upload(d, g, true, host_t, tp2_slice0);
-            else w.upload(d, g, true, {}, tp2_slice0);
-            if (planar) views = planarize(d, g, w, true, host_t, tp2_slice0);
+                w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); }, tp_slices[0]);
+            else if (embd_host) w.upload(d, g, true, host_t, tp_slices[0]);
+            else w.upload(d, g, true, {}, tp_slices[0]);
+            if (planar) views = planarize(d, g, w, true, host_t, tp_slices[0]);
 #else
             if (planar && dec_on())
                 w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); });
@@ -694,8 +733,8 @@ int main(int argc, char **argv) {
         const bool drafting = std::getenv("INK_DRAFT") != nullptr;
         std::unique_ptr<Engine> ep;
 #ifndef INK_WIDE_MULTI
-        // Declared AFTER d, d_tp2, w, w_tp2, views, views_tp2, ep so ~Bridge joins Card1Worker FIRST on exit/unwind!
-        std::unique_ptr<Engine> ep_tp2;
+        // Declared AFTER d, d_tp_peers, w, w_tp_peers, views, views_tp_peers, ep so ~Bridge joins WorkerPool FIRST on exit/unwind!
+        std::vector<std::unique_ptr<Engine>> ep_tp_peers;
         std::unique_ptr<tp2m::Bridge> tp2_br;
 #endif
         // INK_SPLIT=<S1>[,<S2>,...]: the model over a chain of engines (Engine::prev): applications 0 .. S1 - 1, S1 ..
@@ -790,7 +829,7 @@ int main(int argc, char **argv) {
             try {
 #ifndef INK_WIDE_MULTI
                 ep = std::make_unique<Engine>(d, g, w, ctx, ub, dumping, planar ? &views : nullptr, 0, -1,
-                                              tp2_on ? 0 : -1, tp2m::CUT_DEFAULT);
+                                              tp2_on ? 0 : -1, tp_cut, tp2_on ? tp_world : 2);
 #else
                 ep = std::make_unique<Engine>(d, g, w, ctx, ub, dumping, planar ? &views : nullptr);
 #endif
@@ -823,23 +862,36 @@ int main(int argc, char **argv) {
                      ctx, ub, d.allocated / 1073741824.0, d.total_mem() / 1073741824.0, e.prow, d.free_mem() / 1073741824.0);
 #ifndef INK_WIDE_MULTI
         if (tp2_on) {
-            const double t_tp2 = now_s();
-            w_tp2.upload(*d_tp2, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); }, tp2_slice1);
-            views_tp2 = planarize(*d_tp2, g, w_tp2, true, host_t, tp2_slice1);
-            ep_tp2 = std::make_unique<Engine>(*d_tp2, g, w_tp2, ctx, e.T, false, &views_tp2, 0, -1, 1, tp2m::CUT_DEFAULT);
-            if (!std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"))) {
-                auto kb1 = sycl::get_kernel_bundle<sycl::bundle_state::executable>(d_tp2->ctx, {d_tp2->dev});
-                (void)kb1;
-            }
+            const double t_tp = now_s();
+            w_tp_peers.resize((size_t)(tp_world - 1));
+            views_tp_peers.resize((size_t)(tp_world - 1));
+            ep_tp_peers.resize((size_t)(tp_world - 1));
             tp2_br = std::make_unique<tp2m::Bridge>();
-            tp2_br->init(e.m.hp.n_embd, e.m.hp.vocab_padded / 2);
-            ep_tp2->tp2_attach(1, tp2_br.get(), nullptr, std::move(tp2_async1));
-            e.tp2_attach(0, tp2_br.get(), ep_tp2.get(), std::move(tp2_async0));
-            std::fprintf(stderr, "[tp2] attached cards %d (rank 0, %.2f GiB) + %d (rank 1, %.2f GiB) in %.3f s; "
-                                 "experts [0,%d)+[%d,%d), vocab split %d+%d\n",
-                         d.index, d.allocated / 1073741824.0, d_tp2->index, d_tp2->allocated / 1073741824.0,
-                         now_s() - t_tp2, tp2_br->cut, tp2_br->cut, e.m.hp.n_expert,
-                         e.tp2_out_valid, ep_tp2->tp2_out_valid);
+            tp2_br->init(e.m.hp.n_embd, e.m.hp.vocab_padded / tp_world, tp_cut, tp_world);
+            Engine *peer_ptrs[tp2m::TP_MAX]{};
+            for (int r = 1; r < tp_world; ++r) {
+                Device &dr_p = *d_tp_peers[r - 1];
+                w_tp_peers[r - 1].upload(dr_p, g, true,
+                    [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); },
+                    tp_slices[r]);
+                views_tp_peers[r - 1] = planarize(dr_p, g, w_tp_peers[r - 1], true, host_t, tp_slices[r]);
+                ep_tp_peers[r - 1] = std::make_unique<Engine>(dr_p, g, w_tp_peers[r - 1], ctx, e.T, false,
+                                                              &views_tp_peers[r - 1], 0, -1, r, tp_cut, tp_world);
+                if (!std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"))) {
+                    auto kbp = sycl::get_kernel_bundle<sycl::bundle_state::executable>(dr_p.ctx, {dr_p.dev});
+                    (void)kbp;
+                }
+                ep_tp_peers[r - 1]->tp2_attach(r, tp2_br.get(), nullptr, 0, std::move(tp_async[r]));
+                peer_ptrs[r - 1] = ep_tp_peers[r - 1].get();
+            }
+            e.tp2_attach(0, tp2_br.get(), peer_ptrs, tp_world - 1, std::move(tp_async[0]));
+            std::fprintf(stderr, "[tp%d] attached in %.3f s: card %d (rank 0, %.2f GiB, vocab=%d)",
+                         tp_world, now_s() - t_tp, d.index, d.allocated / 1073741824.0, e.tp2_out_valid);
+            for (int r = 1; r < tp_world; ++r)
+                std::fprintf(stderr, " + card %d (rank %d, %.2f GiB, vocab=%d)",
+                             d_tp_peers[r - 1]->index, r, d_tp_peers[r - 1]->allocated / 1073741824.0,
+                             ep_tp_peers[r - 1]->tp2_out_valid);
+            std::fprintf(stderr, "; %d experts/card\n", e.tp2_ne_local);
         }
 #endif
 #ifdef INK_WIDE_MULTI
@@ -1001,7 +1053,7 @@ int main(int argc, char **argv) {
                 if (bench_real) {
                     e.n_past = base;
 #ifndef INK_WIDE_MULTI
-                    if (tp2_on) ep_tp2->n_past = base;
+                    if (tp2_on) for (auto &pe : ep_tp_peers) pe->n_past = base;
 #endif
                 }
                 e.prof.collect(); e.prof.rows.clear(); e.prof.busy_ms = e.prof.span_ms = 0; e.prof.steps = 0;
@@ -1020,7 +1072,7 @@ int main(int argc, char **argv) {
                     if (bench_real) {
                         e.n_past = base;
 #ifndef INK_WIDE_MULTI
-                        if (tp2_on) ep_tp2->n_past = base;
+                        if (tp2_on) for (auto &pe : ep_tp_peers) pe->n_past = base;
 #endif
                     }
                 }
@@ -1265,7 +1317,14 @@ int main(int argc, char **argv) {
             }
             sout("@@READY " + std::to_string(e.cap));
 #ifndef INK_WIDE_MULTI
-            if (tp2_on) sout("@@TP2 " + std::to_string(tp2_c0) + " " + std::to_string(tp2_c1));
+            if (tp2_on) {
+                if (tp_world == 4) {
+                    sout("@@TP4 " + std::to_string(tp_cards[0]) + " " + std::to_string(tp_cards[1]) + " " +
+                         std::to_string(tp_cards[2]) + " " + std::to_string(tp_cards[3]));
+                } else {
+                    sout("@@TP2 " + std::to_string(tp_cards[0]) + " " + std::to_string(tp_cards[1]));
+                }
+            }
 #endif
 #ifdef INK_WIDE_MULTI
             if (e.split_pipe_requested()) {
@@ -1781,7 +1840,10 @@ int main(int argc, char **argv) {
                 if (cmd == "S" || cmd.empty()) continue;
                 if (cmd == "W") {
 #ifndef INK_WIDE_MULTI
-                    if (tp2_on) { sout("@@E " + id + " save unsupported-with-INK_TP2"); continue; }
+                    if (tp2_on) {
+                        sout("@@E " + id + (tp_world == 4 ? " save unsupported-with-INK_TP4" : " save unsupported-with-INK_TP2"));
+                        continue;
+                    }
 #endif
                     std::string path;
                     is >> path;
@@ -2086,7 +2148,10 @@ int main(int argc, char **argv) {
             double cost0[8] = {11.4, 14.9, 17.4, 20.4, 23.9, 27.5, 30.5, 33.1}, cost[8]; // (5-8: card 3 2026-11-24 + 4 tokens)
             if (df2_cal) {
 #ifndef INK_WIDE_MULTI
-                if (tp2_on) {
+                if (tp2_on && tp_world == 4) {
+                    static constexpr double tp4_cost0[8] = {9.40, 11.70, 12.80, 13.90, 14.70, 15.60, 16.40, 17.00};
+                    for (int k = 0; k < 8; ++k) cost0[k] = tp4_cost0[k];
+                } else if (tp2_on) {
                     static constexpr double tp2_cost0[8] = {9.91, 12.92, 14.22, 15.60, 16.56, 17.74, 18.91, 19.59};
                     for (int k = 0; k < 8; ++k) cost0[k] = tp2_cost0[k];
                 } else
