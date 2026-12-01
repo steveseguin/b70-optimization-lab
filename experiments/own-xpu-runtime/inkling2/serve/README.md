@@ -60,6 +60,13 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   count before the 17-to-16 decision. New prompt/vision work, EOF or shutdown closes dispatch and drains accepted work
   before engine destruction. Explicit `Q` keeps the process attached to its reader until active requests receive the
   reader's terminal exit notification.
+- Symmetric tensor parallelism (`INK_TP2`, Win #45) is an opt-in mode of the non-wide `ink_run` binary, not
+  an HTTP serving topology managed by this wrapper. Do not set `INK_TP2` in the server's environment or
+  `engine_env`. A flat `"cards": [0, 1]` starts two workers, both inheriting the same pair; a nested
+  `"cards": [[0, 1]]` selects layer split, which `INK_TP2` rejects. The standard launcher does not reserve
+  the second TP rank from `INK_TP2`, and `/health` lists logical worker cards, not both TP ranks.
+  Validate the two-card CLI separately with exclusive access to both devices. Do not use its token rates
+  as HTTP or data-parallel measurements.
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds
