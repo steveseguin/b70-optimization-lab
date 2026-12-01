@@ -362,9 +362,12 @@ def text_observations(measurements):
     """Keep single-length observations visible without inventing a curve or headline."""
     rows = []
     for row in measurements["rows"]:
-        cells = [f'{row["decode_tok_s"]:.3f}', f'{row["prefill_tok_s"]:.3f}',
-                 f'{row["prefill_input_tokens"]:,}', f'{row["ttft_ms"] / 1000:.3f}',
-                 str(row["response_cap"]), str(row["samples"]), row["status"]]
+        reading = ([f'{row["prefill_tok_s"]:.3f}', f'{row["prefill_input_tokens"]:,}',
+                    f'{row["ttft_ms"] / 1000:.3f}']
+                   if "prefill_tok_s" in row else ["Not measured"] * 3)
+        reading_samples = str(row["samples"]) if "prefill_tok_s" in row else "Not measured"
+        cells = [f'{row["decode_tok_s"]:.3f}', *reading, str(row["response_cap"]),
+                 reading_samples, row["status"]]
         rows.append(f'<tr><th scope="row"><a class="inline" href="{GITHUB}{esc(row["evidence"])}">{esc(row["label"])}</a></th>'
                     + ''.join(f'<td>{esc(value)}</td>' for value in cells) + '</tr>')
     return ('<h2 id="text-observations">Measured text timings <span class="badge todo">Scoped observations</span></h2>'
@@ -486,7 +489,8 @@ def page(pkg, all_pkgs, family=None):
             capacity_note = f" · {capacity:,}-token capacity" if isinstance(capacity, int) else ""
             prefill_highlight += (f'<div class="measured"><span class="big">{esc(fmt(point["value"]))}</span><span class="unit">input tokens/s</span></div>'
                                  f'<p class="scope">512 input tokens · one user · {esc(cards)} GPU(s){esc(draft_note)}{esc(capacity_note)}. Separate prompt-reading test; no saved prompt cache.</p>')
-    prefill_fallback = ('<p>Single-length reading measurements appear in the <a class="inline" href="#text-observations">timing table above</a>. A prompt-length sweep remains pending.</p>' if pkg.get('text_measurements') else '<p>Not measured yet for this setup.</p>')
+    has_reading_probe = any("prefill_tok_s" in row for row in (pkg.get("text_measurements") or {}).get("rows", []))
+    prefill_fallback = ('<p>Single-length reading measurements appear in the <a class="inline" href="#text-observations">timing table above</a>. A prompt-length sweep remains pending.</p>' if has_reading_probe else '<p>Not measured yet for this setup.</p>')
     prefill_section = '<h2 id="prefill">Reading speed (prefill)</h2>' + prefill_highlight + (render_profiles(prefill_profiles) or prefill_fallback)
     metric_explanation = '<p class="scope">Tokens are pieces of words. Higher tokens per second means faster reading or writing; a shorter wait is better. Each test uses its own settings. Drafts are checked by the main model. Open a test to see its graph and exact values.</p>'
     if is_video:

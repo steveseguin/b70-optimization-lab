@@ -27,6 +27,17 @@ class HumanPages(unittest.TestCase):
         self.assertNotIn('<script>', output)
         self.assertIn('&lt;script&gt;', output)
 
+    def test_inkling_keeps_writing_only_results_without_inventing_reading_metrics(self):
+        package = json.loads((ROOT / 'packages/inkling-2-mini-iq4xs-ownrt-b70/package.json').read_text())
+        output = MODULE.page(package, [package])
+        self.assertIn('<td>1584.000</td><td>1,933</td><td>1.220</td>', output)
+        self.assertIn(
+            '<td>160.100</td><td>Not measured</td><td>Not measured</td><td>Not measured</td>'
+            '<td>512</td><td>Not measured</td>', output)
+        measures = package['text_measurements']
+        measures['rows'] = [row for row in measures['rows'] if 'prefill_tok_s' not in row]
+        self.assertNotIn('Single-length reading measurements appear', MODULE.page(package, [package]))
+
     def test_featured_picks_keep_topology_and_quality_boundaries(self):
         from featured_picks import groups, render
         catalog = json.loads((ROOT / 'packages/catalog.json').read_text())

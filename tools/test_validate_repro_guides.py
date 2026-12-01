@@ -52,6 +52,23 @@ class ReproGuideValidationTest(unittest.TestCase):
             row['evidence'] = 'missing.json'
             self.assertTrue(any('does not resolve' in e for e in MODULE._validate_text_measurements(repo, 'example', obs)))
 
+    def test_text_observations_accept_writing_only_or_complete_reading_probe(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            (repo / 'timing.json').write_text('{}')
+            row = dict(label='Writing only', status='Capped workload', evidence='timing.json',
+                       decode_tok_s=160.10, response_cap=512, samples=1)
+            obs = dict(scope='First 100 generated tokens', evidence='timing.json', rows=[row])
+            self.assertEqual(MODULE._validate_text_measurements(repo, 'example', obs), [])
+            probe = dict(prefill_tok_s=1584.0, prefill_input_tokens=1933, ttft_ms=1220.4)
+            for field in probe:
+                with self.subTest(missing=field):
+                    obs['rows'] = [{**row, **{k: v for k, v in probe.items() if k != field}}]
+                    self.assertTrue(any(f'.{field} must be' in error for error in
+                                        MODULE._validate_text_measurements(repo, 'example', obs)))
+            obs['rows'] = [{**row, **probe}]
+            self.assertEqual(MODULE._validate_text_measurements(repo, 'example', obs), [])
+
     def test_video_observations_require_real_evidence_and_valid_timing(self):
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)

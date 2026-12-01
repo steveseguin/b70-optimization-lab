@@ -577,11 +577,16 @@ def _validate_text_measurements(repo: Path, label: str, measurements: object) ->
             if name in labels:
                 errors.append(f"{item}: duplicate label {name!r}")
             labels.add(name)
-        for field in ("decode_tok_s", "prefill_tok_s", "ttft_ms"):
+        # Reading speed, prompt length and first-token wait come from one probe.
+        reading_fields = ("prefill_tok_s", "ttft_ms", "prefill_input_tokens")
+        has_reading_probe = any(field in row for field in reading_fields)
+        float_fields = ("decode_tok_s", *reading_fields[:2]) if has_reading_probe else ("decode_tok_s",)
+        for field in float_fields:
             value = row.get(field)
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 errors.append(f"{item}.{field} must be a positive finite number")
-        for field in ("prefill_input_tokens", "response_cap", "samples"):
+        integer_fields = ("response_cap", "samples", "prefill_input_tokens") if has_reading_probe else ("response_cap", "samples")
+        for field in integer_fields:
             if type(row.get(field)) is not int or row[field] <= 0:
                 errors.append(f"{item}.{field} must be a positive integer")
         errors.extend(_validate_internal_dependency(repo, item, row.get("evidence")))
