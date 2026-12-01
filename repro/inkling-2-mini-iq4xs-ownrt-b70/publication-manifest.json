@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "d45cfe8a7f74ef3d307faa2ad06418587ebd6f63",
+    "source_commit": "10490d6e6bdd0b3aa8bf772b615729aafd0b8175",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -22,7 +22,7 @@
       },
       {
         "path": "experiments/own-xpu-runtime/inkling2/serve/server.py",
-        "sha256": "490af7b8affa4da10dba41bb3a6719eeab0d613d54e5f374f5e3aaa6b7d99582"
+        "sha256": "40b878b02e5cd8705213b7b1c8478958b2103c00b0cbea961058747bbb4d143e"
       }
     ],
     "immutable_inputs": [
@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "e3e7b453221109d393cc2a50451758bed9290d232659f5ded44ad01c9214af17"
+      "sha256": "753767655ff3b7ed6303f2b9667f8fb09dfffa646b809779b0f01455b8303550"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -71,6 +71,10 @@
       "sha256": "0863b52f3c7722d93fa3e7f4a18b0fb10b381be95b00509ac52a2c479890a676"
     },
     {
+      "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp2-c01.json",
+      "sha256": "4f2a6ba3732ba8f314547ec791293e7adc4e9aba1bbdc1a6df345550dcdd8a96"
+    },
+    {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
       "sha256": "4d28f402759ee20fec89f196a53ea79ce2fbc0e5d3172e8981b3d125fde246d1"
     },
@@ -87,6 +91,10 @@
       "sha256": "5d21786592b3d5be442f8338f21e2542b6ef96e1023c9a431032d717902b8611"
     },
     {
+      "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp2-c01.json",
+      "sha256": "8512fa112712b73b24f426abfe26f5c51a17ee9ce76674f4c01441c57dac9143"
+    },
+    {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/vram-plain-c0.txt",
       "sha256": "0cfd531373d5af54157fa906bfe02bad83455a891e165748ea80240a117c8b2b"
     },
@@ -96,11 +104,11 @@
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
-      "sha256": "06aa7d1a01f6142af467d4c66d2e9f51d8531984b966bf46a37439da6401e187"
+      "sha256": "bfc57dcaa2bd510fcc37e22f2fd6e522473bc94ada2868139adf2618b7688b3f"
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
-      "sha256": "6813998498dcdc83a8d688b2595b5deb41f477c526c9cc88cef3adc57629bd17"
+      "sha256": "8e67a1343caf897b83680e2625f52abc3cbf6df1f65fe47af09a6ccb0ed0c649"
     }
   ],
   "missing": [
@@ -108,5 +116,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Six fresh OpenAI-compatible servers (2 Win #35 plain on cards 0 & 2, 2 Win #35 DSpark INK_SPEC=7 on cards 1 & 3, and 2 Win #44 DFlash2 INK_SPEC=7 on cards 1 & 3 reaching 174.82 / 178.11 tok/s) ran the full 12-prompt realistic suite with 512-token cap, cached_tokens=0 on every row, --return-token-ids, and --require-natural-eos. All 6 servers passed realistic_final_gate with 12/12 bit-identical outputs (6,144 tokens each) and 0 GPU faults; 16/16 LocalMaxxing runs passed verifiedRun=true (Win #44 1024t 197.7 / 191.7 / 189.0 & 256t 230.9 / 229.5 / 219.2; Win #39 191.2 / 190.2 / 187.7; Win #36 181.8 / 180.5 / 171.6; Win #35 174.1 / 170.0 / 100.5 / 159.7)."
+  "measurement_scope": "Seven fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Win #44 DFlash2 174.82–178.11, 12/12 6,144 tokens 100% bit-identical) plus Win #47 2×B70 TP=2 DFlash2 (209.92 tok/s CB100, 170.6 ms TTFT, 0-ULP Plain==DF2==DSpark, 4/12 SHA-256 identical vs 1×B70 Plain); 22/22 LocalMaxxing runs passed verifiedRun=true led by Win #47 2×B70 TP=2 all-time 1024t record 235.4 reasoning-v1 & 222.2 code-v1."
 }
