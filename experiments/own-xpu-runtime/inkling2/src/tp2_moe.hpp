@@ -1865,6 +1865,13 @@ inline void eval_combine_host(const CombinePlan &p) {
                 const int slot = t * NU_SLOTS + k;
                 const int loc = s.sloc[slot];
                 if (loc < 0) continue;
+                if (s.segmented) {
+                    const int tl = loc >> 4;
+                    const int r = loc & 15;
+                    if (tl < 0 || tl >= s.tiles || r >= s.mmax) continue;
+                }
+                const int e = s.ids[slot];
+                if (e < 0 || e >= NE_EXPERTS) continue;
                 float v = 0.0f;
                 if (s.segmented) {
                     const int tl = loc >> 4;
@@ -1877,7 +1884,7 @@ inline void eval_combine_host(const CombinePlan &p) {
                 } else {
                     v = s.y_src[static_cast<size_t>(slot) * static_cast<size_t>(s.E) + static_cast<size_t>(c)];
                 }
-                if (s.escale && MUT != 2) v = mul_f32(v, s.escale[s.ids[slot]]);
+                if (s.escale && MUT != 2) v = mul_f32(v, s.escale[e]);
                 v = mul_f32(v, s.wts[slot]);
                 acc = has ? add_f32(acc, v) : v;
                 has = true;
@@ -2472,8 +2479,10 @@ struct TP2LocalCombineFlatK {
             for (int k = 0; k < NU_SLOTS; ++k) {
                 const int s = t * NU_SLOTS + k;
                 if (sl[s] < 0) continue;
+                const int e = id[s];
+                if (e < 0 || e >= NE_EXPERTS) continue;
                 sm_slot[na] = s;
-                sm_es[na] = es ? es[id[s]] : 1.0f;
+                sm_es[na] = es ? es[e] : 1.0f;
                 sm_wt[na] = wt[s];
                 ++na;
             }
@@ -2508,6 +2517,7 @@ struct TP2LocalCombineSegK {
     float *y_out;
     int ntok;
     int E;
+    int tiles;
     int nseg;
     int mmax;
     sycl::local_accessor<int32_t, 1> sm_loc;
@@ -2536,8 +2546,13 @@ struct TP2LocalCombineSegK {
                 const int s = t * NU_SLOTS + k;
                 const int loc = sl[s];
                 if (loc < 0) continue;
+                const int tl = loc >> 4;
+                const int r = loc & 15;
+                if (tl < 0 || tl >= tiles || r >= mmax) continue;
+                const int e = id[s];
+                if (e < 0 || e >= NE_EXPERTS) continue;
                 sm_loc[na] = loc;
-                sm_es[na] = es ? es[id[s]] : 1.0f;
+                sm_es[na] = es ? es[e] : 1.0f;
                 sm_wt[na] = wt[s];
                 ++na;
             }
@@ -3014,6 +3029,20 @@ inline sycl::event launch_filter_group(sycl::queue &q, const FilterPlan &p, cons
     });
 }
 
+template <int NS_V>
+inline sycl::event launch_local_combine_seg_k(sycl::queue &q, const CombineSpec &s, const sycl::nd_range<2> &nr,
+                                              const sycl::event *dep) {
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        sycl::local_accessor<int32_t, 1> sm_loc(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_es(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_wt(NU_SLOTS, h);
+        sycl::local_accessor<int32_t, 1> sm_n(1, h);
+        h.parallel_for(nr, TP2LocalCombineSegK<NS_V>{s.y_src, s.sloc, s.ids, s.wts, s.escale, s.y_out,
+                                                     s.ntok, s.E, s.tiles, s.nseg, s.mmax, sm_loc, sm_es, sm_wt, sm_n});
+    });
+}
+
 inline sycl::event launch_local_combine(sycl::queue &q, const CombinePlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_local_combine: invalid plan");
     const auto &s = p.spec();
@@ -3022,15 +3051,13 @@ inline sycl::event launch_local_combine(sycl::queue &q, const CombinePlan &p, co
     const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * wg_c),
                                sycl::range<2>(1u, wg_c));
     if (s.segmented) {
-        return q.submit([&](sycl::handler &h) {
-            if (dep) h.depends_on(*dep);
-            sycl::local_accessor<int32_t, 1> sm_loc(NU_SLOTS, h);
-            sycl::local_accessor<float, 1> sm_es(NU_SLOTS, h);
-            sycl::local_accessor<float, 1> sm_wt(NU_SLOTS, h);
-            sycl::local_accessor<int32_t, 1> sm_n(1, h);
-            h.parallel_for(nr, TP2LocalCombineSegK<5>{s.y_src, s.sloc, s.ids, s.wts, s.escale, s.y_out,
-                                                      s.ntok, s.E, s.nseg, s.mmax, sm_loc, sm_es, sm_wt, sm_n});
-        });
+        switch (s.nseg) {
+        case 1: return launch_local_combine_seg_k<1>(q, s, nr, dep);
+        case 2: return launch_local_combine_seg_k<2>(q, s, nr, dep);
+        case 3: return launch_local_combine_seg_k<3>(q, s, nr, dep);
+        case 5:
+        default: return launch_local_combine_seg_k<5>(q, s, nr, dep);
+        }
     }
     return q.submit([&](sycl::handler &h) {
         if (dep) h.depends_on(*dep);

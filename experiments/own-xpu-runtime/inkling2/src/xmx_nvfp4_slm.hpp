@@ -69,7 +69,7 @@ namespace ink::nvsp {
 // ---- Compile-time geometry & SLM layout constants ---------------------------------------------------------------
 
 inline constexpr int SLM_GU_NSEG = 9;                            // Inkling-2-Mini NVFP4 gate|up: (2304 / 16) / 16 = 9
-inline constexpr int SLM_DN_NSEG = 5;                            // Inkling-2-Mini NVFP4 down: ceil((1152 / 16) / 16) = 5
+inline constexpr int SLM_DN_NSEG = 5;                            // Inkling-2-Mini NVFP4 down default: ceil((1152 / 16) / 16) = 5
 inline constexpr int SLM_MMAX = S3_MMAX;                         // 8 rows max per SLM sub-pass
 inline constexpr int SLM_TILE_MAX = 16;                          // MOE_TS = 16 max rows per tile (2 sub-passes of <= 8 rows)
 inline constexpr int SLM_GU_STRIDE_ROW = 16;                     // 1 branch x 16 lanes (Win #51A branch-split SLM, 0 bank conflicts)
@@ -81,7 +81,24 @@ inline constexpr size_t SLM_DN_FLOATS = (size_t)SLM_DN_NSEG * (size_t)SLM_STRIDE
 inline constexpr size_t SLM_GU_BYTES = SLM_GU_FLOATS * sizeof(float);
 inline constexpr size_t SLM_DN_BYTES = SLM_DN_FLOATS * sizeof(float);
 
+// Win #54 (n_ff-split MoE TP): supported DN segment counts {1, 2, 3, 5} for nff_loc in {256, 320, 576, 1152}.
+constexpr bool slm_dn_nseg_ok(int nseg) noexcept {
+    return nseg == 1 || nseg == 2 || nseg == 3 || nseg == 5;
+}
+constexpr int slm_dn_nseg_of(int cols) noexcept {
+    return ((cols / 16) + SEG - 1) / SEG;
+}
+constexpr size_t slm_dn_floats_of(int nseg) noexcept {
+    return (size_t)nseg * (size_t)SLM_STRIDE_SEG;
+}
+constexpr size_t slm_dn_bytes_of(int nseg) noexcept {
+    return slm_dn_floats_of(nseg) * sizeof(float);
+}
+
 static_assert(SLM_GU_BYTES == 4608u && SLM_DN_BYTES == 5120u, "nvsp: XSmall3SLM byte budgets must stay 4,608 B / 5,120 B (both <= 8 KiB)");
+static_assert(slm_dn_bytes_of(1) == 1024u && slm_dn_bytes_of(2) == 2048u &&
+                  slm_dn_bytes_of(3) == 3072u && slm_dn_bytes_of(5) == 5120u,
+              "nvsp: XSmall3SlmDn<IU, NSEG> byte budgets must stay <= 8 KiB");
 
 // Exact mathematical upper bound on ntiles[0] for K routed slots across ne_loc local experts when every tile has
 // max height H = SLM_MMAX (8, TP2RouteFilterK) or H = SLM_TILE_MAX (16, moe_group / rgo):
@@ -180,8 +197,7 @@ class Small3SlmGuPlan {
         require(a.cols > 0 && a.cols % 16 == 0 && a.nff > 0 && a.nff % 16 == 0 && a.nff <= INT_MAX / 2,
                 "Small3SlmGu: cols % 16 == 0, nff % 16 == 0, 2 * nff in int");
         const int steps = a.cols / 16;
-        const int nseg = (steps + SEG - 1) / SEG;
-        require(nseg == SLM_GU_NSEG && (steps % SEG) % TP == 0, "Small3SlmGu: requires nseg == 9 and TP=4 whole passes");
+        require(steps == SLM_GU_NSEG * SEG, "Small3SlmGu: requires exact 9 full 16-step segments (cols == 2304)");
         size_t rows2 = 0;
         require(dt::mul_ok((size_t)a.nff, 2u, rows2) && rows2 <= (size_t)INT_MAX, "Small3SlmGu: 2 * nff overflows int");
         detail::cert_view_ok(a.cert, (int)rows2, a.cols);
@@ -261,11 +277,14 @@ class Small3SlmDnPlan {
     static Small3SlmDnPlan make(const Small3SlmDnViewArgs &a) {
         using detail::require;
         require(a.cert.arm() == Arm::SEP_PACK, "Small3SlmDn requires Arm::SEP_PACK certificate");
-        require(a.cols > 0 && a.cols % 16 == 0 && a.E > 0 && a.E % 32 == 0,
-                "Small3SlmDn: cols % 16 == 0 and E % 32 == 0 required");
+        require(a.cols >= 64 && a.cols % 64 == 0 && a.E > 0 && a.E % 32 == 0,
+                "Small3SlmDn: cols >= 64, cols % 64 == 0, and E % 32 == 0 required");
         const int steps = a.cols / 16;
         const int nseg = (steps + SEG - 1) / SEG;
-        require(nseg == SLM_DN_NSEG && (steps % SEG) % TP == 0, "Small3SlmDn: requires nseg == 5 and TP=4 whole passes");
+        const int tail_steps = steps % SEG;
+        require(slm_dn_nseg_ok(nseg) && (tail_steps == 0 || tail_steps == 4 || tail_steps == 8) &&
+                    !(nseg == SLM_DN_NSEG && tail_steps == 4),
+                "Small3SlmDn: requires nseg in {1, 2, 3, 5} and tail steps in {0, 4, 8} (nseg==5 disallows tail_steps==4)");
         detail::cert_view_ok(a.cert, a.E, a.cols);
         require(a_ok(a.P, a.pp, a.cols), "Small3SlmDn: P block-read alignment (nvd::a_ok)");
         detail::tiles_ok(a.g, a.tiles);
@@ -287,7 +306,7 @@ class Small3SlmDnPlan {
                 "Small3SlmDn: Y overlaps a read buffer");
         size_t g1 = 0, g2 = 0;
         require((size_t)a.tiles <= (size_t)INT_MAX &&
-                    dt::mul_ok((size_t)(a.E / 32), (size_t)SLM_DN_NSEG, g1) &&
+                    dt::mul_ok((size_t)(a.E / 32), (size_t)nseg, g1) &&
                     dt::mul_ok(g1, 16u, g2) && g2 <= (size_t)INT_MAX,
                 "Small3SlmDn: grid overflows int");
         return Small3SlmDnPlan(a);
@@ -299,6 +318,7 @@ class Small3SlmDnPlan {
     const Small3SlmDnViewArgs &args() const noexcept { return a_; }
     Arm arm() const noexcept { return a_.cert.arm(); }
     const Geo &geo() const noexcept { return a_.cert.geo(); }
+    int nseg() const noexcept { return slm_dn_nseg_of(a_.cols); }
 
   private:
     explicit Small3SlmDnPlan(const Small3SlmDnViewArgs &a) noexcept : a_(a) {}
@@ -333,6 +353,10 @@ struct DevSGPackSLMGu : DevSGPack {
     const float *b0_tag;
     float *up_out;
 
+    // Small3SlmGuPlan enforces steps == 9 * SEG (cols == 2304): every segment is full 16-step SEG (compile-time constant!).
+    RowWords group(const uint8_t *pay, size_t cap, uint32_t d, int) const { return load_row<false>(pay, cap, d, SEG, ln); }
+    static Words4 expand(const RowWords &g, uint32_t d, int) { return expand_row<0, false>(g, d, SEG); }
+
     template <int M>
     void store(float *dst, typename DevSGPack::template C<M> c) const {
         if (dst == b0_tag) {
@@ -351,12 +375,17 @@ struct DevSGPackSLMGu : DevSGPack {
     }
 };
 
-// DevSGPack policy writing dual-branch segment outputs directly to AS(3) local_accessor SLM (DN: 5,120 B).
+// DevSGPack policy writing dual-branch segment outputs directly to AS(3) local_accessor SLM (DN: 1..5 KiB).
+// ALLOW_NS4=false for NSEG=5 (1xB70 cols=1152) keeps 0 extra branch instructions vs Mega-Win #53.
+template <bool ALLOW_NS4 = true>
 struct DevSGPackSLM : DevSGPack {
     sycl::local_accessor<float, 1> slm;
     size_t seg_base;
     int cnt;
     const float *b0_tag;
+
+    RowWords group(const uint8_t *pay, size_t cap, uint32_t d, int ns) const { return load_row<ALLOW_NS4>(pay, cap, d, ns, ln); }
+    static Words4 expand(const RowWords &g, uint32_t d, int ns) { return expand_row<0, ALLOW_NS4>(g, d, ns); }
 
     template <int M>
     void store(float *dst, typename DevSGPack::template C<M> c) const {
@@ -440,7 +469,7 @@ struct XSmall3SlmGu {
                 const int blk0 = s3p::blkof<0>(nff, rbk, 0);
                 const int blk1 = s3p::blkof<0>(nff, rbk, 1);
                 const int k0 = seg * SEG;
-                const int ns = imin(SEG, L.steps - k0);
+                constexpr int ns = SEG; // Small3SlmGuPlan guarantees steps == 9 * SEG (all 9 segments full 16-step)
                 const uint16_t *pa = P + (size_t)sub_s0 * (size_t)cols + (size_t)k0 * 16u;
                 if (scnt <= 1) run_seg<1>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
                 else if (scnt <= 2) run_seg<2>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
@@ -488,10 +517,11 @@ struct XSmall3SlmGu {
     }
 };
 
-// Kernel 2: WG-flipped parallel-K SLM-folded NVFP4 down (NSEG = 5, 80 work-items/WG, 5 KiB SLM, grf_size<128>).
-template <int IU = IU_DEF>
+// Kernel 2: WG-flipped parallel-K SLM-folded NVFP4 down (NSEG in {1, 2, 3, 5}, 16..80 work-items/WG, 1..5 KiB SLM <= 8 KiB, grf_size<128>).
+template <int IU = IU_DEF, int NSEG_V = SLM_DN_NSEG>
 struct XSmall3SlmDn {
-    static constexpr int GRF = 128, MMAX = SLM_MMAX, NSEG = SLM_DN_NSEG;
+    static_assert(slm_dn_nseg_ok(NSEG_V), "XSmall3SlmDn: NSEG_V must be in {1, 2, 3, 5}");
+    static constexpr int GRF = 128, MMAX = SLM_MMAX, NSEG = NSEG_V;
     const uint8_t *W;
     LayoutDev L;
     int cols, E, p_rows, slots_lim, y_rows, ldy;
@@ -517,7 +547,7 @@ struct XSmall3SlmDn {
         const uint32_t d0 = ldg<uint32_t>(We + L.desc_off + ((size_t)blk0 * (size_t)L.ngroups + (size_t)seg) * 4u);
         const uint32_t d1 = ldg<uint32_t>(We + L.desc_off + ((size_t)blk1 * (size_t)L.ngroups + (size_t)seg) * 4u);
         float btag[2];
-        const DevSGPackSLM o{{{sg, ln, cols, E}}, slm, (size_t)seg * (size_t)SLM_STRIDE_SEG, cnt, &btag[0]};
+        const DevSGPackSLM<(NSEG_V != SLM_DN_NSEG)> o{{{sg, ln, cols, E}}, slm, (size_t)seg * (size_t)SLM_STRIDE_SEG, cnt, &btag[0]};
         s3_pack<M, IU>(o, c0, c1, d0, d1, We + L.pay_off, L.pay_cap, k0, ns, pa, pp, cols, &btag[0], &btag[1]);
     }
 
@@ -599,8 +629,10 @@ inline sycl::event launch_small3_slm_gu(sycl::queue &q, const Small3SlmGuPlan &p
     });
 }
 
-template <int IU = IU_DEF>
-inline sycl::event launch_small3_slm_dn(sycl::queue &q, const Small3SlmDnPlan &p) {
+template <int NSEG_V, int IU = IU_DEF>
+inline sycl::event launch_small3_slm_dn_seg(sycl::queue &q, const Small3SlmDnPlan &p) {
+    static_assert(slm_dn_nseg_ok(NSEG_V), "launch_small3_slm_dn_seg: NSEG_V must be in {1, 2, 3, 5}");
+    if (p.nseg() != NSEG_V) throw std::invalid_argument("ink::nvsp::launch_small3_slm_dn_seg: plan nseg mismatch");
     const Small3SlmDnViewArgs &a = p.args();
     if (a.tiles == 0) return sycl::event{};
     const int nrb = a.E / 32;
@@ -608,11 +640,23 @@ inline sycl::event launch_small3_slm_dn(sycl::queue &q, const Small3SlmDnPlan &p
     const DevGroups g = DevGroups::of(a.g);
     const int slots_lim = (int)std::min<size_t>(a.slots_cap, (size_t)INT_MAX);
     return q.submit([&](sycl::handler &h) {
-        sycl::local_accessor<float, 1> slm(SLM_DN_FLOATS, h);
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)a.tiles, (size_t)nrb * (size_t)SLM_DN_NSEG * 16u),
-                                         sycl::range<2>(1u, (size_t)SLM_DN_NSEG * 16u)),
-                       XSmall3SlmDn<IU>{a.cert.W(), L, a.cols, a.E, a.p_rows, slots_lim, a.y_rows, a.ldy, g, a.slots, a.P, a.pp, a.one, a.Y, slm});
+        sycl::local_accessor<float, 1> slm(slm_dn_floats_of(NSEG_V), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)a.tiles, (size_t)nrb * (size_t)NSEG_V * 16u),
+                                         sycl::range<2>(1u, (size_t)NSEG_V * 16u)),
+                       XSmall3SlmDn<IU, NSEG_V>{a.cert.W(), L, a.cols, a.E, a.p_rows, slots_lim, a.y_rows, a.ldy, g,
+                                                a.slots, a.P, a.pp, a.one, a.Y, slm});
     });
+}
+
+template <int IU = IU_DEF>
+inline sycl::event launch_small3_slm_dn(sycl::queue &q, const Small3SlmDnPlan &p) {
+    switch (p.nseg()) {
+    case 1: return launch_small3_slm_dn_seg<1, IU>(q, p);
+    case 2: return launch_small3_slm_dn_seg<2, IU>(q, p);
+    case 3: return launch_small3_slm_dn_seg<3, IU>(q, p);
+    case 5: return launch_small3_slm_dn_seg<5, IU>(q, p);
+    default: throw std::invalid_argument("ink::nvsp::launch_small3_slm_dn: unsupported nseg");
+    }
 }
 
 #endif // INK_NVSP_HOST_ONLY

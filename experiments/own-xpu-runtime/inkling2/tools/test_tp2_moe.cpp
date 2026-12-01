@@ -2548,6 +2548,204 @@ static void test_win53c_tp_sync() {
     }
 }
 
+void test_win54_nff_split_combine_and_all_experts() {
+    // Verify CombinePlan + eval_combine_host for nseg in {1, 2, 3, 5} (nff_loc in {256, 320, 576, 1152})
+    // AND all_experts (e_lo = 0, e_hi = 128, e_base = 0) across RouteFilterPlan, FilterPlan, PrefillGroupPlan,
+    // and PrefillCombinePlan -> exact 0-ULP decode == prefill parity!
+    constexpr int E = 64;
+    Rng rng(202654ull);
+
+    std::vector<float> escale(tp2m::NE_EXPERTS);
+    for (float &v : escale) v = 0.5f + 0.25f * rng.uniform(-2.0f, 2.0f);
+
+    for (const int ntok : {1, 2, 4, 8}) {
+        const int K = ntok * tp2m::NU_SLOTS;
+        std::vector<float> logits(static_cast<size_t>(ntok) * tp2m::NE_EXPERTS);
+        std::vector<float> bias(tp2m::NE_EXPERTS);
+        for (float &v : logits) v = rng.uniform(-2.0f, 2.0f);
+        for (float &v : bias) v = 0.1f * rng.uniform(-2.0f, 2.0f);
+
+        std::vector<int32_t> ids(K, 0), tile_exp(K, 0), tile_s0(K, 0), tile_n(K, 0), slots(K, 0), sloc(K, -1);
+        std::vector<float> wts(K, 0.0f);
+        int32_t ntiles = 0;
+
+        tp2m::RouteFilterSpec rfs{};
+        rfs.logits = logits.data(); rfs.logits_cap = logits.size();
+        rfs.bias = bias.data(); rfs.bias_cap = bias.size();
+        rfs.ids = ids.data(); rfs.ids_cap = ids.size();
+        rfs.wts = wts.data(); rfs.wts_cap = wts.size();
+        rfs.ntiles = &ntiles; rfs.ntiles_cap = 1;
+        rfs.tile_exp = tile_exp.data(); rfs.tile_exp_cap = tile_exp.size();
+        rfs.tile_s0 = tile_s0.data(); rfs.tile_s0_cap = tile_s0.size();
+        rfs.tile_n = tile_n.data(); rfs.tile_n_cap = tile_n.size();
+        rfs.slots = slots.data(); rfs.slots_cap = slots.size();
+        rfs.sloc = sloc.data(); rfs.sloc_cap = sloc.size();
+        rfs.ntok = ntok;
+        rfs.e_lo = 0;
+        rfs.e_hi = tp2m::NE_EXPERTS;
+        rfs.e_base = 0;
+        rfs.wscale = 1.0f;
+        tp2m::eval_route_filter_host(tp2m::RouteFilterPlan::make(rfs));
+
+        // Every single routed slot must be mapped (sloc[s] >= 0) under all_experts [0, 128)
+        bool all_mapped = true;
+        int total_rows = 0;
+        for (int s = 0; s < K; ++s) {
+            if (sloc[s] < 0) all_mapped = false;
+        }
+        for (int tl = 0; tl < ntiles; ++tl) {
+            total_rows += tile_n[tl];
+            if (tile_exp[tl] < 0 || tile_exp[tl] >= tp2m::NE_EXPERTS) all_mapped = false;
+        }
+        check(all_mapped && total_rows == K && ntiles >= 1 && ntiles <= K,
+              "Win #54 RouteFilterPlan all_experts [0,128) maps all K slots cleanly");
+
+        // PrefillGroupPlan with [0, 128) must also map all K slots with exact tile_exp in [0, 128)
+        std::vector<int32_t> ec(tp2m::NE_EXPERTS, 0);
+        const size_t pf_tmax = static_cast<size_t>(tp2m::NE_EXPERTS) + static_cast<size_t>(K) / tp2m::PF_MOE_TS;
+        std::vector<int32_t> pf_te(pf_tmax, 0), pf_ts0(pf_tmax, 0), pf_tn(pf_tmax, 0), pf_sl(K, 0);
+        int32_t pf_nt = 0;
+        tp2m::PrefillGroupSpec pgs{};
+        pgs.ids = ids.data(); pgs.ids_cap = ids.size();
+        pgs.ecount = ec.data(); pgs.ecount_cap = ec.size();
+        pgs.ntiles = &pf_nt; pgs.ntiles_cap = 1;
+        pgs.tile_exp = pf_te.data(); pgs.tile_exp_cap = pf_te.size();
+        pgs.tile_s0 = pf_ts0.data(); pgs.tile_s0_cap = pf_ts0.size();
+        pgs.tile_n = pf_tn.data(); pgs.tile_n_cap = pf_tn.size();
+        pgs.slots = pf_sl.data(); pgs.slots_cap = pf_sl.size();
+        pgs.K = K; pgs.e_lo = 0; pgs.e_hi = tp2m::NE_EXPERTS;
+        tp2m::eval_prefill_group_host(tp2m::PrefillGroupPlan::make(pgs));
+        int pf_sum = 0;
+        for (int tl = 0; tl < pf_nt; ++tl) pf_sum += pf_tn[tl];
+        check(pf_sum == K && pf_nt >= 1, "Win #54 PrefillGroupPlan all_experts [0,128) covers all K slots");
+
+        // Test segmented CombinePlan for nseg in {1, 2, 3, 5} against flat CombinePlan & PrefillCombinePlan [0,128)
+        for (const int nseg : {1, 2, 3, 5}) {
+            std::vector<float> y_seg(static_cast<size_t>(K) * static_cast<size_t>(nseg) * tp2m::M_MAX * E, 0.0f);
+            std::vector<float> y_flat(static_cast<size_t>(K) * E, 0.0f);
+            for (int s = 0; s < K; ++s) {
+                const int loc = sloc[s];
+                const int tl = loc >> 4;
+                const int r = loc & 15;
+                for (int c = 0; c < E; ++c) {
+                    float sum = 0.0f;
+                    for (int g = 0; g < nseg; ++g) {
+                        const float v = rng.uniform(-2.0f, 2.0f);
+                        y_seg[(static_cast<size_t>(tl * nseg + g) * tp2m::M_MAX + static_cast<size_t>(r)) * E + c] = v;
+                        sum = tp2m::add_f32(sum, v);
+                    }
+                    y_flat[static_cast<size_t>(s) * E + c] = sum;
+                }
+            }
+            std::vector<float> out_seg(static_cast<size_t>(ntok) * E, 0.0f);
+            std::vector<float> out_flat(static_cast<size_t>(ntok) * E, 0.0f);
+            std::vector<float> out_pf(static_cast<size_t>(ntok) * E, 0.0f);
+
+            tp2m::CombineSpec cs_seg{};
+            cs_seg.y_src = y_seg.data(); cs_seg.y_src_cap = y_seg.size();
+            cs_seg.sloc = sloc.data(); cs_seg.sloc_cap = sloc.size();
+            cs_seg.ids = ids.data(); cs_seg.ids_cap = ids.size();
+            cs_seg.wts = wts.data(); cs_seg.wts_cap = wts.size();
+            cs_seg.escale = escale.data(); cs_seg.escale_cap = escale.size();
+            cs_seg.y_out = out_seg.data(); cs_seg.y_out_cap = out_seg.size();
+            cs_seg.ntok = ntok; cs_seg.E = E;
+            cs_seg.tiles = K; cs_seg.nseg = nseg; cs_seg.mmax = tp2m::M_MAX;
+            cs_seg.segmented = true;
+            tp2m::eval_combine_host(tp2m::CombinePlan::make(cs_seg));
+
+            tp2m::CombineSpec cs_flat = cs_seg;
+            cs_flat.y_src = y_flat.data(); cs_flat.y_src_cap = y_flat.size();
+            cs_flat.y_out = out_flat.data(); cs_flat.y_out_cap = out_flat.size();
+            cs_flat.tiles = 0; cs_flat.nseg = 0; cs_flat.mmax = 0; cs_flat.segmented = false;
+            tp2m::eval_combine_host(tp2m::CombinePlan::make(cs_flat));
+
+            tp2m::PrefillCombineSpec pcs{};
+            pcs.y_src = y_flat.data(); pcs.y_src_cap = y_flat.size();
+            pcs.ids = ids.data(); pcs.ids_cap = ids.size();
+            pcs.wts = wts.data(); pcs.wts_cap = wts.size();
+            pcs.escale = escale.data(); pcs.escale_cap = escale.size();
+            pcs.y_out = out_pf.data(); pcs.y_out_cap = out_pf.size();
+            pcs.ntok = ntok; pcs.E = E; pcs.e_lo = 0; pcs.e_hi = tp2m::NE_EXPERTS;
+            tp2m::eval_prefill_combine_host(tp2m::PrefillCombinePlan::make(pcs));
+
+            bool exact_seg_flat = true, exact_pf_flat = true;
+            for (size_t i = 0; i < out_seg.size(); ++i) {
+                const uint32_t bs = std::bit_cast<uint32_t>(out_seg[i]);
+                const uint32_t bf = std::bit_cast<uint32_t>(out_flat[i]);
+                const uint32_t bp = std::bit_cast<uint32_t>(out_pf[i]);
+                if (bs != bf) exact_seg_flat = false;
+                if (bp != bf) exact_pf_flat = false;
+                mix_u64(bs);
+                ++g_words;
+            }
+            check(exact_seg_flat && exact_pf_flat,
+                  "Win #54 segmented(nseg in {1,2,3,5}) == flat == PrefillCombine [0,128) 0-ULP parity");
+        }
+    }
+
+    // Hostile metadata bounds checks (Audit #160): sloc with tl >= tiles or r >= mmax, and OOB ids[slot] with escale
+    {
+        constexpr int ntok = 1, K = tp2m::NU_SLOTS, tiles = 2, nseg = 2, mmax = tp2m::M_MAX;
+        std::vector<float> y_seg(static_cast<size_t>(tiles) * nseg * mmax * E, 0.0f);
+        std::vector<float> y_flat(static_cast<size_t>(K) * E, 0.0f);
+        for (int c = 0; c < E; ++c) {
+            y_seg[(static_cast<size_t>(0 * nseg + 0) * mmax + 0u) * E + c] = 1.5f;
+            y_seg[(static_cast<size_t>(0 * nseg + 1) * mmax + 0u) * E + c] = 2.5f;
+            y_flat[0u * E + c] = 4.0f;
+        }
+        // Slot 0 valid (tl=0, r=0, e=3); slots 1..5 hostile (tl==tiles, r==mmax, e=-1, e==128, loc=-1); slots 6..7 inactive
+        std::array<int32_t, K> sloc = {(0 << 4) | 0, (tiles << 4) | 0, (0 << 4) | mmax,
+                                       (0 << 4) | 0, (0 << 4) | 0, -1, -1, -1};
+        std::array<int32_t, K> ids = {3, 4, 5, -1, tp2m::NE_EXPERTS, 6, 7, 8};
+        std::array<float, K> wts = {0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<float> out_seg(E, 0.0f), out_flat(E, 0.0f);
+
+        tp2m::CombineSpec cs{};
+        cs.y_src = y_seg.data(); cs.y_src_cap = y_seg.size();
+        cs.sloc = sloc.data(); cs.sloc_cap = sloc.size();
+        cs.ids = ids.data(); cs.ids_cap = ids.size();
+        cs.wts = wts.data(); cs.wts_cap = wts.size();
+        cs.escale = escale.data(); cs.escale_cap = escale.size();
+        cs.y_out = out_seg.data(); cs.y_out_cap = out_seg.size();
+        cs.ntok = ntok; cs.E = E; cs.tiles = tiles; cs.nseg = nseg; cs.mmax = mmax; cs.segmented = true;
+        tp2m::eval_combine_host(tp2m::CombinePlan::make(cs));
+
+        // Flat hostile check: valid slot 0 + OOB ids (-1, NE_EXPERTS) on active sloc slots 3, 4
+        std::array<int32_t, K> sloc_flat = {0, -1, -1, 0, 0, -1, -1, -1};
+        tp2m::CombineSpec csf = cs;
+        csf.y_src = y_flat.data(); csf.y_src_cap = y_flat.size();
+        csf.sloc = sloc_flat.data(); csf.sloc_cap = sloc_flat.size();
+        csf.y_out = out_flat.data(); csf.y_out_cap = out_flat.size();
+        csf.tiles = 0; csf.nseg = 0; csf.mmax = 0; csf.segmented = false;
+        tp2m::eval_combine_host(tp2m::CombinePlan::make(csf));
+
+        // Also verify escale == nullptr STILL unconditionally skips OOB expert ids (-1, NE_EXPERTS), matching TP2PrefillCombineK
+        std::vector<float> out_seg_noes(E, 0.0f), out_flat_noes(E, 0.0f);
+        auto cs_noes = cs;
+        cs_noes.escale = nullptr; cs_noes.escale_cap = 0;
+        cs_noes.y_out = out_seg_noes.data(); cs_noes.y_out_cap = out_seg_noes.size();
+        tp2m::eval_combine_host(tp2m::CombinePlan::make(cs_noes));
+
+        auto csf_noes = csf;
+        csf_noes.escale = nullptr; csf_noes.escale_cap = 0;
+        csf_noes.y_out = out_flat_noes.data(); csf_noes.y_out_cap = out_flat_noes.size();
+        tp2m::eval_combine_host(tp2m::CombinePlan::make(csf_noes));
+
+        const float exp_v = tp2m::mul_f32(tp2m::mul_f32(4.0f, escale[3]), 0.5f);
+        const float exp_v_noes = tp2m::mul_f32(4.0f, 0.5f);
+        bool hostile_ok = true;
+        for (int c = 0; c < E; ++c) {
+            if (std::bit_cast<uint32_t>(out_seg[c]) != std::bit_cast<uint32_t>(exp_v) ||
+                std::bit_cast<uint32_t>(out_flat[c]) != std::bit_cast<uint32_t>(exp_v) ||
+                std::bit_cast<uint32_t>(out_seg_noes[c]) != std::bit_cast<uint32_t>(exp_v_noes) ||
+                std::bit_cast<uint32_t>(out_flat_noes[c]) != std::bit_cast<uint32_t>(exp_v_noes)) {
+                hostile_ok = false;
+            }
+        }
+        check(hostile_ok, "Win #54 Combine safely skips hostile sloc (tl>=tiles, r>=mmax) and OOB expert ids (with & without escale)");
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
@@ -2563,6 +2761,7 @@ int main() {
     test_win48_tp4();
     test_win49();
     test_win53c_tp_sync();
+    test_win54_nff_split_combine_and_all_experts();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else

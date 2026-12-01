@@ -44,6 +44,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #ifndef INK_XQS_HOST_ONLY
 #include "xmx_q.hpp"
@@ -150,9 +151,24 @@ template <int F>
 constexpr size_t slm_gu_u32() noexcept {
     return SLM_GU_FOLD_U32 + (Lay<F>::NL ? SLM_NL_LUT_U32 : 0u);
 }
+// Win #54 (n_ff-split MoE TP): supported DN segment counts {1, 2, 3, 5} for nff_loc in {256, 320, 576, 1152}.
+constexpr bool slm_dn_nseg_ok(int nseg) noexcept {
+    return nseg == 1 || nseg == 2 || nseg == 3 || nseg == 5;
+}
+constexpr int slm_dn_nseg_of(int cols) noexcept {
+    return ((cols / 32) + 7) / 8;
+}
+template <int NSEG_V = SLM_DN_NSEG>
+constexpr size_t slm_dn_fold_u32_of() noexcept {
+    return static_cast<size_t>(NSEG_V) * static_cast<size_t>(SLM_DN_STRIDE_SEG);
+}
+template <int F, int NSEG_V = SLM_DN_NSEG>
+constexpr size_t slm_dn_u32_of() noexcept {
+    return slm_dn_fold_u32_of<NSEG_V>() + (Lay<F>::NL ? SLM_NL_LUT_U32 : 0u);
+}
 template <int F>
 constexpr size_t slm_dn_u32() noexcept {
-    return SLM_DN_FOLD_U32 + (Lay<F>::NL ? SLM_NL_LUT_U32 : 0u);
+    return slm_dn_u32_of<F, SLM_DN_NSEG>();
 }
 
 static_assert(slm_gu_u32<F_Q5_K>() * 4u == 4608u && slm_gu_u32<F_Q4_K>() * 4u == 4608u,
@@ -162,6 +178,11 @@ static_assert(slm_gu_u32<F_IQ4_XS>() * 4u == 5632u && slm_gu_u32<F_IQ4_XS>() * 4
 static_assert(slm_dn_u32<F_Q5_0>() * 4u == 5120u && slm_dn_u32<F_IQ4_NL>() * 4u == 6144u &&
                   slm_dn_u32<F_IQ4_NL>() * 4u <= 8192u,
               "xqs: Q5_0/IQ4_NL DN SLM must be 5,120 / 6,144 B (<= 8 KiB hw slot)");
+static_assert(slm_dn_u32_of<F_Q5_0, 1>() * 4u == 1024u && slm_dn_u32_of<F_IQ4_NL, 1>() * 4u == 2048u &&
+                  slm_dn_u32_of<F_Q5_0, 2>() * 4u == 2048u && slm_dn_u32_of<F_IQ4_NL, 2>() * 4u == 3072u &&
+                  slm_dn_u32_of<F_Q5_0, 3>() * 4u == 3072u && slm_dn_u32_of<F_IQ4_NL, 3>() * 4u == 4096u &&
+                  slm_dn_u32_of<F_Q5_0, 5>() * 4u == 5120u && slm_dn_u32_of<F_IQ4_NL, 5>() * 4u == 6144u,
+              "xqs: XSmallQSlmDn<F, NSEG> SLM budgets must stay <= 8 KiB");
 
 constexpr int imin(int a, int b) noexcept { return (a < b) ? a : b; }
 constexpr int width_of(int cnt) noexcept { return (cnt <= 1) ? 1 : (cnt <= 2) ? 2 : (cnt <= 4) ? 4 : 8; }
@@ -428,7 +449,9 @@ class SmallQSlmDnPlan {
     static SmallQSlmDnPlan make(const SmallQSlmDnArgs &a) {
         using namespace detail;
         require(is_dn_fmt(a.fmt), "DN fmt must be F_Q5_0 or F_IQ4_NL");
-        require(a.cols == DN_COLS, "DN cols must be 1152");
+        require(a.cols >= 64 && (a.cols % 64) == 0, "DN cols must be >= 64 and a multiple of 64");
+        const int nseg = slm_dn_nseg_of(a.cols);
+        require(slm_dn_nseg_ok(nseg), "DN nseg must be in {1, 2, 3, 5}");
         require(a.E > 0 && (a.E % 32) == 0 && a.E <= (1 << 16), "DN E invalid");
         require(a.n_expert >= 1 && a.n_expert <= (1 << 16), "DN n_expert invalid");
         require(a.tiles >= 0 && static_cast<size_t>(a.tiles) <= a.g.tiles_cap, "DN tiles out of range");
@@ -467,7 +490,7 @@ class SmallQSlmDnPlan {
         if (a.tiles > 0) check_group_nonoverlap(a.g, a.Y, y_bytes);
 
         size_t g1 = 0;
-        require(mul_ok(static_cast<size_t>(a.E / 32), static_cast<size_t>(SLM_DN_NSEG * SG_SIZE), g1) &&
+        require(mul_ok(static_cast<size_t>(a.E / 32), static_cast<size_t>(nseg * SG_SIZE), g1) &&
                     g1 <= static_cast<size_t>(INT_MAX),
                 "DN grid overflow");
         return SmallQSlmDnPlan(a);
@@ -475,6 +498,7 @@ class SmallQSlmDnPlan {
 
     const SmallQSlmDnArgs &args() const noexcept { return a_; }
     bool valid() const noexcept { return valid_; }
+    int nseg() const noexcept { return slm_dn_nseg_of(a_.cols); }
 
   private:
     SmallQSlmDnArgs a_{};
@@ -801,15 +825,17 @@ inline void eval_dn_host(const SmallQSlmDnPlan &p) {
     const int nt = a.g.ntiles[0];
     if (nt <= 0) return;
     const int nb = a.cols / 32;
+    const int nseg = p.nseg();
     const int nrb = a.E / 32;
     const int slots_lim = static_cast<int>(std::min<size_t>(a.slots_cap, static_cast<size_t>(INT_MAX)));
 
-    std::array<uint32_t, slm_dn_u32<F>()> slm{};
+    const size_t fold_u32 = static_cast<size_t>(nseg) * static_cast<size_t>(SLM_DN_STRIDE_SEG);
+    std::vector<uint32_t> slm(fold_u32 + (LF::NL ? SLM_NL_LUT_U32 : 0u), 0x7FC01234u);
     if constexpr (LF::NL) {
         for (int i = 0; i < static_cast<int>(SLM_NL_LUT_U32); ++i)
-            slm[SLM_DN_FOLD_U32 + static_cast<size_t>(i)] = lut_pair<F>(i);
+            slm[fold_u32 + static_cast<size_t>(i)] = lut_pair<F>(i);
     }
-    const uint32_t *lut_ptr = LF::NL ? (slm.data() + SLM_DN_FOLD_U32) : nullptr;
+    const uint32_t *lut_ptr = LF::NL ? (slm.data() + fold_u32) : nullptr;
 
     for (int t = 0; t < a.tiles; ++t) {
         if (t >= nt) continue;
@@ -833,7 +859,7 @@ inline void eval_dn_host(const SmallQSlmDnPlan &p) {
                 const int scnt = imin(SLM_MMAX, cnt - sub);
                 const int sub_s0 = a.one ? 0 : (s0 + sub);
 
-                for (int seg = 0; seg < SLM_DN_NSEG; ++seg) {
+                for (int seg = 0; seg < nseg; ++seg) {
                     const int b0 = seg * 8;
                     const int nb_seg = imin(8, nb - b0);
                     for (int ln = 0; ln < SG_SIZE; ++ln) {
@@ -877,19 +903,19 @@ inline void eval_dn_host(const SmallQSlmDnPlan &p) {
                     }
                 }
 
-                // Barrier -> fold s = 0..4 and scatter directly to Y[orig_slot * ldy + row]
+                // Barrier -> fold s = 0..nseg-1 and scatter directly to Y[orig_slot * ldy + row]
                 for (int r = 0; r < scnt; ++r) {
                     const int32_t orig_slot = a.slots[slot_s0 + sub + r];
                     if (orig_slot < 0 || orig_slot >= a.y_rows) continue;
                     for (int ln = 0; ln < SG_SIZE; ++ln) {
                         float y0 = 0.0f, y1 = 0.0f;
                         if constexpr (MUT == 3) {
-                            for (int s = SLM_DN_NSEG - 1; s >= 0; --s) {
+                            for (int s = nseg - 1; s >= 0; --s) {
                                 y0 = y0 + std::bit_cast<float>(slm[slm_dn_idx(s, r, 0, ln)]);
                                 y1 = y1 + std::bit_cast<float>(slm[slm_dn_idx(s, r, 1, ln)]);
                             }
                         } else {
-                            for (int s = 0; s < SLM_DN_NSEG; ++s) {
+                            for (int s = 0; s < nseg; ++s) {
                                 y0 = y0 + std::bit_cast<float>(slm[slm_dn_idx(s, r, 0, ln)]);
                                 y1 = y1 + std::bit_cast<float>(slm[slm_dn_idx(s, r, 1, ln)]);
                             }
@@ -1214,12 +1240,14 @@ struct XSmallQSlmGu {
 };
 
 // Kernel 2: WG-flipped parallel-K dual-branch SLM-folded XQ Down
-// (NSEG = 5, 80 work-items/WG, grf_size<128>, 5,120 B Q5_0 / 6,144 B IQ4_NL <= 8 KiB).
-template <int F>
+// (NSEG in {1, 2, 3, 5}, 16..80 work-items/WG, grf_size<128>, 1..5 KiB Q5_0 / 2..6 KiB IQ4_NL <= 8 KiB).
+template <int F, int NSEG_V = SLM_DN_NSEG>
 struct XSmallQSlmDn {
     static_assert(is_dn_fmt(F), "XSmallQSlmDn: F must be F_Q5_0 or F_IQ4_NL");
+    static_assert(slm_dn_nseg_ok(NSEG_V), "XSmallQSlmDn: NSEG_V must be in {1, 2, 3, 5}");
     using LF = Lay<F>;
-    static constexpr int GRF = 128, MMAX = SLM_MMAX, NSEG = SLM_DN_NSEG;
+    static constexpr int GRF = 128, MMAX = SLM_MMAX, NSEG = NSEG_V;
+    static constexpr size_t FOLD_U32 = slm_dn_fold_u32_of<NSEG_V>();
 
     const uint8_t *W;
     size_t estride;
@@ -1241,9 +1269,9 @@ struct XSmallQSlmDn {
     template <int M>
     void run_group(sycl::sub_group sg, int ln, int seg, int scnt, const uint8_t *w0, const uint8_t *w1,
                    const uint16_t *pa) const {
-        const int nb = cols / 32; // 36
+        const int nb = cols / 32;
         const int b0 = seg * 8;
-        const int nb_seg = imin(8, nb - b0); // 8 for seg=0..3, 4 for seg=4
+        const int nb_seg = imin(8, nb - b0);
 
         auto gs0 = dev::zero_c<M>();
         auto gs1 = dev::zero_c<M>();
@@ -1261,13 +1289,13 @@ struct XSmallQSlmDn {
                 const auto x1 = s3p::load_rows<M>(sg, pk + pp, cols);
                 const auto x2 = s3p::load_rows<M>(sg, pk + 2u * pp, cols);
                 {
-                    const nvd_int8 bw0 = dev::decode_b_words<F, SLM_DN_FOLD_U32>(r0, h, slm);
+                    const nvd_int8 bw0 = dev::decode_b_words<F, FOLD_U32>(r0, h, slm);
                     c0 = s3p::dpas_m<M>(x0, bw0, c0);
                     c0 = s3p::dpas_m<M>(x1, bw0, c0);
                     c0 = s3p::dpas_m<M>(x2, bw0, c0);
                 }
                 {
-                    const nvd_int8 bw1 = dev::decode_b_words<F, SLM_DN_FOLD_U32>(r1, h, slm);
+                    const nvd_int8 bw1 = dev::decode_b_words<F, FOLD_U32>(r1, h, slm);
                     c1 = s3p::dpas_m<M>(x0, bw1, c1);
                     c1 = s3p::dpas_m<M>(x1, bw1, c1);
                     c1 = s3p::dpas_m<M>(x2, bw1, c1);
@@ -1313,14 +1341,14 @@ struct XSmallQSlmDn {
         if (raw_e < 0 || raw_e >= n_expert) return;
 
         const auto sg = it.get_sub_group();
-        const int seg = static_cast<int>(sg.get_group_linear_id()); // 0..4
+        const int seg = static_cast<int>(sg.get_group_linear_id()); // 0..NSEG-1
         const int ln = static_cast<int>(sg.get_local_linear_id());  // 0..15
         const int rbk = static_cast<int>(it.get_group(1));          // 0..E/32 - 1
 
         if constexpr (LF::NL) {
             const int lid = seg * SG_SIZE + ln;
             for (int i = lid; i < static_cast<int>(SLM_NL_LUT_U32); i += NSEG * SG_SIZE) {
-                slm[SLM_DN_FOLD_U32 + static_cast<size_t>(i)] = lut_pair<F>(i);
+                slm[FOLD_U32 + static_cast<size_t>(i)] = lut_pair<F>(i);
             }
             it.barrier(sycl::access::fence_space::local_space);
         }
@@ -1393,23 +1421,36 @@ inline sycl::event launch_gu(sycl::queue &q, const SmallQSlmGuPlan &p) {
     }
 }
 
-template <int F>
-inline sycl::event launch_dn_fmt(sycl::queue &q, const SmallQSlmDnPlan &p) {
-    detail::require(p.valid() && p.args().fmt == F, "launch_dn_fmt: plan/fmt mismatch");
+template <int F, int NSEG_V>
+inline sycl::event launch_dn_fmt_seg(sycl::queue &q, const SmallQSlmDnPlan &p) {
+    static_assert(slm_dn_nseg_ok(NSEG_V), "launch_dn_fmt_seg: NSEG_V must be in {1, 2, 3, 5}");
+    detail::require(p.valid() && p.args().fmt == F && p.nseg() == NSEG_V, "launch_dn_fmt_seg: plan/fmt/nseg mismatch");
     const SmallQSlmDnArgs &a = p.args();
     if (a.tiles == 0) return sycl::event{};
     const int nrb = a.E / 32;
     const int slots_lim = static_cast<int>(std::min<size_t>(a.slots_cap, static_cast<size_t>(INT_MAX)));
     const dev::DevGroups g = dev::DevGroups::of(a.g);
     return q.submit([&](sycl::handler &h) {
-        sycl::local_accessor<uint32_t, 1> slm(slm_dn_u32<F>(), h);
+        sycl::local_accessor<uint32_t, 1> slm(slm_dn_u32_of<F, NSEG_V>(), h);
         h.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(a.tiles),
-                                             static_cast<size_t>(nrb) * static_cast<size_t>(SLM_DN_NSEG * SG_SIZE)),
-                              sycl::range<2>(1u, static_cast<size_t>(SLM_DN_NSEG * SG_SIZE))),
-            XSmallQSlmDn<F>{a.W, a.estride, a.n_expert, a.cols, a.E, a.p_rows, slots_lim, a.y_rows, a.ldy, g, a.slots,
-                            a.P, a.pp, a.one, a.Y, slm});
+                                             static_cast<size_t>(nrb) * static_cast<size_t>(NSEG_V * SG_SIZE)),
+                              sycl::range<2>(1u, static_cast<size_t>(NSEG_V * SG_SIZE))),
+            XSmallQSlmDn<F, NSEG_V>{a.W, a.estride, a.n_expert, a.cols, a.E, a.p_rows, slots_lim, a.y_rows, a.ldy, g,
+                                    a.slots, a.P, a.pp, a.one, a.Y, slm});
     });
+}
+
+template <int F>
+inline sycl::event launch_dn_fmt(sycl::queue &q, const SmallQSlmDnPlan &p) {
+    detail::require(p.valid() && p.args().fmt == F, "launch_dn_fmt: plan/fmt mismatch");
+    switch (p.nseg()) {
+    case 1: return launch_dn_fmt_seg<F, 1>(q, p);
+    case 2: return launch_dn_fmt_seg<F, 2>(q, p);
+    case 3: return launch_dn_fmt_seg<F, 3>(q, p);
+    case 5: return launch_dn_fmt_seg<F, 5>(q, p);
+    default: throw std::invalid_argument("ink::xqs::launch_dn_fmt: unsupported nseg");
+    }
 }
 
 inline sycl::event launch_dn(sycl::queue &q, const SmallQSlmDnPlan &p) {

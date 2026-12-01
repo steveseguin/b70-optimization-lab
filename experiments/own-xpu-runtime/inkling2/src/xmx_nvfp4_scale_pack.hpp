@@ -123,14 +123,21 @@ constexpr int NW = 5;                              // width classes {0, 4, 5, 6,
 
 constexpr int imin(int a, int b) { return a < b ? a : b; }
 constexpr bool width_ok(uint32_t w) { return w == 0 || w == 4 || w == 5 || w == 6 || w == 8; }
+constexpr bool width_ok_ns(uint32_t w, int ns) {
+    return ns == 4 ? (w == 0 || w == 4 || w == 6 || w == 8) : width_ok(w);
+}
 constexpr int width_class(uint32_t w) { return w == 0 ? 0 : w == 4 ? 1 : w == 5 ? 2 : w == 6 ? 3 : w == 8 ? 4 : -1; }
 constexpr uint32_t class_width(int c) { return c == 0 ? 0u : c == 1 ? 4u : c == 2 ? 5u : c == 3 ? 6u : 8u; }
 // the least width in {0, 4, 5, 6, 8} holding every residual of a group whose largest residual is mx
+// (for ns == 4 tail groups, w = 5 promotes to w = 6 so hi_row_bytes is whole 1 B/row and group_bytes is 16B-aligned)
 constexpr uint32_t width_for(uint32_t mx) { return mx == 0 ? 0u : mx < 16 ? 4u : mx < 32 ? 5u : mx < 64 ? 6u : 8u; }
+constexpr uint32_t width_for_ns(uint32_t mx, int ns) {
+    return ns == 4 ? (mx == 0 ? 0u : mx < 16 ? 4u : mx < 64 ? 6u : 8u) : width_for(mx);
+}
 // per-row bytes of the lo nibbles and of the hi bits; a group's payload bytes (16 rows): 2 ns w
 constexpr uint32_t lo_row_bytes(uint32_t w, int ns) { return w ? (uint32_t)ns / 2u : 0u; }
 constexpr uint32_t hi_row_bytes(uint32_t w, int ns) {
-    return w == 5 ? (uint32_t)ns / 8u : w == 6 ? (uint32_t)ns / 4u : w == 8 ? (uint32_t)ns / 2u : 0u;
+    return w == 5 ? (ns >= 8 ? (uint32_t)ns / 8u : 0u) : w == 6 ? (uint32_t)ns / 4u : w == 8 ? (uint32_t)ns / 2u : 0u;
 }
 constexpr uint32_t group_bytes(uint32_t w, int ns) { return 16u * (lo_row_bytes(w, ns) + hi_row_bytes(w, ns)); }
 static_assert(group_bytes(4, 16) == 128 && group_bytes(5, 16) == 160 && group_bytes(6, 16) == 192 && group_bytes(8, 16) == 256,
@@ -138,6 +145,8 @@ static_assert(group_bytes(4, 16) == 128 && group_bytes(5, 16) == 160 && group_by
 static_assert(group_bytes(4, 8) == 64 && group_bytes(5, 8) == 80 && group_bytes(6, 8) == 96 && group_bytes(8, 8) == 128 &&
                   group_bytes(0, 16) == 0,
               "nvsp: an 8-step group is 2 x 8 x w bytes");
+static_assert(group_bytes(4, 4) == 32 && group_bytes(6, 4) == 48 && group_bytes(8, 4) == 64 && group_bytes(0, 4) == 0,
+              "nvsp: a 4-step group is 2 x 4 x w bytes (every width 16-byte aligned for off16)");
 static_assert(group_bytes(8, 16) == PAY_SLACK, "nvsp: PAY_SLACK is the largest group payload");
 constexpr uint32_t desc_make(uint32_t base, uint32_t w, uint32_t off16) { return (base & 0xFFu) | ((w & 0xFu) << 8) | (off16 << 12); }
 constexpr uint32_t desc_base(uint32_t d) { return d & 0xFFu; }
@@ -205,11 +214,15 @@ constexpr uint32_t spread_crumb(uint32_t x) {
 // read is bounded using the actual group width and step count so a valid group is never clamped backward, while any
 // hostile offset is clamped inside [0, cap - need] (aligned down to 8 bytes for typed loads); an invalid width reads
 // like w 4 (no hi bits).
+template <bool ALLOW_NS4 = true>
 inline RowWords load_row(const uint8_t *pay, size_t cap, uint32_t d, int ns, int ln) {
     RowWords r{0u, 0u, 0u, 0u};
     const uint32_t w = desc_w(d);
     if (w == 0) return r;
-    const int nse = ns == SEG ? SEG : 8;
+    int nse = (ns == SEG) ? SEG : 8;
+    if constexpr (ALLOW_NS4) {
+        if (ns == 4) nse = 4;
+    }
     const uint32_t hb = hi_row_bytes(w, nse);
     const size_t lo_bytes = (size_t)nse * 8u;
     const size_t need = lo_bytes + (size_t)hb * 16u;
@@ -222,8 +235,12 @@ inline RowWords load_row(const uint8_t *pay, size_t cap, uint32_t d, int ns, int
         const uint64_t v = ldg<uint64_t>(P + 8 * ln);
         r.lo0 = (uint32_t)v;
         r.lo1 = (uint32_t)(v >> 32);
-    } else
+    } else if constexpr (ALLOW_NS4) {
+        if (nse == 8) r.lo0 = ldg<uint32_t>(P + 4 * ln);
+        else r.lo0 = ldg<uint16_t>(P + 2 * ln);
+    } else {
         r.lo0 = ldg<uint32_t>(P + 4 * ln);
+    }
     const uint8_t *H = P + lo_bytes;
     if (hb == 1) r.hi0 = ldg<uint8_t>(H + ln);
     else if (hb == 2) r.hi0 = ldg<uint16_t>(H + 2 * ln);
@@ -236,12 +253,31 @@ inline RowWords load_row(const uint8_t *pay, size_t cap, uint32_t d, int ns, int
     return r;
 }
 // the 4 pass words of a group's row: byte i of X[p] = base + residual(step 4 p + i), exactly the original byte (every
-// byte sum <= 255: no carry between bytes). full: ns == 16 (ns == 8: X[0], X[1] only; X[2], X[3] = base bytes).
+// byte sum <= 255: no carry between bytes). ns in {16, 8, 4}:
+//   ns == 16: X[0..3] valid; ns == 8: X[0..1] valid, X[2..3] = base; ns == 4: X[0] valid, X[1..3] = base.
 // MUT != 0: deliberate defects for the host test (never instantiated on the card): 1 w 5 hi dropped, 2 w 6 pass 1 hi
 // from the wrong crumb, 3 lo pass halves swapped, 4 base OR-ed instead of added, 5 w 8 hi nibble of pass 0 from pass 1,
 // 6 the 8-step w 5 crumb spread replaced by the nibble spread
-template <int MUT = 0>
-inline void expand_words(uint32_t lo0, uint32_t lo1, uint32_t hi0, uint32_t hi1, uint32_t base, uint32_t w, bool full, uint32_t *X) {
+template <int MUT = 0, bool ALLOW_NS4 = true>
+inline void expand_words_ns(uint32_t lo0, uint32_t lo1, uint32_t hi0, uint32_t hi1, uint32_t base, uint32_t w, int ns, uint32_t *X) {
+    if constexpr (ALLOW_NS4) {
+        if (ns == 4) {
+            X[0] = (w == 0u) ? 0u : spread_nib(lo0);
+            X[1] = 0u;
+            X[2] = 0u;
+            X[3] = 0u;
+            if (w == 8u) {
+                X[0] |= (spread_nib(hi0) << 4) & 0xF0F0F0F0u;
+            } else if (w == 6u) {
+                X[0] |= (spread_crumb(hi0) << 4) & 0x30303030u;
+            }
+            const uint32_t b4 = (base & 0xFFu) * 0x01010101u;
+            INK_NVSP_UNROLL
+            for (int p = 0; p < 4; ++p) X[p] = MUT == 4 ? (X[p] | b4) : X[p] + b4;
+            return;
+        }
+    }
+    const bool full = (ns == SEG);
     X[0] = lo0 & 0x0F0F0F0Fu;
     X[1] = (lo0 >> 4) & 0x0F0F0F0Fu;
     X[2] = lo1 & 0x0F0F0F0Fu;
@@ -272,9 +308,13 @@ inline void expand_words(uint32_t lo0, uint32_t lo1, uint32_t hi0, uint32_t hi1,
     INK_NVSP_UNROLL
     for (int p = 0; p < 4; ++p) X[p] = MUT == 4 ? (X[p] | b4) : X[p] + b4;
 }
-template <int MUT = 0> inline Words4 expand_row(const RowWords &g, uint32_t d, int ns) {
+template <int MUT = 0>
+inline void expand_words(uint32_t lo0, uint32_t lo1, uint32_t hi0, uint32_t hi1, uint32_t base, uint32_t w, bool full, uint32_t *X) {
+    expand_words_ns<MUT, false>(lo0, lo1, hi0, hi1, base, w, full ? SEG : 8, X);
+}
+template <int MUT = 0, bool ALLOW_NS4 = true> inline Words4 expand_row(const RowWords &g, uint32_t d, int ns) {
     Words4 x;
-    expand_words<MUT>(g.lo0, g.lo1, g.hi0, g.hi1, desc_base(d), desc_w(d), ns == SEG, x.w);
+    expand_words_ns<MUT, ALLOW_NS4>(g.lo0, g.lo1, g.hi0, g.hi1, desc_base(d), desc_w(d), ns, x.w);
     return x;
 }
 // the scale byte of step kk (0 <= kk < ns) from a row's pass words without dynamic register indexing (certifier, unpack)
@@ -283,11 +323,21 @@ inline uint32_t pass_byte(const Words4 &x, int kk) {
     const uint32_t w = p == 0 ? x.w[0] : p == 1 ? x.w[1] : p == 2 ? x.w[2] : x.w[3];
     return (w >> (8 * i)) & 0xFFu;
 }
-// the inverse of expand_words for one row: residuals res[0..ns) (each < 2^w) -> payload words (packer side)
+// the inverse of expand_words_ns for one row: residuals res[0..ns) (each < 2^w) -> payload words (packer side)
 // MUT (host test only): 1 hi bit of w 5 placed at the natural order 4 p + i (wrong transpose), 2 lo pass halves swapped
 template <int MUT = 0> inline RowWords encode_row(const uint8_t *res, int ns, uint32_t w) {
     RowWords o{0u, 0u, 0u, 0u};
     if (w == 0) return o;
+    if (ns == 4) {
+        INK_NVSP_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t r = res[i], lo = r & 0xFu, hi = r >> 4;
+            o.lo0 |= lo << (4u * (uint32_t)i);
+            if (w == 8u) o.hi0 |= hi << (4u * (uint32_t)i);
+            else if (w == 6u) o.hi0 |= (hi & 3u) << (2u * (uint32_t)i);
+        }
+        return o;
+    }
     INK_NVSP_UNROLL
     for (int k = 0; k < SEG; ++k) { // constant trip count and indices (the card's packer keeps res in registers)
         if (k >= ns) continue;
@@ -336,7 +386,10 @@ struct Geo {
     // nullptr: ok; otherwise the reason (g untouched)
     static const char *make(int rows, int cols, int ne, size_t estride, Geo &g) {
         if (rows < 16 || rows % 16) return "rows must be a positive multiple of 16";
-        if (cols < 128 || cols % 128) return "cols must be a positive multiple of 128 (steps % 8 == 0: groups of 16 or 8 steps)";
+        if (cols < 64 || cols % 64) return "cols must be a positive multiple of 64 (steps % 4 == 0: groups of 16, 8, or 4 steps)";
+        const int tail_steps = (cols / 16) % SEG;
+        if (tail_steps != 0 && tail_steps != 4 && tail_steps != 8)
+            return "cols % 256 must be 0, 64, or 128 (groups of 16, 8, or 4 steps)";
         if (ne < 1) return "n_expert must be positive";
         Geo o;
         o.rows = rows; o.cols = cols; o.ne = ne; o.nblk = rows / 16; o.steps = cols / 16;
@@ -378,7 +431,7 @@ inline void census_expert(const Geo &g, const uint8_t *tile, uint32_t *stat) {
                     mn = sc < mn ? sc : mn;
                     mx = sc > mx ? sc : mx;
                 }
-            stat[(size_t)b * g.ngroups + gi] = mn | (width_for(mx - mn) << 8);
+            stat[(size_t)b * g.ngroups + gi] = mn | (width_for_ns(mx - mn, ns) << 8);
         }
 }
 // canonical descriptors from a census: offsets are the exact prefix sums in (block, group) order. false: the payload
@@ -390,11 +443,12 @@ inline bool plan_descs(const Geo &g, const uint32_t *stat, uint32_t *desc, size_
         for (int gi = 0; gi < g.ngroups; ++gi) {
             const size_t i = (size_t)b * g.ngroups + gi;
             const uint32_t base = stat[i] & 0xFFu, w = (stat[i] >> 8) & 0xFu;
-            if (!width_ok(w)) fits = false;
+            const int ns = g.ns_of(gi);
+            if (!width_ok_ns(w, ns)) fits = false;
             const size_t off16 = run / 16u;
             if (off16 > OFF16_MAX) fits = false;
             desc[i] = desc_make(base, w, (uint32_t)(off16 & OFF16_MAX));
-            run += group_bytes(w, g.ns_of(gi));
+            run += group_bytes(w, ns);
         }
     total = run;
     return fits && run <= g.pay_cap;
@@ -592,8 +646,9 @@ inline ExpertCert certify_expert(const Geo &g, Arm arm, const uint8_t *e, const 
                 const size_t di = (size_t)b * g.ngroups + gi;
                 const uint32_t d = ldg<uint32_t>(e + g.desc_off + di * 4u);
                 const uint32_t w = desc_w(d);
-                if (!width_ok(w) || (size_t)desc_off16(d) * 16u != run || d != canon[di]) ++c.bad_desc;
-                run += width_ok(w) ? group_bytes(w, g.ns_of(gi)) : PAY_SLACK;
+                const int ns = g.ns_of(gi);
+                if (!width_ok_ns(w, ns) || (size_t)desc_off16(d) * 16u != run || d != canon[di]) ++c.bad_desc;
+                run += width_ok_ns(w, ns) ? group_bytes(w, ns) : PAY_SLACK;
             }
         if (run > g.pay_cap) ++c.bad_desc;
         c.payload = run;
@@ -1018,7 +1073,8 @@ class GatePlan {
     GatePlan &operator=(GatePlan &&) = delete;
     static GatePlan make(const GateViewArgs &a) {
         using detail::require;
-        require(a.nff > 0 && a.nff <= INT_MAX / 2 && a.nff % 16 == 0 && a.cols > 0, "nff must be a positive multiple of 16 (2 * nff in int)");
+        require(a.nff > 0 && a.nff <= INT_MAX / 2 && a.nff % 16 == 0 && a.cols > 0 && a.cols % 128 == 0,
+                "nff must be a positive multiple of 16 (2 * nff in int) and cols a multiple of 128");
         size_t rows2 = 0;
         require(dt::mul_ok((size_t)a.nff, 2u, rows2) && rows2 <= (size_t)INT_MAX, "2 * nff overflows int");
         detail::cert_view_ok(a.cert, (int)rows2, a.cols);
@@ -1085,7 +1141,7 @@ class DownTailPlan {
     DownTailPlan &operator=(DownTailPlan &&) = delete;
     static DownTailPlan make(const DownTailViewArgs &a) {
         using detail::require;
-        require(a.d.E > 0 && a.d.nff > 0, "positive down dimensions required");
+        require(a.d.E > 0 && a.d.nff > 0 && a.d.nff % 128 == 0, "positive down dimensions required (nff % 128 == 0)");
         detail::cert_view_ok(a.cert, a.d.E, a.d.nff);
         require(a.d.W == a.cert.W() && a.d.estride == a.cert.geo().estride && a.d.n_expert == a.cert.geo().ne, "down job tensor differs from the certificate");
         require(dt::fused_ok(1, 0, a.d, a.t), "down + tail shapes, pointers, strides or overlapping ranges (dt::fused_ok)");
@@ -1497,7 +1553,8 @@ inline int clamp_expert(int32_t e, int ne) { return e < 0 ? 0 : e >= ne ? ne - 1
 inline dev::Raw to_raw(const LRaw &l) { return dev::Raw{l.cw, l.sc}; }
 
 // one lane of a one-token XFull sub-group (the policy of xfull_sched / xfull_pack on the card)
-struct DevX1 {
+template <bool ALLOW_NS4 = true>
+struct DevX1T {
     sycl::sub_group sg;
     int ln;
     using Raw = dev::Raw;
@@ -1532,8 +1589,8 @@ struct DevX1 {
     }
     DL desc_lanes(const uint8_t *dp, int ng) const { return ln < ng ? ldg<uint32_t>(dp + 4 * ln) : 0u; }
     uint32_t bcast(DL dl, int g) const { return sycl::select_from_group(sg, dl, g); }
-    RowWords group(const uint8_t *pay, size_t cap, uint32_t d, int ns) const { return load_row(pay, cap, d, ns, ln); }
-    template <int MUT = 0> static Words4 expand(const RowWords &g, uint32_t d, int ns) { return expand_row<MUT>(g, d, ns); }
+    RowWords group(const uint8_t *pay, size_t cap, uint32_t d, int ns) const { return load_row<ALLOW_NS4>(pay, cap, d, ns, ln); }
+    template <int MUT = 0> static Words4 expand(const RowWords &g, uint32_t d, int ns) { return expand_row<MUT, ALLOW_NS4>(g, d, ns); }
     static Raw raw(Code c, const Words4 &x, int i) { return Raw{c, (x.w[0] >> (8 * i)) & 0xFFu}; }
     static void rotate(Words4 &x) {
         x.w[0] = x.w[1];
@@ -1546,8 +1603,10 @@ struct DevX1 {
     static float zero() { return 0.0f; }
     static float add(float u, float v) { return u + v; }
 };
+using DevX1 = DevX1T<true>;
 // the body of one (expert, block) sub-group for a SEP arm: tot (lane ln = row ln of the block)
-template <Arm A> inline float plain_body(const DevX1 &o, const uint8_t *We, const LayoutDev &L, int blk, const uint16_t *pa, size_t pp) {
+template <Arm A, bool ALLOW_NS4 = true>
+inline float plain_body(const DevX1T<ALLOW_NS4> &o, const uint8_t *We, const LayoutDev &L, int blk, const uint16_t *pa, size_t pp) {
     static_assert(A == Arm::SEP_RAW8 || A == Arm::SEP_PACK, "nvsp::plain_body: SEP arms");
     const uint8_t *cb = We + (size_t)blk * L.steps * CSB;
     if constexpr (A == Arm::SEP_RAW8)
@@ -1580,8 +1639,8 @@ template <Arm A> struct XGateS {
         const int e = clamp_expert(g.tile_exp[t], L.ne);
         const uint8_t *We = W + (size_t)e * L.estride;
         const size_t row0 = one ? 0 : (size_t)s0;
-        const DevX1 o{sg, ln};
-        st[(size_t)sgi * MMAX * 16 + ln] = plain_body<A>(o, We, L, blk, P + row0 * cols, pp);
+        const DevX1T<false> o{sg, ln};
+        st[(size_t)sgi * MMAX * 16 + ln] = plain_body<A, false>(o, We, L, blk, P + row0 * cols, pp);
         const float *sp = &st[0];
         sycl::group_barrier(it.get_group());
         const int lid = (int)it.get_local_linear_id();
@@ -1608,8 +1667,8 @@ template <Arm A> struct DownTailS {
         const int nwg = (int)it.get_group_range(0), g = (int)it.get_group(0);
         const int b = dt::strip_of(g, sgi, nwg, 1, 0), k = dt::slot_of(sgi);
         const int e = clamp_expert(ids[k], L.ne);
-        const DevX1 o{sg, ln};
-        st[(size_t)sgi * 16 + ln] = plain_body<A>(o, W + (size_t)e * L.estride, L, b, Hp + (size_t)k * nff, hpp);
+        const DevX1T<false> o{sg, ln};
+        st[(size_t)sgi * 16 + ln] = plain_body<A, false>(o, W + (size_t)e * L.estride, L, b, Hp + (size_t)k * nff, hpp);
         const float *sp = &st[0];
         const int c = b * 16 + ln;
         float win[4] = {0.0f, 0.0f, 0.0f, 0.0f}, fi = 0.0f;
@@ -1845,7 +1904,7 @@ struct CensusK {
                 mn = sycl::min(mn, sc);
                 mx = sycl::max(mx, sc);
             }
-        stat[i] = mn | (width_for(mx - mn) << 8);
+        stat[i] = mn | (width_for_ns(mx - mn, ns) << 8);
     }
 };
 // SEP code stream (+ RAW8 scale stream) of one expert from its tile copy T into E
@@ -1877,7 +1936,7 @@ struct PackK {
         if (r == 0) *reinterpret_cast<uint32_t *>(E + L.desc_off + 4 * di) = d;
         const int k0 = gi * SEG, ns = imin(SEG, L.steps - k0);
         const size_t off = (size_t)desc_off16(d) * 16u;
-        if (!width_ok(desc_w(d)) || off + group_bytes(desc_w(d), ns) > L.pay_cap) return; // the certifier then fails
+        if (!width_ok_ns(desc_w(d), ns) || off + group_bytes(desc_w(d), ns) > L.pay_cap) return; // the certifier then fails
         uint8_t res[SEG];
         INK_NVSP_UNROLL
         for (int k = 0; k < SEG; ++k) res[k] = k < ns ? (uint8_t)(inc_fetch1(T + (size_t)b * L.steps * TB, k0 + k, r).sc - desc_base(d)) : (uint8_t)0;
@@ -1901,7 +1960,7 @@ struct CertK {
             const int gi = k / SEG, ns = imin(SEG, L.steps - gi * SEG);
             const size_t di = (size_t)b * L.ngroups + gi;
             const uint32_t d = ldg<uint32_t>(E + L.desc_off + 4 * di);
-            if (r == 0 && (k % SEG) == 0 && (d != desc[di] || !width_ok(desc_w(d)))) CtrRef(ctr[1]).fetch_add(1u);
+            if (r == 0 && (k % SEG) == 0 && (d != desc[di] || !width_ok_ns(desc_w(d), ns))) CtrRef(ctr[1]).fetch_add(1u);
             v = LRaw{code_fetch1(cb, k, r), pass_byte(expand_row(load_row(E + L.pay_off, L.pay_cap, d, ns, r), d, ns), k - gi * SEG)};
         }
         uint32_t wa[8], wb[8];

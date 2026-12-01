@@ -160,7 +160,7 @@ constexpr bool gp_fast(uint32_t e) { return gp_base(e) + gp_maxres(e) <= 255u; }
 template <int MUT = 0>
 inline uint32_t gp_make(uint32_t d, int ns, size_t cap) {
     const uint32_t w = desc_w(d), base = desc_base(d), kind = gp_kind_of_w(w);
-    const int nse = (MUT == 2 || ns == SEG) ? SEG : 8;
+    const int nse = (MUT == 2 || ns == SEG) ? SEG : (ns == 4 ? 4 : 8);
     const uint32_t need = (uint32_t)nse * 8u + hi_row_bytes(w, nse) * 16u; // <= 256
     const uint32_t cap32 = MUT == 1 ? (uint32_t)cap : cap > ((size_t)1 << 25) ? (1u << 25) : (uint32_t)cap;
     const bool ok = w != 0u && cap32 >= need;
@@ -174,21 +174,30 @@ inline uint32_t gp_make(uint32_t d, int ns, size_t cap) {
 }
 
 // One lane's group payload words through plan e: exactly load_row(pay, cap, d, ns, ln) for e = gp_make(d, ns, cap),
-// full = (ns == SEG). Every condition is sub-group uniform (e is a broadcast), the loads are those of load_row.
-inline RowWords gp_rows(const uint8_t *pay, uint32_t e, bool full, int ln) {
+// ns in {16, 8, 4}. Every condition is sub-group uniform (e is a broadcast), the loads are those of load_row.
+inline RowWords gp_rows_ns(const uint8_t *pay, uint32_t e, int ns, int ln) {
     RowWords r{0u, 0u, 0u, 0u};
     if (!gp_ok(e)) return r;
+    const int nse = (ns == SEG) ? SEG : (ns == 4 ? 4 : 8);
     const uint8_t *P = pay + gp_off(e);
-    if (full) {
+    if (nse == SEG) {
         const uint64_t v = ldg<uint64_t>(P + 8 * ln);
         r.lo0 = (uint32_t)v;
         r.lo1 = (uint32_t)(v >> 32);
-    } else
+    } else if (nse == 8) {
         r.lo0 = ldg<uint32_t>(P + 4 * ln);
+    } else {
+        r.lo0 = ldg<uint16_t>(P + 2 * ln);
+    }
     const uint32_t kind = gp_kind(e);
     if (kind == 0u) return r;
-    const uint8_t *H = P + (full ? 128 : 64);
-    const uint32_t hb = (full ? 2u : 1u) << (kind - 1u); // hi_row_bytes: w 5 ns / 8, w 6 ns / 4, w 8 ns / 2
+    const uint8_t *H = P + (size_t)nse * 8u;
+    if (nse == 4) {
+        if (kind == 2u) r.hi0 = ldg<uint8_t>(H + ln);
+        else if (kind == 3u) r.hi0 = ldg<uint16_t>(H + 2 * ln);
+        return r;
+    }
+    const uint32_t hb = (nse == SEG ? 2u : 1u) << (kind - 1u); // hi_row_bytes: w 5 ns / 8, w 6 ns / 4, w 8 ns / 2
     if (hb == 1u) r.hi0 = ldg<uint8_t>(H + ln);
     else if (hb == 2u) r.hi0 = ldg<uint16_t>(H + 2 * ln);
     else if (hb == 4u) r.hi0 = ldg<uint32_t>(H + 4 * ln);
@@ -198,6 +207,9 @@ inline RowWords gp_rows(const uint8_t *pay, uint32_t e, bool full, int ln) {
         r.hi1 = (uint32_t)(v >> 32);
     }
     return r;
+}
+inline RowWords gp_rows(const uint8_t *pay, uint32_t e, bool full, int ln) {
+    return gp_rows_ns(pay, e, full ? SEG : 8, ln);
 }
 
 // bit p (p < 4) of x -> bit 8 p
@@ -209,12 +221,21 @@ constexpr uint32_t spread_bit4(uint32_t x) {
 
 // Targeted extraction: the packed chunk word of step offset kk (byte p = scale of step 4 p + kk) straight from the
 // row words, without building the 4 pass words. Byte p of the result before the base add is exactly byte kk of
-// expand_words' X[p] before its base add (lo nibble | hi bits << 4, for ANY row words), so the result equals
+// expand_words_ns's X[p] before its base add (lo nibble | hi bits << 4, for ANY row words), so the result equals
 // pack_chunk_scales4(expand_row(...), kk) whenever the base add cannot carry (gp_fast).
 // MUT (host test only): 1 wrong step offset ((kk + 1) & 3), 2 pass 0 duplicated into pass 1
 template <int MUT = 0>
-inline uint32_t gp_word_fast(const RowWords &r, uint32_t e, bool full, int kk) {
+inline uint32_t gp_word_fast_ns(const RowWords &r, uint32_t e, int ns, int kk) {
     const int k = MUT == 1 ? ((kk + 1) & 3) : kk;
+    if (ns == 4) {
+        uint32_t R = (r.lo0 >> (4u * (uint32_t)k)) & 0xFu;
+        const uint32_t kind = gp_kind(e);
+        if (kind == 3u) R |= ((r.hi0 >> (4u * (uint32_t)k)) & 0xFu) << 4;
+        else if (kind == 2u) R |= ((r.hi0 >> (2u * (uint32_t)k)) & 0x3u) << 4;
+        if constexpr (MUT == 2) R = (R & 0xFFFF00FFu) | ((R & 0xFFu) << 8);
+        return R + gp_base(e) * 0x01010101u;
+    }
+    const bool full = (ns == SEG);
     const uint32_t s = 8u * (uint32_t)k;
     const uint32_t a = ((r.lo0 >> s) & 0xFFu) | (((r.lo1 >> s) & 0xFFu) << 16);
     uint32_t R = (a | (a << 4)) & 0x0F0F0F0Fu; // byte p: lo nibble of step 4 p + kk
@@ -232,22 +253,30 @@ inline uint32_t gp_word_fast(const RowWords &r, uint32_t e, bool full, int kk) {
     if constexpr (MUT == 2) R = (R & 0xFFFF00FFu) | ((R & 0xFFu) << 8);
     return R + gp_base(e) * 0x01010101u;
 }
+template <int MUT = 0>
+inline uint32_t gp_word_fast(const RowWords &r, uint32_t e, bool full, int kk) {
+    return gp_word_fast_ns<MUT>(r, e, full ? SEG : 8, kk);
+}
 // The N packed words of consecutive step offsets kk0 .. kk0 + N - 1 of one row, exact for every input: the targeted
-// path when carry-free (always, for certified tensors), else expand_words with the plan's width + pack_chunk_scales4
+// path when carry-free (always, for certified tensors), else expand_words_ns with the plan's width + pack_chunk_scales4
 // (bit-identical to the original load_row + expand_row + pack_chunk_scales4 sequence). One uniform branch per row.
 // MUT (host test only): 1, 2 as gp_word_fast / pack_chunk_scales4, 6 the targeted path even when the base add carries
 template <int MUT, int N>
-inline void gp_words(const RowWords &r, uint32_t e, bool full, int kk0, uint32_t *w) {
+inline void gp_words_ns(const RowWords &r, uint32_t e, int ns, int kk0, uint32_t *w) {
     constexpr int XM = (MUT == 1 || MUT == 2) ? MUT : 0;
     if (MUT == 6 || gp_fast(e)) {
         INK_NVSP_EXT_UNROLL
-        for (int k = 0; k < N; ++k) w[k] = gp_word_fast<XM>(r, e, full, kk0 + k);
+        for (int k = 0; k < N; ++k) w[k] = gp_word_fast_ns<XM>(r, e, ns, kk0 + k);
     } else {
         Words4 x;
-        expand_words(r.lo0, r.lo1, r.hi0, r.hi1, gp_base(e), gp_width(e), full, x.w);
+        expand_words_ns(r.lo0, r.lo1, r.hi0, r.hi1, gp_base(e), gp_width(e), ns, x.w);
         INK_NVSP_EXT_UNROLL
         for (int k = 0; k < N; ++k) w[k] = pack_chunk_scales4<XM>(x, kk0 + k);
     }
+}
+template <int MUT, int N>
+inline void gp_words(const RowWords &r, uint32_t e, bool full, int kk0, uint32_t *w) {
+    gp_words_ns<MUT, N>(r, e, full ? SEG : 8, kk0, w);
 }
 
 // Per-sub-group SEP_PACK producer for XProd2S<SM, SR, KC, MODE>.
@@ -312,16 +341,16 @@ struct Prod2PackStepper {
         return G::blk(MODE, nff, rb0 + u.r, u.j);
     }
     inline int nseg() const { return (steps + SEG - 1) / SEG; }
-    inline bool full_of(int g) const { return steps - g * SEG >= SEG; }
+    inline int ns_of(int g) const { return imin(SEG, steps - g * SEG); }
     inline int code_kk(int i) const { return MUT == 7 ? G::unit(sgi, i).kk : unit(sgi, i).kk; }
 
     // the NUB packed words of block slot b from rows rw under plan e
-    inline void words(int b, const RowWords &rw, uint32_t e, bool full, uint32_t *w) const {
-        gp_words<XM, NUB>(rw, e, full, unit(sgi, b * NUB).kk, w);
+    inline void words(int b, const RowWords &rw, uint32_t e, int ns, uint32_t *w) const {
+        gp_words_ns<XM, NUB>(rw, e, ns, unit(sgi, b * NUB).kk, w);
     }
-    inline Words4 xwords(const RowWords &rw, uint32_t e, bool full) const {
+    inline Words4 xwords(const RowWords &rw, uint32_t e, int ns) const {
         Words4 x;
-        expand_words(rw.lo0, rw.lo1, rw.hi0, rw.hi1, gp_base(e), gp_width(e), full, x.w);
+        expand_words_ns(rw.lo0, rw.lo1, rw.hi0, rw.hi1, gp_base(e), gp_width(e), ns, x.w);
         return x;
     }
 
@@ -346,24 +375,24 @@ struct Prod2PackStepper {
     template <class BC>
     inline void begin_seg0(const BC &bc, LRaw *raw) {
         const uint8_t *pay = We + pay_off;
-        const bool f0 = full_of(0), f1 = full_of(1);
+        const int ns0 = ns_of(0), ns1 = ns_of(1);
         uint32_t e0[NB];
         RowWords r0[NB];
         INK_NVSP_EXT_UNROLL
         for (int b = 0; b < NB; ++b) {
             e0[b] = bc(b, 0);
-            r0[b] = gp_rows(pay, e0[b], f0, ln);
+            r0[b] = gp_rows_ns(pay, e0[b], ns0, ln);
         }
         if (SEG < steps) {
             INK_NVSP_EXT_UNROLL
             for (int b = 0; b < NB; ++b) {
                 epend[b] = bc(b, 1);
-                pend[b] = gp_rows(pay, epend[b], f1, ln);
+                pend[b] = gp_rows_ns(pay, epend[b], ns1, ln);
             }
         }
         if constexpr (PK) {
             INK_NVSP_EXT_UNROLL
-            for (int b = 0; b < NB; ++b) words(b, r0[b], e0[b], f0, &cur[b * NUB]);
+            for (int b = 0; b < NB; ++b) words(b, r0[b], e0[b], ns0, &cur[b * NUB]);
             INK_NVSP_EXT_UNROLL
             for (int i = 0; i < NU; ++i) {
                 q[i] = cur[i];
@@ -371,7 +400,7 @@ struct Prod2PackStepper {
             }
         } else {
             INK_NVSP_EXT_UNROLL
-            for (int b = 0; b < NB; ++b) x1[b] = xwords(r0[b], e0[b], f0);
+            for (int b = 0; b < NB; ++b) x1[b] = xwords(r0[b], e0[b], ns0);
             gcur = -1;
             INK_NVSP_EXT_UNROLL
             for (int i = 0; i < NU; ++i) raw[i].sc = pass_byte(x1[slot(i)], unit(sgi, i).kk);
@@ -388,9 +417,9 @@ struct Prod2PackStepper {
             INK_NVSP_EXT_UNROLL
             for (int i = 0; i < NU; ++i) nx[i] = 0u;
             if (g + 1 < ng) {
-                const bool f = full_of(g + 1);
+                const int ns1 = ns_of(g + 1);
                 INK_NVSP_EXT_UNROLL
-                for (int b = 0; b < NB; ++b) words(b, pend[b], epend[b], f, &nx[b * NUB]);
+                for (int b = 0; b < NB; ++b) words(b, pend[b], epend[b], ns1, &nx[b * NUB]);
             }
             INK_NVSP_EXT_UNROLL
             for (int i = 0; i < NU; ++i) {
@@ -405,19 +434,19 @@ struct Prod2PackStepper {
             INK_NVSP_EXT_UNROLL
             for (int b = 0; b < NB; ++b) x0[b] = x1[b];
             if (g + 1 < ng && MUT != 4) {
-                const bool f = full_of(g + 1);
+                const int ns1 = ns_of(g + 1);
                 INK_NVSP_EXT_UNROLL
-                for (int b = 0; b < NB; ++b) x1[b] = xwords(pend[b], epend[b], f);
+                for (int b = 0; b < NB; ++b) x1[b] = xwords(pend[b], epend[b], ns1);
             }
             gcur = g;
         }
         const int gp = MUT == 5 ? g + 1 : g + 2;
         if (gp < ng) {
-            const bool f = full_of(gp);
+            const int nsp = ns_of(gp);
             INK_NVSP_EXT_UNROLL
             for (int b = 0; b < NB; ++b) {
                 epend[b] = bc(b, gp);
-                pend[b] = gp_rows(pay, epend[b], f, ln);
+                pend[b] = gp_rows_ns(pay, epend[b], nsp, ln);
             }
         }
     }
@@ -460,28 +489,28 @@ inline void unpack_block_scales_lane(const uint8_t *pay, int steps, int ngroups,
     if (ngroups <= 0) return;
     uint32_t e_cur = bc(0);
     int ns_cur = imin(SEG, steps);
-    bool full_cur = (MUT == 4) || (ns_cur == SEG);
-    RowWords rw_cur = gp_rows(pay, e_cur, full_cur, ln);
+    int ns_cur_eff = (MUT == 4) ? SEG : ns_cur;
+    RowWords rw_cur = gp_rows_ns(pay, e_cur, ns_cur_eff, ln);
     for (int g = 0; g < ngroups; ++g) {
         uint32_t e_nxt = 0u;
         int ns_nxt = 0;
-        bool full_nxt = false;
+        int ns_nxt_eff = 0;
         RowWords rw_nxt{0u, 0u, 0u, 0u};
         if (g + 1 < ngroups) {
             e_nxt = bc(MUT == 3 ? g : (g + 1));
             ns_nxt = imin(SEG, steps - (g + 1) * SEG);
-            full_nxt = (MUT == 4) || (ns_nxt == SEG);
-            rw_nxt = gp_rows(pay, e_nxt, full_nxt, ln);
+            ns_nxt_eff = (MUT == 4) ? SEG : ns_nxt;
+            rw_nxt = gp_rows_ns(pay, e_nxt, ns_nxt_eff, ln);
         }
         Words4 x;
-        expand_words(rw_cur.lo0, rw_cur.lo1, rw_cur.hi0, rw_cur.hi1, gp_base(e_cur), gp_width(e_cur), full_cur, x.w);
+        expand_words_ns(rw_cur.lo0, rw_cur.lo1, rw_cur.hi0, rw_cur.hi1, gp_base(e_cur), gp_width(e_cur), ns_cur_eff, x.w);
         uint32_t *dst = sc_blk + (size_t)(g * (SEG / TP)) * 16u + (size_t)ln;
         if constexpr (MUT == 5) {
             dst[0 * 16] = x.w[1];
-            dst[1 * 16] = x.w[0];
+            if (ns_cur >= 8) dst[1 * 16] = x.w[0];
         } else {
             dst[0 * 16] = x.w[0];
-            dst[1 * 16] = (MUT == 2 && ns_cur < SEG) ? x.w[0] : x.w[1];
+            if (ns_cur >= 8) dst[1 * 16] = (MUT == 2 && ns_cur < SEG) ? x.w[0] : x.w[1];
         }
         if (ns_cur == SEG && MUT != 1) {
             dst[2 * 16] = x.w[2];
@@ -489,7 +518,7 @@ inline void unpack_block_scales_lane(const uint8_t *pay, int steps, int ngroups,
         }
         e_cur = e_nxt;
         ns_cur = ns_nxt;
-        full_cur = full_nxt;
+        ns_cur_eff = ns_nxt_eff;
         rw_cur = rw_nxt;
     }
 }

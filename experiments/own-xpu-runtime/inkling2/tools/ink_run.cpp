@@ -699,8 +699,10 @@ int main(int argc, char **argv) {
             }
             const tp2m::FullAttnSliceCfg tp2_attn_cfg = Engine::tp2_full_attn_cfg(tp2_hp, tp_world);
             Engine::tp2_validate_gguf_full_attn(g, tp2_hp, tp2_attn_cfg);
+            const bool tp2_use_nff = Engine::tp2_nff_split_active(tp2_hp, tp_world);
+            if (tp2_use_nff) Engine::tp2_validate_gguf_moe_nff(g, tp2_hp, tp_world);
             for (int r = 0; r < tp_world; ++r)
-                tp_slices[r] = tp2m::make_tp2_slice_fn(r, tp_cut, tp2_hp.vocab_padded, tp2_attn_cfg, tp_world);
+                tp_slices[r] = Engine::tp2_make_slice_fn(r, tp_cut, tp2_hp, tp2_attn_cfg, tp_world, tp2_use_nff);
         }
 #endif
         const auto host_t = [embd_host](const Tensor &t) { return embd_host && t.name == "token_embd.weight"; };
@@ -898,7 +900,14 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, " + card %d (rank %d, %.2f GiB, vocab=%d)",
                              d_tp_peers[r - 1]->index, r, d_tp_peers[r - 1]->allocated / 1073741824.0,
                              ep_tp_peers[r - 1]->tp2_out_valid);
-            std::fprintf(stderr, "; %d experts/card\n", e.tp2_ne_local);
+            if (e.tp2_nff_split) {
+                std::fprintf(stderr, "; n_ff-split (%d", e.tp2_nff_local);
+                for (int r = 1; r < tp_world; ++r)
+                    std::fprintf(stderr, "+%d", ep_tp_peers[r - 1]->tp2_nff_local);
+                std::fprintf(stderr, ", %d experts/card)\n", e.tp2_ne_local);
+            } else {
+                std::fprintf(stderr, "; %d experts/card\n", e.tp2_ne_local);
+            }
         }
 #endif
 #ifdef INK_WIDE_MULTI

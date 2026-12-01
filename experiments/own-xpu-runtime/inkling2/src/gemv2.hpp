@@ -839,11 +839,24 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             if (slice_fn) {
                 TensorSlice sl{};
                 if (slice_fn(t, sl)) {
-                    if (sl.strided)
-                        throw std::runtime_error("planarize: strided TensorSlice not supported for skipped tensor " + t.name);
-                    if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
-                        sl.desc.bytes != sl.byte_len)
-                        throw std::runtime_error("planarize: invalid TensorSlice for " + t.name);
+                    auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
+                        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+                        r = a * b;
+                        return true;
+                    };
+                    if (sl.strided) {
+                        uint64_t src_tot = 0, dst_tot = 0;
+                        if (sl.nrows == 0 || sl.src_row_bytes == 0 || sl.dst_row_bytes == 0 ||
+                            sl.col_byte_off > sl.src_row_bytes || sl.dst_row_bytes > sl.src_row_bytes - sl.col_byte_off ||
+                            !mul64(sl.nrows, sl.src_row_bytes, src_tot) || src_tot != t.bytes ||
+                            !mul64(sl.nrows, sl.dst_row_bytes, dst_tot) || dst_tot != sl.byte_len ||
+                            sl.desc.bytes != sl.byte_len)
+                            throw std::runtime_error("planarize: invalid strided TensorSlice for " + t.name);
+                    } else {
+                        if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
+                            sl.desc.bytes != sl.byte_len)
+                            throw std::runtime_error("planarize: invalid TensorSlice for " + t.name);
+                    }
                     dec_slices[t.name] = sl;
                     fb = std::max<size_t>(fb, (size_t)sl.byte_len);
                     continue;
@@ -862,8 +875,12 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             if (sliced) w.sliced_desc[t.name] = sit->second.desc;
             const Tensor &td = sliced ? w.sliced_desc[t.name] : t;
             auto fetch_td = [&]() {
-                if (sliced) w.fetch_slice(d, g, t, sit->second.byte_off, sit->second.byte_len, file);
-                else w.fetch(d, g, t, file);
+                if (sliced) {
+                    if (sit->second.strided) w.fetch_strided_slice(d, g, t, sit->second, file);
+                    else w.fetch_slice(d, g, t, sit->second.byte_off, sit->second.byte_len, file);
+                } else {
+                    w.fetch(d, g, t, file);
+                }
             };
             if (q6k_target(td)) { // the planar copy only (the same bytes as from the arena copy)
                 const size_t rb = planar_stride(td);

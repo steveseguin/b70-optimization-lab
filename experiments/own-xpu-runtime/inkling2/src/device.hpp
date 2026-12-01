@@ -333,7 +333,7 @@ struct Device {
 struct TensorSlice {
     uint64_t byte_off = 0;      // byte offset within tensor's file payload (contiguous mode)
     uint64_t byte_len = 0;      // byte length to read (> 0 when sliced; == desc.bytes)
-    bool strided = false;       // true for 2D column-sliced tensors (e.g. Q8_0 attn_output.weight)
+    bool strided = false;       // true for 2D/3D strided-sliced tensors (e.g. Q8_0 attn_output or n_ff-split MoE)
     uint64_t nrows = 0;         // row count when strided
     uint64_t src_row_bytes = 0; // source file bytes per row when strided
     uint64_t col_byte_off = 0;  // per-row byte offset when strided
@@ -492,6 +492,23 @@ struct Weights {
             throw std::runtime_error("weights: fetch_slice out of bounds for " + t.name);
         copy_items(d, g, {{g.data_off + t.off + byte_off, byte_len, dst}});
     }
+    void fetch_strided_slice(Device &d, const GGUF &g, const Tensor &t, const TensorSlice &sl, uint8_t *dst) {
+        auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
+            if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+            r = a * b;
+            return true;
+        };
+        uint64_t src_tot = 0, dst_tot = 0;
+        if (!sl.strided || !dst || sl.nrows == 0 || sl.src_row_bytes == 0 || sl.dst_row_bytes == 0 ||
+            sl.col_byte_off > sl.src_row_bytes || sl.dst_row_bytes > sl.src_row_bytes - sl.col_byte_off ||
+            !mul64(sl.nrows, sl.src_row_bytes, src_tot) || src_tot != t.bytes ||
+            !mul64(sl.nrows, sl.dst_row_bytes, dst_tot) || dst_tot != sl.byte_len ||
+            sl.desc.bytes != sl.byte_len ||
+            g.data_off > std::numeric_limits<uint64_t>::max() - t.off ||
+            g.data_off + t.off > std::numeric_limits<uint64_t>::max() - src_tot)
+            throw std::runtime_error("weights: fetch_strided_slice out of bounds for " + t.name);
+        copy_strided_items(d, g, {{g.data_off + t.off, sl.nrows, sl.src_row_bytes, sl.col_byte_off, sl.dst_row_bytes, dst}});
+    }
     void copy_items(Device &d, const GGUF &g, const std::vector<CopyItem> &list) {
         uint8_t *stage[2] = {(uint8_t *)aligned_alloc(4096, PIECE + 8192), (uint8_t *)aligned_alloc(4096, PIECE + 8192)};
         if (!stage[0] || !stage[1]) {
@@ -537,24 +554,33 @@ struct Weights {
     void copy_strided_items(Device &d, const GGUF &g, const std::vector<StridedCopyItem> &list) {
         std::vector<uint8_t> raw, packed;
         for (const auto &it : list) {
-            if (it.nrows == 0 || it.src_row_bytes == 0 || it.dst_row_bytes == 0 ||
+            if (!it.dst || it.nrows == 0 || it.src_row_bytes == 0 || it.dst_row_bytes == 0 ||
                 it.col_byte_off > it.src_row_bytes || it.dst_row_bytes > it.src_row_bytes - it.col_byte_off ||
                 it.nrows > std::numeric_limits<size_t>::max() / it.src_row_bytes ||
                 it.nrows > std::numeric_limits<size_t>::max() / it.dst_row_bytes)
                 throw std::runtime_error("weights: invalid strided copy geometry");
-            const size_t src_tot = (size_t)it.nrows * (size_t)it.src_row_bytes;
-            const size_t dst_tot = (size_t)it.nrows * (size_t)it.dst_row_bytes;
-            raw.resize(src_tot);
-            packed.resize(dst_tot);
-            g.read_at(raw.data(), src_tot, it.file_off);
-            for (size_t r = 0; r < (size_t)it.nrows; ++r) {
-                std::memcpy(packed.data() + r * (size_t)it.dst_row_bytes,
-                            raw.data() + r * (size_t)it.src_row_bytes + (size_t)it.col_byte_off,
-                            (size_t)it.dst_row_bytes);
+            const uint64_t src_tot = it.nrows * it.src_row_bytes;
+            if (it.file_off > std::numeric_limits<uint64_t>::max() - src_tot)
+                throw std::runtime_error("weights: strided copy file offset overflow");
+            // Stream in <= PIECE (32 MiB) row chunks so 3D MoE strided slices keep host RAM compact (~48 MiB)
+            const uint64_t chunk_rows =
+                std::max<uint64_t>(1u, std::min<uint64_t>(it.nrows, (uint64_t)PIECE / it.src_row_bytes));
+            raw.resize((size_t)(chunk_rows * it.src_row_bytes));
+            packed.resize((size_t)(chunk_rows * it.dst_row_bytes));
+            for (uint64_t r0 = 0; r0 < it.nrows; r0 += chunk_rows) {
+                const uint64_t nr = std::min<uint64_t>(chunk_rows, it.nrows - r0);
+                const size_t src_b = (size_t)(nr * it.src_row_bytes);
+                const size_t dst_b = (size_t)(nr * it.dst_row_bytes);
+                g.read_at(raw.data(), src_b, it.file_off + r0 * it.src_row_bytes);
+                for (uint64_t r = 0; r < nr; ++r) {
+                    std::memcpy(packed.data() + (size_t)(r * it.dst_row_bytes),
+                                raw.data() + (size_t)(r * it.src_row_bytes + it.col_byte_off),
+                                (size_t)it.dst_row_bytes);
+                }
+                d.q.memcpy(it.dst + (size_t)(r0 * it.dst_row_bytes), packed.data(), dst_b).wait_and_throw();
+                d.check_async();
+                bytes += dst_b;
             }
-            d.q.memcpy(it.dst, packed.data(), dst_tot).wait_and_throw();
-            d.check_async();
-            bytes += dst_tot;
         }
     }
 #endif

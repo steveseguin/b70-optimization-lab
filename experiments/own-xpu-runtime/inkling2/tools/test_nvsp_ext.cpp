@@ -576,7 +576,7 @@ RefPlan ref_plan(uint32_t d, int ns, size_t cap) {
     const uint32_t w = nvsp::desc_w(d);
     RefPlan r{false, 0u, w == 5 ? 1u : w == 6 ? 2u : w == 8 ? 3u : 0u, nvsp::desc_base(d)};
     if (w == 0) return r;
-    const int nse = ns == nvsp::SEG ? nvsp::SEG : 8;
+    const int nse = ns == nvsp::SEG ? nvsp::SEG : (ns == 4 ? 4 : 8);
     const size_t need = (size_t)nse * 8u + (size_t)nvsp::hi_row_bytes(w, nse) * 16u;
     if (cap < need) return r;
     size_t off = (size_t)nvsp::desc_off16(d) * 16u;
@@ -755,7 +755,7 @@ void test_stepper_units() {
                             if (!plan_eq(nvsp::gp_make<2>(d, ns, cap), rp)) ++mut2;
                             if (!plan_eq(nvsp::gp_make<3>(d, ns, cap), rp)) ++mut3;
                             for (int ln = 0; ln < 16; ++ln)
-                                if (!rows_eq(nvsp::gp_rows(pay.ptr, e, ns == nvsp::SEG, ln), nvsp::load_row(pay.ptr, cap, d, ns, ln))) ++row_mism;
+                                if (!rows_eq(nvsp::gp_rows_ns(pay.ptr, e, ns, ln), nvsp::load_row(pay.ptr, cap, d, ns, ln))) ++row_mism;
                         }
         std::printf("    (a) %llu plans x 16 lanes: plan mism %llu, row mism %llu (ok %llu, clamped %llu); mutants 1/2/3: %llu/%llu/%llu\n",
                     (unsigned long long)plans, (unsigned long long)plan_mism, (unsigned long long)row_mism, (unsigned long long)n_ok,

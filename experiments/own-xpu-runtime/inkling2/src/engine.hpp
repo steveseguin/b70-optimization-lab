@@ -85,6 +85,7 @@
 #include "out_q6_m28.hpp"
 #include "router_m8_ksplit.hpp"
 #include "tp2_moe.hpp"
+#include "nff_split_plan.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
@@ -644,6 +645,11 @@ struct Engine {
     int tp2_e_lo = 0;                               // inclusive local expert start
     int tp2_e_hi = 0;                               // exclusive local expert end
     int tp2_ne_local = 0;                           // local expert count (e_hi - e_lo)
+    // Win #54: n_ff-Split Row/Col-Parallel MoE TP (576+576 TP=2, 320+320+256+256 TP=4, align=64; strict 0/1, default 1)
+    bool tp_nff_split_on = live_env_flag("INK_TP_NFF_SPLIT", true);
+    bool tp2_nff_split = false;                     // true when constructed with n_ff-split MoE TP weights
+    int tp2_nff_f0 = 0;                             // inclusive local n_ff start when tp2_nff_split
+    int tp2_nff_local = 0;                          // local intermediate width (nff_loc) when tp2_nff_split
     tp2m::FullAttnSliceCfg tp2_attn_cfg{};          // Win #47/#48: dynamic mask & dims for 8-full-app-only head-parallel TP
     bool tp2_full_attn_on = false;                  // true when constructed with full-app attention weight & KV slices
     tp2m::Bridge *tp2 = nullptr;                    // driver-owned shared ordinary-host staging bridge
@@ -766,6 +772,104 @@ struct Engine {
         return tp2_full_attn_on && ip >= 0 && ip < 64 && ((tp2_attn_cfg.full_phys_mask & (uint64_t{1} << (unsigned)ip)) != 0);
     }
 
+    // Win #54: n_ff-Split Row/Col-Parallel MoE TP eligibility, GGUF preflight, and 3D strided weight slicer.
+    static bool tp2_nff_split_eligible(const HParams &h, int tp_world) {
+        if (tp_world != 2 && tp_world != 4) return false;
+        if (h.n_ff <= 0 || h.n_ff > 65536 || (h.n_ff % 64) != 0 || (h.n_ff / 64) < tp_world) return false;
+        if (h.n_embd <= 0 || h.n_expert != tp2m::NE_EXPERTS || h.n_used != tp2m::NU_SLOTS) return false;
+        const nffsp::NffSplitPlan pl = nffsp::NffSplitPlan::make(nffsp::NffSplitCfg{h.n_ff, tp_world, 64});
+        for (int r = 0; r < tp_world; ++r) {
+            if (!nffsp::check_kernel_compat(h.n_embd, pl.rank(r).nff_loc, h.n_expert).all_ok_with_nvsp_ns4())
+                return false;
+        }
+        return true;
+    }
+
+    static bool tp2_nff_split_active(const HParams &h, int tp_world) {
+        const bool enabled = live_env_flag("INK_TP_NFF_SPLIT", true);
+        return enabled && tp2_nff_split_eligible(h, tp_world);
+    }
+
+    static bool gguf_to_moe_fmt(uint32_t gtype, nffsp::MoEFormat &out) noexcept {
+        switch (gtype) {
+        case G_NVFP4:  out = nffsp::MoEFormat::NVFP4;  return true;
+        case G_Q5_K:   out = nffsp::MoEFormat::Q5_K;   return true;
+        case G_Q4_K:   out = nffsp::MoEFormat::Q4_K;   return true;
+        case G_IQ4_XS: out = nffsp::MoEFormat::IQ4_XS; return true;
+        case G_Q5_0:   out = nffsp::MoEFormat::Q5_0;   return true;
+        case G_IQ4_NL: out = nffsp::MoEFormat::IQ4_NL; return true;
+        default:       return false;
+        }
+    }
+
+    static void tp2_validate_gguf_moe_nff(const GGUF &g, const HParams &h, int tp_world) {
+        if (!tp2_nff_split_eligible(h, tp_world))
+            throw std::runtime_error("INK_TP_NFF_SPLIT: model/world shape ineligible for n_ff-split MoE TP");
+        const nffsp::NffSplitPlan pl = nffsp::NffSplitPlan::make(nffsp::NffSplitCfg{h.n_ff, tp_world, 64});
+        int seen_gu = 0, seen_dn = 0;
+        for (const Tensor &t : g.tensors) {
+            const bool is_gu = nffsp::detail::ends_with(t.name, ".ffn_gate_up_exps.weight");
+            const bool is_dn = nffsp::detail::ends_with(t.name, ".ffn_down_exps.weight");
+            if (!is_gu && !is_dn) continue;
+            nffsp::MoEFormat fmt{};
+            if (!gguf_to_moe_fmt(t.type, fmt))
+                throw std::runtime_error("INK_TP_NFF_SPLIT: unsupported GGUF MoE weight type for " + t.name);
+            if (t.ne.size() < 4)
+                throw std::runtime_error("INK_TP_NFF_SPLIT: malformed tensor ne[] for " + t.name);
+            for (int r = 0; r < tp_world; ++r) {
+                const nffsp::StridedSliceSpec sp = nffsp::slice_moe_nff_bounds(
+                    t.name, fmt, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                    t.bytes, h.n_embd, h.n_expert, pl, r);
+                if (sp.kind == nffsp::MoETensorKind::NONE || sp.out_bytes == 0u)
+                    throw std::runtime_error("INK_TP_NFF_SPLIT: empty slice for " + t.name);
+            }
+            if (is_gu) ++seen_gu;
+            else ++seen_dn;
+        }
+        if (seen_gu == 0 || seen_gu != seen_dn)
+            throw std::runtime_error("INK_TP_NFF_SPLIT: mismatched gate_up / down MoE weight count in GGUF");
+    }
+
+    static SliceFn tp2_make_slice_fn(int rank, int cut, const HParams &h, const tp2m::FullAttnSliceCfg &attn_cfg,
+                                     int tp_world, bool use_nff_split) {
+        SliceFn base_fn = tp2m::make_tp2_slice_fn(rank, cut, h.vocab_padded, attn_cfg, tp_world);
+        if (!use_nff_split) return base_fn;
+        if (!tp2_nff_split_eligible(h, tp_world))
+            throw std::invalid_argument("tp2_make_slice_fn: model/world ineligible for n_ff-split");
+        const nffsp::NffSplitPlan plan = nffsp::NffSplitPlan::make(nffsp::NffSplitCfg{h.n_ff, tp_world, 64});
+        const int E = h.n_embd;
+        const int ne = h.n_expert;
+        return [rank, E, ne, plan, base_fn = std::move(base_fn)](const Tensor &t, TensorSlice &sl) -> bool {
+            if (t.ne.size() < 4) return false;
+            const bool is_gu = nffsp::detail::ends_with(t.name, ".ffn_gate_up_exps.weight");
+            const bool is_dn = nffsp::detail::ends_with(t.name, ".ffn_down_exps.weight");
+            if (is_gu || is_dn) {
+                nffsp::MoEFormat fmt{};
+                if (!gguf_to_moe_fmt(t.type, fmt))
+                    throw std::runtime_error("tp2_make_slice_fn: unsupported MoE weight type for " + t.name);
+                const nffsp::StridedSliceSpec sp = nffsp::slice_moe_nff_bounds(
+                    t.name, fmt, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                    t.bytes, E, ne, plan, rank);
+                if (sp.kind == nffsp::MoETensorKind::NONE) return false;
+                sl.strided = true;
+                sl.byte_off = 0;
+                sl.byte_len = sp.out_bytes;
+                sl.nrows = sp.nrows;
+                sl.src_row_bytes = sp.src_row_bytes;
+                sl.col_byte_off = sp.col_byte_off;
+                sl.dst_row_bytes = sp.dst_row_bytes;
+                sl.desc = t;
+                sl.desc.bytes = sp.out_bytes;
+                sl.desc.ne[0] = sp.out_ne0;
+                sl.desc.ne[1] = sp.out_ne1;
+                sl.desc.ne[2] = sp.out_ne2;
+                sl.desc.ne[3] = sp.out_ne3;
+                return true;
+            }
+            return base_fn(t, sl);
+        };
+    }
+
     // Exact per-rank live VRAM admission budget matching Win #46-#48 TP=2 / TP=4 (1/tp_world MoE experts,
     // full-app attention weights & KV caches, 1/tp_world output.weight on peer ranks, 1/tp_world NVSP RAW8 sidecar),
     // Engine's SWA ring (next_pow2(n_swa + ub + PVB)), 49 layer buffers, exact P (max of score/win_tile/XMX/xdense),
@@ -830,10 +934,13 @@ struct Engine {
         uint64_t pre_p_exact_b = full_kv_b;
         for (uint64_t term : {swa_kv_b, lbuf_b, rel_tab_b, pre_p_act_b})
             pre_p_exact_b = chk_add(pre_p_exact_b, term);
-        // Per-rank sliced weight + NVSP RAW8 budget (TP=2: 8.45/8.25 + 0.62 GiB; TP=4: 5.65/5.35 + 0.31 GiB).
+        // Per-rank sliced weight + NVSP RAW8 budget (TP=2: 8.45/8.25 + 0.62 GiB; TP=4: 5.65/5.35 + 0.31 GiB;
+        // TP=4 n_ff-split ranks 0/1 own 320/1152 vs 288/1152 mean -> +0.40 GiB weights, +0.05 GiB NVSP sidecar).
         const bool nvsp_on = !std::getenv("INK_NVSP") || std::strcmp(std::getenv("INK_NVSP"), "0") != 0;
-        const double wt_gib = (tp_world == 4) ? (is_peer ? 5.35 : 5.65) : (is_peer ? 8.25 : 8.45);
-        const double nvsp_gib = (tp_world == 4) ? 0.31 : 0.62;
+        const bool nff_tp4_extra = (tp_world == 4) && tp2_nff_split_active(h, tp_world);
+        const double wt_gib = ((tp_world == 4) ? (is_peer ? 5.35 : 5.65) : (is_peer ? 8.25 : 8.45)) +
+                              (nff_tp4_extra ? 0.40 : 0.0);
+        const double nvsp_gib = ((tp_world == 4) ? 0.31 : 0.62) + (nff_tp4_extra ? 0.05 : 0.0);
         const uint64_t weights_b = (uint64_t)(wt_gib * 1073741824.0);
         const uint64_t nvsp_b = nvsp_on ? (uint64_t)(nvsp_gib * 1073741824.0) : 0u;
         // Exact prow / pv_rows / P / pvpart / pml / fst allocations matching Engine ctor (lines 1390-1470).
@@ -1074,13 +1181,16 @@ struct Engine {
                     throw std::runtime_error("tp2_attach: peer slice configuration mismatch");
                 if (peer->tp_shared_sum_on != tp_shared_sum_on)
                     throw std::invalid_argument("tp2_attach: peer tp_shared_sum_on mismatch (would desync barrier count)");
+                if (peer->tp_nff_split_on != tp_nff_split_on || peer->tp2_nff_split != tp2_nff_split)
+                    throw std::invalid_argument("tp2_attach: peer tp_nff_split mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
                     peer->xwo_g2_on != xwo_g2_on || peer->xdense_pipe_on != xdense_pipe_on ||
                     peer->prep_rt_long_on != prep_rt_long_on || peer->out_q6_on != out_q6_on ||
                     peer->router_ks5_on != router_ks5_on || peer->fxls_skip_xmx != fxls_skip_xmx ||
-                    peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
+                    peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_ff != h.n_ff ||
+                    peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
                     peer->m.hp.n_app != h.n_app || peer->m.hp.swa.size() != h.swa.size() ||
                     peer->m.hp.n_head != h.n_head || peer->m.hp.n_head_kv != h.n_head_kv || peer->m.hp.head_dim != h.head_dim ||
                     peer->m.hp.n_rel != h.n_rel || peer->m.hp.rel_extent != h.rel_extent ||
@@ -1094,6 +1204,16 @@ struct Engine {
                 for (size_t i = 0; i < gu_dec.size(); ++i)
                     if (gu_dec[i].kind != peer->gu_dec[i].kind || dn_dec[i].kind != peer->dn_dec[i].kind)
                         throw std::runtime_error("tp2_attach: rank 0 and peer expert layouts differ");
+            }
+            if (tp2_nff_split) {
+                const nffsp::NffSplitPlan npl = nffsp::NffSplitPlan::make(nffsp::NffSplitCfg{h.n_ff, tw, 64});
+                for (int r = 0; r < tw; ++r) {
+                    const Engine *eng = (r == 0) ? this : peers[r - 1];
+                    const nffsp::RankRange rr = npl.rank(r);
+                    if (eng->tp2_nff_f0 != rr.f0 || eng->tp2_nff_local != rr.nff_loc ||
+                        eng->tp2_e_lo != 0 || eng->tp2_e_hi != h.n_expert || eng->tp2_ne_local != h.n_expert)
+                        throw std::invalid_argument("tp2_attach: rank n_ff-split partition mismatch");
+                }
             }
         }
         tp2_async = std::move(async_st);
@@ -1213,17 +1333,34 @@ struct Engine {
             tp2_slice_rank = tp2_slice_rank_;
             tp2_slice_world = tp2_slice_world_;
             tp2_slice_cut = tp2_slice_cut_;
-            if (tp2_slice_world == 2) {
-                tp2_e_lo = (tp2_slice_rank == 0) ? 0 : tp2_slice_cut;
-                tp2_e_hi = (tp2_slice_rank == 0) ? tp2_slice_cut : tp2m::NE_EXPERTS;
+            if (tp_nff_split_on && tp2_nff_split_eligible(h, tp2_slice_world)) {
+                const nffsp::NffSplitPlan npl = nffsp::NffSplitPlan::make(nffsp::NffSplitCfg{h.n_ff, tp2_slice_world, 64});
+                const nffsp::RankRange rr = npl.rank(tp2_slice_rank);
+                tp2_nff_split = true;
+                tp2_nff_f0 = rr.f0;
+                tp2_nff_local = rr.nff_loc;
+                tp2_e_lo = 0;
+                tp2_e_hi = h.n_expert;
+                tp2_ne_local = h.n_expert;
             } else {
-                tp2_e_lo = tp2_slice_rank * tp2_slice_cut;
-                tp2_e_hi = (tp2_slice_rank + 1) * tp2_slice_cut;
+                tp2_nff_split = false;
+                tp2_nff_f0 = 0;
+                tp2_nff_local = 0;
+                if (tp2_slice_world == 2) {
+                    tp2_e_lo = (tp2_slice_rank == 0) ? 0 : tp2_slice_cut;
+                    tp2_e_hi = (tp2_slice_rank == 0) ? tp2_slice_cut : tp2m::NE_EXPERTS;
+                } else {
+                    tp2_e_lo = tp2_slice_rank * tp2_slice_cut;
+                    tp2_e_hi = (tp2_slice_rank + 1) * tp2_slice_cut;
+                }
+                tp2_ne_local = tp2_e_hi - tp2_e_lo;
             }
-            tp2_ne_local = tp2_e_hi - tp2_e_lo;
             tp2_attn_cfg = tp2_full_attn_cfg(h, tp2_slice_world);
             tp2_full_attn_on = true;
         }
+        const int nff_wt_init = (tp2_slice_rank >= 0 && tp2_nff_split) ? tp2_nff_local : h.n_ff;
+#else
+        const int nff_wt_init = h.n_ff;
 #endif
         a0 = app_lo;
         a1 = app_hi < 0 ? h.n_app : app_hi;
@@ -1477,7 +1614,7 @@ struct Engine {
             const int tx = std::max(std::min(xch, T), SB_MAX), tb = MoeGroups::max_tiles(h.n_expert, tx * h.n_used);
             const size_t tbo = T >= tile_min ? (size_t)MoeGroups::max_tiles(h.n_expert, T * h.n_used) : 0;
             xnp = (std::max((size_t)tb * 3 * MOE_TS * h.n_embd, tbo * MOE_TS * h.n_embd * 2) + 127) / 128 * 128;
-            xnh = (std::max((size_t)tb * 3 * MOE_TS * h.n_ff, tbo * MOE_TS * h.n_ff * 2) + 127) / 128 * 128;
+            xnh = (std::max((size_t)tb * 3 * MOE_TS * nff_wt_init, tbo * MOE_TS * nff_wt_init * 2) + 127) / 128 * 128;
         }
         { // score rows (a multiple of 16, at least 16, at most T): as many as fit INK_P_MB MiB if set; else as many as fit
             // 512 MiB, or more, up to INK_P_ROWS (default 256), while the card keeps INK_P_FREE_GB (default 6) GiB for the
@@ -1559,7 +1696,7 @@ struct Engine {
         // the SITU outputs of steps below the expert tiles (the tiles keep theirs in Ht): tile_min - 1 tokens (at least
         // SB_MAX) when the tiles can run (18 MiB less at 512-token steps)
         const size_t hb_tok = T >= tile_min ? (size_t)std::min(T, std::max(tile_min - 1, SB_MAX)) : (size_t)T;
-        hb = d.alloc<float>((size_t)h.n_used * hb_tok * std::max((size_t)h.n_ff, xlane_floats(h.n_ff)));
+        hb = d.alloc<float>((size_t)h.n_used * hb_tok * std::max((size_t)nff_wt_init, xlane_floats(nff_wt_init)));
         yk = d.alloc<float>((size_t)h.n_used * T * h.n_embd);
         moe = d.alloc<float>(E); ffn_out = d.alloc<float>(E);
         fin = d.alloc<float>(E);
@@ -1583,10 +1720,10 @@ struct Engine {
             const size_t np = xnp;
             xP = reinterpret_cast<uint16_t *>(P);
             xHp = xP + xnp;
-            const int km = SB_MAX * h.n_used, ngu = (h.n_embd / 16 + xm::SEG - 1) / xm::SEG, ndn = (h.n_ff / 16 + xm::SEG - 1) / xm::SEG;
-            xpp = (size_t)(km + 8) * h.n_embd; xhpp = (size_t)(km + 8) * h.n_ff;
+            const int km = SB_MAX * h.n_used, ngu = (h.n_embd / 16 + xm::SEG - 1) / xm::SEG, ndn = (nff_wt_init / 16 + xm::SEG - 1) / xm::SEG;
+            xpp = (size_t)(km + 8) * h.n_embd; xhpp = (size_t)(km + 8) * nff_wt_init;
             // the segment sums (steps of 2-8 tokens) in xP past those steps' input parts, which leave the rest unused
-            const size_t nsf = std::max((size_t)km * ngu * SB_MAX * 2 * h.n_ff, (size_t)km * ndn * SB_MAX * h.n_embd);
+            const size_t nsf = std::max((size_t)km * ngu * SB_MAX * 2 * nff_wt_init, (size_t)km * ndn * SB_MAX * h.n_embd);
             const size_t soff = (3 * xpp + 127) / 128 * 128;
             xS = np > soff && (np - soff) * 2 >= nsf * 4 ? reinterpret_cast<float *>(xP + soff) : d.alloc<float>(nsf);
             xS_floats = nsf;
@@ -1628,7 +1765,7 @@ struct Engine {
             if (xmx) { Xt = reinterpret_cast<float *>(xP); Ht = reinterpret_cast<float *>(xHp); } // 6 bytes per value there
             else {
                 Xt = d.alloc<float>((size_t)tile_bound * h.n_embd * MOE_TS);
-                Ht = d.alloc<float>((size_t)tile_bound * h.n_ff * MOE_TS);
+                Ht = d.alloc<float>((size_t)tile_bound * nff_wt_init * MOE_TS);
             }
         }
         if (const char *e = std::getenv("INK_DENSE_MIN")) dense_min = std::atoi(e);
@@ -1655,8 +1792,8 @@ struct Engine {
             for (size_t i = 0; i < m.L.size(); ++i) {
                 const W &gw = m.L[i].gate_up, &dw = m.L[i].down;
                 if (!gw.t || !dw.t || gw.t->n_dims != 3 || dw.t->n_dims != 3 || gw.t->ne.size() < 3 || dw.t->ne.size() < 3 ||
-                    gw.t->ne[0] != (int64_t)h.n_embd || gw.t->ne[1] != (int64_t)(2 * h.n_ff) || gw.t->ne[2] != (int64_t)ne_wt_init ||
-                    dw.t->ne[0] != (int64_t)h.n_ff || dw.t->ne[1] != (int64_t)h.n_embd || dw.t->ne[2] != (int64_t)ne_wt_init)
+                    gw.t->ne[0] != (int64_t)h.n_embd || gw.t->ne[1] != (int64_t)(2 * nff_wt_init) || gw.t->ne[2] != (int64_t)ne_wt_init ||
+                    dw.t->ne[0] != (int64_t)nff_wt_init || dw.t->ne[1] != (int64_t)h.n_embd || dw.t->ne[2] != (int64_t)ne_wt_init)
                     throw std::runtime_error("engine: TP=2 sliced expert tensor dimension mismatch");
                 auto check_1d_expert = [&](const W &w, const char *label) {
                     if (!w) return;
@@ -1726,8 +1863,8 @@ struct Engine {
                 const WView &g = gu_dec[i], &dn = dn_dec[i];
                 if (g.kind != K_NVFP4P || dn.kind != K_NVFP4P) continue;
                 if (!tmp) tmp = d.alloc<uint8_t>(std::max(g.rb * (size_t)g.t->ne[1], dn.rb * (size_t)dn.t->ne[1]));
-                if (done.insert(g.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, ne_wt_init, tmp); ++nrep; }
-                if (done.insert(dn.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, ne_wt_init, tmp); ++nrep; }
+                if (done.insert(g.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(g.p), g.rb, 2 * nff_wt_init, h.n_embd, ne_wt_init, tmp); ++nrep; }
+                if (done.insert(dn.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, nff_wt_init, ne_wt_init, tmp); ++nrep; }
             }
             if (tmp) d.release(tmp); // (not sycl::free: the device frees what it owns again at exit)
             std::fprintf(stderr, "[xmx] %d NVFP4 expert tensors in the tile layout\n", nrep);
@@ -1746,8 +1883,8 @@ struct Engine {
                 if (!ok(g, false) || !ok(dn, true)) continue;
                 const size_t need = std::max(g.rb * (size_t)g.t->ne[1], dn.rb * (size_t)dn.t->ne[1]);
                 if (need > tmpb) { if (tmp) d.release(tmp); tmp = d.alloc<uint8_t>(need); tmpb = need; }
-                if (done.insert(g.p).second) xq::repack(d.q, xq::fmt_of(g.t->type), const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, ne_wt_init, tmp);
-                if (done.insert(dn.p).second) xq::repack(d.q, xq::fmt_of(dn.t->type), const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, ne_wt_init, tmp);
+                if (done.insert(g.p).second) xq::repack(d.q, xq::fmt_of(g.t->type), const_cast<uint8_t *>(g.p), g.rb, 2 * nff_wt_init, h.n_embd, ne_wt_init, tmp);
+                if (done.insert(dn.p).second) xq::repack(d.q, xq::fmt_of(dn.t->type), const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, nff_wt_init, ne_wt_init, tmp);
             }
             for (auto *v : {&gu_dec, &dn_dec})
                 for (WView &w : *v) if (done.count(w.p)) w.kind = K_XQ;
@@ -2402,17 +2539,18 @@ struct Engine {
         nvsp_raw8_gu_u32.assign(m.L.size(), 0);
         nvsp_raw8_dn_u32.assign(m.L.size(), 0);
         if (xmx && !split() && nvsp_on) {
+            const int nvsp_nff = nff_wt_init;
             const bool nvsp_shape_ok =
                 h.n_embd > 0 && h.n_embd % 128 == 0 && h.n_embd <= 4096 &&
-                h.n_ff > 0 && h.n_ff % 128 == 0 && h.n_ff <= 4096 &&
+                nvsp_nff > 0 && nvsp_nff % 64 == 0 && nvsp_nff <= 4096 &&
                 h.n_expert > 0 && h.n_used > 0 &&
                 xP && xHp && xS && yk && xst.t0 && xst.n && xst.count && xst.sm == 4 &&
                 (reinterpret_cast<uintptr_t>(xP) % 64) == 0 && (reinterpret_cast<uintptr_t>(xHp) % 64) == 0 &&
-                nvsp::gate_up_shape_ok(h.n_embd, h.n_ff, xP, (size_t)h.n_embd) &&
-                nvsp::a_ok(xP, xpp, h.n_embd) && nvsp::a_ok(xHp, xhpp, h.n_ff) &&
-                s3p::shape_ok(h.n_embd, h.n_ff / 16, nvsp::S3_SR, nvsp::S3_PF) &&
-                s3p::shape_ok(h.n_ff, h.n_embd / 32, nvsp::S3_SR, nvsp::S3_PF) &&
-                ((h.n_ff / 16) % 4) == 0 && ((h.n_embd / 32) % 4) == 0;
+                nvsp::gate_up_shape_ok(h.n_embd, nvsp_nff, xP, (size_t)h.n_embd) &&
+                nvsp::a_ok(xP, xpp, h.n_embd) && nvsp::a_ok(xHp, xhpp, nvsp_nff) &&
+                s3p::shape_ok(h.n_embd, nvsp_nff / 16, nvsp::S3_SR, nvsp::S3_PF) &&
+                s3p::shape_ok(nvsp_nff, h.n_embd / 32, nvsp::S3_SR, nvsp::S3_PF) &&
+                ((nvsp_nff / 16) % 4) == 0 && ((h.n_embd / 32) % 4) == 0;
             // Exclude any weight pointer shared with any non-eligible / mixed-format layer or non-MoE weight slot.
             std::set<const uint8_t *> forbidden_ptrs;
             auto forbid_ptr = [&](const uint8_t *p) { if (p) forbidden_ptrs.insert(p); };
@@ -2489,8 +2627,8 @@ struct Engine {
             if (nvsp_shape_ok) {
                 for (size_t ip = 0; ip < m.L.size(); ++ip) {
                     if (!layer_eligible(ip)) continue;
-                    consider(gu_dec[ip], gu_w_bytes[ip], 2 * h.n_ff, h.n_embd);
-                    consider(dn_dec[ip], dn_w_bytes[ip], h.n_embd, h.n_ff);
+                    consider(gu_dec[ip], gu_w_bytes[ip], 2 * nvsp_nff, h.n_embd);
+                    consider(dn_dec[ip], dn_w_bytes[ip], h.n_embd, nvsp_nff);
                 }
             }
             // Finalize non-forbidden items and compute exact sidecar/temp budgets.
@@ -3448,7 +3586,7 @@ struct Engine {
                                                    int nff, int E, int xq_tl, int K, int xq_p_rows, int an,
                                                    const MoeGroups &gg, size_t xhpp) {
         if (!xsmall_q_slm_on || an < 2 || an > SB_MAX ||
-            !xqs::is_dn_fmt(fd) || nff != xqs::DN_COLS || E <= 0 || (E % 32) != 0 || xq_tl < 0 || K < 1 ||
+            !xqs::is_dn_fmt(fd) || nff <= 0 || (nff % 64) != 0 || E <= 0 || (E % 32) != 0 || xq_tl < 0 || K < 1 ||
             yk == nullptr)
             return false;
         xqs::SmallQSlmDnArgs da{};
@@ -6046,7 +6184,7 @@ struct Engine {
             else mm(l.gate_inp, fx, rlog, an, ntok);
             const int K = an * h.n_used;
 #ifndef INK_WIDE_MULTI
-            const bool route_grouped = !tp2_active && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
+            const bool route_grouped = (!tp2_active || tp2_nff_split) && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
 #else
@@ -6078,7 +6216,7 @@ struct Engine {
             if (!mrpw_done) {
 #endif
 #ifndef INK_WIDE_MULTI
-            if (tp2_decode) {
+            if (tp2_decode && !tp2_nff_split) {
                 const float *bp = f32(l.exp_probs_b);
                 tp2m::RouteFilterSpec rfs{};
                 rfs.logits = rlog; rfs.logits_cap = tp2_rlog_floats;
@@ -6123,7 +6261,14 @@ struct Engine {
             }
             {   // gate and up rows of each chosen expert in one sub-group, then SITU (gate rows 0..nff-1, up nff..2nff-1)
                 const W &gw = l.gate_up;
-                const SituOp so{f32(l.gate_up_s), eids, h.situ_beta, h.situ_linear_beta, hb, h.n_ff};
+#ifndef INK_WIDE_MULTI
+                if (tp2_slice_rank >= 0 && !tp2_active)
+                    throw std::runtime_error("tp2: cannot step sliced engine before tp2_attach");
+                const int nff_loc = tp2_nff_split ? tp2_nff_local : h.n_ff;
+#else
+                const int nff_loc = h.n_ff;
+#endif
+                const SituOp so{f32(l.gate_up_s), eids, h.situ_beta, h.situ_linear_beta, hb, nff_loc};
                 const WView &gv = gu_dec[ip], &dv = dn_dec[ip];
                 const size_t gs = gv.rb * (size_t)gw.t->ne[1];
                 if (xmx && gv.kind == K_NVFP4P && dv.kind == K_NVFP4P) { // matrix engines, every step size the same bits
@@ -6144,7 +6289,7 @@ struct Engine {
                     const size_t gu_esc_cap = (f32(l.gate_up_s) && ip < (int)mfo_escale_floats.size()) ? mfo_escale_floats[ip] : 0;
                     const xm::ActOp aop{f32(l.gate_up_s), h.situ_beta, h.situ_linear_beta};
 #endif
-                    const int nff = h.n_ff, ngu = (E / 16 + xm::SEG - 1) / xm::SEG, ndn = (nff / 16 + xm::SEG - 1) / xm::SEG;
+                    const int nff = nff_loc, ngu = (E / 16 + xm::SEG - 1) / xm::SEG, ndn = (nff / 16 + xm::SEG - 1) / xm::SEG;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
 #ifdef INK_WIDE_MULTI
                     const bool use_wide = wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
@@ -6184,7 +6329,7 @@ struct Engine {
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
 #ifndef INK_WIDE_MULTI
-                        if (tp2_decode) {
+                        if (tp2_decode && !tp2_nff_split) {
                             if (one1) {
                                 if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
                             } else {
@@ -6212,7 +6357,7 @@ struct Engine {
                                 nvsp::GateViewArgs ga{};
                                 ga.cert = nvsp_view_gu[ip];
                                 ga.cols = E; ga.nff = nff; ga.tiles = tl;
-                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, tp2_decode ? grp_tiles_cap : (size_t)h.n_used};
+                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, (tp2_decode && !tp2_nff_split) ? grp_tiles_cap : (size_t)h.n_used};
                                 ga.P = xP; ga.pp = (size_t)E; ga.p_cap = xP_u16; ga.one = true; ga.p_rows = 1;
                                 ga.escale = aop.escale; ga.escale_cap = gu_esc_cap;
                                 ga.beta = aop.beta; ga.lb = aop.lb;
@@ -6228,7 +6373,11 @@ struct Engine {
                             // INK_DOWN_TAIL: 144 work-groups x 8 sub-groups (strip of 16 channels x the 8 slots, the same 1,152
                             // XFull::body<1> sub-groups), 512 B local memory, one local barrier, then ffn_tail's combine,
                             // convolution, stores and state save on the strip: moe_down + ffn_tail bit for bit, no yk
-                            if (dt_try && yseg.ys == nullptr && tl == dt::NU) {
+                            if (dt_try && yseg.ys == nullptr && tl == dt::NU
+#ifndef INK_WIDE_MULTI
+                                && (!nvsp_view_dn[ip].ok() || (nff % 128) == 0)
+#endif
+                            ) {
                                 // the moe_down operands (x1: tile k = slot k = eids[k], Hp row k) and the ffn_tail call's below
                                 const dt::DownJob dj{dv.p, ds, nff, E, eids, xHp, xhpp, h.n_expert};
                                 const dt::TailJob tj{f32(l.down_s), wts, st_in, st_out, 2 * kd + E, f32(l.ffn_post_conv),
@@ -6270,8 +6419,8 @@ struct Engine {
                                     doa.cert = nvsp_view_dn[ip];
                                     doa.cols = nff; doa.rows = E; doa.tiles = tl;
                                     doa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gg.slots,
-                                             tp2_decode ? grp_tiles_cap : (size_t)h.n_used,
-                                             tp2_decode ? grp_slots_cap : (size_t)h.n_used};
+                                             (tp2_decode && !tp2_nff_split) ? grp_tiles_cap : (size_t)h.n_used,
+                                             (tp2_decode && !tp2_nff_split) ? grp_slots_cap : (size_t)h.n_used};
                                     doa.P = xHp; doa.pp = xhpp; doa.p_cap = xHp_u16; doa.one = false; doa.p_rows = h.n_used;
                                     doa.Y = yk; doa.ldy = E; doa.y_rows = h.n_used; doa.y_cap = yk_floats;
                                     const nvsp::DownOnlyPlan dop = nvsp::DownOnlyPlan::make(doa);
@@ -6386,7 +6535,8 @@ struct Engine {
                             }
                             bool dn_slm_done = false;
                             if (xsmall3_slm_on && nvsp_view_dn[ip].ok() && ntok >= 6 && an >= 6 &&
-                                nff == 1152 && ndn == nvsp::SLM_DN_NSEG && mm == SB_MAX && E > 0 && E % 32 == 0 && tl >= 0 && K >= 1 &&
+                                nff > 0 && (nff % 64) == 0 && (ndn == 1 || ndn == 2 || ndn == 3 || ndn == nvsp::SLM_DN_NSEG) &&
+                                mm == SB_MAX && E > 0 && E % 32 == 0 && tl >= 0 && K >= 1 &&
                                 yk != nullptr) {
                                 std::optional<nvsp::Small3SlmDnPlan> dn_slm_plan;
                                 try {
@@ -6456,7 +6606,7 @@ struct Engine {
                             const int nt = std::min(xch, an - c0), kc = nt * h.n_used;
                             const int tiles = MoeGroups::max_tiles(ne_wt, kc), stb = xm::Super::bound(ne_wt, kc, 4);
 #ifndef INK_WIDE_MULTI
-                            if (tp2_prefill) {
+                            if (tp2_prefill && !tp2_nff_split) {
                                 const size_t ids_off = (size_t)c0 * (size_t)h.n_used;
                                 tp2m::PrefillGroupSpec pgs{};
                                 pgs.ids = eids + ids_off;
@@ -6550,7 +6700,7 @@ struct Engine {
                     const int ne_wt = h.n_expert;
                     const xm::ActOp aop{f32(l.gate_up_s), h.situ_beta, h.situ_linear_beta};
 #endif
-                    const int nff = h.n_ff, fg = xq::fmt_of(gw.t->type), fd = xq::fmt_of(l.down.t->type), nb = E / 32;
+                    const int nff = nff_loc, fg = xq::fmt_of(gw.t->type), fd = xq::fmt_of(l.down.t->type), nb = E / 32;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
                     const bool kq = fg == xq::F_Q4_K || fg == xq::F_Q5_K;
 #ifdef INK_WIDE_MULTI
@@ -6573,7 +6723,7 @@ struct Engine {
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
 #ifndef INK_WIDE_MULTI
-                        if (tp2_decode) {
+                        if (tp2_decode && !tp2_nff_split) {
                             if (one1) {
                                 if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
                                 if (kq) pr("moe_xsum", xq::xsum(d.q, nullptr, 0, xP, (size_t)E, 1, E, xqX));
@@ -6663,7 +6813,7 @@ struct Engine {
                             const int nt = std::min(xch, an - c0), kc = nt * h.n_used;
                             const int tiles = MoeGroups::max_tiles(ne_wt, kc), stb = xm::Super::bound(ne_wt, kc, 4);
 #ifndef INK_WIDE_MULTI
-                            if (tp2_prefill) {
+                            if (tp2_prefill && !tp2_nff_split) {
                                 const size_t ids_off = (size_t)c0 * (size_t)h.n_used;
                                 tp2m::PrefillGroupSpec pgs{};
                                 pgs.ids = eids + ids_off;
@@ -6767,7 +6917,9 @@ struct Engine {
                 cs.segmented = seg;
                 cs.y_src = seg ? yseg.ys : yk;
                 cs.y_src_cap = seg ? xS_floats : yk_floats;
-                cs.sloc = grp.sloc; cs.sloc_cap = grp_slots_cap;
+                const bool use_x1_sloc = tp2_nff_split && (ntok == 1);
+                cs.sloc = use_x1_sloc ? x1.sloc : grp.sloc;
+                cs.sloc_cap = use_x1_sloc ? (size_t)h.n_used : grp_slots_cap;
                 cs.ids = eids; cs.ids_cap = eids_cap;
                 cs.wts = wts; cs.wts_cap = wts_cap;
                 cs.escale = down_esc; cs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
