@@ -1044,7 +1044,8 @@ async def _engine_job(slot, prompt_bytes: bytes, mode, max_new: int, on_event, c
         tier = next(t for t in ENGINE.tiers if t >= len(ids) + max_new + 16)
         if ENGINE.state == "ready" and tier > ENGINE.ctx:
             t_g = time.time()
-            if extend:  # keep what the engine has read: the restarted engine loads it as the longest saved prompt
+            # TP=2 cannot save prompt caches; the new worker reads the complete assembled token list below.
+            if extend and not ENGINE.tp2_cards:  # otherwise save the prefix so the new worker can reuse it
                 kind, data = await _engine_save(slot, LIB / f"_held-c{ENGINE.card}.inkc")
                 if kind != "W":
                     log("could not save the held conversation before growing: " + " ".join(data))

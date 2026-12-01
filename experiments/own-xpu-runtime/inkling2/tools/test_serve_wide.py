@@ -213,6 +213,56 @@ class ServeWideTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_context_growth_saves_only_on_cache_capable_engine(self):
+        for tp2 in (False, True):
+            with self.subTest(tp2=tp2):
+                mod, _ = self.load_server(extra={
+                    "tp2": tp2, "cards": [[0, 1]] if tp2 else [0],
+                    "ctx_tiers": [32, 64],
+                })
+
+                async def run():
+                    slot = mod.SLOTS[0]
+                    engine = slot.engine
+                    engine.state = "ready"
+                    slot.session.mode = ("raw",)
+                    slot.session.raw = b"hello"
+                    slot.session.ids = mod.encode_marked(b"hello")
+                    slot.session.gen = engine.gen
+                    prompt = b"hello" + b" world" * 4
+                    expected = mod.encode_marked(prompt)
+
+                    async def start():
+                        self.assertEqual(engine.ctx, 64)
+                        engine.gen += 1
+                        engine.state = "ready"
+
+                    async def send(line):
+                        fields = line.split()
+                        self.assertEqual(fields[0], "G")
+                        self.assertEqual(list(map(int, fields[6:])), expected)
+                        engine.queues[fields[1]].put_nowait(("D", ["eos", "29", "0", "0", "0", "0", "0", "0", "29"]))
+
+                    async def save(*_):
+                        if tp2:
+                            raise AssertionError("TP=2 cannot save the old context")
+                        return "W", []
+
+                    with mock.patch.object(engine, "stop", new=mock.AsyncMock()), \
+                         mock.patch.object(engine, "start", side_effect=start) as restart, \
+                         mock.patch.object(engine, "send", side_effect=send), \
+                         mock.patch.object(mod, "_engine_save", side_effect=save) as cache:
+                        await mod._engine_job(
+                            slot, prompt, ("raw",), 4, mock.AsyncMock(), {"alive": lambda: True}
+                        )
+                        restart.assert_awaited_once()
+                        if tp2:
+                            cache.assert_not_awaited()
+                        else:
+                            cache.assert_awaited_once()
+
+                asyncio.run(run())
+
     def load_server(self, seqs=1, extra=None, omit_seqs=False, env_override=None):
         self.loads += 1
         directory = self.base / f"server-{self.loads}"
