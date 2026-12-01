@@ -77,6 +77,7 @@
 #include "xmx_esimd_m28.hpp"
 #include "xmx_nvfp4_scale_pack.hpp"
 #include "xmx_nvfp4_scale_pack_ext.hpp"
+#include "xmx_nvfp4_slm.hpp"
 #include "tp2_moe.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
@@ -340,6 +341,9 @@ struct Engine {
     // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
     // INK_NVSP: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8 prompt sidecar
     bool nvsp_on = live_env_flag("INK_NVSP", true);
+    // Win #50A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
+    // INK_XSMALL3_SLM: WG-flipped parallel-K SLM-folded NVFP4 MoE (GU nseg=9 direct Hp, DN nseg=5 direct flat yk)
+    bool xsmall3_slm_on = live_env_flag("INK_XSMALL3_SLM", true);
     // Win #39 (R21-B) strict 0/1 single-card lever (default 1, 0 new spills):
     // INK_XDM28: 1-block rolled streaming + parallel-row SLM fold + MR=8 fused EjTail for M=2..8 ESIMD dense & WO
     bool xdm28_on = live_env_flag("INK_XDM28", true);
@@ -971,7 +975,7 @@ struct Engine {
                 if (tw == 4) {
                     if (br->h_sum[r][b].size() < y_elems)
                         throw std::runtime_error("tp2_attach: bridge h_sum staging buffer too small");
-                    if (br->h_sum_pf[r][b].size() < pf_elems)
+                    if (br->h_sum_pf[b].size() < pf_elems)
                         throw std::runtime_error("tp2_attach: bridge h_sum_pf staging buffer too small");
                 }
             }
@@ -5387,10 +5391,15 @@ struct Engine {
                         if (tp2_world == 2) {
                             d.q.memcpy(moe + ao + p_off, tp2->h_y_pf[tp2_rank ^ 1][buf].data(), p_bytes);
                         } else {
-                            tp2m::reduce_sum_f32_4(tp2->h_y_pf[0][buf].data(), tp2->h_y_pf[1][buf].data(),
-                                                   tp2->h_y_pf[2][buf].data(), tp2->h_y_pf[3][buf].data(),
-                                                   tp2->h_sum_pf[tp2_rank][buf].data(), p_elems);
-                            d.q.memcpy(ob + ao + p_off, tp2->h_sum_pf[tp2_rank][buf].data(), p_bytes);
+                            size_t lo = 0, hi = 0;
+                            tp2m::partition_range_16(p_elems, tp2_rank, tp2_world, lo, hi);
+                            if (hi > lo) {
+                                tp2m::reduce_sum_f32_4(tp2->h_y_pf[0][buf].data() + lo, tp2->h_y_pf[1][buf].data() + lo,
+                                                       tp2->h_y_pf[2][buf].data() + lo, tp2->h_y_pf[3][buf].data() + lo,
+                                                       tp2->h_sum_pf[buf].data() + lo, hi - lo);
+                            }
+                            tp2->bar.arrive("tp: peer aborted during full-attn prefill wo reduce");
+                            d.q.memcpy(ob + ao + p_off, tp2->h_sum_pf[buf].data(), p_bytes);
                         }
                     }
                     if (tp2_world == 2) {
@@ -5850,6 +5859,29 @@ struct Engine {
                         } else { // segments in parallel, added in order by the fold and by ffn_tail
                             const int s3_p_rows = SB_MAX * h.n_used + 8;
 #ifndef INK_WIDE_MULTI
+                            bool gu_slm_done = false;
+                            if (xsmall3_slm_on && nvsp_view_gu[ip].ok() && tp2_world < 4 && ntok >= 4 && an >= 4 &&
+                                E == 2304 && ngu == nvsp::SLM_GU_NSEG && mm == SB_MAX && nff > 0 && nff % 16 == 0 && tl >= 0 && K >= 1 &&
+                                std::isfinite(aop.beta) && aop.beta > 0.0f && std::isfinite(aop.lb)) {
+                                std::optional<nvsp::Small3SlmGuPlan> gu_slm_plan;
+                                try {
+                                    nvsp::Small3SlmGuViewArgs ga{};
+                                    ga.cert = nvsp_view_gu[ip];
+                                    ga.cols = E; ga.nff = nff; ga.tiles = tl;
+                                    ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+                                    ga.P = xP; ga.pp = xpp; ga.p_cap = xP_u16; ga.p_rows = s3_p_rows; ga.one = false;
+                                    ga.escale = aop.escale; ga.escale_cap = gu_esc_cap; ga.beta = aop.beta; ga.lb = aop.lb;
+                                    ga.Hp = xHp; ga.hpp = xhpp; ga.hp_cap = xHp_u16; ga.hp_rows = K;
+                                    gu_slm_plan.emplace(nvsp::Small3SlmGuPlan::make(ga));
+                                } catch (const std::invalid_argument &) {
+                                    gu_slm_plan.reset();
+                                }
+                                if (gu_slm_plan.has_value()) {
+                                    pr("moe_gate_up", nvsp::launch_small3_slm_gu(d.q, *gu_slm_plan));
+                                    gu_slm_done = true;
+                                }
+                            }
+                            if (!gu_slm_done) {
                             if (nvsp_view_gu[ip].ok()) {
                                 nvsp::Small3ViewArgs sa{};
                                 sa.cert = nvsp_view_gu[ip];
@@ -5927,6 +5959,30 @@ struct Engine {
                             } else
                                 pr("moe_fold", xm::small_fold_act_c(d.q, gg, tl, ngu, mm, xS, nff, aop, xHp, xhpp));
 #ifndef INK_WIDE_MULTI
+                            }
+                            bool dn_slm_done = false;
+                            if (xsmall3_slm_on && nvsp_view_dn[ip].ok() && tp2_world < 4 && ntok >= 4 && an >= 4 &&
+                                nff == 1152 && ndn == nvsp::SLM_DN_NSEG && mm == SB_MAX && E > 0 && E % 32 == 0 && tl >= 0 && K >= 1 &&
+                                yk != nullptr) {
+                                std::optional<nvsp::Small3SlmDnPlan> dn_slm_plan;
+                                try {
+                                    nvsp::Small3SlmDnViewArgs da{};
+                                    da.cert = nvsp_view_dn[ip];
+                                    da.cols = nff; da.E = E; da.tiles = tl;
+                                    da.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+                                    da.slots = gg.slots; da.slots_cap = grp_slots_cap;
+                                    da.P = xHp; da.pp = xhpp; da.p_cap = xHp_u16; da.p_rows = s3_p_rows; da.one = false;
+                                    da.Y = yk; da.ldy = E; da.y_rows = K; da.y_cap = yk_floats;
+                                    dn_slm_plan.emplace(nvsp::Small3SlmDnPlan::make(da));
+                                } catch (const std::invalid_argument &) {
+                                    dn_slm_plan.reset();
+                                }
+                                if (dn_slm_plan.has_value()) {
+                                    pr("moe_down", nvsp::launch_small3_slm_dn(d.q, *dn_slm_plan));
+                                    dn_slm_done = true;
+                                }
+                            }
+                            if (!dn_slm_done) {
                             if (nvsp_view_dn[ip].ok()) {
                                 nvsp::Small3ViewArgs sa{};
                                 sa.cert = nvsp_view_dn[ip];
@@ -5967,6 +6023,9 @@ struct Engine {
                                     pr("moe_down", xm::small3<SB_MAX, 1, 4, 1, 0, 2>(d.q, dv.p, ds, nff, nff, E, E / 32, gg, tl, xHp, xhpp, false, xS));
                             }
                             yseg = fz::YSeg{xS, gg.sloc, ndn, mm}; // ffn_tail adds the down product's segments
+#ifndef INK_WIDE_MULTI
+                            }
+#endif
                         }
                     } else { // super-tiles of up to 4 tiles of 16 slots x 4 blocks of 16 rows per work-group, passes of xch tokens
                         for (int c0 = 0; c0 < an; c0 += xch) {
@@ -6358,10 +6417,15 @@ struct Engine {
                     if (tp2_world == 2) {
                         d.q.memcpy(ffn_out + ao + p_off, tp2->h_y_pf[tp2_rank ^ 1][buf].data(), p_bytes);
                     } else {
-                        tp2m::reduce_sum_f32_4(tp2->h_y_pf[0][buf].data(), tp2->h_y_pf[1][buf].data(),
-                                               tp2->h_y_pf[2][buf].data(), tp2->h_y_pf[3][buf].data(),
-                                               tp2->h_sum_pf[tp2_rank][buf].data(), p_elems);
-                        d.q.memcpy(moe + ao + p_off, tp2->h_sum_pf[tp2_rank][buf].data(), p_bytes);
+                        size_t lo = 0, hi = 0;
+                        tp2m::partition_range_16(p_elems, tp2_rank, tp2_world, lo, hi);
+                        if (hi > lo) {
+                            tp2m::reduce_sum_f32_4(tp2->h_y_pf[0][buf].data() + lo, tp2->h_y_pf[1][buf].data() + lo,
+                                                   tp2->h_y_pf[2][buf].data() + lo, tp2->h_y_pf[3][buf].data() + lo,
+                                                   tp2->h_sum_pf[buf].data() + lo, hi - lo);
+                        }
+                        tp2->bar.arrive("tp: peer aborted during prefill MoE reduce");
+                        d.q.memcpy(moe + ao + p_off, tp2->h_sum_pf[buf].data(), p_bytes);
                     }
                 }
 

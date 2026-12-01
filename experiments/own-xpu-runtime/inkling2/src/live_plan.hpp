@@ -180,6 +180,7 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_ATTN_WIN_NORM", true);
 #ifndef INK_WIDE_MULTI
     (void)live_env_flag("INK_NVSP", true);
+    (void)live_env_flag("INK_XSMALL3_SLM", true);
 #endif
 }
 // Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step

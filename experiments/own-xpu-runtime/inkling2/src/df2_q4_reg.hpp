@@ -344,7 +344,7 @@ inline size_t repack_q4_bytes(int N, int K) {
 
 // 1. Quantize & repack directly from raw GGUF Q8_0 rows ([N][K/32] x 34 B) into dspreg_q4.
 inline void repack_q4_from_gguf_q8(const uint8_t *raw, size_t raw_bytes, uint8_t *dst, size_t dst_bytes,
-                                   int N, int K, Q4Rule rule = Q4Rule::LS_MSE) {
+                                   int N, int K, Q4Rule rule = Q4Rule::LS_MSE, int n_threads = 0) {
     size_t raw_need = 0, dst_need = 0;
     if (!ink::dspreg::detail::raw_q8_bytes_checked(N, K, raw_need) ||
         !detail::q4_tile_bytes_checked(N, K, dst_need)) {
@@ -363,34 +363,36 @@ inline void repack_q4_from_gguf_q8(const uint8_t *raw, size_t raw_bytes, uint8_t
 
     const int ntiles = N / TILE_ROWS;
     const int KB = K / TILE_K;
-    for (int nt = 0; nt < ntiles; ++nt) {
-        for (int b = 0; b < KB; ++b) {
-            uint8_t *tile = dst + tile_byte_offset(nt, KB, b);
-            for (int ln = 0; ln < TILE_ROWS; ++ln) {
-                const uint8_t *blk =
-                    raw + (static_cast<size_t>(nt * TILE_ROWS + ln) * static_cast<size_t>(KB) + static_cast<size_t>(b)) *
-                              static_cast<size_t>(ink::dspreg::GGUF_Q8_BLK_BYTES);
-                uint16_t d8_bits = 0;
-                std::memcpy(&d8_bits, blk, 2);
-                const float d8 = ink::dspreg::f16_to_f32(d8_bits);
-                float w32[TILE_K];
-                for (int i = 0; i < TILE_K; ++i) {
-                    w32[i] = static_cast<float>(static_cast<int8_t>(blk[2 + i])) * d8;
+    ink::dspreg::detail::parallel_for_tiles(ntiles, n_threads, [&](int nt0, int nt1) {
+        for (int nt = nt0; nt < nt1; ++nt) {
+            for (int b = 0; b < KB; ++b) {
+                uint8_t *tile = dst + tile_byte_offset(nt, KB, b);
+                for (int ln = 0; ln < TILE_ROWS; ++ln) {
+                    const uint8_t *blk =
+                        raw + (static_cast<size_t>(nt * TILE_ROWS + ln) * static_cast<size_t>(KB) + static_cast<size_t>(b)) *
+                                  static_cast<size_t>(ink::dspreg::GGUF_Q8_BLK_BYTES);
+                    uint16_t d8_bits = 0;
+                    std::memcpy(&d8_bits, blk, 2);
+                    const float d8 = ink::dspreg::f16_to_f32(d8_bits);
+                    float w32[TILE_K];
+                    for (int i = 0; i < TILE_K; ++i) {
+                        w32[i] = static_cast<float>(static_cast<int8_t>(blk[2 + i])) * d8;
+                    }
+                    uint8_t q16[16];
+                    uint16_t d4_bits = 0;
+                    detail::quantize_block_q4(w32, q16, d4_bits, rule);
+                    detail::write_tile_lane(tile, ln, q16, d4_bits);
                 }
-                uint8_t q16[16];
-                uint16_t d4_bits = 0;
-                detail::quantize_block_q4(w32, q16, d4_bits, rule);
-                detail::write_tile_lane(tile, ln, q16, d4_bits);
             }
         }
-    }
+    });
 }
 
 // 2. Quantize & repack selected rows (e.g., 48K df2_lm_head shortlist) from Q6_K (raw GGUF or planar K_Q6_KP).
 //    row_ids == nullptr selects sequential rows [0 .. n_rows-1]. Rows [n_rows .. padded_rows) are zero-filled.
 inline void repack_q4_from_q6_rows(const uint8_t *src, size_t src_bytes, size_t rb, int src_rows, bool planar,
                                    const int32_t *row_ids, int n_rows, int padded_rows, int K,
-                                   uint8_t *dst, size_t dst_bytes, Q4Rule rule = Q4Rule::LS_MSE) {
+                                   uint8_t *dst, size_t dst_bytes, Q4Rule rule = Q4Rule::LS_MSE, int n_threads = 0) {
     if (src_rows <= 0 || n_rows <= 0 || n_rows > padded_rows || (padded_rows % TILE_ROWS) != 0 ||
         K <= 0 || (K % 256) != 0) {
         throw std::invalid_argument("df2q4::repack_q4_from_q6_rows: invalid shape");
@@ -437,26 +439,28 @@ inline void repack_q4_from_q6_rows(const uint8_t *src, size_t src_bytes, size_t 
     uint8_t zero_q[16];
     for (int i = 0; i < 16; ++i) zero_q[i] = 0x88u;
 
-    for (int nt = 0; nt < ntiles; ++nt) {
-        for (int b = 0; b < KB; ++b) {
-            uint8_t *tile = dst + tile_byte_offset(nt, KB, b);
-            for (int ln = 0; ln < TILE_ROWS; ++ln) {
-                const int r = nt * TILE_ROWS + ln;
-                if (r >= n_rows) {
-                    detail::write_tile_lane(tile, ln, zero_q, 0u);
-                    continue;
+    ink::dspreg::detail::parallel_for_tiles(ntiles, n_threads, [&](int nt0, int nt1) {
+        for (int nt = nt0; nt < nt1; ++nt) {
+            for (int b = 0; b < KB; ++b) {
+                uint8_t *tile = dst + tile_byte_offset(nt, KB, b);
+                for (int ln = 0; ln < TILE_ROWS; ++ln) {
+                    const int r = nt * TILE_ROWS + ln;
+                    if (r >= n_rows) {
+                        detail::write_tile_lane(tile, ln, zero_q, 0u);
+                        continue;
+                    }
+                    const int sr = row_ids ? row_ids[r] : r;
+                    const uint8_t *row = src + static_cast<size_t>(sr) * rb;
+                    float w32[TILE_K];
+                    detail::dequant_q6_chunk(row, K, b, planar, w32);
+                    uint8_t q16[16];
+                    uint16_t d4_bits = 0;
+                    detail::quantize_block_q4(w32, q16, d4_bits, rule);
+                    detail::write_tile_lane(tile, ln, q16, d4_bits);
                 }
-                const int sr = row_ids ? row_ids[r] : r;
-                const uint8_t *row = src + static_cast<size_t>(sr) * rb;
-                float w32[TILE_K];
-                detail::dequant_q6_chunk(row, K, b, planar, w32);
-                uint8_t q16[16];
-                uint16_t d4_bits = 0;
-                detail::quantize_block_q4(w32, q16, d4_bits, rule);
-                detail::write_tile_lane(tile, ln, q16, d4_bits);
             }
         }
-    }
+    });
 }
 
 // ---- Immutable fail-closed GemmPlan (supports backbone 8-slot FP32/FP16 & 48K df2_lm_head 1..7-slot FP32) -----

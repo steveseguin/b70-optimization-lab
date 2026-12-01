@@ -866,21 +866,28 @@ int main(int argc, char **argv) {
             w_tp_peers.resize((size_t)(tp_world - 1));
             views_tp_peers.resize((size_t)(tp_world - 1));
             ep_tp_peers.resize((size_t)(tp_world - 1));
+            const bool preload_on = !std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"));
+            // Sequential peer setup on main thread (parallel setup on ephemeral threads regressed TP=4 M=1 decode
+            // by +0.46 ms due to Level-Zero per-thread command-list/context affinity; logged in DO-NOT-REPEAT.md).
+            for (int r = 1; r < tp_world; ++r) {
+                Device &dr_p = *d_tp_peers[r - 1];
+                const bool peer_verbose = (tp_world == 2);
+                w_tp_peers[r - 1].upload(dr_p, g, peer_verbose,
+                    [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); },
+                    tp_slices[r]);
+                views_tp_peers[r - 1] = planarize(dr_p, g, w_tp_peers[r - 1], peer_verbose, host_t, tp_slices[r]);
+                ep_tp_peers[r - 1] = std::make_unique<Engine>(dr_p, g, w_tp_peers[r - 1], ctx, e.T, false,
+                                                              &views_tp_peers[r - 1], 0, -1, r, tp_cut, tp_world);
+                if (preload_on) {
+                    auto kbp = sycl::get_kernel_bundle<sycl::bundle_state::executable>(dr_p.ctx, {dr_p.dev});
+                    (void)kbp;
+                }
+                tp2m::sync_queue(dr_p, tp_async[r].get());
+            }
             tp2_br = std::make_unique<tp2m::Bridge>();
             tp2_br->init(e.m.hp.n_embd, e.m.hp.vocab_padded / tp_world, tp_cut, tp_world);
             Engine *peer_ptrs[tp2m::TP_MAX]{};
             for (int r = 1; r < tp_world; ++r) {
-                Device &dr_p = *d_tp_peers[r - 1];
-                w_tp_peers[r - 1].upload(dr_p, g, true,
-                    [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); },
-                    tp_slices[r]);
-                views_tp_peers[r - 1] = planarize(dr_p, g, w_tp_peers[r - 1], true, host_t, tp_slices[r]);
-                ep_tp_peers[r - 1] = std::make_unique<Engine>(dr_p, g, w_tp_peers[r - 1], ctx, e.T, false,
-                                                              &views_tp_peers[r - 1], 0, -1, r, tp_cut, tp_world);
-                if (!std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"))) {
-                    auto kbp = sycl::get_kernel_bundle<sycl::bundle_state::executable>(dr_p.ctx, {dr_p.dev});
-                    (void)kbp;
-                }
                 ep_tp_peers[r - 1]->tp2_attach(r, tp2_br.get(), nullptr, 0, std::move(tp_async[r]));
                 peer_ptrs[r - 1] = ep_tp_peers[r - 1].get();
             }

@@ -36,9 +36,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 #ifndef INK_DSPREG_HOST_ONLY
 #include <sycl/sycl.hpp>
@@ -260,10 +263,72 @@ inline void decode_tile_lane_bwords(const uint8_t *tile, int ln, uint32_t b0[8],
     }
 }
 
+namespace detail {
+
+// Exception-safe deterministic row-tile parallelizer (disjoint [lo, hi) tile slices -> 0-bit diff vs 1 thread).
+// req_threads <= 0 auto-selects clamp(hardware_concurrency(), 1, 8) (staying single-threaded for < 8 tiles).
+template <class Fn>
+inline void parallel_for_tiles(int ntiles, int req_threads, Fn &&fn) {
+    if (ntiles <= 0) return;
+    int nt = req_threads;
+    if (nt <= 0) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        nt = static_cast<int>(hc == 0u ? 1u : hc);
+        if (nt > 8) nt = 8;
+    }
+    if (nt > 8) nt = 8;
+    if (nt > ntiles) nt = ntiles;
+    if (nt <= 1 || (req_threads <= 0 && ntiles < 8)) {
+        fn(0, ntiles);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    std::vector<std::exception_ptr> errs(static_cast<size_t>(nt));
+    auto slice = [&](int tid, int &lo, int &hi) noexcept {
+        lo = (ntiles * tid) / nt;
+        hi = (ntiles * (tid + 1)) / nt;
+    };
+    try {
+        for (int tid = 1; tid < nt; ++tid) {
+            int lo = 0, hi = 0;
+            slice(tid, lo, hi);
+            workers.emplace_back([&, tid, lo, hi]() {
+                try {
+                    fn(lo, hi);
+                } catch (...) {
+                    errs[static_cast<size_t>(tid)] = std::current_exception();
+                }
+            });
+        }
+    } catch (...) {
+        for (auto &w : workers) {
+            if (w.joinable()) w.join();
+        }
+        throw;
+    }
+    try {
+        int lo = 0, hi = 0;
+        slice(0, lo, hi);
+        fn(lo, hi);
+    } catch (...) {
+        errs[0] = std::current_exception();
+    }
+    for (auto &w : workers) {
+        if (w.joinable()) w.join();
+    }
+    for (const auto &ep : errs) {
+        if (ep) std::rethrow_exception(ep);
+    }
+}
+
+} // namespace detail
+
 // ---- load-time repacking (exact 544 bytes/tile, zero extra VRAM) -----------------------------------------------
 
 // Repack directly from raw GGUF Q8_0 rows ([N][K/32] blocks of 34 bytes: 2 B scale + 32 B int8 codes).
-inline void repack_from_gguf_q8(const uint8_t *raw, size_t raw_bytes, uint8_t *dst, size_t dst_bytes, int N, int K) {
+inline void repack_from_gguf_q8(const uint8_t *raw, size_t raw_bytes, uint8_t *dst, size_t dst_bytes,
+                                int N, int K, int n_threads = 0) {
     size_t raw_need = 0, dst_need = 0;
     if (!detail::raw_q8_bytes_checked(N, K, raw_need) || !detail::tile_bytes_checked(N, K, dst_need)) {
         throw std::invalid_argument("dspreg::repack_from_gguf_q8: invalid or overflowing shape");
@@ -279,26 +344,28 @@ inline void repack_from_gguf_q8(const uint8_t *raw, size_t raw_bytes, uint8_t *d
     }
     const int ntiles = N / TILE_ROWS;
     const int KB = K / TILE_K;
-    for (int nt = 0; nt < ntiles; ++nt) {
-        for (int b = 0; b < KB; ++b) {
-            uint8_t *o = dst + tile_byte_offset(nt, KB, b);
-            for (int ln = 0; ln < TILE_ROWS; ++ln) {
-                const uint8_t *blk =
-                    raw + (static_cast<size_t>(nt * TILE_ROWS + ln) * static_cast<size_t>(KB) + static_cast<size_t>(b)) *
-                              static_cast<size_t>(GGUF_Q8_BLK_BYTES);
-                const uint8_t *qs = blk + 2;
-                for (int s = 0; s < 2; ++s) {
-                    for (int w = 0; w < 4; ++w) {
-                        for (int c = 0; c < 4; ++c) {
-                            o[tile_code_offset(s, w, ln, c)] = qs[s * STEP_K + w * 4 + c];
+    detail::parallel_for_tiles(ntiles, n_threads, [&](int nt0, int nt1) {
+        for (int nt = nt0; nt < nt1; ++nt) {
+            for (int b = 0; b < KB; ++b) {
+                uint8_t *o = dst + tile_byte_offset(nt, KB, b);
+                for (int ln = 0; ln < TILE_ROWS; ++ln) {
+                    const uint8_t *blk =
+                        raw + (static_cast<size_t>(nt * TILE_ROWS + ln) * static_cast<size_t>(KB) + static_cast<size_t>(b)) *
+                                  static_cast<size_t>(GGUF_Q8_BLK_BYTES);
+                    const uint8_t *qs = blk + 2;
+                    for (int s = 0; s < 2; ++s) {
+                        for (int w = 0; w < 4; ++w) {
+                            for (int c = 0; c < 4; ++c) {
+                                o[tile_code_offset(s, w, ln, c)] = qs[s * STEP_K + w * 4 + c];
+                            }
                         }
                     }
+                    o[tile_scale_offset(ln) + 0] = blk[0];
+                    o[tile_scale_offset(ln) + 1] = blk[1];
                 }
-                o[tile_scale_offset(ln) + 0] = blk[0];
-                o[tile_scale_offset(ln) + 1] = blk[1];
             }
         }
-    }
+    });
 }
 
 // Repack from incumbent dsp_x8_repack buffer into a disjoint destination buffer (same byte size).

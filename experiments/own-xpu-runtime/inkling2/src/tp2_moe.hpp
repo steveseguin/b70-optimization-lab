@@ -49,6 +49,11 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)
+#include <immintrin.h>
+#define INK_TP2M_X86_SIMD 1
+#endif
+
 #if defined(INK_TP2M_HOST_ONLY) && !defined(INK_ROUTE_GRP_HOST_ONLY)
 #define INK_ROUTE_GRP_HOST_ONLY 1
 #define INK_TP2M_SET_RGO_HOST_ONLY 1
@@ -132,15 +137,110 @@ inline int32_t merge_argmax_n(const float *vals, const int32_t *idxs, int tp_wor
 
 // Exact pairwise-tree 4-way FP32 host reduction: out[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]).
 // Executed identically on every rank's Zen-5 core with strict IEEE-754 order (no -ffast-math reassociation),
-// guaranteeing 0-ULP Card0==Card1==Card2==Card3 lockstep, 0-ULP M=1..8 batch-invariance, and 1x PCIe H2D traffic.
-inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
-                             const float *__restrict__ p2, const float *__restrict__ p3,
-                             float *__restrict__ out, size_t n) noexcept {
+// guaranteeing 0-ULP bit-identity across scalar/AVX2/AVX-512F for all finite, signed-zero, and infinite inputs
+// (distinct quiet-NaN payload selection is ISA/operand-order defined), Card0..3 lockstep, and M=1..8 batch-invariance.
+inline void reduce_sum_f32_4_scalar(const float *__restrict__ p0, const float *__restrict__ p1,
+                                    const float *__restrict__ p2, const float *__restrict__ p3,
+                                    float *__restrict__ out, size_t n) noexcept {
     for (size_t i = 0; i < n; ++i) {
         const float s01 = add_f32(p0[i], p1[i]);
         const float s23 = add_f32(p2[i], p3[i]);
         out[i] = add_f32(s01, s23);
     }
+}
+
+#ifdef INK_TP2M_X86_SIMD
+__attribute__((target("avx2")))
+inline void reduce_sum_f32_4_avx2(const float *__restrict__ p0, const float *__restrict__ p1,
+                                  const float *__restrict__ p2, const float *__restrict__ p3,
+                                  float *__restrict__ out, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 v0 = _mm256_loadu_ps(p0 + i);
+        const __m256 v1 = _mm256_loadu_ps(p1 + i);
+        const __m256 v2 = _mm256_loadu_ps(p2 + i);
+        const __m256 v3 = _mm256_loadu_ps(p3 + i);
+        const __m256 s01 = _mm256_add_ps(v0, v1);
+        const __m256 s23 = _mm256_add_ps(v2, v3);
+        _mm256_storeu_ps(out + i, _mm256_add_ps(s01, s23));
+    }
+    for (; i < n; ++i) {
+        const float s01 = add_f32(p0[i], p1[i]);
+        const float s23 = add_f32(p2[i], p3[i]);
+        out[i] = add_f32(s01, s23);
+    }
+}
+
+__attribute__((target("avx512f")))
+inline void reduce_sum_f32_4_avx512(const float *__restrict__ p0, const float *__restrict__ p1,
+                                    const float *__restrict__ p2, const float *__restrict__ p3,
+                                    float *__restrict__ out, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 16u <= n; i += 16u) {
+        const __m512 v0 = _mm512_loadu_ps(p0 + i);
+        const __m512 v1 = _mm512_loadu_ps(p1 + i);
+        const __m512 v2 = _mm512_loadu_ps(p2 + i);
+        const __m512 v3 = _mm512_loadu_ps(p3 + i);
+        const __m512 s01 = _mm512_add_ps(v0, v1);
+        const __m512 s23 = _mm512_add_ps(v2, v3);
+        _mm512_storeu_ps(out + i, _mm512_add_ps(s01, s23));
+    }
+    for (; i < n; ++i) {
+        const float s01 = add_f32(p0[i], p1[i]);
+        const float s23 = add_f32(p2[i], p3[i]);
+        out[i] = add_f32(s01, s23);
+    }
+}
+
+// Runtime SIMD dispatch tier: 2 = AVX-512F (16 f32/iter), 1 = AVX2 (8 f32/iter), 0 = scalar.
+inline int reduce_sum_simd_tier() noexcept {
+    static const int tier = []() noexcept -> int {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f")) return 2;
+        if (__builtin_cpu_supports("avx2")) return 1;
+        return 0;
+    }();
+    return tier;
+}
+#else
+inline int reduce_sum_simd_tier() noexcept { return 0; }
+#endif
+
+// Keep small M=1..8 decode buffers (<= 18,432 floats) on baseline SSE2/scalar to avoid Zen-5 AVX-512
+// upper-half transition overhead (+0.24 ms at M=1); engage AVX-512F/AVX2 on large prefill chunks (>= 64K floats).
+inline constexpr size_t REDUCE4_SIMD_MIN = 65536u;
+
+inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
+                             const float *__restrict__ p2, const float *__restrict__ p3,
+                             float *__restrict__ out, size_t n) noexcept {
+#ifdef INK_TP2M_X86_SIMD
+    if (n >= REDUCE4_SIMD_MIN) {
+        const int tier = reduce_sum_simd_tier();
+        if (tier == 2) {
+            reduce_sum_f32_4_avx512(p0, p1, p2, p3, out, n);
+            return;
+        }
+        if (tier == 1) {
+            reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
+            return;
+        }
+    }
+#endif
+    reduce_sum_f32_4_scalar(p0, p1, p2, p3, out, n);
+}
+
+// Disjoint 16-float-aligned partition of [0, total) across ranks 0..world-1 (exact union == [0, total)).
+inline void partition_range_16(size_t total, int rank, int world, size_t &lo, size_t &hi) noexcept {
+    if (world <= 1 || total == 0u) {
+        lo = (rank == 0) ? 0u : total;
+        hi = total;
+        return;
+    }
+    const size_t n16 = (total + 15u) / 16u;
+    const size_t b_lo = (n16 * static_cast<size_t>(rank)) / static_cast<size_t>(world);
+    const size_t b_hi = (n16 * static_cast<size_t>(rank + 1)) / static_cast<size_t>(world);
+    lo = std::min(total, b_lo * 16u);
+    hi = (rank + 1 == world) ? total : std::min(total, b_hi * 16u);
 }
 
 // Alternates double-buffered host staging slot per actual TP exchange (race-free even under mixed TP/replicated layers).
@@ -653,9 +753,9 @@ inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_
 struct Bridge {
     SyncBarrier bar;
     std::vector<float> h_y[TP_MAX][2];      // [rank][buf], pre-allocated to M_MAX * E (ordinary pageable RAM)
-    std::vector<float> h_sum[TP_MAX][2];    // [rank][buf], TP=4 host pairwise-tree reduced sum (M_MAX * E)
+    std::vector<float> h_sum[TP_MAX][2];    // [rank][buf], TP=4 decode host pairwise-tree reduced sum (M_MAX * E)
     std::vector<float> h_y_pf[TP_MAX][2];   // [rank][buf], pre-allocated to PF_CHUNK * E for prefill exchange
-    std::vector<float> h_sum_pf[TP_MAX][2]; // [rank][buf], TP=4 host pairwise-tree reduced sum (PF_CHUNK * E)
+    std::vector<float> h_sum_pf[2];         // [buf], TP=4 shared 4-way partitioned prefill reduced sum (PF_CHUNK * E)
     std::vector<float> h_lg_peer[TP_MAX];   // [rank >= 1], pre-allocated to M_MAX * chunk_vocab for full-logits stitch
     float h_amx_v[TP_MAX][M_MAX]{};         // per-rank greedy argmax values
     int32_t h_amx_i[TP_MAX][M_MAX]{};       // per-rank greedy argmax indices
@@ -689,16 +789,13 @@ struct Bridge {
                     h_y_pf[r][b].assign(pf_cap, 0.0f);
                     if (tp_world == 4) {
                         h_sum[r][b].assign(y_cap, 0.0f);
-                        h_sum_pf[r][b].assign(pf_cap, 0.0f);
                     } else {
                         h_sum[r][b].clear();
-                        h_sum_pf[r][b].clear();
                     }
                 } else {
                     h_y[r][b].clear();
                     h_y_pf[r][b].clear();
                     h_sum[r][b].clear();
-                    h_sum_pf[r][b].clear();
                 }
             }
             if (r >= 1 && r < tp_world) {
@@ -706,6 +803,10 @@ struct Bridge {
             } else {
                 h_lg_peer[r].clear();
             }
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (tp_world == 4) h_sum_pf[b].assign(pf_cap, 0.0f);
+            else h_sum_pf[b].clear();
         }
         bar.init(tp_world);
         worker.init(tp_world - 1);
@@ -2880,3 +2981,7 @@ inline sycl::event launch_conv_tail(sycl::queue &q, const ConvTailPlan &p, const
 #endif // INK_TP2M_HOST_ONLY
 
 } // namespace ink::tp2m
+
+#ifdef INK_TP2M_X86_SIMD
+#undef INK_TP2M_X86_SIMD
+#endif

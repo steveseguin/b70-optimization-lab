@@ -8,6 +8,10 @@
 #include "../src/tp2_moe.hpp"
 #undef INK_TP2M_HOST_ONLY
 
+#define INK_DF2Q4_HOST_ONLY 1
+#include "../src/df2_q4_reg.hpp"
+#undef INK_DF2Q4_HOST_ONLY
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1545,10 +1549,11 @@ static void test_win48_tp4() {
               br.h_lg_peer[2].size() == (size_t)tp2m::M_MAX * 50256u &&
               br.h_lg_peer[3].size() == (size_t)tp2m::M_MAX * 50256u &&
               br.h_sum[3][1].size() == (size_t)tp2m::M_MAX * E &&
-              br.h_sum_pf[3][1].size() == (size_t)tp2m::PF_CHUNK * E,
-              "Win #48 Bridge::init(world=4) allocates all 4 ranks & h_sum/h_sum_pf/h_lg_peer[1..3]");
+              br.h_sum_pf[0].size() == (size_t)tp2m::PF_CHUNK * E &&
+              br.h_sum_pf[1].size() == (size_t)tp2m::PF_CHUNK * E,
+              "Win #48/#49 Bridge::init(world=4) allocates all 4 ranks & h_sum/shared h_sum_pf[2]/h_lg_peer[1..3]");
 
-        // 1a. Multi-chunk prefill 4-thread single-rendezvous double-buffered exchange with deterministic delayed reader
+        // 1a. Multi-chunk prefill 4-thread partitioned double-buffered exchange with deterministic delayed reader
         const int total_tok = 2 * tp2m::PF_CHUNK + 404; // 4500 = 2048 + 2048 + 404
         std::vector<float> got[4];
         for (int r = 0; r < 4; ++r) got[r].assign(static_cast<size_t>(total_tok) * E, 0.0f);
@@ -1564,16 +1569,21 @@ static void test_win48_tp4() {
                     br.h_y_pf[r][buf][i] = static_cast<float>((r + 1) * 1000000 + p0 * 17 + static_cast<int>(i % 97u));
                 if (r == 0 && p0 == tp2m::PF_CHUNK)
                     rank0_staged_chunk1.store(true, std::memory_order_release);
-                br.bar.arrive("win48_pf_4rank");
+                br.bar.arrive("win49_pf_4rank_exch");
+                size_t lo = 0, hi = 0;
+                tp2m::partition_range_16(elems, r, 4, lo, hi);
+                if (hi > lo) {
+                    tp2m::reduce_sum_f32_4(br.h_y_pf[0][buf].data() + lo, br.h_y_pf[1][buf].data() + lo,
+                                           br.h_y_pf[2][buf].data() + lo, br.h_y_pf[3][buf].data() + lo,
+                                           br.h_sum_pf[buf].data() + lo, hi - lo);
+                }
+                br.bar.arrive("win49_pf_4rank_reduce");
                 // Deterministic delayed reader: rank 3 waits until rank 0 has already staged chunk 1 (buf=1)
-                // before reading chunk 0 (buf=0) — proving chunk 1 staging never clobbers chunk 0!
+                // before reading chunk 0 from shared h_sum_pf[0] — proving chunk 1 staging never clobbers chunk 0!
                 if (r == 3 && p0 == 0) {
                     while (!rank0_staged_chunk1.load(std::memory_order_acquire)) std::this_thread::yield();
                 }
-                tp2m::reduce_sum_f32_4(br.h_y_pf[0][buf].data(), br.h_y_pf[1][buf].data(),
-                                       br.h_y_pf[2][buf].data(), br.h_y_pf[3][buf].data(),
-                                       br.h_sum_pf[r][buf].data(), elems);
-                std::memcpy(got[r].data() + static_cast<size_t>(p0) * E, br.h_sum_pf[r][buf].data(), elems * sizeof(float));
+                std::memcpy(got[r].data() + static_cast<size_t>(p0) * E, br.h_sum_pf[buf].data(), elems * sizeof(float));
             }
         });
         bool pf4_ok = true;
@@ -2146,6 +2156,196 @@ static void test_win48_tp4() {
     }
 }
 
+static void test_win49() {
+    // 1. Runtime-dispatched AVX-512F / AVX2 / scalar reduce_sum_f32_4 strict 0-ULP IEEE-754 bit-identity
+    //    across all finite, signed-zero, subnormal, infinite, and rounding-sensitive pairwise-tree inputs.
+    {
+        Rng rng(0x49495349ull);
+        const int tier = tp2m::reduce_sum_simd_tier();
+        const size_t sizes[] = {0u, 1u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 33u, 2304u, 18432u, 65553u};
+        const float specials[10] = {
+            0.0f, -0.0f, 1.0f, -1.0f,
+            1073741824.0f, -1073741824.0f, // 2^30, -2^30 (rounding-sensitive pairwise tree!)
+            1.40129846e-45f, -5.87747175e-39f, // subnormals
+            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()
+        };
+        for (size_t n : sizes) {
+            std::vector<float> p0(n), p1(n), p2(n), p3(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (i < 16u) {
+                    p0[i] = specials[(i + 0u) % 10u];
+                    p1[i] = specials[(i + 2u) % 10u];
+                    p2[i] = specials[(i + 5u) % 10u];
+                    p3[i] = specials[(i + 7u) % 10u];
+                } else {
+                    const float exp_sc = (i % 7u == 0u) ? 1e12f : (i % 7u == 1u) ? 1e-38f : 1.0f;
+                    p0[i] = rng.uniform(-4.0f, 4.0f) * exp_sc;
+                    p1[i] = rng.uniform(-4.0f, 4.0f) * exp_sc;
+                    p2[i] = rng.uniform(-4.0f, 4.0f) * exp_sc;
+                    p3[i] = rng.uniform(-4.0f, 4.0f) * exp_sc;
+                }
+            }
+            // Pin index 4 (if present) to exact (2^30, 1.0f, -2^30, 1.0f) -> must yield +0.0f (NOT 1.0f)
+            if (n > 4u) {
+                p0[4] = 1073741824.0f; p1[4] = 1.0f; p2[4] = -1073741824.0f; p3[4] = 1.0f;
+            }
+            // Pin index 0 (if present) to (-0.0f, -0.0f, -0.0f, -0.0f) -> must preserve -0.0f sign bit!
+            if (n > 0u) {
+                p0[0] = -0.0f; p1[0] = -0.0f; p2[0] = -0.0f; p3[0] = -0.0f;
+            }
+            std::vector<float> ref(n, 0.0f), got(n, 0.0f);
+            tp2m::reduce_sum_f32_4_scalar(p0.data(), p1.data(), p2.data(), p3.data(), ref.data(), n);
+            tp2m::reduce_sum_f32_4(p0.data(), p1.data(), p2.data(), p3.data(), got.data(), n);
+            bool eq = (n == 0u) || (std::memcmp(ref.data(), got.data(), n * sizeof(float)) == 0);
+            if (n > 0u && std::bit_cast<uint32_t>(got[0]) != 0x80000000u) eq = false;
+            if (n > 4u && std::bit_cast<uint32_t>(got[4]) != 0x00000000u) eq = false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)
+            if (tier >= 1) {
+                std::vector<float> v2(n, 0.0f);
+                tp2m::reduce_sum_f32_4_avx2(p0.data(), p1.data(), p2.data(), p3.data(), v2.data(), n);
+                if (n > 0u && std::memcmp(ref.data(), v2.data(), n * sizeof(float)) != 0) eq = false;
+            }
+            if (tier >= 2) {
+                std::vector<float> v512(n, 0.0f);
+                tp2m::reduce_sum_f32_4_avx512(p0.data(), p1.data(), p2.data(), p3.data(), v512.data(), n);
+                if (n > 0u && std::memcmp(ref.data(), v512.data(), n * sizeof(float)) != 0) eq = false;
+            }
+#endif
+            check(eq, "Win #49 SIMD AVX-512F/AVX2/scalar reduce_sum_f32_4 0-ULP bit-identity");
+        }
+    }
+
+    // 2. partition_range_16 exact disjoint union + 16-float alignment across edge sizes
+    {
+        const size_t totals[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 100u, 2304u, 2304u * 2048u};
+        for (int world : {1, 2, 4}) {
+            for (size_t tot : totals) {
+                size_t prev_hi = 0;
+                bool ok = true;
+                for (int r = 0; r < world; ++r) {
+                    size_t lo = 999999u, hi = 999999u;
+                    tp2m::partition_range_16(tot, r, world, lo, hi);
+                    if (lo != prev_hi || hi < lo || hi > tot) ok = false;
+                    if (lo < tot && (lo % 16u) != 0u) ok = false;
+                    if (r + 1 < world && hi < tot && (hi % 16u) != 0u) ok = false;
+                    prev_hi = hi;
+                }
+                if (prev_hi != tot) ok = false;
+                check(ok, "Win #49 partition_range_16 exact disjoint 16-aligned union");
+            }
+        }
+    }
+
+    // 3. 4-rank partitioned prefill abort propagation between bar #1 and bar #2
+    {
+        tp2m::Bridge br;
+        br.init(64, 50256, 32, 4);
+        br.bar.reset();
+        must_throw_msg([&]() {
+            br.worker.run_all(4, [&](int r) {
+                br.bar.arrive("win49_abort_bar1");
+                if (r == 2) {
+                    br.bar.abort();
+                    throw std::runtime_error("win49_rank2_mid_reduce_abort");
+                }
+                br.bar.arrive("win49_abort_bar2");
+            });
+        }, "win49_rank2_mid_reduce_abort", "Win #49 2-barrier partitioned prefill abort propagates root cause");
+    }
+
+    // 4. Multi-threaded vs single-threaded (n_threads = 1 vs 8 vs 4 vs 0) bit-identical repack verification
+    //    for dspreg::repack_from_gguf_q8, df2q4::repack_q4_from_gguf_q8, and df2q4::repack_q4_from_q6_rows!
+    {
+        Rng rng(0x49444632ull);
+        auto fnv_bytes = [](const std::vector<uint8_t> &v) noexcept -> uint64_t {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (uint8_t b : v) {
+                h ^= static_cast<uint64_t>(b);
+                h *= 0x100000001b3ull;
+            }
+            return h;
+        };
+
+        // 4a. Q8_0 -> dspreg_q8 and Q8_0 -> df2q4 (LS_MSE & SYM_MAX7)
+        const int N = 256, K = 256;
+        const size_t raw_q8_b = static_cast<size_t>(N) * static_cast<size_t>(K / 32) * 34u;
+        std::vector<uint8_t> raw_q8(raw_q8_b);
+        const uint16_t fp16_sc[4] = {0x2c00u, 0x3000u, 0x3400u, 0x3800u};
+        for (size_t blk = 0; blk < raw_q8_b / 34u; ++blk) {
+            uint8_t *p = raw_q8.data() + blk * 34u;
+            const uint16_t sc = fp16_sc[rng.next() & 3u];
+            p[0] = static_cast<uint8_t>(sc & 0xFFu);
+            p[1] = static_cast<uint8_t>(sc >> 8);
+            for (int j = 0; j < 32; ++j)
+                p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng.next() % 255u) - 127));
+        }
+
+        const size_t q8_rp_b = ink::dspreg::repack_q8_bytes(N, K);
+        std::vector<uint8_t> q8_t1(q8_rp_b, 0u), q8_t8(q8_rp_b, 0xA5u), q8_t0(q8_rp_b, 0x5Au);
+        ink::dspreg::repack_from_gguf_q8(raw_q8.data(), raw_q8.size(), q8_t1.data(), q8_t1.size(), N, K, 1);
+        ink::dspreg::repack_from_gguf_q8(raw_q8.data(), raw_q8.size(), q8_t8.data(), q8_t8.size(), N, K, 8);
+        ink::dspreg::repack_from_gguf_q8(raw_q8.data(), raw_q8.size(), q8_t0.data(), q8_t0.size(), N, K, 0);
+        check(std::memcmp(q8_t1.data(), q8_t8.data(), q8_rp_b) == 0 &&
+              std::memcmp(q8_t1.data(), q8_t0.data(), q8_rp_b) == 0,
+              "Win #49 dspreg::repack_from_gguf_q8 1-thread == 8-thread == auto 0-bit diff");
+        mix_u64(fnv_bytes(q8_t1));
+
+        const size_t q4_rp_b = ink::df2q4::repack_q4_bytes(N, K);
+        for (auto rule : {ink::df2q4::Q4Rule::LS_MSE, ink::df2q4::Q4Rule::SYM_MAX7}) {
+            std::vector<uint8_t> q4_t1(q4_rp_b, 0u), q4_t4(q4_rp_b, 0xA5u), q4_t8(q4_rp_b, 0x5Au);
+            ink::df2q4::repack_q4_from_gguf_q8(raw_q8.data(), raw_q8.size(), q4_t1.data(), q4_t1.size(), N, K, rule, 1);
+            ink::df2q4::repack_q4_from_gguf_q8(raw_q8.data(), raw_q8.size(), q4_t4.data(), q4_t4.size(), N, K, rule, 4);
+            ink::df2q4::repack_q4_from_gguf_q8(raw_q8.data(), raw_q8.size(), q4_t8.data(), q4_t8.size(), N, K, rule, 8);
+            check(std::memcmp(q4_t1.data(), q4_t4.data(), q4_rp_b) == 0 &&
+                  std::memcmp(q4_t1.data(), q4_t8.data(), q4_rp_b) == 0,
+                  "Win #49 df2q4::repack_q4_from_gguf_q8 1-thread == 4-thread == 8-thread 0-bit diff");
+            mix_u64(fnv_bytes(q4_t1));
+        }
+
+        // 4b. Q6_K (raw & planar, sequential & shuffled row_ids, padded tail rows [247..256)) -> df2q4
+        const int src_rows = 300, n_rows = 247, pad_rows = 256, K6 = 512;
+        std::vector<int32_t> rids(static_cast<size_t>(n_rows));
+        for (int r = 0; r < n_rows; ++r) rids[static_cast<size_t>(r)] = (r * 37 + 13) % src_rows;
+        for (bool planar : {false, true}) {
+            const size_t rb = planar
+                ? (static_cast<size_t>(K6) / 2u + static_cast<size_t>(K6) / 4u +
+                   static_cast<size_t>(K6) / 16u + static_cast<size_t>(K6) / 128u + 16u)
+                : (static_cast<size_t>(K6 / 256) * 210u);
+            std::vector<uint8_t> src_q6(static_cast<size_t>(src_rows) * rb);
+            for (size_t i = 0; i < src_q6.size(); ++i) src_q6[i] = static_cast<uint8_t>(rng.next() & 0xFFu);
+            // Force valid finite FP16 scales in the d slots
+            for (int r = 0; r < src_rows; ++r) {
+                uint8_t *row = src_q6.data() + static_cast<size_t>(r) * rb;
+                for (int sb = 0; sb < K6 / 256; ++sb) {
+                    const uint16_t sc = fp16_sc[rng.next() & 3u];
+                    uint8_t *dp = planar
+                        ? (row + K6 / 2 + K6 / 4 + K6 / 16 + 2 * sb)
+                        : (row + static_cast<size_t>(sb) * 210u + 208u);
+                    dp[0] = static_cast<uint8_t>(sc & 0xFFu);
+                    dp[1] = static_cast<uint8_t>(sc >> 8);
+                }
+            }
+            const size_t dst_b = ink::df2q4::repack_q4_bytes(pad_rows, K6);
+            for (const int32_t *ids : {static_cast<const int32_t *>(nullptr), static_cast<const int32_t *>(rids.data())}) {
+                std::vector<uint8_t> d1(dst_b, 0u), d8(dst_b, 0xCCu), d0(dst_b, 0x33u);
+                ink::df2q4::repack_q4_from_q6_rows(src_q6.data(), src_q6.size(), rb, src_rows, planar,
+                                                   ids, n_rows, pad_rows, K6, d1.data(), d1.size(),
+                                                   ink::df2q4::Q4Rule::LS_MSE, 1);
+                ink::df2q4::repack_q4_from_q6_rows(src_q6.data(), src_q6.size(), rb, src_rows, planar,
+                                                   ids, n_rows, pad_rows, K6, d8.data(), d8.size(),
+                                                   ink::df2q4::Q4Rule::LS_MSE, 8);
+                ink::df2q4::repack_q4_from_q6_rows(src_q6.data(), src_q6.size(), rb, src_rows, planar,
+                                                   ids, n_rows, pad_rows, K6, d0.data(), d0.size(),
+                                                   ink::df2q4::Q4Rule::LS_MSE, 0);
+                check(std::memcmp(d1.data(), d8.data(), dst_b) == 0 &&
+                      std::memcmp(d1.data(), d0.data(), dst_b) == 0,
+                      "Win #49 df2q4::repack_q4_from_q6_rows 1-thread == 8-thread == auto 0-bit diff");
+                mix_u64(fnv_bytes(d1));
+            }
+        }
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
@@ -2159,6 +2359,7 @@ int main() {
     test_win46_negative_plans_and_prefill_bridge();
     test_win47_full_attn_and_bstart();
     test_win48_tp4();
+    test_win49();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else
