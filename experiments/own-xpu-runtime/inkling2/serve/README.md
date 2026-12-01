@@ -60,6 +60,17 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   count before the 17-to-16 decision. New prompt/vision work, EOF or shutdown closes dispatch and drains accepted work
   before engine destruction. Explicit `Q` keeps the process attached to its reader until active requests receive the
   reader's terminal exit notification.
+- Tensor parallelism (one conversation per card group): in `config.json`, set `"tp2": true` with
+  `"cards": [[0, 1]]` (Win #46 or later), or `"tp4": true` with `"cards": [[0, 1, 2, 3]]` (Win #48 or
+  later). Set `"seqs_per_card": 1`; do not set both modes or set `"split"`. Each ordered group is one worker,
+  not independent data-parallel workers. The first card owns the log and the entry in `GET /health`; the
+  launcher locks every card in its group. Groups must not share cards. A flat list like `[0, 1]` is not TP.
+  Use the matching non-wide `ink_run` with `INK_SERVE=1`, server and launcher, and the default worker weight
+  layouts. The server gets the card order from `config.json`, ignoring inherited or `engine_env` `INK_TP2`
+  and `INK_TP4` settings. The worker must acknowledge the same ranks after `@@READY` (for example,
+  `@@TP4 0 1 2 3`) before the server marks it ready. TP does not support pictures or saving prompt caches.
+  Start with a single `ctx_tiers` entry checked against live free memory on all cards; longer contexts may
+  need a smaller `INK_UBATCH`, as shown in the [quickstart](../QUICKSTART.md).
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds
