@@ -11,24 +11,60 @@ mkdir -p "$LOCKS"
 [ -e /home/steve/dsv41-work/six.active ] && { echo "on-card: the cards are claimed ($(cat /home/steve/dsv41-work/six.active)); not starting"; exit 3; }
 avail=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
 [ "$avail" -ge "${INK_MIN_MIB:-2500}" ] || { echo "on-card: only $avail MiB host memory available; not starting"; exit 3; }
+owned=""
+child=""
+cleanup_locks() {
+  for o in $owned; do rm -f "$LOCKS/card$o.owner"; done
+}
+forward_sig() {
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "$child" 2>/dev/null || break
+      sleep 1
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      kill -KILL "$child" 2>/dev/null || true
+    fi
+    wait "$child" 2>/dev/null || true
+  fi
+  cleanup_locks
+  exit 143
+}
+trap forward_sig TERM INT HUP
 exec 9> "$LOCKS/card$card.lock"
 flock -n 9 || { echo "on-card: card $card is busy"; exit 4; }
+owned="$card"
 echo "$$ $(date +%FT%T) $*" > "$LOCKS/card$card.owner"
 # a split engine (INK_SPLIT_CARDS / INK_SPLIT_CARD: the cards of the parts before this card's) holds those cards too
-owned="$card"
 for c in $([ -n "${INK_SPLIT:-}" ] && echo "${INK_SPLIT_CARDS:-${INK_SPLIT_CARD:-}}" | tr ',' ' '); do
   case " $owned " in *" $c "*) continue ;; esac
-  case "$c" in [0-9]) ;; *) echo "on-card: split card '$c' is not a card number"; rm -f "$LOCKS/card$card.owner"; exit 2 ;; esac
+  case "$c" in [0-9]) ;; *) echo "on-card: split card '$c' is not a card number"; cleanup_locks; exit 2 ;; esac
   exec {fd}> "$LOCKS/card$c.lock"
-  flock -n $fd || { echo "on-card: card $c is busy"; for o in $owned; do rm -f "$LOCKS/card$o.owner"; done; exit 4; }
-  echo "$$ $(date +%FT%T) (split part) $*" > "$LOCKS/card$c.owner"
+  flock -n $fd || { echo "on-card: card $c is busy"; cleanup_locks; exit 4; }
   owned="$owned $c"
+  echo "$$ $(date +%FT%T) (split part) $*" > "$LOCKS/card$c.owner"
+done
+# a TP=2 engine (INK_TP2=<c0>,<c1>) holds both cards' locks for its whole run
+for c in $([ -n "${INK_TP2:-}" ] && [ "${INK_TP2:-}" != "0" ] && echo "${INK_TP2}" | tr ',' ' '); do
+  case " $owned " in *" $c "*) continue ;; esac
+  case "$c" in [0-9]) ;; *) echo "on-card: tp2 card '$c' is not a card number"; cleanup_locks; exit 2 ;; esac
+  exec {fd}> "$LOCKS/card$c.lock"
+  flock -n $fd || { echo "on-card: card $c is busy"; cleanup_locks; exit 4; }
+  owned="$owned $c"
+  echo "$$ $(date +%FT%T) (tp2 peer) $*" > "$LOCKS/card$c.owner"
 done
 set +u # setvars.sh reads unset variables
 source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
 set -u
 export ZES_ENABLE_SYSMAN=1 INK_CARD=$card
-"$@"
+got_sig=0
+trap 'got_sig=1' TERM INT HUP
+"$@" <&0 &
+child=$!
+trap forward_sig TERM INT HUP
+[ "$got_sig" -ne 0 ] && forward_sig
+wait "$child"
 rc=$?
-for o in $owned; do rm -f "$LOCKS/card$o.owner"; done
+cleanup_locks
 exit $rc

@@ -47,6 +47,16 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(INK_TP2M_HOST_ONLY) && !defined(INK_ROUTE_GRP_HOST_ONLY)
+#define INK_ROUTE_GRP_HOST_ONLY 1
+#define INK_TP2M_SET_RGO_HOST_ONLY 1
+#endif
+#include "moe_route_group_opt.hpp"
+#ifdef INK_TP2M_SET_RGO_HOST_ONLY
+#undef INK_ROUTE_GRP_HOST_ONLY
+#undef INK_TP2M_SET_RGO_HOST_ONLY
+#endif
+
 #ifndef INK_TP2M_HOST_ONLY
 #include "device.hpp"
 #include "xmx_moe.hpp"
@@ -68,6 +78,10 @@ inline constexpr int NSEG_MAX = 16;
 inline constexpr int CONV_W = 4;
 inline constexpr int CONV_ST = 3;
 inline constexpr int WG_COMBINE = 128;
+inline constexpr int PF_CHUNK = 512;           // tokens per prefill host-staging chunk (4.72 MB/buf, 18.9 MB total)
+inline constexpr int PF_TT = 64;               // token stripe size for TP2ConvTailLargeK
+inline constexpr int PF_MAX_TOK = 65536;       // upper bound on prefill tokens per step
+inline constexpr int PF_MOE_TS = 16;           // slots per tile in prefill (matches MOE_TS)
 
 // ---- shared scalar arithmetic helpers --------------------------------------------------------------------------
 
@@ -274,18 +288,73 @@ struct Card1Worker {
     }
 };
 
+// Pure 64-bit overflow-checked byte-range slicer for Win #46 Pillar 2 half-weight upload:
+//   - 3D MoE expert tensors (.ffn_gate_up_exps.weight / .ffn_down_exps.weight, ne[2]==128):
+//       rank 0 gets [0, cut), rank 1 gets [cut, 128).
+//   - 2D output.weight (ne[1]==vocab_padded):
+//       rank 0 keeps full output.weight (for DFlash2/DSpark shortlist & fallback),
+//       rank 1 gets upper half [vocab_padded/2, vocab_padded).
+// Returns true iff the tensor should be sliced; throws std::invalid_argument on corrupted dimensions/overflow.
+inline bool slice_tensor_bounds(const std::string &name, int n_dims, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                                uint64_t row_bytes, uint64_t total_bytes, int rank, int cut, int vocab_padded,
+                                uint64_t &out_off, uint64_t &out_len, int64_t &out_ne1, int64_t &out_ne2) {
+    out_off = 0; out_len = total_bytes; out_ne1 = ne1; out_ne2 = ne2;
+    if (rank != 0 && rank != 1) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid rank");
+    if (cut < 1 || cut >= NE_EXPERTS) throw std::invalid_argument("tp2m::slice_tensor_bounds: invalid cut");
+    auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        r = a * b;
+        return true;
+    };
+    auto ends_with = [](const std::string &s, const char *suf) noexcept -> bool {
+        const size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
+    if (ends_with(name, ".ffn_gate_up_exps.weight") || ends_with(name, ".ffn_down_exps.weight")) {
+        if (n_dims != 3 || ne0 <= 0 || ne1 <= 0 || ne2 != NE_EXPERTS || ne3 != 1 || row_bytes == 0)
+            throw std::invalid_argument("tp2m::slice_tensor_bounds: unexpected expert tensor shape for " + name);
+        uint64_t exp_bytes = 0, full_bytes = 0;
+        if (!mul64(static_cast<uint64_t>(ne1), row_bytes, exp_bytes) ||
+            !mul64(exp_bytes, static_cast<uint64_t>(NE_EXPERTS), full_bytes) || full_bytes != total_bytes)
+            throw std::invalid_argument("tp2m::slice_tensor_bounds: expert byte size mismatch/overflow for " + name);
+        const uint64_t e_lo = static_cast<uint64_t>(rank == 0 ? 0 : cut);
+        const uint64_t ne_loc = static_cast<uint64_t>(rank == 0 ? cut : (NE_EXPERTS - cut));
+        if (!mul64(e_lo, exp_bytes, out_off) || !mul64(ne_loc, exp_bytes, out_len) ||
+            out_off > total_bytes || out_len == 0 || out_len > total_bytes - out_off)
+            throw std::invalid_argument("tp2m::slice_tensor_bounds: expert slice out of bounds for " + name);
+        out_ne2 = static_cast<int64_t>(ne_loc);
+        return true;
+    }
+    if (rank == 1 && name == "output.weight") {
+        if (n_dims != 2 || ne0 <= 0 || vocab_padded <= 0 || (vocab_padded % 2) != 0 ||
+            ne1 != vocab_padded || ne2 != 1 || ne3 != 1 || row_bytes == 0)
+            throw std::invalid_argument("tp2m::slice_tensor_bounds: unexpected output.weight shape");
+        const uint64_t half_v = static_cast<uint64_t>(vocab_padded / 2);
+        uint64_t half_bytes = 0, full_bytes = 0;
+        if (!mul64(half_v, row_bytes, half_bytes) ||
+            !mul64(static_cast<uint64_t>(vocab_padded), row_bytes, full_bytes) || full_bytes != total_bytes)
+            throw std::invalid_argument("tp2m::slice_tensor_bounds: output.weight byte size mismatch/overflow");
+        out_off = half_bytes;
+        out_len = half_bytes;
+        out_ne1 = static_cast<int64_t>(half_v);
+        return true;
+    }
+    return false;
+}
+
 // Shared ordinary-pageable-host staging bridge owned by the driver (declared AFTER both Engines so ~Bridge joins
 // Card1Worker BEFORE either Engine or Device destructs!).
 struct Bridge {
     TwoThreadBarrier bar;
-    std::vector<float> h_y[2][2];   // [rank][buf = (tp2_exch_idx++) & 1], pre-allocated to M_MAX * E (ordinary pageable RAM)
-    std::vector<float> h_lg_peer;   // pre-allocated to M_MAX * half_vocab for sampled/host_logits stitch
-    float h_amx_v[2][M_MAX]{};      // 64 B greedy argmax values
-    int32_t h_amx_i[2][M_MAX]{};    // 64 B greedy argmax indices
-    int32_t merged_ids[M_MAX]{};    // merged greedy tokens [0..nl-1]
+    std::vector<float> h_y[2][2];    // [rank][buf = next_exchange_slot], pre-allocated to M_MAX * E (ordinary pageable RAM)
+    std::vector<float> h_y_pf[2][2]; // [rank][buf = next_exchange_slot], pre-allocated to PF_CHUNK * E for prefill exchange
+    std::vector<float> h_lg_peer;    // pre-allocated to M_MAX * half_vocab for sampled/host_logits stitch
+    float h_amx_v[2][M_MAX]{};       // 64 B greedy argmax values
+    int32_t h_amx_i[2][M_MAX]{};     // 64 B greedy argmax indices
+    int32_t merged_ids[M_MAX]{};     // merged greedy tokens [0..nl-1]
     int cut = CUT_DEFAULT;
     int half_vocab = 0;
-    Card1Worker worker;             // declared LAST so worker joins FIRST during destruction!
+    Card1Worker worker;              // declared LAST so worker joins FIRST during destruction!
 
     Bridge() = default;
     void init(int E, int half_v, int expert_cut = CUT_DEFAULT) {
@@ -295,9 +364,13 @@ struct Bridge {
         cut = expert_cut;
         half_vocab = half_v;
         const size_t y_cap = static_cast<size_t>(M_MAX) * static_cast<size_t>(E);
-        for (int r = 0; r < 2; ++r)
-            for (int b = 0; b < 2; ++b)
+        const size_t pf_cap = static_cast<size_t>(PF_CHUNK) * static_cast<size_t>(E);
+        for (int r = 0; r < 2; ++r) {
+            for (int b = 0; b < 2; ++b) {
                 h_y[r][b].assign(y_cap, 0.0f);
+                h_y_pf[r][b].assign(pf_cap, 0.0f);
+            }
+        }
         h_lg_peer.assign(static_cast<size_t>(M_MAX) * static_cast<size_t>(half_v), 0.0f);
         bar.reset();
     }
@@ -646,6 +719,473 @@ static_assert(!std::is_default_constructible_v<CombinePlan> && !std::is_copy_ass
 static_assert(!std::is_default_constructible_v<AddPlan> && !std::is_copy_assignable_v<AddPlan>, "AddPlan immutable");
 static_assert(!std::is_default_constructible_v<ConvTailPlan> && !std::is_copy_assignable_v<ConvTailPlan>, "ConvTailPlan immutable");
 
+// ---- Win #46 Pillar 1 + Pillar 3 immutable Plans ---------------------------------------------------------------
+
+struct RouteFilterSpec {
+    const float *logits = nullptr;
+    size_t logits_cap = 0;
+    const float *bias = nullptr;
+    size_t bias_cap = 0;
+    int32_t *ids = nullptr;
+    size_t ids_cap = 0;
+    float *wts = nullptr;
+    size_t wts_cap = 0;
+    int32_t *ntiles = nullptr;
+    size_t ntiles_cap = 0;
+    int32_t *tile_exp = nullptr;
+    size_t tile_exp_cap = 0;
+    int32_t *tile_s0 = nullptr;
+    size_t tile_s0_cap = 0;
+    int32_t *tile_n = nullptr;
+    size_t tile_n_cap = 0;
+    int32_t *slots = nullptr;
+    size_t slots_cap = 0;
+    int32_t *sloc = nullptr;
+    size_t sloc_cap = 0;
+    int ntok = 0;
+    int e_lo = 0;
+    int e_hi = 0;
+    int e_base = 0; // subtracted from emitted tile_exp (0 = global [0,128), e_lo = local [0, e_hi - e_lo))
+    float wscale = 1.0f;
+};
+
+class RouteFilterPlan {
+public:
+    RouteFilterPlan() = delete;
+    RouteFilterPlan(const RouteFilterPlan &) = default;
+    RouteFilterPlan &operator=(const RouteFilterPlan &) = delete;
+
+    static RouteFilterPlan make(const RouteFilterSpec &s) {
+        using namespace detail;
+        require(s.ntok >= M_MIN && s.ntok <= M_MAX, "RouteFilter ntok must be in [1, 8]");
+        require(s.e_lo >= 0 && s.e_lo < s.e_hi && s.e_hi <= NE_EXPERTS, "RouteFilter invalid [e_lo, e_hi)");
+        require(s.e_base == 0 || s.e_base == s.e_lo, "RouteFilter e_base must be 0 or e_lo");
+        require(std::isfinite(s.wscale), "RouteFilter wscale must be finite");
+        const size_t K = static_cast<size_t>(s.ntok) * static_cast<size_t>(NU_SLOTS);
+        const size_t lg_need = static_cast<size_t>(s.ntok) * static_cast<size_t>(NE_EXPERTS);
+
+        auto check_f32 = [&](const void *p, size_t cap, size_t need, size_t &bytes, const char *name) {
+            require(p != nullptr && aligned_ok(p, alignof(float)), name);
+            require(cap >= need && mul_ok(cap, sizeof(float), bytes) && range_ok(p, bytes),
+                    "RouteFilter f32 capacity/span invalid");
+        };
+        auto check_i32 = [&](const void *p, size_t cap, size_t need, size_t &bytes, const char *name) {
+            require(p != nullptr && aligned_ok(p, alignof(int32_t)), name);
+            require(cap >= need && mul_ok(cap, sizeof(int32_t), bytes) && range_ok(p, bytes),
+                    "RouteFilter i32 capacity/span invalid");
+        };
+        size_t b_lg = 0, b_bs = 0, b_ids = 0, b_wts = 0, b_nt = 0, b_te = 0, b_ts0 = 0, b_tn = 0, b_sl = 0, b_sloc = 0;
+        check_f32(s.logits, s.logits_cap, lg_need, b_lg, "null/misaligned logits");
+        if (s.bias != nullptr) {
+            check_f32(s.bias, s.bias_cap, static_cast<size_t>(NE_EXPERTS), b_bs, "misaligned bias");
+        } else {
+            require(s.bias_cap == 0, "null bias must have zero cap");
+        }
+        check_i32(s.ids, s.ids_cap, K, b_ids, "null/misaligned ids");
+        check_f32(s.wts, s.wts_cap, K, b_wts, "null/misaligned wts");
+        check_i32(s.ntiles, s.ntiles_cap, 1u, b_nt, "null/misaligned ntiles");
+        check_i32(s.tile_exp, s.tile_exp_cap, K, b_te, "null/misaligned tile_exp");
+        check_i32(s.tile_s0, s.tile_s0_cap, K, b_ts0, "null/misaligned tile_s0");
+        check_i32(s.tile_n, s.tile_n_cap, K, b_tn, "null/misaligned tile_n");
+        check_i32(s.slots, s.slots_cap, K, b_sl, "null/misaligned slots");
+        check_i32(s.sloc, s.sloc_cap, K, b_sloc, "null/misaligned sloc");
+
+        const void *ins[2] = {s.logits, s.bias};
+        const size_t bin[2] = {b_lg, b_bs};
+        const void *outs[8] = {s.ids, s.wts, s.ntiles, s.tile_exp, s.tile_s0, s.tile_n, s.slots, s.sloc};
+        const size_t bout[8] = {b_ids, b_wts, b_nt, b_te, b_ts0, b_tn, b_sl, b_sloc};
+        for (int oi = 0; oi < 8; ++oi) {
+            for (int ii = 0; ii < 2; ++ii)
+                if (ins[ii] && bin[ii] > 0)
+                    require(!overlap(outs[oi], bout[oi], ins[ii], bin[ii]), "RouteFilter output overlaps input");
+            for (int oj = oi + 1; oj < 8; ++oj)
+                require(!overlap(outs[oi], bout[oi], outs[oj], bout[oj]), "RouteFilter outputs overlap");
+        }
+        return RouteFilterPlan(s);
+    }
+
+    const RouteFilterSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    RouteFilterSpec s_{};
+    bool valid_ = false;
+    explicit RouteFilterPlan(const RouteFilterSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+struct AddConvTailSpec {
+    const float *y_a = nullptr;
+    size_t y_a_cap = 0;
+    const float *y_b = nullptr;
+    size_t y_b_cap = 0;
+    const float *st_in = nullptr;
+    size_t st_in_cap = 0;
+    float *st_out = nullptr;
+    size_t st_out_cap = 0;
+    const float *cw = nullptr;
+    size_t cw_cap = 0;
+    const float *fi = nullptr;
+    size_t fi_cap = 0;
+    float *ffn_out = nullptr;
+    size_t ffn_out_cap = 0;
+    float *out = nullptr;
+    size_t out_cap = 0;
+    float *st_tok = nullptr;
+    size_t st_tok_cap = 0;
+    size_t sst = 0;
+    int off = 0;
+    int E = 0;
+    int ntok = 0;
+    float scale = 0.0f;
+};
+
+class AddConvTailPlan {
+public:
+    AddConvTailPlan() = delete;
+    AddConvTailPlan(const AddConvTailPlan &) = default;
+    AddConvTailPlan &operator=(const AddConvTailPlan &) = delete;
+
+    static AddConvTailPlan make(const AddConvTailSpec &s) {
+        using namespace detail;
+        require(s.ntok >= M_MIN && s.ntok <= M_MAX, "AddConvTail ntok must be in [1, 8]");
+        require(s.E >= E_MIN && s.E <= E_MAX && (s.E % 16) == 0, "AddConvTail E must be a multiple of 16 in [16, 16384]");
+        require(s.off >= 0, "AddConvTail off must be >= 0");
+        require(std::isfinite(s.scale), "AddConvTail scale must be finite");
+
+        size_t act_need = 0, st_need = 0, cw_need = 0;
+        require(mul_ok(static_cast<size_t>(s.ntok), static_cast<size_t>(s.E), act_need), "AddConvTail act overflow");
+        require(mul_ok(static_cast<size_t>(s.off) + static_cast<size_t>(s.E), static_cast<size_t>(CONV_ST), st_need),
+                "AddConvTail state overflow");
+        require(mul_ok(static_cast<size_t>(s.E), static_cast<size_t>(CONV_W), cw_need), "AddConvTail cw overflow");
+
+        auto check_f32 = [&](const void *p, size_t cap, size_t need, size_t &bytes, const char *name) {
+            require(p != nullptr && aligned_ok(p, alignof(float)), name);
+            require(cap >= need && mul_ok(cap, sizeof(float), bytes) && range_ok(p, bytes),
+                    "AddConvTail capacity too small or span overflow");
+        };
+        size_t b_ya = 0, b_yb = 0, b_si = 0, b_so = 0, b_cw = 0, b_fi = 0, b_fo = 0, b_o = 0, b_stk = 0;
+        check_f32(s.y_a, s.y_a_cap, act_need, b_ya, "null/misaligned y_a");
+        check_f32(s.y_b, s.y_b_cap, act_need, b_yb, "null/misaligned y_b");
+        check_f32(s.st_in, s.st_in_cap, st_need, b_si, "null/misaligned st_in");
+        check_f32(s.st_out, s.st_out_cap, st_need, b_so, "null/misaligned st_out");
+        check_f32(s.cw, s.cw_cap, cw_need, b_cw, "null/misaligned cw");
+        check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
+        check_f32(s.ffn_out, s.ffn_out_cap, act_need, b_fo, "null/misaligned ffn_out");
+        check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+
+        if (s.st_tok != nullptr) {
+            size_t stk_need = 0;
+            if (s.ntok > 1) {
+                require(s.sst >= st_need, "AddConvTail sst < st_need");
+                size_t pref = 0;
+                require(mul_ok(static_cast<size_t>(s.ntok - 2), s.sst, pref) &&
+                        pref <= std::numeric_limits<size_t>::max() - st_need,
+                        "AddConvTail st_tok span overflow");
+                stk_need = pref + st_need;
+            }
+            require(aligned_ok(s.st_tok, alignof(float)), "misaligned st_tok");
+            require(s.st_tok_cap >= stk_need && mul_ok(s.st_tok_cap, sizeof(float), b_stk) && range_ok(s.st_tok, b_stk),
+                    "AddConvTail st_tok capacity too small or span overflow");
+        } else {
+            require(s.st_tok_cap == 0 && s.sst == 0, "null st_tok must have zero cap and sst");
+        }
+
+        const void *ins[5] = {s.y_a, s.y_b, s.st_in, s.cw, s.fi};
+        const size_t bin[5] = {b_ya, b_yb, b_si, b_cw, b_fi};
+        const void *outs[4] = {s.st_out, s.ffn_out, s.out, s.st_tok};
+        const size_t bout[4] = {b_so, b_fo, b_o, b_stk};
+        for (int oi = 0; oi < 4; ++oi) {
+            if (!outs[oi] || bout[oi] == 0) continue;
+            for (int ii = 0; ii < 5; ++ii)
+                require(!overlap(outs[oi], bout[oi], ins[ii], bin[ii]), "AddConvTail output overlaps input");
+            for (int oj = oi + 1; oj < 4; ++oj)
+                if (outs[oj] && bout[oj] > 0)
+                    require(!overlap(outs[oi], bout[oi], outs[oj], bout[oj]), "AddConvTail outputs overlap");
+        }
+        return AddConvTailPlan(s);
+    }
+
+    const AddConvTailSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    AddConvTailSpec s_{};
+    bool valid_ = false;
+    explicit AddConvTailPlan(const AddConvTailSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+struct PrefillGroupSpec {
+    const int32_t *ids = nullptr;
+    size_t ids_cap = 0;
+    int32_t *ecount = nullptr;
+    size_t ecount_cap = 0;
+    int32_t *ntiles = nullptr;
+    size_t ntiles_cap = 0;
+    int32_t *tile_exp = nullptr;
+    size_t tile_exp_cap = 0;
+    int32_t *tile_s0 = nullptr;
+    size_t tile_s0_cap = 0;
+    int32_t *tile_n = nullptr;
+    size_t tile_n_cap = 0;
+    int32_t *slots = nullptr;
+    size_t slots_cap = 0;
+    int K = 0;
+    int e_lo = 0;
+    int e_hi = 0;
+};
+
+class PrefillGroupPlan {
+public:
+    PrefillGroupPlan() = delete;
+    PrefillGroupPlan(const PrefillGroupPlan &) = default;
+    PrefillGroupPlan &operator=(const PrefillGroupPlan &) = delete;
+
+    static PrefillGroupPlan make(const PrefillGroupSpec &s) {
+        using namespace detail;
+        require(s.K >= NU_SLOTS && s.K <= PF_MAX_TOK * NU_SLOTS && (s.K % NU_SLOTS) == 0, "PrefillGroup K out of range");
+        require(s.e_lo >= 0 && s.e_lo < s.e_hi && s.e_hi <= NE_EXPERTS, "PrefillGroup invalid [e_lo, e_hi)");
+        const size_t ne_loc = static_cast<size_t>(s.e_hi - s.e_lo);
+        const size_t Ku = static_cast<size_t>(s.K);
+        const size_t tmax = ne_loc + Ku / static_cast<size_t>(PF_MOE_TS);
+
+        auto check_i32 = [&](const void *p, size_t cap, size_t need, size_t &bytes, const char *name) {
+            require(p != nullptr && aligned_ok(p, alignof(int32_t)), name);
+            require(cap >= need && mul_ok(cap, sizeof(int32_t), bytes) && range_ok(p, bytes),
+                    "PrefillGroup i32 capacity/span invalid");
+        };
+        size_t b_ids = 0, b_ec = 0, b_nt = 0, b_te = 0, b_ts0 = 0, b_tn = 0, b_sl = 0;
+        check_i32(s.ids, s.ids_cap, Ku, b_ids, "null/misaligned ids");
+        check_i32(s.ecount, s.ecount_cap, ne_loc, b_ec, "null/misaligned ecount");
+        check_i32(s.ntiles, s.ntiles_cap, 1u, b_nt, "null/misaligned ntiles");
+        check_i32(s.tile_exp, s.tile_exp_cap, tmax, b_te, "null/misaligned tile_exp");
+        check_i32(s.tile_s0, s.tile_s0_cap, tmax, b_ts0, "null/misaligned tile_s0");
+        check_i32(s.tile_n, s.tile_n_cap, tmax, b_tn, "null/misaligned tile_n");
+        check_i32(s.slots, s.slots_cap, Ku, b_sl, "null/misaligned slots");
+
+        const void *ptrs[7] = {s.ids, s.ecount, s.ntiles, s.tile_exp, s.tile_s0, s.tile_n, s.slots};
+        const size_t bs[7] = {b_ids, b_ec, b_nt, b_te, b_ts0, b_tn, b_sl};
+        for (int i = 0; i < 7; ++i)
+            for (int j = i + 1; j < 7; ++j)
+                require(!overlap(ptrs[i], bs[i], ptrs[j], bs[j]), "PrefillGroup buffers overlap");
+        return PrefillGroupPlan(s);
+    }
+
+    const PrefillGroupSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    PrefillGroupSpec s_{};
+    bool valid_ = false;
+    explicit PrefillGroupPlan(const PrefillGroupSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+struct PrefillCombineSpec {
+    const float *y_src = nullptr;
+    size_t y_src_cap = 0;
+    const int32_t *ids = nullptr;
+    size_t ids_cap = 0;
+    const float *wts = nullptr;
+    size_t wts_cap = 0;
+    const float *escale = nullptr;
+    size_t escale_cap = 0;
+    float *y_out = nullptr;
+    size_t y_out_cap = 0;
+    int ntok = 0;
+    int E = 0;
+    int e_lo = 0;
+    int e_hi = 0;
+};
+
+class PrefillCombinePlan {
+public:
+    PrefillCombinePlan() = delete;
+    PrefillCombinePlan(const PrefillCombinePlan &) = default;
+    PrefillCombinePlan &operator=(const PrefillCombinePlan &) = delete;
+
+    static PrefillCombinePlan make(const PrefillCombineSpec &s) {
+        using namespace detail;
+        require(s.ntok >= 1 && s.ntok <= PF_MAX_TOK, "PrefillCombine ntok out of range");
+        require(s.E >= E_MIN && s.E <= E_MAX && (s.E % 16) == 0, "PrefillCombine E invalid");
+        require(s.e_lo >= 0 && s.e_lo < s.e_hi && s.e_hi <= NE_EXPERTS, "PrefillCombine [e_lo, e_hi) invalid");
+        const size_t K = static_cast<size_t>(s.ntok) * static_cast<size_t>(NU_SLOTS);
+        size_t y_src_need = 0, y_out_need = 0;
+        require(mul_ok(K, static_cast<size_t>(s.E), y_src_need), "PrefillCombine y_src overflow");
+        require(mul_ok(static_cast<size_t>(s.ntok), static_cast<size_t>(s.E), y_out_need), "PrefillCombine y_out overflow");
+
+        size_t b_ys = 0, b_ids = 0, b_wts = 0, b_es = 0, b_yo = 0;
+        require(s.y_src && aligned_ok(s.y_src, alignof(float)) && s.y_src_cap >= y_src_need &&
+                mul_ok(s.y_src_cap, sizeof(float), b_ys) && range_ok(s.y_src, b_ys), "PrefillCombine y_src invalid");
+        require(s.ids && aligned_ok(s.ids, alignof(int32_t)) && s.ids_cap >= K &&
+                mul_ok(s.ids_cap, sizeof(int32_t), b_ids) && range_ok(s.ids, b_ids), "PrefillCombine ids invalid");
+        require(s.wts && aligned_ok(s.wts, alignof(float)) && s.wts_cap >= K &&
+                mul_ok(s.wts_cap, sizeof(float), b_wts) && range_ok(s.wts, b_wts), "PrefillCombine wts invalid");
+        if (s.escale != nullptr) {
+            require(aligned_ok(s.escale, alignof(float)) && s.escale_cap >= static_cast<size_t>(NE_EXPERTS) &&
+                    mul_ok(s.escale_cap, sizeof(float), b_es) && range_ok(s.escale, b_es), "PrefillCombine escale invalid");
+        } else {
+            require(s.escale_cap == 0, "PrefillCombine null escale must have zero cap");
+        }
+        require(s.y_out && aligned_ok(s.y_out, alignof(float)) && s.y_out_cap >= y_out_need &&
+                mul_ok(s.y_out_cap, sizeof(float), b_yo) && range_ok(s.y_out, b_yo), "PrefillCombine y_out invalid");
+
+        require(!overlap(s.y_out, b_yo, s.y_src, b_ys), "PrefillCombine y_out overlaps y_src");
+        require(!overlap(s.y_out, b_yo, s.ids, b_ids), "PrefillCombine y_out overlaps ids");
+        require(!overlap(s.y_out, b_yo, s.wts, b_wts), "PrefillCombine y_out overlaps wts");
+        if (b_es > 0) require(!overlap(s.y_out, b_yo, s.escale, b_es), "PrefillCombine y_out overlaps escale");
+        return PrefillCombinePlan(s);
+    }
+
+    const PrefillCombineSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    PrefillCombineSpec s_{};
+    bool valid_ = false;
+    explicit PrefillCombinePlan(const PrefillCombineSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+struct AddInPlaceSpec {
+    float *dst = nullptr;
+    size_t dst_cap = 0;
+    const float *peer = nullptr;
+    size_t peer_cap = 0;
+    size_t count = 0;
+    bool swap_order = false; // false: dst[i] = dst[i] + peer[i] (rank 0); true: dst[i] = peer[i] + dst[i] (rank 1)
+};
+
+class AddInPlacePlan {
+public:
+    AddInPlacePlan() = delete;
+    AddInPlacePlan(const AddInPlacePlan &) = default;
+    AddInPlacePlan &operator=(const AddInPlacePlan &) = delete;
+
+    static AddInPlacePlan make(const AddInPlaceSpec &s) {
+        using namespace detail;
+        require(s.count >= 1 && s.count <= static_cast<size_t>(PF_MAX_TOK) * static_cast<size_t>(E_MAX),
+                "AddInPlace count out of range");
+        size_t bd = 0, bp = 0;
+        require(s.dst && aligned_ok(s.dst, alignof(float)) && s.dst_cap >= s.count &&
+                mul_ok(s.dst_cap, sizeof(float), bd) && range_ok(s.dst, bd), "AddInPlace dst invalid");
+        require(s.peer && aligned_ok(s.peer, alignof(float)) && s.peer_cap >= s.count &&
+                mul_ok(s.peer_cap, sizeof(float), bp) && range_ok(s.peer, bp), "AddInPlace peer invalid");
+        require(!overlap(s.dst, bd, s.peer, bp), "AddInPlace dst overlaps peer");
+        return AddInPlacePlan(s);
+    }
+
+    const AddInPlaceSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    AddInPlaceSpec s_{};
+    bool valid_ = false;
+    explicit AddInPlacePlan(const AddInPlaceSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+struct ConvTailLargeSpec {
+    const float *moe_sum = nullptr;
+    size_t moe_sum_cap = 0;
+    const float *st_in = nullptr;
+    size_t st_in_cap = 0;
+    float *st_out = nullptr;
+    size_t st_out_cap = 0;
+    const float *cw = nullptr;
+    size_t cw_cap = 0;
+    const float *fi = nullptr;
+    size_t fi_cap = 0;
+    float *ffn_out = nullptr;
+    size_t ffn_out_cap = 0;
+    float *out = nullptr;
+    size_t out_cap = 0;
+    float *st_tok = nullptr;
+    size_t st_tok_cap = 0;
+    size_t sst = 0;
+    int off = 0;
+    int E = 0;
+    int ntok = 0;
+    float scale = 0.0f;
+};
+
+class ConvTailLargePlan {
+public:
+    ConvTailLargePlan() = delete;
+    ConvTailLargePlan(const ConvTailLargePlan &) = default;
+    ConvTailLargePlan &operator=(const ConvTailLargePlan &) = delete;
+
+    static ConvTailLargePlan make(const ConvTailLargeSpec &s) {
+        using namespace detail;
+        require(s.ntok >= 1 && s.ntok <= PF_MAX_TOK, "ConvTailLarge ntok out of range");
+        require(s.E >= E_MIN && s.E <= E_MAX && (s.E % 16) == 0, "ConvTailLarge E invalid");
+        require(s.off >= 0, "ConvTailLarge off must be >= 0");
+        require(std::isfinite(s.scale), "ConvTailLarge scale must be finite");
+
+        size_t act_need = 0, st_need = 0, cw_need = 0;
+        require(mul_ok(static_cast<size_t>(s.ntok), static_cast<size_t>(s.E), act_need), "ConvTailLarge act overflow");
+        require(mul_ok(static_cast<size_t>(s.off) + static_cast<size_t>(s.E), static_cast<size_t>(CONV_ST), st_need),
+                "ConvTailLarge state overflow");
+        require(mul_ok(static_cast<size_t>(s.E), static_cast<size_t>(CONV_W), cw_need), "ConvTailLarge cw overflow");
+
+        auto check_f32 = [&](const void *p, size_t cap, size_t need, size_t &bytes, const char *name) {
+            require(p != nullptr && aligned_ok(p, alignof(float)), name);
+            require(cap >= need && mul_ok(cap, sizeof(float), bytes) && range_ok(p, bytes),
+                    "ConvTailLarge capacity/span invalid");
+        };
+        size_t b_ms = 0, b_si = 0, b_so = 0, b_cw = 0, b_fi = 0, b_fo = 0, b_o = 0, b_stk = 0;
+        check_f32(s.moe_sum, s.moe_sum_cap, act_need, b_ms, "null/misaligned moe_sum");
+        check_f32(s.st_in, s.st_in_cap, st_need, b_si, "null/misaligned st_in");
+        check_f32(s.st_out, s.st_out_cap, st_need, b_so, "null/misaligned st_out");
+        check_f32(s.cw, s.cw_cap, cw_need, b_cw, "null/misaligned cw");
+        check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
+        check_f32(s.ffn_out, s.ffn_out_cap, act_need, b_fo, "null/misaligned ffn_out");
+        check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+
+        if (s.st_tok != nullptr) {
+            size_t stk_need = 0;
+            if (s.ntok > 1) {
+                require(s.sst >= st_need, "ConvTailLarge sst < st_need");
+                size_t pref = 0;
+                require(mul_ok(static_cast<size_t>(s.ntok - 2), s.sst, pref) &&
+                        pref <= std::numeric_limits<size_t>::max() - st_need,
+                        "ConvTailLarge st_tok span overflow");
+                stk_need = pref + st_need;
+            }
+            require(aligned_ok(s.st_tok, alignof(float)), "misaligned st_tok");
+            require(s.st_tok_cap >= stk_need && mul_ok(s.st_tok_cap, sizeof(float), b_stk) && range_ok(s.st_tok, b_stk),
+                    "ConvTailLarge st_tok capacity/span invalid");
+        } else {
+            require(s.st_tok_cap == 0 && s.sst == 0, "null st_tok must have zero cap and sst");
+        }
+
+        const void *ins[4] = {s.moe_sum, s.st_in, s.cw, s.fi};
+        const size_t bin[4] = {b_ms, b_si, b_cw, b_fi};
+        const void *outs[4] = {s.st_out, s.ffn_out, s.out, s.st_tok};
+        const size_t bout[4] = {b_so, b_fo, b_o, b_stk};
+        for (int oi = 0; oi < 4; ++oi) {
+            if (!outs[oi] || bout[oi] == 0) continue;
+            for (int ii = 0; ii < 4; ++ii)
+                require(!overlap(outs[oi], bout[oi], ins[ii], bin[ii]), "ConvTailLarge output overlaps input");
+            for (int oj = oi + 1; oj < 4; ++oj)
+                if (outs[oj] && bout[oj] > 0)
+                    require(!overlap(outs[oi], bout[oi], outs[oj], bout[oj]), "ConvTailLarge outputs overlap");
+        }
+        return ConvTailLargePlan(s);
+    }
+
+    const ConvTailLargeSpec &spec() const noexcept { return s_; }
+    bool valid() const noexcept { return valid_; }
+
+private:
+    ConvTailLargeSpec s_{};
+    bool valid_ = false;
+    explicit ConvTailLargePlan(const ConvTailLargeSpec &s) noexcept : s_(s), valid_(true) {}
+};
+
+static_assert(!std::is_default_constructible_v<RouteFilterPlan> && !std::is_copy_assignable_v<RouteFilterPlan>, "RouteFilterPlan immutable");
+static_assert(!std::is_default_constructible_v<AddConvTailPlan> && !std::is_copy_assignable_v<AddConvTailPlan>, "AddConvTailPlan immutable");
+static_assert(!std::is_default_constructible_v<PrefillGroupPlan> && !std::is_copy_assignable_v<PrefillGroupPlan>, "PrefillGroupPlan immutable");
+static_assert(!std::is_default_constructible_v<PrefillCombinePlan> && !std::is_copy_assignable_v<PrefillCombinePlan>, "PrefillCombinePlan immutable");
+static_assert(!std::is_default_constructible_v<AddInPlacePlan> && !std::is_copy_assignable_v<AddInPlacePlan>, "AddInPlacePlan immutable");
+static_assert(!std::is_default_constructible_v<ConvTailLargePlan> && !std::is_copy_assignable_v<ConvTailLargePlan>, "ConvTailLargePlan immutable");
+
 // ---- host-executable reference models (matching GPU kernels bit-for-bit, with MUT mutation hooks) --------------
 // MUT (host test only, always 0 on GPU):
 //   1 = skip last slot k==7 in combine
@@ -742,7 +1282,7 @@ inline void eval_conv_tail_host(const ConvTailPlan &p) {
                 const int tt = t - 3 + i;
                 win[i] = (tt >= 0)
                     ? s.moe_sum[static_cast<size_t>(tt) * static_cast<size_t>(s.E) + static_cast<size_t>(c)]
-                    : s.st_in[static_cast<size_t>(s.off + c) * 3u + static_cast<size_t>(3 + tt)];
+                    : s.st_in[(static_cast<size_t>(s.off) + static_cast<size_t>(c)) * 3u + static_cast<size_t>(3 + tt)];
             }
             float acc = 0.0f;
             for (int i = 0; i < taps; ++i) acc = mac_f32(acc, win[i], s.cw[static_cast<size_t>(c) * 4u + static_cast<size_t>(i)]);
@@ -750,11 +1290,249 @@ inline void eval_conv_tail_host(const ConvTailPlan &p) {
             const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(s.E) + static_cast<size_t>(c);
             s.ffn_out[idx] = o;
             s.out[idx] = add_f32(s.fi[idx], o);
+            const size_t st_base = (static_cast<size_t>(s.off) + static_cast<size_t>(c)) * 3u;
             if (t == s.ntok - 1) {
-                for (int k = 0; k < CONV_ST; ++k) s.st_out[static_cast<size_t>(s.off + c) * 3u + static_cast<size_t>(k)] = win[1 + k];
+                for (int k = 0; k < CONV_ST; ++k) s.st_out[st_base + static_cast<size_t>(k)] = win[1 + k];
             } else if (s.st_tok) {
                 float *dst = s.st_tok + static_cast<size_t>(t) * s.sst;
-                for (int k = 0; k < CONV_ST; ++k) dst[static_cast<size_t>(s.off + c) * 3u + static_cast<size_t>(k)] = win[1 + k];
+                for (int k = 0; k < CONV_ST; ++k) dst[st_base + static_cast<size_t>(k)] = win[1 + k];
+            }
+        }
+    }
+}
+
+// Host mirror of TP2RouteFilterK (exact ro::build/pop + rgo::mask_word + [e_lo, e_hi) filter -> local tile_exp = e - e_base).
+template <int MUT = 0>
+inline void eval_route_filter_host(const RouteFilterPlan &p) {
+    detail::require(p.valid(), "eval_route_filter_host: invalid plan");
+    const auto &s = p.spec();
+    const int K = s.ntok * NU_SLOTS;
+    for (int i = 0; i < K; ++i) {
+        s.sloc[i] = -1;
+        s.slots[i] = 0;
+    }
+    std::array<uint8_t, NE_EXPERTS * M_MAX> bytes{};
+    for (int t = 0; t < s.ntok; ++t) {
+        std::array<ro::LaneQ, SG_SIZE> qs{};
+        std::array<float, SG_SIZE> p0s{};
+        std::array<uint32_t, SG_SIZE> mlo{}, mhi{};
+        for (int lane = 0; lane < SG_SIZE; ++lane) {
+            float pr[ro::PER], sel[ro::PER];
+            for (int u = 0; u < ro::PER; ++u) {
+                const int e = lane + SG_SIZE * u;
+                const float lg = s.logits[static_cast<size_t>(t) * NE_EXPERTS + static_cast<size_t>(e)];
+                const float bs = s.bias ? s.bias[e] : 0.0f;
+                pr[u] = 1.0f / (1.0f + std::exp(-lg));
+                sel[u] = s.bias ? add_f32(pr[u], bs) : pr[u];
+            }
+            ro::build(qs[lane], sel, pr, lane);
+            p0s[lane] = pr[0];
+        }
+        float w[NU_SLOTS]{};
+        int picks[NU_SLOTS]{};
+        for (int k = 0; k < NU_SLOTS; ++k) {
+            float m = -std::numeric_limits<float>::infinity();
+            bool has_val = false;
+            for (int lane = 0; lane < SG_SIZE; ++lane) {
+                const float lv = ro::head_v(qs[lane]);
+                if (!ro::is_nan(lv) && (!has_val || lv > m)) {
+                    m = lv;
+                    has_val = true;
+                }
+            }
+            int b = ro::NONE;
+            for (int lane = 0; lane < SG_SIZE; ++lane) {
+                const float lv = ro::head_v(qs[lane]);
+                const int le = ro::head_e(qs[lane], lane);
+                if (lv == m && le < b) b = le;
+            }
+            const int src_lane = b % SG_SIZE;
+            w[k] = ro::wsrc(qs[src_lane], b, p0s[src_lane]);
+            picks[k] = b;
+            for (int lane = 0; lane < SG_SIZE; ++lane) {
+                const bool win = ro::head_e(qs[lane], lane) == b;
+                ro::pop(qs[lane], win);
+                rgo::mask_add(mlo[lane], mhi[lane], win, b, k);
+            }
+        }
+        const float sum = ro::wsum(w);
+        for (int k = 0; k < NU_SLOTS; ++k) {
+            s.ids[static_cast<size_t>(t * NU_SLOTS + k)] = picks[k];
+            s.wts[static_cast<size_t>(t * NU_SLOTS + k)] = ro::wnorm(w[k], sum, s.wscale);
+        }
+        for (int lane = 0; lane < SG_SIZE; ++lane) {
+            for (int u = 0; u < ro::PER; ++u) {
+                bytes[rgo::mask_at(lane + SG_SIZE * u, t)] = static_cast<uint8_t>(rgo::mask_byte(mlo[lane], mhi[lane], u));
+            }
+        }
+    }
+    const int max_h = (s.ntok == 1) ? 1 : M_MAX;
+    int ntt = 0, s0 = 0;
+    const int hi = (MUT == 4 && s.e_hi < NE_EXPERTS) ? (s.e_hi + 1) : s.e_hi;
+    for (int e = 0; e < NE_EXPERTS; ++e) {
+        if (e < s.e_lo || e >= hi) continue;
+        uint64_t mask = rgo::mask_word(bytes, e);
+        if (mask == 0ull) continue;
+        const int cnt = std::popcount(mask);
+        const int nt = (cnt + max_h - 1) / max_h;
+        const int tl0 = ntt;
+        ntt += nt;
+        for (int j = 0; j < nt; ++j) {
+            s.tile_exp[tl0 + j] = e - s.e_base;
+            s.tile_s0[tl0 + j] = s0 + j * max_h;
+            s.tile_n[tl0 + j] = std::min(max_h, cnt - j * max_h);
+        }
+        int r = 0;
+        while (mask) {
+            const int slot = std::countr_zero(mask);
+            s.slots[s0 + r] = slot;
+            const int t_idx = (max_h == 1) ? (tl0 + r) : (tl0 + (r >> 3));
+            const int row = (max_h == 1) ? 0 : (r & 7);
+            s.sloc[slot] = (t_idx << 4) | row;
+            ++r;
+            mask &= mask - 1ull;
+        }
+        s0 += cnt;
+    }
+    s.ntiles[0] = ntt;
+}
+
+template <int MUT = 0>
+inline void eval_add_conv_tail_host(const AddConvTailPlan &p) {
+    detail::require(p.valid(), "eval_add_conv_tail_host: invalid plan");
+    const auto &s = p.spec();
+    const int taps = (MUT == 5) ? (CONV_W - 1) : CONV_W;
+    for (int c = 0; c < s.E; ++c) {
+        const size_t st_base = (static_cast<size_t>(s.off) + static_cast<size_t>(c)) * 3u;
+        float w0 = s.st_in[st_base + 0u];
+        float w1 = s.st_in[st_base + 1u];
+        float w2 = s.st_in[st_base + 2u];
+        const float cw0 = s.cw[static_cast<size_t>(c) * 4u + 0u];
+        const float cw1 = s.cw[static_cast<size_t>(c) * 4u + 1u];
+        const float cw2 = s.cw[static_cast<size_t>(c) * 4u + 2u];
+        const float cw3 = s.cw[static_cast<size_t>(c) * 4u + 3u];
+        for (int t = 0; t < s.ntok; ++t) {
+            const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(s.E) + static_cast<size_t>(c);
+            const float w3 = (MUT == 3) ? s.y_a[idx] : add_f32(s.y_a[idx], s.y_b[idx]);
+            float acc = 0.0f;
+            acc = mac_f32(acc, w0, cw0);
+            acc = mac_f32(acc, w1, cw1);
+            acc = mac_f32(acc, w2, cw2);
+            if (taps == CONV_W) acc = mac_f32(acc, w3, cw3);
+            const float o = mul_f32(add_f32(w3, acc), s.scale);
+            s.ffn_out[idx] = o;
+            s.out[idx] = add_f32(s.fi[idx], o);
+            if (t == s.ntok - 1) {
+                s.st_out[st_base + 0u] = w1;
+                s.st_out[st_base + 1u] = w2;
+                s.st_out[st_base + 2u] = w3;
+            } else if (s.st_tok) {
+                float *dst = s.st_tok + static_cast<size_t>(t) * s.sst;
+                dst[st_base + 0u] = w1;
+                dst[st_base + 1u] = w2;
+                dst[st_base + 2u] = w3;
+            }
+            w0 = w1; w1 = w2; w2 = w3;
+        }
+    }
+}
+
+inline void eval_prefill_group_host(const PrefillGroupPlan &p) {
+    detail::require(p.valid(), "eval_prefill_group_host: invalid plan");
+    const auto &s = p.spec();
+    const int ne_loc = s.e_hi - s.e_lo;
+    int s0 = 0, t0 = 0;
+    for (int el = 0; el < ne_loc; ++el) {
+        const int eg = el + s.e_lo;
+        int cnt = 0;
+        for (int i = 0; i < s.K; ++i) {
+            if (s.ids[i] == eg) {
+                s.slots[s0 + cnt] = i;
+                ++cnt;
+            }
+        }
+        s.ecount[el] = cnt;
+        const int nt = (cnt + PF_MOE_TS - 1) / PF_MOE_TS;
+        for (int j = 0; j < nt; ++j) {
+            s.tile_exp[t0 + j] = el;
+            s.tile_s0[t0 + j] = s0 + j * PF_MOE_TS;
+            s.tile_n[t0 + j] = std::min(PF_MOE_TS, cnt - j * PF_MOE_TS);
+        }
+        s0 += cnt;
+        t0 += nt;
+    }
+    s.ntiles[0] = t0;
+}
+
+inline void eval_prefill_combine_host(const PrefillCombinePlan &p) {
+    detail::require(p.valid(), "eval_prefill_combine_host: invalid plan");
+    const auto &s = p.spec();
+    for (int t = 0; t < s.ntok; ++t) {
+        for (int c = 0; c < s.E; ++c) {
+            float acc = 0.0f;
+            bool has = false;
+            for (int k = 0; k < NU_SLOTS; ++k) {
+                const int slot = t * NU_SLOTS + k;
+                const int e = s.ids[slot];
+                if (e < s.e_lo || e >= s.e_hi) continue;
+                float v = s.y_src[static_cast<size_t>(slot) * static_cast<size_t>(s.E) + static_cast<size_t>(c)];
+                if (s.escale) v = mul_f32(v, s.escale[e]);
+                v = mul_f32(v, s.wts[slot]);
+                acc = has ? add_f32(acc, v) : v;
+                has = true;
+            }
+            s.y_out[static_cast<size_t>(t) * static_cast<size_t>(s.E) + static_cast<size_t>(c)] = acc;
+        }
+    }
+}
+
+inline void eval_add_inplace_host(const AddInPlacePlan &p) {
+    detail::require(p.valid(), "eval_add_inplace_host: invalid plan");
+    const auto &s = p.spec();
+    for (size_t i = 0; i < s.count; ++i) {
+        s.dst[i] = s.swap_order ? add_f32(s.peer[i], s.dst[i]) : add_f32(s.dst[i], s.peer[i]);
+    }
+}
+
+inline void eval_conv_tail_large_host(const ConvTailLargePlan &p) {
+    detail::require(p.valid(), "eval_conv_tail_large_host: invalid plan");
+    const auto &s = p.spec();
+    for (int t0 = 0; t0 < s.ntok; t0 += PF_TT) {
+        const int t1 = std::min(s.ntok, t0 + PF_TT);
+        for (int c = 0; c < s.E; ++c) {
+            const size_t st_base = (static_cast<size_t>(s.off) + static_cast<size_t>(c)) * 3u;
+            auto load_ms = [&](int tt) -> float {
+                return (tt >= 0)
+                    ? s.moe_sum[static_cast<size_t>(tt) * static_cast<size_t>(s.E) + static_cast<size_t>(c)]
+                    : s.st_in[st_base + static_cast<size_t>(3 + tt)];
+            };
+            float w0 = load_ms(t0 - 3), w1 = load_ms(t0 - 2), w2 = load_ms(t0 - 1);
+            const float cw0 = s.cw[static_cast<size_t>(c) * 4u + 0u];
+            const float cw1 = s.cw[static_cast<size_t>(c) * 4u + 1u];
+            const float cw2 = s.cw[static_cast<size_t>(c) * 4u + 2u];
+            const float cw3 = s.cw[static_cast<size_t>(c) * 4u + 3u];
+            for (int t = t0; t < t1; ++t) {
+                const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(s.E) + static_cast<size_t>(c);
+                const float w3 = s.moe_sum[idx];
+                float acc = 0.0f;
+                acc = mac_f32(acc, w0, cw0);
+                acc = mac_f32(acc, w1, cw1);
+                acc = mac_f32(acc, w2, cw2);
+                acc = mac_f32(acc, w3, cw3);
+                const float o = mul_f32(add_f32(w3, acc), s.scale);
+                s.ffn_out[idx] = o;
+                s.out[idx] = add_f32(s.fi[idx], o);
+                if (t == s.ntok - 1) {
+                    s.st_out[st_base + 0u] = w1;
+                    s.st_out[st_base + 1u] = w2;
+                    s.st_out[st_base + 2u] = w3;
+                } else if (s.st_tok) {
+                    float *dst = s.st_tok + static_cast<size_t>(t) * s.sst;
+                    dst[st_base + 0u] = w1;
+                    dst[st_base + 1u] = w2;
+                    dst[st_base + 2u] = w3;
+                }
+                w0 = w1; w1 = w2; w2 = w3;
             }
         }
     }
@@ -814,6 +1592,147 @@ inline void sync_queue(Device &dev, AsyncErrState *st) {
     if (st) rethrow_async(*st);
 }
 
+#ifndef INK_WIDE_MULTI
+inline SliceFn make_tp2_slice_fn(int rank, int cut, int vocab_padded) {
+    return [rank, cut, vocab_padded](const Tensor &t, TensorSlice &sl) -> bool {
+        if (t.ne.size() < 4) return false;
+        uint64_t off = 0, len = 0;
+        int64_t new_ne1 = t.ne[1], new_ne2 = t.ne[2];
+        if (!slice_tensor_bounds(t.name, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                                 t.row_bytes(), t.bytes, rank, cut, vocab_padded, off, len, new_ne1, new_ne2))
+            return false;
+        sl.byte_off = off;
+        sl.byte_len = len;
+        sl.desc = t;
+        sl.desc.bytes = len;
+        sl.desc.ne[1] = new_ne1;
+        sl.desc.ne[2] = new_ne2;
+        return true;
+    };
+}
+#endif
+
+// Fused decode router + [e_lo, e_hi) filter + local MoeGroups builder (M=1..8, 1 WG x 128 threads).
+struct TP2RouteFilterK {
+    const float *logits;
+    const float *bias;
+    float wscale;
+    int32_t *ids;
+    float *wts;
+    int32_t *ntiles;
+    int32_t *tile_exp;
+    int32_t *tile_s0;
+    int32_t *tile_n;
+    int32_t *slots;
+    int32_t *sloc;
+    int ntok;
+    int e_lo;
+    int e_hi;
+    int e_base;
+    sycl::local_accessor<uint8_t, 1> bytes;
+    sycl::local_accessor<int, 1> sums;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        auto grp = it.get_group();
+        const int t = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int e = t * SG_SIZE + lane;
+        const int K = ntok * NU_SLOTS;
+        if (e < K) {
+            gptr(sloc)[e] = -1;
+            gptr(slots)[e] = 0;
+        }
+        uint32_t mlo = 0u, mhi = 0u;
+        if (t < ntok) {
+            const float *lgp = gptr(logits) + static_cast<size_t>(t) * NE_EXPERTS;
+            const float *bsp = bias ? gptr(bias) : nullptr;
+            float p[ro::PER], sel[ro::PER], lg[ro::PER], bs[ro::PER];
+#pragma unroll
+            for (int u = 0; u < ro::PER; ++u) {
+                const int ex = lane + SG_SIZE * u;
+                lg[u] = lgp[ex];
+                bs[u] = bsp ? bsp[ex] : 0.0f;
+            }
+#pragma unroll
+            for (int u = 0; u < ro::PER; ++u) {
+                p[u] = 1.0f / (1.0f + sycl::exp(-lg[u]));
+                sel[u] = bsp ? (p[u] + bs[u]) : p[u];
+            }
+            ro::LaneQ qq;
+            ro::build(qq, sel, p, lane);
+            const float p0 = p[0];
+            float w[NU_SLOTS];
+            int mine = 0;
+#pragma unroll
+            for (int k = 0; k < NU_SLOTS; ++k) {
+                const float lm = ro::head_v(qq);
+                const int le = ro::head_e(qq, lane);
+                const float m = sycl::reduce_over_group(sg, lm, sycl::maximum<float>());
+                const int b = sycl::reduce_over_group(sg, lm == m ? le : ro::NONE, sycl::minimum<int>());
+                w[k] = sycl::select_from_group(sg, ro::wsrc(qq, b, p0), b % SG_SIZE);
+                const bool win = (le == b);
+                ro::pop(qq, win);
+                mine = (lane == k) ? b : mine;
+                rgo::mask_add(mlo, mhi, win, b, k);
+            }
+            const float s = ro::wsum(w);
+            float wm = 0.0f;
+#pragma unroll
+            for (int k = 0; k < NU_SLOTS; ++k) wm = (lane == k) ? w[k] : wm;
+            if (lane < NU_SLOTS) {
+                gptr(ids)[static_cast<size_t>(t) * NU_SLOTS + static_cast<size_t>(lane)] = mine;
+                gptr(wts)[static_cast<size_t>(t) * NU_SLOTS + static_cast<size_t>(lane)] = ro::wnorm(wm, s, wscale);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < ro::PER; ++u) {
+            bytes[rgo::mask_at(lane + SG_SIZE * u, t)] = static_cast<uint8_t>(rgo::mask_byte(mlo, mhi, u));
+        }
+        sycl::group_barrier(grp);
+
+        uint64_t mask = (e >= e_lo && e < e_hi) ? rgo::mask_word(bytes, e) : 0ull;
+        const int cnt = sycl::popcount(mask);
+        // Cap tile height to max_h = (ntok == 1 ? 1 : M_MAX) so repeated picks under all-(-Inf) bias never exceed
+        // 1-row (ntok==1) or 8-row (ntok>1) staging / 4-bit sloc row bounds. Both sum(nt) and sum(cnt) <= K <= 64 < 128.
+        const int max_h = (ntok == 1) ? 1 : M_MAX;
+        const int nt = (cnt + max_h - 1) / max_h;
+        const int mine_p = nt | (cnt << 7);
+        const int scan = sycl::inclusive_scan_over_group(sg, mine_p, sycl::plus<int>());
+        if (lane == SG_SIZE - 1) sums[t] = scan;
+        sycl::group_barrier(grp);
+        int prefix = scan;
+        for (int j = 0; j < t; ++j) prefix += sums[j];
+        const int tl0 = (prefix & 127) - nt;
+        const int s0 = ((prefix >> 7) & 127) - cnt;
+        if (t == M_MAX - 1 && lane == SG_SIZE - 1) {
+            gptr(ntiles)[0] = prefix & 127;
+        }
+        if (!cnt) return;
+        for (int j = 0; j < nt; ++j) {
+            gptr(tile_exp)[tl0 + j] = e - e_base;
+            gptr(tile_s0)[tl0 + j] = s0 + j * max_h;
+            gptr(tile_n)[tl0 + j] = sycl::min(max_h, cnt - j * max_h);
+        }
+        int r = 0;
+        while (mask) {
+            const int slot = static_cast<int>(sycl::ctz(mask));
+            gptr(slots)[s0 + r] = slot;
+            const int t_idx = (max_h == 1) ? (tl0 + r) : (tl0 + (r >> 3));
+            const int row = (max_h == 1) ? 0 : (r & 7);
+            gptr(sloc)[slot] = (t_idx << 4) | row;
+            ++r;
+            mask &= mask - 1ull;
+        }
+    }
+};
+
 struct TP2FilterGroupK {
     const int32_t *ids;
     int32_t *ntiles;
@@ -868,6 +1787,7 @@ struct TP2FilterGroupK {
     }
 };
 
+// 2D SLM-compacted flat local combine: 100 B SLM holds token t's active local slots in ascending k order.
 struct TP2LocalCombineFlatK {
     const float *y_src;
     const int32_t *sloc;
@@ -877,6 +1797,10 @@ struct TP2LocalCombineFlatK {
     float *y_out;
     int ntok;
     int E;
+    sycl::local_accessor<int32_t, 1> sm_slot;
+    sycl::local_accessor<float, 1> sm_es;
+    sycl::local_accessor<float, 1> sm_wt;
+    sycl::local_accessor<int32_t, 1> sm_n;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -884,33 +1808,46 @@ struct TP2LocalCombineFlatK {
             sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
     }
 
-    void operator()(sycl::nd_item<1> it) const {
-        const int idx = static_cast<int>(it.get_global_id(0));
-        const int total = ntok * E;
-        if (idx >= total) return;
-        const int t = idx / E;
-        const int c = idx - t * E;
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1));
+        const int lid = static_cast<int>(it.get_local_id(1));
+        auto grp = it.get_group();
+        if (lid == 0) {
+            const int32_t *sl = gptr(sloc);
+            const int32_t *id = gptr(ids);
+            const float *wt = gptr(wts);
+            const float *es = escale ? gptr(escale) : nullptr;
+            int na = 0;
+            for (int k = 0; k < NU_SLOTS; ++k) {
+                const int s = t * NU_SLOTS + k;
+                if (sl[s] < 0) continue;
+                sm_slot[na] = s;
+                sm_es[na] = es ? es[id[s]] : 1.0f;
+                sm_wt[na] = wt[s];
+                ++na;
+            }
+            sm_n[0] = na;
+        }
+        sycl::group_barrier(grp);
+        if (c >= E) return;
+
         const float *ys = gptr(y_src);
-        const int32_t *sl = gptr(sloc);
-        const int32_t *id = gptr(ids);
-        const float *wt = gptr(wts);
-        const float *es = escale ? gptr(escale) : nullptr;
+        const int na = sm_n[0];
+        const bool has_es = (escale != nullptr);
         float acc = 0.0f;
-        bool has = false;
-#pragma unroll
-        for (int k = 0; k < NU_SLOTS; ++k) {
-            const int s = t * NU_SLOTS + k;
-            if (sl[s] < 0) continue;
+        for (int i = 0; i < na; ++i) {
+            const int s = sm_slot[i];
             float v = ys[static_cast<size_t>(s) * static_cast<size_t>(E) + static_cast<size_t>(c)];
-            if (es) v = v * es[id[s]];
-            v = v * wt[s];
-            acc = has ? (acc + v) : v;
-            has = true;
+            if (has_es) v = v * sm_es[i];
+            v = v * sm_wt[i];
+            acc = (i > 0) ? (acc + v) : v;
         }
         gptr(y_out)[static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c)] = acc;
     }
 };
 
+// 2D SLM-compacted segmented local combine: 100 B SLM holds token t's active local sloc/escale/wt in ascending k order.
 template <int NS_FIXED = 5>
 struct TP2LocalCombineSegK {
     const float *y_src;
@@ -923,6 +1860,10 @@ struct TP2LocalCombineSegK {
     int E;
     int nseg;
     int mmax;
+    sycl::local_accessor<int32_t, 1> sm_loc;
+    sycl::local_accessor<float, 1> sm_es;
+    sycl::local_accessor<float, 1> sm_wt;
+    sycl::local_accessor<int32_t, 1> sm_n;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -930,25 +1871,37 @@ struct TP2LocalCombineSegK {
             sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
     }
 
-    void operator()(sycl::nd_item<1> it) const {
-        const int idx = static_cast<int>(it.get_global_id(0));
-        const int total = ntok * E;
-        if (idx >= total) return;
-        const int t = idx / E;
-        const int c = idx - t * E;
-        const float *ys = gptr(y_src);
-        const int32_t *sl = gptr(sloc);
-        const int32_t *id = gptr(ids);
-        const float *wt = gptr(wts);
-        const float *es = escale ? gptr(escale) : nullptr;
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1));
+        const int lid = static_cast<int>(it.get_local_id(1));
+        auto grp = it.get_group();
+        if (lid == 0) {
+            const int32_t *sl = gptr(sloc);
+            const int32_t *id = gptr(ids);
+            const float *wt = gptr(wts);
+            const float *es = escale ? gptr(escale) : nullptr;
+            int na = 0;
+            for (int k = 0; k < NU_SLOTS; ++k) {
+                const int s = t * NU_SLOTS + k;
+                const int loc = sl[s];
+                if (loc < 0) continue;
+                sm_loc[na] = loc;
+                sm_es[na] = es ? es[id[s]] : 1.0f;
+                sm_wt[na] = wt[s];
+                ++na;
+            }
+            sm_n[0] = na;
+        }
+        sycl::group_barrier(grp);
+        if (c >= E) return;
 
+        const float *ys = gptr(y_src);
+        const int na = sm_n[0];
+        const bool has_es = (escale != nullptr);
         float acc = 0.0f;
-        bool has = false;
-#pragma unroll
-        for (int k = 0; k < NU_SLOTS; ++k) {
-            const int s = t * NU_SLOTS + k;
-            const int loc = sl[s];
-            if (loc < 0) continue;
+        for (int i = 0; i < na; ++i) {
+            const int loc = sm_loc[i];
             const int tl = loc >> 4;
             const int r = loc & 15;
             float v = 0.0f;
@@ -967,10 +1920,9 @@ struct TP2LocalCombineSegK {
                                 static_cast<size_t>(r)) * static_cast<size_t>(E) + static_cast<size_t>(c)];
                 }
             }
-            if (es) v = v * es[id[s]];
-            v = v * wt[s];
-            acc = has ? (acc + v) : v;
-            has = true;
+            if (has_es) v = v * sm_es[i];
+            v = v * sm_wt[i];
+            acc = (i > 0) ? (acc + v) : v;
         }
         gptr(y_out)[static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c)] = acc;
     }
@@ -991,6 +1943,339 @@ struct TP2AddReduceK {
     void operator()(sycl::nd_item<1> it) const {
         const size_t i = it.get_global_id(0);
         if (i < count) gptr(out)[i] = gptr(a)[i] + gptr(b)[i];
+    }
+};
+
+// Fused decode add-reduce + 4-tap depthwise conv + residual + state save (M=1..8, 0 SLM, 0 barriers, sliding window).
+// 0-ULP bit-identical to TP2AddReduceK + TP2ConvTailK and fz::ffn_tail in BOTH FMA and -DINK_NO_FMA.
+struct TP2AddConvTailK {
+    const float *y_a;
+    const float *y_b;
+    const float *st_in;
+    float *st_out;
+    const float *cw;
+    const float *fi;
+    float *ffn_out;
+    float *out;
+    float *st_tok;
+    size_t sst;
+    int off;
+    int E;
+    int ntok;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = static_cast<int>(it.get_global_id(0));
+        if (c >= E) return;
+
+        const float *ya = gptr(y_a);
+        const float *yb = gptr(y_b);
+        const float *si = gptr(st_in);
+        const float *w = gptr(cw);
+        const float *fip = gptr(fi);
+        float *fop = gptr(ffn_out);
+        float *op = gptr(out);
+        float *so = gptr(st_out);
+        float *stk = st_tok ? gptr(st_tok) : nullptr;
+
+        const size_t st_base = (static_cast<size_t>(off) + static_cast<size_t>(c)) * 3u;
+        float w0 = si[st_base + 0u];
+        float w1 = si[st_base + 1u];
+        float w2 = si[st_base + 2u];
+        const size_t cw_base = static_cast<size_t>(c) * 4u;
+        const float cw0 = w[cw_base + 0u];
+        const float cw1 = w[cw_base + 1u];
+        const float cw2 = w[cw_base + 2u];
+        const float cw3 = w[cw_base + 3u];
+
+        for (int t = 0; t < ntok; ++t) {
+            const size_t flat = static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c);
+            const float w3 = ya[flat] + yb[flat];
+            float s = 0.0f;
+            s = mac_f32(s, w0, cw0);
+            s = mac_f32(s, w1, cw1);
+            s = mac_f32(s, w2, cw2);
+            s = mac_f32(s, w3, cw3);
+            const float o = (w3 + s) * scale;
+            fop[flat] = o;
+            op[flat] = fip[flat] + o;
+            if (t == ntok - 1) {
+                so[st_base + 0u] = w1;
+                so[st_base + 1u] = w2;
+                so[st_base + 2u] = w3;
+            } else if (stk) {
+                float *dst = stk + static_cast<size_t>(t) * sst;
+                dst[st_base + 0u] = w1;
+                dst[st_base + 1u] = w2;
+                dst[st_base + 2u] = w3;
+            }
+            w0 = w1;
+            w1 = w2;
+            w2 = w3;
+        }
+    }
+};
+
+// Prefill 2-pass local [e_lo, e_hi) group builder (ntok > SB_MAX), emitting local tile_exp = el in [0, ne_loc).
+struct TP2PrefillGroupPass1K {
+    static constexpr int GW = 256;
+    const int32_t *ids;
+    int32_t *ecount;
+    int K;
+    int e_lo;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int el = static_cast<int>(it.get_group(0));
+        const int eg = e_lo + el;
+        const int l = static_cast<int>(it.get_local_id(0));
+        const int32_t *idp = gptr(ids);
+        int c = 0;
+        for (int s = l; s < K; s += GW) {
+            c += (idp[s] == eg) ? 1 : 0;
+        }
+        c = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int>());
+        if (l == 0) gptr(ecount)[el] = c;
+    }
+};
+
+struct TP2PrefillGroupPass2K {
+    static constexpr int GW = 256;
+    const int32_t *ids;
+    const int32_t *ecount;
+    int32_t *ntiles;
+    int32_t *tile_exp;
+    int32_t *tile_s0;
+    int32_t *tile_n;
+    int32_t *slots;
+    int K;
+    int e_lo;
+    int ne_loc;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int el = static_cast<int>(it.get_group(0));
+        const int eg = e_lo + el;
+        const int l = static_cast<int>(it.get_local_id(0));
+        auto grp = it.get_group();
+        const int32_t *ecp = gptr(ecount);
+        int ps = 0, pt = 0, tt = 0;
+        for (int f = l; f < ne_loc; f += GW) {
+            const int c = ecp[f];
+            const int nt = (c + PF_MOE_TS - 1) / PF_MOE_TS;
+            if (f < el) {
+                ps += c;
+                pt += nt;
+            }
+            tt += nt;
+        }
+        const int start = sycl::reduce_over_group(grp, ps, sycl::plus<int>());
+        const int t0 = sycl::reduce_over_group(grp, pt, sycl::plus<int>());
+        const int ntt = sycl::reduce_over_group(grp, tt, sycl::plus<int>());
+        const int cnt = ecp[el];
+        if (l == 0 && el == 0) gptr(ntiles)[0] = ntt;
+        if (!cnt) return; // uniform across the entire work-group
+
+        const int32_t *idp = gptr(ids);
+        int32_t *slp = gptr(slots);
+        int base = start;
+        for (int s0 = 0; s0 < K; s0 += GW) {
+            const int s = s0 + l;
+            const int m = (s < K && idp[s] == eg) ? 1 : 0;
+            const int r = sycl::exclusive_scan_over_group(grp, m, sycl::plus<int>());
+            if (m) slp[base + r] = s;
+            base += sycl::reduce_over_group(grp, m, sycl::plus<int>());
+        }
+        const int nt = (cnt + PF_MOE_TS - 1) / PF_MOE_TS;
+        int32_t *tep = gptr(tile_exp);
+        int32_t *ts0p = gptr(tile_s0);
+        int32_t *tnp = gptr(tile_n);
+        for (int t = l; t < nt; t += GW) {
+            tep[t0 + t] = el;
+            ts0p[t0 + t] = start + t * PF_MOE_TS;
+            tnp[t0 + t] = sycl::min(PF_MOE_TS, cnt - t * PF_MOE_TS);
+        }
+    }
+};
+
+// Opt-in INK_TP2 prefill contract: rank-local sum([0,64)) + sum([64,128)) in exact ascending k=0..7 order matches
+// TP2LocalCombine{Flat,Seg}K bit-for-bit (0-ULP prefill == decode parity; default 1xB70 remains 100% bit-exact).
+struct TP2PrefillCombineK {
+    const float *y_src;
+    const int32_t *ids;
+    const float *wts;
+    const float *escale;
+    float *y_out;
+    int ntok;
+    int E;
+    int e_lo;
+    int e_hi;
+    sycl::local_accessor<int32_t, 1> sm_slot;
+    sycl::local_accessor<float, 1> sm_es;
+    sycl::local_accessor<float, 1> sm_wt;
+    sycl::local_accessor<int32_t, 1> sm_n;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1));
+        const int lid = static_cast<int>(it.get_local_id(1));
+        auto grp = it.get_group();
+        if (lid == 0) {
+            const int32_t *id = gptr(ids);
+            const float *wt = gptr(wts);
+            const float *es = escale ? gptr(escale) : nullptr;
+            int na = 0;
+            for (int k = 0; k < NU_SLOTS; ++k) {
+                const int s = t * NU_SLOTS + k;
+                const int e = id[s];
+                if (e < e_lo || e >= e_hi) continue;
+                sm_slot[na] = s;
+                sm_es[na] = es ? es[e] : 1.0f;
+                sm_wt[na] = wt[s];
+                ++na;
+            }
+            sm_n[0] = na;
+        }
+        sycl::group_barrier(grp);
+        if (c >= E) return;
+
+        const float *ys = gptr(y_src);
+        const int na = sm_n[0];
+        const bool has_es = (escale != nullptr);
+        float acc = 0.0f;
+        for (int i = 0; i < na; ++i) {
+            const int s = sm_slot[i];
+            float v = ys[static_cast<size_t>(s) * static_cast<size_t>(E) + static_cast<size_t>(c)];
+            if (has_es) v = v * sm_es[i];
+            v = v * sm_wt[i];
+            acc = (i > 0) ? (acc + v) : v;
+        }
+        gptr(y_out)[static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c)] = acc;
+    }
+};
+
+// In-place symmetric add-reduce for prefill: rank 0 runs dst = dst + peer; rank 1 runs dst = peer + dst.
+struct TP2AddInPlaceK {
+    float *dst;
+    const float *peer;
+    size_t count;
+    bool swap_order;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < count) {
+            float *dp = gptr(dst);
+            const float *pp = gptr(peer);
+            dp[i] = swap_order ? (pp[i] + dp[i]) : (dp[i] + pp[i]);
+        }
+    }
+};
+
+// Striped prefill conv-tail (PF_TT=64 token stripes, 0 SLM, 0 barriers, 0-ULP identical to TP2AddConvTailK & fz::ffn_tail).
+struct TP2ConvTailLargeK {
+    const float *moe_sum;
+    const float *st_in;
+    float *st_out;
+    const float *cw;
+    const float *fi;
+    float *ffn_out;
+    float *out;
+    float *st_tok;
+    size_t sst;
+    int off;
+    int E;
+    int ntok;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int t0 = static_cast<int>(it.get_global_id(0)) * PF_TT;
+        const int c = static_cast<int>(it.get_global_id(1));
+        if (c >= E || t0 >= ntok) return;
+        const int t1 = sycl::min(ntok, t0 + PF_TT);
+
+        const float *ms = gptr(moe_sum);
+        const float *si = gptr(st_in);
+        const float *w = gptr(cw);
+        const float *fip = gptr(fi);
+        float *fop = gptr(ffn_out);
+        float *op = gptr(out);
+        float *so = gptr(st_out);
+        float *stk = st_tok ? gptr(st_tok) : nullptr;
+
+        const size_t st_base = (static_cast<size_t>(off) + static_cast<size_t>(c)) * 3u;
+        auto load_ms = [&](int tt) -> float {
+            return (tt >= 0)
+                ? ms[static_cast<size_t>(tt) * static_cast<size_t>(E) + static_cast<size_t>(c)]
+                : si[st_base + static_cast<size_t>(3 + tt)];
+        };
+        float w0 = load_ms(t0 - 3);
+        float w1 = load_ms(t0 - 2);
+        float w2 = load_ms(t0 - 1);
+        const size_t cw_base = static_cast<size_t>(c) * 4u;
+        const float cw0 = w[cw_base + 0u];
+        const float cw1 = w[cw_base + 1u];
+        const float cw2 = w[cw_base + 2u];
+        const float cw3 = w[cw_base + 3u];
+
+        for (int t = t0; t < t1; ++t) {
+            const size_t flat = static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c);
+            const float w3 = ms[flat];
+            float s = 0.0f;
+            s = mac_f32(s, w0, cw0);
+            s = mac_f32(s, w1, cw1);
+            s = mac_f32(s, w2, cw2);
+            s = mac_f32(s, w3, cw3);
+            const float o = (w3 + s) * scale;
+            fop[flat] = o;
+            op[flat] = fip[flat] + o;
+            if (t == ntok - 1) {
+                so[st_base + 0u] = w1;
+                so[st_base + 1u] = w2;
+                so[st_base + 2u] = w3;
+            } else if (stk) {
+                float *dst = stk + static_cast<size_t>(t) * sst;
+                dst[st_base + 0u] = w1;
+                dst[st_base + 1u] = w2;
+                dst[st_base + 2u] = w3;
+            }
+            w0 = w1;
+            w1 = w2;
+            w2 = w3;
+        }
     }
 };
 
@@ -1027,12 +2312,13 @@ struct TP2ConvTailK {
         const float *si = gptr(st_in);
         const float *w = gptr(cw);
         float win[CONV_W];
+        const size_t st_base = (static_cast<size_t>(off) + static_cast<size_t>(c)) * 3u;
 #pragma unroll
         for (int i = 0; i < CONV_W; ++i) {
             const int tt = t - 3 + i;
             win[i] = (tt >= 0)
                 ? ms[static_cast<size_t>(tt) * static_cast<size_t>(E) + static_cast<size_t>(c)]
-                : si[static_cast<size_t>(off + c) * 3u + static_cast<size_t>(3 + tt)];
+                : si[st_base + static_cast<size_t>(3 + tt)];
         }
         float s = 0.0f;
 #pragma unroll
@@ -1046,16 +2332,29 @@ struct TP2ConvTailK {
         if (t == ntok - 1) {
             float *so = gptr(st_out);
 #pragma unroll
-            for (int k = 0; k < CONV_ST; ++k) so[static_cast<size_t>(off + c) * 3u + static_cast<size_t>(k)] = win[1 + k];
+            for (int k = 0; k < CONV_ST; ++k) so[st_base + static_cast<size_t>(k)] = win[1 + k];
         } else if (st_tok) {
             float *dst = gptr(st_tok) + static_cast<size_t>(t) * sst;
 #pragma unroll
-            for (int k = 0; k < CONV_ST; ++k) dst[static_cast<size_t>(off + c) * 3u + static_cast<size_t>(k)] = win[1 + k];
+            for (int k = 0; k < CONV_ST; ++k) dst[st_base + static_cast<size_t>(k)] = win[1 + k];
         }
     }
 };
 
 // ---- Launchers -------------------------------------------------------------------------------------------------
+
+inline sycl::event launch_route_filter(sycl::queue &q, const RouteFilterPlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_route_filter: invalid plan");
+    const auto &s = p.spec();
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        sycl::local_accessor<uint8_t, 1> bytes(NE_EXPERTS * M_MAX, h);
+        sycl::local_accessor<int, 1> sums(M_MAX, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(NE_EXPERTS), sycl::range<1>(NE_EXPERTS)),
+                       TP2RouteFilterK{s.logits, s.bias, s.wscale, s.ids, s.wts, s.ntiles, s.tile_exp, s.tile_s0,
+                                       s.tile_n, s.slots, s.sloc, s.ntok, s.e_lo, s.e_hi, s.e_base, bytes, sums});
+    });
+}
 
 inline sycl::event launch_filter_group(sycl::queue &q, const FilterPlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_filter_group: invalid plan");
@@ -1073,19 +2372,28 @@ inline sycl::event launch_filter_group(sycl::queue &q, const FilterPlan &p, cons
 inline sycl::event launch_local_combine(sycl::queue &q, const CombinePlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_local_combine: invalid plan");
     const auto &s = p.spec();
-    const size_t total = static_cast<size_t>(s.ntok) * static_cast<size_t>(s.E);
-    const size_t nwg = (total + WG_COMBINE - 1u) / WG_COMBINE;
-    const sycl::nd_range<1> nr(nwg * WG_COMBINE, WG_COMBINE);
+    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
+    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * WG_COMBINE),
+                               sycl::range<2>(1u, WG_COMBINE));
     if (s.segmented) {
         return q.submit([&](sycl::handler &h) {
             if (dep) h.depends_on(*dep);
+            sycl::local_accessor<int32_t, 1> sm_loc(NU_SLOTS, h);
+            sycl::local_accessor<float, 1> sm_es(NU_SLOTS, h);
+            sycl::local_accessor<float, 1> sm_wt(NU_SLOTS, h);
+            sycl::local_accessor<int32_t, 1> sm_n(1, h);
             h.parallel_for(nr, TP2LocalCombineSegK<5>{s.y_src, s.sloc, s.ids, s.wts, s.escale, s.y_out,
-                                                      s.ntok, s.E, s.nseg, s.mmax});
+                                                      s.ntok, s.E, s.nseg, s.mmax, sm_loc, sm_es, sm_wt, sm_n});
         });
     }
     return q.submit([&](sycl::handler &h) {
         if (dep) h.depends_on(*dep);
-        h.parallel_for(nr, TP2LocalCombineFlatK{s.y_src, s.sloc, s.ids, s.wts, s.escale, s.y_out, s.ntok, s.E});
+        sycl::local_accessor<int32_t, 1> sm_slot(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_es(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_wt(NU_SLOTS, h);
+        sycl::local_accessor<int32_t, 1> sm_n(1, h);
+        h.parallel_for(nr, TP2LocalCombineFlatK{s.y_src, s.sloc, s.ids, s.wts, s.escale, s.y_out,
+                                                s.ntok, s.E, sm_slot, sm_es, sm_wt, sm_n});
     });
 }
 
@@ -1097,6 +2405,75 @@ inline sycl::event launch_add_reduce(sycl::queue &q, const AddPlan &p, const syc
     return q.submit([&](sycl::handler &h) {
         if (dep) h.depends_on(*dep);
         h.parallel_for(nr, TP2AddReduceK{s.a, s.b, s.out, s.count});
+    });
+}
+
+inline sycl::event launch_add_conv_tail(sycl::queue &q, const AddConvTailPlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_add_conv_tail: invalid plan");
+    const auto &s = p.spec();
+    const size_t nwg = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
+    const sycl::nd_range<1> nr(nwg * WG_COMBINE, WG_COMBINE);
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        h.parallel_for(nr, TP2AddConvTailK{s.y_a, s.y_b, s.st_in, s.st_out, s.cw, s.fi, s.ffn_out, s.out,
+                                           s.st_tok, s.sst, s.off, s.E, s.ntok, s.scale});
+    });
+}
+
+inline sycl::event launch_prefill_group(sycl::queue &q, const PrefillGroupPlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_prefill_group: invalid plan");
+    const auto &s = p.spec();
+    const int ne_loc = s.e_hi - s.e_lo;
+    const sycl::nd_range<1> nr(static_cast<size_t>(ne_loc) * TP2PrefillGroupPass1K::GW, TP2PrefillGroupPass1K::GW);
+    sycl::event e1 = q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        h.parallel_for(nr, TP2PrefillGroupPass1K{s.ids, s.ecount, s.K, s.e_lo});
+    });
+    return q.submit([&](sycl::handler &h) {
+        h.depends_on(e1);
+        h.parallel_for(nr, TP2PrefillGroupPass2K{s.ids, s.ecount, s.ntiles, s.tile_exp, s.tile_s0, s.tile_n,
+                                                 s.slots, s.K, s.e_lo, ne_loc});
+    });
+}
+
+inline sycl::event launch_prefill_combine(sycl::queue &q, const PrefillCombinePlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_prefill_combine: invalid plan");
+    const auto &s = p.spec();
+    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
+    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * WG_COMBINE),
+                               sycl::range<2>(1u, WG_COMBINE));
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        sycl::local_accessor<int32_t, 1> sm_slot(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_es(NU_SLOTS, h);
+        sycl::local_accessor<float, 1> sm_wt(NU_SLOTS, h);
+        sycl::local_accessor<int32_t, 1> sm_n(1, h);
+        h.parallel_for(nr, TP2PrefillCombineK{s.y_src, s.ids, s.wts, s.escale, s.y_out,
+                                              s.ntok, s.E, s.e_lo, s.e_hi, sm_slot, sm_es, sm_wt, sm_n});
+    });
+}
+
+inline sycl::event launch_add_inplace(sycl::queue &q, const AddInPlacePlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_add_inplace: invalid plan");
+    const auto &s = p.spec();
+    const size_t nwg = (s.count + WG_COMBINE - 1u) / WG_COMBINE;
+    const sycl::nd_range<1> nr(nwg * WG_COMBINE, WG_COMBINE);
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        h.parallel_for(nr, TP2AddInPlaceK{s.dst, s.peer, s.count, s.swap_order});
+    });
+}
+
+inline sycl::event launch_conv_tail_large(sycl::queue &q, const ConvTailLargePlan &p, const sycl::event *dep = nullptr) {
+    detail::require(p.valid(), "launch_conv_tail_large: invalid plan");
+    const auto &s = p.spec();
+    const size_t n_stripes = (static_cast<size_t>(s.ntok) + PF_TT - 1u) / PF_TT;
+    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
+    const sycl::nd_range<2> nr(sycl::range<2>(n_stripes, nwg_c * WG_COMBINE), sycl::range<2>(1u, WG_COMBINE));
+    return q.submit([&](sycl::handler &h) {
+        if (dep) h.depends_on(*dep);
+        h.parallel_for(nr, TP2ConvTailLargeK{s.moe_sum, s.st_in, s.st_out, s.cw, s.fi, s.ffn_out, s.out,
+                                             s.st_tok, s.sst, s.off, s.E, s.ntok, s.scale});
     });
 }
 

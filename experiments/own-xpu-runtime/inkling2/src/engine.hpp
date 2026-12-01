@@ -565,20 +565,29 @@ struct Engine {
     bool keep_states = false;
     int chk_n = 0;          // tokens of the last check
 #ifndef INK_WIDE_MULTI
-    // Win #45: Symmetric Lockstep 2xB70 TP=2 MoE + Column-Split Output (INK_TP2=<c0>,<c1>; ordinary host memory ONLY)
+    // Win #45 + #46: Symmetric Lockstep 2xB70 TP=2 MoE (decode + prefill, half-weight upload) + Column-Split Output
+    // (INK_TP2=<c0>,<c1>; ordinary pageable host memory ONLY — zero P2P, zero pinned/USM-host)
     int tp2_rank = -1;                              // 0 (leader) or 1 (peer) when attached, -1 when off
+    int tp2_slice_rank = -1;                        // 0 or 1 when constructed with Pillar-2 half-weight slices, -1 when full
+    int tp2_slice_cut = tp2m::CUT_DEFAULT;          // expert split cut (default 64)
+    int tp2_e_lo = 0;                               // inclusive local expert start (0 on rank 0, cut on rank 1)
+    int tp2_e_hi = 0;                               // exclusive local expert end (cut on rank 0, 128 on rank 1)
+    int tp2_ne_local = 0;                           // local expert count (e_hi - e_lo)
     tp2m::Bridge *tp2 = nullptr;                    // driver-owned shared ordinary-host staging bridge
     Engine *tp2_peer = nullptr;                     // rank 0 holds pointer to rank 1; nullptr on rank 1
     std::shared_ptr<tp2m::AsyncErrState> tp2_async; // latching sycl::async_handler state on d.q
-    float *tp2_y_local = nullptr;                   // [SB_MAX, E] local partial MoE combine
-    float *tp2_y_peer = nullptr;                    // [SB_MAX, E] peer partial MoE combine received via host
-    float *tp2_moe_sum = nullptr;                   // [SB_MAX, E] identical (card0 + card1) MoE sum on both cards
+    float *tp2_y_local = nullptr;                   // [SB_MAX, E] local partial MoE combine (decode)
+    float *tp2_y_peer = nullptr;                    // [SB_MAX, E] peer partial MoE combine received via host (decode)
     float *tp2_amx_val = nullptr;                   // [SB_MAX] local greedy argmax values
     Tensor tp2_out_t{};                             // half-vocab Tensor descriptor for column-split w:output
     WView tp2_out_v{};                              // half-vocab WView for column-split w:output
     int tp2_out_valid = 0;                          // valid rows owned by this rank (rank 0: half_v, rank 1: vocab - half_v)
+    bool tp2_out_sliced = false;                    // true on rank 1 when m.output was uploaded as upper half [half_v, vocab_padded)
     int tp2_lg_rows = 0;                            // allocated logit rows in lg (must match across ranks)
-    int tp2_exch_idx = 0;                           // incremented per TP2 MoE exchange so h_y alternates cleanly on mixed layers
+    int tp2_exch_idx = 0;                           // incremented per TP2 MoE exchange so h_y / h_y_pf alternate cleanly
+    size_t tp2_moe_floats = 0;                      // verified device-owned float extent of moe [T * E]
+    size_t tp2_rlog_floats = 0;                     // verified device-owned float extent of rlog [T * n_expert]
+    std::vector<size_t> tp2_bias_floats;            // verified device-owned float extent of exp_probs_b per physical layer
     bool tp2_greedy_ready = false;                  // true when last step populated tp2->merged_ids via greedy fast path
     bool tp2_full_logits = false;                   // driver sets true when caller reads e.lg directly (e.g. INK_SAVE_GEN)
     bool tp2_peer_obs = false;                      // mirrored from rank 0 -> rank 1 so app47_live_spec agrees 100%
@@ -586,9 +595,11 @@ struct Engine {
 
     void tp2_sync() { tp2m::sync_queue(d, tp2_async.get()); }
 
-    // Exact per-rank live VRAM admission budget matching Engine's SWA ring (next_pow2(n_swa + ub + PVB)), 49 layer buffers,
-    // and ub-scaled mix/control/expert/XMX workspace allocations (checked 64-bit arithmetic, immune to overflow).
-    static size_t tp2_estimate_vram_bytes(const HParams &h, int cap, int ub, bool with_drafter, size_t &out_reserve_b) {
+    // Exact per-rank live VRAM admission budget matching Win #46 Pillar-2 half-weight upload (half MoE experts on both
+    // ranks, half output.weight on rank 1, half NVSP RAW8 sidecar), Engine's SWA ring (next_pow2(n_swa + ub + PVB)),
+    // 49 layer buffers, and ub-scaled mix/control/expert/XMX workspace allocations (checked 64-bit arithmetic).
+    static size_t tp2_estimate_vram_bytes(const HParams &h, int cap, int ub, bool with_drafter, size_t &out_reserve_b,
+                                          bool is_rank1 = false) {
         if (cap < 0 || cap > (1 << 22)) throw std::runtime_error("INK_TP2: context cap out of admitted range");
         if (ub <= 0 || ub > 65536) throw std::runtime_error("INK_TP2: INK_UBATCH out of admitted range (1..65536)");
         if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || h.n_head <= 0 || h.n_head > 128 ||
@@ -628,13 +639,29 @@ struct Engine {
         const uint64_t lbuf_b = chk_mul(chk_mul((uint64_t)(h.n_app + 1), ub_u), chk_mul(E_u, sizeof(float)));
         // ub-scaled activation/mix/control/expert/XMX workspace (INK_FLASH=1, default P_MB; ~3.35 GiB @ ub=8192).
         const uint64_t workspace_b = chk_add(chk_mul(ub_u, 348160ull), 640ull * 1024ull * 1024ull);
+        // Loop pre-mix workspace (lmix_inv + lmix_sc + lmix_out) matching Engine ctor's exact INK_LOOP_PRE_TOK clamping.
+        uint64_t lmix_b = 0;
+        const bool loop_pre_on = !std::getenv("INK_LOOP_PRE") || std::atoi(std::getenv("INK_LOOP_PRE")) != 0;
+        if (loop_pre_on && h.passes > 1 && h.loop_len() > 0) {
+            const uint64_t loop_nq = chk_mul(4u, (uint64_t)h.loop_len());
+            int lp_tok_est = 16;
+            if (const char *e = std::getenv("INK_LOOP_PRE_TOK")) lp_tok_est = std::atoi(e);
+            lp_tok_est = std::max(1, std::min(ub, lp_tok_est));
+            const bool loop_sc_on = !std::getenv("INK_LOOP_SC") || std::atoi(std::getenv("INK_LOOP_SC")) != 0;
+            const uint64_t sct = loop_sc_on ? ub_u : (uint64_t)lp_tok_est;
+            const uint64_t lmix_inv_b = chk_mul(chk_mul(sct, (uint64_t)ops::MIX_MAX), sizeof(float));
+            const uint64_t lmix_sc_b = chk_mul(chk_mul(sct, chk_mul(loop_nq, (uint64_t)ops::MIX_MAX)), sizeof(float));
+            const uint64_t lmix_out_b = chk_mul(chk_mul(loop_nq, (uint64_t)lp_tok_est), chk_mul(E_u, sizeof(float)));
+            lmix_b = chk_add(chk_add(lmix_inv_b, lmix_sc_b), lmix_out_b);
+        }
         const bool nvsp_on = !std::getenv("INK_NVSP") || std::strcmp(std::getenv("INK_NVSP"), "0") != 0;
-        const uint64_t weights_b = (uint64_t)(14.3 * 1073741824.0);
-        const uint64_t nvsp_b = nvsp_on ? (uint64_t)(1.22 * 1073741824.0) : 0u;
+        // Pillar-2 half-weight budget: half MoE experts (~8.5 GiB rank 0; ~8.3 GiB rank 1 with half output.weight) + half NVSP RAW8 (~0.62 GiB).
+        const uint64_t weights_b = (uint64_t)((is_rank1 ? 8.3 : 8.5) * 1073741824.0);
+        const uint64_t nvsp_b = nvsp_on ? (uint64_t)(0.62 * 1073741824.0) : 0u;
         const uint64_t draft_b = with_drafter ? (uint64_t)(0.8 * 1073741824.0) : 0u;
         out_reserve_b = (size_t)512ull * 1024ull * 1024ull;
         uint64_t tot = weights_b;
-        for (uint64_t term : {nvsp_b, lbuf_b, workspace_b, full_kv_b, swa_kv_b, draft_b, (uint64_t)out_reserve_b})
+        for (uint64_t term : {nvsp_b, lbuf_b, workspace_b, lmix_b, full_kv_b, swa_kv_b, draft_b, (uint64_t)out_reserve_b})
             tot = chk_add(tot, term);
         return (size_t)tot;
     }
@@ -645,6 +672,9 @@ struct Engine {
         if (!async_st) throw std::invalid_argument("tp2_attach: null async_st (attach latching queue before Engine setup)");
         if ((rank == 0) != (peer != nullptr)) throw std::invalid_argument("tp2_attach: rank 0 requires peer; rank 1 requires nullptr");
         if (tp2_rank >= 0) throw std::runtime_error("tp2_attach: already attached");
+        if (tp2_slice_rank != rank || tp2_slice_cut != br->cut)
+            throw std::runtime_error("tp2_attach: engine must be constructed with matching tp2_slice_rank and cut");
+        if (!xmx || !xq) throw std::runtime_error("tp2_attach: requires INK_XMX=1 and INK_XMX_Q=1");
         if (dump.on()) throw std::runtime_error("tp2_attach: INK_DUMP is not supported with INK_TP2");
         if (split() || prev || next) throw std::runtime_error("tp2_attach: incompatible with INK_SPLIT");
         if (seqs.size() > 1) throw std::runtime_error("tp2_attach: incompatible with INK_SEQS > 1");
@@ -653,27 +683,53 @@ struct Engine {
             throw std::runtime_error("tp2_attach: model shape unsupported (requires 128 experts, 8 used, conv_w=4)");
         if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || (h.n_embd % 16) != 0)
             throw std::runtime_error("tp2_attach: unsupported n_embd");
-        if (!m.output || !m.output.t || !m.output.p || m.output.rb == 0 || m.output.t->ne.size() != 4 ||
-            m.output.t->ne[2] != 1 || m.output.t->ne[3] != 1 || m.output.t->rows() != h.vocab_padded)
-            throw std::runtime_error("tp2_attach: unexpected output.weight layout");
         if (h.vocab_padded <= 0 || (h.vocab_padded % 2) != 0)
             throw std::runtime_error("tp2_attach: vocab_padded must be even");
         const int half_v = h.vocab_padded / 2;
+        const int64_t exp_out_rows = (rank == 1) ? (int64_t)half_v : (int64_t)h.vocab_padded;
+        if (!m.output || !m.output.t || !m.output.p || m.output.rb == 0 || m.output.t->ne.size() != 4 ||
+            m.output.t->ne[2] != 1 || m.output.t->ne[3] != 1 || m.output.t->rows() != exp_out_rows)
+            throw std::runtime_error("tp2_attach: unexpected output.weight layout");
         if (br->half_vocab != half_v || half_v > h.vocab || h.vocab > h.vocab_padded)
             throw std::runtime_error("tp2_attach: bridge half_vocab mismatch");
         const size_t y_elems = (size_t)SB_MAX * (size_t)h.n_embd;
+        const size_t pf_elems = (size_t)tp2m::PF_CHUNK * (size_t)h.n_embd;
         for (int r = 0; r < 2; ++r)
-            for (int b = 0; b < 2; ++b)
+            for (int b = 0; b < 2; ++b) {
                 if (br->h_y[r][b].size() < y_elems)
                     throw std::runtime_error("tp2_attach: bridge h_y staging buffer too small");
+                if (br->h_y_pf[r][b].size() < pf_elems)
+                    throw std::runtime_error("tp2_attach: bridge h_y_pf staging buffer too small");
+            }
         if (br->h_lg_peer.size() < (size_t)SB_MAX * (size_t)half_v)
             throw std::runtime_error("tp2_attach: bridge h_lg_peer staging buffer too small");
         if (tp2_lg_rows < SB_MAX)
             throw std::runtime_error("tp2_attach: engine lg_rows smaller than SB_MAX");
+        if (tp2_moe_floats < (size_t)T * (size_t)h.n_embd || tp2_rlog_floats < (size_t)T * (size_t)h.n_expert)
+            throw std::runtime_error("tp2_attach: engine moe/rlog buffer extent too small");
+        for (size_t ip = 0; ip < m.L.size(); ++ip) {
+            if (m.L[ip].gate_up_s &&
+                (!m.L[ip].gate_up_s.t || m.L[ip].gate_up_s.t->type != G_F32 || m.L[ip].gate_up_s.t->n_dims != 1 ||
+                 m.L[ip].gate_up_s.t->ne.empty() || m.L[ip].gate_up_s.t->ne[0] != (int64_t)h.n_expert ||
+                 ip >= mfo_escale_floats.size() || mfo_escale_floats[ip] < (size_t)tp2_e_lo + (size_t)tp2_ne_local))
+                throw std::runtime_error("tp2_attach: gate_up_s scale shape/buffer invalid");
+            if (m.L[ip].down_s &&
+                (!m.L[ip].down_s.t || m.L[ip].down_s.t->type != G_F32 || m.L[ip].down_s.t->n_dims != 1 ||
+                 m.L[ip].down_s.t->ne.empty() || m.L[ip].down_s.t->ne[0] != (int64_t)h.n_expert ||
+                 ip >= xq_down_s_floats.size() || xq_down_s_floats[ip] < (size_t)h.n_expert))
+                throw std::runtime_error("tp2_attach: down_s scale shape/buffer invalid");
+            if (m.L[ip].exp_probs_b &&
+                (!m.L[ip].exp_probs_b.t || m.L[ip].exp_probs_b.t->type != G_F32 || m.L[ip].exp_probs_b.t->n_dims != 1 ||
+                 m.L[ip].exp_probs_b.t->ne.empty() || m.L[ip].exp_probs_b.t->ne[0] != (int64_t)h.n_expert ||
+                 ip >= tp2_bias_floats.size() || tp2_bias_floats[ip] < (size_t)h.n_expert))
+                throw std::runtime_error("tp2_attach: exp_probs_b bias shape/buffer invalid");
+        }
         if (rank == 0) {
             if (peer->d.index == d.index) throw std::runtime_error("tp2_attach: peer must be on a distinct GPU");
             if (peer->tp2_rank != 1 || peer->tp2 != br)
                 throw std::runtime_error("tp2_attach: attach rank 1 peer before rank 0");
+            if (peer->tp2_slice_rank != 1 || peer->tp2_slice_cut != tp2_slice_cut)
+                throw std::runtime_error("tp2_attach: peer slice configuration mismatch");
             if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                 peer->xmx != xmx || peer->xq != xq || peer->out_lane != out_lane ||
                 peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
@@ -692,15 +748,15 @@ struct Engine {
         }
         tp2_y_local = d.alloc<float>(y_elems);
         tp2_y_peer = d.alloc<float>(y_elems);
-        tp2_moe_sum = d.alloc<float>(y_elems);
         tp2_amx_val = d.alloc<float>((size_t)SB_MAX);
         if (!grp.sloc) grp.sloc = d.alloc<int32_t>(grp_slots_cap);
+        tp2_out_sliced = (rank == 1);
         tp2_out_t = *m.output.t;
         tp2_out_t.ne[1] = half_v;
         tp2_out_t.bytes = (uint64_t)half_v * tp2_out_t.row_bytes();
         tp2_out_v = m.output.view();
         tp2_out_v.t = &tp2_out_t;
-        tp2_out_v.p = m.output.p + (size_t)rank * (size_t)half_v * m.output.rb;
+        tp2_out_v.p = tp2_out_sliced ? m.output.p : (m.output.p + (size_t)rank * (size_t)half_v * m.output.rb);
         tp2_out_valid = (rank == 0) ? half_v : (h.vocab - half_v);
         tp2_greedy_ready = false;
         tp2_rank = rank;
@@ -754,14 +810,35 @@ struct Engine {
         return -1;
     }
 
+#ifndef INK_WIDE_MULTI
+    Engine(Device &dev, const GGUF &gg, const Weights &wt, int capacity, int ubatch = 512, bool every_logit = false,
+           const std::map<std::string, WView> *views = nullptr, int app_lo = 0, int app_hi = -1,
+           int tp2_slice_rank_ = -1, int tp2_slice_cut_ = tp2m::CUT_DEFAULT)
+#else
     Engine(Device &dev, const GGUF &gg, const Weights &wt, int capacity, int ubatch = 512, bool every_logit = false,
            const std::map<std::string, WView> *views = nullptr, int app_lo = 0, int app_hi = -1)
+#endif
         : d(dev), g(gg), T(ubatch), cap(capacity), all_logits(every_logit) {
 #ifdef INK_WIDE_MULTI
         wide_cfg = multi::wide_config_from_env(); // also validated by ink_run_multi before Device construction
 #endif
         m.bind(g, wt, views);
         const HParams &h = m.hp;
+#ifndef INK_WIDE_MULTI
+        if (tp2_slice_rank_ >= 0) {
+            if (tp2_slice_rank_ != 0 && tp2_slice_rank_ != 1)
+                throw std::invalid_argument("engine: invalid tp2_slice_rank");
+            if (tp2_slice_cut_ < 1 || tp2_slice_cut_ >= tp2m::NE_EXPERTS)
+                throw std::invalid_argument("engine: invalid tp2_slice_cut");
+            if (h.n_expert != tp2m::NE_EXPERTS || h.n_used != tp2m::NU_SLOTS || h.n_conv != tp2m::CONV_W)
+                throw std::runtime_error("engine: TP=2 sliced weights require 128 experts, 8 used, conv_w=4");
+            tp2_slice_rank = tp2_slice_rank_;
+            tp2_slice_cut = tp2_slice_cut_;
+            tp2_e_lo = (tp2_slice_rank == 0) ? 0 : tp2_slice_cut;
+            tp2_e_hi = (tp2_slice_rank == 0) ? tp2_slice_cut : tp2m::NE_EXPERTS;
+            tp2_ne_local = tp2_e_hi - tp2_e_lo;
+        }
+#endif
         a0 = app_lo;
         a1 = app_hi < 0 ? h.n_app : app_hi;
         if (a0 < 0 || a1 > h.n_app || a0 >= a1) throw std::runtime_error("engine: applications " + std::to_string(a0) + " to " + std::to_string(a1));
@@ -1182,6 +1259,30 @@ struct Engine {
         if (const char *e = std::getenv("INK_ROUTE_SG")) route_sg = std::atoi(e) != 0;
         if (const char *e = std::getenv("INK_PV_U")) pv_u = std::atoi(e);
         if (const char *e = std::getenv("INK_DEC_ATTN")) dec_attn = std::atoi(e) != 0;
+#ifndef INK_WIDE_MULTI
+        const int ne_wt_init = (tp2_slice_rank >= 0) ? tp2_ne_local : h.n_expert;
+        if (tp2_slice_rank >= 0) {
+            if (!xmx || !xq) throw std::runtime_error("engine: TP=2 sliced weights require INK_XMX=1 and INK_XMX_Q=1");
+            for (size_t i = 0; i < m.L.size(); ++i) {
+                const W &gw = m.L[i].gate_up, &dw = m.L[i].down;
+                if (!gw.t || !dw.t || gw.t->n_dims != 3 || dw.t->n_dims != 3 || gw.t->ne.size() < 3 || dw.t->ne.size() < 3 ||
+                    gw.t->ne[0] != (int64_t)h.n_embd || gw.t->ne[1] != (int64_t)(2 * h.n_ff) || gw.t->ne[2] != (int64_t)ne_wt_init ||
+                    dw.t->ne[0] != (int64_t)h.n_ff || dw.t->ne[1] != (int64_t)h.n_embd || dw.t->ne[2] != (int64_t)ne_wt_init)
+                    throw std::runtime_error("engine: TP=2 sliced expert tensor dimension mismatch");
+                auto check_1d_expert = [&](const W &w, const char *label) {
+                    if (!w) return;
+                    if (!w.t || w.t->type != G_F32 || w.t->n_dims != 1 || w.t->ne.empty() || w.t->ne[0] != (int64_t)h.n_expert ||
+                        (int64_t)tp2_e_lo + (int64_t)ne_wt_init > w.t->ne[0])
+                        throw std::runtime_error(std::string("engine: TP=2 ") + label + " shape mismatch");
+                };
+                check_1d_expert(m.L[i].gate_up_s, "gate_up_s");
+                check_1d_expert(m.L[i].down_s, "down_s");
+                check_1d_expert(m.L[i].exp_probs_b, "exp_probs_b");
+            }
+        }
+#else
+        const int ne_wt_init = h.n_expert;
+#endif
         {
             const bool dec = dec_on();
             auto mk = [&](const W &w) {
@@ -1204,8 +1305,8 @@ struct Engine {
                 const WView &g = gu_dec[i], &dn = dn_dec[i];
                 if (g.kind != K_NVFP4P || dn.kind != K_NVFP4P) continue;
                 if (!tmp) tmp = d.alloc<uint8_t>(std::max(g.rb * (size_t)g.t->ne[1], dn.rb * (size_t)dn.t->ne[1]));
-                if (done.insert(g.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, h.n_expert, tmp); ++nrep; }
-                if (done.insert(dn.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, h.n_expert, tmp); ++nrep; }
+                if (done.insert(g.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, ne_wt_init, tmp); ++nrep; }
+                if (done.insert(dn.p).second) { xm::repack_tiles(d.q, const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, ne_wt_init, tmp); ++nrep; }
             }
             if (tmp) d.release(tmp); // (not sycl::free: the device frees what it owns again at exit)
             std::fprintf(stderr, "[xmx] %d NVFP4 expert tensors in the tile layout\n", nrep);
@@ -1224,14 +1325,23 @@ struct Engine {
                 if (!ok(g, false) || !ok(dn, true)) continue;
                 const size_t need = std::max(g.rb * (size_t)g.t->ne[1], dn.rb * (size_t)dn.t->ne[1]);
                 if (need > tmpb) { if (tmp) d.release(tmp); tmp = d.alloc<uint8_t>(need); tmpb = need; }
-                if (done.insert(g.p).second) xq::repack(d.q, xq::fmt_of(g.t->type), const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, h.n_expert, tmp);
-                if (done.insert(dn.p).second) xq::repack(d.q, xq::fmt_of(dn.t->type), const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, h.n_expert, tmp);
+                if (done.insert(g.p).second) xq::repack(d.q, xq::fmt_of(g.t->type), const_cast<uint8_t *>(g.p), g.rb, 2 * h.n_ff, h.n_embd, ne_wt_init, tmp);
+                if (done.insert(dn.p).second) xq::repack(d.q, xq::fmt_of(dn.t->type), const_cast<uint8_t *>(dn.p), dn.rb, h.n_embd, h.n_ff, ne_wt_init, tmp);
             }
             for (auto *v : {&gu_dec, &dn_dec})
                 for (WView &w : *v) if (done.count(w.p)) w.kind = K_XQ;
             if (tmp) d.release(tmp);
             std::fprintf(stderr, "[xmx] %zu expert tensors of layers 20-23 in the XQ layout\n", done.size());
         }
+#ifndef INK_WIDE_MULTI
+        if (tp2_slice_rank >= 0) {
+            for (size_t i = 0; i < gu_dec.size(); ++i) {
+                const bool fmt_ok = (gu_dec[i].kind == K_NVFP4P && dn_dec[i].kind == K_NVFP4P) ||
+                                    (gu_dec[i].kind == K_XQ && dn_dec[i].kind == K_XQ);
+                if (!fmt_ok) throw std::runtime_error("engine: TP=2 sliced weights require every layer to be NVFP4P or XQ");
+            }
+        }
+#endif
         {
             const bool on = !std::getenv("INK_Q6KU") || std::atoi(std::getenv("INK_Q6KU"));
             const long ucap = std::getenv("INK_Q6KU_CAP") ? std::atol(std::getenv("INK_Q6KU_CAP")) : 500000L;
@@ -1707,6 +1817,14 @@ struct Engine {
         ob_bytes = ob ? std::min<size_t>((size_t)T * (size_t)h.n_embd * sizeof(float),
                                          owned_rem(reinterpret_cast<const uint8_t *>(ob)))
                       : 0;
+        tp2_moe_floats = moe ? std::min<size_t>((size_t)T * (size_t)h.n_embd,
+                                                owned_rem(reinterpret_cast<const uint8_t *>(moe)) / sizeof(float))
+                             : 0;
+        tp2_rlog_floats = rlog ? std::min<size_t>((size_t)T * (size_t)h.n_expert,
+                                                  owned_rem(reinterpret_cast<const uint8_t *>(rlog)) / sizeof(float))
+                               : 0;
+        tp2_bias_floats.assign(m.L.size(), 0);
+        for (size_t ip = 0; ip < m.L.size(); ++ip) tp2_bias_floats[ip] = owned_f32(m.L[ip].exp_probs_b);
 #endif
         {
             const size_t qd_f = (size_t)T * (size_t)h.n_head * (size_t)h.head_dim;
@@ -1871,18 +1989,19 @@ struct Engine {
             };
             std::vector<NvspItem> raw_items;
             std::map<const uint8_t *, size_t> raw_ptr_to_item;
+            const int nvsp_ne = (tp2_slice_rank >= 0) ? tp2_ne_local : h.n_expert;
             auto consider = [&](const WView &v, size_t cap_b, int rows, int cols) {
                 if (!v.p || !v.t || v.kind != K_NVFP4P) return;
                 if (forbidden_ptrs.count(v.p)) return;
                 if ((reinterpret_cast<uintptr_t>(v.p) % 64) != 0) { forbid_ptr(v.p); return; }
                 if (v.t->ne[0] != (int64_t)cols || v.t->ne[1] != (int64_t)rows ||
-                    v.t->rows() != (int64_t)h.n_expert * (int64_t)rows) {
+                    v.t->rows() != (int64_t)nvsp_ne * (int64_t)rows) {
                     forbid_ptr(v.p);
                     return;
                 }
                 const size_t estride = v.rb * (size_t)v.t->ne[1];
                 nvsp::Geo geo;
-                if (nvsp::Geo::make(rows, cols, h.n_expert, estride, geo) != nullptr ||
+                if (nvsp::Geo::make(rows, cols, nvsp_ne, estride, geo) != nullptr ||
                     geo.steps % nvsp::TP != 0 || cap_b < geo.tensor_bytes) {
                     forbid_ptr(v.p);
                     return;
@@ -3609,6 +3728,8 @@ struct Engine {
     // one step of ntok <= T tokens at positions n_past..; logits for the last token (or all, if all_logits)
     void step(const int32_t *tok, int ntok) {
 #ifndef INK_WIDE_MULTI
+        if (tp2_slice_rank >= 0 && (tp2_rank < 0 || !tp2))
+            throw std::runtime_error("Engine: half-weight TP2 engine cannot run before tp2_attach()");
         if (tp2_rank == 0 && tp2_peer && tp2) {
             if (tp2_peer->n_past != n_past || tp2_peer->cpar != cpar)
                 throw std::runtime_error("tp2: peer engine state diverged before step");
@@ -3639,6 +3760,8 @@ struct Engine {
 
     void step_local(const int32_t *tok, int ntok) {
 #ifndef INK_WIDE_MULTI
+        if (tp2_slice_rank >= 0 && (tp2_rank < 0 || !tp2))
+            throw std::runtime_error("Engine: half-weight TP2 engine cannot run before tp2_attach()");
         struct Tp2AbortGuard {
             tp2m::Bridge *br;
             Device &dev;
@@ -4844,12 +4967,20 @@ struct Engine {
             // row with flat yk (not ffn_tail_s: >= 64 rows; not ffn_tail_reuse: 2-8 rows; no SeqRow, no st_tok, no YSeg);
             // checks (keep_states) keep the separate launches. The XQ layers 20-23 take their own branch.
 #ifndef INK_WIDE_MULTI
-            const bool tp2_moe = tp2_rank >= 0 && tp2 && !mrows && ntok <= SB_MAX && an == ntok && ao == 0 &&
-                                 h.n_expert == tp2m::NE_EXPERTS && h.n_used == tp2m::NU_SLOTS && h.n_conv == tp2m::CONV_W &&
-                                 ((xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
-                                  (xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ));
+            const bool tp2_active = (tp2_rank >= 0 && tp2 != nullptr);
+            if (tp2_active) {
+                if (mrows) throw std::runtime_error("tp2: multi-row batching not supported with INK_TP2");
+                if (an < 1 || an > tp2m::PF_MAX_TOK || (size_t)ao > tp2_moe_floats ||
+                    (size_t)an * (size_t)E > tp2_moe_floats - (size_t)ao)
+                    throw std::runtime_error("tp2: invalid token count or moe buffer extent");
+                const bool fmt_ok = (xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
+                                    (xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ);
+                if (!fmt_ok) throw std::runtime_error("tp2: unsupported expert layout under sliced TP=2 weights");
+            }
+            const bool tp2_decode = tp2_active && ntok <= SB_MAX;
+            const bool tp2_prefill = tp2_active && ntok > SB_MAX;
             bool tp2_tail_done = false;
-            const bool dt_try = !tp2_moe && down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
+            const bool dt_try = !tp2_active && down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
                                 h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
 #else
             const bool dt_try = down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
@@ -4896,7 +5027,7 @@ struct Engine {
             else mm(l.gate_inp, fx, rlog, an, ntok);
             const int K = an * h.n_used;
 #ifndef INK_WIDE_MULTI
-            const bool route_grouped = !tp2_moe && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
+            const bool route_grouped = !tp2_active && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
 #else
@@ -4927,6 +5058,28 @@ struct Engine {
             }
             if (!mrpw_done) {
 #endif
+#ifndef INK_WIDE_MULTI
+            if (tp2_decode) {
+                const float *bp = f32(l.exp_probs_b);
+                tp2m::RouteFilterSpec rfs{};
+                rfs.logits = rlog; rfs.logits_cap = tp2_rlog_floats;
+                rfs.bias = bp; rfs.bias_cap = (bp && ip >= 0 && ip < (int)tp2_bias_floats.size()) ? tp2_bias_floats[ip] : 0;
+                rfs.wscale = h.expert_scale;
+                rfs.ids = eids; rfs.ids_cap = eids_cap;
+                rfs.wts = wts; rfs.wts_cap = wts_cap;
+                rfs.ntiles = grp.ntiles; rfs.ntiles_cap = 1;
+                rfs.tile_exp = grp.tile_exp; rfs.tile_exp_cap = grp_tiles_cap;
+                rfs.tile_s0 = grp.tile_s0; rfs.tile_s0_cap = grp_tiles_cap;
+                rfs.tile_n = grp.tile_n; rfs.tile_n_cap = grp_tiles_cap;
+                rfs.slots = grp.slots; rfs.slots_cap = grp_slots_cap;
+                rfs.sloc = grp.sloc; rfs.sloc_cap = grp_slots_cap;
+                rfs.ntok = an;
+                rfs.e_lo = tp2_e_lo;
+                rfs.e_hi = tp2_e_hi;
+                rfs.e_base = tp2_e_lo;
+                pr("tp2_route_filter", tp2m::launch_route_filter(d.q, tp2m::RouteFilterPlan::make(rfs)));
+            } else
+#endif
             if (route_grouped) {
                 if (route_grp_opt_on && rgo::arm_shape(h.n_expert, h.n_used) && ip >= 0 && ip < (int)rgo_caps.size() &&
                     rgo_caps[ip].bias >= (size_t)h.n_expert)
@@ -4955,7 +5108,23 @@ struct Engine {
                 const WView &gv = gu_dec[ip], &dv = dn_dec[ip];
                 const size_t gs = gv.rb * (size_t)gw.t->ne[1];
                 if (xmx && gv.kind == K_NVFP4P && dv.kind == K_NVFP4P) { // matrix engines, every step size the same bits
+#ifndef INK_WIDE_MULTI
+                    const int ne_wt = tp2_active ? tp2_ne_local : h.n_expert;
+                    const float *gu_esc = f32(l.gate_up_s);
+                    if (tp2_active && gu_esc &&
+                        (ip >= (int)mfo_escale_floats.size() || mfo_escale_floats[ip] < (size_t)tp2_e_lo + (size_t)tp2_ne_local))
+                        throw std::runtime_error("tp2: gate_up_s scale extent smaller than local expert range");
+                    const float *gu_esc_loc = (tp2_active && gu_esc) ? (gu_esc + tp2_e_lo) : gu_esc;
+                    const size_t gu_esc_cap = (gu_esc && ip < (int)mfo_escale_floats.size())
+                        ? (tp2_active ? (mfo_escale_floats[ip] > (size_t)tp2_e_lo ? mfo_escale_floats[ip] - (size_t)tp2_e_lo : 0)
+                                      : mfo_escale_floats[ip])
+                        : 0;
+                    const xm::ActOp aop{gu_esc_loc, h.situ_beta, h.situ_linear_beta};
+#else
+                    const int ne_wt = h.n_expert;
+                    const size_t gu_esc_cap = (f32(l.gate_up_s) && ip < (int)mfo_escale_floats.size()) ? mfo_escale_floats[ip] : 0;
                     const xm::ActOp aop{f32(l.gate_up_s), h.situ_beta, h.situ_linear_beta};
+#endif
                     const int nff = h.n_ff, ngu = (E / 16 + xm::SEG - 1) / xm::SEG, ndn = (nff / 16 + xm::SEG - 1) / xm::SEG;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
 #ifdef INK_WIDE_MULTI
@@ -4996,19 +5165,7 @@ struct Engine {
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
 #ifndef INK_WIDE_MULTI
-                        if (tp2_moe) {
-                            tp2m::FilterSpec fs{};
-                            fs.ids = eids; fs.ids_cap = eids_cap;
-                            fs.ntiles = grp.ntiles; fs.ntiles_cap = 1;
-                            fs.tile_exp = grp.tile_exp; fs.tile_exp_cap = grp_tiles_cap;
-                            fs.tile_s0 = grp.tile_s0; fs.tile_s0_cap = grp_tiles_cap;
-                            fs.tile_n = grp.tile_n; fs.tile_n_cap = grp_tiles_cap;
-                            fs.slots = grp.slots; fs.slots_cap = grp_slots_cap;
-                            fs.sloc = grp.sloc; fs.sloc_cap = grp_slots_cap;
-                            fs.ntok = ntok;
-                            fs.e_lo = tp2_rank ? tp2->cut : 0;
-                            fs.e_hi = tp2_rank ? h.n_expert : tp2->cut;
-                            pr("tp2_filter", tp2m::launch_filter_group(d.q, tp2m::FilterPlan::make(fs)));
+                        if (tp2_decode) {
                             if (one1) {
                                 if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
                             } else {
@@ -5031,9 +5188,9 @@ struct Engine {
                                 nvsp::GateViewArgs ga{};
                                 ga.cert = nvsp_view_gu[ip];
                                 ga.cols = E; ga.nff = nff; ga.tiles = tl;
-                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, tp2_moe ? grp_tiles_cap : (size_t)h.n_used};
+                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, tp2_decode ? grp_tiles_cap : (size_t)h.n_used};
                                 ga.P = xP; ga.pp = (size_t)E; ga.p_cap = xP_u16; ga.one = true; ga.p_rows = 1;
-                                ga.escale = aop.escale; ga.escale_cap = aop.escale ? mfo_escale_floats[ip] : 0;
+                                ga.escale = aop.escale; ga.escale_cap = gu_esc_cap;
                                 ga.beta = aop.beta; ga.lb = aop.lb;
                                 ga.Hp = xHp; ga.hpp = xhpp; ga.hp_cap = xHp_u16; ga.hp_rows = h.n_used;
                                 const nvsp::GatePlan gp = nvsp::GatePlan::make(ga);
@@ -5089,8 +5246,8 @@ struct Engine {
                                     doa.cert = nvsp_view_dn[ip];
                                     doa.cols = nff; doa.rows = E; doa.tiles = tl;
                                     doa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gg.slots,
-                                             tp2_moe ? grp_tiles_cap : (size_t)h.n_used,
-                                             tp2_moe ? grp_slots_cap : (size_t)h.n_used};
+                                             tp2_decode ? grp_tiles_cap : (size_t)h.n_used,
+                                             tp2_decode ? grp_slots_cap : (size_t)h.n_used};
                                     doa.P = xHp; doa.pp = xhpp; doa.p_cap = xHp_u16; doa.one = false; doa.p_rows = h.n_used;
                                     doa.Y = yk; doa.ldy = E; doa.y_rows = h.n_used; doa.y_cap = yk_floats;
                                     const nvsp::DownOnlyPlan dop = nvsp::DownOnlyPlan::make(doa);
@@ -5117,17 +5274,17 @@ struct Engine {
                                 const size_t gu_wb = gu_w_bytes[ip];
                                 const bool s3s4_gu_ok = s3p_on && s3p_scale4_on &&
                                                         s3s4::shape_ok(E, nff / 16, s3s4::SR_DEF) &&
-                                                        tl >= 0 && h.n_expert > 0 && nff > 0 && (nff % 16) == 0 &&
+                                                        tl >= 0 && ne_wt > 0 && nff > 0 && (nff % 16) == 0 &&
                                                         (gs % alignof(uint64_t)) == 0 &&
                                                         (reinterpret_cast<uintptr_t>(gv.p) % alignof(uint64_t)) == 0 &&
                                                         s3s4::a_ok(xP, xpp, E) &&
-                                                        gu_wb >= (size_t)h.n_expert * gs &&
+                                                        gu_wb >= (size_t)ne_wt * gs &&
                                                         grp_tiles_cap >= (size_t)tl && xP_u16 >= (size_t)3 * xpp &&
                                                         xS_floats >= (size_t)tl * (size_t)ngu * (size_t)SB_MAX * (size_t)(2 * nff);
                                 if (s3s4_gu_ok) {
                                     s3s4::Input in{};
                                     in.W = gv.p; in.estride = gs; in.cols = E; in.nff = nff; in.ncol = 2 * nff;
-                                    in.nrb = nff / 16; in.n_expert = h.n_expert; in.tiles = tl;
+                                    in.nrb = nff / 16; in.n_expert = ne_wt; in.tiles = tl;
                                     in.mmax = SB_MAX; in.mode = 0; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
                                     in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
                                     in.P = xP; in.pp = xpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
@@ -5146,7 +5303,7 @@ struct Engine {
                                     nff <= 0 || (nff % 2) != 0 || (xhpp % 2u) != 0u || !xS || !xHp ||
                                     !std::isfinite(aop.beta) || aop.beta <= 0.0f || !std::isfinite(aop.lb) ||
                                     grp_tiles_cap < (size_t)tl || grp_slots_cap < (size_t)K ||
-                                    (aop.escale && (h.n_expert <= 0 || mfo_escale_floats[ip] < (size_t)h.n_expert)))
+                                    (aop.escale && (ne_wt <= 0 || gu_esc_cap < (size_t)ne_wt)))
                                     return false;
                                 size_t s_need = 0, t1 = 0, t2 = 0, t3 = 0, hp_plane = 0, hp_need = 0;
                                 if (!mfo::detail::checked_mul((size_t)tl, (size_t)ngu, t1) ||
@@ -5166,13 +5323,13 @@ struct Engine {
                                 fi_mfo.slots = gg.slots; fi_mfo.sloc = gg.sloc;
                                 fi_mfo.S = xS; fi_mfo.escale = aop.escale; fi_mfo.Hp = xHp;
                                 fi_mfo.K = K; fi_mfo.tiles = tl; fi_mfo.nseg = ngu; fi_mfo.mmax = mm;
-                                fi_mfo.nff = nff; fi_mfo.n_expert = h.n_expert; fi_mfo.hpp = xhpp;
+                                fi_mfo.nff = nff; fi_mfo.n_expert = ne_wt; fi_mfo.hpp = xhpp;
                                 fi_mfo.beta = aop.beta; fi_mfo.lb = aop.lb;
                                 fi_mfo.ntiles_i32 = 1;
                                 fi_mfo.tile_exp_i32 = grp_tiles_cap; fi_mfo.tile_s0_i32 = grp_tiles_cap; fi_mfo.tile_n_i32 = grp_tiles_cap;
                                 fi_mfo.slots_i32 = grp_slots_cap; fi_mfo.sloc_i32 = grp_slots_cap;
                                 fi_mfo.s_floats = xS_floats;
-                                fi_mfo.escale_floats = aop.escale ? mfo_escale_floats[ip] : 0;
+                                fi_mfo.escale_floats = gu_esc_cap;
                                 fi_mfo.hp_u16 = xHp_u16;
                                 const auto plan = mfo::Plan::make(fi_mfo, mfo::Arm::ROW_C2);
                                 pr("moe_fold", mfo::launch_arm<mfo::Arm::ROW_C2>(d.q, plan));
@@ -5194,17 +5351,17 @@ struct Engine {
                                 const size_t dn_wb = dn_w_bytes[ip];
                                 const bool s3s4_dn_ok = s3p_on && s3p_scale4_on &&
                                                         s3s4::shape_ok(nff, E / 32, s3s4::SR_DEF) &&
-                                                        tl >= 0 && h.n_expert > 0 && E > 0 && (E % 32) == 0 &&
+                                                        tl >= 0 && ne_wt > 0 && E > 0 && (E % 32) == 0 &&
                                                         (ds % alignof(uint64_t)) == 0 &&
                                                         (reinterpret_cast<uintptr_t>(dv.p) % alignof(uint64_t)) == 0 &&
                                                         s3s4::a_ok(xHp, xhpp, nff) &&
-                                                        dn_wb >= (size_t)h.n_expert * ds &&
+                                                        dn_wb >= (size_t)ne_wt * ds &&
                                                         grp_tiles_cap >= (size_t)tl && xHp_u16 >= (size_t)3 * xhpp &&
                                                         xS_floats >= (size_t)tl * (size_t)ndn * (size_t)SB_MAX * (size_t)E;
                                 if (s3s4_dn_ok) {
                                     s3s4::Input in{};
                                     in.W = dv.p; in.estride = ds; in.cols = nff; in.nff = nff; in.ncol = E;
-                                    in.nrb = E / 32; in.n_expert = h.n_expert; in.tiles = tl;
+                                    in.nrb = E / 32; in.n_expert = ne_wt; in.tiles = tl;
                                     in.mmax = SB_MAX; in.mode = 1; in.sr = s3s4::SR_DEF; in.abr = s3s4::ABR_DEF;
                                     in.ntiles = gg.ntiles; in.tile_n = gg.tile_n; in.tile_s0 = gg.tile_s0; in.tile_exp = gg.tile_exp;
                                     in.P = xHp; in.pp = xhpp; in.p_rows = s3_p_rows; in.one = false; in.S = xS;
@@ -5223,13 +5380,33 @@ struct Engine {
                     } else { // super-tiles of up to 4 tiles of 16 slots x 4 blocks of 16 rows per work-group, passes of xch tokens
                         for (int c0 = 0; c0 < an; c0 += xch) {
                             const int nt = std::min(xch, an - c0), kc = nt * h.n_used;
-                            const int tiles = MoeGroups::max_tiles(h.n_expert, kc), stb = xm::Super::bound(h.n_expert, kc, 4);
-                            pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
-                            pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
-                            if (moe_split_once && nt >= 64)
-                                pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
-                            else
+                            const int tiles = MoeGroups::max_tiles(ne_wt, kc), stb = xm::Super::bound(ne_wt, kc, 4);
+#ifndef INK_WIDE_MULTI
+                            if (tp2_prefill) {
+                                const size_t ids_off = (size_t)c0 * (size_t)h.n_used;
+                                tp2m::PrefillGroupSpec pgs{};
+                                pgs.ids = eids + ids_off;
+                                pgs.ids_cap = ids_off <= eids_cap ? eids_cap - ids_off : 0;
+                                pgs.ecount = grp.ecount; pgs.ecount_cap = (size_t)h.n_expert;
+                                pgs.ntiles = grp.ntiles; pgs.ntiles_cap = 1;
+                                pgs.tile_exp = grp.tile_exp; pgs.tile_exp_cap = grp_tiles_cap;
+                                pgs.tile_s0 = grp.tile_s0; pgs.tile_s0_cap = grp_tiles_cap;
+                                pgs.tile_n = grp.tile_n; pgs.tile_n_cap = grp_tiles_cap;
+                                pgs.slots = grp.slots; pgs.slots_cap = grp_slots_cap;
+                                pgs.K = kc; pgs.e_lo = tp2_e_lo; pgs.e_hi = tp2_e_hi;
+                                pr("tp2_pf_group", tp2m::launch_prefill_group(d.q, tp2m::PrefillGroupPlan::make(pgs)));
+                                pr("moe_group", xm::super_tiles(d.q, grp, ne_wt, xst));
                                 pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            } else
+#endif
+                            {
+                                pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
+                                pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
+                                if (moe_split_once && nt >= 64)
+                                    pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                                else
+                                    pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            }
                             const bool use_prod2pp = prod2_ppair_on && E > 0 && E % 64 == 0 && nff > 0 && nff % 64 == 0 &&
                                                      (nff / 16) % 4 == 0 && (E / 32) % 4 == 0 && xst.sm == 4 && stb >= 0 &&
                                                      gv.p && dv.p && xP && xHp && yk && grp.tile_exp && grp.tile_s0 &&
@@ -5247,7 +5424,7 @@ struct Engine {
                                 pa.g = {grp.tile_exp, grp.tile_s0, grp.tile_n, grp.slots, chunk_tiles_cap, chunk_slots_cap};
                                 pa.st = {xst.t0, xst.n, xst.count, xst.sm, xst_cap};
                                 pa.P = xP; pa.p_cap = xnp_u16;
-                                pa.escale = aop.escale; pa.escale_cap = aop.escale ? mfo_escale_floats[ip] : 0;
+                                pa.escale = aop.escale; pa.escale_cap = gu_esc_cap;
                                 pa.beta = aop.beta; pa.lb = aop.lb;
                                 pa.Hp = xHp; pa.hp_cap = xnh_u16;
                                 const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
@@ -5283,7 +5460,18 @@ struct Engine {
                         }
                     }
                 } else if (xq && gv.kind == K_XQ && dv.kind == K_XQ) { // layers 20-23 on the matrix engines (xmx_q.hpp), every step size the same bits
+#ifndef INK_WIDE_MULTI
+                    const int ne_wt = tp2_active ? tp2_ne_local : h.n_expert;
+                    const float *gu_esc = f32(l.gate_up_s);
+                    if (tp2_active && gu_esc &&
+                        (ip >= (int)mfo_escale_floats.size() || mfo_escale_floats[ip] < (size_t)tp2_e_lo + (size_t)tp2_ne_local))
+                        throw std::runtime_error("tp2: gate_up_s scale extent smaller than local expert range");
+                    const float *gu_esc_loc = (tp2_active && gu_esc) ? (gu_esc + tp2_e_lo) : gu_esc;
+                    const xm::ActOp aop{gu_esc_loc, h.situ_beta, h.situ_linear_beta};
+#else
+                    const int ne_wt = h.n_expert;
                     const xm::ActOp aop{f32(l.gate_up_s), h.situ_beta, h.situ_linear_beta};
+#endif
                     const int nff = h.n_ff, fg = xq::fmt_of(gw.t->type), fd = xq::fmt_of(l.down.t->type), nb = E / 32;
                     const size_t ds = dv.rb * (size_t)l.down.t->ne[1];
                     const bool kq = fg == xq::F_Q4_K || fg == xq::F_Q5_K;
@@ -5307,19 +5495,7 @@ struct Engine {
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
 #ifndef INK_WIDE_MULTI
-                        if (tp2_moe) {
-                            tp2m::FilterSpec fs{};
-                            fs.ids = eids; fs.ids_cap = eids_cap;
-                            fs.ntiles = grp.ntiles; fs.ntiles_cap = 1;
-                            fs.tile_exp = grp.tile_exp; fs.tile_exp_cap = grp_tiles_cap;
-                            fs.tile_s0 = grp.tile_s0; fs.tile_s0_cap = grp_tiles_cap;
-                            fs.tile_n = grp.tile_n; fs.tile_n_cap = grp_tiles_cap;
-                            fs.slots = grp.slots; fs.slots_cap = grp_slots_cap;
-                            fs.sloc = grp.sloc; fs.sloc_cap = grp_slots_cap;
-                            fs.ntok = ntok;
-                            fs.e_lo = tp2_rank ? tp2->cut : 0;
-                            fs.e_hi = tp2_rank ? h.n_expert : tp2->cut;
-                            pr("tp2_filter", tp2m::launch_filter_group(d.q, tp2m::FilterPlan::make(fs)));
+                        if (tp2_decode) {
                             if (one1) {
                                 if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
                                 if (kq) pr("moe_xsum", xq::xsum(d.q, nullptr, 0, xP, (size_t)E, 1, E, xqX));
@@ -5349,7 +5525,7 @@ struct Engine {
                             else
                                 pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
 #ifndef INK_WIDE_MULTI
-                            const bool xqdt_try = !tp2_moe && xq_down_tail_on && ntok == 1 && an == 1 && ao == 0 && !mrows && !keep_states &&
+                            const bool xqdt_try = !tp2_active && xq_down_tail_on && ntok == 1 && an == 1 && ao == 0 && !mrows && !keep_states &&
                                                   st_tok == nullptr && yseg.ys == nullptr &&
                                                   (fd == xqdt::F_Q5_0 || fd == xqdt::F_IQ4_NL) &&
                                                   h.n_used == xqdt::NU && h.n_conv == xqdt::CONV_W &&
@@ -5397,13 +5573,33 @@ struct Engine {
                     } else { // xmx_moe's super-tiles and passes, the XQ prompt kernel
                         for (int c0 = 0; c0 < an; c0 += xch) {
                             const int nt = std::min(xch, an - c0), kc = nt * h.n_used;
-                            const int tiles = MoeGroups::max_tiles(h.n_expert, kc), stb = xm::Super::bound(h.n_expert, kc, 4);
-                            pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
-                            pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
-                            if (moe_split_once && nt >= 64)
-                                pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
-                            else
+                            const int tiles = MoeGroups::max_tiles(ne_wt, kc), stb = xm::Super::bound(ne_wt, kc, 4);
+#ifndef INK_WIDE_MULTI
+                            if (tp2_prefill) {
+                                const size_t ids_off = (size_t)c0 * (size_t)h.n_used;
+                                tp2m::PrefillGroupSpec pgs{};
+                                pgs.ids = eids + ids_off;
+                                pgs.ids_cap = ids_off <= eids_cap ? eids_cap - ids_off : 0;
+                                pgs.ecount = grp.ecount; pgs.ecount_cap = (size_t)h.n_expert;
+                                pgs.ntiles = grp.ntiles; pgs.ntiles_cap = 1;
+                                pgs.tile_exp = grp.tile_exp; pgs.tile_exp_cap = grp_tiles_cap;
+                                pgs.tile_s0 = grp.tile_s0; pgs.tile_s0_cap = grp_tiles_cap;
+                                pgs.tile_n = grp.tile_n; pgs.tile_n_cap = grp_tiles_cap;
+                                pgs.slots = grp.slots; pgs.slots_cap = grp_slots_cap;
+                                pgs.K = kc; pgs.e_lo = tp2_e_lo; pgs.e_hi = tp2_e_hi;
+                                pr("tp2_pf_group", tp2m::launch_prefill_group(d.q, tp2m::PrefillGroupPlan::make(pgs)));
+                                pr("moe_group", xm::super_tiles(d.q, grp, ne_wt, xst));
                                 pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            } else
+#endif
+                            {
+                                pr("moe_group", moe_group(d.q, eids + (size_t)c0 * h.n_used, kc, h.n_expert, grp));
+                                pr("moe_group", xm::super_tiles(d.q, grp, h.n_expert, xst));
+                                if (moe_split_once && nt >= 64)
+                                    pr("moe_tiles", xm::split_gather8_once(d.q, grp, tiles, nt, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                                else
+                                    pr("moe_tiles", xm::split_gather8(d.q, grp, tiles, fx + (size_t)c0 * E, E, h.n_used, E, xP));
+                            }
                             if (kq) {
                                 pr("moe_xsum", xq::xsum(d.q, fx + (size_t)c0 * E, E, nullptr, 0, nt, E, xqX));
                                 pr("moe_xsum", xq::xgather(d.q, grp, tiles, xqX, h.n_used, nb, xqXG));
@@ -5473,11 +5669,11 @@ struct Engine {
 #undef INK_MOE_GU_XQ
 #undef INK_MOE_DN_XQ
 #ifndef INK_WIDE_MULTI
-            if (tp2_moe) {
+            if (tp2_decode) {
                 const bool seg = yseg.ys != nullptr;
                 const float *down_esc = f32(l.down_s);
                 const size_t y_cap = (size_t)SB_MAX * (size_t)E;
-                const size_t vec_f = (size_t)ntok * (size_t)E;
+                const size_t vec_f = (size_t)an * (size_t)E;
                 const size_t vec_b = vec_f * sizeof(float);
                 tp2m::CombineSpec cs{};
                 cs.segmented = seg;
@@ -5488,7 +5684,7 @@ struct Engine {
                 cs.wts = wts; cs.wts_cap = wts_cap;
                 cs.escale = down_esc; cs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
                 cs.y_out = tp2_y_local; cs.y_out_cap = y_cap;
-                cs.ntok = ntok; cs.E = E;
+                cs.ntok = an; cs.E = E;
                 if (seg) {
                     cs.tiles = std::min(K, (int)grp_tiles_cap);
                     cs.nseg = yseg.nseg;
@@ -5502,29 +5698,74 @@ struct Engine {
                 tp2->bar.arrive("tp2: peer aborted during MoE exchange");
                 d.q.memcpy(tp2_y_peer, tp2->h_y[tp2_rank ^ 1][buf].data(), vec_b);
 
-                tp2m::AddSpec as{};
-                as.a = (tp2_rank == 0) ? tp2_y_local : tp2_y_peer;
-                as.b = (tp2_rank == 0) ? tp2_y_peer : tp2_y_local;
-                as.out = tp2_moe_sum;
-                as.a_cap = y_cap; as.b_cap = y_cap; as.out_cap = y_cap;
-                as.count = vec_f;
-                pr("tp2_add", tp2m::launch_add_reduce(d.q, tp2m::AddPlan::make(as)));
-
                 const size_t act_f = act_e_bytes / sizeof(float);
-                tp2m::ConvTailSpec ts{};
-                ts.moe_sum = tp2_moe_sum; ts.moe_sum_cap = y_cap;
-                ts.st_in = st_in; ts.st_in_cap = conv_slot_floats;
-                ts.st_out = st_out; ts.st_out_cap = conv_slot_floats;
-                ts.cw = f32(l.ffn_post_conv); ts.cw_cap = xq_conv_w_floats[ip];
-                ts.fi = fi; ts.fi_cap = act_f;
-                ts.ffn_out = ffn_out; ts.ffn_out_cap = act_f;
-                ts.out = lo; ts.out_cap = act_f;
-                ts.st_tok = (st_tok && ntok > 1) ? st_tok : nullptr;
-                ts.st_tok_cap = ts.st_tok ? (cst_floats > (size_t)il * conv_n ? cst_floats - (size_t)il * conv_n : 0) : 0;
-                ts.sst = ts.st_tok ? sst : 0;
-                ts.off = 2 * kd + E; ts.E = E; ts.ntok = ntok;
-                ts.scale = fz::conv_scale(false);
-                pr("tp2_conv_tail", tp2m::launch_conv_tail(d.q, tp2m::ConvTailPlan::make(ts)));
+                const size_t rem_e = (size_t)ao <= act_f ? act_f - (size_t)ao : 0;
+                tp2m::AddConvTailSpec ats{};
+                ats.y_a = (tp2_rank == 0) ? tp2_y_local : tp2_y_peer;
+                ats.y_b = (tp2_rank == 0) ? tp2_y_peer : tp2_y_local;
+                ats.y_a_cap = y_cap; ats.y_b_cap = y_cap;
+                ats.st_in = st_in; ats.st_in_cap = conv_slot_floats;
+                ats.st_out = st_out; ats.st_out_cap = conv_slot_floats;
+                ats.cw = f32(l.ffn_post_conv); ats.cw_cap = xq_conv_w_floats[ip];
+                ats.fi = fi + ao; ats.fi_cap = rem_e;
+                ats.ffn_out = ffn_out + ao; ats.ffn_out_cap = rem_e;
+                ats.out = lo + ao; ats.out_cap = rem_e;
+                ats.st_tok = (st_tok && an > 1) ? st_tok : nullptr;
+                ats.st_tok_cap = ats.st_tok ? (cst_floats > (size_t)il * conv_n ? cst_floats - (size_t)il * conv_n : 0) : 0;
+                ats.sst = ats.st_tok ? sst : 0;
+                ats.off = 2 * kd + E; ats.E = E; ats.ntok = an;
+                ats.scale = fz::conv_scale(false);
+                pr("tp2_add_conv_tail", tp2m::launch_add_conv_tail(d.q, tp2m::AddConvTailPlan::make(ats)));
+                tp2_tail_done = true;
+            } else if (tp2_prefill) {
+                // Opt-in INK_TP2 prefill contract: rank-local sum([0,64)) + sum([64,128)) matches decode bit-for-bit
+                // (0-ULP prefill == decode parity; default 1xB70 remains 100% bit-exact to Win #19 oracle).
+                const float *down_esc = f32(l.down_s);
+                const size_t act_f = act_e_bytes / sizeof(float);
+                const size_t rem_e = (size_t)ao <= act_f ? act_f - (size_t)ao : 0;
+                const size_t rem_moe = (size_t)ao <= tp2_moe_floats ? tp2_moe_floats - (size_t)ao : 0;
+                tp2m::PrefillCombineSpec pcs{};
+                pcs.y_src = yk; pcs.y_src_cap = yk_floats;
+                pcs.ids = eids; pcs.ids_cap = eids_cap;
+                pcs.wts = wts; pcs.wts_cap = wts_cap;
+                pcs.escale = down_esc; pcs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
+                pcs.y_out = moe + ao; pcs.y_out_cap = rem_moe;
+                pcs.ntok = an; pcs.E = E;
+                pcs.e_lo = tp2_e_lo; pcs.e_hi = tp2_e_hi;
+                pr("tp2_pf_combine", tp2m::launch_prefill_combine(d.q, tp2m::PrefillCombinePlan::make(pcs)));
+
+                for (int p0 = 0; p0 < an; p0 += tp2m::PF_CHUNK) {
+                    const int pn = std::min(tp2m::PF_CHUNK, an - p0);
+                    const size_t p_off = (size_t)p0 * (size_t)E;
+                    const size_t p_bytes = (size_t)pn * (size_t)E * sizeof(float);
+                    const int buf = tp2m::next_exchange_slot(tp2_exch_idx);
+                    d.q.memcpy(tp2->h_y_pf[tp2_rank][buf].data(), moe + ao + p_off, p_bytes);
+                    tp2_sync();
+                    tp2->bar.arrive("tp2: peer aborted during prefill MoE exchange");
+                    d.q.memcpy(ffn_out + ao + p_off, tp2->h_y_pf[tp2_rank ^ 1][buf].data(), p_bytes);
+                }
+
+                tp2m::AddInPlaceSpec ais{};
+                ais.dst = moe + ao; ais.dst_cap = rem_moe;
+                ais.peer = ffn_out + ao; ais.peer_cap = rem_e;
+                ais.count = (size_t)an * (size_t)E;
+                ais.swap_order = (tp2_rank == 1);
+                pr("tp2_pf_add", tp2m::launch_add_inplace(d.q, tp2m::AddInPlacePlan::make(ais)));
+
+                tp2m::ConvTailLargeSpec cts{};
+                cts.moe_sum = moe + ao; cts.moe_sum_cap = rem_moe;
+                cts.st_in = st_in; cts.st_in_cap = conv_slot_floats;
+                cts.st_out = st_out; cts.st_out_cap = conv_slot_floats;
+                cts.cw = f32(l.ffn_post_conv); cts.cw_cap = xq_conv_w_floats[ip];
+                cts.fi = fi + ao; cts.fi_cap = rem_e;
+                cts.ffn_out = ffn_out + ao; cts.ffn_out_cap = rem_e;
+                cts.out = lo + ao; cts.out_cap = rem_e;
+                cts.st_tok = (st_tok && an > 1) ? st_tok : nullptr;
+                cts.st_tok_cap = cts.st_tok ? (cst_floats > (size_t)il * conv_n ? cst_floats - (size_t)il * conv_n : 0) : 0;
+                cts.sst = cts.st_tok ? sst : 0;
+                cts.off = 2 * kd + E; cts.E = E; cts.ntok = an;
+                cts.scale = fz::conv_scale(false);
+                pr("tp2_pf_conv_tail", tp2m::launch_conv_tail_large(d.q, tp2m::ConvTailLargePlan::make(cts)));
                 tp2_tail_done = true;
             }
 #endif
@@ -5659,6 +5900,9 @@ struct Engine {
                 }
                 tp2->bar.arrive("tp2: peer aborted during output stitch release");
             }
+        } else if (tp2_rank == 1) {
+            // Rank 1 holds only the upper half of output.weight; rank 0 computes full output logits on non-split steps.
+            tp2_sync();
         } else
 #endif
         {
@@ -5760,6 +6004,10 @@ struct Engine {
     // -> 955.5-958.3 tok/s; 5,000 (rest 904) and 31,270 (rest 2,598) level either way, so only a short rest is spread.
     // INK_FEED_EVEN=0: steps of T and the rest always
     const std::vector<float> &feed(const std::vector<int32_t> &tok) {
+#ifndef INK_WIDE_MULTI
+        if (tp2_slice_rank >= 0 && (tp2_rank < 0 || !tp2))
+            throw std::runtime_error("Engine: half-weight TP2 engine cannot run before tp2_attach()");
+#endif
         if (T < 1) throw std::runtime_error("engine: step size T must be positive");
 #ifdef INK_WIDE_MULTI
         if (prev && seqs.size() > 1) sync_seq();

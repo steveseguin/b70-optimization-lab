@@ -458,7 +458,7 @@ int main(int argc, char **argv) {
                                   "INK_SHARD_SPLIT", "INK_SHARD_END"})
                 if (std::getenv(k) != nullptr)
                     throw std::runtime_error(std::string("INK_TP2: incompatible with ") + k);
-            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC"})
+            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC", "INK_XMX", "INK_XMX_Q", "INK_ROUTE_SG"})
                 if (const char *v = std::getenv(fk); v && std::strcmp(v, "1") != 0)
                     throw std::runtime_error(std::string("INK_TP2: incompatible with ") + fk + "!=1");
             if (const char *v = std::getenv("INK_SPLIT"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
@@ -637,14 +637,15 @@ int main(int argc, char **argv) {
         // the kernel's expressions; INK_EMBD_HOST=0: on the card)
         const bool embd_host = planar && (!std::getenv("INK_EMBD_HOST") || std::atoi(std::getenv("INK_EMBD_HOST")));
 #ifndef INK_WIDE_MULTI
+        SliceFn tp2_slice0, tp2_slice1;
         if (tp2_on) {
             if (!planar || !dec_on() || !q6skip || !embd_host)
                 throw std::runtime_error("INK_TP2: requires default weight layouts (INK_PLANAR=1, INK_DEC=1, INK_Q6K_SKIP=1, INK_EMBD_HOST=1)");
             HParams tp2_hp;
             tp2_hp.load(g);
             size_t res0_b = 0, res1_b = 0;
-            const size_t req0_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, std::getenv("INK_DRAFT") != nullptr, res0_b);
-            const size_t req1_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, false, res1_b);
+            const size_t req0_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, std::getenv("INK_DRAFT") != nullptr, res0_b, false);
+            const size_t req1_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, false, res1_b, true);
             size_t f0 = 0, f1 = 0;
             if (!d.free_mem_opt(f0) || !d_tp2->free_mem_opt(f1))
                 throw std::runtime_error("INK_TP2: live free VRAM telemetry unavailable (export ZES_ENABLE_SYSMAN=1 before launch)");
@@ -657,6 +658,8 @@ int main(int argc, char **argv) {
             if (f0 < req0_b || f1 < req1_b)
                 throw std::runtime_error("INK_TP2: insufficient live free VRAM on card " +
                                          std::to_string((f0 < req0_b) ? d.index : d_tp2->index));
+            tp2_slice0 = tp2m::make_tp2_slice_fn(0, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded);
+            tp2_slice1 = tp2m::make_tp2_slice_fn(1, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded);
         }
 #endif
         const auto host_t = [embd_host](const Tensor &t) { return embd_host && t.name == "token_embd.weight"; };
@@ -667,11 +670,19 @@ int main(int argc, char **argv) {
         std::map<std::string, WView> views_tp2;
 #endif
         const auto load = [&]() {
+#ifndef INK_WIDE_MULTI
+            if (planar && dec_on())
+                w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); }, tp2_slice0);
+            else if (embd_host) w.upload(d, g, true, host_t, tp2_slice0);
+            else w.upload(d, g, true, {}, tp2_slice0);
+            if (planar) views = planarize(d, g, w, true, host_t, tp2_slice0);
+#else
             if (planar && dec_on())
                 w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); });
             else if (embd_host) w.upload(d, g, true, host_t);
             else w.upload(d, g);
             if (planar) views = planarize(d, g, w, true, host_t);
+#endif
         };
         if (!std::getenv("INK_SPLIT") || !std::atoi(std::getenv("INK_SPLIT"))) load(); // (INK_SPLIT: below, each engine's own)
         bool dumping = std::getenv("INK_DUMP") != nullptr;
@@ -775,7 +786,12 @@ int main(int argc, char **argv) {
         for (; !split_at;) {
             d.hold = drafting && ub > 512 ? (size_t)1 << 30 : 0;
             try {
+#ifndef INK_WIDE_MULTI
+                ep = std::make_unique<Engine>(d, g, w, ctx, ub, dumping, planar ? &views : nullptr, 0, -1,
+                                              tp2_on ? 0 : -1, tp2m::CUT_DEFAULT);
+#else
                 ep = std::make_unique<Engine>(d, g, w, ctx, ub, dumping, planar ? &views : nullptr);
+#endif
                 break;
             } catch (const std::runtime_error &ex) {
                 if (ub_fixed || ub <= 256 || !std::strstr(ex.what(), "would pass the card's memory")) throw;
@@ -806,9 +822,9 @@ int main(int argc, char **argv) {
 #ifndef INK_WIDE_MULTI
         if (tp2_on) {
             const double t_tp2 = now_s();
-            w_tp2.upload(*d_tp2, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); });
-            views_tp2 = planarize(*d_tp2, g, w_tp2, true, host_t);
-            ep_tp2 = std::make_unique<Engine>(*d_tp2, g, w_tp2, ctx, e.T, false, &views_tp2);
+            w_tp2.upload(*d_tp2, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); }, tp2_slice1);
+            views_tp2 = planarize(*d_tp2, g, w_tp2, true, host_t, tp2_slice1);
+            ep_tp2 = std::make_unique<Engine>(*d_tp2, g, w_tp2, ctx, e.T, false, &views_tp2, 0, -1, 1, tp2m::CUT_DEFAULT);
             if (!std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"))) {
                 auto kb1 = sycl::get_kernel_bundle<sycl::bundle_state::executable>(d_tp2->ctx, {d_tp2->dev});
                 (void)kb1;
@@ -1246,6 +1262,9 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[serve] holding %zu tokens from %s (%.3f s)\n", ft.size(), lc, now_s() - tl);
             }
             sout("@@READY " + std::to_string(e.cap));
+#ifndef INK_WIDE_MULTI
+            if (tp2_on) sout("@@TP2 " + std::to_string(tp2_c0) + " " + std::to_string(tp2_c1));
+#endif
 #ifdef INK_WIDE_MULTI
             if (e.split_pipe_requested()) {
                 if (!e.split_pipe_admitted()) throw std::runtime_error("serve: INK_SPLIT_PIPE topology is not admitted");
@@ -2066,7 +2085,7 @@ int main(int argc, char **argv) {
             if (df2_cal) {
 #ifndef INK_WIDE_MULTI
                 if (tp2_on) {
-                    static constexpr double tp2_cost0[8] = {10.5, 11.7, 13.0, 14.0, 15.0, 16.0, 17.0, 17.6};
+                    static constexpr double tp2_cost0[8] = {9.91, 12.92, 14.22, 15.60, 16.56, 17.74, 18.91, 19.59};
                     for (int k = 0; k < 8; ++k) cost0[k] = tp2_cost0[k];
                 } else
 #endif

@@ -756,8 +756,14 @@ inline sycl::event dec_repack(sycl::queue &q, const Tensor &t, const uint8_t *sr
 // which get_rows reads in the file layout). Q8_0 and NVFP4 in place (through a scratch copy on the card); Q6_K into a
 // new buffer with a padded row stride (its file copy stays in the arena). Returns every tensor's view. own: tensors the
 // caller left out of the upload and lays out itself (their view has no data, only the tensor's shape)
+#ifndef INK_WIDE_MULTI
+inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights &w, bool verbose = true,
+                                              const std::function<bool(const Tensor &)> &own = {},
+                                              const SliceFn &slice_fn = {}) {
+#else
 inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights &w, bool verbose = true,
                                               const std::function<bool(const Tensor &)> &own = {}) {
+#endif
     std::map<std::string, WView> v;
     size_t scratch_bytes = 0;
     for (auto &t : g.tensors) {
@@ -765,14 +771,41 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             if (own && own(t)) v[t.name] = WView{&t, nullptr, t.row_bytes(), K_RAW};
             continue;
         }
+#ifndef INK_WIDE_MULTI
+        const Tensor &td = w.desc_of(t);
+        v[t.name] = WView{&td, w[t.name], td.row_bytes(), K_RAW};
+        if (t.name != "token_embd.weight" && planar_kind(td) != K_RAW && td.type != G_Q6_K)
+            scratch_bytes = std::max<size_t>(scratch_bytes, td.bytes);
+#else
         v[t.name] = WView{&t, w[t.name], t.row_bytes(), K_RAW};
         if (t.name != "token_embd.weight" && planar_kind(t) != K_RAW && t.type != G_Q6_K)
             scratch_bytes = std::max<size_t>(scratch_bytes, t.bytes);
+#endif
     }
     double t0 = now_s();
     uint8_t *scratch = scratch_bytes ? d.alloc<uint8_t>(scratch_bytes) : nullptr;
     size_t n = 0, extra = 0;
     for (auto &t : g.tensors) {
+#ifndef INK_WIDE_MULTI
+        if (!w.has(t.name) || t.name == "token_embd.weight") continue;
+        const Tensor &td = w.desc_of(t);
+        int k = planar_kind(td);
+        if (k == K_RAW) continue;
+        uint8_t *p = w[t.name];
+        WView &e = v[t.name];
+        if (td.type == G_Q6_K) {
+            size_t rb = planar_stride(td);
+            uint8_t *dst = d.alloc<uint8_t>(rb * (size_t)td.rows());
+            planar_repack(d.q, td, p, dst).wait();
+            d.check_async();
+            e.p = dst; e.rb = rb;
+            extra += rb * (size_t)td.rows();
+        } else {
+            d.q.memcpy(scratch, p, td.bytes).wait();
+            planar_repack(d.q, td, scratch, p).wait();
+            d.check_async();
+        }
+#else
         int k = planar_kind(t);
         if (k == K_RAW || t.name == "token_embd.weight" || !w.has(t.name)) continue;
         uint8_t *p = w[t.name];
@@ -787,6 +820,7 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             d.q.memcpy(scratch, p, t.bytes).wait();
             planar_repack(d.q, t, scratch, p).wait();
         }
+#endif
         e.kind = k;
         ++n;
     }
@@ -794,16 +828,61 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
     certify_half(d, g, w, v, verbose);
     // tensors the upload left in the file (Weights::upload skip = dec_target): only their decode copy goes on the card
     size_t fb = 0, nd = 0, dec_bytes = 0;
+#ifndef INK_WIDE_MULTI
+    std::map<std::string, TensorSlice> dec_slices;
+#endif
     for (auto &t : g.tensors)
         if (!w.has(t.name) && !(own && own(t))) {
             if (!dec_target(t) && !q6k_target(t))
                 throw std::runtime_error("planarize: " + t.name + " is not on the card and has no decode copy");
+#ifndef INK_WIDE_MULTI
+            if (slice_fn) {
+                TensorSlice sl{};
+                if (slice_fn(t, sl)) {
+                    if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
+                        sl.desc.bytes != sl.byte_len)
+                        throw std::runtime_error("planarize: invalid TensorSlice for " + t.name);
+                    dec_slices[t.name] = sl;
+                    fb = std::max<size_t>(fb, (size_t)sl.byte_len);
+                    continue;
+                }
+            }
+#endif
             fb = std::max<size_t>(fb, t.bytes);
         }
     if (fb) {
         uint8_t *file = d.alloc<uint8_t>(fb);
         for (auto &t : g.tensors) {
             if (w.has(t.name) || (own && own(t))) continue;
+#ifndef INK_WIDE_MULTI
+            auto sit = dec_slices.find(t.name);
+            const bool sliced = (sit != dec_slices.end());
+            if (sliced) w.sliced_desc[t.name] = sit->second.desc;
+            const Tensor &td = sliced ? w.sliced_desc[t.name] : t;
+            auto fetch_td = [&]() {
+                if (sliced) w.fetch_slice(d, g, t, sit->second.byte_off, sit->second.byte_len, file);
+                else w.fetch(d, g, t, file);
+            };
+            if (q6k_target(td)) { // the planar copy only (the same bytes as from the arena copy)
+                const size_t rb = planar_stride(td);
+                uint8_t *dst = d.alloc<uint8_t>(rb * (size_t)td.rows());
+                fetch_td();
+                planar_repack(d.q, td, file, dst).wait();
+                d.check_async();
+                v[t.name] = WView{&td, dst, rb, K_Q6_KP};
+                extra += rb * (size_t)td.rows();
+                ++n;
+                continue;
+            }
+            const size_t rb = dec_stride(td);
+            uint8_t *dst = d.alloc<uint8_t>(rb * (size_t)td.rows());
+            fetch_td();
+            dec_repack(d.q, td, file, dst).wait();
+            d.check_async();
+            v[t.name] = WView{&td, dst, rb, dec_kind(td)};
+            ++nd;
+            dec_bytes += rb * (size_t)td.rows();
+#else
             if (q6k_target(t)) { // the planar copy only (the same bytes as from the arena copy)
                 const size_t rb = planar_stride(t);
                 uint8_t *dst = d.alloc<uint8_t>(rb * (size_t)t.rows());
@@ -821,6 +900,7 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             v[t.name] = WView{&t, dst, rb, dec_kind(t)};
             ++nd;
             dec_bytes += rb * (size_t)t.rows();
+#endif
         }
         d.release(file);
     }

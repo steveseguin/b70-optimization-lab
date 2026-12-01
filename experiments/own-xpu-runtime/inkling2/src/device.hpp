@@ -19,6 +19,9 @@
 #include <tuple>
 #include <unistd.h>
 #include <vector>
+#ifndef INK_WIDE_MULTI
+#include <limits>
+#endif
 #ifdef INK_WIDE_MULTI
 #include <exception>
 #include <mutex>
@@ -326,35 +329,104 @@ struct Device {
     }
 };
 
+#ifndef INK_WIDE_MULTI
+struct TensorSlice {
+    uint64_t byte_off = 0; // byte offset within tensor's file payload
+    uint64_t byte_len = 0; // byte length to read (> 0 when sliced)
+    Tensor desc{};         // sliced descriptor (desc.bytes == byte_len)
+};
+using SliceFn = std::function<bool(const Tensor &, TensorSlice &)>;
+#endif
+
 // Weights on the card: every tensor of the GGUF in arenas, at 256-byte aligned offsets.
 struct Weights {
     static constexpr size_t ARENA = (size_t)1 << 30;  // bytes per arena allocation
     static constexpr size_t PIECE = (size_t)32 << 20; // bytes per host-to-card copy
     std::map<std::string, uint8_t *> ptr;
+#ifndef INK_WIDE_MULTI
+    std::map<std::string, Tensor> sliced_desc; // stable Tensor descriptors for sliced TP=2 uploads
+    const Tensor &desc_of(const Tensor &t) const {
+        auto it = sliced_desc.find(t.name);
+        return it != sliced_desc.end() ? it->second : t;
+    }
+    struct CopyItem {
+        uint64_t file_off = 0;
+        uint64_t bytes = 0;
+        uint8_t *dst = nullptr;
+    };
+#endif
     size_t bytes = 0;
     double seconds = 0;
 
     // skip: tensors left in the file (their card layout is made elsewhere from fetch(), e.g. planarize's decode copies)
+#ifndef INK_WIDE_MULTI
+    void upload(Device &d, const GGUF &g, bool verbose = true, const std::function<bool(const Tensor &)> &skip = {},
+                const SliceFn &slice_fn = {}) {
+#else
     void upload(Device &d, const GGUF &g, bool verbose = true, const std::function<bool(const Tensor &)> &skip = {}) {
+#endif
         double t0 = now_s();
         // place tensors into arenas in file order
+#ifndef INK_WIDE_MULTI
+        struct Slot { const Tensor *t; uint64_t byte_off, byte_len; size_t arena, off; };
+#else
         struct Slot { const Tensor *t; size_t arena, off; };
+#endif
         std::vector<Slot> slots;
         std::vector<size_t> arena_sz;
         size_t nskip = 0, skipped = 0;
         for (auto &t : g.tensors) {
             if (skip && skip(t)) { ++nskip; skipped += t.bytes; continue; }
+#ifndef INK_WIDE_MULTI
+            uint64_t boff = 0, blen = t.bytes;
+            if (slice_fn) {
+                TensorSlice sl{};
+                if (slice_fn(t, sl)) {
+                    if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
+                        sl.desc.bytes != sl.byte_len)
+                        throw std::runtime_error("weights: invalid TensorSlice for " + t.name);
+                    boff = sl.byte_off;
+                    blen = sl.byte_len;
+                    sliced_desc[t.name] = sl.desc;
+                }
+            }
+            if (blen > std::numeric_limits<size_t>::max() - 255u)
+                throw std::runtime_error("weights: tensor size overflow: " + t.name);
+            size_t padded = ((size_t)blen + 255) & ~(size_t)255;
+            if (padded > ARENA) throw std::runtime_error("weights: tensor larger than an arena: " + t.name);
+            if (arena_sz.empty() || arena_sz.back() + padded > ARENA) arena_sz.push_back(0);
+            slots.push_back({&t, boff, blen, arena_sz.size() - 1, arena_sz.back()});
+#else
             size_t padded = (t.bytes + 255) & ~(size_t)255;
             if (padded > ARENA) throw std::runtime_error("weights: tensor larger than an arena: " + t.name);
             if (arena_sz.empty() || arena_sz.back() + padded > ARENA) arena_sz.push_back(0);
             slots.push_back({&t, arena_sz.size() - 1, arena_sz.back()});
+#endif
             arena_sz.back() += padded;
         }
         std::vector<uint8_t *> arenas;
         for (size_t s : arena_sz) arenas.push_back(d.alloc<uint8_t>(s));
+#ifndef INK_WIDE_MULTI
+        if (slice_fn) {
+            std::vector<CopyItem> list;
+            list.reserve(slots.size());
+            for (auto &s : slots) {
+                if (g.data_off > std::numeric_limits<uint64_t>::max() - s.t->off ||
+                    g.data_off + s.t->off > std::numeric_limits<uint64_t>::max() - s.byte_off)
+                    throw std::runtime_error("weights: file offset overflow: " + s.t->name);
+                list.push_back({g.data_off + s.t->off + s.byte_off, s.byte_len, arenas[s.arena] + s.off});
+            }
+            copy_items(d, g, list);
+        } else {
+            std::vector<std::pair<const Tensor *, uint8_t *>> list;
+            for (auto &s : slots) list.push_back({s.t, arenas[s.arena] + s.off});
+            copy_in(d, g, list);
+        }
+#else
         std::vector<std::pair<const Tensor *, uint8_t *>> list;
         for (auto &s : slots) list.push_back({s.t, arenas[s.arena] + s.off});
         copy_in(d, g, list);
+#endif
         for (auto &s : slots) ptr[s.t->name] = arenas[s.arena] + s.off;
         seconds = now_s() - t0;
         if (verbose)
@@ -365,6 +437,57 @@ struct Weights {
     }
     // one tensor's file bytes to dst on the card (waits)
     void fetch(Device &d, const GGUF &g, const Tensor &t, uint8_t *dst) { copy_in(d, g, {{&t, dst}}); }
+#ifndef INK_WIDE_MULTI
+    void fetch_slice(Device &d, const GGUF &g, const Tensor &t, uint64_t byte_off, uint64_t byte_len, uint8_t *dst) {
+        if (byte_len == 0 || byte_off > t.bytes || byte_len > t.bytes - byte_off ||
+            g.data_off > std::numeric_limits<uint64_t>::max() - t.off ||
+            g.data_off + t.off > std::numeric_limits<uint64_t>::max() - byte_off)
+            throw std::runtime_error("weights: fetch_slice out of bounds for " + t.name);
+        copy_items(d, g, {{g.data_off + t.off + byte_off, byte_len, dst}});
+    }
+    void copy_items(Device &d, const GGUF &g, const std::vector<CopyItem> &list) {
+        uint8_t *stage[2] = {(uint8_t *)aligned_alloc(4096, PIECE + 8192), (uint8_t *)aligned_alloc(4096, PIECE + 8192)};
+        if (!stage[0] || !stage[1]) {
+            free(stage[0]); free(stage[1]);
+            throw std::runtime_error("weights: staging allocation failed");
+        }
+        int dfd = ::open(g.path.c_str(), O_RDONLY | O_DIRECT);
+        sycl::event pending[2];
+        int cur = 0;
+        try {
+            for (const auto &it : list) {
+                const uint64_t fbase = it.file_off;
+                for (uint64_t done = 0; done < it.bytes;) {
+                    size_t n = (size_t)std::min<uint64_t>(PIECE, it.bytes - done);
+                    pending[cur].wait();
+                    uint64_t fo = fbase + done, a0 = fo & ~(uint64_t)4095;
+                    size_t lead = (size_t)(fo - a0), want = (lead + n + 4095) & ~(size_t)4095;
+                    bool ok = false;
+                    if (dfd >= 0) {
+                        ssize_t got = ::pread(dfd, stage[cur], want, (off_t)a0);
+                        ok = got >= (ssize_t)(lead + n);
+                    }
+                    if (!ok) { g.read_at(stage[cur], n, fo); lead = 0; }
+                    pending[cur] = d.q.memcpy(it.dst + done, stage[cur] + lead, n);
+                    done += n;
+                    bytes += n;
+                    cur ^= 1;
+                }
+            }
+            pending[0].wait_and_throw();
+            pending[1].wait_and_throw();
+            d.check_async();
+        } catch (...) {
+            try { pending[0].wait(); } catch (...) {}
+            try { pending[1].wait(); } catch (...) {}
+            if (dfd >= 0) ::close(dfd);
+            free(stage[0]); free(stage[1]);
+            throw;
+        }
+        if (dfd >= 0) ::close(dfd);
+        free(stage[0]); free(stage[1]);
+    }
+#endif
     // file bytes of each tensor to its card address: two staging buffers so a read overlaps the previous copy
     void copy_in(Device &d, const GGUF &g, const std::vector<std::pair<const Tensor *, uint8_t *>> &list) {
         uint8_t *stage[2] = {(uint8_t *)aligned_alloc(4096, PIECE + 8192), (uint8_t *)aligned_alloc(4096, PIECE + 8192)};

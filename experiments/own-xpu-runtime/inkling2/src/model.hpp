@@ -95,8 +95,15 @@ struct Model {
             if (!w.t) { if (need) throw std::runtime_error("model: missing " + n); return w; }
             if (views) { // (tensors left off the card by the upload exist only here)
                 const WView &v = views->at(n);
+#ifndef INK_WIDE_MULTI
+                if (v.t) w.t = v.t;
+                else w.t = &wt.desc_of(*w.t);
+#endif
                 w.p = v.p; w.rb = v.rb; w.kind = v.kind;
             } else {
+#ifndef INK_WIDE_MULTI
+                w.t = &wt.desc_of(*w.t);
+#endif
                 w.p = wt[n];
                 w.rb = w.t->row_bytes();
             }

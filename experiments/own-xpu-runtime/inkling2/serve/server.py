@@ -536,17 +536,37 @@ def resolve_wide_admission(seqs, ctx, split, ring9_val, worker_env, ub=None, ub_
         return _admit(RING9_BASE_UBATCH, ub_src)
 
 
+def _parse_card_int(name, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SystemExit(f"config.json: {name} must be a non-negative integer card id (got {value!r})")
+    return value
+
+
 class Engine:
     def __init__(self, card):
         # a card, or a list of cards: the model split over them ("split": the applications where each next card's part
         # starts, e.g. "24" for two cards; the engine's rows pass through host memory). The engine runs on the last card
         # (its logs, its lock), the others' parts before it; every card's lock is held while it runs (on-card.sh)
-        cards = [int(c) for c in card] if isinstance(card, list) else [int(card)]
-        self.card = cards[-1]
-        self.split_cards = cards[:-1]
-        self.wide_split = cards == [0, 1] and str(CFG.get("split", "")) == "24"
-        if self.split_cards and len(str(CFG.get("split", "")).split(",")) != len(self.split_cards):
-            raise SystemExit(f"config.json: cards {cards} need \"split\" with {len(self.split_cards)} cut(s)")
+        raw_tp2 = CFG.get("tp2", False)
+        if not isinstance(raw_tp2, bool):
+            raise SystemExit(f"config.json: tp2 must be a JSON boolean true or false (got {raw_tp2!r})")
+        cards = [_parse_card_int("cards", c) for c in card] if isinstance(card, list) else [_parse_card_int("cards", card)]
+        self.tp2_cards = []
+        if raw_tp2:
+            if CFG.get("split"):
+                raise SystemExit("config.json: tp2 and split are mutually exclusive")
+            if not isinstance(card, list) or len(cards) != 2 or cards[0] == cards[1]:
+                raise SystemExit(f"config.json: tp2 requires card pairs [c0, c1] with two distinct non-negative cards (got {card!r})")
+            self.tp2_cards = list(cards)
+            self.card = cards[0]
+            self.split_cards = []
+            self.wide_split = False
+        else:
+            self.card = cards[-1]
+            self.split_cards = cards[:-1]
+            self.wide_split = cards == [0, 1] and str(CFG.get("split", "")) == "24"
+            if self.split_cards and len(str(CFG.get("split", "")).split(",")) != len(self.split_cards):
+                raise SystemExit(f"config.json: cards {cards} need \"split\" with {len(self.split_cards)} cut(s)")
         self.proc = None
         self.state = "stopped"  # stopped | loading | ready | fault
         self.detail = ""
@@ -564,9 +584,11 @@ class Engine:
         # seq_ubatch (default 896 for narrow <= 8; 896 with fallback to 512 for wide 9..32) tokens
         raw_seqs = CFG["seqs_per_card"] if "seqs_per_card" in CFG else 1
         self.seqs = max(1, _parse_int_cfg("seqs_per_card", raw_seqs))
-        split_pipe_env = dict(os.environ)
+        if self.tp2_cards and self.seqs > 1:
+            raise SystemExit("config.json: tp2 requires seqs_per_card 1")
+        split_pipe_env = {} if self.tp2_cards else dict(os.environ)
         configured_env = CFG.get("engine_env") or {}
-        if "INK_SPLIT_PIPE" in configured_env:
+        if not self.tp2_cards and "INK_SPLIT_PIPE" in configured_env:
             configured_value = configured_env["INK_SPLIT_PIPE"]
             if configured_value is None:
                 split_pipe_env.pop("INK_SPLIT_PIPE", None)
@@ -631,8 +653,18 @@ class Engine:
                 env[k] = str(v)
         # Inherited or engine_env topology must never override the selected config.json worker/oracle shape.
         for key in list(env):
-            if key.startswith("INK_SPLIT"):
+            if key.startswith("INK_SPLIT") or key == "INK_TP2":
                 env.pop(key, None)
+        if self.tp2_cards:
+            if self.seqs > 1:
+                raise SystemExit("config.json: tp2 currently requires seqs_per_card 1")
+            for k in ("INK_VISION", "INK_SERVE_CACHES", "INK_LOAD_CACHE", "INK_SAVE_CACHE",
+                      "INK_SHARD", "INK_SHARD_SERVE", "INK_SHARD_MIN", "INK_SHARD_COPY",
+                      "INK_SHARD_SPLIT", "INK_SHARD_END", "INK_P_MB", "INK_DUMP",
+                      "INK_SEQS", "INK_SEQS_TEST"):
+                env.pop(k, None)
+            env["INK_TP2"] = f"{self.tp2_cards[0]},{self.tp2_cards[1]}"
+            env.setdefault("ZES_ENABLE_SYSMAN", "1")
         if self.seqs > 1:  # (no guessing, drafter or saved prompts with several conversations)
             for k in ("INK_DRAFT", "INK_SPEC", "INK_SERVE_CACHES", "INK_LOAD_CACHE"):
                 env.pop(k, None)
@@ -679,12 +711,17 @@ class Engine:
         self.state, self.detail = "loading", "loading the model"
         t0 = time.time()
         card = str(self.card)
-        where = f"cards {self.split_cards + [self.card]} split at {CFG['split']}" if self.split_cards else f"card {card}"
+        if self.tp2_cards:
+            where = f"cards {self.tp2_cards} tp2"
+        elif self.split_cards:
+            where = f"cards {self.split_cards + [self.card]} split at {CFG['split']}"
+        else:
+            where = f"card {card}"
         log(f"engine start ({where}, context {self.ctx}), log engine-c{card}-{ts}.log")
         self.proc = await asyncio.create_subprocess_exec(
             CFG["on_card"], card, self.engine_bin, CFG["gguf"], card, "/dev/null", "0", str(self.ctx),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self.errlog, env=env, cwd=str(HERE),
-            limit=1 << 24)
+            limit=1 << 24, start_new_session=True)
         async def startup_line():
             try:
                 line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=CFG.get("load_timeout_s", 300))
@@ -715,6 +752,13 @@ class Engine:
             if ack.strip() != b"@@SPLIT_PIPE 1":
                 await self.kill()
                 self.state, self.detail = "stopped", "the engine did not acknowledge split-pipe capability (@@SPLIT_PIPE 1)"
+                raise EngineError(self.detail)
+        if self.tp2_cards:
+            expected_tp2 = f"@@TP2 {self.tp2_cards[0]} {self.tp2_cards[1]}".encode()
+            ack = await startup_line()
+            if ack.strip() != expected_tp2:
+                await self.kill()
+                self.state, self.detail = "stopped", f"the engine did not acknowledge TP=2 attachment ({expected_tp2.decode()})"
                 raise EngineError(self.detail)
         self.load_s = time.time() - t0
         self.gen += 1
@@ -769,12 +813,23 @@ class Engine:
         log(f"engine on card {self.card} stopped")
 
     async def _kill_proc(self, proc):
+        import signal
+        def _sig_group(sig):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                if sig == signal.SIGTERM:
+                    proc.terminate()
+                else:
+                    proc.kill()
         try:
-            proc.terminate()
+            _sig_group(signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=60)
         except Exception:
             try:
-                proc.kill()
+                _sig_group(signal.SIGKILL)
                 await proc.wait()
             except Exception:
                 pass
@@ -823,6 +878,13 @@ class Slot:
 
 
 ENGINES = [Engine(c) for c in (CFG.get("cards") or [CFG["card"]])]
+_seen_cards = set()
+for _en in ENGINES:
+    _owned = set(_en.tp2_cards) if _en.tp2_cards else set(_en.split_cards + [_en.card])
+    for _c in _owned:
+        if _c in _seen_cards:
+            raise SystemExit(f"config.json: card {_c} is assigned to more than one engine")
+    _seen_cards.update(_owned)
 SLOTS = [Slot(en, s) for s in range(ENGINES[0].seqs) for en in ENGINES]  # (sequence 0 of every card first)
 MAX_CTX = max(en.max_ctx for en in ENGINES)
 MIN_CTX = min(en.max_ctx for en in ENGINES)  # (engines of different sizes: a long conversation goes to one that holds it)
@@ -853,8 +915,11 @@ def pick_slot(raw_msgs, mode, make_prompt):
     # engine's context (a token is at least one byte, so a shorter one fits anywhere) is counted, and only engines
     # that hold it (and 4,096 tokens of answer) are candidates
     need = len(encode_marked(pb)) if MIN_CTX < MAX_CTX and len(pb) + 4096 + 16 >= MIN_CTX else 0
-    pics = IMG_MARK.search(pb) is not None and any(en.split_cards for en in ENGINES) and any(not en.split_cards for en in ENGINES)
-    fits = lambda sl: (need + 4096 + 16 <= sl.engine.max_ctx or sl.engine.max_ctx == MAX_CTX) and not (pics and sl.engine.split_cards)
+    has_pic = IMG_MARK.search(pb) is not None
+    if has_pic and all(en.split_cards or en.tp2_cards for en in ENGINES):
+        raise jerr(web.HTTPBadRequest, "images are not supported on split or TP=2 engines")
+    pics = has_pic and any(en.split_cards or en.tp2_cards for en in ENGINES) and any(not en.split_cards and not en.tp2_cards for en in ENGINES)
+    fits = lambda sl: (need + 4096 + 16 <= sl.engine.max_ctx or sl.engine.max_ctx == MAX_CTX) and not (pics and (sl.engine.split_cards or sl.engine.tp2_cards))
     best = None
     for sl in SLOTS:
         ss = sl.session
@@ -1220,6 +1285,8 @@ def norm_messages(msgs):
             parts = []
             for b in c:
                 if isinstance(b, dict) and b.get("type") in ("image_url", "image", "input_image"):
+                    if all(en.split_cards or en.tp2_cards for en in ENGINES):
+                        raise jerr(web.HTTPBadRequest, "images are not supported on split or TP=2 engines")
                     if m.get("role") not in ("user", "tool"):
                         raise jerr(web.HTTPBadRequest, "pictures go in user or tool messages")
                     parts.append({"type": "image", "sha": load_picture(picture_bytes(b))})
@@ -1413,6 +1480,8 @@ async def completions(request: web.Request):
     if not isinstance(prompt, str) or not prompt:
         raise jerr(web.HTTPBadRequest, "prompt (text) required")
     max_new = int(body.get("max_tokens") or 256)
+    sampling = parse_sampling(body)
+    slot, _, _ = pick_slot(None, ("raw",), lambda m: prompt)
     text = StreamText()
     acc = []
     stream = bool(body.get("stream"))
@@ -1421,7 +1490,11 @@ async def completions(request: web.Request):
     resp = None
     if stream:
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-        await resp.prepare(request)
+        try:
+            await resp.prepare(request)
+        except BaseException:
+            slot.pending = max(0, slot.pending - 1)
+            raise
 
     async def on_event(kind, data):
         if kind != "T":
@@ -1434,8 +1507,7 @@ async def completions(request: web.Request):
         return False
 
     try:
-        slot, _, _ = pick_slot(None, ("raw",), lambda m: prompt)
-        reason, gen, tm = await run_request(request, slot, prompt.encode(), ("raw",), max_new, on_event, parse_sampling(body))
+        reason, gen, tm = await run_request(request, slot, prompt.encode(), ("raw",), max_new, on_event, sampling)
     except EngineError as e:
         if stream:
             await resp.write(sse({"error": {"message": str(e), "type": "server_error"}}))
@@ -1484,6 +1556,8 @@ async def _engine_save(slot, path):
 
 
 async def _save_held(slot, path, expect_ids=None):
+    if slot.engine.tp2_cards:
+        raise jerr(web.HTTPBadRequest, "saving prompt caches is not supported on TP=2 engines")
     async with slot.lock:
         sess = slot.session
         if slot.engine.state != "ready" or not sess.ids:
@@ -1524,6 +1598,8 @@ async def admin_prefill(request):
         body = await request.json()
     except Exception:
         raise jerr(web.HTTPBadRequest, "invalid JSON")
+    if all(en.tp2_cards for en in ENGINES):
+        raise jerr(web.HTTPBadRequest, "saving prompt caches is not supported on TP=2 engines")
     msgs = body.get("messages")
     if not isinstance(msgs, list) or not msgs:
         raise jerr(web.HTTPBadRequest, "messages required")
@@ -1534,6 +1610,9 @@ async def admin_prefill(request):
         slot, _, prompt = pick_slot(norm_messages(msgs), mode, lambda m: render_marked(m, effort, tools))
     except jinja2.exceptions.TemplateError as e:
         raise jerr(web.HTTPBadRequest, f"template: {e}")
+    if slot.engine.tp2_cards:
+        slot.pending = max(0, slot.pending - 1)
+        raise jerr(web.HTTPBadRequest, "saving prompt caches is not supported on TP=2 engines")
 
     async def on_event(kind, data):
         return False
@@ -1593,8 +1672,14 @@ async def index(request):
 async def on_startup(app):
     global TOK
     TOK = Tokenizer()
+    def _en_label(en):
+        if en.tp2_cards:
+            return f"{en.tp2_cards} (tp2)"
+        if en.split_cards:
+            return str(en.split_cards + [en.card])
+        return str(en.card)
     log(f"server up on {CFG.get('host', '0.0.0.0')}:{CFG.get('port', 8001)}, model {MODEL}, cards {[en.card for en in ENGINES]}, {ENGINES[0].seqs} conversation(s) per card, contexts "
-        f"{'; '.join(f'{en.split_cards + [en.card] if en.split_cards else en.card}: {en.tiers}' for en in ENGINES)}")
+        f"{'; '.join(f'{_en_label(en)}: {en.tiers}' for en in ENGINES)}")
     if CFG.get("load_at_start", True):
         async def first():  # one engine at a time (host memory and disk reads at load)
             for en in ENGINES:

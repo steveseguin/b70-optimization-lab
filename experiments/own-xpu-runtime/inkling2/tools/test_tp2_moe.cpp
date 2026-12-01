@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -467,12 +468,724 @@ static void test_negative_plans() {
     { auto x = cs; x.moe_sum_cap = std::numeric_limits<size_t>::max(); must_throw_msg([&] { (void)tp2m::ConvTailPlan::make(x); }, "span overflow", "reject SIZE_MAX"); }
 }
 
+static void test_route_filter_exactness() {
+    Rng rng(0x4601cafe0001ull);
+    const int NE = tp2m::NE_EXPERTS;
+    const int NU = tp2m::NU_SLOTS;
+    // Verbatim ops::moe_route_sg / moe_route_group incumbent reference (16 lanes x 8 experts/lane)
+    auto ref_route_sg = [&](const float *logits, const float *bias, int ntok, float wscale,
+                            std::vector<int32_t> &ids, std::vector<float> &wts) {
+        ids.assign(static_cast<size_t>(ntok * NU), 0);
+        wts.assign(static_cast<size_t>(ntok * NU), 0.0f);
+        for (int t = 0; t < ntok; ++t) {
+            std::array<std::array<float, 8>, 16> pr{}, sel{};
+            for (int lane = 0; lane < 16; ++lane) {
+                for (int u = 0; u < 8; ++u) {
+                    const int e = lane + 16 * u;
+                    const float lg = logits[static_cast<size_t>(t) * NE + e];
+                    pr[lane][u] = 1.0f / (1.0f + std::exp(-lg));
+                    sel[lane][u] = bias ? tp2m::add_f32(pr[lane][u], bias[e]) : pr[lane][u];
+                }
+            }
+            int pick[tp2m::NU_SLOTS]{};
+            for (int k = 0; k < NU; ++k) {
+                std::array<float, 16> lm{};
+                std::array<int, 16> le{};
+                for (int lane = 0; lane < 16; ++lane) {
+                    float v = sel[lane][0];
+                    int lu = 0;
+                    for (int u = 1; u < 8; ++u) {
+                        if (sel[lane][u] > v) { v = sel[lane][u]; lu = u; }
+                    }
+                    lm[lane] = v;
+                    le[lane] = lane + 16 * lu;
+                }
+                float m = -std::numeric_limits<float>::infinity();
+                bool has_v = false;
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (!std::isnan(lm[lane]) && (!has_v || lm[lane] > m)) { m = lm[lane]; has_v = true; }
+                }
+                int b = ink::ro::NONE;
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (lm[lane] == m && le[lane] < b) b = le[lane];
+                }
+                for (int lane = 0; lane < 16; ++lane)
+                    for (int u = 0; u < 8; ++u)
+                        if (lane + 16 * u == b) sel[lane][u] = -std::numeric_limits<float>::infinity();
+                pick[k] = b;
+            }
+            float w[tp2m::NU_SLOTS]{};
+            for (int k = 0; k < NU; ++k) {
+                const int b = pick[k], bu = b / 16, bl = b % 16;
+                float pv = pr[bl][0];
+                for (int u = 1; u < 8; ++u) if (u == bu) pv = pr[bl][u];
+                w[k] = pv;
+            }
+            const float sum = ink::ro::wsum(w);
+            for (int k = 0; k < NU; ++k) {
+                ids[static_cast<size_t>(t * NU + k)] = pick[k];
+                wts[static_cast<size_t>(t * NU + k)] = ink::ro::wnorm(w[k], sum, wscale);
+            }
+        }
+    };
+
+    for (int ntok = 1; ntok <= tp2m::M_MAX; ++ntok) {
+        for (int use_bias = 0; use_bias <= 1; ++use_bias) {
+            for (int edge = 0; edge < 4; ++edge) {
+                const int K = ntok * NU;
+                std::vector<float> logits(static_cast<size_t>(ntok * NE));
+                std::vector<float> bias(NE);
+                for (int e = 0; e < NE; ++e) bias[e] = rng.uniform(-0.25f, 0.25f);
+                for (int t = 0; t < ntok; ++t) {
+                    for (int e = 0; e < NE; ++e) {
+                        if (edge == 0) logits[static_cast<size_t>(t) * NE + e] = rng.uniform(-4.0f, 4.0f);
+                        else if (edge == 1) logits[static_cast<size_t>(t) * NE + e] = (e < 64) ? 5.0f : -5.0f; // all card 0 + ties
+                        else if (edge == 2) logits[static_cast<size_t>(t) * NE + e] = (e >= 64) ? 5.0f : -5.0f; // all card 1 + ties
+                        else {
+                            // Adversarial ties, +/-0, +/-Inf, partial NaN
+                            if (e == 3 || e == 67) logits[static_cast<size_t>(t) * NE + e] = std::numeric_limits<float>::quiet_NaN();
+                            else if (e == 10 || e == 74) logits[static_cast<size_t>(t) * NE + e] = std::numeric_limits<float>::infinity();
+                            else if (e == 20) logits[static_cast<size_t>(t) * NE + e] = -0.0f;
+                            else if (e == 21) logits[static_cast<size_t>(t) * NE + e] = +0.0f;
+                            else logits[static_cast<size_t>(t) * NE + e] = rng.uniform(-2.0f, 2.0f);
+                        }
+                    }
+                }
+                const float wscale = 2.5f;
+                const float *bp = use_bias ? bias.data() : nullptr;
+
+                std::vector<int32_t> ref_ids;
+                std::vector<float> ref_wts;
+                ref_route_sg(logits.data(), bp, ntok, wscale, ref_ids, ref_wts);
+
+                for (int rank = 0; rank < 2; ++rank) {
+                    const int e_lo = rank ? 64 : 0;
+                    const int e_hi = rank ? 128 : 64;
+                    for (int local_idx = 0; local_idx <= 1; ++local_idx) {
+                        const int e_base = local_idx ? e_lo : 0;
+
+                        std::vector<int32_t> ids(K), ntiles(1), tile_exp(K), tile_s0(K), tile_n(K), slots(K), sloc(K);
+                        std::vector<float> wts(K);
+                        tp2m::RouteFilterSpec rfs{};
+                        rfs.logits = logits.data(); rfs.logits_cap = logits.size();
+                        rfs.bias = bp; rfs.bias_cap = bp ? bias.size() : 0;
+                        rfs.wscale = wscale;
+                        rfs.ids = ids.data(); rfs.ids_cap = ids.size();
+                        rfs.wts = wts.data(); rfs.wts_cap = wts.size();
+                        rfs.ntiles = ntiles.data(); rfs.ntiles_cap = 1;
+                        rfs.tile_exp = tile_exp.data(); rfs.tile_exp_cap = tile_exp.size();
+                        rfs.tile_s0 = tile_s0.data(); rfs.tile_s0_cap = tile_s0.size();
+                        rfs.tile_n = tile_n.data(); rfs.tile_n_cap = tile_n.size();
+                        rfs.slots = slots.data(); rfs.slots_cap = slots.size();
+                        rfs.sloc = sloc.data(); rfs.sloc_cap = sloc.size();
+                        rfs.ntok = ntok; rfs.e_lo = e_lo; rfs.e_hi = e_hi; rfs.e_base = e_base;
+                        const auto rfp = tp2m::RouteFilterPlan::make(rfs);
+                        tp2m::eval_route_filter_host(rfp);
+
+                        // Reference filter on naive_route IDs
+                        std::vector<int32_t> f_nt(1), f_te(K), f_ts0(K), f_tn(K), f_sl(K), f_sloc(K);
+                        tp2m::FilterSpec fs{};
+                        fs.ids = ref_ids.data(); fs.ids_cap = ref_ids.size();
+                        fs.ntiles = f_nt.data(); fs.ntiles_cap = 1;
+                        fs.tile_exp = f_te.data(); fs.tile_exp_cap = f_te.size();
+                        fs.tile_s0 = f_ts0.data(); fs.tile_s0_cap = f_ts0.size();
+                        fs.tile_n = f_tn.data(); fs.tile_n_cap = f_tn.size();
+                        fs.slots = f_sl.data(); fs.slots_cap = f_sl.size();
+                        fs.sloc = f_sloc.data(); fs.sloc_cap = f_sloc.size();
+                        fs.ntok = ntok; fs.e_lo = e_lo; fs.e_hi = e_hi;
+                        tp2m::eval_filter_host(tp2m::FilterPlan::make(fs));
+
+                        bool ok = (ids == ref_ids) && (ntiles[0] == f_nt[0]) && (sloc == f_sloc);
+                        for (int i = 0; i < K && ok; ++i) {
+                            ok = (std::bit_cast<uint32_t>(wts[i]) == std::bit_cast<uint32_t>(ref_wts[i]));
+                            mix_u64(std::bit_cast<uint32_t>(wts[i]));
+                            ++g_words;
+                        }
+                        for (int tl = 0; tl < ntiles[0] && ok; ++tl) {
+                            ok = (tile_exp[tl] == f_te[tl] - e_base) &&
+                                 (tile_s0[tl] == f_ts0[tl]) && (tile_n[tl] == f_tn[tl]);
+                            for (int r = 0; r < tile_n[tl] && ok; ++r)
+                                ok = (slots[tile_s0[tl] + r] == f_sl[f_ts0[tl] + r]);
+                        }
+                        check(ok, "TP2RouteFilterK 0-ULP bit-exact vs naive_route + TP2FilterGroupK");
+                    }
+                }
+            }
+        }
+    }
+
+    // Mutation trap MUT=4 (leaks expert e_hi = 64 into rank 0)
+    {
+        const int ntok = 2, K = ntok * NU;
+        std::vector<float> logits(ntok * NE, -10.0f);
+        for (int t = 0; t < ntok; ++t)
+            for (int k = 0; k < NU; ++k) logits[t * NE + 64 + k] = 10.0f - 0.1f * k;
+        std::vector<int32_t> ids(K), ntiles(1), te(K), ts0(K), tn(K), sl(K), sloc(K);
+        std::vector<float> wts(K);
+        tp2m::RouteFilterSpec rfs{};
+        rfs.logits = logits.data(); rfs.logits_cap = logits.size(); rfs.wscale = 1.0f;
+        rfs.ids = ids.data(); rfs.ids_cap = K; rfs.wts = wts.data(); rfs.wts_cap = K;
+        rfs.ntiles = ntiles.data(); rfs.ntiles_cap = 1;
+        rfs.tile_exp = te.data(); rfs.tile_exp_cap = K;
+        rfs.tile_s0 = ts0.data(); rfs.tile_s0_cap = K;
+        rfs.tile_n = tn.data(); rfs.tile_n_cap = K;
+        rfs.slots = sl.data(); rfs.slots_cap = K;
+        rfs.sloc = sloc.data(); rfs.sloc_cap = K;
+        rfs.ntok = ntok; rfs.e_lo = 0; rfs.e_hi = 64; rfs.e_base = 0;
+        const auto p = tp2m::RouteFilterPlan::make(rfs);
+        tp2m::eval_route_filter_host<0>(p);
+        check(ntiles[0] == 0, "RouteFilter empty partition has ntiles==0");
+        tp2m::eval_route_filter_host<4>(p);
+        check(ntiles[0] > 0, "RouteFilter MUT=4 trap leaks boundary expert e_hi");
+    }
+
+    // Blocker #1 regression: finite logits + all-(-Inf) bias causes repeated picks of expert 0 (cnt=8 at ntok=1, cnt=24 at ntok=3).
+    // Verify tile_n <= (ntok==1 ? 1 : 8), sloc local row < tile_n, and exact combine output (flat for ntok=1, seg for ntok=3).
+    for (int ntok : {1, 3}) {
+        const int K = ntok * NU;
+        const int max_h = (ntok == 1) ? 1 : tp2m::M_MAX;
+        const int E = 32;
+        std::vector<float> logits(static_cast<size_t>(ntok * NE));
+        for (int i = 0; i < ntok * NE; ++i) logits[i] = rng.uniform(-2.0f, 2.0f);
+        std::vector<float> neg_inf_bias(NE, -std::numeric_limits<float>::infinity());
+        std::vector<int32_t> ids(K), ntiles(1), te(K), ts0(K), tn(K), sl(K), sloc(K);
+        std::vector<float> wts(K);
+        tp2m::RouteFilterSpec rfs{};
+        rfs.logits = logits.data(); rfs.logits_cap = logits.size();
+        rfs.bias = neg_inf_bias.data(); rfs.bias_cap = neg_inf_bias.size();
+        rfs.wscale = 1.75f;
+        rfs.ids = ids.data(); rfs.ids_cap = K;
+        rfs.wts = wts.data(); rfs.wts_cap = K;
+        rfs.ntiles = ntiles.data(); rfs.ntiles_cap = 1;
+        rfs.tile_exp = te.data(); rfs.tile_exp_cap = K;
+        rfs.tile_s0 = ts0.data(); rfs.tile_s0_cap = K;
+        rfs.tile_n = tn.data(); rfs.tile_n_cap = K;
+        rfs.slots = sl.data(); rfs.slots_cap = K;
+        rfs.sloc = sloc.data(); rfs.sloc_cap = K;
+        rfs.ntok = ntok; rfs.e_lo = 0; rfs.e_hi = 64; rfs.e_base = 0;
+        tp2m::eval_route_filter_host(tp2m::RouteFilterPlan::make(rfs));
+
+        const int exp_nt = (K + max_h - 1) / max_h; // all K slots pick expert 0
+        bool ok = (ntiles[0] == exp_nt);
+        for (int t = 0; t < ntiles[0] && ok; ++t) {
+            ok = (te[t] == 0 && tn[t] >= 1 && tn[t] <= max_h);
+        }
+        for (int s = 0; s < K && ok; ++s) {
+            const int loc = sloc[s];
+            const int tl = loc >> 4, row = loc & 15;
+            ok = (ids[s] == 0 && loc >= 0 && tl >= 0 && tl < ntiles[0] && row >= 0 && row < tn[tl] && row < max_h);
+        }
+        check(ok, "RouteFilter all-(-Inf) bias caps tile_n <= max_h and keeps sloc row in-bounds");
+
+        // Verify combine output matches direct weighted sum across all repeated picks
+        std::vector<float> esc(NE, 1.25f);
+        std::vector<float> y_out(static_cast<size_t>(ntok) * E, 0.0f);
+        std::vector<float> ref_out(static_cast<size_t>(ntok) * E, 0.0f);
+        if (ntok == 1) {
+            std::vector<float> y_flat(static_cast<size_t>(K) * E);
+            for (auto &x : y_flat) x = rng.uniform(-1.5f, 1.5f);
+            tp2m::CombineSpec cs{};
+            cs.y_src = y_flat.data(); cs.y_src_cap = y_flat.size();
+            cs.sloc = sloc.data(); cs.sloc_cap = K;
+            cs.ids = ids.data(); cs.ids_cap = K;
+            cs.wts = wts.data(); cs.wts_cap = K;
+            cs.escale = esc.data(); cs.escale_cap = NE;
+            cs.y_out = y_out.data(); cs.y_out_cap = y_out.size();
+            cs.ntok = ntok; cs.E = E; cs.segmented = false;
+            tp2m::eval_combine_host(tp2m::CombinePlan::make(cs));
+            for (int c = 0; c < E; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < NU; ++k) {
+                    const float v = tp2m::mul_f32(tp2m::mul_f32(y_flat[static_cast<size_t>(k) * E + c], esc[0]), wts[k]);
+                    acc = (k == 0) ? v : tp2m::add_f32(acc, v);
+                }
+                ref_out[c] = acc;
+            }
+            check(std::memcmp(y_out.data(), ref_out.data(), y_out.size() * sizeof(float)) == 0,
+                  "RouteFilter all-(-Inf) bias ntok=1 flat combine 0-ULP exact");
+        } else {
+            const int nseg = 5, mmax = tp2m::M_MAX;
+            std::vector<float> y_seg(static_cast<size_t>(K) * nseg * mmax * E);
+            for (auto &x : y_seg) x = rng.uniform(-1.0f, 1.0f);
+            tp2m::CombineSpec cs{};
+            cs.y_src = y_seg.data(); cs.y_src_cap = y_seg.size();
+            cs.sloc = sloc.data(); cs.sloc_cap = K;
+            cs.ids = ids.data(); cs.ids_cap = K;
+            cs.wts = wts.data(); cs.wts_cap = K;
+            cs.escale = esc.data(); cs.escale_cap = NE;
+            cs.y_out = y_out.data(); cs.y_out_cap = y_out.size();
+            cs.ntok = ntok; cs.E = E; cs.segmented = true;
+            cs.tiles = K; cs.nseg = nseg; cs.mmax = mmax;
+            tp2m::eval_combine_host(tp2m::CombinePlan::make(cs));
+            // Independent oracle: all 24 slots pick expert 0 in slot order 0..23 -> tile = s / 8, row = s % 8
+            for (int t = 0; t < ntok; ++t) {
+                for (int c = 0; c < E; ++c) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < NU; ++k) {
+                        const int s = t * NU + k;
+                        const int tl = s / tp2m::M_MAX, r = s % tp2m::M_MAX;
+                        float v = 0.0f;
+                        for (int g = 0; g < nseg; ++g)
+                            v = tp2m::add_f32(v, y_seg[(static_cast<size_t>(tl * nseg + g) * mmax + r) * E + c]);
+                        v = tp2m::mul_f32(tp2m::mul_f32(v, esc[0]), wts[s]);
+                        acc = (k == 0) ? v : tp2m::add_f32(acc, v);
+                    }
+                    ref_out[static_cast<size_t>(t) * E + c] = acc;
+                }
+            }
+            check(std::memcmp(y_out.data(), ref_out.data(), y_out.size() * sizeof(float)) == 0,
+                  "RouteFilter all-(-Inf) bias ntok=3 segmented combine 0-ULP exact");
+        }
+    }
+}
+
+static void test_add_conv_tail_exactness() {
+    Rng rng(0x4602beef0002ull);
+    const int E = 128;
+    const int off = 32;
+    const size_t st_need = static_cast<size_t>(off + E) * 3u;
+    const size_t sst = st_need + 16u;
+    const float scale = 0.70710678f;
+
+    for (int ntok = 1; ntok <= tp2m::M_MAX; ++ntok) {
+        for (int with_st_tok = 0; with_st_tok <= 1; ++with_st_tok) {
+            if (with_st_tok && ntok == 1) continue;
+            const size_t n = static_cast<size_t>(ntok) * E;
+            std::vector<float> ya(n), yb(n), st_in(st_need), cw(E * 4), fi(n);
+            for (auto &x : ya) x = rng.uniform(-2.0f, 2.0f);
+            for (auto &x : yb) x = rng.uniform(-2.0f, 2.0f);
+            for (auto &x : st_in) x = rng.uniform(-1.5f, 1.5f);
+            for (auto &x : cw) x = rng.uniform(-0.5f, 0.5f);
+            for (auto &x : fi) x = rng.uniform(-3.0f, 3.0f);
+
+            // Reference: AddPlan + ConvTailPlan + verbatim fz::ffn_tail
+            std::vector<float> msum(n), ref_fo(n), ref_o(n), ref_so(st_need, 0.0f);
+            std::vector<float> ref_stk(with_st_tok ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+            tp2m::AddSpec as{ya.data(), n, yb.data(), n, msum.data(), n, n};
+            tp2m::eval_add_host(tp2m::AddPlan::make(as));
+            ref_ffn_tail_from_comb(msum.data(), st_in.data(), ref_so.data(), off, cw.data(), scale,
+                                   ref_fo.data(), fi.data(), ref_o.data(), E, ntok,
+                                   with_st_tok ? ref_stk.data() : nullptr, with_st_tok ? sst : 0u);
+
+            std::vector<float> got_fo(n), got_o(n), got_so(st_need, 0.0f);
+            std::vector<float> got_stk(with_st_tok ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+            tp2m::AddConvTailSpec ats{};
+            ats.y_a = ya.data(); ats.y_a_cap = n;
+            ats.y_b = yb.data(); ats.y_b_cap = n;
+            ats.st_in = st_in.data(); ats.st_in_cap = st_need;
+            ats.st_out = got_so.data(); ats.st_out_cap = st_need;
+            ats.cw = cw.data(); ats.cw_cap = cw.size();
+            ats.fi = fi.data(); ats.fi_cap = n;
+            ats.ffn_out = got_fo.data(); ats.ffn_out_cap = n;
+            ats.out = got_o.data(); ats.out_cap = n;
+            ats.st_tok = with_st_tok ? got_stk.data() : nullptr;
+            ats.st_tok_cap = got_stk.size();
+            ats.sst = with_st_tok ? sst : 0u;
+            ats.off = off; ats.E = E; ats.ntok = ntok; ats.scale = scale;
+            const auto plan = tp2m::AddConvTailPlan::make(ats);
+            tp2m::eval_add_conv_tail_host<0>(plan);
+
+            bool ok = (std::memcmp(got_fo.data(), ref_fo.data(), n * sizeof(float)) == 0) &&
+                      (std::memcmp(got_o.data(), ref_o.data(), n * sizeof(float)) == 0) &&
+                      (std::memcmp(got_so.data(), ref_so.data(), st_need * sizeof(float)) == 0) &&
+                      (!with_st_tok || std::memcmp(got_stk.data(), ref_stk.data(), ref_stk.size() * sizeof(float)) == 0);
+            for (size_t i = 0; i < n; ++i) {
+                mix_u64(std::bit_cast<uint32_t>(got_o[i]));
+                ++g_words;
+            }
+            check(ok, "TP2AddConvTailK 0-ULP bit-identical to TP2AddReduceK + fz::ffn_tail");
+
+            if (ntok == 4 && !with_st_tok) {
+                std::vector<float> mut_o(n);
+                ats.out = mut_o.data();
+                const auto mp = tp2m::AddConvTailPlan::make(ats);
+                tp2m::eval_add_conv_tail_host<3>(mp);
+                check(std::memcmp(mut_o.data(), ref_o.data(), n * sizeof(float)) != 0, "AddConvTail MUT=3 trap fires");
+                tp2m::eval_add_conv_tail_host<5>(mp);
+                check(std::memcmp(mut_o.data(), ref_o.data(), n * sizeof(float)) != 0, "AddConvTail MUT=5 trap fires");
+            }
+        }
+    }
+}
+
+static void test_prefill_pipeline_and_decode_parity() {
+    Rng rng(0x4603f00d0003ull);
+    const int E = 64;
+    const int off = 16;
+    const int NU = tp2m::NU_SLOTS;
+    const size_t st_need = static_cast<size_t>(off + E) * 3u;
+    const float scale = 0.70710678f;
+
+    // 1. Exact 0-ULP prefill == decode parity for ALL M = 1..8 (including empty-partition cases)
+    for (int ntok = 1; ntok <= tp2m::M_MAX; ++ntok) {
+        for (int pat = 0; pat < 3; ++pat) {
+            const int K = ntok * NU;
+            const size_t n = static_cast<size_t>(ntok) * E;
+            std::vector<int32_t> ids(K);
+            std::vector<float> wts(K), esc(tp2m::NE_EXPERTS), yk(static_cast<size_t>(K) * E);
+            std::vector<float> st_in(st_need), cw(E * 4), fi(n);
+            for (auto &x : esc) x = rng.uniform(0.5f, 1.5f);
+            for (auto &x : wts) x = rng.uniform(0.05f, 0.3f);
+            for (auto &x : yk) x = rng.uniform(-2.0f, 2.0f);
+            for (auto &x : st_in) x = rng.uniform(-1.0f, 1.0f);
+            for (auto &x : cw) x = rng.uniform(-0.5f, 0.5f);
+            for (auto &x : fi) x = rng.uniform(-2.0f, 2.0f);
+            for (int t = 0; t < ntok; ++t) {
+                for (int k = 0; k < NU; ++k) {
+                    if (pat == 0) ids[t * NU + k] = static_cast<int32_t>(rng.next() % tp2m::NE_EXPERTS);
+                    else if (pat == 1) ids[t * NU + k] = static_cast<int32_t>(rng.next() % 64); // all card 0
+                    else ids[t * NU + k] = static_cast<int32_t>(64 + (rng.next() % 64));       // all card 1
+                }
+            }
+
+            // Decode path on Card 0 + Card 1
+            std::vector<float> dec_yl[2] = {std::vector<float>(n), std::vector<float>(n)};
+            for (int r = 0; r < 2; ++r) {
+                std::vector<int32_t> nt(1), te(K), ts0(K), tn(K), sl(K), sloc(K);
+                tp2m::FilterSpec fs{ids.data(), (size_t)K, nt.data(), 1, te.data(), (size_t)K, ts0.data(), (size_t)K,
+                                    tn.data(), (size_t)K, sl.data(), (size_t)K, sloc.data(), (size_t)K,
+                                    ntok, r ? 64 : 0, r ? 128 : 64};
+                tp2m::eval_filter_host(tp2m::FilterPlan::make(fs));
+                tp2m::CombineSpec cs{};
+                cs.y_src = yk.data(); cs.y_src_cap = yk.size();
+                cs.sloc = sloc.data(); cs.sloc_cap = K;
+                cs.ids = ids.data(); cs.ids_cap = K;
+                cs.wts = wts.data(); cs.wts_cap = K;
+                cs.escale = esc.data(); cs.escale_cap = esc.size();
+                cs.y_out = dec_yl[r].data(); cs.y_out_cap = n;
+                cs.ntok = ntok; cs.E = E; cs.segmented = false;
+                tp2m::eval_combine_host(tp2m::CombinePlan::make(cs));
+            }
+            std::vector<float> dec_fo(n), dec_o(n), dec_so(st_need);
+            tp2m::AddConvTailSpec ats{};
+            ats.y_a = dec_yl[0].data(); ats.y_a_cap = n;
+            ats.y_b = dec_yl[1].data(); ats.y_b_cap = n;
+            ats.st_in = st_in.data(); ats.st_in_cap = st_need;
+            ats.st_out = dec_so.data(); ats.st_out_cap = st_need;
+            ats.cw = cw.data(); ats.cw_cap = cw.size();
+            ats.fi = fi.data(); ats.fi_cap = n;
+            ats.ffn_out = dec_fo.data(); ats.ffn_out_cap = n;
+            ats.out = dec_o.data(); ats.out_cap = n;
+            ats.off = off; ats.E = E; ats.ntok = ntok; ats.scale = scale;
+            tp2m::eval_add_conv_tail_host(tp2m::AddConvTailPlan::make(ats));
+
+            // Prefill path on Card 0 and Card 1
+            std::vector<float> pf_yl[2] = {std::vector<float>(n), std::vector<float>(n)};
+            for (int r = 0; r < 2; ++r) {
+                tp2m::PrefillCombineSpec pcs{};
+                pcs.y_src = yk.data(); pcs.y_src_cap = yk.size();
+                pcs.ids = ids.data(); pcs.ids_cap = K;
+                pcs.wts = wts.data(); pcs.wts_cap = K;
+                pcs.escale = esc.data(); pcs.escale_cap = esc.size();
+                pcs.y_out = pf_yl[r].data(); pcs.y_out_cap = n;
+                pcs.ntok = ntok; pcs.E = E; pcs.e_lo = r ? 64 : 0; pcs.e_hi = r ? 128 : 64;
+                tp2m::eval_prefill_combine_host(tp2m::PrefillCombinePlan::make(pcs));
+            }
+            for (int r = 0; r < 2; ++r) {
+                std::vector<float> dst = pf_yl[r];
+                const std::vector<float> &peer = pf_yl[r ^ 1];
+                tp2m::AddInPlaceSpec ais{dst.data(), n, peer.data(), n, n, r == 1};
+                tp2m::eval_add_inplace_host(tp2m::AddInPlacePlan::make(ais));
+
+                std::vector<float> pf_fo(n), pf_o(n), pf_so(st_need);
+                tp2m::ConvTailLargeSpec cts{};
+                cts.moe_sum = dst.data(); cts.moe_sum_cap = n;
+                cts.st_in = st_in.data(); cts.st_in_cap = st_need;
+                cts.st_out = pf_so.data(); cts.st_out_cap = st_need;
+                cts.cw = cw.data(); cts.cw_cap = cw.size();
+                cts.fi = fi.data(); cts.fi_cap = n;
+                cts.ffn_out = pf_fo.data(); cts.ffn_out_cap = n;
+                cts.out = pf_o.data(); cts.out_cap = n;
+                cts.off = off; cts.E = E; cts.ntok = ntok; cts.scale = scale;
+                tp2m::eval_conv_tail_large_host(tp2m::ConvTailLargePlan::make(cts));
+
+                bool ok = (std::memcmp(pf_fo.data(), dec_fo.data(), n * sizeof(float)) == 0) &&
+                          (std::memcmp(pf_o.data(), dec_o.data(), n * sizeof(float)) == 0) &&
+                          (std::memcmp(pf_so.data(), dec_so.data(), st_need * sizeof(float)) == 0);
+                check(ok, "Prefill pipeline 0-ULP bit-identical to Decode pipeline on both ranks");
+            }
+        }
+    }
+
+    // 2. Multi-stripe prefill (ntok = 17, 64, 65, 131 across PF_TT=64 stripes) + multi-tile PrefillGroup (>16 slots/expert)
+    for (int ntok : {17, 64, 65, 131}) {
+        const int K = ntok * NU;
+        const size_t n = static_cast<size_t>(ntok) * E;
+        std::vector<int32_t> ids(K);
+        for (int i = 0; i < K; ++i) ids[i] = static_cast<int32_t>((i % 3 == 0) ? (rng.next() % 4) : (rng.next() % 128));
+        for (int r = 0; r < 2; ++r) {
+            const int e_lo = r ? 64 : 0, e_hi = r ? 128 : 64, ne_loc = e_hi - e_lo;
+            const size_t tmax = static_cast<size_t>(ne_loc) + static_cast<size_t>(K) / tp2m::PF_MOE_TS;
+            std::vector<int32_t> ec(ne_loc), nt(1), te(tmax), ts0(tmax), tn(tmax), sl(K);
+            tp2m::PrefillGroupSpec pgs{ids.data(), (size_t)K, ec.data(), (size_t)ne_loc, nt.data(), 1,
+                                       te.data(), tmax, ts0.data(), tmax, tn.data(), tmax, sl.data(), (size_t)K,
+                                       K, e_lo, e_hi};
+            tp2m::eval_prefill_group_host(tp2m::PrefillGroupPlan::make(pgs));
+            int total_slots = 0, seen_multi_tile = 0;
+            bool ok = (nt[0] >= 0 && static_cast<size_t>(nt[0]) <= tmax);
+            for (int el = 0; el < ne_loc && ok; ++el) {
+                total_slots += ec[el];
+                if (ec[el] > tp2m::PF_MOE_TS) ++seen_multi_tile;
+            }
+            int covered = 0;
+            for (int t = 0; t < nt[0] && ok; ++t) {
+                ok = (te[t] >= 0 && te[t] < ne_loc && tn[t] >= 1 && tn[t] <= tp2m::PF_MOE_TS);
+                for (int j = 0; j < tn[t] && ok; ++j) {
+                    const int s = sl[ts0[t] + j];
+                    ok = (s >= 0 && s < K && ids[s] == te[t] + e_lo);
+                    if (j > 0) ok = ok && (sl[ts0[t] + j] > sl[ts0[t] + j - 1]);
+                }
+                covered += tn[t];
+            }
+            check(ok && covered == total_slots, "PrefillGroup local tile_exp/slots exactness");
+            if (r == 0 && ntok == 131) check(seen_multi_tile > 0, "PrefillGroup exercised >16 slots multi-tile split");
+        }
+
+        // Verify ConvTailLargeK across PF_TT=64 stripe boundaries (both st_tok=nullptr and non-null st_tok across t0=64,128)
+        std::vector<float> msum(n), st_in(st_need), cw(E * 4), fi(n);
+        for (auto &x : msum) x = rng.uniform(-2.0f, 2.0f);
+        for (auto &x : st_in) x = rng.uniform(-1.0f, 1.0f);
+        for (auto &x : cw) x = rng.uniform(-0.5f, 0.5f);
+        for (auto &x : fi) x = rng.uniform(-2.0f, 2.0f);
+        const size_t sst = st_need + 16u;
+        for (int with_st_tok = 0; with_st_tok <= 1; ++with_st_tok) {
+            std::vector<float> ref_fo(n), ref_o(n), ref_so(st_need, 0.0f);
+            std::vector<float> ref_stk(with_st_tok ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+            ref_ffn_tail_from_comb(msum.data(), st_in.data(), ref_so.data(), off, cw.data(), scale,
+                                   ref_fo.data(), fi.data(), ref_o.data(), E, ntok,
+                                   with_st_tok ? ref_stk.data() : nullptr, with_st_tok ? sst : 0u);
+            std::vector<float> got_fo(n), got_o(n), got_so(st_need, 0.0f);
+            std::vector<float> got_stk(with_st_tok ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+            tp2m::ConvTailLargeSpec cts{msum.data(), n, st_in.data(), st_need, got_so.data(), st_need,
+                                        cw.data(), cw.size(), fi.data(), n, got_fo.data(), n, got_o.data(), n,
+                                        with_st_tok ? got_stk.data() : nullptr, got_stk.size(),
+                                        with_st_tok ? sst : 0u, off, E, ntok, scale};
+            tp2m::eval_conv_tail_large_host(tp2m::ConvTailLargePlan::make(cts));
+            bool ok = (std::memcmp(got_fo.data(), ref_fo.data(), n * sizeof(float)) == 0) &&
+                      (std::memcmp(got_o.data(), ref_o.data(), n * sizeof(float)) == 0) &&
+                      (std::memcmp(got_so.data(), ref_so.data(), st_need * sizeof(float)) == 0) &&
+                      (!with_st_tok || std::memcmp(got_stk.data(), ref_stk.data(), ref_stk.size() * sizeof(float)) == 0);
+            check(ok, "TP2ConvTailLargeK multi-stripe 0-ULP bit-identical to fz::ffn_tail");
+        }
+    }
+}
+
+static void test_slice_tensor_bounds() {
+    uint64_t off = 0, len = 0;
+    int64_t ne1 = 0, ne2 = 0;
+
+    // 3D NVFP4 gate_up [2304, 1536, 128], row_bytes = 2304/16 * 9 = 1296
+    const uint64_t rb_gu = 1296u, rows_gu = 1536u;
+    const uint64_t tot_gu = rb_gu * rows_gu * 128u;
+    check(tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 128, 1, rb_gu, tot_gu,
+                                    0, 64, 201024, off, len, ne1, ne2) &&
+          off == 0 && len == rb_gu * rows_gu * 64u && ne1 == (int64_t)rows_gu && ne2 == 64,
+          "slice_tensor_bounds rank 0 gate_up [0,64)");
+    check(tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 128, 1, rb_gu, tot_gu,
+                                    1, 64, 201024, off, len, ne1, ne2) &&
+          off == rb_gu * rows_gu * 64u && len == rb_gu * rows_gu * 64u && ne1 == (int64_t)rows_gu && ne2 == 64,
+          "slice_tensor_bounds rank 1 gate_up [64,128)");
+    // Asymmetric cut = 48
+    check(tp2m::slice_tensor_bounds("blk.20.ffn_down_exps.weight", 3, 768, 2304, 128, 1, 528u, 528ull * 2304u * 128u,
+                                    1, 48, 201024, off, len, ne1, ne2) &&
+          off == 528ull * 2304u * 48u && len == 528ull * 2304u * 80u && ne2 == 80,
+          "slice_tensor_bounds asymmetric cut=48 rank 1 down");
+
+    // output.weight: rank 0 stays unsliced (false), rank 1 takes upper half [100512, 201024)
+    const uint64_t rb_out = 1890u, vpad = 201024u;
+    const uint64_t tot_out = rb_out * vpad;
+    check(!tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                     0, 64, (int)vpad, off, len, ne1, ne2) &&
+          off == 0 && len == tot_out && ne1 == (int64_t)vpad,
+          "slice_tensor_bounds rank 0 keeps full output.weight");
+    check(tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                    1, 64, (int)vpad, off, len, ne1, ne2) &&
+          off == rb_out * (vpad / 2u) && len == rb_out * (vpad / 2u) && ne1 == (int64_t)(vpad / 2u),
+          "slice_tensor_bounds rank 1 slices upper half output.weight");
+
+    // Non-expert tensors & expert scales stay unsliced
+    check(!tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.scale", 1, 128, 1, 1, 1, 512u, 512u,
+                                     1, 64, 201024, off, len, ne1, ne2),
+          "slice_tensor_bounds keeps gate_up_exps.scale unsliced");
+    check(!tp2m::slice_tensor_bounds("blk.0.attn_q.weight", 2, 2304, 3072, 1, 1, 2448u, 2448ull * 3072u,
+                                     0, 64, 201024, off, len, ne1, ne2),
+          "slice_tensor_bounds keeps attn_q.weight unsliced");
+
+    // Adversarial corrupted shapes / overflow
+    must_throw_msg([&]() {
+        tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 64, 1, rb_gu, tot_gu / 2u,
+                                  0, 64, 201024, off, len, ne1, ne2);
+    }, "unexpected expert", "slice_tensor_bounds rejects ne2 != 128");
+    must_throw_msg([&]() {
+        tp2m::slice_tensor_bounds("blk.0.ffn_gate_up_exps.weight", 3, 2304, rows_gu, 128, 1, rb_gu, tot_gu - 1u,
+                                  0, 64, 201024, off, len, ne1, ne2);
+    }, "mismatch/overflow", "slice_tensor_bounds rejects total_bytes mismatch");
+    must_throw_msg([&]() {
+        tp2m::slice_tensor_bounds("output.weight", 2, 2304, 201023, 1, 1, rb_out, rb_out * 201023u,
+                                  1, 64, 201023, off, len, ne1, ne2);
+    }, "unexpected output", "slice_tensor_bounds rejects odd vocab_padded");
+    must_throw_msg([&]() {
+        tp2m::slice_tensor_bounds("output.weight", 2, 2304, vpad, 1, 1, rb_out, tot_out,
+                                  2, 64, (int)vpad, off, len, ne1, ne2);
+    }, "invalid rank", "slice_tensor_bounds rejects invalid rank");
+}
+
+static void test_win46_negative_plans_and_prefill_bridge() {
+    // 1. Negative plan tests for all 6 new Win #46 Plans
+    std::vector<float> fbuf(256 * 128, 0.0f);
+    std::vector<int32_t> ibuf(2048, 0);
+
+    // RouteFilterPlan negative checks
+    {
+        tp2m::RouteFilterSpec base{};
+        base.logits = fbuf.data(); base.logits_cap = 128 * 8;
+        base.wscale = 1.0f;
+        base.ids = ibuf.data(); base.ids_cap = 64;
+        base.wts = fbuf.data() + 1024; base.wts_cap = 64;
+        base.ntiles = ibuf.data() + 64; base.ntiles_cap = 1;
+        base.tile_exp = ibuf.data() + 128; base.tile_exp_cap = 64;
+        base.tile_s0 = ibuf.data() + 192; base.tile_s0_cap = 64;
+        base.tile_n = ibuf.data() + 256; base.tile_n_cap = 64;
+        base.slots = ibuf.data() + 320; base.slots_cap = 64;
+        base.sloc = ibuf.data() + 384; base.sloc_cap = 64;
+        base.ntok = 4; base.e_lo = 64; base.e_hi = 128; base.e_base = 64;
+        check(tp2m::RouteFilterPlan::make(base).valid(), "RouteFilterPlan valid baseline");
+
+        auto bad = base; bad.e_base = 32;
+        must_throw_msg([&]() { (void)tp2m::RouteFilterPlan::make(bad); }, "e_base", "RouteFilter rejects bad e_base");
+        bad = base; bad.wscale = std::numeric_limits<float>::quiet_NaN();
+        must_throw_msg([&]() { (void)tp2m::RouteFilterPlan::make(bad); }, "wscale", "RouteFilter rejects NaN wscale");
+        bad = base; bad.ntok = 9;
+        must_throw_msg([&]() { (void)tp2m::RouteFilterPlan::make(bad); }, "ntok", "RouteFilter rejects ntok=9");
+        bad = base; bad.tile_exp = base.tile_s0;
+        must_throw_msg([&]() { (void)tp2m::RouteFilterPlan::make(bad); }, "overlap", "RouteFilter rejects overlap");
+    }
+
+    // AddConvTailPlan negative checks
+    {
+        const int E = 32, off = 0, ntok = 2;
+        const size_t n = ntok * E, stn = E * 3;
+        tp2m::AddConvTailSpec base{};
+        base.y_a = fbuf.data(); base.y_a_cap = n;
+        base.y_b = fbuf.data() + 128; base.y_b_cap = n;
+        base.st_in = fbuf.data() + 256; base.st_in_cap = stn;
+        base.st_out = fbuf.data() + 512; base.st_out_cap = stn;
+        base.cw = fbuf.data() + 768; base.cw_cap = E * 4;
+        base.fi = fbuf.data() + 1024; base.fi_cap = n;
+        base.ffn_out = fbuf.data() + 1280; base.ffn_out_cap = n;
+        base.out = fbuf.data() + 1536; base.out_cap = n;
+        base.off = off; base.E = E; base.ntok = ntok; base.scale = 1.0f;
+        check(tp2m::AddConvTailPlan::make(base).valid(), "AddConvTailPlan valid baseline");
+
+        auto bad = base; bad.y_a = base.ffn_out;
+        must_throw_msg([&]() { (void)tp2m::AddConvTailPlan::make(bad); }, "overlaps", "AddConvTail rejects y_a==ffn_out");
+        bad = base; bad.y_b_cap = n - 1;
+        must_throw_msg([&]() { (void)tp2m::AddConvTailPlan::make(bad); }, "AddConvTail capacity", "AddConvTail rejects short y_b");
+    }
+
+    // PrefillGroupPlan, PrefillCombinePlan, AddInPlacePlan, ConvTailLargePlan negative checks
+    {
+        tp2m::PrefillGroupSpec pg{ibuf.data(), 64, ibuf.data() + 64, 64, ibuf.data() + 128, 1,
+                                  ibuf.data() + 140, 68, ibuf.data() + 220, 68, ibuf.data() + 300, 68,
+                                  ibuf.data() + 380, 64, 64, 0, 64};
+        check(tp2m::PrefillGroupPlan::make(pg).valid(), "PrefillGroupPlan valid baseline");
+        auto pgb = pg; pgb.K = 7;
+        must_throw_msg([&]() { (void)tp2m::PrefillGroupPlan::make(pgb); }, "K out of range", "PrefillGroup rejects K%8!=0");
+        pgb = pg; pgb.tile_exp_cap = 67;
+        must_throw_msg([&]() { (void)tp2m::PrefillGroupPlan::make(pgb); }, "capacity", "PrefillGroup rejects short tile_exp");
+
+        tp2m::PrefillCombineSpec pc{fbuf.data(), 8 * 32, ibuf.data(), 8, fbuf.data() + 512, 8, nullptr, 0,
+                                    fbuf.data() + 640, 32, 1, 32, 0, 64};
+        check(tp2m::PrefillCombinePlan::make(pc).valid(), "PrefillCombinePlan valid baseline");
+        auto pcb = pc; pcb.y_out = const_cast<float *>(pc.y_src);
+        must_throw_msg([&]() { (void)tp2m::PrefillCombinePlan::make(pcb); }, "overlaps", "PrefillCombine rejects overlap");
+
+        tp2m::AddInPlaceSpec ai{fbuf.data(), 64, fbuf.data() + 64, 64, 64, true};
+        check(tp2m::AddInPlacePlan::make(ai).valid(), "AddInPlacePlan valid baseline");
+        auto aib = ai; aib.peer = ai.dst + 32;
+        must_throw_msg([&]() { (void)tp2m::AddInPlacePlan::make(aib); }, "overlaps", "AddInPlace rejects overlap");
+
+        tp2m::ConvTailLargeSpec ct{fbuf.data(), 32, fbuf.data() + 128, 96, fbuf.data() + 256, 96,
+                                   fbuf.data() + 384, 128, fbuf.data() + 512, 32, fbuf.data() + 640, 32,
+                                   fbuf.data() + 768, 32, nullptr, 0, 0, 0, 32, 1, 1.0f};
+        check(tp2m::ConvTailLargePlan::make(ct).valid(), "ConvTailLargePlan valid baseline");
+        auto ctb = ct; ctb.ntok = tp2m::PF_MAX_TOK + 1;
+        must_throw_msg([&]() { (void)tp2m::ConvTailLargePlan::make(ctb); }, "ntok", "ConvTailLarge rejects ntok>PF_MAX_TOK");
+    }
+
+    // 2. Multi-chunk prefill Bridge::h_y_pf 2-thread exchange matching EXACT production single-rendezvous ordering
+    //    (ONE barrier per chunk, NO second release barrier, plus delayed reader on rank 1 while rank 0 advances to buf^1).
+    {
+        const int E = 64;
+        const int an = 1280; // 512 + 512 + 256 -> tests double-buffer reuse (0, 1, 0)
+        tp2m::Bridge br;
+        br.init(E, 512);
+        std::vector<float> r0_out(static_cast<size_t>(an) * E, 0.0f);
+        std::vector<float> r1_out(static_cast<size_t>(an) * E, 0.0f);
+        std::atomic<bool> rank0_staged_chunk1{false};
+        auto run_rank = [&](int rank, std::vector<float> &out) {
+            int exch = 0;
+            for (int p0 = 0; p0 < an; p0 += tp2m::PF_CHUNK) {
+                const int pn = std::min(tp2m::PF_CHUNK, an - p0);
+                const int buf = tp2m::next_exchange_slot(exch);
+                float *mine = br.h_y_pf[rank][buf].data();
+                for (int t = 0; t < pn; ++t)
+                    for (int c = 0; c < E; ++c)
+                        mine[static_cast<size_t>(t) * E + c] = static_cast<float>((rank + 1) * 10000 + (p0 + t) * 3 + c);
+                if (rank == 0 && p0 == tp2m::PF_CHUNK) rank0_staged_chunk1.store(true, std::memory_order_release);
+                br.bar.arrive("prefill chunk exchange");
+                // Deterministically wait until rank 0 has ALREADY staged chunk 1 (buf=1) before rank 1 reads chunk 0
+                // (buf=0), proving single-rendezvous double-buffering never overwrites buf=0 while rank 1 is reading it.
+                if (rank == 1 && p0 == 0) {
+                    while (!rank0_staged_chunk1.load(std::memory_order_acquire)) std::this_thread::yield();
+                }
+                const float *peer = br.h_y_pf[rank ^ 1][buf].data();
+                for (int t = 0; t < pn; ++t)
+                    for (int c = 0; c < E; ++c) {
+                        const float a = (rank == 0) ? mine[static_cast<size_t>(t) * E + c] : peer[static_cast<size_t>(t) * E + c];
+                        const float b = (rank == 0) ? peer[static_cast<size_t>(t) * E + c] : mine[static_cast<size_t>(t) * E + c];
+                        out[static_cast<size_t>(p0 + t) * E + c] = tp2m::add_f32(a, b);
+                    }
+            }
+        };
+        br.worker.run_pair(
+            [&]() { try { run_rank(0, r0_out); } catch (...) { br.bar.abort(); throw; } },
+            [&]() { try { run_rank(1, r1_out); } catch (...) { br.bar.abort(); throw; } });
+        check(std::memcmp(r0_out.data(), r1_out.data(), r0_out.size() * sizeof(float)) == 0 &&
+              r0_out[0] == 30000.0f && r0_out.back() == static_cast<float>(30000 + 2 * (1279 * 3 + 63)),
+              "Bridge h_y_pf 3-chunk double-buffered 2-thread exchange exactness");
+
+        // Root-cause propagation when rank 1 throws on chunk 2
+        must_throw_msg([&]() {
+            br.bar.reset();
+            br.worker.run_pair(
+                [&]() {
+                    try {
+                        br.bar.arrive("c0");
+                        br.bar.arrive("c1");
+                    } catch (...) { br.bar.abort(); throw; }
+                },
+                [&]() {
+                    try {
+                        br.bar.arrive("c0");
+                        throw std::runtime_error("rank1_pf_chunk1_root_cause");
+                    } catch (...) { br.bar.abort(); throw; }
+                });
+        }, "rank1_pf_chunk1_root_cause", "Bridge h_y_pf propagates rank 1 root-cause over rank 0 PeerAbortedError");
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
     test_argmax_merge_and_parser();
     test_bridge_concurrency_and_abort();
     test_negative_plans();
+    test_route_filter_exactness();
+    test_add_conv_tail_exactness();
+    test_prefill_pipeline_and_decode_parity();
+    test_slice_tensor_bounds();
+    test_win46_negative_plans_and_prefill_bridge();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else
