@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "753767655ff3b7ed6303f2b9667f8fb09dfffa646b809779b0f01455b8303550"
+      "sha256": "f6dac291290e3a0c2fb31132d471ae385526e5467cd341063a36042ba3b32b5d"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -116,5 +116,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Seven fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Win #44 DFlash2 174.82–178.11, 12/12 6,144 tokens 100% bit-identical) plus Win #47 2×B70 TP=2 DFlash2 (209.92 tok/s CB100, 170.6 ms TTFT, 0-ULP Plain==DF2==DSpark, 4/12 SHA-256 identical vs 1×B70 Plain); 22/22 LocalMaxxing runs passed verifiedRun=true led by Win #47 2×B70 TP=2 all-time 1024t record 235.4 reasoning-v1 & 222.2 code-v1."
+  "measurement_scope": "Seven fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Win #44 DFlash2 174.82–178.11, 12/12 6,144 tokens 100% bit-identical) plus Win #47 2×B70 TP=2 DFlash2 (209.92 tok/s CB100, 157.43 tok/s median wall, 170.6 ms median to first token event, 9/12 with visible text, 1.224 s median to first visible text among those nine, all 12 stopped at the cap, 2/12 exact token-ID matches vs 1×B70 Plain, 4/12 visible-text SHA-256 matches including two empty texts; separate within-TP2 tests report 0-ULP Plain==DF2==DSpark); 22/22 LocalMaxxing runs passed verifiedRun=true led by Win #47 2×B70 TP=2 all-time 1024t record 235.4 reasoning-v1 & 222.2 code-v1."
 }

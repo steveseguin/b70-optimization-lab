@@ -22,7 +22,13 @@ Seven fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `
 
 **Exactness & invariance notes:**
 - **`1×B70` (6 servers, 100% bit-identical):** All **12/12 prompts × 512 generated tokens (6,144 tokens per server)** produced **100% identical `token_ids` and `output_sha256`** across Plain, DSpark, **Win #44 DFlash2** (`174.82 / 178.11 tok/s`, `+68.6%..+71.8%` vs Plain), and all prior `1×B70` baselines.
-- **`2×B70 TP=2` (opt-in `INK_TP2=0,1`):** `0-ULP` batch-invariant across TP=2 modes (**`Plain == DFlash2 == DSpark`** bit-identical, `0-ULP` prefill == decode parity) with `~1e-7` FP32 partial-sum reassociation vs `1×B70` Plain (`4/12` `output_sha256` identical on the 512-token realistic suite). Win #47 reaches **`209.92 tok/s`** CB100 (`212.04` med100, `170.6 ms` TTFT); Win #46 hit `215.80` CB100 (`168.1 ms` TTFT) and Win #45 hit `213.17` CB100 (`225.9 ms` TTFT).
+- **`2×B70 TP=2` (opt-in `INK_TP2=0,1`):** `0-ULP` batch-invariant across TP=2 modes (**`Plain == DFlash2 == DSpark`** bit-identical, `0-ULP` prefill == decode parity) with `~1e-7` FP32 partial-sum reassociation vs `1×B70` Plain (`2/12` full generated token-ID sequences match the single-card runs on the 512-token realistic suite). Win #47 reaches **`209.92 tok/s`** CB100 (`212.04` med100, `170.6 ms` TTFT); Win #46 hit `215.80` CB100 (`168.1 ms` TTFT) and Win #45 hit `213.17` CB100 (`225.9 ms` TTFT).
+
+### What the published TP=2 HTTP receipt verifies
+
+Across the same 12 prompts, **2/12** full token-ID sequences match the single-card Plain and Win #44 DFlash2 receipts. The **4/12** visible-text SHA-256 matches include two prompts with no visible output in either run. This comparison does not measure answer quality and is separate from the reported bit-identity checks **within** TP=2.
+
+All 12 TP=2 responses used the 512-token cap, returned `finish_reason: length`, and had zero cached tokens. The harness gate passed with its natural-EOS requirement enabled, but none of these responses ended naturally. The reported **170.6 ms** median is time to the first token event, including reasoning, not first visible text. **9/12** emitted visible text, with a **1.224 s** median among those nine. The **209.92 tok/s** class-balanced rate is a first-100-token metric; the wall-clock median for all 512 generated tokens is **157.43 tok/s**.
 
 ## 2. Uncached Reading-Rate & TTFT Probe (`1,933` Input Tokens, `cached_tokens == 0`)
 
