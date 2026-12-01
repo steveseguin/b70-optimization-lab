@@ -181,6 +181,9 @@ inline void validate_r13_env_flags() {
 #ifndef INK_WIDE_MULTI
     (void)live_env_flag("INK_NVSP", true);
     (void)live_env_flag("INK_XSMALL3_SLM", true);
+    (void)live_env_flag("INK_XWO_G2", true);
+    (void)live_env_flag("INK_OUT_Q6", true);
+    (void)live_env_flag("INK_ROUTER_KS5", true);
 #endif
 }
 // Single-sequence windowed decode/DSpark short-row geometry (attn_win_fused_short<512, CS>): every row of the step

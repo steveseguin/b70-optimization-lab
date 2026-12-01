@@ -306,7 +306,24 @@ void emu_incumbent_gu(const Cert &cert, int cols, int nff, int ntiles,
     }
 }
 
-// Shared fold helper exercised by BOTH emu_slm_gu/dn AND test_signed_zero_fold()
+// Shared fold helpers exercised by BOTH emu_slm_gu/dn AND test_signed_zero_fold()
+template <int NSEG>
+float host_slm_gu_fold_cell(const std::vector<float> &slm, int r, int ln, int mut) {
+    float seg_vals[NSEG];
+    for (int s = 0; s < NSEG; ++s) seg_vals[s] = slm[nvsp::slm_gu_index(s, r, ln)];
+    if (mut == 1) {
+        float acc = 0.0f;
+        for (int s = NSEG - 1; s >= 0; --s) acc = acc + seg_vals[s];
+        return acc;
+    }
+    if (mut == 2) {
+        float acc = seg_vals[0];
+        for (int s = 1; s < NSEG; ++s) acc = acc + seg_vals[s];
+        return acc;
+    }
+    return nvsp::slm_fold_asc<NSEG>(seg_vals);
+}
+
 template <int NSEG>
 float host_slm_fold_cell(const std::vector<float> &slm, int r, int branch, int ln, int mut) {
     float seg_vals[NSEG];
@@ -324,7 +341,7 @@ float host_slm_fold_cell(const std::vector<float> &slm, int r, int branch, int l
     return nvsp::slm_fold_asc<NSEG>(seg_vals);
 }
 
-// Host emulation of XSmall3SlmGu (with optional deliberate mutant code for sensitivity checks)
+// Host emulation of Win #51A branch-split 4,608 B SLM XSmall3SlmGu (with optional deliberate mutant code)
 // mut: 0 = exact, 1 = reverse fold order 8..0, 2 = init from slm[0] (breaks -0.0f), 3 = swap blk0/blk1, 4 = s0 + 1
 void emu_slm_gu(const nvsp::Small3SlmGuPlan &plan, int ntiles_dev, int mut = 0) {
     const auto &a = plan.args();
@@ -353,7 +370,9 @@ void emu_slm_gu(const nvsp::Small3SlmGuPlan &plan, int ntiles_dev, int mut = 0) 
             for (int sub = 0; sub < cnt; sub += nvsp::SLM_MMAX) {
                 const int scnt = nvsp::imin(nvsp::SLM_MMAX, cnt - sub);
                 const int sub_s0 = a.one ? 0 : (s0 + sub);
+                // Exact 4,608 B (1,152 floats) branch-split SLM mirror: gate written -> folded -> up written -> folded
                 std::vector<float> slm(nvsp::SLM_GU_FLOATS, u2f(0x7fc01234u)); // poison NaN to prove padded SLM never read
+                std::array<std::array<std::array<float, 16>, nvsp::SLM_MMAX>, nvsp::SLM_GU_NSEG> up_reg{};
                 for (int seg = 0; seg < nseg; ++seg) {
                     const uint16_t *pa = a.P + (size_t)sub_s0 * (size_t)a.cols + (size_t)seg * (size_t)nvsp::SEG * 16u;
                     auto run = [&]<int M>() {
@@ -362,8 +381,8 @@ void emu_slm_gu(const nvsp::Small3SlmGuPlan &plan, int ntiles_dev, int mut = 0) 
                         for (int m = 0; m < M; ++m)
                             if (m < scnt)
                                 for (int ln = 0; ln < 16; ++ln) {
-                                    slm[nvsp::slm_index(seg, m, 0, ln)] = o0.v[m][ln];
-                                    slm[nvsp::slm_index(seg, m, 1, ln)] = o1.v[m][ln];
+                                    slm[nvsp::slm_gu_index(seg, m, ln)] = o0.v[m][ln];
+                                    up_reg[(size_t)seg][(size_t)m][(size_t)ln] = o1.v[m][ln];
                                 }
                     };
                     if (scnt <= 1) run.template operator()<1>();
@@ -371,12 +390,24 @@ void emu_slm_gu(const nvsp::Small3SlmGuPlan &plan, int ntiles_dev, int mut = 0) 
                     else if (scnt <= 4) run.template operator()<4>();
                     else run.template operator()<8>();
                 }
+                // Barrier #1 -> fold gate into tg[r][ln]
+                std::array<std::array<float, 16>, nvsp::SLM_MMAX> tg_arr{};
+                for (int r = 0; r < scnt; ++r)
+                    for (int ln = 0; ln < 16; ++ln)
+                        tg_arr[(size_t)r][(size_t)ln] = host_slm_gu_fold_cell<nvsp::SLM_GU_NSEG>(slm, r, ln, mut);
+                // Barrier #2 -> reuse same 4,608 B SLM for up_reg (re-poison padded slots to prove no stale gate read)
+                std::fill(slm.begin(), slm.end(), u2f(0x7fc04321u));
+                for (int seg = 0; seg < nseg; ++seg)
+                    for (int m = 0; m < scnt; ++m)
+                        for (int ln = 0; ln < 16; ++ln)
+                            slm[nvsp::slm_gu_index(seg, m, ln)] = up_reg[(size_t)seg][(size_t)m][(size_t)ln];
+                // Barrier #3 -> fold up into tu, compute act(tg, tu) -> split3_store
                 const bool sc = a.escale != nullptr;
                 const float es = sc ? a.escale[e] : 1.0f;
                 for (int r = 0; r < scnt; ++r) {
                     for (int ln = 0; ln < 16; ++ln) {
-                        const float tg = host_slm_fold_cell<nvsp::SLM_GU_NSEG>(slm, r, 0, ln, mut);
-                        const float tu = host_slm_fold_cell<nvsp::SLM_GU_NSEG>(slm, r, 1, ln, mut);
+                        const float tg = tg_arr[(size_t)r][(size_t)ln];
+                        const float tu = host_slm_gu_fold_cell<nvsp::SLM_GU_NSEG>(slm, r, ln, mut);
                         uint16_t p0, p1, p2;
                         nvsp::slm_split3_host(nvsp::slm_act_host(tg, tu, es, sc, a.beta, a.lb), p0, p1, p2);
                         const int dst_row = hp_s0 + sub + r + (mut == 4 ? 1 : 0);
@@ -623,17 +654,59 @@ void test_plan_validation() {
 }
 
 void test_signed_zero_fold() {
-    // Route signed-zero test through the EXACT host_slm_fold_cell<NSEG> helper used by emu_slm_gu and emu_slm_dn
+    // Verify Win #51A SLM byte budgets & slm_max_tiles mathematical upper bound
+    check(nvsp::SLM_GU_BYTES == 4608u && nvsp::SLM_GU_BYTES <= 8192u &&
+          nvsp::SLM_DN_BYTES == 5120u && nvsp::SLM_DN_BYTES <= 8192u,
+          "Win #51A SLM_GU_BYTES == 4,608 B and SLM_DN_BYTES == 5,120 B (both <= 8 KiB Xe2 slot)");
+
+    // Exact production TP=1 / TP=2 / TP=4 tile bounds + edge / negative / INT_MAX overflow safety
+    check(nvsp::slm_max_tiles(0, 32) == 0 && nvsp::slm_max_tiles(64, 0) == 0 &&
+          nvsp::slm_max_tiles(-5, 32) == 0 && nvsp::slm_max_tiles(64, -1) == 0,
+          "slm_max_tiles returns 0 for non-positive inputs");
+    check(nvsp::slm_max_tiles(64, 128) == 64 && nvsp::slm_max_tiles(64, 64) == 64 &&
+          nvsp::slm_max_tiles(64, 32) == 36 && nvsp::slm_max_tiles(48, 32) == 34 &&
+          nvsp::slm_max_tiles(32, 32) == 32 && nvsp::slm_max_tiles(16, 32) == 16 &&
+          nvsp::slm_max_tiles(64, 1) == 8 && nvsp::slm_max_tiles(INT_MAX, 32) == 32 + (INT_MAX - 32) / 8,
+          "slm_max_tiles exact TP=1/TP=2/TP=4 and INT_MAX bounds");
+
+    // Exhaustive brute-force partition proof for all (K in 1..28, ne_loc in 1..8) over both H=8 and H=16:
+    // verify slm_max_tiles(K, ne_loc) is ALWAYS >= exact worst-case tile count AND tight for H=8!
+    bool bound_ok = true;
+    for (int K = 1; K <= 28 && bound_ok; ++K) {
+        for (int ne = 1; ne <= 8 && bound_ok; ++ne) {
+            int max_h8 = 0, max_h16 = 0;
+            // DP: dp[rem_slots][bins_used] -> max tiles (using sum_{i=1..ne} ceil(c_i / H) for sum c_i <= K)
+            std::vector<int> dp8((size_t)(K + 1), 0), dp16((size_t)(K + 1), 0);
+            for (int e = 0; e < ne; ++e) {
+                std::vector<int> ndp8 = dp8, ndp16 = dp16;
+                for (int s = 0; s <= K; ++s) {
+                    for (int c = 1; s + c <= K; ++c) {
+                        const int t8 = dp8[(size_t)s] + (c + 7) / 8;
+                        const int t16 = dp16[(size_t)s] + (c + 15) / 16;
+                        if (t8 > ndp8[(size_t)(s + c)]) ndp8[(size_t)(s + c)] = t8;
+                        if (t16 > ndp16[(size_t)(s + c)]) ndp16[(size_t)(s + c)] = t16;
+                    }
+                }
+                dp8 = std::move(ndp8);
+                dp16 = std::move(ndp16);
+            }
+            max_h8 = dp8[(size_t)K];
+            max_h16 = dp16[(size_t)K];
+            const int bound = nvsp::slm_max_tiles(K, ne);
+            if (bound != max_h8 || bound < max_h16) bound_ok = false;
+        }
+    }
+    check(bound_ok, "slm_max_tiles exact tightness (H=8) & dominance (H=16) across exhaustive DP K=1..28, ne=1..8");
+
+    // Route signed-zero test through the EXACT host_slm_gu_fold_cell / host_slm_fold_cell helpers
     std::vector<float> slm_gu(nvsp::SLM_GU_FLOATS, u2f(0x7fc01234u));
     for (int s = 0; s < nvsp::SLM_GU_NSEG; ++s) {
-        slm_gu[nvsp::slm_index(s, 3, 0, 7)] = -0.0f;
-        slm_gu[nvsp::slm_index(s, 3, 1, 7)] = -0.0f;
+        slm_gu[nvsp::slm_gu_index(s, 3, 7)] = -0.0f;
     }
-    const float r9_g = host_slm_fold_cell<nvsp::SLM_GU_NSEG>(slm_gu, 3, 0, 7, 0);
-    const float r9_u = host_slm_fold_cell<nvsp::SLM_GU_NSEG>(slm_gu, 3, 1, 7, 0);
-    check(fbits(r9_g) == 0x00000000u && fbits(r9_u) == 0x00000000u,
-          "GU host_slm_fold_cell all -0.0f segments fold to +0.0f (0x00000000)");
-    const float bad9 = host_slm_fold_cell<nvsp::SLM_GU_NSEG>(slm_gu, 3, 0, 7, 2);
+    const float r9_g = host_slm_gu_fold_cell<nvsp::SLM_GU_NSEG>(slm_gu, 3, 7, 0);
+    check(fbits(r9_g) == 0x00000000u,
+          "GU host_slm_gu_fold_cell all -0.0f segments fold to +0.0f (0x00000000)");
+    const float bad9 = host_slm_gu_fold_cell<nvsp::SLM_GU_NSEG>(slm_gu, 3, 7, 2);
     check(fbits(bad9) == 0x80000000u && fbits(bad9) != fbits(r9_g), "GU signed-zero mutant (mut=2) caught");
 
     std::vector<float> slm_dn(nvsp::SLM_DN_FLOATS, u2f(0x7fc05678u));
@@ -1017,7 +1090,41 @@ void test_host_emulation_and_mutants() {
                 dn16_poison += (fbits(Y16_slm[(size_t)s * (size_t)E_DN + (size_t)c]) != POISON_F32);
         check(dn16_diffs == 0 && dn16_poison == 0, "DN cnt=16 (2x16 tiles, 32 live rows) 0-ULP exact & poison intact");
 
-        // Case B: odd sub-tile pass counts cnt=9 (8+1) and cnt=13 (8+5) for BOTH GU and DN
+        // Case B: exhaustive two-pass counts cnt = 9..16 (second-pass scnt = 1..8, covering run_seg<1,2,4,8>) for BOTH GU & DN
+        for (int cnt = 9; cnt <= 16; ++cnt) {
+            const int scnt2 = cnt - 8;
+            const int e_sel = cnt % 6;
+            nt16[0] = 1;
+            te16[0] = e_sel; s016[0] = 0; tn16[0] = cnt;
+            const std::array<int32_t, 2> te_sp = {e_sel, e_sel};
+            const std::array<int32_t, 2> s0_sp = {0, 8};
+            const std::array<int32_t, 2> tn_sp = {8, scnt2};
+            std::fill_n(Hp16_ref.data(), 3u * hpp, POISON_U16);
+            std::fill_n(Hp16_slm.data(), 3u * hpp, POISON_U16);
+            emu_incumbent_gu(gu.cert_pack, E_GU, NFF, 2, te_sp.data(), s0_sp.data(), tn_sp.data(),
+                             P_gu.data(), pp_gu, escale.data(), 1.5f, 4.0f, Hp16_ref.data(), hpp);
+            emu_slm_gu(nvsp::Small3SlmGuPlan::make(g16), 1, 0);
+            int gu_c_diffs = 0, gu_c_poison = 0;
+            for (size_t i = 0; i < 3u * hpp; ++i) gu_c_diffs += (Hp16_ref[i] != Hp16_slm[i]);
+            for (int p = 0; p < 3; ++p)
+                for (int r = cnt; r < K_tot; ++r)
+                    for (int c = 0; c < NFF; ++c)
+                        gu_c_poison += (Hp16_slm[(size_t)p * hpp + (size_t)r * (size_t)NFF + (size_t)c] != POISON_U16);
+            check(gu_c_diffs == 0 && gu_c_poison == 0, ("GU two-pass cnt=" + std::to_string(cnt) + " 0-ULP exact & canary intact").c_str());
+
+            for (size_t i = 0; i < Y16_ref.size(); ++i) { Y16_ref[i] = u2f(POISON_F32); Y16_slm[i] = u2f(POISON_F32); }
+            emu_incumbent_dn(dn.cert_pack, 1152, E_DN, 2, te_sp.data(), s0_sp.data(), tn_sp.data(), sl16.data(),
+                             P_dn.data(), pp_dn, Y16_ref.data(), E_DN);
+            emu_slm_dn(nvsp::Small3SlmDnPlan::make(d16), 1, 0);
+            int dn_c_diffs = 0, dn_c_poison = 0;
+            for (size_t i = 0; i < Y16_ref.size(); ++i) dn_c_diffs += (fbits(Y16_ref[i]) != fbits(Y16_slm[i]));
+            for (int s = cnt; s < K_tot; ++s)
+                for (int c = 0; c < E_DN; ++c)
+                    dn_c_poison += (fbits(Y16_slm[(size_t)s * (size_t)E_DN + (size_t)c]) != POISON_F32);
+            check(dn_c_diffs == 0 && dn_c_poison == 0, ("DN two-pass cnt=" + std::to_string(cnt) + " 0-ULP exact & poison intact").c_str());
+        }
+
+        // Case C: multi-tile mixed two-pass counts cnt=9 (8+1) and cnt=13 (8+5) for BOTH GU and DN
         nt16[0] = 2;
         te16[0] = 2; s016[0] = 0; tn16[0] = 9;
         te16[1] = 5; s016[1] = 9; tn16[1] = 13;

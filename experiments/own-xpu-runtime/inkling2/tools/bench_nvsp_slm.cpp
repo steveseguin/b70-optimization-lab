@@ -120,24 +120,23 @@ void download_sync(sycl::queue &q, T *dst, const T *src, size_t count) {
     q.wait_and_throw();
 }
 
-// Strict runtime spill query: returns std::nullopt on unsupported aspect or exception (callers must fail hard).
+// Strict runtime resource query: returns {private_bytes, spill_bytes}, or std::nullopt on unsupported aspect or exception.
 template <class KN>
-std::optional<size_t> query_kernel_spill(Device &d, const char *label) {
+std::optional<std::pair<size_t, size_t>> query_kernel_spill(Device &d, const char *label) {
     try {
         const sycl::kernel_id id = sycl::get_kernel_id<KN>();
         auto kb = sycl::get_kernel_bundle<sycl::bundle_state::executable>(d.ctx, {d.dev}, {id});
         const sycl::kernel k = kb.get_kernel(id);
         unsigned nargs = 0;
-        size_t priv = 0;
         try { nargs = k.get_info<sycl::info::kernel::num_args>(); } catch (...) {}
-        try { priv = k.get_info<sycl::info::kernel_device_specific::private_mem_size>(d.dev); } catch (...) {}
+        const size_t priv = k.get_info<sycl::info::kernel_device_specific::private_mem_size>(d.dev);
         if (!d.dev.has(sycl::aspect::ext_intel_spill_memory_size)) {
             std::printf("R. %-28s args=%2u  private=%4zu B  spill=UNSUPPORTED\n", label, nargs, priv);
             return std::nullopt;
         }
         const size_t spill = k.get_info<sycl::ext::intel::info::kernel_device_specific::spill_memory_size>(d.dev);
         std::printf("R. %-28s args=%2u  private=%4zu B  spill=%zu B\n", label, nargs, priv, spill);
-        return spill;
+        return std::pair<size_t, size_t>{priv, spill};
     } catch (const std::exception &e) {
         std::printf("R. %-28s query_err=%s\n", label, e.what());
         return std::nullopt;
@@ -360,15 +359,16 @@ int main(int argc, char **argv) {
 #endif
                     nbanks, rounds);
 
-        // 1. Strict runtime spill check: fail hard unless BOTH candidates explicitly confirm 0 B spill
+        // 1. Strict runtime resource check: fail hard unless BOTH candidates explicitly confirm 0 B private AND 0 B spill
         const auto sp_gu = query_kernel_spill<nvsp::XSmall3SlmGu<nvsp::IU_DEF>>(d, "XSmall3SlmGu");
         const auto sp_dn = query_kernel_spill<nvsp::XSmall3SlmDn<nvsp::IU_DEF>>(d, "XSmall3SlmDn");
         (void)query_kernel_spill<nvsp::XSmall3S<0, Arm::SEP_PACK>>(d, "XSmall3S<0,SEP_PACK>");
         (void)query_kernel_spill<nvsp::XSmall3S<1, Arm::SEP_PACK>>(d, "XSmall3S<1,SEP_PACK>");
-        if (!sp_gu.has_value() || *sp_gu != 0u || !sp_dn.has_value() || *sp_dn != 0u) {
-            std::fprintf(stderr, "FAIL: candidate GRF spill unverified or non-zero (gu=%s, dn=%s)\n",
-                         sp_gu ? std::to_string(*sp_gu).c_str() : "UNSUPPORTED/ERR",
-                         sp_dn ? std::to_string(*sp_dn).c_str() : "UNSUPPORTED/ERR");
+        if (!sp_gu.has_value() || sp_gu->first != 0u || sp_gu->second != 0u ||
+            !sp_dn.has_value() || sp_dn->first != 0u || sp_dn->second != 0u) {
+            std::fprintf(stderr, "FAIL: candidate private/spill unverified or non-zero (gu=%s, dn=%s)\n",
+                         sp_gu ? (std::to_string(sp_gu->first) + "/" + std::to_string(sp_gu->second)).c_str() : "UNSUPPORTED/ERR",
+                         sp_dn ? (std::to_string(sp_dn->first) + "/" + std::to_string(sp_dn->second)).c_str() : "UNSUPPORTED/ERR");
             return 1;
         }
 
@@ -977,15 +977,17 @@ int main(int argc, char **argv) {
 
         // 5. Honest 16-round paired ABBA timing (44L-scaled, unprofiled steady_clock wall time, median of within-round deltas)
         if (run_speed) {
-            struct SpeedCase { const char *name; int M; int rk; };
+            struct SpeedCase { const char *name; int M; int rk; bool cap_inc; bool cap_slm; };
             const std::vector<SpeedCase> cases = {
-                {"1xB70_M2_skew", 2, RK_SKEWED},
-                {"1xB70_M4_skew", 4, RK_SKEWED},
-                {"1xB70_M5_skew", 5, RK_SKEWED},
-                {"1xB70_M8_skew", 8, RK_SKEWED},
-                {"1xB70_M8_hot",  8, RK_SINGLE_HOT},
-                {"TP2_M8_sparse", 8, RK_TP2_SPARSE},
-                {"TP4_M8_sparse", 8, RK_TP4_SPARSE},
+                {"1xB70_M2_skew",   2, RK_SKEWED,     false, false},
+                {"1xB70_M4_skew",   4, RK_SKEWED,     false, false},
+                {"1xB70_M5_skew",   5, RK_SKEWED,     false, false},
+                {"1xB70_M8_skew",   8, RK_SKEWED,     false, false},
+                {"1xB70_M8_hot",    8, RK_SINGLE_HOT, false, false},
+                {"TP2_M8_sparse",   8, RK_TP2_SPARSE, false, false},
+                {"TP4_M8_tl64",     8, RK_TP4_SPARSE, false, false},
+                {"TP4_M8_36vs64",   8, RK_TP4_SPARSE, false, true},
+                {"TP4_M8_tl36",     8, RK_TP4_SPARSE, true,  true},
             };
 
             const char *bank_desc = (nbanks > 1) ? "rotated cold banks" : "single warm bank";
@@ -998,7 +1000,10 @@ int main(int argc, char **argv) {
             for (const auto &sc : cases) {
                 const RouteMeta rm = build_route(sc.M, sc.rk, 0x9000u + (uint64_t)sc.M * 31u + (uint64_t)sc.rk);
                 upload_route(rm);
-                const int tl = std::min(rm.K, KMAX);
+                const int tl_full = std::min(rm.K, KMAX);
+                const int tl_cap = std::min(nvsp::slm_max_tiles(rm.K, rm.ne_local), KMAX);
+                const int tl_inc = sc.cap_inc ? tl_cap : tl_full;
+                const int tl_slm = sc.cap_slm ? tl_cap : tl_full;
                 const auto &cgu_vec = (sc.rk == RK_TP4_SPARSE) ? c_gu_32 : (sc.rk == RK_TP2_SPARSE ? c_gu_64 : c_gu_128);
                 const auto &cdn_vec = (sc.rk == RK_TP4_SPARSE) ? c_dn_32 : (sc.rk == RK_TP2_SPARSE ? c_dn_64 : c_dn_128);
                 const float conv_sc = fz::conv_scale(false);
@@ -1008,14 +1013,14 @@ int main(int argc, char **argv) {
                 std::vector<nvsp::Small3SlmDnPlan> p_dn_slm;
                 for (int b = 0; b < nbanks; ++b) {
                     nvsp::Small3ViewArgs sag{};
-                    sag.cert = CertView::from(cgu_vec[(size_t)b]); sag.mode = 0; sag.cols = E; sag.nff = NFF; sag.ncol = 2 * NFF; sag.nrb = NFF / 16; sag.tiles = tl;
+                    sag.cert = CertView::from(cgu_vec[(size_t)b]); sag.mode = 0; sag.cols = E; sag.nff = NFF; sag.ncol = 2 * NFF; sag.nrb = NFF / 16; sag.tiles = tl_inc;
                     sag.g = {d_ntiles, d_texp, d_ts0, d_tn, KMAX};
                     sag.P = dP; sag.pp = pp_gu; sag.p_cap = 3u * pp_gu; sag.p_rows = P_ROWS; sag.one = false;
                     sag.S = dS; sag.s_cap = xS_floats;
                     p_gu_inc.push_back(nvsp::Small3Plan::make(sag));
 
                     nvsp::Small3SlmGuViewArgs ga{};
-                    ga.cert = CertView::from(cgu_vec[(size_t)b]); ga.cols = E; ga.nff = NFF; ga.tiles = tl;
+                    ga.cert = CertView::from(cgu_vec[(size_t)b]); ga.cols = E; ga.nff = NFF; ga.tiles = tl_slm;
                     ga.g = {d_ntiles, d_texp, d_ts0, d_tn, KMAX};
                     ga.P = dP; ga.pp = pp_gu; ga.p_cap = 3u * pp_gu; ga.p_rows = P_ROWS; ga.one = false;
                     ga.escale = dEscale_gu; ga.escale_cap = (size_t)rm.ne_local; ga.beta = 1.5f; ga.lb = 0.0f;
@@ -1023,14 +1028,14 @@ int main(int argc, char **argv) {
                     p_gu_slm.push_back(nvsp::Small3SlmGuPlan::make(ga));
 
                     nvsp::Small3ViewArgs sad{};
-                    sad.cert = CertView::from(cdn_vec[(size_t)b]); sad.mode = 1; sad.cols = NFF; sad.nff = NFF; sad.ncol = E; sad.nrb = E / 32; sad.tiles = tl;
+                    sad.cert = CertView::from(cdn_vec[(size_t)b]); sad.mode = 1; sad.cols = NFF; sad.nff = NFF; sad.ncol = E; sad.nrb = E / 32; sad.tiles = tl_inc;
                     sad.g = {d_ntiles, d_texp, d_ts0, d_tn, KMAX};
                     sad.P = dHp_slm; sad.pp = hpp; sad.p_cap = 3u * hpp; sad.p_rows = P_ROWS; sad.one = false;
                     sad.S = dS; sad.s_cap = xS_floats;
                     p_dn_inc.push_back(nvsp::Small3Plan::make(sad));
 
                     nvsp::Small3SlmDnViewArgs da{};
-                    da.cert = CertView::from(cdn_vec[(size_t)b]); da.cols = NFF; da.E = E; da.tiles = tl;
+                    da.cert = CertView::from(cdn_vec[(size_t)b]); da.cols = NFF; da.E = E; da.tiles = tl_slm;
                     da.g = {d_ntiles, d_texp, d_ts0, d_tn, KMAX};
                     da.slots = d_slots; da.slots_cap = KMAX;
                     da.P = dHp_slm; da.pp = hpp; da.p_cap = 3u * hpp; da.p_rows = P_ROWS; da.one = false;
@@ -1041,7 +1046,7 @@ int main(int argc, char **argv) {
                 mfo::FoldInput fi_mfo{};
                 fi_mfo.ntiles = d_ntiles; fi_mfo.tile_exp = d_texp; fi_mfo.tile_s0 = d_ts0; fi_mfo.tile_n = d_tn;
                 fi_mfo.slots = d_slots; fi_mfo.sloc = d_sloc; fi_mfo.S = dS; fi_mfo.escale = dEscale_gu; fi_mfo.Hp = dHp_ref;
-                fi_mfo.K = rm.K; fi_mfo.tiles = tl; fi_mfo.nseg = NSEG_GU; fi_mfo.mmax = MMAX; fi_mfo.nff = NFF; fi_mfo.n_expert = rm.ne_local;
+                fi_mfo.K = rm.K; fi_mfo.tiles = tl_inc; fi_mfo.nseg = NSEG_GU; fi_mfo.mmax = MMAX; fi_mfo.nff = NFF; fi_mfo.n_expert = rm.ne_local;
                 fi_mfo.hpp = hpp; fi_mfo.beta = 1.5f; fi_mfo.lb = 0.0f;
                 fi_mfo.ntiles_i32 = 1; fi_mfo.tile_exp_i32 = KMAX; fi_mfo.tile_s0_i32 = KMAX; fi_mfo.tile_n_i32 = KMAX;
                 fi_mfo.slots_i32 = KMAX; fi_mfo.sloc_i32 = KMAX; fi_mfo.s_floats = xS_floats;
@@ -1053,7 +1058,7 @@ int main(int argc, char **argv) {
                 cs_seg.sloc = d_sloc; cs_seg.sloc_cap = KMAX; cs_seg.ids = d_eids; cs_seg.ids_cap = KMAX;
                 cs_seg.wts = d_wts; cs_seg.wts_cap = KMAX; cs_seg.escale = dEscale_dn; cs_seg.escale_cap = NE_FULL;
                 cs_seg.y_out = d_tp2_ref; cs_seg.y_out_cap = (size_t)MMAX * (size_t)E;
-                cs_seg.ntok = sc.M; cs_seg.E = E; cs_seg.tiles = tl; cs_seg.nseg = NSEG_DN; cs_seg.mmax = MMAX;
+                cs_seg.ntok = sc.M; cs_seg.E = E; cs_seg.tiles = tl_inc; cs_seg.nseg = NSEG_DN; cs_seg.mmax = MMAX;
                 cs_flat = cs_seg;
                 cs_flat.segmented = false; cs_flat.y_src = dY_slm; cs_flat.y_src_cap = yk_floats;
                 cs_flat.y_out = d_tp2_slm; cs_flat.tiles = 0; cs_flat.nseg = 0; cs_flat.mmax = 0;

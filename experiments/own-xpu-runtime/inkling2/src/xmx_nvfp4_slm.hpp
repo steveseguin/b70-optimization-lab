@@ -8,12 +8,13 @@
 //   1. XSmall3SlmGu<IU> (MODE = 0, gate|up, NSEG = 9, cols = 2304, nff = 1152):
 //      - Grid: nd_range<2>(range<2>(tiles, (nff / 16) * 9 * 16), range<2>(1, 9 * 16)) -> 144 work-items/WG (9 SG16s).
 //      - Each WG owns (tile t, row-block pair rbk) across all 9 K-segments (seg = sgi in 0..8).
-//      - SLM: 9 * 8 * 32 floats = 9,216 B (Xe2 SLM allocation granularity rounds up to 16 KiB/WG -> calculated
-//        residency ceiling: up to 7 WGs/core = 63/64 SGs at 128 KiB SLM or 4 WGs/core = 36/64 SGs at 64 KiB SLM).
-//      - 0 bank conflicts: lanes 0..15 write/read contiguous 64 B (branch 0 banks 0..15, branch 1 banks 16..31).
-//      - Post-barrier: SG seg < cnt folds s = 0..8 in strict ascending FP32 order from +0.0f, evaluates xm::act, and
-//        writes 3-plane BF16 split3_store directly into Hp[(s0 + seg) * nff + rbk * 16 + ln] (eliminates all 44
-//        moe_fold launches and ~526 MB/step of DRAM S write+read traffic).
+//      - Win #51A Branch-Split SLM: 9 * 8 * 16 floats = 4,608 B (fits inside an 8 KiB Xe2 hardware SLM slot ->
+//        residency jumps from 4 WGs/core = 36/64 SGs [56%] at 16 KiB to 7 WGs/core = 63/64 SGs [98.4%] at 64 KiB SLM!).
+//      - Zero recompute: s3_pack computes BOTH gate and up in registers; gate is written to 4,608 B SLM while up stays
+//        in 8 SROA-scalarized registers (0 B private, 0 B spill). Barrier #1 -> Phase 2 folds gate into tg -> Barrier #2
+//        -> up written to the same 4,608 B SLM -> Barrier #3 -> Phase 2 folds up into tu, applies act(tg, tu), and
+//        writes 3-plane BF16 split3_store directly into Hp[(s0 + sub + seg) * nff + rbk * 16 + ln].
+//      - 0 bank conflicts: lanes 0..15 write/read contiguous 64 B (even rows banks 0..15, odd rows banks 16..31).
 //
 //   2. XSmall3SlmDn<IU> (MODE = 1, down, NSEG = 5, cols = 1152, E = 2304):
 //      - Grid: nd_range<2>(range<2>(tiles, (E / 32) * 5 * 16), range<2>(1, 5 * 16)) -> 80 work-items/WG (5 SG16s).
@@ -67,20 +68,38 @@ namespace ink::nvsp {
 
 // ---- Compile-time geometry & SLM layout constants ---------------------------------------------------------------
 
-inline constexpr int SLM_GU_NSEG = 9;                        // Inkling-2-Mini NVFP4 gate|up: (2304 / 16) / 16 = 9
-inline constexpr int SLM_DN_NSEG = 5;                        // Inkling-2-Mini NVFP4 down: ceil((1152 / 16) / 16) = 5
-inline constexpr int SLM_MMAX = S3_MMAX;                     // 8 rows max per SLM sub-pass
-inline constexpr int SLM_TILE_MAX = 16;                      // MOE_TS = 16 max rows per tile (2 sub-passes of <= 8 rows)
-inline constexpr int SLM_STRIDE_ROW = 32;                    // 2 branches x 16 lanes (0 bank conflicts on Xe2 32-bank SLM)
+inline constexpr int SLM_GU_NSEG = 9;                            // Inkling-2-Mini NVFP4 gate|up: (2304 / 16) / 16 = 9
+inline constexpr int SLM_DN_NSEG = 5;                            // Inkling-2-Mini NVFP4 down: ceil((1152 / 16) / 16) = 5
+inline constexpr int SLM_MMAX = S3_MMAX;                         // 8 rows max per SLM sub-pass
+inline constexpr int SLM_TILE_MAX = 16;                          // MOE_TS = 16 max rows per tile (2 sub-passes of <= 8 rows)
+inline constexpr int SLM_GU_STRIDE_ROW = 16;                     // 1 branch x 16 lanes (Win #51A branch-split SLM, 0 bank conflicts)
+inline constexpr int SLM_GU_STRIDE_SEG = SLM_MMAX * SLM_GU_STRIDE_ROW; // 128 floats = 512 B per segment
+inline constexpr int SLM_STRIDE_ROW = 32;                        // 2 branches x 16 lanes (DN SLM, 0 bank conflicts on Xe2 32-bank SLM)
 inline constexpr int SLM_STRIDE_SEG = SLM_MMAX * SLM_STRIDE_ROW; // 256 floats = 1,024 B per segment
-inline constexpr size_t SLM_GU_FLOATS = (size_t)SLM_GU_NSEG * (size_t)SLM_STRIDE_SEG; // 2,304 floats = 9,216 B (9 KiB)
-inline constexpr size_t SLM_DN_FLOATS = (size_t)SLM_DN_NSEG * (size_t)SLM_STRIDE_SEG; // 1,280 floats = 5,120 B (5 KiB)
+inline constexpr size_t SLM_GU_FLOATS = (size_t)SLM_GU_NSEG * (size_t)SLM_GU_STRIDE_SEG; // 1,152 floats = 4,608 B (fits 8 KiB slot!)
+inline constexpr size_t SLM_DN_FLOATS = (size_t)SLM_DN_NSEG * (size_t)SLM_STRIDE_SEG;    // 1,280 floats = 5,120 B (fits 8 KiB slot!)
 inline constexpr size_t SLM_GU_BYTES = SLM_GU_FLOATS * sizeof(float);
 inline constexpr size_t SLM_DN_BYTES = SLM_DN_FLOATS * sizeof(float);
 
-static_assert(SLM_GU_BYTES == 9216u && SLM_DN_BYTES == 5120u, "nvsp: XSmall3SLM byte budgets must stay 9 KiB / 5 KiB");
+static_assert(SLM_GU_BYTES == 4608u && SLM_DN_BYTES == 5120u, "nvsp: XSmall3SLM byte budgets must stay 4,608 B / 5,120 B (both <= 8 KiB)");
 
-// Bank-conflict-free SLM float index for (seg, row, branch, lane).
+// Exact mathematical upper bound on ntiles[0] for K routed slots across ne_loc local experts when every tile has
+// max height H = SLM_MMAX (8, TP2RouteFilterK) or H = SLM_TILE_MAX (16, moe_group / rgo):
+//   sum_{i: c_i > 0} ceil(c_i / 8) = m + sum floor((c_i - 1) / 8) <= m + floor((K - m) / 8),
+// monotonically non-decreasing in m = |{i: c_i > 0}| <= min(K, ne_loc), maximized at m = min(K, ne_loc).
+// Overflow-free for all int K, ne_loc (since m <= K and m + (K - m) / 8 <= K).
+constexpr int slm_max_tiles(int K, int ne_loc) noexcept {
+    if (K <= 0 || ne_loc <= 0) return 0;
+    const int m = (K < ne_loc) ? K : ne_loc;
+    return m + (K - m) / SLM_MMAX;
+}
+
+// Bank-conflict-free GU branch-split SLM float index for (seg, row, ln).
+constexpr size_t slm_gu_index(int seg, int row, int ln) noexcept {
+    return (size_t)seg * (size_t)SLM_GU_STRIDE_SEG + (size_t)row * (size_t)SLM_GU_STRIDE_ROW + (size_t)ln;
+}
+
+// Bank-conflict-free DN dual-branch SLM float index for (seg, row, branch, ln).
 constexpr size_t slm_index(int seg, int row, int branch, int ln) noexcept {
     return (size_t)seg * (size_t)SLM_STRIDE_SEG + (size_t)row * (size_t)SLM_STRIDE_ROW + (size_t)branch * 16u + (size_t)ln;
 }
@@ -304,7 +323,35 @@ inline float slm_lane_el(typename DevSGPack::template C<M> c, int m) {
     }
 }
 
-// DevSGPack policy writing segment outputs directly to AS(3) local_accessor SLM (only live rows m < cnt).
+// DevSGPack policy for Win #51A branch-split GU SLM (4,608 B):
+//   - Branch 0 (gate) is written directly into AS(3) local_accessor SLM (only live rows m < cnt).
+//   - Branch 1 (up) is captured into SROA-scalarized register array up_out[0..M-1] (0 B private, 0 B spill).
+struct DevSGPackSLMGu : DevSGPack {
+    sycl::local_accessor<float, 1> slm;
+    size_t seg_base;
+    int cnt;
+    const float *b0_tag;
+    float *up_out;
+
+    template <int M>
+    void store(float *dst, typename DevSGPack::template C<M> c) const {
+        if (dst == b0_tag) {
+            INK_NVSP_SLM_UNROLL
+            for (int m = 0; m < M; ++m) {
+                if (m < cnt) {
+                    slm[seg_base + (size_t)m * (size_t)SLM_GU_STRIDE_ROW + (size_t)ln] = slm_lane_el<M>(c, m);
+                }
+            }
+        } else {
+            INK_NVSP_SLM_UNROLL
+            for (int m = 0; m < M; ++m) {
+                up_out[m] = slm_lane_el<M>(c, m);
+            }
+        }
+    }
+};
+
+// DevSGPack policy writing dual-branch segment outputs directly to AS(3) local_accessor SLM (DN: 5,120 B).
 struct DevSGPackSLM : DevSGPack {
     sycl::local_accessor<float, 1> slm;
     size_t seg_base;
@@ -323,7 +370,7 @@ struct DevSGPackSLM : DevSGPack {
     }
 };
 
-// Kernel 1: WG-flipped parallel-K SLM-folded NVFP4 gate|up (NSEG = 9, 144 work-items/WG, 9 KiB SLM, grf_size<128>).
+// Kernel 1: WG-flipped parallel-K branch-split SLM-folded NVFP4 gate|up (NSEG = 9, 144 work-items/WG, 4,608 B SLM <= 8 KiB, grf_size<128>).
 template <int IU = IU_DEF>
 struct XSmall3SlmGu {
     static constexpr int GRF = 128, MMAX = SLM_MMAX, NSEG = SLM_GU_NSEG;
@@ -347,13 +394,13 @@ struct XSmall3SlmGu {
 
     template <int M>
     void run_seg(sycl::sub_group sg, int ln, int seg, int cnt, const uint8_t *We, int blk0, int blk1, int k0, int ns,
-                 const uint16_t *pa) const {
+                 const uint16_t *pa, float *up_buf) const {
         const uint8_t *c0 = We + (size_t)blk0 * (size_t)L.steps * (size_t)CSB;
         const uint8_t *c1 = We + (size_t)blk1 * (size_t)L.steps * (size_t)CSB;
         const uint32_t d0 = ldg<uint32_t>(We + L.desc_off + ((size_t)blk0 * (size_t)L.ngroups + (size_t)seg) * 4u);
         const uint32_t d1 = ldg<uint32_t>(We + L.desc_off + ((size_t)blk1 * (size_t)L.ngroups + (size_t)seg) * 4u);
         float btag[2];
-        const DevSGPackSLM o{{{sg, ln, cols, 2 * nff}}, slm, (size_t)seg * (size_t)SLM_STRIDE_SEG, cnt, &btag[0]};
+        const DevSGPackSLMGu o{{{sg, ln, cols, 2 * nff}}, slm, (size_t)seg * (size_t)SLM_GU_STRIDE_SEG, cnt, &btag[0], up_buf};
         s3_pack<M, IU>(o, c0, c1, d0, d1, We + L.pay_off, L.pay_cap, k0, ns, pa, pp, cols, &btag[0], &btag[1]);
     }
 
@@ -378,12 +425,15 @@ struct XSmall3SlmGu {
         const int seg = (int)sg.get_group_linear_id(); // 0..8
         const int ln = (int)sg.get_local_linear_id();  // 0..15
         const int rbk = (int)it.get_group(1);          // 0..nff/16 - 1
+        const size_t seg_base = (size_t)seg * (size_t)SLM_GU_STRIDE_SEG;
 
-        // 1 pass for normal cnt <= 8 tiles (0 extra barriers); 2 passes of <= 8 rows for degenerate cnt in 9..16
+        // 1 pass for normal cnt <= 8 tiles (0 extra pass barriers); 2 passes of <= 8 rows for degenerate cnt in 9..16
         for (int sub = 0; sub < cnt; sub += MMAX) {
             if (sub > 0) it.barrier(sycl::access::fence_space::local_space);
             const int scnt = imin(MMAX, cnt - sub);
             const int sub_s0 = one ? 0 : (s0 + sub);
+            // Constant-indexed across #pragma unroll loops so IGC SROA-promotes up_buf to 8 scalar registers (0 B private)
+            float up_buf[MMAX] = {};
             {
                 const int e = clamp_expert(g.tile_exp[t], L.ne);
                 const uint8_t *We = W + (size_t)e * L.estride;
@@ -392,23 +442,42 @@ struct XSmall3SlmGu {
                 const int k0 = seg * SEG;
                 const int ns = imin(SEG, L.steps - k0);
                 const uint16_t *pa = P + (size_t)sub_s0 * (size_t)cols + (size_t)k0 * 16u;
-                if (scnt <= 1) run_seg<1>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa);
-                else if (scnt <= 2) run_seg<2>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa);
-                else if (scnt <= 4) run_seg<4>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa);
-                else run_seg<8>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa);
+                if (scnt <= 1) run_seg<1>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
+                else if (scnt <= 2) run_seg<2>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
+                else if (scnt <= 4) run_seg<4>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
+                else run_seg<8>(sg, ln, seg, scnt, We, blk0, blk1, k0, ns, pa, up_buf);
             }
 
+            // Barrier #1 (WG-uniform): all 9 SGs have written branch 0 (gate) into 4,608 B SLM
             it.barrier(sycl::access::fence_space::local_space);
 
-            // Phase 2 (completely disjoint live range from Phase 1): 1 SG per live row r = seg (scnt <= 8 < NSEG = 9)
+            float tg = 0.0f;
+            const size_t rbase = (size_t)seg * (size_t)SLM_GU_STRIDE_ROW + (size_t)ln;
             if (seg < scnt) {
-                float tg = 0.0f, tu = 0.0f;
-                const size_t rbase = (size_t)seg * (size_t)SLM_STRIDE_ROW + (size_t)ln;
                 INK_NVSP_SLM_UNROLL
                 for (int s = 0; s < NSEG; ++s) {
-                    const size_t sb = (size_t)s * (size_t)SLM_STRIDE_SEG + rbase;
-                    tg = tg + slm[sb];
-                    tu = tu + slm[sb + 16u];
+                    tg = tg + slm[(size_t)s * (size_t)SLM_GU_STRIDE_SEG + rbase];
+                }
+            }
+
+            // Barrier #2 (WG-uniform): all SGs finished reading gate before reusing the 4,608 B SLM for branch 1 (up)
+            it.barrier(sycl::access::fence_space::local_space);
+
+            INK_NVSP_SLM_UNROLL
+            for (int m = 0; m < MMAX; ++m) {
+                if (m < scnt) {
+                    slm[seg_base + (size_t)m * (size_t)SLM_GU_STRIDE_ROW + (size_t)ln] = up_buf[m];
+                }
+            }
+
+            // Barrier #3 (WG-uniform): all 9 SGs have written branch 1 (up) into 4,608 B SLM
+            it.barrier(sycl::access::fence_space::local_space);
+
+            if (seg < scnt) {
+                float tu = 0.0f;
+                INK_NVSP_SLM_UNROLL
+                for (int s = 0; s < NSEG; ++s) {
+                    tu = tu + slm[(size_t)s * (size_t)SLM_GU_STRIDE_SEG + rbase];
                 }
                 const bool sc = op.escale != nullptr;
                 const float es = sc ? op.escale[clamp_expert(g.tile_exp[t], L.ne)] : 1.0f;
