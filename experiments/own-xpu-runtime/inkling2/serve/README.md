@@ -60,13 +60,17 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   count before the 17-to-16 decision. New prompt/vision work, EOF or shutdown closes dispatch and drains accepted work
   before engine destruction. Explicit `Q` keeps the process attached to its reader until active requests receive the
   reader's terminal exit notification.
-- Symmetric tensor parallelism (`INK_TP2`, Win #45) is an opt-in mode of the non-wide `ink_run` binary, not
-  an HTTP serving topology managed by this wrapper. Do not set `INK_TP2` in the server's environment or
-  `engine_env`. A flat `"cards": [0, 1]` starts two workers, both inheriting the same pair; a nested
-  `"cards": [[0, 1]]` selects layer split, which `INK_TP2` rejects. The standard launcher does not reserve
-  the second TP rank from `INK_TP2`, and `/health` lists logical worker cards, not both TP ranks.
-  Validate the two-card CLI separately with exclusive access to both devices. Do not use its token rates
-  as HTTP or data-parallel measurements.
+- Tensor parallelism (TP=2, Win #46): set `"tp2": true`, `"cards": [[0, 1]]`, and `"seqs_per_card": 1` in
+  `config.json` and leave `"split"` unset. Each ordered pair is one worker and one conversation, not two
+  data-parallel workers. The first card owns the worker log and the entry in `GET /health`; the launcher
+  locks both cards. Use disjoint pairs if configuring more than one worker. A flat list like `[0, 1]`
+  does not configure a TP=2 pair.
+  Use the non-wide `ink_run` from Win #46 or later with `INK_SERVE=1`, the matching server and launcher,
+  and the runtime's default weight layouts. The server takes the pair from `config.json`, not an inherited
+  or `engine_env` `INK_TP2` value. After `@@READY`, it requires the matching `@@TP2 0 1` acknowledgement
+  before marking the worker ready. TP=2 does not support pictures or saved prompt caches. Draft and
+  speculation settings can still be passed through. Start with one `ctx_tiers` entry sized for the workload
+  and checked against live free memory on both cards; do not assume the layer-split context or cache behavior.
 - The model split over cards (for contexts past one card's 530K, up to the trained 1,048,576): an entry of `"cards"`
   may be a list of cards, with `"split"` naming where each next card's part starts (`"cards": [[1, 2]], "split": "25"`:
   applications 0-24 on card 1, 25-47 on card 2; rows pass through host memory, never card to card). The engine holds
