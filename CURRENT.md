@@ -1,5 +1,30 @@
 # Current Workspace State
 
+- Dec 01 05:07 UTC: **Win #48 (`ad89ab4faf`) — `4×B70 TP=4` (`INK_TP4=<c0>,<c1>,<c2>,<c3>`) + Hybrid Spin-Park `WorkerPool` (`100% → 0.0%` Idle Server CPU) + Live `2M` Context on `4×B70` (`16→16` spills / `ZERO_CANDIDATE_SPILLS`, `141/141` Codex audits, `642/642` ASan+UBSan, `15/15 check-exact.sh`, `0.00%` TP=2 regression, `ZERO_GPU_FAULTS`) — NEW ALL-TIME `270.7 tok/s` 1024t & `326.3 tok/s` 256t LocalMaxxing Records (`26/26` Verified!), `242.16 tok/s` Cold 12-Prompt OpenAI Suite (`142.5 ms` TTFT), `339.78 tok/s` @ 60K, `299.95 tok/s` @ 100K (`8.90 GiB`/card), & Live `2M` Context (`2,097,152` tokens, `9.10 GiB` free/card)!**
+  - **Installed Production Binaries & Server (as of `ad89ab4faf`):**
+    - `/home/steve/inkling-serve/bin/ink_run` updated to **Win #48 `ad89ab4faf`** (`SHA-256 5fa947823acc8aed2ff3b2ffdb00ef34024c2754b0e5bc3cf7e46c8d9e415358`, `16→16` spills / `ZERO_CANDIDATE_SPILLS`, `141/141` Codex GPT-6.2-Astra pre-GPU static audits [`#136–#136g VERDICT: APPROVED`], `642/642` ASan+UBSan FMA+no-FMA, `15/15 check-exact.sh`, `2×B70 TP=2` ABBA vs Win #47 `275.61` vs `275.60 tok/s` [`0.00%` regression], `ZERO_GPU_FAULTS`).
+    - `/home/steve/inkling-serve/server.py` updated to **Win #48 `ad89ab4faf`** (`SHA-256 b7dd2a150567ed634578835474704fa172be72b282f1ae1e57272be0d837aeb7`, native `"tp4": true, "cards": [[0, 1, 2, 3]]` + `@@TP4` handshake, quad-card lock in `scripts/on-card.sh`).
+    - `/home/steve/inkling-serve/bin/ink_run_multi` remains on **Win #43 `586f898204`** (`SHA-256 1b03b1665edfe7007e851108423d36e2a9c8b80d5ee44d317024a157d0d44cd6`).
+  - **Architecture (`tp_world ∈ {2, 4}` unified across `tp2_moe.hpp`, `engine.hpp`, `dspark.hpp`, `ink_run.cpp`, `on-card.sh`, `server.py`):**
+    - `32` experts/card (`1/4` MoE weights + `1/4` NVSP RAW8 sidecar), `6` Q / `2` KV heads per card on the 8 full-context apps (`−75%` full-context KV VRAM), `50,256` vocab rows/card (`w:output` 4-way split, rank 3 valid `49,290`), exact IEEE-754 pairwise-tree `((p0+p1)+(p2+p3))` ordinary pageable-host all-reduce (0 P2P, 0 pinned/USM-host, 1 barrier per exchange).
+    - Hybrid spin-park `WorkerPool` (Dekker `seq_cst` spin-then-futex-park) cutting idle server CPU from **`100%` of 1 core → `0` ticks/2s (`0.0%` CPU)** with `<0.5 µs` hot dispatch + `8192`-spin `SyncBarrier`.
+  - **Verified `4×B70 TP=4` CLI Benchmarks (`INK_TP4=0,1,2,3`, `100%` bit-identical `Plain == DFlash2 == DSpark == FullLogitStitch` `0-ULP` lossless spec & rollback, `ZERO_GPU_FAULTS`):**
+    - **`code 320t` (`ctx=4096`):** **`295.83 tok/s`** DFlash2 (Plain `101.56`, DSpark `233.96`), `9.31 / 9.04 GiB` base (`10.00 GiB` w/ DF2).
+    - **`haiku 64t` (`ctx=2048`):** **`223.29 tok/s`** DFlash2 (Plain `101.10`, DSpark `162.04`), **`7.01 / 6.74 GiB` base (`7.64 GiB` w/ DF2, `23.75 GiB` free/card!)**.
+    - **`long 3127t→768t` (`ctx=4096`):** **`165.76 tok/s`** DFlash2 / **`218.44 tok/s`** DSpark (Plain `97.86`).
+    - **`36K` (`n36k`, `ctx=40960`, `ub=4096`):** **`167.49 tok/s`** decode, `1,114.1 tok/s` prefill, `10.96 / 10.00 GiB` VRAM (`20.42 GiB` free).
+    - **`60K` (`n60k`, `ctx=65536`, `ub=4096`):** **`339.78 tok/s`** decode (`91.5%` accept, `6.54 tok/check`), `1,115.3 tok/s` prefill, `11.19 / 10.22 GiB` VRAM (`20.21 GiB` free).
+    - **`100K` (`n100k`, `ctx=106496`, `ub=2048`):** **`299.95 tok/s`** decode (`6.07 tok/check`), `1,098.1 tok/s` prefill, **`8.90 / 8.01 GiB` VRAM (`22.50 GiB` free/card!)**.
+    - **`1M` ctx (`1,048,576`, `ub=512`):** **`13.63 / 13.36 GiB` VRAM (`18.01 GiB` free/card!)**.
+    - **`2M` ctx (`2,097,152`, `ub=512`):** **LIVE-VERIFIED on `4×B70 32 GB`** — **`21.73 / 21.46 GiB` base (`22.30 GiB` w/ DF2, `9.10 GiB` free/card!)**, **`214.14 tok/s`** 8t decode smoke!
+  - **Official Cold 12-Prompt OpenAI Realistic Server Gate (`results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json` + `health-dflash2-tp4-c0123.json`, `ctx=65536`, `cached_zero=12/12`, `passed=True`, idle CPU `0` ticks/2s `0.0%`):**
+    - **Win #48 `4×B70 TP=4` DFlash2 (`ad89ab4faf`, Cards `0+1+2+3`):** **`242.16 tok/s`** CB100 (**`+15.4%` vs Win #47 TP=2 `209.92`, `+36.0%` vs `1×B70` `178.11`**), **`240.58`** med100, **`185.89`** full 512t, **`175.77`** wall, **`142.5 ms`** TTFT (**`−16.5%` vs TP=2 `170.6 ms`**).
+  - **4 New Verified LocalMaxxing Submissions (`lmx v0.1.69`, `status: APPROVED`, `verifiedRun: true`, `gpuCount: 4`, `vramGb: 32`, `engineCommit: ad89ab4faf`, total `26/26` verified!):**
+    - **`reasoning-v1` (1024t):** **`270.7 tok/s`** (**NEW ALL-TIME 1024t RECORD**, **`+15.0%` vs Win #47 TP=2 `235.4`**, **`+36.9%` vs `1×B70` `197.7`**, `tokSTotal 325.0`, `tokSPrefill 1,038.8`, `ttftMs 283.99`) — ID `cmx48hqlv00jhll01j9e872sv`
+    - **`code-v1` (1024t):** **`231.8 tok/s`** (`tokSTotal 272.1`, `tokSPrefill 975.5`, `ttftMs 246.84`) — ID `cmx48i4xb00jkll013jl3g61y`
+    - **`code-v1` (256t):** **`326.3 tok/s`** (`tokSTotal 482.8`, `tokSPrefill 973.1`, `ttftMs 247.66`) — ID `cmx48g10c00ikll01itfjs9ri`
+    - **`reasoning-v1` (256t):** **`316.5 tok/s`** (`tokSTotal 506.7`, `tokSPrefill 1,047.9`, `ttftMs 281.52`) — ID `cmx48fw5200ihll0134m2m3l4`
+
 - Dec 01 03:29 UTC: **Wins #45–#47 — `2×B70` Symmetric Lockstep TP=2 (Phases 1–3) + 8-Full-App Head-Parallel Attention + Live `1M` Context on `2×B70` + DFlash2 `kvx=3.85e-6` Long-Ctx Fix (`ink_run` Win #47 `10490d6e6b`, `16→16` spills / `ZERO_CANDIDATE_SPILLS`, `140/140` Codex audits, `524/524` ASan+UBSan, `15/15 check-exact.sh`, `ZERO_GPU_FAULTS`) — NEW ALL-TIME `235.4 tok/s` 1024t LocalMaxxing Record (`22/22` Verified!), `275.84 tok/s` Direct Code, `209.92–215.80 tok/s` Cold 12-Prompt OpenAI Server, `196.36 tok/s` @ 100K, & `1M` Context Live on `2×B70`!**
   - **Installed Production Binaries (as of `10490d6e6b`):**
     - `/home/steve/inkling-serve/bin/ink_run` updated to **Win #47 `10490d6e6b`** (`SHA-256 7a85817438e5601973c51e9dc8c4111e26537e8695079b60c8805cb5b5d93422`, `16→16` spills / `ZERO_CANDIDATE_SPILLS`, `15/15 check-exact.sh` [`426/426 s5`, `426/426 p300`, `51,214,848 B haiku`], `140/140` Codex GPT-6.2-Astra static audits [`Audits #131–#135c`], `524/524` ASan+UBSan FMA+no-FMA, `ZERO_GPU_FAULTS`).
