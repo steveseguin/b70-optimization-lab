@@ -142,7 +142,7 @@ def exercise(count, *, maximum=16, first_options=None, final_options=None, cance
     context=max(128,len(prompt)+maximum+32)
     plan=dict(rolling_depth2=True,use_proposals=True,prompt_tokens=prompt,max_new=maximum,
         context=context,vocab=97,eos_token_ids=[96],request_sha256=sha256(b'rolling-wire').hexdigest(),verify_restore=True,
-        prefill_rows=prefill_rows,provider_stage=0,speculative_depth=3 if prefill_rows else 2,seconds=10)
+        prefill_rows=prefill_rows,provider_stage=provider_stage,speculative_depth=3 if prefill_rows else 2,seconds=10)
     if trace_limit is not None:plan['coordinator_trace_limit']=trace_limit
     if (first_options or {}).get('capture_ready'):plan['capture_ready_overlap']=True
     plan['stages']=[dict(id=i) for i in range(count)]
