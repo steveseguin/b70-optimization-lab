@@ -263,6 +263,68 @@ class ServeWideTest(unittest.TestCase):
 
                 asyncio.run(run())
 
+    def test_first_request_uses_admitted_context_tier(self):
+        for warming in (False, True):
+            with self.subTest(warming=warming):
+                mod, _ = self.load_server(extra={"ctx_tiers": [32, 64]})
+
+                async def run():
+                    slot = mod.SLOTS[0]
+                    engine = slot.engine
+                    prompt = b"hello" + b" world" * 4
+                    started = []
+                    finished_background_load = asyncio.Event()
+
+                    async def start():
+                        started.append(engine.ctx)
+                        engine.gen += 1
+                        engine.state = "ready"
+
+                    async def stop():
+                        engine.state = "stopped"
+
+                    async def send(line):
+                        fields = line.split()
+                        self.assertEqual(fields[0], "G")
+                        needed = int(fields[5]) + int(fields[2]) + 16
+                        self.assertGreaterEqual(engine.ctx, needed)
+                        engine.queues[fields[1]].put_nowait(("D", ["eos", "29", "0", "0", "0", "0", "0", "0", "29"]))
+
+                    async def background_load():
+                        async with engine.start_lock:
+                            engine.state = "loading"
+                            await finished_background_load.wait()
+                            await engine.start()
+
+                    with mock.patch.object(engine, "start", side_effect=start), \
+                         mock.patch.object(engine, "stop", side_effect=stop), \
+                         mock.patch.object(engine, "send", side_effect=send):
+                        task = None
+                        if warming:
+                            task = asyncio.create_task(background_load())
+                            await asyncio.sleep(0)
+                            self.assertEqual(engine.state, "loading")
+                            # Finish warmup while the request is waiting for the worker. Tokenization
+                            # still needs to see the loading state when the old resize check ran.
+                            original_acquire = engine.start_lock.acquire
+
+                            async def release_then_acquire():
+                                finished_background_load.set()
+                                return await original_acquire()
+
+                            engine.start_lock.acquire = release_then_acquire
+                        try:
+                            await asyncio.wait_for(mod._engine_job(
+                                slot, prompt, ("raw",), 4, mock.AsyncMock(), {"alive": lambda: True}
+                            ), timeout=2)
+                            self.assertEqual(started, [32, 64] if warming else [64])
+                        finally:
+                            if task is not None:
+                                finished_background_load.set()
+                                await task
+
+                asyncio.run(run())
+
     def load_server(self, seqs=1, extra=None, omit_seqs=False, env_override=None):
         self.loads += 1
         directory = self.base / f"server-{self.loads}"

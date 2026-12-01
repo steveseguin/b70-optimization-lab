@@ -1042,31 +1042,35 @@ async def _engine_job(slot, prompt_bytes: bytes, mode, max_new: int, on_event, c
                        f"({ENGINE.max_ctx} tokens)", code="context_length_exceeded")
         max_new = max(1, min(max_new, room))
         tier = next(t for t in ENGINE.tiers if t >= len(ids) + max_new + 16)
-        if ENGINE.state == "ready" and tier > ENGINE.ctx:
-            t_g = time.time()
-            # TP=2 cannot save prompt caches; the new worker reads the complete assembled token list below.
-            if extend and not ENGINE.tp2_cards:  # otherwise save the prefix so the new worker can reuse it
-                kind, data = await _engine_save(slot, LIB / f"_held-c{ENGINE.card}.inkc")
-                if kind != "W":
-                    log("could not save the held conversation before growing: " + " ".join(data))
-            await ENGINE.stop()
-            log(f"card {ENGINE.card}: context {ENGINE.ctx} -> {tier} for a conversation of {len(ids)} + {max_new} tokens")
-            ENGINE.ctx = tier
-            await ENGINE.start()
-            STATS["context_changes"] += 1
-            log(f"context change took {time.time() - t_g:.1f} s before the request")
-        elif ENGINE.state == "ready" and not extend and tier < ENGINE.ctx and len(ids) >= CFG.get("shrink_min_prompt", 8192):
-            await ENGINE.stop()
-            log(f"card {ENGINE.card}: context {ENGINE.ctx} -> {tier} for a new conversation of {len(ids)} tokens")
-            ENGINE.ctx = tier
-            STATS["context_changes"] += 1
-        if not extend:
-            SESSION.clear()
-        if ENGINE.state != "ready":
-            SESSION.clear()
-            async with ENGINE.start_lock:  # (shared by the card's conversation places)
-                if ENGINE.state != "ready":
-                    await ENGINE.start()
+        # Background warmup can change readiness and context under this lock.
+        # Recheck both before selecting a worker for the already-admitted request.
+        async with ENGINE.start_lock:
+            if ENGINE.state == "fault":
+                raise EngineError(ENGINE.detail)
+            if ENGINE.state == "ready" and tier > ENGINE.ctx:
+                t_g = time.time()
+                # TP=2 cannot save prompt caches; the new worker reads the complete assembled token list below.
+                if extend and not ENGINE.tp2_cards:  # otherwise save the prefix so the new worker can reuse it
+                    kind, data = await _engine_save(slot, LIB / f"_held-c{ENGINE.card}.inkc")
+                    if kind != "W":
+                        log("could not save the held conversation before growing: " + " ".join(data))
+                await ENGINE.stop()
+                log(f"card {ENGINE.card}: context {ENGINE.ctx} -> {tier} for a conversation of {len(ids)} + {max_new} tokens")
+                ENGINE.ctx = tier
+                await ENGINE.start()
+                STATS["context_changes"] += 1
+                log(f"context change took {time.time() - t_g:.1f} s before the request")
+            elif ENGINE.state == "ready" and not extend and tier < ENGINE.ctx and len(ids) >= CFG.get("shrink_min_prompt", 8192):
+                await ENGINE.stop()
+                log(f"card {ENGINE.card}: context {ENGINE.ctx} -> {tier} for a new conversation of {len(ids)} tokens")
+                ENGINE.ctx = tier
+                STATS["context_changes"] += 1
+            if not extend:
+                SESSION.clear()
+            if ENGINE.state != "ready":
+                SESSION.clear()
+                ENGINE.ctx = tier
+                await ENGINE.start()
         gen = []
         t0 = time.time()
         st = {"stopped": False}
