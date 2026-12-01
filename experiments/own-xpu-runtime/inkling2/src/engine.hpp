@@ -75,6 +75,7 @@
 #include "xmx_esimd_m28.hpp"
 #include "xmx_nvfp4_scale_pack.hpp"
 #include "xmx_nvfp4_scale_pack_ext.hpp"
+#include "tp2_moe.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
@@ -563,6 +564,150 @@ struct Engine {
     int drafter_ring = 0;
     bool keep_states = false;
     int chk_n = 0;          // tokens of the last check
+#ifndef INK_WIDE_MULTI
+    // Win #45: Symmetric Lockstep 2xB70 TP=2 MoE + Column-Split Output (INK_TP2=<c0>,<c1>; ordinary host memory ONLY)
+    int tp2_rank = -1;                              // 0 (leader) or 1 (peer) when attached, -1 when off
+    tp2m::Bridge *tp2 = nullptr;                    // driver-owned shared ordinary-host staging bridge
+    Engine *tp2_peer = nullptr;                     // rank 0 holds pointer to rank 1; nullptr on rank 1
+    std::shared_ptr<tp2m::AsyncErrState> tp2_async; // latching sycl::async_handler state on d.q
+    float *tp2_y_local = nullptr;                   // [SB_MAX, E] local partial MoE combine
+    float *tp2_y_peer = nullptr;                    // [SB_MAX, E] peer partial MoE combine received via host
+    float *tp2_moe_sum = nullptr;                   // [SB_MAX, E] identical (card0 + card1) MoE sum on both cards
+    float *tp2_amx_val = nullptr;                   // [SB_MAX] local greedy argmax values
+    Tensor tp2_out_t{};                             // half-vocab Tensor descriptor for column-split w:output
+    WView tp2_out_v{};                              // half-vocab WView for column-split w:output
+    int tp2_out_valid = 0;                          // valid rows owned by this rank (rank 0: half_v, rank 1: vocab - half_v)
+    int tp2_lg_rows = 0;                            // allocated logit rows in lg (must match across ranks)
+    int tp2_exch_idx = 0;                           // incremented per TP2 MoE exchange so h_y alternates cleanly on mixed layers
+    bool tp2_greedy_ready = false;                  // true when last step populated tp2->merged_ids via greedy fast path
+    bool tp2_full_logits = false;                   // driver sets true when caller reads e.lg directly (e.g. INK_SAVE_GEN)
+    bool tp2_peer_obs = false;                      // mirrored from rank 0 -> rank 1 so app47_live_spec agrees 100%
+    bool tp2_peer_dump_out = false;                 // mirrored from rank 0 -> rank 1 so tp2_want_full agrees 100%
+
+    void tp2_sync() { tp2m::sync_queue(d, tp2_async.get()); }
+
+    // Exact per-rank live VRAM admission budget matching Engine's SWA ring (next_pow2(n_swa + ub + PVB)), 49 layer buffers,
+    // and ub-scaled mix/control/expert/XMX workspace allocations (checked 64-bit arithmetic, immune to overflow).
+    static size_t tp2_estimate_vram_bytes(const HParams &h, int cap, int ub, bool with_drafter, size_t &out_reserve_b) {
+        if (cap < 0 || cap > (1 << 22)) throw std::runtime_error("INK_TP2: context cap out of admitted range");
+        if (ub <= 0 || ub > 65536) throw std::runtime_error("INK_TP2: INK_UBATCH out of admitted range (1..65536)");
+        if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || h.n_head <= 0 || h.n_head > 128 ||
+            h.n_head_kv <= 0 || h.n_head_kv > 64 || h.head_dim < 16 || h.head_dim > 512 ||
+            h.n_app <= 0 || h.n_app > 128 || h.n_swa <= 0 || h.n_swa > 65536 || (int)h.swa.size() < h.n_app)
+            throw std::runtime_error("INK_TP2: model hyperparameters out of admitted range");
+        auto chk_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+            if (b != 0 && a > std::numeric_limits<uint64_t>::max() / b)
+                throw std::runtime_error("INK_TP2: VRAM budget multiplication overflow");
+            return a * b;
+        };
+        auto chk_add = [](uint64_t a, uint64_t b) -> uint64_t {
+            if (a > std::numeric_limits<uint64_t>::max() - b)
+                throw std::runtime_error("INK_TP2: VRAM budget addition overflow");
+            return a + b;
+        };
+        const uint64_t cap_u = (uint64_t)cap;
+        const uint64_t ub_u = (uint64_t)ub;
+        const bool vt_on = !std::getenv("INK_VT") || std::atoi(std::getenv("INK_VT"));
+        const uint64_t vld_u = vt_on ? ((cap_u + 15u) / 16u * 16u) : cap_u;
+        const uint64_t rw_need = chk_add(chk_add((uint64_t)h.n_swa, ub_u), (uint64_t)fz::PVB);
+        uint64_t rw = (uint64_t)PVB_RING_MIN;
+        while (rw < rw_need) {
+            if (rw > (1ull << 29)) throw std::runtime_error("INK_TP2: SWA ring size overflow");
+            rw <<= 1;
+        }
+        const bool ring_on = vt_on && !(std::getenv("INK_RING") && !std::atoi(std::getenv("INK_RING"))) && rw < cap_u;
+        uint64_t n_full = 0, n_swa = 0;
+        for (int a = 0; a < h.n_app; ++a) (h.swa[a] ? ++n_swa : ++n_full);
+        const uint64_t kd = chk_mul((uint64_t)h.n_head_kv, (uint64_t)h.head_dim);
+        const uint64_t half_b = sizeof(sycl::half);
+        const uint64_t kv_pos_full = chk_add(cap_u, vld_u);
+        const uint64_t kv_pos_swa = ring_on ? chk_mul(2u, rw) : kv_pos_full;
+        const uint64_t full_kv_b = chk_mul(chk_mul(n_full, kv_pos_full), chk_mul(kd, half_b));
+        const uint64_t swa_kv_b = chk_mul(chk_mul(n_swa, kv_pos_swa), chk_mul(kd, half_b));
+        const uint64_t E_u = (uint64_t)h.n_embd;
+        const uint64_t lbuf_b = chk_mul(chk_mul((uint64_t)(h.n_app + 1), ub_u), chk_mul(E_u, sizeof(float)));
+        // ub-scaled activation/mix/control/expert/XMX workspace (INK_FLASH=1, default P_MB; ~3.35 GiB @ ub=8192).
+        const uint64_t workspace_b = chk_add(chk_mul(ub_u, 348160ull), 640ull * 1024ull * 1024ull);
+        const bool nvsp_on = !std::getenv("INK_NVSP") || std::strcmp(std::getenv("INK_NVSP"), "0") != 0;
+        const uint64_t weights_b = (uint64_t)(14.3 * 1073741824.0);
+        const uint64_t nvsp_b = nvsp_on ? (uint64_t)(1.22 * 1073741824.0) : 0u;
+        const uint64_t draft_b = with_drafter ? (uint64_t)(0.8 * 1073741824.0) : 0u;
+        out_reserve_b = (size_t)512ull * 1024ull * 1024ull;
+        uint64_t tot = weights_b;
+        for (uint64_t term : {nvsp_b, lbuf_b, workspace_b, full_kv_b, swa_kv_b, draft_b, (uint64_t)out_reserve_b})
+            tot = chk_add(tot, term);
+        return (size_t)tot;
+    }
+
+    void tp2_attach(int rank, tp2m::Bridge *br, Engine *peer, std::shared_ptr<tp2m::AsyncErrState> async_st) {
+        if (rank != 0 && rank != 1) throw std::invalid_argument("tp2_attach: rank must be 0 or 1");
+        if (!br) throw std::invalid_argument("tp2_attach: null bridge");
+        if (!async_st) throw std::invalid_argument("tp2_attach: null async_st (attach latching queue before Engine setup)");
+        if ((rank == 0) != (peer != nullptr)) throw std::invalid_argument("tp2_attach: rank 0 requires peer; rank 1 requires nullptr");
+        if (tp2_rank >= 0) throw std::runtime_error("tp2_attach: already attached");
+        if (dump.on()) throw std::runtime_error("tp2_attach: INK_DUMP is not supported with INK_TP2");
+        if (split() || prev || next) throw std::runtime_error("tp2_attach: incompatible with INK_SPLIT");
+        if (seqs.size() > 1) throw std::runtime_error("tp2_attach: incompatible with INK_SEQS > 1");
+        const HParams &h = m.hp;
+        if (h.n_expert != tp2m::NE_EXPERTS || h.n_used != tp2m::NU_SLOTS || h.n_conv != tp2m::CONV_W)
+            throw std::runtime_error("tp2_attach: model shape unsupported (requires 128 experts, 8 used, conv_w=4)");
+        if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || (h.n_embd % 16) != 0)
+            throw std::runtime_error("tp2_attach: unsupported n_embd");
+        if (!m.output || !m.output.t || !m.output.p || m.output.rb == 0 || m.output.t->ne.size() != 4 ||
+            m.output.t->ne[2] != 1 || m.output.t->ne[3] != 1 || m.output.t->rows() != h.vocab_padded)
+            throw std::runtime_error("tp2_attach: unexpected output.weight layout");
+        if (h.vocab_padded <= 0 || (h.vocab_padded % 2) != 0)
+            throw std::runtime_error("tp2_attach: vocab_padded must be even");
+        const int half_v = h.vocab_padded / 2;
+        if (br->half_vocab != half_v || half_v > h.vocab || h.vocab > h.vocab_padded)
+            throw std::runtime_error("tp2_attach: bridge half_vocab mismatch");
+        const size_t y_elems = (size_t)SB_MAX * (size_t)h.n_embd;
+        for (int r = 0; r < 2; ++r)
+            for (int b = 0; b < 2; ++b)
+                if (br->h_y[r][b].size() < y_elems)
+                    throw std::runtime_error("tp2_attach: bridge h_y staging buffer too small");
+        if (br->h_lg_peer.size() < (size_t)SB_MAX * (size_t)half_v)
+            throw std::runtime_error("tp2_attach: bridge h_lg_peer staging buffer too small");
+        if (tp2_lg_rows < SB_MAX)
+            throw std::runtime_error("tp2_attach: engine lg_rows smaller than SB_MAX");
+        if (rank == 0) {
+            if (peer->d.index == d.index) throw std::runtime_error("tp2_attach: peer must be on a distinct GPU");
+            if (peer->tp2_rank != 1 || peer->tp2 != br)
+                throw std::runtime_error("tp2_attach: attach rank 1 peer before rank 0");
+            if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
+                peer->xmx != xmx || peer->xq != xq || peer->out_lane != out_lane ||
+                peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
+                peer->m.hp.vocab != h.vocab || peer->m.hp.vocab_padded != h.vocab_padded ||
+                peer->m.L.size() != m.L.size() || peer->gu_dec.size() != gu_dec.size() || peer->dn_dec.size() != dn_dec.size())
+                throw std::runtime_error("tp2_attach: rank 0 and rank 1 engines differ in configuration");
+            for (size_t i = 0; i < gu_dec.size(); ++i)
+                if (gu_dec[i].kind != peer->gu_dec[i].kind || dn_dec[i].kind != peer->dn_dec[i].kind)
+                    throw std::runtime_error("tp2_attach: rank 0 and rank 1 expert layouts differ");
+        }
+        tp2_async = std::move(async_st);
+        tp2_sync();
+        if (rank == 1) {
+            prof.on = false;
+            prof.clear();
+        }
+        tp2_y_local = d.alloc<float>(y_elems);
+        tp2_y_peer = d.alloc<float>(y_elems);
+        tp2_moe_sum = d.alloc<float>(y_elems);
+        tp2_amx_val = d.alloc<float>((size_t)SB_MAX);
+        if (!grp.sloc) grp.sloc = d.alloc<int32_t>(grp_slots_cap);
+        tp2_out_t = *m.output.t;
+        tp2_out_t.ne[1] = half_v;
+        tp2_out_t.bytes = (uint64_t)half_v * tp2_out_t.row_bytes();
+        tp2_out_v = m.output.view();
+        tp2_out_v.t = &tp2_out_t;
+        tp2_out_v.p = m.output.p + (size_t)rank * (size_t)half_v * m.output.rb;
+        tp2_out_valid = (rank == 0) ? half_v : (h.vocab - half_v);
+        tp2_greedy_ready = false;
+        tp2_rank = rank;
+        tp2 = br;
+        tp2_peer = peer;
+    }
+#endif
     // INK_XL=0: matrix inputs in the plain layout only (else lane order where the producer writes it, gemv2.hpp)
     bool xl_on = !std::getenv("INK_XL") || std::atoi(std::getenv("INK_XL"));
     int dn_sgw = std::getenv("INK_DN_SGW") ? std::atoi(std::getenv("INK_DN_SGW")) : 1; // lane-order down: sub-groups per group
@@ -1209,7 +1354,8 @@ struct Engine {
             lg = d.alloc<float>(lg_alloc_floats);
         }
 #else
-        lg = d.alloc<float>((size_t)h.vocab_padded * std::max(all_logits ? T : 1, SB_MAX));
+        tp2_lg_rows = std::max(all_logits ? T : 1, SB_MAX);
+        lg = d.alloc<float>((size_t)h.vocab_padded * (size_t)tp2_lg_rows);
 #endif
         // INK_XMX_DENSE's buffers and copies come last: made earlier they moved the buffers after them, and the expert
         // kernels ran ~2 % slower there (2026-11-26)
@@ -1870,7 +2016,23 @@ struct Engine {
 #endif
     }
 
+#ifndef INK_WIDE_MULTI
+    void reset_tp2_local() {
+        n_past = 0;
+        d.q.memset(conv, 0, sizeof(float) * (size_t)2 * conv_n * m.hp.n_app);
+        tp2_sync();
+        cpar = 0;
+        tp2_greedy_ready = false;
+    }
+#endif
+
     void reset() {
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2_peer && tp2) {
+            tp2->worker.run_pair([&]() { reset_tp2_local(); }, [&]() { tp2_peer->reset_tp2_local(); });
+            return;
+        }
+#endif
 #ifdef INK_WIDE_MULTI
         if (prev && seqs.size() > 1) sync_seq();
 #endif
@@ -1895,6 +2057,8 @@ struct Engine {
             sync_seq();
             prev->bind(s);
         }
+#else
+        if (tp2_rank == 0 && tp2_peer) tp2_peer->bind(s);
 #endif
         if (s == bound) return;
         swap_state(seqs[bound]); // the bound state goes home; the members hold seqs[bound]'s empty one
@@ -2942,6 +3106,9 @@ struct Engine {
         s.swa = m.hp.swa[il]; s.all_logits = all_logits; s.drafter_features = feat; s.drafter_hook = !!on_drafter_step;
         s.observer = !!on_step; s.keep_states = keep_states; s.multi_sequence = mrows;
         s.route_stats = route_stats; s.dump = dump.on();
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 1 && tp2_peer_obs) s.observer = true;
+#endif
         return s;
     }
     // the token embedding table in host memory (ink_run leaves it off the card: m.tok_embd.p null; INK_EMBD_HOST=0 keeps
@@ -3441,6 +3608,56 @@ struct Engine {
 
     // one step of ntok <= T tokens at positions n_past..; logits for the last token (or all, if all_logits)
     void step(const int32_t *tok, int ntok) {
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2_peer && tp2) {
+            if (tp2_peer->n_past != n_past || tp2_peer->cpar != cpar)
+                throw std::runtime_error("tp2: peer engine state diverged before step");
+            if (all_logits && (ntok > tp2_lg_rows || ntok > tp2_peer->tp2_lg_rows))
+                throw std::runtime_error("tp2: all_logits ntok exceeds allocated lg rows");
+            const int32_t *tptr = tok;
+            if (!tptr) {
+                if (ntok != 1 || last_tok < 0) throw std::runtime_error("engine: step(nullptr) needs next_token() first");
+                tptr = &last_tok;
+            }
+            tp2_peer->all_logits = all_logits;
+            tp2_peer->host_logits = host_logits;
+            tp2_peer->keep_states = keep_states;
+            tp2_peer->samp = samp;
+            tp2_peer->tp2_full_logits = tp2_full_logits;
+            tp2_peer->tp2_peer_obs = (feat != nullptr) || bool(on_drafter_step) || bool(on_step) || dump.on();
+            tp2_peer->tp2_peer_dump_out = dump.want("result_output");
+            tp2->bar.reset();
+            tp2->worker.run_pair(
+                [&]() { step_local(tptr, ntok); },
+                [&]() { tp2_peer->step_local(tptr, ntok); });
+            if (tp2_greedy_ready) tp2->merge_greedy(n_logit_rows);
+            return;
+        }
+#endif
+        step_local(tok, ntok);
+    }
+
+    void step_local(const int32_t *tok, int ntok) {
+#ifndef INK_WIDE_MULTI
+        struct Tp2AbortGuard {
+            tp2m::Bridge *br;
+            Device &dev;
+            bool active;
+            int entered;
+            Tp2AbortGuard(tp2m::Bridge *b, Device &dv, bool a) noexcept
+                : br(b), dev(dv), active(a), entered(std::uncaught_exceptions()) {}
+            ~Tp2AbortGuard() noexcept {
+                if (active && std::uncaught_exceptions() > entered) {
+                    if (br) br->bar.abort();
+                    try { dev.q.wait(); } catch (...) {}
+                }
+            }
+        } tp2_abort_guard(tp2, d, tp2_rank >= 0);
+        if (tp2_rank >= 0) {
+            tp2_greedy_ready = false;
+            tp2_exch_idx = 0;
+        }
+#endif
         const HParams &h = m.hp;
         const int E = h.n_embd, hd = h.head_dim, nh = h.n_head, nkvh = h.n_head_kv, kd = nkvh * hd;
 #ifdef INK_WIDE_MULTI
@@ -4626,8 +4843,18 @@ struct Engine {
             // INK_DOWN_TAIL (one1 NVFP4 below): exactly the steps whose tail is the plain fz::ffn_tail of one same-sequence
             // row with flat yk (not ffn_tail_s: >= 64 rows; not ffn_tail_reuse: 2-8 rows; no SeqRow, no st_tok, no YSeg);
             // checks (keep_states) keep the separate launches. The XQ layers 20-23 take their own branch.
+#ifndef INK_WIDE_MULTI
+            const bool tp2_moe = tp2_rank >= 0 && tp2 && !mrows && ntok <= SB_MAX && an == ntok && ao == 0 &&
+                                 h.n_expert == tp2m::NE_EXPERTS && h.n_used == tp2m::NU_SLOTS && h.n_conv == tp2m::CONV_W &&
+                                 ((xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
+                                  (xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ));
+            bool tp2_tail_done = false;
+            const bool dt_try = !tp2_moe && down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
+                                h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
+#else
             const bool dt_try = down_tail_on && ntok == 1 && an == 1 && !mrows && !keep_states && st_tok == nullptr &&
                                 h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
+#endif
             bool dt_done = false; // moe_down_tail wrote ffn_out, lo and st_out: no ffn_tail launch
             // INK_XMX, one token: the norm writes the experts' input parts too (xP, part stride E)
             uint16_t *xp1 = xmx && ntok == 1 && ((gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
@@ -4668,9 +4895,15 @@ struct Engine {
 #endif
             else mm(l.gate_inp, fx, rlog, an, ntok);
             const int K = an * h.n_used;
+#ifndef INK_WIDE_MULTI
+            const bool route_grouped = !tp2_moe && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
+                                       h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
+                                       h.n_used <= h.n_expert;
+#else
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
+#endif
 #ifdef INK_WIDE_MULTI
             const bool want_wide_nvfp4 = xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P &&
                                          wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
@@ -4762,6 +4995,27 @@ struct Engine {
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows, segment); segments added in order by the folds
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
+#ifndef INK_WIDE_MULTI
+                        if (tp2_moe) {
+                            tp2m::FilterSpec fs{};
+                            fs.ids = eids; fs.ids_cap = eids_cap;
+                            fs.ntiles = grp.ntiles; fs.ntiles_cap = 1;
+                            fs.tile_exp = grp.tile_exp; fs.tile_exp_cap = grp_tiles_cap;
+                            fs.tile_s0 = grp.tile_s0; fs.tile_s0_cap = grp_tiles_cap;
+                            fs.tile_n = grp.tile_n; fs.tile_n_cap = grp_tiles_cap;
+                            fs.slots = grp.slots; fs.slots_cap = grp_slots_cap;
+                            fs.sloc = grp.sloc; fs.sloc_cap = grp_slots_cap;
+                            fs.ntok = ntok;
+                            fs.e_lo = tp2_rank ? tp2->cut : 0;
+                            fs.e_hi = tp2_rank ? h.n_expert : tp2->cut;
+                            pr("tp2_filter", tp2m::launch_filter_group(d.q, tp2m::FilterPlan::make(fs)));
+                            if (one1) {
+                                if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
+                            } else {
+                                pr("moe_tiles", xm::split_gather_c(d.q, grp, K, fx, E, h.n_used, E, xP, xpp));
+                            }
+                        } else
+#endif
                         if (one1) { // tile k = slot k, its input row split once
                             gg = x1;
                             gg.tile_exp = eids;
@@ -4777,7 +5031,7 @@ struct Engine {
                                 nvsp::GateViewArgs ga{};
                                 ga.cert = nvsp_view_gu[ip];
                                 ga.cols = E; ga.nff = nff; ga.tiles = tl;
-                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, (size_t)h.n_used};
+                                ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, tp2_moe ? grp_tiles_cap : (size_t)h.n_used};
                                 ga.P = xP; ga.pp = (size_t)E; ga.p_cap = xP_u16; ga.one = true; ga.p_rows = 1;
                                 ga.escale = aop.escale; ga.escale_cap = aop.escale ? mfo_escale_floats[ip] : 0;
                                 ga.beta = aop.beta; ga.lb = aop.lb;
@@ -4835,7 +5089,8 @@ struct Engine {
                                     doa.cert = nvsp_view_dn[ip];
                                     doa.cols = nff; doa.rows = E; doa.tiles = tl;
                                     doa.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gg.slots,
-                                             (size_t)h.n_used, (size_t)h.n_used};
+                                             tp2_moe ? grp_tiles_cap : (size_t)h.n_used,
+                                             tp2_moe ? grp_slots_cap : (size_t)h.n_used};
                                     doa.P = xHp; doa.pp = xhpp; doa.p_cap = xHp_u16; doa.one = false; doa.p_rows = h.n_used;
                                     doa.Y = yk; doa.ldy = E; doa.y_rows = h.n_used; doa.y_cap = yk_floats;
                                     const nvsp::DownOnlyPlan dop = nvsp::DownOnlyPlan::make(doa);
@@ -5051,6 +5306,29 @@ struct Engine {
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows) over all inputs
                         const bool one1 = ntok == 1;
                         MoeGroups gg = grp;
+#ifndef INK_WIDE_MULTI
+                        if (tp2_moe) {
+                            tp2m::FilterSpec fs{};
+                            fs.ids = eids; fs.ids_cap = eids_cap;
+                            fs.ntiles = grp.ntiles; fs.ntiles_cap = 1;
+                            fs.tile_exp = grp.tile_exp; fs.tile_exp_cap = grp_tiles_cap;
+                            fs.tile_s0 = grp.tile_s0; fs.tile_s0_cap = grp_tiles_cap;
+                            fs.tile_n = grp.tile_n; fs.tile_n_cap = grp_tiles_cap;
+                            fs.slots = grp.slots; fs.slots_cap = grp_slots_cap;
+                            fs.sloc = grp.sloc; fs.sloc_cap = grp_slots_cap;
+                            fs.ntok = ntok;
+                            fs.e_lo = tp2_rank ? tp2->cut : 0;
+                            fs.e_hi = tp2_rank ? h.n_expert : tp2->cut;
+                            pr("tp2_filter", tp2m::launch_filter_group(d.q, tp2m::FilterPlan::make(fs)));
+                            if (one1) {
+                                if (!xp1) pr("moe_tiles", fxl1 ? xm::split_row_l(d.q, fxl1, E, xP) : xm::split_row(d.q, fx, E, xP));
+                                if (kq) pr("moe_xsum", xq::xsum(d.q, nullptr, 0, xP, (size_t)E, 1, E, xqX));
+                            } else {
+                                pr("moe_tiles", xm::split_gather_c(d.q, grp, K, fx, E, h.n_used, E, xP, xpp));
+                                if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, an, E, xqX));
+                            }
+                        } else
+#endif
                         if (one1) { // tile k = slot k, its input row split once (by the norm: xp1)
                             gg = x1;
                             gg.tile_exp = eids;
@@ -5070,11 +5348,19 @@ struct Engine {
                                 pr(INK_MOE_GU_XQ, xqd::full1<0, 5>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
                             else
                                 pr(INK_MOE_GU_XQ, xq::full<1, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, h.n_used, xP, (size_t)E, true, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+#ifndef INK_WIDE_MULTI
+                            const bool xqdt_try = !tp2_moe && xq_down_tail_on && ntok == 1 && an == 1 && ao == 0 && !mrows && !keep_states &&
+                                                  st_tok == nullptr && yseg.ys == nullptr &&
+                                                  (fd == xqdt::F_Q5_0 || fd == xqdt::F_IQ4_NL) &&
+                                                  h.n_used == xqdt::NU && h.n_conv == xqdt::CONV_W &&
+                                                  h.n_expert >= 1 && h.n_expert <= xqdt::NEXP_MAX;
+#else
                             const bool xqdt_try = xq_down_tail_on && ntok == 1 && an == 1 && ao == 0 && !mrows && !keep_states &&
                                                   st_tok == nullptr && yseg.ys == nullptr &&
                                                   (fd == xqdt::F_Q5_0 || fd == xqdt::F_IQ4_NL) &&
                                                   h.n_used == xqdt::NU && h.n_conv == xqdt::CONV_W &&
                                                   h.n_expert >= 1 && h.n_expert <= xqdt::NEXP_MAX;
+#endif
                             if (xqdt_try) {
                                 xqdt::PlanInput pi{};
                                 pi.fmt = fd; pi.ntok = ntok; pi.n_used = h.n_used; pi.n_expert = h.n_expert;
@@ -5186,12 +5472,73 @@ struct Engine {
             }
 #undef INK_MOE_GU_XQ
 #undef INK_MOE_DN_XQ
+#ifndef INK_WIDE_MULTI
+            if (tp2_moe) {
+                const bool seg = yseg.ys != nullptr;
+                const float *down_esc = f32(l.down_s);
+                const size_t y_cap = (size_t)SB_MAX * (size_t)E;
+                const size_t vec_f = (size_t)ntok * (size_t)E;
+                const size_t vec_b = vec_f * sizeof(float);
+                tp2m::CombineSpec cs{};
+                cs.segmented = seg;
+                cs.y_src = seg ? yseg.ys : yk;
+                cs.y_src_cap = seg ? xS_floats : yk_floats;
+                cs.sloc = grp.sloc; cs.sloc_cap = grp_slots_cap;
+                cs.ids = eids; cs.ids_cap = eids_cap;
+                cs.wts = wts; cs.wts_cap = wts_cap;
+                cs.escale = down_esc; cs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
+                cs.y_out = tp2_y_local; cs.y_out_cap = y_cap;
+                cs.ntok = ntok; cs.E = E;
+                if (seg) {
+                    cs.tiles = std::min(K, (int)grp_tiles_cap);
+                    cs.nseg = yseg.nseg;
+                    cs.mmax = yseg.mmax;
+                }
+                pr("tp2_combine", tp2m::launch_local_combine(d.q, tp2m::CombinePlan::make(cs)));
+
+                const int buf = tp2m::next_exchange_slot(tp2_exch_idx);
+                d.q.memcpy(tp2->h_y[tp2_rank][buf].data(), tp2_y_local, vec_b);
+                tp2_sync();
+                tp2->bar.arrive("tp2: peer aborted during MoE exchange");
+                d.q.memcpy(tp2_y_peer, tp2->h_y[tp2_rank ^ 1][buf].data(), vec_b);
+
+                tp2m::AddSpec as{};
+                as.a = (tp2_rank == 0) ? tp2_y_local : tp2_y_peer;
+                as.b = (tp2_rank == 0) ? tp2_y_peer : tp2_y_local;
+                as.out = tp2_moe_sum;
+                as.a_cap = y_cap; as.b_cap = y_cap; as.out_cap = y_cap;
+                as.count = vec_f;
+                pr("tp2_add", tp2m::launch_add_reduce(d.q, tp2m::AddPlan::make(as)));
+
+                const size_t act_f = act_e_bytes / sizeof(float);
+                tp2m::ConvTailSpec ts{};
+                ts.moe_sum = tp2_moe_sum; ts.moe_sum_cap = y_cap;
+                ts.st_in = st_in; ts.st_in_cap = conv_slot_floats;
+                ts.st_out = st_out; ts.st_out_cap = conv_slot_floats;
+                ts.cw = f32(l.ffn_post_conv); ts.cw_cap = xq_conv_w_floats[ip];
+                ts.fi = fi; ts.fi_cap = act_f;
+                ts.ffn_out = ffn_out; ts.ffn_out_cap = act_f;
+                ts.out = lo; ts.out_cap = act_f;
+                ts.st_tok = (st_tok && ntok > 1) ? st_tok : nullptr;
+                ts.st_tok_cap = ts.st_tok ? (cst_floats > (size_t)il * conv_n ? cst_floats - (size_t)il * conv_n : 0) : 0;
+                ts.sst = ts.st_tok ? sst : 0;
+                ts.off = 2 * kd + E; ts.E = E; ts.ntok = ntok;
+                ts.scale = fz::conv_scale(false);
+                pr("tp2_conv_tail", tp2m::launch_conv_tail(d.q, tp2m::ConvTailPlan::make(ts)));
+                tp2_tail_done = true;
+            }
+#endif
             // Short same-sequence checks only. Flat L20-23 y and the five-segment NVFP4 YSeg use the same reuse kernel;
             // other counts/layouts and every multi-sequence row keep their original tail. dump.on() also forces lq0 = 0,
             // so an == ntok here and the unchanged dump.put calls below observe the reused path's words.
             const bool reuse_ffn = ffn_reuse && !mrows && ntok >= 2 && ntok <= SB_MAX && an == ntok && E > 0 &&
                                    h.n_used > 0 && h.n_used <= 8 &&
                                    (!yseg.ys || (yseg.sloc && yseg.nseg == 5 && yseg.mmax >= an));
+#ifndef INK_WIDE_MULTI
+            if (tp2_tail_done) {
+                // tp2_conv_tail already stored ffn_out, lo, st_out, and optional st_tok
+            } else
+#endif
             if (dt_done) {
                 // moe_down_tail already stored the plain ffn_tail's words; it is taken only where that tail would run
                 if (ntok != 1 || mr || yseg.ys || reuse_ffn) throw std::logic_error("engine: moe_down_tail outside the plain one-token ffn_tail");
@@ -5268,6 +5615,53 @@ struct Engine {
         dump.put(d, "result_norm", fin + (out_last ? (size_t)(ntok - 1) * E : 0), E, out_last ? 1 : ntok);
         const int nl = all_logits ? ntok : 1;
         const float *xl = all_logits ? fin : fin + (size_t)(ntok - 1) * E;
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0 && nl > tp2_lg_rows)
+            throw std::runtime_error("tp2: nl exceeds allocated lg_rows");
+        const bool tp2_split_out = tp2_rank >= 0 && tp2 && ol && nl <= SB_MAX && !mrows;
+        if (tp2_split_out) {
+            const bool tp2_want_full = host_logits || samp.T > 0.0f || dump.want("result_output") || tp2_peer_dump_out || tp2_full_logits;
+            const int lx = (int)xlane_floats(E);
+            const float *x1 = finl + (all_logits ? 0 : (size_t)(ntok - 1) * lx);
+            const int half_v = tp2->half_vocab;
+            const int ldy_out = (tp2_want_full && tp2_rank == 0) ? h.vocab_padded : half_v;
+            if (nl == 1) pr(wlabel(m.output), gemv_v(d.q, tp2_out_v, x1, lx, lg, ldy_out, 1, Tune{1, 1}, true));
+            else {
+                MultiJobs mj;
+                const bool big = mm_big == 1 || (mm_big == 2 && nl > 4);
+                multi_add(mj, tp2_out_v, x1, lg, big ? mm_out_r : 1, lx, ldy_out);
+                pr(wlabel(m.output), gemv_multi_m(d.q, mj, nl, true, 1, big));
+            }
+            if (tp2_want_full && tp2_rank == 0) {
+                for (int t = 0; t < nl; ++t)
+                    pr("softcap", ops::softcap(d.q, lg + (size_t)t * h.vocab_padded, (size_t)half_v, h.softcap));
+            } else {
+                pr("softcap", ops::softcap(d.q, lg, (size_t)nl * (size_t)half_v, h.softcap));
+            }
+            if (!tp2_want_full) {
+                pr("argmax", ops::argmax_rows2(d.q, lg, (size_t)half_v, tp2_out_valid, nl, cids, amx_v, amx_i, tp2_amx_val));
+                d.q.memcpy(tp2->h_amx_v[tp2_rank], tp2_amx_val, sizeof(float) * (size_t)nl);
+                d.q.memcpy(tp2->h_amx_i[tp2_rank], cids, sizeof(int32_t) * (size_t)nl);
+                tp2_sync();
+                tp2_greedy_ready = true;
+            } else {
+                if (tp2_rank == 1) {
+                    d.q.memcpy(tp2->h_lg_peer.data(), lg, sizeof(float) * (size_t)nl * (size_t)half_v);
+                    tp2_sync();
+                }
+                tp2->bar.arrive("tp2: peer aborted during output stitch");
+                if (tp2_rank == 0) {
+                    for (int t = 0; t < nl; ++t)
+                        d.q.memcpy(lg + (size_t)t * h.vocab_padded + half_v,
+                                   tp2->h_lg_peer.data() + (size_t)t * (size_t)half_v,
+                                   sizeof(float) * (size_t)half_v);
+                    tp2_sync();
+                }
+                tp2->bar.arrive("tp2: peer aborted during output stitch release");
+            }
+        } else
+#endif
+        {
         if (ol) {
             const int lx = (int)xlane_floats(E);
             const float *x1 = finl + (all_logits ? 0 : (size_t)(ntok - 1) * lx);
@@ -5311,21 +5705,42 @@ struct Engine {
             mm(m.output, xl, lg, nl);
 #endif
         pr("softcap", ops::softcap(d.q, lg, (size_t)nl * h.vocab_padded, h.softcap));
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) tp2_sync();
+#endif
+        }
         if (feat) d.q.memcpy(feat + (size_t)3 * T * E, fin, sizeof(float) * (size_t)ntok * E);
         if (on_drafter_step) on_drafter_step(pos0, ntok);
         if (on_step) on_step(pos0, ntok);
         n_logit_rows = nl;
         if (mrows) return; // (step_rows moves each sequence on)
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 1) {
+            n_past += ntok;
+            cpar ^= 1;
+            return;
+        }
+#endif
         if (!host_logits && !dump.want("result_output")) {
             n_past += ntok;
             cpar ^= 1;
             return;
         }
         logits.resize((size_t)nl * h.vocab);
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) tp2_sync();
+        else d.q.wait();
+#else
         d.q.wait();
+#endif
         for (int t = 0; t < nl; ++t)
             d.q.memcpy(logits.data() + (size_t)t * h.vocab, lg + (size_t)t * h.vocab_padded, sizeof(float) * h.vocab);
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) tp2_sync();
+        else d.q.wait();
+#else
         d.q.wait();
+#endif
         if (dump.want("result_output")) {
             // logits are in host memory already
             std::ofstream o(dump.dir + "/result_output.f32", std::ios::binary);
@@ -5528,6 +5943,16 @@ struct Engine {
     ops::SampleArgs samp;
     uint64_t samp_seed = 0;
     int next_token() {
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2 && tp2_greedy_ready) {
+            if (samp.T > 0.0f) throw std::runtime_error("tp2: samp.T > 0 after greedy-only step");
+            const int32_t v = tp2->merged_ids[n_logit_rows - 1];
+            d.q.memcpy(ids, &tp2->merged_ids[n_logit_rows - 1], sizeof(int32_t));
+            tp2_sync();
+            last_tok = v;
+            return v;
+        }
+#endif
         const float *row = lg + (size_t)(n_logit_rows - 1) * m.hp.vocab_padded;
         if (samp.T > 0.0f) {
             ops::SampleArgs a = samp;
@@ -5536,6 +5961,12 @@ struct Engine {
         } else
             pr("argmax", ops::argmax_rows2(d.q, row, m.hp.vocab_padded, m.hp.vocab, 1, ids, amx_v, amx_i));
         int32_t v;
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) {
+            d.q.memcpy(&v, ids, sizeof(int32_t));
+            tp2_sync();
+        } else
+#endif
         d.get(&v, ids, 1);
         last_tok = v;
         return v;
@@ -6101,8 +6532,24 @@ struct Engine {
         const bool al = all_logits, hl = host_logits;
         all_logits = true; host_logits = false; keep_states = true;
         const int p0 = n_past; // tok[0] goes at p0; row i chooses the token at p0 + 1 + i
-        step(tok, n);
+        try {
+            step(tok, n);
+        } catch (...) {
+            all_logits = al; host_logits = hl; keep_states = false;
+            throw;
+        }
         all_logits = al; host_logits = hl; keep_states = false;
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2 && tp2_greedy_ready) {
+            if (samp.T > 0.0f) throw std::runtime_error("tp2: samp.T > 0 after greedy-only check");
+            std::vector<int32_t> r(tp2->merged_ids, tp2->merged_ids + n);
+            d.q.memcpy(cids, tp2->merged_ids, sizeof(int32_t) * (size_t)n);
+            tp2_sync();
+            chk_n = n;
+            if (tp2_peer) tp2_peer->chk_n = n;
+            return r;
+        }
+#endif
         if (samp.T > 0.0f) {
             ops::SampleArgs a = samp;
             for (int i = 0; i < n; ++i) a.u[i] = ops::sample_u(samp_seed, p0 + 1 + i);
@@ -6110,13 +6557,22 @@ struct Engine {
         } else
             pr("argmax", ops::argmax_rows2(d.q, lg, m.hp.vocab_padded, m.hp.vocab, n, cids, amx_v, amx_i));
         std::vector<int32_t> r(n);
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) {
+            d.q.memcpy(r.data(), cids, sizeof(int32_t) * (size_t)n);
+            tp2_sync();
+        } else
+#endif
         d.get(r.data(), cids, n);
         chk_n = n;
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2_peer) tp2_peer->chk_n = n;
+#endif
         return r;
     }
     // keep the first a tokens of the last check (1 <= a <= n): the next step writes the later positions again, and
     // the convolution states become those after token a - 1
-    void accept(int a) {
+    void accept_local(int a) {
         if (a < 1 || a > chk_n) throw std::runtime_error("accept: 1 to " + std::to_string(chk_n) + " tokens");
         if (prev) prev->accept(a);
         if (a < chk_n) {
@@ -6124,7 +6580,21 @@ struct Engine {
             const size_t ns = (size_t)m.hp.n_app * conv_n;
             d.q.memcpy(conv + (size_t)cpar * ns, cst + (size_t)(a - 1) * ns, sizeof(float) * ns);
         }
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank >= 0) tp2_sync();
+#endif
         chk_n = 0;
+    }
+    void accept(int a) {
+#ifndef INK_WIDE_MULTI
+        if (tp2_rank == 0 && tp2_peer && tp2) {
+            if (a < 1 || a > chk_n) throw std::runtime_error("accept: 1 to " + std::to_string(chk_n) + " tokens");
+            if (tp2_peer->chk_n != chk_n) throw std::runtime_error("tp2: peer chk_n mismatch in accept");
+            tp2->worker.run_pair([&]() { accept_local(a); }, [&]() { tp2_peer->accept_local(a); });
+            return;
+        }
+#endif
+        accept_local(a);
     }
     int argmax_last() const {
         const int V = m.hp.vocab;

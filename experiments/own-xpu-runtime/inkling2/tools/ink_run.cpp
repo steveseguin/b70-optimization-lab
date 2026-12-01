@@ -448,8 +448,49 @@ int main(int argc, char **argv) {
             throw std::runtime_error("INK_SPLIT_PIPE=1 requires the admitted cut-24 two-card split-wide topology");
 #endif
         ink::validate_r13_env_flags(); // strict 0/1 optimization switches fail before GGUF, weights or Device/GPU work
+#ifndef INK_WIDE_MULTI
+        bool tp2_on = false;
+        int tp2_c0 = -1, tp2_c1 = -1;
+        if (const char *tp2_env = std::getenv("INK_TP2"); tp2_env && tp2_env[0] != '\0' && std::strcmp(tp2_env, "0") != 0) {
+            for (const char *k : {"INK_DUMP", "INK_VISION", "INK_SEQS_TEST", "INK_LOAD_CACHE", "INK_SAVE_CACHE",
+                                  "INK_SERVE_CACHES", "INK_SPLIT_CARDS", "INK_SPLIT_CARD", "INK_P_MB",
+                                  "INK_SHARD", "INK_SHARD_SERVE", "INK_SHARD_MIN",
+                                  "INK_SHARD_SPLIT", "INK_SHARD_END"})
+                if (std::getenv(k) != nullptr)
+                    throw std::runtime_error(std::string("INK_TP2: incompatible with ") + k);
+            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC"})
+                if (const char *v = std::getenv(fk); v && std::strcmp(v, "1") != 0)
+                    throw std::runtime_error(std::string("INK_TP2: incompatible with ") + fk + "!=1");
+            if (const char *v = std::getenv("INK_SPLIT"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
+                throw std::runtime_error("INK_TP2: incompatible with INK_SPLIT");
+            if (const char *v = std::getenv("INK_SHARD_COPY"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
+                throw std::runtime_error("INK_TP2: incompatible with INK_SHARD_COPY");
+            if (const char *v = std::getenv("INK_SEQS")) {
+                errno = 0;
+                char *ep_seq = nullptr;
+                const long nseq = std::strtol(v, &ep_seq, 10);
+                if (errno != 0 || !ep_seq || ep_seq == v || *ep_seq != '\0' || nseq != 1)
+                    throw std::runtime_error("INK_TP2: incompatible with INK_SEQS (only unset or 1 is supported)");
+            }
+            setenv("ZES_ENABLE_SYSMAN", "1", 0);
+            const int n_gpus = (int)ink::cards().size();
+            tp2_on = tp2m::parse_tp2_cards(tp2_env, n_gpus, tp2_c0, tp2_c1);
+        }
+#endif
         GGUF g(argv[1]);
+#ifndef INK_WIDE_MULTI
+        Device d(tp2_on ? tp2_c0 : std::atoi(argv[2]));
+        std::unique_ptr<Device> d_tp2;
+        std::shared_ptr<tp2m::AsyncErrState> tp2_async0, tp2_async1;
+        if (tp2_on) {
+            d_tp2 = std::make_unique<Device>(tp2_c1);
+            // Install latching async_handler queues BEFORE any weight upload, repacking, or Engine construction!
+            tp2_async0 = tp2m::attach_latching_queue(d);
+            tp2_async1 = tp2m::attach_latching_queue(*d_tp2);
+        }
+#else
         Device d(std::atoi(argv[2]));
+#endif
 #ifdef INK_WIDE_MULTI
         std::unique_ptr<Device> wide_admission_device; // retained and reused as the split head after preflight
 #endif
@@ -595,9 +636,36 @@ int main(int argc, char **argv) {
         // the token embedding table stays in host memory (0.49 GB; Engine::embed decodes each step's rows on the host with
         // the kernel's expressions; INK_EMBD_HOST=0: on the card)
         const bool embd_host = planar && (!std::getenv("INK_EMBD_HOST") || std::atoi(std::getenv("INK_EMBD_HOST")));
+#ifndef INK_WIDE_MULTI
+        if (tp2_on) {
+            if (!planar || !dec_on() || !q6skip || !embd_host)
+                throw std::runtime_error("INK_TP2: requires default weight layouts (INK_PLANAR=1, INK_DEC=1, INK_Q6K_SKIP=1, INK_EMBD_HOST=1)");
+            HParams tp2_hp;
+            tp2_hp.load(g);
+            size_t res0_b = 0, res1_b = 0;
+            const size_t req0_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, std::getenv("INK_DRAFT") != nullptr, res0_b);
+            const size_t req1_b = Engine::tp2_estimate_vram_bytes(tp2_hp, ctx, ub, false, res1_b);
+            size_t f0 = 0, f1 = 0;
+            if (!d.free_mem_opt(f0) || !d_tp2->free_mem_opt(f1))
+                throw std::runtime_error("INK_TP2: live free VRAM telemetry unavailable (export ZES_ENABLE_SYSMAN=1 before launch)");
+            std::fprintf(stderr, "[tp2] cards %d,%d: req %.2f / %.2f GiB (ctx=%d ub=%d), limit %.2f / %.2f GiB, driver free %.2f / %.2f GiB\n",
+                         d.index, d_tp2->index, req0_b / 1073741824.0, req1_b / 1073741824.0, ctx, ub,
+                         d.limit() / 1073741824.0, d_tp2->limit() / 1073741824.0,
+                         f0 / 1073741824.0, f1 / 1073741824.0);
+            if (d.limit() < req0_b - res0_b || d_tp2->limit() < req1_b - res1_b)
+                throw std::runtime_error("INK_TP2: card VRAM limit below required budget for ctx=" + std::to_string(ctx));
+            if (f0 < req0_b || f1 < req1_b)
+                throw std::runtime_error("INK_TP2: insufficient live free VRAM on card " +
+                                         std::to_string((f0 < req0_b) ? d.index : d_tp2->index));
+        }
+#endif
         const auto host_t = [embd_host](const Tensor &t) { return embd_host && t.name == "token_embd.weight"; };
         const size_t mw = d.mark(); // (a retry with a smaller step loads the weights again from here)
         std::map<std::string, WView> views;
+#ifndef INK_WIDE_MULTI
+        Weights w_tp2;
+        std::map<std::string, WView> views_tp2;
+#endif
         const auto load = [&]() {
             if (planar && dec_on())
                 w.upload(d, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); });
@@ -612,6 +680,11 @@ int main(int argc, char **argv) {
         // drafter (which takes ~0.55 GiB), so a context that fits only with 512 or 256 keeps it as before
         const bool drafting = std::getenv("INK_DRAFT") != nullptr;
         std::unique_ptr<Engine> ep;
+#ifndef INK_WIDE_MULTI
+        // Declared AFTER d, d_tp2, w, w_tp2, views, views_tp2, ep so ~Bridge joins Card1Worker FIRST on exit/unwind!
+        std::unique_ptr<Engine> ep_tp2;
+        std::unique_ptr<tp2m::Bridge> tp2_br;
+#endif
         // INK_SPLIT=<S1>[,<S2>,...]: the model over a chain of engines (Engine::prev): applications 0 .. S1 - 1, S1 ..
         // S2 - 1, ... on the cards INK_SPLIT_CARDS=<c1>[,<c2>,...] (INK_SPLIT_CARD for one; default: this card), the last
         // range on this card; each engine holds only its layers' weights. Every step of this card's engine (the one the
@@ -730,6 +803,27 @@ int main(int argc, char **argv) {
         }
         std::fprintf(stderr, "[ink] context %d positions, steps of %d tokens, card memory in use %.2f of %.2f GiB (score rows %d; driver: %.2f GiB free)\n",
                      ctx, ub, d.allocated / 1073741824.0, d.total_mem() / 1073741824.0, e.prow, d.free_mem() / 1073741824.0);
+#ifndef INK_WIDE_MULTI
+        if (tp2_on) {
+            const double t_tp2 = now_s();
+            w_tp2.upload(*d_tp2, g, true, [q6skip, host_t](const Tensor &t) { return dec_target(t) || (q6skip && q6k_target(t)) || host_t(t); });
+            views_tp2 = planarize(*d_tp2, g, w_tp2, true, host_t);
+            ep_tp2 = std::make_unique<Engine>(*d_tp2, g, w_tp2, ctx, e.T, false, &views_tp2);
+            if (!std::getenv("INK_PRELOAD") || std::atoi(std::getenv("INK_PRELOAD"))) {
+                auto kb1 = sycl::get_kernel_bundle<sycl::bundle_state::executable>(d_tp2->ctx, {d_tp2->dev});
+                (void)kb1;
+            }
+            tp2_br = std::make_unique<tp2m::Bridge>();
+            tp2_br->init(e.m.hp.n_embd, e.m.hp.vocab_padded / 2);
+            ep_tp2->tp2_attach(1, tp2_br.get(), nullptr, std::move(tp2_async1));
+            e.tp2_attach(0, tp2_br.get(), ep_tp2.get(), std::move(tp2_async0));
+            std::fprintf(stderr, "[tp2] attached cards %d (rank 0, %.2f GiB) + %d (rank 1, %.2f GiB) in %.3f s; "
+                                 "experts [0,%d)+[%d,%d), vocab split %d+%d\n",
+                         d.index, d.allocated / 1073741824.0, d_tp2->index, d_tp2->allocated / 1073741824.0,
+                         now_s() - t_tp2, tp2_br->cut, tp2_br->cut, e.m.hp.n_expert,
+                         e.tp2_out_valid, ep_tp2->tp2_out_valid);
+        }
+#endif
 #ifdef INK_WIDE_MULTI
         if (multi_seqs) {
             const int shown_ring = e.ring9_active ? swa9::RING : e.ring_w;
@@ -813,7 +907,12 @@ int main(int argc, char **argv) {
         }
         double t0 = now_s();
         if (loaded < tok.size()) e.feed(std::vector<int32_t>(tok.begin() + (long)loaded, tok.end()));
+#ifndef INK_WIDE_MULTI
+        if (tp2_on) e.tp2_sync();
+        else d.q.wait(); // (feed returns once its launches are queued; the prompt's time ends when the card is done)
+#else
         d.q.wait(); // (feed returns once its launches are queued; the prompt's time ends when the card is done)
+#endif
         double t1 = now_s();
         // INK_SHARD=<S> (two engines, INK_SPLIT=<cut>): after the prompt, each engine also holds positions 0 .. S - 1 of the
         // other one's full-context applications and folds them for its writing steps (Engine::shard_start; the same values)
@@ -874,16 +973,38 @@ int main(int argc, char **argv) {
                     tk.assign(tail.begin(), tail.begin() + k);
                 }
                 const int reps = 6, base = e.n_past;
-                e.step(tk.data(), k); d.q.wait(); // warm
-                if (bench_real) e.n_past = base;
+                e.step(tk.data(), k);
+#ifndef INK_WIDE_MULTI
+                if (tp2_on) e.tp2_sync();
+                else d.q.wait(); // warm
+#else
+                d.q.wait(); // warm
+#endif
+                if (bench_real) {
+                    e.n_past = base;
+#ifndef INK_WIDE_MULTI
+                    if (tp2_on) ep_tp2->n_past = base;
+#endif
+                }
                 e.prof.collect(); e.prof.rows.clear(); e.prof.busy_ms = e.prof.span_ms = 0; e.prof.steps = 0;
                 double a0 = now_s(), host = 0;
                 for (int r = 0; r < reps; ++r) {
                     const double h0 = now_s();
                     e.step(tk.data(), k);
                     host += now_s() - h0; // the host's time to submit the step's launches
-                    d.q.wait(); e.prof.collect();
-                    if (bench_real) e.n_past = base;
+#ifndef INK_WIDE_MULTI
+                    if (tp2_on) e.tp2_sync();
+                    else d.q.wait();
+#else
+                    d.q.wait();
+#endif
+                    e.prof.collect();
+                    if (bench_real) {
+                        e.n_past = base;
+#ifndef INK_WIDE_MULTI
+                        if (tp2_on) ep_tp2->n_past = base;
+#endif
+                    }
                 }
                 double ms = (now_s() - a0) / reps * 1e3;
                 std::fprintf(stderr, "[bench] step of %d tokens: %.2f ms (%.2f ms per token), at position %d; host submits in %.2f ms\n", k, ms,
@@ -962,7 +1083,11 @@ int main(int argc, char **argv) {
         // snap: at the start of the last request's last message; snapb (when a second copy fits): at the start of the
         // conversation's first message after the system messages, so a new conversation with the same system prompt
         // (and tools and effort) or another question after the same document continues from there
+#ifndef INK_WIDE_MULTI
+        const bool serve_snap = !tp2_on && live_env_flag("INK_SERVE_SNAP", true);
+#else
         const bool serve_snap = live_env_flag("INK_SERVE_SNAP", true);
+#endif
         Snapshot snap, snapb;
         if (serve && serve_snap && e.seqs.size() == 1) snap.init(e, dr.get()); // (several sequences: no copies)
         if (serve && snap.ok) snapb.init(e, dr.get());
@@ -1634,6 +1759,9 @@ int main(int argc, char **argv) {
                 if (cmd == "Q") { quit = true; break; }
                 if (cmd == "S" || cmd.empty()) continue;
                 if (cmd == "W") {
+#ifndef INK_WIDE_MULTI
+                    if (tp2_on) { sout("@@E " + id + " save unsupported-with-INK_TP2"); continue; }
+#endif
                     std::string path;
                     is >> path;
                     try {
@@ -1772,7 +1900,12 @@ int main(int argc, char **argv) {
             else if (!(restored && (size_t)snap.pos == at)) snap.take(e, dr.get(), ids); // (queued before the next feed)
             feedx(std::vector<int32_t>(ids.begin() + (long)at, ids.end()));
             if (lk_serve) ngi.extend(ids, (int)ids.size()); // (on the host while the card reads)
+#ifndef INK_WIDE_MULTI
+            if (tp2_on) e.tp2_sync();
+            else d.q.wait();
+#else
             d.q.wait();
+#endif
             t1 = now_s();
             pend_row = e.n_logit_rows - 1;
             conv = ids;
@@ -1789,7 +1922,12 @@ int main(int argc, char **argv) {
             n_gen = n_gen0;
             t0 = now_s();
             e.feed(tt);
+#ifndef INK_WIDE_MULTI
+            if (tp2_on) e.tp2_sync();
+            else d.q.wait();
+#else
             d.q.wait();
+#endif
             t1 = now_s();
             conv.insert(conv.end(), turns[turn - 1].begin(), turns[turn - 1].end());
             fed_n = tt.size();
@@ -1802,7 +1940,13 @@ int main(int argc, char **argv) {
         // INK_SAVE_GEN=<file>: every step's last logits row (the prompt's, then each generated token's), F32, appended
         std::ofstream gen_out;
         std::vector<float> gen_row;
-        if (const char *gp = std::getenv("INK_SAVE_GEN")) { gen_out.open(gp, std::ios::binary); gen_row.resize(e.m.hp.vocab); }
+        if (const char *gp = std::getenv("INK_SAVE_GEN")) {
+            gen_out.open(gp, std::ios::binary);
+            gen_row.resize(e.m.hp.vocab);
+#ifndef INK_WIDE_MULTI
+            if (tp2_on) e.tp2_full_logits = true;
+#endif
+        }
         // INK_SPEC=<k> (1-7): guess up to k tokens by prompt lookup (the most recent earlier occurrence of the last
         // INK_SPEC_MAXN .. INK_SPEC_MINN tokens of the text so far; the tokens that followed it) and check them in one
         // step with the chosen token (Engine::check / accept). The text is the one-token text: each row's scores are
@@ -1815,12 +1959,26 @@ int main(int argc, char **argv) {
             std::vector<int32_t> hist = conv; // the conversation, then every chosen token
             auto save_rows = [&](int nrows) {
                 for (int r = 0; r < nrows; ++r) {
+#ifndef INK_WIDE_MULTI
+                    if (tp2_on) {
+                        d.q.memcpy(gen_row.data(), e.lg + (size_t)r * e.m.hp.vocab_padded, sizeof(float) * gen_row.size());
+                        e.tp2_sync();
+                    } else
+#endif
                     d.get(gen_row.data(), e.lg + (size_t)r * e.m.hp.vocab_padded, gen_row.size());
                     gen_out.write((const char *)gen_row.data(), (std::streamsize)gen_row.size() * 4);
                 }
             };
-            if (gen_out.is_open()) { d.q.wait(); d.get(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, gen_row.size());
-                                     gen_out.write((const char *)gen_row.data(), (std::streamsize)gen_row.size() * 4); }
+            if (gen_out.is_open()) {
+#ifndef INK_WIDE_MULTI
+                if (tp2_on) {
+                    d.q.memcpy(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, sizeof(float) * gen_row.size());
+                    e.tp2_sync();
+                } else
+#endif
+                { d.q.wait(); d.get(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, gen_row.size()); }
+                gen_out.write((const char *)gen_row.data(), (std::streamsize)gen_row.size() * 4);
+            }
             int x = e.next_token();
             const int32_t *xdev = e.ids; // the last chosen token on the card (the drafter's anchor)
             out.push_back(x); hist.push_back(x);
@@ -1906,8 +2064,16 @@ int main(int argc, char **argv) {
             const int qmin = parse_strict_int_clamp_lo(std::getenv("INK_SPEC_QMIN"), 0, std::numeric_limits<int>::max(), df2_cal ? 2048 : 100000);
             double cost0[8] = {11.4, 14.9, 17.4, 20.4, 23.9, 27.5, 30.5, 33.1}, cost[8]; // (5-8: card 3 2026-11-24 + 4 tokens)
             if (df2_cal) {
-                static constexpr double df2_cost0[8] = {10.8, 13.7, 16.0, 17.8, 19.2, 20.9, 22.5, 23.2};
-                for (int k = 0; k < 8; ++k) cost0[k] = df2_cost0[k];
+#ifndef INK_WIDE_MULTI
+                if (tp2_on) {
+                    static constexpr double tp2_cost0[8] = {10.5, 11.7, 13.0, 14.0, 15.0, 16.0, 17.0, 17.6};
+                    for (int k = 0; k < 8; ++k) cost0[k] = tp2_cost0[k];
+                } else
+#endif
+                {
+                    static constexpr double df2_cost0[8] = {10.8, 13.7, 16.0, 17.8, 19.2, 20.9, 22.5, 23.2};
+                    for (int k = 0; k < 8; ++k) cost0[k] = df2_cost0[k];
+                }
             }
             parse_csv_doubles(std::getenv("INK_SPEC_COST"), cost0, 1, 8, 0.0, std::numeric_limits<double>::max(), true);
             const double kv1 = parse_strict_double(std::getenv("INK_SPEC_KV"), 0.0, 1e3, 6.2e-5),
@@ -2082,7 +2248,15 @@ int main(int argc, char **argv) {
                 }
                 if (g.empty()) {
                     e.step(&x, 1);
-                    if (gen_out.is_open()) { d.q.wait(); save_rows(1); }
+                    if (gen_out.is_open()) {
+#ifndef INK_WIDE_MULTI
+                        if (tp2_on) e.tp2_sync();
+                        else d.q.wait();
+#else
+                        d.q.wait();
+#endif
+                        save_rows(1);
+                    }
                     x = e.next_token();
                     if (lk && lnn_round && !gl_round.empty()) { // lookup's first guess against the model's token
                         for (int n = 2; n <= 4; ++n) { lk_n[n] *= lk_decay; lk_k[n] *= lk_decay; }
@@ -2163,8 +2337,16 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < n_gen; ++i) {
             if (gen_out.is_open()) {
-                d.q.wait();
-                d.get(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, gen_row.size());
+#ifndef INK_WIDE_MULTI
+                if (tp2_on) {
+                    d.q.memcpy(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, sizeof(float) * gen_row.size());
+                    e.tp2_sync();
+                } else
+#endif
+                {
+                    d.q.wait();
+                    d.get(gen_row.data(), e.lg + (size_t)(e.n_logit_rows - 1) * e.m.hp.vocab_padded, gen_row.size());
+                }
                 gen_out.write((const char *)gen_row.data(), (std::streamsize)gen_row.size() * 4);
             }
             int b = host_argmax ? e.argmax_last() : e.next_token();
@@ -2221,6 +2403,11 @@ int main(int argc, char **argv) {
     } catch (std::exception &ex) {
         std::fprintf(stderr, "error: %s\n", ex.what());
         return 1;
+#ifndef INK_WIDE_MULTI
+    } catch (...) {
+        std::fprintf(stderr, "error: unknown exception\n");
+        return 1;
+#endif
     }
     return 0;
 }

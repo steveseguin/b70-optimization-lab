@@ -491,7 +491,11 @@ inline sycl::event moe_combine(sycl::queue &q, const float *y, const float *esca
 // value of their span, then one work-group per row takes the first largest of those (spans in order), so the index is
 // argmax()'s. pv / pi: nrows * ARGMAX_G scratch values
 constexpr int ARGMAX_G = 64;
+#ifndef INK_WIDE_MULTI
+inline sycl::event argmax_rows2(sycl::queue &q, const float *x, size_t ld, int n, int nrows, int32_t *out, float *pv, int32_t *pi, float *out_val = nullptr) {
+#else
 inline sycl::event argmax_rows2(sycl::queue &q, const float *x, size_t ld, int n, int nrows, int32_t *out, float *pv, int32_t *pi) {
+#endif
     constexpr int AW = 256, AG = ARGMAX_G;
     const int span = (n + AG - 1) / AG;
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)nrows * AG * AW), sycl::range<1>(AW)), [=](sycl::nd_item<1> it) {
@@ -512,7 +516,12 @@ inline sycl::event argmax_rows2(sycl::queue &q, const float *x, size_t ld, int n
         const int bi = pi[g];
         const float m = sycl::reduce_over_group(it.get_group(), bv, sycl::maximum<float>());
         const int idx = sycl::reduce_over_group(it.get_group(), (bi < n && bv == m) ? bi : n, sycl::minimum<int>());
-        if (l == 0) out[r] = idx;
+        if (l == 0) {
+            out[r] = idx;
+#ifndef INK_WIDE_MULTI
+            if (out_val) out_val[r] = m;
+#endif
+        }
     });
 }
 // Sampling (serving): one token per row from softmax(x / T) over the kept tokens. Kept: x >= the largest of the

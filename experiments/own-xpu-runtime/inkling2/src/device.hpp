@@ -309,7 +309,21 @@ struct Device {
         return p;
     }
     template <class T> void put(T *dst, const T *src, size_t count) { q.memcpy(dst, src, count * sizeof(T)).wait(); }
-    template <class T> void get(T *dst, const T *src, size_t count) { q.memcpy(dst, src, count * sizeof(T)).wait(); }
+#ifndef INK_WIDE_MULTI
+    // Optional latching async-error checker wired before GPU setup (e.g. INK_TP2); checked on every Device::get() / readback fence.
+    std::function<void()> async_check;
+    void check_async() const { if (async_check) async_check(); }
+#endif
+    template <class T> void get(T *dst, const T *src, size_t count) {
+#ifndef INK_WIDE_MULTI
+        if (async_check) {
+            q.memcpy(dst, src, count * sizeof(T)).wait_and_throw();
+            check_async();
+            return;
+        }
+#endif
+        q.memcpy(dst, src, count * sizeof(T)).wait();
+    }
 };
 
 // Weights on the card: every tensor of the GGUF in arenas, at 256-byte aligned offsets.

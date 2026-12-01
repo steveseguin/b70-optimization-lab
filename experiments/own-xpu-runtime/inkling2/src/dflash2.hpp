@@ -1493,6 +1493,7 @@ struct DFlash2Drafter {
             gather_to_dev(hsub_tmp);
             std::vector<uint8_t> h_sub(hsub_bytes);
             d.q.memcpy(h_sub.data(), hsub_tmp, hsub_bytes).wait_and_throw();
+            d.check_async();
             d.release(hsub_tmp);
             hsub_tmp = nullptr;
 
@@ -1789,6 +1790,7 @@ struct DFlash2Drafter {
                 throw std::runtime_error("dflash2: t0 pointer misaligned or undersized");
             }
             d.q.memcpy(&anchor_id, t0, sizeof(int32_t)).wait_and_throw();
+            d.check_async();
         }
         if (anchor_id < 0 || anchor_id >= V) {
             throw std::runtime_error("dflash2: anchor token out of valid vocab range");
@@ -2038,6 +2040,7 @@ struct DFlash2Drafter {
             ev_scores.wait_and_throw();
             ev_cand.wait_and_throw();
             cand_guard.ev = nullptr;
+            d.check_async();
         }
 
         const dflash2::WalkParams wp{n, /*n_min=*/0, p_min, /*temp=*/1.0f, /*vocab_limit=*/V};
