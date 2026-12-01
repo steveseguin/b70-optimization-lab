@@ -1514,16 +1514,25 @@ struct XDenseG2M1 {
         const int ti = (int)it.get_local_id(0);
         const int w = (int)it.get_group(0);
 
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const void *jin = jb.j[0].in;
+        float *jy = jb.j[0].y;
+        int jlk = jb.j[0].lk, jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < JOBS_MAX; ++k)
-            if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
+        for (int k = 1; k < JOBS_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jin = jb.j[k].in;
+                jy = jb.j[k].y;
+                jlk = jb.j[k].lk;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
 
-        const EjG2Job &J = jb.j[jn];
-        const int rv = (J.lk >> 14) & 0x3fff;
-        const int kj = (J.lk >> 28) & 3;
-        const int r16 = w - J.rb0;
-        const float *x = static_cast<const float *>(J.in);
+        const int rv = (jlk >> 14) & 0x3fff;
+        const int kj = (jlk >> 28) & 3;
+        const int r16 = w - jrb0;
+        const float *x = static_cast<const float *>(jin);
 
         const int g_end = (2 * ti + 2 < ng) ? (2 * ti + 2) : ng;
 #pragma unroll 1
@@ -1532,16 +1541,16 @@ struct XDenseG2M1 {
             const float *xp = x + (size_t)gi * 256u;
             es::simd<float, 16> g;
             if (kj == EK_BF) {
-                g = kdetail::group_bf_m1(J.W + u * TG_BF, xp);
+                g = kdetail::group_bf_m1(jW + u * TG_BF, xp);
             } else if (kj == EK_Q6) {
                 if constexpr (HAS_Q6C) {
                     const size_t db_base = (size_t)(rv >> 4) * (size_t)ng * Q6C_BODY;
-                    g = kdetail::group_q6c_m1(J.W + u * Q6C_BODY, J.W + db_base + u * Q6C_DB, xp);
+                    g = kdetail::group_q6c_m1(jW + u * Q6C_BODY, jW + db_base + u * Q6C_DB, xp);
                 } else {
-                    g = kdetail::group_q6e_m1(J.W + u * TG_Q6E, xp);
+                    g = kdetail::group_q6e_m1(jW + u * TG_Q6E, xp);
                 }
             } else {
-                g = kdetail::group_q8_m1(J.W + u * TG_Q8, xp);
+                g = kdetail::group_q8_m1(jW + u * TG_Q8, xp);
             }
             es::slm_block_store<float, 16>((uint32_t)(gi * 64), g);
         }
@@ -1549,8 +1558,8 @@ struct XDenseG2M1 {
         es::barrier();
         if (ti == 0) {
             es::simd<float, 16> tot = kdetail::fold_row_transposed(ng, 0);
-            if (rv - r16 * 16 < 16) es::block_store<float, 8>(J.y + (size_t)r16 * 16, tot.template select<8, 1>(0));
-            else es::block_store<float, 16>(J.y + (size_t)r16 * 16, tot);
+            if (rv - r16 * 16 < 16) es::block_store<float, 8>(jy + (size_t)r16 * 16, tot.template select<8, 1>(0));
+            else es::block_store<float, 16>(jy + (size_t)r16 * 16, tot);
         }
     }
 };
@@ -1649,18 +1658,27 @@ struct XDenseG2M28 {
         const int ti = (int)it.get_local_id(0);
         const int w = (int)it.get_group(0);
 
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const void *jin = jb.j[0].in;
+        float *jy = jb.j[0].y;
+        int jlk = jb.j[0].lk, jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < JOBS_MAX; ++k)
-            if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
+        for (int k = 1; k < JOBS_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jin = jb.j[k].in;
+                jy = jb.j[k].y;
+                jlk = jb.j[k].lk;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
 
-        const EjG2Job &J = jb.j[jn];
-        const int ldy = J.lk & 0x3fff;
-        const int rv = (J.lk >> 14) & 0x3fff;
-        const int kj = (J.lk >> 28) & 3;
-        const int r16 = w - J.rb0;
+        const int ldy = jlk & 0x3fff;
+        const int rv = (jlk >> 14) & 0x3fff;
+        const int kj = (jlk >> 28) & 3;
+        const int r16 = w - jrb0;
         const size_t ps = (size_t)cols * (size_t)MR;
-        const uint16_t *P = static_cast<const uint16_t *>(J.in);
+        const uint16_t *P = static_cast<const uint16_t *>(jin);
 
         const int g_end = (2 * ti + 2 < ng) ? (2 * ti + 2) : ng;
 #pragma unroll 1
@@ -1669,21 +1687,21 @@ struct XDenseG2M28 {
             const size_t u = (size_t)r16 * (size_t)ng + (size_t)gi;
             es::simd<float, MR * 16> g;
             if (kj == EK_BF) {
-                g = kdetail::group_bf_m28<MR>(J.W + u * TG_BF, pg, ps);
+                g = kdetail::group_bf_m28<MR>(jW + u * TG_BF, pg, ps);
             } else if (kj == EK_Q6) {
                 if constexpr (HAS_Q6C) {
                     const size_t db_base = (size_t)(rv >> 4) * (size_t)ng * Q6C_BODY;
-                    g = kdetail::group_q6c_m28<MR>(J.W + u * Q6C_BODY, J.W + db_base + u * Q6C_DB, pg, ps);
+                    g = kdetail::group_q6c_m28<MR>(jW + u * Q6C_BODY, jW + db_base + u * Q6C_DB, pg, ps);
                 } else {
-                    g = kdetail::group_q6e_m28<MR>(J.W + u * TG_Q6E, pg, ps);
+                    g = kdetail::group_q6e_m28<MR>(jW + u * TG_Q6E, pg, ps);
                 }
             } else {
-                g = kdetail::group_q8_m28<MR>(J.W + u * TG_Q8, pg, ps);
+                g = kdetail::group_q8_m28<MR>(jW + u * TG_Q8, pg, ps);
             }
             kdetail::store_slm_transposed<MR>(gi, mst, g);
         }
 
-        kdetail::reduce_and_store_m28<MR, true>(ti, ng_thr, ng, r16, rv, mst, ldy, J.y);
+        kdetail::reduce_and_store_m28<MR, true>(ti, ng_thr, ng, r16, rv, mst, ldy, jy);
     }
 };
 

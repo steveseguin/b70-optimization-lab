@@ -835,15 +835,25 @@ struct XDGroupEJFast {
         es::slm_init<NGM * MR * 16 * 4>();
         const int cols = cm & 0xffff, mst = cm >> 16;
         const int ng = cols / COLS_BLK, gi = (int)it.get_local_id(0), w = (int)it.get_group(0);
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const uint16_t *jP = jb.j[0].P;
+        float *jy = jb.j[0].y;
+        int jlk = jb.j[0].lk, jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < JOBS_MAX; ++k) if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
-        const xd::EJob &J = jb.j[jn];
-        const int r16 = w - J.rb0;
-        const int ldy = J.lk & 0x3fff, rv = (J.lk >> 14) & 0x3fff;
-        const int kj = (J.lk >> 28) & 3;
+        for (int k = 1; k < JOBS_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jP = jb.j[k].P;
+                jy = jb.j[k].y;
+                jlk = jb.j[k].lk;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
+        const int r16 = w - jrb0;
+        const int ldy = jlk & 0x3fff, rv = (jlk >> 14) & 0x3fff;
+        const int kj = (jlk >> 28) & 3;
         const size_t ps = (size_t)cols * MR;
-        const uint16_t *pg = J.P + (size_t)gi * 8 * 2 * MR * 16;
+        const uint16_t *pg = jP + (size_t)gi * 8 * 2 * MR * 16;
         const size_t u = (size_t)r16 * ng + gi;
 
         if constexpr (HAS_TAIL) {
@@ -852,27 +862,27 @@ struct XDGroupEJFast {
 
         es::simd<float, MR * 16> g;
         if (kj == xd::EK_BF) {
-            g = kdetail::group_bf<MR, STRM, PA_MODE>(J.W + u * 8192u, pg, ps);
+            g = kdetail::group_bf<MR, STRM, PA_MODE>(jW + u * 8192u, pg, ps);
         } else if (kj == xd::EK_Q6) {
             if constexpr (HAS_Q6C) {
-                g = kdetail::group_q6c<MR, STRM, PA_MODE>(J.W + u * (size_t)q6c::BODY,
-                                                          J.W + (size_t)(rv >> 4) * ng * (size_t)q6c::BODY + u * (size_t)q6c::DB,
+                g = kdetail::group_q6c<MR, STRM, PA_MODE>(jW + u * (size_t)q6c::BODY,
+                                                          jW + (size_t)(rv >> 4) * ng * (size_t)q6c::BODY + u * (size_t)q6c::DB,
                                                           pg, ps);
             } else {
-                g = kdetail::group_q6e<MR, STRM, PA_MODE>(J.W + u * (size_t)xd::TG6, pg, ps);
+                g = kdetail::group_q6e<MR, STRM, PA_MODE>(jW + u * (size_t)xd::TG6, pg, ps);
             }
         } else {
-            g = kdetail::group_q8<MR, STRM, PA_MODE>(J.W + u * (size_t)xd::TG, pg, ps);
+            g = kdetail::group_q8<MR, STRM, PA_MODE>(jW + u * (size_t)xd::TG, pg, ps);
         }
 
         kdetail::store_slm<MR, PAR_RED>(gi, mst, g);
         if constexpr (HAS_TAIL) {
             if (tl.cv) {
-                kdetail::run_tail<MR, PAR_RED, 0>(tl, gi, r16, ng, mst, ldy, J.y);
+                kdetail::run_tail<MR, PAR_RED, 0>(tl, gi, r16, ng, mst, ldy, jy);
                 return;
             }
         }
-        kdetail::reduce_and_store<MR, PAR_RED, 0, true>(gi, ng, r16, rv, mst, ldy, J.y);
+        kdetail::reduce_and_store<MR, PAR_RED, 0, true>(gi, ng, r16, rv, mst, ldy, jy);
     }
 };
 

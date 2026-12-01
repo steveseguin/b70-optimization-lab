@@ -486,16 +486,26 @@ template <int MR, int GRF, bool UP, bool XS = false> struct XDGroupEJ {
         es::slm_init<NGM * MR * 16 * 4>();
         const int cols = cm & 0xffff, mst = cm >> 16;
         const int ng = cols / 256, gi = (int)it.get_local_id(0), w = (int)it.get_group(0);
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const uint16_t *jP = jb.j[0].P;
+        float *jy = jb.j[0].y;
+        int jlk = jb.j[0].lk, jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < EJ_MAX; ++k) if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
-        const EJob &J = jb.j[jn];
-        const int r16 = w - J.rb0;
-        const int ldy = J.lk & 0x3fff, rv = (J.lk >> 14) & 0x3fff;
-        const int kj = (J.lk >> 28) & 3;
+        for (int k = 1; k < EJ_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jP = jb.j[k].P;
+                jy = jb.j[k].y;
+                jlk = jb.j[k].lk;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
+        const int r16 = w - jrb0;
+        const int ldy = jlk & 0x3fff, rv = (jlk >> 14) & 0x3fff;
+        const int kj = (jlk >> 28) & 3;
         const size_t ps = (size_t)cols * MR;
-        const uint16_t *pg = J.P + (size_t)gi * 8 * 2 * MR * 16;
-        const float *xp = reinterpret_cast<const float *>(J.P) + (size_t)gi * 256;
+        const uint16_t *pg = jP + (size_t)gi * 8 * 2 * MR * 16;
+        const float *xp = reinterpret_cast<const float *>(jP) + (size_t)gi * 256;
         if constexpr (HAS_TAIL)
             if (tl.cv && gi == 0) { // the tail's taps, states and residual rows into the caches now, read after the group
                 constexpr auto pf = es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
@@ -508,13 +518,13 @@ template <int MR, int GRF, bool UP, bool XS = false> struct XDGroupEJ {
                         if (t < mst) es::prefetch<float, 16>(tl.res + (size_t)t * ldy + r16 * 16, pf);
             }
         es::simd<float, MR * 16> g;
-        if (kj == EK_BF) g = group<EK_BF>(J.W + ((size_t)r16 * ng + gi) * 8192, pg, ps, xp);
-        else if (kj == EK_Q6) g = group<EK_Q6>(J.W + ((size_t)r16 * ng + gi) * TG6, pg, ps, xp);
-        else g = group<EK_Q8>(J.W + ((size_t)r16 * ng + gi) * TG, pg, ps, xp);
+        if (kj == EK_BF) g = group<EK_BF>(jW + ((size_t)r16 * ng + gi) * 8192, pg, ps, xp);
+        else if (kj == EK_Q6) g = group<EK_Q6>(jW + ((size_t)r16 * ng + gi) * TG6, pg, ps, xp);
+        else g = group<EK_Q8>(jW + ((size_t)r16 * ng + gi) * TG, pg, ps, xp);
         es::slm_block_store<float, MR * 16>((uint32_t)(gi * MR * 16 * 4), g);
         if constexpr (HAS_TAIL)
             if (tl.cv) { // (uniform: every thread of the work-group takes this branch, so all reach its barrier)
-                tail(gi, r16, ng, mst, ldy, J.y);
+                tail(gi, r16, ng, mst, ldy, jy);
                 return;
             }
         es::barrier();
@@ -542,8 +552,8 @@ template <int MR, int GRF, bool UP, bool XS = false> struct XDGroupEJ {
 #pragma unroll
             for (int t = 0; t < MR; ++t)
                 if (t < mst) {
-                    if (half) es::block_store<float, 8>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<8, 1>(16 * t));
-                    else es::block_store<float, 16>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<16, 1>(16 * t));
+                    if (half) es::block_store<float, 8>(jy + (size_t)t * ldy + r16 * 16, tot.template select<8, 1>(16 * t));
+                    else es::block_store<float, 16>(jy + (size_t)t * ldy + r16 * 16, tot.template select<16, 1>(16 * t));
                 }
         }
     }

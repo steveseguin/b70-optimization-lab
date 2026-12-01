@@ -85,6 +85,7 @@
 #include "out_q6_m28.hpp"
 #include "router_m8_ksplit.hpp"
 #include "tp2_moe.hpp"
+#include "tp_down_combine.hpp"
 #include "nff_split_plan.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
@@ -360,8 +361,8 @@ struct Engine {
     // Win #39 (R21-B) strict 0/1 single-card lever (default 1, 0 new spills):
     // INK_XDM28: 1-block rolled streaming + parallel-row SLM fold + MR=8 fused EjTail for M=2..8 ESIMD dense & WO
     bool xdm28_on = live_env_flag("INK_XDM28", true);
-    // Win #50B-v2 strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
-    // INK_XWO_G2: G2 K-group-folding ESIMD WO (M=1 cols>=1536, M=2..8 cols=3072) & TP=4 M=6..8 w:attn_in_xe
+    // Win #50B-v2 + #55A strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_XWO_G2: G2 K-group-folding ESIMD WO (M=1 cols>=1536, M=2..8 cols=3072) & TP=2/TP=4 M=6..8 w:attn_in_xe
     bool xwo_g2_on = live_env_flag("INK_XWO_G2", true);
     // Win #53D strict 0/1 lever (default 1, 0 spills, 0-ULP bit-exact):
     // INK_XDENSE_PIPE: XWoPipe (WO_G1_COAL_TAIL: M=1 cols<=1536, M=2..8 cols<=1536 or ntok>=4 TAIL / ntok>=8)
@@ -373,6 +374,9 @@ struct Engine {
     // Win #51D strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_ROUTER_KS5: 5-way K-split grf_size<128> certified K_F32H router GEMV for M=2..7
     bool router_ks5_on = live_env_flag("INK_ROUTER_KS5", true);
+    // Win #55B strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_TP_DOWN_COMBINE: fused M=1 moe_down + tp2_combine across all 48 apps (44 NVFP4 + 3 Q5_0 + 1 IQ4_NL) on TP=2/TP=4
+    bool tp_down_combine_on = live_env_flag("INK_TP_DOWN_COMBINE", true);
     size_t xdP_bytes = 0, ob_bytes = 0, xqX_floats = 0;
     size_t nonwide_fx_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
     std::vector<size_t> wo_conv_w_floats;
@@ -1183,6 +1187,8 @@ struct Engine {
                     throw std::invalid_argument("tp2_attach: peer tp_shared_sum_on mismatch (would desync barrier count)");
                 if (peer->tp_nff_split_on != tp_nff_split_on || peer->tp2_nff_split != tp2_nff_split)
                     throw std::invalid_argument("tp2_attach: peer tp_nff_split mismatch");
+                if (peer->tp_down_combine_on != tp_down_combine_on)
+                    throw std::invalid_argument("tp2_attach: peer tp_down_combine_on mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -5023,7 +5029,7 @@ struct Engine {
                 if (xdense_pipe_on && ntok == 1 && qnj > 0 &&
                     (has_q6c ? try_run_xdp_in_m1<true>("w:attn_in_xe", qjs, qnj, E)
                              : try_run_xdp_in_m1<false>("w:attn_in_xe", qjs, qnj, E))) {
-                } else if (xwo_g2_on && tp2_world == 4 && ntok >= 6 && ntok <= SB_MAX && qnj > 0 &&
+                } else if (xwo_g2_on && tp2_world >= 2 && ntok >= 6 && ntok <= SB_MAX && qnj > 0 &&
                     (has_q6c ? try_run_xdr2_ej_m28<true>("w:attn_in_xe", qjs, qnj, E, ntok)
                              : try_run_xdr2_ej_m28<false>("w:attn_in_xe", qjs, qnj, E, ntok))) {
                 } else if (has_q6c) run_q6c("w:attn_in_xe", qjs, qnj, E, ntok);
@@ -6140,6 +6146,7 @@ struct Engine {
                                 h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
 #endif
             bool dt_done = false; // moe_down_tail wrote ffn_out, lo and st_out: no ffn_tail launch
+            bool tp2_comb_done = false; // Win #55B fused M=1 moe_down + tp2_combine already populated tp2_y_local
             const bool xmx_layer = (xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
                                    (xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ);
             // INK_XMX, one token: the norm writes the experts' input parts too (xP, part stride E)
@@ -6414,7 +6421,26 @@ struct Engine {
                             }
                             if (!dt_done) {
 #ifndef INK_WIDE_MULTI
-                                if (nvsp_view_dn[ip].ok()) {
+                                if (tp2_decode && tp_down_combine_on && !dump.on() && an == 1 && yseg.ys == nullptr &&
+                                    nvsp_view_dn[ip].ok() && h.n_used == tpdc::NU &&
+                                    E >= tpdc::E_MIN && E <= tpdc::E_MAX && E % tpdc::STRIP == 0 &&
+                                    nff >= tpdc::NFF_MIN && nff <= tpdc::NFF_MAX && nff % 64 == 0) {
+                                    const float *down_esc = f32(l.down_s);
+                                    tpdc::Nvfp4Spec sp{};
+                                    sp.cert = nvsp_view_dn[ip];
+                                    sp.E = E; sp.nff = nff; sp.ne_global = h.n_expert;
+                                    sp.e_lo = tp2_e_lo; sp.e_hi = tp2_e_lo + tp2_ne_local;
+                                    sp.Hp = xHp; sp.hpp = xhpp; sp.hp_cap = xHp_u16; sp.hp_rows = h.n_used;
+                                    sp.ids = eids; sp.ids_cap = eids_cap;
+                                    sp.sloc = tp2_nff_split ? nullptr : grp.sloc;
+                                    sp.sloc_cap = tp2_nff_split ? 0 : grp_slots_cap;
+                                    sp.wts = wts; sp.wts_cap = wts_cap;
+                                    sp.escale = down_esc; sp.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
+                                    sp.y_out = tp2_y_local; sp.y_out_cap = (size_t)SB_MAX * (size_t)E;
+                                    pr("moe_down_tp_comb", tpdc::launch_nvfp4(d.q, tpdc::Nvfp4Plan::make(sp)));
+                                    dt_done = true;
+                                    tp2_comb_done = true;
+                                } else if (nvsp_view_dn[ip].ok()) {
                                     nvsp::DownOnlyViewArgs doa{};
                                     doa.cert = nvsp_view_dn[ip];
                                     doa.cols = nff; doa.rows = E; doa.tiles = tl;
@@ -6789,6 +6815,28 @@ struct Engine {
                                 }
                             }
                             if (!dt_done) {
+#ifndef INK_WIDE_MULTI
+                                if (tp2_decode && tp_down_combine_on && !dump.on() && an == 1 && yseg.ys == nullptr &&
+                                    (fd == xqdt::F_Q5_0 || fd == xqdt::F_IQ4_NL) && h.n_used == tpdc::NU &&
+                                    E >= tpdc::E_MIN && E <= tpdc::E_MAX && E % tpdc::STRIP == 0 &&
+                                    nff >= tpdc::NFF_MIN && nff <= tpdc::NFF_MAX && nff % 64 == 0 && dn_w_bytes[ip] > 0) {
+                                    const float *down_esc = f32(l.down_s);
+                                    tpdc::XqSpec sp{};
+                                    sp.fmt = fd; sp.W = dv.p; sp.estride = ds; sp.w_bytes = dn_w_bytes[ip];
+                                    sp.E = E; sp.nff = nff; sp.ne_global = h.n_expert;
+                                    sp.e_lo = tp2_e_lo; sp.e_hi = tp2_e_lo + tp2_ne_local;
+                                    sp.Hp = xHp; sp.hpp = xhpp; sp.hp_cap = xHp_u16; sp.hp_rows = h.n_used;
+                                    sp.ids = eids; sp.ids_cap = eids_cap;
+                                    sp.sloc = tp2_nff_split ? nullptr : grp.sloc;
+                                    sp.sloc_cap = tp2_nff_split ? 0 : grp_slots_cap;
+                                    sp.wts = wts; sp.wts_cap = wts_cap;
+                                    sp.escale = down_esc; sp.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
+                                    sp.y_out = tp2_y_local; sp.y_out_cap = (size_t)SB_MAX * (size_t)E;
+                                    pr("moe_down_tp_comb_xq", tpdc::launch_xq(d.q, tpdc::XqPlan::make(sp)));
+                                    dt_done = true;
+                                    tp2_comb_done = true;
+                                } else
+#endif
                                 if (dn_qd)
                                     pr(INK_MOE_DN_XQ, xqd::full1<1, 5>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                                 else
@@ -6908,29 +6956,31 @@ struct Engine {
 #undef INK_MOE_DN_XQ
 #ifndef INK_WIDE_MULTI
             if (tp2_decode) {
-                const bool seg = yseg.ys != nullptr;
-                const float *down_esc = f32(l.down_s);
                 const size_t y_cap = (size_t)SB_MAX * (size_t)E;
                 const size_t vec_f = (size_t)an * (size_t)E;
                 const size_t vec_b = vec_f * sizeof(float);
-                tp2m::CombineSpec cs{};
-                cs.segmented = seg;
-                cs.y_src = seg ? yseg.ys : yk;
-                cs.y_src_cap = seg ? xS_floats : yk_floats;
-                const bool use_x1_sloc = tp2_nff_split && (ntok == 1);
-                cs.sloc = use_x1_sloc ? x1.sloc : grp.sloc;
-                cs.sloc_cap = use_x1_sloc ? (size_t)h.n_used : grp_slots_cap;
-                cs.ids = eids; cs.ids_cap = eids_cap;
-                cs.wts = wts; cs.wts_cap = wts_cap;
-                cs.escale = down_esc; cs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
-                cs.y_out = tp2_y_local; cs.y_out_cap = y_cap;
-                cs.ntok = an; cs.E = E;
-                if (seg) {
-                    cs.tiles = std::min(K, (int)grp_tiles_cap);
-                    cs.nseg = yseg.nseg;
-                    cs.mmax = yseg.mmax;
+                if (!tp2_comb_done) {
+                    const bool seg = yseg.ys != nullptr;
+                    const float *down_esc = f32(l.down_s);
+                    tp2m::CombineSpec cs{};
+                    cs.segmented = seg;
+                    cs.y_src = seg ? yseg.ys : yk;
+                    cs.y_src_cap = seg ? xS_floats : yk_floats;
+                    const bool use_x1_sloc = tp2_nff_split && (ntok == 1);
+                    cs.sloc = use_x1_sloc ? x1.sloc : grp.sloc;
+                    cs.sloc_cap = use_x1_sloc ? (size_t)h.n_used : grp_slots_cap;
+                    cs.ids = eids; cs.ids_cap = eids_cap;
+                    cs.wts = wts; cs.wts_cap = wts_cap;
+                    cs.escale = down_esc; cs.escale_cap = down_esc ? xq_down_s_floats[ip] : 0;
+                    cs.y_out = tp2_y_local; cs.y_out_cap = y_cap;
+                    cs.ntok = an; cs.E = E;
+                    if (seg) {
+                        cs.tiles = std::min(K, (int)grp_tiles_cap);
+                        cs.nseg = yseg.nseg;
+                        cs.mmax = yseg.mmax;
+                    }
+                    pr("tp2_combine", tp2m::launch_local_combine(d.q, tp2m::CombinePlan::make(cs)));
                 }
-                pr("tp2_combine", tp2m::launch_local_combine(d.q, tp2m::CombinePlan::make(cs)));
 
                 const int buf = tp2m::next_exchange_slot(tp2_exch_idx);
                 const size_t n_elems = (size_t)an * (size_t)E;

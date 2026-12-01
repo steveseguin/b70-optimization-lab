@@ -747,24 +747,34 @@ template <int MR, int GRF, bool UP, bool XS, int V> struct XQ6C {
         es::slm_init<NGM * MR * 16 * 4>();
         const int cols = cm & 0xffff, mst = cm >> 16;
         const int ng = cols / 256, gi = (int)it.get_local_id(0), w = (int)it.get_group(0);
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const uint16_t *jP = jb.j[0].P;
+        float *jy = jb.j[0].y;
+        int jlk = jb.j[0].lk, jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < JOBS_MAX; ++k) if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
-        const Job &J = jb.j[jn];
-        const int r16 = w - J.rb0;
-        const int ldy = J.lk & 0x3fff, rv = (J.lk >> 14) & 0x3fff;
-        const int kj = (J.lk >> 28) & 3;
+        for (int k = 1; k < JOBS_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jP = jb.j[k].P;
+                jy = jb.j[k].y;
+                jlk = jb.j[k].lk;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
+        const int r16 = w - jrb0;
+        const int ldy = jlk & 0x3fff, rv = (jlk >> 14) & 0x3fff;
+        const int kj = (jlk >> 28) & 3;
         const size_t ps = (size_t)cols * MR;
-        const uint16_t *pg = J.P + (size_t)gi * 8 * 2 * MR * 16;
-        const float *xp = reinterpret_cast<const float *>(J.P) + (size_t)gi * 256;
+        const uint16_t *pg = jP + (size_t)gi * 8 * 2 * MR * 16;
+        const float *xp = reinterpret_cast<const float *>(jP) + (size_t)gi * 256;
         const size_t u = (size_t)r16 * ng + gi;
         es::simd<float, MR * 16> g;
-        if (kj == K_BFE) g = Inc{}.template group<EK_BF_>(J.W + u * BFE_TILE, pg, ps, xp);
+        if (kj == K_BFE) g = Inc{}.template group<EK_BF_>(jW + u * BFE_TILE, pg, ps, xp);
         else if (kj == K_Q6) {
-            if constexpr (V == V_Q6E) g = Inc{}.template group<EK_Q6_>(J.W + u * Q6E_TILE, pg, ps, xp);
-            else if constexpr (V == V_Q6C) g = group_c(J.W + u * BODY, J.W + (size_t)(rv >> 4) * ng * BODY + u * DB, pg, ps, xp);
-            else g = group_c(J.W + u * CF_TILE, nullptr, pg, ps, xp);
-        } else g = Inc{}.template group<EK_Q8_>(J.W + u * Q8E_TILE, pg, ps, xp);
+            if constexpr (V == V_Q6E) g = Inc{}.template group<EK_Q6_>(jW + u * Q6E_TILE, pg, ps, xp);
+            else if constexpr (V == V_Q6C) g = group_c(jW + u * BODY, jW + (size_t)(rv >> 4) * ng * BODY + u * DB, pg, ps, xp);
+            else g = group_c(jW + u * CF_TILE, nullptr, pg, ps, xp);
+        } else g = Inc{}.template group<EK_Q8_>(jW + u * Q8E_TILE, pg, ps, xp);
         es::slm_block_store<float, MR * 16>((uint32_t)(gi * MR * 16 * 4), g);
         es::barrier();
         if (gi == 0) { // XDGroupEJ's fold and stores
@@ -791,8 +801,8 @@ template <int MR, int GRF, bool UP, bool XS, int V> struct XQ6C {
 #pragma unroll
             for (int t = 0; t < MR; ++t)
                 if (t < mst) {
-                    if (half) es::block_store<float, 8>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<8, 1>(16 * t));
-                    else es::block_store<float, 16>(J.y + (size_t)t * ldy + r16 * 16, tot.template select<16, 1>(16 * t));
+                    if (half) es::block_store<float, 8>(jy + (size_t)t * ldy + r16 * 16, tot.template select<8, 1>(16 * t));
+                    else es::block_store<float, 16>(jy + (size_t)t * ldy + r16 * 16, tot.template select<16, 1>(16 * t));
                 }
         }
     }

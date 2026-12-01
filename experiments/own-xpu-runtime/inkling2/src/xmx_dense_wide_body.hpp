@@ -138,26 +138,41 @@ template <class Api, int NT, int TS, int NG> struct WideBody {
     // where a thread is: its job and row block, its group and token tiles
     struct At {
         int cols, mst, ng, gi, ts, tb, ntl, jn, r16, ldy, rv, kind;
+        const uint8_t *W;
+        const uint16_t *P;
+        float *y;
     };
     template <class Jobs> static XDW_FN At at(const Jobs &jb, int cm, int lid, int w) {
         At a;
         a.cols = cm_cols(cm); a.mst = cm_mst(cm);
         a.ng = a.cols / 256; a.gi = lid % a.ng; a.ts = lid / a.ng; a.tb = a.ts * NT; a.ntl = tiles_live(a.mst);
-        int jn = 0;
+        int jn = 0, jrb0 = jb.j[0].rb0, jlk = jb.j[0].lk;
+        const uint8_t *jW = jb.j[0].W;
+        const uint16_t *jP = jb.j[0].P;
+        float *jy = jb.j[0].y;
 #pragma unroll
-        for (int k = 1; k < JMAX; ++k)
-            if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
+        for (int k = 1; k < JMAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jn = k;
+                jrb0 = jb.j[k].rb0;
+                jlk = jb.j[k].lk;
+                jW = jb.j[k].W;
+                jP = jb.j[k].P;
+                jy = jb.j[k].y;
+            }
+        }
         a.jn = jn;
-        a.r16 = w - jb.j[jn].rb0;
-        a.ldy = lk_ldy(jb.j[jn].lk); a.rv = lk_rows(jb.j[jn].lk); a.kind = lk_kind(jb.j[jn].lk);
+        a.r16 = w - jrb0;
+        a.ldy = lk_ldy(jlk); a.rv = lk_rows(jlk); a.kind = lk_kind(jlk);
+        a.W = jW; a.P = jP; a.y = jy;
         return a;
     }
     // before the barrier: this thread's group sums into local memory
     template <class Jobs> static XDW_FN void phase1(const Jobs &jb, int cm, int lid, int w) {
         const At a = at(jb, cm, lid, w);
         if (a.tb >= a.ntl) return; // (TS = 2 and a step of <= 8 NT tokens: nothing for this thread)
-        const uint8_t *W = jb.j[a.jn].W;
-        const uint16_t *pg = jb.j[a.jn].P + pe_group(MP, a.gi);
+        const uint8_t *W = a.W;
+        const uint16_t *pg = a.P + pe_group(MP, a.gi);
         const size_t ps = pe_part(MP, a.cols);
         simd<float, NT * 128> g;
         if (a.kind == WK_BF) g = group<WK_BF>(W + unit_off(WK_BF, a.r16, a.ng, a.gi), pg, ps, a.tb, a.ntl);
@@ -174,7 +189,7 @@ template <class Api, int NT, int TS, int NG> struct WideBody {
     template <class Jobs> static XDW_FN void phase2(const Jobs &jb, int cm, int lid, int w) {
         const At a = at(jb, cm, lid, w);
         const bool half = half_block(a.rv, a.r16); // a bf16 job's last block of 8 rows
-        float *Y = jb.j[a.jn].y;
+        float *Y = a.y;
         for (int tt = lid; tt < a.ntl; tt += TS * a.ng) {
             simd<float, 128> tot = 0.0f;
             for (int q = 0; q < a.ng; ++q) tot = tot + Api::slm_load(slm_off(NTT, q, tt));

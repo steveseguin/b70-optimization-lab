@@ -239,9 +239,9 @@ template <bool H> inline sycl::event gemv_split_t(sycl::queue &q, const SplitJob
         h.parallel_for(sycl::nd_range<1>((size_t)jm.nwg * J * SG, (size_t)J * SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int g = (int)it.get_group(0), j = (int)sg.get_group_linear_id(), lane = (int)sg.get_local_linear_id();
-            int k = 0;
-            for (int i = 1; i < 4; ++i) if (i < jm.nj && jm.j[i].wg0 <= g) k = i;
-            const SplitJob &jb = jm.j[k];
+            SplitJob jb = jm.j[0];
+#pragma unroll
+            for (int i = 1; i < 4; ++i) if (i < jm.nj && jm.j[i].wg0 <= g) jb = jm.j[i];
             const int r = g - jb.wg0, nc = jb.cols / 32, c = lane + SG * j;
             if (c < nc) {
                 float xs[32], o[32];
@@ -293,9 +293,9 @@ template <bool H = false> struct CtlMulti { // H: K_F32H jobs
         auto sg = it.get_sub_group();
         const int s = (int)it.get_group(0) * sgw + (int)sg.get_group_linear_id();
         if (s >= m.nsg) return;
-        int k = 0;
-        for (int i = 1; i < 4; ++i) if (i < m.nj && m.j[i].sg0 <= s) k = i;
-        const CJob &g = m.j[k];
+        CJob g = m.j[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) if (i < m.nj && m.j[i].sg0 <= s) g = m.j[i];
         const int r = s - g.sg0;
         float va, vb;
         using D = std::conditional_t<H, pl::F32H, pl::Raw<fmt::F<G_F32>>>;
@@ -315,9 +315,9 @@ template <bool H = false> struct CtlRows {
         const int s0 = (int)it.get_global_id(0);
         if (s0 >= m.nsg * m.nt) return;
         const int t = s0 / m.nsg, s = s0 - t * m.nsg;
-        int k = 0;
-        for (int i = 1; i < 4; ++i) if (i < m.nj && m.j[i].sg0 <= s) k = i;
-        const CJob &g = m.j[k];
+        CJob g = m.j[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) if (i < m.nj && m.j[i].sg0 <= s) g = m.j[i];
         const int r = s - g.sg0, nc = g.cols / 32;
         const float *xt = g.x + (size_t)t * g.ldx;
         using D = pl::Raw<fmt::F<G_F32>>;

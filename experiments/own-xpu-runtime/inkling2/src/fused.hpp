@@ -1976,11 +1976,26 @@ inline sycl::event rms_norm_multi(sycl::queue &q, const NormJob *jobs, int njobs
         h.parallel_for(ops::rows_range(nr + nW), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             int g = (int)it.get_group(0), jn = g / nrows, r = g % nrows, l = (int)it.get_local_id(0);
             if (g >= nr) { warm_part(ws, (size_t)(g - nr) * OPS_WG + l, (size_t)nW * OPS_WG, wsink); return; }
-            const NormJob &jj = jb.j[jn];
-            const float *xr = jj.x + (size_t)r * jj.ldx;
-            float *yr = jj.y + (size_t)r * jj.ldy;
-            float *ylr = jj.yl ? jj.yl + (size_t)r * xlane_floats(n) : nullptr;
-            const float *w = jj.w;
+            const float *jx = jb.j[0].x;
+            float *jy = jb.j[0].y;
+            const float *jw = jb.j[0].w;
+            int jldx = jb.j[0].ldx, jldy = jb.j[0].ldy;
+            float *jyl = jb.j[0].yl;
+#pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                if (k == jn) {
+                    jx = jb.j[k].x;
+                    jy = jb.j[k].y;
+                    jw = jb.j[k].w;
+                    jldx = jb.j[k].ldx;
+                    jldy = jb.j[k].ldy;
+                    jyl = jb.j[k].yl;
+                }
+            }
+            const float *xr = jx + (size_t)r * jldx;
+            float *yr = jy + (size_t)r * jldy;
+            float *ylr = jyl ? jyl + (size_t)r * xlane_floats(n) : nullptr;
+            const float *w = jw;
             if (unr) {
                 float xv[MV], wv[MV];
 #pragma unroll

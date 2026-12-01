@@ -552,7 +552,27 @@ struct Weights {
         free(stage[0]); free(stage[1]);
     }
     void copy_strided_items(Device &d, const GGUF &g, const std::vector<StridedCopyItem> &list) {
-        std::vector<uint8_t> raw, packed;
+        // Win #55D: Double-buffered async H2D strided loader (100% main-thread, ZERO mmap, ZERO ephemeral SYCL threads).
+        //   - Fast Path A (dst_row_bytes >= 64 KiB, hits all 24 gate_up MoE tensors = 67% of MoE bytes):
+        //       Direct sub-row pread of ONLY [col_byte_off, +dst_row_bytes) into stage[cur], eliminating (1 - 1/tp_world)
+        //       redundant disk reads AND the CPU raw->packed memcpy, overlapped with pending[cur^1] async H2D.
+        //   - Fast Path B (dst_row_bytes < 64 KiB, hits all 24 down MoE tensors + attn_output):
+        //       Chunked <= PIECE (32 MiB) pread + row-pack into stage[cur], overlapped with pending[cur^1] async H2D.
+        static constexpr uint64_t DIRECT_MIN_ROW = 65536u;
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> stage[2];
+        sycl::event pending[2];
+        struct DrainGuard {
+            sycl::event (&ev)[2];
+            bool armed = true;
+            ~DrainGuard() {
+                if (!armed) return;
+                try { ev[0].wait(); } catch (...) {}
+                try { ev[1].wait(); } catch (...) {}
+            }
+        } guard{pending, true};
+
+        int cur = 0;
         for (const auto &it : list) {
             if (!it.dst || it.nrows == 0 || it.src_row_bytes == 0 || it.dst_row_bytes == 0 ||
                 it.col_byte_off > it.src_row_bytes || it.dst_row_bytes > it.src_row_bytes - it.col_byte_off ||
@@ -562,26 +582,56 @@ struct Weights {
             const uint64_t src_tot = it.nrows * it.src_row_bytes;
             if (it.file_off > std::numeric_limits<uint64_t>::max() - src_tot)
                 throw std::runtime_error("weights: strided copy file offset overflow");
-            // Stream in <= PIECE (32 MiB) row chunks so 3D MoE strided slices keep host RAM compact (~48 MiB)
-            const uint64_t chunk_rows =
-                std::max<uint64_t>(1u, std::min<uint64_t>(it.nrows, (uint64_t)PIECE / it.src_row_bytes));
-            raw.resize((size_t)(chunk_rows * it.src_row_bytes));
-            packed.resize((size_t)(chunk_rows * it.dst_row_bytes));
-            for (uint64_t r0 = 0; r0 < it.nrows; r0 += chunk_rows) {
-                const uint64_t nr = std::min<uint64_t>(chunk_rows, it.nrows - r0);
-                const size_t src_b = (size_t)(nr * it.src_row_bytes);
-                const size_t dst_b = (size_t)(nr * it.dst_row_bytes);
-                g.read_at(raw.data(), src_b, it.file_off + r0 * it.src_row_bytes);
-                for (uint64_t r = 0; r < nr; ++r) {
-                    std::memcpy(packed.data() + (size_t)(r * it.dst_row_bytes),
-                                raw.data() + (size_t)(r * it.src_row_bytes + it.col_byte_off),
-                                (size_t)it.dst_row_bytes);
+
+            if (it.dst_row_bytes >= DIRECT_MIN_ROW) {
+                const uint64_t chunk_rows =
+                    std::max<uint64_t>(1u, std::min<uint64_t>(it.nrows, (uint64_t)PIECE / it.dst_row_bytes));
+                const bool full_row = (it.dst_row_bytes == it.src_row_bytes);
+                for (uint64_t r0 = 0; r0 < it.nrows; r0 += chunk_rows) {
+                    const uint64_t nr = std::min<uint64_t>(chunk_rows, it.nrows - r0);
+                    const size_t dst_b = (size_t)(nr * it.dst_row_bytes);
+                    pending[cur].wait_and_throw();
+                    if (stage[cur].size() < dst_b) stage[cur].resize(dst_b);
+                    if (full_row) {
+                        g.read_at(stage[cur].data(), dst_b, it.file_off + r0 * it.src_row_bytes);
+                    } else {
+                        for (uint64_t r = 0; r < nr; ++r) {
+                            g.read_at(stage[cur].data() + (size_t)(r * it.dst_row_bytes),
+                                      (size_t)it.dst_row_bytes,
+                                      it.file_off + (r0 + r) * it.src_row_bytes + it.col_byte_off);
+                        }
+                    }
+                    pending[cur] = d.q.memcpy(it.dst + (size_t)(r0 * it.dst_row_bytes), stage[cur].data(), dst_b);
+                    bytes += dst_b;
+                    cur ^= 1;
                 }
-                d.q.memcpy(it.dst + (size_t)(r0 * it.dst_row_bytes), packed.data(), dst_b).wait_and_throw();
-                d.check_async();
-                bytes += dst_b;
+            } else {
+                const uint64_t chunk_rows =
+                    std::max<uint64_t>(1u, std::min<uint64_t>(it.nrows, (uint64_t)PIECE / it.src_row_bytes));
+                const size_t raw_need = (size_t)(chunk_rows * it.src_row_bytes);
+                if (raw.size() < raw_need) raw.resize(raw_need);
+                for (uint64_t r0 = 0; r0 < it.nrows; r0 += chunk_rows) {
+                    const uint64_t nr = std::min<uint64_t>(chunk_rows, it.nrows - r0);
+                    const size_t src_b = (size_t)(nr * it.src_row_bytes);
+                    const size_t dst_b = (size_t)(nr * it.dst_row_bytes);
+                    g.read_at(raw.data(), src_b, it.file_off + r0 * it.src_row_bytes);
+                    pending[cur].wait_and_throw();
+                    if (stage[cur].size() < dst_b) stage[cur].resize(dst_b);
+                    for (uint64_t r = 0; r < nr; ++r) {
+                        std::memcpy(stage[cur].data() + (size_t)(r * it.dst_row_bytes),
+                                    raw.data() + (size_t)(r * it.src_row_bytes + it.col_byte_off),
+                                    (size_t)it.dst_row_bytes);
+                    }
+                    pending[cur] = d.q.memcpy(it.dst + (size_t)(r0 * it.dst_row_bytes), stage[cur].data(), dst_b);
+                    bytes += dst_b;
+                    cur ^= 1;
+                }
             }
         }
+        pending[0].wait_and_throw();
+        pending[1].wait_and_throw();
+        guard.armed = false;
+        d.check_async();
     }
 #endif
     // file bytes of each tensor to its card address: two staging buffers so a read overlaps the previous copy

@@ -1033,22 +1033,37 @@ template <int MR, int GRF, bool XP = false> struct XDGroupJ {
     int ahead = 0; // > 0: prefetch (to the cache) the codes of work-group w + ahead, the likely next one on this slot
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         const int w = (int)it.get_group(0);
-        int jn = 0;
+        const uint8_t *jW = jb.j[0].W;
+        const float *jx = jb.j[0].x;
+        float *jy = jb.j[0].y;
+        int jrb0 = jb.j[0].rb0;
 #pragma unroll
-        for (int k = 1; k < XJ_MAX; ++k) if (k < jb.nj && w >= jb.j[k].rb0) jn = k;
+        for (int k = 1; k < XJ_MAX; ++k) {
+            if (k < jb.nj && w >= jb.j[k].rb0) {
+                jW = jb.j[k].W;
+                jx = jb.j[k].x;
+                jy = jb.j[k].y;
+                jrb0 = jb.j[k].rb0;
+            }
+        }
         if (ahead > 0 && w + ahead < jb.nrb) {
             const int w2 = w + ahead;
-            int j2 = 0;
+            const uint8_t *j2W = jb.j[0].W;
+            int j2rb0 = jb.j[0].rb0;
 #pragma unroll
-            for (int k = 1; k < XJ_MAX; ++k) if (k < jb.nj && w2 >= jb.j[k].rb0) j2 = k;
+            for (int k = 1; k < XJ_MAX; ++k) {
+                if (k < jb.nj && w2 >= jb.j[k].rb0) {
+                    j2W = jb.j[k].W;
+                    j2rb0 = jb.j[k].rb0;
+                }
+            }
             const auto sg = it.get_sub_group();
             const int gi = (int)sg.get_group_linear_id(), ln = (int)sg.get_local_linear_id();
-            const uint8_t *p2 = jb.j[j2].W + ((size_t)(w2 - jb.j[j2].rb0) * (cols / 256) + gi) * TG;
+            const uint8_t *p2 = j2W + ((size_t)(w2 - j2rb0) * (cols / 256) + gi) * TG;
             namespace sx = sycl::ext::oneapi::experimental;
             for (int o = ln * 64; o < TG; o += 16 * 64) sx::prefetch((void *)(p2 + o), 64, sx::properties{sx::prefetch_hint_L3});
         }
-        const XJob &J = jb.j[jn];
-        XDGroupC<MR, GRF, 0, 0, XP>{J.W, cols, J.x, ldx, Mst, J.y, ldy, z, st, pp}.run(it, w - J.rb0);
+        XDGroupC<MR, GRF, 0, 0, XP>{jW, cols, jx, ldx, Mst, jy, ldy, z, st, pp}.run(it, w - jrb0);
     }
 };
 template <int MR, int GRF = 128, bool XP = false>
