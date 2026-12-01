@@ -42,7 +42,7 @@
 #include <span>
 #endif
 #include "live_plan.hpp"
-#include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, true> is called under INK_WIDE_MULTI only
+#include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, false> under non-wide INK_PREP_RT_LONG=1; attn_prep_tiles<8, true> under INK_WIDE_MULTI only
 #include "ops.hpp"
 #include "xmx_small3_ppair.hpp"
 #include "moe_route_opt.hpp"
@@ -77,6 +77,7 @@
 #include "xmx_q6c_dense.hpp"
 #include "xmx_esimd_m28.hpp"
 #include "xmx_dense_r2.hpp"
+#include "xmx_dense_pipe.hpp"
 #include "xmx_nvfp4_scale_pack.hpp"
 #include "xmx_nvfp4_scale_pack_ext.hpp"
 #include "xmx_nvfp4_slm.hpp"
@@ -361,6 +362,10 @@ struct Engine {
     // Win #50B-v2 strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_XWO_G2: G2 K-group-folding ESIMD WO (M=1 cols>=1536, M=2..8 cols=3072) & TP=4 M=6..8 w:attn_in_xe
     bool xwo_g2_on = live_env_flag("INK_XWO_G2", true);
+    // Win #53D strict 0/1 lever (default 1, 0 spills, 0-ULP bit-exact):
+    // INK_XDENSE_PIPE: XWoPipe (WO_G1_COAL_TAIL: M=1 cols<=1536, M=2..8 cols<=1536 or ntok>=4 TAIL / ntok>=8)
+    //                  & XInPipeM1 (M=1 w:attn_in_xe: IN_G3_BALANCED total_rows>=3072, IN_G1_PIPE total_rows<3072)
+    bool xdense_pipe_on = live_env_flag("INK_XDENSE_PIPE", true);
     // Win #51B + Win #52A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_OUT_Q6: streaming K_Q6_KP w:output kernel for M=2..8 (R2_STREAM M=2..7, R4_STREAM_256 M=8; 1xB70, TP=2, TP=4)
     bool out_q6_on = live_env_flag("INK_OUT_Q6", true);
@@ -420,6 +425,11 @@ struct Engine {
     // attn_prep_opt.hpp's arm A (8 table segments per R work-group: one clip, one wg_sum per row) instead of fz::attn_prep,
     // the same words; one-token steps and >= 9 rows keep their incumbent prep (INK_PREP_DC=0 off, strict 0/1)
     bool prep_dc_on = live_env_flag("INK_PREP_DC", true);
+#ifndef INK_WIDE_MULTI
+    // Win #53B-bonus INK_PREP_RT_LONG=1 (default on, strict 0/1): non-wide M=6..8 long-context (nch >= 5, live bias
+    // distance > 512) with nkvh >= 8 runs ApoRtK<8, false> (qkv_wg + tiled bias_tile<8>, S=2, bias_first=true, 0-ULP).
+    bool prep_rt_long_on = live_env_flag("INK_PREP_RT_LONG", true);
+#endif
     int dec_rows = 16;     // rows per attn_flash_dec launch, i.e. per read of the keys and values
     int dec_mem = 16;      // rows of the whole context the parts buffer holds (more rows go through it in chunks)
     size_t dec_cap = 0;    // the parts buffer's (row, block) entries per head
@@ -655,6 +665,8 @@ struct Engine {
     bool tp2_full_logits = false;                   // driver sets true when caller reads e.lg directly (e.g. INK_SAVE_GEN)
     bool tp2_peer_obs = false;                      // mirrored from rank 0 -> rank 1 so app47_live_spec agrees 100%
     bool tp2_peer_dump_out = false;                 // mirrored from rank 0 -> rank 1 so tp2_want_full agrees 100%
+    // Win #53C: TP=4 M>=2 shared 4-way partitioned decode sum (ordinary pageable RAM; ZERO P2P/pinned, ZERO ze_event poll)
+    bool tp_shared_sum_on = live_env_flag("INK_TP_SHARED_SUM", true);
 
     void tp2_sync() { tp2m::sync_queue(d, tp2_async.get()); }
 
@@ -996,6 +1008,8 @@ struct Engine {
                 if (tw == 4) {
                     if (br->h_sum[r][b].size() < y_elems)
                         throw std::runtime_error("tp2_attach: bridge h_sum staging buffer too small");
+                    if (br->h_sum_shared[b].size() < y_elems)
+                        throw std::runtime_error("tp2_attach: bridge h_sum_shared staging buffer too small");
                     if (br->h_sum_pf[b].size() < pf_elems)
                         throw std::runtime_error("tp2_attach: bridge h_sum_pf staging buffer too small");
                 }
@@ -1058,10 +1072,13 @@ struct Engine {
                     peer->tp2_full_attn_on != tp2_full_attn_on ||
                     peer->tp2_attn_cfg.full_phys_mask != tp2_attn_cfg.full_phys_mask)
                     throw std::runtime_error("tp2_attach: peer slice configuration mismatch");
+                if (peer->tp_shared_sum_on != tp_shared_sum_on)
+                    throw std::invalid_argument("tp2_attach: peer tp_shared_sum_on mismatch (would desync barrier count)");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
-                    peer->xwo_g2_on != xwo_g2_on || peer->out_q6_on != out_q6_on ||
+                    peer->xwo_g2_on != xwo_g2_on || peer->xdense_pipe_on != xdense_pipe_on ||
+                    peer->prep_rt_long_on != prep_rt_long_on || peer->out_q6_on != out_q6_on ||
                     peer->router_ks5_on != router_ks5_on || peer->fxls_skip_xmx != fxls_skip_xmx ||
                     peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
                     peer->m.hp.n_app != h.n_app || peer->m.hp.swa.size() != h.swa.size() ||
@@ -3296,6 +3313,87 @@ struct Engine {
             return false;
         }
     }
+    // Win #53D (INK_XDENSE_PIPE=1): GPU-proven 16/16 XWoPipe (WO_G1_COAL_TAIL, 0 B priv / 0 B spill) & XInPipeM1 (0 B spill).
+    // Only winning arms/shapes are instantiated: WO_G1_COAL_TAIL (M=1 cols<=1536, M=2..8 cols<=1536 or ntok>=4 TAIL / ntok>=8)
+    // and XInPipeM1 (M=1 w:attn_in_xe: IN_G3_BALANCED for total_rows>=3072, IN_G1_PIPE for total_rows<3072).
+    template <bool TAIL>
+    [[gnu::noinline]] bool try_run_xdp_wo_m1(const W &w, const float *x, size_t x_bytes, float *y, size_t y_bytes,
+                                             const xdp::TailSpec *ts = nullptr) {
+        if (!xdense_pipe_on || w.kind != K_Q8_0E || !w.t || w.w_bytes == 0) return false;
+        const int cols = (int)w.t->ne[0], rows = (int)w.t->rows();
+        if (cols > 1536) return false;
+        if constexpr (TAIL) {
+            if (!ts) return false;
+        } else {
+            if (ts) return false;
+        }
+        std::optional<xdp::WoM1Plan> plan;
+        try {
+            plan.emplace(xdp::WoM1Plan::make(xdp::WoArm::WO_G1_COAL_TAIL, rows, cols, w.p, w.w_bytes, x, x_bytes,
+                                             y, y_bytes, ts));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr(wlabel(w), xdp::launch_wo_m1<xdp::WoArm::WO_G1_COAL_TAIL, TAIL>(d.q, *plan));
+        return true;
+    }
+    [[gnu::noinline]] bool try_run_xdp_wo_m28(const W &w, int ntok, bool pe, const uint16_t *P, size_t pe_bytes,
+                                              float *y, size_t y_bytes, const xdp::TailSpec *ts = nullptr) {
+        if (!xdense_pipe_on || w.kind != K_Q8_0E || !w.t || w.w_bytes == 0 || ntok < 2 || ntok > SB_MAX) return false;
+        const int cols = (int)w.t->ne[0], rows = (int)w.t->rows();
+        if (!(cols <= 1536 || (ntok >= 4 && (ts != nullptr || ntok >= 8)))) return false;
+#ifdef INK_NO_FMA
+        if (ts != nullptr) return false;
+#endif
+        const int mr = (ntok <= 2) ? 2 : (ntok <= 4) ? 4 : 8;
+        if (mr == 2 && ts != nullptr) return false;
+        if (pe && mr != pe_mp(ntok)) throw std::runtime_error("engine: try_run_xdp_wo_m28: parts width");
+        std::optional<xdp::WoM28Plan> plan;
+        try {
+            plan.emplace(xdp::WoM28Plan::make(xdp::WoArm::WO_G1_COAL_TAIL, mr, rows, cols, ntok, rows,
+                                              w.p, w.w_bytes, P, pe_bytes, y, y_bytes, ts));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        if (mr == 2) {
+            pr(wlabel(w), xdp::launch_wo_m28<xdp::WoArm::WO_G1_COAL_TAIL, 2, false>(d.q, *plan));
+        } else if (mr == 4) {
+#ifndef INK_NO_FMA
+            if (ts) { pr(wlabel(w), xdp::launch_wo_m28<xdp::WoArm::WO_G1_COAL_TAIL, 4, true>(d.q, *plan)); return true; }
+#endif
+            pr(wlabel(w), xdp::launch_wo_m28<xdp::WoArm::WO_G1_COAL_TAIL, 4, false>(d.q, *plan));
+        } else {
+#ifndef INK_NO_FMA
+            if (ts) { pr(wlabel(w), xdp::launch_wo_m28<xdp::WoArm::WO_G1_COAL_TAIL, 8, true>(d.q, *plan)); return true; }
+#endif
+            pr(wlabel(w), xdp::launch_wo_m28<xdp::WoArm::WO_G1_COAL_TAIL, 8, false>(d.q, *plan));
+        }
+        return true;
+    }
+    template <bool HAS_Q6C>
+    [[gnu::noinline]] bool try_run_xdp_in_m1(const std::string &lab, const q6c::JobSpec *js, int nj, int cols) {
+        if (!xdense_pipe_on || nj < 1 || nj > xdp::JOBS_MAX) return false;
+        xdp::JobSpecM1 mjs[xdp::JOBS_MAX]{};
+        int64_t total_rows = 0;
+        for (int k = 0; k < nj; ++k) {
+            if (js[k].rows <= 0) return false;
+            total_rows += js[k].rows;
+            mjs[k] = xdp::JobSpecM1{js[k].w, js[k].w_bytes, js[k].kind, js[k].rows,
+                                    static_cast<const float *>(js[k].p), js[k].p_bytes,
+                                    js[k].y, js[k].y_bytes, js[k].ldy};
+        }
+        const bool use_g3 = (total_rows >= 3072);
+        const xdp::InArm arm = use_g3 ? xdp::InArm::IN_G3_BALANCED : xdp::InArm::IN_G1_PIPE;
+        std::optional<xdp::InM1Plan> plan;
+        try {
+            plan.emplace(xdp::InM1Plan::make(arm, HAS_Q6C, cols, mjs, nj));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        if (use_g3) pr(lab, xdp::launch_in_m1<xdp::InArm::IN_G3_BALANCED, HAS_Q6C>(d.q, *plan));
+        else pr(lab, xdp::launch_in_m1<xdp::InArm::IN_G1_PIPE, HAS_Q6C>(d.q, *plan));
+        return true;
+    }
     bool try_run_out_q6(const WView &wv, size_t w_bytes, const float *x1, size_t x_floats, int lx,
                         float *yout, size_t y_floats, int ldy, int nl) {
         if (!out_q6_on || nl < 2 || nl > 8 || wv.kind != K_Q6_KP || !wv.t || w_bytes == 0) return false;
@@ -3653,7 +3751,7 @@ struct Engine {
             return false;
         if (!tail) return true;
 #ifndef INK_WIDE_MULTI
-        if ((!(xdm28_on || xwo_g2_on) && ntok > 4) || dump.on()) return false; // xwo_g2/xdm28 enable zero-spill MR=8 EjTail
+        if ((!(xdm28_on || xwo_g2_on || xdense_pipe_on) && ntok > 4) || dump.on()) return false; // xdense_pipe/xwo_g2/xdm28 enable zero-spill MR=8 EjTail
 #else
         if (ntok > 4 || dump.on()) return false; // MR=8 keeps zero-spill EjNone (PE parts still run for 2..8 tokens)
 #endif
@@ -3720,6 +3818,7 @@ struct Engine {
             xts.sc = tl.sc;
             xtsp = &xts;
         }
+        if (try_run_xdp_wo_m28(w, ntok, pe, P, pe_bytes, y, y_bytes, xtsp)) return xtsp != nullptr;
         if (xwo_g2_on && cols == xdr2::WO_COLS) {
             bool g2_done = false;
             try {
@@ -4783,7 +4882,10 @@ struct Engine {
                         for (int sl = 0; sl < ns; ++sl) split_e(src[sl], E, ntok, xdPe + sl * xe_slot());
                 }
 #ifndef INK_WIDE_MULTI
-                if (xwo_g2_on && tp2_world == 4 && ntok >= 6 && ntok <= SB_MAX && qnj > 0 &&
+                if (xdense_pipe_on && ntok == 1 && qnj > 0 &&
+                    (has_q6c ? try_run_xdp_in_m1<true>("w:attn_in_xe", qjs, qnj, E)
+                             : try_run_xdp_in_m1<false>("w:attn_in_xe", qjs, qnj, E))) {
+                } else if (xwo_g2_on && tp2_world == 4 && ntok >= 6 && ntok <= SB_MAX && qnj > 0 &&
                     (has_q6c ? try_run_xdr2_ej_m28<true>("w:attn_in_xe", qjs, qnj, E, ntok)
                              : try_run_xdr2_ej_m28<false>("w:attn_in_xe", qjs, qnj, E, ntok))) {
                 } else if (has_q6c) run_q6c("w:attn_in_xe", qjs, qnj, E, ntok);
@@ -5022,6 +5124,21 @@ struct Engine {
                 } else if (wp) {
                     pr("attn_prep", apo::attn_prep_tiles<8, true>(d.q, a, 2, true));
                 } else
+#else
+                bool prep_rt_long_ok = false;
+                if (prep_rt_long_on && a.nkvh >= 8 && ntok >= 6 && ntok <= SB_MAX && a.tab != nullptr &&
+                    a.q0 == 0 && a.hd == fz::PREP_WG && a.nr == SG && a.ext > 0 && (a.ext % fz::PREP_WG) == 0 &&
+                    bias_segs(a.ext, a.tab_live, fz::PREP_WG) >= 5 &&
+                    apo::geo_err(apo::geo_of(a)) == nullptr) {
+                    try {
+                        (void)apo::rt_plan(apo::geo_of(a), 8, 2, false, true);
+                        prep_rt_long_ok = true;
+                    } catch (const std::exception &) {
+                        prep_rt_long_ok = false;
+                    }
+                }
+                if (prep_rt_long_ok) pr("attn_prep", apo::attn_prep_tiles<8, false>(d.q, a, 2, true));
+                else
 #endif
                 if (pdc) pr("attn_prep", apo::attn_prep_dc(d.q, a, 8));
                 else if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
@@ -5534,7 +5651,8 @@ struct Engine {
                     if (an == 1) {
                         const size_t att_off = (size_t)lq0 * (size_t)cols_a;
                         const size_t att_rem_b = (att_off <= att_floats ? (att_floats - att_off) : 0u) * sizeof(float);
-                        if (!try_run_xdr2_wo_m1<false>(l.wo, att_a, att_rem_b, tp2_y_local, y_cap * sizeof(float))) {
+                        if (!try_run_xdp_wo_m1<false>(l.wo, att_a, att_rem_b, tp2_y_local, y_cap * sizeof(float)) &&
+                            !try_run_xdr2_wo_m1<false>(l.wo, att_a, att_rem_b, tp2_y_local, y_cap * sizeof(float))) {
                             xd::EJobs jb{};
                             xd::ejob_add(jb, l.wo.p, E, reinterpret_cast<const uint16_t *>(att_a), tp2_y_local, E, xd::EK_Q8);
                             pr(wlabel(l.wo), xd::dgroupej<1, 128, true, true>(d.q, jb, cols_a, 1));
@@ -5545,7 +5663,8 @@ struct Engine {
                         if (!tp2_wpe_ok) split_e(att_a, cols_a, an, pe_wo);
                         const size_t pe_slot_bytes =
                             xdPe_u16 > 3 * xe_slot() ? std::min(xe_slot(), xdPe_u16 - 3 * xe_slot()) * sizeof(uint16_t) : 0;
-                        if (xdm28_on && l.wo.w_bytes > 0) {
+                        if (try_run_xdp_wo_m28(l.wo, an, tp2_wpe_ok, pe_wo, pe_slot_bytes, tp2_y_local, y_cap * sizeof(float))) {
+                        } else if (xdm28_on && l.wo.w_bytes > 0) {
                             q6c::JobSpec js{};
                             js.w = l.wo.p; js.w_bytes = l.wo.w_bytes; js.kind = xd::EK_Q8; js.rows = E;
                             js.p = pe_wo; js.p_bytes = pe_slot_bytes;
@@ -5595,10 +5714,24 @@ struct Engine {
                         const tp2m::AddConvTailPlan atp = tp2m::AddConvTailPlan::make(ats);
                         pr("tp2_attn_tail", tp2m::launch_add_conv_tail(d.q, atp));
                     } else {
-                        tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data(), tp2->h_y[1][buf].data(),
-                                               tp2->h_y[2][buf].data(), tp2->h_y[3][buf].data(),
-                                               tp2->h_sum[tp2_rank][buf].data(), n_elems);
-                        d.q.memcpy(tp2_y_peer, tp2->h_sum[tp2_rank][buf].data(), vec_b);
+                        const float *sum_src = nullptr;
+                        if (tp_shared_sum_on && n_elems >= tp2m::SHARED_SUM_MIN) {
+                            size_t lo = 0, hi = 0;
+                            tp2m::partition_range_16(n_elems, tp2_rank, tp2_world, lo, hi);
+                            if (hi > lo) {
+                                tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data() + lo, tp2->h_y[1][buf].data() + lo,
+                                                       tp2->h_y[2][buf].data() + lo, tp2->h_y[3][buf].data() + lo,
+                                                       tp2->h_sum_shared[buf].data() + lo, hi - lo);
+                            }
+                            tp2->bar.arrive("tp: peer aborted during full-attn wo shared reduce");
+                            sum_src = tp2->h_sum_shared[buf].data();
+                        } else {
+                            tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data(), tp2->h_y[1][buf].data(),
+                                                   tp2->h_y[2][buf].data(), tp2->h_y[3][buf].data(),
+                                                   tp2->h_sum[tp2_rank][buf].data(), n_elems);
+                            sum_src = tp2->h_sum[tp2_rank][buf].data();
+                        }
+                        d.q.memcpy(tp2_y_peer, sum_src, vec_b);
                         tp2m::ConvTailSpec cts{};
                         cts.moe_sum = tp2_y_peer;
                         cts.moe_sum_cap = y_cap;
@@ -5784,14 +5917,18 @@ struct Engine {
                 if (!try_run_xdr2_wo_m1<false>(l.wo, att, att_floats * sizeof(float), ob, ob_bytes))
 #endif
                 pr(wlabel(l.wo), xd::wo_q8<false>(d.q, l.wo.p, E, att, ob));
-            } else if (wpe_ok || wtl) {
+            } else if (wpe_ok || wtl
+#ifndef INK_WIDE_MULTI
+                       || (wmr && xdense_pipe_on && ntok >= 8 && lq0 == 0 && l.wo.w_bytes > 0)
+#endif
+            ) {
                 xd::EjTail tl{};
                 if (wtl)
                     tl = xd::EjTail{f32(l.attn_post_conv), st_in + size_t{6} * kd, st_out + size_t{6} * kd,
                                     st_tok ? st_tok + size_t{6} * kd : nullptr, bstart ? nullptr : inpSA, ffn_inp, sst,
                                     fz::conv_scale(false)};
 #ifndef INK_WIDE_MULTI
-                if (xwo_g2_on || xdm28_on) wtl_done = wo_mr_fast(l.wo, ip, il, att, wtl ? attn_out : ob, ntok, wpe_ok, tl);
+                if (xdense_pipe_on || xwo_g2_on || xdm28_on) wtl_done = wo_mr_fast(l.wo, ip, il, att, wtl ? attn_out : ob, ntok, wpe_ok, tl);
                 else
 #endif
                 wo_mr(l.wo, att, wtl ? attn_out : ob, ntok, wpe_ok, tl);
@@ -6670,10 +6807,24 @@ struct Engine {
                     ats.scale = fz::conv_scale(false);
                     pr("tp2_add_conv_tail", tp2m::launch_add_conv_tail(d.q, tp2m::AddConvTailPlan::make(ats)));
                 } else {
-                    tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data(), tp2->h_y[1][buf].data(),
-                                           tp2->h_y[2][buf].data(), tp2->h_y[3][buf].data(),
-                                           tp2->h_sum[tp2_rank][buf].data(), n_elems);
-                    d.q.memcpy(tp2_y_peer, tp2->h_sum[tp2_rank][buf].data(), vec_b);
+                    const float *sum_src = nullptr;
+                    if (tp_shared_sum_on && n_elems >= tp2m::SHARED_SUM_MIN) {
+                        size_t lo_i = 0, hi_i = 0;
+                        tp2m::partition_range_16(n_elems, tp2_rank, tp2_world, lo_i, hi_i);
+                        if (hi_i > lo_i) {
+                            tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data() + lo_i, tp2->h_y[1][buf].data() + lo_i,
+                                                   tp2->h_y[2][buf].data() + lo_i, tp2->h_y[3][buf].data() + lo_i,
+                                                   tp2->h_sum_shared[buf].data() + lo_i, hi_i - lo_i);
+                        }
+                        tp2->bar.arrive("tp: peer aborted during MoE shared reduce");
+                        sum_src = tp2->h_sum_shared[buf].data();
+                    } else {
+                        tp2m::reduce_sum_f32_4(tp2->h_y[0][buf].data(), tp2->h_y[1][buf].data(),
+                                               tp2->h_y[2][buf].data(), tp2->h_y[3][buf].data(),
+                                               tp2->h_sum[tp2_rank][buf].data(), n_elems);
+                        sum_src = tp2->h_sum[tp2_rank][buf].data();
+                    }
+                    d.q.memcpy(tp2_y_peer, sum_src, vec_b);
                     tp2m::ConvTailSpec cts{};
                     cts.moe_sum = tp2_y_peer; cts.moe_sum_cap = y_cap;
                     cts.st_in = st_in; cts.st_in_cap = conv_slot_floats;

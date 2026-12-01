@@ -2346,6 +2346,208 @@ static void test_win49() {
     }
 }
 
+static void test_win53c_tp_sync() {
+    Rng rng(0x53C053C0ull);
+
+    // 1. REDUCE4_SIMD_MIN == 4096 & REDUCE4_AVX2_MIN == 4096 + 0-ULP scalar == dispatch parity across M=1..8 + tails
+    check(tp2m::REDUCE4_SIMD_MIN == 4096u && tp2m::REDUCE4_AVX2_MIN == 4096u && tp2m::SHARED_SUM_MIN == 4096u,
+          "Win #53C thresholds (REDUCE4_SIMD_MIN=4096, REDUCE4_AVX2_MIN=4096, SHARED_SUM_MIN=4096)");
+    const size_t lens[] = {1u, 7u, 15u, 16u, 17u, 2047u, 2048u, 2304u, 2319u, 4095u, 4096u, 4608u, 9216u, 18432u, 65537u};
+    for (size_t n : lens) {
+        tp2m::PageAlignedVec<float> p0(n), p1(n), p2(n), p3(n), ref(n), got(n);
+        for (size_t i = 0; i < n; ++i) {
+            p0[i] = rng.uniform(-3.0f, 3.0f);
+            p1[i] = rng.uniform(-3.0f, 3.0f);
+            p2[i] = rng.uniform(-3.0f, 3.0f);
+            p3[i] = rng.uniform(-3.0f, 3.0f);
+        }
+        tp2m::reduce_sum_f32_4_scalar(p0.data(), p1.data(), p2.data(), p3.data(), ref.data(), n);
+        tp2m::reduce_sum_f32_4(p0.data(), p1.data(), p2.data(), p3.data(), got.data(), n);
+        bool eq = (std::memcmp(ref.data(), got.data(), n * sizeof(float)) == 0);
+        for (size_t i = 0; i < n; ++i) {
+            mix_u64(std::bit_cast<uint32_t>(got[i]));
+            ++g_words;
+        }
+        check(eq, "Win #53C reduce_sum_f32_4 0-ULP bit-exact vs scalar (incl. n=2048..18432 & tails)");
+    }
+
+    // 2. Bridge TP=4 staging buffer extents + PageAlignedAllocator helper alignment & overflow guard
+    {
+        tp2m::Bridge br;
+        br.init(2304, 50256, 32, 4);
+        bool sized_ok = true;
+        for (int b = 0; b < 2; ++b) {
+            if (br.h_sum_shared[b].size() != static_cast<size_t>(tp2m::M_MAX) * 2304u) sized_ok = false;
+            if (br.h_sum_pf[b].size() != static_cast<size_t>(tp2m::PF_CHUNK) * 2304u) sized_ok = false;
+            for (int r = 0; r < 4; ++r) {
+                if (br.h_y[r][b].size() != static_cast<size_t>(tp2m::M_MAX) * 2304u) sized_ok = false;
+                if (br.h_sum[r][b].size() != static_cast<size_t>(tp2m::M_MAX) * 2304u) sized_ok = false;
+                if (br.h_y_pf[r][b].size() != static_cast<size_t>(tp2m::PF_CHUNK) * 2304u) sized_ok = false;
+            }
+        }
+        check(sized_ok, "Win #53C Bridge TP=4 staging buffers allocated with expected extents");
+        tp2m::PageAlignedVec<float> pv(4096u, 1.0f);
+        check((reinterpret_cast<std::uintptr_t>(pv.data()) % tp2m::PAGE_ALIGN) == 0u,
+              "Win #53C PageAlignedVec helper returns 4096B aligned ordinary pageable RAM");
+
+        bool bad_alloc_ok = false;
+        try {
+            tp2m::PageAlignedAllocator<float, tp2m::PAGE_ALIGN> alloc;
+            (void)alloc.allocate(std::numeric_limits<size_t>::max() / sizeof(float) + 1u);
+        } catch (const std::bad_alloc &) {
+            bad_alloc_ok = true;
+        }
+        check(bad_alloc_ok, "Win #53C PageAlignedAllocator rejects size overflow with bad_alloc");
+    }
+
+    // 3. 4-thread concurrent SHARED_SUM double-buffered ping-pong parity across M=2, 4, 8 & non-multiple of 16
+    {
+        tp2m::Bridge br;
+        br.init(2304, 50256, 32, 4);
+        const size_t test_ns[] = {4608u, 4623u, 9216u, 18432u};
+        for (size_t n : test_ns) {
+            std::vector<float> rank_out[4];
+            for (int r = 0; r < 4; ++r) rank_out[r].assign(n, 0.0f);
+            bool all_steps_ok = true;
+            for (int step = 0; step < 6; ++step) {
+                br.bar.reset();
+                br.worker.run_all(4, [&](int rank) {
+                    int exch = 0;
+                    for (int s = 0; s < 16; ++s) {
+                        const int buf = tp2m::next_exchange_slot(exch);
+                        const uint32_t seed = static_cast<uint32_t>(step * 16 + s);
+                        for (size_t i = 0; i < n; ++i) {
+                            const int32_t v = static_cast<int32_t>(((i * 17u + seed * 31u + static_cast<uint32_t>(rank) * 7u) % 2001u)) - 1000;
+                            br.h_y[rank][buf][i] = static_cast<float>(v) * 0.001f;
+                        }
+                        br.bar.arrive("win53c_shared_sum_bar1");
+                        size_t lo = 0, hi = 0;
+                        tp2m::partition_range_16(n, rank, 4, lo, hi);
+                        if (hi > lo) {
+                            tp2m::reduce_sum_f32_4(br.h_y[0][buf].data() + lo, br.h_y[1][buf].data() + lo,
+                                                   br.h_y[2][buf].data() + lo, br.h_y[3][buf].data() + lo,
+                                                   br.h_sum_shared[buf].data() + lo, hi - lo);
+                        }
+                        br.bar.arrive("win53c_shared_sum_bar2");
+                        if (s == 15) {
+                            std::memcpy(rank_out[rank].data(), br.h_sum_shared[buf].data(), n * sizeof(float));
+                        }
+                    }
+                });
+                const uint32_t seed = static_cast<uint32_t>(step * 16 + 15);
+                for (size_t i = 0; i < n; ++i) {
+                    float vals[4];
+                    for (int r = 0; r < 4; ++r) {
+                        const int32_t v = static_cast<int32_t>(((i * 17u + seed * 31u + static_cast<uint32_t>(r) * 7u) % 2001u)) - 1000;
+                        vals[r] = static_cast<float>(v) * 0.001f;
+                    }
+                    const float ref_v = tp2m::add_f32(tp2m::add_f32(vals[0], vals[1]), tp2m::add_f32(vals[2], vals[3]));
+                    const uint32_t ref_b = std::bit_cast<uint32_t>(ref_v);
+                    for (int r = 0; r < 4; ++r) {
+                        if (std::bit_cast<uint32_t>(rank_out[r][i]) != ref_b) all_steps_ok = false;
+                    }
+                }
+            }
+            check(all_steps_ok, "Win #53C 4-thread SHARED_SUM double-buffered ping-pong 0-ULP parity");
+        }
+    }
+
+    // 4. poll_complete_bounded state machine + throw-fence + lock-free AsyncErrState + parse_tp_poll_us
+    {
+        int wait_calls = 0, poll_calls = 0;
+        const auto o0 = tp2m::poll_complete_bounded([&]() { ++poll_calls; return true; }, [&]() { ++wait_calls; }, 300);
+        check(o0 == tp2m::PollOutcome::IMMEDIATE && poll_calls == 1 && wait_calls == 1,
+              "Win #53C poll_complete_bounded IMMEDIATE executes wait fence");
+
+        wait_calls = 0; poll_calls = 0;
+        const auto o1 = tp2m::poll_complete_bounded([&]() { return ++poll_calls >= 5; }, [&]() { ++wait_calls; }, 5000);
+        check(o1 == tp2m::PollOutcome::POLLED && poll_calls == 5 && wait_calls == 1,
+              "Win #53C poll_complete_bounded POLLED completes in user space + wait fence");
+
+        wait_calls = 0; poll_calls = 0;
+        const auto o2 = tp2m::poll_complete_bounded([&]() { ++poll_calls; return true; }, [&]() { ++wait_calls; }, 0);
+        check(o2 == tp2m::PollOutcome::WAITED && poll_calls == 0 && wait_calls == 1,
+              "Win #53C poll_complete_bounded(poll_us=0) skips poll and waits directly");
+
+        wait_calls = 0;
+        bool caught = false;
+        try {
+            (void)tp2m::poll_complete_bounded(
+                []() -> bool { throw std::runtime_error("poll_fail"); },
+                [&]() { ++wait_calls; }, 300);
+        } catch (const std::runtime_error &e) {
+            caught = (std::string(e.what()) == "poll_fail");
+        }
+        check(caught && wait_calls == 1,
+              "Win #53C poll_complete_bounded runs wait fence even when is_complete_fn throws");
+
+        tp2m::AsyncErrState st;
+        st.rethrow();
+        check(!st.has_err.load(std::memory_order_acquire), "Win #53C AsyncErrState starts clear");
+        st.latch(std::make_exception_ptr(std::runtime_error("latched_async_err")));
+        check(st.has_err.load(std::memory_order_acquire), "Win #53C AsyncErrState::latch sets atomic has_err");
+        bool async_caught = false;
+        try {
+            st.rethrow();
+        } catch (const std::runtime_error &e) {
+            async_caught = (std::string(e.what()) == "latched_async_err");
+        }
+        check(async_caught && !st.has_err.load(std::memory_order_acquire),
+              "Win #53C AsyncErrState::rethrow delivers error and resets atomic flag");
+
+        // Combined poll_and_check_async: polling throws + wait succeeds + async latch set -> BOTH wait & latch clear run!
+        {
+            tp2m::AsyncErrState st_comb;
+            st_comb.latch(std::make_exception_ptr(std::runtime_error("async_latched_during_poll")));
+            int comb_wait = 0;
+            bool comb_caught = false;
+            try {
+                (void)tp2m::poll_and_check_async(
+                    []() -> bool { throw std::runtime_error("poll_query_err"); },
+                    [&]() { ++comb_wait; },
+                    &st_comb, 300);
+            } catch (const std::runtime_error &e) {
+                comb_caught = (std::string(e.what()) == "poll_query_err");
+            }
+            check(comb_caught && comb_wait == 1 && !st_comb.has_err.load(std::memory_order_acquire),
+                  "Win #53C poll_and_check_async runs wait fence & clears async latch even when poll throws");
+        }
+        // Combined poll_and_check_async: poll succeeds + wait throws + async latch set -> async latch consumed & rethrown!
+        {
+            tp2m::AsyncErrState st_comb;
+            st_comb.latch(std::make_exception_ptr(std::runtime_error("async_root_err")));
+            int comb_wait = 0;
+            bool comb_caught = false;
+            try {
+                (void)tp2m::poll_and_check_async(
+                    []() { return true; },
+                    [&]() { ++comb_wait; throw std::runtime_error("wait_err"); },
+                    &st_comb, 300);
+            } catch (const std::runtime_error &e) {
+                comb_caught = (std::string(e.what()) == "async_root_err");
+            }
+            check(comb_caught && comb_wait == 1 && !st_comb.has_err.load(std::memory_order_acquire),
+                  "Win #53C poll_and_check_async checks & clears async latch even when wait_fn throws");
+        }
+
+        check(tp2m::parse_tp_poll_us(nullptr) == tp2m::POLL_US_DEFAULT &&
+                  tp2m::parse_tp_poll_us("") == tp2m::POLL_US_DEFAULT &&
+                  tp2m::parse_tp_poll_us("0") == 0 &&
+                  tp2m::parse_tp_poll_us("300") == 300 &&
+                  tp2m::parse_tp_poll_us("100000") == 100000,
+              "Win #53C parse_tp_poll_us accepts valid bounds");
+        for (const char *bad : {"-1", "100001", "abc", "300us", " 300"}) {
+            bool threw = false;
+            try {
+                (void)tp2m::parse_tp_poll_us(bad);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            check(threw, "Win #53C parse_tp_poll_us rejects invalid input");
+        }
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
@@ -2360,6 +2562,7 @@ int main() {
     test_win47_full_attn_and_bstart();
     test_win48_tp4();
     test_win49();
+    test_win53c_tp_sync();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else

@@ -37,11 +37,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -95,6 +97,42 @@ inline constexpr int PF_MAX_TOK = 65536;       // upper bound on prefill tokens 
 inline constexpr int PF_MOE_TS = 16;           // slots per tile in prefill (matches MOE_TS)
 inline constexpr uint32_t SPIN_BARRIER_ITERS = 8192u; // ~130-200 us Zen-5 spin before yield (avoids mid-step syscall jitter)
 inline constexpr uint32_t SPIN_WORKER_ITERS = 8192u;  // ~130-200 us Zen-5 spin before futex park (0% idle server CPU)
+inline constexpr size_t PAGE_ALIGN = 4096u;           // Win #53C: ordinary pageable 4096B alignment (ZERO mlock/malloc_host)
+inline constexpr size_t SHARED_SUM_MIN = 4096u;       // Win #53C: TP=4 SHARED_SUM threshold (M>=2; M=1 stays duplicate)
+inline constexpr int POLL_US_DEFAULT = 300;           // Win #53C: bounded user-space event-poll cap before OS sleep fallback
+inline constexpr int POLL_US_MAX = 100000;            // Win #53C: hard 100 ms upper bound for INK_TP_POLL_US
+
+// Ordinary pageable 4096-byte page-aligned C++20 allocator (ZERO mlock / ZERO malloc_host / ZERO GPU P2P).
+template <class T, size_t Align = PAGE_ALIGN>
+struct PageAlignedAllocator {
+    using value_type = T;
+    static_assert(Align >= alignof(T) && (Align & (Align - 1u)) == 0u,
+                  "tp2m::PageAlignedAllocator: Align must be a power of two >= alignof(T)");
+
+    PageAlignedAllocator() noexcept = default;
+    template <class U>
+    explicit PageAlignedAllocator(const PageAlignedAllocator<U, Align> &) noexcept {}
+
+    [[nodiscard]] T *allocate(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+        const size_t bytes = (n == 0u) ? Align : (n * sizeof(T));
+        return static_cast<T *>(::operator new(bytes, std::align_val_t{Align}));
+    }
+    void deallocate(T *p, size_t) noexcept {
+        if (p) ::operator delete(p, std::align_val_t{Align});
+    }
+    template <class U>
+    bool operator==(const PageAlignedAllocator<U, Align> &) const noexcept {
+        return true;
+    }
+    template <class U>
+    struct rebind {
+        using other = PageAlignedAllocator<U, Align>;
+    };
+};
+
+template <class T, size_t Align = PAGE_ALIGN>
+using PageAlignedVec = std::vector<T, PageAlignedAllocator<T, Align>>;
 
 // ---- shared scalar arithmetic helpers --------------------------------------------------------------------------
 
@@ -206,38 +244,32 @@ inline int reduce_sum_simd_tier() noexcept {
 inline int reduce_sum_simd_tier() noexcept { return 0; }
 #endif
 
-// Keep M=1 decode buffers (2,304 floats) on baseline SSE2/scalar to avoid Zen-5 SIMD transition overhead;
-// engage 256-bit AVX2 on M=2..8 decode buffers (4,608..18,432 floats) and AVX-512F on large prefill chunks (>= 64K floats).
+// Win #53C: Keep M=1 decode buffers (2,304 floats) on baseline scalar to avoid Zen-5 SIMD transition overhead;
+// engage native Zen-5 AVX-512F at n >= 4096 (M=2..8 decode buffers 4,608..18,432 floats + prefill) automatically via
+// __attribute__((target("avx512f"))) + runtime CPUID (even without -march=native), with AVX2/scalar fallbacks.
 inline constexpr size_t REDUCE4_AVX2_MIN = 4096u;
-inline constexpr size_t REDUCE4_SIMD_MIN = 65536u;
+inline constexpr size_t REDUCE4_SIMD_MIN = 4096u;
 
 inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
                              const float *__restrict__ p2, const float *__restrict__ p3,
                              float *__restrict__ out, size_t n) noexcept {
 #ifdef INK_TP2M_X86_SIMD
-    if (n >= REDUCE4_SIMD_MIN) {
-        const int tier = reduce_sum_simd_tier();
-        if (tier == 2) {
-            reduce_sum_f32_4_avx512(p0, p1, p2, p3, out, n);
-            return;
-        }
-        if (tier == 1) {
-            reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
-            return;
-        }
-    } else if (n >= REDUCE4_AVX2_MIN) {
-        if (reduce_sum_simd_tier() >= 1) {
-            reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
-            return;
-        }
+    const int tier = reduce_sum_simd_tier();
+    if (tier >= 2 && n >= REDUCE4_SIMD_MIN) {
+        reduce_sum_f32_4_avx512(p0, p1, p2, p3, out, n);
+        return;
+    }
+    if (tier >= 1 && n >= REDUCE4_AVX2_MIN) {
+        reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
+        return;
     }
 #endif
     reduce_sum_f32_4_scalar(p0, p1, p2, p3, out, n);
 }
 
-// Disjoint 16-float-aligned partition of [0, total) across ranks 0..world-1 (exact union == [0, total)).
+// Disjoint 16-float (64-byte cache-line) aligned partition of [0, total) across ranks 0..world-1 (exact union == [0, total)).
 inline void partition_range_16(size_t total, int rank, int world, size_t &lo, size_t &hi) noexcept {
-    if (world <= 1 || total == 0u) {
+    if (world <= 1 || total == 0u || rank < 0 || rank >= world) {
         lo = (rank == 0) ? 0u : total;
         hi = total;
         return;
@@ -247,6 +279,108 @@ inline void partition_range_16(size_t total, int rank, int world, size_t &lo, si
     const size_t b_hi = (n16 * static_cast<size_t>(rank + 1)) / static_cast<size_t>(world);
     lo = std::min(total, b_lo * 16u);
     hi = (rank + 1 == world) ? total : std::min(total, b_hi * 16u);
+}
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// Win #53C: Lock-free fast-path async error latch (zero mutex locks on error-free hot path).
+struct AsyncErrState {
+    alignas(64) std::atomic<bool> has_err{false};
+    std::mutex mu;
+    std::exception_ptr err;
+
+    void latch(std::exception_ptr ep) noexcept {
+        if (!ep) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!err) {
+            err = ep;
+            has_err.store(true, std::memory_order_release);
+        }
+    }
+
+    void rethrow() {
+        if (!has_err.load(std::memory_order_acquire)) return;
+        std::exception_ptr e;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            e = err;
+            err = nullptr;
+            has_err.store(false, std::memory_order_release);
+        }
+        if (e) std::rethrow_exception(e);
+    }
+};
+
+enum class PollOutcome : int {
+    IMMEDIATE = 0, // already complete on first status query (0 spins, 0 kernel sleep)
+    POLLED = 1,    // completed during bounded user-space spin (0 kernel sleep)
+    WAITED = 2,    // fell back to blocking wait (poll_us == 0 or exceeded poll_us)
+};
+
+// Win #53C: Bounded user-space event-poll driver.
+// Always executes wait_fn() as a completion fence (even if is_complete_fn() throws!) so in-flight DMA
+// completes before returning/unwinding and runtime exceptions are NEVER swallowed; bounded by poll_us
+// so long prefill / idle burns 0.0% CPU.
+template <class IsCompleteFn, class WaitFn, class PauseFn = void (*)()>
+inline PollOutcome poll_complete_bounded(IsCompleteFn &&is_complete_fn, WaitFn &&wait_fn, int poll_us,
+                                         PauseFn &&pause_fn = cpu_pause) {
+    std::exception_ptr poll_err;
+    PollOutcome outcome = PollOutcome::WAITED;
+    if (poll_us > 0) {
+        try {
+            if (is_complete_fn()) {
+                outcome = PollOutcome::IMMEDIATE;
+            } else {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(poll_us);
+                uint32_t iter = 0;
+                while (true) {
+                    if (is_complete_fn()) {
+                        outcome = PollOutcome::POLLED;
+                        break;
+                    }
+                    if ((++iter & 15u) == 0u && std::chrono::steady_clock::now() >= deadline) break;
+                    pause_fn();
+                }
+            }
+        } catch (...) {
+            poll_err = std::current_exception();
+        }
+    }
+    std::exception_ptr wait_err;
+    try {
+        wait_fn();
+    } catch (...) {
+        wait_err = std::current_exception();
+    }
+    if (poll_err) std::rethrow_exception(poll_err);
+    if (wait_err) std::rethrow_exception(wait_err);
+    return outcome;
+}
+
+// Win #53C: Combined poll + wait completion fence + AsyncErrState check.
+// Guarantees BOTH wait_fn() AND st->rethrow() are attempted even if is_complete_fn() or wait_fn() throws.
+template <class IsCompleteFn, class WaitFn, class PauseFn = void (*)()>
+inline PollOutcome poll_and_check_async(IsCompleteFn &&is_complete_fn, WaitFn &&wait_fn,
+                                        AsyncErrState *st, int poll_us, PauseFn &&pause_fn = cpu_pause) {
+    return poll_complete_bounded(
+        std::forward<IsCompleteFn>(is_complete_fn),
+        [&]() {
+            std::exception_ptr wait_err;
+            try {
+                wait_fn();
+            } catch (...) {
+                wait_err = std::current_exception();
+            }
+            if (st) st->rethrow();
+            if (wait_err) std::rethrow_exception(wait_err);
+        },
+        poll_us, std::forward<PauseFn>(pause_fn));
 }
 
 // Alternates double-buffered host staging slot per actual TP exchange (race-free even under mixed TP/replicated layers).
@@ -313,6 +447,25 @@ inline bool parse_tp2_cards(const char *env, int n_gpus, int &c0, int &c1) {
 
 inline bool parse_tp4_cards(const char *env, int n_gpus, int cards[4]) {
     return parse_tp_cards(env, 4, n_gpus, cards);
+}
+
+// Strict parser for INK_TP_POLL_US (bounded user-space poll microseconds in [0, POLL_US_MAX]).
+// Returns POLL_US_DEFAULT if env is nullptr or empty; throws std::invalid_argument on non-digit or out-of-range values.
+inline int parse_tp_poll_us(const char *env) {
+    if (!env || env[0] == '\0') return POLL_US_DEFAULT;
+    for (const char *p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9')
+            throw std::invalid_argument(std::string("INK_TP_POLL_US: expected non-negative integer in [0, ") +
+                                        std::to_string(POLL_US_MAX) + "], got '" + env + "'");
+    }
+    errno = 0;
+    char *ep = nullptr;
+    const long v = std::strtol(env, &ep, 10);
+    if (errno != 0 || !ep || *ep != '\0' || v < 0 || v > POLL_US_MAX) {
+        throw std::invalid_argument(std::string("INK_TP_POLL_US: out of range [0, ") +
+                                    std::to_string(POLL_US_MAX) + "], got '" + env + "'");
+    }
+    return static_cast<int>(v);
 }
 
 // ---- host-side N-thread coordinator (hybrid spin-then-futex-park) & abort-safe spin barrier --------------------
@@ -759,8 +912,9 @@ inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_
 // WorkerPool BEFORE any Engine or Device destructs!). Supports tp_world in {2, 4}.
 struct Bridge {
     SyncBarrier bar;
-    std::vector<float> h_y[TP_MAX][2];      // [rank][buf], pre-allocated to M_MAX * E (ordinary pageable RAM)
-    std::vector<float> h_sum[TP_MAX][2];    // [rank][buf], TP=4 decode host pairwise-tree reduced sum (M_MAX * E)
+    std::vector<float> h_y[TP_MAX][2];      // [rank][buf], pre-allocated to M_MAX * E (ordinary pageable RAM; avoids 4K-aliasing)
+    std::vector<float> h_sum[TP_MAX][2];    // [rank][buf], TP=4 M=1 (or INK_TP_SHARED_SUM=0) duplicate decode sum (M_MAX * E)
+    std::vector<float> h_sum_shared[2];     // [buf], Win #53C TP=4 shared 4-way partitioned decode sum (M>=2, n>=4096)
     std::vector<float> h_y_pf[TP_MAX][2];   // [rank][buf], pre-allocated to PF_CHUNK * E for prefill exchange
     std::vector<float> h_sum_pf[2];         // [buf], TP=4 shared 4-way partitioned prefill reduced sum (PF_CHUNK * E)
     std::vector<float> h_lg_peer[TP_MAX];   // [rank >= 1], pre-allocated to M_MAX * chunk_vocab for full-logits stitch
@@ -812,8 +966,13 @@ struct Bridge {
             }
         }
         for (int b = 0; b < 2; ++b) {
-            if (tp_world == 4) h_sum_pf[b].assign(pf_cap, 0.0f);
-            else h_sum_pf[b].clear();
+            if (tp_world == 4) {
+                h_sum_shared[b].assign(y_cap, 0.0f);
+                h_sum_pf[b].assign(pf_cap, 0.0f);
+            } else {
+                h_sum_shared[b].clear();
+                h_sum_pf[b].clear();
+            }
         }
         bar.init(tp_world);
         worker.init(tp_world - 1);
@@ -2008,21 +2167,13 @@ inline void eval_conv_tail_large_host(const ConvTailLargePlan &p) {
 
 static_assert(SG_SIZE == SG, "tp2m SG_SIZE mismatch");
 
-struct AsyncErrState {
-    std::mutex mu;
-    std::exception_ptr err;
-};
-
 // Replaces dev.q with an in-order queue backed by a shared_ptr latching sycl::async_handler and wires dev.async_check.
 inline std::shared_ptr<AsyncErrState> attach_latching_queue(Device &dev) {
     dev.q.wait();
     auto st = std::make_shared<AsyncErrState>();
     const bool profile = std::getenv("INK_PROF") && std::atoi(std::getenv("INK_PROF"));
     auto handler = [st](sycl::exception_list el) {
-        std::lock_guard<std::mutex> lk(st->mu);
-        for (const auto &e : el) {
-            if (!st->err) st->err = e;
-        }
+        for (const auto &e : el) st->latch(e);
     };
     if (profile) {
         dev.q = sycl::queue(dev.ctx, dev.dev, handler,
@@ -2030,31 +2181,32 @@ inline std::shared_ptr<AsyncErrState> attach_latching_queue(Device &dev) {
     } else {
         dev.q = sycl::queue(dev.ctx, dev.dev, handler, sycl::property_list{sycl::property::queue::in_order{}});
     }
-    dev.async_check = [st]() {
-        std::exception_ptr e;
-        {
-            std::lock_guard<std::mutex> lk(st->mu);
-            e = st->err;
-            st->err = nullptr;
-        }
-        if (e) std::rethrow_exception(e);
-    };
+    dev.async_check = [st]() { st->rethrow(); };
     return st;
 }
 
-inline void rethrow_async(AsyncErrState &st) {
-    std::exception_ptr e;
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        e = st.err;
-        st.err = nullptr;
-    }
-    if (e) std::rethrow_exception(e);
-}
+inline void rethrow_async(AsyncErrState &st) { st.rethrow(); }
 
 inline void sync_queue(Device &dev, AsyncErrState *st) {
-    dev.q.wait_and_throw();
+    std::exception_ptr wait_err;
+    try {
+        dev.q.wait_and_throw();
+    } catch (...) {
+        wait_err = std::current_exception();
+    }
     if (st) rethrow_async(*st);
+    if (wait_err) std::rethrow_exception(wait_err);
+}
+
+// Win #53C: Bounded user-space event-poll sync with guaranteed ev.wait_and_throw() completion fence + lock-free async check.
+inline void sync_event(sycl::event &ev, AsyncErrState *st, int poll_us) {
+    (void)poll_and_check_async(
+        [&]() {
+            return ev.get_info<sycl::info::event::command_execution_status>() ==
+                   sycl::info::event_command_status::complete;
+        },
+        [&]() { ev.wait_and_throw(); },
+        st, poll_us);
 }
 
 #ifndef INK_WIDE_MULTI
