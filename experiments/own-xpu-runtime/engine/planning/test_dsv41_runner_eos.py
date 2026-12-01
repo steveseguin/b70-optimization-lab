@@ -25,9 +25,13 @@ class RunnerInitialEosTest(unittest.TestCase):
         stop_marker = "            be.comp_ids.push_back(token_map[cur]);"
         if source.count(start_marker) != 1 or source.count(stop_marker) != 1:
             raise AssertionError("Runner decode boundary changed; update the source extraction")
-        prefix = source[source.index(start_marker):source.index(stop_marker)]
-        if "for (int step = 1; step < ndecode; ++step) {" not in prefix:
-            raise AssertionError("Runner generation loop not found in extracted prefix")
+        cur_marker = "        int cur = out_ids[0];"
+        loop_marker = "        for (int step = 1; step < ndecode; ++step) {"
+        start = source.index(start_marker)
+        cur_end = source.index(cur_marker, start) + len(cur_marker)
+        loop = source.index(loop_marker, cur_end)
+        stop = source.index(stop_marker, loop)
+        prefix = source[start:cur_end] + "\n" + source[loop:stop]
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cpp = Path(cls.tmp.name) / "eos_boundary.cpp"
