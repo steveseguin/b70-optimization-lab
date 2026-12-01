@@ -121,3 +121,20 @@ extern "C" [[noreturn]] void reset_unreachable_36() {throw std::logic_error("res
 // p49d::Selection::site(integrated::Spec const&) const
 extern "C" [[noreturn]] void reset_unreachable_37() asm("_ZNK4p49d9Selection4siteERKN10integrated4SpecE");
 extern "C" [[noreturn]] void reset_unreachable_37() {throw std::logic_error("reset fixture reached excluded entry: p49d::Selection::site(integrated::Spec const&) const");}
+
+// Additional device-only entries referenced by the current Engine.
+// specialised::hc_norm_admitted(ng::Shape)
+extern "C" [[noreturn]] void reset_unreachable_38() asm("_ZN11specialised16hc_norm_admittedEN2ng5ShapeE");
+extern "C" [[noreturn]] void reset_unreachable_38() {throw std::logic_error("reset fixture reached excluded entry: specialised::hc_norm_admitted(ng::Shape)");}
+// specialised::submit_combine_norm(ownrt::Device&, ng::Shape, std::span<unsigned long const, 18446744073709551615ul>, unsigned long, unsigned long, unsigned long, std::span<unsigned long const, 18446744073709551615ul>)
+extern "C" [[noreturn]] void reset_unreachable_39() asm("_ZN11specialised19submit_combine_normERN5ownrt6DeviceEN2ng5ShapeESt4spanIKmLm18446744073709551615EEmmmS7_");
+extern "C" [[noreturn]] void reset_unreachable_39() {throw std::logic_error("reset fixture reached excluded entry: specialised::submit_combine_norm(ownrt::Device&, ng::Shape, std::span<unsigned long const, 18446744073709551615ul>, unsigned long, unsigned long, unsigned long, std::span<unsigned long const, 18446744073709551615ul>)");}
+// iq3::kopt::route_compact(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int, unsigned int)
+extern "C" [[noreturn]] void reset_unreachable_40() asm("_ZN3iq34kopt13route_compactERN5ownrt6DeviceEmmmmjj");
+extern "C" [[noreturn]] void reset_unreachable_40() {throw std::logic_error("reset fixture reached excluded entry: iq3::kopt::route_compact(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int, unsigned int)");}
+// mtp36::head_merge(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int)
+extern "C" [[noreturn]] void reset_unreachable_41() asm("_ZN5mtp3610head_mergeERN5ownrt6DeviceEmmmmj");
+extern "C" [[noreturn]] void reset_unreachable_41() {throw std::logic_error("reset fixture reached excluded entry: mtp36::head_merge(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int)");}
+// mtp36::head_shard(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int, unsigned int, unsigned int, unsigned int, bool)
+extern "C" [[noreturn]] void reset_unreachable_42() asm("_ZN5mtp3610head_shardERN5ownrt6DeviceEmmmmjjjjb");
+extern "C" [[noreturn]] void reset_unreachable_42() {throw std::logic_error("reset fixture reached excluded entry: mtp36::head_shard(ownrt::Device&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned int, unsigned int, unsigned int, unsigned int, bool)");}
