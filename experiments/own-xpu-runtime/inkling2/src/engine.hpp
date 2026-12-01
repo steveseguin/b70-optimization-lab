@@ -573,6 +573,8 @@ struct Engine {
     int tp2_e_lo = 0;                               // inclusive local expert start (0 on rank 0, cut on rank 1)
     int tp2_e_hi = 0;                               // exclusive local expert end (cut on rank 0, 128 on rank 1)
     int tp2_ne_local = 0;                           // local expert count (e_hi - e_lo)
+    tp2m::FullAttnSliceCfg tp2_attn_cfg{};          // Win #47: dynamic mask & dims for 8-full-app-only head-parallel TP=2
+    bool tp2_full_attn_on = false;                  // true when constructed with Win #47 full-app attention weight & KV slices
     tp2m::Bridge *tp2 = nullptr;                    // driver-owned shared ordinary-host staging bridge
     Engine *tp2_peer = nullptr;                     // rank 0 holds pointer to rank 1; nullptr on rank 1
     std::shared_ptr<tp2m::AsyncErrState> tp2_async; // latching sycl::async_handler state on d.q
@@ -595,12 +597,99 @@ struct Engine {
 
     void tp2_sync() { tp2m::sync_queue(d, tp2_async.get()); }
 
-    // Exact per-rank live VRAM admission budget matching Win #46 Pillar-2 half-weight upload (half MoE experts on both
-    // ranks, half output.weight on rank 1, half NVSP RAW8 sidecar), Engine's SWA ring (next_pow2(n_swa + ub + PVB)),
-    // 49 layer buffers, and ub-scaled mix/control/expert/XMX workspace allocations (checked 64-bit arithmetic).
+    // Win #47: dynamically compute the exclusive full-context physical layer mask from HParams::swa[] and validate
+    // every head-parallel TP=2 invariant (zero overlap with SWA physical layers, even head counts, XMX/BFE/Q6C tile
+    // divisibility). Fails closed on any unsupported topology.
+    static tp2m::FullAttnSliceCfg tp2_full_attn_cfg(const HParams &h) {
+        if (h.n_phys <= 0 || h.n_phys > 64 || h.n_app <= 0 || h.n_app > 128 || (int)h.swa.size() < h.n_app)
+            throw std::runtime_error("INK_TP2: model layer topology unsupported for full-attn TP=2");
+        if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || (h.n_embd % 256) != 0 ||
+            h.n_head <= 0 || h.n_head > 256 || (h.n_head % 2) != 0 ||
+            h.n_head_kv <= 0 || h.n_head_kv > 256 || (h.n_head_kv % 2) != 0 ||
+            h.head_dim != 128 || h.n_conv != tp2m::CONV_W ||
+            h.n_rel <= 0 || h.n_rel > 64 || h.rel_extent <= 0 || h.rel_extent > 65536)
+            throw std::runtime_error("INK_TP2: attention head shape unsupported for full-attn TP=2");
+        const int64_t nh64 = (int64_t)h.n_head, nkvh64 = (int64_t)h.n_head_kv;
+        const int64_t hd64 = (int64_t)h.head_dim, nc64 = (int64_t)h.n_conv;
+        if (nh64 != 3 * nkvh64 || ((nh64 / 2) * hd64) % 256 != 0 ||
+            ((nkvh64 / 2) * hd64) % 128 != 0 || ((nkvh64 / 2) * nc64) % 8 != 0)
+            throw std::runtime_error("INK_TP2: attention tile divisibility unsupported for full-attn TP=2");
+        uint64_t full_mask = 0, swa_mask = 0;
+        for (int il = 0; il < h.n_app; ++il) {
+            const int ip = h.phys(il);
+            if (ip < 0 || ip >= h.n_phys || ip >= 64)
+                throw std::runtime_error("INK_TP2: physical layer index out of range for full-attn TP=2");
+            const uint64_t bit = uint64_t{1} << (unsigned)ip;
+            if (h.swa[il]) swa_mask |= bit;
+            else full_mask |= bit;
+        }
+        if (full_mask == 0)
+            throw std::runtime_error("INK_TP2: model has no full-context attention layers");
+        if ((full_mask & swa_mask) != 0)
+            throw std::runtime_error("INK_TP2: full-context and SWA apps share a physical layer; head-parallel TP=2 requires disjoint physical layers");
+        tp2m::FullAttnSliceCfg cfg{};
+        cfg.enabled = true;
+        cfg.full_phys_mask = full_mask;
+        cfg.n_embd = h.n_embd;
+        cfg.n_head = h.n_head;
+        cfg.n_head_kv = h.n_head_kv;
+        cfg.head_dim = h.head_dim;
+        cfg.n_conv = h.n_conv;
+        return cfg;
+    }
+
+    // Win #47 GGUF preflight: validate all full-context physical layer tensors (both sliced and unsliced) BEFORE
+    // Weights::upload() / planarize() run any Q8/Q6 repacking.
+    static void tp2_validate_gguf_full_attn(const GGUF &g, const HParams &h, const tp2m::FullAttnSliceCfg &cfg) {
+        if (!cfg.enabled || cfg.full_phys_mask == 0)
+            throw std::runtime_error("INK_TP2: invalid full-attn config in GGUF preflight");
+        const int64_t E = (int64_t)h.n_embd;
+        const int64_t nh = (int64_t)h.n_head, nkvh = (int64_t)h.n_head_kv, hd = (int64_t)h.head_dim;
+        const int64_t qd = nh * hd, kd = nkvh * hd;
+        for (int ip = 0; ip < h.n_phys && ip < 64; ++ip) {
+            if ((cfg.full_phys_mask & (uint64_t{1} << (unsigned)ip)) == 0) continue;
+            const std::string pfx = "blk." + std::to_string(ip) + ".";
+            auto chk = [&](const char *suf, int64_t e0, int64_t e1, int req_type) {
+                const std::string name = pfx + suf;
+                const Tensor *t = g.find(name);
+                const bool type_ok = !t ? false
+                                        : ((req_type >= 0) ? ((int)t->type == req_type)
+                                                           : (t->type == G_Q8_0 || t->type == G_Q6_K));
+                if (!t || t->n_dims != 2 || t->ne.size() != 4 ||
+                    t->ne[0] != e0 || t->ne[1] != e1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+                    !type_ok ||
+                    t->row_bytes() == 0 || t->bytes != (uint64_t)e1 * t->row_bytes())
+                    throw std::runtime_error("INK_TP2: GGUF full-attn tensor shape/type invalid: " + name);
+            };
+            chk("attn_q.weight", E, qd, -1);
+            chk("attn_gate.weight", E, qd, -1);
+            chk("attn_k.weight", E, kd, -1);
+            chk("attn_v.weight", E, kd, -1);
+            chk("attn_k_conv_proj.weight", E, nkvh * (int64_t)h.n_conv, (int)G_BF16);
+            chk("attn_v_conv_proj.weight", E, nkvh * (int64_t)h.n_conv, (int)G_BF16);
+            chk("attn_output.weight", qd, E, (int)G_Q8_0);
+            chk("attn_sink_proj.weight", E, nh, (int)G_BF16);
+            chk("attn_rel.weight", E, nh * (int64_t)h.n_rel, -1);
+            chk("attn_rel_bias.weight", (int64_t)h.n_rel, (int64_t)h.rel_extent, (int)G_F32);
+            chk("attn_q_clip.weight", hd, nh, (int)G_F32);
+            chk("attn_rel_clip.weight", (int64_t)h.n_rel, nh, (int)G_F32);
+            chk("attn_k_conv.weight", (int64_t)h.n_conv, kd, (int)G_F32);
+            chk("attn_v_conv.weight", (int64_t)h.n_conv, kd, (int)G_F32);
+            chk("attn_post_conv.weight", (int64_t)h.n_conv, E, (int)G_F32);
+        }
+    }
+
+    bool tp2_is_full_phys(int ip) const noexcept {
+        return tp2_full_attn_on && ip >= 0 && ip < 64 && ((tp2_attn_cfg.full_phys_mask & (uint64_t{1} << (unsigned)ip)) != 0);
+    }
+
+    // Exact per-rank live VRAM admission budget matching Win #46 Pillar-2 + Win #47 full-app head-parallel TP=2 (half
+    // MoE experts, half full-app attention weights & KV caches, half output.weight on rank 1, half NVSP RAW8 sidecar),
+    // Engine's SWA ring (next_pow2(n_swa + ub + PVB)), 49 layer buffers, and ub-scaled workspaces (checked 64-bit math).
     static size_t tp2_estimate_vram_bytes(const HParams &h, int cap, int ub, bool with_drafter, size_t &out_reserve_b,
                                           bool is_rank1 = false) {
-        if (cap < 0 || cap > (1 << 22)) throw std::runtime_error("INK_TP2: context cap out of admitted range");
+        (void)tp2_full_attn_cfg(h); // validates full-attn TP=2 divisibility & disjoint physical layers upfront
+        if (cap <= 0 || cap > (1 << 22)) throw std::runtime_error("INK_TP2: context cap out of admitted range");
         if (ub <= 0 || ub > 65536) throw std::runtime_error("INK_TP2: INK_UBATCH out of admitted range (1..65536)");
         if (h.n_embd < tp2m::E_MIN || h.n_embd > tp2m::E_MAX || h.n_head <= 0 || h.n_head > 128 ||
             h.n_head_kv <= 0 || h.n_head_kv > 64 || h.head_dim < 16 || h.head_dim > 512 ||
@@ -630,13 +719,20 @@ struct Engine {
         uint64_t n_full = 0, n_swa = 0;
         for (int a = 0; a < h.n_app; ++a) (h.swa[a] ? ++n_swa : ++n_full);
         const uint64_t kd = chk_mul((uint64_t)h.n_head_kv, (uint64_t)h.head_dim);
+        const uint64_t kd_full_tp2 = kd / 2u; // Win #47: 8 full-app KV caches store nkvh/2 heads per card (-50% KV VRAM)
         const uint64_t half_b = sizeof(sycl::half);
         const uint64_t kv_pos_full = chk_add(cap_u, vld_u);
         const uint64_t kv_pos_swa = ring_on ? chk_mul(2u, rw) : kv_pos_full;
-        const uint64_t full_kv_b = chk_mul(chk_mul(n_full, kv_pos_full), chk_mul(kd, half_b));
+        const uint64_t full_kv_b = chk_mul(chk_mul(n_full, kv_pos_full), chk_mul(kd_full_tp2, half_b));
         const uint64_t swa_kv_b = chk_mul(chk_mul(n_swa, kv_pos_swa), chk_mul(kd, half_b));
         const uint64_t E_u = (uint64_t)h.n_embd;
         const uint64_t lbuf_b = chk_mul(chk_mul((uint64_t)(h.n_app + 1), ub_u), chk_mul(E_u, sizeof(float)));
+        // Exact relative-bias table allocation (Engine ctor: tab_tok = min(ub, max(att_tile - 1, SB_MAX)) when tiled, else ub).
+        int att_tile_est = 16;
+        if (const char *e = std::getenv("INK_ATT_TILE")) att_tile_est = std::atoi(e);
+        const bool tile_shape_est = att_tile_est > 0 && vt_on && (int64_t)h.n_head == 3 * (int64_t)h.n_head_kv && h.n_rel == 16;
+        const uint64_t tab_tok_est = tile_shape_est ? (uint64_t)std::min(ub, std::max(att_tile_est - 1, SB_MAX)) : ub_u;
+        const uint64_t rel_tab_b = chk_mul(chk_mul((uint64_t)h.rel_extent, (uint64_t)h.n_head), chk_mul(tab_tok_est, sizeof(float)));
         // ub-scaled activation/mix/control/expert/XMX workspace (INK_FLASH=1, default P_MB; ~3.35 GiB @ ub=8192).
         const uint64_t workspace_b = chk_add(chk_mul(ub_u, 348160ull), 640ull * 1024ull * 1024ull);
         // Loop pre-mix workspace (lmix_inv + lmix_sc + lmix_out) matching Engine ctor's exact INK_LOOP_PRE_TOK clamping.
@@ -655,13 +751,13 @@ struct Engine {
             lmix_b = chk_add(chk_add(lmix_inv_b, lmix_sc_b), lmix_out_b);
         }
         const bool nvsp_on = !std::getenv("INK_NVSP") || std::strcmp(std::getenv("INK_NVSP"), "0") != 0;
-        // Pillar-2 half-weight budget: half MoE experts (~8.5 GiB rank 0; ~8.3 GiB rank 1 with half output.weight) + half NVSP RAW8 (~0.62 GiB).
-        const uint64_t weights_b = (uint64_t)((is_rank1 ? 8.3 : 8.5) * 1073741824.0);
+        // Win #46 + #47 half-weight budget: half MoE experts + half full-app attn weights (~8.45 GiB rank 0; ~8.25 GiB rank 1) + half NVSP RAW8 (~0.62 GiB).
+        const uint64_t weights_b = (uint64_t)((is_rank1 ? 8.25 : 8.45) * 1073741824.0);
         const uint64_t nvsp_b = nvsp_on ? (uint64_t)(0.62 * 1073741824.0) : 0u;
         const uint64_t draft_b = with_drafter ? (uint64_t)(0.8 * 1073741824.0) : 0u;
         out_reserve_b = (size_t)512ull * 1024ull * 1024ull;
         uint64_t tot = weights_b;
-        for (uint64_t term : {nvsp_b, lbuf_b, workspace_b, lmix_b, full_kv_b, swa_kv_b, draft_b, (uint64_t)out_reserve_b})
+        for (uint64_t term : {nvsp_b, lbuf_b, rel_tab_b, workspace_b, lmix_b, full_kv_b, swa_kv_b, draft_b, (uint64_t)out_reserve_b})
             tot = chk_add(tot, term);
         return (size_t)tot;
     }
@@ -674,7 +770,10 @@ struct Engine {
         if (tp2_rank >= 0) throw std::runtime_error("tp2_attach: already attached");
         if (tp2_slice_rank != rank || tp2_slice_cut != br->cut)
             throw std::runtime_error("tp2_attach: engine must be constructed with matching tp2_slice_rank and cut");
-        if (!xmx || !xq) throw std::runtime_error("tp2_attach: requires INK_XMX=1 and INK_XMX_Q=1");
+        if (!xmx || !xq || !xdense || !xq6 || !flash || !flash_dec || vld <= 0)
+            throw std::runtime_error("tp2_attach: requires INK_XMX=1, INK_XMX_Q=1, INK_XMX_DENSE=1, INK_XMX_Q6=1, INK_FLASH=1, INK_FLASH_DEC=1, INK_VT=1");
+        if (!tp2_full_attn_on)
+            throw std::runtime_error("tp2_attach: engine missing Win #47 full-attn TP=2 configuration");
         if (dump.on()) throw std::runtime_error("tp2_attach: INK_DUMP is not supported with INK_TP2");
         if (split() || prev || next) throw std::runtime_error("tp2_attach: incompatible with INK_SPLIT");
         if (seqs.size() > 1) throw std::runtime_error("tp2_attach: incompatible with INK_SEQS > 1");
@@ -705,8 +804,9 @@ struct Engine {
             throw std::runtime_error("tp2_attach: bridge h_lg_peer staging buffer too small");
         if (tp2_lg_rows < SB_MAX)
             throw std::runtime_error("tp2_attach: engine lg_rows smaller than SB_MAX");
-        if (tp2_moe_floats < (size_t)T * (size_t)h.n_embd || tp2_rlog_floats < (size_t)T * (size_t)h.n_expert)
-            throw std::runtime_error("tp2_attach: engine moe/rlog buffer extent too small");
+        if (tp2_moe_floats < (size_t)T * (size_t)h.n_embd || tp2_rlog_floats < (size_t)T * (size_t)h.n_expert ||
+            ob_bytes < (size_t)T * (size_t)h.n_embd * sizeof(float) || act_e_bytes < (size_t)T * (size_t)h.n_embd * sizeof(float))
+            throw std::runtime_error("tp2_attach: engine moe/rlog/ob/act buffer extent too small");
         for (size_t ip = 0; ip < m.L.size(); ++ip) {
             if (m.L[ip].gate_up_s &&
                 (!m.L[ip].gate_up_s.t || m.L[ip].gate_up_s.t->type != G_F32 || m.L[ip].gate_up_s.t->n_dims != 1 ||
@@ -723,19 +823,45 @@ struct Engine {
                  m.L[ip].exp_probs_b.t->ne.empty() || m.L[ip].exp_probs_b.t->ne[0] != (int64_t)h.n_expert ||
                  ip >= tp2_bias_floats.size() || tp2_bias_floats[ip] < (size_t)h.n_expert))
                 throw std::runtime_error("tp2_attach: exp_probs_b bias shape/buffer invalid");
+            if (tp2_is_full_phys((int)ip)) {
+                const Layer &l = m.L[ip];
+                if (!l.wo || l.wo.kind != K_Q8_0E || l.wo.w_bytes == 0 ||
+                    !is_xe(l.wq.kind) || !is_xe(l.wk.kind) || !is_xe(l.wv.kind) || !is_xe(l.wgate.kind) ||
+                    !is_xe(l.rel.kind) || l.sink.kind != K_BF16E ||
+                    l.k_conv_proj.kind != K_BF16E || l.v_conv_proj.kind != K_BF16E ||
+                    ip >= wo_conv_w_floats.size() || wo_conv_w_floats[ip] < (size_t)h.n_embd * (size_t)h.n_conv ||
+                    !l.rel_bias || !l.rel_bias.t || l.rel_bias.t->type != G_F32 ||
+                    l.rel_bias.t->n_dims != 2 || l.rel_bias.t->ne.size() != 4 ||
+                    l.rel_bias.t->ne[0] != (int64_t)h.n_rel || l.rel_bias.t->ne[1] != (int64_t)h.rel_extent ||
+                    l.rel_bias.t->ne[2] != 1 || l.rel_bias.t->ne[3] != 1 ||
+                    d.owned_rem(l.rel_bias.p) < (size_t)h.n_rel * (size_t)h.rel_extent * sizeof(float) ||
+                    d.owned_rem(l.q_clip.p) < (size_t)h.n_head * (size_t)h.head_dim * sizeof(float) ||
+                    d.owned_rem(l.rel_clip.p) < (size_t)h.n_head * (size_t)h.n_rel * sizeof(float) ||
+                    d.owned_rem(l.k_conv.p) < (size_t)h.n_head_kv * (size_t)h.head_dim * (size_t)h.n_conv * sizeof(float) ||
+                    d.owned_rem(l.v_conv.p) < (size_t)h.n_head_kv * (size_t)h.head_dim * (size_t)h.n_conv * sizeof(float))
+                    throw std::runtime_error("tp2_attach: full-attn physical layer weight layout/extent invalid");
+            }
         }
         if (rank == 0) {
             if (peer->d.index == d.index) throw std::runtime_error("tp2_attach: peer must be on a distinct GPU");
             if (peer->tp2_rank != 1 || peer->tp2 != br)
                 throw std::runtime_error("tp2_attach: attach rank 1 peer before rank 0");
-            if (peer->tp2_slice_rank != 1 || peer->tp2_slice_cut != tp2_slice_cut)
+            if (peer->tp2_slice_rank != 1 || peer->tp2_slice_cut != tp2_slice_cut ||
+                peer->tp2_full_attn_on != tp2_full_attn_on ||
+                peer->tp2_attn_cfg.full_phys_mask != tp2_attn_cfg.full_phys_mask)
                 throw std::runtime_error("tp2_attach: peer slice configuration mismatch");
             if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
-                peer->xmx != xmx || peer->xq != xq || peer->out_lane != out_lane ||
+                peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                 peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
+                peer->m.hp.n_app != h.n_app || peer->m.hp.swa.size() != h.swa.size() ||
+                peer->m.hp.n_head != h.n_head || peer->m.hp.n_head_kv != h.n_head_kv || peer->m.hp.head_dim != h.head_dim ||
+                peer->m.hp.n_rel != h.n_rel || peer->m.hp.rel_extent != h.rel_extent ||
                 peer->m.hp.vocab != h.vocab || peer->m.hp.vocab_padded != h.vocab_padded ||
                 peer->m.L.size() != m.L.size() || peer->gu_dec.size() != gu_dec.size() || peer->dn_dec.size() != dn_dec.size())
                 throw std::runtime_error("tp2_attach: rank 0 and rank 1 engines differ in configuration");
+            for (int il = 0; il < h.n_app; ++il)
+                if (peer->m.hp.phys(il) != h.phys(il) || peer->m.hp.swa[il] != h.swa[il])
+                    throw std::runtime_error("tp2_attach: rank 0 and rank 1 application schedules differ");
             for (size_t i = 0; i < gu_dec.size(); ++i)
                 if (gu_dec[i].kind != peer->gu_dec[i].kind || dn_dec[i].kind != peer->dn_dec[i].kind)
                     throw std::runtime_error("tp2_attach: rank 0 and rank 1 expert layouts differ");
@@ -837,6 +963,8 @@ struct Engine {
             tp2_e_lo = (tp2_slice_rank == 0) ? 0 : tp2_slice_cut;
             tp2_e_hi = (tp2_slice_rank == 0) ? tp2_slice_cut : tp2m::NE_EXPERTS;
             tp2_ne_local = tp2_e_hi - tp2_e_lo;
+            tp2_attn_cfg = tp2_full_attn_cfg(h);
+            tp2_full_attn_on = true;
         }
 #endif
         a0 = app_lo;
@@ -968,8 +1096,9 @@ struct Engine {
 #else
             if (r) { kvl[a] = ring_w; kmask[a] = ring_w - 1; }
             if (a < a0 || a >= a1) { Kc[a] = Vc[a] = nullptr; continue; } // (the other engine's application)
-            Kc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd);
-            Vc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd);
+            const int kd_a = (tp2_full_attn_on && !h.swa[a]) ? (kd / 2) : kd;
+            Kc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : cap) * kd_a);
+            Vc[a] = d.alloc<sycl::half>((size_t)(r ? ring_w : (vld ? vld : cap)) * kd_a);
 #endif
         }
         conv_n = (2 * kd + 2 * h.n_embd) * (h.n_conv - 1);
@@ -1262,7 +1391,8 @@ struct Engine {
 #ifndef INK_WIDE_MULTI
         const int ne_wt_init = (tp2_slice_rank >= 0) ? tp2_ne_local : h.n_expert;
         if (tp2_slice_rank >= 0) {
-            if (!xmx || !xq) throw std::runtime_error("engine: TP=2 sliced weights require INK_XMX=1 and INK_XMX_Q=1");
+            if (!xmx || !xq || !xdense || !xq6)
+                throw std::runtime_error("engine: TP=2 sliced weights require INK_XMX=1, INK_XMX_Q=1, INK_XMX_DENSE=1, INK_XMX_Q6=1");
             for (size_t i = 0; i < m.L.size(); ++i) {
                 const W &gw = m.L[i].gate_up, &dw = m.L[i].down;
                 if (!gw.t || !dw.t || gw.t->n_dims != 3 || dw.t->n_dims != 3 || gw.t->ne.size() < 3 || dw.t->ne.size() < 3 ||
@@ -1278,6 +1408,38 @@ struct Engine {
                 check_1d_expert(m.L[i].gate_up_s, "gate_up_s");
                 check_1d_expert(m.L[i].down_s, "down_s");
                 check_1d_expert(m.L[i].exp_probs_b, "exp_probs_b");
+                if (tp2_is_full_phys((int)i)) {
+                    const Layer &l = m.L[i];
+                    const int64_t nh_half = (int64_t)(h.n_head / 2);
+                    const int64_t nkvh_half = (int64_t)(h.n_head_kv / 2);
+                    const int64_t qd_half = nh_half * (int64_t)h.head_dim;
+                    const int64_t kd_half = nkvh_half * (int64_t)h.head_dim;
+                    auto check_2d = [&](const W &w, int64_t e0, int64_t e1, int req_type, const char *label) {
+                        const bool type_ok = (!w || !w.t) ? false
+                            : ((req_type >= 0) ? ((int)w.t->type == req_type) : (w.t->type == G_Q8_0 || w.t->type == G_Q6_K));
+                        if (!w || !w.t || !w.p || w.t->n_dims != 2 || w.t->ne.size() != 4 ||
+                            w.t->ne[0] != e0 || w.t->ne[1] != e1 || w.t->ne[2] != 1 || w.t->ne[3] != 1 ||
+                            !type_ok)
+                            throw std::runtime_error(std::string("engine: TP=2 full-attn ") + label + " shape/type mismatch");
+                    };
+                    check_2d(l.wq, (int64_t)h.n_embd, qd_half, -1, "attn_q");
+                    check_2d(l.wgate, (int64_t)h.n_embd, qd_half, -1, "attn_gate");
+                    check_2d(l.wk, (int64_t)h.n_embd, kd_half, -1, "attn_k");
+                    check_2d(l.wv, (int64_t)h.n_embd, kd_half, -1, "attn_v");
+                    check_2d(l.k_conv_proj, (int64_t)h.n_embd, nkvh_half * (int64_t)h.n_conv, (int)G_BF16, "attn_k_conv_proj");
+                    check_2d(l.v_conv_proj, (int64_t)h.n_embd, nkvh_half * (int64_t)h.n_conv, (int)G_BF16, "attn_v_conv_proj");
+                    check_2d(l.wo, qd_half, (int64_t)h.n_embd, (int)G_Q8_0, "attn_output");
+                    check_2d(l.sink, (int64_t)h.n_embd, (int64_t)h.n_head, (int)G_BF16, "attn_sink_proj");
+                    check_2d(l.rel, (int64_t)h.n_embd, (int64_t)h.n_head * (int64_t)h.n_rel, -1, "attn_rel");
+                    check_2d(l.rel_bias, (int64_t)h.n_rel, (int64_t)h.rel_extent, (int)G_F32, "attn_rel_bias");
+                    if (d.owned_rem(l.rel_bias.p) < (size_t)h.n_rel * (size_t)h.rel_extent * sizeof(float))
+                        throw std::runtime_error("engine: TP=2 full-attn attn_rel_bias device extent too small");
+                    check_2d(l.q_clip, (int64_t)h.head_dim, (int64_t)h.n_head, (int)G_F32, "attn_q_clip");
+                    check_2d(l.rel_clip, (int64_t)h.n_rel, (int64_t)h.n_head, (int)G_F32, "attn_rel_clip");
+                    check_2d(l.k_conv, (int64_t)h.n_conv, (int64_t)kd, (int)G_F32, "attn_k_conv");
+                    check_2d(l.v_conv, (int64_t)h.n_conv, (int64_t)kd, (int)G_F32, "attn_v_conv");
+                    check_2d(l.attn_post_conv, (int64_t)h.n_conv, (int64_t)h.n_embd, (int)G_F32, "attn_post_conv");
+                }
             }
         }
 #else
@@ -1515,14 +1677,22 @@ struct Engine {
             if (xq6) {
                 struct Q6Rep { const uint8_t *p; int kind; size_t rb; };
                 std::map<const uint8_t *, Q6Rep> c6;
-                for (Layer &l : m.L) {
+                for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                    Layer &l = m.L[ip];
+#ifndef INK_WIDE_MULTI
+                    const int64_t nh_ip = tp2_is_full_phys((int)ip) ? (int64_t)(h.n_head / 2) : (int64_t)h.n_head;
+                    const int64_t nkvh_ip = tp2_is_full_phys((int)ip) ? (int64_t)(h.n_head_kv / 2) : (int64_t)h.n_head_kv;
+#else
+                    const int64_t nh_ip = (int64_t)h.n_head;
+                    const int64_t nkvh_ip = (int64_t)h.n_head_kv;
+#endif
                     struct Q6Slot { W *w; int64_t exp_cols; int64_t exp_rows; };
                     const Q6Slot slots[6] = {
-                        {&l.wq, (int64_t)h.n_embd, (int64_t)h.n_head * (int64_t)h.head_dim},
-                        {&l.wk, (int64_t)h.n_embd, (int64_t)h.n_head_kv * (int64_t)h.head_dim},
-                        {&l.wv, (int64_t)h.n_embd, (int64_t)h.n_head_kv * (int64_t)h.head_dim},
-                        {&l.wo, (int64_t)h.n_head * (int64_t)h.head_dim, (int64_t)h.n_embd},
-                        {&l.wgate, (int64_t)h.n_embd, (int64_t)h.n_head * (int64_t)h.head_dim},
+                        {&l.wq, (int64_t)h.n_embd, nh_ip * (int64_t)h.head_dim},
+                        {&l.wk, (int64_t)h.n_embd, nkvh_ip * (int64_t)h.head_dim},
+                        {&l.wv, (int64_t)h.n_embd, nkvh_ip * (int64_t)h.head_dim},
+                        {&l.wo, nh_ip * (int64_t)h.head_dim, (int64_t)h.n_embd},
+                        {&l.wgate, (int64_t)h.n_embd, nh_ip * (int64_t)h.head_dim},
                         {&l.rel, (int64_t)h.n_embd, (int64_t)h.n_head * (int64_t)h.n_rel},
                     };
                     for (const Q6Slot &sl : slots) {
@@ -4088,9 +4258,20 @@ struct Engine {
 #endif
             const App47QPrunePlan qprune = app47_qprune_plan_from_lq0(ntok, lq0, qprune_allow, split());
             const int qp0 = qprune.q0, qn = qprune.rows;
+#ifndef INK_WIDE_MULTI
+            const bool tp2_full_app = (!swa && tp2_rank >= 0 && tp2 != nullptr && tp2_full_attn_on);
+            const int nh_a = tp2_full_app ? (nh / 2) : nh;
+            const int nkvh_a = tp2_full_app ? (nkvh / 2) : nkvh;
+            const int kd_a = nkvh_a * hd;
+            const int sink_stride_a = tp2_full_app ? nh : 0;
+            const int sink_off_a = (tp2_full_app && tp2_rank == 1) ? nh_a : 0;
+#else
+            const int nh_a = nh, nkvh_a = nkvh;
+            const int sink_stride_a = 0, sink_off_a = 0;
+#endif
             const float *q_in = in[0] + (size_t)qp0 * E;
-            float *q_Q = Q + (size_t)qp0 * nh * hd, *q_R = R + (size_t)qp0 * nh * h.n_rel;
-            float *q_sinks = sinks + (size_t)qp0 * nh, *q_gate = gate + (size_t)qp0 * nh * hd;
+            float *q_Q = Q + (size_t)qp0 * nh_a * hd, *q_R = R + (size_t)qp0 * nh * h.n_rel;
+            float *q_sinks = sinks + (size_t)qp0 * nh, *q_gate = gate + (size_t)qp0 * nh_a * hd;
             // INK_XMX_DENSE, steps of 1-8 tokens: the Q8E / BFE / Q6E matrices among the attention inputs in one ESIMD launch (each input
             // split once into its slot of xdPe), the others below as before
             bool xe_done[8] = {false, false, false, false, false, false, false, false};
@@ -4235,7 +4416,7 @@ struct Engine {
 #endif
             {   // convolutions, clips, positions, cache store, bias table (one launch)
                 fz::PrepArgs a{};
-                a.ntok = ntok; a.q0 = qp0; a.pos0 = pos0; a.nh = nh; a.nkvh = nkvh; a.hd = hd; a.nr = h.n_rel; a.ext = h.rel_extent;
+                a.ntok = ntok; a.q0 = qp0; a.pos0 = pos0; a.nh = nh_a; a.nkvh = nkvh_a; a.hd = hd; a.nr = h.n_rel; a.ext = h.rel_extent;
                 a.full = !swa; a.tau = tau;
                 a.Q = Q; a.q_clip = f32(l.q_clip); a.qk_clip = h.qk_clip;
                 a.Kr = Kr; a.Vr = Vr; a.dynK = dynK; a.dynV = dynV; a.k_conv = f32(l.k_conv); a.v_conv = f32(l.v_conv);
@@ -4244,6 +4425,18 @@ struct Engine {
                 a.Kc = Kc[il]; a.Vc = Vc[il]; a.vld = kvl[il]; a.km = kmask[il];
                 a.eps = h.eps; a.kv_scale = fz::conv_scale(!swa);
                 a.R = R; a.Rc = Rc; a.rel_clip = f32(l.rel_clip); a.rel_clip_thr = h.rel_clip; a.rel_bias = f32(l.rel_bias); a.tab = tiles ? nullptr : tab;
+#ifndef INK_WIDE_MULTI
+                if (tp2_full_app) {
+                    if (tp2_rank == 1) {
+                        a.q_clip = f32(l.q_clip) + (size_t)nh_a * (size_t)hd;
+                        a.rel_clip = f32(l.rel_clip) + (size_t)nh_a * (size_t)h.n_rel;
+                        a.k_conv = f32(l.k_conv) + (size_t)kd_a * (size_t)h.n_conv;
+                        a.v_conv = f32(l.v_conv) + (size_t)kd_a * (size_t)h.n_conv;
+                    }
+                    a.r_head_off = tp2_rank ? nh_a : 0;
+                    a.r_head_stride = nh;
+                }
+#endif
                 if (mrows) a.mr = mrow_dev + (size_t)il * ntok;
                 if (a.tab && bias_live) { // every attention path below reads entries p - j < ext of keys j <= p only
                     int pl = pos0 + ntok - 1;
@@ -4385,6 +4578,11 @@ struct Engine {
             // other path (other kernels, a shared cache's partners) leaves pe_rows short, and the split runs as before.
             PeOut wpe{};
             if (wo_mr_pe && wo_mr_at(l.wo, l.attn_post_conv, ntok, ntok, false)) wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh * hd};
+#ifndef INK_WIDE_MULTI
+            else if (tp2_full_app && wo_mr_pe && lq0 == 0 && ntok >= 2 && ntok <= SB_MAX && !mrows && xdPe &&
+                     l.wo.kind == K_Q8_0E && (int)l.wo.t->ne[0] == nh_a * hd)
+                wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh_a * hd};
+#endif
             int pe_rows = 0;
             const auto wpe_at = [&](int t0) { PeOut o = wpe; o.t0 = t0; return o; };
             // rows of different sequences: every row's attention in one launch with the per-row table (the one-token
@@ -4649,8 +4847,8 @@ struct Engine {
             // keeps Q rows at constant offsets, exponentials as local block loads and each sub-group's own rows' maxima.
             // lq0 was fixed before the products: attention, wo, MoE, logits and both convolution tails all use that
             // same suffix. !mg[3] is in live_spec, guarding a final application inside a loop core.
-            const size_t lqo = (size_t)lq0 * nh * hd;
-            const float *lQ = Q + lqo, *lRc = Rc + (size_t)lq0 * nh * h.n_rel, *lsk = sinks + (size_t)lq0 * nh, *lgt = gate + lqo;
+            const size_t lqo = (size_t)lq0 * nh_a * hd;
+            const float *lQ = Q + lqo, *lRc = Rc + (size_t)lq0 * nh_a * h.n_rel, *lsk = sinks + (size_t)lq0 * nh + sink_off_a, *lgt = gate + lqo;
             float *lat = att + lqo;
             const int app47_nblk = app47_flash_dec_blocks(App47FlashDecArgs{
                 .enabled = app47_flash_dec && flash_dec, .tile = fl_tile, .split = split(), .mrows = mrows, .shard_S = shard_S,
@@ -4661,18 +4859,18 @@ struct Engine {
                 // launch_dec's 8-row instantiation) and their exact bias, cache and output arguments. The planner rejects PE
                 // output, so pe_rows stays on the incumbent path.
                 pr("attn_pv_full", fz::attn_flash_dec<3, 8, 1>(d.q, lQ, Kc[il], nullptr, lRc, f32(l.rel_bias), h.n_rel, Vc[il], kvl[il],
-                                                               pos0 + lq0, ntok - lq0, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
+                                                               pos0 + lq0, ntok - lq0, nh_a, nkvh_a, hd, h.rel_extent, kscale, pvpart, pml,
                                                                app47_nblk, kmask[il]));
-                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, app47_nblk, pos0 + lq0, ntok - lq0, nh, hd,
-                                                          lsk, lgt, lat));
+                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, app47_nblk, pos0 + lq0, ntok - lq0, nh_a, hd,
+                                                          lsk, lgt, lat, 0, nullptr, 0, 0, nullptr, {}, sink_stride_a));
             } else if (fl_tile && flash_lean)
                 pr("attn_flash_full", fz::attn_flash_tile<8, 3, 1, 1052>(d.q, lQ, Kc[il], lRc, f32(l.rel_bias), h.n_rel, lsk, Vc[il], kvl[il],
-                                                                     pos0 + lq0, ntok - lq0, nh, nkvh, hd, h.rel_extent, kscale, lgt, lat,
-                                                                     kmask[il]));
+                                                                     pos0 + lq0, ntok - lq0, nh_a, nkvh_a, hd, h.rel_extent, kscale, lgt, lat,
+                                                                     kmask[il], sink_stride_a));
             else if (fl_tile)
                 pr("attn_flash_full", fz::attn_flash_tile<8, 3, 1, 4>(d.q, lQ, Kc[il], lRc, f32(l.rel_bias), h.n_rel, lsk, Vc[il], kvl[il],
-                                                                  pos0 + lq0, ntok - lq0, nh, nkvh, hd, h.rel_extent, kscale, lgt, lat,
-                                                                  kmask[il]));
+                                                                  pos0 + lq0, ntok - lq0, nh_a, nkvh_a, hd, h.rel_extent, kscale, lgt, lat,
+                                                                  kmask[il], sink_stride_a));
             // windowed layers, prompt tiles: scores, softmax and P.V in one launch, the scores in local memory (attn_win_tile,
             // the three kernels' values; INK_WIN_TILE=0: those kernels)
             const bool wtile = !mrows && tiles && win > 0 && !winf && fz::win_tile_mt() > 0;
@@ -4694,9 +4892,9 @@ struct Engine {
             }
             for (int q0 = 0; q0 < (mrows || winf || fl_tile || wtile ? 0 : ntok); q0 += prow) {
                 const int nc = std::min(prow, ntok - q0), qp = pos0 + q0;
-                const float *Qc = Q + (size_t)q0 * nh * hd, *gc = gate + (size_t)q0 * nh * hd, *sc = sinks + (size_t)q0 * nh;
-                const float *tc = tab + (size_t)q0 * nh * h.rel_extent;
-                float *ac = att + (size_t)q0 * nh * hd;
+                const float *Qc = Q + (size_t)q0 * nh_a * hd, *gc = gate + (size_t)q0 * nh_a * hd, *sc = sinks + (size_t)q0 * nh + sink_off_a;
+                const float *tc = tab + (size_t)q0 * nh_a * h.rel_extent;
+                float *ac = att + (size_t)q0 * nh_a * hd;
                 // prompt tiles of layers without a window (INK_TILE_SM=0 off): the scores also give their maxima per 16
                 // keys, the softmax keeps exponentials and 1 / total, P.V multiplies as it reads: P is read and written
                 // twice instead of five times (the same values as the normalizing softmax)
@@ -4730,14 +4928,14 @@ struct Engine {
                     const int pst = fdec ? dec_rows : tiles ? pv_rows : 16;
                     for (int c0 = 0; c0 < nc; c0 += pst) {
                         const int nt = std::min(pst, nc - c0), p0 = qp + c0, nblk = (p0 + nt - 1) / fz::PVB + 1;
-                        const float *Pc = P + (size_t)c0 * nh * ldp;
-                        const float *Qd = Qc + (size_t)c0 * nh * hd, *td = tiles ? nullptr : tc + (size_t)c0 * nh * h.rel_extent;
-                        const float *Rd = Rc + (size_t)(q0 + c0) * nh * h.n_rel;
+                        const float *Pc = P + (size_t)c0 * nh_a * ldp;
+                        const float *Qd = Qc + (size_t)c0 * nh_a * hd, *td = tiles ? nullptr : tc + (size_t)c0 * nh_a * h.rel_extent;
+                        const float *Rd = Rc + (size_t)(q0 + c0) * nh_a * h.n_rel;
                         // Checks use the exact live-row specialization: padded rows otherwise run the score and P.V loops too.
                         // Each live row keeps attn_flash_dec's arithmetic and block order (VAR 1: exponentials computed once).
                         auto launch_dec = [&]<int NT>(int nbc, int b0) {
                             pr("attn_pv_full", fz::attn_flash_dec<3, NT, 1>(d.q, Qd, Kc[il], td, Rd, f32(l.rel_bias), h.n_rel, Vc[il], kvl[il],
-                                                                           p0, nt, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, nbc, kmask[il], b0));
+                                                                           p0, nt, nh_a, nkvh_a, hd, h.rel_extent, kscale, pvpart, pml, nbc, kmask[il], b0));
                         };
                         auto launch_dec_rows = [&](int nbc, int b0) {
                             switch (nt) {
@@ -4766,28 +4964,31 @@ struct Engine {
                                 const int nbc = std::min(cb, nblk - b0);
                                 const bool last = b0 + nbc >= nblk; // (the final fold writes out: its parts too)
                                 launch_dec_rows(nbc, b0);
-                                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nbc, p0, nt, nh, hd, sc + (size_t)c0 * nh,
-                                                                          gc + (size_t)c0 * nh * hd, ac + (size_t)c0 * nh * hd, b0, fst, b0 > 0,
-                                                                          b0 + nbc < nblk, nullptr, last ? wpe_at(q0 + c0) : PeOut{}));
+                                pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nbc, p0, nt, nh_a, hd, sc + (size_t)c0 * nh,
+                                                                          gc + (size_t)c0 * nh_a * hd, ac + (size_t)c0 * nh_a * hd, b0, fst, b0 > 0,
+                                                                          b0 + nbc < nblk, nullptr, last ? wpe_at(q0 + c0) : PeOut{}, sink_stride_a));
                                 if (last && wpe.pe) pe_rows += nt;
                             }
                             continue;
                         }
                         if (fdec && nt == 1)
                             pr("attn_pv_full", fz::attn_flash_dec<3, 1>(d.q, Qd, Kc[il], td, Rd, f32(l.rel_bias), h.n_rel, Vc[il], kvl[il], p0, nt,
-                                                                       nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, nblk, kmask[il]));
+                                                                       nh_a, nkvh_a, hd, h.rel_extent, kscale, pvpart, pml, nblk, kmask[il]));
                         else if (fdec) launch_dec_rows(nblk, 0);
-                        else if (nt == 1) pr("attn_pv_full", fz::attn_flash_part<3, 1>(d.q, Pc, ldp, Vc[il], kvl[il], p0, nt, nh, nkvh, hd, pvpart, pml,
+                        else if (nt == 1) pr("attn_pv_full", fz::attn_flash_part<3, 1>(d.q, Pc, ldp, Vc[il], kvl[il], p0, nt, nh_a, nkvh_a, hd, pvpart, pml,
                                                                                 nblk, kmask[il]));
-                        else pr("attn_pv_full", fz::attn_flash_part<3, 4>(d.q, Pc, ldp, Vc[il], kvl[il], p0, nt, nh, nkvh, hd, pvpart, pml,
+                        else pr("attn_pv_full", fz::attn_flash_part<3, 4>(d.q, Pc, ldp, Vc[il], kvl[il], p0, nt, nh_a, nkvh_a, hd, pvpart, pml,
                                                                         nblk, kmask[il]));
-                        pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nblk, p0, nt, nh, hd, sc + (size_t)c0 * nh,
-                                                                  gc + (size_t)c0 * nh * hd, ac + (size_t)c0 * nh * hd, 0, nullptr, 0, 0,
-                                                                  nullptr, wpe_at(q0 + c0)));
+                        pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nblk, p0, nt, nh_a, hd, sc + (size_t)c0 * nh,
+                                                                  gc + (size_t)c0 * nh_a * hd, ac + (size_t)c0 * nh_a * hd, 0, nullptr, 0, 0,
+                                                                  nullptr, wpe_at(q0 + c0), sink_stride_a));
                         if (wpe.pe) pe_rows += nt;
                     }
                     continue;
                 }
+#ifndef INK_WIDE_MULTI
+                if (tp2_full_app) throw std::runtime_error("engine: tp2_full_app requires flash attention");
+#endif
                 if (fast || tsm) pr(swa ? "attn_softmax" : "attn_softmax_full", fz::attn_softmax_sum(d.q, sc, wmax, nsgmax, qp, nc, nh, win, P, ldp, pinv,
                                                                                                    pex ? pmaxb : nullptr));
                 else pr(swa ? "attn_softmax" : "attn_softmax_full", fz::attn_softmax_norm(d.q, sc, qp, nc, nh, win, P, ldp));
@@ -4845,6 +5046,130 @@ struct Engine {
 #endif
             // wo, post conv (inkling2.cpp:595-597), then block start or residual (inkling2.cpp:600-605)
             const bool bstart = ip % h.res_block == 0;
+            const fz::SeqRow *mr = mrows ? mrow_dev + (size_t)il * ntok : nullptr;
+#ifndef INK_WIDE_MULTI
+            if (tp2_full_app) {
+                const int cols_a = nh_a * hd;
+                if (l.wo.kind != K_Q8_0E || (int)l.wo.t->ne[0] != cols_a || (int)l.wo.t->rows() != E)
+                    throw std::runtime_error("engine: tp2_full_app: unexpected attn_output layout");
+                const float *att_a = att + (size_t)lq0 * cols_a;
+                const size_t act_f = act_e_bytes / sizeof(float);
+                if (ao > act_f || (size_t)an * (size_t)E > act_f - ao)
+                    throw std::runtime_error("engine: tp2_full_app: activation buffer extent too small");
+                if (ntok <= SB_MAX) {
+                    const size_t y_cap = (size_t)SB_MAX * (size_t)E;
+                    if (an == 1) {
+                        xd::EJobs jb{};
+                        xd::ejob_add(jb, l.wo.p, E, reinterpret_cast<const uint16_t *>(att_a), tp2_y_local, E, xd::EK_Q8);
+                        pr(wlabel(l.wo), xd::dgroupej<1, 128, true, true>(d.q, jb, cols_a, 1));
+                    } else {
+                        const bool tp2_wpe_ok = wpe.pe != nullptr && pe_rows == ntok && lq0 == 0 && an == ntok;
+                        uint16_t *pe_wo = xdPe + 3 * xe_slot();
+                        if (!tp2_wpe_ok) split_e(att_a, cols_a, an, pe_wo);
+                        const size_t pe_slot_bytes =
+                            xdPe_u16 > 3 * xe_slot() ? std::min(xe_slot(), xdPe_u16 - 3 * xe_slot()) * sizeof(uint16_t) : 0;
+                        if (xdm28_on && l.wo.w_bytes > 0) {
+                            q6c::JobSpec js{};
+                            js.w = l.wo.p; js.w_bytes = l.wo.w_bytes; js.kind = xd::EK_Q8; js.rows = E;
+                            js.p = pe_wo; js.p_bytes = pe_slot_bytes;
+                            js.y = tp2_y_local; js.y_bytes = y_cap * sizeof(float); js.ldy = E;
+                            run_xdm28_jobs<false>(wlabel(l.wo), &js, 1, cols_a, an);
+                        } else {
+                            xd::EJobs jb{};
+                            xd::ejob_add(jb, l.wo.p, E, pe_wo, tp2_y_local, E, xd::EK_Q8);
+                            run_ej(wlabel(l.wo), jb, cols_a, an);
+                        }
+                    }
+                    const int buf = tp2m::next_exchange_slot(tp2_exch_idx);
+                    const size_t vec_b = (size_t)an * (size_t)E * sizeof(float);
+                    d.q.memcpy(tp2->h_y[tp2_rank][buf].data(), tp2_y_local, vec_b);
+                    tp2_sync();
+                    tp2->bar.arrive("tp2: peer aborted during full-attn wo exchange");
+                    d.q.memcpy(tp2_y_peer, tp2->h_y[tp2_rank ^ 1][buf].data(), vec_b);
+                    tp2m::AddConvTailSpec ats{};
+                    ats.y_a = (tp2_rank == 0) ? tp2_y_local : tp2_y_peer;
+                    ats.y_a_cap = y_cap;
+                    ats.y_b = (tp2_rank == 0) ? tp2_y_peer : tp2_y_local;
+                    ats.y_b_cap = y_cap;
+                    ats.st_in = st_in;
+                    ats.st_in_cap = conv_slot_floats;
+                    ats.st_out = st_out;
+                    ats.st_out_cap = conv_slot_floats;
+                    ats.cw = f32(l.attn_post_conv);
+                    ats.cw_cap = wo_conv_w_floats[ip];
+                    ats.fi = bstart ? nullptr : (inpSA + ao);
+                    ats.fi_cap = bstart ? 0u : (act_f - ao);
+                    ats.ffn_out = attn_out + ao;
+                    ats.ffn_out_cap = act_f - ao;
+                    ats.out = bstart ? nullptr : (ffn_inp + ao);
+                    ats.out_cap = bstart ? 0u : (act_f - ao);
+                    if (st_tok && an > 1) {
+                        const size_t stk_off = (size_t)il * (size_t)conv_n;
+                        ats.st_tok = st_tok;
+                        ats.st_tok_cap = cst_floats > stk_off ? (cst_floats - stk_off) : 0u;
+                        ats.sst = sst;
+                    }
+                    ats.off = 2 * kd;
+                    ats.E = E;
+                    ats.ntok = an;
+                    ats.scale = fz::conv_scale(false);
+                    const tp2m::AddConvTailPlan atp = tp2m::AddConvTailPlan::make(ats);
+                    pr("tp2_attn_tail", tp2m::launch_add_conv_tail(d.q, atp));
+                } else {
+                    const size_t ob_f = ob_bytes / sizeof(float);
+                    if (ao > ob_f || (size_t)an * (size_t)E > ob_f - ao ||
+                        ao > tp2_moe_floats || (size_t)an * (size_t)E > tp2_moe_floats - ao)
+                        throw std::runtime_error("engine: tp2_full_app: prefill ob/moe buffer extent too small");
+                    mm(l.wo, att_a, ob + ao, an, ntok);
+                    for (int p0 = 0; p0 < an; p0 += tp2m::PF_CHUNK) {
+                        const int pn = std::min(tp2m::PF_CHUNK, an - p0);
+                        const int buf = tp2m::next_exchange_slot(tp2_exch_idx);
+                        const size_t p_off = (size_t)p0 * (size_t)E;
+                        const size_t p_bytes = (size_t)pn * (size_t)E * sizeof(float);
+                        d.q.memcpy(tp2->h_y_pf[tp2_rank][buf].data(), ob + ao + p_off, p_bytes);
+                        tp2_sync();
+                        tp2->bar.arrive("tp2: peer aborted during full-attn prefill wo exchange");
+                        d.q.memcpy(moe + ao + p_off, tp2->h_y_pf[tp2_rank ^ 1][buf].data(), p_bytes);
+                    }
+                    tp2m::AddInPlaceSpec ais{};
+                    ais.dst = ob + ao;
+                    ais.dst_cap = ob_f - ao;
+                    ais.peer = moe + ao;
+                    ais.peer_cap = tp2_moe_floats - ao;
+                    ais.count = (size_t)an * (size_t)E;
+                    ais.swap_order = (tp2_rank == 1);
+                    const tp2m::AddInPlacePlan aip_p = tp2m::AddInPlacePlan::make(ais);
+                    pr("tp2_attn_add", tp2m::launch_add_inplace(d.q, aip_p));
+                    tp2m::ConvTailLargeSpec ctl{};
+                    ctl.moe_sum = ob + ao;
+                    ctl.moe_sum_cap = ob_f - ao;
+                    ctl.st_in = st_in;
+                    ctl.st_in_cap = conv_slot_floats;
+                    ctl.st_out = st_out;
+                    ctl.st_out_cap = conv_slot_floats;
+                    ctl.cw = f32(l.attn_post_conv);
+                    ctl.cw_cap = wo_conv_w_floats[ip];
+                    ctl.fi = bstart ? nullptr : (inpSA + ao);
+                    ctl.fi_cap = bstart ? 0u : (act_f - ao);
+                    ctl.ffn_out = attn_out + ao;
+                    ctl.ffn_out_cap = act_f - ao;
+                    ctl.out = bstart ? nullptr : (ffn_inp + ao);
+                    ctl.out_cap = bstart ? 0u : (act_f - ao);
+                    if (st_tok && an > 1) {
+                        const size_t stk_off = (size_t)il * (size_t)conv_n;
+                        ctl.st_tok = st_tok;
+                        ctl.st_tok_cap = cst_floats > stk_off ? (cst_floats - stk_off) : 0u;
+                        ctl.sst = sst;
+                    }
+                    ctl.off = 2 * kd;
+                    ctl.E = E;
+                    ctl.ntok = an;
+                    ctl.scale = fz::conv_scale(false);
+                    const tp2m::ConvTailLargePlan ctl_p = tp2m::ConvTailLargePlan::make(ctl);
+                    pr("tp2_attn_tail", tp2m::launch_conv_tail_large(d.q, ctl_p));
+                }
+            } else {
+#endif
             // INK_WO_TAIL (wo_tail_at): one token through xd::wo_q8; 2: with attn_tail's values (states at attn_tail's 2 kd)
             const int wot = wo_tail_at(l.wo, l.attn_post_conv, ntok, an);
             if (ntok == 1 && !(wo_said_mask & (1u << wot))) { // once per distinct actual mode on this engine
@@ -4937,13 +5262,15 @@ struct Engine {
 #if defined(INK_WIDE_MULTI) && !defined(INK_NO_FMA)
             }
 #endif
-            const fz::SeqRow *mr = mrows ? mrow_dev + (size_t)il * ntok : nullptr;
 #if defined(INK_WIDE_MULTI) && !defined(INK_NO_FMA)
             if (!w_ej_tail_done)
 #endif
             if (wot != 2 && !wtl)
                 pr("attn_tail", fz::attn_tail(d.q, ob + ao, st_in, st_out, 2 * kd, f32(l.attn_post_conv), fz::conv_scale(false),
                                               attn_out + ao, bstart ? nullptr : inpSA + ao, ffn_inp + ao, E, an, st_tok, sst, mr));
+#ifndef INK_WIDE_MULTI
+            }
+#endif
             const float *fi;
             if (bstart) { blocks.push_back(inpSA); fi = attn_out; }
             else {

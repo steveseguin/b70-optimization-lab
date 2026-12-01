@@ -1117,7 +1117,7 @@ static void test_win46_negative_plans_and_prefill_bridge() {
     //    (ONE barrier per chunk, NO second release barrier, plus delayed reader on rank 1 while rank 0 advances to buf^1).
     {
         const int E = 64;
-        const int an = 1280; // 512 + 512 + 256 -> tests double-buffer reuse (0, 1, 0)
+        const int an = 2 * tp2m::PF_CHUNK + 404; // 2048 + 2048 + 404 -> tests double-buffer reuse (0, 1, 0)
         tp2m::Bridge br;
         br.init(E, 512);
         std::vector<float> r0_out(static_cast<size_t>(an) * E, 0.0f);
@@ -1152,8 +1152,8 @@ static void test_win46_negative_plans_and_prefill_bridge() {
             [&]() { try { run_rank(0, r0_out); } catch (...) { br.bar.abort(); throw; } },
             [&]() { try { run_rank(1, r1_out); } catch (...) { br.bar.abort(); throw; } });
         check(std::memcmp(r0_out.data(), r1_out.data(), r0_out.size() * sizeof(float)) == 0 &&
-              r0_out[0] == 30000.0f && r0_out.back() == static_cast<float>(30000 + 2 * (1279 * 3 + 63)),
-              "Bridge h_y_pf 3-chunk double-buffered 2-thread exchange exactness");
+              r0_out[0] == 30000.0f && r0_out.back() == static_cast<float>(30000 + 2 * ((an - 1) * 3 + (E - 1))),
+              "Bridge h_y_pf 3-chunk (PF_CHUNK=2048) double-buffered 2-thread exchange exactness");
 
         // Root-cause propagation when rank 1 throws on chunk 2
         must_throw_msg([&]() {
@@ -1175,6 +1175,363 @@ static void test_win46_negative_plans_and_prefill_bridge() {
     }
 }
 
+static void test_win47_full_attn_and_bstart() {
+    // 1. parse_blk_layer & slice_full_attn_bounds positive + negative tests
+    {
+        int ip_out = -1;
+        std::string_view suffix;
+        check(tp2m::parse_blk_layer("blk.5.attn_q.weight", ip_out, suffix) && ip_out == 5 && suffix == "attn_q.weight",
+              "parse_blk_layer blk.5.attn_q.weight");
+        check(tp2m::parse_blk_layer("blk.23.attn_output.weight", ip_out, suffix) && ip_out == 23 && suffix == "attn_output.weight",
+              "parse_blk_layer blk.23.attn_output.weight");
+        check(!tp2m::parse_blk_layer("output.weight", ip_out, suffix), "parse_blk_layer rejects non-blk");
+        check(!tp2m::parse_blk_layer("blk..attn_q.weight", ip_out, suffix), "parse_blk_layer rejects empty idx");
+        check(!tp2m::parse_blk_layer("blk.64.attn_q.weight", ip_out, suffix), "parse_blk_layer rejects idx >= 64");
+        check(!tp2m::parse_blk_layer("blk.5x.attn_q.weight", ip_out, suffix), "parse_blk_layer rejects non-digit");
+
+        tp2m::FullAttnSliceCfg cfg{};
+        cfg.enabled = true;
+        cfg.full_phys_mask = (uint64_t{1} << 5) | (uint64_t{1} << 11) | (uint64_t{1} << 17) | (uint64_t{1} << 23);
+        cfg.n_embd = 2304; cfg.n_head = 24; cfg.n_head_kv = 8; cfg.head_dim = 128; cfg.n_conv = 4;
+
+        uint64_t off = 0, len = 0, srb = 0, cbo = 0, drb = 0;
+        int64_t ne0 = 0, ne1 = 0;
+
+        // Disabled config returns NONE
+        {
+            auto off_cfg = cfg; off_cfg.enabled = false;
+            check(tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                               2448u, 2448ull * 3072u, 0, off_cfg,
+                                               off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+                  "slice_full_attn_bounds disabled cfg returns NONE");
+        }
+
+        // ROW_HALF: attn_q / attn_gate (Q8_0: rb=2448, Q6_K on blk.23: rb=1890)
+        for (int rank = 0; rank < 2; ++rank) {
+            auto k = tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                                  2448u, 2448ull * 3072u, rank, cfg,
+                                                  off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == (uint64_t)rank * 2448ull * 1536u &&
+                  len == 2448ull * 1536u && ne0 == 2304 && ne1 == 1536,
+                  "slice_full_attn_bounds ROW_HALF blk.5 attn_q");
+
+            k = tp2m::slice_full_attn_bounds("blk.23.attn_gate.weight", false, 2, 2304, 3072, 1, 1,
+                                             1890u, 1890ull * 3072u, rank, cfg,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == (uint64_t)rank * 1890ull * 1536u &&
+                  len == 1890ull * 1536u && ne0 == 2304 && ne1 == 1536,
+                  "slice_full_attn_bounds ROW_HALF blk.23 Q6_K attn_gate");
+
+            k = tp2m::slice_full_attn_bounds("blk.11.attn_k.weight", false, 2, 2304, 1024, 1, 1,
+                                             2448u, 2448ull * 1024u, rank, cfg,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == (uint64_t)rank * 2448ull * 512u &&
+                  len == 2448ull * 512u && ne0 == 2304 && ne1 == 512,
+                  "slice_full_attn_bounds ROW_HALF blk.11 attn_k");
+
+            k = tp2m::slice_full_attn_bounds("blk.17.attn_v_conv_proj.weight", false, 2, 2304, 32, 1, 1,
+                                             4608u, 4608ull * 32u, rank, cfg,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::ROW_HALF && off == (uint64_t)rank * 4608ull * 16u &&
+                  len == 4608ull * 16u && ne0 == 2304 && ne1 == 16,
+                  "slice_full_attn_bounds ROW_HALF blk.17 BF16 attn_v_conv_proj");
+
+            // COL_Q8_HALF: attn_output [3072, 2304] Q8_0 (src_row_bytes=3264 -> dst_row_bytes=1632)
+            k = tp2m::slice_full_attn_bounds("blk.23.attn_output.weight", true, 2, 3072, 2304, 1, 1,
+                                             3264u, 3264ull * 2304u, rank, cfg,
+                                             off, len, ne0, ne1, srb, cbo, drb);
+            check(k == tp2m::AttnSliceKind::COL_Q8_HALF && ne0 == 1536 && ne1 == 2304 &&
+                  srb == 3264u && drb == 1632u && cbo == (uint64_t)rank * 1632u &&
+                  len == 1632ull * 2304u,
+                  "slice_full_attn_bounds COL_Q8_HALF blk.23 attn_output");
+        }
+
+        // Unsliced tensors: sink_proj, rel, F32 clips/convs, and all SWA layers
+        check(tp2m::slice_full_attn_bounds("blk.5.attn_sink_proj.weight", false, 2, 2304, 24, 1, 1,
+                                           4608u, 4608ull * 24u, 1, cfg,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "slice_full_attn_bounds keeps attn_sink_proj unsliced");
+        check(tp2m::slice_full_attn_bounds("blk.5.attn_rel.weight", false, 2, 2304, 384, 1, 1,
+                                           1890u, 1890ull * 384u, 1, cfg,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "slice_full_attn_bounds keeps attn_rel unsliced");
+        check(tp2m::slice_full_attn_bounds("blk.0.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                           2448u, 2448ull * 3072u, 1, cfg,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "slice_full_attn_bounds keeps SWA blk.0 attn_q unsliced");
+        check(tp2m::slice_full_attn_bounds("blk.12.attn_output.weight", true, 2, 3072, 2304, 1, 1,
+                                           3264u, 3264ull * 2304u, 1, cfg,
+                                           off, len, ne0, ne1, srb, cbo, drb) == tp2m::AttnSliceKind::NONE,
+              "slice_full_attn_bounds keeps SWA blk.12 attn_output unsliced");
+
+        // Adversarial negatives
+        must_throw_msg([&]() {
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_output.weight", false, 2, 3072, 2304, 1, 1,
+                                               3264u, 3264ull * 2304u, 0, cfg,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "Q8_0", "slice_full_attn_bounds rejects non-Q8_0 attn_output");
+        must_throw_msg([&]() {
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_output.weight", true, 2, 3072, 2304, 1, 1,
+                                               3263u, 3263ull * 2304u, 0, cfg,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "byte mismatch/overflow", "slice_full_attn_bounds rejects bad Q8_0 row_bytes");
+        must_throw_msg([&]() {
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3070, 1, 1,
+                                               2448u, 2448ull * 3070u, 0, cfg,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "unexpected row-slice shape", "slice_full_attn_bounds rejects mismatched ne1");
+        must_throw_msg([&]() {
+            auto bad_cfg = cfg; bad_cfg.n_head = 23;
+            (void)tp2m::slice_full_attn_bounds("blk.5.attn_q.weight", false, 2, 2304, 3072, 1, 1,
+                                               2448u, 2448ull * 3072u, 0, bad_cfg,
+                                               off, len, ne0, ne1, srb, cbo, drb);
+        }, "invalid FullAttnSliceCfg", "slice_full_attn_bounds rejects odd n_head");
+    }
+
+    // 2. End-to-end 3072->1536+1536 Q8_0 column-split dot-product + strided byte-pack + tail-combiner (bstart=0/1)
+    //    across ALL M=1..8 on a shared fixed input slice (verifies Q8_0 column-slice exactness, decode==prefill,
+    //    rank0==rank1, and M=1..8 prefix batch-invariance).
+    {
+        Rng rng(0x47475032ull);
+        const int E = 64, kd_full = 32, off = 2 * kd_full; // mimics off = 2 * kd_full = 2048
+        const int cols_full = 3072, cols_half = 1536, nblk_full = cols_full / 32, nblk_half = cols_half / 32;
+        const size_t q8_blk_b = 34u; // 2-byte FP16 scale + 32 int8 quants
+        const size_t full_rb = static_cast<size_t>(nblk_full) * q8_blk_b; // 3264 B
+        const size_t half_rb = static_cast<size_t>(nblk_half) * q8_blk_b; // 1632 B
+        const size_t st_need = static_cast<size_t>(off + E) * 3u;
+        const float scale = 0.70710678f;
+
+        // Pack a real Q8_0 [3072, E] matrix (using exact power-of-two FP16 scales for crisp bit decoding)
+        auto f16_to_f32 = [](uint16_t h) -> float {
+            const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+            const uint32_t e = (h >> 10) & 0x1fu;
+            const uint32_t m = h & 0x3ffu;
+            uint32_t bits = 0;
+            if (e == 0) bits = s; // test only uses normal scales
+            else bits = s | ((e + 112u) << 23) | (m << 13);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            return f;
+        };
+        const uint16_t fp16_scales[4] = {0x2c00u, 0x3000u, 0x3400u, 0x3800u}; // 1/16, 1/8, 1/4, 1/2
+        std::vector<uint8_t> w_full(static_cast<size_t>(E) * full_rb);
+        for (int r = 0; r < E; ++r) {
+            for (int b = 0; b < nblk_full; ++b) {
+                uint8_t *dst = w_full.data() + static_cast<size_t>(r) * full_rb + static_cast<size_t>(b) * q8_blk_b;
+                const uint16_t sc = fp16_scales[rng.next() & 3u];
+                dst[0] = static_cast<uint8_t>(sc & 0xffu);
+                dst[1] = static_cast<uint8_t>(sc >> 8);
+                for (int j = 0; j < 32; ++j)
+                    dst[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng.next() % 17u) - 8));
+            }
+        }
+        // Validate strided column-slice bounds & pack rank 0 [0..1632) and rank 1 [1632..3264) exactly as Weights::copy_strided_items
+        tp2m::FullAttnSliceCfg wcfg{true, (uint64_t{1} << 5), E, 24, 8, 128, 4};
+        std::vector<uint8_t> w_rank[2];
+        for (int rank = 0; rank < 2; ++rank) {
+            uint64_t s_off = 0, s_len = 0, s_srb = 0, s_cbo = 0, s_drb = 0;
+            int64_t s_ne0 = 0, s_ne1 = 0;
+            const auto sk = tp2m::slice_full_attn_bounds("blk.5.attn_output.weight", true, 2,
+                                                         cols_full, E, 1, 1, full_rb, static_cast<uint64_t>(w_full.size()),
+                                                         rank, wcfg, s_off, s_len, s_ne0, s_ne1, s_srb, s_cbo, s_drb);
+            check(sk == tp2m::AttnSliceKind::COL_Q8_HALF && s_ne0 == cols_half && s_ne1 == E &&
+                  s_srb == full_rb && s_drb == half_rb && s_cbo == static_cast<uint64_t>(rank) * half_rb,
+                  "Q8_0 column-split slice_full_attn_bounds geometry");
+            w_rank[rank].resize(static_cast<size_t>(s_len));
+            for (int r = 0; r < E; ++r)
+                std::memcpy(w_rank[rank].data() + static_cast<size_t>(r) * static_cast<size_t>(s_drb),
+                            w_full.data() + static_cast<size_t>(r) * static_cast<size_t>(s_srb) + static_cast<size_t>(s_cbo),
+                            static_cast<size_t>(s_drb));
+        }
+
+        auto q8_matvec = [&](const std::vector<uint8_t> &w, int cols, size_t rb,
+                             const float *x, int x_stride, int x_off, int ntok, std::vector<float> &y) {
+            y.assign(static_cast<size_t>(ntok) * E, 0.0f);
+            const int nb = cols / 32;
+            for (int t = 0; t < ntok; ++t) {
+                const float *xt = x + static_cast<size_t>(t) * x_stride + x_off;
+                for (int r = 0; r < E; ++r) {
+                    float acc = 0.0f;
+                    const uint8_t *row = w.data() + static_cast<size_t>(r) * rb;
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t *blk = row + static_cast<size_t>(b) * q8_blk_b;
+                        const uint16_t sc_bits = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+                        const float d = f16_to_f32(sc_bits);
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 32; ++j)
+                            bsum = tp2m::mac_f32(bsum, static_cast<float>(static_cast<int8_t>(blk[2 + j])), xt[b * 32 + j]);
+                        acc = tp2m::mac_f32(acc, d, bsum);
+                    }
+                    y[static_cast<size_t>(t) * E + r] = acc;
+                }
+            }
+        };
+
+        // Shared fixed inputs across M=1..8 for tail-combiner + column-split + bstart parity
+        const int M_MAX_T = tp2m::M_MAX;
+        std::vector<float> att_all(static_cast<size_t>(M_MAX_T) * cols_full);
+        std::vector<float> st_in(st_need), cw(E * 4), fi_all(static_cast<size_t>(M_MAX_T) * E);
+        for (auto &x : att_all) x = rng.uniform(-1.0f, 1.0f);
+        for (auto &x : st_in) x = rng.uniform(-1.0f, 1.0f);
+        for (auto &x : cw) x = rng.uniform(-0.5f, 0.5f);
+        for (auto &x : fi_all) x = rng.uniform(-2.0f, 2.0f);
+
+        std::vector<float> ya_all, yb_all, yfull_all;
+        q8_matvec(w_rank[0], cols_half, half_rb, att_all.data(), cols_full, 0, M_MAX_T, ya_all);
+        q8_matvec(w_rank[1], cols_half, half_rb, att_all.data(), cols_full, cols_half, M_MAX_T, yb_all);
+        q8_matvec(w_full, cols_full, full_rb, att_all.data(), cols_full, 0, M_MAX_T, yfull_all);
+        float max_split_err = 0.0f;
+        for (size_t i = 0; i < yfull_all.size(); ++i)
+            max_split_err = std::max(max_split_err, std::fabs(tp2m::add_f32(ya_all[i], yb_all[i]) - yfull_all[i]));
+        check(max_split_err < 1e-4f, "3072->1536+1536 Q8_0 column-split sum matches full 3072-col Q8_0 matmul");
+
+        for (int bstart = 0; bstart <= 1; ++bstart) {
+            std::vector<float> m8_fo, m8_o;
+            for (int ntok = M_MAX_T; ntok >= 1; --ntok) {
+                const size_t n = static_cast<size_t>(ntok) * E;
+                const size_t sst = st_need + 16u;
+                std::vector<float> ya_n, yb_n, yfull_n;
+                q8_matvec(w_rank[0], cols_half, half_rb, att_all.data(), cols_full, 0, ntok, ya_n);
+                q8_matvec(w_rank[1], cols_half, half_rb, att_all.data(), cols_full, cols_half, ntok, yb_n);
+                q8_matvec(w_full, cols_full, full_rb, att_all.data(), cols_full, 0, ntok, yfull_n);
+                if (bstart == 0) {
+                    float m_err = 0.0f;
+                    for (size_t i = 0; i < yfull_n.size(); ++i)
+                        m_err = std::max(m_err, std::fabs(tp2m::add_f32(ya_n[i], yb_n[i]) - yfull_n[i]));
+                    check(m_err < 1e-4f && std::memcmp(ya_n.data(), ya_all.data(), n * sizeof(float)) == 0 &&
+                          std::memcmp(yb_n.data(), yb_all.data(), n * sizeof(float)) == 0,
+                          "per-M Q8_0 1536+1536 projection matches M=8 prefix and full 3072-col matmul");
+                }
+
+                // Decode AddConvTail on both ranks (y_a = rank0, y_b = rank1)
+                std::vector<float> dec_fo(n), dec_o(bstart ? 0u : n, 0.0f), dec_so(st_need, 0.0f);
+                std::vector<float> dec_stk(ntok > 1 ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+                tp2m::AddConvTailSpec ats{ya_n.data(), n, yb_n.data(), n, st_in.data(), st_need, dec_so.data(), st_need,
+                                          cw.data(), cw.size(),
+                                          bstart ? nullptr : fi_all.data(), bstart ? 0u : n,
+                                          dec_fo.data(), n,
+                                          bstart ? nullptr : dec_o.data(), bstart ? 0u : n,
+                                          ntok > 1 ? dec_stk.data() : nullptr, dec_stk.size(),
+                                          ntok > 1 ? sst : 0u, off, E, ntok, scale};
+                tp2m::eval_add_conv_tail_host(tp2m::AddConvTailPlan::make(ats));
+
+                // Prefill path on rank 0 (swap_order=false: dst(ya) + peer(yb)) AND rank 1 (swap_order=true: peer(ya) + dst(yb))
+                std::vector<float> pf0_sum(ya_n.begin(), ya_n.end());
+                tp2m::eval_add_inplace_host(tp2m::AddInPlacePlan::make(tp2m::AddInPlaceSpec{pf0_sum.data(), n, yb_n.data(), n, n, false}));
+                std::vector<float> pf1_sum(yb_n.begin(), yb_n.end());
+                tp2m::eval_add_inplace_host(tp2m::AddInPlacePlan::make(tp2m::AddInPlaceSpec{pf1_sum.data(), n, ya_n.data(), n, n, true}));
+                check(std::memcmp(pf0_sum.data(), pf1_sum.data(), n * sizeof(float)) == 0,
+                      "Win #47 Q8_0 column-split prefill rank0 == rank1 0-ULP");
+
+                std::vector<float> pf_fo(n), pf_o(bstart ? 0u : n, 0.0f), pf_so(st_need, 0.0f);
+                std::vector<float> pf_stk(ntok > 1 ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+                tp2m::ConvTailLargeSpec cts{pf1_sum.data(), n, st_in.data(), st_need, pf_so.data(), st_need,
+                                            cw.data(), cw.size(),
+                                            bstart ? nullptr : fi_all.data(), bstart ? 0u : n,
+                                            pf_fo.data(), n,
+                                            bstart ? nullptr : pf_o.data(), bstart ? 0u : n,
+                                            ntok > 1 ? pf_stk.data() : nullptr, pf_stk.size(),
+                                            ntok > 1 ? sst : 0u, off, E, ntok, scale};
+                tp2m::eval_conv_tail_large_host(tp2m::ConvTailLargePlan::make(cts));
+
+                // Also verify ConvTailPlan with nullable fi/out
+                std::vector<float> ct_fo(n), ct_o(bstart ? 0u : n, 0.0f), ct_so(st_need, 0.0f);
+                std::vector<float> ct_stk(ntok > 1 ? static_cast<size_t>(ntok - 1) * sst : 0u, 0.0f);
+                tp2m::ConvTailSpec ct{pf1_sum.data(), n, st_in.data(), st_need, ct_so.data(), st_need,
+                                      cw.data(), cw.size(),
+                                      bstart ? nullptr : fi_all.data(), bstart ? 0u : n,
+                                      ct_fo.data(), n,
+                                      bstart ? nullptr : ct_o.data(), bstart ? 0u : n,
+                                      ntok > 1 ? ct_stk.data() : nullptr, ct_stk.size(),
+                                      ntok > 1 ? sst : 0u, off, E, ntok, scale};
+                tp2m::eval_conv_tail_host(tp2m::ConvTailPlan::make(ct));
+
+                bool ok = (std::memcmp(dec_fo.data(), pf_fo.data(), n * sizeof(float)) == 0) &&
+                          (std::memcmp(dec_so.data(), pf_so.data(), st_need * sizeof(float)) == 0) &&
+                          (std::memcmp(dec_fo.data(), ct_fo.data(), n * sizeof(float)) == 0) &&
+                          (std::memcmp(dec_so.data(), ct_so.data(), st_need * sizeof(float)) == 0) &&
+                          (bstart || (std::memcmp(dec_o.data(), pf_o.data(), n * sizeof(float)) == 0 &&
+                                      std::memcmp(dec_o.data(), ct_o.data(), n * sizeof(float)) == 0)) &&
+                          (ntok == 1 || (std::memcmp(dec_stk.data(), pf_stk.data(), dec_stk.size() * sizeof(float)) == 0 &&
+                                         std::memcmp(dec_stk.data(), ct_stk.data(), dec_stk.size() * sizeof(float)) == 0));
+                if (ntok == M_MAX_T) {
+                    m8_fo = dec_fo;
+                    m8_o = dec_o;
+                } else {
+                    ok = ok && (std::memcmp(dec_fo.data(), m8_fo.data(), n * sizeof(float)) == 0) &&
+                         (bstart || std::memcmp(dec_o.data(), m8_o.data(), n * sizeof(float)) == 0);
+                }
+                check(ok, "Win #47 tail-combiner + bstart=0/1 decode==prefill & M=1..8 prefix 0-ULP");
+            }
+        }
+
+        // Negative checks: mismatched nullable fi/out must throw across all 3 tail plans
+        std::vector<float> buf(4096, 0.0f);
+        {
+            tp2m::AddConvTailSpec bad{buf.data(), 64, buf.data() + 128, 64, buf.data() + 256, 384,
+                                      buf.data() + 768, 384, buf.data() + 1280, 256,
+                                      nullptr, 0, buf.data() + 1600, 64, buf.data() + 1728, 64,
+                                      nullptr, 0, 0, 64, 64, 1, 1.0f};
+            must_throw_msg([&]() { (void)tp2m::AddConvTailPlan::make(bad); }, "both be null",
+                           "AddConvTailPlan rejects null fi with non-null out");
+            bad.out = nullptr; bad.out_cap = 0; bad.fi_cap = 64;
+            must_throw_msg([&]() { (void)tp2m::AddConvTailPlan::make(bad); }, "zero cap",
+                           "AddConvTailPlan rejects null fi with nonzero fi_cap");
+        }
+        {
+            tp2m::ConvTailLargeSpec bad{buf.data(), 64, buf.data() + 256, 384, buf.data() + 768, 384,
+                                        buf.data() + 1280, 256, buf.data() + 1728, 64, buf.data() + 1600, 64,
+                                        nullptr, 0, nullptr, 0, 0, 64, 64, 1, 1.0f};
+            must_throw_msg([&]() { (void)tp2m::ConvTailLargePlan::make(bad); }, "both be null",
+                           "ConvTailLargePlan rejects non-null fi with null out");
+        }
+        {
+            tp2m::ConvTailSpec bad{buf.data(), 64, buf.data() + 256, 384, buf.data() + 768, 384,
+                                   buf.data() + 1280, 256, nullptr, 0, buf.data() + 1600, 64,
+                                   buf.data() + 1728, 64, nullptr, 0, 0, 64, 64, 1, 1.0f};
+            must_throw_msg([&]() { (void)tp2m::ConvTailPlan::make(bad); }, "both be null",
+                           "ConvTailPlan rejects null fi with non-null out");
+        }
+    }
+
+    // 3. sink_stride & r_head_off/r_head_stride disjoint union parity across ntok=1..8 and q0 > 0
+    {
+        const int nh_full = 24, nh_loc = 12, nr = 16;
+        for (int ntok : {1, 4, 8}) {
+            for (int q0 : {0, 3}) {
+                if (q0 >= ntok) continue;
+                std::vector<float> full_sinks((size_t)ntok * nh_full), full_R((size_t)ntok * nh_full * nr);
+                for (size_t i = 0; i < full_sinks.size(); ++i) full_sinks[i] = static_cast<float>(i + 1);
+                for (size_t i = 0; i < full_R.size(); ++i) full_R[i] = static_cast<float>(i + 1000);
+
+                std::vector<float> recon_sinks((size_t)(ntok - q0) * nh_full, -1.0f);
+                std::vector<float> recon_R((size_t)(ntok - q0) * nh_full * nr, -1.0f);
+                for (int rank = 0; rank < 2; ++rank) {
+                    const int sink_off = rank * nh_loc;
+                    const int r_off = rank * nh_loc;
+                    const float *lsk = full_sinks.data() + (size_t)q0 * nh_full + sink_off;
+                    const float *R_q0 = full_R.data() + (size_t)q0 * nh_full * nr;
+                    for (int t = 0; t < ntok - q0; ++t) {
+                        for (int hh = 0; hh < nh_loc; ++hh) {
+                            recon_sinks[(size_t)t * nh_full + (size_t)(rank * nh_loc + hh)] =
+                                lsk[(size_t)t * nh_full + (size_t)hh];
+                            for (int l = 0; l < nr; ++l) {
+                                recon_R[((size_t)t * nh_full + (size_t)(rank * nh_loc + hh)) * nr + l] =
+                                    R_q0[((size_t)t * nh_full + (size_t)(r_off + hh)) * nr + l];
+                            }
+                        }
+                    }
+                }
+                const bool sk_ok = std::memcmp(recon_sinks.data(), full_sinks.data() + (size_t)q0 * nh_full,
+                                               recon_sinks.size() * sizeof(float)) == 0;
+                const bool r_ok = std::memcmp(recon_R.data(), full_R.data() + (size_t)q0 * nh_full * nr,
+                                              recon_R.size() * sizeof(float)) == 0;
+                check(sk_ok && r_ok, "Win #47 sink_stride & r_head_off/stride exact disjoint union parity");
+            }
+        }
+    }
+}
+
 int main() {
     test_conv_tail_exactness();
     test_tp2_moe_and_batch_invariance();
@@ -1186,6 +1543,7 @@ int main() {
     test_prefill_pipeline_and_decode_parity();
     test_slice_tensor_bounds();
     test_win46_negative_plans_and_prefill_bridge();
+    test_win47_full_attn_and_bstart();
 #ifdef INK_NO_FMA
     const char *mode = "INK_NO_FMA";
 #else

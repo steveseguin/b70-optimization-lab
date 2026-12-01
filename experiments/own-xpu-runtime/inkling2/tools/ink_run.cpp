@@ -458,7 +458,7 @@ int main(int argc, char **argv) {
                                   "INK_SHARD_SPLIT", "INK_SHARD_END"})
                 if (std::getenv(k) != nullptr)
                     throw std::runtime_error(std::string("INK_TP2: incompatible with ") + k);
-            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC", "INK_XMX", "INK_XMX_Q", "INK_ROUTE_SG"})
+            for (const char *fk : {"INK_FLASH", "INK_FLASH_DEC", "INK_XMX", "INK_XMX_Q", "INK_XMX_DENSE", "INK_XMX_Q6", "INK_VT", "INK_ROUTE_SG"})
                 if (const char *v = std::getenv(fk); v && std::strcmp(v, "1") != 0)
                     throw std::runtime_error(std::string("INK_TP2: incompatible with ") + fk + "!=1");
             if (const char *v = std::getenv("INK_SPLIT"); v && v[0] != '\0' && std::strcmp(v, "0") != 0)
@@ -658,8 +658,10 @@ int main(int argc, char **argv) {
             if (f0 < req0_b || f1 < req1_b)
                 throw std::runtime_error("INK_TP2: insufficient live free VRAM on card " +
                                          std::to_string((f0 < req0_b) ? d.index : d_tp2->index));
-            tp2_slice0 = tp2m::make_tp2_slice_fn(0, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded);
-            tp2_slice1 = tp2m::make_tp2_slice_fn(1, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded);
+            const tp2m::FullAttnSliceCfg tp2_attn_cfg = Engine::tp2_full_attn_cfg(tp2_hp);
+            Engine::tp2_validate_gguf_full_attn(g, tp2_hp, tp2_attn_cfg);
+            tp2_slice0 = tp2m::make_tp2_slice_fn(0, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded, tp2_attn_cfg);
+            tp2_slice1 = tp2m::make_tp2_slice_fn(1, tp2m::CUT_DEFAULT, tp2_hp.vocab_padded, tp2_attn_cfg);
         }
 #endif
         const auto host_t = [embd_host](const Tensor &t) { return embd_host && t.name == "token_embd.weight"; };
@@ -2061,7 +2063,7 @@ int main(int argc, char **argv) {
                 return true;
             };
             // Win #44: calibrated DFlash2 adaptive speculation defaults (measured Win #41 step costs, empirical 4,904-guess
-            // QK keep table, qmin=2048 matching DFlash2's 2048-token SWA ring, kvx=4e-4). INK_SPEC_DF2_CAL=0 reverts to Win #41.
+            // QK keep table, qmin=2048 matching DFlash2's 2048-token SWA ring, kvx=3.85e-6). INK_SPEC_DF2_CAL=0 reverts to Win #41.
             const bool is_df2 = dr && dr->is_dflash2();
             const bool df2_cal = is_df2 && (parse_strict_int(std::getenv("INK_SPEC_DF2_CAL"), 0, 1, 1) != 0);
             KeepTable base_qk = dr ? dr->default_keep(is_df2 && !df2_cal) : Drafter::QK;
@@ -2095,8 +2097,9 @@ int main(int argc, char **argv) {
                 }
             }
             parse_csv_doubles(std::getenv("INK_SPEC_COST"), cost0, 1, 8, 0.0, std::numeric_limits<double>::max(), true);
+            // Win #47 fix: kvx=3.85e-6 (Win #44's 4.0e-4 added +24 ms/guess at 60K, shutting off DFlash2 at >=10K ctx).
             const double kv1 = parse_strict_double(std::getenv("INK_SPEC_KV"), 0.0, 1e3, 6.2e-5),
-                         kvx = parse_strict_double(std::getenv("INK_SPEC_KVX"), 0.0, 1e3, df2_cal ? 4.0e-4 : 3.85e-6);
+                         kvx = parse_strict_double(std::getenv("INK_SPEC_KVX"), 0.0, 1e3, 3.85e-6);
             long kchose[8] = {};
             // INK_SPEC_LOOKUP (default 1 with the drafter): also guess by prompt lookup (the tokens after the most recent
             // earlier occurrence of the last 4, 3 or 2 tokens) and check whichever of the drafter's guesses, lookup's,

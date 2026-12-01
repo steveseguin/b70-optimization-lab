@@ -331,9 +331,14 @@ struct Device {
 
 #ifndef INK_WIDE_MULTI
 struct TensorSlice {
-    uint64_t byte_off = 0; // byte offset within tensor's file payload
-    uint64_t byte_len = 0; // byte length to read (> 0 when sliced)
-    Tensor desc{};         // sliced descriptor (desc.bytes == byte_len)
+    uint64_t byte_off = 0;      // byte offset within tensor's file payload (contiguous mode)
+    uint64_t byte_len = 0;      // byte length to read (> 0 when sliced; == desc.bytes)
+    bool strided = false;       // true for 2D column-sliced tensors (e.g. Q8_0 attn_output.weight)
+    uint64_t nrows = 0;         // row count when strided
+    uint64_t src_row_bytes = 0; // source file bytes per row when strided
+    uint64_t col_byte_off = 0;  // per-row byte offset when strided
+    uint64_t dst_row_bytes = 0; // per-row byte length to copy when strided
+    Tensor desc{};              // sliced descriptor (desc.bytes == byte_len)
 };
 using SliceFn = std::function<bool(const Tensor &, TensorSlice &)>;
 #endif
@@ -354,6 +359,14 @@ struct Weights {
         uint64_t bytes = 0;
         uint8_t *dst = nullptr;
     };
+    struct StridedCopyItem {
+        uint64_t file_off = 0;
+        uint64_t nrows = 0;
+        uint64_t src_row_bytes = 0;
+        uint64_t col_byte_off = 0;
+        uint64_t dst_row_bytes = 0;
+        uint8_t *dst = nullptr;
+    };
 #endif
     size_t bytes = 0;
     double seconds = 0;
@@ -368,7 +381,13 @@ struct Weights {
         double t0 = now_s();
         // place tensors into arenas in file order
 #ifndef INK_WIDE_MULTI
-        struct Slot { const Tensor *t; uint64_t byte_off, byte_len; size_t arena, off; };
+        struct Slot {
+            const Tensor *t;
+            uint64_t byte_off, byte_len;
+            bool strided;
+            uint64_t nrows, src_row_bytes, col_byte_off, dst_row_bytes;
+            size_t arena, off;
+        };
 #else
         struct Slot { const Tensor *t; size_t arena, off; };
 #endif
@@ -379,14 +398,35 @@ struct Weights {
             if (skip && skip(t)) { ++nskip; skipped += t.bytes; continue; }
 #ifndef INK_WIDE_MULTI
             uint64_t boff = 0, blen = t.bytes;
+            bool strided = false;
+            uint64_t nrows = 0, src_rb = 0, col_off = 0, dst_rb = 0;
             if (slice_fn) {
                 TensorSlice sl{};
                 if (slice_fn(t, sl)) {
-                    if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
-                        sl.desc.bytes != sl.byte_len)
-                        throw std::runtime_error("weights: invalid TensorSlice for " + t.name);
-                    boff = sl.byte_off;
-                    blen = sl.byte_len;
+                    auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
+                        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+                        r = a * b;
+                        return true;
+                    };
+                    if (sl.strided) {
+                        uint64_t src_tot = 0, dst_tot = 0;
+                        if (sl.nrows == 0 || sl.src_row_bytes == 0 || sl.dst_row_bytes == 0 ||
+                            sl.col_byte_off > sl.src_row_bytes || sl.dst_row_bytes > sl.src_row_bytes - sl.col_byte_off ||
+                            !mul64(sl.nrows, sl.src_row_bytes, src_tot) || src_tot != t.bytes ||
+                            !mul64(sl.nrows, sl.dst_row_bytes, dst_tot) || dst_tot != sl.byte_len ||
+                            sl.desc.bytes != sl.byte_len)
+                            throw std::runtime_error("weights: invalid strided TensorSlice for " + t.name);
+                        strided = true;
+                        nrows = sl.nrows; src_rb = sl.src_row_bytes;
+                        col_off = sl.col_byte_off; dst_rb = sl.dst_row_bytes;
+                        boff = 0; blen = sl.byte_len;
+                    } else {
+                        if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
+                            sl.desc.bytes != sl.byte_len)
+                            throw std::runtime_error("weights: invalid TensorSlice for " + t.name);
+                        boff = sl.byte_off;
+                        blen = sl.byte_len;
+                    }
                     sliced_desc[t.name] = sl.desc;
                 }
             }
@@ -395,7 +435,7 @@ struct Weights {
             size_t padded = ((size_t)blen + 255) & ~(size_t)255;
             if (padded > ARENA) throw std::runtime_error("weights: tensor larger than an arena: " + t.name);
             if (arena_sz.empty() || arena_sz.back() + padded > ARENA) arena_sz.push_back(0);
-            slots.push_back({&t, boff, blen, arena_sz.size() - 1, arena_sz.back()});
+            slots.push_back({&t, boff, blen, strided, nrows, src_rb, col_off, dst_rb, arena_sz.size() - 1, arena_sz.back()});
 #else
             size_t padded = (t.bytes + 255) & ~(size_t)255;
             if (padded > ARENA) throw std::runtime_error("weights: tensor larger than an arena: " + t.name);
@@ -409,14 +449,21 @@ struct Weights {
 #ifndef INK_WIDE_MULTI
         if (slice_fn) {
             std::vector<CopyItem> list;
+            std::vector<StridedCopyItem> slist;
             list.reserve(slots.size());
             for (auto &s : slots) {
                 if (g.data_off > std::numeric_limits<uint64_t>::max() - s.t->off ||
                     g.data_off + s.t->off > std::numeric_limits<uint64_t>::max() - s.byte_off)
                     throw std::runtime_error("weights: file offset overflow: " + s.t->name);
-                list.push_back({g.data_off + s.t->off + s.byte_off, s.byte_len, arenas[s.arena] + s.off});
+                if (s.strided) {
+                    slist.push_back({g.data_off + s.t->off, s.nrows, s.src_row_bytes, s.col_byte_off, s.dst_row_bytes,
+                                     arenas[s.arena] + s.off});
+                } else {
+                    list.push_back({g.data_off + s.t->off + s.byte_off, s.byte_len, arenas[s.arena] + s.off});
+                }
             }
-            copy_items(d, g, list);
+            if (!list.empty()) copy_items(d, g, list);
+            if (!slist.empty()) copy_strided_items(d, g, slist);
         } else {
             std::vector<std::pair<const Tensor *, uint8_t *>> list;
             for (auto &s : slots) list.push_back({s.t, arenas[s.arena] + s.off});
@@ -486,6 +533,29 @@ struct Weights {
         }
         if (dfd >= 0) ::close(dfd);
         free(stage[0]); free(stage[1]);
+    }
+    void copy_strided_items(Device &d, const GGUF &g, const std::vector<StridedCopyItem> &list) {
+        std::vector<uint8_t> raw, packed;
+        for (const auto &it : list) {
+            if (it.nrows == 0 || it.src_row_bytes == 0 || it.dst_row_bytes == 0 ||
+                it.col_byte_off > it.src_row_bytes || it.dst_row_bytes > it.src_row_bytes - it.col_byte_off ||
+                it.nrows > std::numeric_limits<size_t>::max() / it.src_row_bytes ||
+                it.nrows > std::numeric_limits<size_t>::max() / it.dst_row_bytes)
+                throw std::runtime_error("weights: invalid strided copy geometry");
+            const size_t src_tot = (size_t)it.nrows * (size_t)it.src_row_bytes;
+            const size_t dst_tot = (size_t)it.nrows * (size_t)it.dst_row_bytes;
+            raw.resize(src_tot);
+            packed.resize(dst_tot);
+            g.read_at(raw.data(), src_tot, it.file_off);
+            for (size_t r = 0; r < (size_t)it.nrows; ++r) {
+                std::memcpy(packed.data() + r * (size_t)it.dst_row_bytes,
+                            raw.data() + r * (size_t)it.src_row_bytes + (size_t)it.col_byte_off,
+                            (size_t)it.dst_row_bytes);
+            }
+            d.q.memcpy(it.dst, packed.data(), dst_tot).wait_and_throw();
+            d.check_async();
+            bytes += dst_tot;
+        }
     }
 #endif
     // file bytes of each tensor to its card address: two staging buffers so a read overlaps the previous copy

@@ -197,6 +197,7 @@ inline void need_geo(const PrepArgs &a, const char *who) {
     if (const char *e = geo_err(geo_of(a))) throw std::runtime_error(std::string(who) + ": " + e);
     // fz::attn_prep's host pre-offset for a Q / R suffix has no counterpart here: every Q / R row from 0 (fail closed)
     if (a.q0 != 0) throw std::runtime_error(std::string(who) + ": q0 != 0 (app 47 Q / R suffix) unsupported");
+    (void)fz::prep_r_head_stride(a, who);
 }
 // lane 0's butterfly sum for every lane (what wg_sum stores and every thread then reads)
 inline float sg_sum0(sycl::sub_group sg, float v) { return sycl::group_broadcast(sg, sg_sum(sg, v), 0); }
@@ -330,7 +331,8 @@ inline void bias_tile(const PrepArgs &a, const Tile w, sycl::sub_group sg, int s
         const int g = w.g0 + r;
         if (g >= w.g1 || !rc_clips(tab, r, s)) continue; // (the same for the whole sub-group)
         const int t = g / a.nh, hh = g % a.nh;
-        const float v = a.R[(size_t)g * LN + ln] * a.rel_clip[(size_t)hh * LN + ln];
+        const int r_stride = a.r_head_stride > 0 ? a.r_head_stride : a.nh;
+        const float v = a.R[((size_t)t * (size_t)r_stride + (size_t)(a.r_head_off + hh)) * LN + ln] * a.rel_clip[(size_t)hh * LN + ln];
         float tot = 0.0f;
         tot += sg_sum0(sg, v * v);
 #pragma unroll
@@ -405,6 +407,7 @@ inline sycl::event attn_prep_part(sycl::queue &q, const PrepArgs a, int g0, int 
 // ---- arm A (production: INK_PREP_DC, D = 8) ----
 inline sycl::event attn_prep_dc(sycl::queue &q, const PrepArgs a, int D) {
     need_geo(a, "attn_prep_dc");
+    const int r_stride = fz::prep_r_head_stride(a, "attn_prep_dc");
     const DcPlan p = dc_plan(geo_of(a), D);
     return q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> slm(NSGW, h), rs(LN, h);
@@ -414,7 +417,7 @@ inline sycl::event attn_prep_dc(sycl::queue &q, const PrepArgs a, int D) {
             if (g < p.nq + 2 * p.nk) { qkv_wg(a, it, g, l, &slm[0]); return; }
             const DcWork w = dc_work(p, g - p.nq - 2 * p.nk);
             const int t = w.row / a.nh, hh = w.row % a.nh;
-            const float *row = a.R + (size_t)w.row * LN;
+            const float *row = a.R + ((size_t)t * (size_t)r_stride + (size_t)(a.r_head_off + hh)) * LN;
             float v = l < LN ? row[l] * a.rel_clip[(size_t)hh * LN + l] : 0.0f;
             float norm = sycl::sqrt(wg_sum<WG>(it, v * v, &slm[0])) * 1.0f + 1e-6f;
             float f = sycl::clamp(a.rel_clip_thr / norm, 0.0f, 1.0f);

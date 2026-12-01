@@ -43,12 +43,16 @@ template <class F, bool BIG> struct FlashK {
 template <int MT, int G, int CPL, int VAR = 0>
 inline sycl::event attn_flash_tile(sycl::queue &q, const float *Q, const sycl::half *K, const float *Rc, const float *rel_bias,
                                    int nr, const float *sink, const sycl::half *Vt, int vld, int pos0, int ntok, int nh, int nkvh,
-                                   int hd, int ext, float scale, const float *gate, float *out, int km = 0x7fffffff) {
+                                   int hd, int ext, float scale, const float *gate, float *out, int km = 0x7fffffff,
+                                   int sink_stride = 0) {
     constexpr int PW = 16, NR = MT * G, HD = 128, NL = HD / CPL, NSG = NL / PW, RS = NR / NSG, NRL = 16, KG = PVB / PW;
     static_assert(HD % (PW * CPL) == 0 && NR % NSG == 0 && KG % NSG == 0, "attn_flash_tile: shape");
     constexpr int GPS = KG / NSG;
     using HV = sycl::vec<sycl::half, 8>;
     if (hd != HD || nh != nkvh * G || nr != NRL || vld % 16) throw std::runtime_error("attn_flash_tile: unsupported shape");
+    if (sink_stride < 0 || (sink_stride > 0 && sink_stride < nh))
+        throw std::runtime_error("attn_flash_tile: invalid sink_stride");
+    const int sld = sink_stride > 0 ? sink_stride : nh;
     const int nqb = (ntok + MT - 1) / MT;
     return q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> sx(NR * PVB, h), smx(NR * NSG, h), sab(3 * NR, h), sq((VAR & 2048) ? NR * HD : 1, h);
@@ -70,7 +74,7 @@ inline sycl::event attn_flash_tile(sycl::queue &q, const float *Q, const sycl::h
 #pragma unroll
             for (int r = 0; r < RS; ++r) {
                 const int a = sgi * RS + r;
-                M[r] = sink[(size_t)(t0 + sycl::min(a / G, tn - 1)) * nh + kvh * G + a % G];
+                M[r] = sink[(size_t)(t0 + sycl::min(a / G, tn - 1)) * sld + kvh * G + a % G];
                 L[r] = 1.0f;
             }
             const int nb = pl / PVB + 1;
@@ -638,19 +642,22 @@ inline sycl::event attn_flash_dec(sycl::queue &q, const float *Q, const sycl::ha
 template <int U, bool SGS>
 inline sycl::event attn_flash_sum_u(sycl::queue &q, const float *part, const float *pml, int nblk, int pos0, int ntok, int nh, int hd,
                                     const float *sink, const float *gate, float *out, int b0 = 0, float *st = nullptr, int from = 0,
-                                    int to = 0, const SeqRow *mr = nullptr, PeOut pe = {}) { // mr: row t at mr[t].pos (pos0 unused)
+                                    int to = 0, const SeqRow *mr = nullptr, PeOut pe = {}, int sink_stride = 0) { // mr: row t at mr[t].pos (pos0 unused)
     constexpr int NB = 128;
     if (hd != NB) throw std::runtime_error("attn_flash_sum: head_dim 128 only");
     if (b0 % NB) throw std::runtime_error("attn_flash_sum: chunks start at a multiple of 128 blocks");
     if (pe.pe && (mr || to || !pe_shape_ok(pe, ntok, nh * NB))) throw std::runtime_error("attn_flash_sum: PE parts shape");
+    if (sink_stride < 0 || (sink_stride > 0 && sink_stride < nh))
+        throw std::runtime_error("attn_flash_sum: invalid sink_stride");
+    const int sld = sink_stride > 0 ? sink_stride : nh;
     return q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> sl(NB, h), sal(NB, h), sbe(NB, h), sgm(NB / 16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)ntok * nh * NB), sycl::range<1>((size_t)NB)),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int row = (int)it.get_group(0), c = (int)it.get_local_id(0), t = row / nh, p = mr ? mr[t].pos : pos0 + t;
+            const int row = (int)it.get_group(0), c = (int)it.get_local_id(0), t = row / nh, hh = row - t * nh, p = mr ? mr[t].pos : pos0 + t;
             const int nb = sycl::min(p / PVB + 1 - b0, nblk); // this row's blocks in the chunk (b0 relative)
             const float *pr = part + (size_t)row * nblk * NB + c, *pm = pml + (size_t)row * nblk * 2;
-            float M = sink[row], L = 1.0f, A = 0.0f;
+            float M = sink[(size_t)t * sld + hh], L = 1.0f, A = 0.0f;
             if (from) {
                 const float *sr = st + (size_t)row * (NB + 2);
                 A = sr[c]; M = sr[NB]; L = sr[NB + 1];
@@ -731,14 +738,14 @@ inline int flash_sum_u() {
 }
 inline sycl::event attn_flash_sum(sycl::queue &q, const float *part, const float *pml, int nblk, int pos0, int ntok, int nh, int hd,
                                   const float *sink, const float *gate, float *out, int b0 = 0, float *st = nullptr, int from = 0,
-                                  int to = 0, const SeqRow *mr = nullptr, PeOut pe = {}) {
+                                  int to = 0, const SeqRow *mr = nullptr, PeOut pe = {}, int sink_stride = 0) {
     switch (flash_sum_u()) {
-    case 8: return attn_flash_sum_u<8, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
-    case 16: return attn_flash_sum_u<16, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
-    case 32: return attn_flash_sum_u<32, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
-    case 108: return attn_flash_sum_u<8, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
-    case 116: return attn_flash_sum_u<16, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
-    default: return attn_flash_sum_u<32, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe);
+    case 8: return attn_flash_sum_u<8, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
+    case 16: return attn_flash_sum_u<16, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
+    case 32: return attn_flash_sum_u<32, false>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
+    case 108: return attn_flash_sum_u<8, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
+    case 116: return attn_flash_sum_u<16, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
+    default: return attn_flash_sum_u<32, true>(q, part, pml, nblk, pos0, ntok, nh, hd, sink, gate, out, b0, st, from, to, mr, pe, sink_stride);
     }
 }
 

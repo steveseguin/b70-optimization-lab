@@ -72,17 +72,29 @@ struct PrepArgs {
     // segments holding them are written, each entry as before; later entries keep what the buffer held (0: all ext)
     int tab_live = 0;
     const SeqRow *mr = nullptr; // rows of different sequences (ntok rows): states, caches and positions per row
+    int r_head_off = 0;         // optional R input head offset (0: contiguous [ntok, nh, nr])
+    int r_head_stride = 0;      // optional R input head stride per token (0: nh)
 };
+
+inline int prep_r_head_stride(const PrepArgs &a, const char *who) {
+    if (a.nh <= 0 || a.r_head_off < 0 || a.r_head_stride < 0 || (a.r_head_off > 0 && a.r_head_stride == 0))
+        throw std::runtime_error(std::string(who) + ": invalid r_head_off/stride");
+    const int r_stride = a.r_head_stride > 0 ? a.r_head_stride : a.nh;
+    if (a.r_head_off > r_stride || a.nh > r_stride - a.r_head_off)
+        throw std::runtime_error(std::string(who) + ": invalid r_head_off/stride");
+    return r_stride;
+}
 
 inline sycl::event attn_prep(sycl::queue &q, PrepArgs a) {
     if (a.hd != PREP_WG || a.nr > SG || a.ext % PREP_WG || a.q0 < 0 || a.q0 > a.ntok || (a.q0 && a.mr))
         throw std::runtime_error("attn_prep: unsupported shape");
+    const int r_stride = prep_r_head_stride(a, "attn_prep");
     // Host pre-offset for live Q/R suffix [q0, ntok): kernel body stays identical to unpruned HEAD!
     // K/V branches never read Q, R, Rc, tab, or tau.
     if (a.q0 > 0) {
         const size_t qrows = (size_t)a.q0 * a.nh;
         a.Q += qrows * a.hd;
-        a.R += qrows * a.nr;
+        a.R += (size_t)a.q0 * (size_t)r_stride * a.nr;
         a.Rc += qrows * a.nr;
         if (a.tab) a.tab += qrows * a.ext;
         if (a.tau) a.tau += a.q0;
@@ -147,7 +159,7 @@ inline sycl::event attn_prep(sycl::queue &q, PrepArgs a) {
                 const int ch = g % nch;
                 g /= nch;
                 int t = g / a.nh, hh = g % a.nh;
-                const float *row = a.R + (size_t)g * a.nr;
+                const float *row = a.R + ((size_t)t * (size_t)r_stride + (size_t)(a.r_head_off + hh)) * a.nr;
                 float v = l < a.nr ? row[l] * a.rel_clip[(size_t)hh * a.nr + l] : 0.0f;
                 float norm = sycl::sqrt(wg_sum<PREP_WG>(it, v * v, &slm[0])) * 1.0f + 1e-6f;
                 float f = sycl::clamp(a.rel_clip_thr / norm, 0.0f, 1.0f);
@@ -176,10 +188,11 @@ inline sycl::event attn_prep(sycl::queue &q, PrepArgs a) {
 inline sycl::event attn_prep_sg(sycl::queue &q, PrepArgs a, int sgw) {
     if (a.hd != PREP_WG || a.nr != SG || a.tab || a.mr || a.q0 < 0 || a.q0 > a.ntok)
         throw std::runtime_error("attn_prep_sg: unsupported shape");
+    const int r_stride = prep_r_head_stride(a, "attn_prep_sg");
     if (a.q0 > 0) {
         const size_t qrows = (size_t)a.q0 * a.nh;
         a.Q += qrows * a.hd;
-        a.R += qrows * a.nr;
+        a.R += (size_t)a.q0 * (size_t)r_stride * a.nr;
         a.Rc += qrows * a.nr;
         if (a.tau) a.tau += a.q0;
     }
@@ -248,7 +261,7 @@ inline sycl::event attn_prep_sg(sycl::queue &q, PrepArgs a, int sgw) {
         g -= 2 * nk;
         { // R (16 values = one per lane): wg_sum's total is sub-group 0's sum plus 7 zeros
             int t = g / a.nh, hh = g % a.nh;
-            const float *row = a.R + (size_t)g * a.nr;
+            const float *row = a.R + ((size_t)t * (size_t)r_stride + (size_t)(a.r_head_off + hh)) * a.nr;
             float v = row[l] * a.rel_clip[(size_t)hh * a.nr + l];
             float tot = 0.0f;
             tot += sg_sum(sg, v * v);

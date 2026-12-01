@@ -43,6 +43,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -78,7 +79,10 @@ inline constexpr int NSEG_MAX = 16;
 inline constexpr int CONV_W = 4;
 inline constexpr int CONV_ST = 3;
 inline constexpr int WG_COMBINE = 128;
-inline constexpr int PF_CHUNK = 512;           // tokens per prefill host-staging chunk (4.72 MB/buf, 18.9 MB total)
+inline constexpr int WG_ADD_CONV = 32;         // 2D TP2AddConvTailK WG=(1,32): 72 WGs @ M=1, 576 WGs @ M=8 (full B70 occupancy)
+inline constexpr int WG_COMB_1 = 32;           // TP2LocalCombine at M=1: 72 WGs across 32 Xe2-cores
+inline constexpr int WG_COMB_M = 64;           // TP2LocalCombine at M=2..8: 72..288 WGs
+inline constexpr int PF_CHUNK = 2048;          // tokens per prefill host-staging chunk (18.9 MB/buf, 75.5 MB total, 4x fewer syncs)
 inline constexpr int PF_TT = 64;               // token stripe size for TP2ConvTailLargeK
 inline constexpr int PF_MAX_TOK = 65536;       // upper bound on prefill tokens per step
 inline constexpr int PF_MOE_TS = 16;           // slots per tile in prefill (matches MOE_TS)
@@ -340,6 +344,112 @@ inline bool slice_tensor_bounds(const std::string &name, int n_dims, int64_t ne0
         return true;
     }
     return false;
+}
+
+// Win #47 Part B: 8-Full-App-Only Head-Parallel Attention TP=2 slicer config (derived dynamically from !h.swa[il]).
+struct FullAttnSliceCfg {
+    bool enabled = false;
+    uint64_t full_phys_mask = 0; // bitmask of physical layers ip in [0, 63] that are exclusively full-context (!swa)
+    int n_embd = 0;
+    int n_head = 0;
+    int n_head_kv = 0;
+    int head_dim = 0;
+    int n_conv = 0;
+};
+
+enum class AttnSliceKind : int { NONE = 0, ROW_HALF = 1, COL_Q8_HALF = 2 };
+
+inline bool parse_blk_layer(const std::string &name, int &out_ip, std::string_view &out_suf) noexcept {
+    if (name.size() < 6 || name.compare(0, 4, "blk.") != 0) return false;
+    size_t pos = 4;
+    int ip = 0;
+    bool any = false;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        any = true;
+        ip = ip * 10 + (name[pos] - '0');
+        if (ip >= 64) return false;
+        ++pos;
+    }
+    if (!any || pos >= name.size() || name[pos] != '.' || pos + 1 >= name.size()) return false;
+    out_ip = ip;
+    out_suf = std::string_view(name).substr(pos + 1);
+    return true;
+}
+
+// Pure 64-bit overflow-checked slicer for exclusive full-context physical layers under Win #47:
+//   - Row-sliced (ROW_HALF): attn_q, attn_gate, attn_k, attn_v, attn_k_conv_proj, attn_v_conv_proj (half rows per rank).
+//   - Column-sliced (COL_Q8_HALF): Q8_0 attn_output.weight (half columns per rank, ne[0] % 512 == 0).
+//   - Kept unsliced (NONE): attn_sink_proj (12%8!=0), attn_rel (192%128!=0), F32 clips/convs/norms/rel_bias.
+inline AttnSliceKind slice_full_attn_bounds(const std::string &name, bool is_q8_0, int n_dims,
+                                            int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                                            uint64_t row_bytes, uint64_t total_bytes, int rank,
+                                            const FullAttnSliceCfg &cfg,
+                                            uint64_t &out_off, uint64_t &out_len,
+                                            int64_t &out_ne0, int64_t &out_ne1,
+                                            uint64_t &out_src_rb, uint64_t &out_col_off, uint64_t &out_dst_rb) {
+    out_off = 0; out_len = total_bytes; out_ne0 = ne0; out_ne1 = ne1;
+    out_src_rb = row_bytes; out_col_off = 0; out_dst_rb = row_bytes;
+    if (!cfg.enabled) return AttnSliceKind::NONE;
+    if (rank != 0 && rank != 1) throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid rank");
+    int ip = -1;
+    std::string_view suf;
+    if (!parse_blk_layer(name, ip, suf)) return AttnSliceKind::NONE;
+    if ((cfg.full_phys_mask & (uint64_t{1} << ip)) == 0ull) return AttnSliceKind::NONE;
+
+    auto mul64 = [](uint64_t a, uint64_t b, uint64_t &r) noexcept -> bool {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        r = a * b;
+        return true;
+    };
+    if (cfg.n_embd <= 0 || cfg.n_head <= 0 || (cfg.n_head % 2) != 0 ||
+        cfg.n_head_kv <= 0 || (cfg.n_head_kv % 2) != 0 || cfg.head_dim <= 0 || cfg.n_conv <= 0)
+        throw std::invalid_argument("tp2m::slice_full_attn_bounds: invalid FullAttnSliceCfg");
+
+    int64_t exp_rows = 0;
+    if (suf == "attn_q.weight" || suf == "attn_gate.weight") {
+        exp_rows = static_cast<int64_t>(cfg.n_head) * static_cast<int64_t>(cfg.head_dim);
+    } else if (suf == "attn_k.weight" || suf == "attn_v.weight") {
+        exp_rows = static_cast<int64_t>(cfg.n_head_kv) * static_cast<int64_t>(cfg.head_dim);
+    } else if (suf == "attn_k_conv_proj.weight" || suf == "attn_v_conv_proj.weight") {
+        exp_rows = static_cast<int64_t>(cfg.n_head_kv) * static_cast<int64_t>(cfg.n_conv);
+    }
+    if (exp_rows > 0) {
+        if (n_dims != 2 || ne0 != cfg.n_embd || ne1 != exp_rows || (exp_rows % 2) != 0 ||
+            ne2 != 1 || ne3 != 1 || row_bytes == 0)
+            throw std::invalid_argument("tp2m::slice_full_attn_bounds: unexpected row-slice shape for " + name);
+        const uint64_t half_r = static_cast<uint64_t>(exp_rows / 2);
+        uint64_t half_b = 0, full_b = 0;
+        if (!mul64(half_r, row_bytes, half_b) || !mul64(static_cast<uint64_t>(exp_rows), row_bytes, full_b) ||
+            full_b != total_bytes || half_b == 0)
+            throw std::invalid_argument("tp2m::slice_full_attn_bounds: row-slice byte mismatch/overflow for " + name);
+        out_off = (rank == 0) ? 0u : half_b;
+        out_len = half_b;
+        out_ne1 = static_cast<int64_t>(half_r);
+        return AttnSliceKind::ROW_HALF;
+    }
+
+    if (suf == "attn_output.weight") {
+        const int64_t exp_cols = static_cast<int64_t>(cfg.n_head) * static_cast<int64_t>(cfg.head_dim);
+        if (!is_q8_0 || n_dims != 2 || ne0 != exp_cols || ne1 != cfg.n_embd || ne2 != 1 || ne3 != 1 ||
+            (exp_cols % 512) != 0)
+            throw std::invalid_argument("tp2m::slice_full_attn_bounds: unexpected Q8_0 attn_output shape for " + name);
+        const uint64_t exp_rb = static_cast<uint64_t>(exp_cols / 32) * 34u;
+        uint64_t full_b = 0, dst_b = 0;
+        if (row_bytes != exp_rb || (row_bytes % 2u) != 0u ||
+            !mul64(static_cast<uint64_t>(ne1), row_bytes, full_b) || full_b != total_bytes)
+            throw std::invalid_argument("tp2m::slice_full_attn_bounds: attn_output byte mismatch/overflow for " + name);
+        const uint64_t half_rb = row_bytes / 2u;
+        if (!mul64(static_cast<uint64_t>(ne1), half_rb, dst_b) || dst_b == 0)
+            throw std::invalid_argument("tp2m::slice_full_attn_bounds: attn_output dst overflow for " + name);
+        out_ne0 = exp_cols / 2;
+        out_ne1 = ne1;
+        out_src_rb = row_bytes;
+        out_dst_rb = half_rb;
+        out_col_off = (rank == 0) ? 0u : half_rb;
+        out_len = dst_b;
+        return AttnSliceKind::COL_Q8_HALF;
+    }
+    return AttnSliceKind::NONE;
 }
 
 // Shared ordinary-pageable-host staging bridge owned by the driver (declared AFTER both Engines so ~Bridge joins
@@ -667,9 +777,14 @@ public:
         check_f32(s.st_in, s.st_in_cap, st_need, b_si, "null/misaligned st_in");
         check_f32(s.st_out, s.st_out_cap, st_need, b_so, "null/misaligned st_out");
         check_f32(s.cw, s.cw_cap, cw_need, b_cw, "null/misaligned cw");
-        check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
         check_f32(s.ffn_out, s.ffn_out_cap, act_need, b_fo, "null/misaligned ffn_out");
-        check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        require((s.fi == nullptr) == (s.out == nullptr), "ConvTail fi and out must both be null (bstart) or both non-null");
+        if (s.fi != nullptr) {
+            check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
+            check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        } else {
+            require(s.fi_cap == 0 && s.out_cap == 0, "ConvTail null fi/out must have zero cap");
+        }
 
         if (s.st_tok != nullptr) {
             size_t stk_need = 0;
@@ -869,9 +984,14 @@ public:
         check_f32(s.st_in, s.st_in_cap, st_need, b_si, "null/misaligned st_in");
         check_f32(s.st_out, s.st_out_cap, st_need, b_so, "null/misaligned st_out");
         check_f32(s.cw, s.cw_cap, cw_need, b_cw, "null/misaligned cw");
-        check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
         check_f32(s.ffn_out, s.ffn_out_cap, act_need, b_fo, "null/misaligned ffn_out");
-        check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        require((s.fi == nullptr) == (s.out == nullptr), "AddConvTail fi and out must both be null (bstart) or both non-null");
+        if (s.fi != nullptr) {
+            check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
+            check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        } else {
+            require(s.fi_cap == 0 && s.out_cap == 0, "AddConvTail null fi/out must have zero cap");
+        }
 
         if (s.st_tok != nullptr) {
             size_t stk_need = 0;
@@ -1134,9 +1254,14 @@ public:
         check_f32(s.st_in, s.st_in_cap, st_need, b_si, "null/misaligned st_in");
         check_f32(s.st_out, s.st_out_cap, st_need, b_so, "null/misaligned st_out");
         check_f32(s.cw, s.cw_cap, cw_need, b_cw, "null/misaligned cw");
-        check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
         check_f32(s.ffn_out, s.ffn_out_cap, act_need, b_fo, "null/misaligned ffn_out");
-        check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        require((s.fi == nullptr) == (s.out == nullptr), "ConvTailLarge fi and out must both be null (bstart) or both non-null");
+        if (s.fi != nullptr) {
+            check_f32(s.fi, s.fi_cap, act_need, b_fi, "null/misaligned fi");
+            check_f32(s.out, s.out_cap, act_need, b_o, "null/misaligned out");
+        } else {
+            require(s.fi_cap == 0 && s.out_cap == 0, "ConvTailLarge null fi/out must have zero cap");
+        }
 
         if (s.st_tok != nullptr) {
             size_t stk_need = 0;
@@ -1289,7 +1414,7 @@ inline void eval_conv_tail_host(const ConvTailPlan &p) {
             const float o = mul_f32(add_f32(win[3], acc), s.scale);
             const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(s.E) + static_cast<size_t>(c);
             s.ffn_out[idx] = o;
-            s.out[idx] = add_f32(s.fi[idx], o);
+            if (s.fi) s.out[idx] = add_f32(s.fi[idx], o);
             const size_t st_base = (static_cast<size_t>(s.off) + static_cast<size_t>(c)) * 3u;
             if (t == s.ntok - 1) {
                 for (int k = 0; k < CONV_ST; ++k) s.st_out[st_base + static_cast<size_t>(k)] = win[1 + k];
@@ -1421,7 +1546,7 @@ inline void eval_add_conv_tail_host(const AddConvTailPlan &p) {
             if (taps == CONV_W) acc = mac_f32(acc, w3, cw3);
             const float o = mul_f32(add_f32(w3, acc), s.scale);
             s.ffn_out[idx] = o;
-            s.out[idx] = add_f32(s.fi[idx], o);
+            if (s.fi) s.out[idx] = add_f32(s.fi[idx], o);
             if (t == s.ntok - 1) {
                 s.st_out[st_base + 0u] = w1;
                 s.st_out[st_base + 1u] = w2;
@@ -1521,7 +1646,7 @@ inline void eval_conv_tail_large_host(const ConvTailLargePlan &p) {
                 acc = mac_f32(acc, w3, cw3);
                 const float o = mul_f32(add_f32(w3, acc), s.scale);
                 s.ffn_out[idx] = o;
-                s.out[idx] = add_f32(s.fi[idx], o);
+                if (s.fi) s.out[idx] = add_f32(s.fi[idx], o);
                 if (t == s.ntok - 1) {
                     s.st_out[st_base + 0u] = w1;
                     s.st_out[st_base + 1u] = w2;
@@ -1593,21 +1718,50 @@ inline void sync_queue(Device &dev, AsyncErrState *st) {
 }
 
 #ifndef INK_WIDE_MULTI
-inline SliceFn make_tp2_slice_fn(int rank, int cut, int vocab_padded) {
-    return [rank, cut, vocab_padded](const Tensor &t, TensorSlice &sl) -> bool {
+inline SliceFn make_tp2_slice_fn(int rank, int cut, int vocab_padded, FullAttnSliceCfg attn_cfg = {}) {
+    return [rank, cut, vocab_padded, attn_cfg](const Tensor &t, TensorSlice &sl) -> bool {
         if (t.ne.size() < 4) return false;
         uint64_t off = 0, len = 0;
-        int64_t new_ne1 = t.ne[1], new_ne2 = t.ne[2];
-        if (!slice_tensor_bounds(t.name, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
-                                 t.row_bytes(), t.bytes, rank, cut, vocab_padded, off, len, new_ne1, new_ne2))
-            return false;
-        sl.byte_off = off;
-        sl.byte_len = len;
-        sl.desc = t;
-        sl.desc.bytes = len;
-        sl.desc.ne[1] = new_ne1;
-        sl.desc.ne[2] = new_ne2;
-        return true;
+        int64_t new_ne0 = t.ne[0], new_ne1 = t.ne[1], new_ne2 = t.ne[2];
+        if (slice_tensor_bounds(t.name, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                                t.row_bytes(), t.bytes, rank, cut, vocab_padded, off, len, new_ne1, new_ne2)) {
+            sl.strided = false;
+            sl.byte_off = off;
+            sl.byte_len = len;
+            sl.desc = t;
+            sl.desc.bytes = len;
+            sl.desc.ne[1] = new_ne1;
+            sl.desc.ne[2] = new_ne2;
+            return true;
+        }
+        uint64_t src_rb = 0, col_off = 0, dst_rb = 0;
+        const AttnSliceKind ak = slice_full_attn_bounds(
+            t.name, t.type == G_Q8_0, t.n_dims, t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+            t.row_bytes(), t.bytes, rank, attn_cfg, off, len, new_ne0, new_ne1, src_rb, col_off, dst_rb);
+        if (ak == AttnSliceKind::ROW_HALF) {
+            sl.strided = false;
+            sl.byte_off = off;
+            sl.byte_len = len;
+            sl.desc = t;
+            sl.desc.bytes = len;
+            sl.desc.ne[1] = new_ne1;
+            return true;
+        }
+        if (ak == AttnSliceKind::COL_Q8_HALF) {
+            sl.strided = true;
+            sl.byte_off = 0;
+            sl.byte_len = len;
+            sl.nrows = static_cast<uint64_t>(new_ne1);
+            sl.src_row_bytes = src_rb;
+            sl.col_byte_off = col_off;
+            sl.dst_row_bytes = dst_rb;
+            sl.desc = t;
+            sl.desc.bytes = len;
+            sl.desc.ne[0] = new_ne0;
+            sl.desc.ne[1] = new_ne1;
+            return true;
+        }
+        return false;
     };
 }
 #endif
@@ -1970,54 +2124,51 @@ struct TP2AddConvTailK {
             sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
     }
 
-    void operator()(sycl::nd_item<1> it) const {
-        const int c = static_cast<int>(it.get_global_id(0));
-        if (c >= E) return;
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1));
+        if (t >= ntok || c >= E) return;
 
         const float *ya = gptr(y_a);
         const float *yb = gptr(y_b);
         const float *si = gptr(st_in);
         const float *w = gptr(cw);
-        const float *fip = gptr(fi);
+        const float *fip = fi ? gptr(fi) : nullptr;
         float *fop = gptr(ffn_out);
-        float *op = gptr(out);
+        float *op = out ? gptr(out) : nullptr;
         float *so = gptr(st_out);
         float *stk = st_tok ? gptr(st_tok) : nullptr;
 
         const size_t st_base = (static_cast<size_t>(off) + static_cast<size_t>(c)) * 3u;
-        float w0 = si[st_base + 0u];
-        float w1 = si[st_base + 1u];
-        float w2 = si[st_base + 2u];
-        const size_t cw_base = static_cast<size_t>(c) * 4u;
-        const float cw0 = w[cw_base + 0u];
-        const float cw1 = w[cw_base + 1u];
-        const float cw2 = w[cw_base + 2u];
-        const float cw3 = w[cw_base + 3u];
-
-        for (int t = 0; t < ntok; ++t) {
-            const size_t flat = static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c);
-            const float w3 = ya[flat] + yb[flat];
-            float s = 0.0f;
-            s = mac_f32(s, w0, cw0);
-            s = mac_f32(s, w1, cw1);
-            s = mac_f32(s, w2, cw2);
-            s = mac_f32(s, w3, cw3);
-            const float o = (w3 + s) * scale;
-            fop[flat] = o;
-            op[flat] = fip[flat] + o;
-            if (t == ntok - 1) {
-                so[st_base + 0u] = w1;
-                so[st_base + 1u] = w2;
-                so[st_base + 2u] = w3;
-            } else if (stk) {
-                float *dst = stk + static_cast<size_t>(t) * sst;
-                dst[st_base + 0u] = w1;
-                dst[st_base + 1u] = w2;
-                dst[st_base + 2u] = w3;
+        float win[CONV_W];
+#pragma unroll
+        for (int i = 0; i < CONV_W; ++i) {
+            const int tt = t - 3 + i;
+            if (tt >= 0) {
+                const size_t idx = static_cast<size_t>(tt) * static_cast<size_t>(E) + static_cast<size_t>(c);
+                win[i] = ya[idx] + yb[idx];
+            } else {
+                win[i] = si[st_base + static_cast<size_t>(3 + tt)];
             }
-            w0 = w1;
-            w1 = w2;
-            w2 = w3;
+        }
+        const size_t cw_base = static_cast<size_t>(c) * 4u;
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < CONV_W; ++i) s = mac_f32(s, win[i], w[cw_base + static_cast<size_t>(i)]);
+        const float o = (win[3] + s) * scale;
+
+        const size_t flat = static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c);
+        fop[flat] = o;
+        if (fip) op[flat] = fip[flat] + o;
+        if (t == ntok - 1) {
+            so[st_base + 0u] = win[1];
+            so[st_base + 1u] = win[2];
+            so[st_base + 2u] = win[3];
+        } else if (stk) {
+            float *dst = stk + static_cast<size_t>(t) * sst;
+            dst[st_base + 0u] = win[1];
+            dst[st_base + 1u] = win[2];
+            dst[st_base + 2u] = win[3];
         }
     }
 };
@@ -2230,9 +2381,9 @@ struct TP2ConvTailLargeK {
         const float *ms = gptr(moe_sum);
         const float *si = gptr(st_in);
         const float *w = gptr(cw);
-        const float *fip = gptr(fi);
+        const float *fip = fi ? gptr(fi) : nullptr;
         float *fop = gptr(ffn_out);
-        float *op = gptr(out);
+        float *op = out ? gptr(out) : nullptr;
         float *so = gptr(st_out);
         float *stk = st_tok ? gptr(st_tok) : nullptr;
 
@@ -2261,7 +2412,7 @@ struct TP2ConvTailLargeK {
             s = mac_f32(s, w3, cw3);
             const float o = (w3 + s) * scale;
             fop[flat] = o;
-            op[flat] = fip[flat] + o;
+            if (fip) op[flat] = fip[flat] + o;
             if (t == ntok - 1) {
                 so[st_base + 0u] = w1;
                 so[st_base + 1u] = w2;
@@ -2327,7 +2478,7 @@ struct TP2ConvTailK {
 
         const size_t flat = static_cast<size_t>(t) * static_cast<size_t>(E) + static_cast<size_t>(c);
         gptr(ffn_out)[flat] = o;
-        gptr(out)[flat] = gptr(fi)[flat] + o;
+        if (fi) gptr(out)[flat] = gptr(fi)[flat] + o;
 
         if (t == ntok - 1) {
             float *so = gptr(st_out);
@@ -2372,9 +2523,10 @@ inline sycl::event launch_filter_group(sycl::queue &q, const FilterPlan &p, cons
 inline sycl::event launch_local_combine(sycl::queue &q, const CombinePlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_local_combine: invalid plan");
     const auto &s = p.spec();
-    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
-    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * WG_COMBINE),
-                               sycl::range<2>(1u, WG_COMBINE));
+    const size_t wg_c = (s.ntok == 1) ? static_cast<size_t>(WG_COMB_1) : static_cast<size_t>(WG_COMB_M);
+    const size_t nwg_c = (static_cast<size_t>(s.E) + wg_c - 1u) / wg_c;
+    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * wg_c),
+                               sycl::range<2>(1u, wg_c));
     if (s.segmented) {
         return q.submit([&](sycl::handler &h) {
             if (dep) h.depends_on(*dep);
@@ -2411,8 +2563,9 @@ inline sycl::event launch_add_reduce(sycl::queue &q, const AddPlan &p, const syc
 inline sycl::event launch_add_conv_tail(sycl::queue &q, const AddConvTailPlan &p, const sycl::event *dep = nullptr) {
     detail::require(p.valid(), "launch_add_conv_tail: invalid plan");
     const auto &s = p.spec();
-    const size_t nwg = (static_cast<size_t>(s.E) + WG_COMBINE - 1u) / WG_COMBINE;
-    const sycl::nd_range<1> nr(nwg * WG_COMBINE, WG_COMBINE);
+    const size_t nwg_c = (static_cast<size_t>(s.E) + WG_ADD_CONV - 1u) / WG_ADD_CONV;
+    const sycl::nd_range<2> nr(sycl::range<2>(static_cast<size_t>(s.ntok), nwg_c * WG_ADD_CONV),
+                               sycl::range<2>(1u, WG_ADD_CONV));
     return q.submit([&](sycl::handler &h) {
         if (dep) h.depends_on(*dep);
         h.parallel_for(nr, TP2AddConvTailK{s.y_a, s.y_b, s.st_in, s.st_out, s.cw, s.fi, s.ffn_out, s.out,

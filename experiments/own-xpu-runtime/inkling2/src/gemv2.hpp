@@ -839,6 +839,8 @@ inline std::map<std::string, WView> planarize(Device &d, const GGUF &g, Weights 
             if (slice_fn) {
                 TensorSlice sl{};
                 if (slice_fn(t, sl)) {
+                    if (sl.strided)
+                        throw std::runtime_error("planarize: strided TensorSlice not supported for skipped tensor " + t.name);
                     if (sl.byte_len == 0 || sl.byte_off > t.bytes || sl.byte_len > t.bytes - sl.byte_off ||
                         sl.desc.bytes != sl.byte_len)
                         throw std::runtime_error("planarize: invalid TensorSlice for " + t.name);
