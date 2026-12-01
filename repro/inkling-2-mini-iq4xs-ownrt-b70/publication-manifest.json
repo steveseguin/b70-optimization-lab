@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "5c14b866695be3b314cff9cf2a33f229f25034e2",
+    "source_commit": "2511afcb8e003fc84111e4cb09b2a7204175efd6",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "b97379d73446dbe7bfc917fea3cc4c705ee33bfe93e0f61d74643a39a415d598"
+      "sha256": "890ef8bb2eb1b325d16425a834805f5636ae328fce1a703e5a9230b7ced5a237"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -64,19 +64,19 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server1-c1.json",
-      "sha256": "6e5de3ed06cc5ef3f624e52554b464acad4fb1282bb8f01e7bff686c2ca5c7c6"
+      "sha256": "c18604e197f1ae3f65fecd681600778b3885046eb94afab7e8cc5d0c2feeeb57"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server2-c3.json",
-      "sha256": "0863b52f3c7722d93fa3e7f4a18b0fb10b381be95b00509ac52a2c479890a676"
+      "sha256": "47c1360090d62b1af42238880a9edbc24598129320a971bff20ec6b850a70eec"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp2-c01.json",
-      "sha256": "ca4da19718b38dac4340532d93ace39d9b3c35831f85c7165a2432f4102f9d07"
+      "sha256": "263392bb52bef88ffc586193c66fc4b44d79c9456fa3a2eb3fd3650b5b1fe1bb"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json",
-      "sha256": "44ea5b93a612da955f23db88c1dfbf230ecae36acb77e5ec86513c9bfa33acd2"
+      "sha256": "e634deacd7a62545c0edaaa7e5e0720bfe582255f6084a8d328be0575c2598b0"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
@@ -92,15 +92,15 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-c1.json",
-      "sha256": "548456ce47475dd31caa26b4997bafb870f4627c7b14327230a1b5d0ff347496"
+      "sha256": "9a28d96905c7ee52b1ef745da9f67ca365f29f2f15eedfc0673839b6fc04bb2c"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp2-c01.json",
-      "sha256": "ab26af8a593aff3fbc5c00dc0429232195770ea017aedd68ea64a58c0bd8e750"
+      "sha256": "be39a906e8fd37d636078ff700a00154daacd46179c76d58fd723e422945ca48"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp4-c0123.json",
-      "sha256": "e8708f7c7f93f306d1cd43b9743515bd7b0b0dc7f9f7c507c126fa41f0a780d5"
+      "sha256": "b79c83c6568057476720ebcc6ebe24b0b4eba4b0a9c0527cc4e79037aafa342b"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/vram-plain-c0.txt",
@@ -112,11 +112,11 @@
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
-      "sha256": "06ac2f2dcb99efea736381b57593177e5c1de70cb942013dce5210383cd88db5"
+      "sha256": "8e4978e32d843bd91e49d40b42ad0d264060c721e2a41476dd49754ba441b492"
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
-      "sha256": "9a5198acad6bf3b09d8c07f97b2ba2fa92eb434697d5bab72bf16299388802fb"
+      "sha256": "99fcffcc28cc6e48adccde80b5863d2e7227c9bcfc29667c03863b28cd92c577"
     }
   ],
   "missing": [
@@ -124,5 +124,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, Win #49+#50A DFlash2 173.98 with 6.26 s cold boot & Win #44 DFlash2 178.11, 12/12 6,144 tokens 100% bit-identical), Win #49+#50A 2×B70 TP=2 DFlash2 (210.69 tok/s CB100, 170.4 ms TTFT, 7.82 s cold boot), and Win #49+#50A 4×B70 TP=4 DFlash2 (244.45 tok/s CB100, 140.3 ms TTFT, 9.89 s cold boot, 0.0% idle CPU, 0-ULP Plain==DF2==DSpark==FullLogitStitch); 32/32 LocalMaxxing runs passed verifiedRun=true led by 4×B70 TP=4 all-time decode records 270.7 reasoning-v1 1024t, 231.8 code-v1 1024t, 326.3 code-v1 256t, & 316.5 reasoning-v1 256t and Win #49+#50A all-time prefill records 1,137.8 reasoning-v1 (257.51 ms TTFT) & 1,028.8 code-v1 (236.59 ms TTFT)."
+  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults) with Mega-Win #51 setting new all-time records on every DFlash2 server: six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Mega-Win #51 DFlash2 175.35 c1 6.33 s boot & 179.42 c3 6.18 s boot NEW 1×B70 RECORD, 12/12 6,144 tokens 100% bit-identical), Mega-Win #51 2×B70 TP=2 DFlash2 (213.15 tok/s CB100, 171.1 ms TTFT, 7.73 s cold boot NEW TP=2 RECORD), and Mega-Win #51 4×B70 TP=4 DFlash2 (246.82 tok/s CB100, 140.5 ms TTFT, 10.05 s cold boot, 0.0% idle CPU, 0-ULP Plain==DF2==DSpark==FullLogitStitch NEW ALL-TIME RECORD); 39/39 LocalMaxxing runs passed verifiedRun=true led by 4×B70 TP=4 all-time records 270.7 reasoning-v1 / 254.5 code-v1 1024t, 326.3 code-v1 256t, 1,142.7 prefill & 257.28 ms TTFT, plus 2×B70 TP=2 records 249.0 code-v1 / 243.4 reasoning-v1."
 }
