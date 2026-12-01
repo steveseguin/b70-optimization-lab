@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include "warm.hpp"
 #include "shard_plan.hpp"
@@ -79,6 +80,7 @@
 #include "xmx_nvfp4_scale_pack.hpp"
 #include "xmx_nvfp4_scale_pack_ext.hpp"
 #include "xmx_nvfp4_slm.hpp"
+#include "xmx_q_slm.hpp"
 #include "out_q6_m28.hpp"
 #include "router_m8_ksplit.hpp"
 #include "tp2_moe.hpp"
@@ -312,6 +314,9 @@ struct Engine {
     bool ffn_tail_par_on = live_env_flag("INK_FFN_TAIL_PAR", true);
     // INK_ATTN_WIN_NORM: in-place probability normalization once before P.V in saturated >512-key SWA (attn_win_norm_once.hpp LONG_NORM)
     bool attn_win_norm_on = live_env_flag("INK_ATTN_WIN_NORM", true);
+    // Win #52C strict 0/1 lever (default 1, 0 new kernels, 0-ULP bit-exact):
+    // INK_FXLS_SKIP_XMX: skip dead scattered fxls lane-order stores on XMX MoE layers (NVFP4P / K_XQ) for M=2..8
+    bool fxls_skip_xmx = live_env_flag("INK_FXLS_SKIP_XMX", true);
     std::set<const uint8_t *> ctl64_packed;                              // slots already repacked in-place
     std::set<std::pair<const uint8_t *, const uint8_t *>> ctl64_pairs;   // validated disjoint (ga.p, fo.p) pairs eligible for PACK16
     std::vector<rgo::BufCaps> rgo_caps;     // precomputed Device allocation capacities per physical layer for moe_route_group_opt
@@ -347,19 +352,22 @@ struct Engine {
     // Win #50A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_XSMALL3_SLM: WG-flipped parallel-K SLM-folded NVFP4 MoE (GU nseg=9 direct Hp, DN nseg=5 direct flat yk)
     bool xsmall3_slm_on = live_env_flag("INK_XSMALL3_SLM", true);
+    // Win #52B strict 0/1 lever (default 1, 0 B private / 0 B spill, 0-ULP bit-exact):
+    // INK_XSMALL_Q_SLM: direct-decode parallel-K SLM-folded L20-23 XQ MoE (GU M=2..7 or TP, DN M=2..8 all)
+    bool xsmall_q_slm_on = live_env_flag("INK_XSMALL_Q_SLM", true);
     // Win #39 (R21-B) strict 0/1 single-card lever (default 1, 0 new spills):
     // INK_XDM28: 1-block rolled streaming + parallel-row SLM fold + MR=8 fused EjTail for M=2..8 ESIMD dense & WO
     bool xdm28_on = live_env_flag("INK_XDM28", true);
     // Win #50B-v2 strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_XWO_G2: G2 K-group-folding ESIMD WO (M=1 cols>=1536, M=2..8 cols=3072) & TP=4 M=6..8 w:attn_in_xe
     bool xwo_g2_on = live_env_flag("INK_XWO_G2", true);
-    // Win #51B strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
-    // INK_OUT_Q6: grf_size<128> streaming K_Q6_KP w:output kernel for M=2..5 (1xB70, TP=2, TP=4)
+    // Win #51B + Win #52A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
+    // INK_OUT_Q6: streaming K_Q6_KP w:output kernel for M=2..8 (R2_STREAM M=2..7, R4_STREAM_256 M=8; 1xB70, TP=2, TP=4)
     bool out_q6_on = live_env_flag("INK_OUT_Q6", true);
     // Win #51D strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_ROUTER_KS5: 5-way K-split grf_size<128> certified K_F32H router GEMV for M=2..7
     bool router_ks5_on = live_env_flag("INK_ROUTER_KS5", true);
-    size_t xdP_bytes = 0, ob_bytes = 0;
+    size_t xdP_bytes = 0, ob_bytes = 0, xqX_floats = 0;
     size_t nonwide_fx_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
     std::vector<size_t> wo_conv_w_floats;
     std::vector<nvsp::CertView> nvsp_view_gu, nvsp_view_dn;
@@ -1052,6 +1060,9 @@ struct Engine {
                     throw std::runtime_error("tp2_attach: peer slice configuration mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
+                    peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
+                    peer->xwo_g2_on != xwo_g2_on || peer->out_q6_on != out_q6_on ||
+                    peer->router_ks5_on != router_ks5_on || peer->fxls_skip_xmx != fxls_skip_xmx ||
                     peer->m.hp.n_embd != h.n_embd || peer->m.hp.n_expert != h.n_expert || peer->m.hp.n_used != h.n_used ||
                     peer->m.hp.n_app != h.n_app || peer->m.hp.swa.size() != h.swa.size() ||
                     peer->m.hp.n_head != h.n_head || peer->m.hp.n_head_kv != h.n_head_kv || peer->m.hp.head_dim != h.head_dim ||
@@ -1496,7 +1507,7 @@ struct Engine {
         P = d.alloc_aligned<float>(256, p_alloc_floats);
 #else
         P = d.alloc_aligned<float>(256, std::max({p_floats, (xnp + xnh) / 2 + xqx + xqg, xdense ? (size_t)((T + 63) / 64 * 64) * 3 * XE_COLS / 2 : (size_t)0}));
-        if (xq) { xqX = P + (xnp + xnh) / 2; xqXG = xqX + xqx; }
+        if (xq) { xqX = P + (xnp + xnh) / 2; xqXG = xqX + xqx; xqX_floats = xqx; }
 #endif
         if (xdense) xdP = reinterpret_cast<uint16_t *>(P); // (xdPe and the Q8E / BFE work: last, see the end of the constructor)
         nsgmax = ldp / 16 + 2;
@@ -2152,6 +2163,11 @@ struct Engine {
             aip_q_norm_floats[ip] = owned_f32(l.q_inp_norm);
             aip_k_norm_floats[ip] = owned_f32(l.k_inp_norm);
             aip_v_norm_floats[ip] = owned_f32(l.v_inp_norm);
+            if (ip < gu_dec.size() && gu_dec[ip].kind == K_XQ && gu_dec[ip].p) {
+                const size_t rem = owned_rem(gu_dec[ip].p);
+                const size_t exact = gu_dec[ip].t ? gu_dec[ip].rb * (size_t)gu_dec[ip].t->rows() : rem;
+                gu_w_bytes[ip] = std::min<size_t>(exact, rem);
+            }
             if (ip < dn_dec.size() && dn_dec[ip].kind == K_XQ && dn_dec[ip].p) {
                 const size_t rem = owned_rem(dn_dec[ip].p);
                 const size_t exact = dn_dec[ip].t ? dn_dec[ip].rb * (size_t)dn_dec[ip].t->rows() : rem;
@@ -2176,6 +2192,7 @@ struct Engine {
                                              owned_rem(reinterpret_cast<const uint8_t *>(yk)) / sizeof(float));
 #ifndef INK_WIDE_MULTI
         if (xdP) xdP_bytes = owned_rem(reinterpret_cast<const uint8_t *>(xdP));
+        if (xqX) xqX_floats = std::min<size_t>(xqX_floats, owned_rem(reinterpret_cast<const uint8_t *>(xqX)) / sizeof(float));
 #endif
         if (eids) eids_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(eids)) / sizeof(int32_t));
         if (wts) wts_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(wts)) / sizeof(float));
@@ -3281,20 +3298,77 @@ struct Engine {
     }
     bool try_run_out_q6(const WView &wv, size_t w_bytes, const float *x1, size_t x_floats, int lx,
                         float *yout, size_t y_floats, int ldy, int nl) {
-        if (!out_q6_on || nl < 2 || nl > 5 || wv.kind != K_Q6_KP || !wv.t || w_bytes == 0) return false;
+        if (!out_q6_on || nl < 2 || nl > 8 || wv.kind != K_Q6_KP || !wv.t || w_bytes == 0) return false;
+        oq6::Spec sp{};
+        sp.W = wv.p; sp.rb = wv.rb; sp.w_bytes = w_bytes;
+        sp.x = x1; sp.ldx = lx; sp.x_floats = x_floats;
+        sp.y = yout; sp.ldy = ldy; sp.y_floats = y_floats;
+        sp.rows = (int)wv.t->rows(); sp.cols = (int)wv.t->ne[0]; sp.M = nl;
+        sp.arm = (nl <= 7) ? oq6::Arm::R2_STREAM : oq6::Arm::R4_STREAM_256;
+        std::optional<oq6::OutQ6Plan> plan;
         try {
-            oq6::Spec sp{};
-            sp.W = wv.p; sp.rb = wv.rb; sp.w_bytes = w_bytes;
-            sp.x = x1; sp.ldx = lx; sp.x_floats = x_floats;
-            sp.y = yout; sp.ldy = ldy; sp.y_floats = y_floats;
-            sp.rows = (int)wv.t->rows(); sp.cols = (int)wv.t->ne[0]; sp.M = nl;
-            sp.arm = oq6::Arm::R2_STREAM;
-            const oq6::OutQ6Plan plan = oq6::OutQ6Plan::make(sp);
-            pr(wlabel(m.output), oq6::launch<2, 5, 1>(d.q, plan));
-            return true;
+            plan.emplace(oq6::OutQ6Plan::make(sp));
         } catch (const std::invalid_argument &) {
             return false;
         }
+        if (nl <= 7) {
+            pr(wlabel(m.output), oq6::launch_arm<oq6::Arm::R2_STREAM, 2, 7>(d.q, *plan));
+        } else {
+            pr(wlabel(m.output), oq6::launch_arm<oq6::Arm::R4_STREAM_256, 8, 8>(d.q, *plan));
+        }
+        return true;
+    }
+    [[gnu::noinline]] bool try_run_xsmall_q_slm_gu(const char *lab, int ip, int fg, const uint8_t *wp, size_t gs, int ne_wt,
+                                                   int E, int nff, int n_used, int xq_tl, int K, int xq_p_rows, int an,
+                                                   bool kq, const MoeGroups &gg, size_t xpp, size_t xhpp,
+                                                   const xm::ActOp &aop, size_t gu_esc_cap) {
+        if (!xsmall_q_slm_on || an < 2 || an > SB_MAX || !(an <= 7 || ne_wt < 128) ||
+            !xqs::is_gu_fmt(fg) || E != xqs::GU_COLS || nff <= 0 || (nff % 16) != 0 || xq_tl < 0 || K < 1 ||
+            !std::isfinite(aop.beta) || aop.beta <= 0.0f || !std::isfinite(aop.lb))
+            return false;
+        xqs::SmallQSlmGuArgs ga{};
+        ga.fmt = fg;
+        ga.W = wp; ga.estride = gs; ga.w_bytes = gu_w_bytes[ip]; ga.n_expert = ne_wt;
+        ga.cols = E; ga.nff = nff; ga.tiles = xq_tl;
+        ga.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+        ga.slots = gg.slots; ga.slots_cap = grp_slots_cap;
+        ga.P = xP; ga.pp = xpp; ga.p_cap = xP_u16; ga.p_rows = xq_p_rows; ga.one = false;
+        ga.X = kq ? xqX : nullptr; ga.x_cap = kq ? xqX_floats : 0;
+        ga.x_rows = kq ? an : 0; ga.xdiv = kq ? n_used : 0;
+        ga.escale = aop.escale; ga.escale_cap = gu_esc_cap; ga.beta = aop.beta; ga.lb = aop.lb;
+        ga.Hp = xHp; ga.hpp = xhpp; ga.hp_cap = xHp_u16; ga.hp_rows = K;
+        std::optional<xqs::SmallQSlmGuPlan> plan;
+        try {
+            plan.emplace(xqs::SmallQSlmGuPlan::make(ga));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr(lab, xqs::launch_gu(d.q, *plan));
+        return true;
+    }
+    [[gnu::noinline]] bool try_run_xsmall_q_slm_dn(const char *lab, int ip, int fd, const uint8_t *wp, size_t ds, int ne_wt,
+                                                   int nff, int E, int xq_tl, int K, int xq_p_rows, int an,
+                                                   const MoeGroups &gg, size_t xhpp) {
+        if (!xsmall_q_slm_on || an < 2 || an > SB_MAX ||
+            !xqs::is_dn_fmt(fd) || nff != xqs::DN_COLS || E <= 0 || (E % 32) != 0 || xq_tl < 0 || K < 1 ||
+            yk == nullptr)
+            return false;
+        xqs::SmallQSlmDnArgs da{};
+        da.fmt = fd;
+        da.W = wp; da.estride = ds; da.w_bytes = dn_w_bytes[ip]; da.n_expert = ne_wt;
+        da.cols = nff; da.E = E; da.tiles = xq_tl;
+        da.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+        da.slots = gg.slots; da.slots_cap = grp_slots_cap;
+        da.P = xHp; da.pp = xhpp; da.p_cap = xHp_u16; da.p_rows = xq_p_rows; da.one = false;
+        da.Y = yk; da.ldy = E; da.y_rows = K; da.y_cap = yk_floats;
+        std::optional<xqs::SmallQSlmDnPlan> plan;
+        try {
+            plan.emplace(xqs::SmallQSlmDnPlan::make(da));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr(lab, xqs::launch_dn(d.q, *plan));
+        return true;
     }
     bool try_run_router_ks5(const W &gi, int E, int an, int ntok) {
         if (!router_ks5_on || mm_multi != 0 || ntok < 2 || ntok > 7 || an != ntok ||
@@ -5791,12 +5865,13 @@ struct Engine {
                                 h.n_used == dt::NU && h.n_expert >= 1 && h.n_expert <= dt::NEXP_MAX;
 #endif
             bool dt_done = false; // moe_down_tail wrote ffn_out, lo and st_out: no ffn_tail launch
+            const bool xmx_layer = (xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
+                                   (xq && gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ);
             // INK_XMX, one token: the norm writes the experts' input parts too (xP, part stride E)
-            uint16_t *xp1 = xmx && ntok == 1 && ((gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P) ||
-                                                 (gu_dec[ip].kind == K_XQ && dn_dec[ip].kind == K_XQ)) ? xP : nullptr;
-            // 2-8 tokens: the norm writes the input in lane order too (fxls), for the small-step expert kernels
+            uint16_t *xp1 = (ntok == 1 && xmx_layer) ? xP : nullptr;
+            // 2-8 tokens: the norm writes the input in lane order too (fxls), only for non-XMX small-step expert kernels
             const bool sbm = sb_on && sb_moe && ntok >= 2 && ntok <= SB_MAX;
-            float *fyl = fxl1 ? fxl1 : (sbm ? fxls : nullptr);
+            float *fyl = fxl1 ? fxl1 : ((sbm && !(fxls_skip_xmx && xmx_layer)) ? fxls : nullptr);
             if (mg[3]) {
                 mix(blocks, fi, f32(l.ffn_res_query), 1, fx, E, qi_ffn.empty() ? -1 : qi_ffn[ip], -1, lq0);
                 static constexpr int m3[1] = {3};
@@ -6329,6 +6404,10 @@ struct Engine {
                         (ip >= (int)mfo_escale_floats.size() || mfo_escale_floats[ip] < (size_t)tp2_e_lo + (size_t)tp2_ne_local))
                         throw std::runtime_error("tp2: gate_up_s scale extent smaller than local expert range");
                     const float *gu_esc_loc = (tp2_active && gu_esc) ? (gu_esc + tp2_e_lo) : gu_esc;
+                    const size_t gu_esc_cap = (gu_esc && ip < (int)mfo_escale_floats.size())
+                        ? (tp2_active ? (mfo_escale_floats[ip] > (size_t)tp2_e_lo ? mfo_escale_floats[ip] - (size_t)tp2_e_lo : 0)
+                                      : mfo_escale_floats[ip])
+                        : 0;
                     const xm::ActOp aop{gu_esc_loc, h.situ_beta, h.situ_linear_beta};
 #else
                     const int ne_wt = h.n_expert;
@@ -6429,7 +6508,17 @@ struct Engine {
                                     pr(INK_MOE_DN_XQ, xq::full<1, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, h.n_used, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                             }
                         } else {
+#ifndef INK_WIDE_MULTI
+                            const int xq_p_rows = SB_MAX * h.n_used + 8;
+                            const int xq_tl = std::min(std::min(K, (int)grp_tiles_cap), xqs::slm_max_tiles(K, ne_wt));
+                            if (mrows || !try_run_xsmall_q_slm_gu(INK_MOE_GU_XQ, ip, fg, gv.p, gs, ne_wt, E, nff, h.n_used, xq_tl, K, xq_p_rows, an,
+                                                                  kq, gg, xpp, xhpp, aop, gu_esc_cap))
+#endif
                             pr(INK_MOE_GU_XQ, xq::full<SB_MAX, 0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, gg, K, xP, xpp, false, xqX, h.n_used, aop, xHp, xhpp, nullptr, 0));
+#ifndef INK_WIDE_MULTI
+                            if (mrows || !try_run_xsmall_q_slm_dn(INK_MOE_DN_XQ, ip, fd, dv.p, ds, ne_wt, nff, E, xq_tl, K, xq_p_rows, an,
+                                                                  gg, xhpp))
+#endif
                             pr(INK_MOE_DN_XQ, xq::full<SB_MAX, 1>(d.q, fd, dv.p, ds, nff, nff, E, gg, K, xHp, xhpp, false, nullptr, h.n_used, aop, nullptr, 0, yk, E));
                         }
                     } else { // xmx_moe's super-tiles and passes, the XQ prompt kernel

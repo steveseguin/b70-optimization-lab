@@ -1,6 +1,6 @@
 #pragma once
-// out_q6_m28.hpp: Win #51B (OutQ6KM<M>) — Dedicated grf_size<128> streaming K_Q6_KP w:output kernel for M = 2..8
-// (namespace ink::oq6).
+// out_q6_m28.hpp: Win #51B + Win #52A (OutQ6KM<M>) — Dedicated grf_size<128> streaming K_Q6_KP w:output kernels
+// for M = 2..8 (namespace ink::oq6).
 //
 // Motivation (1xB70 M=8 roofline):
 //   output.weight is [2304, 201024] K_Q6_KP (rb = 1,904 B -> 382.75 MB -> 0.630 ms @ 608 GB/s peak).
@@ -8,15 +8,20 @@
 //   halves Xe2 thread occupancy (grf_size<256>), dispatches 16-thread WGs (sgw=1), and runs serial 32-FMA chains ->
 //   388 GB/s (0.986 ms, leaving 0.356 ms on the table).
 //
-// Two 0-spill grf_size<128> arms (both 0-ULP bit-identical to GemvMultiM<M, true, true> and Gemv1R<pl::Q6_KP, 1, true>
-// in BOTH FMA and -DINK_NO_FMA builds, 0 B extra VRAM):
-//   - Arm::R2_STREAM (0 B SLM, 0 barriers, SGW=8 = 128 threads/WG, R=2 rows/SG):
-//       Streams Q6_KP 4 elements/quad (q=0..7) directly from row bytes into M independent s[2][M] accumulators
-//       (no o[2][32], no xs[32], ~56 GRFs -> grf_size<128> 2x occupancy + 8x FMA ILP).
-//   - Arm::R2_SLM (M * 1,024 B <= 8 KiB SLM, SGW=8 = 128 threads/WG, R=2 rows/SG = 16 rows/WG):
+// Three grf_size<128>/grf_size<256> arms (all 0-ULP bit-identical to GemvMultiM<M, true, true> and
+// Gemv1R<pl::Q6_KP, 1, true> in BOTH FMA and -DINK_NO_FMA builds, 0 B extra VRAM; acceptance target: 0 B spill on all
+// arms and 0 B private memory on Arm::R4_STREAM_256, enforced per build by the fail-hard resource gate in
+// tools/bench_out_q6_m28.cpp):
+//   - Arm::R2_STREAM (0 B SLM, 0 barriers, grf_size<128>, SGW=8 = 128 threads/WG, R=2 rows/SG = 16 rows/WG):
+//       Streams Q6_KP 4 elements/quad (q=0..7) directly from row bytes into 2*M independent s[2][M] accumulators
+//       (no o[2][32], no xs[32], grf_size<128> 2x occupancy + FMA ILP; optimal at M=2..7).
+//   - Arm::R2_SLM (M * 1,024 B <= 8 KiB SLM, grf_size<128>, SGW=8 = 128 threads/WG, R=2 rows/SG = 16 rows/WG):
 //       Cooperatively stages each half-chunk (q=0..3, then q=4..7) of xlane finl across all 8 SGs in bank-conflict-free
-//       AoSoA SLM (slm[m*256 + q*64 + comp*16 + lane]), cutting finl L1 reads 8x (7.41 GB -> 0.93 GB) with full 64/64 SG
-//       residency (8 WGs/core @ 64 KiB SLM).
+//       AoSoA SLM (slm[m*256 + q*64 + comp*16 + lane]), cutting finl L1 reads 8x (7.41 GB -> 0.93 GB).
+//   - Arm::R4_STREAM_256 (Win #52A: 0 B SLM, 0 barriers, grf_size<256>, SGW=8 = 128 threads/WG, R=4 rows/SG = 32 rows/WG):
+//       Streams Q6_KP 4 elements/quad (q=0..7) across 4 rows/SG, halving L1D x bandwidth & x loads vs R2_STREAM
+//       (7.41 GB -> 3.70 GB at M=8) while staying comfortably inside 256 GRFs (~148 GRFs peak at M=8; design target:
+//       0 B private, 0 B spill, verified per build by the fail-hard resource gate).
 //
 // Host-only mode: define INK_OQ6_HOST_ONLY before including this header (and #undef it immediately after).
 // Zero macros are leaked by this header.
@@ -51,8 +56,10 @@ namespace ink::oq6 {
 inline constexpr int SG_SIZE = 16;
 inline constexpr int M_MIN = 2;
 inline constexpr int M_MAX = 8;
-inline constexpr int R_ROWS = 2;             // 2 rows per sub-group
-inline constexpr int SGW = 8;                // 8 sub-groups (128 work-items, 16 rows) per work-group
+inline constexpr int R_ROWS = 2;             // 2 rows per sub-group (R2_STREAM / R2_SLM -> 16 rows/WG)
+inline constexpr int R4_ROWS = 4;            // 4 rows per sub-group (R4_STREAM_256 -> 32 rows/WG)
+inline constexpr int R_ROWS_MAX = 4;         // max rows per sub-group across all arms
+inline constexpr int SGW = 8;                // 8 sub-groups (128 work-items) per work-group
 inline constexpr int COLS_MIN = 256;
 inline constexpr int COLS_MAX = 16384;
 inline constexpr int ROWS_MAX = 1 << 24;
@@ -62,9 +69,14 @@ inline constexpr size_t ALIGN_X = 16;
 inline constexpr size_t ALIGN_Y = 4;
 
 enum class Arm : int {
-    R2_STREAM = 0, // 0 B SLM, 0 barriers, grf_size<128>, SGW=8, R=2
-    R2_SLM = 1,    // M * 1,024 B (<= 8 KiB) bank-conflict-free SLM for xlane finl, grf_size<128>, SGW=8, R=2
+    R2_STREAM = 0,     // 0 B SLM, 0 barriers, grf_size<128>, SGW=8, R=2 (16 rows/WG)
+    R2_SLM = 1,        // M * 1,024 B (<= 8 KiB) bank-conflict-free SLM for xlane finl, grf_size<128>, SGW=8, R=2 (16 rows/WG)
+    R4_STREAM_256 = 2, // 0 B SLM, 0 barriers, grf_size<256>, SGW=8, R=4 (32 rows/WG; 2x fewer L1D x reads vs R2)
 };
+
+constexpr int rows_per_sg(Arm arm) noexcept {
+    return (arm == Arm::R4_STREAM_256) ? R4_ROWS : R_ROWS;
+}
 
 constexpr size_t q6kp_min_rb(int cols) noexcept {
     const size_t file_rb = static_cast<size_t>(cols / 256) * 210u;
@@ -211,7 +223,7 @@ class OutQ6Plan {
 
     static OutQ6Plan make(const Spec &s) {
         using namespace detail;
-        require(s.arm == Arm::R2_STREAM || s.arm == Arm::R2_SLM, "invalid arm");
+        require(s.arm == Arm::R2_STREAM || s.arm == Arm::R2_SLM || s.arm == Arm::R4_STREAM_256, "invalid arm");
         require(s.M >= M_MIN && s.M <= M_MAX, "M must be in [2, 8]");
         require(s.cols >= COLS_MIN && s.cols <= COLS_MAX && (s.cols % 256) == 0,
                 "cols must be a multiple of 256 in [256, 16384]");
@@ -248,7 +260,8 @@ class OutQ6Plan {
         require(!overlap(s.y, y_bytes, s.W, s.w_bytes), "y overlaps W");
         require(!overlap(s.y, y_bytes, s.x, x_bytes), "y overlaps x");
 
-        const size_t nsg = (static_cast<size_t>(s.rows) + static_cast<size_t>(R_ROWS) - 1u) / static_cast<size_t>(R_ROWS);
+        const size_t r_sg = static_cast<size_t>(rows_per_sg(s.arm));
+        const size_t nsg = (static_cast<size_t>(s.rows) + r_sg - 1u) / r_sg;
         const size_t nwg = (nsg + static_cast<size_t>(SGW) - 1u) / static_cast<size_t>(SGW);
         size_t gsize = 0;
         require(mul_ok(nwg, static_cast<size_t>(SGW * SG_SIZE), gsize) && gsize <= static_cast<size_t>(INT_MAX),
@@ -286,19 +299,20 @@ inline float host_sg_sum16(const std::array<float, SG_SIZE> &lane_vals) noexcept
     return v[0];
 }
 
-// Host mirror of OutQ6KM<M> (verifies BOTH Arm::R2_STREAM and Arm::R2_SLM byte-exact math & AoSoA SLM indexing on CPU).
+// Host mirror of OutQ6KM<M> (verifies Arm::R2_STREAM, Arm::R2_SLM, and Arm::R4_STREAM_256 byte-exact math & indexing on CPU).
 inline void eval_host(const OutQ6Plan &p) {
     detail::require(p.valid(), "eval_host: invalid plan");
     const Spec &s = p.spec();
+    const int r_sg = rows_per_sg(s.arm);
     const int nc = s.cols / 32;
     const int nturns = (nc + SG_SIZE - 1) / SG_SIZE;
     const size_t nwg = p.nwg();
 
     for (size_t wg = 0; wg < nwg; ++wg) {
-        std::array<std::array<std::array<std::array<float, SG_SIZE>, M_MAX>, R_ROWS>, SGW> acc{};
+        std::array<std::array<std::array<std::array<float, SG_SIZE>, M_MAX>, R_ROWS_MAX>, SGW> acc{};
         std::array<float, slm_floats_for_m(M_MAX)> slm{};
         for (int j = 0; j < nturns; ++j) {
-            std::array<std::array<std::array<std::array<float, SG_SIZE>, M_MAX>, R_ROWS>, SGW> cs{};
+            std::array<std::array<std::array<std::array<float, SG_SIZE>, M_MAX>, R_ROWS_MAX>, SGW> cs{};
             for (int h = 0; h < 2; ++h) {
                 if (s.arm == Arm::R2_SLM) {
                     const size_t x_half = static_cast<size_t>(j * 2 + h) * 256u;
@@ -326,9 +340,9 @@ inline void eval_host(const OutQ6Plan &p) {
                     }
                 }
                 for (int sgi = 0; sgi < SGW; ++sgi) {
-                    const int r0 = (static_cast<int>(wg) * SGW + sgi) * R_ROWS;
+                    const int r0 = (static_cast<int>(wg) * SGW + sgi) * r_sg;
                     if (r0 >= s.rows) continue;
-                    for (int k = 0; k < R_ROWS; ++k) {
+                    for (int k = 0; k < r_sg; ++k) {
                         const int r = r0 + k;
                         if (r >= s.rows) continue;
                         const uint8_t *row = s.W + static_cast<size_t>(r) * s.rb;
@@ -382,9 +396,9 @@ inline void eval_host(const OutQ6Plan &p) {
                 }
             }
             for (int sgi = 0; sgi < SGW; ++sgi) {
-                const int r0 = (static_cast<int>(wg) * SGW + sgi) * R_ROWS;
+                const int r0 = (static_cast<int>(wg) * SGW + sgi) * r_sg;
                 if (r0 >= s.rows) continue;
-                for (int k = 0; k < R_ROWS; ++k) {
+                for (int k = 0; k < r_sg; ++k) {
                     if (r0 + k >= s.rows) continue;
                     for (int ln = 0; ln < SG_SIZE; ++ln) {
                         if (j * SG_SIZE + ln >= nc) continue;
@@ -399,9 +413,9 @@ inline void eval_host(const OutQ6Plan &p) {
             }
         }
         for (int sgi = 0; sgi < SGW; ++sgi) {
-            const int r0 = (static_cast<int>(wg) * SGW + sgi) * R_ROWS;
+            const int r0 = (static_cast<int>(wg) * SGW + sgi) * r_sg;
             if (r0 >= s.rows) continue;
-            for (int k = 0; k < R_ROWS; ++k) {
+            for (int k = 0; k < r_sg; ++k) {
                 const int r = r0 + k;
                 if (r >= s.rows) continue;
                 for (int m = 0; m < s.M; ++m) {
@@ -417,8 +431,21 @@ inline void eval_host(const OutQ6Plan &p) {
 
 #ifndef INK_OQ6_HOST_ONLY
 
+static inline sycl::vec<uint32_t, 4> load_u4_bytes(const uint8_t *p) noexcept {
+    uint32_t tmp[4];
+    std::memcpy(tmp, p, sizeof(tmp));
+    return sycl::vec<uint32_t, 4>(tmp[0], tmp[1], tmp[2], tmp[3]);
+}
+
+static inline sycl::vec<float, 4> load_f4_global(const float *p) noexcept {
+    sycl::vec<float, 4> v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                       sycl::access::decorated::no>(p));
+    return v;
+}
+
 // Arm 0: R2_STREAM — 0 B SLM, 0 barriers, grf_size<128>, SGW=8 (128 work-items/WG), R=2 rows/SG.
-// Streams Q6_KP 4 elements/quad (q=0..7) directly into 2*M independent s[2][M] chains (0 spills, 0 private mem).
+// Streams Q6_KP 4 elements/quad (q=0..7) directly into 2*M independent s[2][M] chains (0 B spill target, verified per build).
 template <int M>
 struct OutQ6StreamK {
     const uint8_t *W;
@@ -493,10 +520,10 @@ struct OutQ6StreamK {
             INK_OQ6_UNROLL
             for (int h = 0; h < 2; ++h) {
                 using U4 = sycl::vec<uint32_t, 4>;
-                const U4 ql0 = *reinterpret_cast<const U4 *>(row0 + ql_c + static_cast<size_t>(16 * h));
-                const U4 qh0 = *reinterpret_cast<const U4 *>(row0 + qh_c + static_cast<size_t>(16 * h));
-                const U4 ql1 = *reinterpret_cast<const U4 *>(row1 + ql_c + static_cast<size_t>(16 * h));
-                const U4 qh1 = *reinterpret_cast<const U4 *>(row1 + qh_c + static_cast<size_t>(16 * h));
+                const U4 ql0 = load_u4_bytes(row0 + ql_c + static_cast<size_t>(16 * h));
+                const U4 qh0 = load_u4_bytes(row0 + qh_c + static_cast<size_t>(16 * h));
+                const U4 ql1 = load_u4_bytes(row1 + ql_c + static_cast<size_t>(16 * h));
+                const U4 qh1 = load_u4_bytes(row1 + qh_c + static_cast<size_t>(16 * h));
 
                 INK_OQ6_UNROLL
                 for (int q = 0; q < 4; ++q) {
@@ -507,7 +534,7 @@ struct OutQ6StreamK {
                     INK_OQ6_UNROLL
                     for (int m = 0; m < M; ++m) {
                         const sycl::vec<float, 4> xv =
-                            *reinterpret_cast<const sycl::vec<float, 4> *>(xp0 + static_cast<size_t>(m) * static_cast<size_t>(ldx) + x_off);
+                            load_f4_global(xp0 + static_cast<size_t>(m) * static_cast<size_t>(ldx) + x_off);
                         s0[m] = mac_f32(s0[m], a0, xv[0]);
                         s1[m] = mac_f32(s1[m], b0, xv[0]);
                         s0[m] = mac_f32(s0[m], a1, xv[1]);
@@ -638,7 +665,7 @@ struct OutQ6SlmK {
                     const size_t sb_slm =
                         static_cast<size_t>(m) * 256u + static_cast<size_t>(q) * 64u + static_cast<size_t>(ln);
                     if (j * SG_SIZE + ln < nc) {
-                        const sycl::vec<float, 4> xv = *reinterpret_cast<const sycl::vec<float, 4> *>(
+                        const sycl::vec<float, 4> xv = load_f4_global(
                             xp0 + static_cast<size_t>(m) * static_cast<size_t>(ldx) + x_half + static_cast<size_t>(ql_i) * 4u);
                         slm[sb_slm + 0u] = xv[0];
                         slm[sb_slm + 16u] = xv[1];
@@ -655,10 +682,10 @@ struct OutQ6SlmK {
 
                 if (active) {
                     using U4 = sycl::vec<uint32_t, 4>;
-                    const U4 ql0 = *reinterpret_cast<const U4 *>(row0 + ql_c + static_cast<size_t>(16 * h));
-                    const U4 qh0 = *reinterpret_cast<const U4 *>(row0 + qh_c + static_cast<size_t>(16 * h));
-                    const U4 ql1 = *reinterpret_cast<const U4 *>(row1 + ql_c + static_cast<size_t>(16 * h));
-                    const U4 qh1 = *reinterpret_cast<const U4 *>(row1 + qh_c + static_cast<size_t>(16 * h));
+                    const U4 ql0 = load_u4_bytes(row0 + ql_c + static_cast<size_t>(16 * h));
+                    const U4 qh0 = load_u4_bytes(row0 + qh_c + static_cast<size_t>(16 * h));
+                    const U4 ql1 = load_u4_bytes(row1 + ql_c + static_cast<size_t>(16 * h));
+                    const U4 qh1 = load_u4_bytes(row1 + qh_c + static_cast<size_t>(16 * h));
 
                     INK_OQ6_UNROLL
                     for (int q = 0; q < 4; ++q) {
@@ -710,6 +737,166 @@ struct OutQ6SlmK {
     }
 };
 
+// Arm 2: R4_STREAM_256 (Win #52A) — 0 B SLM, 0 barriers, grf_size<256>, SGW=8 (128 work-items/WG), R=4 rows/SG (32 rows/WG).
+// Streams Q6_KP 4 elements/quad (q=0..7) across 4 rows/SG, halving L1D x bandwidth & x loads vs R2_STREAM
+// (acceptance criterion: 0 B private and 0 B spill across M=2..8, verified per build by the resource gate).
+template <int M>
+struct OutQ6StreamR4K {
+    const uint8_t *W;
+    size_t rb;
+    const float *x;
+    int ldx;
+    float *y;
+    int ldy;
+    int rows;
+    int cols;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sgi = static_cast<int>(sg.get_group_linear_id());
+        const int r0 = (static_cast<int>(it.get_group(0)) * SGW + sgi) * R4_ROWS;
+        if (r0 >= rows) return;
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const uint8_t *Wp = ink::gptr(W);
+        const float *xp0 = ink::gptr(x);
+        float *yp = ink::gptr(y);
+
+        const uint8_t *row0 = Wp + static_cast<size_t>(r0) * rb;
+        const uint8_t *row1 = Wp + static_cast<size_t>(sycl::min(r0 + 1, rows - 1)) * rb;
+        const uint8_t *row2 = Wp + static_cast<size_t>(sycl::min(r0 + 2, rows - 1)) * rb;
+        const uint8_t *row3 = Wp + static_cast<size_t>(sycl::min(r0 + 3, rows - 1)) * rb;
+
+        float acc0[M];
+        float acc1[M];
+        float acc2[M];
+        float acc3[M];
+        INK_OQ6_UNROLL
+        for (int m = 0; m < M; ++m) {
+            acc0[m] = 0.0f;
+            acc1[m] = 0.0f;
+            acc2[m] = 0.0f;
+            acc3[m] = 0.0f;
+        }
+
+        const int nc = cols / 32;
+        const int half_cols = cols / 2;
+        const int sc_base = cols / 2 + cols / 4;
+        const int d_base = cols / 2 + cols / 4 + cols / 16;
+
+        for (int c = lane, j = 0; c < nc; c += SG_SIZE, ++j) {
+            const int sb = c >> 3;
+            const int ib = c & 7;
+            const int n = ib >> 2;
+            const int w = ib & 3;
+            const int lo_shift = (w >> 1) * 4;
+            const int hi_shift = 2 * w;
+
+            const size_t ql_c = static_cast<size_t>(128 * sb + 64 * n + 32 * (w & 1));
+            const size_t qh_c = static_cast<size_t>(half_cols + 64 * sb + 32 * n);
+            const size_t sc_c = static_cast<size_t>(sc_base + 16 * sb + 8 * n + 2 * w);
+            const size_t d_c = static_cast<size_t>(d_base + 2 * sb);
+
+            const float d0 = ink::fmt::h2f(row0 + d_c);
+            const float d1 = ink::fmt::h2f(row1 + d_c);
+            const float d2 = ink::fmt::h2f(row2 + d_c);
+            const float d3 = ink::fmt::h2f(row3 + d_c);
+            const int8_t *sc0 = reinterpret_cast<const int8_t *>(row0 + sc_c);
+            const int8_t *sc1 = reinterpret_cast<const int8_t *>(row1 + sc_c);
+            const int8_t *sc2 = reinterpret_cast<const int8_t *>(row2 + sc_c);
+            const int8_t *sc3 = reinterpret_cast<const int8_t *>(row3 + sc_c);
+            const float ds0[2] = {d0 * static_cast<float>(sc0[0]), d0 * static_cast<float>(sc0[1])};
+            const float ds1[2] = {d1 * static_cast<float>(sc1[0]), d1 * static_cast<float>(sc1[1])};
+            const float ds2[2] = {d2 * static_cast<float>(sc2[0]), d2 * static_cast<float>(sc2[1])};
+            const float ds3[2] = {d3 * static_cast<float>(sc3[0]), d3 * static_cast<float>(sc3[1])};
+
+            float s0[M];
+            float s1[M];
+            float s2[M];
+            float s3[M];
+            INK_OQ6_UNROLL
+            for (int m = 0; m < M; ++m) {
+                s0[m] = 0.0f;
+                s1[m] = 0.0f;
+                s2[m] = 0.0f;
+                s3[m] = 0.0f;
+            }
+
+            INK_OQ6_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                using U4 = sycl::vec<uint32_t, 4>;
+                const size_t hoff = static_cast<size_t>(16 * h);
+                const U4 ql0 = load_u4_bytes(row0 + ql_c + hoff);
+                const U4 qh0 = load_u4_bytes(row0 + qh_c + hoff);
+                const U4 ql1 = load_u4_bytes(row1 + ql_c + hoff);
+                const U4 qh1 = load_u4_bytes(row1 + qh_c + hoff);
+                const U4 ql2 = load_u4_bytes(row2 + ql_c + hoff);
+                const U4 qh2 = load_u4_bytes(row2 + qh_c + hoff);
+                const U4 ql3 = load_u4_bytes(row3 + ql_c + hoff);
+                const U4 qh3 = load_u4_bytes(row3 + qh_c + hoff);
+
+                INK_OQ6_UNROLL
+                for (int q = 0; q < 4; ++q) {
+                    float a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, e0, e1, e2, e3;
+                    decode_q6kp_quad(ql0[q], qh0[q], lo_shift, hi_shift, ds0[h], a0, a1, a2, a3);
+                    decode_q6kp_quad(ql1[q], qh1[q], lo_shift, hi_shift, ds1[h], b0, b1, b2, b3);
+                    decode_q6kp_quad(ql2[q], qh2[q], lo_shift, hi_shift, ds2[h], c0, c1, c2, c3);
+                    decode_q6kp_quad(ql3[q], qh3[q], lo_shift, hi_shift, ds3[h], e0, e1, e2, e3);
+                    const size_t x_off = static_cast<size_t>(j * 8 + h * 4 + q) * 64u + static_cast<size_t>(lane) * 4u;
+                    INK_OQ6_UNROLL
+                    for (int m = 0; m < M; ++m) {
+                        const sycl::vec<float, 4> xv = load_f4_global(
+                            xp0 + static_cast<size_t>(m) * static_cast<size_t>(ldx) + x_off);
+                        s0[m] = mac_f32(s0[m], a0, xv[0]);
+                        s1[m] = mac_f32(s1[m], b0, xv[0]);
+                        s2[m] = mac_f32(s2[m], c0, xv[0]);
+                        s3[m] = mac_f32(s3[m], e0, xv[0]);
+                        s0[m] = mac_f32(s0[m], a1, xv[1]);
+                        s1[m] = mac_f32(s1[m], b1, xv[1]);
+                        s2[m] = mac_f32(s2[m], c1, xv[1]);
+                        s3[m] = mac_f32(s3[m], e1, xv[1]);
+                        s0[m] = mac_f32(s0[m], a2, xv[2]);
+                        s1[m] = mac_f32(s1[m], b2, xv[2]);
+                        s2[m] = mac_f32(s2[m], c2, xv[2]);
+                        s3[m] = mac_f32(s3[m], e2, xv[2]);
+                        s0[m] = mac_f32(s0[m], a3, xv[3]);
+                        s1[m] = mac_f32(s1[m], b3, xv[3]);
+                        s2[m] = mac_f32(s2[m], c3, xv[3]);
+                        s3[m] = mac_f32(s3[m], e3, xv[3]);
+                    }
+                }
+            }
+            INK_OQ6_UNROLL
+            for (int m = 0; m < M; ++m) {
+                acc0[m] += s0[m];
+                acc1[m] += s1[m];
+                acc2[m] += s2[m];
+                acc3[m] += s3[m];
+            }
+        }
+
+        INK_OQ6_UNROLL
+        for (int m = 0; m < M; ++m) {
+            const float v0 = ink::sg_sum(sg, acc0[m]);
+            const float v1 = ink::sg_sum(sg, acc1[m]);
+            const float v2 = ink::sg_sum(sg, acc2[m]);
+            const float v3 = ink::sg_sum(sg, acc3[m]);
+            if (lane == 0) {
+                const size_t base = static_cast<size_t>(m) * static_cast<size_t>(ldy);
+                yp[base + static_cast<size_t>(r0)] = v0;
+                if (r0 + 1 < rows) yp[base + static_cast<size_t>(r0 + 1)] = v1;
+                if (r0 + 2 < rows) yp[base + static_cast<size_t>(r0 + 2)] = v2;
+                if (r0 + 3 < rows) yp[base + static_cast<size_t>(r0 + 3)] = v3;
+            }
+        }
+    }
+};
+
 template <Arm A, int M_LO = M_MIN, int M_HI = M_MAX>
 inline sycl::event launch_arm(sycl::queue &q, const OutQ6Plan &p) {
     static_assert(M_LO >= M_MIN && M_HI <= M_MAX && M_LO <= M_HI, "oq6::launch_arm: invalid [M_LO, M_HI]");
@@ -722,6 +909,8 @@ inline sycl::event launch_arm(sycl::queue &q, const OutQ6Plan &p) {
         if constexpr (M_LO <= MM && MM <= M_HI) {
             if constexpr (A == Arm::R2_STREAM) {
                 return q.parallel_for(nr, OutQ6StreamK<MM>{s.W, s.rb, s.x, s.ldx, s.y, s.ldy, s.rows, s.cols});
+            } else if constexpr (A == Arm::R4_STREAM_256) {
+                return q.parallel_for(nr, OutQ6StreamR4K<MM>{s.W, s.rb, s.x, s.ldx, s.y, s.ldy, s.rows, s.cols});
             } else {
                 return q.submit([&](sycl::handler &h) {
                     sycl::local_accessor<float, 1> slm(slm_floats_for_m(MM), h);
@@ -744,10 +933,10 @@ inline sycl::event launch_arm(sycl::queue &q, const OutQ6Plan &p) {
     }
 }
 
-template <int M_LO = M_MIN, int M_HI = M_MAX, int ARM_MASK = 3>
+template <int M_LO = M_MIN, int M_HI = M_MAX, int ARM_MASK = 7>
 inline sycl::event launch(sycl::queue &q, const OutQ6Plan &p) {
     static_assert(M_LO >= M_MIN && M_HI <= M_MAX && M_LO <= M_HI, "oq6::launch: invalid [M_LO, M_HI]");
-    static_assert((ARM_MASK & ~3) == 0 && ARM_MASK != 0, "oq6::launch: ARM_MASK must be 1, 2, or 3");
+    static_assert((ARM_MASK & ~7) == 0 && ARM_MASK != 0, "oq6::launch: ARM_MASK must be a non-zero subset of 1|2|4");
     detail::require(p.valid(), "launch: invalid plan");
     if (p.arm() == Arm::R2_STREAM) {
         if constexpr ((ARM_MASK & 1) != 0) return launch_arm<Arm::R2_STREAM, M_LO, M_HI>(q, p);
@@ -755,6 +944,9 @@ inline sycl::event launch(sycl::queue &q, const OutQ6Plan &p) {
     } else if (p.arm() == Arm::R2_SLM) {
         if constexpr ((ARM_MASK & 2) != 0) return launch_arm<Arm::R2_SLM, M_LO, M_HI>(q, p);
         else throw std::invalid_argument("ink::oq6::launch: R2_SLM disabled by ARM_MASK");
+    } else if (p.arm() == Arm::R4_STREAM_256) {
+        if constexpr ((ARM_MASK & 4) != 0) return launch_arm<Arm::R4_STREAM_256, M_LO, M_HI>(q, p);
+        else throw std::invalid_argument("ink::oq6::launch: R4_STREAM_256 disabled by ARM_MASK");
     }
     throw std::invalid_argument("ink::oq6::launch: invalid arm");
 }

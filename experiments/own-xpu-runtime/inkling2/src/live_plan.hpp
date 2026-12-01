@@ -178,9 +178,11 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_DSP_FFN_REG", true);
     (void)live_env_flag("INK_FFN_TAIL_PAR", true);
     (void)live_env_flag("INK_ATTN_WIN_NORM", true);
+    (void)live_env_flag("INK_FXLS_SKIP_XMX", true);
 #ifndef INK_WIDE_MULTI
     (void)live_env_flag("INK_NVSP", true);
     (void)live_env_flag("INK_XSMALL3_SLM", true);
+    (void)live_env_flag("INK_XSMALL_Q_SLM", true);
     (void)live_env_flag("INK_XWO_G2", true);
     (void)live_env_flag("INK_OUT_Q6", true);
     (void)live_env_flag("INK_ROUTER_KS5", true);

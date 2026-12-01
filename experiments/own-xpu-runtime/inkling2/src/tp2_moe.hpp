@@ -192,11 +192,11 @@ inline void reduce_sum_f32_4_avx512(const float *__restrict__ p0, const float *_
     }
 }
 
-// Runtime SIMD dispatch tier: 2 = AVX-512F (16 f32/iter), 1 = AVX2 (8 f32/iter), 0 = scalar.
+// Runtime SIMD dispatch tier: 2 = AVX-512F + AVX2 (16/8 f32/iter), 1 = AVX2 (8 f32/iter), 0 = scalar.
 inline int reduce_sum_simd_tier() noexcept {
     static const int tier = []() noexcept -> int {
         __builtin_cpu_init();
-        if (__builtin_cpu_supports("avx512f")) return 2;
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2")) return 2;
         if (__builtin_cpu_supports("avx2")) return 1;
         return 0;
     }();
@@ -206,8 +206,9 @@ inline int reduce_sum_simd_tier() noexcept {
 inline int reduce_sum_simd_tier() noexcept { return 0; }
 #endif
 
-// Keep small M=1..8 decode buffers (<= 18,432 floats) on baseline SSE2/scalar to avoid Zen-5 AVX-512
-// upper-half transition overhead (+0.24 ms at M=1); engage AVX-512F/AVX2 on large prefill chunks (>= 64K floats).
+// Keep M=1 decode buffers (2,304 floats) on baseline SSE2/scalar to avoid Zen-5 SIMD transition overhead;
+// engage 256-bit AVX2 on M=2..8 decode buffers (4,608..18,432 floats) and AVX-512F on large prefill chunks (>= 64K floats).
+inline constexpr size_t REDUCE4_AVX2_MIN = 4096u;
 inline constexpr size_t REDUCE4_SIMD_MIN = 65536u;
 
 inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
@@ -221,6 +222,11 @@ inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restri
             return;
         }
         if (tier == 1) {
+            reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
+            return;
+        }
+    } else if (n >= REDUCE4_AVX2_MIN) {
+        if (reduce_sum_simd_tier() >= 1) {
             reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
             return;
         }
@@ -335,10 +341,11 @@ struct PeerAbortedError : std::runtime_error {
 };
 
 // Reusable N-thread (2 or 4) acquire/release spin-barrier with immediate abort-on-error (deadlock-impossible).
+// Separate 64-byte cache lines eliminate spin-vs-arrive false sharing across 2/4 concurrent TP threads.
 struct SyncBarrier {
-    std::atomic<uint64_t> phase{0};
-    std::atomic<int> arrived{0};
-    std::atomic<bool> aborted{false};
+    alignas(64) std::atomic<uint64_t> phase{0};
+    alignas(64) std::atomic<int> arrived{0};
+    alignas(64) std::atomic<bool> aborted{false};
     int n_ranks = 2;
 
     SyncBarrier() = default;

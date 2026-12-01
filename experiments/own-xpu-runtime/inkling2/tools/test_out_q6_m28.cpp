@@ -1,11 +1,13 @@
-// test_out_q6_m28.cpp: Pure-host C++20 ASan+UBSan Tier-0 verification suite for Win #51B (src/out_q6_m28.hpp).
+// test_out_q6_m28.cpp: Pure-host C++20 ASan+UBSan Tier-0 verification suite for Win #51B + Win #52A (src/out_q6_m28.hpp).
 // Compile & run in BOTH FMA and -DINK_NO_FMA modes:
 //   g++ -std=c++20 -O2 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 //       -Wall -Wextra -Werror tools/test_out_q6_m28.cpp -o /tmp/test_out_q6_m28 && /tmp/test_out_q6_m28
 //   g++ -std=c++20 -O2 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 //       -Wall -Wextra -Werror -DINK_NO_FMA tools/test_out_q6_m28.cpp -o /tmp/test_out_q6_m28_nf && /tmp/test_out_q6_m28_nf
 
+#ifndef INK_OQ6_HOST_ONLY
 #define INK_OQ6_HOST_ONLY 1
+#endif
 #include "../src/out_q6_m28.hpp"
 #undef INK_OQ6_HOST_ONLY
 
@@ -176,28 +178,32 @@ void test_plan_validation() {
     base.y = Y.data(); base.ldy = rows + 32; base.y_floats = Y.size();
     base.rows = rows; base.cols = cols; base.M = 8; base.arm = oq6::Arm::R2_STREAM;
 
-    for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM}) {
+    for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}) {
+        const size_t exp_nwg64 = (arm == oq6::Arm::R4_STREAM_256) ? 2u : 4u;
         for (int M = oq6::M_MIN; M <= oq6::M_MAX; ++M) {
             auto s = base; s.arm = arm; s.M = M;
             const auto p = oq6::OutQ6Plan::make(s);
-            check(p.valid() && p.arm() == arm && p.nwg() == 4u, "valid OutQ6Plan across M=2..8 & both arms");
+            check(p.valid() && p.arm() == arm && p.nwg() == exp_nwg64, "valid OutQ6Plan across M=2..8 & all 3 arms");
         }
     }
 
-    // Production shape validation via actual OutQ6Plan::make(...) (1xB70, TP=2, TP=4, Rank-3 tail, small/odd)
-    for (int prod_rows : {201024, 100512, 50256, 50192, 49290, 1, 17}) {
-        const size_t nsg = (static_cast<size_t>(prod_rows) + 1u) / 2u;
-        const size_t exp_nwg = (nsg + 7u) / 8u;
-        if (prod_rows <= 64) {
-            auto s = base; s.rows = prod_rows; s.ldy = prod_rows;
-            const auto p = oq6::OutQ6Plan::make(s);
-            check(p.nwg() == exp_nwg, "OutQ6Plan exact nwg on small/odd row counts");
-        } else {
-            // Non-overlapping 64B-aligned synthetic device addresses (OutQ6Plan::make never dereferences pointers)
-            const size_t w_cap = static_cast<size_t>(prod_rows) * rb;
-            const size_t x_cap = 8u * lx;
-            const size_t y_cap = 8u * static_cast<size_t>(prod_rows);
-            for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM}) {
+    // Production shape validation via actual OutQ6Plan::make(...) (1xB70, TP=2, TP=4, Rank-3 tail, small/odd/WG-boundary)
+    for (int prod_rows : {201024, 197120, 100512, 98560, 50256, 50192, 49290, 49280, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33}) {
+        for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}) {
+            const size_t r_wg = static_cast<size_t>(oq6::rows_per_sg(arm)) * static_cast<size_t>(oq6::SGW);
+            const size_t exp_nwg = (static_cast<size_t>(prod_rows) + r_wg - 1u) / r_wg;
+            if (prod_rows <= 64) {
+                auto s = base; s.arm = arm; s.rows = prod_rows; s.ldy = prod_rows;
+                const auto p = oq6::OutQ6Plan::make(s);
+                check(p.valid() && p.arm() == arm && p.nwg() == exp_nwg &&
+                          p.nwg() * r_wg >= static_cast<size_t>(prod_rows) &&
+                          (p.nwg() - 1u) * r_wg < static_cast<size_t>(prod_rows),
+                      "OutQ6Plan exact nwg on small/odd/boundary row counts across all 3 arms");
+            } else {
+                // Non-overlapping 64B-aligned synthetic device addresses (OutQ6Plan::make never dereferences pointers)
+                const size_t w_cap = static_cast<size_t>(prod_rows) * rb;
+                const size_t x_cap = 8u * lx;
+                const size_t y_cap = 8u * static_cast<size_t>(prod_rows);
                 oq6::Spec s{};
                 s.W = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(0x100000000ull));
                 s.rb = rb;
@@ -214,9 +220,9 @@ void test_plan_validation() {
                 s.arm = arm;
                 const auto p = oq6::OutQ6Plan::make(s);
                 check(p.valid() && p.arm() == arm && p.nwg() == exp_nwg &&
-                          p.nwg() * 16u >= static_cast<size_t>(prod_rows) &&
-                          (p.nwg() - 1u) * 16u < static_cast<size_t>(prod_rows),
-                      "OutQ6Plan::make accepts production 1xB70/TP=2/TP=4/tail row counts");
+                          p.nwg() * r_wg >= static_cast<size_t>(prod_rows) &&
+                          (p.nwg() - 1u) * r_wg < static_cast<size_t>(prod_rows),
+                      "OutQ6Plan::make accepts production 1xB70/TP=2/TP=4/tail row counts across all 3 arms");
             }
         }
     }
@@ -242,20 +248,30 @@ void test_plan_validation() {
     expect_throw([&] { auto s = base; s.y_floats = 7u * static_cast<size_t>(s.ldy) + static_cast<size_t>(rows) - 1u; (void)oq6::OutQ6Plan::make(s); }, "reject short y_floats");
     expect_throw([&] { auto s = base; s.y = X.data(); s.y_floats = X.size(); (void)oq6::OutQ6Plan::make(s); }, "reject y overlapping x");
     expect_throw([&] { auto s = base; s.y = reinterpret_cast<float *>(W.data()); s.y_floats = W.size() / 4u; (void)oq6::OutQ6Plan::make(s); }, "reject y overlapping W");
-    expect_throw([&] { auto s = base; s.arm = static_cast<oq6::Arm>(99); (void)oq6::OutQ6Plan::make(s); }, "reject invalid arm");
+    expect_throw([&] { auto s = base; s.arm = static_cast<oq6::Arm>(-1); (void)oq6::OutQ6Plan::make(s); }, "reject invalid arm -1");
+    expect_throw([&] { auto s = base; s.arm = static_cast<oq6::Arm>(3); (void)oq6::OutQ6Plan::make(s); }, "reject invalid arm 3");
+    expect_throw([&] { auto s = base; s.arm = static_cast<oq6::Arm>(99); (void)oq6::OutQ6Plan::make(s); }, "reject invalid arm 99");
+    expect_throw([&] { auto s = base; s.arm = oq6::Arm::R4_STREAM_256; s.M = 9; (void)oq6::OutQ6Plan::make(s); }, "reject R4_STREAM_256 M=9");
+    expect_throw([&] { auto s = base; s.arm = oq6::Arm::R4_STREAM_256; s.rows = 0; (void)oq6::OutQ6Plan::make(s); }, "reject R4_STREAM_256 rows==0");
+    expect_throw([&] { auto s = base; s.arm = oq6::Arm::R4_STREAM_256; s.w_bytes = static_cast<size_t>(rows) * rb - 1u; (void)oq6::OutQ6Plan::make(s); }, "reject R4_STREAM_256 short w_bytes");
 }
 
 void test_bit_exact_parity() {
-    // Test cols=2304 (exact Inkling-2-Mini E, partial tail turn j=4 with 8 active lanes) and cols=512 (exact 1 turn)
+    // Test cols=2304 (exact Inkling-2-Mini E, partial tail turn j=4 with 8 active lanes), cols=512 (exact 1 turn),
+    // and non-2304 widths {1536, 3072, 4096} including odd/boundary row counts such as 31.
     constexpr uint32_t CANARY_F32 = 0x7fc0babeu;
     constexpr uint32_t POISON_X_NAN = 0x7fc0deadu; // poisons unwritten finl padding lanes (j*16 + ln >= nc)
+    constexpr size_t Y_TAIL_GUARD = 256u;
     std::mt19937_64 rng(0x51B051Bull);
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
 
-    for (int cols : {512, 2304}) {
+    for (int cols : {512, 1536, 2304, 3072, 4096}) {
         const size_t rb = oq6::q6kp_min_rb(cols);
         const size_t lx = oq6::xlane_floats_exact(cols);
-        for (int rows : {1, 2, 7, 15, 16, 17, 33, 64}) {
+        const std::vector<int> row_list =
+            (cols == 512 || cols == 2304) ? std::vector<int>{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64}
+                                          : std::vector<int>{1, 3, 4, 7, 15, 31, 33};
+        for (int rows : row_list) {
             AlignedBuf<uint8_t> W;
             W.alloc(static_cast<size_t>(rows) * rb, 64);
             fill_q6kp_rows(W.data(), rb, rows, cols, 0x1000u + static_cast<uint64_t>(cols) * 13u + static_cast<uint64_t>(rows));
@@ -279,84 +295,216 @@ void test_bit_exact_parity() {
             }
 
             const int ldy = rows + 13; // padded ldy with trailing canaries
+            const size_t y_guard_len = static_cast<size_t>(oq6::M_MAX) * static_cast<size_t>(ldy) + Y_TAIL_GUARD;
             for (int M : {2, 3, 4, 5, 6, 7, 8}) {
-                std::vector<float> y_ref(static_cast<size_t>(M) * static_cast<size_t>(ldy), u2f(CANARY_F32));
+                std::vector<float> y_ref(y_guard_len, u2f(CANARY_F32));
                 ref_gemv_multi_m_q6kp(W.data(), rb, rows, cols, x_plain.data(), M, y_ref.data(), ldy);
 
-                for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM}) {
+                for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}) {
                     AlignedBuf<float> y_got;
-                    y_got.alloc(static_cast<size_t>(M) * static_cast<size_t>(ldy), 64);
+                    y_got.alloc(y_guard_len, 64);
                     std::fill_n(y_got.data(), y_got.size(), u2f(CANARY_F32));
 
                     oq6::Spec sp{};
                     sp.W = W.data(); sp.rb = rb; sp.w_bytes = W.size();
                     sp.x = x_lane.data(); sp.ldx = ldx; sp.x_floats = x_lane.size();
-                    sp.y = y_got.data(); sp.ldy = ldy; sp.y_floats = y_got.size();
+                    sp.y = y_got.data(); sp.ldy = ldy; sp.y_floats = static_cast<size_t>(M) * static_cast<size_t>(ldy);
                     sp.rows = rows; sp.cols = cols; sp.M = M; sp.arm = arm;
 
                     oq6::eval_host(oq6::OutQ6Plan::make(sp));
 
-                    int diffs = 0, canary_broken = 0;
+                    int diffs = 0, canary_broken = 0, nonfinite = 0;
                     for (int m = 0; m < M; ++m) {
                         for (int r = 0; r < ldy; ++r) {
                             const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
                             const uint32_t br = fbits(y_ref[idx]);
                             const uint32_t bg = fbits(y_got[idx]);
                             diffs += (br != bg);
-                            if (r >= rows) canary_broken += (bg != CANARY_F32);
+                            if (r < rows) {
+                                nonfinite += (!std::isfinite(y_got[idx]) || !std::isfinite(y_ref[idx]));
+                            } else {
+                                canary_broken += (bg != CANARY_F32);
+                            }
                         }
                     }
-                    check(diffs == 0 && canary_broken == 0,
-                          "OutQ6KM 0-ULP bit-exact vs pl::Q6_KP GemvMultiM & trailing canaries intact");
+                    // Verify inactive vectors [M..7] and trailing guard past 8*ldy are untouched.
+                    for (size_t idx = static_cast<size_t>(M) * static_cast<size_t>(ldy); idx < y_guard_len; ++idx) {
+                        canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+                    }
+                    check(diffs == 0 && canary_broken == 0 && nonfinite == 0,
+                          "OutQ6KM 0-ULP bit-exact finite vs pl::Q6_KP GemvMultiM & trailing/guard canaries intact");
                     if (arm == oq6::Arm::R2_STREAM && cols == 2304 && rows == 33) {
-                        mix_bytes(y_got.data(), y_got.size() * sizeof(float));
+                        mix_bytes(y_got.data(), static_cast<size_t>(M) * static_cast<size_t>(ldy) * sizeof(float));
                     }
                 }
             }
         }
     }
 
-    // Production odd non-multiple-of-16 tail (rows = 49,290, 3,081 WGs -> last WG has 10 rows = 5 SGs!)
-    // exercised end-to-end through OutQ6Plan::make + eval_host on BOTH arms.
+    // Large production & odd-tail row counts exercised end-to-end through OutQ6Plan::make + eval_host at cols=256:
+    //   49,280 (R2=3080, R4=1540), 49,290 (odd non-mul-16/non-mul-32: R2=3081, R4=1541),
+    //   98,560 (R2=6160, R4=3080), 197,120 (R2=12320, R4=6160).
     {
-        const int cols = 256, rows = 49290, M = 2;
-        const size_t rb = oq6::q6kp_min_rb(cols); // 224 B -> ~11.04 MB
+        const int cols = 256;
+        const int max_rows = 197120;
+        const size_t rb = oq6::q6kp_min_rb(cols); // 224 B -> ~44.15 MB for 197,120 rows
         const size_t lx = oq6::xlane_floats_exact(cols);
         AlignedBuf<uint8_t> W;
-        W.alloc(static_cast<size_t>(rows) * rb, 64);
-        fill_q6kp_rows(W.data(), rb, rows, cols, 0x49290ull);
-        std::vector<float> x_plain(static_cast<size_t>(M) * static_cast<size_t>(cols), 0.0f);
+        W.alloc(static_cast<size_t>(max_rows) * rb, 64);
+        fill_q6kp_rows(W.data(), rb, max_rows, cols, 0x49290ull);
+        std::vector<float> x_plain(static_cast<size_t>(oq6::M_MAX) * static_cast<size_t>(cols), 0.0f);
         AlignedBuf<float> x_lane;
-        x_lane.alloc(static_cast<size_t>(M) * lx, 64);
+        x_lane.alloc(static_cast<size_t>(oq6::M_MAX) * lx, 64);
         std::fill_n(x_lane.data(), x_lane.size(), u2f(POISON_X_NAN));
-        for (int m = 0; m < M; ++m) {
+        for (int m = 0; m < oq6::M_MAX; ++m) {
             for (int i = 0; i < cols; ++i) {
                 const float v = dist(rng);
                 x_plain[static_cast<size_t>(m) * static_cast<size_t>(cols) + static_cast<size_t>(i)] = v;
                 x_lane[static_cast<size_t>(m) * lx + xlane_at_host(i)] = v;
             }
         }
-        const int ldy = rows + 7;
-        std::vector<float> y_ref(static_cast<size_t>(M) * static_cast<size_t>(ldy), u2f(CANARY_F32));
-        ref_gemv_multi_m_q6kp(W.data(), rb, rows, cols, x_plain.data(), M, y_ref.data(), ldy);
-        for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM}) {
-            AlignedBuf<float> y_got;
-            y_got.alloc(static_cast<size_t>(M) * static_cast<size_t>(ldy), 64);
-            std::fill_n(y_got.data(), y_got.size(), u2f(CANARY_F32));
-            oq6::Spec sp{W.data(), rb, W.size(), x_lane.data(), static_cast<int>(lx), x_lane.size(),
-                         y_got.data(), ldy, y_got.size(), rows, cols, M, arm};
-            const auto plan = oq6::OutQ6Plan::make(sp);
-            check(plan.nwg() == 3081u, "rows=49290 exact nwg==3081");
-            oq6::eval_host(plan);
-            int diffs = 0, canary_broken = 0;
-            for (int m = 0; m < M; ++m) {
-                for (int r = 0; r < ldy; ++r) {
-                    const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
-                    diffs += (fbits(y_ref[idx]) != fbits(y_got[idx]));
-                    if (r >= rows) canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+        for (int rows : {49280, 49290, 98560, 197120}) {
+            const int ldy = rows + 7;
+            const std::vector<int> m_list = (rows == 49290) ? std::vector<int>{2} : std::vector<int>{2, 8};
+            const std::vector<oq6::Arm> arm_list =
+                (rows == 49290) ? std::vector<oq6::Arm>{oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}
+                                : std::vector<oq6::Arm>{oq6::Arm::R2_STREAM, oq6::Arm::R4_STREAM_256};
+            for (int M : m_list) {
+                const size_t active_nf = static_cast<size_t>(M) * static_cast<size_t>(ldy);
+                const size_t y_guard_len = active_nf + Y_TAIL_GUARD;
+                std::vector<float> y_ref(y_guard_len, u2f(CANARY_F32));
+                ref_gemv_multi_m_q6kp(W.data(), rb, rows, cols, x_plain.data(), M, y_ref.data(), ldy);
+                for (auto arm : arm_list) {
+                    AlignedBuf<float> y_got;
+                    y_got.alloc(y_guard_len, 64);
+                    std::fill_n(y_got.data(), y_got.size(), u2f(CANARY_F32));
+                    oq6::Spec sp{W.data(), rb, static_cast<size_t>(rows) * rb,
+                                 x_lane.data(), static_cast<int>(lx), x_lane.size(),
+                                 y_got.data(), ldy, active_nf, rows, cols, M, arm};
+                    const auto plan = oq6::OutQ6Plan::make(sp);
+                    const size_t r_wg = static_cast<size_t>(oq6::rows_per_sg(arm)) * static_cast<size_t>(oq6::SGW);
+                    const size_t exp_nwg = (static_cast<size_t>(rows) + r_wg - 1u) / r_wg;
+                    check(plan.nwg() == exp_nwg, "large/tail row count exact nwg");
+                    oq6::eval_host(plan);
+                    int diffs = 0, canary_broken = 0, nonfinite = 0;
+                    for (int m = 0; m < M; ++m) {
+                        for (int r = 0; r < ldy; ++r) {
+                            const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
+                            diffs += (fbits(y_ref[idx]) != fbits(y_got[idx]));
+                            if (r < rows) nonfinite += (!std::isfinite(y_got[idx]) || !std::isfinite(y_ref[idx]));
+                            else canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+                        }
+                    }
+                    for (size_t idx = active_nf; idx < y_guard_len; ++idx) {
+                        canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+                    }
+                    check(diffs == 0 && canary_broken == 0 && nonfinite == 0,
+                          "large/tail rows 0-ULP bit-exact finite & trailing/guard canaries intact");
                 }
             }
-            check(diffs == 0 && canary_broken == 0, "rows=49290 tail 0-ULP bit-exact & trailing canaries intact");
+        }
+    }
+
+    // Disjoint exceptional IEEE rows so qNaN NEVER masks +Inf / -Inf / FP32 subnormals / signed-zero:
+    //   rows  0.. 5: pure +Inf (d(sb=0) = +Inf, d(sb>0) = +0.25f, q6 = 33 -> +1, sc = +1)
+    //   rows  6..11: pure -Inf (d(sb=0) = -Inf, d(sb>0) = -0.25f, q6 = 33 -> +1, sc = +1)
+    //   rows 12..17: pure FP32 subnormal at m=1 (d(sb=0) = FP16 subnormal 0x0001, d(sb>0) = 0, x[1][0..255] = 1e-35f)
+    //   rows 18..23: pure signed-zero (q6 = 32 -> 0, d = -0.0f)
+    //   rows 24..30: active qNaN (d(sb=0) = 0x7E00 qNaN)
+    // Vectors m=0..6 keep clean positive/subnormal/zero x so every row category produces its unmasked special class;
+    // vector m=7 (active at M=8) also injects active +Inf, subnormal, -0.0f, and qNaN directly into x.
+    {
+        const int cols = 2304, rows = 31;
+        const size_t rb = oq6::q6kp_min_rb(cols);
+        const size_t lx = oq6::xlane_floats_exact(cols);
+        AlignedBuf<uint8_t> W;
+        W.alloc(static_cast<size_t>(rows) * rb, 64);
+        const int nsb = cols / 256;
+        for (int r = 0; r < rows; ++r) {
+            uint8_t *row = W.data() + static_cast<size_t>(r) * rb;
+            std::memset(row, 0, rb);
+            const bool zero_row = (r >= 18 && r <= 23);
+            std::memset(row, zero_row ? 0x00 : 0x11, static_cast<size_t>(cols / 2));            // ql: 0 (q6=32) or 1 (q6=33)
+            std::memset(row + cols / 2, 0xAA, static_cast<size_t>(cols / 4));                   // qh: hi bits = 2 -> +32
+            std::memset(row + cols / 2 + cols / 4, 1, static_cast<size_t>(cols / 16));          // sc = +1
+            for (int sb = 0; sb < nsb; ++sb) {
+                uint16_t sc = 0x3400u; // +0.25f
+                if (r <= 5) sc = (sb == 0) ? 0x7C00u : 0x3400u;       // +Inf
+                else if (r <= 11) sc = (sb == 0) ? 0xFC00u : 0xB400u; // -Inf
+                else if (r <= 17) sc = (sb == 0) ? 0x0001u : 0x0000u; // FP16 subnormal (2^-24)
+                else if (r <= 23) sc = 0x8000u;                       // -0.0f
+                else sc = (sb == 0) ? 0x7E00u : 0x3400u;              // qNaN
+                uint8_t *dp = row + cols / 2 + cols / 4 + cols / 16 + 2 * sb;
+                dp[0] = static_cast<uint8_t>(sc & 0xFFu);
+                dp[1] = static_cast<uint8_t>(sc >> 8);
+            }
+        }
+        std::vector<float> x_plain(8u * static_cast<size_t>(cols), 0.0f);
+        AlignedBuf<float> x_lane;
+        x_lane.alloc(8u * lx, 64);
+        std::fill_n(x_lane.data(), x_lane.size(), u2f(POISON_X_NAN));
+        for (int m = 0; m < 8; ++m) {
+            for (int i = 0; i < cols; ++i) {
+                float v = 0.25f + 0.01f * static_cast<float>((m + i) % 13);
+                if (m == 1) v = (i < 256) ? 1.0e-35f : 0.0f; // produces true FP32 subnormal output on rows 12..17
+                else if (m == 2 && i >= 256) v = -0.0f;      // signed-zero x lanes without masking sb=0 Inf
+                else if (m == 7) {
+                    if (i == 0) v = std::numeric_limits<float>::infinity();
+                    else if (i == 32) v = 1.40129846e-45f;
+                    else if (i == 64) v = -0.0f;
+                    else if (i == 256) v = u2f(0x7FC01234u);
+                }
+                x_plain[static_cast<size_t>(m) * static_cast<size_t>(cols) + static_cast<size_t>(i)] = v;
+                x_lane[static_cast<size_t>(m) * lx + xlane_at_host(i)] = v;
+            }
+        }
+        const int ldy = rows + 11;
+        const size_t y_guard_len = static_cast<size_t>(oq6::M_MAX) * static_cast<size_t>(ldy) + Y_TAIL_GUARD;
+        for (int M = oq6::M_MIN; M <= oq6::M_MAX; ++M) {
+            std::vector<float> y_ref(y_guard_len, u2f(CANARY_F32));
+            ref_gemv_multi_m_q6kp(W.data(), rb, rows, cols, x_plain.data(), M, y_ref.data(), ldy);
+            for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}) {
+                AlignedBuf<float> y_got;
+                y_got.alloc(y_guard_len, 64);
+                std::fill_n(y_got.data(), y_got.size(), u2f(CANARY_F32));
+                oq6::Spec sp{W.data(), rb, W.size(), x_lane.data(), static_cast<int>(lx), x_lane.size(),
+                             y_got.data(), ldy, static_cast<size_t>(M) * static_cast<size_t>(ldy), rows, cols, M, arm};
+                oq6::eval_host(oq6::OutQ6Plan::make(sp));
+                int diffs = 0, canary_broken = 0, cat_err = 0;
+                int saw_pos_inf = 0, saw_neg_inf = 0, saw_subnorm = 0, saw_zero = 0, saw_nan = 0;
+                for (int m = 0; m < M; ++m) {
+                    for (int r = 0; r < ldy; ++r) {
+                        const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
+                        diffs += (fbits(y_ref[idx]) != fbits(y_got[idx]));
+                        if (r >= rows) {
+                            canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+                        } else if (m < 7) {
+                            const float g = y_got[idx];
+                            if (r <= 5) {
+                                if (std::isinf(g) && g > 0.0f) ++saw_pos_inf; else ++cat_err;
+                            } else if (r <= 11) {
+                                if (std::isinf(g) && g < 0.0f) ++saw_neg_inf; else ++cat_err;
+                            } else if (r <= 17) {
+                                if (m == 1) {
+                                    if (std::fpclassify(g) == FP_SUBNORMAL && g > 0.0f) ++saw_subnorm; else ++cat_err;
+                                } else {
+                                    if (!std::isfinite(g) || g <= 0.0f) ++cat_err;
+                                }
+                            } else if (r <= 23) {
+                                if (g == 0.0f && std::isfinite(g)) ++saw_zero; else ++cat_err;
+                            } else {
+                                if (std::isnan(g)) ++saw_nan; else ++cat_err;
+                            }
+                        }
+                    }
+                }
+                for (size_t idx = static_cast<size_t>(M) * static_cast<size_t>(ldy); idx < y_guard_len; ++idx) {
+                    canary_broken += (fbits(y_got[idx]) != CANARY_F32);
+                }
+                check(diffs == 0 && canary_broken == 0 && cat_err == 0 &&
+                          saw_pos_inf > 0 && saw_neg_inf > 0 && saw_subnorm > 0 && saw_zero > 0 && saw_nan > 0,
+                      "OutQ6KM disjoint exceptional IEEE (+Inf/-Inf/subnormal/zero/qNaN) raw bit parity & categories");
+            }
         }
     }
 
@@ -384,18 +532,29 @@ void test_bit_exact_parity() {
             for (int i = 0; i < cols; ++i)
                 x_lane[static_cast<size_t>(m) * lx + xlane_at_host(i)] = -0.0f;
         }
-        std::vector<float> y_ref(static_cast<size_t>(M) * static_cast<size_t>(rows), 0.0f);
+        constexpr size_t SZ_TAIL_GUARD = 256u;
+        constexpr uint32_t SZ_POISON = 0x7fc0deadU;
+        const size_t y_active = static_cast<size_t>(M) * static_cast<size_t>(rows);
+        std::vector<float> y_ref(y_active, u2f(0x7fc0beefU));
         ref_gemv_multi_m_q6kp(W.data(), rb, rows, cols, x_plain.data(), M, y_ref.data(), rows);
 
-        for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM}) {
+        for (auto arm : {oq6::Arm::R2_STREAM, oq6::Arm::R2_SLM, oq6::Arm::R4_STREAM_256}) {
             AlignedBuf<float> y_got;
-            y_got.alloc(static_cast<size_t>(M) * static_cast<size_t>(rows), 64);
+            y_got.alloc(y_active + SZ_TAIL_GUARD, 64);
+            std::fill_n(y_got.data(), y_got.size(), u2f(SZ_POISON));
             oq6::Spec sp{W.data(), rb, W.size(), x_lane.data(), static_cast<int>(lx), x_lane.size(),
-                         y_got.data(), rows, y_got.size(), rows, cols, M, arm};
+                         y_got.data(), rows, y_active, rows, cols, M, arm};
             oq6::eval_host(oq6::OutQ6Plan::make(sp));
-            int diffs = 0;
-            for (size_t i = 0; i < y_ref.size(); ++i) diffs += (fbits(y_ref[i]) != fbits(y_got[i]));
-            check(diffs == 0, "OutQ6KM signed-zero exactness matches GemvMultiM bit-for-bit");
+            int diffs = 0, guard_err = 0, poison_err = 0;
+            for (size_t i = 0; i < y_active; ++i) {
+                diffs += (fbits(y_ref[i]) != fbits(y_got[i]));
+                poison_err += (fbits(y_got[i]) == SZ_POISON);
+            }
+            for (size_t i = y_active; i < y_got.size(); ++i) {
+                guard_err += (fbits(y_got[i]) != SZ_POISON);
+            }
+            check(diffs == 0 && poison_err == 0 && guard_err == 0,
+                  "OutQ6KM signed-zero exactness matches GemvMultiM bit-for-bit with poisoned active & 256-float guard");
         }
     }
 }
