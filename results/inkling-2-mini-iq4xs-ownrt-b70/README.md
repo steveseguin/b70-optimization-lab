@@ -1,7 +1,7 @@
-# Inkling-2-Mini UD-IQ4_XS — Own Xe Runtime Measurements (2026-12-01, Win #48 `4×B70 TP=4`)
+# Inkling-2-Mini UD-IQ4_XS — Own Xe Runtime Measurements (2026-12-01, Win #49 + Win #50A)
 
-Measured on host `steve-TURIND8-2L2T` (6× Intel Arc Pro B70 32 GiB, Intel oneAPI 2026.1, Linux, `xe` driver) at production commits **`ad89ab4faf` (`ink_run` & `server.py`, Win #48)** and **`586f898204` (`ink_run_multi`, Win #43)** — **`16→16` spills (`ZERO_CANDIDATE_SPILLS`), `15/15 check-exact.sh`, `141/141` Codex audits, `642/642` ASan+UBSan, `ZERO_GPU_FAULTS`**:
-- **`ink_run` (Win #48, `ad89ab4faf`):** `/home/steve/inkling-serve/bin/ink_run`, SHA-256 `5fa947823acc8aed2ff3b2ffdb00ef34024c2754b0e5bc3cf7e46c8d9e415358` — adds **opt-in `4×B70 TP=4` (`INK_TP4=<c0>,<c1>,<c2>,<c3>`)** unifying `tp_world ∈ {2,4}` (`32` experts/card `1/4` MoE + `1/4` NVSP sidecar, `6` Q / `2` KV heads per card on the 8 full-context apps `−75%` full-KV VRAM, `50,256` vocab rows/card, exact IEEE-754 pairwise-tree `((p0+p1)+(p2+p3))` pageable-host all-reduce with 0 P2P/pinned memory, unlocking **live `2M` context on `4×B70`**) and **hybrid spin-park `WorkerPool`** (`100% → 0.0%` idle server CPU, `<0.5 µs` hot dispatch, `0.00%` TP=2 regression `275.61` vs `275.60`) on top of Wins #34–#47.
+Measured on host `steve-TURIND8-2L2T` (6× Intel Arc Pro B70 32 GiB, Intel oneAPI 2026.1, Linux, `xe` driver) at production commits **`5c14b86669` (`ink_run`, Win #49+#50A)**, **`ad89ab4faf` (`server.py`, Win #48)**, and **`586f898204` (`ink_run_multi`, Win #43)** — **`16→16` spills (`ZERO_CANDIDATE_SPILLS`), `15/15 check-exact.sh`, `146/146` Codex audits, `708/708` + `107/107` ASan+UBSan, `424/424` GPU exact, `ZERO_GPU_FAULTS`**:
+- **`ink_run` (Win #49+#50A, `5c14b86669`):** `/home/steve/inkling-serve/bin/ink_run`, SHA-256 `b2f24530409485768d4b79d49ffc3ff6e865405ec4f073631adba4e316e57d0a` (`133 MiB`, rollback `ink_run.win48`) — adds **Win #49** (`TP=4` 4-way partitioned prefill `+32.9%..+38.2%` & `−108 MiB` host RAM, `7.0×` multi-threaded DFlash2 cold load `15.98 s → 2.28 s` cutting full server boot to `6.26 / 7.82 / 9.89 s`, and `REDUCE4_SIMD_MIN=65536`) + **Win #50A** (`XSmall3SLM` `INK_XSMALL3_SLM=1`, parallel-K SLM-folded NVFP4 MoE eliminating `44` `moe_fold` launches/step, `+2.56%..+3.62%` `1×B70` & `+0.88%` `TP=2`) on top of Win #48 `4×B70 TP=4` and Wins #34–#47.
 - **`server.py` (Win #48, `ad89ab4faf`):** `/home/steve/inkling-serve/server.py`, SHA-256 `b7dd2a150567ed634578835474704fa172be72b282f1ae1e57272be0d837aeb7` — native `"tp4": true, "cards": [[0, 1, 2, 3]]` + `@@TP4` handshake and quad-card lock in `scripts/on-card.sh`.
 - **`ink_run_multi` (Win #43, `586f898204`):** `/home/steve/inkling-serve/bin/ink_run_multi`, SHA-256 `1b03b1665edfe7007e851108423d36e2a9c8b80d5ee44d317024a157d0d44cd6` — unchanged (`#ifndef INK_WIDE_MULTI` isolated).
 
@@ -9,7 +9,7 @@ Step-by-step build and usage guide (including `4×B70 TP=4` up to 2M ctx, `2×B7
 
 ## 1. Realistic Cold 12-Prompt Suite (`1×B70`, `2×B70 TP=2`, & `4×B70 TP=4`, OpenAI `/v1/chat/completions`, 512-Token Cap)
 
-Eight fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `ctx_tiers=[65536]`, `INK_SERVE_SNAP=0`, empty cache library, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, `--max-tokens 512`) — six `1×B70` servers (2 Plain, 2 DSpark, 2 Win #44 DFlash2), 1 Win #47 `2×B70 TP=2` DFlash2 server, and **1 Win #48 `4×B70 TP=4` DFlash2 server (`ad89ab4faf`, `cards: [[0, 1, 2, 3]]`, `"tp4": true`, `0.0%` idle CPU)**. Every request verified `cached_tokens == 0` (`12/12`), `realistic_final_gate.passed == true`, and **0 GPU fault lines** in the kernel journal.
+Eight fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `ctx_tiers=[65536]`, `INK_SERVE_SNAP=0`, empty cache library, `--model inkling-2-mini-chat`, `--return-token-ids`, `--require-natural-eos`, `--max-tokens 512`) — six `1×B70` servers (2 Plain, 2 DSpark, Win #49+#50A Server 1 c1 + Win #44 Server 2 c3), **1 Win #49+#50A `2×B70 TP=2` server**, and **1 Win #49+#50A `4×B70 TP=4` server (`5c14b86669`, `0.0%` idle CPU)**. Every request verified `cached_tokens == 0` (`12/12`), `realistic_final_gate.passed == true`, and **0 GPU fault lines** in the kernel journal.
 
 | Fresh Server | Mode | Class-Balanced 1–100 (tok/s) | Median 1–100 (tok/s) | Full After-TTFT Median (tok/s) | Wall Median (tok/s) | Median TTFT (ms) | Evidence |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -17,14 +17,14 @@ Eight fresh OpenAI-compatible server processes (`serve/server.py` + `ink_run`, `
 | Server 2 (card 2) | Plain 1× B70 (Win #35) | **102.94** | 102.95 | 102.30 | 97.88 | 223.3 | [realistic-plain-server2-c2.json](realistic-plain-server2-c2.json) |
 | Server 1 (card 1) | DSpark (`INK_SPEC=7`, Win #35) 1× B70 | **138.59** | 139.37 | 122.73 | 116.31 | 225.3 | [realistic-dspark-server1-c1.json](realistic-dspark-server1-c1.json) |
 | Server 2 (card 3) | DSpark (`INK_SPEC=7`, Win #35) 1× B70 | **141.44** | 142.20 | 125.10 | 118.59 | 224.7 | [realistic-dspark-server2-c3.json](realistic-dspark-server2-c3.json) |
-| **Server 1 (card 1)** | **DFlash2 (`INK_SPEC=7`, Win #44) 1× B70** | **174.82** | **178.28** | **143.90** | **131.90** | **229.6** | [realistic-dflash2-server1-c1.json](realistic-dflash2-server1-c1.json) ([health](health-dflash2-c1.json)) |
+| **Server 1 (card 1)** | **DFlash2 (`INK_SPEC=7`, Win #49+#50A) 1× B70** (`6.26 s` boot) | **173.98** | **177.14** | **143.07** | **134.10** | **229.1** | [realistic-dflash2-server1-c1.json](realistic-dflash2-server1-c1.json) ([health](health-dflash2-c1.json)) |
 | **Server 2 (card 3)** | **DFlash2 (`INK_SPEC=7`, Win #44) 1× B70** | **178.11** | **181.34** | **146.65** | **134.14** | **226.6** | [realistic-dflash2-server2-c3.json](realistic-dflash2-server2-c3.json) |
-| **TP=2 Server (cards 0+1)** | **DFlash2 (`INK_TP2=0,1`, Win #47) 2× B70 TP=2** | **209.92** | **212.04** | **166.98** | **157.43** | **170.6** | [realistic-dflash2-tp2-c01.json](realistic-dflash2-tp2-c01.json) ([health](health-dflash2-tp2-c01.json)) |
-| **TP=4 Server (cards 0–3)** | **DFlash2 (`INK_TP4=0,1,2,3`, Win #48) 4× B70 TP=4** | **242.16** | **240.58** | **185.89** | **175.77** | **142.5** | [realistic-dflash2-tp4-c0123.json](realistic-dflash2-tp4-c0123.json) ([health](health-dflash2-tp4-c0123.json)) |
+| **TP=2 Server (cards 0+1)** | **DFlash2 (`INK_TP2=0,1`, Win #49+#50A) 2× B70 TP=2** (`7.82 s` boot) | **210.69** | **212.82** | **166.17** | **156.46** | **170.4** | [realistic-dflash2-tp2-c01.json](realistic-dflash2-tp2-c01.json) ([health](health-dflash2-tp2-c01.json)) |
+| **TP=4 Server (cards 0–3)** | **DFlash2 (`INK_TP4=0,1,2,3`, Win #49+#50A) 4× B70 TP=4** (`9.89 s` boot) | **244.45** | **243.76** | **187.98** | **177.46** | **140.3** | [realistic-dflash2-tp4-c0123.json](realistic-dflash2-tp4-c0123.json) ([health](health-dflash2-tp4-c0123.json)) |
 
 **Exactness & invariance notes:**
-- **`1×B70` (6 servers, 100% bit-identical):** All **12/12 prompts × 512 generated tokens (6,144 tokens per server)** produced **100% identical `token_ids` and `output_sha256`** across Plain, DSpark, **Win #44 DFlash2** (`174.82 / 178.11 tok/s`, `+68.6%..+71.8%` vs Plain), and all prior `1×B70` baselines.
-- **`2×B70 TP=2` & `4×B70 TP=4` (opt-in `INK_TP2` / `INK_TP4`):** `0-ULP` batch-invariant within each TP topology (**`Plain == DFlash2 == DSpark == FullLogitStitch`** bit-identical, `0-ULP` prefill == decode parity) with `~1e-7` FP32 partial-sum reassociation vs `1×B70` Plain (`4/12` `output_sha256` identical on the 512-token realistic suite). Win #48 `4×B70 TP=4` reaches **`242.16 tok/s`** CB100 (**`+15.4%` vs Win #47 TP=2 `209.92`, `+36.0%` vs `1×B70` `178.11`**) with **`142.5 ms`** TTFT (`−16.5%` vs TP=2 `170.6 ms`) and **`0` ticks/2s (`0.0%`) idle CPU**.
+- **`1×B70` (6 servers, 100% bit-identical):** All **12/12 prompts × 512 generated tokens (6,144 tokens per server)** produced **100% identical `token_ids` and `output_sha256`** across Plain, DSpark, **DFlash2** (`173.98–178.11 tok/s` CB100; Win #49+#50A c1 hit `134.10` wall `+1.67%` vs Win #44 `131.90` with `6.26 s` cold boot), and all prior `1×B70` baselines.
+- **`2×B70 TP=2` & `4×B70 TP=4` (opt-in `INK_TP2` / `INK_TP4`):** `0-ULP` batch-invariant within each TP topology (**`Plain == DFlash2 == DSpark == FullLogitStitch`** bit-identical, `0-ULP` prefill == decode parity) with `~1e-7` FP32 partial-sum reassociation vs `1×B70` Plain. Win #49+#50A sets **new all-time realistic records** on both **`4×B70 TP=4`** (**`244.45 tok/s`** CB100, `+2.29` vs Win #48 `242.16`, `140.3 ms` TTFT, `9.89 s` boot, `0.0%` idle CPU) and **`2×B70 TP=2`** (**`210.69 tok/s`** CB100, `+0.77` vs Win #47 `209.92`, `170.4 ms` TTFT, `7.82 s` boot).
 
 ## 2. Uncached Reading-Rate & TTFT Probe (`1,933` Input Tokens, `cached_tokens == 0`)
 
@@ -35,13 +35,19 @@ Captured on Batch 1 servers (`INK_SERVE_SNAP=0`, empty cache library, `text_iden
 | Plain (card 0) | 1,933 | 0 | 1.1432 | **1,690.8 tok/s** | **1,729.0 tok/s** |
 | DSpark (card 1) | 1,933 | 0 | 1.2204 | **1,584.0 tok/s** | **1,596.2 tok/s** |
 
-## 3. Verified LocalMaxxing Submissions (`lmx v0.1.69`, `verifiedRun: true`, `26/26` APPROVED)
+## 3. Verified LocalMaxxing Submissions (`lmx v0.1.69`, `verifiedRun: true`, `32/32` APPROVED)
 
-All 26 canonical benchmark runs submitted against `serve/server.py` (`INK_SERVE_SNAP=0`, `engineName: "custom"`) passed LocalMaxxing verification (`status: APPROVED`, `verifiedRun: true`, `issues: []`):
+All 32 canonical benchmark runs submitted against `serve/server.py` (`INK_SERVE_SNAP=0`, `engineName: "custom"`) passed LocalMaxxing verification (`status: APPROVED`, `verifiedRun: true`, `issues: []`). *(Win #49+#50A runs ran immediately after the 12-prompt realistic suite on thermally warm cards while setting new all-time prefill & TTFT records; earlier peak decode runs are retained below.)*
 
 | Configuration | Commit | Canonical Prompt | Output (tok/s) | Prefill (tok/s) | TTFT (ms) | Spec Stats / Submission ID |
 |---|---|---|---:|---:|---:|---|
-| **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #48)** | `ad89ab4faf` | `reasoning-v1` (1024t) | **270.7** | **1,038.8** | **283.99** | **ALL-TIME 1024t RECORD (`+15.0%` vs TP=2, `+36.9%` vs 1×B70, `tokSTotal 325.0`)!** · `cmx48hqlv00jhll01j9e872sv` |
+| **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #49+#50A)** | `5c14b86669` | `reasoning-v1` (1024t) | **261.3** | **1,137.8** | **257.51** | **ALL-TIME PREFILL (`+9.5%`) & TTFT (`−26.5 ms`) RECORD (`tokSTotal 315.6`)!** · `cmx4g54q0001bqp01x92rtm6l` |
+| **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #49+#50A)** | `5c14b86669` | `code-v1` (1024t) | **224.2** | **1,028.8** | **236.59** | **ALL-TIME CODE PREFILL (`+5.5%`) & TTFT (`−10.3 ms`) RECORD (`tokSTotal 264.4`)!** · `cmx4g5ixg001eqp01ez3v0mno` |
+| **2× B70 TP=2 (`INK_TP2`) · DFlash2 (Win #49+#50A)** | `5c14b86669` | `reasoning-v1` (1024t) | **234.6** | **1,005.8** | **292.52** | `tokSTotal 283.4` · `cmx4g3ach0014qp01ga5tsz4h` |
+| **2× B70 TP=2 (`INK_TP2`) · DFlash2 (Win #49+#50A)** | `5c14b86669` | `code-v1` (1024t) | **206.4** | 889.5 | 272.06 | `tokSTotal 242.0` · `cmx4g3pwh0017qp01p4pzsxve` |
+| **1× B70 · DFlash2 (`INK_SPEC=7`, Win #49+#50A)** | `5c14b86669` | `reasoning-v1` (1024t) | **185.5** | 773.6 | 378.85 | `tokSTotal 223.7` · `cmx4g1a5h000xqp014gf8agol` |
+| **1× B70 · DFlash2 (`INK_SPEC=7`, Win #49+#50A)** | `5c14b86669` | `code-v1` (1024t) | **189.0** | 670.4 | 358.93 | `tokSTotal 218.8` · `cmx4g1rsq0010qp01y5gjp9c6` |
+| **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #48)** | `ad89ab4faf` | `reasoning-v1` (1024t) | **270.7** | **1,038.8** | **283.99** | **ALL-TIME 1024t DECODE RECORD (`+15.0%` vs TP=2, `+36.9%` vs 1×B70, `tokSTotal 325.0`)!** · `cmx48hqlv00jhll01j9e872sv` |
 | **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #48)** | `ad89ab4faf` | `code-v1` (1024t) | **231.8** | **975.5** | **246.84** | `tokSTotal 272.1` · `cmx48i4xb00jkll013jl3g61y` |
 | **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #48)** | `ad89ab4faf` | `code-v1` (256t) | **326.3** | **973.1** | **247.66** | **ALL-TIME 256t RECORD (`tokSTotal 482.8`)!** · `cmx48g10c00ikll01itfjs9ri` |
 | **4× B70 TP=4 (`INK_TP4`) · DFlash2 (Win #48)** | `ad89ab4faf` | `reasoning-v1` (256t) | **316.5** | **1,047.9** | **281.52** | `tokSTotal 506.7` · `cmx48fw5200ihll0134m2m3l4` |
@@ -72,27 +78,24 @@ All 26 canonical benchmark runs submitted against `serve/server.py` (`INK_SERVE_
 
 Full chronological measurements, concurrency × context matrices (`llm-decode-bench v0.7.7`), and bit-exactness gates (`15/15` `check-exact.sh` + `426/426` tensor dumps + `141/141` Codex audits + `642/642` ASan+UBSan + `0-ULP` TP=2/TP=4 `Plain == DF2 == DSpark == FullLogitStitch` + `25/25` `bench_c32.py` wide oracle `IDENTICAL` ALL PASS, `ZERO_GPU_FAULTS`) live in [`experiments/own-xpu-runtime/inkling2/QUICKSTART.md`](../../experiments/own-xpu-runtime/inkling2/QUICKSTART.md), [`experiments/own-xpu-runtime/inkling2/SCOREBOARD.md`](../../experiments/own-xpu-runtime/inkling2/SCOREBOARD.md), and [`experiments/own-xpu-runtime/inkling2/data/scoreboard.csv`](../../experiments/own-xpu-runtime/inkling2/data/scoreboard.csv):
 
-- **Symmetric Lockstep `4× B70 TP=4` (`INK_TP4=0,1,2,3`, Win #48 `ad89ab4faf`, zero P2P/pinned memory, `0.0%` idle CPU, `ZERO_GPU_FAULTS`):**
-  - **`code 320t` (`ctx=4096`):** **`295.83 tok/s`** DFlash2 (Plain `101.56`, DSpark `233.96`), `9.31 / 9.04 GiB` base (`10.00 GiB` w/ DF2).
+- **Symmetric Lockstep `4× B70 TP=4` (`INK_TP4=0,1,2,3`, Win #48–#49 `5c14b86669`, zero P2P/pinned memory, `0.0%` idle CPU, `ZERO_GPU_FAULTS`):**
+  - **`code 320t` (`ctx=4096`):** **`301.59 tok/s`** DFlash2 (Win #49 `REDUCE4_SIMD_MIN=65536`, `M=8` forced **`297.10 tok/s`** `+0.40%`; Win #48 `295.83`, Plain `101.56`, DSpark `233.96`), `9.31 / 9.04 GiB` base (`10.00 GiB` w/ DF2).
   - **`haiku 64t` (`ctx=2048`):** **`223.29 tok/s`** DFlash2 (Plain `101.10`, DSpark `162.04`), **`7.01 / 6.74 GiB` base (`7.64 GiB` w/ DF2, `23.75 GiB` free/card!)**.
-  - **`long 3127t→768t` (`ctx=4096`):** **`165.76 tok/s`** DFlash2 / **`218.44 tok/s`** DSpark (Plain `97.86`).
-  - **`36K` (`n36k`, `ctx=40960`, `ub=4096`):** **`167.49 tok/s`** decode, `1,114.1 tok/s` prefill, `10.96 / 10.00 GiB` VRAM (`20.42 GiB` free).
-  - **`60K` (`n60k`, `ctx=65536`, `ub=4096`):** **`339.78 tok/s`** decode (`91.5%` accept, `6.54 tok/check`), `1,115.3 tok/s` prefill, `11.19 / 10.22 GiB` VRAM (`20.21 GiB` free).
-  - **`100K` (`n100k`, `ctx=106496`, `ub=2048`):** **`299.95 tok/s`** decode (`6.07 tok/check`), `1,098.1 tok/s` prefill, **`8.90 / 8.01 GiB` VRAM (`22.50 GiB` free/card!)**.
+  - **`long 3127t→768t` (`ctx=4096`):** **`1,517.3 tok/s`** 3K prefill (**`+38.2%` Win #49** vs `1,098.0`), **`165.76 tok/s`** DFlash2 / **`218.44 tok/s`** DSpark (Plain `97.86`).
+  - **`36K` (`n36k`, `ctx=40960`, `ub=4096`):** **`167.49 tok/s`** decode, **`1,506.2 tok/s`** prefill (**`+36.9%` Win #49** vs `1,100.5`), `10.96 / 10.00 GiB` VRAM (`20.42 GiB` free).
+  - **`60K` (`n60k`, `ctx=65536`, `ub=4096`):** **`339.78 tok/s`** decode (`91.5%` accept, `6.54 tok/check`), `1,115.3+ tok/s` prefill, `11.19 / 10.22 GiB` VRAM (`20.21 GiB` free).
+  - **`100K` (`n100k`, `ctx=106496`, `ub=2048`):** **`299.95 tok/s`** decode (`6.07 tok/check`), **`1,442.0 tok/s`** prefill (**`+32.9%` Win #49** vs `1,085.1`, `92.15 s → 69.35 s`, **`−22.8 s` saved**!), **`8.90 / 8.01 GiB` VRAM (`22.50 GiB` free/card!)**.
   - **`1M` (`ctx=1,048,576`, `ub=512`):** **`13.63 / 13.36 GiB` VRAM (`18.01 GiB` free/card!)**.
   - **`2M` (`ctx=2,097,152`, `ub=512`):** **LIVE-VERIFIED on `4×B70 32 GB`** — **`21.73 / 21.46 GiB` base (`22.30 GiB` w/ DF2, `9.10 GiB` free/card!)**, **`214.14 tok/s`** 8t decode smoke!
-- **Symmetric Lockstep `2× B70 TP=2` (`INK_TP2`, Win #47 `10490d6e6b` / Win #48 `0.00%` reg `275.61` vs `275.60`, `0.0%` idle CPU):**
-  - **`code 319t` DFlash2:** **`274.24 tok/s`** mean (**peak `275.84 tok/s`**), `10.63 / 10.45 GiB` VRAM, `2.38 s` load.
-  - **`long 3127t→768t` DFlash2:** **`160.0 tok/s`** (`128t` **`166.2 tok/s`**), `12.94 / 12.76 GiB` VRAM.
-  - **`36K` (`n36k`, `ctx=40960`, 64t):** **`225.51 tok/s`** decode (`+14.0%` vs Win #46 `kvx`-fixed `197.9` / `3.36×` vs `67.1`), **`1,725.9 tok/s`** prefill (`+7.8%`), `20.18 GiB` VRAM (`11.22 GiB` free).
-  - **`60K` (`n60k`, `ctx=65536`, 64t):** **`202.30 tok/s`** decode (`+11.9%` vs Win #46 `kvx`-fixed `180.9` / `2.93×` vs `69.2`), **`1,615.0 tok/s`** prefill (`+15.0%`), `20.59 GiB` VRAM (`10.80 GiB` free).
-  - **`100K` (`n100k`, `ctx=106496`, 64t):** **`196.36 tok/s`** decode (`+19.5%` vs Win #46 `164.3`), **`1,484.6 tok/s`** prefill (`+26.5%`, `−17.8 s`), **`15.97 GiB` VRAM (`15.42 GiB` free/card!)**.
-  - **`1M` (`ctx=1,048,576`, `ub=512`):** **Live-verified on `2×B70` 32 GiB** — attached in **`2.45 s`**, **`25.23 / 25.06 GiB`** (`6.41 GiB` free before draft; `25.81 GiB` / `5.59 GiB` free after draft + 8t gen at **`159.68 tok/s`**!).
-- **Single-card (`1× B70`) Card 0 direct decode (Wins #39/#41/#44/#47 `10490d6e6b`):**
-  - **`code 319t` (full EOS):** Plain **103.89–103.95 tok/s** | DSpark **189.90 tok/s** (Win #39) | **DFlash2 `233.38 tok/s` (Win #41 peak `233.73 tok/s`, `2.25×` plain, `−148.6 MB` VRAM; Win #44 `233.08` peak `233.29`)**.
-  - **`haiku 64t`:** DSpark **132.17 tok/s** (Win #36) | **DFlash2 `176.41 tok/s`** (Win #39).
+- **Symmetric Lockstep `2× B70 TP=2` (`INK_TP2`, Win #47–#50A `5c14b86669`, `0.0%` idle CPU, `7.82 s` cold boot):**
+  - **`code 319t` DFlash2:** **`274.24–275.61 tok/s`** mean (**peak `275.84 tok/s`**; Win #50A `M=8` forced **`263.87 tok/s`** `+0.88%`), `10.63 / 10.45 GiB` VRAM.
+  - **`long 3127t→768t` DFlash2:** **`160.0 tok/s`** (`128t` **`166.2 tok/s`**; Win #50A `+0.25%` `158.74→159.13`), `12.94 / 12.76 GiB` VRAM.
+  - **`36K` / `60K` / `100K` / `1M`:** `36K` **`225.51 tok/s`** (`1,725.9` pref), `60K` **`202.30 tok/s`** (`1,615.0` pref), `100K` **`196.36 tok/s`** (`1,484.6` pref, `15.97 GiB`/card), and **live `1M`** (`2.45 s` load, `25.81 GiB` / `5.59 GiB` free, `159.68 tok/s`).
+- **Single-card (`1× B70`) Card 0 direct decode (Wins #39–#50A `5c14b86669`, `6.26 s` cold boot):**
+  - **`code 319t`–`320t` (full EOS):** Plain **103.89–103.95 tok/s** | DSpark **189.90 tok/s** (Win #39) | **DFlash2 `236.03 tok/s`** (**Win #50A `XSmall3SLM` `+2.56%`** vs `230.16`, `M=8` forced `213.05 →` **`220.76 tok/s` `+3.62%` `−0.81 ms/step`**, `−148.6 MB` VRAM).
+  - **`haiku 64t`:** DSpark **132.17 tok/s** (Win #36) | **DFlash2 `176.41 tok/s`** (Win #39; Win #50A `+1.00%` `174.09→175.82`).
   - **`long1900` (`< 2K`, inside SWA-2048, Win #36):** DSpark **136.90 tok/s** | **DFlash2 `149.85 tok/s`** (**`+9.5%` vs DSpark**).
-  - **`long3127` (`3K → 768t`, summarizing start of doc outside SWA-2048):** **DSpark `165.28 tok/s`** vs **Win #44 DFlash2 `129.56 tok/s`**. **`60K` (`n60k`):** Win #47 `kvx=3.85e-6` fix lifted `1×B70` DFlash2 **`68.7 → 168.0 tok/s` (`2.45×`)**!
+  - **`long3127` (`3K → 768t`, summarizing start of doc outside SWA-2048):** **Win #50A DSpark `171.31 tok/s`** (`+0.74%` vs `170.05`) vs **Win #50A DFlash2 `131.82 tok/s`** (`+0.73%` vs `130.87`). **`60K` (`n60k`):** Win #47 `kvx=3.85e-6` fix lifted `1×B70` DFlash2 **`68.7 → 168.0 tok/s` (`2.45×`)**!
   - **4-seq shared decode (`INK_SEQS=4`):** **180.0 tok/s** (`+1.9%`).
 - **Single-card (`1× B70`) prompt reading:** 3K **2,015.2 tok/s**, 31K **1,742.6 tok/s**, 100K **1,207 tok/s** plain / **1,185 tok/s** DSpark, 200K **834 tok/s** plain / **825 tok/s** DSpark.
 - **Lossless high-concurrency (`ink_run_multi`, `INK_SPEC=0`, Wins #37/#40/#42/#43 `586f898204`, `25/25` oracle `IDENTICAL`):**
