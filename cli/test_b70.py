@@ -391,6 +391,31 @@ class TestDaemonControlPlane(unittest.TestCase):
         self.assertIn("qwen-slot", ids)
         self.assertIn("inkling-2-mini-chat", ids)
 
+    def test_switch_and_load_use_daemon_state_unless_port_is_explicit(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "daemon.json"
+            state.write_text(json.dumps({"host": "0.0.0.0", "port": 8017}), encoding="utf-8")
+            with mock.patch.object(main, "daemon_state_path", return_value=state):
+                cases = [
+                    ("switch", [], 8017, False),
+                    ("load", [], 8017, True),
+                    ("load", ["--port", "8020"], 8020, True),
+                ]
+                for command, flags, port, keep_existing in cases:
+                    with self.subTest(command=command, flags=flags):
+                        with mock.patch.object(main, "_http_json", return_value={}) as request:
+                            self.assertEqual(main.main([command, "fixture", *flags]), 0)
+                        self.assertEqual(request.call_args.args[0], f"http://127.0.0.1:{port}/admin/models/load")
+                        self.assertEqual(request.call_args.kwargs["payload"]["keep_existing"], keep_existing)
+                state.unlink()
+                with mock.patch.object(main, "_http_json", return_value={}) as request:
+                    self.assertEqual(main.main(["load", "fixture"]), 0)
+                self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8001/admin/models/load")
+        parser = main.build_parser()
+        for command in ("serve", "run", "bench"):
+            with self.subTest(command=command):
+                self.assertEqual(parser.parse_args([command, "fixture"]).port, 8001)
+
     def test_inline_ctxkeeper_intent_parsing(self):
         raw = json.dumps({"model": "inkling-2-mini+ctx", "messages": []}).encode()
         want, new_body, model = daemon._parse_ctxkeeper_intent(raw, None)
