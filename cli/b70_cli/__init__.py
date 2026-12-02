@@ -1,3 +1,3 @@
-"""b70 — CLI-first model runner, binary release manager, live telemetry & multi-engine router for Intel Arc Pro B70."""
+"""b70 — CLI-first model runner, multi-card router, live web/TUI dashboard & universal B70 engine manager."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

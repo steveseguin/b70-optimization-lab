@@ -71,6 +71,7 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             _make_synthetic_gguf(d / "Inkling-2-Mini-UD-IQ4_XS.gguf", "inkling2_loop", "Inkling-2-Mini")
             _make_synthetic_gguf(d / "dflash2-Inkling-2-Mini-Q8_0.gguf", "inkling2_draft", "DFlash2")
             _make_synthetic_gguf(d / "custom-llama-8b.gguf", "llama", "Custom Llama 8B")
+            _make_synthetic_gguf(d / "custom-gemma4-12b.gguf", "gemma4", "Custom Gemma4 12B")
 
             entries = catalog.discover_models(extra_dirs=[d])
             self.assertEqual(entries[0].id, "inkling-2-mini")
@@ -80,13 +81,20 @@ class TestCatalogAndDiscovery(unittest.TestCase):
 
             custom = next((e for e in entries if e.id == "custom-llama-8b"), None)
             self.assertIsNotNone(custom)
-            self.assertEqual(custom.tier, 2)
-            self.assertEqual(custom.engine, "llama-server")
+            self.assertEqual(custom.tier, 1)
+            self.assertEqual(custom.engine, "b70-universal")
             self.assertEqual(custom.architecture, "llama")
+
+            t2 = next((e for e in entries if e.id == "custom-gemma4-12b"), None)
+            self.assertIsNotNone(t2)
+            self.assertEqual(t2.tier, 2)
+            self.assertEqual(t2.engine, "llama-server")
 
             # Direct path resolution
             direct = catalog.resolve_model(str(d / "custom-llama-8b.gguf"))
-            self.assertEqual(direct.engine, "llama-server")
+            self.assertEqual(direct.engine, "b70-universal")
+            direct2 = catalog.resolve_model(str(d / "custom-gemma4-12b.gguf"))
+            self.assertEqual(direct2.engine, "llama-server")
 
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
@@ -201,6 +209,42 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
                     self.assertEqual(pl.command[pl.command.index("-ctk") + 1], kv)
                     self.assertEqual(pl.command[pl.command.index("-ctv") + 1], kv)
 
+    def test_b70_universal_adapter_quality_and_routing(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            eng = td_p / "b70-universal-v0.1"
+            (eng / "bin").mkdir(parents=True)
+            (eng / "serve").mkdir(parents=True)
+            (eng / "scripts").mkdir(parents=True)
+            (eng / "bin" / "b70_engine").write_text("", encoding="utf-8")
+            (eng / "bin" / "tokhelper").write_text("", encoding="utf-8")
+            (eng / "serve" / "universal_server.py").write_text("", encoding="utf-8")
+            (eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
+
+            for arch in ("llama", "qwen2", "qwen3", "phi3"):
+                p = _make_synthetic_gguf(td_p / f"{arch}.gguf", arch, f"Test {arch}")
+                entry = catalog.resolve_model(str(p))
+                self.assertEqual(entry.engine, "b70-universal")
+                self.assertEqual(entry.tier, 1)
+                with mock.patch.object(planner, "find_installed_universal_engine", return_value=eng):
+                    pl_lossless = planner.build_launch_plan(entry, planner.LaunchOptions(quality="lossless"), free_cards=[4])
+                    self.assertEqual(pl_lossless.backend, "b70-universal")
+                    self.assertEqual(pl_lossless.effective_quality, "lossless")
+                    self.assertEqual(pl_lossless.command[pl_lossless.command.index("--kv") + 1], "f16")
+                    self.assertIn("LOSSLESS", pl_lossless.fidelity_badge)
+
+                    pl_bal = planner.build_launch_plan(entry, planner.LaunchOptions(quality="balanced"), free_cards=[4])
+                    self.assertEqual(pl_bal.effective_quality, "balanced")
+                    self.assertEqual(pl_bal.command[pl_bal.command.index("--kv") + 1], "q8")
+                    self.assertIn("BALANCED", pl_bal.fidelity_badge)
+
+                    with self.assertRaises(ValueError):
+                        planner.build_launch_plan(
+                            entry,
+                            planner.LaunchOptions(quality="speed", strict_quality=True),
+                            free_cards=[4],
+                        )
+
 
 class TestDownloaderAndReleaseInstall(unittest.TestCase):
     def test_resumable_download_and_sha256(self):
@@ -297,12 +341,55 @@ class TestDaemonControlPlane(unittest.TestCase):
                 self.assertEqual(stats["status"], "ok")
                 self.assertIn("metrics", stats)
                 self.assertEqual(stats["metrics"]["requests_total"], 0)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ui", timeout=5) as r:
+                html = r.read().decode()
+                self.assertIn("b70d Live Dashboard", html)
+                self.assertIn("/admin/stats?stream=1", html)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+                ml = json.loads(r.read().decode())
+                self.assertEqual(ml["object"], "list")
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
                 self.assertEqual(h["status"], "idle")
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_multi_slot_least_busy_routing(self):
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
+
+        class FakeProc:
+            pid = 12345
+            def poll(self):
+                return None
+
+        def mk_slot(slot_name, model_id, port, in_flight=0):
+            plan = planner.LaunchPlan(
+                model_id=model_id, model_path="/tmp/m.gguf", backend="inkling2", tier=1,
+                effective_quality="lossless", requested_quality="lossless", fidelity_badge="LOSSLESS",
+                quality_warning=None, profile="single", cards=[5], topology_label="1xB70",
+                ctx=65536, concurrency=1, host="127.0.0.1", port=port, command=[], env={}, cwd="/tmp",
+            )
+            h = planner.WorkerHandle(plan=plan, process=FakeProc(), log_path=Path("/tmp/x.log"), started_at=0.0)
+            return daemon.ManagedSlot(name=slot_name, handle=h, in_flight=in_flight)
+
+        ctrl.slots["slot-a"] = mk_slot("slot-a", "inkling-2-mini", 19001, in_flight=3)
+        ctrl.slots["slot-b"] = mk_slot("slot-b", "inkling-2-mini", 19002, in_flight=0)
+        ctrl.slots["qwen-slot"] = mk_slot("qwen-slot", "qwen3-14b", 19003, in_flight=0)
+        ctrl.primary_slot = "slot-a"
+
+        # Exact alias routes directly
+        self.assertEqual(ctrl.route_slot("slot-a").name, "slot-a")
+        self.assertEqual(ctrl.route_slot("qwen-slot").name, "qwen-slot")
+        # Shared model_id routes to least-busy replica (slot-b has in_flight=0 < 3)
+        self.assertEqual(ctrl.route_slot("inkling-2-mini").name, "slot-b")
+        self.assertEqual(ctrl.route_slot("inkling-2-mini-chat").name, "slot-b")
+        # /v1/models aggregates all loaded slots
+        ids = {d["id"] for d in ctrl.openai_models_list()["data"]}
+        self.assertIn("slot-a", ids)
+        self.assertIn("slot-b", ids)
+        self.assertIn("qwen-slot", ids)
+        self.assertIn("inkling-2-mini-chat", ids)
 
     def test_inline_ctxkeeper_intent_parsing(self):
         raw = json.dumps({"model": "inkling-2-mini+ctx", "messages": []}).encode()

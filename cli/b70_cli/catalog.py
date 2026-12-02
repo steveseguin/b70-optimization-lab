@@ -33,6 +33,27 @@ INKLING2_RELEASE = {
     ),
 }
 
+B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3"})
+
+B70_UNIVERSAL_RELEASE = {
+    "tag": "engine-b70-universal-v0.1",
+    "version": "v0.1",
+    "asset_name": "b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "asset_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz"
+    ),
+    "asset_sha256": "2e10ddf3e9a42ec16b0dbd39bb1e1e4a818be78107a8bc7831a2c650155d173f",
+    "manifest_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-b70-universal-v0.1/manifest.json"
+    ),
+    "checksums_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-b70-universal-v0.1/SHA256SUMS.txt"
+    ),
+}
+
 
 @dataclass
 class ModelFileSpec:
@@ -275,8 +296,12 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
         arch = (meta.get("architecture") or "unknown").lower()
         if arch.endswith("-assistant") or arch.endswith("_assistant") or arch.endswith("_draft") or arch == "eagle3":
             continue
-        tier = 1 if arch == "inkling2_loop" else 2
-        engine = "inkling2" if tier == 1 else "llama-server"
+        if arch == "inkling2_loop":
+            tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
+        elif arch in B70_UNIVERSAL_ARCHS:
+            tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
+        else:
+            tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
         drafter, vision = _find_sidecars(p)
         entries.append(
@@ -292,12 +317,16 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 drafter_path=drafter,
                 vision_path=vision,
                 size_bytes=split_shard_total_bytes(p),
-                release=INKLING2_RELEASE if tier == 1 else None,
+                release=rel,
             )
         )
 
-    # Pin Tier 1 (B70-optimized) first, then installed Tier 2, then downloadable Tier 2
-    entries.sort(key=lambda e: (e.tier, 0 if e.local_path else 1, e.id))
+    # Pin flagship inkling2 first, then b70-universal native, then Tier-2 llama-server
+    def _sort_key(e: ModelEntry) -> tuple[int, int, str]:
+        eng_rank = 0 if e.engine == "inkling2" else (1 if e.engine == "b70-universal" else 2)
+        return (eng_rank, 0 if e.local_path else 1, e.id)
+
+    entries.sort(key=_sort_key)
     return entries
 
 
@@ -307,8 +336,12 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
     if p.is_file() and p.suffix.lower() == ".gguf":
         meta = read_gguf_meta(p)
         arch = (meta.get("architecture") or "unknown").lower()
-        tier = 1 if arch == "inkling2_loop" else 2
-        engine = "inkling2" if tier == 1 else "llama-server"
+        if arch == "inkling2_loop":
+            tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
+        elif arch in B70_UNIVERSAL_ARCHS:
+            tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
+        else:
+            tier, engine, rel = 2, "llama-server", None
         drafter, vision = _find_sidecars(p)
         return ModelEntry(
             id=p.stem.lower().replace("_", "-"),
@@ -321,7 +354,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
             drafter_path=drafter,
             vision_path=vision,
             size_bytes=p.stat().st_size,
-            release=INKLING2_RELEASE if tier == 1 else None,
+            release=rel,
         )
 
     entries = discover_models(extra_dirs)
@@ -357,11 +390,17 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
 
 
 def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
+    if e.engine == "inkling2":
+        tlabel = "B70-Optimized (inkling2)"
+    elif e.engine == "b70-universal":
+        tlabel = "B70-Native (b70_engine)"
+    else:
+        tlabel = "Universal (llama-server)"
     return {
         "id": e.id,
         "name": e.name,
         "tier": e.tier,
-        "tier_label": "B70-Optimized" if e.tier == 1 else "Universal (llama-server)",
+        "tier_label": tlabel,
         "engine": e.engine,
         "architecture": e.architecture,
         "installed": e.local_path is not None,

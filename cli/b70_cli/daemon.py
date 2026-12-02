@@ -1,5 +1,5 @@
-"""Local HTTP control daemon (b70d): OpenAI /v1/* streaming proxy, live /admin/stats telemetry,
-inline model+ctx ctxkeeper routing, and /admin/* live model switching."""
+"""Local HTTP control daemon (b70d): multi-card worker pool, smart model router,
+inline model+ctx ctxkeeper routing, live /admin/stats SSE telemetry, and built-in /ui dashboard."""
 from __future__ import annotations
 
 import collections
@@ -10,11 +10,13 @@ import signal
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from .catalog import discover_models, entry_to_dict, resolve_model
+from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
 from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
@@ -34,15 +36,23 @@ def daemon_state_path() -> Path:
     return d / "daemon.json"
 
 
+@dataclass
+class ManagedSlot:
+    name: str
+    handle: WorkerHandle
+    in_flight: int = 0
+
+
 class DaemonController:
-    """Thread-safe controller owning one active engine worker, live telemetry, and model switching."""
+    """Thread-safe multi-card controller owning a pool of concurrent model slots + smart routing."""
 
     def __init__(self, host: str, port: int, auto_switch: bool = False):
         self.host = host
         self.port = port
         self.auto_switch = auto_switch
         self.lock = threading.RLock()
-        self.worker: WorkerHandle | None = None
+        self.slots: dict[str, ManagedSlot] = {}
+        self.primary_slot: str | None = None
         self.started_at = time.time()
 
         # Live request telemetry
@@ -54,12 +64,48 @@ class DaemonController:
         self.last_ttft_ms: float | None = None
         self.last_decode_tps: float | None = None
         self.last_model: str | None = None
-        self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=10)
+        self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=12)
         self._prev_gpu_energy: dict[str, tuple[float, int]] = {}
 
-    def begin_request(self) -> None:
+    def _prune_dead_locked(self) -> None:
+        dead = [k for k, s in self.slots.items() if not s.handle.alive]
+        for k in dead:
+            self.slots.pop(k, None)
+        if self.primary_slot not in self.slots:
+            self.primary_slot = next(iter(self.slots), None)
+
+    def _slot_dict(self, s: ManagedSlot) -> dict[str, Any]:
+        w = s.handle
+        return {
+            "slot": s.name,
+            "model": w.plan.model_id,
+            "model_path": w.plan.model_path,
+            "backend": w.plan.backend,
+            "tier": w.plan.tier,
+            "quality": w.plan.effective_quality,
+            "requested_quality": w.plan.requested_quality,
+            "fidelity_badge": w.plan.fidelity_badge,
+            "quality_warning": w.plan.quality_warning,
+            "profile": w.plan.profile,
+            "cards": w.plan.cards,
+            "topology": w.plan.topology_label,
+            "ctx": w.plan.ctx,
+            "concurrency": w.plan.concurrency,
+            "upstream_url": w.base_url(),
+            "ctxkeeper_url": w.ctxkeeper_url(),
+            "pid": w.process.pid,
+            "in_flight": s.in_flight,
+            "log_path": str(w.log_path),
+            "uptime_s": round(time.time() - w.started_at, 1),
+        }
+
+    def begin_request(self, slot_name: str | None = None) -> None:
         with self.metrics_lock:
             self.requests_active += 1
+        if slot_name:
+            with self.lock:
+                if slot_name in self.slots:
+                    self.slots[slot_name].in_flight += 1
 
     def finish_request(
         self,
@@ -71,7 +117,12 @@ class DaemonController:
         wall_s: float,
         via_ctxkeeper: bool,
         status_code: int,
+        slot_name: str | None = None,
     ) -> None:
+        if slot_name:
+            with self.lock:
+                if slot_name in self.slots:
+                    self.slots[slot_name].in_flight = max(0, self.slots[slot_name].in_flight - 1)
         with self.metrics_lock:
             self.requests_active = max(0, self.requests_active - 1)
             self.requests_total += 1
@@ -85,6 +136,7 @@ class DaemonController:
             self.recent_requests.appendleft({
                 "ts": time.strftime("%H:%M:%S"),
                 "model": model,
+                "slot": slot_name,
                 "status": status_code,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -109,31 +161,9 @@ class DaemonController:
 
     def status(self) -> dict[str, Any]:
         with self.lock:
-            w = self.worker
-            active = None
-            if w is not None and w.alive:
-                active = {
-                    "model": w.plan.model_id,
-                    "model_path": w.plan.model_path,
-                    "backend": w.plan.backend,
-                    "tier": w.plan.tier,
-                    "quality": w.plan.effective_quality,
-                    "requested_quality": w.plan.requested_quality,
-                    "fidelity_badge": w.plan.fidelity_badge,
-                    "quality_warning": w.plan.quality_warning,
-                    "profile": w.plan.profile,
-                    "cards": w.plan.cards,
-                    "topology": w.plan.topology_label,
-                    "ctx": w.plan.ctx,
-                    "concurrency": w.plan.concurrency,
-                    "upstream_url": w.base_url(),
-                    "ctxkeeper_url": w.ctxkeeper_url(),
-                    "pid": w.process.pid,
-                    "log_path": str(w.log_path),
-                    "uptime_s": round(time.time() - w.started_at, 1),
-                }
-            elif w is not None and not w.alive:
-                self.worker = None
+            self._prune_dead_locked()
+            slots_list = [self._slot_dict(s) for s in self.slots.values()]
+            active = self._slot_dict(self.slots[self.primary_slot]) if (self.primary_slot and self.primary_slot in self.slots) else None
 
         doc = report_to_dict(run_doctor())
         return {
@@ -146,6 +176,7 @@ class DaemonController:
                 "uptime_s": round(time.time() - self.started_at, 1),
             },
             "active": active,
+            "slots": slots_list,
             "metrics": self.metrics_snapshot(),
             "hardware": {
                 "b70_count": doc["b70_count"],
@@ -166,6 +197,64 @@ class DaemonController:
         st["timestamp"] = time.time()
         return st
 
+    def route_slot(self, requested_model: str | None) -> ManagedSlot | None:
+        """Select best loaded slot by exact slot/model match (least-busy tie-break), else primary slot."""
+        with self.lock:
+            self._prune_dead_locked()
+            if not self.slots:
+                return None
+            if not requested_model:
+                return self.slots.get(self.primary_slot) if self.primary_slot else next(iter(self.slots.values()))
+
+            req = requested_model.strip()
+            req_base = req.removesuffix("-chat")
+            # 1. Exact slot name match
+            if req in self.slots:
+                return self.slots[req]
+            if req_base in self.slots:
+                return self.slots[req_base]
+            # 2. Match by loaded model_id (least-busy across replicas!)
+            cands = [
+                s for s in self.slots.values()
+                if s.handle.plan.model_id in (req, req_base)
+            ]
+            if cands:
+                return min(cands, key=lambda s: s.in_flight)
+            # 3. Single-slot convenience fallback
+            if len(self.slots) == 1:
+                return next(iter(self.slots.values()))
+            return None
+
+    def openai_models_list(self) -> dict[str, Any]:
+        """Return OpenAI /v1/models listing all loaded slots (+ -chat and +ctx variants)."""
+        now = int(time.time())
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        with self.lock:
+            self._prune_dead_locked()
+            for s in self.slots.values():
+                p = s.handle.plan
+                names = [s.name]
+                if p.model_id not in names:
+                    names.append(p.model_id)
+                if p.backend == "inkling2":
+                    names.append(f"{p.model_id}-chat")
+                if p.ctxkeeper_port:
+                    names.append(f"{s.name}+ctx")
+                    if f"{p.model_id}+ctx" not in names:
+                        names.append(f"{p.model_id}+ctx")
+                for nm in names:
+                    if nm in seen:
+                        continue
+                    seen.add(nm)
+                    items.append({
+                        "id": nm,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": f"b70:{p.backend}",
+                    })
+        return {"object": "list", "data": items}
+
     def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
@@ -177,6 +266,8 @@ class DaemonController:
                 f"Model '{entry.id}' is not installed locally. Run 'b70 pull {entry.id}' first."
             )
 
+        keep_existing = bool(payload.get("keep_existing", False))
+        slot_name = str(payload.get("slot") or entry.id).strip()
         upstream_port = pick_free_port("127.0.0.1")
         cards_raw = payload.get("cards")
         cards = [int(c) for c in cards_raw] if cards_raw else None
@@ -184,6 +275,16 @@ class DaemonController:
         gpus = int(gpus_raw) if gpus_raw is not None else None
         ctx = parse_ctx_size(payload.get("ctx"))
         ctx_per_sess = parse_ctx_size(payload.get("ctx_per_session")) or 8192
+
+        ck_enabled = bool(payload.get("ctxkeeper", False))
+        ck_port: int | None = None
+        if ck_enabled:
+            if payload.get("ctxkeeper_port"):
+                ck_port = int(payload["ctxkeeper_port"])
+            elif not keep_existing and not self.slots:
+                ck_port = self.port + 100
+            else:
+                ck_port = pick_free_port("127.0.0.1")
 
         opts = LaunchOptions(
             quality=str(payload.get("quality") or "lossless"),
@@ -198,51 +299,76 @@ class DaemonController:
             port=upstream_port,
             use_drafter=bool(payload.get("use_drafter", True)),
             use_vision=bool(payload.get("use_vision", False)),
-            ctxkeeper=bool(payload.get("ctxkeeper", False)),
-            ctxkeeper_port=(
-                int(payload["ctxkeeper_port"])
-                if payload.get("ctxkeeper_port")
-                else (self.port + 100 if payload.get("ctxkeeper") else None)
-            ),
+            ctxkeeper=ck_enabled,
+            ctxkeeper_port=ck_port,
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),
             ctxkeeper_recipe=str(payload.get("ctxkeeper_recipe") or "agent"),
         )
 
         with self.lock:
-            if self.worker is not None:
-                stop_worker(self.worker)
-                self.worker = None
+            self._prune_dead_locked()
+            if not keep_existing:
+                for old in list(self.slots.values()):
+                    stop_worker(old.handle)
+                self.slots.clear()
+                self.primary_slot = None
+                time.sleep(0.3)
+            elif slot_name in self.slots:
+                stop_worker(self.slots.pop(slot_name).handle)
                 time.sleep(0.3)
 
-            plan = build_launch_plan(entry, opts)
+            # Avoid cards already claimed by other loaded slots
+            used_cards = {c for s in self.slots.values() for c in s.handle.plan.cards}
+            doc = run_doctor()
+            free_cards = [c for c in doc.free_b70_cards if c not in used_cards]
+
+            plan = build_launch_plan(entry, opts, free_cards=free_cards)
             if plan.quality_warning:
                 print(f"[b70d] WARNING: {plan.quality_warning}", file=sys.stderr, flush=True)
             print(
-                f"[b70d] Loading {plan.model_id} via {plan.backend} ({plan.topology_label}) "
-                f"[{plan.fidelity_badge}]...",
+                f"[b70d] Loading slot '{slot_name}' ({plan.model_id}) via {plan.backend} "
+                f"({plan.topology_label}) [{plan.fidelity_badge}]...",
                 file=sys.stderr,
                 flush=True,
             )
             handle = start_worker(plan, wait_ready_s=float(payload.get("timeout_s") or 300.0))
-            self.worker = handle
+            self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle)
+            if self.primary_slot is None or not keep_existing:
+                self.primary_slot = slot_name
             print(
-                f"[b70d] Ready: {plan.model_id} on upstream {handle.base_url()}"
-                + (f" (ctxkeeper: {handle.ctxkeeper_url()}, inline: model+ctx)" if handle.ctxkeeper_url() else ""),
+                f"[b70d] Ready slot '{slot_name}' on upstream {handle.base_url()}"
+                + (f" (ctxkeeper: {handle.ctxkeeper_url()}, inline: {slot_name}+ctx)" if handle.ctxkeeper_url() else ""),
                 file=sys.stderr,
                 flush=True,
             )
         return self.status()
 
-    def unload_model(self) -> dict[str, Any]:
+    def unload_model(self, slot: str | None = None, unload_all: bool = False) -> dict[str, Any]:
         with self.lock:
-            if self.worker is not None:
-                print(f"[b70d] Unloading {self.worker.plan.model_id}...", file=sys.stderr, flush=True)
-                stop_worker(self.worker)
-                self.worker = None
+            if unload_all or not slot:
+                for s in list(self.slots.values()):
+                    print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
+                    stop_worker(s.handle)
+                self.slots.clear()
+                self.primary_slot = None
+            else:
+                target = self.slots.pop(slot, None)
+                if target is None:
+                    # Try matching by model_id
+                    for k, s in list(self.slots.items()):
+                        if s.handle.plan.model_id == slot:
+                            target = self.slots.pop(k)
+                            break
+                if target is None:
+                    raise KeyError(f"Slot '{slot}' is not loaded. Active slots: {list(self.slots)}")
+                print(f"[b70d] Unloading slot '{target.name}'...", file=sys.stderr, flush=True)
+                stop_worker(target.handle)
+                if self.primary_slot == target.name:
+                    self.primary_slot = next(iter(self.slots), None)
         return self.status()
 
     def shutdown(self) -> None:
-        self.unload_model()
+        self.unload_model(unload_all=True)
 
 
 def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None) -> tuple[bool, bytes | None, str]:
@@ -283,6 +409,15 @@ def make_handler(ctrl: DaemonController):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, code: int, html: str) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
         def _read_body(self) -> bytes:
             length = int(self.headers.get("Content-Length") or 0)
             return self.rfile.read(length) if length > 0 else b""
@@ -303,7 +438,7 @@ def make_handler(ctrl: DaemonController):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
-        def _proxy(self, method: str, body: bytes | None = None) -> None:
+        def _proxy(self, method: str, body: bytes | None = None, slot_override: ManagedSlot | None = None) -> None:
             is_completion = method == "POST" and self.path in ("/v1/chat/completions", "/v1/completions")
             want_ck, body, req_model = (
                 _parse_ctxkeeper_intent(body, self.headers.get("X-B70-CtxKeeper"))
@@ -311,35 +446,50 @@ def make_handler(ctrl: DaemonController):
                 else (False, body, "")
             )
 
-            # Optional auto-switch on /v1/* requests
-            if is_completion and req_model and ctrl.auto_switch:
-                req_base = req_model.removesuffix("-chat")
-                with ctrl.lock:
-                    cur = ctrl.worker.plan.model_id if (ctrl.worker and ctrl.worker.alive) else None
-                if cur is None or (req_base != cur and req_model != cur):
-                    try:
-                        entry = resolve_model(req_base)
-                        if entry.local_path and entry.id != cur:
-                            ctrl.load_model({"model": entry.id})
-                    except Exception:
-                        pass
+            slot = slot_override or ctrl.route_slot(req_model if is_completion else None)
 
-            with ctrl.lock:
-                worker = ctrl.worker
-                if worker is None or not worker.alive:
-                    self._send_json(
-                        503,
-                        {
-                            "error": {
-                                "message": "No model loaded. Run 'b70 switch <model>' or POST /admin/models/load.",
-                                "type": "service_unavailable",
-                            }
-                        },
-                    )
-                    return
-                upstream_port = worker.plan.port
-                ck_port = worker.plan.ctxkeeper_port
-                active_model = worker.plan.model_id
+            # Optional auto-switch when requested model isn't currently loaded
+            if is_completion and req_model and slot is None and ctrl.auto_switch:
+                req_base = req_model.removesuffix("-chat")
+                try:
+                    entry = resolve_model(req_base)
+                    if entry.local_path:
+                        ctrl.load_model({"model": entry.id})
+                        slot = ctrl.route_slot(req_model)
+                except Exception:
+                    pass
+
+            if slot is None:
+                with ctrl.lock:
+                    loaded = list(ctrl.slots)
+                self._send_json(
+                    503 if not loaded else 404,
+                    {
+                        "error": {
+                            "message": (
+                                "No model loaded. Run 'b70 switch <model>' or open /ui."
+                                if not loaded
+                                else f"Model '{req_model}' is not loaded. Loaded slots: {loaded}"
+                            ),
+                            "type": "service_unavailable" if not loaded else "model_not_found",
+                        }
+                    },
+                )
+                return
+
+            worker = slot.handle
+            upstream_port = worker.plan.port
+            ck_port = worker.plan.ctxkeeper_port
+            active_model = worker.plan.model_id
+
+            # Rewrite slot alias -> actual upstream model_id if user targeted a custom alias
+            if is_completion and body and req_model and req_model == slot.name and slot.name != active_model:
+                try:
+                    obj = json.loads(body.decode("utf-8"))
+                    obj["model"] = active_model
+                    body = json.dumps(obj).encode("utf-8")
+                except Exception:
+                    pass
 
             via_ck = False
             if want_ck:
@@ -351,7 +501,7 @@ def make_handler(ctrl: DaemonController):
                         400,
                         {
                             "error": {
-                                "message": "ctxkeeper requested (+ctx / X-B70-CtxKeeper), but server was started without --ctxkeeper.",
+                                "message": f"ctxkeeper requested (+ctx), but slot '{slot.name}' was started without --ctxkeeper.",
                                 "type": "invalid_request_error",
                             }
                         },
@@ -365,7 +515,7 @@ def make_handler(ctrl: DaemonController):
             comp_toks = 0
             resp_status = 502
             if is_completion:
-                ctrl.begin_request()
+                ctrl.begin_request(slot.name)
 
             conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
             try:
@@ -395,6 +545,7 @@ def make_handler(ctrl: DaemonController):
                         has_cl = True
                     self.send_header(k, v)
                 self.send_header("X-B70-Model", active_model)
+                self.send_header("X-B70-Slot", slot.name)
                 if via_ck:
                     self.send_header("X-B70-CtxKeeper-Active", "1")
                 self.send_header("Connection", "close")
@@ -451,9 +602,13 @@ def make_handler(ctrl: DaemonController):
                         wall_s=wall_s,
                         via_ctxkeeper=via_ck,
                         status_code=resp_status,
+                        slot_name=slot.name,
                     )
 
         def do_GET(self) -> None:
+            if self.path in ("/ui", "/ui/"):
+                self._send_html(200, DASHBOARD_HTML)
+                return
             if self.path == "/admin/status":
                 self._send_json(200, ctrl.status())
                 return
@@ -467,12 +622,15 @@ def make_handler(ctrl: DaemonController):
                 entries = [entry_to_dict(e) for e in discover_models()]
                 self._send_json(200, {"models": entries})
                 return
+            if self.path == "/v1/models":
+                self._send_json(200, ctrl.openai_models_list())
+                return
             if self.path == "/health":
                 st = ctrl.status()
                 if st["active"]:
                     self._proxy("GET")
                 else:
-                    self._send_json(200, {"status": "idle", "daemon": st["daemon"], "active": None})
+                    self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": []})
                 return
             self._proxy("GET")
 
@@ -489,7 +647,17 @@ def make_handler(ctrl: DaemonController):
                     self._send_json(400, {"error": str(exc)})
                 return
             if self.path == "/admin/models/unload":
-                self._send_json(200, ctrl.unload_model())
+                try:
+                    payload = json.loads(body.decode("utf-8") or "{}")
+                    res = ctrl.unload_model(
+                        slot=payload.get("slot") or payload.get("model"),
+                        unload_all=bool(payload.get("all", False)),
+                    )
+                    self._send_json(200, res)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
             if self.path == "/admin/models/pull":
                 try:
@@ -544,7 +712,7 @@ def run_daemon(
             ctrl.load_model(initial_load)
         print(
             f"[b70d] Listening on http://{host}:{port}  "
-            f"(OpenAI: /v1/* | Stats: /admin/stats | Admin: /admin/models/load)",
+            f"(Dashboard: /ui | OpenAI: /v1/* | Stats: /admin/stats)",
             file=sys.stderr,
             flush=True,
         )

@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from .catalog import INKLING2_RELEASE, ModelEntry, ModelFileSpec
+from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
 from .hardware import get_b70_home
 
 
@@ -127,19 +127,34 @@ def find_installed_inkling2_engine() -> Path | None:
     return None
 
 
-def install_inkling2_release(
-    release: dict | None = None,
+def find_installed_universal_engine() -> Path | None:
+    """Return directory containing bin/b70_engine + serve/universal_server.py if installed."""
+    cands: list[Path] = []
+    if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
+        cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
+    engines_root = get_b70_home() / "engines"
+    if engines_root.is_dir():
+        for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
+            cands.append(d)
+    for d in cands:
+        if (d / "bin" / "b70_engine").is_file() and (d / "serve" / "universal_server.py").is_file():
+            return d
+    return None
+
+
+def _install_engine_release(
+    rel: dict,
+    check_relpath: str,
     force: bool = False,
     local_tarball: Path | None = None,
 ) -> Path:
-    """Download (or unpack local) Inkling-2-Mini engine release plugin into ~/.local/share/b70/engines/."""
-    rel = release or INKLING2_RELEASE
+    """Download (or unpack local) engine release plugin into ~/.local/share/b70/engines/."""
     engines_root = get_b70_home() / "engines"
     engines_root.mkdir(parents=True, exist_ok=True)
     target_name = rel["asset_name"].removesuffix(".tar.gz")
     dest_dir = engines_root / target_name
 
-    if not force and (dest_dir / "bin" / "ink_run").is_file() and (dest_dir / "manifest.json").is_file():
+    if not force and (dest_dir / check_relpath).is_file() and (dest_dir / "manifest.json").is_file():
         return dest_dir
 
     cache_dir = get_b70_home() / "cache" / "releases"
@@ -162,7 +177,6 @@ def install_inkling2_release(
     tmp_unpack.mkdir(parents=True, exist_ok=True)
     try:
         with tarfile.open(tarball_path, "r:gz") as tf:
-            # Safe extraction: reject absolute paths or '..' traversal
             for member in tf.getmembers():
                 mpath = Path(member.name)
                 if mpath.is_absolute() or ".." in mpath.parts:
@@ -173,13 +187,11 @@ def install_inkling2_release(
                 tf.extractall(tmp_unpack)
         extracted = tmp_unpack / target_name
         if not extracted.is_dir():
-            # Fallback to single top-level directory
             subs = [p for p in tmp_unpack.iterdir() if p.is_dir()]
             if len(subs) != 1:
                 raise ValueError(f"Unexpected tarball layout inside {tarball_path}")
             extracted = subs[0]
 
-        # Verify internal manifest.json exists and binaries match SHA-256
         manifest_path = extracted / "manifest.json"
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -196,11 +208,26 @@ def install_inkling2_release(
     finally:
         if tmp_unpack.exists():
             shutil.rmtree(tmp_unpack)
-        # Clean cached tarball after verified unpack to save disk space!
         if local_tarball is None and tarball_path.exists():
             tarball_path.unlink(missing_ok=True)
 
     return dest_dir
+
+
+def install_inkling2_release(
+    release: dict | None = None,
+    force: bool = False,
+    local_tarball: Path | None = None,
+) -> Path:
+    return _install_engine_release(release or INKLING2_RELEASE, "bin/ink_run", force=force, local_tarball=local_tarball)
+
+
+def install_universal_release(
+    release: dict | None = None,
+    force: bool = False,
+    local_tarball: Path | None = None,
+) -> Path:
+    return _install_engine_release(release or B70_UNIVERSAL_RELEASE, "bin/b70_engine", force=force, local_tarball=local_tarball)
 
 
 def pull_model(
@@ -214,6 +241,9 @@ def pull_model(
     if include_engine and entry.engine == "inkling2":
         if not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
+    elif include_engine and entry.engine == "b70-universal":
+        if not find_installed_universal_engine():
+            install_universal_release(entry.release)
 
     if not entry.files:
         raise ValueError(f"Model '{entry.id}' has no downloadable HuggingFace file manifest.")

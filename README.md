@@ -4,18 +4,20 @@
 
 [Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
 
-## Quick Start (Zero-oneAPI All-in-One Binary Release)
+## Quick Start (Zero-oneAPI All-in-One Binary Releases & `b70` CLI v0.3.0)
 
-Run our custom Mega-Win #57 Intel Arc Pro B70 engine (`engine-inkling2-win57` — bundles Intel SYCL + Level Zero UR runtime libs, **no Intel oneAPI install required**) or any local GGUF model via universal `llama-server` fallback:
+Run our custom **Mega-Win #57 Inkling-2-Mini** engine (`engine-inkling2-win57`, `78.6 MiB`) or our **Universal Xe2 multi-architecture engine** (`engine-b70-universal-v0.1`, `25.1 MiB`, zero Intel oneAPI & zero Python dependencies — runs `llama`, `qwen2`, `qwen3`, and `phi3` GGUFs natively with FP16 & Q8_0 KV) through one multi-card OpenAI daemon + live Web Dashboard (`/ui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini
+b70 serve /path/to/Qwen3-14B-Q4_K_M.gguf --quality balanced   # native Xe2 b70_engine (Q8_0 KV)
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
+b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
-Or download the self-contained Linux `x86_64` tarball directly from [GitHub Releases (`engine-inkling2-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
+Or download the self-contained Linux `x86_64` tarballs directly from [GitHub Releases (`engine-inkling2-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57), [GitHub Releases (`engine-b70-universal-v0.1`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-b70-universal-v0.1), or [neural.download/downloads.html](https://neural.download/downloads.html).
 
 ## Model highlights
 

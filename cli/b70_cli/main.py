@@ -17,7 +17,12 @@ from . import __version__
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import daemon_state_path, run_daemon
-from .downloader import install_inkling2_release, pull_model
+from .downloader import (
+    find_installed_inkling2_engine,
+    find_installed_universal_engine,
+    install_inkling2_release,
+    pull_model,
+)
 from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
     VALID_PROFILES,
@@ -63,8 +68,16 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            detail = json.loads(body).get("error") or body
+        except Exception:
+            detail = body
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from None
 
 
 def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> None:
@@ -212,6 +225,15 @@ def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     rep = run_doctor()
+    if getattr(args, "fix", False) and not rep.server_python:
+        venv_dir = get_b70_home() / "venv"
+        print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+        subprocess.run(
+            [str(venv_dir / "bin" / "pip"), "install", "-q", "aiohttp", "jinja2", "pillow"],
+            check=True,
+        )
+        rep = run_doctor()
     if args.json:
         print(json.dumps(report_to_dict(rep), indent=2))
         return 0
@@ -221,8 +243,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
-    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'MISSING (libsycl.so.9)'}")
-    print(f"Server Python : {rep.server_python or 'MISSING (needs aiohttp + jinja2)'}")
+    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'bundled in engine releases (zero oneAPI required)'}")
+    ink_dir = find_installed_inkling2_engine()
+    univ_dir = find_installed_universal_engine()
+    print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
+    print(f"Server Python : {rep.server_python or 'not installed (only needed for inkling2; b70-universal uses pure stdlib)'}")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
@@ -444,6 +469,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
     url = _daemon_url(args.port)
     payload = {
         "model": args.model,
+        "slot": getattr(args, "alias", None),
+        "keep_existing": bool(getattr(args, "keep_existing", False)),
         "quality": args.quality,
         "strict_quality": args.strict_quality,
         "profile": args.profile,
@@ -460,13 +487,46 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
-    a = res.get("active") or {}
-    print(f"Switched {url} -> {a.get('model')} ({a.get('backend')}, {a.get('topology')})")
-    print(f"  Fidelity : [{a.get('fidelity_badge')}]")
-    if a.get("quality_warning"):
-        print(f"  Warning  : {a['quality_warning']}")
-    if a.get("ctxkeeper_url"):
-        print(f"  ctxkeeper: {a['ctxkeeper_url']}/v1")
+    slots = res.get("slots") or ([res["active"]] if res.get("active") else [])
+    target_slot = payload.get("slot")
+    chosen = next((s for s in slots if s.get("slot") == target_slot), slots[-1] if slots else {})
+    verb = "Loaded slot" if payload["keep_existing"] else "Switched"
+    print(f"{verb} {url} -> {chosen.get('slot', chosen.get('model'))} ({chosen.get('backend')}, {chosen.get('topology')}) [{len(slots)} slot(s) active]")
+    print(f"  Fidelity : [{chosen.get('fidelity_badge')}]")
+    if chosen.get("quality_warning"):
+        print(f"  Warning  : {chosen['quality_warning']}")
+    if chosen.get("ctxkeeper_url"):
+        print(f"  ctxkeeper: {chosen['ctxkeeper_url']}/v1  (inline: {chosen.get('slot', chosen.get('model'))}+ctx)")
+    return 0
+
+
+def cmd_unload(args: argparse.Namespace) -> int:
+    url = _daemon_url(args.port)
+    payload: dict[str, Any] = {"all": True} if (not args.slot or args.slot == "all") else {"slot": args.slot}
+    res = _http_json(f"{url}/admin/models/unload", payload=payload, timeout=30.0)
+    rem = res.get("slots") or []
+    print(f"Unloaded {args.slot or 'all'}. Remaining active slots: {[s.get('slot') for s in rem]}")
+    return 0
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    url = _daemon_url(args.port)
+    if args.action == "list":
+        res = _http_json(f"{url}/admin/library", timeout=10.0)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.action == "save":
+        if not args.name:
+            raise SystemExit("Usage: b70 cache save <name>")
+        res = _http_json(f"{url}/admin/save", payload={"name": args.name}, timeout=30.0)
+        print(json.dumps(res, indent=2))
+        return 0
+    raise SystemExit(f"Unknown cache action: {args.action}")
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    url = f"{_daemon_url(args.port)}/ui"
+    print(f"b70d Live Dashboard: {url}")
     return 0
 
 
@@ -481,16 +541,18 @@ def cmd_ps(args: argparse.Namespace) -> int:
         print(json.dumps(st, indent=2))
         return 0
     d = st["daemon"]
-    print(f"b70d pid={d['pid']}  http://{d['host']}:{d['port']}  uptime={d['uptime_s']}s  auto_switch={d['auto_switch']}")
-    a = st.get("active")
-    if a:
-        print(f"  Model    : {a['model']}  (backend={a['backend']}, tier={a['tier']}, pid={a['pid']})")
-        print(f"  Topology : {a['topology']}  ctx={a['ctx']}  concurrency={a['concurrency']}")
-        print(f"  Fidelity : [{a['fidelity_badge']}]")
-        if a.get("ctxkeeper_url"):
-            print(f"  ctxkeeper: {a['ctxkeeper_url']}/v1")
+    print(f"b70d pid={d['pid']}  http://{d['host']}:{d['port']}  dashboard=/ui  uptime={d['uptime_s']}s  auto_switch={d['auto_switch']}")
+    slots = st.get("slots") or ([st["active"]] if st.get("active") else [])
+    if slots:
+        for a in slots:
+            slot_lbl = a.get("slot") or a["model"]
+            print(f"  Slot [{slot_lbl}] -> {a['model']}  (backend={a['backend']}, tier={a['tier']}, pid={a['pid']}, in_flight={a.get('in_flight', 0)})")
+            print(f"    Topology : {a['topology']}  ctx={a['ctx']}  concurrency={a['concurrency']}")
+            print(f"    Fidelity : [{a['fidelity_badge']}]")
+            if a.get("ctxkeeper_url"):
+                print(f"    ctxkeeper: {a['ctxkeeper_url']}/v1  (inline: {slot_lbl}+ctx)")
     else:
-        print("  Model    : (idle — none loaded)")
+        print("  Slots    : (idle — none loaded)")
     return 0
 
 
@@ -501,20 +563,22 @@ def _render_top_frame(stats: dict[str, Any] | None, gpus: list[dict[str, Any]]) 
     lines.append("=" * 88)
     if stats and stats.get("daemon"):
         d = stats["daemon"]
-        a = stats.get("active")
+        slots = stats.get("slots") or ([stats["active"]] if stats.get("active") else [])
         m = stats.get("metrics") or {}
         lines.append(
-            f"Daemon   : http://{d['host']}:{d['port']} (pid={d['pid']}, uptime={d['uptime_s']}s, auto_switch={d['auto_switch']})"
+            f"Daemon   : http://{d['host']}:{d['port']}  (ui=/ui, pid={d['pid']}, uptime={d['uptime_s']}s, slots={len(slots)})"
         )
-        if a:
-            lines.append(
-                f"Active   : {a['model']}  [{a['backend']} Tier {a['tier']}]  {a['topology']}  ctx={a['ctx']}  c={a['concurrency']}"
-            )
-            lines.append(f"Fidelity : [{a['fidelity_badge']}]")
-            if a.get("ctxkeeper_url"):
-                lines.append(f"ctxkeeper: {a['ctxkeeper_url']}/v1  (or pass model='{a['model']}+ctx' on :{d['port']})")
+        if slots:
+            for a in slots:
+                sl = a.get("slot") or a["model"]
+                lines.append(
+                    f"Slot [{sl}] : {a['model']}  [{a['backend']} T{a['tier']}]  {a['topology']}  ctx={a['ctx']}  c={a['concurrency']}  in_flight={a.get('in_flight', 0)}"
+                )
+                lines.append(f"  Fidelity: [{a['fidelity_badge']}]")
+                if a.get("ctxkeeper_url"):
+                    lines.append(f"  ctxkeep : {a['ctxkeeper_url']}/v1  (inline: {sl}+ctx)")
         else:
-            lines.append("Active   : (idle — run 'b70 switch <model>')")
+            lines.append("Slots    : (idle — run 'b70 switch <model>' or open /ui)")
         last_tps = f"{m['last_decode_tps']:.2f} tok/s" if m.get("last_decode_tps") is not None else "—"
         last_ttft = f"{m['last_ttft_ms']:.1f} ms" if m.get("last_ttft_ms") is not None else "—"
         lines.append(
@@ -724,6 +788,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Inspect OS, glibc, Intel Arc Pro B70 GPUs, SYCL runtime, and tools.")
+    p_doc.add_argument("--fix", action="store_true", help="Auto-bootstrap server Python venv if aiohttp/jinja2 missing.")
     p_doc.add_argument("--json", action="store_true", help="Output JSON.")
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -761,8 +826,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
     p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    p_sw.add_argument("--alias", default=None, help="Optional slot/alias name.")
     _add_launch_args(p_sw)
-    p_sw.set_defaults(func=cmd_switch)
+    p_sw.set_defaults(func=cmd_switch, keep_existing=False)
+
+    p_load = sub.add_parser("load", help="Load an additional model slot onto free B70 card(s) alongside running models.")
+    p_load.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    p_load.add_argument("--alias", default=None, help="Slot/router alias name (e.g. 'fast', 'code').")
+    _add_launch_args(p_load)
+    p_load.set_defaults(func=cmd_switch, keep_existing=True)
+
+    p_un = sub.add_parser("unload", help="Unload one model slot (or 'all') without stopping b70d.")
+    p_un.add_argument("slot", nargs="?", default="all", help="Slot name or 'all' (default: all).")
+    p_un.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_un.set_defaults(func=cmd_unload)
+
+    p_cache = sub.add_parser("cache", help="Inspect or save prompt prefix caches on the active inkling2 server.")
+    p_cache.add_argument("action", choices=("list", "save"), default="list", nargs="?")
+    p_cache.add_argument("name", nargs="?", default=None, help="Cache name for 'save'.")
+    p_cache.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_cache.set_defaults(func=cmd_cache)
+
+    p_ui = sub.add_parser("ui", help="Print the live web dashboard URL (/ui) for the running b70 daemon.")
+    p_ui.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_ui.set_defaults(func=cmd_ui)
 
     p_ps = sub.add_parser("ps", help="Show running b70 daemon and active model status.")
     p_ps.add_argument("--port", type=int, default=None, help="Daemon port override.")

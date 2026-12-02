@@ -15,8 +15,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .catalog import ModelEntry
-from .downloader import find_installed_inkling2_engine, install_inkling2_release
+from .catalog import B70_UNIVERSAL_ARCHS, ModelEntry
+from .downloader import (
+    find_installed_inkling2_engine,
+    find_installed_universal_engine,
+    install_inkling2_release,
+    install_universal_release,
+)
 from .hardware import (
     build_sycl_env,
     detect_intel_gpus,
@@ -393,6 +398,110 @@ class Inkling2Adapter:
         )
 
 
+class B70UniversalAdapter:
+    """Tier-1 native Xe2 SYCL universal GGUF adapter (llama, qwen2, qwen3, phi3) with FP16 & Q8_0 KV."""
+
+    name = "b70-universal"
+
+    @staticmethod
+    def supports(entry: ModelEntry) -> int:
+        if entry.engine == "b70-universal" or (entry.architecture or "").lower() in B70_UNIVERSAL_ARCHS:
+            return 80
+        return 0
+
+    def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if opts.quality not in VALID_QUALITIES:
+            raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
+        if opts.profile not in VALID_PROFILES:
+            raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
+        if not entry.local_path or not Path(entry.local_path).is_file():
+            raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+
+        engine_dir = find_installed_universal_engine()
+        if not engine_dir:
+            engine_dir = install_universal_release(entry.release)
+
+        quality_warning: str | None = None
+        if opts.quality == "lossless":
+            kv_arg = "f16"
+            effective_quality = "lossless"
+            fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (b70_engine Xe2)"
+        elif opts.quality == "balanced":
+            kv_arg = "q8"
+            effective_quality = "balanced"
+            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | IEEE strict (b70_engine Xe2)"
+        else:
+            if opts.strict_quality:
+                raise ValueError(
+                    "Engine 'b70-universal' supports lossless (FP16 KV) and balanced (Q8_0 KV); "
+                    "no Q4 KV tier yet (--strict-quality set)."
+                )
+            kv_arg = "q8"
+            effective_quality = "balanced"
+            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | IEEE strict (b70_engine Xe2)"
+            quality_warning = (
+                "b70-universal uses Q8_0 KV for --quality speed (no lossy Q4 KV tier yet); "
+                "running at 'balanced' (Q8_0 KV)."
+            )
+
+        cards = select_cards(opts, free_cards, "single", opts.ctx)[:1]
+        default_ctx = 32768 if opts.profile == "long-ctx" else 8192
+        eff_ctx = opts.ctx or default_ctx
+
+        engine_bin = engine_dir / "bin" / "b70_engine"
+        tok_bin = engine_dir / "bin" / "tokhelper"
+        on_card = engine_dir / "scripts" / "on-card.sh"
+        server_py = engine_dir / "serve" / "universal_server.py"
+
+        cmd = [
+            sys.executable,
+            str(server_py),
+            "--engine-bin", str(engine_bin),
+            "--tokhelper", str(tok_bin),
+            "--on-card", str(on_card) if on_card.is_file() else "",
+            "--model", str(Path(entry.local_path).resolve()),
+            "--model-name", entry.id,
+            "--card", str(cards[0]),
+            "--ctx", str(eff_ctx),
+            "--kv", kv_arg,
+            "--host", opts.host,
+            "--port", str(opts.port),
+        ]
+
+        env = build_sycl_env()
+        bundled_lib = engine_dir / "lib"
+        if bundled_lib.is_dir():
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
+        env["INK_LOCKS"] = str(get_locks_dir())
+
+        topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg})"
+        ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
+
+        return LaunchPlan(
+            model_id=entry.id,
+            model_path=str(Path(entry.local_path).resolve()),
+            backend=self.name,
+            tier=1,
+            effective_quality=effective_quality,
+            requested_quality=opts.quality,
+            fidelity_badge=fidelity_badge,
+            quality_warning=quality_warning,
+            profile=opts.profile,
+            cards=cards,
+            topology_label=topology,
+            ctx=eff_ctx,
+            concurrency=1,
+            host=opts.host,
+            port=opts.port,
+            command=cmd,
+            env=env,
+            cwd=str(engine_dir),
+            ctxkeeper_command=ctxk_cmd,
+            ctxkeeper_port=ctxk_port,
+        )
+
+
 class LlamaServerAdapter:
     """Tier-2 universal fallback adapter for any arbitrary GGUF via llama-server."""
 
@@ -526,7 +635,7 @@ def _plan_ctxkeeper(opts: LaunchOptions, model_id: str) -> tuple[list[str] | Non
     return cmd, ck_port
 
 
-ADAPTERS = (Inkling2Adapter(), LlamaServerAdapter())
+ADAPTERS = (Inkling2Adapter(), B70UniversalAdapter(), LlamaServerAdapter())
 
 
 def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[int] | None = None) -> LaunchPlan:

@@ -572,9 +572,10 @@ Style genome (duotone-hixffp):
         <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini</pre></div>
-        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, pulls the zero-oneAPI Win #57 binary bundle (78.6 MiB) + GGUF weights, monitors live temps/watts/tok/s via <code>b70 top</code>, and runs any local <code>.gguf</code> via Tier-2 fallback.</p>
+        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, pulls zero-oneAPI binary bundles (<strong>Win #57 Inkling-2-Mini</strong> + <strong>Universal Xe2 <code>b70_engine</code></strong> for Llama/Qwen2/Qwen3/Phi3 with FP16 &amp; Q8 KV), serves multiple cards with built-in <code>/ui</code> Web Dashboard &amp; <code>b70 top</code>.</p>
         <div class="release-btns">
-          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary (.tar.gz)</a>
+          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary</a>
+          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz">Universal Xe2 Engine (25 MiB)</a>
           <a class="button" style="background:transparent;color:var(--ink);" href="downloads.html">All Downloads &amp; CLI Guide</a>
         </div>
       </div>

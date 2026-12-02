@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download prebuilt Linux binaries for our custom Intel Arc Pro B70 inference engine (Inkling-2-Mini Mega-Win #56: up to 277.4 tok/s LocalMaxxing / 253.1 tok/s cold suite / 663.3 tok/s c=32 wide) or install the one-command b70 CLI.">
+<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: flagship Inkling-2-Mini (Mega-Win #57, up to 286.5–330.9 tok/s / 663 tok/s wide), Universal Xe2 b70_engine (llama / qwen2 / qwen3 / phi3, FP16 &amp; Q8 KV), and b70 CLI v0.3.0 with multi-card serving and live Web Dashboard.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -100,38 +100,39 @@
 
 <main id="main"><div class="wrap"><div class="col wide-col prose">
 
-  <div class="dl-grid" aria-label="Mega-Win #56 verified speeds">
+  <div class="dl-grid" aria-label="Verified zero-oneAPI B70 engine speeds">
     <div class="dl-stat accent">
-      <span class="k">4× B70 TP=4 · LocalMaxxing</span>
-      <span class="v">277.4 tok/s</span>
-      <span class="s">1024t reasoning-v1 · 326.3 tok/s @ 256t · live 2M ctx · 0.0% idle CPU</span>
+      <span class="k">4× B70 TP=4 · Mega-Win #57</span>
+      <span class="v">286.5 / 331</span>
+      <span class="s">286.5 tok/s LMX 1024t · 330.9 tok/s peak code · 86/86 verified · live 2M ctx</span>
     </div>
     <div class="dl-stat">
-      <span class="k">4× B70 TP=4 · Cold Suite</span>
-      <span class="v">253.1 tok/s</span>
-      <span class="s">First 250+ CB100 · 138 ms TTFT · 0-ULP lossless FP16 KV</span>
+      <span class="k">2× B70 TP=2 · Mega-Win #57</span>
+      <span class="v">253.9 / 295</span>
+      <span class="s">234.3 cold · 253.9 LMX 1024t · 295.2 peak code · live 1M ctx</span>
     </div>
     <div class="dl-stat">
-      <span class="k">2× B70 TP=2 · Cold Suite</span>
-      <span class="v">230.5 tok/s</span>
-      <span class="s">253.9 tok/s LocalMaxxing · live 1M ctx · zero P2P/pinned RAM</span>
+      <span class="k">1× B70 · Single / Wide</span>
+      <span class="v">198.7 / 663</span>
+      <span class="s">182.1 cold · 198.7 LMX DFlash2 · 663.3 tok/s @ c=32 wide</span>
     </div>
     <div class="dl-stat">
-      <span class="k">1× B70 · Single Card / Wide</span>
-      <span class="v">181.5 / 663</span>
-      <span class="s">181.5 tok/s DFlash2 (198.7 LMX) · 663.3 tok/s @ c=32 wide</span>
+      <span class="k">Universal Xe2 · 4 Archs</span>
+      <span class="v">20–60 tok/s</span>
+      <span class="s">25.1 MiB zero-oneAPI · Phi-4 59.7 · Qwen3-14B 33.7 · Mistral-24B 19.8</span>
     </div>
   </div>
 
   <section id="cli-install">
-    <h2>1. Recommended: One-Command <code>b70</code> CLI</h2>
-    <p>Pure Python 3 standard library (zero build step). Auto-detects your Intel Arc Pro B70 GPUs, checks your SYCL runtime, downloads missing GGUFs + prebuilt engine binaries with SHA-256 verification, and exposes a local OpenAI API (<code>:8001</code>) with live model switching.</p>
+    <h2>1. Recommended: One-Command <code>b70</code> CLI (v0.3.0)</h2>
+    <p>Pure Python 3 standard library (zero build step). Auto-detects your Intel Arc Pro B70 GPUs, downloads missing GGUFs + zero-oneAPI engine binaries with SHA-256 verification, serves <strong>multiple models simultaneously across B70 cards</strong> behind one OpenAI API (<code>:8001</code>) with least-busy routing, and ships with both a live terminal monitor (<code>b70 top</code>) and a built-in Web Dashboard (<code>/ui</code>).</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
       <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini
-b70 top   # live B70 temps, watts, tok/s &amp; TTFT</pre>
+b70 top     # live B70 temps, watts, tok/s &amp; TTFT
+b70 ui      # built-in live Web Dashboard at http://127.0.0.1:8001/ui</pre>
     </div>
 
     <div class="axis-grid">
@@ -139,9 +140,9 @@ b70 top   # live B70 temps, watts, tok/s &amp; TTFT</pre>
         <h3>Quality Axis (<code>--quality</code>)</h3>
         <p>Default is strictly <strong><code>lossless</code></strong> — every run logs its active fidelity badge at startup.</p>
         <ul>
-          <li><code>lossless</code> <em>(default)</em>: Strict IEEE FP16 KV, bit-exact 1×B70 / 0-ULP TP=2 &amp; TP=4. Mandatory default for <code>b70 bench</code>.</li>
-          <li><code>balanced</code> <em>(opt-in)</em>: Q8_0 KV on Tier-2 <code>llama-server</code>; falls back honestly with a warning on engines without FP8 KV yet.</li>
-          <li><code>speed</code> <em>(opt-in)</em>: Q4_0 KV on Tier-2 + optional <code>--ctxkeeper</code> context compression.</li>
+          <li><code>lossless</code> <em>(default)</em>: Strict IEEE FP16 KV on both <code>inkling2</code> and <code>b70_engine</code>. Mandatory default for <code>b70 bench</code>.</li>
+          <li><code>balanced</code> <em>(opt-in)</em>: Native Q8_0 KV (<code>-47%</code> KV VRAM) on <code>b70_engine</code> &amp; <code>llama-server</code>; honest fallback warning on <code>inkling2</code>.</li>
+          <li><code>speed</code> <em>(opt-in)</em>: Q8_0 / Q4_0 KV + optional inline <code>model+ctx</code> <code>ctxkeeper</code> compression.</li>
         </ul>
       </div>
       <div class="axis-card">
@@ -154,29 +155,30 @@ b70 top   # live B70 temps, watts, tok/s &amp; TTFT</pre>
         </ul>
       </div>
       <div class="axis-card">
-        <h3>Daemon, Telemetry &amp; <code>ctxkeeper</code></h3>
-        <p>Tier-1 hand-optimized B70 engines are pinned first; any other <code>.gguf</code> auto-routes to Tier-2 <code>llama-server</code>.</p>
+        <h3>Multi-Card Router, <code>/ui</code> &amp; <code>ctxkeeper</code></h3>
+        <p>Routes <code>inkling2_loop</code> to flagship <code>inkling2</code>, <code>llama/qwen2/qwen3/phi3</code> to native Xe2 <code>b70_engine</code>, and everything else to <code>llama-server</code>.</p>
         <ul>
-          <li><code>b70 serve inkling-2-mini --ctxkeeper -d</code> — OpenAI <code>/v1/*</code> + <code>/admin/stats</code></li>
+          <li><code>b70 load /path/to/Qwen3-14B.gguf --cards 4 --quality balanced</code> — Multi-card pool</li>
           <li><code>model="inkling-2-mini+ctx"</code> — Per-request opt-in <code>ctxkeeper</code> on the same <code>:8001</code> port</li>
-          <li><code>b70 top</code> / <code>b70 switch /path/to/any.gguf</code> — Live B70 GPU dashboard &amp; zero-downtime swap</li>
+          <li><code>b70 ui</code> / <code>b70 top</code> / <code>b70 cache</code> — Live Web Dashboard, TUI &amp; prefix cache controls</li>
         </ul>
       </div>
     </div>
 
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
-      <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 253–277 tok/s)
+      <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 253–331 tok/s)
 b70 serve inkling-2-mini --gpus 4 --ctx 1m -d
+
+# Multi-card pool: Inkling-2-Mini on card 0 + native Xe2 Qwen3-14B (Q8 KV) on card 1
+b70 serve inkling-2-mini --cards 0 -d
+b70 load /path/to/Qwen3-14B-Q4_K_M.gguf --alias qwen3-14b --cards 1 --quality balanced
 
 # High-concurrency wide serving (c=32 @ 8K context, 663 tok/s on 1x B70)
 b70 serve inkling-2-mini --profile concurrent --concurrency 32 --ctx-per-session 8k
 
-# Opt-in ctxkeeper proxy sidecar for unbounded agent sessions
-b70 serve inkling-2-mini --ctxkeeper --ctxkeeper-port 18200 -d
-
-# Live-switch to any local GGUF model (auto-routes to Tier-2 llama-server)
-b70 switch /path/to/any-model.gguf --quality balanced</pre>
+# Open the live Web Dashboard (GPU temps/watts, slots, streaming chat)
+b70 ui</pre>
     </div>
   </section>
 
@@ -267,8 +269,82 @@ sha256sum -c SHA256SUMS.txt</pre>
     <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/QUICKSTART.md">QUICKSTART.md</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
   </section>
 
+  <section id="universal-release">
+    <h2>3. Direct Prebuilt Binary Release — Universal Xe2 Engine (<code>b70_engine</code>)</h2>
+    <div class="dl-card">
+      <div class="dl-card-head">
+        <div>
+          <span class="dl-badge blue">v0.1 · Zero-oneAPI · Zero Python Deps</span>
+          <span class="dl-badge">llama · qwen2 · qwen3 · phi3</span>
+          <h3 style="margin:10px 0 4px;">B70 Universal Xe2 Multi-Architecture Engine (<code>engine-b70-universal-v0.1</code>)</h3>
+          <p style="margin:0;color:var(--muted);">25.1 MiB all-in-one tarball · Strict-IEEE SLM-tiled Xe2 SYCL kernels · Native FP16 (<code>lossless</code>) &amp; Q8_0 (<code>balanced</code>) KV cache · Pure Python stdlib OpenAI server</p>
+        </div>
+      </div>
+
+      <p>Run <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/Phi-4</strong> GGUF models natively on Intel Arc Pro B70 without installing Intel oneAPI, llama.cpp, or any Python packages. Supports <code>Q8_0</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, <code>Q4_0</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, and <code>F32</code> tensors, bounded 16 MiB host staging (loads 14+ GiB models cleanly on 16 GiB RAM hosts), and automatic download by <code>b70</code>.</p>
+
+      <div class="dl-actions">
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Universal v0.1 (.tar.gz · 25.1 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-b70-universal-v0.1">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/manifest.json">manifest.json</a>
+      </div>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>2e10ddf3e9a42ec16b0dbd39bb1e1e4a818be78107a8bc7831a2c650155d173f</code></p>
+    </div>
+
+    <h3>Verified 1× Arc Pro B70 Speeds Across 4 Architectures (Zero-oneAPI Bundle)</h3>
+    <div class="table-wrap">
+      <table class="dl-table">
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Arch</th>
+            <th>Quant</th>
+            <th>VRAM (FP16 / Q8 KV)</th>
+            <th>Decode (FP16 / Q8 KV)</th>
+            <th>f16 == q8 Parity</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phi-4-mini-instruct</strong></td>
+            <td><code>phi3</code></td>
+            <td><code>Q8_0</code></td>
+            <td>4.30 / 4.07 GiB</td>
+            <td><strong>59.7 / 59.0 tok/s</strong></td>
+            <td>96/96 exact (+ llama.cpp CPU parity)</td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3-14B</strong></td>
+            <td><code>qwen3</code></td>
+            <td><code>Q4_K_M</code></td>
+            <td>9.01 / 8.72 GiB</td>
+            <td><strong>33.7 / 33.4 tok/s</strong> (~304 GB/s)</td>
+            <td>96/96 exact</td>
+          </tr>
+          <tr>
+            <td><strong>DeepSeek-R1-Distill-Qwen-14B</strong></td>
+            <td><code>qwen2</code></td>
+            <td><code>Q4_K_M</code></td>
+            <td>9.13 / 8.77 GiB</td>
+            <td><strong>33.6 / 33.4 tok/s</strong></td>
+            <td>96/96 exact</td>
+          </tr>
+          <tr>
+            <td><strong>Mistral-Small-3.2-24B-Instruct</strong></td>
+            <td><code>llama</code></td>
+            <td><code>UD-Q4_K_XL</code> (<code>IQ4_XS</code>+K)</td>
+            <td>14.19 / 13.89 GiB</td>
+            <td><strong>19.8 / 19.7 tok/s</strong> (~287 GB/s)</td>
+            <td>96/96 exact</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section id="other-tools">
-    <h2>3. Companion Tools &amp; Other Custom B70 Engines</h2>
+    <h2>4. Companion Tools &amp; Other Custom B70 Engines</h2>
     <div class="axis-grid">
       <div class="axis-card">
         <h3>ctxkeeper v1.3.0</h3>

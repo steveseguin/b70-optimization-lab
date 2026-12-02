@@ -67,15 +67,27 @@
 <main id="main"><div class="wrap"><div class="col prose">
 
   <section id="inkling">
-    <h2>Inkling-2-Mini on 1, 2, or 4 cards (Mega-Win #56)</h2>
-    <p>Our flagship custom Xe2 SYCL/ESIMD/XMX engine (<code>ink_run</code> <code>ba7e2d95ad</code> + <code>ink_run_multi</code> <code>586f898204</code>) runs strictly lossless FP16 KV decoding with zero compiler required via our prebuilt release (<a href="downloads.html">Download Win #56 binary &amp; b70 CLI</a>):</p>
+    <h2>Inkling-2-Mini on 1, 2, or 4 cards (Mega-Win #57)</h2>
+    <p>Our flagship custom Xe2 SYCL/ESIMD/XMX engine (<code>ink_run</code> <code>86c0c94756</code> + <code>ink_run_multi</code> <code>586f898204</code>) runs strictly lossless FP16 KV decoding with zero compiler and zero Intel oneAPI install required via our self-contained binary release (<a href="downloads.html">Download Win #57 binary &amp; b70 CLI</a>):</p>
     <ul>
-      <li><strong>1× Arc Pro B70 (DFlash2):</strong> <strong>181.49 tok/s</strong> cold 12-prompt CB100 (<strong>198.7 tok/s</strong> LocalMaxxing 1024t, 100% bit-identical to Plain &amp; DSpark, up to 515K context).</li>
-      <li><strong>2× Arc Pro B70 TP=2 (<code>INK_TP2</code>):</strong> <strong>230.52 tok/s</strong> cold CB100 (<strong>253.9 tok/s</strong> LocalMaxxing 1024t, 166.7 ms TTFT, live <strong>1M context</strong>, 0 P2P/pinned memory).</li>
-      <li><strong>4× Arc Pro B70 TP=4 (<code>INK_TP4</code>):</strong> <strong>253.09 tok/s</strong> cold CB100 (<strong>277.4 tok/s</strong> LocalMaxxing 1024t / <strong>326.3 tok/s</strong> 256t, <strong>328.8 tok/s</strong> code, 138.0 ms TTFT, 0.0% idle CPU, live <strong>2M context</strong>, 0-ULP lossless).</li>
+      <li><strong>1× Arc Pro B70 (DFlash2):</strong> <strong>182.05 tok/s</strong> cold 12-prompt CB100 (<strong>198.7 tok/s</strong> LocalMaxxing 1024t, 100% bit-identical to Plain &amp; DSpark, up to 515K context).</li>
+      <li><strong>2× Arc Pro B70 TP=2 (<code>INK_TP2</code>):</strong> <strong>234.31 tok/s</strong> cold CB100 (<strong>253.9 tok/s</strong> LocalMaxxing 1024t, <strong>295.23 tok/s</strong> peak code, live <strong>1M context</strong>, 0 P2P/pinned memory).</li>
+      <li><strong>4× Arc Pro B70 TP=4 (<code>INK_TP4</code>):</strong> <strong>253.09 tok/s</strong> cold CB100 (<strong>286.5 tok/s</strong> LocalMaxxing 1024t / <strong>326.3 tok/s</strong> 256t, <strong>330.93 tok/s</strong> peak code, 137.9 ms TTFT, 0.0% idle CPU, live <strong>2M context</strong>, 0-ULP lossless).</li>
       <li><strong>Wide Serving (<code>ink_run_multi</code>):</strong> <strong>663.32 tok/s</strong> on 1×B70 at c=32 (596.0 tok/s HTTP SSE, 1,633 tok/s 4K prefill), scaling to <strong>~1,327 tok/s</strong> on 2×B70 DP c=64.</li>
     </ul>
-    <p>Backed by <strong>78/78 LocalMaxxing verified submissions</strong>, 15/15 exact gates, and 183/183 static audits. <a href="downloads.html">Download prebuilt binary</a> · <a href="models/inkling-2-mini.html">Inkling model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Full scoreboard</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
+    <p>Backed by <strong>86/86 LocalMaxxing verified submissions</strong>. <a href="downloads.html">Download prebuilt binary</a> · <a href="models/inkling-2-mini.html">Inkling model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Full scoreboard</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
+  </section>
+
+  <section id="b70-universal">
+    <h2>Universal Xe2 Multi-Architecture Engine (<code>b70_engine</code> v0.1)</h2>
+    <p>A single <code>881 KB</code> strict-IEEE Xe2 SYCL binary (packaged as a <code>25.1 MiB</code> zero-oneAPI, zero-Python-deps release) that runs <code>llama</code>, <code>qwen2</code>, <code>qwen3</code>, and <code>phi3</code> GGUFs (<code>Q8_0</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, <code>Q4_0</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>) natively on Intel Arc Pro B70 with both <strong>lossless FP16 KV</strong> and <strong>balanced Q8_0 KV</strong> (<code>-47%</code> KV VRAM):</p>
+    <ul>
+      <li><strong>Phi-4-mini-instruct Q8_0 (<code>phi3</code>):</strong> <strong>59.7 / 59.0 tok/s</strong> (FP16 / Q8 KV, 4.30 / 4.07 GiB VRAM, 96/96 exact parity).</li>
+      <li><strong>Qwen3-14B Q4_K_M (<code>qwen3</code>):</strong> <strong>33.7 / 33.4 tok/s</strong> (~304 GB/s effective B70 bandwidth, 9.01 / 8.72 GiB VRAM, 96/96 exact).</li>
+      <li><strong>DeepSeek-R1-Distill-Qwen-14B Q4_K_M (<code>qwen2</code>):</strong> <strong>33.6 / 33.4 tok/s</strong> (9.13 / 8.77 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Mistral-Small-3.2-24B UD-Q4_K_XL (<code>llama</code>, <code>IQ4_XS</code>+K-quants):</strong> <strong>19.8 / 19.7 tok/s</strong> (~287 GB/s, 14.19 / 13.89 GiB VRAM, 96/96 exact).</li>
+    </ul>
+    <p><a href="downloads.html#universal-release">Download Universal v0.1 binary</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-b70-universal-v0.1">GitHub Release</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/b70-engine">Engine source</a>.</p>
   </section>
 
   <section id="deepseek-v41">
