@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "ba7e2d95adce952dc255426217f23b5037f374e9",
+    "source_commit": "86c0c9475651b3943787f5206cd15ddae26b2232",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "c29a07698ae918b1e5652f440a104cac23ceb7fa789981d3dcc9322cbdc8c089"
+      "sha256": "18fd8125b69e91910c0cfd2c31cc5bc31259834acc02d479461ace08fb585587"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -64,19 +64,19 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server1-c1.json",
-      "sha256": "a303119cf4ae5e531ae72c3fc3d5e9fcb94515686de3ff913ac7606cff964181"
+      "sha256": "4591d9d547bbccf1654d8d82539ad705eb80c69bb50bb0ec494df2dc46bf73ca"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server2-c3.json",
-      "sha256": "e8e4fa60821d83c583a2993169e119f3d2e9b58c6ed8ba6d58521d1c67855e49"
+      "sha256": "dfaa75eddcd14d59d34fe565867c2b0651802559b1f5c2cf479a250d74feaff9"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp2-c01.json",
-      "sha256": "34990cb2c62f95703a2aadea40576d944a765aac2a7dff96009eb9529ac09904"
+      "sha256": "50561729c77d7c2a61a7dfcbe9b34d918f56a0fb5179d0397f30dc840b25283d"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json",
-      "sha256": "45abb62532382e2d2842bfe1d51a7efcd53bfd86b42eb10334707cb15a859547"
+      "sha256": "9abced940e6bde7967b7a8a364ca0f49440bd8ab46aeb8d1c1aa744ce973b526"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
@@ -92,15 +92,15 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-c1.json",
-      "sha256": "2298e6ee1e55e6f43b1996a6341a38c2de030f89f9033210f59da35f1bbf88ea"
+      "sha256": "0456562c6ef7b380042f9ccfd494429ddd2203ddabc5d436a46b62ef26d2c22d"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp2-c01.json",
-      "sha256": "816237883ad828a74da0a40dab2e9f0e85e696f2e3b815bed5e6c7b514851c3b"
+      "sha256": "070aeb82eb4f541bf2d72ec8f6dfb5bcafc5d5b1a86281c73b5c06a523650b31"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp4-c0123.json",
-      "sha256": "c8fab53691f9ca1c0502383308d40af7fe1ee102596f1e0ae7b0bfdff0e093a8"
+      "sha256": "5cbd3535a828cbf70c89c0bb9d1772ff30073b7f5ca5f77ff6e8f31cd9ab4730"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/vram-plain-c0.txt",
@@ -112,11 +112,11 @@
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
-      "sha256": "37e709794a2f34d76b8989da47e8770d845e850df43c21c21184f076b16420da"
+      "sha256": "bc8b85bc8127b17bff77b2f8dbff5691c679b8cb836a4c454d095b3cca0b153c"
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
-      "sha256": "ad15d06e08ff2943794b46327b68dc326174ba502a1457427650aeb563b7e921"
+      "sha256": "75c0ca7c467d6e6c40ff15b3ad51c69cb79b42f7892b0c0f0d396cd5baee6066"
     }
   ],
   "missing": [
@@ -124,5 +124,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults) with Mega-Win #56 setting NEW ALL-TIME RECORDS on EVERY topology (FIRST 250+ 4×B70 CB100 / FIRST 200+ full / FIRST 190+ wall, FIRST 230+ 2×B70 CB100, 181.49 1×B70!): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Mega-Win #56 DFlash2 178.16 c1 NEW c1 records & 181.49 c3 NEW 1×B70 RECORDS 182.73 med100 / 149.46 full / 139.74 wall, 12/12 6,144 tokens 100% bit-identical), Mega-Win #56 2×B70 TP=2 DFlash2 (NEW RECORDS 230.52 CB100 FIRST 230+, 224.57 med100, 178.84 full, 166.98 wall, 166.7 ms TTFT), and Mega-Win #56 4×B70 TP=4 DFlash2 (NEW RECORDS 253.09 CB100 FIRST 250+, 258.92 med100, 201.34 full FIRST 200+, 190.32 wall FIRST 190+, 138.0 ms TTFT, 0.0% idle CPU, 11/11 0-ULP parity); 78/78 LocalMaxxing runs passed verifiedRun=true led by 4×B70 TP=4 records 277.4 reasoning-v1 / 268.2 code-v1 1024t, 326.3 code-v1 256t, 1,151.4 & 1,031.4 prefill / 256.20 & 235.14 ms TTFT, 2×B70 TP=2 records 253.9 reasoning-v1 [FIRST 250+!] / 249.0 code-v1, and 1×B70 records 198.7 reasoning-v1 / 198.6 code-v1 (689.6 prefill / 349.99 ms TTFT)."
+  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, 0 GPU faults) with Mega-Win #57 setting NEW ALL-TIME RECORDS on 1×B70 c1, 1×B70 c3 (FIRST 182+ CB100 & FIRST 140+ wall!), and 2×B70 TP=2 (234.31 CB100 & FIRST 180+ full!): six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Mega-Win #57 DFlash2 178.46 c1 NEW c1 records & 182.05 c3 ALL 5 NEW 1×B70 RECORDS 183.34 med100 / 149.87 full / 140.09 wall / 225.9 ms TTFT, 12/12 6,144 tokens 100% bit-identical), Mega-Win #57 2×B70 TP=2 DFlash2 (NEW RECORDS 234.31 CB100, 228.66 med100, 181.53 full FIRST 180+, 169.26 wall, 166.3 ms TTFT), and Mega-Win #57 4×B70 TP=4 DFlash2 (249.85 CB100, 255.86 med100, 198.31 full, 187.60 wall, 138.2 ms TTFT, 0.0% idle CPU, 11/11 0-ULP parity; Win #56 peak 253.09 / 258.92 / 201.34 / 190.32); 86/86 LocalMaxxing runs passed verifiedRun=true led by 4×B70 TP=4 records 286.5 reasoning-v1 (+9.1 FIRST 285+!) / 269.6 code-v1 1024t, 326.3 code-v1 256t, 1,151.4 & 1,031.4 prefill / 256.20 & 235.14 ms TTFT, 2×B70 TP=2 records 253.9 reasoning-v1 [FIRST 250+!] / 249.0 code-v1, and 1×B70 records 198.7 reasoning-v1 / 198.6 code-v1 (689.6 prefill / 349.99 ms TTFT)."
 }
