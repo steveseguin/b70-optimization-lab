@@ -417,6 +417,14 @@ class B70UniversalAdapter:
         if not entry.local_path or not Path(entry.local_path).is_file():
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
 
+        requested_cards = len(opts.cards) if opts.cards else opts.gpus
+        if requested_cards not in (None, 1):
+            raise ValueError(
+                "The native b70-universal engine supports one GPU per worker. "
+                "Use --gpus 1 or specify one index with --cards."
+            )
+        cards = select_cards(opts, free_cards, "single", opts.ctx)
+
         engine_dir = find_installed_universal_engine()
         if not engine_dir:
             engine_dir = install_universal_release(entry.release)
@@ -444,7 +452,6 @@ class B70UniversalAdapter:
                 "running at 'balanced' (Q8_0 KV)."
             )
 
-        cards = select_cards(opts, free_cards, "single", opts.ctx)[:1]
         default_ctx = 32768 if opts.profile == "long-ctx" else 8192
         eff_ctx = opts.ctx or default_ctx
 
