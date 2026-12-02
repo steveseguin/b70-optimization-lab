@@ -215,10 +215,24 @@ function render(st) {
   }
 }
 
-async function unloadSlot(slot) {
-  $('load-status').textContent = `Unloading ${slot}...`;
-  await fetch('/admin/models/unload', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slot}) });
-  $('load-status').textContent = `Unloaded ${slot}.`;
+async function submitUnload(payload, pending, success) {
+  const status = $('load-status');
+  status.textContent = pending;
+  try {
+    const r = await fetch('/admin/models/unload', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+    if (!r.ok) {
+      const data = await r.json().catch(() => null);
+      status.textContent = `Error: ${data?.error || 'HTTP ' + r.status}`;
+      return;
+    }
+    status.textContent = success;
+  } catch (e) {
+    status.textContent = `Error: ${e}`;
+  }
+}
+
+function unloadSlot(slot) {
+  return submitUnload({slot}, `Unloading ${slot}...`, `Unloaded ${slot}.`);
 }
 
 $('btn-load').addEventListener('click', async () => {
@@ -240,11 +254,9 @@ $('btn-load').addEventListener('click', async () => {
   } catch (e) { $('load-status').textContent = `Error: ${e}`; }
 });
 
-$('btn-unload-all').addEventListener('click', async () => {
-  $('load-status').textContent = 'Unloading all...';
-  await fetch('/admin/models/unload', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({all:true}) });
-  $('load-status').textContent = 'All slots unloaded.';
-});
+$('btn-unload-all').addEventListener('click', () =>
+  submitUnload({all:true}, 'Unloading all...', 'All slots unloaded.')
+);
 
 $('btn-chat').addEventListener('click', async () => {
   const baseModel = $('c-model').value.trim() || $('c-model').placeholder || 'inkling-2-mini';
