@@ -12,7 +12,10 @@ PKG_DIR="$CLI_DIR/b70_cli"
 
 mkdir -p "$PKG_DIR" "$BIN_DIR"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+fi
 LOCAL_CLI=""
 if [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/../cli/b70_cli" ]]; then
   LOCAL_CLI="$(cd "$SCRIPT_DIR/../cli" && pwd)"
