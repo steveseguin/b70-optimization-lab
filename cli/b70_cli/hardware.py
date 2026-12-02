@@ -393,12 +393,9 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     if not b70s:
         warnings.append("No Intel Arc Pro B70 (PCI 8086:e223) detected")
         fixes.append("Ensure Intel Xe/i915 + Level Zero GPU drivers are installed and user is in 'render'/'video' groups.")
-    if not sycl:
-        warnings.append("Intel SYCL runtime (libsycl.so.9) not found")
-        fixes.append(
-            "Install lightweight runtime (no compiler needed): "
-            "sudo apt update && sudo apt install -y intel-oneapi-runtime-dpcpp-cpp"
-        )
+    if sycl is None and any(p.is_dir() for p in (disk_path / "engines").glob("b70-runtime-*")):
+        warnings.append("A B70 runtime directory exists, but libsycl.so.9 was not found")
+        fixes.append("Reinstall the bundled runtime: b70 pull --engine-only --force")
     if not srv_py:
         warnings.append("No Python interpreter with aiohttp + jinja2 found for inkling2 OpenAI server")
         fixes.append(
