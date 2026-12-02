@@ -261,7 +261,7 @@ $('btn-chat').addEventListener('click', async () => {
     if (!r.ok) { $('chat-out').textContent = await r.text(); $('chat-status').textContent = `HTTP ${r.status}`; return; }
     const reader = r.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', chunks = 0;
+    let buf = '', chunks = 0, completed = false;
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
@@ -271,9 +271,15 @@ $('btn-chat').addEventListener('click', async () => {
       for (const line of lines) {
         if (!line.startsWith('data:')) continue;
         const p = line.slice(5).trim();
-        if (p === '[DONE]') continue;
+        if (p === '[DONE]') { completed = true; continue; }
         try {
           const ev = JSON.parse(p);
+          if (ev?.error) {
+            const message = ev.error.message || String(ev.error);
+            $('chat-status').textContent = `Error: ${message}`;
+            try { await reader.cancel(); } catch (_) {}
+            return;
+          }
           const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
           const txt = d.content || d.reasoning_content || '';
           if (txt) { chunks++; $('chat-out').textContent += txt; }
@@ -281,7 +287,9 @@ $('btn-chat').addEventListener('click', async () => {
       }
     }
     const dt = (performance.now() - t0) / 1000;
-    $('chat-status').textContent = `Done: ${chunks} chunks in ${dt.toFixed(2)}s`;
+    $('chat-status').textContent = completed
+      ? `Done: ${chunks} chunks in ${dt.toFixed(2)}s`
+      : 'Incomplete: connection closed before the response finished.';
   } catch (e) { $('chat-status').textContent = `Error: ${e}`; }
 });
 
