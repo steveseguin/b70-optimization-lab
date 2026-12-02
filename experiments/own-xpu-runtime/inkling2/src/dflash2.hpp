@@ -19,12 +19,15 @@
 #ifndef INK_WIDE_MULTI
 #include "dflash2_kernels.hpp"
 #include "dflash2_fast.hpp"
+#include "df2_conv_fuse.hpp"
+#include "df2_inj_batch.hpp"
 #include "df2_q4_reg.hpp"
 #include "df2_attn_xmx.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -653,6 +657,8 @@ struct DFlash2Drafter {
     bool df2_fast_on = live_env_flag("INK_DF2_FAST", true); // Win #38 kill-switch (default 1; 0 = Win #36 path)
     bool df2_attn_xmx_on = df2_fast_on && live_env_flag("INK_DF2_ATTN_XMX", true); // Win #41 coalesced XMX attn (nk > 320)
     bool df2_lm_q4_on = df2_fast_on && live_env_flag("INK_DF2_LM_Q4", true);       // Win #41 48K Q4_0 LM head (-29 MB)
+    bool df2_conv_fuse_on = live_env_flag("INK_DF2_CONV_FUSE", true);              // Win #57B side-0 FP16-only & side-1 residual conv
+    bool df2_inj_batch_on = live_env_flag("INK_DF2_INJ_BATCH", true);              // Win #57C 5-layer batched inject KV + CtxKv (15 -> 2)
     int df2_q4_mode = 0; // Win #41 backbone Q4 mode (0=Q8, 1=FFN-only Q4 default, 2=all-45 Q4; forced 0 if !df2_fast_on)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
@@ -682,6 +688,9 @@ struct DFlash2Drafter {
     float *inp_g = nullptr; // [inj][E]
     float *kc = nullptr;    // [inj][kd]
     float *vc = nullptr;    // [inj][kd]
+    float *kc5 = nullptr;   // [NL][8][kd] Win #57C batched 5-layer K staging (160 KiB)
+    float *vc5 = nullptr;   // [NL][8][kd] Win #57C batched 5-layer V staging (160 KiB)
+    size_t kc5_elems = 0, vc5_elems = 0;
 
     // 8-slot forward buffers + verified capacities.
     float *x = nullptr, *hh = nullptr, *hh2 = nullptr, *conv_dyn = nullptr;
@@ -691,7 +700,7 @@ struct DFlash2Drafter {
     float *pO = nullptr, *pM = nullptr, *pL = nullptr;
     float *base = nullptr; // [B - 1][Vh] un-softcapped unary logits
 
-    size_t hh_elems = 0, hh2_elems = 0, conv_dyn_elems = 0;
+    size_t x_elems = 0, hh_elems = 0, hh2_elems = 0, conv_dyn_elems = 0;
     size_t q_elems = 0, k_elems = 0, v_elems = 0, ao_elems = 0;
     size_t gt_elems = 0, upb_elems = 0, y_elems = 0;
     size_t xh16_elems = 0, ah_elems = 0, gh_elems = 0;
@@ -1271,9 +1280,15 @@ struct DFlash2Drafter {
         inj = std::getenv("INK_DSP_INJ") ? std::max(1, std::atoi(std::getenv("INK_DSP_INJ"))) : 128;
         inj = std::min(inj, std::min(T, RING));
         fcat = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(4) * static_cast<size_t>(E));
-        inp_g = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(E));
+        inp_g = d.alloc_aligned<float>(16, static_cast<size_t>(inj) * static_cast<size_t>(E));
         kc = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(kd));
         vc = d.alloc<float>(static_cast<size_t>(inj) * static_cast<size_t>(kd));
+        if (df2_inj_batch_on) {
+            const size_t kv5_need =
+                static_cast<size_t>(NL) * static_cast<size_t>(df2ib::M_BATCH_MAX) * static_cast<size_t>(kd);
+            kc5 = d.alloc_aligned<float>(16, kv5_need);
+            vc5 = d.alloc_aligned<float>(16, kv5_need);
+        }
 
         // 8-slot forward activations (16-byte aligned FP16 buffers for dspreg).
         x = d.alloc<float>(static_cast<size_t>(B) * E);
@@ -1317,9 +1332,17 @@ struct DFlash2Drafter {
             const size_t cb_need = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
             (void)verified_elems(f32(L[l].attn_conv_base), cb_need, "attn_conv_base");
             (void)verified_elems(f32(L[l].ffn_conv_base), cb_need, "ffn_conv_base");
+            (void)verified_elems(f32(L[l].k_norm), static_cast<size_t>(HD), "k_norm");
             ring_elems_v = verified_elems(Kc[l], ring_elems, "Kc");
             (void)verified_elems(Vc[l], ring_elems, "Vc");
         }
+        if (df2_inj_batch_on) {
+            const size_t kv5_need =
+                static_cast<size_t>(NL) * static_cast<size_t>(df2ib::M_BATCH_MAX) * static_cast<size_t>(kd);
+            kc5_elems = verified_elems(kc5, kv5_need, "kc5");
+            vc5_elems = verified_elems(vc5, kv5_need, "vc5");
+        }
+        x_elems = verified_elems(x, static_cast<size_t>(B) * E, "x");
         hh_elems = verified_elems(hh, static_cast<size_t>(B) * E, "hh");
         hh2_elems = verified_elems(hh2, static_cast<size_t>(B) * E, "hh2");
         conv_dyn_elems = verified_elems(conv_dyn, static_cast<size_t>(B) * conv_proj_dim, "conv_dyn");
@@ -1364,11 +1387,12 @@ struct DFlash2Drafter {
         std::fprintf(stderr,
                      "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
                      "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d, "
-                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d)\n",
+                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d, df2_conv_fuse=%d, df2_inj_batch=%d)\n",
                      NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
                      x8_tot / 1e6, Vs, hmap ? (hsub_q4 ? " shortlist-q4" : " shortlist") : " full",
                      softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0,
-                     df2_q4_mode, hsub_q4 ? 1 : 0, df2_attn_xmx_on ? 1 : 0);
+                     df2_q4_mode, hsub_q4 ? 1 : 0, df2_attn_xmx_on ? 1 : 0,
+                     df2_conv_fuse_on ? 1 : 0, df2_inj_batch_on ? 1 : 0);
     }
 
     ~DFlash2Drafter() {
@@ -1621,6 +1645,148 @@ struct DFlash2Drafter {
         e.pr(label, dflash2::launch_conv(d.q, plan));
     }
 
+    // Win #57B: Side-0 FP16-only conv (eliminates dead FP32 hh2 store, 0-ULP identical to run_conv side=0).
+    void run_conv_side0_h16(const float *hidden, size_t hidden_elems, const W &base_w,
+                            sycl::half *out_h16_sycl, size_t out_h16_elems, const char *label) {
+        df2cf::ConvSide0H16Input ci{};
+        ci.block_size = B;
+        ci.hidden_size = E;
+        ci.kernel_size = CONV_K;
+        ci.group_size = CONV_G;
+        ci.side = 0;
+        ci.hidden = hidden;
+        ci.hidden_elems = hidden_elems;
+        ci.dynamic = conv_dyn;
+        ci.dynamic_elems = conv_dyn_elems;
+        ci.base = f32(base_w);
+        ci.base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+        ci.out_h16 = out_h16_sycl ? reinterpret_cast<uint16_t *>(out_h16_sycl) : nullptr;
+        ci.out_h16_elems = out_h16_sycl ? out_h16_elems : 0;
+        const df2cf::ConvSide0H16Plan plan = df2cf::ConvSide0H16Plan::make(ci);
+        e.pr(label, df2cf::launch_conv_side0_h16(d.q, plan));
+    }
+
+    // Win #57B: Side-1 conv + residual epilogue (fuses AddInplaceK into x, 0-ULP identical to run_conv + add_inplace).
+    void run_conv_side1_add(const float *hidden, size_t hidden_elems, const W &base_w,
+                            float *x_res, size_t x_res_elems, const char *label) {
+        df2cf::ConvSide1AddInput ci{};
+        ci.block_size = B;
+        ci.hidden_size = E;
+        ci.kernel_size = CONV_K;
+        ci.group_size = CONV_G;
+        ci.side = 1;
+        ci.hidden = hidden;
+        ci.hidden_elems = hidden_elems;
+        ci.dynamic = conv_dyn;
+        ci.dynamic_elems = conv_dyn_elems;
+        ci.base = f32(base_w);
+        ci.base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+        ci.x_res = x_res;
+        ci.x_res_elems = x_res_elems;
+        const df2cf::ConvSide1AddPlan plan = df2cf::ConvSide1AddPlan::make(ci);
+        e.pr(label, df2cf::launch_conv_side1_add(d.q, plan));
+    }
+
+    // Win #57C eligibility predicate mirroring Engine::mm (engine.hpp:4026-4080) so INK_DF2_INJ_BATCH=1 vs 0 is 0-ULP.
+    bool mm_would_use_df2inj(const W &wt, int nc, size_t &w_cap_out) const {
+        if (!e.df2_inj_gemv_on || !wt.t || !wt.p) return false;
+        if (Engine::is_xe(wt.kind)) return false;
+        if (wt.t->type != G_Q8_0 || wt.kind != K_Q8_0P) return false;
+        const int cols = static_cast<int>(wt.t->ne[0]);
+        const int rows = static_cast<int>(wt.t->rows());
+        if (cols != E || rows != kd || cols <= 0 || (cols % 32) != 0 || rows <= 0) return false;
+        if (nc < df2ib::M_BATCH_MIN || nc > df2ib::M_BATCH_MAX) return false;
+        DTune dt{};
+        if (e.dense_tiles(wt, nc, dt)) return false;
+        if (e.mm_multi > 0 && nc <= 8 && rows >= e.mm_multi_minrows && multi_ok(wt.view())) return false;
+        const size_t w_cap = wt.w_bytes ? wt.w_bytes : e.owned_rem_of(wt.p);
+        if (w_cap == 0) return false;
+        w_cap_out = w_cap;
+        return true;
+    }
+
+    // Win #57C: Full 5-layer batched inject K/V GEMV + batched CtxKvK (15 -> 2 launches, 0-ULP vs incumbent).
+    bool try_inject_kv_batch5(int pos0, int c0, int nc) {
+        if (!df2_inj_batch_on || !e.df2_inj_gemv_on || !kc5 || !vc5) return false;
+        if (NL != df2ib::NL || HKV != df2ib::HKV_DEF || HD != df2ib::HD_DEF) return false;
+        if (nc < df2ib::M_BATCH_MIN || nc > df2ib::M_BATCH_MAX) return false;
+
+        const size_t x_need = static_cast<size_t>(nc) * static_cast<size_t>(E);
+        const size_t y_need = static_cast<size_t>(nc) * static_cast<size_t>(kd);
+        const size_t x_cap = e.owned_rem_of(inp_g) / sizeof(float);
+        const size_t kc_cap = e.owned_rem_of(kc) / sizeof(float);
+        const size_t vc_cap = e.owned_rem_of(vc) / sizeof(float);
+        if (x_cap < x_need || kc_cap < y_need || vc_cap < y_need) return false;
+
+        df2ib::KvBatch5Spec ks{};
+        df2ib::CtxKvBatch5Spec cs{};
+        size_t rb0 = 0;
+        size_t min_w_cap = std::numeric_limits<size_t>::max();
+        for (int l = 0; l < NL; ++l) {
+            size_t wk_cap = 0, wv_cap = 0;
+            if (!mm_would_use_df2inj(L[l].wk, nc, wk_cap) || !mm_would_use_df2inj(L[l].wv, nc, wv_cap)) {
+                return false;
+            }
+            if (kmask[l] != RING - 1) return false;
+            if (l == 0) rb0 = L[l].wk.rb;
+            if (L[l].wk.rb != rb0 || L[l].wv.rb != rb0) return false;
+            min_w_cap = std::min(min_w_cap, std::min(wk_cap, wv_cap));
+
+            const size_t lu = static_cast<size_t>(l);
+            ks.wk[lu] = L[l].wk.p;
+            ks.wv[lu] = L[l].wv.p;
+            cs.kn[lu] = f32(L[l].k_norm);
+            cs.k_ring[lu] = reinterpret_cast<uint16_t *>(Kc[l]);
+            cs.v_ring[lu] = reinterpret_cast<uint16_t *>(Vc[l]);
+        }
+        size_t w_need = 0;
+        if (!dflash2::detail::mul_ok(static_cast<size_t>(kd), rb0, w_need) || min_w_cap < w_need) return false;
+
+        ks.rb = rb0;
+        ks.w_bytes = w_need;
+        ks.rows = kd;
+        ks.cols = E;
+        ks.M = nc;
+        ks.x = inp_g;
+        ks.ldx = E;
+        ks.x_cap = x_cap;
+        ks.kc5 = kc5;
+        ks.kc5_cap = kc5_elems;
+        ks.vc5 = vc5;
+        ks.vc5_cap = vc5_elems;
+        ks.ldy = kd;
+        ks.layer_stride_y = y_need;
+        ks.sgw = 0;
+
+        cs.kc5 = kc5;
+        cs.kc5_cap = kc5_elems;
+        cs.vc5 = vc5;
+        cs.vc5_cap = vc5_elems;
+        cs.ldy = kd;
+        cs.layer_stride_y = y_need;
+        cs.kn_cap = static_cast<size_t>(HD);
+        cs.ring_elems = ring_elems_v;
+        cs.M = nc;
+        cs.p0 = pos0 + c0;
+        cs.ring_size = RING;
+        cs.hkv = HKV;
+        cs.hd = HD;
+        cs.theta = theta;
+        cs.eps = eps;
+
+        std::optional<df2ib::KvBatch5Plan> kvp;
+        std::optional<df2ib::CtxKvBatch5Plan> ckp;
+        try {
+            kvp.emplace(df2ib::KvBatch5Plan::make(ks));
+            ckp.emplace(df2ib::CtxKvBatch5Plan::make(cs));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        e.pr("df2_inj_kv5", df2ib::launch_kv_batch5(d.q, *kvp));
+        e.pr("df2_ctx_kv5", df2ib::launch_ctx_kv_batch5(d.q, *ckp));
+        return true;
+    }
+
     void attend_split2(int l, int P0) {
         // Standard SWA cutoff: earliest cached key admitted for slot 0 (query_pos = P0) is max(0, P0 - WIN + 1).
         // Per-slot cutoffs for slots 1..7 (kp <= P0 + slot - WIN) are masked inside AttnSpanK / AttnSpanFastK.
@@ -1757,16 +1923,18 @@ struct DFlash2Drafter {
             }));
             e.mm(fc, fcat, inp_g, nc);
             e.pr("df2_enc_norm", ops::rms_norm(d.q, inp_g, inp_g, f32(enc_onorm), E, nc, eps));
-            for (int l = 0; l < NL; ++l) {
-                e.mm(L[l].wk, inp_g, kc, nc);
-                e.mm(L[l].wv, inp_g, vc, nc);
-                const float *kn = f32(L[l].k_norm);
-                e.pr("df2_ctx_kv", d.q.submit([&](sycl::handler &hd) {
-                    sycl::local_accessor<float, 1> slm(HD / SG + HD, hd);
-                    hd.parallel_for(
-                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(nc) * HKV * HD), sycl::range<1>(HD)),
-                        df2_detail::CtxKvK<HKV, HD>{kc, vc, kn, Kc[l], Vc[l], pos0 + c0, kmask[l], kd, theta, eps, slm});
-                }));
+            if (!try_inject_kv_batch5(pos0, c0, nc)) {
+                for (int l = 0; l < NL; ++l) {
+                    e.mm(L[l].wk, inp_g, kc, nc);
+                    e.mm(L[l].wv, inp_g, vc, nc);
+                    const float *kn = f32(L[l].k_norm);
+                    e.pr("df2_ctx_kv", d.q.submit([&](sycl::handler &hd) {
+                        sycl::local_accessor<float, 1> slm(HD / SG + HD, hd);
+                        hd.parallel_for(
+                            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(nc) * HKV * HD), sycl::range<1>(HD)),
+                            df2_detail::CtxKvK<HKV, HD>{kc, vc, kn, Kc[l], Vc[l], pos0 + c0, kmask[l], kd, theta, eps, slm});
+                    }));
+                }
             }
             c0 += nc;
         }
@@ -1825,7 +1993,11 @@ struct DFlash2Drafter {
             // Pre-attention norm -> dynamic conv proj -> conv(side=0, fused FP16) -> Q/K/V.
             norm_both(x, a.attn_norm, hh, xh16);
             mm_reg(l, 0, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_attn_cproj");
-            run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
+            if (df2_conv_fuse_on) {
+                run_conv_side0_h16(hh, hh_elems, a.attn_conv_base, xh16, xh16_elems, "df2_attn_conv0");
+            } else {
+                run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
+            }
 
             mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
             mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
@@ -1846,13 +2018,21 @@ struct DFlash2Drafter {
             // Non-causal SWA-2048 attention -> wo -> conv(side=1) + residual.
             attend_split2(l, P0);
             mm_reg(l, 4, ah, ah_elems, ao, ao_elems, "df2_o");
-            run_conv(ao, ao_elems, a.attn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_attn_conv1");
-            add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            if (df2_conv_fuse_on) {
+                run_conv_side1_add(ao, ao_elems, a.attn_conv_base, x, x_elems, "df2_attn_conv1");
+            } else {
+                run_conv(ao, ao_elems, a.attn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_attn_conv1");
+                add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            }
 
             // Pre-FFN norm -> dynamic conv proj -> conv(side=0, fused FP16) -> SwiGLU -> conv(side=1) + residual.
             norm_both(x, a.ffn_norm, hh, xh16);
             mm_reg(l, 5, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_ffn_cproj");
-            run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
+            if (df2_conv_fuse_on) {
+                run_conv_side0_h16(hh, hh_elems, a.ffn_conv_base, xh16, xh16_elems, "df2_ffn_conv0");
+            } else {
+                run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
+            }
 
             if (df2_fast_on && x_is_q4[l][6] && x_is_q4[l][7]) {
                 df2q4::GateUpSiluPlanInput gusi{};
@@ -1886,8 +2066,12 @@ struct DFlash2Drafter {
                 silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
             }
             mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
-            run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
-            add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            if (df2_conv_fuse_on) {
+                run_conv_side1_add(ao, ao_elems, a.ffn_conv_base, x, x_elems, "df2_ffn_conv1");
+            } else {
+                run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
+                add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            }
         }
 
         // 3. Final RMSNorm -> contiguous y ([B][E]) and (when Q6 LM head is active) lane-order yl.

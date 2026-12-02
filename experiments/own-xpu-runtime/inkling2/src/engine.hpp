@@ -54,6 +54,7 @@
 #include "moe_route_group_opt.hpp"
 #include "mix_live_opt.hpp"
 #include "mix_live_nopriv.hpp"
+#include "rms_norm3_nopriv.hpp"
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
 #include "ctl_down_fused_m.hpp"
@@ -87,6 +88,7 @@
 #include "router_m8_ksplit.hpp"
 #include "tp2_moe.hpp"
 #include "tp_down_combine.hpp"
+#include "tp2_combine_all8.hpp"
 #include "nff_split_plan.hpp"
 #include "df2_inj_gemv.hpp"
 #include "xmx_slm_gu_1bar.hpp"
@@ -299,6 +301,9 @@ struct Engine {
     // Win #56C strict 0/1 lever (default 1, 0 B priv / 0 B spill across 16 kernels, 0-ULP bit-exact):
     // INK_MIX_NOPRIV: zero-private-stack MixLiveNoPrivK replacing 7,680 B private MixLiveK
     bool mix_nopriv_on = live_env_flag("INK_MIX_NOPRIV", true);
+    // Win #57D strict 0/1 lever (default 1, 0 B priv / 0 B spill across 2 kernels, 0-ULP bit-exact):
+    // INK_RMS3_NOPRIV: zero-private-stack RmsNorm3NoPrivK replacing 8,960 B private fz::rms_norm_multi on 3-job rms_norm3
+    bool rms3_nopriv_on = live_env_flag("INK_RMS3_NOPRIV", true);
     // INK_CTL64_PACK: coalesced rank-64 K_F32H control output (ctl_out_pack64.hpp CTL64_PACK16; packed in-place in 2nd half)
     bool ctl64_pack_on = live_env_flag("INK_CTL64_PACK", true);
     // INK_CTL_DOWN_FUSED: fused 1-row ctl_norm + K_F32H loop_down (-48 launches/step; ctl_down_fused.hpp attn RWG=8, mlp RWG=2)
@@ -383,6 +388,9 @@ struct Engine {
     // Win #55B strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
     // INK_TP_DOWN_COMBINE: fused M=1 moe_down + tp2_combine across all 48 apps (44 NVFP4 + 3 Q5_0 + 1 IQ4_NL) on TP=2/TP=4
     bool tp_down_combine_on = live_env_flag("INK_TP_DOWN_COMBINE", true);
+    // Win #57A strict 0/1 lever (default 1, 0 B priv / 0 B spill across 5 SG_BCAST kernels, 0-ULP bit-exact):
+    // INK_TP_COMBINE_ALL8: barrier-free, SLM-free all-8-slot TP local combine on n_ff-split TP=2/TP=4 (e_lo==0 && e_hi==128)
+    bool tp_combine_all8_on = live_env_flag("INK_TP_COMBINE_ALL8", true);
     // Win #56A strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
     // INK_DF2_INJ_GEMV: register-only Q8_0P R2_IL4_G128 GEMV for M=4..8 replacing 1,024 B private GemvMR<Q8_0P,2,8>
     bool df2_inj_gemv_on = live_env_flag("INK_DF2_INJ_GEMV", true);
@@ -1204,6 +1212,8 @@ struct Engine {
                 if (peer->df2_inj_gemv_on != df2_inj_gemv_on || peer->slm_gu_1bar_on != slm_gu_1bar_on ||
                     peer->mix_nopriv_on != mix_nopriv_on)
                     throw std::invalid_argument("tp2_attach: peer Win #56 flag mismatch");
+                if (peer->tp_combine_all8_on != tp_combine_all8_on || peer->rms3_nopriv_on != rms3_nopriv_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #57 flag mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -3440,6 +3450,42 @@ struct Engine {
         if (ntok == 1) { pr(lab, xd::dgroupej<1, 128, true, true>(d.q, jb, cols, 1)); return; }
         with_mp(ntok, [&]<int MP>() { pr(lab, xd::dgroupej<MP>(d.q, jb, cols, ntok)); });
     }
+    [[gnu::noinline]] bool try_run_rms_norm3_nopriv(const float *const in[3], float *const inp[3],
+                                                    const float *const wn[3], const size_t wc[3],
+                                                    float *ainl, size_t sbs, bool sb,
+                                                    int E, int ntok, float eps) {
+        if (!rms3_nopriv_on || ntok < 1 || E < 1) return false;
+        const size_t row_el = static_cast<size_t>(ntok) * static_cast<size_t>(E);
+        auto mk_job = [&](int j) -> rms3np::Job {
+            rms3np::Job jb{};
+            jb.x = in[j];
+            jb.x_cap = in[j] ? std::min(row_el, d.owned_rem(in[j]) / sizeof(float)) : 0u;
+            jb.ldx = E;
+            jb.y = inp[j];
+            jb.y_cap = inp[j] ? std::min(row_el, d.owned_rem(inp[j]) / sizeof(float)) : 0u;
+            jb.ldy = E;
+            jb.w = wn[j];
+            jb.w_cap = wn[j] ? std::min(wc[j], d.owned_rem(wn[j]) / sizeof(float)) : 0u;
+            jb.yl = (sb && ainl) ? (ainl + static_cast<size_t>(j) * sbs) : nullptr;
+            jb.yl_cap = jb.yl ? std::min(sbs, d.owned_rem(jb.yl) / sizeof(float)) : 0u;
+            return jb;
+        };
+        rms3np::Spec sp{};
+        sp.j0 = mk_job(0);
+        sp.j1 = mk_job(1);
+        sp.j2 = mk_job(2);
+        sp.n = E;
+        sp.nrows = ntok;
+        sp.eps = eps;
+        std::optional<rms3np::Plan> plan;
+        try {
+            plan.emplace(rms3np::Plan::make(sp));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr("rms_norm3", rms3np::launch(d.q, *plan));
+        return true;
+    }
 #ifndef INK_WIDE_MULTI
     template <bool HAS_Q6C>
     bool try_run_xdr2_ej_m28(const std::string &lab, const q6c::JobSpec *js, int nj, int cols, int ntok) {
@@ -3643,6 +3689,47 @@ struct Engine {
         } catch (const std::invalid_argument &) {
             return false;
         }
+    }
+    [[gnu::noinline]] bool try_run_tp2_combine_all8(const tp2m::CombineSpec &cs) {
+        if (!tp_combine_all8_on || !tp2_nff_split || tp2_e_lo != 0 || tp2_e_hi != m.hp.n_expert ||
+            m.hp.n_expert != tp2c8::NE_EXPERTS) {
+            return false;
+        }
+        if (cs.ntok < tp2c8::M_MIN || cs.ntok > tp2c8::M_MAX ||
+            cs.E < tp2c8::E_MIN || cs.E > tp2c8::E_MAX) {
+            return false;
+        }
+        if (cs.segmented && !tp2c8::nseg_supported(cs.nseg)) return false;
+
+        tp2c8::Spec sp{};
+        sp.segmented = cs.segmented;
+        sp.y_src = cs.y_src;
+        sp.y_src_cap = cs.y_src ? std::min(cs.y_src_cap, d.owned_rem(cs.y_src) / sizeof(float)) : 0u;
+        sp.sloc = cs.sloc;
+        sp.sloc_cap = cs.sloc ? std::min(cs.sloc_cap, d.owned_rem(cs.sloc) / sizeof(int32_t)) : 0u;
+        sp.ids = cs.ids;
+        sp.ids_cap = cs.ids ? std::min(cs.ids_cap, d.owned_rem(cs.ids) / sizeof(int32_t)) : 0u;
+        sp.wts = cs.wts;
+        sp.wts_cap = cs.wts ? std::min(cs.wts_cap, d.owned_rem(cs.wts) / sizeof(float)) : 0u;
+        sp.escale = cs.escale;
+        sp.escale_cap = cs.escale ? std::min(cs.escale_cap, d.owned_rem(cs.escale) / sizeof(float)) : 0u;
+        sp.y_out = cs.y_out;
+        sp.y_out_cap = cs.y_out ? std::min(cs.y_out_cap, d.owned_rem(cs.y_out) / sizeof(float)) : 0u;
+        sp.ntok = cs.ntok;
+        sp.E = cs.E;
+        sp.tiles = cs.tiles;
+        sp.nseg = cs.nseg;
+        sp.mmax = cs.mmax;
+
+        std::optional<tp2c8::Plan> plan;
+        try {
+            plan.emplace(tp2c8::Plan::make(sp, tp2c8::Arm::SG_BCAST));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        // Instantiate ONLY the 5 tiny 0 B priv SG_BCAST kernels (Flat + NS={1,2,3,5}) in ink_run.
+        pr("tp2_combine", tp2c8::detail::launch_arm<tp2c8::Arm::SG_BCAST>(d.q, *plan, nullptr));
+        return true;
     }
     template <bool HAS_Q6C>
     void run_xdm28_jobs(const std::string &lab, const q6c::JobSpec *js, int nj, int cols, int ntok) {
@@ -4987,9 +5074,11 @@ struct Engine {
                     }
                 }
                 if (!pe_ready) {
-                    fz::NormJob jobs[3];
-                    for (int j = 0; j < 3; ++j) jobs[j] = {in[j], inp[j], wn[j], E, E, sb ? ainl + j * sbs : nullptr};
-                    pr("rms_norm3", fz::rms_norm_multi(d.q, jobs, 3, E, ntok, h.eps));
+                    if (!try_run_rms_norm3_nopriv(in, inp, wn, wc, ainl, sbs, sb, E, ntok, h.eps)) {
+                        fz::NormJob jobs[3];
+                        for (int j = 0; j < 3; ++j) jobs[j] = {in[j], inp[j], wn[j], E, E, sb ? ainl + j * sbs : nullptr};
+                        pr("rms_norm3", fz::rms_norm_multi(d.q, jobs, 3, E, ntok, h.eps));
+                    }
                 }
                 in[0] = inp[0]; in[1] = inp[1]; in[2] = inp[2];
                 if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + j * sbs;
@@ -7024,7 +7113,9 @@ struct Engine {
                         cs.nseg = yseg.nseg;
                         cs.mmax = yseg.mmax;
                     }
-                    pr("tp2_combine", tp2m::launch_local_combine(d.q, tp2m::CombinePlan::make(cs)));
+                    if (!try_run_tp2_combine_all8(cs)) {
+                        pr("tp2_combine", tp2m::launch_local_combine(d.q, tp2m::CombinePlan::make(cs)));
+                    }
                 }
 
                 const int buf = tp2m::next_exchange_slot(tp2_exch_idx);

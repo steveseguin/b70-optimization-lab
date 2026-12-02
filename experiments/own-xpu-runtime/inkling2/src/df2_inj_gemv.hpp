@@ -893,6 +893,7 @@ inline sycl::event launch_by_m(sycl::queue &q, const Plan &p) {
 
 } // namespace detail
 
+template <class = void>
 inline sycl::event launch(sycl::queue &q, const Plan &p) {
     switch (p.arm()) {
     case Arm::R1_SEQ_G128: return detail::launch_by_m<Q8PR1SeqK>(q, p);
