@@ -1,0 +1,268 @@
+"""Resumable HTTP downloader, SHA-256 verifier, and GitHub Release engine plugin installer."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tarfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from .catalog import INKLING2_RELEASE, ModelEntry, ModelFileSpec
+from .hardware import get_b70_home
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _format_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def download_file(
+    url: str,
+    dest: Path,
+    expected_sha256: str = "",
+    headers: dict[str, str] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Resumable download to dest via dest.part with optional SHA-256 verification."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        if not expected_sha256 or sha256_file(dest) == expected_sha256.lower():
+            return dest
+
+    part = dest.with_name(dest.name + ".part")
+    existing = part.stat().st_size if part.exists() else 0
+    req_headers = {"User-Agent": "b70-cli/0.1.0"}
+    if headers:
+        req_headers.update(headers)
+    if existing > 0:
+        req_headers["Range"] = f"bytes={existing}-"
+
+    req = urllib.request.Request(url, headers=req_headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and part.exists():
+            # Already fully downloaded in .part
+            existing = part.stat().st_size
+            resp = None
+        else:
+            raise
+
+    if resp is not None:
+        with resp:
+            status = getattr(resp, "status", 200)
+            if status == 206:
+                mode = "ab"
+                total = existing + int(resp.headers.get("Content-Length") or 0)
+            else:
+                mode = "wb"
+                existing = 0
+                total = int(resp.headers.get("Content-Length") or 0)
+            done = existing
+            last_report = 0
+            with part.open(mode) as out:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, total)
+                    elif done - last_report >= (16 << 20) or (total and done == total):
+                        pct = f" ({100.0 * done / total:.1f}%)" if total else ""
+                        print(f"\r  downloading {dest.name}: {_format_bytes(done)}{pct}   ", end="", file=sys.stderr, flush=True)
+                        last_report = done
+            if not progress_cb:
+                print("", file=sys.stderr)
+
+    if expected_sha256:
+        actual = sha256_file(part)
+        if actual != expected_sha256.lower():
+            part.unlink(missing_ok=True)
+            raise ValueError(
+                f"SHA-256 mismatch for {dest.name}: expected {expected_sha256.lower()}, got {actual}"
+            )
+
+    part.replace(dest)
+    return dest
+
+
+def hf_download_url(spec: ModelFileSpec) -> str:
+    return f"https://huggingface.co/{spec.hf_repo}/resolve/{spec.revision}/{spec.filename}?download=true"
+
+
+def find_installed_inkling2_engine() -> Path | None:
+    """Return directory containing bin/ink_run + server.py + chat_template.jinja if installed."""
+    cands: list[Path] = []
+    if os.environ.get("B70_ENGINE_DIR"):
+        cands.append(Path(os.environ["B70_ENGINE_DIR"]))
+    engines_root = get_b70_home() / "engines"
+    if engines_root.is_dir():
+        for d in sorted(engines_root.glob("inkling2-*"), reverse=True):
+            cands.append(d)
+    lab_serve = Path("/home/steve/inkling-serve")
+    if lab_serve.is_dir():
+        cands.append(lab_serve)
+    for d in cands:
+        if (d / "bin" / "ink_run").is_file() and (d / "server.py").is_file():
+            return d
+    return None
+
+
+def install_inkling2_release(
+    release: dict | None = None,
+    force: bool = False,
+    local_tarball: Path | None = None,
+) -> Path:
+    """Download (or unpack local) Inkling-2-Mini engine release plugin into ~/.local/share/b70/engines/."""
+    rel = release or INKLING2_RELEASE
+    engines_root = get_b70_home() / "engines"
+    engines_root.mkdir(parents=True, exist_ok=True)
+    target_name = rel["asset_name"].removesuffix(".tar.gz")
+    dest_dir = engines_root / target_name
+
+    if not force and (dest_dir / "bin" / "ink_run").is_file() and (dest_dir / "manifest.json").is_file():
+        return dest_dir
+
+    cache_dir = get_b70_home() / "cache" / "releases"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if local_tarball is not None:
+        tarball_path = Path(local_tarball)
+    else:
+        tarball_path = cache_dir / rel["asset_name"]
+        print(f"Fetching engine release {rel['tag']} from GitHub Releases...", file=sys.stderr)
+        download_file(
+            rel["asset_url"],
+            tarball_path,
+            expected_sha256=rel.get("asset_sha256", ""),
+        )
+
+    tmp_unpack = engines_root / f".unpack-{target_name}"
+    if tmp_unpack.exists():
+        shutil.rmtree(tmp_unpack)
+    tmp_unpack.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(tarball_path, "r:gz") as tf:
+            # Safe extraction: reject absolute paths or '..' traversal
+            for member in tf.getmembers():
+                mpath = Path(member.name)
+                if mpath.is_absolute() or ".." in mpath.parts:
+                    raise ValueError(f"Unsafe tarball member path: {member.name}")
+            if sys.version_info >= (3, 12):
+                tf.extractall(tmp_unpack, filter="data")
+            else:
+                tf.extractall(tmp_unpack)
+        extracted = tmp_unpack / target_name
+        if not extracted.is_dir():
+            # Fallback to single top-level directory
+            subs = [p for p in tmp_unpack.iterdir() if p.is_dir()]
+            if len(subs) != 1:
+                raise ValueError(f"Unexpected tarball layout inside {tarball_path}")
+            extracted = subs[0]
+
+        # Verify internal manifest.json exists and binaries match SHA-256
+        manifest_path = extracted / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for key, info in (manifest.get("binaries") or {}).items():
+                bpath = extracted / info["path"]
+                if not bpath.is_file():
+                    raise ValueError(f"Missing binary {key} ({info['path']}) in release")
+                if info.get("sha256") and sha256_file(bpath) != info["sha256"]:
+                    raise ValueError(f"Checksum mismatch for {info['path']} inside release")
+
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        extracted.rename(dest_dir)
+    finally:
+        if tmp_unpack.exists():
+            shutil.rmtree(tmp_unpack)
+        # Clean cached tarball after verified unpack to save disk space!
+        if local_tarball is None and tarball_path.exists():
+            tarball_path.unlink(missing_ok=True)
+
+    return dest_dir
+
+
+def pull_model(
+    entry: ModelEntry,
+    models_dir: Path | None = None,
+    include_drafter: bool = True,
+    include_vision: bool = False,
+    include_engine: bool = True,
+) -> ModelEntry:
+    """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
+    if include_engine and entry.engine == "inkling2":
+        if not find_installed_inkling2_engine():
+            install_inkling2_release(entry.release)
+
+    if not entry.files:
+        raise ValueError(f"Model '{entry.id}' has no downloadable HuggingFace file manifest.")
+
+    base_dir = models_dir or (get_b70_home() / "models")
+    repo_slug = (entry.hf_repo or entry.id).replace("/", "--")
+    dest_dir = base_dir / repo_slug
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    headers: dict[str, str] = {}
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+
+    for spec in entry.files:
+        if not spec.hf_repo:
+            continue
+        if spec.role == "vision" and not include_vision:
+            continue
+        if spec.role == "drafter_alt":
+            # Only download fallback drafter if primary drafter failed
+            continue
+        if spec.role == "drafter" and not include_drafter:
+            continue
+
+        dest = dest_dir / spec.filename
+        url = hf_download_url(spec)
+        print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)
+        try:
+            download_file(url, dest, expected_sha256=spec.sha256, headers=headers)
+            if spec.role == "main":
+                entry.local_path = str(dest)
+                entry.size_bytes = dest.stat().st_size
+            elif spec.role == "drafter":
+                entry.drafter_path = str(dest)
+            elif spec.role == "vision":
+                entry.vision_path = str(dest)
+        except urllib.error.HTTPError as exc:
+            if spec.role == "drafter":
+                print(
+                    f"  note: optional drafter {spec.filename} unavailable ({exc.code}); checking fallback drafter...",
+                    file=sys.stderr,
+                )
+                alt = next((s for s in entry.files if s.role == "drafter_alt" and s.hf_repo), None)
+                if alt:
+                    alt_dest = dest_dir / alt.filename
+                    download_file(hf_download_url(alt), alt_dest, expected_sha256=alt.sha256, headers=headers)
+                    entry.drafter_path = str(alt_dest)
+            else:
+                raise
+
+    return entry

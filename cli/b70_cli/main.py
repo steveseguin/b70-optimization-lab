@@ -1,0 +1,682 @@
+"""b70 CLI entrypoint: doctor, list, pull, run, serve, switch, ps, stop, bench."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .catalog import discover_models, entry_to_dict, resolve_model
+from .daemon import daemon_state_path, run_daemon
+from .downloader import install_inkling2_release, pull_model
+from .hardware import get_b70_home, report_to_dict, run_doctor
+from .planner import (
+    VALID_PROFILES,
+    VALID_QUALITIES,
+    LaunchOptions,
+    build_launch_plan,
+    parse_ctx_size,
+    pick_free_port,
+    start_worker,
+    stop_worker,
+)
+
+
+def _fmt_gb(n: int) -> str:
+    if not n:
+        return "?"
+    return f"{n / (1024**3):.1f} GB"
+
+
+def _parse_cards(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
+
+
+def _daemon_url(port: int | None = None, host: str = "127.0.0.1") -> str:
+    if port is not None:
+        return f"http://{host}:{port}"
+    sf = daemon_state_path()
+    if sf.is_file():
+        try:
+            st = json.loads(sf.read_text(encoding="utf-8"))
+            h = st.get("host", "127.0.0.1")
+            if h in ("0.0.0.0", "::", ""):
+                h = "127.0.0.1"
+            return f"http://{h}:{st['port']}"
+        except Exception:
+            pass
+    return f"http://{host}:8001"
+
+
+def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> None:
+    p.add_argument(
+        "--quality",
+        choices=VALID_QUALITIES,
+        default="lossless",
+        help="Quality/fidelity preset (default: lossless; balanced/speed opt-in).",
+    )
+    p.add_argument(
+        "--strict-quality",
+        action="store_true",
+        help="Fail instead of falling back to lossless if the engine lacks the requested quality mode.",
+    )
+    p.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="single",
+        help="Workload topology profile (default: single).",
+    )
+    p.add_argument("--gpus", type=int, default=None, help="Number of B70 GPUs (1, 2, or 4; default: auto).")
+    p.add_argument("--cards", type=str, default=None, help="Explicit comma-separated card indices (e.g. 0,1).")
+    p.add_argument("--ctx", type=str, default=None, help="Context window override (e.g. 64k, 515k, 1m, 2m).")
+    p.add_argument("--concurrency", type=int, default=32, help="Target concurrency for --profile concurrent.")
+    p.add_argument(
+        "--ctx-per-session",
+        type=str,
+        default="8k",
+        help="Context per session for --profile concurrent (default: 8k).",
+    )
+    p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter (run plain target).")
+    p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
+    p.add_argument("--ctxkeeper", action="store_true", help="Opt-in: launch ctxkeeper proxy to extend long sessions.")
+    p.add_argument("--ctxkeeper-port", type=int, default=None, help="Port for ctxkeeper proxy (default: port+100).")
+    p.add_argument("--ctxkeeper-budget", type=int, default=24576, help="Live token budget for ctxkeeper (default: 24576).")
+    p.add_argument("--ctxkeeper-recipe", choices=("agent", "qwen"), default="agent", help="ctxkeeper recipe.")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p.add_argument("--port", type=int, default=default_port, help=f"Bind port (default: {default_port}).")
+
+
+def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> LaunchOptions:
+    return LaunchOptions(
+        quality=args.quality,
+        strict_quality=args.strict_quality,
+        profile=args.profile,
+        gpus=args.gpus,
+        cards=_parse_cards(args.cards),
+        ctx=parse_ctx_size(args.ctx),
+        concurrency=args.concurrency,
+        ctx_per_session=parse_ctx_size(args.ctx_per_session) or 8192,
+        host=args.host,
+        port=port if port is not None else args.port,
+        use_drafter=not args.no_drafter,
+        use_vision=args.vision,
+        ctxkeeper=args.ctxkeeper,
+        ctxkeeper_port=args.ctxkeeper_port,
+        ctxkeeper_budget=args.ctxkeeper_budget,
+        ctxkeeper_recipe=args.ctxkeeper_recipe,
+    )
+
+
+def _ensure_model_present(model_query: str, yes: bool = False):
+    entry = resolve_model(model_query)
+    if entry.local_path:
+        return entry
+    size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
+    if not yes:
+        if not sys.stdin.isatty():
+            raise FileNotFoundError(
+                f"Model '{entry.id}' is not installed locally ({size_str}). "
+                f"Run 'b70 pull {entry.id}' or pass --yes to download automatically."
+            )
+        ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
+        if ans and ans not in ("y", "yes"):
+            raise SystemExit(1)
+    return pull_model(entry)
+
+
+def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512) -> tuple[str, dict[str, Any]]:
+    """Send streaming chat completion request and print tokens live; return (reply_text, stats)."""
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    first_tok_t: float | None = None
+    chunks: list[str] = []
+    out_toks = 0
+    in_think = False
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            rc = delta.get("reasoning_content") or ""
+            piece = delta.get("content") or ""
+            if rc:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
+                out_toks += 1
+                if not in_think:
+                    in_think = True
+                    print("[think] ", end="", flush=True)
+                print(rc, end="", flush=True)
+            if piece:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
+                if in_think:
+                    in_think = False
+                    print("\n", end="", flush=True)
+                out_toks += 1
+                chunks.append(piece)
+                print(piece, end="", flush=True)
+    t1 = time.perf_counter()
+    print("", flush=True)
+    ttft_ms = round(((first_tok_t or t1) - t0) * 1000.0, 1)
+    gen_s = max(1e-6, t1 - (first_tok_t or t0))
+    return "".join(chunks), {
+        "chunks": out_toks,
+        "ttft_ms": ttft_ms,
+        "total_s": round(t1 - t0, 3),
+        "decode_chunks_per_s": round(out_toks / gen_s, 2) if out_toks > 1 else 0.0,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    rep = run_doctor()
+    if args.json:
+        print(json.dumps(report_to_dict(rep), indent=2))
+        return 0
+    print(f"b70 v{__version__} — System & Hardware Doctor")
+    print("=" * 56)
+    print(f"OS / Kernel   : {rep.os_name}")
+    print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
+    print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
+    print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
+    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'MISSING (libsycl.so.9)'}")
+    print(f"Server Python : {rep.server_python or 'MISSING (needs aiohttp + jinja2)'}")
+    print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
+    print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
+    print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
+    for g in rep.gpus:
+        state = f"BUSY ({g.owner})" if g.busy else "FREE"
+        print(f"  [{g.index}] {g.pci_slot}  {g.name}  — {state}")
+    if rep.warnings:
+        print("\nWarnings:")
+        for w in rep.warnings:
+            print(f"  ! {w}")
+    if rep.fixes:
+        print("\nSuggested Fixes:")
+        for f in rep.fixes:
+            print(f"  $ {f}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    entries = discover_models()
+    if args.json:
+        print(json.dumps([entry_to_dict(e) for e in entries], indent=2))
+        return 0
+
+    t1 = [e for e in entries if e.tier == 1]
+    t2 = [e for e in entries if e.tier != 1]
+
+    print("Tier 1 — B70-Optimized Custom Engines (Featured)")
+    print("-" * 78)
+    for e in t1:
+        status = f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path else f"[download {_fmt_gb(e.size_bytes)}]"
+        extras = []
+        if e.drafter_path:
+            extras.append("drafter:" + Path(e.drafter_path).name.split("-")[0])
+        if e.vision_path:
+            extras.append("vision")
+        extra_s = f" ({', '.join(extras)})" if extras else ""
+        print(f"  {e.id:<26} {status:<20} engine={e.engine}{extra_s}")
+        if e.verified_tps:
+            print(f"    verified: {e.verified_tps}")
+
+    print("\nTier 2 — Universal GGUF Models (llama-server fallback)")
+    print("-" * 78)
+    for e in t2:
+        status = f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path else "[not downloaded]"
+        print(f"  {e.id:<26} {status:<20} arch={e.architecture}  engine={e.engine}")
+    print("\nTip: Run any local GGUF directly with: b70 run /path/to/model.gguf")
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    if args.engine_only:
+        path = install_inkling2_release(
+            force=args.force,
+            local_tarball=Path(args.tarball) if args.tarball else None,
+        )
+        print(f"Installed engine plugin to {path}")
+        return 0
+    if not args.model:
+        raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
+    entry = resolve_model(args.model)
+    pull_model(
+        entry,
+        models_dir=Path(args.models_dir) if args.models_dir else None,
+        include_drafter=not args.no_drafter,
+        include_vision=args.vision,
+        include_engine=not args.no_engine,
+    )
+    print(f"Ready: {entry.id} -> {entry.local_path}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    entry = _ensure_model_present(args.model, yes=args.yes)
+    port = args.port if args.port != 8001 else pick_free_port("127.0.0.1")
+    opts = _opts_from_args(args, port=port)
+    plan = build_launch_plan(entry, opts)
+
+    if plan.quality_warning:
+        print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+    print(
+        f"Starting {plan.model_id} [{plan.backend}, Tier {plan.tier}] | {plan.topology_label} | ctx={plan.ctx}",
+        file=sys.stderr,
+    )
+    print(f"  Fidelity : [{plan.fidelity_badge}]", file=sys.stderr)
+
+    handle = start_worker(plan)
+    target_url = handle.ctxkeeper_url() or handle.base_url()
+    chat_model = f"{plan.model_id}-chat" if (plan.backend == "inkling2" and args.no_thinking) else plan.model_id
+    try:
+        if args.prompt:
+            _, stats = _stream_chat(
+                target_url,
+                chat_model,
+                [{"role": "user", "content": args.prompt}],
+                max_tokens=args.max_tokens,
+            )
+            print(
+                f"\n[stats: ttft={stats['ttft_ms']} ms | total={stats['total_s']} s | chunks={stats['chunks']}]",
+                file=sys.stderr,
+            )
+            return 0
+
+        print(f"Ready at {target_url}/v1 (type '/exit' or Ctrl-D to quit)\n", file=sys.stderr)
+        history: list[dict[str, str]] = []
+        while True:
+            try:
+                user_in = input("you> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("", file=sys.stderr)
+                break
+            if not user_in:
+                continue
+            if user_in in ("/exit", "/quit", "exit", "quit"):
+                break
+            if user_in == "/clear":
+                history.clear()
+                print("(conversation cleared)", file=sys.stderr)
+                continue
+            history.append({"role": "user", "content": user_in})
+            print("ai> ", end="", flush=True)
+            reply, stats = _stream_chat(target_url, chat_model, history, max_tokens=args.max_tokens)
+            history.append({"role": "assistant", "content": reply})
+            print(f"  [ttft {stats['ttft_ms']} ms | {stats['total_s']} s]", file=sys.stderr)
+        return 0
+    finally:
+        stop_worker(handle)
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    initial_load = None
+    if args.model:
+        entry = _ensure_model_present(args.model, yes=args.yes)
+        initial_load = {
+            "model": entry.local_path if Path(args.model).is_file() else entry.id,
+            "quality": args.quality,
+            "strict_quality": args.strict_quality,
+            "profile": args.profile,
+            "gpus": args.gpus,
+            "cards": _parse_cards(args.cards),
+            "ctx": args.ctx,
+            "concurrency": args.concurrency,
+            "ctx_per_session": args.ctx_per_session,
+            "use_drafter": not args.no_drafter,
+            "use_vision": args.vision,
+            "ctxkeeper": args.ctxkeeper,
+            "ctxkeeper_port": args.ctxkeeper_port,
+            "ctxkeeper_budget": args.ctxkeeper_budget,
+            "ctxkeeper_recipe": args.ctxkeeper_recipe,
+        }
+
+    if args.daemon:
+        # Spawn detached background daemon and wait until /admin/status responds
+        log_dir = get_b70_home() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        dlog = log_dir / "b70d.log"
+        cmd = [sys.executable, "-m", "b70_cli.main", "serve", "--host", args.host, "--port", str(args.port)]
+        if args.model:
+            cmd.append(args.model)
+        cmd.extend(["--quality", args.quality, "--profile", args.profile])
+        if args.strict_quality:
+            cmd.append("--strict-quality")
+        if args.gpus is not None:
+            cmd.extend(["--gpus", str(args.gpus)])
+        if args.cards:
+            cmd.extend(["--cards", args.cards])
+        if args.ctx:
+            cmd.extend(["--ctx", args.ctx])
+        cmd.extend(["--concurrency", str(args.concurrency), "--ctx-per-session", args.ctx_per_session])
+        if args.no_drafter:
+            cmd.append("--no-drafter")
+        if args.vision:
+            cmd.append("--vision")
+        if args.ctxkeeper:
+            cmd.append("--ctxkeeper")
+            if args.ctxkeeper_port is not None:
+                cmd.extend(["--ctxkeeper-port", str(args.ctxkeeper_port)])
+            cmd.extend(["--ctxkeeper-budget", str(args.ctxkeeper_budget)])
+            cmd.extend(["--ctxkeeper-recipe", args.ctxkeeper_recipe])
+        if args.auto_switch:
+            cmd.append("--auto-switch")
+        if args.yes:
+            cmd.append("--yes")
+
+        env = dict(os.environ)
+        cli_root = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = cli_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        fh = dlog.open("ab")
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        fh.close()
+
+        url = f"http://127.0.0.1:{args.port}/admin/status"
+        deadline = time.time() + 300.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Daemon exited early (rc={proc.returncode}). See {dlog}")
+            try:
+                st = _http_json(url, timeout=2.0)
+                if not args.model or st.get("active"):
+                    print(f"b70d running (pid={proc.pid}) at http://{args.host}:{args.port} (log: {dlog})")
+                    if st.get("active"):
+                        a = st["active"]
+                        print(f"  Active   : {a['model']} ({a['backend']}, {a['topology']})")
+                        print(f"  Fidelity : [{a['fidelity_badge']}]")
+                    return 0
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise TimeoutError(f"Timed out waiting for b70d at {url}. See {dlog}")
+
+    return run_daemon(
+        host=args.host,
+        port=args.port,
+        initial_load=initial_load,
+        auto_switch=args.auto_switch,
+    )
+
+
+def cmd_switch(args: argparse.Namespace) -> int:
+    url = _daemon_url(args.port)
+    payload = {
+        "model": args.model,
+        "quality": args.quality,
+        "strict_quality": args.strict_quality,
+        "profile": args.profile,
+        "gpus": args.gpus,
+        "cards": _parse_cards(args.cards),
+        "ctx": args.ctx,
+        "concurrency": args.concurrency,
+        "ctx_per_session": args.ctx_per_session,
+        "use_drafter": not args.no_drafter,
+        "use_vision": args.vision,
+        "ctxkeeper": args.ctxkeeper,
+        "ctxkeeper_port": args.ctxkeeper_port,
+        "ctxkeeper_budget": args.ctxkeeper_budget,
+        "ctxkeeper_recipe": args.ctxkeeper_recipe,
+    }
+    res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
+    a = res.get("active") or {}
+    print(f"Switched {url} -> {a.get('model')} ({a.get('backend')}, {a.get('topology')})")
+    print(f"  Fidelity : [{a.get('fidelity_badge')}]")
+    if a.get("quality_warning"):
+        print(f"  Warning  : {a['quality_warning']}")
+    if a.get("ctxkeeper_url"):
+        print(f"  ctxkeeper: {a['ctxkeeper_url']}/v1")
+    return 0
+
+
+def cmd_ps(args: argparse.Namespace) -> int:
+    url = _daemon_url(args.port)
+    try:
+        st = _http_json(f"{url}/admin/status", timeout=3.0)
+    except Exception:
+        print("No b70 daemon running.")
+        return 0
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    d = st["daemon"]
+    print(f"b70d pid={d['pid']}  http://{d['host']}:{d['port']}  uptime={d['uptime_s']}s  auto_switch={d['auto_switch']}")
+    a = st.get("active")
+    if a:
+        print(f"  Model    : {a['model']}  (backend={a['backend']}, tier={a['tier']}, pid={a['pid']})")
+        print(f"  Topology : {a['topology']}  ctx={a['ctx']}  concurrency={a['concurrency']}")
+        print(f"  Fidelity : [{a['fidelity_badge']}]")
+        if a.get("ctxkeeper_url"):
+            print(f"  ctxkeeper: {a['ctxkeeper_url']}/v1")
+    else:
+        print("  Model    : (idle — none loaded)")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    sf = daemon_state_path()
+    url = _daemon_url(args.port)
+    try:
+        _http_json(f"{url}/admin/models/unload", payload={}, timeout=15.0)
+    except Exception:
+        pass
+    if sf.is_file():
+        try:
+            st = json.loads(sf.read_text(encoding="utf-8"))
+            pid = int(st["pid"])
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.2)
+                except ProcessLookupError:
+                    break
+            print(f"Stopped b70d (pid={pid}).")
+        except Exception as exc:
+            print(f"Cleaned daemon state ({exc}).")
+        sf.unlink(missing_ok=True)
+    else:
+        print("No running b70d state file found.")
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    if args.quality != "lossless" and not args.allow_lossy_bench:
+        raise SystemExit(
+            "Benchmarks default strictly to --quality lossless so lossy runs are never mislabeled. "
+            "Pass --allow-lossy-bench to explicitly benchmark balanced/speed."
+        )
+    entry = _ensure_model_present(args.model, yes=args.yes)
+    port = pick_free_port("127.0.0.1")
+    opts = _opts_from_args(args, port=port)
+    plan = build_launch_plan(entry, opts)
+    print(f"Benchmarking {plan.model_id} ({plan.backend}, {plan.topology_label}) [{plan.fidelity_badge}]...")
+    handle = start_worker(plan)
+    try:
+        if args.lmx:
+            cmd = [
+                "lmx", "speed-test", "run", "custom",
+                "--base-url", handle.base_url(),
+                "--model", f"{plan.model_id}-chat" if plan.backend == "inkling2" else plan.model_id,
+            ]
+            if args.submit:
+                cmd.append("--submit")
+            return subprocess.run(cmd).returncode
+
+        prompts = [
+            "Write a clean, self-contained Python implementation of merge sort with type annotations and a short explanation.",
+            "Explain how paged attention and KV cache quantization reduce memory bandwidth during LLM autoregressive decoding.",
+            "Write a concise C++17 ring buffer class with push, pop, and size methods.",
+        ][: max(1, args.prompts)]
+        chat_model = f"{plan.model_id}-chat" if plan.backend == "inkling2" else plan.model_id
+        results = []
+        for idx, prompt in enumerate(prompts, 1):
+            t0 = time.perf_counter()
+            body = json.dumps({
+                "model": chat_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": args.tokens,
+                "temperature": 0.0,
+                "stream": False,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{handle.base_url()}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            dt = time.perf_counter() - t0
+            usage = data.get("usage") or {}
+            comp_toks = int(usage.get("completion_tokens") or 0)
+            prompt_toks = int(usage.get("prompt_tokens") or 0)
+            tps = round(comp_toks / max(dt, 1e-6), 2)
+            results.append({"prompt": idx, "prompt_tokens": prompt_toks, "completion_tokens": comp_toks, "wall_s": round(dt, 3), "tok_s": tps})
+            print(f"  Prompt {idx}: {comp_toks} tok in {dt:.2f}s -> {tps:.2f} tok/s (prompt={prompt_toks}t)")
+
+        avg_tps = round(sum(r["tok_s"] for r in results) / len(results), 2)
+        summary = {
+            "model": plan.model_id,
+            "backend": plan.backend,
+            "topology": plan.topology_label,
+            "fidelity": plan.fidelity_badge,
+            "quality": plan.effective_quality,
+            "avg_tok_s": avg_tps,
+            "runs": results,
+        }
+        print(f"\nAverage: {avg_tps:.2f} tok/s  [{plan.fidelity_badge}]")
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        return 0
+    finally:
+        stop_worker(handle)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="b70",
+        description="CLI-first model runner, binary release manager & multi-engine router for Intel Arc Pro B70.",
+    )
+    parser.add_argument("--version", action="version", version=f"b70 {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Inspect OS, glibc, Intel Arc Pro B70 GPUs, SYCL runtime, and tools.")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_list = sub.add_parser("list", help="List B70-optimized Tier-1 models and discovered local GGUF models.")
+    p_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_list.set_defaults(func=cmd_list)
+
+    p_pull = sub.add_parser("pull", help="Download a model (GGUF + drafter) and its matching engine binary release.")
+    p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
+    p_pull.add_argument("--models-dir", default=None, help="Destination directory for GGUFs.")
+    p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
+    p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
+    p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
+    p_pull.add_argument("--engine-only", action="store_true", help="Install/update the inkling2 engine binary release only.")
+    p_pull.add_argument("--tarball", default=None, help="Install engine from a local release tarball.")
+    p_pull.add_argument("--force", action="store_true", help="Re-unpack engine release even if already installed.")
+    p_pull.set_defaults(func=cmd_pull)
+
+    p_run = sub.add_parser("run", help="Start a model and chat interactively (or run a one-shot --prompt).")
+    p_run.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    _add_launch_args(p_run)
+    p_run.add_argument("--prompt", default=None, help="Run a single non-interactive prompt and exit.")
+    p_run.add_argument("--max-tokens", type=int, default=512, help="Max output tokens per turn.")
+    p_run.add_argument("--no-thinking", action="store_true", help="Use -chat model alias (reasoning_effort=none).")
+    p_run.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
+    p_run.set_defaults(func=cmd_run)
+
+    p_srv = sub.add_parser("serve", help="Start the local OpenAI + /admin control daemon.")
+    p_srv.add_argument("model", nargs="?", default=None, help="Optional initial model to load at startup.")
+    _add_launch_args(p_srv)
+    p_srv.add_argument("--auto-switch", action="store_true", help="Auto-swap models on OpenAI /v1/* requests.")
+    p_srv.add_argument("-d", "--daemon", action="store_true", help="Run detached in the background.")
+    p_srv.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
+    p_srv.set_defaults(func=cmd_serve)
+
+    p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
+    p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    _add_launch_args(p_sw)
+    p_sw.set_defaults(func=cmd_switch)
+
+    p_ps = sub.add_parser("ps", help="Show running b70 daemon and active model status.")
+    p_ps.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_ps.add_argument("--json", action="store_true", help="Output JSON.")
+    p_ps.set_defaults(func=cmd_ps)
+
+    p_stop = sub.add_parser("stop", help="Unload active model and stop the running b70 daemon.")
+    p_stop.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_bench = sub.add_parser("bench", help="Run a lossless throughput sanity benchmark (or LocalMaxxing custom run).")
+    p_bench.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    _add_launch_args(p_bench)
+    p_bench.add_argument("--tokens", type=int, default=128, help="Max output tokens per prompt (default: 128).")
+    p_bench.add_argument("--prompts", type=int, default=3, help="Number of prompts (1-3, default: 3).")
+    p_bench.add_argument("--allow-lossy-bench", action="store_true", help="Allow benchmarking balanced/speed presets.")
+    p_bench.add_argument("--lmx", action="store_true", help="Run 'lmx speed-test run custom' against the started server.")
+    p_bench.add_argument("--submit", action="store_true", help="Pass --submit to lmx (requires --lmx).")
+    p_bench.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_bench.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
+    p_bench.set_defaults(func=cmd_bench)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"b70 error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

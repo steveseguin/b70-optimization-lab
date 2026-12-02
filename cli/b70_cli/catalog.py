@@ -1,0 +1,370 @@
+"""Curated Tier-1 B70 model registry + automatic local GGUF discovery."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .gguf import is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
+from .hardware import get_b70_home
+
+
+GITHUB_REPO = "steveseguin/b70-optimization-lab"
+
+INKLING2_RELEASE = {
+    "tag": "engine-inkling2-win48",
+    "version": "win48",
+    "asset_name": "inkling2-win48-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "asset_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-inkling2-win48/inkling2-win48-bmg_g31-ubuntu2404-x86_64.tar.gz"
+    ),
+    "asset_sha256": "84a62b4410b6cf9d77293646d84644ca7f58a294c7a60ac12ceb462d9f7a0eec",
+    "manifest_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-inkling2-win48/manifest.json"
+    ),
+    "checksums_url": (
+        f"https://github.com/{GITHUB_REPO}/releases/download/"
+        "engine-inkling2-win48/SHA256SUMS.txt"
+    ),
+}
+
+
+@dataclass
+class ModelFileSpec:
+    filename: str
+    hf_repo: str
+    revision: str = "main"
+    bytes_size: int = 0
+    sha256: str = ""
+    role: str = "main"  # main | drafter | vision
+
+
+@dataclass
+class ModelEntry:
+    id: str
+    name: str
+    tier: int  # 1 = hand-optimized B70 custom engine, 2 = universal fallback (llama-server)
+    engine: str  # inkling2 | llama-server
+    architecture: str
+    aliases: list[str] = field(default_factory=list)
+    summary: str = ""
+    verified_tps: str = ""
+    min_b70_cards: int = 1
+    hf_repo: str = ""
+    files: list[ModelFileSpec] = field(default_factory=list)
+    local_path: str | None = None
+    drafter_path: str | None = None
+    vision_path: str | None = None
+    size_bytes: int = 0
+    release: dict[str, Any] | None = None
+
+
+def built_in_catalog() -> list[ModelEntry]:
+    """Pinned Tier-1 optimized models + curated B70-tested models."""
+    return [
+        ModelEntry(
+            id="inkling-2-mini",
+            name="Inkling-2-Mini (UD-IQ4_XS + DFlash2)",
+            tier=1,
+            engine="inkling2",
+            architecture="inkling2_loop",
+            aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Win #48). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            verified_tps="178 tok/s (1x) | 210 tok/s (2x TP=2) | 242-271 tok/s (4x TP=4) | 663 tok/s (c=32)",
+            min_b70_cards=1,
+            hf_repo="unsloth/Inkling-2-Mini-GGUF",
+            files=[
+                ModelFileSpec(
+                    filename="Inkling-2-Mini-UD-IQ4_XS.gguf",
+                    hf_repo="unsloth/Inkling-2-Mini-GGUF",
+                    revision="45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+                    bytes_size=15733755232,
+                    sha256="a861d21e7c6d7bc69d8cdcdfb9eb195fd37ef1cd2ab31499db61cd7d30d9b3a1",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="dflash2-Inkling-2-Mini-Q8_0.gguf",
+                    hf_repo="unsloth/Inkling-2-Mini-GGUF",
+                    revision="main",
+                    bytes_size=0,
+                    sha256="",
+                    role="drafter",
+                ),
+                ModelFileSpec(
+                    filename="dspark-Inkling-2-Mini-Q8_0.gguf",
+                    hf_repo="unsloth/Inkling-2-Mini-GGUF",
+                    revision="45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+                    bytes_size=402278560,
+                    sha256="2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
+                    role="drafter_alt",
+                ),
+                ModelFileSpec(
+                    filename="mmproj-BF16.gguf",
+                    hf_repo="unsloth/Inkling-2-Mini-GGUF",
+                    revision="45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+                    bytes_size=641805760,
+                    sha256="2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7",
+                    role="vision",
+                ),
+            ],
+            size_bytes=15733755232,
+            release=INKLING2_RELEASE,
+        ),
+        ModelEntry(
+            id="gemma-4-26b-a4b",
+            name="Gemma 4 26B-A4B-it (UD-Q8_K_XL)",
+            tier=2,
+            engine="llama-server",
+            architecture="gemma4",
+            aliases=["gemma4", "gemma4-26b", "gemma4-26b-a4b-q8-b70"],
+            summary="Universal GGUF runner (llama-server SYCL/CPU fallback) — verified on B70.",
+            verified_tps="125 tok/s (llama.cpp SYCL B70)",
+            min_b70_cards=1,
+            hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
+            files=[
+                ModelFileSpec(
+                    filename="gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+                    hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
+                    role="main",
+                )
+            ],
+        ),
+        ModelEntry(
+            id="qwen3.8-27b-q4km",
+            name="Qwen3.8-27B (Q4_K_M)",
+            tier=2,
+            engine="llama-server",
+            architecture="qwen3",
+            aliases=["qwen38-27b", "qwen3.8-27b", "qwen38-27b-q4km-tp1-b70"],
+            summary="Universal GGUF runner (llama-server fallback).",
+            verified_tps="B70-tested",
+            min_b70_cards=1,
+            hf_repo="",
+            files=[
+                ModelFileSpec(filename="Qwen3.8-27B-Q4_K_M.gguf", hf_repo="", role="main"),
+            ],
+        ),
+        ModelEntry(
+            id="qwen3.8-27b-q8",
+            name="Qwen3.8-27B (Q8_0)",
+            tier=2,
+            engine="llama-server",
+            architecture="qwen3",
+            aliases=["qwen38-27b-q8", "qwen38-27b-q8-tp1-b70"],
+            summary="Universal GGUF runner (llama-server fallback).",
+            verified_tps="B70-tested",
+            min_b70_cards=1,
+            hf_repo="",
+            files=[
+                ModelFileSpec(filename="Qwen3.8-27B-Q8_0.gguf", hf_repo="", role="main"),
+            ],
+        ),
+    ]
+
+
+def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Path]:
+    dirs: list[Path] = []
+    if extra_dirs:
+        for d in extra_dirs:
+            dirs.append(Path(d))
+    if os.environ.get("B70_MODELS_DIR"):
+        for part in os.environ["B70_MODELS_DIR"].split(":"):
+            if part:
+                dirs.append(Path(part))
+    dirs.extend([
+        get_b70_home() / "models",
+        Path("/mnt/fast-ai/llm-models"),
+        Path.home() / "llm-models",
+        Path.home() / "models",
+    ])
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        s = str(d)
+        if s not in seen and d.is_dir():
+            seen.add(s)
+            unique.append(d)
+    return unique
+
+
+def _find_sidecars(main_gguf: Path) -> tuple[str | None, str | None]:
+    """Find best drafter (preferring dflash2 over dspark) and mmproj in the same directory."""
+    parent = main_gguf.parent
+    drafter: str | None = None
+    dspark: str | None = None
+    vision: str | None = None
+    for p in sorted(parent.glob("*.gguf")):
+        if p == main_gguf:
+            continue
+        low = p.name.lower()
+        if "dflash2" in low or "dflash" in low:
+            drafter = str(p)
+        elif "dspark" in low and dspark is None:
+            dspark = str(p)
+        elif "mmproj" in low and vision is None:
+            vision = str(p)
+    return drafter or dspark, vision
+
+
+def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
+    ggufs: list[Path] = []
+    seen: set[str] = set()
+    for root in search_dirs:
+        try:
+            for p in root.rglob("*.gguf"):
+                if not p.is_file():
+                    continue
+                # Avoid deep cache / blob duplicates if already seen by resolved path
+                rp = str(p.resolve())
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                ggufs.append(p)
+        except OSError:
+            continue
+    return sorted(ggufs)
+
+
+def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEntry]:
+    """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
+    entries = built_in_catalog()
+    search_dirs = get_model_search_dirs(extra_dirs)
+    local_ggufs = _scan_local_ggufs(search_dirs)
+    by_name: dict[str, Path] = {p.name.lower(): p for p in local_ggufs}
+
+    matched_paths: set[str] = set()
+    for entry in entries:
+        for fspec in entry.files:
+            hit = by_name.get(fspec.filename.lower())
+            if not hit:
+                continue
+            if fspec.role == "main" and not entry.local_path:
+                entry.local_path = str(hit)
+                entry.size_bytes = hit.stat().st_size
+                matched_paths.add(str(hit.resolve()))
+                drafter, vision = _find_sidecars(hit)
+                if drafter:
+                    entry.drafter_path = drafter
+                if vision:
+                    entry.vision_path = vision
+            elif fspec.role == "drafter" and not entry.drafter_path:
+                entry.drafter_path = str(hit)
+            elif fspec.role == "drafter_alt" and not entry.drafter_path:
+                entry.drafter_path = str(hit)
+            elif fspec.role == "vision" and not entry.vision_path:
+                entry.vision_path = str(hit)
+
+    # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
+    for p in local_ggufs:
+        rp = str(p.resolve())
+        if rp in matched_paths or is_auxiliary_gguf(p):
+            continue
+        try:
+            meta = read_gguf_meta(p)
+        except Exception:
+            continue
+        arch = (meta.get("architecture") or "unknown").lower()
+        if arch.endswith("-assistant") or arch.endswith("_draft"):
+            continue
+        tier = 1 if arch == "inkling2_loop" else 2
+        engine = "inkling2" if tier == 1 else "llama-server"
+        slug = p.stem.lower().replace("_", "-")
+        drafter, vision = _find_sidecars(p)
+        entries.append(
+            ModelEntry(
+                id=slug,
+                name=meta.get("name") or p.stem,
+                tier=tier,
+                engine=engine,
+                architecture=arch,
+                aliases=[p.stem, p.name],
+                summary=f"Discovered local GGUF ({arch}, {meta.get('file_type_name') or 'unknown'})",
+                local_path=str(p),
+                drafter_path=drafter,
+                vision_path=vision,
+                size_bytes=split_shard_total_bytes(p),
+                release=INKLING2_RELEASE if tier == 1 else None,
+            )
+        )
+
+    # Pin Tier 1 (B70-optimized) first, then installed Tier 2, then downloadable Tier 2
+    entries.sort(key=lambda e: (e.tier, 0 if e.local_path else 1, e.id))
+    return entries
+
+
+def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> ModelEntry:
+    """Resolve a catalog ID, alias, local GGUF path, or hf:org/repo:file reference."""
+    p = Path(query).expanduser()
+    if p.is_file() and p.suffix.lower() == ".gguf":
+        meta = read_gguf_meta(p)
+        arch = (meta.get("architecture") or "unknown").lower()
+        tier = 1 if arch == "inkling2_loop" else 2
+        engine = "inkling2" if tier == 1 else "llama-server"
+        drafter, vision = _find_sidecars(p)
+        return ModelEntry(
+            id=p.stem.lower().replace("_", "-"),
+            name=meta.get("name") or p.stem,
+            tier=tier,
+            engine=engine,
+            architecture=arch,
+            summary=f"Local GGUF ({arch})",
+            local_path=str(p.resolve()),
+            drafter_path=drafter,
+            vision_path=vision,
+            size_bytes=p.stat().st_size,
+            release=INKLING2_RELEASE if tier == 1 else None,
+        )
+
+    entries = discover_models(extra_dirs)
+    q_low = query.strip().lower()
+    for e in entries:
+        if e.id.lower() == q_low or q_low in [a.lower() for a in e.aliases]:
+            return e
+    # Prefix / substring match if unique
+    matches = [e for e in entries if q_low in e.id.lower() or q_low in e.name.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous model '{query}'; matches: {', '.join(m.id for m in matches)}")
+
+    # Support hf:org/repo:filename.gguf
+    if query.startswith("hf:"):
+        spec = query[3:]
+        if ":" not in spec:
+            raise ValueError("Use hf:<org>/<repo>:<filename.gguf> to pull an arbitrary HuggingFace GGUF")
+        repo, fname = spec.split(":", 1)
+        return ModelEntry(
+            id=Path(fname).stem.lower().replace("_", "-"),
+            name=f"{repo}/{fname}",
+            tier=2,
+            engine="llama-server",
+            architecture="unknown",
+            hf_repo=repo,
+            files=[ModelFileSpec(filename=fname, hf_repo=repo, role="main")],
+            summary=f"HuggingFace GGUF ({repo})",
+        )
+
+    raise KeyError(f"Unknown model '{query}'. Run 'b70 list' to see available models or pass a .gguf path.")
+
+
+def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "name": e.name,
+        "tier": e.tier,
+        "tier_label": "B70-Optimized" if e.tier == 1 else "Universal (llama-server)",
+        "engine": e.engine,
+        "architecture": e.architecture,
+        "installed": e.local_path is not None,
+        "local_path": e.local_path,
+        "drafter_path": e.drafter_path,
+        "vision_path": e.vision_path,
+        "size_bytes": e.size_bytes,
+        "verified_tps": e.verified_tps,
+        "hf_repo": e.hf_repo,
+        "summary": e.summary,
+    }

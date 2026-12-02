@@ -1,0 +1,686 @@
+"""Two-axis preset planner (Quality x Workload), Tier-1/Tier-2 backend adapters, and opt-in ctxkeeper sidecar."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .catalog import ModelEntry
+from .downloader import find_installed_inkling2_engine, install_inkling2_release
+from .hardware import (
+    build_sycl_env,
+    detect_intel_gpus,
+    find_ctxkeeper,
+    find_llama_server,
+    find_server_python,
+    get_b70_home,
+    get_locks_dir,
+)
+
+VALID_QUALITIES = ("lossless", "balanced", "speed")
+VALID_PROFILES = ("single", "concurrent", "long-ctx")
+
+
+def parse_ctx_size(raw: str | int | None) -> int | None:
+    """Parse human context sizes like '8k', '64k', '515k', '1m', '2m', or integer tokens."""
+    if raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip().lower().replace("_", "")
+    if not s:
+        return None
+    if s.endswith("m"):
+        val = float(s[:-1])
+        return int(round(val * 1048576))
+    if s.endswith("k"):
+        val = float(s[:-1])
+        # Preserve exact 515000 shorthand as 515K if 515k, else binary KiB
+        if abs(val - 515.0) < 1e-6:
+            return 515000
+        return int(round(val * 1024))
+    return int(s)
+
+
+def pick_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+@dataclass
+class LaunchOptions:
+    quality: str = "lossless"
+    strict_quality: bool = False
+    profile: str = "single"
+    gpus: int | None = None          # None = auto
+    cards: list[int] | None = None   # explicit card indices e.g. [0, 1]
+    ctx: int | None = None
+    concurrency: int = 32
+    ctx_per_session: int = 8192
+    host: str = "127.0.0.1"
+    port: int = 8001
+    use_drafter: bool = True
+    use_vision: bool = False
+    ctxkeeper: bool = False
+    ctxkeeper_port: int | None = None
+    ctxkeeper_budget: int = 24576
+    ctxkeeper_recipe: str = "agent"
+
+
+@dataclass
+class LaunchPlan:
+    model_id: str
+    model_path: str
+    backend: str                     # "inkling2" | "llama-server"
+    tier: int
+    effective_quality: str
+    requested_quality: str
+    fidelity_badge: str
+    quality_warning: str | None
+    profile: str
+    cards: list[int]
+    topology_label: str
+    ctx: int
+    concurrency: int
+    host: str
+    port: int
+    command: list[str]
+    env: dict[str, str]
+    cwd: str
+    temp_files: list[str] = field(default_factory=list)
+    ctxkeeper_command: list[str] | None = None
+    ctxkeeper_port: int | None = None
+
+
+@dataclass
+class WorkerHandle:
+    plan: LaunchPlan
+    process: subprocess.Popen
+    log_path: Path
+    started_at: float
+    ctxkeeper_process: subprocess.Popen | None = None
+    ctxkeeper_log_path: Path | None = None
+
+    @property
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def base_url(self) -> str:
+        host = "127.0.0.1" if self.plan.host in ("0.0.0.0", "::", "") else self.plan.host
+        return f"http://{host}:{self.plan.port}"
+
+    def ctxkeeper_url(self) -> str | None:
+        if not self.plan.ctxkeeper_port:
+            return None
+        return f"http://127.0.0.1:{self.plan.ctxkeeper_port}"
+
+
+def select_cards(
+    opts: LaunchOptions,
+    free_cards: list[int],
+    profile: str,
+    requested_ctx: int | None,
+) -> list[int]:
+    """Select B70 card indices honoring explicit --cards / --gpus or smart profile auto-selection."""
+    if opts.cards:
+        return list(opts.cards)
+
+    avail = list(free_cards)
+    if not avail:
+        # Fallback if lock detection saw 0 or non-B70 host
+        avail = [0]
+
+    if opts.gpus is not None:
+        n = int(opts.gpus)
+        if n > len(avail):
+            raise RuntimeError(
+                f"Requested {n} GPU(s), but only {len(avail)} free B70 card(s) detected: {avail}"
+            )
+        return avail[:n]
+
+    # Smart auto-selection by workload profile
+    if profile == "concurrent":
+        # 1xB70 handles c=32 @ 8K cleanly; 2xB70 DP doubles throughput/headroom for high concurrency/ctx
+        if len(avail) >= 2 and (opts.concurrency > 32 or opts.ctx_per_session > 8192):
+            return avail[:2]
+        return avail[:1]
+
+    if profile == "long-ctx":
+        if requested_ctx and requested_ctx > 1048576:
+            if len(avail) >= 4:
+                return avail[:4]
+            raise RuntimeError(f"--ctx {requested_ctx} requires 4xB70 TP=4, but only {len(avail)} free card(s): {avail}")
+        if requested_ctx and requested_ctx > 515000:
+            if len(avail) >= 2:
+                return avail[:2]
+            raise RuntimeError(f"--ctx {requested_ctx} requires >=2xB70 TP=2, but only {len(avail)} free card(s): {avail}")
+        if len(avail) >= 4:
+            return avail[:4]
+        if len(avail) >= 2:
+            return avail[:2]
+        return avail[:1]
+
+    # profile == "single": default to 1 card for snappy minimal footprint unless user asked for --gpus 2/4
+    return avail[:1]
+
+
+class Inkling2Adapter:
+    """Tier-1 adapter for our custom Xe2 SYCL/ESIMD/XMX Inkling-2-Mini engine."""
+
+    name = "inkling2"
+
+    @staticmethod
+    def supports(entry: ModelEntry) -> int:
+        if entry.engine == "inkling2" or entry.architecture == "inkling2_loop":
+            return 100
+        return 0
+
+    def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if opts.quality not in VALID_QUALITIES:
+            raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
+        if opts.profile not in VALID_PROFILES:
+            raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
+        if not entry.local_path or not Path(entry.local_path).is_file():
+            raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+
+        engine_dir = find_installed_inkling2_engine()
+        if not engine_dir:
+            engine_dir = install_inkling2_release(entry.release)
+
+        srv_py = find_server_python()
+        if not srv_py:
+            raise RuntimeError(
+                "No Python interpreter with aiohttp + jinja2 found for inkling2 server.py.\n"
+                f"Fix: python3 -m venv {get_b70_home() / 'venv'} && "
+                f"{get_b70_home() / 'venv/bin/pip'} install aiohttp jinja2 pillow"
+            )
+
+        # Read engine manifest capabilities if present
+        manifest: dict[str, Any] = {}
+        mpath = engine_dir / "manifest.json"
+        if mpath.is_file():
+            try:
+                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+
+        # Quality negotiation (honest fallback)
+        qualities_meta = manifest.get("qualities") or {
+            "lossless": {"supported": True, "kv_cache": "FP16"},
+            "balanced": {"supported": False, "fallback": "lossless"},
+            "speed": {"supported": False, "fallback": "lossless"},
+        }
+        q_info = qualities_meta.get(opts.quality, {"supported": False, "fallback": "lossless"})
+        quality_warning: str | None = None
+        effective_quality = opts.quality
+        if not q_info.get("supported", False):
+            if opts.strict_quality:
+                raise ValueError(
+                    f"Engine 'inkling2' ({manifest.get('version', 'local')}) does not yet support "
+                    f"--quality {opts.quality} (--strict-quality set)."
+                )
+            effective_quality = q_info.get("fallback", "lossless")
+            quality_warning = (
+                f"inkling2 ({manifest.get('version', 'win48')}) does not yet implement FP8/lossy KV for "
+                f"--quality {opts.quality}; falling back honestly to '{effective_quality}' (FP16 KV)."
+            )
+
+        cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
+        cache_root = get_b70_home() / "cache" / "inkling2"
+        lib_dir = cache_root / "lib"
+        img_dir = cache_root / "img"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
+
+        on_card = engine_dir / "scripts" / "on-card.sh"
+        if not on_card.is_file():
+            # Fallback to lab on-card.sh when using /home/steve/inkling-serve directly
+            lab_oc = Path("/home/steve/b70-optimization-lab/experiments/own-xpu-runtime/inkling2/scripts/on-card.sh")
+            if lab_oc.is_file():
+                on_card = lab_oc
+
+        engine_bin = engine_dir / "bin" / "ink_run"
+        multi_bin = engine_dir / "bin" / "ink_run_multi"
+
+        engine_env: dict[str, str] = {
+            "INK_SERVE": "1",
+            "INK_SERVE_CACHES": str(lib_dir),
+        }
+
+        cfg: dict[str, Any] = {
+            "model_name": entry.id,
+            "host": opts.host,
+            "port": opts.port,
+            "shrink_min_prompt": 8192,
+            "default_max_tokens": 32768,
+            "on_card": str(on_card),
+            "engine_bin": str(engine_bin),
+            "engine_multi_bin": str(multi_bin),
+            "gguf": str(Path(entry.local_path).resolve()),
+            "library": str(lib_dir),
+            "image_dir": str(img_dir),
+            "load_at_start": True,
+            "load_timeout_s": 300,
+            "max_starts_15min": 8,
+            "engine_env": engine_env,
+        }
+
+        if opts.profile == "concurrent":
+            if not multi_bin.is_file():
+                raise RuntimeError(f"Profile 'concurrent' requires {multi_bin}, which is missing.")
+            n_cards = len(cards)
+            seqs_per_card = max(2, (opts.concurrency + n_cards - 1) // n_cards)
+            seq_ctx = opts.ctx_per_session
+            cfg["cards"] = cards
+            cfg["seqs_per_card"] = seqs_per_card
+            cfg["seq_ctx"] = seq_ctx
+            cfg["ctx_tiers"] = [seq_ctx]
+            cfg["default_max_tokens"] = min(4096, seq_ctx)
+            engine_env["INK_RING9"] = "auto"
+            topology = f"{n_cards}xB70 DP wide (c={seqs_per_card * n_cards} @ {seq_ctx // 1024}K)"
+            eff_ctx = seq_ctx
+            eff_conc = seqs_per_card * n_cards
+        else:
+            # single or long-ctx
+            if opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
+                engine_env["INK_DRAFT"] = str(Path(entry.drafter_path).resolve())
+                engine_env["INK_SPEC"] = "7"
+            if opts.use_vision and entry.vision_path and Path(entry.vision_path).is_file():
+                engine_env["INK_VISION"] = str(Path(entry.vision_path).resolve())
+
+            n_cards = len(cards)
+            if n_cards == 4:
+                cfg["cards"] = [cards]
+                cfg["tp4"] = True
+                default_tiers = [65536, 131072, 300000, 515000, 1048576, 2097152]
+                max_cap = 2097152
+                topology = f"4xB70 TP=4 (cards {','.join(map(str, cards))})"
+            elif n_cards == 2:
+                cfg["cards"] = [cards]
+                cfg["tp2"] = True
+                default_tiers = [65536, 131072, 300000, 515000, 1048576]
+                max_cap = 1048576
+                topology = f"2xB70 TP=2 (cards {','.join(map(str, cards))})"
+            elif n_cards == 1:
+                cfg["cards"] = cards
+                default_tiers = [65536, 131072, 300000, 515000]
+                max_cap = 515000
+                topology = f"1xB70 (card {cards[0]})"
+            else:
+                # 3 cards or >4 -> clamp to 2 or 4 cards for TP
+                if n_cards > 4:
+                    cards = cards[:4]
+                    cfg["cards"] = [cards]
+                    cfg["tp4"] = True
+                    default_tiers = [65536, 131072, 300000, 515000, 1048576, 2097152]
+                    max_cap = 2097152
+                    topology = f"4xB70 TP=4 (cards {','.join(map(str, cards))})"
+                else:
+                    cards = cards[:2]
+                    cfg["cards"] = [cards]
+                    cfg["tp2"] = True
+                    default_tiers = [65536, 131072, 300000, 515000, 1048576]
+                    max_cap = 1048576
+                    topology = f"2xB70 TP=2 (cards {','.join(map(str, cards))})"
+
+            if opts.ctx:
+                if opts.ctx > max_cap:
+                    raise ValueError(f"Requested --ctx {opts.ctx} exceeds {topology} capacity ({max_cap})")
+                cfg["ctx_tiers"] = sorted({opts.ctx} | {t for t in default_tiers if t >= opts.ctx})
+                eff_ctx = opts.ctx
+            elif opts.profile == "long-ctx":
+                cfg["ctx_tiers"] = [max_cap]
+                eff_ctx = max_cap
+            else:
+                cfg["ctx_tiers"] = default_tiers
+                eff_ctx = default_tiers[0]
+            eff_conc = 1
+
+        cfg_dir = get_b70_home() / "run"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        tmp_cfg = Path(tempfile.mkstemp(prefix="inkling2-cfg-", suffix=".json", dir=str(cfg_dir))[1])
+        tmp_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        env = build_sycl_env()
+        env["INK_SERVE_CONFIG"] = str(tmp_cfg)
+        env["INK_LOCKS"] = str(get_locks_dir())
+
+        drafter_label = Path(engine_env["INK_DRAFT"]).name if "INK_DRAFT" in engine_env else "plain"
+        fidelity_badge = (
+            f"LOSSLESS | FP16 KV | IEEE precise | {drafter_label} | "
+            f"{'bit-exact 1xB70' if len(cards) == 1 else '0-ULP TP'}"
+        )
+
+        ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
+
+        return LaunchPlan(
+            model_id=entry.id,
+            model_path=str(Path(entry.local_path).resolve()),
+            backend=self.name,
+            tier=1,
+            effective_quality=effective_quality,
+            requested_quality=opts.quality,
+            fidelity_badge=fidelity_badge,
+            quality_warning=quality_warning,
+            profile=opts.profile,
+            cards=cards,
+            topology_label=topology,
+            ctx=eff_ctx,
+            concurrency=eff_conc,
+            host=opts.host,
+            port=opts.port,
+            command=[srv_py, str(engine_dir / "server.py")],
+            env=env,
+            cwd=str(engine_dir),
+            temp_files=[str(tmp_cfg)],
+            ctxkeeper_command=ctxk_cmd,
+            ctxkeeper_port=ctxk_port,
+        )
+
+
+class LlamaServerAdapter:
+    """Tier-2 universal fallback adapter for any arbitrary GGUF via llama-server."""
+
+    name = "llama-server"
+
+    @staticmethod
+    def supports(entry: ModelEntry) -> int:
+        return 10
+
+    def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if opts.quality not in VALID_QUALITIES:
+            raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
+        if opts.profile not in VALID_PROFILES:
+            raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
+        if not entry.local_path or not Path(entry.local_path).is_file():
+            raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+
+        llama_bin = find_llama_server()
+        if not llama_bin:
+            raise RuntimeError(
+                "Tier-2 fallback requires 'llama-server' on $PATH or $B70_LLAMA_SERVER.\n"
+                "Install llama.cpp (SYCL/Vulkan/CPU) and put llama-server on $PATH."
+            )
+
+        # Quality -> KV cache quantization on llama-server
+        kv_map = {
+            "lossless": ("f16", "f16", "LOSSLESS | FP16 KV (llama-server)"),
+            "balanced": ("q8_0", "q8_0", "BALANCED | Q8_0 KV (llama-server)"),
+            "speed": ("q4_0", "q4_0", "SPEED | Q4_0 KV (llama-server)"),
+        }
+        ctk, ctv, fidelity_badge = kv_map[opts.quality]
+
+        cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
+        if opts.profile == "concurrent":
+            parallel = max(1, opts.concurrency)
+            ctx_total = opts.ctx or (parallel * opts.ctx_per_session)
+            eff_conc = parallel
+        elif opts.profile == "long-ctx":
+            parallel = 1
+            ctx_total = opts.ctx or 65536
+            eff_conc = 1
+        else:
+            parallel = 1
+            ctx_total = opts.ctx or 8192
+            eff_conc = 1
+
+        # Detect whether llama_bin is a SYCL/GPU build or CPU-only build
+        is_container_sycl = "gemma4-record-container" in llama_bin
+        gpu_layers = "99" if is_container_sycl else "0"
+        cmd = [
+            llama_bin,
+            "-m", str(Path(entry.local_path).resolve()),
+            "--alias", entry.id,
+            "--host", opts.host,
+            "--port", str(opts.port),
+            "-c", str(ctx_total),
+            "-np", str(parallel),
+            "-ngl", gpu_layers,
+            "-ctk", ctk,
+            "-ctv", ctv,
+            "--jinja",
+        ]
+        if opts.quality != "lossless":
+            cmd.extend(["-fa", "on"])
+
+        env = build_sycl_env()
+        if is_container_sycl and cards:
+            env["ONEAPI_DEVICE_SELECTOR"] = f"level_zero:{cards[0]}"
+
+        topology = f"llama-server ({'SYCL GPU card ' + str(cards[0]) if is_container_sycl else 'CPU universal'}, c={eff_conc})"
+        ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
+
+        return LaunchPlan(
+            model_id=entry.id,
+            model_path=str(Path(entry.local_path).resolve()),
+            backend=self.name,
+            tier=2,
+            effective_quality=opts.quality,
+            requested_quality=opts.quality,
+            fidelity_badge=fidelity_badge,
+            quality_warning=None,
+            profile=opts.profile,
+            cards=cards if is_container_sycl else [],
+            topology_label=topology,
+            ctx=ctx_total,
+            concurrency=eff_conc,
+            host=opts.host,
+            port=opts.port,
+            command=cmd,
+            env=env,
+            cwd=str(Path(entry.local_path).resolve().parent),
+            ctxkeeper_command=ctxk_cmd,
+            ctxkeeper_port=ctxk_port,
+        )
+
+
+def _plan_ctxkeeper(opts: LaunchOptions, model_id: str) -> tuple[list[str] | None, int | None]:
+    if not opts.ctxkeeper:
+        return None, None
+    ck_path = find_ctxkeeper()
+    if not ck_path:
+        raise RuntimeError(
+            "--ctxkeeper requested, but ctxkeeper.py was not found. "
+            "Set B70_CTXKEEPER=/path/to/ctxkeeper.py or install ctxkeeper."
+        )
+    ck_port = opts.ctxkeeper_port or (opts.port + 100)
+    upstream = f"http://127.0.0.1:{opts.port}"
+    state_dir = get_b70_home() / "ctxkeeper" / model_id
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if ck_path.endswith(".py"):
+        cmd = [
+            sys.executable,
+            ck_path,
+            "--upstream", upstream,
+            "--host", opts.host,
+            "--port", str(ck_port),
+            "--budget", str(opts.ctxkeeper_budget),
+            "--recipe", opts.ctxkeeper_recipe,
+            "--state-dir", str(state_dir),
+        ]
+    else:
+        cmd = [
+            ck_path,
+            "--upstream", upstream,
+            "--host", opts.host,
+            "--port", str(ck_port),
+            "--budget", str(opts.ctxkeeper_budget),
+            "--recipe", opts.ctxkeeper_recipe,
+            "--state-dir", str(state_dir),
+        ]
+    return cmd, ck_port
+
+
+ADAPTERS = (Inkling2Adapter(), LlamaServerAdapter())
+
+
+def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[int] | None = None) -> LaunchPlan:
+    """Route a model entry to the highest-priority compatible backend adapter."""
+    if free_cards is None:
+        gpus = detect_intel_gpus()
+        free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
+    best = max(ADAPTERS, key=lambda a: a.supports(entry))
+    if best.supports(entry) <= 0:
+        raise RuntimeError(f"No backend adapter supports model '{entry.id}' ({entry.architecture})")
+    return best.plan(entry, opts, free_cards)
+
+
+def start_worker(plan: LaunchPlan, wait_ready_s: float = 300.0) -> WorkerHandle:
+    """Start the planned engine subprocess (and optional ctxkeeper sidecar) and wait for /health."""
+    log_dir = get_b70_home() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"{plan.backend}-{plan.model_id}-{ts}.log"
+
+    log_fh = log_path.open("wb")
+    proc = subprocess.Popen(
+        plan.command,
+        cwd=plan.cwd,
+        env=plan.env,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_fh.close()
+
+    handle = WorkerHandle(plan=plan, process=proc, log_path=log_path, started_at=time.time())
+
+    # Wait until /health reports ready/ok (fall back to /v1/models only if /health is 404)
+    deadline = time.time() + wait_ready_s
+    health_url = f"{handle.base_url()}/health"
+    models_url = f"{handle.base_url()}/v1/models"
+    ready = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = _tail_file(log_path, 40)
+            stop_worker(handle)
+            raise RuntimeError(
+                f"Engine '{plan.backend}' exited early (rc={proc.returncode}). Log ({log_path}):\n{tail}"
+            )
+        health_404 = False
+        try:
+            with urllib.request.urlopen(health_url, timeout=2.0) as resp:
+                if resp.status == 200:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    try:
+                        data = json.loads(body)
+                        st = str(data.get("status", "")).lower()
+                        if st == "fault":
+                            detail = ""
+                            if data.get("cards"):
+                                detail = str(data["cards"][0].get("detail", ""))
+                            tail = _tail_file(log_path, 40)
+                            stop_worker(handle)
+                            raise RuntimeError(
+                                f"Engine '{plan.backend}' reported fault ({detail}). Log ({log_path}):\n{tail}"
+                            )
+                        if st in ("ready", "ok"):
+                            ready = True
+                    except json.JSONDecodeError:
+                        ready = True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                health_404 = True
+        except Exception:
+            pass
+
+        if not ready and health_404:
+            try:
+                with urllib.request.urlopen(models_url, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+            except Exception:
+                pass
+        if ready:
+            break
+        time.sleep(0.5)
+
+    if not ready:
+        tail = _tail_file(log_path, 40)
+        stop_worker(handle)
+        raise TimeoutError(
+            f"Timed out after {wait_ready_s:.0f}s waiting for {plan.backend} on {handle.base_url()}.\n"
+            f"Log ({log_path}):\n{tail}"
+        )
+
+    # Start opt-in ctxkeeper proxy sidecar if enabled
+    if plan.ctxkeeper_command and plan.ctxkeeper_port:
+        ck_log = log_dir / f"ctxkeeper-{plan.model_id}-{ts}.log"
+        ck_fh = ck_log.open("wb")
+        ck_proc = subprocess.Popen(
+            plan.ctxkeeper_command,
+            stdout=ck_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        ck_fh.close()
+        handle.ctxkeeper_process = ck_proc
+        handle.ctxkeeper_log_path = ck_log
+        # Brief wait for ctxkeeper port bind
+        for _ in range(20):
+            if ck_proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", plan.ctxkeeper_port), timeout=0.25):
+                    break
+            except OSError:
+                time.sleep(0.15)
+
+    return handle
+
+
+def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.2)
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        pass
+
+
+def stop_worker(handle: WorkerHandle) -> None:
+    """Cleanly stop ctxkeeper sidecar + engine process group and remove temp config files."""
+    _terminate_pg(handle.ctxkeeper_process, timeout_s=4.0)
+    _terminate_pg(handle.process, timeout_s=10.0)
+    for tmp in handle.plan.temp_files:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _tail_file(path: Path, lines: int = 40) -> str:
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(data[-lines:])
+    except OSError:
+        return ""
