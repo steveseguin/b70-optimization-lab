@@ -21,6 +21,7 @@
 #include "dflash2_fast.hpp"
 #include "df2_conv_fuse.hpp"
 #include "df2_inj_batch.hpp"
+#include "df2_qkv_fuse.hpp"
 #include "df2_q4_reg.hpp"
 #include "df2_attn_xmx.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -659,6 +660,7 @@ struct DFlash2Drafter {
     bool df2_lm_q4_on = df2_fast_on && live_env_flag("INK_DF2_LM_Q4", true);       // Win #41 48K Q4_0 LM head (-29 MB)
     bool df2_conv_fuse_on = live_env_flag("INK_DF2_CONV_FUSE", true);              // Win #57B side-0 FP16-only & side-1 residual conv
     bool df2_inj_batch_on = live_env_flag("INK_DF2_INJ_BATCH", true);              // Win #57C 5-layer batched inject KV + CtxKv (15 -> 2)
+    bool df2_qkv_fuse_on = live_env_flag("INK_DF2_QKV_FUSE", true);                // Win #58B fused Q+K+V projection (15 -> 5)
     int df2_q4_mode = 0; // Win #41 backbone Q4 mode (0=Q8, 1=FFN-only Q4 default, 2=all-45 Q4; forced 0 if !df2_fast_on)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
@@ -1387,12 +1389,12 @@ struct DFlash2Drafter {
         std::fprintf(stderr,
                      "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
                      "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d, "
-                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d, df2_conv_fuse=%d, df2_inj_batch=%d)\n",
+                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d, df2_conv_fuse=%d, df2_inj_batch=%d, df2_qkv_fuse=%d)\n",
                      NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
                      x8_tot / 1e6, Vs, hmap ? (hsub_q4 ? " shortlist-q4" : " shortlist") : " full",
                      softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0,
                      df2_q4_mode, hsub_q4 ? 1 : 0, df2_attn_xmx_on ? 1 : 0,
-                     df2_conv_fuse_on ? 1 : 0, df2_inj_batch_on ? 1 : 0);
+                     df2_conv_fuse_on ? 1 : 0, df2_inj_batch_on ? 1 : 0, df2_qkv_fuse_on ? 1 : 0);
     }
 
     ~DFlash2Drafter() {
@@ -1999,9 +2001,28 @@ struct DFlash2Drafter {
                 run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
             }
 
-            mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
-            mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
-            mm_reg(l, 3, xh16, xh16_elems, v, v_elems, "df2_v");
+            std::optional<df2qkv::QkvPlan> qkvp;
+            if (df2_qkv_fuse_on && df2_fast_on &&
+                !x_is_q4[l][1] && !x_is_q4[l][2] && !x_is_q4[l][3] &&
+                x8_ks[l][1] == df2qkv::KS_FIXED && x8_ks[l][2] == df2qkv::KS_FIXED && x8_ks[l][3] == df2qkv::KS_FIXED &&
+                x8_K[l][1] == x8_K[l][2] && x8_K[l][1] == x8_K[l][3] &&
+                X8[l][1] && X8[l][2] && X8[l][3]) {
+                try {
+                    qkvp.emplace(df2qkv::QkvPlan::make(df2qkv::make_qkv_spec(
+                        x8_N[l][1], x8_N[l][2], x8_N[l][3], x8_K[l][1],
+                        X8[l][1], x8_bytes[l][1], X8[l][2], x8_bytes[l][2], X8[l][3], x8_bytes[l][3],
+                        xh16, xh16_elems, q, q_elems, k, k_elems, v, v_elems)));
+                } catch (const std::invalid_argument &) {
+                    qkvp.reset();
+                }
+            }
+            if (qkvp.has_value()) {
+                e.pr("df2_qkv", df2qkv::launch(d.q, *qkvp));
+            } else {
+                mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
+                mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
+                mm_reg(l, 3, xh16, xh16_elems, v, v_elems, "df2_v");
+            }
 
             // Per-head Q/K RMSNorm + NeoX RoPE at P0 + slot.
             {

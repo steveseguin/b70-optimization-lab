@@ -43,6 +43,9 @@
 #endif
 #include "live_plan.hpp"
 #include "attn_prep_opt.hpp" // every build: attn_prep_dc (INK_PREP_DC); attn_prep_tiles<8, false> under non-wide INK_PREP_RT_LONG=1; attn_prep_tiles<8, true> under INK_WIDE_MULTI only
+#ifndef INK_WIDE_MULTI
+#include "attn_prep_nopriv.hpp" // Win #58D: zero-private-stack ApoDcNoPrivK & ApoRtNoPrivK<8, true> (INK_APO_NOPRIV=1)
+#endif
 #include "ops.hpp"
 #include "xmx_small3_ppair.hpp"
 #include "moe_route_opt.hpp"
@@ -54,6 +57,7 @@
 #include "moe_route_group_opt.hpp"
 #include "mix_live_opt.hpp"
 #include "mix_live_nopriv.hpp"
+#include "mix_save_nopriv.hpp"
 #include "rms_norm3_nopriv.hpp"
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
@@ -301,6 +305,14 @@ struct Engine {
     // Win #56C strict 0/1 lever (default 1, 0 B priv / 0 B spill across 16 kernels, 0-ULP bit-exact):
     // INK_MIX_NOPRIV: zero-private-stack MixLiveNoPrivK replacing 7,680 B private MixLiveK
     bool mix_nopriv_on = live_env_flag("INK_MIX_NOPRIV", true);
+    // Win #58C strict 0/1 levers (default 1, 0 B priv / 0 B spill across 11 live kernels, 0-ULP bit-exact):
+    // INK_MIX_SAVE_NOPRIV: zero-private-stack save-bearing mix kernels replacing 10,496 B private fz::mix_fused_v<9>
+    // INK_MIX_DUP_SAVE_SKIP: suppress duplicate prelude_cur table saves (apps 18 & 30) when already saved unmodified in same step
+    bool mix_save_nopriv_on = live_env_flag("INK_MIX_SAVE_NOPRIV", true);
+    bool mix_dup_save_skip_on = live_env_flag("INK_MIX_DUP_SAVE_SKIP", true);
+    // Win #58D strict 0/1 lever (default 1, 0 B priv / 0 B spill across ApoDcNoPrivK & ApoRtNoPrivK<8,true>, 0-ULP bit-exact):
+    // INK_APO_NOPRIV: zero-private-stack scalarized attn_prep replacing 256 B private ApoDcK / ApoRtK<8, false>
+    bool apo_nopriv_on = live_env_flag("INK_APO_NOPRIV", true);
     // Win #57D strict 0/1 lever (default 1, 0 B priv / 0 B spill across 2 kernels, 0-ULP bit-exact):
     // INK_RMS3_NOPRIV: zero-private-stack RmsNorm3NoPrivK replacing 8,960 B private fz::rms_norm_multi on 3-job rms_norm3
     bool rms3_nopriv_on = live_env_flag("INK_RMS3_NOPRIV", true);
@@ -363,6 +375,9 @@ struct Engine {
     // Win #35 (R18) strict 0/1 single-card lever (default 1, 0 new spills; auto-skips if VRAM headroom < 2.5 GiB):
     // INK_NVSP: certified in-place SEP_PACK NVFP4 residual scale packing + load-time pre-unpacked RAW8 prompt sidecar
     bool nvsp_on = live_env_flag("INK_NVSP", true);
+    // Win #58A strict 0/1 lever (default 1, 0 new kernels, 0-ULP bit-exact):
+    // INK_NVFP4_PARTIAL_PACK: visit-prioritized partial NVFP4 scale-pack admission (3x core -> prelude -> postlude)
+    bool nvsp_partial_on = live_env_flag("INK_NVFP4_PARTIAL_PACK", true);
     // Win #50A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_XSMALL3_SLM: WG-flipped parallel-K SLM-folded NVFP4 MoE (GU nseg=9 direct Hp, DN nseg=5 direct flat yk)
     bool xsmall3_slm_on = live_env_flag("INK_XSMALL3_SLM", true);
@@ -1214,6 +1229,9 @@ struct Engine {
                     throw std::invalid_argument("tp2_attach: peer Win #56 flag mismatch");
                 if (peer->tp_combine_all8_on != tp_combine_all8_on || peer->rms3_nopriv_on != rms3_nopriv_on)
                     throw std::invalid_argument("tp2_attach: peer Win #57 flag mismatch");
+                if (peer->nvsp_partial_on != nvsp_partial_on || peer->mix_save_nopriv_on != mix_save_nopriv_on ||
+                    peer->mix_dup_save_skip_on != mix_dup_save_skip_on || peer->apo_nopriv_on != apo_nopriv_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #58 flag mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -2683,10 +2701,10 @@ struct Engine {
                 ptr_to_item[it.ptr] = items.size();
                 items.push_back(it);
             }
-            if (!items.empty() && !overflow) {
+            if (!raw_items.empty()) {
                 constexpr size_t NVSP_MIN_HEADROOM = (size_t)5 << 29; // 2.5 GiB post-sidecar headroom
                 size_t scr_bytes = 0, tmp_need = 0;
-                const bool tmp_ok = dt::mul_ok(max_scr_words, sizeof(uint32_t), scr_bytes) &&
+                const bool tmp_ok = !overflow && dt::mul_ok(max_scr_words, sizeof(uint32_t), scr_bytes) &&
                                     max_estride <= SIZE_MAX - scr_bytes;
                 if (tmp_ok) tmp_need = max_estride + scr_bytes;
                 const size_t reserve_need = std::max(NVSP_MIN_HEADROOM, tmp_need);
@@ -2694,9 +2712,104 @@ struct Engine {
                 size_t live_free = 0;
                 const bool has_live_free = d.free_mem_opt(live_free);
                 const size_t avail = has_live_free ? std::min(budget_rem, live_free) : budget_rem;
-                if (!tmp_ok || sidecar_bytes > SIZE_MAX - reserve_need || avail < sidecar_bytes + reserve_need) {
-                    std::fprintf(stderr, "[nvsp] auto-skipped: need %.1f MiB sidecar + %.1f MiB headroom, %.1f MiB available (0 extra VRAM)\n",
-                                 sidecar_bytes / 1048576.0, reserve_need / 1048576.0, avail / 1048576.0);
+
+                const size_t full_tensor_count = items.size();
+                bool full_fits = !items.empty() && !overflow && tmp_ok &&
+                                 sidecar_bytes <= SIZE_MAX - reserve_need && avail >= sidecar_bytes + reserve_need;
+                bool partial_used = false;
+                int admitted_layers = 0, tot_elig_layers = 0, admitted_visits = 0, tot_elig_visits = 0;
+
+                // Win #58A (INK_NVFP4_PARTIAL_PACK=1): when full pack exceeds headroom, greedily admit complete
+                // GU+DN layer pairs sorted by descending visit count (3x looped core -> 1x prelude -> 1x postlude).
+                if (!full_fits && nvsp_partial_on) {
+                    std::vector<int> visits(m.L.size(), 0);
+                    for (int il = 0; il < h.n_app; ++il) {
+                        const int ip = h.phys(il);
+                        if (ip >= 0 && (size_t)ip < m.L.size()) ++visits[ip];
+                    }
+                    std::vector<size_t> order;
+                    order.reserve(m.L.size());
+                    for (size_t ip = 0; ip < m.L.size(); ++ip) {
+                        if (!layer_eligible(ip)) continue;
+                        if (!gu_dec[ip].p || !dn_dec[ip].p ||
+                            forbidden_ptrs.count(gu_dec[ip].p) || forbidden_ptrs.count(dn_dec[ip].p) ||
+                            !raw_ptr_to_item.count(gu_dec[ip].p) || !raw_ptr_to_item.count(dn_dec[ip].p))
+                            continue;
+                        order.push_back(ip);
+                        ++tot_elig_layers;
+                        tot_elig_visits += visits[ip];
+                    }
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        return visits[a] > visits[b];
+                    });
+                    std::vector<NvspItem> partial_items;
+                    std::map<const uint8_t *, size_t> partial_ptr_to_item;
+                    size_t p_sidecar = 0, p_max_estride = 0, p_max_scr_words = 0;
+                    for (size_t ip : order) {
+                        std::vector<size_t> layer_new;
+                        bool layer_ok = true;
+                        for (const WView *wv : {&gu_dec[ip], &dn_dec[ip]}) {
+                            if (!wv->p || forbidden_ptrs.count(wv->p)) { layer_ok = false; break; }
+                            auto rit = raw_ptr_to_item.find(wv->p);
+                            if (rit == raw_ptr_to_item.end()) { layer_ok = false; break; }
+                            if (partial_ptr_to_item.count(wv->p)) continue; // already charged via alias
+                            if (std::find(layer_new.begin(), layer_new.end(), rit->second) == layer_new.end()) {
+                                layer_new.push_back(rit->second);
+                            }
+                        }
+                        if (!layer_ok) continue;
+                        size_t next_sidecar = p_sidecar;
+                        size_t next_max_estride = p_max_estride;
+                        size_t next_max_scr_words = p_max_scr_words;
+                        bool ovf = false;
+                        for (size_t ri : layer_new) {
+                            const auto &it = raw_items[ri];
+                            size_t need_b = 0, nd = 0, n_desc = 0;
+                            if (!dt::mul_ok(it.raw8_u32, sizeof(uint32_t), need_b) ||
+                                !dt::mul_ok((size_t)it.geo.nblk, (size_t)it.geo.ngroups, nd) ||
+                                !dt::mul_ok((size_t)it.geo.ne, nd, n_desc) || n_desc > SIZE_MAX - 2u ||
+                                next_sidecar > SIZE_MAX - need_b) {
+                                ovf = true;
+                                break;
+                            }
+                            next_sidecar += need_b;
+                            next_max_estride = std::max(next_max_estride, it.geo.estride);
+                            next_max_scr_words = std::max(next_max_scr_words, n_desc + 2u);
+                        }
+                        size_t next_scr_b = 0;
+                        if (ovf || !dt::mul_ok(next_max_scr_words, sizeof(uint32_t), next_scr_b) ||
+                            next_max_estride > SIZE_MAX - next_scr_b) {
+                            continue;
+                        }
+                        const size_t next_tmp = next_max_estride + next_scr_b;
+                        const size_t next_res = std::max(NVSP_MIN_HEADROOM, next_tmp);
+                        if (next_sidecar > SIZE_MAX - next_res || avail < next_sidecar + next_res) continue;
+                        for (size_t ri : layer_new) {
+                            partial_ptr_to_item[raw_items[ri].ptr] = partial_items.size();
+                            partial_items.push_back(raw_items[ri]);
+                        }
+                        p_sidecar = next_sidecar;
+                        p_max_estride = next_max_estride;
+                        p_max_scr_words = next_max_scr_words;
+                        ++admitted_layers;
+                        admitted_visits += visits[ip];
+                    }
+                    if (!partial_items.empty()) {
+                        items = std::move(partial_items);
+                        ptr_to_item = std::move(partial_ptr_to_item);
+                        sidecar_bytes = p_sidecar;
+                        max_estride = p_max_estride;
+                        max_scr_words = p_max_scr_words;
+                        partial_used = true;
+                        full_fits = true;
+                    }
+                }
+
+                if (!full_fits) {
+                    if (!items.empty() && !overflow) {
+                        std::fprintf(stderr, "[nvsp] auto-skipped: need %.1f MiB sidecar + %.1f MiB headroom, %.1f MiB available (0 extra VRAM)\n",
+                                     sidecar_bytes / 1048576.0, reserve_need / 1048576.0, avail / 1048576.0);
+                    }
                 } else {
                     const size_t nvsp_mark = d.mark();
                     uint8_t *tmp_p = nullptr;
@@ -2758,9 +2871,17 @@ struct Engine {
                                 nvsp_raw8_dn_u32[ip] = items[dit->second].raw8_u32;
                             }
                         }
-                        std::fprintf(stderr, "[nvsp] packed %d/%zu NVFP4 tensors in-place (SEP_PACK, %.1f%% scale bytes) + pre-unpacked RAW8 sidecar %.1f MiB\n",
-                                     n_ok, items.size(), tot_raw ? 100.0 * (double)tot_pay / (double)tot_raw : 0.0,
-                                     kept_sidecar_bytes / 1048576.0);
+                        if (partial_used) {
+                            std::fprintf(stderr,
+                                         "[nvsp] partial-pack: admitted %d/%d layers (%d/%zu tensors, %d/%d visits, %.1f MiB sidecar, %.1f MiB headroom)\n",
+                                         admitted_layers, tot_elig_layers, n_ok, full_tensor_count, admitted_visits, tot_elig_visits,
+                                         kept_sidecar_bytes / 1048576.0,
+                                         (avail >= kept_sidecar_bytes ? (avail - kept_sidecar_bytes) : 0u) / 1048576.0);
+                        } else {
+                            std::fprintf(stderr, "[nvsp] packed %d/%zu NVFP4 tensors in-place (SEP_PACK, %.1f%% scale bytes) + pre-unpacked RAW8 sidecar %.1f MiB\n",
+                                         n_ok, items.size(), tot_raw ? 100.0 * (double)tot_pay / (double)tot_raw : 0.0,
+                                         kept_sidecar_bytes / 1048576.0);
+                        }
                     }
                 }
             }
@@ -3487,6 +3608,102 @@ struct Engine {
         return true;
     }
 #ifndef INK_WIDE_MULTI
+    // Win #58D: Zero-private-stack attn_prep dispatcher instantiating ONLY ApoDcNoPrivK & ApoRtNoPrivK<8, true>
+    // (0 B private, 0 B spill, 1-bar wg_sum_1bar, 0-ULP bit-exact to apo::attn_prep_dc / apo::attn_prep_tiles<8, false>).
+    [[gnu::noinline]] bool try_run_attn_prep_nopriv(const fz::PrepArgs &a, size_t conv_slot_f, aponp::Mode mode) {
+        if (!apo_nopriv_on || a.mr != nullptr || a.tab == nullptr || a.q0 != 0 ||
+            a.nkvh < 1 || a.nkvh > aponp::MAX_NKVH) {
+            return false;
+        }
+        auto rem_f32 = [&](const void *p) -> size_t { return p ? (d.owned_rem(p) / sizeof(float)) : 0u; };
+        auto rem_f16 = [&](const void *p) -> size_t { return p ? (d.owned_rem(p) / sizeof(uint16_t)) : 0u; };
+
+        aponp::Spec sp{};
+        sp.mode = mode;
+        sp.D = 8;
+        sp.TR = aponp::RT_BLK_FIXED;
+        sp.S = 2;
+        sp.bias_first = true;
+        sp.ntok = a.ntok;
+        sp.pos0 = a.pos0;
+        sp.nh = a.nh;
+        sp.nkvh = a.nkvh;
+        sp.hd = a.hd;
+        sp.nr = a.nr;
+        sp.ext = a.ext;
+        sp.q0 = a.q0;
+        sp.tab_live = a.tab_live;
+        sp.vld = a.vld;
+        sp.km = a.km;
+        sp.r_head_off = a.r_head_off;
+        sp.r_head_stride = a.r_head_stride;
+        sp.full = a.full;
+        sp.qk_clip = a.qk_clip;
+        sp.eps = a.eps;
+        sp.kv_scale = a.kv_scale;
+        sp.rel_clip_thr = a.rel_clip_thr;
+
+        sp.tau = a.full ? a.tau : nullptr;
+        sp.tau_cap = a.full ? rem_f32(a.tau) : 0u;
+        sp.Q = a.Q;
+        sp.q_cap = rem_f32(a.Q);
+        sp.q_clip = a.q_clip;
+        sp.q_clip_cap = rem_f32(a.q_clip);
+        sp.Kr = a.Kr;
+        sp.kr_cap = rem_f32(a.Kr);
+        sp.Vr = a.Vr;
+        sp.vr_cap = rem_f32(a.Vr);
+        sp.dynK = a.full ? a.dynK : nullptr;
+        sp.dynk_cap = a.full ? rem_f32(a.dynK) : 0u;
+        sp.dynV = a.full ? a.dynV : nullptr;
+        sp.dynv_cap = a.full ? rem_f32(a.dynV) : 0u;
+        sp.k_conv = a.k_conv;
+        sp.k_conv_cap = rem_f32(a.k_conv);
+        sp.v_conv = a.v_conv;
+        sp.v_conv_cap = rem_f32(a.v_conv);
+
+        sp.st_in = a.st_in;
+        sp.st_in_cap = a.st_in ? std::min(conv_slot_f, rem_f32(a.st_in)) : 0u;
+        sp.st_out = a.st_out;
+        sp.st_out_cap = a.st_out ? std::min(conv_slot_f, rem_f32(a.st_out)) : 0u;
+        sp.st_tok = (a.st_tok && a.ntok > 1) ? a.st_tok : nullptr;
+        sp.st_tok_cap = sp.st_tok ? rem_f32(sp.st_tok) : 0u;
+        sp.sst = sp.st_tok ? a.sst : 0u;
+
+        sp.Kx = a.Kx;
+        sp.kx_cap = rem_f32(a.Kx);
+        sp.Vx = a.Vx;
+        sp.vx_cap = rem_f32(a.Vx);
+        sp.Kc = reinterpret_cast<uint16_t *>(a.Kc);
+        sp.kc_cap = rem_f16(a.Kc);
+        sp.Vc = reinterpret_cast<uint16_t *>(a.Vc);
+        sp.vc_cap = rem_f16(a.Vc);
+
+        sp.R = a.R;
+        sp.r_cap = rem_f32(a.R);
+        sp.Rc = a.Rc;
+        sp.rc_cap = rem_f32(a.Rc);
+        sp.rel_clip = a.rel_clip;
+        sp.rel_clip_cap = rem_f32(a.rel_clip);
+        sp.rel_bias = a.rel_bias;
+        sp.rel_bias_cap = rem_f32(a.rel_bias);
+        sp.tab = a.tab;
+        sp.tab_cap = rem_f32(a.tab);
+
+        std::optional<aponp::Plan> plan;
+        try {
+            plan.emplace(aponp::Plan::make(sp));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        // Launch OUTSIDE try/catch; ONLY instantiate ApoDcNoPrivK and ApoRtNoPrivK<8, true> in ink_run.
+        if (mode == aponp::Mode::Rt) {
+            pr("attn_prep", aponp::launch_rt_exact<aponp::RT_BLK_FIXED, true>(d.q, *plan));
+        } else {
+            pr("attn_prep", aponp::launch_dc(d.q, *plan));
+        }
+        return true;
+    }
     template <bool HAS_Q6C>
     bool try_run_xdr2_ej_m28(const std::string &lab, const q6c::JobSpec *js, int nj, int cols, int ntok) {
         if (!xwo_g2_on || nj < 1 || nj > xdr2::JOBS_MAX || ntok < 6 || ntok > SB_MAX) return false;
@@ -4292,6 +4509,59 @@ struct Engine {
         return types ? std::string(b) + ":" + type_name(v.t->type) : std::string(b);
     }
 
+    // Win #58C: Zero-private-stack save-bearing mix dispatcher instantiating ONLY the 11 live Inkling-2-Mini variants
+    // (SaveOnly<false>, OutSave<2/3, false/true>, NormSave<2/3/4, false/true>); any other shape falls back to fz::mix_fused.
+    bool try_mix_save_nopriv(const fz::MixF &a, float *out, const fz::NormOut *no, int n, int ntok,
+                             const fz::Warm &wm, const char *label) {
+        if (!mix_save_nopriv_on || a.mk_slot < 0) return false;
+        const uint64_t *qh = mix_qall_host.empty() ? nullptr : mix_qall_host.data();
+        const size_t qhc = mix_qall_host.size();
+        const size_t *qe = (qh && mix_qall_ext.size() == qhc) ? mix_qall_ext.data() : nullptr;
+        const mixsnp::SaveSpec sp = mixsnp::make_spec(a, (int)lbuf.size(), (size_t)m.hp.n_embd, out, no, m.hp.eps,
+                                                      n, ntok, wm, qh, qhc, qe);
+        const mixsnp::SaveRoute r = mixsnp::save_decide(sp);
+        if (r.route == mixsnp::SaveRouteKind::MALFORMED) {
+            throw std::runtime_error(std::string("mix_save_nopriv: malformed call, nothing launched: ") +
+                                     (r.why ? r.why : "invalid"));
+        }
+        if (!r.live) return false;
+        const bool want_warm = r.has_warm;
+        if (r.kind == mixsnp::SaveKind::SAVE_ONLY && want_warm) return false;
+        if (r.kind == mixsnp::SaveKind::OUT_SAVE && (r.ns < 2 || r.ns > 3)) return false;
+        if (r.kind == mixsnp::SaveKind::NORM_SAVE && (r.ns < 2 || r.ns > 4)) return false;
+
+        std::optional<mixsnp::SavePlan> plan;
+        try {
+            plan.emplace(mixsnp::SavePlan::make(sp));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        sycl::event ev;
+        if (plan->kind() == mixsnp::SaveKind::SAVE_ONLY) {
+            ev = mixsnp::launch_save_only<false>(d.q, *plan);
+        } else if (plan->kind() == mixsnp::SaveKind::OUT_SAVE) {
+            if (want_warm) {
+                ev = (plan->ns() == 2) ? mixsnp::launch_out_save<2, true>(d.q, *plan)
+                                       : mixsnp::launch_out_save<3, true>(d.q, *plan);
+            } else {
+                ev = (plan->ns() == 2) ? mixsnp::launch_out_save<2, false>(d.q, *plan)
+                                       : mixsnp::launch_out_save<3, false>(d.q, *plan);
+            }
+        } else {
+            if (want_warm) {
+                ev = (plan->ns() == 2) ? mixsnp::launch_norm_save<2, true>(d.q, *plan)
+                   : (plan->ns() == 3) ? mixsnp::launch_norm_save<3, true>(d.q, *plan)
+                                       : mixsnp::launch_norm_save<4, true>(d.q, *plan);
+            } else {
+                ev = (plan->ns() == 2) ? mixsnp::launch_norm_save<2, false>(d.q, *plan)
+                   : (plan->ns() == 3) ? mixsnp::launch_norm_save<3, false>(d.q, *plan)
+                                       : mixsnp::launch_norm_save<4, false>(d.q, *plan);
+            }
+        }
+        pr(label, ev);
+        return true;
+    }
+
     // the table form of a mix (fz::mix_fused) when every block has a table slot and the query has a table index;
     // mk >= 0: also save cur at table slot mk
     bool mix_f(const std::vector<const float *> &blocks, const float *cur, const float *query, int nq, int qi0, int mk,
@@ -4310,7 +4580,8 @@ struct Engine {
         a.query = query; a.nq = nq; a.qi0 = qi0;
         a.tinv = tab_inv; a.tsc = tab_sc; a.T = T; a.NQA = mix_nqa; a.mk_slot = mk; a.qall = mix_qall; a.t0 = t0;
         if (!pend.sink) pend.sink = warm_sink;
-        if (mix_live_on && mix_fast) {
+        if (a.mk_slot >= 0 && mix_fast && try_mix_save_nopriv(a, out, no, n, n_tok, pend, label)) {
+        } else if (mix_live_on && mix_fast) {
             if (mix_nopriv_on)
                 pr(label, mixnp::mix_live_nopriv(d.q, mlo::MIX_NS_RMS, a, (int)lbuf.size(), m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, 1));
             else
@@ -4323,9 +4594,10 @@ struct Engine {
     // save cur's scale and query scores at table slot mk (role B of mix_fused alone)
     void save_state(const float *cur, int mk, int t0 = 0) {
         if (!mix_tab || mk < 0) return;
-        fz::MixF a;
+        fz::MixF a{};
         a.st[0] = cur; a.ns = 1; a.nq = 0;
         a.tinv = tab_inv; a.tsc = tab_sc; a.T = T; a.NQA = mix_nqa; a.mk_slot = mk; a.qall = mix_qall; a.t0 = t0;
+        if (mix_fast && try_mix_save_nopriv(a, nullptr, nullptr, m.hp.n_embd, n_tok, fz::Warm{}, "mix_save")) return;
         pr("mix_save", fz::mix_fused(d.q, a, m.hp.n_embd, nullptr, nullptr, m.hp.eps, m.hp.n_embd, n_tok, fz::Warm{},
                                      mix_fast ? 1 : 0));
     }
@@ -4849,6 +5121,14 @@ struct Engine {
 
         std::vector<const float *> blocks, prelude_blocks, bank;
         const float *cur = lbuf[0], *prelude_cur = nullptr, *bank_last = nullptr;
+        // Win #58C: per-step provenance of completed table saves (fail-closed duplicate-save suppression at apps 18 & 30).
+        struct StepSavedSlot {
+            const float *src = nullptr;
+            int ntok = 0;
+            int t0 = 0;
+            bool valid = false;
+        };
+        std::vector<StepSavedSlot> step_saved(lbuf.size());
         int out_q0 = 0; // app 47's live suffix starts here; final output then needs only its last row
         const int nloop = h.passes > 1 ? h.loop_len() : 0;
         const float kscale = 1.0f / std::sqrt((float)hd);
@@ -4925,8 +5205,18 @@ struct Engine {
             if (feat)
                 for (int j = 0; j < 3; ++j)
                     if (il == feat_vis[j]) d.q.memcpy(feat + (size_t)j * T * E, cur, sizeof(float) * (size_t)ntok * E);
-            // a block starts here: cur is saved (its mix scores into the table) by the attention mix, or alone
-            const int mk = (ip % h.res_block == 0 && mix_tab) ? slot_of(cur) : -1;
+            // a block starts here: cur is saved (its mix scores into the table) by the attention mix, or alone.
+            // Win #58C (INK_MIX_DUP_SAVE_SKIP=1): suppress redundant Role B save when cur & slot were already saved
+            // unmodified in this same step on this same non-split engine (apps 18 & 30 restoring prelude_cur = lbuf[6]).
+            const int mk_raw = (ip % h.res_block == 0 && mix_tab) ? slot_of(cur) : -1;
+            const bool dup_save_skip =
+                mix_dup_save_skip_on && !split() && a0 == 0 &&
+                mk_raw >= 0 && (size_t)mk_raw < step_saved.size() &&
+                step_saved[mk_raw].valid &&
+                step_saved[mk_raw].src == cur &&
+                step_saved[mk_raw].ntok == ntok &&
+                step_saved[mk_raw].t0 == 0;
+            const int mk = dup_save_skip ? -1 : mk_raw;
             // attention inputs (inkling2.cpp:418-444)
             const float *in[3] = {cur, cur, cur};
             bool normed = false;
@@ -5021,6 +5311,9 @@ struct Engine {
                     mix(blocks, cur, f32(l.attn_res_query), nq, mixb, E, qi_attn.empty() ? -1 : qi_attn[ip], mk);
                     for (int j = 0; j < 3; ++j) in[j] = mixb + (size_t)(swa ? 0 : j) * ntok * E;
                 }
+            }
+            if (mk >= 0 && (size_t)mk < step_saved.size()) {
+                step_saved[mk] = StepSavedSlot{cur, ntok, 0, true};
             }
             if (mg[0]) {
                 static constexpr int m012[3] = {0, 1, 2};
@@ -5412,11 +5705,17 @@ struct Engine {
                         prep_rt_long_ok = false;
                     }
                 }
-                if (prep_rt_long_ok) pr("attn_prep", apo::attn_prep_tiles<8, false>(d.q, a, 2, true));
-                else
+                if (prep_rt_long_ok) {
+                    if (!try_run_attn_prep_nopriv(a, (size_t)conv_n, aponp::Mode::Rt))
+                        pr("attn_prep", apo::attn_prep_tiles<8, false>(d.q, a, 2, true));
+                } else
 #endif
-                if (pdc) pr("attn_prep", apo::attn_prep_dc(d.q, a, 8));
-                else if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
+                if (pdc) {
+#ifndef INK_WIDE_MULTI
+                    if (!try_run_attn_prep_nopriv(a, (size_t)conv_n, aponp::Mode::Dc))
+#endif
+                        pr("attn_prep", apo::attn_prep_dc(d.q, a, 8));
+                } else if (!a.tab && a.nr == SG && fz::prep_sg_sgw() > 0) pr("attn_prep", fz::attn_prep_sg(d.q, a, fz::prep_sg_sgw()));
                 else pr("attn_prep", fz::attn_prep(d.q, a));
             }
             dump.put(d, nm("Qcur", il), Q, hd, nh, ntok);
@@ -6253,6 +6552,11 @@ struct Engine {
             float *fxl1 = ntok == 1 && xl_on ? fxl : nullptr;
             fz::YSeg yseg{}; // set when the expert outputs are left as segment sums (INK_XMX, steps of 1-8 tokens)
             float *lo = lbuf[il + 1];
+            for (size_t k = 0; k < step_saved.size(); ++k) {
+                if (step_saved[k].valid && (step_saved[k].src == lo || (int)k == il + 1)) {
+                    step_saved[k].valid = false;
+                }
+            }
             // INK_DOWN_TAIL (one1 NVFP4 below): exactly the steps whose tail is the plain fz::ffn_tail of one same-sequence
             // row with flat yk (not ffn_tail_s: >= 64 rows; not ffn_tail_reuse: 2-8 rows; no SeqRow, no st_tok, no YSeg);
             // checks (keep_states) keep the separate launches. The XQ layers 20-23 take their own branch.
