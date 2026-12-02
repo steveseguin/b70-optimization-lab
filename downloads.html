@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "engine-inkling2-win56",
+  "softwareVersion": "engine-inkling2-win57",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -93,9 +93,9 @@
 
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="index.html">Home</a> / Download &amp; Run</p>
-  <p class="eyebrow">Prebuilt Linux x86_64 Binaries · Zero Compiler Required · Intel Arc Pro B70</p>
+  <p class="eyebrow">Zero-oneAPI All-in-One Linux Binaries · Intel Arc Pro B70</p>
   <h1>Download &amp; Run on Arc Pro B70</h1>
-  <p>Skip the 5 GB Intel oneAPI compiler and 10-minute SYCL builds. Install the one-command <code>b70</code> CLI or grab our prebuilt <strong>Mega-Win #56</strong> binary tarball to run Inkling-2-Mini on 1, 2, or 4 B70 cards — plus any arbitrary GGUF model via universal fallback.</p>
+  <p>Skip the Intel oneAPI compiler <strong>and</strong> the separate SYCL runtime install. Our self-contained <strong>Mega-Win #57</strong> release bundles the redistributable Intel SYCL + Level Zero UR runtime libs right inside the tarball — install the one-command <code>b70</code> CLI (with live <code>b70 top</code> telemetry) and run Inkling-2-Mini on 1, 2, or 4 B70 cards plus any arbitrary GGUF model.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col wide-col prose">
@@ -130,7 +130,8 @@
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
       <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
-b70 run inkling-2-mini</pre>
+b70 run inkling-2-mini
+b70 top   # live B70 temps, watts, tok/s &amp; TTFT</pre>
     </div>
 
     <div class="axis-grid">
@@ -153,12 +154,12 @@ b70 run inkling-2-mini</pre>
         </ul>
       </div>
       <div class="axis-card">
-        <h3>Daemon, Multi-Model &amp; <code>ctxkeeper</code></h3>
+        <h3>Daemon, Telemetry &amp; <code>ctxkeeper</code></h3>
         <p>Tier-1 hand-optimized B70 engines are pinned first; any other <code>.gguf</code> auto-routes to Tier-2 <code>llama-server</code>.</p>
         <ul>
-          <li><code>b70 serve inkling-2-mini -d</code> — OpenAI <code>/v1/*</code> + <code>/admin/*</code></li>
-          <li><code>b70 switch /path/to/any.gguf</code> — Live swap without restarting clients</li>
-          <li><code>--ctxkeeper</code> <em>(opt-in, off by default)</em> — Keeps multi-hundred-turn agent sessions inside VRAM</li>
+          <li><code>b70 serve inkling-2-mini --ctxkeeper -d</code> — OpenAI <code>/v1/*</code> + <code>/admin/stats</code></li>
+          <li><code>model="inkling-2-mini+ctx"</code> — Per-request opt-in <code>ctxkeeper</code> on the same <code>:8001</code> port</li>
+          <li><code>b70 top</code> / <code>b70 switch /path/to/any.gguf</code> — Live B70 GPU dashboard &amp; zero-downtime swap</li>
         </ul>
       </div>
     </div>
@@ -184,33 +185,30 @@ b70 switch /path/to/any-model.gguf --quality balanced</pre>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">Mega-Win #56 · Latest</span>
+          <span class="dl-badge blue">Mega-Win #57 · Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">Inkling-2-Mini Custom Xe2 Runtime (<code>engine-inkling2-win56</code>)</h3>
-          <p style="margin:0;color:var(--muted);">Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · 78/78 LocalMaxxing verified runs · 56.4 MiB compressed</p>
+          <h3 style="margin:10px 0 4px;">Inkling-2-Mini Custom Xe2 Runtime (<code>engine-inkling2-win57</code>)</h3>
+          <p style="margin:0;color:var(--muted);">Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · 86/86 LocalMaxxing verified runs · 78.6 MiB self-contained tarball</p>
         </div>
       </div>
 
-      <p><strong>Included in one verified tarball:</strong> <code>bin/ink_run</code> (1×, 2× TP=2, 4× TP=4, commit <code>ba7e2d95ad</code>), <code>bin/ink_run_multi</code> (wide c=32 / DP / Split+Wide, commit <code>586f898204</code>), <code>bin/tokhelper</code>, OpenAI-compatible <code>server.py</code> + built-in <code>chat.html</code>, <code>chat_template.jinja</code>, portable <code>scripts/on-card.sh</code> &amp; <code>scripts/run-server.sh</code>, 5 preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</p>
+      <p><strong>Included in one verified tarball (zero Intel oneAPI install required):</strong> <code>bin/ink_run</code> (Mega-Win #57 <code>86c0c94756</code>: 4×B70 <strong>330.93 tok/s</strong> code / 2×B70 <strong>295.23</strong> / 1×B70 <strong>108.35</strong> M=1), <code>bin/ink_run_multi</code> (wide c=32 / DP / Split+Wide, <code>586f898204</code>), <code>bin/tokhelper</code>, bundled redistributable Intel SYCL + Level Zero UR runtime libs in <code>lib/</code>, OpenAI-compatible <code>server.py</code> + built-in <code>chat.html</code>, <code>chat_template.jinja</code>, portable <code>scripts/on-card.sh</code> &amp; <code>scripts/run-server.sh</code>, 5 preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</p>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #56 Binary (.tar.gz · 56.4 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win56">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary (.tar.gz · 78.6 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>f9e9cdcf7753000cff68d66bd20a870aacfb01b92bd1567b48117bc108c662fd</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>ca94f16900f60988e6a034665cc08721fde1a76b78206c97d6ffffd52011e598</code></p>
 
-      <h4 style="margin:18px 0 6px;">Runtime Prerequisites (No Compiler Needed)</h4>
-      <p style="margin:0 0 8px;">End users only need the Intel Level Zero GPU driver and the lightweight SYCL runtime library (<code>libsycl.so.9</code>, ~50 MB — not the 5 GB <code>icpx</code> compiler):</p>
+      <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
+      <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
-        <pre id="cmd-runtime"># Install lightweight Intel SYCL runtime (if b70 doctor reports libsycl.so.9 missing)
-sudo apt update &amp;&amp; sudo apt install -y intel-oneapi-runtime-dpcpp-cpp
-
-# Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd inkling2-win56-bmg_g31-ubuntu2404-x86_64
+        <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
+tar -xzf inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd inkling2-win57-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>

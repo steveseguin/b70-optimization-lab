@@ -557,24 +557,24 @@ Style genome (duotone-hixffp):
   <div class="wrap">
     <div class="release-shell">
       <div>
-        <p class="eyebrow">Flagship Prebuilt Binary Release &middot; Mega-Win #56 &middot; 78/78 LocalMaxxing Verified</p>
+        <p class="eyebrow">Flagship Zero-oneAPI Binary Release &middot; Mega-Win #57 &middot; 86/86 LocalMaxxing Verified</p>
         <h2 id="t-download-now">Inkling-2-Mini Custom Xe2 Engine</h2>
-        <p style="margin:0;color:var(--muted);">Strict lossless FP16 KV runtime for 1, 2, or 4 Intel Arc Pro B70 cards (no <code>icpx</code> compiler required — just Level Zero + Intel SYCL runtime). Ships with <code>ink_run</code>, <code>ink_run_multi</code>, OpenAI server, and our <code>b70</code> CLI with <code>lossless/balanced/speed</code> presets, live model switching, universal GGUF fallback, and opt-in <code>ctxkeeper</code>.</p>
+        <p style="margin:0;color:var(--muted);">Self-contained lossless FP16 KV runtime for 1, 2, or 4 Intel Arc Pro B70 cards (bundles Intel SYCL + Level Zero UR runtime libs — <strong>no Intel oneAPI install required</strong>). Ships with <code>ink_run</code> (4&times;B70 <strong>330.9 tok/s</strong> code), <code>ink_run_multi</code>, OpenAI server, and <code>b70</code> CLI v0.2.0 (<code>b70 top</code> live GPU dashboard, <code>lossless/balanced/speed</code> presets, live model switching, universal GGUF fallback, and inline <code>model+ctx</code> <code>ctxkeeper</code>).</p>
         <div class="release-kpis">
-          <div class="release-kpi"><strong>277.4 tok/s</strong><span>4&times;B70 TP=4 LocalMaxxing 1024t (326.3 @ 256t)</span></div>
-          <div class="release-kpi"><strong>253.1 / 230.5</strong><span>Cold CB100 on 4&times; TP=4 / 2&times; TP=2 (live 2M / 1M ctx)</span></div>
-          <div class="release-kpi"><strong>181.5 tok/s</strong><span>Single 1&times;B70 DFlash2 (198.7 LocalMaxxing, bit-exact)</span></div>
+          <div class="release-kpi"><strong>277.4 / 330.9</strong><span>4&times;B70 TP=4 LocalMaxxing 1024t / peak code (live 2M ctx)</span></div>
+          <div class="release-kpi"><strong>253.1 / 230.5</strong><span>Cold CB100 on 4&times; TP=4 / 2&times; TP=2 (295.2 code, 1M ctx)</span></div>
+          <div class="release-kpi"><strong>181.5 / 198.7</strong><span>Single 1&times;B70 DFlash2 cold / LocalMaxxing (bit-exact)</span></div>
           <div class="release-kpi"><strong>663.3 tok/s</strong><span>Wide serving 1&times;B70 c=32 (~1,327 tok/s 2&times;B70 DP)</span></div>
         </div>
       </div>
       <div>
-        <p class="eyebrow" style="color:var(--ink);">Start in 3 commands (Linux x86_64)</p>
+        <p class="eyebrow" style="color:var(--ink);">Start in 3 commands (Linux x86_64 · Zero oneAPI)</p>
         <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini</pre></div>
-        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, fetches the verified Win #56 binary tarball (56.4 MiB) + GGUF weights, and runs any other local <code>.gguf</code> via Tier-2 fallback.</p>
+        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, pulls the zero-oneAPI Win #57 binary bundle (78.6 MiB) + GGUF weights, monitors live temps/watts/tok/s via <code>b70 top</code>, and runs any local <code>.gguf</code> via Tier-2 fallback.</p>
         <div class="release-btns">
-          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #56 Binary (.tar.gz)</a>
+          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary (.tar.gz)</a>
           <a class="button" style="background:transparent;color:var(--ink);" href="downloads.html">All Downloads &amp; CLI Guide</a>
         </div>
       </div>

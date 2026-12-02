@@ -4,17 +4,18 @@
 
 [Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
 
-## Quick Start (Prebuilt Binaries — No Compiler Needed)
+## Quick Start (Zero-oneAPI All-in-One Binary Release)
 
-Run our custom Mega-Win #56 Intel Arc Pro B70 engine (`engine-inkling2-win56`) — or any local GGUF model via universal `llama-server` fallback — with one command:
+Run our custom Mega-Win #57 Intel Arc Pro B70 engine (`engine-inkling2-win57` — bundles Intel SYCL + Level Zero UR runtime libs, **no Intel oneAPI install required**) or any local GGUF model via universal `llama-server` fallback:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini
+b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
 ```
 
-Or download the verified Linux `x86_64` tarball directly from [GitHub Releases (`engine-inkling2-win56`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win56) or [neural.download/downloads.html](https://neural.download/downloads.html).
+Or download the self-contained Linux `x86_64` tarball directly from [GitHub Releases (`engine-inkling2-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
 ## Model highlights
 

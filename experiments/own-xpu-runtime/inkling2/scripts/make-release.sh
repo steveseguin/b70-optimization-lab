@@ -9,9 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INK_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$INK_ROOT/../../.." && pwd)"
 
-VERSION="win56"
-TAG="engine-inkling2-win56"
-SOURCE_COMMIT="ba7e2d95ad"
+VERSION="win57"
+TAG="engine-inkling2-win57"
+SOURCE_COMMIT="86c0c94756"
 MULTI_SOURCE_COMMIT="586f898204"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
@@ -22,14 +22,15 @@ SERVE_DIR="$INK_ROOT/serve"
 CHAT_TEMPLATE="/home/steve/inkling-serve/chat_template.jinja"
 GGUF_FOR_TEMPLATE=""
 OUT_DIR="/tmp/b70-release-dist"
+BUNDLE_SYCL=1
 VERIFY=1
 
 usage() {
   cat <<'EOF'
 Usage: make-release.sh [options]
-  --version <ver>           Release version label (default: win48)
-  --tag <tag>               GitHub Release tag (default: engine-inkling2-win48)
-  --source-commit <sha>     ink_run source commit (default: ad89ab4faf)
+  --version <ver>           Release version label (default: win57)
+  --tag <tag>               GitHub Release tag (default: engine-inkling2-win57)
+  --source-commit <sha>     ink_run source commit (default: 86c0c94756)
   --multi-commit <sha>      ink_run_multi source commit (default: 586f898204)
   --gpu-target <target>     AOT target label (default: bmg_g31)
   --bin-dir <dir>           Directory containing ink_run, ink_run_multi, tokhelper
@@ -37,6 +38,7 @@ Usage: make-release.sh [options]
   --chat-template <path>    Path to extracted chat_template.jinja
   --gguf <path>             Optional GGUF to extract chat_template.jinja from if missing
   --out-dir <dir>           Output directory for tarball, manifest, SHA256SUMS
+  --no-bundle-sycl          Do not bundle Intel SYCL runtime libs (require host oneAPI runtime)
   --no-verify               Skip unpacked tarball smoke verification
   -h, --help                Show this help
 EOF
@@ -54,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --chat-template) CHAT_TEMPLATE="$2"; shift 2 ;;
     --gguf) GGUF_FOR_TEMPLATE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --bundle-sycl) BUNDLE_SYCL=1; shift ;;
+    --no-bundle-sycl) BUNDLE_SYCL=0; shift ;;
     --no-verify) VERIFY=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -79,6 +83,37 @@ cp -p "$BIN_DIR/ink_run" "$STAGE/bin/ink_run"
 cp -p "$BIN_DIR/ink_run_multi" "$STAGE/bin/ink_run_multi"
 cp -p "$BIN_DIR/tokhelper" "$STAGE/bin/tokhelper"
 chmod 0755 "$STAGE/bin/ink_run" "$STAGE/bin/ink_run_multi" "$STAGE/bin/tokhelper"
+
+if [[ "$BUNDLE_SYCL" -eq 1 ]]; then
+  echo "==> Bundling redistributable Intel SYCL + Level Zero UR runtime libs (zero oneAPI install needed)..."
+  mkdir -p "$STAGE/lib"
+  ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
+  [[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/latest/lib"
+  ONEAPI_UMF="/opt/intel/oneapi/umf/latest/lib"
+  for lib in libsycl.so.9 libur_loader.so.0 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
+    src="$ONEAPI_COMP/$lib"
+    if [[ ! -e "$src" ]]; then
+      echo "ERROR: required Intel SYCL runtime library not found: $src" >&2
+      exit 1
+    fi
+    cp -L "$src" "$STAGE/lib/$lib"
+    chmod 0755 "$STAGE/lib/$lib"
+  done
+  if [[ -e "$ONEAPI_UMF/libumf.so.1" ]]; then
+    cp -L "$ONEAPI_UMF/libumf.so.1" "$STAGE/lib/libumf.so.1"
+    chmod 0755 "$STAGE/lib/libumf.so.1"
+  else
+    echo "ERROR: required libumf.so.1 not found in $ONEAPI_UMF" >&2
+    exit 1
+  fi
+  cat > "$STAGE/lib/INTEL-RUNTIME-NOTICE.txt" <<'EON'
+This directory contains redistributable Intel oneAPI DPC++/C++ Compiler & Unified Runtime
+shared libraries (libsycl.so.9, libur_loader.so.0, libur_adapter_level_zero*.so.0,
+libumf.so.1, libimf.so, libsvml.so, libirng.so, libintlc.so.5) distributed under the
+Intel Simplified Software License (Version October 2022) so Linux users with Intel Arc Pro B70
+GPU drivers can run the engine without installing Intel oneAPI separately.
+EON
+fi
 
 cp -p "$SERVE_DIR/server.py" "$STAGE/server.py"
 cp -p "$SERVE_DIR/chat.html" "$STAGE/chat.html"
@@ -186,25 +221,33 @@ if [ "$cmd_base" != "ink_run_multi" ]; then
   done
 fi
 
-# Inject Intel oneAPI SYCL runtime (works with either full setvars.sh or lightweight runtime-only install)
-if [ -f /opt/intel/oneapi/setvars.sh ]; then
-  set +u
-  # shellcheck disable=SC1091
-  source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1 || true
-  set -u
-fi
-for libdir in \
-  /opt/intel/oneapi/compiler/latest/lib \
-  /opt/intel/oneapi/compiler/2026.1/lib \
-  /opt/intel/oneapi/umf/latest/lib \
-  /opt/intel/oneapi/tbb/latest/lib; do
-  if [ -d "$libdir" ]; then
-    case ":${LD_LIBRARY_PATH:-}:" in
-      *":$libdir:"*) ;;
-      *) export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
-    esac
+# Inject bundled SYCL runtime libs first (zero oneAPI install needed!), then optional host oneAPI fallback
+PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -d "$PKG_ROOT/lib" ]; then
+  case ":${LD_LIBRARY_PATH:-}:" in
+    *":$PKG_ROOT/lib:"*) ;;
+    *) export LD_LIBRARY_PATH="$PKG_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  esac
+else
+  if [ -f /opt/intel/oneapi/setvars.sh ]; then
+    set +u
+    # shellcheck disable=SC1091
+    source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1 || true
+    set -u
   fi
-done
+  for libdir in \
+    /opt/intel/oneapi/compiler/latest/lib \
+    /opt/intel/oneapi/compiler/2026.1/lib \
+    /opt/intel/oneapi/umf/latest/lib \
+    /opt/intel/oneapi/tbb/latest/lib; do
+    if [ -d "$libdir" ]; then
+      case ":${LD_LIBRARY_PATH:-}:" in
+        *":$libdir:"*) ;;
+        *) export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+      esac
+    fi
+  done
+fi
 
 export ZES_ENABLE_SYSMAN=1 INK_CARD="$card"
 got_sig=0
@@ -443,7 +486,8 @@ manifest = {
     "os": f"linux-{os_label}",
     "arch": arch,
     "glibc_min": glibc_min,
-    "sycl_runtime": "intel-oneapi-runtime-dpcpp-cpp>=2026.1",
+    "sycl_runtime": "bundled (zero Intel oneAPI install required)" if (stage / "lib" / "libsycl.so.9").is_file() else "intel-oneapi-runtime-dpcpp-cpp>=2026.1",
+    "sycl_bundled": (stage / "lib" / "libsycl.so.9").is_file(),
     "gguf_architectures": ["inkling2_loop"],
     "model_ids": ["inkling-2-mini", "inkling-2-mini-iq4xs-ownrt-b70"],
     "binaries": {
@@ -543,17 +587,31 @@ for k in ("single", "multi", "tokenizer"):
     assert len(m["binaries"][k]["sha256"]) == 64
 print("manifest.json schema OK:", m["engine"], m["version"], m["tag"])
 PY
-  # Verify dynamic linking resolves cleanly with oneAPI runtime path
-  SYCL_LIB_PATH=""
-  for d in /opt/intel/oneapi/compiler/latest/lib /opt/intel/oneapi/compiler/2026.1/lib /opt/intel/oneapi/umf/latest/lib /opt/intel/oneapi/tbb/latest/lib; do
-    [[ -d "$d" ]] && SYCL_LIB_PATH="${SYCL_LIB_PATH:+$SYCL_LIB_PATH:}$d"
-  done
+  # Verify dynamic linking resolves cleanly (preferring bundled $UNPACKED/lib with ZERO host oneAPI!)
+  if [[ -d "$UNPACKED/lib" ]]; then
+    SYCL_LIB_PATH="$UNPACKED/lib"
+  else
+    SYCL_LIB_PATH=""
+    for d in /opt/intel/oneapi/compiler/latest/lib /opt/intel/oneapi/compiler/2026.1/lib /opt/intel/oneapi/umf/latest/lib /opt/intel/oneapi/tbb/latest/lib; do
+      [[ -d "$d" ]] && SYCL_LIB_PATH="${SYCL_LIB_PATH:+$SYCL_LIB_PATH:}$d"
+    done
+  fi
   for b in "$UNPACKED/bin/ink_run" "$UNPACKED/bin/ink_run_multi" "$UNPACKED/bin/tokhelper"; do
-    if LD_LIBRARY_PATH="${SYCL_LIB_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$b" | grep -q "not found"; then
+    if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$SYCL_LIB_PATH" ldd "$b" | grep -q "not found"; then
       echo "ERROR: unresolved shared library in $b:" >&2
-      LD_LIBRARY_PATH="${SYCL_LIB_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$b" >&2
+      env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$SYCL_LIB_PATH" ldd "$b" >&2
       exit 1
     fi
   done
+  if [[ -d "$UNPACKED/lib" ]]; then
+    for lib in "$UNPACKED/lib/libur_adapter_level_zero.so.0" "$UNPACKED/lib/libur_adapter_level_zero_v2.so.0"; do
+      if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNPACKED/lib" ldd "$lib" | grep -q "not found"; then
+        echo "ERROR: unresolved shared library in bundled $lib:" >&2
+        env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNPACKED/lib" ldd "$lib" >&2
+        exit 1
+      fi
+    done
+    echo "Zero-oneAPI self-contained ldd check PASSED (resolved 100% from bundled lib/ + system libc)!"
+  fi
   echo "==> Verification PASSED cleanly!"
 fi

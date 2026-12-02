@@ -15,9 +15,10 @@ from typing import Any
 
 from . import __version__
 from .catalog import discover_models, entry_to_dict, resolve_model
+from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import daemon_state_path, run_daemon
 from .downloader import install_inkling2_release, pull_model
-from .hardware import get_b70_home, report_to_dict, run_doctor
+from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
     VALID_PROFILES,
     VALID_QUALITIES,
@@ -493,6 +494,127 @@ def cmd_ps(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_top_frame(stats: dict[str, Any] | None, gpus: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    lines.append(f"b70 top v{__version__}  —  {now_s}  (Ctrl-C to quit)")
+    lines.append("=" * 88)
+    if stats and stats.get("daemon"):
+        d = stats["daemon"]
+        a = stats.get("active")
+        m = stats.get("metrics") or {}
+        lines.append(
+            f"Daemon   : http://{d['host']}:{d['port']} (pid={d['pid']}, uptime={d['uptime_s']}s, auto_switch={d['auto_switch']})"
+        )
+        if a:
+            lines.append(
+                f"Active   : {a['model']}  [{a['backend']} Tier {a['tier']}]  {a['topology']}  ctx={a['ctx']}  c={a['concurrency']}"
+            )
+            lines.append(f"Fidelity : [{a['fidelity_badge']}]")
+            if a.get("ctxkeeper_url"):
+                lines.append(f"ctxkeeper: {a['ctxkeeper_url']}/v1  (or pass model='{a['model']}+ctx' on :{d['port']})")
+        else:
+            lines.append("Active   : (idle — run 'b70 switch <model>')")
+        last_tps = f"{m['last_decode_tps']:.2f} tok/s" if m.get("last_decode_tps") is not None else "—"
+        last_ttft = f"{m['last_ttft_ms']:.1f} ms" if m.get("last_ttft_ms") is not None else "—"
+        lines.append(
+            f"Traffic  : active={m.get('requests_active', 0)}  total={m.get('requests_total', 0)}  "
+            f"out_toks={m.get('tokens_completion_total', 0)}  last={last_tps}  ttft={last_ttft}"
+        )
+        recent = m.get("recent") or []
+        if recent:
+            lines.append("Recent   :")
+            for r in recent[:4]:
+                tps_s = f"{r['tok_s']:.1f} tok/s" if r.get("tok_s") is not None else "—"
+                ttft_s = f"{r['ttft_ms']:.0f}ms" if r.get("ttft_ms") is not None else "—"
+                ck = " [+ctx]" if r.get("ctxkeeper") else ""
+                lines.append(
+                    f"  {r['ts']}  {r['model']}{ck:<7}  {r['completion_tokens']:>4}t  {tps_s:<12}  ttft={ttft_s:<8}  ({r['status']})"
+                )
+    else:
+        lines.append("Daemon   : not running (showing live Intel Arc Pro B70 hardware telemetry)")
+
+    lines.append("")
+    lines.append(f"{'Card':<6} {'PCI Slot':<14} {'State':<7} {'Pkg °C':>7} {'VRAM °C':>8} {'Power':>8} {'Clock':>9}  Owner")
+    lines.append("-" * 88)
+    for g in gpus:
+        st = "BUSY" if g.get("busy") else "FREE"
+        pkg = f"{g['pkg_temp_c']:.1f}" if g.get("pkg_temp_c") is not None else "—"
+        vram = f"{g['vram_temp_c']:.1f}" if g.get("vram_temp_c") is not None else "—"
+        pwr = f"{g['power_w']:.1f}W" if g.get("power_w") is not None else "—"
+        clk = f"{g['act_freq_mhz']}MHz" if g.get("act_freq_mhz") is not None else "—"
+        owner = (g.get("owner") or "")[:30]
+        lines.append(f"[{g['index']:<2}]   {g['pci_slot']:<14} {st:<7} {pkg:>7} {vram:>8} {pwr:>8} {clk:>9}  {owner}")
+    return "\n".join(lines)
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    url = _daemon_url(args.port)
+    prev_energy: dict[str, tuple[float, int]] = {}
+    is_tty = sys.stdout.isatty() and not args.once and not args.json
+    try:
+        while True:
+            stats = None
+            try:
+                stats = _http_json(f"{url}/admin/stats", timeout=2.0)
+                gpus = (stats.get("hardware") or {}).get("gpus") or []
+            except Exception:
+                gpus, prev_energy = sample_gpus_with_telemetry(prev_energy)
+                if args.once and all(g.get("power_w") is None for g in gpus):
+                    # Wait 1.0s (matches B70 hwmon energy cadence) so --once shows accurate live Watts
+                    time.sleep(1.0)
+                    gpus, prev_energy = sample_gpus_with_telemetry(prev_energy)
+            if args.json:
+                print(json.dumps(stats or {"daemon": None, "hardware": {"gpus": gpus}}, indent=2))
+                return 0
+            frame = _render_top_frame(stats, gpus)
+            if is_tty:
+                sys.stdout.write("\x1b[2J\x1b[H" + frame + "\n")
+                sys.stdout.flush()
+            else:
+                print(frame, flush=True)
+            if args.once:
+                return 0
+            time.sleep(max(0.25, args.interval))
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    action = args.action or "show"
+    if action == "show":
+        cfg = load_config()
+        print(f"Config file: {config_path()}")
+        print(json.dumps(cfg, indent=2))
+        return 0
+    if action == "add-dir":
+        target = args.key or args.value
+        if not target:
+            raise SystemExit("Usage: b70 config add-dir <path>")
+        cfg = add_model_dir(target)
+        print(f"Added model directory. Configured dirs: {cfg['model_dirs']}")
+        return 0
+    if action == "rm-dir":
+        target = args.key or args.value
+        if not target:
+            raise SystemExit("Usage: b70 config rm-dir <path>")
+        cfg = remove_model_dir(target)
+        print(f"Removed model directory. Configured dirs: {cfg['model_dirs']}")
+        return 0
+    if action == "set":
+        if not args.key or args.value is None:
+            raise SystemExit("Usage: b70 config set <key> <value>")
+        cfg = load_config()
+        val: Any = args.value
+        if val.isdigit():
+            val = int(val)
+        cfg[args.key] = val
+        save_config(cfg)
+        print(f"Updated {args.key} = {val!r} in {config_path()}")
+        return 0
+    raise SystemExit(f"Unknown config action: {action}")
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     sf = daemon_state_path()
     url = _daemon_url(args.port)
@@ -650,6 +772,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop = sub.add_parser("stop", help="Unload active model and stop the running b70 daemon.")
     p_stop.add_argument("--port", type=int, default=None, help="Daemon port override.")
     p_stop.set_defaults(func=cmd_stop)
+
+    p_top = sub.add_parser("top", help="Live dashboard of active model tok/s, TTFT, and per-card B70 temps/watts/clocks.")
+    p_top.add_argument("--port", type=int, default=None, help="Daemon port override.")
+    p_top.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0).")
+    p_top.add_argument("--once", action="store_true", help="Print one snapshot and exit.")
+    p_top.add_argument("--json", action="store_true", help="Output one JSON snapshot and exit.")
+    p_top.set_defaults(func=cmd_top)
+
+    p_cfg = sub.add_parser("config", help="Manage persistent b70 settings and extra model directories.")
+    p_cfg.add_argument("action", nargs="?", choices=("show", "add-dir", "rm-dir", "set"), default="show")
+    p_cfg.add_argument("key", nargs="?", default=None, help="Directory path (add-dir/rm-dir) or config key (set).")
+    p_cfg.add_argument("value", nargs="?", default=None, help="Value (for 'set').")
+    p_cfg.set_defaults(func=cmd_config)
 
     p_bench = sub.add_parser("bench", help="Run a lossless throughput sanity benchmark (or LocalMaxxing custom run).")
     p_bench.add_argument("model", help="Model ID, alias, or path to any .gguf file.")

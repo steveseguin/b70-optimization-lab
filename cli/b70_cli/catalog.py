@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import load_config
 from .gguf import is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
 from .hardware import get_b70_home
 
@@ -14,21 +15,21 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 INKLING2_RELEASE = {
-    "tag": "engine-inkling2-win56",
-    "version": "win56",
-    "asset_name": "inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "engine-inkling2-win57",
+    "version": "win57",
+    "asset_name": "inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "f9e9cdcf7753000cff68d66bd20a870aacfb01b92bd1567b48117bc108c662fd",
+    "asset_sha256": "ca94f16900f60988e6a034665cc08721fde1a76b78206c97d6ffffd52011e598",
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win56/manifest.json"
+        "engine-inkling2-win57/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win56/SHA256SUMS.txt"
+        "engine-inkling2-win57/SHA256SUMS.txt"
     ),
 }
 
@@ -73,8 +74,8 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="inkling2",
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
-            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #56). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="181 tok/s (1x) | 231 tok/s (2x TP=2) | 253-277 tok/s (4x TP=4) | 663 tok/s (c=32)",
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #57, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            verified_tps="181-199 tok/s (1x) | 231-295 tok/s (2x TP=2) | 253-331 tok/s (4x TP=4) | 663 tok/s (c=32)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[
@@ -175,6 +176,10 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
         for part in os.environ["B70_MODELS_DIR"].split(":"):
             if part:
                 dirs.append(Path(part))
+    cfg = load_config()
+    for d in cfg.get("model_dirs") or []:
+        if d:
+            dirs.append(Path(d))
     dirs.extend([
         get_b70_home() / "models",
         Path("/mnt/fast-ai/llm-models"),
@@ -268,7 +273,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
         except Exception:
             continue
         arch = (meta.get("architecture") or "unknown").lower()
-        if arch.endswith("-assistant") or arch.endswith("_draft"):
+        if arch.endswith("-assistant") or arch.endswith("_assistant") or arch.endswith("_draft") or arch == "eagle3":
             continue
         tier = 1 if arch == "inkling2_loop" else 2
         engine = "inkling2" if tier == 1 else "llama-server"

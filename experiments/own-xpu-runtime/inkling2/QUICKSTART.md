@@ -6,21 +6,21 @@ Every optimization in this engine preserves **strict IEEE FP32 bit-exactness** (
 
 ---
 
-## Fastest Start: Prebuilt Binary Release + `b70` CLI (No Compiler Required)
+## Fastest Start: Zero-oneAPI All-in-One Binary Release + `b70` CLI
 
-End users on Ubuntu 24.04+ (`glibc >= 2.39`) with Intel Arc Pro B70 GPUs do **not** need the 5 GB Intel oneAPI `icpx` compiler — only the Intel Level Zero GPU driver and lightweight SYCL runtime (`sudo apt install intel-oneapi-runtime-dpcpp-cpp`).
+End users on Ubuntu 24.04+ (`glibc >= 2.39`) with Intel Arc Pro B70 GPUs need **only their Linux Intel GPU driver** — `engine-inkling2-win57` bundles the redistributable Intel SYCL + Level Zero UR runtime libs directly inside `lib/` (no `icpx` compiler and no separate Intel oneAPI install required).
 
 ```bash
-# Install the pure-Python b70 CLI launcher
+# Install the pure-Python b70 CLI v0.2.0
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini                           # 1x B70 lossless DFlash2
-b70 serve inkling-2-mini --gpus 4 --ctx 1m -d    # 4x B70 TP=4 (253–277 tok/s, up to 2M ctx)
-b70 serve inkling-2-mini --profile concurrent --concurrency 32 --ctx-per-session 8k
+b70 serve inkling-2-mini --gpus 4 --ctx 1m -d    # 4x B70 TP=4 (253–331 tok/s, up to 2M ctx)
+b70 top                                          # Live B70 temps, watts, tok/s & TTFT dashboard
 ```
 
-Direct prebuilt tarball (`56.4 MiB`, includes `ink_run`, `ink_run_multi`, `tokhelper`, `server.py`, `chat.html`, portable `on-card.sh`, 5 preset configs, and `SHA256SUMS.txt`):
-- **GitHub Release:** [`engine-inkling2-win56`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win56)
+Direct self-contained tarball (`78.6 MiB`, includes `ink_run`, `ink_run_multi`, `tokhelper`, bundled `lib/`, `server.py`, `chat.html`, portable `on-card.sh`, 5 preset configs, and `SHA256SUMS.txt`):
+- **GitHub Release:** [`engine-inkling2-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57)
 - **Web Downloads Hub:** https://neural.download/downloads.html
 
 ---

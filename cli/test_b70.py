@@ -59,6 +59,8 @@ class TestGGUF(unittest.TestCase):
         self.assertTrue(gguf.is_auxiliary_gguf("dflash2-Inkling-2-Mini-Q8_0.gguf"))
         self.assertTrue(gguf.is_auxiliary_gguf("mmproj-BF16.gguf"))
         self.assertTrue(gguf.is_auxiliary_gguf("mtp-Qwen3.8-27B-Q8_0.gguf"))
+        self.assertTrue(gguf.is_auxiliary_gguf("gemma-4-26B-A4B-it-speculator.eagle3-Q8_0.gguf"))
+        self.assertTrue(gguf.is_auxiliary_gguf("gemma-4-26B-A4B-it-assistant.Q8_0.gguf"))
         self.assertFalse(gguf.is_auxiliary_gguf("Inkling-2-Mini-UD-IQ4_XS.gguf"))
 
 
@@ -290,12 +292,55 @@ class TestDaemonControlPlane(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/admin/catalog", timeout=5) as r:
                 cat = json.loads(r.read().decode())
                 self.assertTrue(any(m["id"] == "inkling-2-mini" for m in cat["models"]))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/admin/stats", timeout=5) as r:
+                stats = json.loads(r.read().decode())
+                self.assertEqual(stats["status"], "ok")
+                self.assertIn("metrics", stats)
+                self.assertEqual(stats["metrics"]["requests_total"], 0)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
                 self.assertEqual(h["status"], "idle")
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_inline_ctxkeeper_intent_parsing(self):
+        raw = json.dumps({"model": "inkling-2-mini+ctx", "messages": []}).encode()
+        want, new_body, model = daemon._parse_ctxkeeper_intent(raw, None)
+        self.assertTrue(want)
+        self.assertEqual(model, "inkling-2-mini")
+        self.assertEqual(json.loads(new_body.decode())["model"], "inkling-2-mini")
+
+        raw2 = json.dumps({"model": "inkling-2-mini", "messages": []}).encode()
+        want2, _, model2 = daemon._parse_ctxkeeper_intent(raw2, "1")
+        self.assertTrue(want2)
+        self.assertEqual(model2, "inkling-2-mini")
+
+        want3, _, _ = daemon._parse_ctxkeeper_intent(raw2, None)
+        self.assertFalse(want3)
+
+
+class TestConfigAndTop(unittest.TestCase):
+    def test_persistent_config_dirs(self):
+        from b70_cli import config
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            mdir = Path(td) / "models"
+            mdir.mkdir()
+            with mock.patch.dict(os.environ, {"B70_HOME": str(home)}):
+                cfg = config.add_model_dir(mdir)
+                self.assertIn(str(mdir.resolve()), cfg["model_dirs"])
+                cfg2 = config.remove_model_dir(mdir)
+                self.assertNotIn(str(mdir.resolve()), cfg2["model_dirs"])
+
+    def test_render_top_frame_without_daemon(self):
+        frame = main._render_top_frame(
+            None,
+            [{"index": 0, "pci_slot": "0000:03:00.0", "busy": False, "pkg_temp_c": 29.0, "vram_temp_c": 31.0, "power_w": 18.4, "act_freq_mhz": 400, "owner": ""}],
+        )
+        self.assertIn("b70 top", frame)
+        self.assertIn("29.0", frame)
+        self.assertIn("18.4W", frame)
 
 
 class TestBenchGuardrail(unittest.TestCase):

@@ -104,6 +104,12 @@ def find_sycl_lib_dirs() -> list[str]:
 
 
 def find_sycl_runtime() -> str | None:
+    # Check bundled self-contained engine plugin runtime first
+    engines_root = get_b70_home() / "engines"
+    if engines_root.is_dir():
+        for cand in sorted(engines_root.glob("inkling2-*/lib/libsycl.so.9"), reverse=True):
+            if cand.exists():
+                return str(cand)
     for d in ONEAPI_LIB_CANDIDATES:
         cand = Path(d) / "libsycl.so.9"
         if cand.exists():
@@ -116,6 +122,99 @@ def find_sycl_runtime() -> str | None:
     except Exception:
         pass
     return None
+
+
+def _read_int_file(p: Path) -> int | None:
+    try:
+        return int(p.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def read_gpu_telemetry(pci_slot: str) -> dict[str, Any]:
+    """Read live sysfs temperature, energy (µJ), power cap, and GT frequency for an Intel GPU."""
+    dev = Path("/sys/bus/pci/devices") / pci_slot
+    out: dict[str, Any] = {
+        "pkg_temp_c": None,
+        "vram_temp_c": None,
+        "energy_uj": None,
+        "power_cap_w": None,
+        "act_freq_mhz": None,
+        "max_freq_mhz": None,
+    }
+    if not dev.is_dir():
+        return out
+
+    hwmon_root = dev / "hwmon"
+    if hwmon_root.is_dir():
+        for hm in sorted(hwmon_root.iterdir()):
+            if not hm.is_dir():
+                continue
+            for lbl_file in hm.glob("temp*_label"):
+                try:
+                    lbl = lbl_file.read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    continue
+                inp = lbl_file.with_name(lbl_file.name.replace("_label", "_input"))
+                val = _read_int_file(inp)
+                if val is None:
+                    continue
+                if lbl == "pkg" and out["pkg_temp_c"] is None:
+                    out["pkg_temp_c"] = round(val / 1000.0, 1)
+                elif lbl == "vram" and out["vram_temp_c"] is None:
+                    out["vram_temp_c"] = round(val / 1000.0, 1)
+            if out["energy_uj"] is None:
+                out["energy_uj"] = _read_int_file(hm / "energy1_input")
+            if out["power_cap_w"] is None:
+                pcap = _read_int_file(hm / "power1_cap")
+                if pcap is not None:
+                    out["power_cap_w"] = round(pcap / 1_000_000.0, 1)
+
+    freq_dir = dev / "tile0" / "gt0" / "freq0"
+    if freq_dir.is_dir():
+        out["act_freq_mhz"] = _read_int_file(freq_dir / "act_freq")
+        out["max_freq_mhz"] = _read_int_file(freq_dir / "max_freq")
+    return out
+
+
+def sample_gpus_with_telemetry(
+    prev_energy: dict[str, tuple[float, int]] | None = None,
+    now: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[float, int]]]:
+    """Detect Intel GPUs + live sysfs telemetry and compute live power (W) from energy delta."""
+    import time as _time
+
+    t = _time.monotonic() if now is None else now
+    gpus = detect_intel_gpus()
+    next_energy: dict[str, tuple[float, int]] = {}
+    rows: list[dict[str, Any]] = []
+    for g in gpus:
+        tel = read_gpu_telemetry(g.pci_slot)
+        power_w: float | None = None
+        e_uj = tel.get("energy_uj")
+        if e_uj is not None:
+            next_energy[g.pci_slot] = (t, e_uj)
+            if prev_energy and g.pci_slot in prev_energy:
+                prev_t, prev_e = prev_energy[g.pci_slot]
+                dt = t - prev_t
+                if dt > 0.05 and e_uj >= prev_e:
+                    power_w = round((e_uj - prev_e) / (dt * 1_000_000.0), 1)
+        rows.append({
+            "index": g.index,
+            "pci_slot": g.pci_slot,
+            "name": g.name,
+            "is_b70": g.is_b70,
+            "vram_gib": g.vram_gib,
+            "busy": g.busy,
+            "owner": g.owner,
+            "pkg_temp_c": tel["pkg_temp_c"],
+            "vram_temp_c": tel["vram_temp_c"],
+            "power_w": power_w,
+            "power_cap_w": tel["power_cap_w"],
+            "act_freq_mhz": tel["act_freq_mhz"],
+            "max_freq_mhz": tel["max_freq_mhz"],
+        })
+    return rows, next_energy
 
 
 def _is_card_locked(locks_dir: Path, card: int) -> tuple[bool, str]:

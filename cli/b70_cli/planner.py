@@ -353,6 +353,10 @@ class Inkling2Adapter:
         tmp_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
         env = build_sycl_env()
+        bundled_lib = engine_dir / "lib"
+        if bundled_lib.is_dir():
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
         env["INK_SERVE_CONFIG"] = str(tmp_cfg)
         env["INK_LOCKS"] = str(get_locks_dir())
 
