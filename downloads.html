@@ -235,7 +235,7 @@ sha256sum -c SHA256SUMS.txt</pre>
         <tbody>
           <tr>
             <td><strong>1× Arc Pro B70</strong> (DFlash2)</td>
-            <td><strong>182.05 tok/s</strong> (100% bit-exact)</td>
+            <td><strong>178.46 tok/s</strong> (c=1) · <strong>182.05</strong> (c=3)</td>
             <td><strong>198.7 tok/s</strong> (1024t)</td>
             <td>515K tokens</td>
             <td><code>b70 run inkling-2-mini --gpus 1</code></td>
@@ -249,7 +249,7 @@ sha256sum -c SHA256SUMS.txt</pre>
           </tr>
           <tr>
             <td><strong>4× Arc Pro B70</strong> (TP=4 DFlash2)</td>
-            <td><strong>253.09 tok/s</strong> (137.9 ms TTFT)</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/206928fb726e02ea35dccfb1e33cfab23402ed28/results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json"><strong>249.85 tok/s</strong></a> (138.2 ms median TTFT)</td>
             <td><strong>286.5</strong> (1024t) · <strong>330.9</strong> (code)</td>
             <td>2M tokens (live)</td>
             <td><code>b70 serve inkling-2-mini --gpus 4</code></td>
