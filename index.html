@@ -566,9 +566,8 @@ Style genome (duotone-hixffp):
     <p class="kicker">Unofficial Intel XPU Optimization Lab &middot; community-run, not affiliated with Intel</p>
     <h1>Run AI at home.<br>We make it faster.</h1>
     <p class="sub">
-      Fast local LLM inference for <strong>Intel Arc Pro B70</strong> GPUs. One CLI (<code>b70</code>)
-      automatically picks our zero-oneAPI native engines or universal fallback for any GGUF model,
-      backed by proof-linked benchmarks.
+      Fast local LLM inference for <strong>Intel Arc Pro B70</strong> GPUs. One install (<code>b70</code>),
+      zero Intel oneAPI setup, and proof-linked benchmarks for every model we test.
     </p>
     <div class="hero-actions">
       <a class="button light" href="downloads.html">Get Started (b70 CLI)</a>
@@ -581,43 +580,44 @@ Style genome (duotone-hixffp):
 
 <section id="download-now" aria-labelledby="t-download-now">
   <div class="wrap">
-    <h2 id="t-download-now">One launcher. Three backends, picked automatically.</h2>
-    <p class="launcher-lead">Install <code>b70</code> once on Linux (no Intel oneAPI compiler or runtime install required) and pass any <code>.gguf</code> model. <code>b70</code> routes each architecture to the fastest engine on your Arc Pro B70 cards:</p>
+    <h2 id="t-download-now">Run AI models on Arc Pro B70</h2>
+    <p class="launcher-lead">Install <code>b70</code> once on Linux (no Intel oneAPI compiler or runtime required) and pass any GGUF model. Supported models run natively on our B70 engine, with automatic <code>llama.cpp</code> fallback for architectures not built in yet:</p>
 
     <div class="launcher-grid">
       <div class="scroller">
-        <table class="engine-table" aria-label="B70 inference engines selected by b70 CLI">
+        <table class="engine-table" aria-label="Models supported by b70 on Intel Arc Pro B70">
           <thead>
             <tr>
-              <th scope="col">Engine</th>
-              <th scope="col">Supported models</th>
+              <th scope="col">Model family</th>
               <th scope="col">Verified B70 speed</th>
+              <th scope="col">Notes</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td>
-                <strong><code>b70_engine</code></strong><br>
-                <span class="scope-pill multi">Multi-model</span>
-              </td>
-              <td><strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, Phi-3/4</strong><br><small style="color:var(--muted);">Native Xe2 SYCL · FP16 &amp; Q8 KV · bundled in <code>b70-runtime</code></small></td>
-              <td>Phi-4 <strong>59.7</strong> · Qwen3-14B <strong>33.7</strong> · Mistral-24B <strong>19.8 tok/s</strong></td>
+              <td><strong>Inkling-2-Mini</strong></td>
+              <td><strong>199</strong> (1&times;) &middot; <strong>286&ndash;331</strong> (4&times;) &middot; <strong>663 tok/s</strong> (wide)</td>
+              <td>Live 1M&ndash;2M context &middot; 86/86 LMX verified</td>
             </tr>
             <tr>
-              <td>
-                <strong><code>inkling2</code></strong><br>
-                <span class="scope-pill custom">Inkling-2-Mini only</span>
-              </td>
-              <td><strong>Inkling-2-Mini</strong> (purpose-built custom Xe2 runtime)<br><small style="color:var(--muted);">1–4&times;B70 TP · live 2M ctx · c=32 wide · 86/86 LMX verified</small></td>
-              <td><strong>199</strong> (1&times;) · <strong>286–331</strong> (4&times;) · <strong>663 tok/s</strong> (wide)</td>
+              <td><strong>Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
+              <td><strong>59.7 tok/s</strong> (1&times;)</td>
+              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
             </tr>
             <tr>
-              <td>
-                <strong><code>llama-server</code></strong><br>
-                <span class="scope-pill fallback">Fallback</span>
-              </td>
-              <td><strong>Any other GGUF</strong> (Gemma 4, LFM2.5, etc.)<br><small style="color:var(--muted);">Automatic Tier-2 fallback when a model needs llama.cpp</small></td>
-              <td>Gemma 4 26B <strong>122</strong> · LFM2.5 <strong>138 tok/s</strong></td>
+              <td><strong>Qwen3-14B &amp; DeepSeek-R1-Distill-14B</strong> <small style="color:var(--muted);">(Q4_K_M)</small></td>
+              <td><strong>33.7 tok/s</strong> (1&times;)</td>
+              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
+            </tr>
+            <tr>
+              <td><strong>Mistral-Small-3.2-24B &amp; Llama</strong> <small style="color:var(--muted);">(UD-Q4_K_XL)</small></td>
+              <td><strong>19.8 tok/s</strong> (1&times;)</td>
+              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
+            </tr>
+            <tr>
+              <td><strong>Other GGUF models</strong> <small style="color:var(--muted);">(Gemma 4, LFM2.5, &hellip;)</small></td>
+              <td>Gemma 4 <strong>122</strong> &middot; LFM2.5 <strong>138 tok/s</strong></td>
+              <td>Automatic <code>llama.cpp</code> fallback</td>
             </tr>
           </tbody>
         </table>
@@ -628,10 +628,10 @@ Style genome (duotone-hixffp):
         <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 run inkling-2-mini
 b70 serve /path/to/any-model.gguf</pre></div>
-        <p class="install-note">Auto-downloads the right zero-oneAPI binary with SHA-256 verification, exposes an OpenAI API (<code>:8001</code>) across multiple cards, and includes a live terminal monitor (<code>b70 top</code>) plus Web Dashboard (<code>b70 ui</code>).</p>
+        <p class="install-note">Auto-downloads the zero-oneAPI B70 runtime with SHA-256 verification, exposes an OpenAI API (<code>:8001</code>) across multiple cards, and includes a live terminal monitor (<code>b70 top</code>) plus Web Dashboard (<code>b70 ui</code>).</p>
         <div class="install-links">
           <a href="downloads.html">Downloads &amp; CLI guide &rarr;</a>
-          <a href="own-runtime.html">How the engines work &rarr;</a>
+          <a href="own-runtime.html">How the engine works &rarr;</a>
         </div>
       </div>
     </div>
@@ -648,7 +648,7 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <h3>Everyday fast local chat</h3>
         <ul>
           <li><strong>Inkling-2-Mini</strong> &mdash; 182&ndash;199 tok/s (<code>b70 run inkling-2-mini</code>)</li>
-          <li><strong>Qwen3-14B / Phi-4 / Mistral-24B</strong> &mdash; 20&ndash;60 tok/s native Xe2 (<code>b70_engine</code>)</li>
+          <li><strong>Qwen3-14B / Phi-4 / Mistral-24B</strong> &mdash; 20&ndash;60 tok/s native B70</li>
           <li><strong>Gemma 4 26B</strong> (122 tok/s) &middot; <strong>Qwen3.8 27B INT4</strong> (81 tok/s, vLLM)</li>
         </ul>
         <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>

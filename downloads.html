@@ -93,9 +93,9 @@
 
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="index.html">Home</a> / Download &amp; Run</p>
-  <p class="eyebrow">Zero-oneAPI Linux Binaries · Intel Arc Pro B70</p>
+  <p class="eyebrow">Zero-oneAPI Linux Release · Intel Arc Pro B70</p>
   <h1>Download &amp; Run on Arc Pro B70</h1>
-  <p>Skip the Intel oneAPI compiler <strong>and</strong> the separate SYCL runtime install. Install the one-command <code>b70</code> CLI and it automatically fetches the right self-contained binary for your model: <strong><code>b70_engine</code></strong> (multi-model native Xe2 engine for Llama, Mistral, Qwen2/3, DeepSeek-Distill, and Phi-3/4), <strong><code>inkling2</code></strong> (model-specific hand-tuned engine for Inkling-2-Mini), or <code>llama-server</code> fallback for any other GGUF.</p>
+  <p>Skip the Intel oneAPI compiler <strong>and</strong> the separate SYCL runtime install. Install the one-command <code>b70</code> CLI (or download the single <code>78.9 MiB</code> runtime bundle below) to run <strong>Inkling-2-Mini</strong>, <strong>Llama</strong>, <strong>Mistral</strong>, <strong>Qwen2/3</strong>, <strong>DeepSeek-R1-Distill</strong>, and <strong>Phi-3/4</strong> natively on Intel Arc Pro B70 — plus any other GGUF model via automatic <code>llama.cpp</code> fallback.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col wide-col prose">
@@ -140,14 +140,14 @@ b70 ui      # built-in live Web Dashboard at http://127.0.0.1:8001/ui</pre>
         <h3>Quality Axis (<code>--quality</code>)</h3>
         <p>Default is strictly <strong><code>lossless</code></strong> — every run logs its active fidelity badge at startup.</p>
         <ul>
-          <li><code>lossless</code> <em>(default)</em>: Strict IEEE FP16 KV on both <code>inkling2</code> and <code>b70_engine</code>. Mandatory default for <code>b70 bench</code>.</li>
-          <li><code>balanced</code> <em>(opt-in)</em>: Native Q8_0 KV (<code>-47%</code> KV VRAM) on <code>b70_engine</code> &amp; <code>llama-server</code>; honest fallback warning on <code>inkling2</code>.</li>
-          <li><code>speed</code> <em>(opt-in)</em>: Q8_0 / Q4_0 KV + optional inline <code>model+ctx</code> <code>ctxkeeper</code> compression.</li>
+          <li><code>lossless</code> <em>(default)</em>: Strict IEEE FP16 KV across all native models. Mandatory default for <code>b70 bench</code>.</li>
+          <li><code>balanced</code> <em>(opt-in)</em>: Q8_0 KV (<code>-47%</code> KV VRAM) on supported dense models; honest fallback warning if a model only runs FP16 KV.</li>
+          <li><code>speed</code> <em>(opt-in)</em>: Compact KV + optional inline <code>model+ctx</code> <code>ctxkeeper</code> compression.</li>
         </ul>
       </div>
       <div class="axis-card">
         <h3>Workload Axis (<code>--profile</code>)</h3>
-        <p>Auto-tunes card count, TP/DP layout, and <code>ink_run</code> vs <code>ink_run_multi</code> without memorizing env vars.</p>
+        <p>Auto-tunes card count, TP/DP layout, and wide serving without memorizing env vars.</p>
         <ul>
           <li><code>--profile single</code>: Lowest latency (<code>--gpus 1|2|4</code> or <code>--cards 0,1</code>).</li>
           <li><code>--profile concurrent</code>: Wide serving (<code>--concurrency 32 --ctx-per-session 8k</code>).</li>
@@ -155,10 +155,10 @@ b70 ui      # built-in live Web Dashboard at http://127.0.0.1:8001/ui</pre>
         </ul>
       </div>
       <div class="axis-card">
-        <h3>Multi-Card Router, <code>/ui</code> &amp; <code>ctxkeeper</code></h3>
-        <p>Routes <code>inkling2_loop</code> to flagship <code>inkling2</code>, <code>llama/qwen2/qwen3/phi3</code> to native Xe2 <code>b70_engine</code>, and everything else to <code>llama-server</code>.</p>
+        <h3>Multi-Card Serving, <code>/ui</code> &amp; <code>ctxkeeper</code></h3>
+        <p>Run multiple models across your B70 cards behind one OpenAI API (<code>:8001</code>) with automatic fallback for other GGUFs.</p>
         <ul>
-          <li><code>b70 load /path/to/Qwen3-14B.gguf --cards 4 --quality balanced</code> — Multi-card pool</li>
+          <li><code>b70 load /path/to/Qwen3-14B.gguf --cards 1 --quality balanced</code> — Multi-card pool</li>
           <li><code>model="inkling-2-mini+ctx"</code> — Per-request opt-in <code>ctxkeeper</code> on the same <code>:8001</code> port</li>
           <li><code>b70 ui</code> / <code>b70 top</code> / <code>b70 cache</code> — Live Web Dashboard, TUI &amp; prefix cache controls</li>
         </ul>
@@ -183,22 +183,22 @@ b70 ui</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Direct Prebuilt Binary Release — One Unified B70 Runtime</h2>
+    <h2 id="universal-release">2. Direct Prebuilt Binary Release — B70 Runtime</h2>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
           <span class="dl-badge blue">b70-runtime-v0.3-win57 · Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">B70 Unified Runtime (<code>b70-runtime-v0.3-win57</code>)</h3>
+          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.3-win57</code>)</h3>
           <p style="margin:0;color:var(--muted);">One 78.9 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
         </div>
       </div>
 
-      <p><strong>Everything in ONE verified download (sharing one Intel SYCL + Level Zero UR runtime in <code>lib/</code>):</strong></p>
+      <p><strong>Included in one verified download (with bundled Intel SYCL + Level Zero runtime in <code>lib/</code>):</strong></p>
       <ul>
-        <li><strong>Flagship <code>inkling2</code> (Mega-Win #57):</strong> <code>bin/ink_run</code> (4×B70 <strong>330.9 tok/s</strong> code / 2×B70 <strong>295.2</strong> / 1×B70 <strong>198.7</strong> LMX, 86/86 verified, live 2M ctx) + <code>bin/ink_run_multi</code> (wide c=32 <strong>663.3 tok/s</strong>) + OpenAI <code>server.py</code>.</li>
-        <li><strong>Universal <code>b70_engine</code> (v0.1):</strong> Native Xe2 multi-architecture engine for <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV) + pure-stdlib <code>serve/universal_server.py</code> (zero Python deps).</li>
-        <li><strong>Shared infrastructure:</strong> <code>bin/tokhelper</code>, unified <code>scripts/on-card.sh</code>, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
+        <li><strong>Inkling-2-Mini (Mega-Win #57):</strong> 1×/2×/4× B70 TP (up to <strong>286.5</strong> LMX / <strong>330.9 tok/s</strong> peak code, 86/86 verified, live 2M ctx) and wide c=32 serving (<strong>663.3 tok/s</strong>).</li>
+        <li><strong>Dense GGUF models:</strong> Native B70 support for <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV).</li>
+        <li><strong>Complete serving stack:</strong> OpenAI-compatible HTTP servers, GGUF tokenizer, card locking, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
       </ul>
 
       <div class="dl-actions">
@@ -220,7 +220,7 @@ sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
 
-    <h3>Verified Inkling-2-Mini Speeds (<code>inkling2</code> Mega-Win #57, Strict Lossless FP16 KV)</h3>
+    <h3>Verified Inkling-2-Mini Speeds (Mega-Win #57, Strict Lossless FP16 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -273,7 +273,7 @@ sha256sum -c SHA256SUMS.txt</pre>
     </div>
     <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
 
-    <h3>Verified Multi-Architecture Speeds (<code>b70_engine</code> v0.1, 1× Arc Pro B70)</h3>
+    <h3>Verified Dense GGUF Speeds (1× Arc Pro B70, Native FP16 &amp; Q8_0 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>

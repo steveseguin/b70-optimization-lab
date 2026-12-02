@@ -247,7 +247,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ink_dir = find_installed_inkling2_engine()
     univ_dir = find_installed_universal_engine()
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
-        print(f"B70 Runtime   : OK ({ink_dir.name}: inkling2 + b70_engine)")
+        print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
         print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
     print(f"Server Python : {rep.server_python or 'not installed (only needed for inkling2; b70-universal uses pure stdlib)'}")

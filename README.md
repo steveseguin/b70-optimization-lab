@@ -4,15 +4,15 @@
 
 [Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
 
-## Quick Start (One Unified Zero-oneAPI Release & `b70` CLI v0.3.1)
+## Quick Start (Zero-oneAPI B70 Runtime & `b70` CLI)
 
-One `78.9 MiB` zero-oneAPI Linux bundle ([`b70-runtime-v0.3-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57)) ships **both** our flagship **Inkling-2-Mini** engine (Mega-Win #57) AND our **Universal Xe2 multi-architecture engine** (`b70_engine` for `llama`, `qwen2`, `qwen3`, `phi3` with FP16 & Q8_0 KV) sharing one Intel SYCL runtime — managed automatically by `b70` with multi-card serving and a built-in Web Dashboard (`/ui`):
+One `78.9 MiB` zero-oneAPI Linux release ([`b70-runtime-v0.3-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57)) runs **Inkling-2-Mini** (Mega-Win #57) plus **Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4** natively on Intel Arc Pro B70 (FP16 & Q8_0 KV), with multi-card serving and a built-in Web Dashboard (`/ui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini
-b70 serve /path/to/Qwen3-14B-Q4_K_M.gguf --quality balanced   # native Xe2 b70_engine (Q8_0 KV)
+b70 serve /path/to/Qwen3-14B-Q4_K_M.gguf --quality balanced
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
