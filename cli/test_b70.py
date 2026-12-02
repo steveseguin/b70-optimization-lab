@@ -245,6 +245,37 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
                             free_cards=[4],
                         )
 
+    def test_b70_universal_does_not_silently_drop_requested_cards(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = _make_synthetic_gguf(Path(td) / "model.gguf", "qwen3", "Test Qwen")
+            entry = catalog.resolve_model(str(path))
+            with (
+                mock.patch.object(planner, "find_installed_universal_engine", return_value=None) as find_engine,
+                mock.patch.object(planner, "install_universal_release") as install,
+            ):
+                for options in (
+                    planner.LaunchOptions(gpus=2),
+                    planner.LaunchOptions(gpus=4),
+                    planner.LaunchOptions(gpus=0),
+                    planner.LaunchOptions(cards=[2, 3]),
+                ):
+                    with self.subTest(options=options):
+                        with self.assertRaisesRegex(ValueError, "one GPU per worker"):
+                            planner.build_launch_plan(entry, options, free_cards=[0, 1, 2, 3])
+                find_engine.assert_not_called()
+                install.assert_not_called()
+                find_engine.return_value = Path(td)
+
+                for options, card in (
+                    (planner.LaunchOptions(), 2),
+                    (planner.LaunchOptions(gpus=1), 2),
+                    (planner.LaunchOptions(cards=[3]), 3),
+                ):
+                    with self.subTest(options=options):
+                        plan = planner.build_launch_plan(entry, options, free_cards=[2, 3])
+                        self.assertEqual(plan.cards, [card])
+                        self.assertEqual(plan.command[plan.command.index("--card") + 1], str(card))
+
 
 class TestDownloaderAndReleaseInstall(unittest.TestCase):
     def test_resumable_download_and_sha256(self):
