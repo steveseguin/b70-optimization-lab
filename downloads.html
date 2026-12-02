@@ -165,6 +165,8 @@ b70 ui      # built-in live Web Dashboard at http://127.0.0.1:8001/ui</pre>
       </div>
     </div>
 
+    <p>To balance requests for the same model across replicas, start an empty daemon with <code>b70 serve -d</code>, then <code>b70 load</code> each replica on a different card with a distinct <code>--alias</code> that is not the model ID (for example, <code>inkling-a</code> and <code>inkling-b</code>). Request the model ID (for example, <code>inkling-2-mini</code>) to use least-busy routing between the replicas, or request an alias to pin a worker. A slot named exactly like the model ID takes precedence, so starting with <code>b70 serve &lt;model&gt;</code> and then adding an aliased replica will not balance requests for that ID.</p>
+
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
       <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 253–331 tok/s)
