@@ -243,6 +243,49 @@ class TestDownloaderAndReleaseInstall(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_interrupted_download_without_hash_remains_resumable(self):
+        payload = b"0123456789abcdef" * 4096
+        offsets = []
+
+        class InterruptedHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                start = int(rng.removeprefix("bytes=").removesuffix("-")) if rng else 0
+                offsets.append(start)
+                self.send_response(206 if rng else 200)
+                if rng:
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                # Model two dropped connections, one on a fresh request and one on a resume.
+                end = min(start + len(payload) // 3, len(payload)) if len(offsets) <= 2 else len(payload)
+                self.wfile.write(payload[start:end])
+
+        srv = HTTPServer(("127.0.0.1", 0), InterruptedHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "blob.bin"
+                part = dest.with_suffix(".bin.part")
+                url = f"http://127.0.0.1:{srv.server_port}/blob.bin"
+                for count in (1, 2):
+                    with self.assertRaisesRegex(OSError, "Incomplete download"):
+                        downloader.download_file(url, dest, progress_cb=lambda d, tot: None)
+                    self.assertFalse(dest.exists())
+                    self.assertEqual(part.read_bytes(), payload[:count * (len(payload) // 3)])
+                self.assertEqual(downloader.download_file(url, dest, progress_cb=lambda d, tot: None), dest)
+                self.assertEqual(dest.read_bytes(), payload)
+                self.assertFalse(part.exists())
+                self.assertEqual(offsets, [0, len(payload) // 3, 2 * (len(payload) // 3)])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join()
+
     def test_install_inkling2_release_from_local_tarball(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
