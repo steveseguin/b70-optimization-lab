@@ -476,25 +476,67 @@ Style genome (duotone-hixffp):
     .hr-bar-row { grid-template-columns: 92px 1fr 70px; }
   }
 
-  .jump-bar { background: var(--surface2); border-bottom: 2px solid var(--ink); }
-  .jump-bar .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 10px 24px; font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .05em; }
-  .jump-bar .jump-label { color: var(--muted); }
-  .jump-bar a { color: var(--ink); text-decoration: none; border-bottom: 2px solid transparent; padding: 3px 0; }
-  .jump-bar a:hover { color: var(--spot); border-bottom-color: var(--spot); }
-
-  #download-now { background: var(--paper); border-bottom: 2px solid var(--ink); padding: 34px 0 38px; }
-  .release-shell { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 22px; align-items: start; border: 3px solid var(--spot); background: #fff; padding: 22px 24px; }
-  .release-shell .eyebrow { margin: 0 0 6px; color: var(--spot); font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
-  .release-shell h2 { margin: 0 0 8px; font-size: clamp(22px, 2.6vw, 30px); }
-  .release-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 14px 0 16px; }
-  .release-kpi { border: 2px solid var(--ink); background: var(--paper); padding: 10px 12px; }
-  .release-kpi strong { display: block; font: 900 22px/1.1 var(--display); color: var(--ink); }
-  .release-kpi span { display: block; margin-top: 3px; font: 700 10px/1.25 var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  .release-code { position: relative; border: 2px solid var(--ink); background: #14120e; color: #f6f1e5; padding: 14px 70px 14px 14px; font: 500 12.5px/1.55 var(--mono); overflow-x: auto; margin: 0 0 12px; }
+  /* Calm, spacious launcher + engine overview */
+  #download-now { background: var(--paper); border-bottom: 1px solid rgba(20,18,14,.16); padding: 44px 0 48px; }
+  .launcher-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, .95fr); gap: 36px; align-items: start; }
+  .launcher-lead { margin: 0 0 20px; color: var(--muted); font-size: 14.5px; line-height: 1.6; max-width: 62ch; }
+  .engine-table { width: 100%; border-collapse: collapse; border-top: 2px solid var(--ink); border-bottom: 2px solid var(--ink); font-size: 13.5px; background: #fff; }
+  .engine-table th, .engine-table td { padding: 12px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(20,18,14,.12); line-height: 1.45; }
+  .engine-table thead th { font: 700 10.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--surface2); border-bottom: 1.5px solid var(--ink); }
+  .engine-table tbody tr:last-child td { border-bottom: 0; }
+  .scope-pill { display: inline-block; margin-top: 4px; padding: 2px 7px; font: 700 10px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .04em; border: 1px solid var(--ink); }
+  .scope-pill.multi { background: var(--spot); border-color: var(--spot); color: #fff; }
+  .scope-pill.custom { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+  .scope-pill.fallback { background: transparent; color: var(--muted); border-color: rgba(20,18,14,.35); }
+  .install-box { border: 2px solid var(--ink); background: #fff; padding: 20px 22px; }
+  .install-box .eyebrow { margin: 0 0 10px; color: var(--ink); font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .release-code { position: relative; border: 1.5px solid var(--ink); background: #14120e; color: #f6f1e5; padding: 14px 66px 14px 14px; font: 500 12.5px/1.6 var(--mono); overflow-x: auto; margin: 0 0 14px; }
   .release-copy { position: absolute; top: 8px; right: 8px; padding: 5px 9px; border: 1px solid rgba(246,241,229,.45); background: rgba(246,241,229,.1); color: #f6f1e5; font: 700 10px/1 var(--mono); text-transform: uppercase; cursor: pointer; }
   .release-copy:hover { background: var(--spot); border-color: var(--spot); color: #fff; }
-  .release-btns { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-  @media (max-width: 860px) { .release-shell { grid-template-columns: 1fr; padding: 16px; } }
+  .install-note { margin: 0 0 14px; font-size: 13px; line-height: 1.55; color: var(--muted); }
+  .install-links { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; font: 700 11.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+  .install-links a { border-bottom: 1.5px solid var(--ink); padding-bottom: 2px; }
+  .install-links a:hover { color: var(--spot); border-bottom-color: var(--spot); }
+
+  /* Card-count quick paths */
+  #by-cards { padding: 42px 0 36px; border-bottom: 1px solid rgba(20,18,14,.16); }
+  .tier-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 16px; }
+  .tier-card { border: 1.5px solid rgba(20,18,14,.25); background: #fff; padding: 20px 22px; display: flex; flex-direction: column; gap: 10px; }
+  .tier-card .eyebrow { margin: 0; color: var(--spot-dark); font: 700 10.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .tier-card h3 { margin: 0; font: 900 18px/1.2 var(--display); text-transform: uppercase; }
+  .tier-card ul { margin: 0; padding-left: 18px; font-size: 13.5px; line-height: 1.55; color: var(--ink); }
+  .tier-card li + li { margin-top: 5px; }
+  .tier-card .tier-link { margin-top: auto; padding-top: 8px; font: 700 11.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+  .tier-card .tier-link a { border-bottom: 1.5px solid var(--ink); padding-bottom: 2px; }
+  .tier-card .tier-link a:hover { color: var(--spot); border-bottom-color: var(--spot); }
+
+  /* Progressive-disclosure benchmark archive drawers */
+  #benchmarks-archive { padding: 40px 0 14px; }
+  .archive-stack { display: flex; flex-direction: column; gap: 12px; margin-top: 18px; }
+  details.archive-drawer { border: 1.5px solid rgba(20,18,14,.28); background: #fff; }
+  details.archive-drawer[open] { border-color: var(--ink); }
+  details.archive-drawer > summary {
+    cursor: pointer; list-style: none; padding: 15px 18px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px;
+    background: var(--surface2);
+  }
+  details.archive-drawer > summary::-webkit-details-marker { display: none; }
+  details.archive-drawer > summary:hover { background: #ebe5d6; }
+  details.archive-drawer > summary .drawer-title {
+    font: 900 16px/1.2 var(--display); text-transform: uppercase; color: var(--ink);
+  }
+  details.archive-drawer > summary .drawer-title::before {
+    content: "+"; display: inline-block; width: 1.25em; color: var(--spot-dark); font-family: var(--mono);
+  }
+  details.archive-drawer[open] > summary .drawer-title::before { content: "\2212"; }
+  details.archive-drawer > summary .drawer-sub { font-size: 13px; color: var(--muted); }
+  details.archive-drawer .drawer-body { padding: 6px 18px 22px; }
+  details.archive-drawer .drawer-body > section { padding: 20px 0 8px; }
+  details.archive-drawer .drawer-body > section > .wrap { padding: 0; max-width: none; }
+
+  @media (max-width: 900px) {
+    .launcher-grid, .tier-grid { grid-template-columns: 1fr; gap: 18px; }
+  }
   @media (max-width: 430px) {
     .brand { font-family: var(--mono); font-size: 11px; letter-spacing: -.03em; }
     .site-nav nav { font-size: 10.5px; }
@@ -524,91 +566,131 @@ Style genome (duotone-hixffp):
     <p class="kicker">Unofficial Intel XPU Optimization Lab &middot; community-run, not affiliated with Intel</p>
     <h1>Run AI at home.<br>We make it faster.</h1>
     <p class="sub">
-      Prebuilt Linux binaries, our one-command <code>b70</code> CLI, and verified speed records
-      for Intel Arc Pro B70 GPUs — led by our custom Xe2 SYCL/ESIMD/XMX engine for Inkling-2-Mini
-      (up to <strong>277.4 tok/s</strong> verified, <strong>663 tok/s</strong> wide, live <strong>2M</strong> context).
+      Fast local LLM inference for <strong>Intel Arc Pro B70</strong> GPUs. One CLI (<code>b70</code>)
+      automatically picks our zero-oneAPI native engines or universal fallback for any GGUF model,
+      backed by proof-linked benchmarks.
     </p>
     <div class="hero-actions">
-      <a class="button light" href="downloads.html">Download &amp; Run (b70 CLI)</a>
-      <a class="button outline-light" href="models/">Explore models</a>
-      <a class="button outline-light" href="own-runtime.html">Custom engines</a>
-      <a class="button outline-light" href="guides.html">Browse recipes</a>
+      <a class="button light" href="downloads.html">Get Started (b70 CLI)</a>
+      <a class="button outline-light" href="models/">Browse All Models</a>
     </div>
   </div>
 </header>
-
-<nav class="jump-bar" aria-label="Page sections">
-  <div class="wrap">
-    <span class="jump-label">Jump to:</span>
-    <a href="#download-now">Download &amp; CLI</a>
-    <a href="#engine-highlights">Custom Engines</a>
-    <a href="#featured">What to Run</a>
-    <a href="#uniform">1-Card Comparison</a>
-    <a href="#pick">All Models</a>
-    <a href="#lab-speeds">Benchmarks</a>
-    <a href="#long-tasks">ctxkeeper</a>
-    <a href="#contribute">Contribute</a>
-  </div>
-</nav>
 
 <main id="main">
 
 <section id="download-now" aria-labelledby="t-download-now">
   <div class="wrap">
-    <div class="release-shell">
-      <div>
-        <p class="eyebrow">Flagship Zero-oneAPI Binary Release &middot; Mega-Win #57 &middot; 86/86 LocalMaxxing Verified</p>
-        <h2 id="t-download-now">Inkling-2-Mini Custom Xe2 Engine</h2>
-        <p style="margin:0;color:var(--muted);">Self-contained lossless FP16 KV runtime for 1, 2, or 4 Intel Arc Pro B70 cards (bundles Intel SYCL + Level Zero UR runtime libs — <strong>no Intel oneAPI install required</strong>). Ships with <code>ink_run</code> (4&times;B70 <strong>330.9 tok/s</strong> code), <code>ink_run_multi</code>, OpenAI server, and <code>b70</code> CLI v0.2.0 (<code>b70 top</code> live GPU dashboard, <code>lossless/balanced/speed</code> presets, live model switching, universal GGUF fallback, and inline <code>model+ctx</code> <code>ctxkeeper</code>).</p>
-        <div class="release-kpis">
-          <div class="release-kpi"><strong>277.4 / 330.9</strong><span>4&times;B70 TP=4 LocalMaxxing 1024t / peak code (live 2M ctx)</span></div>
-          <div class="release-kpi"><strong>253.1 / 230.5</strong><span>Cold CB100 on 4&times; TP=4 / 2&times; TP=2 (295.2 code, 1M ctx)</span></div>
-          <div class="release-kpi"><strong>181.5 / 198.7</strong><span>Single 1&times;B70 DFlash2 cold / LocalMaxxing (bit-exact)</span></div>
-          <div class="release-kpi"><strong>663.3 tok/s</strong><span>Wide serving 1&times;B70 c=32 (~1,327 tok/s 2&times;B70 DP)</span></div>
-        </div>
+    <h2 id="t-download-now">One launcher. Three backends, picked automatically.</h2>
+    <p class="launcher-lead">Install <code>b70</code> once on Linux (no Intel oneAPI compiler or runtime install required) and pass any <code>.gguf</code> model. <code>b70</code> routes each architecture to the fastest engine on your Arc Pro B70 cards:</p>
+
+    <div class="launcher-grid">
+      <div class="scroller">
+        <table class="engine-table" aria-label="B70 inference engines selected by b70 CLI">
+          <thead>
+            <tr>
+              <th scope="col">Engine</th>
+              <th scope="col">Supported models</th>
+              <th scope="col">Verified B70 speed</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <strong><code>b70_engine</code></strong><br>
+                <span class="scope-pill multi">Multi-model</span>
+              </td>
+              <td><strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, Phi-3/4</strong><br><small style="color:var(--muted);">Native Xe2 SYCL · FP16 &amp; Q8 KV · 25 MiB bundle</small></td>
+              <td>Phi-4 <strong>59.7</strong> · Qwen3-14B <strong>33.7</strong> · Mistral-24B <strong>19.8 tok/s</strong></td>
+            </tr>
+            <tr>
+              <td>
+                <strong><code>inkling2</code></strong><br>
+                <span class="scope-pill custom">Inkling-2-Mini only</span>
+              </td>
+              <td><strong>Inkling-2-Mini</strong> (purpose-built custom Xe2 runtime)<br><small style="color:var(--muted);">1–4&times;B70 TP · live 2M ctx · c=32 wide · 86/86 LMX verified</small></td>
+              <td><strong>199</strong> (1&times;) · <strong>286–331</strong> (4&times;) · <strong>663 tok/s</strong> (wide)</td>
+            </tr>
+            <tr>
+              <td>
+                <strong><code>llama-server</code></strong><br>
+                <span class="scope-pill fallback">Fallback</span>
+              </td>
+              <td><strong>Any other GGUF</strong> (Gemma 4, LFM2.5, etc.)<br><small style="color:var(--muted);">Automatic Tier-2 fallback when a model needs llama.cpp</small></td>
+              <td>Gemma 4 26B <strong>122</strong> · LFM2.5 <strong>138 tok/s</strong></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-      <div>
-        <p class="eyebrow" style="color:var(--ink);">Start in 3 commands (Linux x86_64 · Zero oneAPI)</p>
+
+      <div class="install-box">
+        <p class="eyebrow">Quick start on Linux x86_64 · Zero oneAPI</p>
         <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
-b70 doctor
-b70 run inkling-2-mini</pre></div>
-        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, pulls zero-oneAPI binary bundles (<strong>Win #57 Inkling-2-Mini</strong> + <strong>Universal Xe2 <code>b70_engine</code></strong> for Llama/Qwen2/Qwen3/Phi3 with FP16 &amp; Q8 KV), serves multiple cards with built-in <code>/ui</code> Web Dashboard &amp; <code>b70 top</code>.</p>
-        <div class="release-btns">
-          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary</a>
-          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz">Universal Xe2 Engine (25 MiB)</a>
-          <a class="button" style="background:transparent;color:var(--ink);" href="downloads.html">All Downloads &amp; CLI Guide</a>
+b70 run inkling-2-mini
+b70 serve /path/to/any-model.gguf</pre></div>
+        <p class="install-note">Auto-downloads the right zero-oneAPI binary with SHA-256 verification, exposes an OpenAI API (<code>:8001</code>) across multiple cards, and includes a live terminal monitor (<code>b70 top</code>) plus Web Dashboard (<code>b70 ui</code>).</p>
+        <div class="install-links">
+          <a href="downloads.html">Downloads &amp; CLI guide &rarr;</a>
+          <a href="own-runtime.html">How the engines work &rarr;</a>
         </div>
       </div>
     </div>
   </div>
 </section>
 
-<section id="engine-highlights" aria-labelledby="t-engine-highlights">
+<section id="by-cards" aria-labelledby="t-by-cards">
   <div class="wrap">
-    <h2 id="t-engine-highlights">Inside our B70 inference engines</h2>
-    <div class="start-grid">
-      <article class="start-card">
-        <p class="eyebrow">1–4 B70s · UD-IQ4_XS · Mega-Win #56</p>
-        <h3>Inkling-2-Mini</h3>
-        <p>Custom Xe2 SYCL/ESIMD/XMX engine with lossless DFlash2: <strong>181.5 tok/s</strong> on 1 B70, <strong>230.5 tok/s</strong> on 2× TP=2 (1M ctx), <strong>253.1 tok/s</strong> cold / <strong>277.4 tok/s</strong> LocalMaxxing on 4× TP=4 (2M ctx), and <strong>663.3 tok/s</strong> wide at c=32 (78/78 LocalMaxxing verified).</p>
-        <a href="downloads.html">Download binary</a> · <a href="models/inkling-2-mini.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">Suite results</a>
+    <h2 id="t-by-cards">Start by how many B70 cards you have</h2>
+    <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. Pick the lane that matches your machine, or expand the full benchmark archive below.</p>
+    <div class="tier-grid">
+      <article class="tier-card">
+        <p class="eyebrow">1 Card &middot; 32 GB VRAM</p>
+        <h3>Everyday fast local chat</h3>
+        <ul>
+          <li><strong>Inkling-2-Mini</strong> &mdash; 182&ndash;199 tok/s (<code>b70 run inkling-2-mini</code>)</li>
+          <li><strong>Qwen3-14B / Phi-4 / Mistral-24B</strong> &mdash; 20&ndash;60 tok/s native Xe2 (<code>b70_engine</code>)</li>
+          <li><strong>Gemma 4 26B</strong> (122 tok/s) &middot; <strong>Qwen3.8 27B INT4</strong> (81 tok/s, vLLM)</li>
+        </ul>
+        <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>
       </article>
-      <article class="start-card">
-        <p class="eyebrow">4 B70s · SC117 IQ3_S</p>
-        <h3>Qwen3.8 Flash-Next</h3>
-        <p>Compiling kernels ahead of time brought the server online <strong>142 seconds sooner</strong> in both comparisons. Decode averaged <strong>94.3 tokens/s</strong> across two fresh-server suite medians at 64K context capacity.</p>
-        <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md">Startup and decode measurements</a>
+
+      <article class="tier-card">
+        <p class="eyebrow">2&ndash;4 Cards &middot; 64&ndash;128 GB VRAM</p>
+        <h3>Multi-card speed &amp; big models</h3>
+        <ul>
+          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 234&ndash;331 tok/s, live 1M&ndash;2M context</li>
+          <li><strong>Qwen3.8 27B FP8 shared chat</strong> &mdash; 875 tok/s combined across 64 users (2&times;)</li>
+          <li><strong>Flash-Next 125B</strong> (94 tok/s) &middot; <strong>Laguna S 2.1</strong> code (125 tok/s, 4&times;)</li>
+        </ul>
+        <div class="tier-link"><a href="own-runtime.html">Multi-card engine details &rarr;</a></div>
       </article>
-      <article class="start-card" id="deepseek-v41-highlight">
-        <p class="eyebrow">6 B70s · UD-IQ2_XXS</p>
-        <h3>DeepSeek V4.1 Flash</h3>
-        <p>The engine read a <strong>194,000-token prompt</strong> in 302 seconds, then wrote 1,024 tokens at <strong>130.3 tokens/s</strong> on that request. Every output token matched plain decoding.</p>
-        <a href="own-runtime.html#deepseek-v41">Six-card setup</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Run log</a>
+
+      <article class="tier-card" id="deepseek-v41-highlight">
+        <p class="eyebrow">Long tasks &amp; 6 Cards</p>
+        <h3>Past the context limit</h3>
+        <ul>
+          <li><strong>ctxkeeper</strong> &mdash; keeps 1M+ token coding agents sharp inside a 24K&ndash;32K window (226/228 accuracy; built into <code>b70 --ctxkeeper</code>)</li>
+          <li><strong>DeepSeek V4.1 Flash (6&times;B70)</strong> &mdash; 194K prompt in 302 s, then 130.3 tok/s lossless</li>
+          <li><strong>New to local AI?</strong> Plain-English hardware and quant guides</li>
+        </ul>
+        <div class="tier-link"><a href="learn.html">Beginner guides &rarr;</a></div>
       </article>
     </div>
   </div>
 </section>
 
+<section id="benchmarks-archive" aria-labelledby="t-archive">
+  <div class="wrap">
+    <h2 id="t-archive">Benchmarks, comparisons &amp; research archive</h2>
+    <p class="sub">Every measurement links directly to its raw receipt and test conditions. Open any section below to inspect the full numbers.</p>
+
+    <div class="archive-stack">
+      <details class="archive-drawer" id="drawer-featured">
+        <summary>
+          <span class="drawer-title">Curated model picks &amp; speed bars</span>
+          <span class="drawer-sub">7 task-by-task picks (chat, code, long docs, shared chat, video) plus smaller models</span>
+        </summary>
+        <div class="drawer-body">
 <!-- BEGIN GENERATED FEATURED PICKS -->
 <section id="featured">
   <div class="wrap">
@@ -833,7 +915,15 @@ b70 run inkling-2-mini</pre></div>
   </div>
 </section>
 <!-- END GENERATED FEATURED PICKS -->
+        </div>
+      </details>
 
+      <details class="archive-drawer" id="drawer-uniform">
+        <summary>
+          <span class="drawer-title">One-card side-by-side comparison</span>
+          <span class="drawer-sub">Same harness, same day, temperature 0 across every 1-card B70 setup</span>
+        </summary>
+        <div class="drawer-body">
 <!-- BEGIN GENERATED UNIFORM PROFILES -->
 <section id="uniform">
   <div class="wrap">
@@ -953,11 +1043,18 @@ b70 run inkling-2-mini</pre></div>
   </div>
 </section>
 <!-- END GENERATED UNIFORM PROFILES -->
+        </div>
+      </details>
 
+      <details class="archive-drawer" id="all-models">
+        <summary>
+          <span class="drawer-title">All models &amp; setups archive</span>
+          <span class="drawer-sub">Every tested model and older setup with 512t prefill, 32K input, and multi-user columns</span>
+        </summary>
+        <div class="drawer-body">
 <section id="pick">
   <div class="wrap">
-    <details class="all-models" id="all-models">
-    <summary><h2 id="t0">All models and setups</h2><span class="all-hint">Click to expand full archive table (every tested model &amp; older setups). Rows in grey have no passing one-person headline yet.</span></summary>
+    <h2 id="t0" class="visually-hidden">All models and setups</h2>
     <p class="sub">
       Speeds are in <abbr title="tokens per second">tok/s</abbr>: a token is about &frac34; of a
       word, so 100 tok/s is roughly 75 words a second.
@@ -1337,40 +1434,17 @@ b70 run inkling-2-mini</pre></div>
     </div>
     </details>
     <p class="icon-key mut">Reviewed October 7, 2026. &mdash; No qualified measurement for that setup. &dagger; Separate test settings; speeds in a row may come from different tests. Prefill uses server processing time, not the full wait over the network. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-13-short-prefill-results.md">Prefill test details</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-14-prefill-followup-results.md">Additional prefill tests</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-14-fp8-prefill-focus-results.md">27B FP8 longer-prompt test</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-14-amd-transfer-results.md">27B FP8 transfer tests and 16K reading speed</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-14-mtp-lossless-transfer-results.md">27B FP8 follow-up: no new speedup</a> &middot; <a href="learn.html">Model names and speed labels explained &rarr;</a></p>
-    </details>
   </div>
 </section>
+        </div>
+      </details>
 
-<section id="start">
-  <div class="wrap">
-    <h2>Start here</h2>
-    <p class="sub">A B70 has 32&nbsp;GB of graphics memory. Some deployments fit on one card; larger or faster research configurations use two to four.</p>
-    <div class="start-grid">
-      <article class="start-card">
-        <p class="eyebrow">I have one B70</p>
-        <h3><a href="models/qwen38-27b-autoround-int4-b70.html">Start with Qwen 27B INT4</a></h3>
-        <p>Our everyday pick: Qwen3.8 27B INT4 writes about 81 tok/s on one B70 (81.16 measured), with every test answer matching plain decoding. Want official FP8 weights for longer documents? Qwen3.8 27B FP8 writes 54.04 tok/s on one card. More choices are in <a href="#t-featured">What should I run?</a></p>
-        <a class="button" href="models/qwen38-27b-autoround-int4-b70.html">Open the INT4 setup</a>
-      </article>
-      <article class="start-card">
-        <p class="eyebrow">I have two to four B70s</p>
-        <h3>Put your extra cards to work</h3>
-        <p><strong>Two cards:</strong> official Qwen3.8 27B FP8 for shared chat. It served 64 people at once at 875 tok/s combined; one person got 90.31 tok/s in the September record (median of two fresh servers). A later replay on another lab machine measured 46.0 tok/s.</p>
-        <p><strong>Four cards:</strong> Laguna S 2.1 for code (125.46 tok/s), or Qwen3.8 Flash-Next for demanding tasks (46.85 tok/s, certified lossless).</p>
-        <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/packages/qwen38-27b-fp8-tp2-b70/README.md">Open two-card package</a>
-      </article>
-      <article class="start-card">
-        <p class="eyebrow">New to local AI?</p>
-        <h3>Learn the basics</h3>
-        <p>Find out how much memory you need, what the model names mean, and how to choose a setup for your PC.</p>
-        <a class="button secondary" href="learn.html">Explore the beginner guides</a>
-      </article>
-    </div>
-    <p class="research-links"><a href="worker/">Try the local coding worker</a>: the 27B FP8 model edits a source copy and runs tests. Readable tool output passed the five original issues; two new issues remain unsolved.</p>
-    <p class="research-links">These setups are still being tested for installation on a fresh PC. Check each guide&rsquo;s requirements before starting. <a href="guides.html">Browse all recipes</a> &middot; <a href="optimization-timeline.html">Optimization history (May–Aug 2026)</a></p>
-  </div>
-</section>
-
+      <details class="archive-drawer" id="drawer-lab-speeds">
+        <summary>
+          <span class="drawer-title">Full lab-tested benchmark table</span>
+          <span class="drawer-sub">Proof-linked speeds across vLLM XPU, llama.cpp SYCL, and custom runtimes</span>
+        </summary>
+        <div class="drawer-body">
 <section id="lab-speeds">
   <div class="wrap">
     <h2 id="t1">Lab-tested speeds <span class="key"><span class="dot">&#9679;</span> checked on our own machines</span></h2>
@@ -1483,7 +1557,15 @@ b70 run inkling-2-mini</pre></div>
     <p class="icon-key mut"><sup>R</sup> = research lane, run-to-run determinism still open &middot; hover a column heading for what it means &middot; every number links to its proof.</p>
   </div>
 </section>
+        </div>
+      </details>
 
+      <details class="archive-drawer" id="drawer-research">
+        <summary>
+          <span class="drawer-title">Research notes: Flash-Next, LTX video, ctxkeeper &amp; community checks</span>
+          <span class="drawer-sub">Long-context proxy results (226/228), 64-user shared chat (875 tok/s), video, and community setups</span>
+        </summary>
+        <div class="drawer-body">
 <section id="flash-next-record">
   <div class="wrap">
     <h2>Flash-Next on one, two or four cards</h2>
@@ -1535,35 +1617,7 @@ b70 run inkling-2-mini</pre></div>
     <p><strong>Works with the agents people use.</strong> Twelve open-source coding agents were run through it on the same 40-bug task, among them Cline, Goose, OpenHands, OpenCode, Qwen Code, Kimi Code, Mistral Vibe, Hermes Agent and mini-swe-agent: eleven of the twelve fixed 39 or 40 of the 40 bugs, in 14 to 38 minutes (<a href="https://skindeep.ai/context-use.html#agents">every agent's result</a>).</p>
     <p><strong>Fits on one card.</strong> On a single B70 with a 26K view, the same model fixed all 40 bugs, kept every rule and answered 7/7 in 21 minutes.</p>
     <p>Public domain, Python standard library only; install with pip or Docker. One model on one machine so far: other models should work if they call tools reliably, but have not been measured.</p>
-    <p><a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.2.0">Download ctxkeeper 1.2.0</a> <a class="button secondary" href="https://skindeep.ai/context-use.html">Download and setup guide</a> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/ctxkeeper/README.md">Full instructions</a></p>
-  </div>
-</section>
-
-<section id="headroom" hidden>
-  <div class="wrap">
-    <h2 id="t-headroom">How much faster could these get? <span class="key"><span class="dot hollow" aria-hidden="true">&#9675;</span> projected, not measured</span></h2>
-    <p class="sub">
-      Estimates from <a href="https://mlbottleneck.com/">ML Bottleneck</a> <small class="mut">(same author)</small>
-      show how much faster each setup might run with further optimization.
-      These are projections, not measured speeds; grades describe speed potential, not answer quality.
-    </p>
-    <p class="projection-status" data-headroom-status>Loading projections from mlbottleneck.com…</p>
-    <div class="hr-grid" data-headroom-grid aria-live="polite"></div>
-  </div>
-</section>
-
-<section id="mini-planner" hidden>
-  <div class="wrap">
-    <h2 id="t-mini">Predict another Intel setup <span class="key"><span class="dot hollow" aria-hidden="true">&#9675;</span> projection</span></h2>
-    <p class="sub">
-      Not on the table yet? Pick a model, card, compression, and software to get a projected decode
-      and prompt-processing rate for Intel Arc Pro cards, plus whether it fits. The full planner on
-      mlbottleneck.com adds memory maps, scaling charts, and every other GPU.
-    </p>
-    <div class="mini-panel">
-      <form class="mini-form" aria-label="Predict an Intel Arc deployment"></form>
-      <div class="mini-output" data-mini-output aria-live="polite"></div>
-    </div>
+    <p><a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">Download ctxkeeper 1.3.0</a> <a class="button secondary" href="https://skindeep.ai/context-use.html">Download and setup guide</a> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/ctxkeeper/README.md">Full instructions</a></p>
   </div>
 </section>
 
@@ -1596,6 +1650,39 @@ b70 run inkling-2-mini</pre></div>
         </tr>
       </tbody>
     </table>
+    </div>
+  </div>
+</section>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section id="headroom" hidden>
+  <div class="wrap">
+    <h2 id="t-headroom">How much faster could these get? <span class="key"><span class="dot hollow" aria-hidden="true">&#9675;</span> projected, not measured</span></h2>
+    <p class="sub">
+      Estimates from <a href="https://mlbottleneck.com/">ML Bottleneck</a> <small class="mut">(same author)</small>
+      show how much faster each setup might run with further optimization.
+      These are projections, not measured speeds; grades describe speed potential, not answer quality.
+    </p>
+    <p class="projection-status" data-headroom-status>Loading projections from mlbottleneck.com…</p>
+    <div class="hr-grid" data-headroom-grid aria-live="polite"></div>
+  </div>
+</section>
+
+<section id="mini-planner" hidden>
+  <div class="wrap">
+    <h2 id="t-mini">Predict another Intel setup <span class="key"><span class="dot hollow" aria-hidden="true">&#9675;</span> projection</span></h2>
+    <p class="sub">
+      Not on the table yet? Pick a model, card, compression, and software to get a projected decode
+      and prompt-processing rate for Intel Arc Pro cards, plus whether it fits. The full planner on
+      mlbottleneck.com adds memory maps, scaling charts, and every other GPU.
+    </p>
+    <div class="mini-panel">
+      <form class="mini-form" aria-label="Predict an Intel Arc deployment"></form>
+      <div class="mini-output" data-mini-output aria-live="polite"></div>
     </div>
   </div>
 </section>
@@ -1736,6 +1823,22 @@ b70 run inkling-2-mini</pre></div>
         td.appendChild(bar);
       });
     });
+  })();
+  (() => {
+    const openForHash = () => {
+      const id = (location.hash || '').slice(1);
+      if (!id) return;
+      const target = document.getElementById(id);
+      if (!target) return;
+      let el = target;
+      while (el) {
+        if (el.tagName === 'DETAILS') el.open = true;
+        el = el.parentElement;
+      }
+      target.scrollIntoView();
+    };
+    window.addEventListener('hashchange', openForHash);
+    if (location.hash) openForHash();
   })();
 </script>
 <script defer src="learn/assets/mlbottleneck-bridge.js?v=2bb3049222"></script>
