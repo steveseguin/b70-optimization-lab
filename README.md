@@ -19,7 +19,7 @@ b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 
 Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.3-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
-**Upgrading an existing installation?** After updating to `b70` v0.3.1, run `b70 pull --engine-only` to install the unified bundle without downloading model weights again. The CLI can still use an older installed engine until you install the bundle. Run `b70 doctor` to confirm both engines resolve to the shared `B70 Runtime`.
+**Upgrading an existing installation?** After updating to `b70` v0.3.1, run `b70 pull --engine-only` to install the unified bundle without downloading model weights again. The CLI can still use older runtime files until you install the bundle. Run `b70 doctor` to check for `B70 Runtime: OK` and the new bundle name.
 
 ## Model highlights
 
