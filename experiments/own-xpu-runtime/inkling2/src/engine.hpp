@@ -53,6 +53,7 @@
 #include "xmx_prod2_ppair.hpp"
 #include "moe_route_group_opt.hpp"
 #include "mix_live_opt.hpp"
+#include "mix_live_nopriv.hpp"
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
 #include "ctl_down_fused_m.hpp"
@@ -87,6 +88,8 @@
 #include "tp2_moe.hpp"
 #include "tp_down_combine.hpp"
 #include "nff_split_plan.hpp"
+#include "df2_inj_gemv.hpp"
+#include "xmx_slm_gu_1bar.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
@@ -293,6 +296,9 @@ struct Engine {
     bool route_grp_opt_on = live_env_flag("INK_ROUTE_GRP_OPT", true);
     // INK_MIX_LIVE: live depth-mix specialization NS=2..5 (mix_live_opt.hpp mlo::MIX_NS_RMS)
     bool mix_live_on = live_env_flag("INK_MIX_LIVE", true);
+    // Win #56C strict 0/1 lever (default 1, 0 B priv / 0 B spill across 16 kernels, 0-ULP bit-exact):
+    // INK_MIX_NOPRIV: zero-private-stack MixLiveNoPrivK replacing 7,680 B private MixLiveK
+    bool mix_nopriv_on = live_env_flag("INK_MIX_NOPRIV", true);
     // INK_CTL64_PACK: coalesced rank-64 K_F32H control output (ctl_out_pack64.hpp CTL64_PACK16; packed in-place in 2nd half)
     bool ctl64_pack_on = live_env_flag("INK_CTL64_PACK", true);
     // INK_CTL_DOWN_FUSED: fused 1-row ctl_norm + K_F32H loop_down (-48 launches/step; ctl_down_fused.hpp attn RWG=8, mlp RWG=2)
@@ -377,6 +383,12 @@ struct Engine {
     // Win #55B strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
     // INK_TP_DOWN_COMBINE: fused M=1 moe_down + tp2_combine across all 48 apps (44 NVFP4 + 3 Q5_0 + 1 IQ4_NL) on TP=2/TP=4
     bool tp_down_combine_on = live_env_flag("INK_TP_DOWN_COMBINE", true);
+    // Win #56A strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_DF2_INJ_GEMV: register-only Q8_0P R2_IL4_G128 GEMV for M=4..8 replacing 1,024 B private GemvMR<Q8_0P,2,8>
+    bool df2_inj_gemv_on = live_env_flag("INK_DF2_INJ_GEMV", true);
+    // Win #56B strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_SLM_GU_1BAR: 1-barrier dual-branch SLM NVFP4 gate|up for scnt<=4 (same 4,608 B SLM)
+    bool slm_gu_1bar_on = live_env_flag("INK_SLM_GU_1BAR", true);
     size_t xdP_bytes = 0, ob_bytes = 0, xqX_floats = 0;
     size_t nonwide_fx_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
     std::vector<size_t> wo_conv_w_floats;
@@ -1189,6 +1201,9 @@ struct Engine {
                     throw std::invalid_argument("tp2_attach: peer tp_nff_split mismatch");
                 if (peer->tp_down_combine_on != tp_down_combine_on)
                     throw std::invalid_argument("tp2_attach: peer tp_down_combine_on mismatch");
+                if (peer->df2_inj_gemv_on != df2_inj_gemv_on || peer->slm_gu_1bar_on != slm_gu_1bar_on ||
+                    peer->mix_nopriv_on != mix_nopriv_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #56 flag mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -4039,6 +4054,30 @@ struct Engine {
             pr(wlabel(w), gemv_multi_m(d.q, mj, ntok, false, 2, true));
             return;
         }
+#ifndef INK_WIDE_MULTI
+        if (df2_inj_gemv_on && w.kind == K_Q8_0P && ntok >= 4 && ntok <= 8 && cols > 0 && cols % 32 == 0 && rows > 0) {
+            const size_t w_cap = w.w_bytes ? w.w_bytes : owned_rem_of(w.p);
+            const size_t x_cap = owned_rem_of(x) / sizeof(float);
+            const size_t y_cap = owned_rem_of(y) / sizeof(float);
+            if (w_cap > 0 && x_cap > 0 && y_cap > 0) {
+                df2inj::Spec sp{};
+                sp.W = w.p; sp.rb = w.rb; sp.w_bytes = w_cap;
+                sp.rows = rows; sp.cols = cols; sp.M = ntok; sp.sgw = 0;
+                sp.x = x; sp.ldx = cols; sp.x_cap = x_cap;
+                sp.y = y; sp.ldy = rows; sp.y_cap = y_cap;
+                std::optional<df2inj::Plan> plan;
+                try {
+                    plan.emplace(df2inj::Plan::make(sp, df2inj::Arm::R2_IL4_G128));
+                } catch (const std::invalid_argument &) {
+                    plan.reset();
+                }
+                if (plan.has_value()) {
+                    pr(wlabel(w), df2inj::launch_r2_il4_m48(d.q, *plan));
+                    return;
+                }
+            }
+        }
+#endif
         Tune tm = tune_m(w);
         int nfull = ntok / tm.mr * tm.mr, rem = ntok - nfull;
         if (nfull) pr(wlabel(w), gemv_v(d.q, w.view(), x, cols, y, rows, nfull, tm));
@@ -4184,9 +4223,12 @@ struct Engine {
         a.query = query; a.nq = nq; a.qi0 = qi0;
         a.tinv = tab_inv; a.tsc = tab_sc; a.T = T; a.NQA = mix_nqa; a.mk_slot = mk; a.qall = mix_qall; a.t0 = t0;
         if (!pend.sink) pend.sink = warm_sink;
-        if (mix_live_on && mix_fast)
-            pr(label, mlo::mix_live(d.q, mlo::MIX_NS_RMS, a, (int)lbuf.size(), m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, 1));
-        else
+        if (mix_live_on && mix_fast) {
+            if (mix_nopriv_on)
+                pr(label, mixnp::mix_live_nopriv(d.q, mlo::MIX_NS_RMS, a, (int)lbuf.size(), m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, 1));
+            else
+                pr(label, mlo::mix_live(d.q, mlo::MIX_NS_RMS, a, (int)lbuf.size(), m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, 1));
+        } else
             pr(label, fz::mix_fused(d.q, a, m.hp.n_embd, out, no, m.hp.eps, n, n_tok, pend, mix_fast ? 1 : 0));
         pend = {};
         return true;
@@ -6476,7 +6518,10 @@ struct Engine {
                                     gu_slm_plan.reset();
                                 }
                                 if (gu_slm_plan.has_value()) {
-                                    pr("moe_gate_up", nvsp::launch_small3_slm_gu(d.q, *gu_slm_plan));
+                                    if (slm_gu_1bar_on)
+                                        pr("moe_gate_up", slmgu1::launch(d.q, *gu_slm_plan));
+                                    else
+                                        pr("moe_gate_up", nvsp::launch_small3_slm_gu(d.q, *gu_slm_plan));
                                     gu_slm_done = true;
                                 }
                             }
