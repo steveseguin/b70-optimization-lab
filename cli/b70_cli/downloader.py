@@ -68,13 +68,14 @@ def download_file(
     if resp is not None:
         with resp:
             status = getattr(resp, "status", 200)
+            content_length = resp.headers.get("Content-Length")
             if status == 206:
                 mode = "ab"
-                total = existing + int(resp.headers.get("Content-Length") or 0)
+                total = existing + int(content_length or 0)
             else:
                 mode = "wb"
                 existing = 0
-                total = int(resp.headers.get("Content-Length") or 0)
+                total = int(content_length or 0)
             done = existing
             last_report = 0
             with part.open(mode) as out:
@@ -92,6 +93,11 @@ def download_file(
                         last_report = done
             if not progress_cb:
                 print("", file=sys.stderr)
+            if content_length is not None and done != total:
+                raise OSError(
+                    f"Incomplete download for {dest.name}: received {done - existing} "
+                    f"of {total - existing} bytes; retry to resume"
+                )
 
     if expected_sha256:
         actual = sha256_file(part)
