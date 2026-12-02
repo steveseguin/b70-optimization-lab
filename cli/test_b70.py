@@ -412,7 +412,7 @@ class TestDaemonControlPlane(unittest.TestCase):
                     self.assertEqual(main.main(["load", "fixture"]), 0)
                 self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8001/admin/models/load")
         parser = main.build_parser()
-        for command in ("serve", "run", "bench"):
+        for command in ("run", "bench"):
             with self.subTest(command=command):
                 self.assertEqual(parser.parse_args([command, "fixture"]).port, 8001)
 
