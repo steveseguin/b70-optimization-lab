@@ -4,9 +4,9 @@
 
 [Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
 
-## Quick Start (Zero-oneAPI All-in-One Binary Releases & `b70` CLI v0.3.0)
+## Quick Start (One Unified Zero-oneAPI Release & `b70` CLI v0.3.1)
 
-Run our custom **Mega-Win #57 Inkling-2-Mini** engine (`engine-inkling2-win57`, `78.6 MiB`) or our **Universal Xe2 multi-architecture engine** (`engine-b70-universal-v0.1`, `25.1 MiB`, zero Intel oneAPI & zero Python dependencies — runs `llama`, `qwen2`, `qwen3`, and `phi3` GGUFs natively with FP16 & Q8_0 KV) through one multi-card OpenAI daemon + live Web Dashboard (`/ui`):
+One `78.9 MiB` zero-oneAPI Linux bundle ([`b70-runtime-v0.3-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57)) ships **both** our flagship **Inkling-2-Mini** engine (Mega-Win #57) AND our **Universal Xe2 multi-architecture engine** (`b70_engine` for `llama`, `qwen2`, `qwen3`, `phi3` with FP16 & Q8_0 KV) sharing one Intel SYCL runtime — managed automatically by `b70` with multi-card serving and a built-in Web Dashboard (`/ui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
@@ -17,7 +17,7 @@ b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
-Or download the self-contained Linux `x86_64` tarballs directly from [GitHub Releases (`engine-inkling2-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57), [GitHub Releases (`engine-b70-universal-v0.1`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-b70-universal-v0.1), or [neural.download/downloads.html](https://neural.download/downloads.html).
+Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.3-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
 ## Model highlights
 

@@ -104,12 +104,13 @@ def find_sycl_lib_dirs() -> list[str]:
 
 
 def find_sycl_runtime() -> str | None:
-    # Check bundled self-contained engine plugin runtime first
+    # Check bundled self-contained runtime first (unified b70-runtime-* then legacy dirs)
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
-        for cand in sorted(engines_root.glob("inkling2-*/lib/libsycl.so.9"), reverse=True):
-            if cand.exists():
-                return str(cand)
+        for pat in ("b70-runtime-*/lib/libsycl.so.9", "inkling2-*/lib/libsycl.so.9", "b70-universal-*/lib/libsycl.so.9"):
+            for cand in sorted(engines_root.glob(pat), reverse=True):
+                if cand.exists():
+                    return str(cand)
     for d in ONEAPI_LIB_CANDIDATES:
         cand = Path(d) / "libsycl.so.9"
         if cand.exists():

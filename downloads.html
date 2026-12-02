@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "engine-inkling2-win57",
+  "softwareVersion": "b70-runtime-v0.3-win57",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -183,46 +183,51 @@ b70 ui</pre>
   </section>
 
   <section id="inkling-release">
-    <h2>2. Direct Prebuilt Binary Release — Inkling-2-Mini</h2>
+    <h2 id="universal-release">2. Direct Prebuilt Binary Release — One Unified B70 Runtime</h2>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">Mega-Win #57 · Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">b70-runtime-v0.3-win57 · Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">Inkling-2-Mini Custom Xe2 Runtime (<code>engine-inkling2-win57</code>)</h3>
-          <p style="margin:0;color:var(--muted);">Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · 86/86 LocalMaxxing verified runs · 78.6 MiB self-contained tarball</p>
+          <h3 style="margin:10px 0 4px;">B70 Unified Runtime (<code>b70-runtime-v0.3-win57</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 78.9 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
         </div>
       </div>
 
-      <p><strong>Included in one verified tarball (zero Intel oneAPI install required):</strong> <code>bin/ink_run</code> (Mega-Win #57 <code>86c0c94756</code>: 4×B70 <strong>330.93 tok/s</strong> code / 2×B70 <strong>295.23</strong> / 1×B70 <strong>108.35</strong> M=1), <code>bin/ink_run_multi</code> (wide c=32 / DP / Split+Wide, <code>586f898204</code>), <code>bin/tokhelper</code>, bundled redistributable Intel SYCL + Level Zero UR runtime libs in <code>lib/</code>, OpenAI-compatible <code>server.py</code> + built-in <code>chat.html</code>, <code>chat_template.jinja</code>, portable <code>scripts/on-card.sh</code> &amp; <code>scripts/run-server.sh</code>, 5 preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</p>
+      <p><strong>Everything in ONE verified download (sharing one Intel SYCL + Level Zero UR runtime in <code>lib/</code>):</strong></p>
+      <ul>
+        <li><strong>Flagship <code>inkling2</code> (Mega-Win #57):</strong> <code>bin/ink_run</code> (4×B70 <strong>330.9 tok/s</strong> code / 2×B70 <strong>295.2</strong> / 1×B70 <strong>198.7</strong> LMX, 86/86 verified, live 2M ctx) + <code>bin/ink_run_multi</code> (wide c=32 <strong>663.3 tok/s</strong>) + OpenAI <code>server.py</code>.</li>
+        <li><strong>Universal <code>b70_engine</code> (v0.1):</strong> Native Xe2 multi-architecture engine for <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV) + pure-stdlib <code>serve/universal_server.py</code> (zero Python deps).</li>
+        <li><strong>Shared infrastructure:</strong> <code>bin/tokhelper</code>, unified <code>scripts/on-card.sh</code>, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
+      </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #57 Binary (.tar.gz · 78.6 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win57">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win57/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 78.9 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>ca94f16900f60988e6a034665cc08721fde1a76b78206c97d6ffffd52011e598</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>dcd8d293e239a2e55364e0e919bfaae0a5425cc1bd3f442f44bdaae479ca037b</code></p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd inkling2-win57-bmg_g31-ubuntu2404-x86_64
+tar -xzf b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
 
-    <h3>Verified Mega-Win #56 Speeds by Topology (Strict Lossless FP16 KV)</h3>
+    <h3>Verified Inkling-2-Mini Speeds (<code>inkling2</code> Mega-Win #57, Strict Lossless FP16 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
           <tr>
             <th>Topology</th>
             <th>Cold Suite (CB100)</th>
-            <th>LocalMaxxing Verified</th>
+            <th>LocalMaxxing / Peak</th>
             <th>Max Verified Context</th>
             <th>b70 CLI Command</th>
           </tr>
@@ -230,22 +235,22 @@ sha256sum -c SHA256SUMS.txt</pre>
         <tbody>
           <tr>
             <td><strong>1× Arc Pro B70</strong> (DFlash2)</td>
-            <td><strong>181.49 tok/s</strong> (100% bit-exact)</td>
+            <td><strong>182.05 tok/s</strong> (100% bit-exact)</td>
             <td><strong>198.7 tok/s</strong> (1024t)</td>
             <td>515K tokens</td>
             <td><code>b70 run inkling-2-mini --gpus 1</code></td>
           </tr>
           <tr>
             <td><strong>2× Arc Pro B70</strong> (TP=2 DFlash2)</td>
-            <td><strong>230.52 tok/s</strong> (166.7 ms TTFT)</td>
-            <td><strong>253.9 tok/s</strong> (1024t)</td>
+            <td><strong>234.31 tok/s</strong></td>
+            <td><strong>253.9</strong> (1024t) · <strong>295.2</strong> (code)</td>
             <td>1M tokens (live)</td>
             <td><code>b70 serve inkling-2-mini --gpus 2</code></td>
           </tr>
           <tr>
             <td><strong>4× Arc Pro B70</strong> (TP=4 DFlash2)</td>
-            <td><strong>253.09 tok/s</strong> (138.0 ms TTFT)</td>
-            <td><strong>277.4 tok/s</strong> (1024t) · <strong>326.3</strong> (256t)</td>
+            <td><strong>253.09 tok/s</strong> (137.9 ms TTFT)</td>
+            <td><strong>286.5</strong> (1024t) · <strong>330.9</strong> (code)</td>
             <td>2M tokens (live)</td>
             <td><code>b70 serve inkling-2-mini --gpus 4</code></td>
           </tr>
@@ -266,33 +271,9 @@ sha256sum -c SHA256SUMS.txt</pre>
         </tbody>
       </table>
     </div>
-    <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/QUICKSTART.md">QUICKSTART.md</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
-  </section>
+    <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
 
-  <section id="universal-release">
-    <h2>3. Direct Prebuilt Binary Release — Universal Xe2 Engine (<code>b70_engine</code>)</h2>
-    <div class="dl-card">
-      <div class="dl-card-head">
-        <div>
-          <span class="dl-badge blue">v0.1 · Zero-oneAPI · Zero Python Deps</span>
-          <span class="dl-badge">llama · qwen2 · qwen3 · phi3</span>
-          <h3 style="margin:10px 0 4px;">B70 Universal Xe2 Multi-Architecture Engine (<code>engine-b70-universal-v0.1</code>)</h3>
-          <p style="margin:0;color:var(--muted);">25.1 MiB all-in-one tarball · Strict-IEEE SLM-tiled Xe2 SYCL kernels · Native FP16 (<code>lossless</code>) &amp; Q8_0 (<code>balanced</code>) KV cache · Pure Python stdlib OpenAI server</p>
-        </div>
-      </div>
-
-      <p>Run <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/Phi-4</strong> GGUF models natively on Intel Arc Pro B70 without installing Intel oneAPI, llama.cpp, or any Python packages. Supports <code>Q8_0</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, <code>Q4_0</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, and <code>F32</code> tensors, bounded 16 MiB host staging (loads 14+ GiB models cleanly on 16 GiB RAM hosts), and automatic download by <code>b70</code>.</p>
-
-      <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Universal v0.1 (.tar.gz · 25.1 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-b70-universal-v0.1">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-b70-universal-v0.1/manifest.json">manifest.json</a>
-      </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>2e10ddf3e9a42ec16b0dbd39bb1e1e4a818be78107a8bc7831a2c650155d173f</code></p>
-    </div>
-
-    <h3>Verified 1× Arc Pro B70 Speeds Across 4 Architectures (Zero-oneAPI Bundle)</h3>
+    <h3>Verified Multi-Architecture Speeds (<code>b70_engine</code> v0.1, 1× Arc Pro B70)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -344,7 +325,7 @@ sha256sum -c SHA256SUMS.txt</pre>
   </section>
 
   <section id="other-tools">
-    <h2>4. Companion Tools &amp; Other Custom B70 Engines</h2>
+    <h2>3. Companion Tools &amp; Other Custom B70 Engines</h2>
     <div class="axis-grid">
       <div class="axis-card">
         <h3>ctxkeeper v1.3.0</h3>

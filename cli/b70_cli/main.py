@@ -246,7 +246,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'bundled in engine releases (zero oneAPI required)'}")
     ink_dir = find_installed_inkling2_engine()
     univ_dir = find_installed_universal_engine()
-    print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
+    if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
+        print(f"B70 Runtime   : OK ({ink_dir.name}: inkling2 + b70_engine)")
+    else:
+        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
     print(f"Server Python : {rep.server_python or 'not installed (only needed for inkling2; b70-universal uses pure stdlib)'}")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")

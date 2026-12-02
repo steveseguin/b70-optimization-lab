@@ -14,45 +14,29 @@ from .hardware import get_b70_home
 
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
-INKLING2_RELEASE = {
-    "tag": "engine-inkling2-win57",
-    "version": "win57",
-    "asset_name": "inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
+B70_RUNTIME_RELEASE = {
+    "tag": "b70-runtime-v0.3-win57",
+    "version": "v0.3-win57",
+    "asset_name": "b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win57/inkling2-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "ca94f16900f60988e6a034665cc08721fde1a76b78206c97d6ffffd52011e598",
+    "asset_sha256": "dcd8d293e239a2e55364e0e919bfaae0a5425cc1bd3f442f44bdaae479ca037b",
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win57/manifest.json"
+        "b70-runtime-v0.3-win57/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win57/SHA256SUMS.txt"
+        "b70-runtime-v0.3-win57/SHA256SUMS.txt"
     ),
 }
 
+# Both native B70 backends share the single unified zero-oneAPI B70 runtime release
+INKLING2_RELEASE = B70_RUNTIME_RELEASE
 B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3"})
-
-B70_UNIVERSAL_RELEASE = {
-    "tag": "engine-b70-universal-v0.1",
-    "version": "v0.1",
-    "asset_name": "b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz",
-    "asset_url": (
-        f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-b70-universal-v0.1/b70-universal-v0.1-bmg_g31-ubuntu2404-x86_64.tar.gz"
-    ),
-    "asset_sha256": "2e10ddf3e9a42ec16b0dbd39bb1e1e4a818be78107a8bc7831a2c650155d173f",
-    "manifest_url": (
-        f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-b70-universal-v0.1/manifest.json"
-    ),
-    "checksums_url": (
-        f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-b70-universal-v0.1/SHA256SUMS.txt"
-    ),
-}
+B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 
 
 @dataclass

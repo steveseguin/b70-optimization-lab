@@ -110,12 +110,14 @@ def hf_download_url(spec: ModelFileSpec) -> str:
 
 
 def find_installed_inkling2_engine() -> Path | None:
-    """Return directory containing bin/ink_run + server.py + chat_template.jinja if installed."""
+    """Return directory containing bin/ink_run + server.py (preferring unified b70-runtime-*)."""
     cands: list[Path] = []
     if os.environ.get("B70_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_ENGINE_DIR"]))
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
+        for d in sorted(engines_root.glob("b70-runtime-*"), reverse=True):
+            cands.append(d)
         for d in sorted(engines_root.glob("inkling2-*"), reverse=True):
             cands.append(d)
     lab_serve = Path("/home/steve/inkling-serve")
@@ -128,12 +130,16 @@ def find_installed_inkling2_engine() -> Path | None:
 
 
 def find_installed_universal_engine() -> Path | None:
-    """Return directory containing bin/b70_engine + serve/universal_server.py if installed."""
+    """Return directory containing bin/b70_engine + serve/universal_server.py (preferring unified b70-runtime-*)."""
     cands: list[Path] = []
     if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
+    if os.environ.get("B70_ENGINE_DIR"):
+        cands.append(Path(os.environ["B70_ENGINE_DIR"]))
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
+        for d in sorted(engines_root.glob("b70-runtime-*"), reverse=True):
+            cands.append(d)
         for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
             cands.append(d)
     for d in cands:
