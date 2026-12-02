@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
+<meta name="description" content="Download prebuilt Linux binaries for our custom Intel Arc Pro B70 inference engine (Inkling-2-Mini Mega-Win #56: up to 277.4 tok/s LocalMaxxing / 253.1 tok/s cold suite / 663.3 tok/s c=32 wide) or install the one-command b70 CLI.">
+<link rel="icon" href="favicon.ico" sizes="32x32">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<link rel="canonical" href="https://neural.download/downloads.html">
+<meta name="theme-color" content="#0f62e8">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/downloads.html">
+<meta property="og:title" content="Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI">
+<meta property="og:description" content="Zero-compiler prebuilt binaries for Intel Arc Pro B70 plus the b70 CLI launcher with auto GPU detection, lossless/balanced/speed presets, and live model switching.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:title" content="Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI">
+<meta name="twitter:description" content="Zero-compiler prebuilt binaries for Intel Arc Pro B70 plus the b70 CLI launcher.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
+  "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
+  "applicationCategory": "DeveloperApplication",
+  "softwareVersion": "engine-inkling2-win56",
+  "url": "https://neural.download/downloads.html",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+}
+</script>
+<link rel="stylesheet" href="learn/learn.css">
+<style>
+  .dl-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; margin:20px 0 28px; }
+  .dl-stat { border:2px solid var(--ink); background:var(--paper); padding:14px 16px; }
+  .dl-stat.accent { border-color:var(--spot); background:#eef4ff; }
+  .dl-stat .k { display:block; font:700 10px/1.2 var(--mono); text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+  .dl-stat .v { display:block; margin-top:6px; font:900 30px/1.05 var(--display); color:var(--ink); }
+  .dl-stat.accent .v { color:var(--spot); }
+  .dl-stat .s { display:block; margin-top:6px; font-size:12px; color:var(--muted); line-height:1.35; }
+
+  .dl-card { border:2px solid var(--ink); background:var(--paper); padding:22px 24px; margin:20px 0 28px; }
+  .dl-card.featured { border-width:3px; border-color:var(--spot); }
+  .dl-card-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:14px; margin-bottom:14px; }
+  .dl-badge { display:inline-block; padding:4px 9px; border:2px solid var(--ink); font:700 10px/1 var(--mono); text-transform:uppercase; letter-spacing:.06em; background:var(--ink); color:var(--paper); }
+  .dl-badge.blue { border-color:var(--spot); background:var(--spot); color:#fff; }
+  .dl-actions { display:flex; flex-wrap:wrap; gap:10px; margin:16px 0 10px; }
+  .dl-btn { display:inline-flex; align-items:center; gap:8px; min-height:42px; padding:10px 16px; border:2px solid var(--ink); background:var(--ink); color:var(--paper); font:700 11.5px/1 var(--mono); text-transform:uppercase; letter-spacing:.05em; text-decoration:none; cursor:pointer; }
+  .dl-btn:hover { background:var(--spot); border-color:var(--spot); color:#fff; text-decoration:none; }
+  .dl-btn.primary { background:var(--spot); border-color:var(--spot); color:#fff; }
+  .dl-btn.primary:hover { background:var(--ink); border-color:var(--ink); }
+  .dl-btn.ghost { background:transparent; color:var(--ink); }
+  .dl-btn.ghost:hover { background:var(--ink); color:var(--paper); }
+
+  .code-box { position:relative; margin:12px 0 16px; border:2px solid var(--ink); background:#14120e; color:#f6f1e5; }
+  .code-box pre { margin:0; padding:14px 76px 14px 16px; overflow-x:auto; font:500 13px/1.55 var(--mono); background:transparent; color:#f6f1e5; border:0; }
+  .copy-btn { position:absolute; top:8px; right:8px; padding:5px 10px; border:1px solid rgba(246,241,229,.45); background:rgba(246,241,229,.08); color:#f6f1e5; font:700 10px/1 var(--mono); text-transform:uppercase; letter-spacing:.05em; cursor:pointer; }
+  .copy-btn:hover { background:var(--spot); border-color:var(--spot); color:#fff; }
+
+  .axis-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(270px, 1fr)); gap:14px; margin:16px 0 24px; }
+  .axis-card { border:2px solid var(--ink); background:var(--paper); padding:16px 18px; }
+  .axis-card h3 { margin:0 0 8px; font:900 16px/1.15 var(--display); text-transform:uppercase; }
+  .axis-card ul { margin:8px 0 0; padding-left:18px; font-size:13.5px; line-height:1.55; }
+  .sha-line { font:500 11.5px/1.5 var(--mono); word-break:break-all; color:var(--muted); margin-top:8px; }
+  .wide-col { max-width:960px; }
+  table.dl-table { width:100%; border-collapse:collapse; margin:14px 0 22px; font-size:13.5px; }
+  table.dl-table th, table.dl-table td { border:1px solid var(--ink); padding:9px 11px; text-align:left; vertical-align:top; }
+  table.dl-table thead th { background:var(--ink); color:var(--paper); font:700 10.5px/1.2 var(--mono); text-transform:uppercase; letter-spacing:.05em; }
+  table.dl-table tbody tr:nth-child(even) { background:rgba(20,18,14,.035); }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="downloads.html" aria-current="page">Download</a>
+    <a href="models/">Models</a>
+    <a href="own-runtime.html">Engines</a>
+    <a href="guides.html">Recipes</a>
+    <a href="learn.html">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="index.html">Home</a> / Download &amp; Run</p>
+  <p class="eyebrow">Prebuilt Linux x86_64 Binaries · Zero Compiler Required · Intel Arc Pro B70</p>
+  <h1>Download &amp; Run on Arc Pro B70</h1>
+  <p>Skip the 5 GB Intel oneAPI compiler and 10-minute SYCL builds. Install the one-command <code>b70</code> CLI or grab our prebuilt <strong>Mega-Win #56</strong> binary tarball to run Inkling-2-Mini on 1, 2, or 4 B70 cards — plus any arbitrary GGUF model via universal fallback.</p>
+</div></header>
+
+<main id="main"><div class="wrap"><div class="col wide-col prose">
+
+  <div class="dl-grid" aria-label="Mega-Win #56 verified speeds">
+    <div class="dl-stat accent">
+      <span class="k">4× B70 TP=4 · LocalMaxxing</span>
+      <span class="v">277.4 tok/s</span>
+      <span class="s">1024t reasoning-v1 · 326.3 tok/s @ 256t · live 2M ctx · 0.0% idle CPU</span>
+    </div>
+    <div class="dl-stat">
+      <span class="k">4× B70 TP=4 · Cold Suite</span>
+      <span class="v">253.1 tok/s</span>
+      <span class="s">First 250+ CB100 · 138 ms TTFT · 0-ULP lossless FP16 KV</span>
+    </div>
+    <div class="dl-stat">
+      <span class="k">2× B70 TP=2 · Cold Suite</span>
+      <span class="v">230.5 tok/s</span>
+      <span class="s">253.9 tok/s LocalMaxxing · live 1M ctx · zero P2P/pinned RAM</span>
+    </div>
+    <div class="dl-stat">
+      <span class="k">1× B70 · Single Card / Wide</span>
+      <span class="v">181.5 / 663</span>
+      <span class="s">181.5 tok/s DFlash2 (198.7 LMX) · 663.3 tok/s @ c=32 wide</span>
+    </div>
+  </div>
+
+  <section id="cli-install">
+    <h2>1. Recommended: One-Command <code>b70</code> CLI</h2>
+    <p>Pure Python 3 standard library (zero build step). Auto-detects your Intel Arc Pro B70 GPUs, checks your SYCL runtime, downloads missing GGUFs + prebuilt engine binaries with SHA-256 verification, and exposes a local OpenAI API (<code>:8001</code>) with live model switching.</p>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
+      <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
+b70 doctor
+b70 run inkling-2-mini</pre>
+    </div>
+
+    <div class="axis-grid">
+      <div class="axis-card">
+        <h3>Quality Axis (<code>--quality</code>)</h3>
+        <p>Default is strictly <strong><code>lossless</code></strong> — every run logs its active fidelity badge at startup.</p>
+        <ul>
+          <li><code>lossless</code> <em>(default)</em>: Strict IEEE FP16 KV, bit-exact 1×B70 / 0-ULP TP=2 &amp; TP=4. Mandatory default for <code>b70 bench</code>.</li>
+          <li><code>balanced</code> <em>(opt-in)</em>: Q8_0 KV on Tier-2 <code>llama-server</code>; falls back honestly with a warning on engines without FP8 KV yet.</li>
+          <li><code>speed</code> <em>(opt-in)</em>: Q4_0 KV on Tier-2 + optional <code>--ctxkeeper</code> context compression.</li>
+        </ul>
+      </div>
+      <div class="axis-card">
+        <h3>Workload Axis (<code>--profile</code>)</h3>
+        <p>Auto-tunes card count, TP/DP layout, and <code>ink_run</code> vs <code>ink_run_multi</code> without memorizing env vars.</p>
+        <ul>
+          <li><code>--profile single</code>: Lowest latency (<code>--gpus 1|2|4</code> or <code>--cards 0,1</code>).</li>
+          <li><code>--profile concurrent</code>: Wide serving (<code>--concurrency 32 --ctx-per-session 8k</code>).</li>
+          <li><code>--profile long-ctx</code>: 515K (1×), 1M (2× TP=2), or 2M (4× TP=4) context.</li>
+        </ul>
+      </div>
+      <div class="axis-card">
+        <h3>Daemon, Multi-Model &amp; <code>ctxkeeper</code></h3>
+        <p>Tier-1 hand-optimized B70 engines are pinned first; any other <code>.gguf</code> auto-routes to Tier-2 <code>llama-server</code>.</p>
+        <ul>
+          <li><code>b70 serve inkling-2-mini -d</code> — OpenAI <code>/v1/*</code> + <code>/admin/*</code></li>
+          <li><code>b70 switch /path/to/any.gguf</code> — Live swap without restarting clients</li>
+          <li><code>--ctxkeeper</code> <em>(opt-in, off by default)</em> — Keeps multi-hundred-turn agent sessions inside VRAM</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
+      <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 253–277 tok/s)
+b70 serve inkling-2-mini --gpus 4 --ctx 1m -d
+
+# High-concurrency wide serving (c=32 @ 8K context, 663 tok/s on 1x B70)
+b70 serve inkling-2-mini --profile concurrent --concurrency 32 --ctx-per-session 8k
+
+# Opt-in ctxkeeper proxy sidecar for unbounded agent sessions
+b70 serve inkling-2-mini --ctxkeeper --ctxkeeper-port 18200 -d
+
+# Live-switch to any local GGUF model (auto-routes to Tier-2 llama-server)
+b70 switch /path/to/any-model.gguf --quality balanced</pre>
+    </div>
+  </section>
+
+  <section id="inkling-release">
+    <h2>2. Direct Prebuilt Binary Release — Inkling-2-Mini</h2>
+    <div class="dl-card featured">
+      <div class="dl-card-head">
+        <div>
+          <span class="dl-badge blue">Mega-Win #56 · Latest</span>
+          <span class="dl-badge">Linux x86_64 · BMG-G31</span>
+          <h3 style="margin:10px 0 4px;">Inkling-2-Mini Custom Xe2 Runtime (<code>engine-inkling2-win56</code>)</h3>
+          <p style="margin:0;color:var(--muted);">Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · 78/78 LocalMaxxing verified runs · 56.4 MiB compressed</p>
+        </div>
+      </div>
+
+      <p><strong>Included in one verified tarball:</strong> <code>bin/ink_run</code> (1×, 2× TP=2, 4× TP=4, commit <code>ba7e2d95ad</code>), <code>bin/ink_run_multi</code> (wide c=32 / DP / Split+Wide, commit <code>586f898204</code>), <code>bin/tokhelper</code>, OpenAI-compatible <code>server.py</code> + built-in <code>chat.html</code>, <code>chat_template.jinja</code>, portable <code>scripts/on-card.sh</code> &amp; <code>scripts/run-server.sh</code>, 5 preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</p>
+
+      <div class="dl-actions">
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #56 Binary (.tar.gz · 56.4 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win56">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/manifest.json">manifest.json</a>
+      </div>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>f9e9cdcf7753000cff68d66bd20a870aacfb01b92bd1567b48117bc108c662fd</code></p>
+
+      <h4 style="margin:18px 0 6px;">Runtime Prerequisites (No Compiler Needed)</h4>
+      <p style="margin:0 0 8px;">End users only need the Intel Level Zero GPU driver and the lightweight SYCL runtime library (<code>libsycl.so.9</code>, ~50 MB — not the 5 GB <code>icpx</code> compiler):</p>
+      <div class="code-box">
+        <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
+        <pre id="cmd-runtime"># Install lightweight Intel SYCL runtime (if b70 doctor reports libsycl.so.9 missing)
+sudo apt update &amp;&amp; sudo apt install -y intel-oneapi-runtime-dpcpp-cpp
+
+# Manual tarball unpack + verification (if not using b70 CLI)
+tar -xzf inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd inkling2-win56-bmg_g31-ubuntu2404-x86_64
+sha256sum -c SHA256SUMS.txt</pre>
+      </div>
+    </div>
+
+    <h3>Verified Mega-Win #56 Speeds by Topology (Strict Lossless FP16 KV)</h3>
+    <div class="table-wrap">
+      <table class="dl-table">
+        <thead>
+          <tr>
+            <th>Topology</th>
+            <th>Cold Suite (CB100)</th>
+            <th>LocalMaxxing Verified</th>
+            <th>Max Verified Context</th>
+            <th>b70 CLI Command</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1× Arc Pro B70</strong> (DFlash2)</td>
+            <td><strong>181.49 tok/s</strong> (100% bit-exact)</td>
+            <td><strong>198.7 tok/s</strong> (1024t)</td>
+            <td>515K tokens</td>
+            <td><code>b70 run inkling-2-mini --gpus 1</code></td>
+          </tr>
+          <tr>
+            <td><strong>2× Arc Pro B70</strong> (TP=2 DFlash2)</td>
+            <td><strong>230.52 tok/s</strong> (166.7 ms TTFT)</td>
+            <td><strong>253.9 tok/s</strong> (1024t)</td>
+            <td>1M tokens (live)</td>
+            <td><code>b70 serve inkling-2-mini --gpus 2</code></td>
+          </tr>
+          <tr>
+            <td><strong>4× Arc Pro B70</strong> (TP=4 DFlash2)</td>
+            <td><strong>253.09 tok/s</strong> (138.0 ms TTFT)</td>
+            <td><strong>277.4 tok/s</strong> (1024t) · <strong>326.3</strong> (256t)</td>
+            <td>2M tokens (live)</td>
+            <td><code>b70 serve inkling-2-mini --gpus 4</code></td>
+          </tr>
+          <tr>
+            <td><strong>1× Arc Pro B70</strong> (Wide c=32)</td>
+            <td><strong>663.32 tok/s</strong> (596.0 HTTP SSE)</td>
+            <td>1,633 tok/s 4K prefill</td>
+            <td>c=32 @ 8K/session</td>
+            <td><code>b70 serve inkling-2-mini --profile concurrent</code></td>
+          </tr>
+          <tr>
+            <td><strong>2× Arc Pro B70</strong> (DP Wide c=64)</td>
+            <td><strong>~1,327 tok/s</strong> (2×32 DP)</td>
+            <td>Split+Wide c=32 @ 16–32K</td>
+            <td>c=64 @ 8K/session</td>
+            <td><code>b70 serve inkling-2-mini --profile concurrent --gpus 2 --concurrency 64</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/QUICKSTART.md">QUICKSTART.md</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
+  </section>
+
+  <section id="other-tools">
+    <h2>3. Companion Tools &amp; Other Custom B70 Engines</h2>
+    <div class="axis-grid">
+      <div class="axis-card">
+        <h3>ctxkeeper v1.3.0</h3>
+        <p>OpenAI-compatible proxy that keeps 1M–2M token agent sessions sharp inside a 24K–32K live window. Integrated directly into <code>b70 --ctxkeeper</code>.</p>
+        <p><a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">GitHub Release (v1.3.0)</a> · <a href="index.html#long-tasks">Measured results</a></p>
+      </div>
+      <div class="axis-card">
+        <h3>DeepSeek V4.1 Flash (6× B70)</h3>
+        <p>Custom 6-card Xe2 engine: 194,000-token prompt in 302 s, then <strong>130.3 tok/s</strong> lossless DSpark decode.</p>
+        <p><a href="own-runtime.html#deepseek-v41">Six-card details</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Server repo</a></p>
+      </div>
+      <div class="axis-card">
+        <h3>Qwen3.8 Flash-Next &amp; Recipes</h3>
+        <p>AOT-compiled 4×B70 Flash-Next engine (<strong>94.3 tok/s</strong>) plus reproducible vLLM XPU and llama.cpp SYCL recipes for 24 model families.</p>
+        <p><a href="own-runtime.html#current-sc117">Flash-Next engine</a> · <a href="guides.html">All recipes</a> · <a href="models/">Model catalog</a></p>
+      </div>
+    </div>
+  </section>
+
+</div></div></main>
+
+<footer class="site-footer"><div class="wrap">
+  <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
+</div></footer>
+
+<script>
+document.querySelectorAll('.copy-btn').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const el = document.getElementById(btn.dataset.copyTarget);
+    if (!el) return;
+    try {
+      await navigator.clipboard.writeText(el.textContent.trim());
+      const orig = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    } catch (_) {}
+  });
+});
+</script>
+</body>
+</html>

@@ -2,7 +2,19 @@
 
 **How fast can a local model run on Intel Arc while producing the same answer?** We build and tune inference engines on 32 GB Arc Pro B70 cards, from single-card chat to long-context runs across six GPUs. This is an independent community lab maintained by Steve Seguin.
 
-[Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
+[Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
+
+## Quick Start (Prebuilt Binaries — No Compiler Needed)
+
+Run our custom Mega-Win #56 Intel Arc Pro B70 engine (`engine-inkling2-win56`) — or any local GGUF model via universal `llama-server` fallback — with one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
+b70 doctor
+b70 run inkling-2-mini
+```
+
+Or download the verified Linux `x86_64` tarball directly from [GitHub Releases (`engine-inkling2-win56`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/engine-inkling2-win56) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
 ## Model highlights
 

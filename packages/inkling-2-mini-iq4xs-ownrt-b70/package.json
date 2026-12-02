@@ -48,7 +48,7 @@
     ],
     "published_at": "2026-12-02",
     "featured_metric": null,
-    "benchmark_status": "Eight fresh OpenAI-compatible servers passed realistic_final_gate (cached_tokens=0, 512-token cap, 0 GPU faults) with Mega-Win #56 setting NEW ALL-TIME RECORDS on EVERY topology (FIRST 250+ 4×B70 CB100 / FIRST 200+ full / FIRST 190+ wall, FIRST 230+ 2×B70 CB100, 181.49 1×B70!): six 1×B70 servers (12/12 bit-identical Plain==DSpark==DFlash2: 102.94–103.67 plain, 138.59–141.44 DSpark, 178.16 c1 NEW c1 records & 181.49 c3 CB100 with 182.73 med100 / 149.46 full / 139.74 wall records), Mega-Win #56 2×B70 TP=2 DFlash2 (NEW RECORDS 230.52 CB100 FIRST 230+, 224.57 med100, 178.84 full, 166.98 wall, 166.7 ms TTFT), and Mega-Win #56 4×B70 TP=4 DFlash2 (NEW RECORDS 253.09 CB100 FIRST 250+, 258.92 med100, 201.34 full FIRST 200+, 190.32 wall FIRST 190+, 138.0 ms TTFT, 0.0% idle CPU, 11/11 0-ULP parity), plus 78/78 LocalMaxxing verifiedRun=true submissions (records: 4×B70 TP=4 277.4 reasoning-v1 / 268.2 code-v1 1024t, 326.3 code-v1 256t, 1,151.4 & 1,031.4 prefill / 256.20 & 235.14 ms TTFT; 2×B70 TP=2 253.9 reasoning-v1 [FIRST 250+!] / 249.0 code-v1; 1×B70 198.7 reasoning-v1 / 198.6 code-v1 / 689.6 prefill / 349.99 ms TTFT). Clean-host OS replay and external publication attestation remain pending."
+    "benchmark_status": "Mega-Win #56 (8 fresh servers, lossless FP16 KV, 0 faults): 181.5 tok/s 1×B70, 230.5 tok/s 2×B70 TP=2 (1M ctx), 253.1 tok/s 4×B70 TP=4 (2M ctx, 0.0% idle CPU), 663.3 tok/s c=32 wide; 78/78 LocalMaxxing verified (up to 277.4 tok/s 1024t / 326.3 256t). Prebuilt Linux binary available; clean-host replay pending."
   },
   "hardware": {
     "accelerator": "Intel Arc Pro B70 32 GiB",

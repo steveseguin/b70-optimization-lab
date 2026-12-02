@@ -476,6 +476,25 @@ Style genome (duotone-hixffp):
     .hr-bar-row { grid-template-columns: 92px 1fr 70px; }
   }
 
+  .jump-bar { background: var(--surface2); border-bottom: 2px solid var(--ink); }
+  .jump-bar .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 10px 24px; font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .05em; }
+  .jump-bar .jump-label { color: var(--muted); }
+  .jump-bar a { color: var(--ink); text-decoration: none; border-bottom: 2px solid transparent; padding: 3px 0; }
+  .jump-bar a:hover { color: var(--spot); border-bottom-color: var(--spot); }
+
+  #download-now { background: var(--paper); border-bottom: 2px solid var(--ink); padding: 34px 0 38px; }
+  .release-shell { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 22px; align-items: start; border: 3px solid var(--spot); background: #fff; padding: 22px 24px; }
+  .release-shell .eyebrow { margin: 0 0 6px; color: var(--spot); font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .release-shell h2 { margin: 0 0 8px; font-size: clamp(22px, 2.6vw, 30px); }
+  .release-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 14px 0 16px; }
+  .release-kpi { border: 2px solid var(--ink); background: var(--paper); padding: 10px 12px; }
+  .release-kpi strong { display: block; font: 900 22px/1.1 var(--display); color: var(--ink); }
+  .release-kpi span { display: block; margin-top: 3px; font: 700 10px/1.25 var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .release-code { position: relative; border: 2px solid var(--ink); background: #14120e; color: #f6f1e5; padding: 14px 70px 14px 14px; font: 500 12.5px/1.55 var(--mono); overflow-x: auto; margin: 0 0 12px; }
+  .release-copy { position: absolute; top: 8px; right: 8px; padding: 5px 9px; border: 1px solid rgba(246,241,229,.45); background: rgba(246,241,229,.1); color: #f6f1e5; font: 700 10px/1 var(--mono); text-transform: uppercase; cursor: pointer; }
+  .release-copy:hover { background: var(--spot); border-color: var(--spot); color: #fff; }
+  .release-btns { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  @media (max-width: 860px) { .release-shell { grid-template-columns: 1fr; padding: 16px; } }
   @media (max-width: 430px) {
     .brand { font-family: var(--mono); font-size: 11px; letter-spacing: -.03em; }
     .site-nav nav { font-size: 10.5px; }
@@ -490,11 +509,11 @@ Style genome (duotone-hixffp):
   <div class="wrap">
     <a class="brand" href="#top" aria-current="page"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
     <nav aria-label="Primary">
+      <a href="downloads.html">Download</a>
       <a href="models/">Models</a>
-      <a href="learn.html">Learn</a>
+      <a href="own-runtime.html">Engines</a>
       <a href="guides.html">Recipes</a>
-      <a href="#lab-speeds">Benchmarks</a>
-      <a href="#contribute">Contribute</a>
+      <a href="learn.html">Learn</a>
       <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
     </nav>
   </div>
@@ -505,29 +524,73 @@ Style genome (duotone-hixffp):
     <p class="kicker">Unofficial Intel XPU Optimization Lab &middot; community-run, not affiliated with Intel</p>
     <h1>Run AI at home.<br>We make it faster.</h1>
     <p class="sub">
-      Find an AI model for writing, coding, and everyday questions on your own PC.
-      Explore tested setups for Intel Arc Pro B70 graphics cards, with measured speeds
-      and guides to help you get started.
+      Prebuilt Linux binaries, our one-command <code>b70</code> CLI, and verified speed records
+      for Intel Arc Pro B70 GPUs — led by our custom Xe2 SYCL/ESIMD/XMX engine for Inkling-2-Mini
+      (up to <strong>277.4 tok/s</strong> verified, <strong>663 tok/s</strong> wide, live <strong>2M</strong> context).
     </p>
     <div class="hero-actions">
-      <a class="button light" href="models/">Explore models</a>
+      <a class="button light" href="downloads.html">Download &amp; Run (b70 CLI)</a>
+      <a class="button outline-light" href="models/">Explore models</a>
+      <a class="button outline-light" href="own-runtime.html">Custom engines</a>
       <a class="button outline-light" href="guides.html">Browse recipes</a>
-      <a class="button outline-light" href="#contribute">Submit an optimization</a>
     </div>
   </div>
 </header>
 
+<nav class="jump-bar" aria-label="Page sections">
+  <div class="wrap">
+    <span class="jump-label">Jump to:</span>
+    <a href="#download-now">Download &amp; CLI</a>
+    <a href="#engine-highlights">Custom Engines</a>
+    <a href="#featured">What to Run</a>
+    <a href="#uniform">1-Card Comparison</a>
+    <a href="#pick">All Models</a>
+    <a href="#lab-speeds">Benchmarks</a>
+    <a href="#long-tasks">ctxkeeper</a>
+    <a href="#contribute">Contribute</a>
+  </div>
+</nav>
+
 <main id="main">
+
+<section id="download-now" aria-labelledby="t-download-now">
+  <div class="wrap">
+    <div class="release-shell">
+      <div>
+        <p class="eyebrow">Flagship Prebuilt Binary Release &middot; Mega-Win #56 &middot; 78/78 LocalMaxxing Verified</p>
+        <h2 id="t-download-now">Inkling-2-Mini Custom Xe2 Engine</h2>
+        <p style="margin:0;color:var(--muted);">Strict lossless FP16 KV runtime for 1, 2, or 4 Intel Arc Pro B70 cards (no <code>icpx</code> compiler required — just Level Zero + Intel SYCL runtime). Ships with <code>ink_run</code>, <code>ink_run_multi</code>, OpenAI server, and our <code>b70</code> CLI with <code>lossless/balanced/speed</code> presets, live model switching, universal GGUF fallback, and opt-in <code>ctxkeeper</code>.</p>
+        <div class="release-kpis">
+          <div class="release-kpi"><strong>277.4 tok/s</strong><span>4&times;B70 TP=4 LocalMaxxing 1024t (326.3 @ 256t)</span></div>
+          <div class="release-kpi"><strong>253.1 / 230.5</strong><span>Cold CB100 on 4&times; TP=4 / 2&times; TP=2 (live 2M / 1M ctx)</span></div>
+          <div class="release-kpi"><strong>181.5 tok/s</strong><span>Single 1&times;B70 DFlash2 (198.7 LocalMaxxing, bit-exact)</span></div>
+          <div class="release-kpi"><strong>663.3 tok/s</strong><span>Wide serving 1&times;B70 c=32 (~1,327 tok/s 2&times;B70 DP)</span></div>
+        </div>
+      </div>
+      <div>
+        <p class="eyebrow" style="color:var(--ink);">Start in 3 commands (Linux x86_64)</p>
+        <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
+b70 doctor
+b70 run inkling-2-mini</pre></div>
+        <p style="margin:0;font-size:12.5px;color:var(--muted);">Auto-detects B70 GPUs, fetches the verified Win #56 binary tarball (56.4 MiB) + GGUF weights, and runs any other local <code>.gguf</code> via Tier-2 fallback.</p>
+        <div class="release-btns">
+          <a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Win #56 Binary (.tar.gz)</a>
+          <a class="button" style="background:transparent;color:var(--ink);" href="downloads.html">All Downloads &amp; CLI Guide</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
 
 <section id="engine-highlights" aria-labelledby="t-engine-highlights">
   <div class="wrap">
     <h2 id="t-engine-highlights">Inside our B70 inference engines</h2>
     <div class="start-grid">
       <article class="start-card">
-        <p class="eyebrow">1 B70 · UD-IQ4_XS</p>
+        <p class="eyebrow">1–4 B70s · UD-IQ4_XS · Mega-Win #56</p>
         <h3>Inkling-2-Mini</h3>
-        <p>Across 12 cold prompts, the first 100 output tokens ran at <strong>92.8 tokens/s</strong> plain and <strong>121.9–124.8 tokens/s</strong> with DSpark. All 6,144 output tokens matched across four fresh servers.</p>
-        <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Lab replay guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">Suite results</a>
+        <p>Custom Xe2 SYCL/ESIMD/XMX engine with lossless DFlash2: <strong>181.5 tok/s</strong> on 1 B70, <strong>230.5 tok/s</strong> on 2× TP=2 (1M ctx), <strong>253.1 tok/s</strong> cold / <strong>277.4 tok/s</strong> LocalMaxxing on 4× TP=4 (2M ctx), and <strong>663.3 tok/s</strong> wide at c=32 (78/78 LocalMaxxing verified).</p>
+        <a href="downloads.html">Download binary</a> · <a href="models/inkling-2-mini.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">Suite results</a>
       </article>
       <article class="start-card">
         <p class="eyebrow">4 B70s · SC117 IQ3_S</p>
@@ -892,8 +955,8 @@ Style genome (duotone-hixffp):
 
 <section id="pick">
   <div class="wrap">
-    <details class="all-models" id="all-models" open>
-    <summary><h2 id="t0">All models and setups</h2><span class="all-hint">Every model we have tested, older ones included, with speeds and guides. Rows in grey have no passing one-person headline yet.</span></summary>
+    <details class="all-models" id="all-models">
+    <summary><h2 id="t0">All models and setups</h2><span class="all-hint">Click to expand full archive table (every tested model &amp; older setups). Rows in grey have no passing one-person headline yet.</span></summary>
     <p class="sub">
       Speeds are in <abbr title="tokens per second">tok/s</abbr>: a token is about &frac34; of a
       word, so 100 tok/s is roughly 75 words a second.

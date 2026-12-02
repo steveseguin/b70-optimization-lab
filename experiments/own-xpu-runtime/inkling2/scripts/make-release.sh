@@ -9,9 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INK_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$INK_ROOT/../../.." && pwd)"
 
-VERSION="win48"
-TAG="engine-inkling2-win48"
-SOURCE_COMMIT="ad89ab4faf"
+VERSION="win56"
+TAG="engine-inkling2-win56"
+SOURCE_COMMIT="ba7e2d95ad"
 MULTI_SOURCE_COMMIT="586f898204"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
@@ -481,11 +481,13 @@ manifest = {
     "profiles": ["single", "concurrent", "long-ctx"],
     "modes": ["1gpu", "tp2", "tp4", "dp", "split-wide"],
     "verified_records": {
-        "1xb70_dflash2_cold_cb100_tps": 178.11,
-        "2xb70_tp2_dflash2_cold_cb100_tps": 209.92,
-        "4xb70_tp4_dflash2_cold_cb100_tps": 242.16,
-        "4xb70_tp4_localmaxxing_1024t_tps": 270.7,
+        "1xb70_dflash2_cold_cb100_tps": 181.49,
+        "2xb70_tp2_dflash2_cold_cb100_tps": 230.52,
+        "4xb70_tp4_dflash2_cold_cb100_tps": 253.09,
+        "4xb70_tp4_localmaxxing_1024t_tps": 277.4,
         "4xb70_tp4_localmaxxing_256t_tps": 326.3,
+        "2xb70_tp2_localmaxxing_1024t_tps": 253.9,
+        "1xb70_localmaxxing_1024t_tps": 198.7,
         "1xb70_c32_wide_tps": 663.32,
         "max_verified_ctx_1gpu": 515000,
         "max_verified_ctx_tp2": 1048576,

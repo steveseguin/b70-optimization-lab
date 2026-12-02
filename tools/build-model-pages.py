@@ -362,8 +362,11 @@ def text_observations(measurements):
     """Keep single-length observations visible without inventing a curve or headline."""
     rows = []
     for row in measurements["rows"]:
-        cells = [f'{row["decode_tok_s"]:.3f}', f'{row["prefill_tok_s"]:.3f}',
-                 f'{row["prefill_input_tokens"]:,}', f'{row["ttft_ms"] / 1000:.3f}',
+        prefill = f'{row["prefill_tok_s"]:.3f}' if row.get("prefill_tok_s") is not None else "—"
+        in_toks = f'{row["prefill_input_tokens"]:,}' if row.get("prefill_input_tokens") is not None else "—"
+        ttft = f'{row["ttft_ms"] / 1000:.3f}' if row.get("ttft_ms") is not None else "—"
+        cells = [f'{row["decode_tok_s"]:.3f}', prefill,
+                 in_toks, ttft,
                  str(row["response_cap"]), str(row["samples"]), row["status"]]
         rows.append(f'<tr><th scope="row"><a class="inline" href="{GITHUB}{esc(row["evidence"])}">{esc(row["label"])}</a></th>'
                     + ''.join(f'<td>{esc(value)}</td>' for value in cells) + '</tr>')
@@ -708,11 +711,11 @@ def page(pkg, all_pkgs, family=None):
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="index.html" aria-current="page">Models</a>
-    <a href="../learn.html">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
@@ -829,11 +832,11 @@ def index_page(pkgs, families):
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="index.html" aria-current="page">Models</a>
-    <a href="../learn.html">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>

@@ -48,28 +48,34 @@
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="downloads.html">Download</a>
     <a href="models/">Models</a>
-    <a href="learn.html">Learn</a>
+    <a href="own-runtime.html" aria-current="page">Engines</a>
     <a href="guides.html">Recipes</a>
-    <a href="index.html#lab-speeds">Benchmarks</a>
-    <a href="index.html#contribute">Contribute</a>
+    <a href="learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="index.html">Home</a> / The own runtime</p>
-  <p class="eyebrow">Lab engine · SYCL/Xe · Intel Arc Pro B70</p>
+  <p class="eyebrow">Lab engine · SYCL/Xe · Intel Arc Pro B70 · Prebuilt Binaries Available</p>
   <h1>Our Intel Arc inference engines</h1>
-  <p>We write model-specific SYCL kernels for Intel Arc Pro B70 cards. Here’s what one card can generate with Inkling-2-Mini, what six can do with a long DeepSeek prompt, and how ahead-of-time compilation cut the wait to start a Flash-Next server.</p>
+  <p>We write model-specific SYCL/ESIMD/XMX kernels for Intel Arc Pro B70 cards — now downloadable as prebuilt Linux binaries via our one-command <code>b70</code> CLI. Below are our verified numbers for Inkling-2-Mini (1–4 cards, Mega-Win #56), DeepSeek V4.1 Flash (6 cards), and Flash-Next (4 cards).</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose">
 
   <section id="inkling">
-    <h2>Inkling-2-Mini on one card</h2>
-    <p>On twelve cold prompts, the UD-IQ4_XS model generated <strong>92.8 tok/s</strong> with ordinary greedy decoding and <strong>121.9–124.8 tok/s</strong> with DSpark. A small draft model proposed tokens for Inkling to check. All 6,144 generated token IDs matched across the four fresh servers. <a href="models/inkling-2-mini-iq4xs-ownrt-b70.html">Inkling model guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
-    <p>On a separate short code prompt, the November 28 engine averaged <strong>152.55 tok/s</strong> across six independent, single-card DSpark runs. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Results by context length and card count</a>.</p>
+    <h2>Inkling-2-Mini on 1, 2, or 4 cards (Mega-Win #56)</h2>
+    <p>Our flagship custom Xe2 SYCL/ESIMD/XMX engine (<code>ink_run</code> <code>ba7e2d95ad</code> + <code>ink_run_multi</code> <code>586f898204</code>) runs strictly lossless FP16 KV decoding with zero compiler required via our prebuilt release (<a href="downloads.html">Download Win #56 binary &amp; b70 CLI</a>):</p>
+    <ul>
+      <li><strong>1× Arc Pro B70 (DFlash2):</strong> <strong>181.49 tok/s</strong> cold 12-prompt CB100 (<strong>198.7 tok/s</strong> LocalMaxxing 1024t, 100% bit-identical to Plain &amp; DSpark, up to 515K context).</li>
+      <li><strong>2× Arc Pro B70 TP=2 (<code>INK_TP2</code>):</strong> <strong>230.52 tok/s</strong> cold CB100 (<strong>253.9 tok/s</strong> LocalMaxxing 1024t, 166.7 ms TTFT, live <strong>1M context</strong>, 0 P2P/pinned memory).</li>
+      <li><strong>4× Arc Pro B70 TP=4 (<code>INK_TP4</code>):</strong> <strong>253.09 tok/s</strong> cold CB100 (<strong>277.4 tok/s</strong> LocalMaxxing 1024t / <strong>326.3 tok/s</strong> 256t, <strong>328.8 tok/s</strong> code, 138.0 ms TTFT, 0.0% idle CPU, live <strong>2M context</strong>, 0-ULP lossless).</li>
+      <li><strong>Wide Serving (<code>ink_run_multi</code>):</strong> <strong>663.32 tok/s</strong> on 1×B70 at c=32 (596.0 tok/s HTTP SSE, 1,633 tok/s 4K prefill), scaling to <strong>~1,327 tok/s</strong> on 2×B70 DP c=64.</li>
+    </ul>
+    <p>Backed by <strong>78/78 LocalMaxxing verified submissions</strong>, 15/15 exact gates, and 183/183 static audits. <a href="downloads.html">Download prebuilt binary</a> · <a href="models/inkling-2-mini.html">Inkling model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">Full scoreboard</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/inkling2">Engine source</a>.</p>
   </section>
 
   <section id="deepseek-v41">

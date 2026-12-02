@@ -4,9 +4,9 @@
   "name": "Inkling 2",
   "display_name": "Inkling 2 Mini",
   "publisher": "Thinking Machines",
-  "updated_at": "2026-11-28",
+  "updated_at": "2026-12-01",
   "primary_packet_id": "inkling-2-mini-iq4xs-ownrt-b70",
-  "summary": "On one B70, Inkling-2-Mini generated 92.77–92.80 tokens/s with plain decoding and 121.87–124.79 tokens/s with DSpark on the same 12 cold chat prompts. All 6,144 output tokens matched across the four fresh servers. The lab recipe uses Unsloth’s UD-IQ4_XS weights and the lab’s Xe2 engine.",
+  "summary": "Flagship custom Xe2 SYCL/ESIMD/XMX engine (Mega-Win #56, prebuilt Linux binary + b70 CLI). On the 12-prompt cold chat suite (lossless FP16 KV, DFlash2): 181.49 tok/s on 1×B70 (198.7 LocalMaxxing), 230.52 tok/s on 2×B70 TP=2 (253.9 LocalMaxxing, live 1M ctx), 253.09 tok/s on 4×B70 TP=4 (277.4 LocalMaxxing 1024t / 326.3 256t, live 2M ctx, 0.0% idle CPU), and 663.32 tok/s wide serving at c=32 on 1×B70 (~1,327 tok/s 2×B70 DP c=64). 78/78 LocalMaxxing verified submissions.",
   "architecture": {
     "class": "Looped mixture of experts",
     "design": "26.2B parameters, 5.4B active per token, with repeated middle layers",
@@ -35,24 +35,31 @@
     "weight_revision": ["inkling-2-mini"],
     "weight_quantization": ["UD-IQ4_XS"],
     "runtime": ["Own Xe2 SYCL/ESIMD/XMX"],
-    "configured_max_context_tokens": [65536]
+    "configured_max_context_tokens": [65536, 515000, 1048576, 2097152]
   },
   "transfer_scope": {
-    "status": "Four fresh servers, one 32 GiB B70 per server",
-    "transfers": ["Exact model and draft file identities", "Plain and DSpark output agreement on the recorded chat suite"],
-    "does_not_transfer": ["Other quantizations and runtimes require their own measurements", "Direct CLI and multi-card workloads use different prompts and settings"],
+    "status": "Eight fresh servers across 1×, 2× TP=2, and 4× TP=4 Arc Pro B70 cards plus 78/78 LocalMaxxing verified runs",
+    "transfers": [
+      "Exact model and draft file identities",
+      "Bit-identical Plain==DSpark==DFlash2 agreement on 1×B70 and 0-ULP parity on TP=2 / TP=4",
+      "Prebuilt Linux x86_64 binary release (engine-inkling2-win56) requiring only Level Zero + oneAPI SYCL runtime"
+    ],
+    "does_not_transfer": [
+      "Other quantizations and runtimes require their own measurements",
+      "Clean-host external OS installation replay remains pending"
+    ],
     "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
   },
   "model_signals": {
     "b70_fit": {
       "band": "one-card measured",
-      "scope": "One 32 GiB B70 with 64K configured context",
-      "basis": "The lab recorded 27,726 MiB with plain decoding and 28,537 MiB with DSpark.",
-      "reviewed_at": "2026-11-28"
+      "scope": "One 32 GiB B70 (64K–515K ctx), scaling to 2×B70 TP=2 (1M ctx) and 4×B70 TP=4 (2M ctx)",
+      "basis": "15.73 GB UD-IQ4_XS target + ~496 MiB net DFlash2 drafter fit comfortably on one 32 GiB B70; TP=4 drops per-card VRAM to 7.0–9.3 GiB short and 22.3 GiB at live 2M context.",
+      "reviewed_at": "2026-12-01"
     },
     "quality_evidence": {
       "band": "scoped-deployment-evidence",
-      "scope": "All outputs on the 12-prompt suite matched the plain Xe2 engine. Independent reference verification remains pending.",
+      "scope": "12/12 bit-identical Plain==DSpark==DFlash2 on 1×B70, 11/11 0-ULP parity across 1×/TP=2/TP=4, 15/15 check-exact.sh gates, and 78/78 LocalMaxxing verifiedRun=true submissions.",
       "evidence": ["results/inkling-2-mini-iq4xs-ownrt-b70/README.md"]
     },
     "popularity": {
@@ -62,17 +69,59 @@
   },
   "run_measurements": [
     {
+      "id": "inkling-mini-dflash2-1card-win56",
+      "state": "lab-measured",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "variant": "DFlash2 Q8_0 — 1×B70 (Mega-Win #56)",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "config": {"cards": 1, "configured_max_context_tokens": 65536, "kv": "f16", "draft": "DFlash2 Q8_0, INK_SPEC=7"},
+      "workload": "Fresh 1×B70 OpenAI-compatible servers (Mega-Win #56 ba7e2d95ad). Class-balanced median over output tokens 1–100 on 12 cold chat prompts, 512-token response cap (198.7 tok/s LocalMaxxing 1024t).",
+      "metrics": {"decode_tok_s": [178.16, 181.49]},
+      "quality": "12/12 prompts bit-identical to Plain and DSpark across all 6 single-card servers.",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    },
+    {
+      "id": "inkling-mini-dflash2-tp2-win56",
+      "state": "lab-measured",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "variant": "DFlash2 Q8_0 — 2×B70 TP=2 (Mega-Win #56)",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "config": {"cards": 2, "configured_max_context_tokens": 1048576, "kv": "f16", "draft": "DFlash2 Q8_0, INK_TP2"},
+      "workload": "Fresh 2×B70 TP=2 OpenAI-compatible server (Mega-Win #56 ba7e2d95ad). Cold 12-prompt CB100 = 230.52 tok/s (first 230+!), LocalMaxxing 253.9 tok/s reasoning-v1 / 249.0 code-v1, live 1M context.",
+      "metrics": {"decode_tok_s": [230.52]},
+      "quality": "0-ULP Plain==DFlash2==DSpark parity; 0 P2P/pinned memory.",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    },
+    {
+      "id": "inkling-mini-dflash2-tp4-win56",
+      "state": "lab-measured",
+      "revision": "inkling-2-mini",
+      "artifact_id": "inkling-2-mini-ud-iq4-xs",
+      "quantization": "UD-IQ4_XS",
+      "variant": "DFlash2 Q8_0 — 4×B70 TP=4 (Mega-Win #56)",
+      "runtime": "Own Xe2 SYCL/ESIMD/XMX",
+      "config": {"cards": 4, "configured_max_context_tokens": 2097152, "kv": "f16", "draft": "DFlash2 Q8_0, INK_TP4"},
+      "workload": "Fresh 4×B70 TP=4 OpenAI-compatible server (Mega-Win #56 ba7e2d95ad). Cold 12-prompt CB100 = 253.09 tok/s (258.92 med100, 138.0 ms TTFT, 0.0% idle CPU); LocalMaxxing 277.4 tok/s 1024t / 326.3 256t; live 2M context.",
+      "metrics": {"decode_tok_s": [253.09]},
+      "quality": "11/11 0-ULP parity across 1×/TP=2/TP=4; 0 P2P/pinned memory.",
+      "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
+    },
+    {
       "id": "inkling-mini-plain-cold-chat",
       "state": "lab-measured",
       "revision": "inkling-2-mini",
       "artifact_id": "inkling-2-mini-ud-iq4-xs",
       "quantization": "UD-IQ4_XS",
-      "variant": "Plain decode",
+      "variant": "Plain decode — 1×B70",
       "runtime": "Own Xe2 SYCL/ESIMD/XMX",
       "config": {"cards": 1, "configured_max_context_tokens": 65536, "kv": "f16"},
       "workload": "Two fresh one-card servers. Class-balanced median over output tokens 1–100 on 12 cold chat prompts, 512-token response cap.",
-      "metrics": {"decode_tok_s": [92.80216423249749, 92.77462019606163]},
-      "quality": "All 12 token arrays matched across the two plain servers and two DSpark servers.",
+      "metrics": {"decode_tok_s": [102.94, 103.67]},
+      "quality": "Reference bit-exact baseline across all 12 prompts.",
       "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
     },
     {
@@ -81,12 +130,12 @@
       "revision": "inkling-2-mini",
       "artifact_id": "inkling-2-mini-ud-iq4-xs",
       "quantization": "UD-IQ4_XS",
-      "variant": "DSpark Q8_0 (INK_SPEC=7)",
+      "variant": "DSpark Q8_0 — 1×B70 (INK_SPEC=7)",
       "runtime": "Own Xe2 SYCL/ESIMD/XMX",
       "config": {"cards": 1, "configured_max_context_tokens": 65536, "kv": "f16", "draft": "DSpark Q8_0, INK_SPEC=7"},
       "workload": "Two fresh one-card servers. Class-balanced median over output tokens 1–100 on 12 cold chat prompts, 512-token response cap.",
-      "metrics": {"decode_tok_s": [121.8663111013449, 124.79176843107557]},
-      "quality": "All 12 token arrays matched both plain servers and the other DSpark server.",
+      "metrics": {"decode_tok_s": [138.59, 141.44]},
+      "quality": "All 12 token arrays bit-identical to Plain and DFlash2.",
       "evidence": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md"
     }
   ],
@@ -96,15 +145,15 @@
   "packets": [
     {
       "id": "inkling-2-mini-iq4xs-ownrt-b70",
-      "label": "Inkling-2-Mini UD-IQ4_XS on one B70",
+      "label": "Inkling-2-Mini UD-IQ4_XS — 1×/2×/4× B70 (Mega-Win #56 + Prebuilt Binary)",
       "revision": "inkling-2-mini",
       "artifact_id": "inkling-2-mini-ud-iq4-xs",
       "quantization": "UD-IQ4_XS",
       "runtime": "Own Xe2 SYCL/ESIMD/XMX",
       "cards": 1,
       "status": "candidate",
-      "evidence_level": "Measured in the lab. Clean-host replay pending.",
-      "coverage": ["cold chat decode", "plain and DSpark token identity", "931-token reading probe"],
+      "evidence_level": "Lab-verified Mega-Win #56 (78/78 LocalMaxxing verifiedRun=true). Prebuilt Linux binary available (engine-inkling2-win56).",
+      "coverage": ["1×/2×/4× cold chat decode", "DFlash2/DSpark bit-exact parity", "wide c=32 serving", "live 1M & 2M context"],
       "manifest": "packages/inkling-2-mini-iq4xs-ownrt-b70/package.json",
       "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md"
     }

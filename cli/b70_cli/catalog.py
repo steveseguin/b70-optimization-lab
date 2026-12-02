@@ -14,21 +14,21 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 INKLING2_RELEASE = {
-    "tag": "engine-inkling2-win48",
-    "version": "win48",
-    "asset_name": "inkling2-win48-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "engine-inkling2-win56",
+    "version": "win56",
+    "asset_name": "inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win48/inkling2-win48-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "engine-inkling2-win56/inkling2-win56-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "84a62b4410b6cf9d77293646d84644ca7f58a294c7a60ac12ceb462d9f7a0eec",
+    "asset_sha256": "f9e9cdcf7753000cff68d66bd20a870aacfb01b92bd1567b48117bc108c662fd",
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win48/manifest.json"
+        "engine-inkling2-win56/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "engine-inkling2-win48/SHA256SUMS.txt"
+        "engine-inkling2-win56/SHA256SUMS.txt"
     ),
 }
 
@@ -73,8 +73,8 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="inkling2",
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
-            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Win #48). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="178 tok/s (1x) | 210 tok/s (2x TP=2) | 242-271 tok/s (4x TP=4) | 663 tok/s (c=32)",
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #56). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            verified_tps="181 tok/s (1x) | 231 tok/s (2x TP=2) | 253-277 tok/s (4x TP=4) | 663 tok/s (c=32)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[
