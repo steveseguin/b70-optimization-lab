@@ -138,6 +138,9 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
         "file_type": None,
         "file_type_name": None,
         "context_length": None,
+        "expert_count": 0,
+        "shared_kv_layers": 0,
+        "n_embd_per_layer": 0,
         "gguf_type": None,
     }
     with p.open("rb") as fh:
@@ -153,7 +156,13 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
         for _ in range(kv_count):
             key = _read_str(fh).decode("utf-8", errors="replace")
             (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
-            want = key in DEFAULT_WANT_KEYS or key.endswith(".context_length")
+            want = (
+                key in DEFAULT_WANT_KEYS
+                or key.endswith(".context_length")
+                or key.endswith(".expert_count")
+                or key.endswith(".attention.shared_kv_layers")
+                or key.endswith(".embedding_length_per_layer_input")
+            )
             if key == "tokenizer.chat_template" and not include_chat_template:
                 want = False
             if not want:
@@ -178,6 +187,24 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
                 if arch is None or key == f"{arch}.context_length":
                     try:
                         meta["context_length"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".expert_count"):
+                if arch is None or key == f"{arch}.expert_count":
+                    try:
+                        meta["expert_count"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".attention.shared_kv_layers"):
+                if arch is None or key == f"{arch}.attention.shared_kv_layers":
+                    try:
+                        meta["shared_kv_layers"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".embedding_length_per_layer_input"):
+                if arch is None or key == f"{arch}.embedding_length_per_layer_input":
+                    try:
+                        meta["n_embd_per_layer"] = int(val)
                     except (TypeError, ValueError):
                         pass
     return meta

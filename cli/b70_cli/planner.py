@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .catalog import B70_UNIVERSAL_ARCHS, ModelEntry
+from .catalog import B70_UNIVERSAL_ARCHS, B70_UNIVERSAL_TP_ARCHS, ModelEntry
 from .downloader import (
     find_installed_inkling2_engine,
     find_installed_universal_engine,
@@ -405,7 +405,12 @@ class B70UniversalAdapter:
 
     @staticmethod
     def supports(entry: ModelEntry) -> int:
-        if entry.engine == "b70-universal" or (entry.architecture or "").lower() in B70_UNIVERSAL_ARCHS:
+        if entry.engine == "b70-universal":
+            return 80
+        # Do not steal Tier-2 MoE/PLE variants (e.g. gemma-4-26b-a4b) explicitly assigned to llama-server
+        if entry.engine == "llama-server":
+            return 0
+        if (entry.architecture or "").lower() in B70_UNIVERSAL_ARCHS:
             return 80
         return 0
 
@@ -444,7 +449,18 @@ class B70UniversalAdapter:
                 "running at 'balanced' (Q8_0 KV)."
             )
 
-        cards = select_cards(opts, free_cards, "single", opts.ctx)[:1]
+        cards = select_cards(opts, free_cards, "single", opts.ctx)
+        arch_low = (entry.architecture or "").lower()
+        if arch_low in B70_UNIVERSAL_TP_ARCHS:
+            if len(cards) >= 4:
+                cards = cards[:4]
+            elif len(cards) >= 2:
+                cards = cards[:2]
+            else:
+                cards = cards[:1]
+        else:
+            cards = cards[:1]
+
         default_ctx = 32768 if opts.profile == "long-ctx" else 8192
         eff_ctx = opts.ctx or default_ctx
 
@@ -467,6 +483,8 @@ class B70UniversalAdapter:
             "--host", opts.host,
             "--port", str(opts.port),
         ]
+        if len(cards) > 1:
+            cmd.extend(["--cards", ",".join(map(str, cards))])
 
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
@@ -475,7 +493,10 @@ class B70UniversalAdapter:
             env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
         env["INK_LOCKS"] = str(get_locks_dir())
 
-        topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg})"
+        if len(cards) > 1:
+            topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg})"
+        else:
+            topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg})"
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
         return LaunchPlan(

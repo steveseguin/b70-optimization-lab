@@ -1,16 +1,23 @@
 #pragma once
-// quant_kernels.hpp — Strict-IEEE Xe2 SYCL SIMD16 quantized GEMV (M=1), batched weight-reusing GEMM (M>1),
-// embedding lookup, and GPU argmax supporting Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, F16, BF16, F32.
+// core/xe2_gemv.hpp — Shared High-Bandwidth Strict-IEEE Xe2 SYCL Quantized GEMV (M=1),
+// Weight-Reusing Batched GEMM (M>1), Embedding Lookup, and Deterministic Argmax.
+//
+// Decode (M=1) optimizations tuned for Intel Arc Pro B70 (Xe2, SIMD16, 456 GB/s):
+//   - Q8_0 / Q4_0 / IQ4_NL / F16 / BF16 / F32: Barrier-free Gemv1R (R=4 rows per SIMD16 subgroup,
+//     8 subgroups = 32 rows/WG), loading X once per 4 output rows for 4x X-reuse & 4x ILP.
+//   - Q4_K / Q5_K / IQ4_XS / Q6_K: SLM-tiled sx[256] + 64-byte coalesced uint32_t weight loads
+//     with R=2 rows per SIMD16 subgroup (16 subgroups = 32 rows/WG sharing 1 sx[256] load).
 
 #include "gguf.hpp"
 
 #include <sycl/sycl.hpp>
-#include <cstdint>
 #include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <type_traits>
 
 namespace b70 {
 
-// Portable FP16 <-> FP32 helper safe inside SYCL device code
 inline float f16_bits_to_f32(uint16_t h) {
     sycl::half hv = sycl::bit_cast<sycl::half>(h);
     return static_cast<float>(hv);
@@ -33,7 +40,6 @@ inline float rd_f32(const uint8_t* p) {
     return sycl::bit_cast<float>(u);
 }
 
-// Exact GGML get_scale_min_k4 unpacking
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     if (j < 4) {
         d = q[j] & 63;
@@ -44,147 +50,6 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Per-block dot product helpers (row pointer + block index b, input vector x)
-// -----------------------------------------------------------------------------
-
-inline float dot_block_q8_0(const uint8_t* blk, const float* x) {
-    float d = f16_bits_to_f32(rd_u16(blk));
-    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-    float s = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        s += static_cast<float>(qs[i]) * x[i];
-    }
-    return d * s;
-}
-
-inline float dot_block_q4_0(const uint8_t* blk, const float* x) {
-    float d = f16_bits_to_f32(rd_u16(blk));
-    const uint8_t* qs = blk + 2;
-    float s = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        uint8_t v = qs[i];
-        int q0 = static_cast<int>(v & 0x0F) - 8;
-        int q1 = static_cast<int>(v >> 4)   - 8;
-        s += static_cast<float>(q0) * x[i] + static_cast<float>(q1) * x[i + 16];
-    }
-    return d * s;
-}
-
-inline float dot_block_q4_k(const uint8_t* blk, const float* x) {
-    // block_q4_K: half d (0..1), half dmin (2..3), uint8 scales[12] (4..15), uint8 qs[128] (16..143)
-    float d    = f16_bits_to_f32(rd_u16(blk));
-    float dmin = f16_bits_to_f32(rd_u16(blk + 2));
-    const uint8_t* scales = blk + 4;
-    const uint8_t* q = blk + 16;
-
-    float sum = 0.0f;
-    int is = 0;
-    for (int j = 0; j < 256; j += 64) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(is + 0, scales, sc0, m0);
-        get_scale_min_k4(is + 1, scales, sc1, m1);
-        float d1 = d * static_cast<float>(sc0);
-        float dm1 = dmin * static_cast<float>(m0);
-        float d2 = d * static_cast<float>(sc1);
-        float dm2 = dmin * static_cast<float>(m1);
-
-        float s1 = 0.0f, xsum1 = 0.0f;
-        float s2 = 0.0f, xsum2 = 0.0f;
-        #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            uint8_t b = q[l];
-            float xv1 = x[j + l];
-            float xv2 = x[j + 32 + l];
-            s1 += static_cast<float>(b & 0x0F) * xv1;
-            xsum1 += xv1;
-            s2 += static_cast<float>(b >> 4) * xv2;
-            xsum2 += xv2;
-        }
-        sum += d1 * s1 - dm1 * xsum1 + d2 * s2 - dm2 * xsum2;
-        q += 32;
-        is += 2;
-    }
-    return sum;
-}
-
-inline float dot_block_q5_k(const uint8_t* blk, const float* x) {
-    // block_q5_K: half d (0..1), half dmin (2..3), uint8 scales[12] (4..15), uint8 qh[32] (16..47), uint8 qs[128] (48..175)
-    float d    = f16_bits_to_f32(rd_u16(blk));
-    float dmin = f16_bits_to_f32(rd_u16(blk + 2));
-    const uint8_t* scales = blk + 4;
-    const uint8_t* qh = blk + 16;
-    const uint8_t* ql = blk + 48;
-
-    float sum = 0.0f;
-    int is = 0;
-    uint8_t u1 = 1, u2 = 2;
-    for (int j = 0; j < 256; j += 64) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(is + 0, scales, sc0, m0);
-        get_scale_min_k4(is + 1, scales, sc1, m1);
-        float d1 = d * static_cast<float>(sc0);
-        float dm1 = dmin * static_cast<float>(m0);
-        float d2 = d * static_cast<float>(sc1);
-        float dm2 = dmin * static_cast<float>(m1);
-
-        float s1 = 0.0f, xsum1 = 0.0f;
-        float s2 = 0.0f, xsum2 = 0.0f;
-        #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            uint8_t b = ql[l];
-            uint8_t h = qh[l];
-            int q1 = (b & 0x0F) + ((h & u1) ? 16 : 0);
-            int q2 = (b >> 4)   + ((h & u2) ? 16 : 0);
-            float xv1 = x[j + l];
-            float xv2 = x[j + 32 + l];
-            s1 += static_cast<float>(q1) * xv1;
-            xsum1 += xv1;
-            s2 += static_cast<float>(q2) * xv2;
-            xsum2 += xv2;
-        }
-        sum += d1 * s1 - dm1 * xsum1 + d2 * s2 - dm2 * xsum2;
-        ql += 32;
-        is += 2;
-        u1 <<= 2;
-        u2 <<= 2;
-    }
-    return sum;
-}
-
-inline float dot_block_q6_k(const uint8_t* blk, const float* x) {
-    // block_q6_K: uint8 ql[128] (0..127), uint8 qh[64] (128..191), int8 scales[16] (192..207), half d (208..209)
-    const uint8_t* ql = blk;
-    const uint8_t* qh = blk + 128;
-    const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
-    float d = f16_bits_to_f32(rd_u16(blk + 208));
-
-    float sum = 0.0f;
-    for (int n = 0; n < 256; n += 128) {
-        const float* xn = x + n;
-        for (int l = 0; l < 32; ++l) {
-            int is = l / 16;
-            int q1 = static_cast<int>((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-            int q2 = static_cast<int>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-            int q3 = static_cast<int>((ql[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-            int q4 = static_cast<int>((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-            sum += d * (
-                static_cast<float>(sc[is + 0]) * static_cast<float>(q1) * xn[l +  0] +
-                static_cast<float>(sc[is + 2]) * static_cast<float>(q2) * xn[l + 32] +
-                static_cast<float>(sc[is + 4]) * static_cast<float>(q3) * xn[l + 64] +
-                static_cast<float>(sc[is + 6]) * static_cast<float>(q4) * xn[l + 96]
-            );
-        }
-        ql += 64;
-        qh += 32;
-        sc += 8;
-    }
-    return sum;
-}
-
-// Exact GGML IQ4_NL / IQ4_XS 4-bit nonlinear lookup table
 inline float iq4nl_val(int idx) {
     constexpr int8_t kvalues_iq4nl[16] = {
         -127, -104, -83, -65, -49, -35, -22, -10,
@@ -193,28 +58,154 @@ inline float iq4nl_val(int idx) {
     return static_cast<float>(kvalues_iq4nl[idx & 15]);
 }
 
-// -----------------------------------------------------------------------------
-// High-Bandwidth Xe2 SYCL GEMV (M=1, SLM-cached X + 64-byte coalesced W loads)
-// and Weight-Reusing Small-M GEMM (M>1, 100% unit-stride coalesced).
-// 1 SIMD16 subgroup = 1 output row, 16 rows (256 work-items) per work-group.
-// -----------------------------------------------------------------------------
 constexpr int B70_SG = 16;
-constexpr int B70_WG_ROWS = 16; // 256 work-items per WG = 16 rows/WG
+constexpr int B70_WG_ROWS = 16; // 256 work-items/WG for prefill GEMM
 
+// -----------------------------------------------------------------------------
+// M=1 Barrier-Free Gemv1R (R=4 rows/SG, 8 SGs = 32 rows/WG) for 32-elem & dense formats
+// -----------------------------------------------------------------------------
 template <uint32_t WType>
-inline void launch_gemv_m1_slm(
+inline void launch_gemv_m1_r4(
     sycl::queue& q,
     const uint8_t* W,
-    const float* X,   // [K]
-    float* Y,         // [N]
+    const float* X,
+    float* Y,
     int N, int K,
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
+    constexpr int R = 4;
+    constexpr int WG_SG = 8; // 128 work-items/WG -> 32 output rows/WG, low GRF pressure
+    constexpr int WG_ROWS = WG_SG * R;
     const size_t row_bytes = ggml_row_bytes(WType, K);
     const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
-    const int num_wgs = (N + B70_WG_ROWS - 1) / B70_WG_ROWS;
-    constexpr int WG_SIZE = B70_WG_ROWS * B70_SG; // 256
+    const int num_wgs = (N + WG_ROWS - 1) / WG_ROWS;
+
+    q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int row0  = static_cast<int>(it.get_group(0)) * WG_ROWS + sg_id * R;
+            if (row0 >= N) return;
+
+            int n_act = N - row0;
+            if (n_act > R) n_act = R;
+            const uint8_t* wr[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wr[r] = W + static_cast<size_t>(r < n_act ? (row0 + r) : row0) * row_bytes;
+            }
+            float acc[R] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            if constexpr (WType == GGML_Q8_0) {
+                for (int b = 0; b < n_blocks; ++b) {
+                    int k0 = b * 32 + lane;
+                    float x0 = X[k0];
+                    float x1 = X[k0 + 16];
+                    size_t boff = static_cast<size_t>(b) * 34;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = wr[r] + boff;
+                        float d = f16_bits_to_f32(rd_u16(blk));
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                        acc[r] += d * (static_cast<float>(qs[lane]) * x0 + static_cast<float>(qs[lane + 16]) * x1);
+                    }
+                }
+            } else if constexpr (WType == GGML_Q4_0) {
+                for (int b = 0; b < n_blocks; ++b) {
+                    int k0 = b * 32 + lane;
+                    float x0 = X[k0];
+                    float x1 = X[k0 + 16];
+                    size_t boff = static_cast<size_t>(b) * 18;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = wr[r] + boff;
+                        float d = f16_bits_to_f32(rd_u16(blk));
+                        uint8_t v = blk[2 + lane];
+                        float w0 = static_cast<float>(static_cast<int>(v & 0x0F) - 8);
+                        float w1 = static_cast<float>(static_cast<int>(v >> 4)   - 8);
+                        acc[r] += d * (w0 * x0 + w1 * x1);
+                    }
+                }
+            } else if constexpr (WType == GGML_IQ4_NL) {
+                for (int b = 0; b < n_blocks; ++b) {
+                    int k0 = b * 32 + lane;
+                    float x0 = X[k0];
+                    float x1 = X[k0 + 16];
+                    size_t boff = static_cast<size_t>(b) * 18;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = wr[r] + boff;
+                        float d = f16_bits_to_f32(rd_u16(blk));
+                        uint8_t v = blk[2 + lane];
+                        acc[r] += d * (iq4nl_val(v & 0x0F) * x0 + iq4nl_val(v >> 4) * x1);
+                    }
+                }
+            } else if constexpr (WType == GGML_F16) {
+                for (int k = lane; k < K; k += B70_SG) {
+                    float xv = X[k];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint16_t* wp = reinterpret_cast<const uint16_t*>(wr[r]);
+                        acc[r] += f16_bits_to_f32(wp[k]) * xv;
+                    }
+                }
+            } else if constexpr (WType == GGML_BF16) {
+                for (int k = lane; k < K; k += B70_SG) {
+                    float xv = X[k];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint16_t* wp = reinterpret_cast<const uint16_t*>(wr[r]);
+                        acc[r] += bf16_bits_to_f32(wp[k]) * xv;
+                    }
+                }
+            } else if constexpr (WType == GGML_F32) {
+                for (int k = lane; k < K; k += B70_SG) {
+                    float xv = X[k];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float* wp = reinterpret_cast<const float*>(wr[r]);
+                        acc[r] += wp[k] * xv;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float tot = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                if (lane == 0 && r < n_act) {
+                    int row = row0 + r;
+                    float bv = bias ? bias[row] : 0.0f;
+                    if (add_to_y) Y[row] += tot + bv;
+                    else          Y[row]  = tot + bv;
+                }
+            }
+        }
+    );
+}
+
+// -----------------------------------------------------------------------------
+// M=1 SLM-Tiled GemvR2 (R=2 rows/SG, 16 SGs = 32 rows/WG) for 256-elem superblocks
+// -----------------------------------------------------------------------------
+template <uint32_t WType>
+inline void launch_gemv_m1_slm_r2(
+    sycl::queue& q,
+    const uint8_t* W,
+    const float* X,
+    float* Y,
+    int N, int K,
+    const float* bias = nullptr,
+    bool add_to_y = false
+) {
+    constexpr int R = 2;
+    constexpr int WG_SG = 16; // 256 work-items/WG = exact 256-elem superblock load
+    constexpr int WG_ROWS = WG_SG * R; // 32 rows/WG sharing 1 sx[256] load
+    constexpr int WG_SIZE = WG_SG * B70_SG;
+    const size_t row_bytes = ggml_row_bytes(WType, K);
+    const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
+    const int num_wgs = (N + WG_ROWS - 1) / WG_ROWS;
 
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sx(256, h);
@@ -225,248 +216,231 @@ inline void launch_gemv_m1_slm(
                 int tid   = static_cast<int>(it.get_local_id(0));
                 int sg_id = static_cast<int>(sg.get_group_linear_id());
                 int lane  = static_cast<int>(sg.get_local_linear_id());
-                int row   = static_cast<int>(it.get_group(0)) * B70_WG_ROWS + sg_id;
-                bool active = (row < N);
+                int row0  = static_cast<int>(it.get_group(0)) * WG_ROWS + sg_id * R;
 
-                const uint8_t* wrow = active ? (W + static_cast<size_t>(row) * row_bytes) : W;
-                float acc = 0.0f;
+                bool act0 = (row0 < N);
+                bool act1 = (row0 + 1 < N);
+                const uint8_t* wr0 = act0 ? (W + static_cast<size_t>(row0) * row_bytes) : W;
+                const uint8_t* wr1 = act1 ? (W + static_cast<size_t>(row0 + 1) * row_bytes) : wr0;
+                float acc0 = 0.0f, acc1 = 0.0f;
 
                 if constexpr (WType == GGML_Q4_K) {
-                    int grp2 = lane >> 3;      // 0 for lanes 0..7, 1 for lanes 8..15
-                    int l4   = (lane & 7) * 4; // 0, 4, ..., 28
+                    int grp2 = lane >> 3;
+                    int l4   = (lane & 7) * 4;
                     int sh   = grp2 * 16;
+                    auto eval_q4k = [&](const uint8_t* wrow, int b) -> float {
+                        const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 144);
+                        uint32_t h0 = hdr[0], s0 = hdr[1], s1 = hdr[2], s2 = hdr[3];
+                        float d    = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+                        float dmin = f16_bits_to_f32(static_cast<uint16_t>(h0 >> 16));
+                        const uint32_t* q32 = hdr + 4;
+                        float res = 0.0f;
+                        {
+                            float d1  = d    * static_cast<float>((s0 >> (sh + 0)) & 63u);
+                            float dm1 = dmin * static_cast<float>((s1 >> (sh + 0)) & 63u);
+                            float d2  = d    * static_cast<float>((s0 >> (sh + 8)) & 63u);
+                            float dm2 = dmin * static_cast<float>((s1 >> (sh + 8)) & 63u);
+                            uint32_t qv = q32[lane];
+                            int off = grp2 * 64 + l4;
+                            float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                                float xl = sx[off + i];
+                                float xh = sx[off + 32 + i];
+                                sl   += static_cast<float>(by & 0xFu) * xl;
+                                xl_s += xl;
+                                sh_a += static_cast<float>(by >> 4) * xh;
+                                xh_s += xh;
+                            }
+                            res += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
+                        }
+                        {
+                            uint32_t b_lo0 = (s2 >> (sh + 0)) & 0xFFu;
+                            uint32_t b_lo1 = (s2 >> (sh + 8)) & 0xFFu;
+                            float d1  = d    * static_cast<float>((b_lo0 & 0xFu) | (((s0 >> (sh + 0)) & 0xC0u) >> 2));
+                            float dm1 = dmin * static_cast<float>((b_lo0 >> 4)   | (((s1 >> (sh + 0)) & 0xC0u) >> 2));
+                            float d2  = d    * static_cast<float>((b_lo1 & 0xFu) | (((s0 >> (sh + 8)) & 0xC0u) >> 2));
+                            float dm2 = dmin * static_cast<float>((b_lo1 >> 4)   | (((s1 >> (sh + 8)) & 0xC0u) >> 2));
+                            uint32_t qv = q32[16 + lane];
+                            int off = (2 + grp2) * 64 + l4;
+                            float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                                float xl = sx[off + i];
+                                float xh = sx[off + 32 + i];
+                                sl   += static_cast<float>(by & 0xFu) * xl;
+                                xl_s += xl;
+                                sh_a += static_cast<float>(by >> 4) * xh;
+                                xh_s += xh;
+                            }
+                            res += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
+                        }
+                        return res;
+                    };
                     for (int b = 0; b < n_blocks; ++b) {
                         sx[tid] = X[b * 256 + tid];
                         it.barrier(sycl::access::fence_space::local_space);
-                        if (active) {
-                            const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 144);
-                            uint32_t h0 = hdr[0], s0 = hdr[1], s1 = hdr[2], s2 = hdr[3];
-                            float d    = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
-                            float dmin = f16_bits_to_f32(static_cast<uint16_t>(h0 >> 16));
-                            const uint32_t* q32 = hdr + 4;
-
-                            // Pass 0: grp 0 (lanes 0..7) & grp 1 (lanes 8..15)
-                            {
-                                float d1  = d    * static_cast<float>((s0 >> (sh + 0)) & 63u);
-                                float dm1 = dmin * static_cast<float>((s1 >> (sh + 0)) & 63u);
-                                float d2  = d    * static_cast<float>((s0 >> (sh + 8)) & 63u);
-                                float dm2 = dmin * static_cast<float>((s1 >> (sh + 8)) & 63u);
-                                uint32_t qv = q32[lane];
-                                int off = grp2 * 64 + l4;
-                                float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
-                                #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    uint32_t by = (qv >> (i * 8)) & 0xFFu;
-                                    float xl = sx[off + i];
-                                    float xh = sx[off + 32 + i];
-                                    sl   += static_cast<float>(by & 0xFu) * xl;
-                                    xl_s += xl;
-                                    sh_a += static_cast<float>(by >> 4) * xh;
-                                    xh_s += xh;
-                                }
-                                acc += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
-                            }
-                            // Pass 1: grp 2 (lanes 0..7) & grp 3 (lanes 8..15)
-                            {
-                                uint32_t b_lo0 = (s2 >> (sh + 0)) & 0xFFu;
-                                uint32_t b_lo1 = (s2 >> (sh + 8)) & 0xFFu;
-                                float d1  = d    * static_cast<float>((b_lo0 & 0xFu) | (((s0 >> (sh + 0)) & 0xC0u) >> 2));
-                                float dm1 = dmin * static_cast<float>((b_lo0 >> 4)   | (((s1 >> (sh + 0)) & 0xC0u) >> 2));
-                                float d2  = d    * static_cast<float>((b_lo1 & 0xFu) | (((s0 >> (sh + 8)) & 0xC0u) >> 2));
-                                float dm2 = dmin * static_cast<float>((b_lo1 >> 4)   | (((s1 >> (sh + 8)) & 0xC0u) >> 2));
-                                uint32_t qv = q32[16 + lane];
-                                int off = (2 + grp2) * 64 + l4;
-                                float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
-                                #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    uint32_t by = (qv >> (i * 8)) & 0xFFu;
-                                    float xl = sx[off + i];
-                                    float xh = sx[off + 32 + i];
-                                    sl   += static_cast<float>(by & 0xFu) * xl;
-                                    xl_s += xl;
-                                    sh_a += static_cast<float>(by >> 4) * xh;
-                                    xh_s += xh;
-                                }
-                                acc += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
-                            }
-                        }
+                        if (act0) acc0 += eval_q4k(wr0, b);
+                        if (act1) acc1 += eval_q4k(wr1, b);
                         it.barrier(sycl::access::fence_space::local_space);
                     }
                 } else if constexpr (WType == GGML_Q5_K) {
                     int grp2 = lane >> 3;
                     int l4   = (lane & 7) * 4;
                     int sh   = grp2 * 16;
+                    auto eval_q5k = [&](const uint8_t* wrow, int b) -> float {
+                        const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 176);
+                        uint32_t h0 = hdr[0], s0 = hdr[1], s1 = hdr[2], s2 = hdr[3];
+                        float d    = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+                        float dmin = f16_bits_to_f32(static_cast<uint16_t>(h0 >> 16));
+                        uint32_t hv = hdr[4 + (lane & 7)];
+                        const uint32_t* ql32 = hdr + 12;
+                        float res = 0.0f;
+                        {
+                            float d1  = d    * static_cast<float>((s0 >> (sh + 0)) & 63u);
+                            float dm1 = dmin * static_cast<float>((s1 >> (sh + 0)) & 63u);
+                            float d2  = d    * static_cast<float>((s0 >> (sh + 8)) & 63u);
+                            float dm2 = dmin * static_cast<float>((s1 >> (sh + 8)) & 63u);
+                            uint32_t u1 = 1u << (grp2 * 2), u2 = 2u << (grp2 * 2);
+                            uint32_t qv = ql32[lane];
+                            int off = grp2 * 64 + l4;
+                            float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                                uint32_t hb = (hv >> (i * 8)) & 0xFFu;
+                                float xl = sx[off + i];
+                                float xh = sx[off + 32 + i];
+                                sl   += static_cast<float>((by & 0xFu) + ((hb & u1) ? 16u : 0u)) * xl;
+                                xl_s += xl;
+                                sh_a += static_cast<float>((by >> 4)   + ((hb & u2) ? 16u : 0u)) * xh;
+                                xh_s += xh;
+                            }
+                            res += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
+                        }
+                        {
+                            uint32_t b_lo0 = (s2 >> (sh + 0)) & 0xFFu;
+                            uint32_t b_lo1 = (s2 >> (sh + 8)) & 0xFFu;
+                            float d1  = d    * static_cast<float>((b_lo0 & 0xFu) | (((s0 >> (sh + 0)) & 0xC0u) >> 2));
+                            float dm1 = dmin * static_cast<float>((b_lo0 >> 4)   | (((s1 >> (sh + 0)) & 0xC0u) >> 2));
+                            float d2  = d    * static_cast<float>((b_lo1 & 0xFu) | (((s0 >> (sh + 8)) & 0xC0u) >> 2));
+                            float dm2 = dmin * static_cast<float>((b_lo1 >> 4)   | (((s1 >> (sh + 8)) & 0xC0u) >> 2));
+                            uint32_t u1 = 1u << ((2 + grp2) * 2), u2 = 2u << ((2 + grp2) * 2);
+                            uint32_t qv = ql32[16 + lane];
+                            int off = (2 + grp2) * 64 + l4;
+                            float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                                uint32_t hb = (hv >> (i * 8)) & 0xFFu;
+                                float xl = sx[off + i];
+                                float xh = sx[off + 32 + i];
+                                sl   += static_cast<float>((by & 0xFu) + ((hb & u1) ? 16u : 0u)) * xl;
+                                xl_s += xl;
+                                sh_a += static_cast<float>((by >> 4)   + ((hb & u2) ? 16u : 0u)) * xh;
+                                xh_s += xh;
+                            }
+                            res += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
+                        }
+                        return res;
+                    };
                     for (int b = 0; b < n_blocks; ++b) {
                         sx[tid] = X[b * 256 + tid];
                         it.barrier(sycl::access::fence_space::local_space);
-                        if (active) {
-                            const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 176);
-                            uint32_t h0 = hdr[0], s0 = hdr[1], s1 = hdr[2], s2 = hdr[3];
-                            float d    = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
-                            float dmin = f16_bits_to_f32(static_cast<uint16_t>(h0 >> 16));
-                            uint32_t hv = hdr[4 + (lane & 7)];
-                            const uint32_t* ql32 = hdr + 12;
-
-                            // Pass 0
-                            {
-                                float d1  = d    * static_cast<float>((s0 >> (sh + 0)) & 63u);
-                                float dm1 = dmin * static_cast<float>((s1 >> (sh + 0)) & 63u);
-                                float d2  = d    * static_cast<float>((s0 >> (sh + 8)) & 63u);
-                                float dm2 = dmin * static_cast<float>((s1 >> (sh + 8)) & 63u);
-                                uint32_t u1 = 1u << (grp2 * 2), u2 = 2u << (grp2 * 2);
-                                uint32_t qv = ql32[lane];
-                                int off = grp2 * 64 + l4;
-                                float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
-                                #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    uint32_t by = (qv >> (i * 8)) & 0xFFu;
-                                    uint32_t hb = (hv >> (i * 8)) & 0xFFu;
-                                    float xl = sx[off + i];
-                                    float xh = sx[off + 32 + i];
-                                    sl   += static_cast<float>((by & 0xFu) + ((hb & u1) ? 16u : 0u)) * xl;
-                                    xl_s += xl;
-                                    sh_a += static_cast<float>((by >> 4)   + ((hb & u2) ? 16u : 0u)) * xh;
-                                    xh_s += xh;
-                                }
-                                acc += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
-                            }
-                            // Pass 1
-                            {
-                                uint32_t b_lo0 = (s2 >> (sh + 0)) & 0xFFu;
-                                uint32_t b_lo1 = (s2 >> (sh + 8)) & 0xFFu;
-                                float d1  = d    * static_cast<float>((b_lo0 & 0xFu) | (((s0 >> (sh + 0)) & 0xC0u) >> 2));
-                                float dm1 = dmin * static_cast<float>((b_lo0 >> 4)   | (((s1 >> (sh + 0)) & 0xC0u) >> 2));
-                                float d2  = d    * static_cast<float>((b_lo1 & 0xFu) | (((s0 >> (sh + 8)) & 0xC0u) >> 2));
-                                float dm2 = dmin * static_cast<float>((b_lo1 >> 4)   | (((s1 >> (sh + 8)) & 0xC0u) >> 2));
-                                uint32_t u1 = 1u << ((2 + grp2) * 2), u2 = 2u << ((2 + grp2) * 2);
-                                uint32_t qv = ql32[16 + lane];
-                                int off = (2 + grp2) * 64 + l4;
-                                float sl = 0.0f, xl_s = 0.0f, sh_a = 0.0f, xh_s = 0.0f;
-                                #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    uint32_t by = (qv >> (i * 8)) & 0xFFu;
-                                    uint32_t hb = (hv >> (i * 8)) & 0xFFu;
-                                    float xl = sx[off + i];
-                                    float xh = sx[off + 32 + i];
-                                    sl   += static_cast<float>((by & 0xFu) + ((hb & u1) ? 16u : 0u)) * xl;
-                                    xl_s += xl;
-                                    sh_a += static_cast<float>((by >> 4)   + ((hb & u2) ? 16u : 0u)) * xh;
-                                    xh_s += xh;
-                                }
-                                acc += d1 * sl - dm1 * xl_s + d2 * sh_a - dm2 * xh_s;
-                            }
-                        }
+                        if (act0) acc0 += eval_q5k(wr0, b);
+                        if (act1) acc1 += eval_q5k(wr1, b);
                         it.barrier(sycl::access::fence_space::local_space);
                     }
                 } else if constexpr (WType == GGML_IQ4_XS) {
                     int sub4 = lane >> 2;
                     int l4   = (lane & 3) * 4;
+                    auto eval_iq4xs = [&](const uint8_t* wrow, int b) -> float {
+                        const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 136);
+                        uint32_t h0 = hdr[0], scales_l = hdr[1];
+                        float d = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+                        uint32_t scales_h = h0 >> 16;
+                        const uint32_t* qs32 = hdr + 2;
+                        float res = 0.0f;
+                        #pragma unroll
+                        for (int pass = 0; pass < 2; ++pass) {
+                            int ib = pass * 4 + sub4;
+                            int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4));
+                            float dl = d * static_cast<float>(ls - 32);
+                            uint32_t qv = qs32[pass * 16 + lane];
+                            int off = ib * 32 + l4;
+                            float s_acc = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                                s_acc += iq4nl_val(by & 0xFu) * sx[off + i]
+                                       + iq4nl_val(by >> 4)   * sx[off + 16 + i];
+                            }
+                            res += dl * s_acc;
+                        }
+                        return res;
+                    };
                     for (int b = 0; b < n_blocks; ++b) {
                         sx[tid] = X[b * 256 + tid];
                         it.barrier(sycl::access::fence_space::local_space);
-                        if (active) {
-                            const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 136);
-                            uint32_t h0 = hdr[0], scales_l = hdr[1];
-                            float d = f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
-                            uint32_t scales_h = h0 >> 16;
-                            const uint32_t* qs32 = hdr + 2;
-                            #pragma unroll
-                            for (int pass = 0; pass < 2; ++pass) {
-                                int ib = pass * 4 + sub4;
-                                int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4));
-                                float dl = d * static_cast<float>(ls - 32);
-                                uint32_t qv = qs32[pass * 16 + lane];
-                                int off = ib * 32 + l4;
-                                float s_acc = 0.0f;
-                                #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    uint32_t by = (qv >> (i * 8)) & 0xFFu;
-                                    s_acc += iq4nl_val(by & 0xFu) * sx[off + i]
-                                           + iq4nl_val(by >> 4)   * sx[off + 16 + i];
-                                }
-                                acc += dl * s_acc;
-                            }
-                        }
+                        if (act0) acc0 += eval_iq4xs(wr0, b);
+                        if (act1) acc1 += eval_iq4xs(wr1, b);
                         it.barrier(sycl::access::fence_space::local_space);
                     }
                 } else if constexpr (WType == GGML_Q6_K) {
+                    auto eval_q6k = [&](const uint8_t* wrow, int b) -> float {
+                        const uint8_t* blk = wrow + static_cast<size_t>(b) * 210;
+                        const uint8_t* ql = blk;
+                        const uint8_t* qh = blk + 128;
+                        const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+                        float d = f16_bits_to_f32(rd_u16(blk + 208));
+                        float res = 0.0f;
+                        #pragma unroll
+                        for (int half_i = 0; half_i < 2; ++half_i) {
+                            const uint8_t* ql_h = ql + half_i * 64;
+                            const uint8_t* qh_h = qh + half_i * 32;
+                            const int8_t*  sc_h = sc + half_i * 8;
+                            #pragma unroll
+                            for (int p = 0; p < 2; ++p) {
+                                int l = p * 16 + lane;
+                                uint8_t ql0 = ql_h[l];
+                                uint8_t ql1 = ql_h[l + 32];
+                                uint8_t qhv = qh_h[l];
+                                int off = half_i * 128 + l;
+                                res += d * (
+                                    static_cast<float>(sc_h[p + 0]) * static_cast<float>(static_cast<int>((ql0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32) * sx[off + 0] +
+                                    static_cast<float>(sc_h[p + 2]) * static_cast<float>(static_cast<int>((ql1 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32) * sx[off + 32] +
+                                    static_cast<float>(sc_h[p + 4]) * static_cast<float>(static_cast<int>((ql0 >>  4) | (((qhv >> 4) & 3) << 4)) - 32) * sx[off + 64] +
+                                    static_cast<float>(sc_h[p + 6]) * static_cast<float>(static_cast<int>((ql1 >>  4) | (((qhv >> 6) & 3) << 4)) - 32) * sx[off + 96]
+                                );
+                            }
+                        }
+                        return res;
+                    };
                     for (int b = 0; b < n_blocks; ++b) {
                         sx[tid] = X[b * 256 + tid];
                         it.barrier(sycl::access::fence_space::local_space);
-                        if (active) {
-                            const uint8_t* blk = wrow + static_cast<size_t>(b) * 210;
-                            const uint8_t* ql = blk;
-                            const uint8_t* qh = blk + 128;
-                            const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
-                            float d = f16_bits_to_f32(rd_u16(blk + 208));
-                            #pragma unroll
-                            for (int half_i = 0; half_i < 2; ++half_i) {
-                                const uint8_t* ql_h = ql + half_i * 64;
-                                const uint8_t* qh_h = qh + half_i * 32;
-                                const int8_t*  sc_h = sc + half_i * 8;
-                                #pragma unroll
-                                for (int p = 0; p < 2; ++p) {
-                                    int l = p * 16 + lane;
-                                    uint8_t ql0 = ql_h[l];
-                                    uint8_t ql1 = ql_h[l + 32];
-                                    uint8_t qhv = qh_h[l];
-                                    int off = half_i * 128 + l;
-                                    acc += d * (
-                                        static_cast<float>(sc_h[p + 0]) * static_cast<float>(static_cast<int>((ql0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32) * sx[off + 0] +
-                                        static_cast<float>(sc_h[p + 2]) * static_cast<float>(static_cast<int>((ql1 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32) * sx[off + 32] +
-                                        static_cast<float>(sc_h[p + 4]) * static_cast<float>(static_cast<int>((ql0 >>  4) | (((qhv >> 4) & 3) << 4)) - 32) * sx[off + 64] +
-                                        static_cast<float>(sc_h[p + 6]) * static_cast<float>(static_cast<int>((ql1 >>  4) | (((qhv >> 6) & 3) << 4)) - 32) * sx[off + 96]
-                                    );
-                                }
-                            }
-                        }
-                        it.barrier(sycl::access::fence_space::local_space);
-                    }
-                } else if constexpr (WType == GGML_Q8_0) {
-                    // 256-elem SLM tile = 8 Q8_0 blocks, 2 blocks/step (4 bytes/lane via 2x uint16_t)
-                    int blk_off = lane >> 3;
-                    int l4 = (lane & 7) * 4;
-                    int n_tiles = (K + 255) / 256;
-                    for (int t = 0; t < n_tiles; ++t) {
-                        int k_load = t * 256 + tid;
-                        sx[tid] = (k_load < K) ? X[k_load] : 0.0f;
-                        it.barrier(sycl::access::fence_space::local_space);
-                        if (active) {
-                            int b_start = t * 8;
-                            int b_end = b_start + 8;
-                            if (b_end > n_blocks) b_end = n_blocks;
-                            int b = b_start;
-                            for (; b + 1 < b_end; b += 2) {
-                                const uint8_t* blk = wrow + static_cast<size_t>(b + blk_off) * 34;
-                                float d = f16_bits_to_f32(rd_u16(blk));
-                                const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2 + l4);
-                                uint32_t u = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
-                                int off = (b - b_start + blk_off) * 32 + l4;
-                                float s_acc =
-                                    static_cast<float>(static_cast<int8_t>( u        & 0xFF)) * sx[off + 0] +
-                                    static_cast<float>(static_cast<int8_t>((u >>  8) & 0xFF)) * sx[off + 1] +
-                                    static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFF)) * sx[off + 2] +
-                                    static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFF)) * sx[off + 3];
-                                acc += d * s_acc;
-                            }
-                            if (b < b_end) {
-                                const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
-                                float d = f16_bits_to_f32(rd_u16(blk));
-                                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-                                int off = (b - b_start) * 32 + lane;
-                                acc += d * (static_cast<float>(qs[lane]) * sx[off] + static_cast<float>(qs[lane + 16]) * sx[off + 16]);
-                            }
-                        }
+                        if (act0) acc0 += eval_q6k(wr0, b);
+                        if (act1) acc1 += eval_q6k(wr1, b);
                         it.barrier(sycl::access::fence_space::local_space);
                     }
                 }
 
-                if (active) {
-                    float bv = bias ? bias[row] : 0.0f;
-                    float tot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (act0) {
+                    float tot = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
                     if (lane == 0) {
-                        if (add_to_y) Y[row] += tot + bv;
-                        else          Y[row]  = tot + bv;
+                        float bv = bias ? bias[row0] : 0.0f;
+                        if (add_to_y) Y[row0] += tot + bv;
+                        else          Y[row0]  = tot + bv;
+                    }
+                }
+                if (act1) {
+                    float tot = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
+                    if (lane == 0) {
+                        float bv = bias ? bias[row0 + 1] : 0.0f;
+                        if (add_to_y) Y[row0 + 1] += tot + bv;
+                        else          Y[row0 + 1]  = tot + bv;
                     }
                 }
             }
@@ -474,6 +448,9 @@ inline void launch_gemv_m1_slm(
     });
 }
 
+// -----------------------------------------------------------------------------
+// Batched Prefill GEMM (M > 1): Weight-reusing SIMD16 coalesced matmul
+// -----------------------------------------------------------------------------
 template <uint32_t WType, int MAX_M>
 inline void launch_gemm_typed(
     sycl::queue& q,
@@ -484,8 +461,12 @@ inline void launch_gemm_typed(
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
-    if constexpr (MAX_M == 1 && (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_IQ4_XS || WType == GGML_Q6_K)) {
-        launch_gemv_m1_slm<WType>(q, W, X, Y, N, K, bias, add_to_y);
+    if constexpr (MAX_M == 1) {
+        if constexpr (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_IQ4_XS || WType == GGML_Q6_K) {
+            launch_gemv_m1_slm_r2<WType>(q, W, X, Y, N, K, bias, add_to_y);
+        } else {
+            launch_gemv_m1_r4<WType>(q, W, X, Y, N, K, bias, add_to_y);
+        }
         return;
     }
 
@@ -653,7 +634,6 @@ inline void launch_gemm_typed(
                     }
                 }
             } else if constexpr (WType == GGML_Q6_K) {
-                // 16 lanes cooperate on each 256-elem Q6_K super-block (100% coalesced!)
                 for (int b = 0; b < n_blocks; ++b) {
                     const uint8_t* blk = wrow + static_cast<size_t>(b) * 210;
                     const uint8_t* ql = blk;
@@ -758,7 +738,7 @@ inline void launch_gemm(
 }
 
 // -----------------------------------------------------------------------------
-// GPU Embedding Lookup (dequantizes M token rows directly on device)
+// GPU Embedding Lookup (with optional scale for Gemma 4 sqrt(n_embd))
 // -----------------------------------------------------------------------------
 inline void launch_embed_lookup(
     sycl::queue& q,
@@ -766,7 +746,8 @@ inline void launch_embed_lookup(
     const uint8_t* W,
     const int32_t* token_ids,
     float* out,
-    int M, int embd
+    int M, int embd,
+    float scale = 1.0f
 ) {
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
     const int wg = 256;
@@ -795,9 +776,7 @@ inline void launch_embed_lookup(
                 const uint8_t* blk = row + static_cast<size_t>(b) * 144;
                 float d = f16_bits_to_f32(rd_u16(blk));
                 float dmin = f16_bits_to_f32(rd_u16(blk + 2));
-                int grp = r / 64;
-                int sub = (r % 64) / 32;
-                int l = r & 31;
+                int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
                 uint8_t sc, mn;
                 get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
                 uint8_t byte = blk[16 + grp * 32 + l];
@@ -808,9 +787,7 @@ inline void launch_embed_lookup(
                 const uint8_t* blk = row + static_cast<size_t>(b) * 176;
                 float d = f16_bits_to_f32(rd_u16(blk));
                 float dmin = f16_bits_to_f32(rd_u16(blk + 2));
-                int grp = r / 64;
-                int sub = (r % 64) / 32;
-                int l = r & 31;
+                int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
                 uint8_t sc, mn;
                 get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
                 uint8_t byte = blk[48 + grp * 32 + l];
@@ -821,16 +798,12 @@ inline void launch_embed_lookup(
             } else if (wtype == GGML_Q6_K) {
                 int b = k / 256, r = k & 255;
                 const uint8_t* blk = row + static_cast<size_t>(b) * 210;
-                int half_idx = r / 128;
-                int hr = r & 127;
-                int qpart = hr / 32;
-                int l = hr & 31;
+                int half_idx = r / 128, hr = r & 127, qpart = hr / 32, l = hr & 31;
                 const uint8_t* ql = blk + half_idx * 64;
                 const uint8_t* qh = blk + 128 + half_idx * 32;
                 const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192) + half_idx * 8;
                 float d = f16_bits_to_f32(rd_u16(blk + 208));
-                int is = l / 16;
-                int qv = 0, sci = 0;
+                int is = l / 16, qv = 0, sci = 0;
                 if (qpart == 0)      { qv = (ql[l]      & 0xF) | (((qh[l] >> 0) & 3) << 4); sci = is + 0; }
                 else if (qpart == 1) { qv = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4); sci = is + 2; }
                 else if (qpart == 2) { qv = (ql[l]      >>  4) | (((qh[l] >> 4) & 3) << 4); sci = is + 4; }
@@ -848,8 +821,7 @@ inline void launch_embed_lookup(
                 float d = f16_bits_to_f32(rd_u16(blk));
                 uint16_t scales_h = rd_u16(blk + 2);
                 const uint8_t* scales_l = blk + 4;
-                int ib = r / 32;
-                int j = r & 31;
+                int ib = r / 32, j = r & 31;
                 int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
                 float dl = d * static_cast<float>(ls - 32);
                 uint8_t byte = blk[8 + ib * 16 + (j & 15)];
@@ -862,13 +834,13 @@ inline void launch_embed_lookup(
             } else if (wtype == GGML_F32) {
                 val = rd_f32(row + k * 4);
             }
-            out[static_cast<size_t>(m) * embd + k] = val;
+            out[static_cast<size_t>(m) * embd + k] = val * scale;
         }
     );
 }
 
 // -----------------------------------------------------------------------------
-// Fast GPU Argmax (single WG of 256 over vocab_size logits -> int32_t* out_id)
+// Deterministic GPU Argmax (single WG of 256 over vocab_size logits -> int32_t*)
 // -----------------------------------------------------------------------------
 inline void launch_argmax(sycl::queue& q, const float* logits, int vocab_size, int32_t* out_id) {
     constexpr int WG = 256;

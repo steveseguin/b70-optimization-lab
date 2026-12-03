@@ -600,23 +600,23 @@ Style genome (duotone-hixffp):
               <td>Live 1M&ndash;2M context &middot; 86/86 LMX verified</td>
             </tr>
             <tr>
-              <td><strong>Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
-              <td><strong>59.7 tok/s</strong> (1&times;)</td>
+              <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
+              <td><strong>45.0</strong> &middot; <strong>59.7 tok/s</strong> (1&times;)</td>
+              <td>Native B70 &middot; FP16 &amp; Q8 KV &middot; up to 4&times; TP</td>
+            </tr>
+            <tr>
+              <td><strong>Gemma 4 12B &amp; Qwen3-14B</strong> <small style="color:var(--muted);">(Q8_0 / Q4_K_M)</small></td>
+              <td><strong>30.7</strong> &middot; <strong>33.7 tok/s</strong> (1&times;)</td>
               <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
             </tr>
             <tr>
-              <td><strong>Qwen3-14B &amp; DeepSeek-R1-Distill-14B</strong> <small style="color:var(--muted);">(Q4_K_M)</small></td>
-              <td><strong>33.7 tok/s</strong> (1&times;)</td>
-              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
+              <td><strong>Qwen3.8-27B &amp; Mistral-24B</strong> <small style="color:var(--muted);">(Q4_K_M / Q8_0)</small></td>
+              <td><strong>16.6&ndash;19.8</strong> (1&times;) &middot; <strong>23.6 tok/s</strong> (2&times;)</td>
+              <td>Native B70 &middot; 1&times;/2&times;/4&times; TP &middot; 96/96 exact</td>
             </tr>
             <tr>
-              <td><strong>Mistral-Small-3.2-24B &amp; Llama</strong> <small style="color:var(--muted);">(UD-Q4_K_XL)</small></td>
-              <td><strong>19.8 tok/s</strong> (1&times;)</td>
-              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
-            </tr>
-            <tr>
-              <td><strong>Other GGUF models</strong> <small style="color:var(--muted);">(Gemma 4, LFM2.5, &hellip;)</small></td>
-              <td>Gemma 4 <strong>122</strong> &middot; LFM2.5 <strong>138 tok/s</strong></td>
+              <td><strong>Other GGUF models</strong> <small style="color:var(--muted);">(Gemma 4 26B MoE, LFM2.5, &hellip;)</small></td>
+              <td>Gemma 4 26B <strong>122</strong> &middot; LFM2.5 <strong>138 tok/s</strong></td>
               <td>Automatic <code>llama.cpp</code> fallback</td>
             </tr>
           </tbody>
@@ -648,8 +648,8 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <h3>Everyday fast local chat</h3>
         <ul>
           <li><strong>Inkling-2-Mini</strong> &mdash; 182&ndash;199 tok/s (<code>b70 run inkling-2-mini</code>)</li>
-          <li><strong>Qwen3-14B / Phi-4 / Mistral-24B</strong> &mdash; 20&ndash;60 tok/s native B70</li>
-          <li><strong>Gemma 4 26B</strong> (122 tok/s) &middot; <strong>Qwen3.8 27B INT4</strong> (81 tok/s, vLLM)</li>
+          <li><strong>Qwen3.5-9B / Gemma 4 12B / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;60 tok/s native B70</li>
+          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (122 tok/s)</li>
         </ul>
         <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>
       </article>

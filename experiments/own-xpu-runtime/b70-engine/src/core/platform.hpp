@@ -1,5 +1,5 @@
 #pragma once
-// platform.hpp — Minimal OS abstraction (Linux mmap / Windows CreateFileMapping seam).
+// core/platform.hpp — Minimal OS abstraction (Linux mmap + page eviction / Windows CreateFileMapping seam).
 
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +34,6 @@ struct MappedFile {
     MappedFile& operator=(const MappedFile&) = delete;
 
     explicit MappedFile(const std::string& path) { open(path); }
-
     ~MappedFile() { close(); }
 
     void open(const std::string& path) {

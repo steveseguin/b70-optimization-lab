@@ -22,7 +22,14 @@ sys.path.insert(0, str(CLI_ROOT))
 from b70_cli import catalog, daemon, downloader, gguf, hardware, main, planner  # noqa: E402
 
 
-def _make_synthetic_gguf(path: Path, arch: str, name: str, ctx_len: int = 32768, file_type: int = 30) -> Path:
+def _make_synthetic_gguf(
+    path: Path,
+    arch: str,
+    name: str,
+    ctx_len: int = 32768,
+    file_type: int = 30,
+    expert_count: int = 0,
+) -> Path:
     def pack_str(s: str) -> bytes:
         b = s.encode("utf-8")
         return struct.pack("<Q", len(b)) + b
@@ -34,6 +41,8 @@ def _make_synthetic_gguf(path: Path, arch: str, name: str, ctx_len: int = 32768,
         (f"{arch}.context_length", 4, struct.pack("<I", ctx_len)),
         ("tokenizer.chat_template", 8, pack_str("{{ messages }}")),
     ]
+    if expert_count > 0:
+        kvs.append((f"{arch}.expert_count", 4, struct.pack("<I", expert_count)))
     with path.open("wb") as f:
         f.write(b"GGUF")
         f.write(struct.pack("<IQQ", 3, 0, len(kvs)))
@@ -72,6 +81,8 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             _make_synthetic_gguf(d / "dflash2-Inkling-2-Mini-Q8_0.gguf", "inkling2_draft", "DFlash2")
             _make_synthetic_gguf(d / "custom-llama-8b.gguf", "llama", "Custom Llama 8B")
             _make_synthetic_gguf(d / "custom-gemma4-12b.gguf", "gemma4", "Custom Gemma4 12B")
+            _make_synthetic_gguf(d / "custom-gemma4-moe.gguf", "gemma4", "Custom Gemma4 MoE", expert_count=128)
+            _make_synthetic_gguf(d / "custom-qwen35-9b.gguf", "qwen35", "Custom Qwen3.5 9B")
 
             entries = catalog.discover_models(extra_dirs=[d])
             self.assertEqual(entries[0].id, "inkling-2-mini")
@@ -79,13 +90,14 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             self.assertTrue(entries[0].local_path and entries[0].local_path.endswith("Inkling-2-Mini-UD-IQ4_XS.gguf"))
             self.assertTrue(entries[0].drafter_path and entries[0].drafter_path.endswith("dflash2-Inkling-2-Mini-Q8_0.gguf"))
 
-            custom = next((e for e in entries if e.id == "custom-llama-8b"), None)
-            self.assertIsNotNone(custom)
-            self.assertEqual(custom.tier, 1)
-            self.assertEqual(custom.engine, "b70-universal")
-            self.assertEqual(custom.architecture, "llama")
+            for cid, expected_arch in (("custom-llama-8b", "llama"), ("custom-gemma4-12b", "gemma4"), ("custom-qwen35-9b", "qwen35")):
+                custom = next((e for e in entries if e.id == cid), None)
+                self.assertIsNotNone(custom)
+                self.assertEqual(custom.tier, 1)
+                self.assertEqual(custom.engine, "b70-universal")
+                self.assertEqual(custom.architecture, expected_arch)
 
-            t2 = next((e for e in entries if e.id == "custom-gemma4-12b"), None)
+            t2 = next((e for e in entries if e.id == "custom-gemma4-moe"), None)
             self.assertIsNotNone(t2)
             self.assertEqual(t2.tier, 2)
             self.assertEqual(t2.engine, "llama-server")
@@ -93,8 +105,10 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             # Direct path resolution
             direct = catalog.resolve_model(str(d / "custom-llama-8b.gguf"))
             self.assertEqual(direct.engine, "b70-universal")
-            direct2 = catalog.resolve_model(str(d / "custom-gemma4-12b.gguf"))
-            self.assertEqual(direct2.engine, "llama-server")
+            direct_g4 = catalog.resolve_model(str(d / "custom-gemma4-12b.gguf"))
+            self.assertEqual(direct_g4.engine, "b70-universal")
+            direct_moe = catalog.resolve_model(str(d / "custom-gemma4-moe.gguf"))
+            self.assertEqual(direct_moe.engine, "llama-server")
 
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
@@ -221,7 +235,7 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
             (eng / "serve" / "universal_server.py").write_text("", encoding="utf-8")
             (eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
 
-            for arch in ("llama", "qwen2", "qwen3", "phi3"):
+            for arch in ("llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35"):
                 p = _make_synthetic_gguf(td_p / f"{arch}.gguf", arch, f"Test {arch}")
                 entry = catalog.resolve_model(str(p))
                 self.assertEqual(entry.engine, "b70-universal")
@@ -237,6 +251,13 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
                     self.assertEqual(pl_bal.effective_quality, "balanced")
                     self.assertEqual(pl_bal.command[pl_bal.command.index("--kv") + 1], "q8")
                     self.assertIn("BALANCED", pl_bal.fidelity_badge)
+
+                    if arch in catalog.B70_UNIVERSAL_TP_ARCHS:
+                        pl_tp2 = planner.build_launch_plan(entry, planner.LaunchOptions(gpus=2), free_cards=[4, 5])
+                        self.assertEqual(pl_tp2.cards, [4, 5])
+                        self.assertIn("--cards", pl_tp2.command)
+                        self.assertEqual(pl_tp2.command[pl_tp2.command.index("--cards") + 1], "4,5")
+                        self.assertIn("TP=2", pl_tp2.topology_label)
 
                     with self.assertRaises(ValueError):
                         planner.build_launch_plan(

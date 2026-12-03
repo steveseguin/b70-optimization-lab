@@ -1,5 +1,6 @@
 #pragma once
-// gguf.hpp — Zero-copy GGUF v2/v3 reader + unified ModelConfig for llama / qwen2 / qwen3 / phi3.
+// core/gguf.hpp — Zero-copy GGUF v2/v3 reader + unified ModelConfig for
+// llama, qwen2, qwen3, phi3, gemma4, and qwen35 (hybrid Gated DeltaNet + Full Attention).
 
 #include "platform.hpp"
 
@@ -104,6 +105,7 @@ struct ModelConfig {
     int vocab_size = 0;
     int max_ctx_train = 4096;
     int orig_ctx_len = 4096;
+    int expert_count = 0;
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     float rope_attn_factor = 1.0f;
@@ -111,6 +113,26 @@ struct ModelConfig {
     int bos_id = -1;
     int eos_id = -1;
     int eot_id = -1;
+
+    // Gemma 4 extensions
+    int swa_window = 0;
+    int head_dim_swa = 0;
+    int rope_dim_swa = 0;
+    float rope_theta_swa = 10000.0f;
+    float final_logit_softcap = 0.0f;
+    int shared_kv_layers = 0;
+    int n_embd_per_layer = 0;
+    std::vector<int> layer_kv_heads;
+    std::vector<bool> layer_is_swa;
+
+    // Qwen 3.5 / Gated DeltaNet extensions
+    int full_attn_interval = 4;
+    int ssm_conv_kernel = 4;
+    int ssm_state_size = 128;
+    int ssm_group_count = 16;
+    int ssm_time_step_rank = 32;
+    int ssm_inner_size = 0;
+    std::vector<bool> layer_is_recurrent;
 };
 
 class GGUFFile {
@@ -121,6 +143,7 @@ public:
     std::unordered_map<std::string, int64_t> meta_i;
     std::unordered_map<std::string, double> meta_f;
     std::unordered_map<std::string, std::string> meta_s;
+    std::unordered_map<std::string, std::vector<int64_t>> meta_ia;
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
 
@@ -167,23 +190,36 @@ private:
         }
     }
 
-    void skip_val(uint32_t t) {
-        if (t == 8) {
-            uint64_t len = read_pod<uint64_t>();
-            pos_ += static_cast<size_t>(len);
-        } else if (t == 9) {
-            uint32_t at = read_pod<uint32_t>();
-            uint64_t cnt = read_pod<uint64_t>();
-            if (at == 8) {
-                for (uint64_t i = 0; i < cnt; ++i) {
-                    uint64_t len = read_pod<uint64_t>();
-                    pos_ += static_cast<size_t>(len);
-                }
-            } else {
-                pos_ += scalar_size(at) * static_cast<size_t>(cnt);
+    int64_t read_int_scalar(uint32_t t) {
+        switch (t) {
+            case 0:  return read_pod<uint8_t>();
+            case 1:  return read_pod<int8_t>();
+            case 2:  return read_pod<uint16_t>();
+            case 3:  return read_pod<int16_t>();
+            case 4:  return read_pod<uint32_t>();
+            case 5:  return read_pod<int32_t>();
+            case 7:  return read_pod<uint8_t>();
+            case 10: return static_cast<int64_t>(read_pod<uint64_t>());
+            case 11: return read_pod<int64_t>();
+            default: throw std::runtime_error("Not an integer GGUF scalar type");
+        }
+    }
+
+    void read_or_skip_array(const std::string& k) {
+        uint32_t at = read_pod<uint32_t>();
+        uint64_t cnt = read_pod<uint64_t>();
+        if (at == 8) {
+            for (uint64_t i = 0; i < cnt; ++i) {
+                uint64_t len = read_pod<uint64_t>();
+                pos_ += static_cast<size_t>(len);
             }
+        } else if (cnt <= 512 && (at == 0 || at == 1 || at == 2 || at == 3 || at == 4 || at == 5 || at == 7 || at == 10 || at == 11)) {
+            std::vector<int64_t> arr;
+            arr.reserve(static_cast<size_t>(cnt));
+            for (uint64_t i = 0; i < cnt; ++i) arr.push_back(read_int_scalar(at));
+            meta_ia[k] = std::move(arr);
         } else {
-            pos_ += scalar_size(t);
+            pos_ += scalar_size(at) * static_cast<size_t>(cnt);
         }
     }
 
@@ -200,23 +236,19 @@ private:
             std::string k = read_str();
             uint32_t t = read_pod<uint32_t>();
             switch (t) {
-                case 0:  meta_i[k] = read_pod<uint8_t>(); break;
-                case 1:  meta_i[k] = read_pod<int8_t>(); break;
-                case 2:  meta_i[k] = read_pod<uint16_t>(); break;
-                case 3:  meta_i[k] = read_pod<int16_t>(); break;
-                case 4:  meta_i[k] = read_pod<uint32_t>(); break;
-                case 5:  meta_i[k] = read_pod<int32_t>(); break;
+                case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 10: case 11:
+                    meta_i[k] = read_int_scalar(t); break;
                 case 6:  meta_f[k] = read_pod<float>(); break;
-                case 7:  meta_i[k] = read_pod<uint8_t>(); break;
+                case 12: meta_f[k] = read_pod<double>(); break;
                 case 8: {
                     std::string s = read_str();
                     if (s.size() <= 4096) meta_s[k] = std::move(s);
                     break;
                 }
-                case 10: meta_i[k] = static_cast<int64_t>(read_pod<uint64_t>()); break;
-                case 11: meta_i[k] = read_pod<int64_t>(); break;
-                case 12: meta_f[k] = read_pod<double>(); break;
-                default: skip_val(t); break;
+                case 9:
+                    read_or_skip_array(k); break;
+                default:
+                    throw std::runtime_error("Unknown GGUF kv type: " + std::to_string(t));
             }
         }
 
@@ -270,12 +302,53 @@ private:
         cfg.rope_dim = gi("rope.dimension_count", cfg.head_dim);
         cfg.max_ctx_train = gi("context_length", 4096);
         cfg.orig_ctx_len = gi("rope.scaling.original_context_length", cfg.max_ctx_train);
+        cfg.expert_count = gi("expert_count", 0);
         cfg.rms_eps = gf("attention.layer_norm_rms_epsilon", 1e-5f);
         cfg.rope_theta = gf("rope.freq_base", 10000.0f);
         cfg.rope_attn_factor = gf("rope.scaling.attn_factor", 1.0f);
 
-        // Exact RoPE convention matching llama.cpp
-        cfg.rope_neox = (cfg.arch == "qwen2" || cfg.arch == "qwen3" || cfg.arch == "phi3");
+        // Exact RoPE convention matching llama.cpp (text-only IMROPE on qwen35 == NEOX on rope_dim)
+        cfg.rope_neox = (cfg.arch == "qwen2" || cfg.arch == "qwen3" || cfg.arch == "phi3" ||
+                         cfg.arch == "gemma4" || cfg.arch == "qwen35");
+
+        // Gemma 4 per-layer arrays & parameters
+        cfg.swa_window = gi("attention.sliding_window", 0);
+        cfg.head_dim_swa = gi("attention.key_length_swa", cfg.head_dim);
+        cfg.rope_dim_swa = gi("rope.dimension_count_swa", cfg.head_dim_swa);
+        cfg.rope_theta_swa = gf("rope.freq_base_swa", 10000.0f);
+        cfg.final_logit_softcap = gf("final_logit_softcapping", 0.0f);
+        cfg.shared_kv_layers = gi("attention.shared_kv_layers", 0);
+        cfg.n_embd_per_layer = gi("embedding_length_per_layer_input", 0);
+
+        cfg.layer_kv_heads.assign(cfg.n_layers, cfg.n_kv_heads);
+        if (auto it = meta_ia.find(p + "attention.head_count_kv"); it != meta_ia.end()) {
+            for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
+                cfg.layer_kv_heads[l] = static_cast<int>(it->second[l]);
+            if (!cfg.layer_kv_heads.empty()) cfg.n_kv_heads = cfg.layer_kv_heads[0];
+        }
+        cfg.layer_is_swa.assign(cfg.n_layers, false);
+        if (auto it = meta_ia.find(p + "attention.sliding_window_pattern"); it != meta_ia.end()) {
+            for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
+                cfg.layer_is_swa[l] = (it->second[l] != 0);
+        }
+
+        // Qwen 3.5 hybrid Gated DeltaNet parameters
+        cfg.full_attn_interval = gi("full_attention_interval", 4);
+        cfg.ssm_conv_kernel = gi("ssm.conv_kernel", 4);
+        cfg.ssm_state_size = gi("ssm.state_size", 128);
+        cfg.ssm_group_count = gi("ssm.group_count", 16);
+        cfg.ssm_time_step_rank = gi("ssm.time_step_rank", 32);
+        cfg.ssm_inner_size = gi("ssm.inner_size", 0);
+        cfg.layer_is_recurrent.assign(cfg.n_layers, false);
+        if (cfg.arch == "qwen35") {
+            if (auto it = meta_ia.find(p + "attention.recurrent_layers"); it != meta_ia.end()) {
+                for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
+                    cfg.layer_is_recurrent[l] = (it->second[l] != 0);
+            } else {
+                for (int l = 0; l < cfg.n_layers; ++l)
+                    cfg.layer_is_recurrent[l] = ((l + 1) % cfg.full_attn_interval != 0);
+            }
+        }
 
         const TensorInfo& emb = require("token_embd.weight");
         cfg.vocab_size = static_cast<int>(emb.ne[1]);

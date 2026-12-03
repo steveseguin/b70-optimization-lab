@@ -79,15 +79,17 @@
   </section>
 
   <section id="b70-universal">
-    <h2>Universal Xe2 Multi-Architecture Engine (<code>b70_engine</code> v0.1)</h2>
-    <p>A single <code>881 KB</code> strict-IEEE Xe2 SYCL binary (packaged as a <code>25.1 MiB</code> zero-oneAPI, zero-Python-deps release) that runs <code>llama</code>, <code>qwen2</code>, <code>qwen3</code>, and <code>phi3</code> GGUFs (<code>Q8_0</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, <code>Q4_0</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>) natively on Intel Arc Pro B70 with both <strong>lossless FP16 KV</strong> and <strong>balanced Q8_0 KV</strong> (<code>-47%</code> KV VRAM):</p>
+    <h2>Shared Xe2 Multi-Architecture Core (<code>b70_engine</code> v0.4)</h2>
+    <p>Built on a modular shared Xe2 core (<code>src/core/</code> + thin per-architecture graphs in <code>src/models/</code>) inside the unified <code>79 MiB</code> zero-oneAPI B70 Runtime release. Supports <code>llama</code>, <code>qwen2</code>, <code>qwen3</code>, <code>phi3</code>, dense <code>gemma4</code>, and hybrid <code>qwen35</code> / <code>qwen3.8</code> Gated DeltaNet GGUFs (<code>Q8_0</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, <code>Q4_0</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>) natively on Intel Arc Pro B70 with <strong>lossless FP16 KV</strong>, <strong>balanced Q8_0 KV</strong> (<code>-47%</code> KV VRAM), and <strong>1×/2×/4× Tensor Parallelism</strong>:</p>
     <ul>
       <li><strong>Phi-4-mini-instruct Q8_0 (<code>phi3</code>):</strong> <strong>59.7 / 59.0 tok/s</strong> (FP16 / Q8 KV, 4.30 / 4.07 GiB VRAM, 96/96 exact parity).</li>
-      <li><strong>Qwen3-14B Q4_K_M (<code>qwen3</code>):</strong> <strong>33.7 / 33.4 tok/s</strong> (~304 GB/s effective B70 bandwidth, 9.01 / 8.72 GiB VRAM, 96/96 exact).</li>
-      <li><strong>DeepSeek-R1-Distill-Qwen-14B Q4_K_M (<code>qwen2</code>):</strong> <strong>33.6 / 33.4 tok/s</strong> (9.13 / 8.77 GiB VRAM, 96/96 exact).</li>
-      <li><strong>Mistral-Small-3.2-24B UD-Q4_K_XL (<code>llama</code>, <code>IQ4_XS</code>+K-quants):</strong> <strong>19.8 / 19.7 tok/s</strong> (~287 GB/s, 14.19 / 13.89 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Qwen3.5-9B Q8_0 (<code>qwen35</code>):</strong> <strong>44.9 / 45.0 tok/s</strong> (~405 GB/s, 9.17 / 9.06 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Qwen3-14B Q4_K_M (<code>qwen3</code>) &amp; DeepSeek-R1-Distill-14B (<code>qwen2</code>):</strong> <strong>33.7 / 33.4 tok/s</strong> (~304 GB/s, 9.01 / 8.72 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Gemma 4 12B-it Q8_0 (<code>gemma4</code>):</strong> <strong>30.7 / 30.6 tok/s</strong> (~389 GB/s, 13.11 / 12.49 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Mistral-Small-3.2-24B UD-Q4_K_XL (<code>llama</code>):</strong> <strong>19.8 / 19.7 tok/s</strong> (~287 GB/s, 14.19 / 13.89 GiB VRAM, 96/96 exact).</li>
+      <li><strong>Qwen3.8-27B Q4_K_M / Q8_0 (<code>qwen35</code>):</strong> <strong>16.6 / 14.5 tok/s</strong> on 1× B70 (~418 GB/s on Q8_0 = 91.8% of GDDR6 peak), scaling to <strong>23.6 / 21.1 tok/s</strong> on 2× B70 TP=2 (96/96 exact <code>TP1==TP2</code> &amp; <code>f16==q8</code>).</li>
     </ul>
-    <p><a href="downloads.html#universal-release">Download unified B70 Runtime</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57">GitHub Release (<code>b70-runtime-v0.3-win57</code>)</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/b70-engine">Engine source</a>.</p>
+    <p><a href="downloads.html#universal-release">Download unified B70 Runtime</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.4-win57">GitHub Release (<code>b70-runtime-v0.4-win57</code>)</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/experiments/own-xpu-runtime/b70-engine">Engine source</a>.</p>
   </section>
 
   <section id="deepseek-v41">

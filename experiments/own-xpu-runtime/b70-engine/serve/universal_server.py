@@ -71,7 +71,22 @@ def format_chat_prompt(arch: str, messages: list[dict[str, Any]], model_name: st
             parts.append(f"<|{role}|>{content}<|end|>")
         parts.append("<|assistant|>")
         return "".join(parts), ["<|end|>", "<|endoftext|>"]
-    if arch in ("qwen2", "qwen3") and "deepseek" not in low:
+    if arch == "gemma4":
+        parts = ["<bos>"]
+        sys_txt = ""
+        for m in messages:
+            role = m.get("role", "user")
+            content = str(m.get("content") or "")
+            if role == "system":
+                sys_txt += content + "\n\n"
+            elif role == "user":
+                parts.append(f"<|turn>user\n{sys_txt}{content}<turn|>\n")
+                sys_txt = ""
+            elif role == "assistant":
+                parts.append(f"<|turn>model\n{content}<turn|>\n")
+        parts.append("<|turn>model\n")
+        return "".join(parts), ["<turn|>", "<eos>"]
+    if arch in ("qwen2", "qwen3", "qwen35") and "deepseek" not in low:
         parts = []
         for m in messages:
             role = m.get("role", "user")
@@ -116,12 +131,23 @@ def format_chat_prompt(arch: str, messages: list[dict[str, Any]], model_name: st
 
 
 class EngineWorker:
-    def __init__(self, engine_bin: str, on_card: str | None, card: int, gguf: str, ctx: int, kv: str):
+    def __init__(self, engine_bin: str, on_card: str | None, card: int, cards: str, gguf: str, ctx: int, kv: str):
+        card_spec = cards.strip() if cards.strip() else str(card)
+        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
+        is_multi = len(card_list) > 1
         if on_card and Path(on_card).is_file():
-            # on-card.sh isolates ONEAPI_DEVICE_SELECTOR=level_zero:<card>, so device index inside is 0
-            cmd = [on_card, str(card), engine_bin, "--model", gguf, "--card", "0", "--ctx", str(ctx), "--kv", kv, "--serve"]
+            if is_multi:
+                # on-card.sh sets ONEAPI_DEVICE_SELECTOR="level_zero:c0;level_zero:c1;...", exposing 0..k-1 inside
+                local_cards = ",".join(str(i) for i in range(len(card_list)))
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--cards", local_cards, "--ctx", str(ctx), "--kv", kv, "--serve"]
+            else:
+                # on-card.sh isolates ONEAPI_DEVICE_SELECTOR=level_zero:<card>, so device index inside is 0
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--card", "0", "--ctx", str(ctx), "--kv", kv, "--serve"]
         else:
-            cmd = [engine_bin, "--model", gguf, "--card", str(card), "--ctx", str(ctx), "--kv", kv, "--serve"]
+            if is_multi:
+                cmd = [engine_bin, "--model", gguf, "--cards", card_spec, "--ctx", str(ctx), "--kv", kv, "--serve"]
+            else:
+                cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, "--serve"]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -214,6 +240,7 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="Path to GGUF file")
     ap.add_argument("--model-name", default="b70-model")
     ap.add_argument("--card", type=int, default=0)
+    ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--kv", choices=("f16", "q8"), default="f16")
     ap.add_argument("--host", default="127.0.0.1")
@@ -221,7 +248,7 @@ def main() -> int:
     args = ap.parse_args()
 
     tok = TokHelper(args.tokhelper, args.model)
-    eng = EngineWorker(args.engine_bin, args.on_card or None, args.card, args.model, args.ctx, args.kv)
+    eng = EngineWorker(args.engine_bin, args.on_card or None, args.card, args.cards, args.model, args.ctx, args.kv)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

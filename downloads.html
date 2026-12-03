@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "b70-runtime-v0.3-win57",
+  "softwareVersion": "b70-runtime-v0.4-win57",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.4-win57/b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -117,14 +117,14 @@
       <span class="s">182.1 cold · 198.7 LMX DFlash2 · 663.3 tok/s @ c=32 wide</span>
     </div>
     <div class="dl-stat">
-      <span class="k">Universal Xe2 · 4 Archs</span>
-      <span class="v">20–60 tok/s</span>
-      <span class="s">25.1 MiB zero-oneAPI · Phi-4 59.7 · Qwen3-14B 33.7 · Mistral-24B 19.8</span>
+      <span class="k">6+ Native Families · 1×–4× TP</span>
+      <span class="v">15–60 tok/s</span>
+      <span class="s">One 79 MiB zero-oneAPI bundle · Gemma 4 12B 30.7 · Qwen3.5 45.0 · Qwen3.8 27B 23.6 (2×)</span>
     </div>
   </div>
 
   <section id="cli-install">
-    <h2>1. Recommended: One-Command <code>b70</code> CLI (v0.3.0)</h2>
+    <h2>1. Recommended: One-Command <code>b70</code> CLI (v0.4.0)</h2>
     <p>Pure Python 3 standard library (zero build step). Auto-detects your Intel Arc Pro B70 GPUs, downloads missing GGUFs + zero-oneAPI engine binaries with SHA-256 verification, serves <strong>multiple models simultaneously across B70 cards</strong> behind one OpenAI API (<code>:8001</code>) with least-busy routing, and ships with both a live terminal monitor (<code>b70 top</code>) and a built-in Web Dashboard (<code>/ui</code>).</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
@@ -187,35 +187,35 @@ b70 ui</pre>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">b70-runtime-v0.3-win57 · Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">b70-runtime-v0.4-win57 · Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.3-win57</code>)</h3>
-          <p style="margin:0;color:var(--muted);">One 78.9 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
+          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.4-win57</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 79 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
         </div>
       </div>
 
       <p><strong>Included in one verified download (with bundled Intel SYCL + Level Zero runtime in <code>lib/</code>):</strong></p>
       <ul>
         <li><strong>Inkling-2-Mini (Mega-Win #57):</strong> 1×/2×/4× B70 TP (up to <strong>286.5</strong> LMX / <strong>330.9 tok/s</strong> peak code, 86/86 verified, live 2M ctx) and wide c=32 serving (<strong>663.3 tok/s</strong>).</li>
-        <li><strong>Dense GGUF models:</strong> Native B70 support for <strong>Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV).</li>
-        <li><strong>Complete serving stack:</strong> OpenAI-compatible HTTP servers, GGUF tokenizer, card locking, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
+        <li><strong>Dense &amp; Hybrid GGUF models (shared Xe2 core, 1×/2×/4× TP):</strong> Native B70 support for <strong>Gemma 4 (dense), Qwen 3.5 / 3.8 (hybrid Gated DeltaNet), Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV).</li>
+        <li><strong>Complete serving stack:</strong> OpenAI-compatible HTTP servers, GGUF tokenizer, multi-card locking, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
       </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 78.9 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.3-win57/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.4-win57/b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 79 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.4-win57">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.4-win57/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.4-win57/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>dcd8d293e239a2e55364e0e919bfaae0a5425cc1bd3f442f44bdaae479ca037b</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>051d4e106f09be315422c2a8afa721d59ae4dd01029e4f9e76bc47de7de7b6c6</code></p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64
+tar -xzf b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
@@ -273,7 +273,7 @@ sha256sum -c SHA256SUMS.txt</pre>
     </div>
     <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
 
-    <h3>Verified Dense GGUF Speeds (1× Arc Pro B70, Native FP16 &amp; Q8_0 KV)</h3>
+    <h3>Verified Dense &amp; Hybrid GGUF Speeds (Arc Pro B70, Native FP16 &amp; Q8_0 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -283,7 +283,7 @@ sha256sum -c SHA256SUMS.txt</pre>
             <th>Quant</th>
             <th>VRAM (FP16 / Q8 KV)</th>
             <th>Decode (FP16 / Q8 KV)</th>
-            <th>f16 == q8 Parity</th>
+            <th>Parity</th>
           </tr>
         </thead>
         <tbody>
@@ -292,15 +292,23 @@ sha256sum -c SHA256SUMS.txt</pre>
             <td><code>phi3</code></td>
             <td><code>Q8_0</code></td>
             <td>4.30 / 4.07 GiB</td>
-            <td><strong>59.7 / 59.0 tok/s</strong></td>
+            <td><strong>59.7 / 59.0 tok/s</strong> (1×)</td>
             <td>96/96 exact (+ llama.cpp CPU parity)</td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3.5-9B</strong></td>
+            <td><code>qwen35</code></td>
+            <td><code>Q8_0</code></td>
+            <td>9.17 / 9.06 GiB</td>
+            <td><strong>44.9 / 45.0 tok/s</strong> (~405 GB/s, 1×)</td>
+            <td>96/96 exact</td>
           </tr>
           <tr>
             <td><strong>Qwen3-14B</strong></td>
             <td><code>qwen3</code></td>
             <td><code>Q4_K_M</code></td>
             <td>9.01 / 8.72 GiB</td>
-            <td><strong>33.7 / 33.4 tok/s</strong> (~304 GB/s)</td>
+            <td><strong>33.7 / 33.4 tok/s</strong> (~304 GB/s, 1×)</td>
             <td>96/96 exact</td>
           </tr>
           <tr>
@@ -308,7 +316,15 @@ sha256sum -c SHA256SUMS.txt</pre>
             <td><code>qwen2</code></td>
             <td><code>Q4_K_M</code></td>
             <td>9.13 / 8.77 GiB</td>
-            <td><strong>33.6 / 33.4 tok/s</strong></td>
+            <td><strong>33.6 / 33.4 tok/s</strong> (1×)</td>
+            <td>96/96 exact</td>
+          </tr>
+          <tr>
+            <td><strong>Gemma 4 12B-it</strong></td>
+            <td><code>gemma4</code></td>
+            <td><code>Q8_0</code></td>
+            <td>13.11 / 12.49 GiB</td>
+            <td><strong>30.7 / 30.6 tok/s</strong> (~389 GB/s, 1×)</td>
             <td>96/96 exact</td>
           </tr>
           <tr>
@@ -316,8 +332,24 @@ sha256sum -c SHA256SUMS.txt</pre>
             <td><code>llama</code></td>
             <td><code>UD-Q4_K_XL</code> (<code>IQ4_XS</code>+K)</td>
             <td>14.19 / 13.89 GiB</td>
-            <td><strong>19.8 / 19.7 tok/s</strong> (~287 GB/s)</td>
+            <td><strong>19.8 / 19.7 tok/s</strong> (~287 GB/s, 1×)</td>
             <td>96/96 exact</td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3.8-27B</strong></td>
+            <td><code>qwen35</code></td>
+            <td><code>Q4_K_M</code></td>
+            <td>18.32 GiB (1×) · ~10 GiB/card (2×)</td>
+            <td><strong>16.6 tok/s</strong> (1×) · <strong>23.6 tok/s</strong> (2× TP=2)</td>
+            <td>96/96 <code>TP1==TP2</code> &amp; <code>f16==q8</code></td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3.8-27B</strong></td>
+            <td><code>qwen35</code></td>
+            <td><code>Q8_0</code></td>
+            <td>27.28 GiB (1×) · ~14.8 GiB/card (2×)</td>
+            <td><strong>14.5 tok/s</strong> (~418 GB/s, 1×) · <strong>21.1 tok/s</strong> (2× TP=2)</td>
+            <td>96/96 <code>TP1==TP2</code> &amp; <code>f16==q8</code></td>
           </tr>
         </tbody>
       </table>

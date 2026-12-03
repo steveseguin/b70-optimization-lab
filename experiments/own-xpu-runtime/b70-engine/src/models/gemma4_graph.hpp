@@ -1,0 +1,268 @@
+#pragma once
+// models/gemma4_graph.hpp — Native Dense Gemma 4 Graph (e.g. Gemma-4-12B-it)
+// Built on the shared Xe2 core: mixed SWA (HD=256, W=1024) + Global (HD=512, K=V, proportional RoPE),
+// unit-weight V-norm, attention scale=1.0, pre+post RMSNorms, GeGLU, layer_output_scale, logit softcap.
+
+#include "model_graph.hpp"
+#include "../core/device.hpp"
+#include "../core/xe2_gemv.hpp"
+#include "../core/xe2_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b70 {
+
+class Gemma4Graph final : public ModelGraph {
+public:
+    static constexpr int MAX_BATCH = 32;
+
+    struct Layer {
+        bool is_swa = false;
+        int head_dim = 256;
+        int rope_dim = 256;
+        int n_kv_heads = 8;
+        float rope_theta = 10000.0f;
+
+        float* attn_norm = nullptr;
+        float* post_attn_norm = nullptr;
+        float* ffn_norm = nullptr;
+        float* post_ffn_norm = nullptr;
+        float* layer_output_scale = nullptr;
+
+        DevWeight wq, wk, wv, wo;
+        bool has_wv = true;
+        float* q_norm = nullptr;
+        float* k_norm = nullptr;
+
+        DevWeight wgate, wup, wdown;
+
+        sycl::half* k_f16 = nullptr;
+        sycl::half* v_f16 = nullptr;
+        int8_t*     k_q8  = nullptr;
+        sycl::half* k_sc  = nullptr;
+        int8_t*     v_q8  = nullptr;
+        sycl::half* v_sc  = nullptr;
+    };
+
+    ModelConfig cfg;
+    int max_ctx = 8192;
+    bool q8_kv = false;
+    int cur_pos = 0;
+
+    DeviceContext dev;
+    DevWeight tok_embd;
+    DevWeight lm_head;
+    float* output_norm = nullptr;
+    float* rope_freqs = nullptr;
+    std::vector<Layer> layers;
+
+    int32_t* d_tokens = nullptr;
+    int32_t* d_argmax = nullptr;
+    float* d_x = nullptr;
+    float* d_norm = nullptr;
+    float* d_tmp = nullptr;
+    float* d_q = nullptr;
+    float* d_k = nullptr;
+    float* d_v = nullptr;
+    float* d_attn = nullptr;
+    float* d_gate = nullptr;
+    float* d_up = nullptr;
+    float* d_act = nullptr;
+    float* d_logits = nullptr;
+
+    Gemma4Graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv)
+        : cfg(gguf.cfg), q8_kv(use_q8_kv) {
+        if (cfg.expert_count > 0) {
+            throw std::runtime_error("Gemma 4 MoE (expert_count=" + std::to_string(cfg.expert_count) +
+                                     ") is not yet supported by dense Gemma4Graph");
+        }
+        if (cfg.shared_kv_layers > 0 || cfg.n_embd_per_layer > 0) {
+            throw std::runtime_error("Gemma 4 PLE / shared-KV variant (E4B/E2B) is not yet supported by dense Gemma4Graph");
+        }
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+
+        auto gpus = enumerate_intel_gpus();
+        if (card < 0 || card >= static_cast<int>(gpus.size())) {
+            throw std::runtime_error("Invalid GPU card index " + std::to_string(card));
+        }
+        dev = DeviceContext(gpus[card], card);
+
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+        const MappedFile* mf = &gguf.file;
+
+        tok_embd = dev.upload_weight(gguf.require("token_embd.weight"), stage, mf);
+        output_norm = dev.upload_f32(gguf.require("output_norm.weight"));
+        if (const TensorInfo* out_w = gguf.find("output.weight")) {
+            lm_head = dev.upload_weight(*out_w, stage, mf);
+        } else {
+            lm_head = tok_embd;
+        }
+        if (const TensorInfo* rf = gguf.find("rope_freqs.weight")) {
+            rope_freqs = dev.upload_f32(*rf);
+        }
+
+        int max_q_dim = 0;
+        int max_kv_dim = 0;
+        layers.resize(cfg.n_layers);
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            auto& lw = layers[l];
+            std::string pre = "blk." + std::to_string(l) + ".";
+            lw.is_swa     = (l < static_cast<int>(cfg.layer_is_swa.size())) ? cfg.layer_is_swa[l] : false;
+            lw.head_dim   = lw.is_swa ? cfg.head_dim_swa : cfg.head_dim;
+            lw.rope_dim   = lw.is_swa ? cfg.rope_dim_swa : cfg.rope_dim;
+            lw.rope_theta = lw.is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
+            lw.n_kv_heads = (l < static_cast<int>(cfg.layer_kv_heads.size())) ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
+            if (q8_kv && (lw.head_dim % 32 != 0)) {
+                throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
+            }
+
+            lw.attn_norm      = dev.upload_f32(gguf.require(pre + "attn_norm.weight"));
+            lw.post_attn_norm = dev.upload_f32(gguf.require(pre + "post_attention_norm.weight"));
+            lw.ffn_norm       = dev.upload_f32(gguf.require(pre + "ffn_norm.weight"));
+            lw.post_ffn_norm  = dev.upload_f32(gguf.require(pre + "post_ffw_norm.weight"));
+            if (const TensorInfo* sc = gguf.find(pre + "layer_output_scale.weight")) {
+                lw.layer_output_scale = dev.upload_f32(*sc);
+            }
+
+            lw.wq = dev.upload_weight(gguf.require(pre + "attn_q.weight"), stage, mf);
+            lw.wk = dev.upload_weight(gguf.require(pre + "attn_k.weight"), stage, mf);
+            if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
+                lw.has_wv = true;
+                lw.wv = dev.upload_weight(*wv_ti, stage, mf);
+            } else {
+                lw.has_wv = false;
+            }
+            lw.wo = dev.upload_weight(gguf.require(pre + "attn_output.weight"), stage, mf);
+            if (const TensorInfo* qn = gguf.find(pre + "attn_q_norm.weight")) lw.q_norm = dev.upload_f32(*qn);
+            if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = dev.upload_f32(*kn);
+
+            lw.wgate = dev.upload_weight(gguf.require(pre + "ffn_gate.weight"), stage, mf);
+            lw.wup   = dev.upload_weight(gguf.require(pre + "ffn_up.weight"), stage, mf);
+            lw.wdown = dev.upload_weight(gguf.require(pre + "ffn_down.weight"), stage, mf);
+
+            int q_dim = cfg.n_heads * lw.head_dim;
+            int kv_dim = lw.n_kv_heads * lw.head_dim;
+            max_q_dim = std::max(max_q_dim, q_dim);
+            max_kv_dim = std::max(max_kv_dim, kv_dim);
+
+            size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim;
+            if (!q8_kv) {
+                lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+            } else {
+                size_t sc_elems = static_cast<size_t>(max_ctx) * (kv_dim / 32);
+                lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                lw.k_sc = dev.alloc_dev<sycl::half>(sc_elems);
+                lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                lw.v_sc = dev.alloc_dev<sycl::half>(sc_elems);
+            }
+            dev.q.wait();
+        }
+
+        d_tokens = dev.alloc_dev<int32_t>(MAX_BATCH);
+        d_argmax = dev.alloc_dev<int32_t>(1);
+        d_x      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
+        d_norm   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
+        d_tmp    = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
+        d_q      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_q_dim);
+        d_k      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_kv_dim);
+        d_v      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_kv_dim);
+        d_attn   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_q_dim);
+        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
+        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
+        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
+        d_logits = dev.alloc_dev<float>(cfg.vocab_size);
+        dev.q.wait();
+    }
+
+    void reset() override { cur_pos = 0; }
+    int current_pos() const override { return cur_pos; }
+    size_t total_vram_bytes() const override { return dev.total_vram_bytes; }
+
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (M <= 0 || M > MAX_BATCH) throw std::runtime_error("Invalid chunk size");
+        if (cur_pos + M > max_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+
+        auto& q = dev.q;
+        const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
+        const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
+
+        q.memcpy(d_tokens, tokens, sizeof(int32_t) * M);
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, emb_scale);
+
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const auto& lw = layers[l];
+            const int q_dim = cfg.n_heads * lw.head_dim;
+            const int kv_dim = lw.n_kv_heads * lw.head_dim;
+            const float* rf = lw.is_swa ? nullptr : rope_freqs;
+            const int swa_win = lw.is_swa ? cfg.swa_window : 0;
+
+            launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim,  cfg.n_embd, M);
+            launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
+            if (lw.has_wv) {
+                launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
+            } else {
+                q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+            }
+
+            launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads,   lw.head_dim, cfg.rms_eps);
+            launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+            launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+
+            launch_rope(q, d_q, M, cfg.n_heads,   lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+            launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+
+            // Gemma 4 uses attention scale = 1.0f (QK-norm already normalizes scale!)
+            if (!q8_kv) {
+                launch_kv_write_f16(q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                launch_gqa_attn_impl<false>(
+                    q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win
+                );
+            } else {
+                launch_kv_write_q8(q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                launch_gqa_attn_impl<true>(
+                    q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win
+                );
+            }
+
+            launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, cfg.n_embd, q_dim, M);
+            launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            launch_add_inplace(q, d_x, d_norm, x_elems);
+
+            launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
+            launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   cfg.n_ff, cfg.n_embd, M);
+            launch_geglu(q, d_gate, d_up, d_act, M, cfg.n_ff);
+            launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, cfg.n_ff, M);
+            launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            launch_add_inplace(q, d_x, d_norm, x_elems);
+
+            if (lw.layer_output_scale) {
+                launch_scale_by_dev_scalar(q, d_x, lw.layer_output_scale, x_elems);
+            }
+        }
+
+        cur_pos += M;
+        if (!compute_logits) return -1;
+
+        const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
+        launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+        launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
+        if (cfg.final_logit_softcap > 0.0f) {
+            launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
+        int32_t next_tok = 0;
+        q.memcpy(&next_tok, d_argmax, sizeof(int32_t)).wait();
+        return next_tok;
+    }
+};
+
+} // namespace b70

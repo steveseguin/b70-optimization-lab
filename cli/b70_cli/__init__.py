@@ -1,3 +1,3 @@
 """b70 — CLI-first model runner, multi-card router, live web/TUI dashboard & universal B70 engine manager."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"

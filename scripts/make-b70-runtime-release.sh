@@ -9,8 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v0.3-win57"
-TAG="b70-runtime-v0.3-win57"
+VERSION="v0.4-win57"
+TAG="b70-runtime-v0.4-win57"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -78,8 +78,13 @@ cat > "$STAGE/scripts/on-card.sh" <<'EOF'
 # Unified portable on-card.sh <card> <command ...>
 # Handles ink_run (1x/2x/4x TP & split), ink_run_multi (wide/DP), and b70_engine (strict card isolation).
 set -u
-card=${1:-}; shift || true
-case "$card" in [0-9]) ;; *) echo "on-card: '$card' is not a card number" >&2; exit 2 ;; esac
+card_arg=${1:-}; shift || true
+IFS=',' read -r -a card_list <<< "$card_arg"
+[ "${#card_list[@]}" -ge 1 ] || { echo "on-card: missing card number" >&2; exit 2; }
+for c in "${card_list[@]}"; do
+  case "$c" in [0-9]) ;; *) echo "on-card: '$c' is not a card number" >&2; exit 2 ;; esac
+done
+card="${card_list[0]}"
 LOCKS=${INK_LOCKS:-${XDG_RUNTIME_DIR:-/tmp}/b70-locks}
 mkdir -p "$LOCKS"
 if [ -n "${INK_CLAIM_FILE:-}" ] && [ -e "$INK_CLAIM_FILE" ]; then
@@ -111,10 +116,13 @@ forward_sig() {
 }
 trap forward_sig TERM INT HUP
 
-exec 9> "$LOCKS/card$card.lock"
-flock -n 9 || { echo "on-card: card $card is busy" >&2; exit 4; }
-owned="$card"
-echo "$$ $(date +%FT%T) $*" > "$LOCKS/card$card.owner"
+for c in "${card_list[@]}"; do
+  case " $owned " in *" $c "*) continue ;; esac
+  exec {fd}> "$LOCKS/card$c.lock"
+  flock -n "$fd" || { echo "on-card: card $c is busy" >&2; cleanup_locks; exit 4; }
+  owned="${owned:+$owned }$c"
+  echo "$$ $(date +%FT%T) $*" > "$LOCKS/card$c.owner"
+done
 
 for c in $([ -n "${INK_SPLIT:-}" ] && echo "${INK_SPLIT_CARDS:-${INK_SPLIT_CARD:-}}" | tr ',' ' '); do
   case " $owned " in *" $c "*) continue ;; esac
@@ -149,7 +157,11 @@ fi
 
 export ZES_ENABLE_SYSMAN=1 B70_CARD="$card" INK_CARD="$card"
 if [ "$cmd_base" = "b70_engine" ]; then
-  export ONEAPI_DEVICE_SELECTOR="level_zero:$card"
+  sel=""
+  for c in "${card_list[@]}"; do
+    sel="${sel:+$sel;}level_zero:$c"
+  done
+  export ONEAPI_DEVICE_SELECTOR="$sel"
 fi
 
 got_sig=0
@@ -206,8 +218,9 @@ manifest = {
             },
         },
         "b70-universal": {
-            "version": "v0.1",
-            "architectures": ["llama", "qwen2", "qwen3", "phi3"],
+            "version": "v0.4",
+            "architectures": ["llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35"],
+            "tensor_parallel": [1, 2, 4],
             "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ4_XS", "IQ4_NL", "F16", "BF16", "F32"],
             "binary": "bin/b70_engine",
             "server": "serve/universal_server.py",

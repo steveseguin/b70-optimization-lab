@@ -15,28 +15,42 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "b70-runtime-v0.3-win57",
-    "version": "v0.3-win57",
-    "asset_name": "b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "b70-runtime-v0.4-win57",
+    "version": "v0.4-win57",
+    "asset_name": "b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.3-win57/b70-runtime-v0.3-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "b70-runtime-v0.4-win57/b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "dcd8d293e239a2e55364e0e919bfaae0a5425cc1bd3f442f44bdaae479ca037b",
+    "asset_sha256": "051d4e106f09be315422c2a8afa721d59ae4dd01029e4f9e76bc47de7de7b6c6",
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.3-win57/manifest.json"
+        "b70-runtime-v0.4-win57/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.3-win57/SHA256SUMS.txt"
+        "b70-runtime-v0.4-win57/SHA256SUMS.txt"
     ),
 }
 
-# Both native B70 backends share the single unified zero-oneAPI B70 runtime release
+# All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3"})
+B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35"})
+B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35"})
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
+
+
+def is_native_universal_meta(meta: dict[str, Any]) -> bool:
+    """Return True if a GGUF is supported natively by the unified Xe2 runtime (excluding MoE/PLE variants)."""
+    arch = (meta.get("architecture") or "").lower()
+    if arch not in B70_UNIVERSAL_ARCHS:
+        return False
+    if int(meta.get("expert_count") or 0) > 0:
+        return False
+    if arch == "gemma4":
+        if int(meta.get("shared_kv_layers") or 0) > 0 or int(meta.get("n_embd_per_layer") or 0) > 0:
+            return False
+    return True
 
 
 @dataclass
@@ -142,32 +156,66 @@ def built_in_catalog() -> list[ModelEntry]:
         ModelEntry(
             id="qwen3.8-27b-q4km",
             name="Qwen3.8-27B (Q4_K_M)",
-            tier=2,
-            engine="llama-server",
-            architecture="qwen3",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen35",
             aliases=["qwen38-27b", "qwen3.8-27b", "qwen38-27b-q4km-tp1-b70"],
-            summary="Universal GGUF runner (llama-server fallback).",
-            verified_tps="B70-tested",
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP).",
+            verified_tps="16.6 tok/s (1x) | 23.6 tok/s (2x TP=2)",
             min_b70_cards=1,
             hf_repo="",
             files=[
                 ModelFileSpec(filename="Qwen3.8-27B-Q4_K_M.gguf", hf_repo="", role="main"),
             ],
+            release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
             id="qwen3.8-27b-q8",
             name="Qwen3.8-27B (Q8_0)",
-            tier=2,
-            engine="llama-server",
-            architecture="qwen3",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen35",
             aliases=["qwen38-27b-q8", "qwen38-27b-q8-tp1-b70"],
-            summary="Universal GGUF runner (llama-server fallback).",
-            verified_tps="B70-tested",
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, ~418 GB/s 1x, 1x/2x/4x TP).",
+            verified_tps="14.5 tok/s (1x) | 21.1 tok/s (2x TP=2)",
             min_b70_cards=1,
             hf_repo="",
             files=[
                 ModelFileSpec(filename="Qwen3.8-27B-Q8_0.gguf", hf_repo="", role="main"),
             ],
+            release=B70_RUNTIME_RELEASE,
+        ),
+        ModelEntry(
+            id="gemma-4-12b",
+            name="Gemma 4 12B-it (Q8_0)",
+            tier=1,
+            engine="b70-universal",
+            architecture="gemma4",
+            aliases=["gemma4-12b", "gemma-4-12b-it"],
+            summary="Native Xe2 B70 Runtime (dense Gemma 4 SWA + Global HD=512, FP16 & Q8_0 KV).",
+            verified_tps="30.7 tok/s (1x, ~389 GB/s)",
+            min_b70_cards=1,
+            hf_repo="",
+            files=[
+                ModelFileSpec(filename="gemma-4-12B-it-Q8_0.gguf", hf_repo="", role="main"),
+            ],
+            release=B70_RUNTIME_RELEASE,
+        ),
+        ModelEntry(
+            id="qwen3.5-9b",
+            name="Qwen3.5-9B (Q8_0)",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen35",
+            aliases=["qwen35-9b", "qwen3.5-9b-q8"],
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet, FP16 & Q8_0 KV, 1x/2x/4x TP).",
+            verified_tps="45.0 tok/s (1x, ~405 GB/s)",
+            min_b70_cards=1,
+            hf_repo="",
+            files=[
+                ModelFileSpec(filename="Qwen3.5-9B-Q8_0.gguf", hf_repo="", role="main"),
+            ],
+            release=B70_RUNTIME_RELEASE,
         ),
     ]
 
@@ -282,7 +330,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
             continue
         if arch == "inkling2_loop":
             tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
-        elif arch in B70_UNIVERSAL_ARCHS:
+        elif is_native_universal_meta(meta):
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None
@@ -322,7 +370,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
         arch = (meta.get("architecture") or "unknown").lower()
         if arch == "inkling2_loop":
             tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
-        elif arch in B70_UNIVERSAL_ARCHS:
+        elif is_native_universal_meta(meta):
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None

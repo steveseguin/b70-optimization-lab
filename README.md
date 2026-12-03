@@ -6,18 +6,19 @@
 
 ## Quick Start (Zero-oneAPI B70 Runtime & `b70` CLI)
 
-One `78.9 MiB` zero-oneAPI Linux release ([`b70-runtime-v0.3-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57)) runs **Inkling-2-Mini** (Mega-Win #57) plus **Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4** natively on Intel Arc Pro B70 (FP16 & Q8_0 KV), with multi-card serving and a built-in Web Dashboard (`/ui`):
+One `79 MiB` zero-oneAPI Linux release ([`b70-runtime-v0.4-win57`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.4-win57)) runs **Inkling-2-Mini** (Mega-Win #57) plus **Gemma 4 (dense), Qwen 3.5 / 3.8 (hybrid Gated DeltaNet), Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4** natively on Intel Arc Pro B70 (FP16 & Q8_0 KV, 1×/2×/4× TP), with multi-card serving and a built-in Web Dashboard (`/ui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 b70 doctor
 b70 run inkling-2-mini
-b70 serve /path/to/Qwen3-14B-Q4_K_M.gguf --quality balanced
+b70 serve qwen3.8-27b-q4km --gpus 2      # 2x B70 TP=2 (23.6 tok/s)
+b70 serve /path/to/any-model.gguf        # Gemma 4, Qwen 3.5/3.8, Qwen 2/3, Llama, Mistral, Phi-3/4
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
-Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.3-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.3-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
+Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.4-win57`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.4-win57) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
 ## Model highlights
 

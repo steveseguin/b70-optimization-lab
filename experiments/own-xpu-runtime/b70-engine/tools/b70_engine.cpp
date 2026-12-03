@@ -1,5 +1,6 @@
 // b70_engine.cpp — Single-binary universal Xe2 SYCL GGUF engine CLI & persistent --serve worker.
-// Supports llama, qwen2, qwen3, phi3 with FP16 KV (lossless) and Q8_0 KV (balanced).
+// Supports llama, qwen2, qwen3, phi3 (1x/2x/4x TP), gemma4 (dense), and qwen35 / qwen3.8 (hybrid Gated DeltaNet)
+// with FP16 KV (lossless) and Q8_0 KV (balanced).
 
 #include "../src/engine.hpp"
 
@@ -21,10 +22,20 @@ static std::vector<int32_t> parse_csv_tokens(const std::string& s) {
     return out;
 }
 
+static std::vector<int> parse_csv_cards(const std::string& s) {
+    std::vector<int> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) out.push_back(std::stoi(item));
+    }
+    return out;
+}
+
 static void run_serve_loop(b70::UniversalEngine& eng) {
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.q8_kv ? "q8" : "f16",
-                eng.cfg.vocab_size, eng.cfg.eos_id);
+                eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size());
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -44,7 +55,6 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
             std::printf("@@OK\n");
             std::fflush(stdout);
         } else if (cmd == "F") {
-            // F <t0> <t1> ... -> prefill tokens, prints @@FED <n> <first_next_tok> <prefill_ms>
             std::vector<int32_t> toks;
             int32_t t;
             while (iss >> t) toks.push_back(t);
@@ -55,7 +65,6 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
             std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
             std::fflush(stdout);
         } else if (cmd == "G") {
-            // G <max_tokens> [stop_id1 stop_id2 ...] -> streams @@TOK <id> then @@DONE <gen_n> <gen_ms>
             int max_gen = 64;
             iss >> max_gen;
             std::vector<int32_t> stops;
@@ -99,6 +108,7 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
 int main(int argc, char** argv) {
     std::string model_path;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
+    std::string cards_csv;
     int max_ctx = 8192;
     bool q8_kv = false;
     bool serve = false;
@@ -109,6 +119,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
+        else if (a == "--cards" && i + 1 < argc) cards_csv = argv[++i];
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
@@ -119,8 +130,8 @@ int main(int argc, char** argv) {
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::printf(
-                "b70_engine — Universal Xe2 SYCL Multi-Architecture GGUF Engine (llama/qwen2/qwen3/phi3)\n"
-                "Usage: b70_engine --model <file.gguf> [--card 0] [--ctx 8192] [--kv f16|q8]\n"
+                "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/phi3/gemma4/qwen35)\n"
+                "Usage: b70_engine --model <file.gguf> [--card 0 | --cards 4,5] [--ctx 8192] [--kv f16|q8]\n"
                 "                  [--serve | --tokens 1,2,3 --gen 64]\n"
             );
             return 0;
@@ -132,8 +143,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
+    if (cards.empty()) cards.push_back(card);
+
     try {
-        b70::UniversalEngine eng(model_path, card, max_ctx, q8_kv);
+        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv);
         if (serve) {
             run_serve_loop(eng);
             return 0;
@@ -163,9 +177,9 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s]\n",
+        std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu]\n",
                     gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                    q8_kv ? "q8_0" : "f16");
+                    q8_kv ? "q8_0" : "f16", cards.size());
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
         std::printf("\n");
