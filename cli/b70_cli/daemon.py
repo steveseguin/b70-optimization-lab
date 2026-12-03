@@ -551,15 +551,24 @@ def make_handler(ctrl: DaemonController):
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-                if "text/event-stream" in ct or not has_cl:
+                is_sse = "text/event-stream" in ct
+                if is_sse or not has_cl:
+                    # A sized read can wait for 4 KiB or EOF, hiding flushed SSE events.
+                    read_chunk = resp.read1 if is_sse else resp.read
+                    marker = b"data: {"
+                    tail = b""
                     while True:
-                        chunk = resp.read(4096)
+                        chunk = read_chunk(4096)
                         if not chunk:
                             break
                         if first_byte_t is None and chunk.strip():
                             first_byte_t = time.perf_counter()
                         if is_completion:
-                            sse_chunks += chunk.count(b"data: {")
+                            scan = tail + chunk
+                            sse_chunks += scan.count(marker)
+                            if is_sse:
+                                # Keep enough bytes to count a marker split across reads.
+                                tail = scan[-(len(marker) - 1):]
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 else:
