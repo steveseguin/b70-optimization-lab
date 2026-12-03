@@ -1,6 +1,11 @@
 #pragma once
-// core/device.hpp — Shared Xe2 GPU device context, bounded 16 MiB host-staged uploader,
-// column/row Tensor Parallelism sharding, and multi-card AllReduce collective (1x / 2x / 4x B70).
+// shared/device.hpp — Shared Xe2 Per-Card SYCL Device Context, 512 MiB VRAM Reserve Guard,
+// Bounded 16 MiB Host-Staged Uploader, Column/Row/Expert TP Sharding, & Copy-Engine Drain.
+//
+// Strict hardware safety contract (matches inkling2/src/device.hpp):
+//   - Dedicated per-card sycl::context(d): a shared default context spills card memory into host RAM on Intel xe!
+//   - Hard VRAM cap (total_mem - reserve, default 512 MiB) so xe never silently spills past 32 GiB into host RAM.
+//   - 20 ms destructor drain after q.wait() + sycl::free() to prevent copy-engine resets on rapid exit.
 
 #include "gguf.hpp"
 
@@ -19,8 +24,11 @@ namespace b70 {
 struct DevWeight {
     uint8_t* ptr = nullptr;
     uint32_t type = 0;
-    int N = 0; // out rows (ne[1])
-    int K = 0; // in cols  (ne[0])
+    int N = 0;          // out rows (ne[1])
+    int K = 0;          // in cols  (ne[0])
+    int n_experts = 1;  // 1 for dense 2D, >1 for 3D packed MoE [K, N, n_experts]
+    size_t row_bytes = 0;
+    size_t expert_bytes = 0;
     size_t nbytes = 0;
 };
 
@@ -33,7 +41,6 @@ struct DeviceContext {
     std::vector<void*> allocs;
 
     DeviceContext() = default;
-    // Dedicated per-card sycl::context(d): a shared default context spills card memory into host RAM on Intel xe!
     explicit DeviceContext(const sycl::device& d, int idx)
         : card_idx(idx), dev(d), ctx(d), q(ctx, d, sycl::property::queue::in_order{}) {}
 
@@ -71,9 +78,27 @@ struct DeviceContext {
         }
     }
 
+    size_t total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
+
+    size_t vram_limit() const {
+        static const size_t reserve = static_cast<size_t>(
+            env_int("B70_MEM_RESERVE_MB", env_int("INK_MEM_RESERVE_MB", 512))
+        ) << 20;
+        size_t tot = total_mem();
+        return tot > reserve ? (tot - reserve) : tot;
+    }
+
     template <typename T>
     T* alloc_dev(size_t count) {
         size_t bytes = count * sizeof(T);
+        size_t lim = vram_limit();
+        if (lim > 0 && total_vram_bytes + bytes > lim) {
+            throw std::runtime_error(
+                "VRAM reserve limit exceeded on card " + std::to_string(card_idx) +
+                " (requested +" + std::to_string(bytes >> 20) + " MiB; in_use=" +
+                std::to_string(total_vram_bytes >> 20) + " MiB, limit=" + std::to_string(lim >> 20) + " MiB)"
+            );
+        }
         T* p = static_cast<T*>(sycl::malloc_device(bytes ? bytes : 1, dev, ctx));
         if (!p) {
             throw std::runtime_error(
@@ -100,39 +125,46 @@ struct DeviceContext {
         }
     }
 
+    // Upload 2D dense weight [K, N] OR 3D packed MoE expert weight [K, N, n_experts]
     DevWeight upload_weight(const TensorInfo& ti, std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
         DevWeight w;
         w.type = ti.type;
         w.K = static_cast<int>(ti.ne[0]);
         w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = (ti.n_dims >= 3 && ti.ne[2] > 1) ? static_cast<int>(ti.ne[2]) : 1;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
         w.nbytes = ti.nbytes;
         w.ptr = alloc_dev<uint8_t>(ti.nbytes);
         upload_bytes_staged(w.ptr, ti.host_ptr, ti.nbytes, stage, mf);
         return w;
     }
 
-    // Upload a contiguous slice of output rows [row0 .. row0 + n_rows - 1] (Column-parallel TP shard)
+    // Upload contiguous slice of output rows [row0 .. row0 + n_rows - 1] (Column-parallel TP shard)
     DevWeight upload_weight_row_slice(const TensorInfo& ti, int row0, int n_rows,
                                       std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
         DevWeight w;
         w.type = ti.type;
         w.K = static_cast<int>(ti.ne[0]);
         w.N = n_rows;
-        size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
-        w.nbytes = rb * static_cast<size_t>(n_rows);
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+        w.nbytes = w.expert_bytes;
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
-        const uint8_t* src = ti.host_ptr + static_cast<size_t>(row0) * rb;
+        const uint8_t* src = ti.host_ptr + static_cast<size_t>(row0) * w.row_bytes;
         upload_bytes_staged(w.ptr, src, w.nbytes, stage, mf);
         return w;
     }
 
-    // Upload a contiguous slice of input columns [col0 .. col0 + n_cols - 1] per row (Row-parallel TP shard)
+    // Upload contiguous slice of input columns [col0 .. col0 + n_cols - 1] per row (Row-parallel TP shard)
     DevWeight upload_weight_col_slice(const TensorInfo& ti, int col0, int n_cols,
                                       std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
         DevWeight w;
         w.type = ti.type;
         w.K = n_cols;
         w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = 1;
         size_t bl = ggml_block_elems(ti.type);
         if (col0 % static_cast<int>(bl) != 0 || n_cols % static_cast<int>(bl) != 0) {
             throw std::runtime_error("TP col slice not aligned to quant block size for " + ti.name);
@@ -140,7 +172,9 @@ struct DeviceContext {
         size_t full_rb = ggml_row_bytes(ti.type, ti.ne[0]);
         size_t sub_rb = ggml_row_bytes(ti.type, n_cols);
         size_t col_byte_off = ggml_row_bytes(ti.type, col0);
-        w.nbytes = sub_rb * static_cast<size_t>(w.N);
+        w.row_bytes = sub_rb;
+        w.expert_bytes = sub_rb * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes;
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
 
         const size_t max_rows_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, sub_rb));
@@ -158,6 +192,23 @@ struct DeviceContext {
         return w;
     }
 
+    // Upload a contiguous slice of experts [exp0 .. exp0 + n_exp - 1] from 3D MoE tensor [K, N, E] (Expert-parallel TP!)
+    DevWeight upload_weight_expert_slice(const TensorInfo& ti, int exp0, int n_exp,
+                                         std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
+        DevWeight w;
+        w.type = ti.type;
+        w.K = static_cast<int>(ti.ne[0]);
+        w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = n_exp;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes * static_cast<size_t>(n_exp);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+        const uint8_t* src = ti.host_ptr + static_cast<size_t>(exp0) * w.expert_bytes;
+        upload_bytes_staged(w.ptr, src, w.nbytes, stage, mf);
+        return w;
+    }
+
     float* upload_f32(const TensorInfo& ti, int elem_off = 0, int elem_cnt = -1) {
         size_t total = static_cast<size_t>(ti.ne[0] * ti.ne[1] * ti.ne[2] * ti.ne[3]);
         size_t off = static_cast<size_t>(elem_off);
@@ -168,19 +219,23 @@ struct DeviceContext {
         } else if (ti.type == GGML_F16) {
             std::vector<float> tmp(count);
             for (size_t i = 0; i < count; ++i) {
-                size_t idx = off + i;
-                uint16_t h = static_cast<uint16_t>(ti.host_ptr[2 * idx]) | (static_cast<uint16_t>(ti.host_ptr[2 * idx + 1]) << 8);
-                tmp[i] = static_cast<float>(sycl::bit_cast<sycl::half>(h));
+                tmp[i] = f16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off + i)));
+            }
+            q.memcpy(p, tmp.data(), count * sizeof(float)).wait();
+        } else if (ti.type == GGML_BF16) {
+            std::vector<float> tmp(count);
+            for (size_t i = 0; i < count; ++i) {
+                tmp[i] = bf16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off + i)));
             }
             q.memcpy(p, tmp.data(), count * sizeof(float)).wait();
         } else {
-            throw std::runtime_error("Expected F32/F16 vector tensor: " + ti.name);
+            throw std::runtime_error("Expected F32/F16/BF16 vector tensor: " + ti.name);
         }
         return p;
     }
 };
 
-// Enumerate Intel Level Zero GPUs cleanly
+// Enumerate Intel Level Zero GPUs cleanly (filtering duplicate OpenCL entries)
 inline std::vector<sycl::device> enumerate_intel_gpus() {
     std::vector<sycl::device> gpus;
     for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
@@ -189,63 +244,5 @@ inline std::vector<sycl::device> enumerate_intel_gpus() {
     if (gpus.empty()) gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     return gpus;
 }
-
-// Shared zero-P2P, zero-pinned-RAM TP AllReduce-Sum + residual add across 2 or 4 B70 cards:
-// Sums partial_dev[r] (length count) from all ranks r=0..tp-1, adds to residual x_dev[r] on every rank!
-struct TPAllReduce {
-    int tp = 1;
-    std::vector<std::vector<float>> host_partials;
-    std::vector<float> host_sum;
-
-    void init(int tp_world, size_t max_elems) {
-        tp = tp_world;
-        host_partials.resize(tp);
-        for (int r = 0; r < tp; ++r) host_partials[r].resize(max_elems);
-        host_sum.resize(max_elems);
-    }
-
-    // Read partial[r] from each card in parallel, sum on CPU in deterministic rank order (0-ULP reproducible!),
-    // write reduced result to partial[r] on each card, then add into x_dev[r] on GPU!
-    void sum_and_add_residual(
-        std::vector<DeviceContext>& devs,
-        const std::vector<float*>& partial_dev,
-        const std::vector<float*>& x_dev,
-        size_t count
-    ) {
-        if (tp == 1) return;
-        // 1. Issue parallel D2H copies across all TP cards
-        std::vector<sycl::event> evs(tp);
-        for (int r = 0; r < tp; ++r) {
-            evs[r] = devs[r].q.memcpy(host_partials[r].data(), partial_dev[r], count * sizeof(float));
-        }
-        for (int r = 0; r < tp; ++r) evs[r].wait();
-
-        // 2. Deterministic rank-order sum (exact 0-ULP reproducibility!)
-        const float* p0 = host_partials[0].data();
-        const float* p1 = host_partials[1].data();
-        if (tp == 2) {
-            for (size_t i = 0; i < count; ++i) host_sum[i] = p0[i] + p1[i];
-        } else {
-            for (size_t i = 0; i < count; ++i) {
-                float s = p0[i] + p1[i];
-                for (int r = 2; r < tp; ++r) s += host_partials[r][i];
-                host_sum[i] = s;
-            }
-        }
-
-        // 3. Issue parallel H2D copies + GPU residual add on every rank
-        const int wg = 256;
-        const size_t glob = ((count + wg - 1) / wg) * wg;
-        for (int r = 0; r < tp; ++r) {
-            float* pd = partial_dev[r];
-            float* xd = x_dev[r];
-            devs[r].q.memcpy(pd, host_sum.data(), count * sizeof(float));
-            devs[r].q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
-                size_t i = it.get_global_id(0);
-                if (i < count) xd[i] += pd[i];
-            });
-        }
-    }
-};
 
 } // namespace b70

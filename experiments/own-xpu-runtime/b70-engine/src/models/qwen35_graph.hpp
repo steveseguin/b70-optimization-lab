@@ -1,12 +1,17 @@
 #pragma once
-// models/qwen35_graph.hpp — Native Hybrid Qwen 3.5 / Qwen 3.8 Graph with 1x / 2x / 4x TP!
-// (3:1 Gated DeltaNet recurrent layers + Gated Full-Attention layers, FP16 & Q8_0 KV)
-// Supports Qwen3.5-9B, Qwen3.6-9B, Qwen3.8-27B (Q4_K_M & Q8_0) across 1, 2, or 4 Arc Pro B70 cards.
+// models/qwen35_graph.hpp — Unified Hybrid Qwen 3.5 / 3.6 / 3.8 Graph (Dense qwen35 AND MoE qwen35moe!)
+// Backed by experiments/own-xpu-runtime/shared/:
+//   - 3:1 Gated DeltaNet recurrent layers + Gated Full-Attention layers (FP16 & Q8_0 KV)
+//   - Dense FFN (Qwen3.5-9B, Qwen3.8-27B) OR MoE FFN (Qwen3.6-35B-A3B: 256 experts, top-8,
+//     fused or split gate/up experts + sigmoid-gated shared expert ffn_gate/up/down_shexp!)
+//   - Native 1x / 2x / 4x Tensor & Expert Parallelism via shared 0-ULP TPAllReduce
+//   - Xe2 XMX DPAS exact-split prefill (M >= 8)
 
 #include "model_graph.hpp"
-#include "../core/device.hpp"
-#include "../core/xe2_gemv.hpp"
-#include "../core/xe2_ops.hpp"
+#include "../../../shared/device.hpp"
+#include "../../../shared/tp_allreduce.hpp"
+#include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +27,7 @@ public:
 
     struct LayerShard {
         bool is_recurrent = true;
+        bool is_moe = false;
         float* attn_norm = nullptr;
         float* ffn_norm = nullptr; // GGUF tensor: post_attention_norm.weight
 
@@ -37,20 +43,32 @@ public:
         sycl::half* v_sc  = nullptr;
 
         // Gated DeltaNet weights & persistent states (when is_recurrent)
-        DevWeight wqkv;        // [E, 2*qk_dim + v_dim_loc] (Q,K replicated + local V shard)
-        DevWeight wgate_attn;  // [E, v_dim_loc]
-        DevWeight w_ssm_alpha; // [E, H_v_loc]
-        DevWeight w_ssm_beta;  // [E, H_v_loc]
-        DevWeight ssm_out;     // [v_dim_loc, E]
-        float* ssm_conv1d  = nullptr; // [conv_dim_loc, 4]
-        float* ssm_a       = nullptr; // [H_v_loc]
-        float* ssm_dt_bias = nullptr; // [H_v_loc]
-        float* ssm_norm    = nullptr; // [S]
-        float* conv_state  = nullptr; // [conv_dim_loc, 3]
-        float* ssm_state   = nullptr; // [H_v_loc, S, S]
+        DevWeight wqkv;
+        DevWeight wgate_attn;
+        DevWeight w_ssm_alpha;
+        DevWeight w_ssm_beta;
+        DevWeight ssm_out;
+        float* ssm_conv1d  = nullptr;
+        float* ssm_a       = nullptr;
+        float* ssm_dt_bias = nullptr;
+        float* ssm_norm    = nullptr;
+        float* conv_state  = nullptr;
+        float* ssm_state   = nullptr;
 
-        // Standard SwiGLU FFN
+        // Dense SwiGLU FFN (when !is_moe)
         DevWeight wgate, wup, wdown;
+
+        // MoE FFN (qwen35moe — e.g. Qwen3.6-35B-A3B)
+        DevWeight w_router;
+        bool fused_moe_gu = false;
+        DevWeight w_gate_exps;
+        DevWeight w_up_exps;
+        DevWeight w_down_exps;
+        bool has_shexp = false;
+        DevWeight w_gate_shexp;
+        DevWeight w_up_shexp;
+        DevWeight w_down_shexp;
+        float* w_gate_inp_shexp = nullptr; // [E] sigmoid scalar gate on shared expert
     };
 
     struct RankState {
@@ -87,18 +105,26 @@ public:
         float* d_gate = nullptr;
         float* d_up = nullptr;
         float* d_act = nullptr;
+        float* d_shexp_out = nullptr;
+        float* d_router_logits = nullptr;
+        int32_t* d_exp_ids = nullptr;
+        float* d_exp_wts = nullptr;
+        float* d_moe_act = nullptr;
         float* d_logits = nullptr;
     };
 
     ModelConfig cfg;
     int max_ctx = 8192;
     bool q8_kv = false;
+    bool has_moe = false;
     int tp = 1;
     int cur_pos = 0;
 
     int h_local = 0;
     int kv_local = 0;
     int ff_local = 0;
+    int exp_local = 0;
+    int shexp_ff = 0;
     int H_k = 16;
     int H_v = 32;
     int hv_local = 32;
@@ -113,10 +139,7 @@ public:
 
     Qwen35Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())) {
-        if (cfg.expert_count > 0) {
-            throw std::runtime_error("Qwen 3.5 MoE (expert_count=" + std::to_string(cfg.expert_count) +
-                                     ") is not supported by dense Qwen35Graph");
-        }
+        has_moe = (cfg.expert_count > 0);
         if (cfg.ssm_conv_kernel != 4) {
             throw std::runtime_error("Qwen35Graph requires ssm_conv_kernel == 4 (got " + std::to_string(cfg.ssm_conv_kernel) + ")");
         }
@@ -131,13 +154,21 @@ public:
         H_k = cfg.ssm_group_count;
         H_v = cfg.ssm_time_step_rank;
         S   = cfg.ssm_state_size;
-        if (cfg.n_heads % tp != 0 || cfg.n_kv_heads % tp != 0 || cfg.n_ff % tp != 0 || H_v % tp != 0) {
-            throw std::runtime_error("Qwen35 model dimensions not divisible by TP=" + std::to_string(tp));
+        if (cfg.n_heads % tp != 0 || cfg.n_kv_heads % tp != 0 || H_v % tp != 0) {
+            throw std::runtime_error("Qwen35 attention/GDN dimensions not divisible by TP=" + std::to_string(tp));
+        }
+        if (!has_moe && cfg.n_ff % tp != 0) {
+            throw std::runtime_error("Qwen35 FFN dimension not divisible by TP=" + std::to_string(tp));
+        }
+        if (has_moe && cfg.expert_count % tp != 0) {
+            throw std::runtime_error("Qwen35MoE expert_count not divisible by TP=" + std::to_string(tp));
         }
 
         h_local      = cfg.n_heads / tp;
         kv_local     = cfg.n_kv_heads / tp;
-        ff_local     = cfg.n_ff / tp;
+        ff_local     = has_moe ? cfg.expert_ff_len : (cfg.n_ff / tp);
+        exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
+        shexp_ff     = has_moe ? cfg.expert_shared_ff_len : 0;
         hv_local     = H_v / tp;
         qk_dim       = H_k * S;
         v_dim_loc    = hv_local * S;
@@ -182,9 +213,6 @@ public:
 
             const TensorInfo& an_ti = gguf.require(pre + "attn_norm.weight");
             const TensorInfo& fn_ti = gguf.require(pre + "post_attention_norm.weight");
-            const TensorInfo& wg_ti = gguf.require(pre + "ffn_gate.weight");
-            const TensorInfo& wu_ti = gguf.require(pre + "ffn_up.weight");
-            const TensorInfo& wd_ti = gguf.require(pre + "ffn_down.weight");
 
             if (!is_rec) {
                 const TensorInfo& wq_ti = gguf.require(pre + "attn_q.weight");
@@ -256,12 +284,13 @@ public:
                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
                     } else {
-                        // Concatenate [Q,K (2*qk_dim)] + [local V shard (v_dim_loc)] into one contiguous DevWeight!
                         DevWeight w;
                         w.type = wqkv_ti.type;
                         w.K = static_cast<int>(wqkv_ti.ne[0]);
                         w.N = conv_dim_loc;
-                        w.nbytes = qkv_rb * static_cast<size_t>(conv_dim_loc);
+                        w.row_bytes = qkv_rb;
+                        w.expert_bytes = qkv_rb * static_cast<size_t>(conv_dim_loc);
+                        w.nbytes = w.expert_bytes;
                         w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
                         size_t qk_bytes = qkv_rb * static_cast<size_t>(2 * qk_dim);
                         size_t v_bytes  = qkv_rb * static_cast<size_t>(v_dim_loc);
@@ -275,7 +304,6 @@ public:
                         lw.w_ssm_beta  = devs[r].upload_weight_row_slice(wb_ti,  r * hv_local,  hv_local,  stage, mf_r);
                         lw.ssm_out     = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, mf_r);
 
-                        // Concatenate ssm_conv1d [4, 2*qk_dim] + [4, v_dim_loc]
                         std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4);
                         const float* csrc = reinterpret_cast<const float*>(conv_ti.host_ptr);
                         std::memcpy(conv_buf.data(), csrc, static_cast<size_t>(2 * qk_dim) * 4 * sizeof(float));
@@ -294,22 +322,75 @@ public:
                 }
             }
 
-            for (int r = 0; r < tp; ++r) {
-                auto& lw = ranks[r].layers[l];
-                const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
-                if (tp == 1) {
-                    lw.wgate = devs[r].upload_weight(wg_ti, stage, mf_r);
-                    lw.wup   = devs[r].upload_weight(wu_ti, stage, mf_r);
-                    lw.wdown = devs[r].upload_weight(wd_ti, stage, mf_r);
-                } else {
-                    lw.wgate = devs[r].upload_weight_row_slice(wg_ti, r * ff_local, ff_local, stage, mf_r);
-                    lw.wup   = devs[r].upload_weight_row_slice(wu_ti, r * ff_local, ff_local, stage, mf_r);
-                    lw.wdown = devs[r].upload_weight_col_slice(wd_ti, r * ff_local, ff_local, stage, mf_r);
+            // FFN: either Dense SwiGLU (qwen35) OR Routed MoE + Gated Shared Expert (qwen35moe)
+            const TensorInfo* router_ti = gguf.find(pre + "ffn_gate_inp.weight");
+            bool layer_moe = (has_moe && router_ti != nullptr);
+            if (layer_moe) {
+                const TensorInfo* gu_ti  = gguf.find(pre + "ffn_gate_up_exps.weight");
+                const TensorInfo* ge_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_gate_exps.weight");
+                const TensorInfo* ue_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_up_exps.weight");
+                const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
+                const TensorInfo* gs_ti  = gguf.find(pre + "ffn_gate_shexp.weight");
+                const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
+                const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
+                const TensorInfo* gis_ti = gguf.find(pre + "ffn_gate_inp_shexp.weight");
+                if (gs_ti && shexp_ff == 0) shexp_ff = static_cast<int>(gs_ti->ne[1]);
+
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
+                    lw.is_moe = true;
+                    lw.w_router = devs[r].upload_weight(*router_ti, stage, mf_r);
+                    if (gu_ti) {
+                        lw.fused_moe_gu = true;
+                        lw.w_gate_exps = (tp == 1)
+                            ? devs[r].upload_weight(*gu_ti, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*gu_ti, r * exp_local, exp_local, stage, mf_r);
+                    } else {
+                        lw.fused_moe_gu = false;
+                        lw.w_gate_exps = (tp == 1)
+                            ? devs[r].upload_weight(*ge_ti, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*ge_ti, r * exp_local, exp_local, stage, mf_r);
+                        lw.w_up_exps = (tp == 1)
+                            ? devs[r].upload_weight(*ue_ti, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*ue_ti, r * exp_local, exp_local, stage, mf_r);
+                    }
+                    lw.w_down_exps = (tp == 1)
+                        ? devs[r].upload_weight(de_ti, stage, mf_r)
+                        : devs[r].upload_weight_expert_slice(de_ti, r * exp_local, exp_local, stage, mf_r);
+
+                    // Shared expert runs on rank 0 (added into rank 0 partial before AllReduce when TP > 1)
+                    if (gs_ti && us_ti && ds_ti && r == 0) {
+                        lw.has_shexp = true;
+                        lw.w_gate_shexp = devs[0].upload_weight(*gs_ti, stage, mf);
+                        lw.w_up_shexp   = devs[0].upload_weight(*us_ti, stage, mf);
+                        lw.w_down_shexp = devs[0].upload_weight(*ds_ti, stage, mf);
+                        if (gis_ti) lw.w_gate_inp_shexp = devs[0].upload_f32(*gis_ti);
+                    }
+                    devs[r].q.wait();
                 }
-                devs[r].q.wait();
+            } else {
+                const TensorInfo& wg_ti = gguf.require(pre + "ffn_gate.weight");
+                const TensorInfo& wu_ti = gguf.require(pre + "ffn_up.weight");
+                const TensorInfo& wd_ti = gguf.require(pre + "ffn_down.weight");
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
+                    if (tp == 1) {
+                        lw.wgate = devs[r].upload_weight(wg_ti, stage, mf_r);
+                        lw.wup   = devs[r].upload_weight(wu_ti, stage, mf_r);
+                        lw.wdown = devs[r].upload_weight(wd_ti, stage, mf_r);
+                    } else {
+                        lw.wgate = devs[r].upload_weight_row_slice(wg_ti, r * ff_local, ff_local, stage, mf_r);
+                        lw.wup   = devs[r].upload_weight_row_slice(wu_ti, r * ff_local, ff_local, stage, mf_r);
+                        lw.wdown = devs[r].upload_weight_col_slice(wd_ti, r * ff_local, ff_local, stage, mf_r);
+                    }
+                    devs[r].q.wait();
+                }
             }
         }
 
+        const int scratch_ff = std::max(ff_local, shexp_ff);
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
             rk.d_tokens    = devs[r].alloc_dev<int32_t>(MAX_BATCH);
@@ -333,9 +414,16 @@ public:
             rk.d_gdn_v     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * v_dim_loc);
             rk.d_gdn_out   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * v_dim_loc);
             rk.d_gdn_norm  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * v_dim_loc);
-            rk.d_gate      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * ff_local);
-            rk.d_up        = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * ff_local);
-            rk.d_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * ff_local);
+            rk.d_gate      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * scratch_ff);
+            rk.d_up        = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * scratch_ff);
+            rk.d_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * scratch_ff);
+            if (has_moe) {
+                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_count);
+                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
+                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
+                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count * cfg.expert_ff_len);
+                if (r == 0) rk.d_shexp_out = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
+            }
             if (r == 0) {
                 rk.d_argmax = devs[0].alloc_dev<int32_t>(1);
                 rk.d_logits = devs[0].alloc_dev<float>(cfg.vocab_size);
@@ -359,9 +447,7 @@ public:
 
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override {
-        size_t s = 0;
-        for (const auto& d : devs) s += d.total_vram_bytes;
-        return s;
+        size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
@@ -404,16 +490,12 @@ public:
 
                     if (!q8_kv) {
                         launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<false>(
-                            q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                            rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0
-                        );
+                        launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                    rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     } else {
                         launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<true>(
-                            q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                            rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0
-                        );
+                        launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                   rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     }
 
                     launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
@@ -443,11 +525,36 @@ public:
                 const auto& lw = rk.layers[l];
 
                 launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
-                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
-                launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
-                if (tp == 1) launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
-                else         launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
+                if (lw.is_moe) {
+                    int e_lo = r * exp_local;
+                    int e_hi = e_lo + exp_local;
+                    launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
+                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                    launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
+                                           lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
+                                           rk.d_norm, rk.d_exp_ids, rk.d_moe_act,
+                                           M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, e_lo, e_hi);
+                    float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
+                    launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
+                                           rk.d_exp_ids, rk.d_exp_wts, dst_moe,
+                                           M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, (tp == 1), e_lo, e_hi);
+
+                    if (lw.has_shexp && r == 0) {
+                        int sff = lw.w_gate_shexp.N;
+                        launch_gemm(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
+                        launch_gemm(q, lw.w_up_shexp.type,   lw.w_up_shexp.ptr,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
+                        launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
+                        launch_gemm(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                        launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
+                    }
+                } else {
+                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
+                    launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
+                    if (tp == 1) launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
+                    else         launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
+                }
             }
             if (tp > 1) allreduce.sum_and_add_residual(devs, partial_ptrs, x_ptrs, x_elems);
         }

@@ -1,11 +1,11 @@
 #pragma once
 // engine.hpp — Unified Xe2 B70 Runtime Façade
-// Dispatches GGUF models onto thin per-architecture graphs backed by one shared Xe2 core:
-//   - DenseGraph  : llama, qwen2, qwen3, phi3  (1x, 2x TP=2, 4x TP=4)
-//   - Gemma4Graph : gemma4 dense               (1x, SWA + Global HD=512 + V-norm + softcap)
-//   - Qwen35Graph : qwen35 / qwen3.8 hybrid    (1x, 3:1 Gated DeltaNet + gated Full Attention)
+// Dispatches GGUF models onto thin per-architecture graphs backed by experiments/own-xpu-runtime/shared/:
+//   - DenseGraph  : llama, qwen2, qwen3, phi3, qwen3moe  (1x/2x/4x TP, XMX prefill, wide batch B<=32)
+//   - Gemma4Graph : gemma4 dense (12B) & MoE (26B-A4B)   (1x, SWA+Global HD=512, XMX prefill, wide batch B<=32)
+//   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
 
-#include "core/gguf.hpp"
+#include "../../shared/gguf.hpp"
 #include "models/dense_graph.hpp"
 #include "models/gemma4_graph.hpp"
 #include "models/qwen35_graph.hpp"
@@ -27,27 +27,32 @@ public:
     ModelConfig cfg;
     std::vector<int> cards;
     int max_ctx = 8192;
+    int wide_slots = 1;
     bool q8_kv = false;
     int cur_pos = 0;
     size_t total_vram_bytes = 0;
 
     std::unique_ptr<ModelGraph> graph;
 
-    UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list, int ctx_limit, bool use_q8_kv)
-        : cards(card_list.empty() ? std::vector<int>{0} : card_list), q8_kv(use_q8_kv) {
+    UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
+                    int ctx_limit, bool use_q8_kv, int num_slots = 1)
+        : cards(card_list.empty() ? std::vector<int>{0} : card_list),
+          wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
+          q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
         GGUFFile gguf(gguf_path);
         cfg = gguf.cfg;
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
 
-        if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" || cfg.arch == "phi3") {
-            graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv);
+        if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
+            cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
+            graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv, wide_slots);
         } else if (cfg.arch == "gemma4") {
             if (cards.size() != 1) {
                 throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
             }
-            graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv);
-        } else if (cfg.arch == "qwen35") {
+            graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
+        } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
             graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
         } else {
             throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
@@ -64,18 +69,20 @@ public:
         }
         std::fprintf(
             stderr,
-            "[b70_engine] Loaded %s (arch=%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d kv=%s | VRAM=%.2f GiB | %.2fs\n",
-            cfg.name.c_str(), cfg.arch.c_str(), cfg.n_layers, cfg.n_embd, cfg.n_ff,
+            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
+            "ctx=%d slots=%d kv=%s | VRAM=%.2f GiB | %.2fs\n",
+            cfg.name.c_str(), cfg.arch.c_str(),
+            cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
+            cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             card_s.c_str(), cards.size(),
-            max_ctx, q8_kv ? "q8_0 (balanced)" : "f16 (lossless)",
+            max_ctx, wide_slots, q8_kv ? "q8_0 (balanced)" : "f16 (lossless)",
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
     }
 
-    UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv)
-        : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv) {}
+    UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
+        : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
 
     void reset() {
         graph->reset();
@@ -103,6 +110,13 @@ public:
 
     int32_t decode_step(int32_t tok) {
         return forward_chunk(&tok, 1, true);
+    }
+
+    void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                     const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next) {
+        int B = static_cast<int>(tokens.size());
+        out_next.resize(B);
+        graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), B, out_next.data());
     }
 };
 
