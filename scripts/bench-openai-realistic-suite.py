@@ -135,6 +135,7 @@ def post_stream(
     started = time.perf_counter()
     first_text_at: float | None = None
     first_text_epoch_s: float | None = None
+    first_visible_content_s: float | None = None
     text_parts: list[str] = []
     chunk_offsets: list[float] = []
     token_id_offsets: list[float] = []
@@ -240,10 +241,12 @@ def post_stream(
                     token_id_offsets.extend(
                         [now - started] * len(choice_token_ids)
                     )
+                visible_chat_content = False
                 if api_mode == "chat":
                     delta = choice.get("delta") or {}
                     token_text = delta.get("content") or ""
                     if token_text:
+                        visible_chat_content = bool(token_text.strip())
                         content_delta_count += 1
                     else:
                         token_text = delta.get("reasoning") or ""
@@ -257,6 +260,8 @@ def post_stream(
                 if first_text_at is None:
                     first_text_at = now
                     first_text_epoch_s = time.time()
+                if visible_chat_content and first_visible_content_s is None:
+                    first_visible_content_s = now - started
                 text_parts.append(token_text)
                 chunk_offsets.append(now - started)
 
@@ -285,6 +290,8 @@ def post_stream(
         "first_text_epoch_s": first_text_epoch_s,
         "request_ended_epoch_s": ended_epoch_s,
         "ttft_s": ttft_s,
+        # Chat only: first non-whitespace delta.content, excluding reasoning and token-ID-only events.
+        "first_visible_content_s": first_visible_content_s,
         "post_ttft_s": post_ttft_s,
         "chunk_count": len(chunk_offsets),
         "stream_token_id_count": len(token_id_offsets),
@@ -784,6 +791,12 @@ def main() -> int:
         "tok_s_after_ttft_full": stats(full_values),
         "tok_s_wall_full": stats(wall_values),
         "ttft_ms": stats(ttft_values),
+        # Count and latency among chat responses with visible content; other API modes have no sample.
+        "first_visible_content_ms": stats([
+            row["first_visible_content_s"] * 1000.0
+            for row in rows
+            if row["first_visible_content_s"] is not None
+        ]),
     }
     fresh_response_validity = {
         "valid": screening_passed,
