@@ -179,8 +179,13 @@ inline void validate_r13_env_flags() {
     (void)live_env_flag("INK_FFN_TAIL_PAR", true);
     (void)live_env_flag("INK_ATTN_WIN_NORM", true);
     (void)live_env_flag("INK_FXLS_SKIP_XMX", true);
+    (void)live_env_flag("INK_LOOP_MIX_NOPRIV", true);
+    (void)live_env_flag("INK_WIDE_SOFTCAP_ARGMAX", true);
 #ifndef INK_WIDE_MULTI
     (void)live_env_flag("INK_NVSP", true);
+    (void)live_env_flag("INK_NVFP4_PARTIAL_PACK", true);
+    (void)live_env_flag("INK_NVFP4_SCRATCH_PACK", true);
+    (void)live_env_flag("INK_TP_REDUCE_SIMD_LOW", true);
     (void)live_env_flag("INK_XSMALL3_SLM", true);
     (void)live_env_flag("INK_XSMALL_Q_SLM", true);
     (void)live_env_flag("INK_XWO_G2", true);

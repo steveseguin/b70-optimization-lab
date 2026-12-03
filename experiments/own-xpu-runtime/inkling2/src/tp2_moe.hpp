@@ -37,6 +37,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -244,22 +245,35 @@ inline int reduce_sum_simd_tier() noexcept {
 inline int reduce_sum_simd_tier() noexcept { return 0; }
 #endif
 
-// Win #53C: Keep M=1 decode buffers (2,304 floats) on baseline scalar to avoid Zen-5 SIMD transition overhead;
-// engage native Zen-5 AVX-512F at n >= 4096 (M=2..8 decode buffers 4,608..18,432 floats + prefill) automatically via
-// __attribute__((target("avx512f"))) + runtime CPUID (even without -march=native), with AVX2/scalar fallbacks.
+// Win #53C / #59B-v2: Legacy threshold constants kept at 4096u for backward compatibility; Win #59B-v2 lowers the
+// runtime dispatch threshold to REDUCE4_SIMD_LOW_MIN (256u, gated by INK_TP_REDUCE_SIMD_LOW=1 default) so TP=4
+// M=1..7 slices (1,152..4,032 floats) hit Zen-5 AVX-512F/AVX2 instead of falling back to baseline SSE2.
 inline constexpr size_t REDUCE4_AVX2_MIN = 4096u;
 inline constexpr size_t REDUCE4_SIMD_MIN = 4096u;
+inline constexpr size_t REDUCE4_SIMD_LOW_MIN = 256u;
+
+inline size_t reduce4_simd_min() noexcept {
+    static const size_t thresh = []() noexcept -> size_t {
+        const char *v = std::getenv("INK_TP_REDUCE_SIMD_LOW");
+        if (!v) return REDUCE4_SIMD_LOW_MIN;
+        if (v[0] == '1' && v[1] == '\0') return REDUCE4_SIMD_LOW_MIN;
+        // Strict 0/1: "0" (or any malformed string rejected upfront by live_plan.hpp) falls back to REDUCE4_SIMD_MIN.
+        return REDUCE4_SIMD_MIN;
+    }();
+    return thresh;
+}
 
 inline void reduce_sum_f32_4(const float *__restrict__ p0, const float *__restrict__ p1,
                              const float *__restrict__ p2, const float *__restrict__ p3,
                              float *__restrict__ out, size_t n) noexcept {
 #ifdef INK_TP2M_X86_SIMD
     const int tier = reduce_sum_simd_tier();
-    if (tier >= 2 && n >= REDUCE4_SIMD_MIN) {
+    const size_t min_n = reduce4_simd_min();
+    if (tier >= 2 && n >= min_n) {
         reduce_sum_f32_4_avx512(p0, p1, p2, p3, out, n);
         return;
     }
-    if (tier >= 1 && n >= REDUCE4_AVX2_MIN) {
+    if (tier >= 1 && n >= min_n) {
         reduce_sum_f32_4_avx2(p0, p1, p2, p3, out, n);
         return;
     }

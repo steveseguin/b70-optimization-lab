@@ -58,10 +58,12 @@
 #include "mix_live_opt.hpp"
 #include "mix_live_nopriv.hpp"
 #include "mix_save_nopriv.hpp"
+#include "loop_mix_nopriv.hpp"
 #include "rms_norm3_nopriv.hpp"
 #include "ctl_out_pack64.hpp"
 #include "ctl_down_fused.hpp"
 #include "ctl_down_fused_m.hpp"
+#include "wide_softcap_argmax.hpp"
 #ifdef INK_WIDE_MULTI
 #include "wide_q6_out.hpp"
 #include "ctl_down_fused_wide.hpp"
@@ -270,6 +272,7 @@ struct Engine {
     bool loop_sc = true;
     int loop_nq = 0;
     float *lmix_inv = nullptr, *lmix_sc = nullptr, *lmix_out = nullptr;
+    size_t lmix_inv_floats = 0, lmix_sc_floats = 0, lmix_out_floats = 0;
     // one-token steps: the three attention controls of a layer in three launches instead of nine (INK_CTL_BATCH=0)
     bool ctl_batch = true;
     // INK_CTL_REUSE: the three-module ctl_norm_tiles -> dense_t -> ctl_out_r64 chain keeps cur's first half for mods 1,2
@@ -313,6 +316,9 @@ struct Engine {
     // Win #58D strict 0/1 lever (default 1, 0 B priv / 0 B spill across ApoDcNoPrivK & ApoRtNoPrivK<8,true>, 0-ULP bit-exact):
     // INK_APO_NOPRIV: zero-private-stack scalarized attn_prep replacing 256 B private ApoDcK / ApoRtK<8, false>
     bool apo_nopriv_on = live_env_flag("INK_APO_NOPRIV", true);
+    // Win #59G strict 0/1 lever (default 1, 0 B priv / 0 B spill across Scores/Out4/OutAll, 0-ULP bit-exact; standard + wide):
+    // INK_LOOP_MIX_NOPRIV: zero-private-stack LoopMixScoresNoPrivK / LoopMixOutAllNoPrivK (M>=4) / LoopMixOut4NoPrivK
+    bool loop_mix_nopriv_on = live_env_flag("INK_LOOP_MIX_NOPRIV", true);
     // Win #57D strict 0/1 lever (default 1, 0 B priv / 0 B spill across 2 kernels, 0-ULP bit-exact):
     // INK_RMS3_NOPRIV: zero-private-stack RmsNorm3NoPrivK replacing 8,960 B private fz::rms_norm_multi on 3-job rms_norm3
     bool rms3_nopriv_on = live_env_flag("INK_RMS3_NOPRIV", true);
@@ -343,6 +349,14 @@ struct Engine {
     // Win #52C strict 0/1 lever (default 1, 0 new kernels, 0-ULP bit-exact):
     // INK_FXLS_SKIP_XMX: skip dead scattered fxls lane-order stores on XMX MoE layers (NVFP4P / K_XQ) for M=2..8
     bool fxls_skip_xmx = live_env_flag("INK_FXLS_SKIP_XMX", true);
+    // Win #59E strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_WIDE_SOFTCAP_ARGMAX: fuse in-place softcap + greedy argmax pass 1+2 for full-vocab nl >= 8 (wide c=8..32 & 1xB70 M=8)
+    bool wide_softcap_argmax_on = live_env_flag("INK_WIDE_SOFTCAP_ARGMAX", true);
+    int wsam_ids_ready_n = 0;
+    const int32_t *wsam_ids_out = nullptr;
+    const float *wsam_ids_lg = nullptr;
+    size_t wsam_ids_ld = 0;
+    void wsam_reset_ready() noexcept { wsam_ids_ready_n = 0; wsam_ids_out = nullptr; wsam_ids_lg = nullptr; wsam_ids_ld = 0; }
     std::set<const uint8_t *> ctl64_packed;                              // slots already repacked in-place
     std::set<std::pair<const uint8_t *, const uint8_t *>> ctl64_pairs;   // validated disjoint (ga.p, fo.p) pairs eligible for PACK16
     std::vector<rgo::BufCaps> rgo_caps;     // precomputed Device allocation capacities per physical layer for moe_route_group_opt
@@ -378,6 +392,10 @@ struct Engine {
     // Win #58A strict 0/1 lever (default 1, 0 new kernels, 0-ULP bit-exact):
     // INK_NVFP4_PARTIAL_PACK: visit-prioritized partial NVFP4 scale-pack admission (3x core -> prelude -> postlude)
     bool nvsp_partial_on = live_env_flag("INK_NVFP4_PARTIAL_PACK", true);
+    // Win #59J strict 0/1 lever (default 1, 0 new kernels, 0 new spills, 0-ULP bit-exact):
+    // INK_NVFP4_SCRATCH_PACK: 2-tier hybrid NVFP4 scale packing — packs remaining non-sidecar layers in-place (0 B
+    // extra weight VRAM) backed by one shared 40.5 MiB RAW8 prompt scratch (nvsp::launch_prod2_via_scratch)
+    bool nvsp_scratch_on = live_env_flag("INK_NVFP4_SCRATCH_PACK", true);
     // Win #50A strict 0/1 lever (default 1, 0 new spills, 0-ULP bit-exact):
     // INK_XSMALL3_SLM: WG-flipped parallel-K SLM-folded NVFP4 MoE (GU nseg=9 direct Hp, DN nseg=5 direct flat yk)
     bool xsmall3_slm_on = live_env_flag("INK_XSMALL3_SLM", true);
@@ -418,6 +436,8 @@ struct Engine {
     std::vector<nvsp::CertView> nvsp_view_gu, nvsp_view_dn;
     std::vector<uint32_t *> nvsp_raw8_gu, nvsp_raw8_dn;
     std::vector<size_t> nvsp_raw8_gu_u32, nvsp_raw8_dn_u32;
+    uint32_t *nvsp_scratch = nullptr;
+    size_t nvsp_scratch_u32 = 0, grp_ecount_cap = 0;
 #endif
     size_t xe_y_bytes[8] = {};
     std::vector<size_t> swa_k_halves, swa_v_halves;
@@ -1232,6 +1252,11 @@ struct Engine {
                 if (peer->nvsp_partial_on != nvsp_partial_on || peer->mix_save_nopriv_on != mix_save_nopriv_on ||
                     peer->mix_dup_save_skip_on != mix_dup_save_skip_on || peer->apo_nopriv_on != apo_nopriv_on)
                     throw std::invalid_argument("tp2_attach: peer Win #58 flag mismatch");
+                if (peer->wide_softcap_argmax_on != wide_softcap_argmax_on ||
+                    peer->nvsp_scratch_on != nvsp_scratch_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #59 flag mismatch");
+                if (peer->loop_mix_nopriv_on != loop_mix_nopriv_on)
+                    throw std::invalid_argument("tp2_attach: peer loop_mix_nopriv_on mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -1977,9 +2002,12 @@ struct Engine {
                 lp_tok = std::max(1, std::min(T, lp_tok));
                 if (const char *e = std::getenv("INK_LOOP_SC")) loop_sc = std::atoi(e) != 0;
                 const size_t sct = loop_sc ? (size_t)T : (size_t)lp_tok;
-                lmix_inv = d.alloc<float>(sct * ops::MIX_MAX);
-                lmix_sc = d.alloc<float>(sct * loop_nq * ops::MIX_MAX);
-                lmix_out = d.alloc<float>((size_t)loop_nq * lp_tok * h.n_embd);
+                lmix_inv_floats = sct * ops::MIX_MAX;
+                lmix_sc_floats = sct * loop_nq * ops::MIX_MAX;
+                lmix_out_floats = (size_t)loop_nq * lp_tok * h.n_embd;
+                lmix_inv = d.alloc<float>(lmix_inv_floats);
+                lmix_sc = d.alloc<float>(lmix_sc_floats);
+                lmix_out = d.alloc<float>(lmix_out_floats);
             }
         } else loop_pre = false;
         ctl_h3 = d.alloc<float>((size_t)3 * SB_MAX * 2 * h.n_embd); ctl_z3 = d.alloc<float>((size_t)3 * SB_MAX * h.gate_rank);
@@ -2396,6 +2424,7 @@ struct Engine {
 #ifndef INK_WIDE_MULTI
         if (xdP) xdP_bytes = owned_rem(reinterpret_cast<const uint8_t *>(xdP));
         if (xqX) xqX_floats = std::min<size_t>(xqX_floats, owned_rem(reinterpret_cast<const uint8_t *>(xqX)) / sizeof(float));
+        if (grp.ecount) grp_ecount_cap = std::min<size_t>((size_t)h.n_expert, owned_rem(reinterpret_cast<const uint8_t *>(grp.ecount)) / sizeof(int32_t));
 #endif
         if (eids) eids_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(eids)) / sizeof(int32_t));
         if (wts) wts_cap = std::min<size_t>((size_t)h.n_used * T, owned_rem(reinterpret_cast<const uint8_t *>(wts)) / sizeof(float));
@@ -2637,6 +2666,7 @@ struct Engine {
                 size_t raw8_u32 = 0;
                 uint32_t *raw8 = nullptr;
                 nvsp::CertView view;
+                bool want_raw8 = true;
             };
             std::vector<NvspItem> raw_items;
             std::map<const uint8_t *, size_t> raw_ptr_to_item;
@@ -2716,17 +2746,21 @@ struct Engine {
                 const size_t full_tensor_count = items.size();
                 bool full_fits = !items.empty() && !overflow && tmp_ok &&
                                  sidecar_bytes <= SIZE_MAX - reserve_need && avail >= sidecar_bytes + reserve_need;
-                bool partial_used = false;
+                bool partial_used = false, hybrid_used = false;
+                size_t alloc_scratch_u32 = 0;
                 int admitted_layers = 0, tot_elig_layers = 0, admitted_visits = 0, tot_elig_visits = 0;
+                std::vector<int> visits(m.L.size(), 0);
+                for (int il = 0; il < h.n_app; ++il) {
+                    const int ip = h.phys(il);
+                    if (ip >= 0 && (size_t)ip < m.L.size()) ++visits[ip];
+                }
 
-                // Win #58A (INK_NVFP4_PARTIAL_PACK=1): when full pack exceeds headroom, greedily admit complete
-                // GU+DN layer pairs sorted by descending visit count (3x looped core -> 1x prelude -> 1x postlude).
-                if (!full_fits && nvsp_partial_on) {
-                    std::vector<int> visits(m.L.size(), 0);
-                    for (int il = 0; il < h.n_app; ++il) {
-                        const int ip = h.phys(il);
-                        if (ip >= 0 && (size_t)ip < m.L.size()) ++visits[ip];
-                    }
+                // 2-tier admission when full 40/40 persistent sidecars exceed headroom:
+                //   Tier 1 (Win #58A, INK_NVFP4_PARTIAL_PACK=1): greedily admit persistent GU+DN layer pairs sorted by
+                //           descending visit count (3x looped core -> 1x prelude -> 1x postlude), keeping >= 2.5 GiB headroom.
+                //   Tier 2 (Win #59J, INK_NVFP4_SCRATCH_PACK=1): pack remaining non-sidecar layers in-place (0 B weight VRAM)
+                //           backed by ONE shared 40.5 MiB RAW8 prompt scratch (nvsp::launch_prod2_via_scratch).
+                if (!full_fits && (nvsp_partial_on || nvsp_scratch_on)) {
                     std::vector<size_t> order;
                     order.reserve(m.L.size());
                     for (size_t ip = 0; ip < m.L.size(); ++ip) {
@@ -2745,54 +2779,109 @@ struct Engine {
                     std::vector<NvspItem> partial_items;
                     std::map<const uint8_t *, size_t> partial_ptr_to_item;
                     size_t p_sidecar = 0, p_max_estride = 0, p_max_scr_words = 0;
-                    for (size_t ip : order) {
-                        std::vector<size_t> layer_new;
-                        bool layer_ok = true;
-                        for (const WView *wv : {&gu_dec[ip], &dn_dec[ip]}) {
-                            if (!wv->p || forbidden_ptrs.count(wv->p)) { layer_ok = false; break; }
-                            auto rit = raw_ptr_to_item.find(wv->p);
-                            if (rit == raw_ptr_to_item.end()) { layer_ok = false; break; }
-                            if (partial_ptr_to_item.count(wv->p)) continue; // already charged via alias
-                            if (std::find(layer_new.begin(), layer_new.end(), rit->second) == layer_new.end()) {
-                                layer_new.push_back(rit->second);
+                    if (nvsp_partial_on) {
+                        for (size_t ip : order) {
+                            std::vector<size_t> layer_new;
+                            bool layer_ok = true;
+                            for (const WView *wv : {&gu_dec[ip], &dn_dec[ip]}) {
+                                if (!wv->p || forbidden_ptrs.count(wv->p)) { layer_ok = false; break; }
+                                auto rit = raw_ptr_to_item.find(wv->p);
+                                if (rit == raw_ptr_to_item.end()) { layer_ok = false; break; }
+                                if (partial_ptr_to_item.count(wv->p)) continue; // already charged via alias
+                                if (std::find(layer_new.begin(), layer_new.end(), rit->second) == layer_new.end()) {
+                                    layer_new.push_back(rit->second);
+                                }
                             }
+                            if (!layer_ok) continue;
+                            size_t next_sidecar = p_sidecar;
+                            size_t next_max_estride = p_max_estride;
+                            size_t next_max_scr_words = p_max_scr_words;
+                            bool ovf = false;
+                            for (size_t ri : layer_new) {
+                                const auto &it = raw_items[ri];
+                                size_t need_b = 0, nd = 0, n_desc = 0;
+                                if (!dt::mul_ok(it.raw8_u32, sizeof(uint32_t), need_b) ||
+                                    !dt::mul_ok((size_t)it.geo.nblk, (size_t)it.geo.ngroups, nd) ||
+                                    !dt::mul_ok((size_t)it.geo.ne, nd, n_desc) || n_desc > SIZE_MAX - 2u ||
+                                    next_sidecar > SIZE_MAX - need_b) {
+                                    ovf = true;
+                                    break;
+                                }
+                                next_sidecar += need_b;
+                                next_max_estride = std::max(next_max_estride, it.geo.estride);
+                                next_max_scr_words = std::max(next_max_scr_words, n_desc + 2u);
+                            }
+                            size_t next_scr_b = 0;
+                            if (ovf || !dt::mul_ok(next_max_scr_words, sizeof(uint32_t), next_scr_b) ||
+                                next_max_estride > SIZE_MAX - next_scr_b) {
+                                continue;
+                            }
+                            const size_t next_tmp = next_max_estride + next_scr_b;
+                            const size_t next_res = std::max(NVSP_MIN_HEADROOM, next_tmp);
+                            if (next_sidecar > SIZE_MAX - next_res || avail < next_sidecar + next_res) continue;
+                            for (size_t ri : layer_new) {
+                                NvspItem add = raw_items[ri];
+                                add.want_raw8 = true;
+                                partial_ptr_to_item[add.ptr] = partial_items.size();
+                                partial_items.push_back(add);
+                            }
+                            p_sidecar = next_sidecar;
+                            p_max_estride = next_max_estride;
+                            p_max_scr_words = next_max_scr_words;
+                            ++admitted_layers;
+                            admitted_visits += visits[ip];
                         }
-                        if (!layer_ok) continue;
-                        size_t next_sidecar = p_sidecar;
-                        size_t next_max_estride = p_max_estride;
-                        size_t next_max_scr_words = p_max_scr_words;
-                        bool ovf = false;
-                        for (size_t ri : layer_new) {
+                        if (!partial_items.empty()) partial_used = true;
+                    }
+                    if (nvsp_scratch_on) {
+                        std::vector<size_t> rem_indices;
+                        for (size_t ri = 0; ri < raw_items.size(); ++ri) {
                             const auto &it = raw_items[ri];
-                            size_t need_b = 0, nd = 0, n_desc = 0;
-                            if (!dt::mul_ok(it.raw8_u32, sizeof(uint32_t), need_b) ||
-                                !dt::mul_ok((size_t)it.geo.nblk, (size_t)it.geo.ngroups, nd) ||
-                                !dt::mul_ok((size_t)it.geo.ne, nd, n_desc) || n_desc > SIZE_MAX - 2u ||
-                                next_sidecar > SIZE_MAX - need_b) {
-                                ovf = true;
-                                break;
+                            if (forbidden_ptrs.count(it.ptr) || partial_ptr_to_item.count(it.ptr)) continue;
+                            if ((it.geo.steps % nvsp::TP) != 0 || it.raw8_u32 == 0) continue;
+                            rem_indices.push_back(ri);
+                        }
+                        if (!rem_indices.empty()) {
+                            size_t need_scr_u32 = 0, cand_max_estride = p_max_estride, cand_max_scr_words = p_max_scr_words;
+                            bool ovf = false;
+                            for (size_t ri : rem_indices) {
+                                const auto &it = raw_items[ri];
+                                size_t nd = 0, n_desc = 0;
+                                if (!dt::mul_ok((size_t)it.geo.nblk, (size_t)it.geo.ngroups, nd) ||
+                                    !dt::mul_ok((size_t)it.geo.ne, nd, n_desc) || n_desc > SIZE_MAX - 2u) {
+                                    ovf = true;
+                                    break;
+                                }
+                                need_scr_u32 = std::max(need_scr_u32, it.raw8_u32);
+                                cand_max_estride = std::max(cand_max_estride, it.geo.estride);
+                                cand_max_scr_words = std::max(cand_max_scr_words, n_desc + 2u);
                             }
-                            next_sidecar += need_b;
-                            next_max_estride = std::max(next_max_estride, it.geo.estride);
-                            next_max_scr_words = std::max(next_max_scr_words, n_desc + 2u);
+                            size_t need_scr_b = 0, cand_scr_b = 0;
+                            if (!ovf && need_scr_u32 > 0 &&
+                                dt::mul_ok(need_scr_u32, sizeof(uint32_t), need_scr_b) &&
+                                dt::mul_ok(cand_max_scr_words, sizeof(uint32_t), cand_scr_b) &&
+                                cand_max_estride <= SIZE_MAX - cand_scr_b) {
+                                const size_t cand_tmp = cand_max_estride + cand_scr_b;
+                                // Reserve >= 1.0 GiB when d.hold==0 (covers ~0.84 GiB DFlash2 + margin), or >= 512 MiB
+                                // when d.hold>0 (which already reserved 1.0 GiB for the drafter in budget_rem).
+                                const size_t scratch_headroom = (d.hold > 0) ? ((size_t)512 << 20) : ((size_t)1024 << 20);
+                                const size_t scratch_res = std::max(scratch_headroom, cand_tmp);
+                                if (p_sidecar <= SIZE_MAX - need_scr_b &&
+                                    (p_sidecar + need_scr_b) <= SIZE_MAX - scratch_res &&
+                                    avail >= p_sidecar + need_scr_b + scratch_res) {
+                                    for (size_t ri : rem_indices) {
+                                        NvspItem add = raw_items[ri];
+                                        add.want_raw8 = false;
+                                        partial_ptr_to_item[add.ptr] = partial_items.size();
+                                        partial_items.push_back(add);
+                                    }
+                                    p_max_estride = cand_max_estride;
+                                    p_max_scr_words = cand_max_scr_words;
+                                    alloc_scratch_u32 = need_scr_u32;
+                                    hybrid_used = true;
+                                }
+                            }
                         }
-                        size_t next_scr_b = 0;
-                        if (ovf || !dt::mul_ok(next_max_scr_words, sizeof(uint32_t), next_scr_b) ||
-                            next_max_estride > SIZE_MAX - next_scr_b) {
-                            continue;
-                        }
-                        const size_t next_tmp = next_max_estride + next_scr_b;
-                        const size_t next_res = std::max(NVSP_MIN_HEADROOM, next_tmp);
-                        if (next_sidecar > SIZE_MAX - next_res || avail < next_sidecar + next_res) continue;
-                        for (size_t ri : layer_new) {
-                            partial_ptr_to_item[raw_items[ri].ptr] = partial_items.size();
-                            partial_items.push_back(raw_items[ri]);
-                        }
-                        p_sidecar = next_sidecar;
-                        p_max_estride = next_max_estride;
-                        p_max_scr_words = next_max_scr_words;
-                        ++admitted_layers;
-                        admitted_visits += visits[ip];
                     }
                     if (!partial_items.empty()) {
                         items = std::move(partial_items);
@@ -2800,7 +2889,6 @@ struct Engine {
                         sidecar_bytes = p_sidecar;
                         max_estride = p_max_estride;
                         max_scr_words = p_max_scr_words;
-                        partial_used = true;
                         full_fits = true;
                     }
                 }
@@ -2814,13 +2902,19 @@ struct Engine {
                     const size_t nvsp_mark = d.mark();
                     uint8_t *tmp_p = nullptr;
                     uint32_t *scr_p = nullptr;
+                    uint32_t *scr_shared = nullptr;
                     bool alloc_ok = true;
                     try {
-                        for (auto &it : items) it.raw8 = d.alloc_aligned<uint32_t>(64, it.raw8_u32);
+                        for (auto &it : items) {
+                            if (it.want_raw8) it.raw8 = d.alloc_aligned<uint32_t>(64, it.raw8_u32);
+                        }
+                        if (alloc_scratch_u32 > 0) scr_shared = d.alloc_aligned<uint32_t>(64, alloc_scratch_u32);
                         tmp_p = d.alloc_aligned<uint8_t>(64, max_estride);
                         scr_p = d.alloc_aligned<uint32_t>(64, max_scr_words);
                     } catch (const std::exception &e) {
                         d.release_to(nvsp_mark);
+                        for (auto &it : items) it.raw8 = nullptr;
+                        scr_shared = nullptr;
                         alloc_ok = false;
                         std::fprintf(stderr, "[nvsp] auto-skipped: allocation failed (%s) (0 extra VRAM)\n", e.what());
                     }
@@ -2833,45 +2927,88 @@ struct Engine {
                                 if (t) try { dev.release(t); } catch (...) {}
                             }
                         } tmp_guard{d, tmp_p, scr_p};
-                        int n_ok = 0;
+                        int n_ok = 0, n_persist_ok = 0, n_scratch_ok = 0;
                         size_t kept_sidecar_bytes = 0;
                         uint64_t tot_pay = 0, tot_raw = 0;
                         for (auto &it : items) {
+                            if (!it.want_raw8 &&
+                                (!scr_shared || (reinterpret_cast<uintptr_t>(scr_shared) % 64) != 0 ||
+                                 alloc_scratch_u32 < it.raw8_u32 || (it.geo.steps % nvsp::TP) != 0)) {
+                                std::fprintf(stderr, "[nvsp] scratch-backed tensor fallback to incumbent: scratch precondition failed\n");
+                                continue;
+                            }
                             nvsp::Cert c = nvsp::pack_tensor(d.q, const_cast<uint8_t *>(it.ptr), it.geo,
                                                              nvsp::Arm::SEP_PACK, tmp_p, max_estride, scr_p, max_scr_words);
                             if (c.ok) {
                                 const nvsp::CertView cv = nvsp::CertView::from(c);
-                                const nvsp::UnpackScalesPlan up = nvsp::UnpackScalesPlan::make(
-                                    nvsp::UnpackScalesViewArgs{cv, it.raw8, it.raw8_u32});
-                                nvsp::launch_unpack_scales(d.q, up).wait_and_throw();
+                                if (it.want_raw8) {
+                                    const nvsp::UnpackScalesPlan up = nvsp::UnpackScalesPlan::make(
+                                        nvsp::UnpackScalesViewArgs{cv, it.raw8, it.raw8_u32});
+                                    nvsp::launch_unpack_scales(d.q, up).wait_and_throw();
+                                    kept_sidecar_bytes += it.raw8_u32 * sizeof(uint32_t);
+                                    ++n_persist_ok;
+                                } else {
+                                    it.raw8 = nullptr;
+                                    it.raw8_u32 = 0;
+                                    ++n_scratch_ok;
+                                }
                                 tot_pay += c.payload_bytes + (uint64_t)c.geo.ne * (uint64_t)c.geo.desc_bytes;
                                 tot_raw += (uint64_t)c.geo.ne * (uint64_t)c.geo.scale_bytes;
-                                kept_sidecar_bytes += it.raw8_u32 * sizeof(uint32_t);
                                 it.view = cv;
                                 ++n_ok;
                             } else {
-                                d.release(it.raw8);
+                                if (it.raw8) d.release(it.raw8);
                                 it.raw8 = nullptr;
                                 it.raw8_u32 = 0;
                                 std::fprintf(stderr, "[nvsp] tensor fallback to incumbent: %s\n", c.why.c_str());
                             }
                         }
+                        if (scr_shared) {
+                            if (n_scratch_ok > 0) {
+                                nvsp_scratch = scr_shared;
+                                nvsp_scratch_u32 = alloc_scratch_u32;
+                            } else {
+                                d.release(scr_shared);
+                                scr_shared = nullptr;
+                                alloc_scratch_u32 = 0;
+                            }
+                        }
+                        auto can_publish = [&](const NvspItem &it) -> bool {
+                            if (!it.view.ok()) return false;
+                            if (it.raw8 != nullptr) return it.raw8_u32 >= nvsp::sc_scratch_need_u32(it.geo);
+                            return nvsp_scratch != nullptr && nvsp_scratch_u32 >= nvsp::sc_scratch_need_u32(it.geo);
+                        };
+                        int packed_layers = 0, packed_visits = 0;
                         for (size_t ip = 0; ip < m.L.size(); ++ip) {
                             if (!layer_eligible(ip)) continue;
                             auto git = ptr_to_item.find(gu_dec[ip].p);
-                            if (git != ptr_to_item.end() && items[git->second].view.ok()) {
+                            if (git != ptr_to_item.end() && can_publish(items[git->second])) {
                                 nvsp_view_gu[ip] = items[git->second].view;
                                 nvsp_raw8_gu[ip] = items[git->second].raw8;
                                 nvsp_raw8_gu_u32[ip] = items[git->second].raw8_u32;
                             }
                             auto dit = ptr_to_item.find(dn_dec[ip].p);
-                            if (dit != ptr_to_item.end() && items[dit->second].view.ok()) {
+                            if (dit != ptr_to_item.end() && can_publish(items[dit->second])) {
                                 nvsp_view_dn[ip] = items[dit->second].view;
                                 nvsp_raw8_dn[ip] = items[dit->second].raw8;
                                 nvsp_raw8_dn_u32[ip] = items[dit->second].raw8_u32;
                             }
+                            if (nvsp_view_gu[ip].ok() && nvsp_view_dn[ip].ok()) {
+                                ++packed_layers;
+                                packed_visits += visits[ip];
+                            }
                         }
-                        if (partial_used) {
+                        const size_t kept_scratch_bytes = nvsp_scratch ? nvsp_scratch_u32 * sizeof(uint32_t) : 0u;
+                        const size_t kept_total_bytes = kept_sidecar_bytes + kept_scratch_bytes;
+                        if (hybrid_used) {
+                            std::fprintf(stderr,
+                                         "[nvsp] hybrid-pack: %d/%d layers (%d/%zu tensors: %d persistent %.1f MiB + %d scratch-backed %.1f MiB shared scratch, %d/%d visits, %.1f MiB headroom)\n",
+                                         packed_layers, tot_elig_layers, n_ok, full_tensor_count,
+                                         n_persist_ok, kept_sidecar_bytes / 1048576.0,
+                                         n_scratch_ok, kept_scratch_bytes / 1048576.0,
+                                         packed_visits, tot_elig_visits,
+                                         (avail >= kept_total_bytes ? (avail - kept_total_bytes) : 0u) / 1048576.0);
+                        } else if (partial_used) {
                             std::fprintf(stderr,
                                          "[nvsp] partial-pack: admitted %d/%d layers (%d/%zu tensors, %d/%d visits, %.1f MiB sidecar, %.1f MiB headroom)\n",
                                          admitted_layers, tot_elig_layers, n_ok, full_tensor_count, admitted_visits, tot_elig_visits,
@@ -2896,10 +3033,12 @@ struct Engine {
         tp2_sync();
         cpar = 0;
         tp2_greedy_ready = false;
+        wsam_reset_ready();
     }
 #endif
 
     void reset() {
+        wsam_reset_ready();
 #ifndef INK_WIDE_MULTI
         if (tp2_rank == 0 && tp2 && tp2_world >= 2) {
             tp2->worker.run_all(tp2_world, [&](int r) { tp2_peers[r]->reset_tp2_local(); });
@@ -2923,6 +3062,7 @@ struct Engine {
         std::swap(n_past, s.n_past); std::swap(last_tok, s.last_tok); std::swap(samp, s.samp); std::swap(samp_seed, s.samp_seed);
     }
     void bind(int s) {
+        wsam_reset_ready();
         if (s < 0 || s >= (int)seqs.size()) throw std::runtime_error("engine: no sequence " + std::to_string(s));
 #ifdef INK_WIDE_MULTI
         if (prev && seqs.size() > 1) {
@@ -3029,6 +3169,7 @@ struct Engine {
     // one-token kernels against its own caches. So every row gets the values of a one-token step of its sequence.
     // Logits of all rows stay on the card (next_rows()).
     void step_rows(const int32_t *tok, const int *seq, int n) {
+        wsam_reset_ready();
         const HParams &h = m.hp;
 #ifdef INK_WIDE_MULTI
         if (prev && pull) { split_step_rows(tok, seq, n); return; }
@@ -3077,6 +3218,7 @@ struct Engine {
         const bool al = all_logits, hl = host_logits, ks = keep_states;
         feat = nullptr; all_logits = true; host_logits = false; keep_states = false; mrows = true;
         try { step(tok, n); } catch (...) {
+            wsam_reset_ready();
             feat = ft; on_step = std::move(os); on_drafter_step = std::move(ds); all_logits = al; host_logits = hl; keep_states = ks; mrows = false;
             throw;
         }
@@ -3103,10 +3245,14 @@ struct Engine {
             const int s = seq[t];
             has_sample |= (s == bound ? samp : seqs[s].samp).T > 0.0f;
         }
-        if (!has_sample)
-            // argmax_rows2 has two physical passes; pr records only the event returned by pass two.
-            pr("argmax", ops::argmax_rows2(d.q, lg, h.vocab_padded, h.vocab, n, ids, amx_v, amx_i));
-        else
+        const bool wsam_hit = !has_sample && wsam_ids_ready_n == n && wsam_ids_out == ids &&
+                              wsam_ids_lg == lg && wsam_ids_ld == (size_t)h.vocab_padded;
+        wsam_reset_ready();
+        if (!has_sample) {
+            if (!wsam_hit)
+                // argmax_rows2 has two physical passes; pr records only the event returned by pass two.
+                pr("argmax", ops::argmax_rows2(d.q, lg, h.vocab_padded, h.vocab, n, ids, amx_v, amx_i));
+        } else
             for (int t = 0; t < n; ++t) {
                 const int s = seq[t];
                 const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
@@ -3140,16 +3286,26 @@ struct Engine {
         }
 #else
         const HParams &h = m.hp;
+        bool has_sample = false;
         for (int t = 0; t < n; ++t) {
             const int s = seq[t];
-            const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
-            const float *row = lg + (size_t)t * h.vocab_padded;
-            if (sa.T > 0.0f) {
-                ops::SampleArgs a = sa;
-                a.u[0] = ops::sample_u(s == bound ? samp_seed : seqs[s].samp_seed, seq_past(s));
-                pr("sample", ops::sample_rows(d.q, row, h.vocab_padded, h.vocab, 1, a, ids + t));
-            } else
-                pr("argmax", ops::argmax_rows2(d.q, row, h.vocab_padded, h.vocab, 1, ids + t, amx_v, amx_i));
+            has_sample |= (s == bound ? samp : seqs[s].samp).T > 0.0f;
+        }
+        const bool wsam_hit = !has_sample && wsam_ids_ready_n == n && wsam_ids_out == ids &&
+                              wsam_ids_lg == lg && wsam_ids_ld == (size_t)h.vocab_padded;
+        wsam_reset_ready();
+        if (!wsam_hit) {
+            for (int t = 0; t < n; ++t) {
+                const int s = seq[t];
+                const ops::SampleArgs &sa = s == bound ? samp : seqs[s].samp;
+                const float *row = lg + (size_t)t * h.vocab_padded;
+                if (sa.T > 0.0f) {
+                    ops::SampleArgs a = sa;
+                    a.u[0] = ops::sample_u(s == bound ? samp_seed : seqs[s].samp_seed, seq_past(s));
+                    pr("sample", ops::sample_rows(d.q, row, h.vocab_padded, h.vocab, 1, a, ids + t));
+                } else
+                    pr("argmax", ops::argmax_rows2(d.q, row, h.vocab_padded, h.vocab, 1, ids + t, amx_v, amx_i));
+            }
         }
         d.get(out, ids, n);
         for (int t = 0; t < n; ++t) (seq[t] == bound ? last_tok : seqs[seq[t]].last_tok) = out[t];
@@ -5006,6 +5162,7 @@ struct Engine {
 
     // one step of ntok <= T tokens at positions n_past..; logits for the last token (or all, if all_logits)
     void step(const int32_t *tok, int ntok) {
+        wsam_reset_ready();
 #ifndef INK_WIDE_MULTI
         if (tp2_slice_rank >= 0 && (tp2_rank < 0 || !tp2))
             throw std::runtime_error("Engine: sliced TP engine cannot run before tp2_attach()");
@@ -5142,9 +5299,70 @@ struct Engine {
             a.st[nb] = bank_last;
             a.ns = nb + 1;
             const int nr = loop_nq / 2;
-            pr("loop_mix_scores", fz::mix_scores_many(d.q, a, E, f32(m.loop_res_query), nr, f32(m.loop_kv_res_query), nr,
-                                                      lmix_inv, lmix_sc, E, ntok));
-            if (ntok <= lp_tok) pr("loop_mix_out", ops::mix_out(d.q, a, E, loop_nq, lmix_inv, lmix_sc, lmix_out, E, ntok));
+            const size_t st_cap = (size_t)T * (size_t)E;
+            const float *qa_p = f32(m.loop_res_query);
+            const float *qb_p = f32(m.loop_kv_res_query);
+            std::optional<lmnp::ScoresPlan> sc_plan;
+            if (loop_mix_nopriv_on) {
+                lmnp::ScoresInput si{};
+                si.ns = a.ns;
+                si.ld = (size_t)E;
+                for (int s = 0; s < a.ns && s < lmnp::MIX_MAX; ++s) {
+                    si.st[(size_t)s] = a.st[s];
+                    si.st_floats[(size_t)s] = st_cap;
+                }
+                si.qa = qa_p;
+                si.nqa = nr;
+                si.qa_floats = m.loop_res_query.t ? (size_t)m.loop_res_query.t->bytes / sizeof(float) : 0u;
+                si.qb = qb_p;
+                si.nqb = nr;
+                si.qb_floats = m.loop_kv_res_query.t ? (size_t)m.loop_kv_res_query.t->bytes / sizeof(float) : 0u;
+                si.inv = lmix_inv;
+                si.inv_floats = lmix_inv_floats;
+                si.sc = lmix_sc;
+                si.sc_floats = lmix_sc_floats;
+                si.n = E;
+                si.ntok = ntok;
+                try {
+                    sc_plan.emplace(lmnp::ScoresPlan::make(si));
+                } catch (const std::invalid_argument &) {
+                }
+            }
+            if (sc_plan)
+                pr("loop_mix_scores", lmnp::launch_scores(d.q, *sc_plan));
+            else
+                pr("loop_mix_scores", fz::mix_scores_many(d.q, a, E, qa_p, nr, qb_p, nr, lmix_inv, lmix_sc, E, ntok));
+            if (ntok <= lp_tok) {
+                std::optional<lmnp::OutAllPlan> oa_plan;
+                if (loop_mix_nopriv_on && ntok >= 4) {
+                    lmnp::OutAllInput oa{};
+                    oa.ns = a.ns;
+                    oa.ld = (size_t)E;
+                    for (int s = 0; s < a.ns && s < lmnp::MIX_MAX; ++s) {
+                        oa.st[(size_t)s] = a.st[s];
+                        oa.st_floats[(size_t)s] = st_cap;
+                    }
+                    oa.nq = loop_nq;
+                    oa.nq_total = loop_nq;
+                    oa.q0 = 0;
+                    oa.inv = lmix_inv;
+                    oa.inv_floats = lmix_inv_floats;
+                    oa.sc = lmix_sc;
+                    oa.sc_floats = lmix_sc_floats;
+                    oa.out = lmix_out;
+                    oa.out_floats = lmix_out_floats;
+                    oa.n = E;
+                    oa.ntok = ntok;
+                    try {
+                        oa_plan.emplace(lmnp::OutAllPlan::make(oa));
+                    } catch (const std::invalid_argument &) {
+                    }
+                }
+                if (oa_plan)
+                    pr("loop_mix_out", lmnp::launch_out_all(d.q, *oa_plan));
+                else
+                    pr("loop_mix_out", ops::mix_out(d.q, a, E, loop_nq, lmix_inv, lmix_sc, lmix_out, E, ntok));
+            }
         };
 
         for (int il = 0; il < a1; ++il) {
@@ -5177,11 +5395,42 @@ struct Engine {
                             for (int s = 0; s < nb; ++s) a.st[s] = bank[nb - 1 - s];
                             a.st[nb] = bank_last;
                             a.ns = nb + 1;
-                            if (fz::mix_out4_on()) // both mixes in one pass over the bank (INK_MIX4=0: two ops::mix_out)
-                                pr("loop_mix_out", fz::mix_out4(d.q, a, E, lmix_inv, lmix_sc, loop_nq,
-                                                                sycl::int4{row, row + 1, loop_nq / 2 + row, loop_nq / 2 + row + 1},
-                                                                mm2[0], mm2[1], E, ntok));
-                            else {
+                            if (fz::mix_out4_on()) { // both mixes in one pass over the bank (INK_MIX4=0: two ops::mix_out)
+                                std::optional<lmnp::Out4Plan> o4_plan;
+                                if (loop_mix_nopriv_on) {
+                                    const size_t st_cap = (size_t)T * (size_t)E;
+                                    const size_t mm2_cap = (size_t)2 * (size_t)T * (size_t)E;
+                                    lmnp::Out4Input o4{};
+                                    o4.ns = a.ns;
+                                    o4.ld = (size_t)E;
+                                    for (int s = 0; s < a.ns && s < lmnp::MIX_MAX; ++s) {
+                                        o4.st[(size_t)s] = a.st[s];
+                                        o4.st_floats[(size_t)s] = st_cap;
+                                    }
+                                    o4.inv = lmix_inv;
+                                    o4.inv_floats = lmix_inv_floats;
+                                    o4.sc = lmix_sc;
+                                    o4.sc_floats = lmix_sc_floats;
+                                    o4.nq_total = loop_nq;
+                                    o4.qi = {row, row + 1, loop_nq / 2 + row, loop_nq / 2 + row + 1};
+                                    o4.out0 = mm2[0];
+                                    o4.out0_floats = mm2_cap;
+                                    o4.out1 = mm2[1];
+                                    o4.out1_floats = mm2_cap;
+                                    o4.n = E;
+                                    o4.ntok = ntok;
+                                    try {
+                                        o4_plan.emplace(lmnp::Out4Plan::make(o4));
+                                    } catch (const std::invalid_argument &) {
+                                    }
+                                }
+                                if (o4_plan)
+                                    pr("loop_mix_out", lmnp::launch_out4(d.q, *o4_plan));
+                                else
+                                    pr("loop_mix_out", fz::mix_out4(d.q, a, E, lmix_inv, lmix_sc, loop_nq,
+                                                                    sycl::int4{row, row + 1, loop_nq / 2 + row, loop_nq / 2 + row + 1},
+                                                                    mm2[0], mm2[1], E, ntok));
+                            } else {
                                 pr("mix_out", ops::mix_out(d.q, a, E, 2, lmix_inv, lmix_sc, mm2[0], E, ntok, loop_nq, row));
                                 pr("mix_out", ops::mix_out(d.q, a, E, 2, lmix_inv, lmix_sc, mm2[1], E, ntok, loop_nq, loop_nq / 2 + row));
                             }
@@ -7115,9 +7364,19 @@ struct Engine {
                                 pa.escale = aop.escale; pa.escale_cap = gu_esc_cap;
                                 pa.beta = aop.beta; pa.lb = aop.lb;
                                 pa.Hp = xHp; pa.hp_cap = xnh_u16;
-                                const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
-                                    nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_gu[ip], nvsp_raw8_gu_u32[ip], nullptr, 0});
-                                pr("moe_gate_up", nvsp::launch_prod2_raw8_only<4, 4, 4, 0>(d.q, rp));
+                                if (nvsp_raw8_gu[ip]) {
+                                    const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                        nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_gu[ip], nvsp_raw8_gu_u32[ip], nullptr, 0});
+                                    pr("moe_gate_up", nvsp::launch_prod2_raw8_only<4, 4, 4, 0>(d.q, rp));
+                                } else {
+                                    if (!nvsp_scratch || nvsp_scratch_u32 < nvsp::sc_scratch_need_u32(pa.cert.geo()))
+                                        throw std::runtime_error("nvsp: scratch-backed gate_up tensor missing valid nvsp_scratch");
+                                    const int32_t *ec_p = (grp.ecount && grp_ecount_cap >= (size_t)pa.cert.geo().ne) ? grp.ecount : nullptr;
+                                    const size_t ec_c = ec_p ? grp_ecount_cap : 0;
+                                    const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                        nvsp::Prod2Raw8ViewArgs{pa, nvsp_scratch, nvsp_scratch_u32, ec_p, ec_c});
+                                    pr("moe_gate_up", nvsp::launch_prod2_via_scratch<4, 4, 4, 0>(d.q, rp));
+                                }
                             } else
 #endif
                             if (use_prod2pp)
@@ -7134,9 +7393,19 @@ struct Engine {
                                 pa.st = {xst.t0, xst.n, xst.count, xst.sm, xst_cap};
                                 pa.P = xHp; pa.p_cap = xnh_u16;
                                 pa.Y = yk + chunk_y_off; pa.ldy = E; pa.y_rows = kc; pa.y_cap = chunk_y_cap;
-                                const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
-                                    nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_dn[ip], nvsp_raw8_dn_u32[ip], nullptr, 0});
-                                pr("moe_down", nvsp::launch_prod2_raw8_only<4, 4, 4, 1>(d.q, rp));
+                                if (nvsp_raw8_dn[ip]) {
+                                    const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                        nvsp::Prod2Raw8ViewArgs{pa, nvsp_raw8_dn[ip], nvsp_raw8_dn_u32[ip], nullptr, 0});
+                                    pr("moe_down", nvsp::launch_prod2_raw8_only<4, 4, 4, 1>(d.q, rp));
+                                } else {
+                                    if (!nvsp_scratch || nvsp_scratch_u32 < nvsp::sc_scratch_need_u32(pa.cert.geo()))
+                                        throw std::runtime_error("nvsp: scratch-backed down tensor missing valid nvsp_scratch");
+                                    const int32_t *ec_p = (grp.ecount && grp_ecount_cap >= (size_t)pa.cert.geo().ne) ? grp.ecount : nullptr;
+                                    const size_t ec_c = ec_p ? grp_ecount_cap : 0;
+                                    const nvsp::Prod2Raw8Plan rp = nvsp::Prod2Raw8Plan::make(
+                                        nvsp::Prod2Raw8ViewArgs{pa, nvsp_scratch, nvsp_scratch_u32, ec_p, ec_c});
+                                    pr("moe_down", nvsp::launch_prod2_via_scratch<4, 4, 4, 1>(d.q, rp));
+                                }
                             } else
 #endif
                             if (use_prod2pp)
@@ -7743,7 +8012,47 @@ struct Engine {
         } else
             mm(m.output, xl, lg, nl);
 #endif
-        pr("softcap", ops::softcap(d.q, lg, (size_t)nl * h.vocab_padded, h.softcap));
+        {
+            int32_t *wsam_dst = nullptr;
+            if (wide_softcap_argmax_on && nl >= 8 && h.softcap > 0.0f && lg && amx_v && amx_i) {
+                if (mrows && ids) wsam_dst = ids;
+#ifndef INK_WIDE_MULTI
+                else if (!mrows && tp2_rank < 0 && keep_states && !host_logits && samp.T == 0.0f && cids) wsam_dst = cids;
+#else
+                else if (!mrows && keep_states && !host_logits && samp.T == 0.0f && cids) wsam_dst = cids;
+#endif
+            }
+            std::optional<wsam::Plan> wsam_plan;
+            if (wsam_dst) {
+                wsam::Spec wsp{};
+                wsp.logits = lg;
+                wsp.out_ids = wsam_dst;
+                wsp.pv = amx_v;
+                wsp.pi = amx_i;
+                wsp.vocab = h.vocab;
+                wsp.ld = h.vocab_padded;
+                wsp.nrows = nl;
+                wsp.cap = h.softcap;
+                wsp.logits_floats = d.owned_rem(lg) / sizeof(float);
+                wsp.out_ids_elems = d.owned_rem(wsam_dst) / sizeof(int32_t);
+                wsp.pv_floats = d.owned_rem(amx_v) / sizeof(float);
+                wsp.pi_elems = d.owned_rem(amx_i) / sizeof(int32_t);
+                try {
+                    wsam_plan.emplace(wsam::Plan::make(wsp));
+                } catch (const std::invalid_argument &) {
+                    wsam_plan.reset();
+                }
+            }
+            if (wsam_plan) {
+                pr("softcap_argmax", wsam::launch_softcap_argmax(d.q, *wsam_plan));
+                wsam_ids_ready_n = nl;
+                wsam_ids_out = wsam_dst;
+                wsam_ids_lg = lg;
+                wsam_ids_ld = (size_t)h.vocab_padded;
+            } else {
+                pr("softcap", ops::softcap(d.q, lg, (size_t)nl * h.vocab_padded, h.softcap));
+            }
+        }
 #ifndef INK_WIDE_MULTI
         if (tp2_rank >= 0) tp2_sync();
 #endif
@@ -7986,6 +8295,7 @@ struct Engine {
     ops::SampleArgs samp;
     uint64_t samp_seed = 0;
     int next_token() {
+        wsam_reset_ready();
 #ifndef INK_WIDE_MULTI
         if (tp2_rank == 0 && tp2 && tp2_greedy_ready) {
             if (samp.T > 0.0f) throw std::runtime_error("tp2: samp.T > 0 after greedy-only step");
@@ -8578,12 +8888,14 @@ struct Engine {
         try {
             step(tok, n);
         } catch (...) {
+            wsam_reset_ready();
             all_logits = al; host_logits = hl; keep_states = false;
             throw;
         }
         all_logits = al; host_logits = hl; keep_states = false;
 #ifndef INK_WIDE_MULTI
         if (tp2_rank == 0 && tp2 && tp2_greedy_ready) {
+            wsam_reset_ready();
             if (samp.T > 0.0f) throw std::runtime_error("tp: samp.T > 0 after greedy-only check");
             std::vector<int32_t> r(tp2->merged_ids, tp2->merged_ids + n);
             d.q.memcpy(cids, tp2->merged_ids, sizeof(int32_t) * (size_t)n);
@@ -8594,11 +8906,14 @@ struct Engine {
             return r;
         }
 #endif
+        const bool wsam_hit = (samp.T <= 0.0f) && wsam_ids_ready_n == n && wsam_ids_out == cids &&
+                              wsam_ids_lg == lg && wsam_ids_ld == (size_t)m.hp.vocab_padded;
+        wsam_reset_ready();
         if (samp.T > 0.0f) {
             ops::SampleArgs a = samp;
             for (int i = 0; i < n; ++i) a.u[i] = ops::sample_u(samp_seed, p0 + 1 + i);
             pr("sample", ops::sample_rows(d.q, lg, m.hp.vocab_padded, m.hp.vocab, n, a, cids));
-        } else
+        } else if (!wsam_hit)
             pr("argmax", ops::argmax_rows2(d.q, lg, m.hp.vocab_padded, m.hp.vocab, n, cids, amx_v, amx_i));
         std::vector<int32_t> r(n);
 #ifndef INK_WIDE_MULTI
