@@ -11,6 +11,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 VERSION="v0.4-win57"
 TAG="b70-runtime-v0.4-win57"
+INK_VER="win57"
+UNIV_VER="v0.5"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -22,6 +24,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
+    --ink-ver) INK_VER="$2"; shift 2 ;;
+    --univ-ver) UNIV_VER="$2"; shift 2 ;;
     --ink-dir) INK_SRC_DIR="$2"; shift 2 ;;
     --univ-bin) UNIV_BIN="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -178,12 +182,12 @@ EOF
 chmod 0755 "$STAGE/scripts/on-card.sh"
 
 # 5) Unified manifest.json
-python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" <<'PY'
+python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$INK_VER" "$UNIV_VER" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
-version, tag, gpu_target, os_label, arch = sys.argv[2:]
+version, tag, gpu_target, os_label, arch, ink_ver, univ_ver = sys.argv[2:]
 
 def finfo(rel):
     p = stage / rel
@@ -206,7 +210,7 @@ manifest = {
     "sycl_bundled": True,
     "backends": {
         "inkling2": {
-            "version": "win57",
+            "version": ink_ver,
             "architectures": ["inkling2_loop"],
             "binary": "bin/ink_run",
             "wide_binary": "bin/ink_run_multi",
@@ -218,10 +222,12 @@ manifest = {
             },
         },
         "b70-universal": {
-            "version": "v0.4",
-            "architectures": ["llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35"],
+            "version": univ_ver,
+            "architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe"],
             "tensor_parallel": [1, 2, 4],
-            "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ4_XS", "IQ4_NL", "F16", "BF16", "F32"],
+            "wide_batch_max_slots": 32,
+            "xmx_dpas_prefill": True,
+            "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
             "binary": "bin/b70_engine",
             "server": "serve/universal_server.py",
             "python_deps": "none (Python 3 stdlib only)",

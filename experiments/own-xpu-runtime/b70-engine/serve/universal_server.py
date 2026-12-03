@@ -86,7 +86,7 @@ def format_chat_prompt(arch: str, messages: list[dict[str, Any]], model_name: st
                 parts.append(f"<|turn>model\n{content}<turn|>\n")
         parts.append("<|turn>model\n")
         return "".join(parts), ["<turn|>", "<eos>"]
-    if arch in ("qwen2", "qwen3", "qwen35") and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe") and "deepseek" not in low:
         parts = []
         for m in messages:
             role = m.get("role", "user")
