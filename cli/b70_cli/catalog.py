@@ -15,21 +15,22 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "b70-runtime-v0.5-win59",
-    "version": "v0.5-win59",
-    "asset_name": "b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "b70-runtime-v0.6-win60",
+    "version": "v0.6-win60",
+    "asset_name": "b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.5-win59/b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "b70-runtime-v0.6-win60/b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "500cafe40d553bd204ee118f3d916c5ad8eb8cf71ffc4688a8a4762dc707ba42",
+    "asset_sha256": "0341d6b76d573df6549842012946389167f7b986436460309f517333fa32e2fd",
+    "asset_bytes": 83998665,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.5-win59/manifest.json"
+        "b70-runtime-v0.6-win60/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.5-win59/SHA256SUMS.txt"
+        "b70-runtime-v0.6-win60/SHA256SUMS.txt"
     ),
 }
 
@@ -93,8 +94,8 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="inkling2",
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
-            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #59, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="192-250 tok/s (1x) | 238-303 tok/s (2x TP=2) | 259-337 tok/s (4x TP=4, 295.4 LMX) | 671 tok/s (wide)",
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #60, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            verified_tps="194-250 tok/s (1x, 218.0 LMX) | 240-308 tok/s (2x TP=2, 278.5 LMX) | 262-337 tok/s (4x TP=4, 295.4 LMX) | 779 tok/s (wide)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[

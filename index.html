@@ -596,8 +596,8 @@ Style genome (duotone-hixffp):
           <tbody>
             <tr>
               <td><strong>Inkling-2-Mini</strong></td>
-              <td><strong>206</strong> (1&times;) &middot; <strong>295&ndash;337</strong> (4&times;) &middot; <strong>671 tok/s</strong> (wide)</td>
-              <td>Live 1M&ndash;2M context &middot; 102/102 LMX verified</td>
+              <td><strong>218</strong> (1&times;) &middot; <strong>279</strong> (2&times;) &middot; <strong>295&ndash;337</strong> (4&times;) &middot; <strong>779 tok/s</strong> (wide)</td>
+              <td>Live 1M&ndash;2M context &middot; 110/110 LMX verified</td>
             </tr>
             <tr>
               <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
@@ -647,9 +647,9 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <p class="eyebrow">1 Card &middot; 32 GB VRAM</p>
         <h3>Everyday fast local chat</h3>
         <ul>
-          <li><strong>Inkling-2-Mini</strong> &mdash; 192&ndash;206 tok/s (<code>b70 run inkling-2-mini</code>)</li>
-          <li><strong>Qwen3.5-9B / Gemma 4 12B / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;60 tok/s native B70</li>
-          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (122 tok/s)</li>
+          <li><strong>Inkling-2-Mini</strong> &mdash; 194&ndash;218 tok/s (<code>b70 run inkling-2-mini</code>)</li>
+          <li><strong>Qwen3.5-9B / Gemma 4 12B &amp; 26B MoE / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;62 tok/s native B70</li>
+          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (122 tok/s spec)</li>
         </ul>
         <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>
       </article>
@@ -658,7 +658,7 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <p class="eyebrow">2&ndash;4 Cards &middot; 64&ndash;128 GB VRAM</p>
         <h3>Multi-card speed &amp; big models</h3>
         <ul>
-          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 238&ndash;337 tok/s (295.4 LMX), live 1M&ndash;2M context</li>
+          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 240&ndash;337 tok/s (278.5 2&times; / 295.4 4&times; LMX), live 1M&ndash;2M context</li>
           <li><strong>Qwen3.8 27B FP8 shared chat</strong> &mdash; 875 tok/s combined across 64 users (2&times;)</li>
           <li><strong>Flash-Next 125B</strong> (94 tok/s) &middot; <strong>Laguna S 2.1</strong> code (125 tok/s, 4&times;)</li>
         </ul>

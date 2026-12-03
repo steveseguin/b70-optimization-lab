@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: flagship Inkling-2-Mini (Mega-Win #59, up to 295.4 LMX / 336.6 tok/s CLI / 671 tok/s wide), Universal Xe2 b70_engine (Gemma 4 / Qwen 3.5-3.8 / llama / qwen2 / qwen3 / phi3, FP16 &amp; Q8 KV, 1x/2x/4x TP), and b70 CLI v0.4.1 with multi-card serving and live Web Dashboard.">
+<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: flagship Inkling-2-Mini (Mega-Win #60, up to 262.2 cold / 295.4 LMX / 336.6 tok/s CLI / 778.7 tok/s wide), Unified Shared Xe2 b70_engine v0.6 (Gemma 4 dense &amp; MoE / Qwen 3.5-3.8 &amp; MoE / llama / qwen2 / qwen3 / phi3, XMX prefill, FP16 &amp; Q8 KV, 1x/2x/4x TP, --slots 1..32), and b70 CLI v0.5.0 with multi-card serving and live Web Dashboard.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "b70-runtime-v0.5-win59",
+  "softwareVersion": "b70-runtime-v0.6-win60",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.5-win59/b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.6-win60/b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -95,36 +95,36 @@
   <p class="breadcrumb"><a href="index.html">Home</a> / Download &amp; Run</p>
   <p class="eyebrow">Zero-oneAPI Linux Release · Intel Arc Pro B70</p>
   <h1>Download &amp; Run on Arc Pro B70</h1>
-  <p>Skip the Intel oneAPI compiler <strong>and</strong> the separate SYCL runtime install. Install the one-command <code>b70</code> CLI (or download the single <code>79.5 MiB</code> runtime bundle below) to run <strong>Inkling-2-Mini</strong> (Mega-Win #59), <strong>Gemma 4</strong>, <strong>Qwen 3.5 / 3.8</strong>, <strong>Llama</strong>, <strong>Mistral</strong>, <strong>Qwen2/3</strong>, <strong>DeepSeek-R1-Distill</strong>, and <strong>Phi-3/4</strong> natively on Intel Arc Pro B70 — plus any other GGUF model via automatic <code>llama.cpp</code> fallback.</p>
+  <p>Skip the Intel oneAPI compiler <strong>and</strong> the separate SYCL runtime install. Install the one-command <code>b70</code> CLI (or download the single <code>80.1 MiB</code> runtime bundle below) to run <strong>Inkling-2-Mini</strong> (Mega-Win #60), <strong>Gemma 4 (dense &amp; 128-expert MoE)</strong>, <strong>Qwen 3.5 / 3.6 / 3.8 (hybrid &amp; MoE)</strong>, <strong>Llama</strong>, <strong>Mistral</strong>, <strong>Qwen2/3/3-MoE</strong>, <strong>DeepSeek-R1-Distill</strong>, and <strong>Phi-3/4</strong> natively on Intel Arc Pro B70 — plus any other GGUF model via automatic <code>llama.cpp</code> fallback.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col wide-col prose">
 
   <div class="dl-grid" aria-label="Verified zero-oneAPI B70 engine speeds">
     <div class="dl-stat accent">
-      <span class="k">4× B70 TP=4 · Mega-Win #59</span>
-      <span class="v">295.4 / 337</span>
-      <span class="s">295.4 tok/s LMX 1024t · 336.6 tok/s peak code · 102/102 verified · live 2M ctx</span>
+      <span class="k">4× B70 TP=4 · Mega-Win #60</span>
+      <span class="v">262.2 / 337</span>
+      <span class="s">262.2 cold CB100 FIRST 260+ · 295.4 LMX 1024t · 336.6 peak code · 110/110 verified · 2M ctx</span>
     </div>
     <div class="dl-stat">
-      <span class="k">2× B70 TP=2 · Mega-Win #59</span>
-      <span class="v">258.1 / 303</span>
-      <span class="s">237.6 cold · 258.1 LMX 1024t · 302.9 peak code · live 1M ctx</span>
+      <span class="k">2× B70 TP=2 · Mega-Win #60</span>
+      <span class="v">278.5 / 308</span>
+      <span class="s">239.7 cold · 278.5 LMX 2× world record · 307.9 peak code · live 1M ctx</span>
     </div>
     <div class="dl-stat">
       <span class="k">1× B70 · Single / Wide</span>
-      <span class="v">206.7 / 671</span>
-      <span class="s">192.3 cold · 206.7/205.9 LMX · 250.0 CLI · 669+ c=32 / 671 Split+Pipe</span>
+      <span class="v">218.0 / 779</span>
+      <span class="s">193.9 cold · 218.0/212.6 LMX 1× record · 250.0 CLI · 669+ c=32 / 779 Split+Pipe</span>
     </div>
     <div class="dl-stat">
-      <span class="k">6+ Native Families · 1×–4× TP</span>
-      <span class="v">15–60 tok/s</span>
-      <span class="s">One 79.5 MiB zero-oneAPI bundle · Gemma 4 12B 30.7 · Qwen3.5 45.0 · Qwen3.8 27B 23.6 (2×)</span>
+      <span class="k">Unified Xe2 v0.6 · Dense + MoE</span>
+      <span class="v">15–62 tok/s</span>
+      <span class="s">One 80.1 MiB zero-oneAPI bundle · Gemma 4 26B MoE 62.2 · Qwen3.5 45.0 · XMX prefill &amp; --slots 1..32</span>
     </div>
   </div>
 
   <section id="cli-install">
-    <h2>1. Recommended: One-Command <code>b70</code> CLI (v0.4.1)</h2>
+    <h2>1. Recommended: One-Command <code>b70</code> CLI (v0.5.0)</h2>
     <p>Pure Python 3 standard library (zero build step). Auto-detects your Intel Arc Pro B70 GPUs, downloads missing GGUFs + zero-oneAPI engine binaries with SHA-256 verification, serves <strong>multiple models simultaneously across B70 cards</strong> behind one OpenAI API (<code>:8001</code>) with least-busy routing, and ships with both a live terminal monitor (<code>b70 top</code>) and a built-in Web Dashboard (<code>/ui</code>).</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
@@ -167,7 +167,7 @@ b70 ui      # built-in live Web Dashboard at http://127.0.0.1:8001/ui</pre>
 
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
-      <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 259–337 tok/s)
+      <pre id="cmd-examples"># 4x B70 TP=4 lossless server (up to 2M context, 262–337 tok/s)
 b70 serve inkling-2-mini --gpus 4 --ctx 1m -d
 
 # Multi-card pool: Inkling-2-Mini on card 0 + native Xe2 Qwen3-14B (Q8 KV) on card 1
@@ -187,40 +187,40 @@ b70 ui</pre>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">b70-runtime-v0.5-win59 · Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">b70-runtime-v0.6-win60 · Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.5-win59</code>)</h3>
-          <p style="margin:0;color:var(--muted);">One 79.5 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
+          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.6-win60</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 80.1 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
         </div>
       </div>
 
       <p><strong>Included in one verified download (with bundled Intel SYCL + Level Zero runtime in <code>lib/</code>):</strong></p>
       <ul>
-        <li><strong>Inkling-2-Mini (Mega-Win #59, <code>e031f99056</code>):</strong> 1×/2×/4× B70 TP (up to <strong>295.4</strong> LMX world record / <strong>336.6 tok/s</strong> peak code, 102/102 verified, live 2M ctx) and wide c=32 serving (<strong>669.1+</strong> 1× / <strong>671.3 tok/s</strong> 2× Split+Pipe).</li>
-        <li><strong>Dense &amp; Hybrid GGUF models (shared Xe2 core, 1×/2×/4× TP):</strong> Native B70 support for <strong>Gemma 4 (dense), Qwen 3.5 / 3.8 (hybrid Gated DeltaNet), Llama, Mistral, Qwen2, Qwen3, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV).</li>
+        <li><strong>Inkling-2-Mini (Mega-Win #60, <code>9824cb27ce</code>):</strong> 1×/2×/4× B70 TP (up to <strong>262.2</strong> cold CB100 FIRST 260+ / <strong>295.4</strong> 4× &amp; <strong>278.5</strong> 2× &amp; <strong>218.0</strong> 1× LMX records / <strong>336.6 tok/s</strong> peak code, 110/110 verified, live 2M ctx) and wide c=32 serving (<strong>669.1+</strong> 1× / <strong>778.7 tok/s</strong> 2× Split+Pipe W=32).</li>
+        <li><strong>Dense, Hybrid &amp; MoE GGUF models (unified <code>shared/</code> Xe2 core, <code>b70_engine v0.6</code>, <code>c535495959</code>):</strong> Native B70 support for <strong>Gemma 4 (dense &amp; 128-expert MoE: 62.15 tok/s f16 / 61.71 q8_0), Qwen 3.5 / 3.6 / 3.8 (hybrid Gated DeltaNet &amp; MoE), Llama, Mistral, Qwen2, Qwen3/Qwen3-MoE, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV, Xe2 XMX DPAS prefill, 1×/2×/4× TP, and wide batching <code>--slots 1..32</code>).</li>
         <li><strong>Complete serving stack:</strong> OpenAI-compatible HTTP servers, GGUF tokenizer, multi-card locking, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
       </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.5-win59/b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 79.5 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.5-win59">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.5-win59/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.5-win59/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.6-win60/b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 80.1 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.6-win60">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.6-win60/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.6-win60/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>500cafe40d553bd204ee118f3d916c5ad8eb8cf71ffc4688a8a4762dc707ba42</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>0341d6b76d573df6549842012946389167f7b986436460309f517333fa32e2fd</code></p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64
+tar -xzf b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd b70-runtime-v0.6-win60-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
 
-    <h3>Verified Inkling-2-Mini Speeds (Mega-Win #59, Strict Lossless FP16 KV)</h3>
+    <h3>Verified Inkling-2-Mini Speeds (Mega-Win #60, Strict Lossless FP16 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -235,21 +235,21 @@ sha256sum -c SHA256SUMS.txt</pre>
         <tbody>
           <tr>
             <td><strong>1× Arc Pro B70</strong> (DFlash2)</td>
-            <td><strong>192.27 tok/s</strong> (100% bit-exact)</td>
-            <td><strong>206.7 / 205.9</strong> (1024t) · <strong>250.0</strong> (code)</td>
+            <td><strong>193.91 tok/s</strong> (100% bit-exact)</td>
+            <td><strong>218.0 / 212.6</strong> (1024t) · <strong>250.0</strong> (code)</td>
             <td>515K tokens</td>
             <td><code>b70 run inkling-2-mini --gpus 1</code></td>
           </tr>
           <tr>
             <td><strong>2× Arc Pro B70</strong> (TP=2 DFlash2)</td>
-            <td><strong>237.59 tok/s</strong> (165.4 ms TTFT)</td>
-            <td><strong>258.1</strong> (1024t) · <strong>302.9</strong> (code)</td>
+            <td><strong>239.71 tok/s</strong> (166.1 ms TTFT)</td>
+            <td><strong>278.5</strong> (1024t) · <strong>307.9</strong> (code)</td>
             <td>1M tokens (live)</td>
             <td><code>b70 serve inkling-2-mini --gpus 2</code></td>
           </tr>
           <tr>
             <td><strong>4× Arc Pro B70</strong> (TP=4 DFlash2)</td>
-            <td><strong>259.09 tok/s</strong> (137.7 ms TTFT)</td>
+            <td><strong>262.16 tok/s</strong> (137.6 ms TTFT)</td>
             <td><strong>295.4</strong> (1024t) · <strong>336.6</strong> (code)</td>
             <td>2M tokens (live)</td>
             <td><code>b70 serve inkling-2-mini --gpus 4</code></td>
@@ -257,14 +257,14 @@ sha256sum -c SHA256SUMS.txt</pre>
           <tr>
             <td><strong>1× Arc Pro B70</strong> (Wide c=32)</td>
             <td><strong>669.14+ tok/s</strong> (596.0 HTTP SSE)</td>
-            <td>1,633 tok/s 4K prefill</td>
+            <td><strong>619.1</strong> W=32 (64t) · 1,633 4K pref</td>
             <td>c=32 @ 8K/session</td>
             <td><code>b70 serve inkling-2-mini --profile concurrent</code></td>
           </tr>
           <tr>
             <td><strong>2× Arc Pro B70</strong> (DP / Split Wide)</td>
             <td><strong>~1,338+ tok/s</strong> (2×32 DP)</td>
-            <td><strong>671.3 tok/s</strong> Split+Pipe W=32</td>
+            <td><strong>778.7 tok/s</strong> Split+Pipe W=32 (64t)</td>
             <td>c=64 @ 8K / c=32 @ 32K</td>
             <td><code>b70 serve inkling-2-mini --profile concurrent --gpus 2 --concurrency 64</code></td>
           </tr>
@@ -273,7 +273,7 @@ sha256sum -c SHA256SUMS.txt</pre>
     </div>
     <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
 
-    <h3>Verified Dense &amp; Hybrid GGUF Speeds (Arc Pro B70, Native FP16 &amp; Q8_0 KV)</h3>
+    <h3>Verified Dense, Hybrid &amp; MoE GGUF Speeds (Arc Pro B70, <code>b70_engine v0.6</code>, Native FP16 &amp; Q8_0 KV)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -287,6 +287,14 @@ sha256sum -c SHA256SUMS.txt</pre>
           </tr>
         </thead>
         <tbody>
+          <tr>
+            <td><strong>Gemma 4 26B-A4B-it</strong> (128-expert MoE)</td>
+            <td><code>gemma4</code></td>
+            <td><code>UD-Q8_K_XL</code></td>
+            <td>1× B70 (Card 5)</td>
+            <td><strong>62.15 / 61.71 tok/s</strong> (<code>B70_XMX_PREFILL=1</code>)</td>
+            <td>Verified on Card 5 (<code>c535495959</code>)</td>
+          </tr>
           <tr>
             <td><strong>Phi-4-mini-instruct</strong></td>
             <td><code>phi3</code></td>
