@@ -24,6 +24,7 @@
 #include "df2_qkv_fuse.hpp"
 #include "df2_q4_reg.hpp"
 #include "df2_attn_xmx.hpp"
+#include "w60c_router_df2_fuse.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
@@ -661,6 +662,8 @@ struct DFlash2Drafter {
     bool df2_conv_fuse_on = live_env_flag("INK_DF2_CONV_FUSE", true);              // Win #57B side-0 FP16-only & side-1 residual conv
     bool df2_inj_batch_on = live_env_flag("INK_DF2_INJ_BATCH", true);              // Win #57C 5-layer batched inject KV + CtxKv (15 -> 2)
     bool df2_qkv_fuse_on = live_env_flag("INK_DF2_QKV_FUSE", true);                // Win #58B fused Q+K+V projection (15 -> 5)
+    bool df2_conv1_fuse_on = live_env_flag("INK_DF2_CONV1_FUSE", true);            // Win #60C-2 fused df2_o/df2_down + side-1 conv + residual
+    bool df2_norm_reg_on = live_env_flag("INK_DF2_NORM_REG", true);                // Win #60C-3 register-resident NormBothRegK + FinalNormCast16K
     int df2_q4_mode = 0; // Win #41 backbone Q4 mode (0=Q8, 1=FFN-only Q4 default, 2=all-45 Q4; forced 0 if !df2_fast_on)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
@@ -1592,10 +1595,82 @@ struct DFlash2Drafter {
         else e.pr(label, dspreg::launch_ks<8>(d.q, plan));
     }
 
+    // Win #60C-2: Fused df2_o/df2_down + side-1 conv + residual (canonical B=8, N=E=2304, KS=8, CONV_K=2).
+    bool try_mm_conv1_resid(int l, int m, const sycl::half *xh, size_t x_elems, const W &base_w,
+                            float *x_res, size_t x_res_elems, const char *label) {
+        if (!df2_conv1_fuse_on || e.dump.on() ||
+            B != 8 || E != w60c::NORM_E_CANON || x8_N[l][m] != E || x8_ks[l][m] != 8 ||
+            CONV_K != 2 || (x8_K[l][m] % 256) != 0)
+            return false;
+        w60c::Conv1ResidSpec sp{};
+        sp.N = x8_N[l][m];
+        sp.K = x8_K[l][m];
+        sp.conv_K = CONV_K;
+        sp.conv_G = CONV_G;
+        sp.side = 1;
+        sp.W = X8[l][m];
+        sp.w_bytes = x8_bytes[l][m];
+        sp.X = reinterpret_cast<const uint16_t *>(xh);
+        sp.x_elems = x_elems;
+        sp.conv_dyn = conv_dyn;
+        sp.conv_dyn_elems = conv_dyn_elems;
+        sp.conv_base = f32(base_w);
+        sp.conv_base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+        sp.x_res = x_res;
+        sp.x_res_elems = x_res_elems;
+        if (x_is_q4[l][m]) {
+            std::optional<w60c::DspQ4Conv1ResidPlan> plan;
+            try { plan.emplace(w60c::DspQ4Conv1ResidPlan::make(sp)); }
+            catch (const std::invalid_argument &) { return false; }
+            const size_t global_wi = static_cast<size_t>(plan->ntiles()) * static_cast<size_t>(df2q4::WG_ITEMS);
+            e.pr(label, d.q.submit([&](sycl::handler &hd) {
+                sycl::local_accessor<float, 1> red(dspreg::SLM_RED_FLOATS, hd);
+                hd.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(global_wi), sycl::range<1>(df2q4::WG_ITEMS)),
+                    w60c::DspQ4Conv1ResidK<2>{plan->W(), plan->X(), plan->conv_dyn(), plan->conv_base(), plan->x_res(),
+                                              plan->N(), plan->K(), plan->KB(), plan->kbs(),
+                                              plan->conv_K(), plan->conv_G(), plan->n_groups(), red});
+            }));
+            return true;
+        }
+        std::optional<w60c::DspQ8Conv1ResidPlan> plan;
+        try { plan.emplace(w60c::DspQ8Conv1ResidPlan::make(sp)); }
+        catch (const std::invalid_argument &) { return false; }
+        const size_t global_wi = static_cast<size_t>(plan->ntiles()) * static_cast<size_t>(dspreg::WG_ITEMS);
+        e.pr(label, d.q.submit([&](sycl::handler &hd) {
+            sycl::local_accessor<float, 1> red(dspreg::SLM_RED_FLOATS, hd);
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(global_wi), sycl::range<1>(dspreg::WG_ITEMS)),
+                w60c::DspQ8Conv1ResidK<2>{plan->W(), plan->X(), plan->conv_dyn(), plan->conv_base(), plan->x_res(),
+                                          plan->N(), plan->K(), plan->KB(), plan->kbs(),
+                                          plan->conv_K(), plan->conv_G(), plan->n_groups(), red});
+        }));
+        return true;
+    }
+
     void norm_both(const float *xin, const W &wn, float *of32, sycl::half *oh16) {
         const float *w_ = f32(wn);
         const int E_ = E;
         const float ep = eps;
+        if (df2_norm_reg_on && E_ == w60c::NORM_E_CANON && B >= 1 && B <= 16 && w_ != nullptr) {
+            const size_t be = static_cast<size_t>(B) * static_cast<size_t>(E_);
+            std::optional<w60c::NormBothRegPlan> nplan;
+            try {
+                w60c::NormBothRegSpec sp{};
+                sp.x = xin; sp.x_elems = be;
+                sp.wn = w_; sp.wn_elems = static_cast<size_t>(E_);
+                sp.out_f32 = of32; sp.out_f32_elems = be;
+                sp.out_h16 = oh16; sp.out_h16_elems = be;
+                sp.B = B; sp.E = E_; sp.eps = ep;
+                nplan.emplace(w60c::NormBothRegPlan::make(sp));
+            } catch (const std::invalid_argument &) {
+                nplan.reset();
+            }
+            if (nplan.has_value()) {
+                e.pr("df2_norm", w60c::launch_norm_both_reg(d.q, *nplan));
+                return;
+            }
+        }
         e.pr("df2_norm", d.q.submit([&](sycl::handler &hd) {
             sycl::local_accessor<float, 1> slm(df2_detail::NormBothK::WG / SG, hd);
             hd.parallel_for(
@@ -2038,12 +2113,14 @@ struct DFlash2Drafter {
 
             // Non-causal SWA-2048 attention -> wo -> conv(side=1) + residual.
             attend_split2(l, P0);
-            mm_reg(l, 4, ah, ah_elems, ao, ao_elems, "df2_o");
-            if (df2_conv_fuse_on) {
-                run_conv_side1_add(ao, ao_elems, a.attn_conv_base, x, x_elems, "df2_attn_conv1");
-            } else {
-                run_conv(ao, ao_elems, a.attn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_attn_conv1");
-                add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            if (!try_mm_conv1_resid(l, 4, ah, ah_elems, a.attn_conv_base, x, x_elems, "df2_o_conv1")) {
+                mm_reg(l, 4, ah, ah_elems, ao, ao_elems, "df2_o");
+                if (df2_conv_fuse_on) {
+                    run_conv_side1_add(ao, ao_elems, a.attn_conv_base, x, x_elems, "df2_attn_conv1");
+                } else {
+                    run_conv(ao, ao_elems, a.attn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_attn_conv1");
+                    add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+                }
             }
 
             // Pre-FFN norm -> dynamic conv proj -> conv(side=0, fused FP16) -> SwiGLU -> conv(side=1) + residual.
@@ -2086,32 +2163,58 @@ struct DFlash2Drafter {
                 mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
                 silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
             }
-            mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
-            if (df2_conv_fuse_on) {
-                run_conv_side1_add(ao, ao_elems, a.ffn_conv_base, x, x_elems, "df2_ffn_conv1");
-            } else {
-                run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
-                add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+            if (!try_mm_conv1_resid(l, 8, gh, gh_elems, a.ffn_conv_base, x, x_elems, "df2_down_conv1")) {
+                mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
+                if (df2_conv_fuse_on) {
+                    run_conv_side1_add(ao, ao_elems, a.ffn_conv_base, x, x_elems, "df2_ffn_conv1");
+                } else {
+                    run_conv(ao, ao_elems, a.ffn_conv_base, /*side=*/1, hh2, hh2_elems, nullptr, 0, "df2_ffn_conv1");
+                    add_inplace(x, hh2, static_cast<size_t>(B) * static_cast<size_t>(E));
+                }
             }
         }
 
         // 3. Final RMSNorm -> contiguous y ([B][E]) and (when Q6 LM head is active) lane-order yl.
-        e.pr("df2_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, hsub_q4 ? nullptr : yl));
+        // Win #60C-3: fuse final norm + padded xh16 emit when Q4 LM head is active (canonical B=8, E=2304).
+        bool lm_cast_ready = false;
+        if (df2_norm_reg_on && hsub_q4 != nullptr && B == 8 && E == w60c::NORM_E_CANON && n >= 1 && n <= B - 1) {
+            std::optional<w60c::FinalNormCast16Plan> fn_plan;
+            try {
+                const float *ow = f32(onorm);
+                w60c::FinalNormCast16Spec sp{};
+                sp.x = x; sp.x_elems = x_elems;
+                sp.wn = ow; sp.wn_elems = ow ? static_cast<size_t>(E) : 0u;
+                sp.y = y; sp.y_elems = y_elems;
+                sp.xh16 = xh16; sp.xh16_elems = xh16_elems;
+                sp.B = B; sp.E = E; sp.n_draft = n; sp.eps = eps;
+                fn_plan.emplace(w60c::FinalNormCast16Plan::make(sp));
+            } catch (const std::invalid_argument &) {
+                fn_plan.reset();
+            }
+            if (fn_plan.has_value()) {
+                e.pr("df2_norm_cast16", w60c::launch_final_norm_cast16(d.q, *fn_plan));
+                lm_cast_ready = true;
+            }
+        }
+        if (!lm_cast_ready) {
+            e.pr("df2_norm", ops::rms_norm(d.q, x, y, f32(onorm), E, B, eps, -1, -1, hsub_q4 ? nullptr : yl));
+        }
 
         // 4. Batched unary LM head over draft slots 1..n ONLY (UN-SOFTCAPPED: SoftcapMode::AfterCorrection!).
-        bool lm_cast_ready = false;
         if (hsub_q4 != nullptr) {
-            // Win #41: cast y[1..n] -> xh16[0..n-1] (zero-padded to 8 slots), shared by BOTH df2_lm_head and df2_sel_gate!
-            const size_t active = static_cast<size_t>(n) * static_cast<size_t>(E);
-            const size_t total = static_cast<size_t>(B) * static_cast<size_t>(E);
-            const size_t nwg = (total + df2fast::CastPadF32ToH16K::WG - 1u) / df2fast::CastPadF32ToH16K::WG;
-            e.pr("df2_lm_cast", d.q.submit([&](sycl::handler &hd) {
-                hd.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(nwg * df2fast::CastPadF32ToH16K::WG),
-                                      sycl::range<1>(df2fast::CastPadF32ToH16K::WG)),
-                    df2fast::CastPadF32ToH16K{y + static_cast<size_t>(E), xh16, active, total});
-            }));
-            lm_cast_ready = true;
+            if (!lm_cast_ready) {
+                // Win #41: cast y[1..n] -> xh16[0..n-1] (zero-padded to 8 slots), shared by BOTH df2_lm_head and df2_sel_gate!
+                const size_t active = static_cast<size_t>(n) * static_cast<size_t>(E);
+                const size_t total = static_cast<size_t>(B) * static_cast<size_t>(E);
+                const size_t nwg = (total + df2fast::CastPadF32ToH16K::WG - 1u) / df2fast::CastPadF32ToH16K::WG;
+                e.pr("df2_lm_cast", d.q.submit([&](sycl::handler &hd) {
+                    hd.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(nwg * df2fast::CastPadF32ToH16K::WG),
+                                          sycl::range<1>(df2fast::CastPadF32ToH16K::WG)),
+                        df2fast::CastPadF32ToH16K{y + static_cast<size_t>(E), xh16, active, total});
+                }));
+                lm_cast_ready = true;
+            }
 
             df2q4::GemmPlanInput lmi{};
             lmi.N = Vh;

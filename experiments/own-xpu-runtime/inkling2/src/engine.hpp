@@ -38,6 +38,7 @@
 #include "xmx_q_wide.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
+#include "xmx_dense_wide_r2.hpp"
 #include <iterator>
 #include <span>
 #endif
@@ -98,9 +99,14 @@
 #include "nff_split_plan.hpp"
 #include "df2_inj_gemv.hpp"
 #include "xmx_slm_gu_1bar.hpp"
+#include "tp2_down_combine_m28.hpp"
+#include "w60c_router_df2_fuse.hpp"
+#include "ctl_down_direct_m.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
+#include "ffn_tail_fast_m68_wide.hpp"
+#include "ctl_out_norm_fused.hpp"
 #include "attn_win_norm_once.hpp"
 #include <cmath>
 
@@ -352,6 +358,11 @@ struct Engine {
     // Win #59E strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
     // INK_WIDE_SOFTCAP_ARGMAX: fuse in-place softcap + greedy argmax pass 1+2 for full-vocab nl >= 8 (wide c=8..32 & 1xB70 M=8)
     bool wide_softcap_argmax_on = live_env_flag("INK_WIDE_SOFTCAP_ARGMAX", true);
+    // Win #60D-3a/3b & #60E strict 0/1 levers (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact; standard + wide):
+    // INK_FFN_TAIL_FAST: FfnTailWideNoSlmK<8> (wide W>=9 flat yk) & FfnTailReuseFastK (1x DF2 M=4..8)
+    // INK_CTL_OUT_NORM: fused CtlOut + RMSNorm [+ PE split] (wide Attn TOK2/TOK4 & FFN TOK1; DF2 Attn M=8 TOK1)
+    bool ffn_tail_fast_on = live_env_flag("INK_FFN_TAIL_FAST", true);
+    bool ctl_out_norm_on = live_env_flag("INK_CTL_OUT_NORM", true);
     int wsam_ids_ready_n = 0;
     const int32_t *wsam_ids_out = nullptr;
     const float *wsam_ids_lg = nullptr;
@@ -367,12 +378,18 @@ struct Engine {
     std::vector<size_t> mfo_escale_floats;
     std::vector<size_t> xq_down_s_floats, xq_conv_w_floats;
     std::vector<size_t> aip_attn_q_floats, aip_attn_norm_floats, aip_q_norm_floats, aip_k_norm_floats, aip_v_norm_floats;
+    std::vector<size_t> ffn_norm_floats;
     size_t xP_u16 = 0, xnp_u16 = 0, xnh_u16 = 0, xst_cap = 0, yk_floats = 0;
     size_t eids_cap = 0, wts_cap = 0, cst_floats = 0, conv_slot_floats = 0, act_e_bytes = 0;
     size_t tab_floats = 0, q_floats = 0, sinks_floats = 0, gate_floats = 0, att_floats = 0;
 #ifdef INK_WIDE_MULTI
     // Win #37 (R19) strict 0/1 wide lever: single-launch fused wide-MoE route + group + chunk plan (moe_route_plan_wide.hpp)
     bool route_plan_wide_on = live_env_flag("INK_ROUTE_PLAN_WIDE", true);
+    // Win #60B-1b & #60B-2a strict 0/1 wide levers (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_WIDE_FLASH_DEC_SAME: flip Wide full-attention attn_flash_dec from <3,1,0> to <3,1,1> (exp computed once in SLM)
+    // INK_WIDE_DENSE_R2: 2-row-block activation-reuse XWideEJR2<2,{1,2},9> on Wide w:attn_in_xe (cols=2304)
+    bool wide_flash_dec_same_on = live_env_flag("INK_WIDE_FLASH_DEC_SAME", true);
+    bool wide_dense_r2_on = live_env_flag("INK_WIDE_DENSE_R2", true);
     mrpw::BufBytes mrpw_base_caps{};
     std::vector<size_t> mrpw_bias_bytes;
     // Win #42 verified device-owned extents for wide_router_f32h & wide_ej_tail (0 per-step scans, 0 extra VRAM)
@@ -430,6 +447,15 @@ struct Engine {
     // Win #56B strict 0/1 lever (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
     // INK_SLM_GU_1BAR: 1-barrier dual-branch SLM NVFP4 gate|up for scnt<=4 (same 4,608 B SLM)
     bool slm_gu_1bar_on = live_env_flag("INK_SLM_GU_1BAR", true);
+    // Win #60A, #60C-1, #60D-1 strict 0/1 levers (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_TP2_DOWN_COMB_M23: fused FULLK_32 NVFP4 moe_down + tp2_combine for n_ff-split TP M=2..3
+    // INK_ROUTER_PROB_FUSE: parallel sigmoid+bias fused into RouterKSplitProbK<2..7>/RouterMR4ProbK(M=8) + RouteGroupPreProbK
+    // INK_CTL_DOWN_DIRECT: 2-barrier direct-row CtlDownFusedMDirectK<16,3> for ctl_down_fused3 at M=5..8
+    bool tp2_down_comb_m23_on = live_env_flag("INK_TP2_DOWN_COMB_M23", true);
+    bool router_prob_fuse_on = live_env_flag("INK_ROUTER_PROB_FUSE", true);
+    bool ctl_down_direct_on = live_env_flag("INK_CTL_DOWN_DIRECT", true);
+    float *rprob = nullptr, *rscore = nullptr;
+    size_t rprob_floats = 0, rscore_floats = 0;
     size_t xdP_bytes = 0, ob_bytes = 0, xqX_floats = 0;
     size_t nonwide_fx_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
     std::vector<size_t> wo_conv_w_floats;
@@ -1257,6 +1283,12 @@ struct Engine {
                     throw std::invalid_argument("tp2_attach: peer Win #59 flag mismatch");
                 if (peer->loop_mix_nopriv_on != loop_mix_nopriv_on)
                     throw std::invalid_argument("tp2_attach: peer loop_mix_nopriv_on mismatch");
+                if (peer->tp2_down_comb_m23_on != tp2_down_comb_m23_on ||
+                    peer->router_prob_fuse_on != router_prob_fuse_on ||
+                    peer->ctl_down_direct_on != ctl_down_direct_on ||
+                    peer->ffn_tail_fast_on != ffn_tail_fast_on ||
+                    peer->ctl_out_norm_on != ctl_out_norm_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #60 flag mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -1766,6 +1798,10 @@ struct Engine {
         ctl_h = d.alloc<float>(2 * E); ctl_z = d.alloc<float>((size_t)h.gate_rank * T);
         ctl_g = d.alloc<float>(E); ctl_f = d.alloc<float>(E); ctl_y = d.alloc<float>(E);
         rlog = d.alloc<float>((size_t)h.n_expert * T);
+#ifndef INK_WIDE_MULTI
+        rprob = d.alloc<float>((size_t)SB_MAX * (size_t)rgo::NE);
+        rscore = d.alloc<float>((size_t)SB_MAX * (size_t)rgo::NE);
+#endif
         eids = d.alloc<int32_t>((size_t)h.n_used * T); wts = d.alloc<float>((size_t)h.n_used * T);
         // the SITU outputs of steps below the expert tiles (the tiles keep theirs in Ht): tile_min - 1 tokens (at least
         // SB_MAX) when the tiles can run (18 MiB less at 512-token steps)
@@ -2239,9 +2275,9 @@ struct Engine {
         // 1. In-place PACK16 copy in the unused 2nd half [294912, 589824) of each certified K_F32H loop_gain/loop_forget slot,
         // proving exclusive tensor-home ownership via wt[name] == w.p (as certify_half does) and recording accepted pairs.
 #ifdef INK_WIDE_MULTI
-        if ((ctl64_pack_on || wide_cfg.ctl_wide_pack16) && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
+        if ((ctl64_pack_on || wide_cfg.ctl_wide_pack16 || ctl_out_norm_on) && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
 #else
-        if (ctl64_pack_on && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
+        if ((ctl64_pack_on || ctl_out_norm_on) && h.n_embd == ctl64::ROWS && h.gate_rank == ctl64::COLS) {
 #endif
             auto slot_ok = [&](const W &w) -> bool {
                 return w && w.p && w.t && w.kind == K_F32H && w.t->type == G_F32 && w.rb == (size_t)2 * ctl64::COLS &&
@@ -2379,6 +2415,7 @@ struct Engine {
         aip_q_norm_floats.assign(m.L.size(), 0);
         aip_k_norm_floats.assign(m.L.size(), 0);
         aip_v_norm_floats.assign(m.L.size(), 0);
+        ffn_norm_floats.assign(m.L.size(), 0);
         gu_w_bytes.assign(m.L.size(), 0);
         dn_w_bytes.assign(m.L.size(), 0);
         for (size_t ip = 0; ip < m.L.size(); ++ip) {
@@ -2394,6 +2431,7 @@ struct Engine {
             aip_q_norm_floats[ip] = owned_f32(l.q_inp_norm);
             aip_k_norm_floats[ip] = owned_f32(l.k_inp_norm);
             aip_v_norm_floats[ip] = owned_f32(l.v_inp_norm);
+            ffn_norm_floats[ip] = owned_f32(l.ffn_norm);
             if (ip < gu_dec.size() && gu_dec[ip].kind == K_XQ && gu_dec[ip].p) {
                 const size_t rem = owned_rem(gu_dec[ip].p);
                 const size_t exact = gu_dec[ip].t ? gu_dec[ip].rb * (size_t)gu_dec[ip].t->rows() : rem;
@@ -2501,6 +2539,12 @@ struct Engine {
                              : 0;
         tp2_rlog_floats = rlog ? std::min<size_t>((size_t)T * (size_t)h.n_expert,
                                                   owned_rem(reinterpret_cast<const uint8_t *>(rlog)) / sizeof(float))
+                               : 0;
+        rprob_floats = rprob ? std::min<size_t>((size_t)SB_MAX * (size_t)rgo::NE,
+                                                owned_rem(reinterpret_cast<const uint8_t *>(rprob)) / sizeof(float))
+                             : 0;
+        rscore_floats = rscore ? std::min<size_t>((size_t)SB_MAX * (size_t)rgo::NE,
+                                                  owned_rem(reinterpret_cast<const uint8_t *>(rscore)) / sizeof(float))
                                : 0;
         tp2_bias_floats.assign(m.L.size(), 0);
         for (size_t ip = 0; ip < m.L.size(); ++ip) tp2_bias_floats[ip] = owned_f32(m.L[ip].exp_probs_b);
@@ -4063,6 +4107,49 @@ struct Engine {
             return false;
         }
     }
+    [[gnu::noinline]] bool try_run_router_prob_fuse(const Layer &l, int ip, int E, int an, int ntok) {
+        const HParams &h = m.hp;
+        const W &gi = l.gate_inp;
+        if (!router_prob_fuse_on || dump.on() || mm_multi != 0 ||
+            ntok < 2 || ntok > SB_MAX || an != ntok ||
+            h.n_expert != rgo::NE || h.n_used != rgo::NU ||
+            !route_grp_opt_on || ip < 0 || ip >= (int)rgo_caps.size() ||
+            !gi || gi.kind != K_F32H || !gi.t || gi.w_bytes == 0 || (int)gi.t->rows() != rgo::NE ||
+            !rprob || !rscore)
+            return false;
+        const float *bp = f32(l.exp_probs_b);
+        const size_t bp_f = (bp && ip < (int)tp2_bias_floats.size()) ? tp2_bias_floats[ip] : 0;
+        if (bp && bp_f < (size_t)rgo::NE) return false;
+        try {
+            w60c::RouterKSplitProbSpec rs{};
+            rs.w = gi.p; rs.w_bytes = gi.w_bytes;
+            rs.x = fx; rs.x_floats = nonwide_fx_floats; rs.ldx = E;
+            rs.bias = bp; rs.bias_floats = bp_f;
+            rs.rprob = rprob; rs.rprob_floats = rprob_floats;
+            rs.rscore = rscore; rs.rscore_floats = rscore_floats;
+            rs.rlog = nullptr; rs.rlog_floats = 0;
+            rs.ldy = rgo::NE; rs.rows = rgo::NE; rs.cols = E; rs.M = an;
+            const w60c::RouterKSplitProbPlan rp = w60c::RouterKSplitProbPlan::make(rs, rks::Arm::KSPLIT5);
+
+            w60c::RouteGroupPreProbSpec gs{};
+            gs.rprob = rprob; gs.rprob_floats = rprob_floats;
+            gs.rscore = rscore; gs.rscore_floats = rscore_floats;
+            gs.ne = h.n_expert; gs.nu = h.n_used; gs.wscale = h.expert_scale;
+            gs.ids = eids; gs.ids_words = eids_cap;
+            gs.wts = wts; gs.wts_words = wts_cap;
+            gs.ntok = an; gs.g = grp; gs.g_caps = rgo_caps[ip];
+            const w60c::RouteGroupPreProbPlan gp = w60c::RouteGroupPreProbPlan::make(gs);
+
+            if (an == 8)
+                pr(wlabel(gi), w60c::launch_router_mr4_prob<false>(d.q, rp));
+            else
+                pr(wlabel(gi), w60c::launch_router_ksplit_prob<2, 7, false>(d.q, rp));
+            pr("moe_route_group", w60c::launch_route_group_preprob(d.q, gp));
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    }
     [[gnu::noinline]] bool try_run_tp2_combine_all8(const tp2m::CombineSpec &cs) {
         if (!tp_combine_all8_on || !tp2_nff_split || tp2_e_lo != 0 || tp2_e_hi != m.hp.n_expert ||
             m.hp.n_expert != tp2c8::NE_EXPERTS) {
@@ -5123,14 +5210,28 @@ struct Engine {
             const size_t ab_f = (size_t)n * (size_t)E;
             const size_t z_f = (size_t)SB_MAX * (size_t)R;
             if (nm == 3) {
-                std::array<cdfm::ModuleInput, 3> mis{};
-                for (int j = 0; j < 3; ++j) {
-                    const W &ld = l.loop_down[mods[j]];
-                    mis[j] = cdfm::from_wview(ld.view(), in[j], ab_f, mg[j], ab_f, ld3_cap[j],
-                                              ctl_z3 + (size_t)j * SB_MAX * R, z_f, R);
+#ifndef INK_WIDE_MULTI
+                if (ctl_down_direct_on && n >= 5 && n <= cdfd::M_MAX && E == cdfd::E && R == cdfd::ROWS) {
+                    std::array<cdfd::ModuleInput, 3> mis{};
+                    for (int j = 0; j < 3; ++j) {
+                        const W &ld = l.loop_down[mods[j]];
+                        mis[j] = cdfd::from_wview(ld.view(), in[j], ab_f, mg[j], ab_f, ld3_cap[j],
+                                                  ctl_z3 + (size_t)j * SB_MAX * R, z_f, R);
+                    }
+                    const auto plan = cdfd::DirectMPlan<3>::make(mis, n, 16, 1e-6f);
+                    pr("ctl_down_fused3", cdfd::launch_direct_m<16, 3>(d.q, plan));
+                } else
+#endif
+                {
+                    std::array<cdfm::ModuleInput, 3> mis{};
+                    for (int j = 0; j < 3; ++j) {
+                        const W &ld = l.loop_down[mods[j]];
+                        mis[j] = cdfm::from_wview(ld.view(), in[j], ab_f, mg[j], ab_f, ld3_cap[j],
+                                                  ctl_z3 + (size_t)j * SB_MAX * R, z_f, R);
+                    }
+                    const auto plan = cdfm::Plan<3>::make(mis, n, 8, cdfm::Arm::TOK1, 1e-6f);
+                    pr("ctl_down_fused3", cdfm::launch_cfg<8, 3, cdfm::Arm::TOK1>(d.q, plan));
                 }
-                const auto plan = cdfm::Plan<3>::make(mis, n, 8, cdfm::Arm::TOK1, 1e-6f);
-                pr("ctl_down_fused3", cdfm::launch_cfg<8, 3, cdfm::Arm::TOK1>(d.q, plan));
             } else {
                 const W &ld = l.loop_down[mods[0]];
                 const cdfm::ModuleInput mi = cdfm::from_wview(ld.view(), in[0], ab_f, mg[0], ab_f, ld3_cap[0],
@@ -5565,18 +5666,167 @@ struct Engine {
                 step_saved[mk] = StepSavedSlot{cur, ntok, 0, true};
             }
             if (mg[0]) {
-                static constexpr int m012[3] = {0, 1, 2};
-                CtlNormReuse reuse_state; // fresh for every application; cannot cross into the later module-3 control
-                if (ctl_batch && control_multi(3, m012, in, mg, msg, l)) {
+                bool ctl_norm_pe_done = false;
+                if (ctl_out_norm_on && !dump.on() && E == ctlnorm::ROWS && h.gate_rank == ctlnorm::COLS) {
+                    const float *wn[3] = {f32(l.attn_norm), f32(l.attn_norm), f32(l.attn_norm)};
+                    size_t wc[3] = {aip_attn_norm_floats[ip], aip_attn_norm_floats[ip], aip_attn_norm_floats[ip]};
+                    if (!swa) {
+                        wn[0] = f32(l.q_inp_norm); wn[1] = f32(l.k_inp_norm); wn[2] = f32(l.v_inp_norm);
+                        wc[0] = aip_q_norm_floats[ip]; wc[1] = aip_k_norm_floats[ip]; wc[2] = aip_v_norm_floats[ip];
+                    }
+                    const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
+                    const int GR = h.gate_rank;
+                    auto gf_pack_ok = [&](int j) -> bool {
+                        const W &ga = l.loop_gain[j], &fo = l.loop_forget[j];
+                        return ga && fo && ga.p && fo.p &&
+                               (reinterpret_cast<uintptr_t>(ga.p) % ctlnorm::W_ALIGN) == 0 &&
+                               (reinterpret_cast<uintptr_t>(fo.p) % ctlnorm::W_ALIGN) == 0 &&
+                               ctl64_pairs.count({ga.p, fo.p}) != 0;
+                    };
 #ifdef INK_WIDE_MULTI
-                } else if (control_wide_attn(in, mg, msg, l)) {
-                } else if (control_wide3(in, mg, msg, l)) {
+                    if (ntok >= 9 && ntok <= ctlnorm::MAX_TOK && xdense && multi_proj && wide_cfg.wide_dense == 2 &&
+                        wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, E, XE_COLS) && xdPw &&
+                        wide_cfg.ctl_wide_fused && ctl_z && P && p_alloc_floats >= (size_t)2 * (size_t)ntok * (size_t)GR &&
+                        ws[0] && *ws[0] && ws[1] && *ws[1] && ws[2] && *ws[2]) {
+                        float *ys[8] = {Q, Kr, Vr, dynK, dynV, R, sinks, gate};
+                        bool all_xe = true;
+                        for (int k = 0; k < 8 && all_xe; ++k) {
+                            if (ws[k] && *ws[k] && (!wide_fits(*ws[k], ys[k]) || (int)ws[k]->t->ne[0] != E))
+                                all_xe = false;
+                        }
+                        size_t ld_cap[3] = {0, 0, 0};
+                        for (int j = 0; j < 3 && all_xe; ++j) {
+                            if (!in[j] || !mg[j] || !wn[j] || !cdf_down_ok(l.loop_down[j], ld_cap[j]) || !gf_pack_ok(j))
+                                all_xe = false;
+                        }
+                        if (all_xe) {
+                            const int shape = multi::wide_dense_shape(ntok), mp = xdw::shape_mp(shape);
+                            const size_t zn = (size_t)ntok * (size_t)GR;
+                            float *z3[3] = {ctl_z, P, P + zn};
+                            const size_t z_cap[3] = {(size_t)T * (size_t)GR, zn, zn};
+                            const size_t ab_f = (size_t)ntok * (size_t)E;
+                            std::optional<cdfw::Plan<3>> down_plan;
+                            std::optional<ctlnorm::PlanPe> pe_plan;
+                            try {
+                                std::array<cdfw::ModuleInput, 3> mis{};
+                                for (int j = 0; j < 3; ++j)
+                                    mis[j] = cdfw::from_wview(l.loop_down[j].view(), in[j], ab_f, mg[j], ab_f, ld_cap[j],
+                                                              z3[j], z_cap[j], GR);
+                                down_plan.emplace(cdfw::Plan<3>::make(mis, ntok, 1e-6f));
+                                ctlnorm::PeSpec ps{};
+                                ps.nt = ntok; ps.mp = mp; ps.eps = h.eps;
+                                ctlnorm::ModPeInput *mods[3] = {&ps.m0, &ps.m1, &ps.m2};
+                                for (int j = 0; j < 3; ++j) {
+                                    const size_t pe_off = (size_t)j * xw_slot();
+                                    const size_t pe_rem = xdPw_u16 > pe_off ? std::min<size_t>(xw_slot(), xdPw_u16 - pe_off) : 0;
+                                    *mods[j] = ctlnorm::ModPeInput{
+                                        l.loop_gain[j].p, ctlnorm::F32_BYTES,
+                                        l.loop_forget[j].p, ctlnorm::F32_BYTES,
+                                        z3[j], GR, z_cap[j],
+                                        in[j], ab_f, mg[j], ab_f,
+                                        wn[j], wc[j],
+                                        xdPw + pe_off, pe_rem, true};
+                                }
+                                pe_plan.emplace(ctlnorm::PlanPe::make(ps));
+                            } catch (const std::invalid_argument &) {
+                                down_plan.reset();
+                                pe_plan.reset();
+                            }
+                            if (down_plan.has_value() && pe_plan.has_value()) {
+                                pr("ctl_down_fused3_w", cdfw::launch_tok2<3>(d.q, *down_plan));
+                                if (ntok <= 16) pr("ctl_out_norm_pe", ctlnorm::launch_pe_tok2<3>(d.q, *pe_plan));
+                                else pr("ctl_out_norm_pe", ctlnorm::launch_pe_tok4(d.q, *pe_plan));
+                                in[0] = inp[0]; in[1] = inp[1]; in[2] = inp[2];
+                                normed = true;
+                                pe_ready = true;
+                                ctl_norm_pe_done = true;
+                            }
+                        }
+                    }
+#else
+                    if (ntok == 8 && ctl_batch && ctl_down_m_on && sb && xdense && multi_proj && !xe_inside(ntok) &&
+                        xdPe && pe_mp(ntok) == 8 && ctl_z3 &&
+                        ws[0] && *ws[0] && ws[1] && *ws[1] && ws[2] && *ws[2]) {
+                        bool all_xe = true;
+                        for (int k = 0; k < 8 && all_xe; ++k) {
+                            if (ws[k] && *ws[k] && (!is_xe(ws[k]->kind) || (int)ws[k]->t->ne[0] != E))
+                                all_xe = false;
+                        }
+                        size_t ld_cap[3] = {0, 0, 0};
+                        for (int j = 0; j < 3 && all_xe; ++j) {
+                            if (!in[j] || !mg[j] || !wn[j] || !cdf_down_ok(l.loop_down[j], ld_cap[j]) || !gf_pack_ok(j))
+                                all_xe = false;
+                        }
+                        if (all_xe) {
+                            const size_t ab_f = (size_t)ntok * (size_t)E;
+                            const size_t z_f = (size_t)SB_MAX * (size_t)GR;
+                            std::optional<cdfd::DirectMPlan<3>> dplan_dir;
+                            std::optional<cdfm::Plan<3>> dplan_m;
+                            std::optional<ctlnorm::PlanPe> pe_plan;
+                            try {
+                                if (ctl_down_direct_on) {
+                                    std::array<cdfd::ModuleInput, 3> mis{};
+                                    for (int j = 0; j < 3; ++j)
+                                        mis[j] = cdfd::from_wview(l.loop_down[j].view(), in[j], ab_f, mg[j], ab_f, ld_cap[j],
+                                                                  ctl_z3 + (size_t)j * SB_MAX * GR, z_f, GR);
+                                    dplan_dir.emplace(cdfd::DirectMPlan<3>::make(mis, ntok, 16, 1e-6f));
+                                } else {
+                                    std::array<cdfm::ModuleInput, 3> mis{};
+                                    for (int j = 0; j < 3; ++j)
+                                        mis[j] = cdfm::from_wview(l.loop_down[j].view(), in[j], ab_f, mg[j], ab_f, ld_cap[j],
+                                                                  ctl_z3 + (size_t)j * SB_MAX * GR, z_f, GR);
+                                    dplan_m.emplace(cdfm::Plan<3>::make(mis, ntok, 8, cdfm::Arm::TOK1, 1e-6f));
+                                }
+                                ctlnorm::PeSpec ps{};
+                                ps.nt = ntok; ps.mp = 8; ps.eps = h.eps;
+                                ctlnorm::ModPeInput *mods[3] = {&ps.m0, &ps.m1, &ps.m2};
+                                for (int j = 0; j < 3; ++j) {
+                                    const size_t pe_off = (size_t)j * xe_slot();
+                                    const size_t pe_rem = xdPe_u16 > pe_off ? std::min<size_t>(xe_slot(), xdPe_u16 - pe_off) : 0;
+                                    *mods[j] = ctlnorm::ModPeInput{
+                                        l.loop_gain[j].p, ctlnorm::F32_BYTES,
+                                        l.loop_forget[j].p, ctlnorm::F32_BYTES,
+                                        ctl_z3 + (size_t)j * SB_MAX * GR, GR, z_f,
+                                        in[j], ab_f, mg[j], ab_f,
+                                        wn[j], wc[j],
+                                        xdPe + pe_off, pe_rem, true};
+                                }
+                                pe_plan.emplace(ctlnorm::PlanPe::make(ps));
+                            } catch (const std::invalid_argument &) {
+                                dplan_dir.reset();
+                                dplan_m.reset();
+                                pe_plan.reset();
+                            }
+                            if ((dplan_dir.has_value() || dplan_m.has_value()) && pe_plan.has_value()) {
+                                if (dplan_dir.has_value())
+                                    pr("ctl_down_fused3", cdfd::launch_direct_m<16, 3>(d.q, *dplan_dir));
+                                else
+                                    pr("ctl_down_fused3", cdfm::launch_cfg<8, 3, cdfm::Arm::TOK1>(d.q, *dplan_m));
+                                pr("ctl_out_norm_pe", ctlnorm::launch_pe_tok1<3>(d.q, *pe_plan));
+                                in[0] = inp[0]; in[1] = inp[1]; in[2] = inp[2];
+                                if (sb) for (int j = 0; j < 3; ++j) inl[j] = ainl + j * sbs;
+                                normed = true;
+                                pe_ready = true;
+                                ctl_norm_pe_done = true;
+                            }
+                        }
+                    }
 #endif
-                } else {
-                    for (int j = 0; j < 3; ++j) control(in[j], mg[j], l, j, msg[j], reuse_state);
                 }
-                for (int j = 0; j < 3; ++j) in[j] = msg[j];
-                dump.put(d, nm("loop_q_inp", il), msg[0], E, ntok);
+                if (!ctl_norm_pe_done) {
+                    static constexpr int m012[3] = {0, 1, 2};
+                    CtlNormReuse reuse_state; // fresh for every application; cannot cross into the later module-3 control
+                    if (ctl_batch && control_multi(3, m012, in, mg, msg, l)) {
+#ifdef INK_WIDE_MULTI
+                    } else if (control_wide_attn(in, mg, msg, l)) {
+                    } else if (control_wide3(in, mg, msg, l)) {
+#endif
+                    } else {
+                        for (int j = 0; j < 3; ++j) control(in[j], mg[j], l, j, msg[j], reuse_state);
+                    }
+                    for (int j = 0; j < 3; ++j) in[j] = msg[j];
+                    dump.put(d, nm("loop_q_inp", il), msg[0], E, ntok);
+                }
             }
             if (normed) {
             } else if (swa && !mg[0]) {
@@ -5732,12 +5982,24 @@ struct Engine {
                                  ekind(ws[k]->kind));
                     xe_done[k] = true;
                 }
-                if (ns == 3) {
-                    if (mp == 16) pr("xw_split", xd::splite3<16>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
-                    else pr("xw_split", xd::splite3<32>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
-                } else
-                    for (int sl = 0; sl < ns; ++sl) pr("xw_split", xdw::split(d.q, mp, src[sl], E, ntok, E, xdPw + (size_t)sl * xw_slot()));
-                if (jb.nj) wide_run("w:attn_in_xe", jb, E, ntok, shape);
+                if (!pe_ready) {
+                    if (ns == 3) {
+                        if (mp == 16) pr("xw_split", xd::splite3<16>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
+                        else pr("xw_split", xd::splite3<32>(d.q, src[0], src[1], src[2], E, ntok, E, xdPw, xw_slot()));
+                    } else
+                        for (int sl = 0; sl < ns; ++sl) pr("xw_split", xdw::split(d.q, mp, src[sl], E, ntok, E, xdPw + (size_t)sl * xw_slot()));
+                }
+                if (jb.nj) {
+                    const bool g9 = xdw::cols_ok(E) && xdw::ng_class(E / 256) == 9;
+                    if (wide_dense_r2_on && g9 && E == 2304 &&
+                        ((shape == 0 && xdwr2::refuse_jobs_r2(jb, E, ntok, 16, 9) == nullptr) ||
+                         (shape == 3 && xdwr2::refuse_jobs_r2(jb, E, ntok, 32, 9) == nullptr))) {
+                        pr("w:attn_in_xe", shape == 0 ? xdwr2::wide_ej_r2<2, 1, 9>(d.q, jb, E, ntok)
+                                                      : xdwr2::wide_ej_r2<2, 2, 9>(d.q, jb, E, ntok));
+                    } else {
+                        wide_run("w:attn_in_xe", jb, E, ntok, shape);
+                    }
+                }
             }
 #endif
             if (ntok == 1 && multi_proj) { // one launch for the matrices that read the attention inputs (multi.hpp)
@@ -6106,9 +6368,15 @@ struct Engine {
 #endif
 #ifdef INK_WIDE_MULTI
                     multi_note_attn(il, ntok);
-#endif
+                    pr("attn_pv_full", wide_flash_dec_same_on
+                        ? fz::attn_flash_dec<3, 1, 1>(d.q, Q, nullptr, tab, Rc, f32(l.rel_bias), h.n_rel, nullptr, kvl[il], 0, ntok,
+                                                      nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, mr_nblk, kmask[il], 0, mr)
+                        : fz::attn_flash_dec<3, 1, 0>(d.q, Q, nullptr, tab, Rc, f32(l.rel_bias), h.n_rel, nullptr, kvl[il], 0, ntok,
+                                                      nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, mr_nblk, kmask[il], 0, mr));
+#else
                     pr("attn_pv_full", fz::attn_flash_dec<3, 1>(d.q, Q, nullptr, tab, Rc, f32(l.rel_bias), h.n_rel, nullptr, kvl[il], 0, ntok,
                                                                nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, mr_nblk, kmask[il], 0, mr));
+#endif
                     pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, mr_nblk, 0, ntok, nh, hd, sinks, gate, att, 0, nullptr, 0, 0, mr));
                 }
             } else if (mrows) // (INK_MR_BATCH=0, or past the parts buffer) each row's attention as a one-token step of its sequence
@@ -6129,9 +6397,13 @@ struct Engine {
                                 const float *Rg = Rc + (size_t)t0 * nh * h.n_rel, *sg = sinks + (size_t)t0 * nh;
                                 const float *gg = gate + (size_t)t0 * nh * hd;
                                 float *ag = att + (size_t)t0 * nh * hd;
-                                pr("attn_pv_full", fz::attn_flash_dec<3, 1>(d.q, Qg, nullptr, tg, Rg, f32(l.rel_bias), h.n_rel, nullptr,
-                                                                           kvl[il], 0, gn, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
-                                                                           mr_nblk, kmask[il], 0, mr));
+                                pr("attn_pv_full", wide_flash_dec_same_on
+                                    ? fz::attn_flash_dec<3, 1, 1>(d.q, Qg, nullptr, tg, Rg, f32(l.rel_bias), h.n_rel, nullptr,
+                                                                  kvl[il], 0, gn, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
+                                                                  mr_nblk, kmask[il], 0, mr)
+                                    : fz::attn_flash_dec<3, 1, 0>(d.q, Qg, nullptr, tg, Rg, f32(l.rel_bias), h.n_rel, nullptr,
+                                                                  kvl[il], 0, gn, nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml,
+                                                                  mr_nblk, kmask[il], 0, mr));
                                 pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, mr_nblk, 0, gn, nh, hd, sg, gg, ag, 0,
                                                                            nullptr, 0, 0, mr));
                             }
@@ -6840,6 +7112,53 @@ struct Engine {
             float *fyl = fxl1 ? fxl1 : ((sbm && !(fxls_skip_xmx && xmx_layer)) ? fxls : nullptr);
             if (mg[3]) {
                 mix(blocks, fi, f32(l.ffn_res_query), 1, fx, E, qi_ffn.empty() ? -1 : qi_ffn[ip], -1, lq0);
+#ifdef INK_WIDE_MULTI
+                bool ffn_ctl_norm_done = false;
+                if (ctl_out_norm_on && !dump.on() && !fyl && !xp1 && !fxl1 &&
+                    ntok >= 16 && ntok <= ctlnorm::MAX_TOK && an == ntok &&
+                    E == ctlnorm::ROWS && h.gate_rank == ctlnorm::COLS &&
+                    wide_cfg.ctl_wide_fused && ctl_z && fx && fx_floats >= (size_t)ntok * (size_t)E) {
+                    const W &ld = l.loop_down[3], &ga = l.loop_gain[3], &fo = l.loop_forget[3];
+                    size_t ld_cap_bytes = 0;
+                    if (cdf_down_ok(ld, ld_cap_bytes) &&
+                        ga && fo && ga.p && fo.p &&
+                        (reinterpret_cast<uintptr_t>(ga.p) % ctlnorm::W_ALIGN) == 0 &&
+                        (reinterpret_cast<uintptr_t>(fo.p) % ctlnorm::W_ALIGN) == 0 &&
+                        ctl64_pairs.count({ga.p, fo.p}) != 0 &&
+                        f32(l.ffn_norm) != nullptr && ffn_norm_floats[ip] >= (size_t)E) {
+                        const size_t ab_f = (size_t)ntok * (size_t)E;
+                        const size_t z_f = (size_t)T * (size_t)h.gate_rank;
+                        std::optional<cdfw::Plan<1>> down_plan;
+                        std::optional<ctlnorm::PlanFfn> ffn_plan;
+                        try {
+                            const cdfw::ModuleInput mi = cdfw::from_wview(ld.view(), fx, ab_f, mg[3], ab_f, ld_cap_bytes,
+                                                                          ctl_z, z_f, h.gate_rank);
+                            down_plan.emplace(cdfw::Plan<1>::make({mi}, ntok, 1e-6f));
+                            ctlnorm::FfnSpec fs{};
+                            fs.g = ga.p; fs.g_bytes = ctlnorm::F32_BYTES;
+                            fs.f = fo.p; fs.f_bytes = ctlnorm::F32_BYTES;
+                            fs.x = ctl_z; fs.ldx = h.gate_rank; fs.x_floats = z_f;
+                            fs.cur = fx; fs.cur_floats = fx_floats;
+                            fs.msg = mg[3]; fs.msg_floats = ab_f;
+                            fs.w = f32(l.ffn_norm); fs.w_floats = ffn_norm_floats[ip];
+                            fs.y = fx; fs.ldy = E; fs.y_floats = fx_floats;
+                            fs.packed_verified = true;
+                            fs.nt = ntok;
+                            fs.eps = h.eps;
+                            ffn_plan.emplace(ctlnorm::PlanFfn::make(fs));
+                        } catch (const std::invalid_argument &) {
+                            down_plan.reset();
+                            ffn_plan.reset();
+                        }
+                        if (down_plan.has_value() && ffn_plan.has_value()) {
+                            pr("ctl_down_fused1_w", cdfw::launch_tok2<1>(d.q, *down_plan));
+                            pr("ctl_out_norm_ffn", ctlnorm::launch_ffn_tok1<3>(d.q, *ffn_plan));
+                            ffn_ctl_norm_done = true;
+                        }
+                    }
+                }
+                if (!ffn_ctl_norm_done) {
+#endif
                 static constexpr int m3[1] = {3};
                 const float *fx1[1] = {fx}, *mg3[1] = {mg[3]};
                 float *cy1[1] = {ctl_y};
@@ -6847,11 +7166,26 @@ struct Engine {
                 if (!(ntok > 1 && ctl_batch && control_multi(1, m3, fx1, mg3, cy1, l))) control(fx, mg[3], l, 3, ctl_y, reuse_state);
                 dump.put(d, nm("loop_ffn_inp", il), ctl_y, E, an);
                 pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
+#ifdef INK_WIDE_MULTI
+                }
+#endif
             } else {
                 fz::NormOut no{};
                 no.y[0] = fxl1 ? nullptr : fx; no.w[0] = f32(l.ffn_norm); no.yl[0] = fyl; no.yp[0] = xp1;
                 mix_norm(blocks, fi, f32(l.ffn_res_query), 1, no, E, qi_ffn.empty() ? -1 : qi_ffn[ip], -1, lq0);
             }
+            const int K = an * h.n_used;
+#ifndef INK_WIDE_MULTI
+            const bool route_grouped = (!tp2_active || tp2_nff_split) && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
+                                       h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
+                                       h.n_used <= h.n_expert;
+            const bool router_prob_done = !fxl1 && route_grouped && try_run_router_prob_fuse(l, ip, E, an, ntok);
+            if (!router_prob_done) {
+#else
+            const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
+                                       h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
+                                       h.n_used <= h.n_expert;
+#endif
             if (fxl1) pr(wlabel(l.gate_inp), gemv_v(d.q, l.gate_inp.view(), fxl1, E, rlog, (int)l.gate_inp.t->rows(), 1, tune(l.gate_inp), true));
 #ifndef INK_WIDE_MULTI
             else if (try_run_router_ks5(l.gate_inp, E, an, ntok)) {}
@@ -6873,16 +7207,6 @@ struct Engine {
             }
 #endif
             else mm(l.gate_inp, fx, rlog, an, ntok);
-            const int K = an * h.n_used;
-#ifndef INK_WIDE_MULTI
-            const bool route_grouped = (!tp2_active || tp2_nff_split) && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
-                                       h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
-                                       h.n_used <= h.n_expert;
-#else
-            const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
-                                       h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
-                                       h.n_used <= h.n_expert;
-#endif
 #ifdef INK_WIDE_MULTI
             const bool want_wide_nvfp4 = xmx && gu_dec[ip].kind == K_NVFP4P && dn_dec[ip].kind == K_NVFP4P &&
                                          wide_cfg.wide_moe && an == ntok && multi::wide_moe_rows(ntok);
@@ -6941,6 +7265,8 @@ struct Engine {
                 pr("moe_route", (route_sg ? (route_opt_on ? ro::moe_route_opt : ops::moe_route_sg) : ops::moe_route)(
                                     d.q, rlog, f32(l.exp_probs_b), h.n_expert, h.n_used, h.expert_scale, eids, wts, an));
 #ifdef INK_WIDE_MULTI
+            }
+#else
             }
 #endif
             if (route_stats && ntok > 1) { // INK_ROUTE_STATS=1: distinct experts of the step's tokens per layer (stderr)
@@ -7247,7 +7573,46 @@ struct Engine {
 #ifndef INK_WIDE_MULTI
                             }
                             bool dn_slm_done = false;
-                            if (xsmall3_slm_on && nvsp_view_dn[ip].ok() && ntok >= 6 && an >= 6 &&
+                            if (tp2_down_comb_m23_on && tp2_decode && tp2_nff_split && !dump.on() &&
+                                nvsp_view_dn[ip].ok() && ntok >= 2 && ntok <= 3 && an == ntok &&
+                                h.n_used == tp2dm::NU && tl > 0 && K >= 1 &&
+                                nff >= tp2dm::NFF_MIN && nff <= tp2dm::NFF_MAX && (nff % 64) == 0) {
+                                const int ns_dm = tp2dm::nseg_of(nff);
+                                const bool ns4_dm = tp2dm::needs_ns4(nff);
+                                if ((ns_dm == 1 && !ns4_dm) || (ns_dm == 2 && ns4_dm) || (ns_dm == 3 && ns4_dm)) {
+                                    const float *down_esc = f32(l.down_s);
+                                    std::optional<tp2dm::Plan> dm_plan;
+                                    try {
+                                        tp2dm::Spec sp{};
+                                        sp.cert = nvsp_view_dn[ip];
+                                        sp.ntok = an; sp.E = E; sp.nff = nff; sp.ne_global = h.n_expert;
+                                        sp.e_lo = tp2_e_lo; sp.e_hi = tp2_e_lo + tp2_ne_local;
+                                        sp.tiles = tl; sp.mmax = mm;
+                                        sp.ntiles = gg.ntiles; sp.ntiles_cap = gg.ntiles ? 1u : 0u;
+                                        sp.tile_s0 = gg.tile_s0; sp.tile_s0_cap = grp_tiles_cap;
+                                        sp.sloc = gg.sloc; sp.sloc_cap = grp_slots_cap;
+                                        sp.Hp = xHp; sp.hpp = xhpp; sp.hp_cap = xHp_u16; sp.hp_rows = K;
+                                        sp.ids = eids; sp.ids_cap = eids_cap;
+                                        sp.wts = wts; sp.wts_cap = wts_cap;
+                                        sp.escale = down_esc; sp.escale_cap = down_esc ? xq_down_s_floats[ip] : 0u;
+                                        sp.y_out = tp2_y_local; sp.y_out_cap = (size_t)SB_MAX * (size_t)E;
+                                        dm_plan.emplace(tp2dm::Plan::make(sp, tp2dm::Arm::FULLK_32));
+                                    } catch (const std::invalid_argument &) {
+                                        dm_plan.reset();
+                                    }
+                                    if (dm_plan.has_value()) {
+                                        if (ns_dm == 1)
+                                            pr("moe_down_tp_comb", tp2dm::detail::launch_full32_t<1, false>(d.q, *dm_plan, nullptr));
+                                        else if (ns_dm == 2)
+                                            pr("moe_down_tp_comb", tp2dm::detail::launch_full32_t<2, true>(d.q, *dm_plan, nullptr));
+                                        else
+                                            pr("moe_down_tp_comb", tp2dm::detail::launch_full32_t<3, true>(d.q, *dm_plan, nullptr));
+                                        dn_slm_done = true;
+                                        tp2_comb_done = true;
+                                    }
+                                }
+                            }
+                            if (!dn_slm_done && xsmall3_slm_on && nvsp_view_dn[ip].ok() && ntok >= 6 && an >= 6 &&
                                 nff > 0 && (nff % 64) == 0 && (ndn == 1 || ndn == 2 || ndn == 3 || ndn == nvsp::SLM_DN_NSEG) &&
                                 mm == SB_MAX && E > 0 && E % 32 == 0 && tl >= 0 && K >= 1 &&
                                 yk != nullptr) {
@@ -7842,7 +8207,46 @@ struct Engine {
                 const size_t st_need = (size_t)(2 * kd + 2 * E) * (size_t)ftrp::CONV_ST;
                 const size_t st_tok_cap =
                     st_tok ? (cst_floats > (size_t)il * conv_n ? cst_floats - (size_t)il * conv_n : 0) : 0;
+                bool ffn_tail_fast_done = false;
+#ifndef INK_WIDE_MULTI
+                if (ffn_tail_fast_on && !tp2_decode && ntok >= 4 && ntok <= ftfw::REUSE_NTOK_MAX &&
+                    an == ntok && ao == 0 && h.n_used == ftfw::NU && h.n_conv == ftfw::CONV_W && K >= 1 &&
+                    (!yseg.ys || (yseg.sloc != nullptr && yseg.nseg == ftfw::NSEG))) {
+                    std::optional<ftfw::ReusePlan> rplan;
+                    try {
+                        ftfw::ReuseInput ri{};
+                        ri.ys = yseg.ys; ri.sloc = yseg.ys ? yseg.sloc : nullptr;
+                        ri.y = yseg.ys ? nullptr : yk;
+                        ri.escale = down_esc; ri.ids = down_esc ? eids : nullptr; ri.wts = wts;
+                        ri.st_in = st_in; ri.st_out = st_out; ri.cw = f32(l.ffn_post_conv);
+                        ri.fi = fi; ri.ffn_out = ffn_out; ri.out = lo; ri.st_tok = st_tok;
+                        ri.ntok = ntok; ri.E = E; ri.nu = h.n_used;
+                        ri.nseg = yseg.ys ? yseg.nseg : 0;
+                        ri.tiles = yseg.ys ? K : 0; ri.mmax = yseg.ys ? yseg.mmax : 0;
+                        ri.n_expert = h.n_expert; ri.off = 2 * kd + E;
+                        ri.sst = st_tok ? sst : 0; ri.scale = fz::conv_scale(false);
+                        ri.ys_floats = yseg.ys ? xS_floats : 0;
+                        ri.sloc_i32 = yseg.ys ? grp_slots_cap : 0;
+                        ri.y_floats = yseg.ys ? 0 : yk_floats;
+                        ri.ids_i32 = down_esc ? eids_cap : 0;
+                        ri.escale_floats = down_esc ? xq_down_s_floats[ip] : 0;
+                        ri.wts_floats = wts_cap;
+                        ri.st_in_floats = conv_slot_floats; ri.st_out_floats = conv_slot_floats;
+                        ri.cw_floats = xq_conv_w_floats[ip];
+                        ri.fi_floats = act_f; ri.ffn_out_floats = act_f; ri.out_floats = act_f;
+                        ri.st_tok_floats = st_tok_cap;
+                        rplan.emplace(ftfw::ReusePlan::make(ri));
+                    } catch (const std::invalid_argument &) {
+                        rplan.reset();
+                    }
+                    if (rplan.has_value()) {
+                        pr("ffn_tail", ftfw::launch_reuse_fast(d.q, *rplan));
+                        ffn_tail_fast_done = true;
+                    }
+                }
+#endif
                 const bool use_ftrp =
+                    !ffn_tail_fast_done &&
                     ffn_tail_par_on && ntok >= ftrp::NTOK_MIN && ntok <= 5 && an == ntok && ao == 0 &&
                     h.n_used == ftrp::NU && h.n_conv == ftrp::CONV_W && K >= 1 &&
                     yseg.ys != nullptr && yseg.sloc != nullptr && yseg.nseg == ftrp::NSEG &&
@@ -7853,7 +8257,8 @@ struct Engine {
                     conv_slot_floats >= st_need && xq_conv_w_floats[ip] >= (size_t)E * (size_t)ftrp::CONV_W &&
                     act_f >= (size_t)ntok * (size_t)E &&
                     (!st_tok || (sst >= st_need && st_tok_cap >= (size_t)(ntok - 2) * sst + st_need));
-                if (use_ftrp) {
+                if (ffn_tail_fast_done) {
+                } else if (use_ftrp) {
                     ftrp::TailInput ti{};
                     ti.ys = yseg.ys; ti.sloc = yseg.sloc; ti.escale = down_esc;
                     ti.ids = down_esc ? eids : nullptr; ti.wts = wts;
@@ -7874,9 +8279,46 @@ struct Engine {
                                                       f32(l.ffn_post_conv), fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao, E, an,
                                                       st_tok, sst, yseg));
             }
-            else
+            else {
+#ifdef INK_WIDE_MULTI
+                bool ftfw_wide_done = false;
+                if (ffn_tail_fast_on && mrows && mr && !yseg.ys && !st_tok &&
+                    ntok >= 9 && ntok <= ftfw::WIDE_NTOK_MAX && an == ntok && ao == 0 &&
+                    h.n_used == ftfw::NU && h.n_conv == ftfw::CONV_W) {
+                    const float *down_esc = f32(l.down_s);
+                    const size_t act_f = act_e_bytes / sizeof(float);
+                    const size_t mr_off = (size_t)il * (size_t)ntok;
+                    const size_t mr_rem = mr_off <= mrow_dev_count ? mrow_dev_count - mr_off : 0;
+                    std::optional<ftfw::WidePlan> wplan;
+                    try {
+                        ftfw::WideInput wi{};
+                        wi.y = yk; wi.escale = down_esc; wi.ids = down_esc ? eids : nullptr; wi.wts = wts;
+                        wi.mr = mr; wi.cw = f32(l.ffn_post_conv); wi.fi = fi; wi.ffn_out = ffn_out; wi.out = lo;
+                        wi.ntok = ntok; wi.E = E; wi.nu = h.n_used; wi.n_expert = h.n_expert;
+                        wi.off = 2 * kd + E; wi.scale = fz::conv_scale(false);
+                        wi.y_floats = yk_floats;
+                        wi.ids_i32 = down_esc ? eids_cap : 0;
+                        wi.escale_floats = down_esc ? xq_down_s_floats[ip] : 0;
+                        wi.wts_floats = wts_cap;
+                        wi.mr_rows = mr_rem;
+                        wi.mr_host = (mr_off + (size_t)ntok <= mrow_host.size()) ? (mrow_host.data() + mr_off) : nullptr;
+                        wi.st_slot_floats = conv_slot_floats;
+                        wi.cw_floats = xq_conv_w_floats[ip];
+                        wi.fi_floats = act_f; wi.ffn_out_floats = act_f; wi.out_floats = act_f;
+                        wplan.emplace(ftfw::WidePlan::make(wi));
+                    } catch (const std::invalid_argument &) {
+                        wplan.reset();
+                    }
+                    if (wplan.has_value()) {
+                        pr("ffn_tail", ftfw::launch_wide_noslm<8>(d.q, *wplan));
+                        ftfw_wide_done = true;
+                    }
+                }
+                if (!ftfw_wide_done)
+#endif
                 pr("ffn_tail", fz::ffn_tail(d.q, yk, f32(l.down_s), eids, wts, h.n_used, st_in, st_out, 2 * kd + E,
                                             f32(l.ffn_post_conv), fz::conv_scale(false), ffn_out + ao, fi + ao, lo + ao, E, an, st_tok, sst, mr, yseg));
+            }
             dump.put(d, nm("ffn_out", il), ffn_out + ao, E, an);
             dump.put(d, nm("l_out", il), lo + ao, E, an);
             cur = lo;
