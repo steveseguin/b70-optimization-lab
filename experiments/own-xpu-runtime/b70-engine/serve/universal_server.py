@@ -183,7 +183,7 @@ class EngineWorker:
                 self.ready = True
                 break
 
-    def generate(self, prompt_ids: list[int], max_tokens: int, stop_ids: list[int], on_token):
+    def generate(self, prompt_ids: list[int], max_tokens: int, stop_ids: list[int], on_token) -> tuple[int, str]:
         assert self.proc.stdin and self.proc.stdout
         with self.lock:
             self.proc.stdin.write("R\n")
@@ -200,6 +200,7 @@ class EngineWorker:
             self.proc.stdin.write(f"G {max_tokens}" + (f" {stop_s}" if stop_s else "") + "\n")
             self.proc.stdin.flush()
             gen_n = 0
+            saw_eos = False
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
@@ -210,12 +211,13 @@ class EngineWorker:
                     gen_n += 1
                     on_token(tid)
                 elif line.startswith("@@EOS"):
-                    continue
+                    saw_eos = True
                 elif line.startswith("@@DONE"):
                     break
                 elif line.startswith("@@ERR"):
                     raise RuntimeError(line)
-            return gen_n
+            reason = "length" if not saw_eos and gen_n >= max_tokens else "stop"
+            return gen_n, reason
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -333,7 +335,7 @@ def main() -> int:
                     self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                     self.wfile.flush()
 
-                eng.generate(prompt_ids, max_tokens, stop_ids, on_tok)
+                _, reason = eng.generate(prompt_ids, max_tokens, stop_ids, on_tok)
                 if buf:
                     txt = buf.decode("utf-8", errors="replace")
                     ev = {
@@ -345,13 +347,13 @@ def main() -> int:
                 end_ev = {
                     "id": cid, "object": "chat.completion.chunk", "created": created,
                     "model": args.model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
                 }
                 self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 self.wfile.flush()
             else:
                 out_bytes = bytearray()
-                gen_n = eng.generate(prompt_ids, max_tokens, stop_ids, lambda tid: out_bytes.extend(tok.piece_bytes(tid)))
+                gen_n, reason = eng.generate(prompt_ids, max_tokens, stop_ids, lambda tid: out_bytes.extend(tok.piece_bytes(tid)))
                 text = out_bytes.decode("utf-8", errors="replace")
                 self._json(200, {
                     "id": cid,
@@ -361,7 +363,7 @@ def main() -> int:
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": text},
-                        "finish_reason": "stop",
+                        "finish_reason": reason,
                     }],
                     "usage": {
                         "prompt_tokens": len(prompt_ids),
