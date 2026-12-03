@@ -15,21 +15,21 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "b70-runtime-v0.4-win57",
-    "version": "v0.4-win57",
-    "asset_name": "b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "b70-runtime-v0.5-win59",
+    "version": "v0.5-win59",
+    "asset_name": "b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.4-win57/b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "b70-runtime-v0.5-win59/b70-runtime-v0.5-win59-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "051d4e106f09be315422c2a8afa721d59ae4dd01029e4f9e76bc47de7de7b6c6",
+    "asset_sha256": "500cafe40d553bd204ee118f3d916c5ad8eb8cf71ffc4688a8a4762dc707ba42",
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.4-win57/manifest.json"
+        "b70-runtime-v0.5-win59/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.4-win57/SHA256SUMS.txt"
+        "b70-runtime-v0.5-win59/SHA256SUMS.txt"
     ),
 }
 
@@ -93,8 +93,8 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="inkling2",
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
-            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #57, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="181-199 tok/s (1x) | 231-295 tok/s (2x TP=2) | 253-331 tok/s (4x TP=4) | 663 tok/s (c=32)",
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #59, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            verified_tps="192-250 tok/s (1x) | 238-303 tok/s (2x TP=2) | 259-337 tok/s (4x TP=4, 295.4 LMX) | 671 tok/s (wide)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[

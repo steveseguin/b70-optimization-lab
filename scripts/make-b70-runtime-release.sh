@@ -9,8 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v0.4-win57"
-TAG="b70-runtime-v0.4-win57"
+VERSION="v0.5-win59"
+TAG="b70-runtime-v0.5-win59"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -206,7 +206,8 @@ manifest = {
     "sycl_bundled": True,
     "backends": {
         "inkling2": {
-            "version": "win57",
+            "version": "win59",
+            "source_commit": "e031f99056",
             "architectures": ["inkling2_loop"],
             "binary": "bin/ink_run",
             "wide_binary": "bin/ink_run_multi",
