@@ -13,12 +13,26 @@ curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/ma
 b70 doctor
 b70 run inkling-2-mini
 b70 serve qwen3.8-27b-q4km --gpus 2      # 2x B70 TP=2 (23.6 tok/s)
-b70 serve /path/to/any-model.gguf        # Gemma 4 (dense & MoE), Qwen 3.5/3.6/3.8, Qwen 2/3, Llama, Mistral, Phi-3/4
+b70 serve /path/to/model.gguf            # CLI selects the backend; see the MoE note below
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
 Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.6-win60`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.6-win60) or [neural.download/downloads.html](https://neural.download/downloads.html).
+
+
+### Serve a native MoE model directly
+
+The v0.6 bundle supports Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE in `b70_engine`, but `b70 serve` in CLI 0.5.0 still selects the `llama-server` adapter for these models. This includes the built-in `gemma4` alias for Gemma 4 26B-A4B. To use the native engine, run the bundled server from the extracted v0.6 directory. For example, with the already-downloaded Gemma 4 GGUF and an idle card 0:
+
+```bash
+python3 serve/universal_server.py \
+  --engine-bin bin/b70_engine --tokhelper bin/tokhelper \
+  --model /path/to/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf \
+  --card 0 --host 127.0.0.1 --port 8001
+```
+
+The direct server exposes the OpenAI-compatible API on localhost without going through the `b70` dashboard.
 
 ## Model highlights
 
