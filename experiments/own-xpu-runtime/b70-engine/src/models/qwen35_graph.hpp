@@ -23,7 +23,7 @@ namespace b70 {
 
 class Qwen35Graph final : public ModelGraph {
 public:
-    static constexpr int MAX_BATCH = 32;
+    static constexpr int MAX_BATCH = 64;
 
     struct LayerShard {
         bool is_recurrent = true;

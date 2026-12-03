@@ -22,7 +22,7 @@ namespace b70 {
 
 class UniversalEngine {
 public:
-    static constexpr int MAX_BATCH = 32;
+    static constexpr int MAX_BATCH = 64;
 
     ModelConfig cfg;
     std::vector<int> cards;
