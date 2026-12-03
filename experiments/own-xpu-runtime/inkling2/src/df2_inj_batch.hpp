@@ -588,8 +588,8 @@ template <int M>
                                  : sycl::vec<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
             const size_t x_off = c_sz * 32u + static_cast<size_t>(Q) * 4u;
             df2inj::detail::unroll<M>([&]<int Im>() {
-                sycl::vec<float, 4> xv{};
-                std::memcpy(&xv, xg + static_cast<size_t>(Im) * ldx_sz + x_off, sizeof(xv));
+                const auto xv = df2inj::detail::load_aligned<sycl::vec<float, 4>, df2inj::X_ALIGN>(
+                    xg + static_cast<size_t>(Im) * ldx_sz + x_off);
                 s0.template at<Im>() = df2inj::detail::mac4(s0.template get<Im>(), o0, xv);
                 if (has1) s1.template at<Im>() = df2inj::detail::mac4(s1.template get<Im>(), o1, xv);
             });

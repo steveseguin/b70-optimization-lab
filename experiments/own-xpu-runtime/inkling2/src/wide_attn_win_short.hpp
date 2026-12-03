@@ -1108,7 +1108,7 @@ struct WideAttnWinShortK {
                     const float w2 = st_in[cs * 3u + 2u];
                     const float w3 = xr[cs];
                     sycl::vec<float, 4> cw{};
-                    std::memcpy(&cw, cv + cs * 4u, sizeof(cw));
+                    std::memcpy(&cw, __builtin_assume_aligned(cv + cs * 4u, ALIGN_PE), sizeof(cw));
                     float sm = 0.0f;
                     sm = mac(sm, w0, cw[0]);
                     sm = mac(sm, w1, cw[1]);
@@ -1150,7 +1150,7 @@ struct WideAttnWinShortK {
                     const float w2 = st_in[os * 3u + 2u];
                     const float w3 = xr[cs];
                     sycl::vec<float, 4> cw{};
-                    std::memcpy(&cw, cv + cs * 4u, sizeof(cw));
+                    std::memcpy(&cw, __builtin_assume_aligned(cv + cs * 4u, ALIGN_PE), sizeof(cw));
                     float sm = 0.0f;
                     sm = mac(sm, w0, cw[0]);
                     sm = mac(sm, w1, cw[1]);
@@ -1212,13 +1212,13 @@ struct WideAttnWinShortK {
                     HV16 kk{};
                     if constexpr (FUSE_PREP) {
                         if (use_global_k) {
-                            std::memcpy(&kk, kr + d0, sizeof(kk));
+                            std::memcpy(&kk, __builtin_assume_aligned(kr + d0, ALIGN_KV), sizeof(kk));
                         } else {
 #pragma unroll
                             for (int u = 0; u < SG_SIZE; ++u) kk[u] = kh[d0 + u];
                         }
                     } else {
-                        std::memcpy(&kk, kr + d0, sizeof(kk));
+                        std::memcpy(&kk, __builtin_assume_aligned(kr + d0, ALIGN_KV), sizeof(kk));
                     }
                     float qv[GH];
 #pragma unroll
@@ -1242,7 +1242,7 @@ struct WideAttnWinShortK {
 #pragma unroll
                     for (int i0 = 0; i0 < NR_REQ; i0 += 4) {
                         sycl::vec<float, 4> bv{};
-                        std::memcpy(&bv, br + i0, sizeof(bv));
+                        std::memcpy(&bv, __builtin_assume_aligned(br + i0, ALIGN_PE), sizeof(bv));
 #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             const float bi = bv[k];
@@ -1344,7 +1344,7 @@ struct WideAttnWinShortK {
 #pragma unroll
                 for (int j0 = 0; j0 < PVB; j0 += SG_SIZE) {
                     HV16 vv{};
-                    std::memcpy(&vv, vr_pv + (kb_slot + j0), sizeof(vv));
+                    std::memcpy(&vv, __builtin_assume_aligned(vr_pv + (kb_slot + j0), ALIGN_KV), sizeof(vv));
                     const int rel = (kb - lo) + j0 + lane;
                     float pv[GH];
 #pragma unroll
@@ -1362,7 +1362,7 @@ struct WideAttnWinShortK {
                     const bool chunk_has_p = FUSE_PREP && (g0 + SG_SIZE - 1 >= p);
                     if (!chunk_has_p && g0 >= ja && g0 + SG_SIZE - 1 <= jb) {
                         HV16 vv{};
-                    std::memcpy(&vv, vr_pv + (kb_slot + j0), sizeof(vv));
+                    std::memcpy(&vv, __builtin_assume_aligned(vr_pv + (kb_slot + j0), ALIGN_KV), sizeof(vv));
                         const int rel = (g0 - lo) + lane;
                         float pv[GH];
 #pragma unroll

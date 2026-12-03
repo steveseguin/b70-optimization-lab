@@ -601,8 +601,8 @@ struct CtlDownWideTok4TiledK {
                     for_n<LIVE>([&]<int TK>() { s[TK] = 0.0f; });
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
-                        U4 v;
-                        std::memcpy(&v, wr + static_cast<size_t>(q) * 16u, sizeof(v));
+                        U4 v{};
+                        std::memcpy(&v, __builtin_assume_aligned(wr + static_cast<size_t>(q) * 16u, ALIGN_W_F32H), sizeof(v));
                         const int i0 = slm_tile_vec_index(jl, lane, 2 * q);
                         const int i1 = slm_tile_vec_index(jl, lane, 2 * q + 1);
                         for_n<LIVE>([&]<int TK>() {

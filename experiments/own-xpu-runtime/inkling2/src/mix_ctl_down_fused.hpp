@@ -781,11 +781,16 @@ struct WarmArgs {
     }
 };
 
+template <class T, size_t ALIGN = alignof(T)>
+[[gnu::always_inline]] inline T load_aligned(const void *p) noexcept {
+    T v{};
+    std::memcpy(&v, __builtin_assume_aligned(p, ALIGN), sizeof(v));
+    return v;
+}
+
 [[gnu::always_inline]] inline void run_warm(const WarmArgs &wp, size_t gid, size_t N) noexcept {
     auto ld32 = [](const uint8_t *p) noexcept -> uint32_t {
-        uint32_t v = 0u;
-        std::memcpy(&v, p, sizeof(v));
-        return v;
+        return load_aligned<uint32_t, ALIGN_F32>(p);
     };
     uint32_t acc = 0u;
     for (int r = 0; r < wp.k; ++r) {
@@ -1122,8 +1127,7 @@ template <int NS, int NM>
         const uint8_t *wr = w_row + static_cast<size_t>(c) * 64u;
         float s = 0.0f;
         for_n<4>([&]<int Q>() {
-            U4 v;
-            std::memcpy(&v, wr + static_cast<size_t>(Q) * 16u, sizeof(v));
+            const U4 v = load_aligned<U4, ALIGN_16>(wr + static_cast<size_t>(Q) * 16u);
             const SlmF4 x0 = slm_x[slm_x_vec_index(j, lane, 2 * Q)];
             const SlmF4 x1 = slm_x[slm_x_vec_index(j, lane, 2 * Q + 1)];
             s = k_f32h_word4_accum(s, v[0], v[1], v[2], v[3], x0, x1);
@@ -1216,8 +1220,7 @@ template <int NS, int NM>
         const uint8_t *wr = w_row + static_cast<size_t>(c) * 64u;
         float s = 0.0f;
         for_n<4>([&]<int Q>() {
-            U4 v;
-            std::memcpy(&v, wr + static_cast<size_t>(Q) * 16u, sizeof(v));
+            const U4 v = load_aligned<U4, ALIGN_16>(wr + static_cast<size_t>(Q) * 16u);
             const SlmF4 x0 = slm_x[slm_x_vec_index(j, lane, 2 * Q)];
             const SlmF4 x1 = slm_x[slm_x_vec_index(j, lane, 2 * Q + 1)];
             s = k_f32h_word4_accum(s, v[0], v[1], v[2], v[3], x0, x1);
@@ -1314,8 +1317,7 @@ template <int NS, int RWG, int NM>
             W + static_cast<size_t>(r0 + lr) * ROW_BYTES_F32H + static_cast<size_t>(c) * 64u;
         float s = 0.0f;
         for_n<4>([&]<int Q>() {
-            U4 v;
-            std::memcpy(&v, wr + static_cast<size_t>(Q) * 16u, sizeof(v));
+            const U4 v = load_aligned<U4, ALIGN_16>(wr + static_cast<size_t>(Q) * 16u);
             const SlmF4 x0 = slm_x[slm_x_vec_index(j, lane, 2 * Q)];
             const SlmF4 x1 = slm_x[slm_x_vec_index(j, lane, 2 * Q + 1)];
             s = k_f32h_word4_accum(s, v[0], v[1], v[2], v[3], x0, x1);
@@ -1438,8 +1440,7 @@ struct MixCtlDownWideTok2K {
                     const uint8_t *wr = w_row + static_cast<size_t>(c) * 64u;
                     float s0 = 0.0f, s1 = 0.0f;
                     for_n<4>([&]<int Q>() {
-                        U4 v;
-                        std::memcpy(&v, wr + static_cast<size_t>(Q) * 16u, sizeof(v));
+                        const U4 v = load_aligned<U4, ALIGN_16>(wr + static_cast<size_t>(Q) * 16u);
                         const int i0 = slm_x_vec_index(j, lane, 2 * Q);
                         const int i1 = slm_x_vec_index(j, lane, 2 * Q + 1);
                         s0 = k_f32h_word4_accum(s0, v[0], v[1], v[2], v[3], slm_x[i0], slm_x[i1]);
@@ -1465,8 +1466,7 @@ struct MixCtlDownWideTok2K {
                     const uint8_t *wr = w_row + static_cast<size_t>(c) * 64u;
                     float s0 = 0.0f;
                     for_n<4>([&]<int Q>() {
-                        U4 v;
-                        std::memcpy(&v, wr + static_cast<size_t>(Q) * 16u, sizeof(v));
+                        const U4 v = load_aligned<U4, ALIGN_16>(wr + static_cast<size_t>(Q) * 16u);
                         const int i0 = slm_x_vec_index(j, lane, 2 * Q);
                         const int i1 = slm_x_vec_index(j, lane, 2 * Q + 1);
                         s0 = k_f32h_word4_accum(s0, v[0], v[1], v[2], v[3], slm_x[i0], slm_x[i1]);

@@ -227,12 +227,18 @@ struct RawQ8P {
     }
 };
 
+template <class T, size_t ALIGN = alignof(T)>
+[[gnu::always_inline]] inline T load_aligned(const void *p) noexcept {
+    T v{};
+    std::memcpy(&v, __builtin_assume_aligned(p, ALIGN), sizeof(v));
+    return v;
+}
+
 inline RawQ8P load_q8p_raw(const uint8_t *row, size_t cols, size_t c) noexcept {
     RawQ8P r{};
-    std::memcpy(&r.wa, row + c * 32u, sizeof(r.wa));
-    std::memcpy(&r.wb, row + c * 32u + 16u, sizeof(r.wb));
-    uint16_t dh = 0u;
-    std::memcpy(&dh, row + cols + c * 2u, 2u);
+    r.wa = load_aligned<sycl::vec<uint32_t, 4>, W_ALIGN>(row + c * 32u);
+    r.wb = load_aligned<sycl::vec<uint32_t, 4>, W_ALIGN>(row + c * 32u + 16u);
+    const uint16_t dh = load_aligned<uint16_t, 2u>(row + cols + c * 2u);
     r.d = dev_h2f_u16(dh);
     return r;
 }
@@ -648,8 +654,7 @@ struct Q8PR1SeqK {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    sycl::vec<float, 4> xv{};
-                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
+                    const auto xv = detail::load_aligned<sycl::vec<float, 4>, X_ALIGN>(xm + static_cast<size_t>(Q) * 4u);
                     s = detail::mac4(s, o.template at<Q>(), xv);
                 });
                 acc.template at<Im>() += s;
@@ -710,8 +715,8 @@ struct Q8PR2Il4K {
                                      : sycl::vec<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
                 const size_t x_off = c_sz * 32u + static_cast<size_t>(Q) * 4u;
                 detail::unroll<M>([&]<int Im>() {
-                    sycl::vec<float, 4> xv{};
-                    std::memcpy(&xv, xg + static_cast<size_t>(Im) * ldx_sz + x_off, sizeof(xv));
+                    const auto xv = detail::load_aligned<sycl::vec<float, 4>, X_ALIGN>(
+                        xg + static_cast<size_t>(Im) * ldx_sz + x_off);
                     s0.template at<Im>() = detail::mac4(s0.template get<Im>(), o0, xv);
                     if (has1) s1.template at<Im>() = detail::mac4(s1.template get<Im>(), o1, xv);
                 });
@@ -779,8 +784,7 @@ struct Q8PR2Seq128K {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s0 = 0.0f, s1 = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    sycl::vec<float, 4> xv{};
-                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
+                    const auto xv = detail::load_aligned<sycl::vec<float, 4>, X_ALIGN>(xm + static_cast<size_t>(Q) * 4u);
                     const auto o0 = detail::decode_word4(r0_raw.template word<Q>(), r0_raw.d);
                     s0 = detail::mac4(s0, o0, xv);
                     if (has1) {
@@ -850,8 +854,7 @@ struct Q8PR2Seq256K {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s0 = 0.0f, s1 = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    sycl::vec<float, 4> xv{};
-                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
+                    const auto xv = detail::load_aligned<sycl::vec<float, 4>, X_ALIGN>(xm + static_cast<size_t>(Q) * 4u);
                     s0 = detail::mac4(s0, o0.template at<Q>(), xv);
                     if (has1) s1 = detail::mac4(s1, o1.template at<Q>(), xv);
                 });

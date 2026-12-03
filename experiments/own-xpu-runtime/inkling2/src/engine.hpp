@@ -5358,6 +5358,468 @@ struct Engine {
         step_local(tok, ntok);
     }
 
+    // ---- Mega-Win #61 Outlined Dispatch Helpers ([[gnu::noinline]] to keep step_local L1I footprint lean) ----
+#ifdef INK_WIDE_MULTI
+    mpnp::Consumer make_mpnp_consumer_for(const Layer &l, bool swa, int ntok, int E, bool xdense,
+                                          const float *in0, const float *in1, const float *in2) const {
+        mpnp::Consumer kc{};
+        const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
+        float *ys[8] = {Q, Kr, Vr, dynK, dynV, R, sinks, gate};
+        for (int k = 0; k < 8; ++k) {
+            kc.present[k] = ws[k] && *ws[k];
+            kc.xe[k] = kc.present[k] && wide_fits(*ws[k], ys[k]) && (int)ws[k]->t->ne[0] == E;
+        }
+        kc.in[0] = in0; kc.in[1] = in1; kc.in[2] = in2;
+        kc.launch = xdense && multi_proj && wide_cfg.wide_dense == 2 &&
+                    wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, E, XE_COLS);
+        kc.other_reader = dump.on();
+        kc.pe_base = xdPw;
+        kc.pe_cap = xdPw_u16;
+        kc.slot_stride = xw_slot();
+        return kc;
+    }
+
+    [[gnu::noinline]] bool try_run_wide_mix_pe(const Layer &l, int ip, bool swa, int nq, int ntok, int E, int mk, bool xdense,
+                                               const std::vector<const float *> &blocks, const float *cur, float *const inp[3]) {
+        const HParams &h = m.hp;
+        const int nb = (int)blocks.size();
+        mpnp::MixDesc md{};
+        md.ns = nb + 1;
+        const size_t row_cap = (size_t)ntok * (size_t)E;
+        for (int s = 0; s < nb; ++s) {
+            md.st[s] = blocks[nb - 1 - s];
+            md.st_cap[s] = row_cap;
+            md.slot[s] = slot_of(md.st[s]);
+            if (md.slot[s] < 0) return false;
+        }
+        md.st[nb] = cur;
+        md.st_cap[nb] = row_cap;
+        md.ld = (size_t)E;
+        md.t0 = 0; md.m = ntok; md.mp = mpnp::pe_mp_wide(ntok); md.cols = E;
+        md.query = f32(l.attn_res_query);
+        md.q_cap = aip_attn_q_floats[ip];
+        md.nq = nq; md.qi0 = qi_attn[ip];
+        md.tinv = tab_inv; md.tsc = tab_sc; md.T = T; md.NQA = mix_nqa; md.slot_cap = (int)lbuf.size();
+        md.mk_slot = mk;
+        md.qall = mix_qall; md.qall_cap = mix_qall_host.size();
+        md.qall_host = mix_qall_host.data(); md.qall_ext = mix_qall_ext.data();
+        if (swa) {
+            md.w[0] = f32(l.attn_norm); md.w_cap[0] = aip_attn_norm_floats[ip];
+            md.y[0] = inp[0]; md.y_cap[0] = row_cap;
+        } else {
+            md.w[0] = f32(l.q_inp_norm); md.w_cap[0] = aip_q_norm_floats[ip];
+            md.w[1] = f32(l.k_inp_norm); md.w_cap[1] = aip_k_norm_floats[ip];
+            md.w[2] = f32(l.v_inp_norm); md.w_cap[2] = aip_v_norm_floats[ip];
+            for (int j = 0; j < 3; ++j) { md.y[j] = inp[j]; md.y_cap[j] = row_cap; }
+        }
+        md.eps = h.eps;
+        md.nW = 0;
+        const mpnp::Consumer kc = make_mpnp_consumer_for(l, swa, ntok, E, xdense, inp[0], inp[swa ? 0 : 1], inp[swa ? 0 : 2]);
+        const mpnp::MixPlan mp = mpnp::plan_mix(md, kc);
+        if (mp.route() != mpnp::ROUTE_PE) return false;
+        pr("mix_norm_pe_w", mpnp::launch_mix_pe(d.q, mp));
+        return true;
+    }
+
+    [[gnu::noinline]] bool try_run_wide_rms_pe(const Layer &l, bool swa, int ntok, int E, bool xdense, int nj,
+                                               const float *const *in_ptrs, float *const *out_ptrs,
+                                               const float *const *w_ptrs, const size_t *w_caps) {
+        const size_t row_cap = (size_t)ntok * (size_t)E;
+        mpnp::NormDesc nd{};
+        nd.nj = nj; nd.m = ntok; nd.mp = mpnp::pe_mp_wide(ntok); nd.cols = E; nd.eps = m.hp.eps;
+        for (int j = 0; j < nj; ++j)
+            nd.j[j] = {in_ptrs[j], (size_t)E, row_cap, w_ptrs[j], w_caps[j], out_ptrs[j], (size_t)E, row_cap, nullptr, 0};
+        const mpnp::Consumer kc = (nj == 1)
+            ? make_mpnp_consumer_for(l, swa, ntok, E, xdense, out_ptrs[0], out_ptrs[0], out_ptrs[0])
+            : make_mpnp_consumer_for(l, swa, ntok, E, xdense, out_ptrs[0], out_ptrs[1], out_ptrs[2]);
+        const mpnp::NormPlan np = mpnp::plan_norm(nd, kc);
+        if (np.route() != mpnp::ROUTE_PE) return false;
+        pr("rms_norm_pe_w", mpnp::launch_rms_pe(d.q, np));
+        return true;
+    }
+
+    [[gnu::noinline]] bool try_run_wide_fused_attn(const Layer &l, int il, int ip, int ntok, int nh, int nkvh, int hd,
+                                                   int lq0, float kscale, float *ob, bool &wide_b2_pe_ready) {
+        const HParams &h = m.hp;
+        const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
+        int max_nk = 0;
+        for (int t = 0; t < ntok; ++t) {
+            const int p = mr_host_il[t].pos;
+            if (p < 0) return false;
+            const int lo = std::max(0, p - h.n_swa + 1);
+            const int nk = p - lo + 1;
+            if (nk > max_nk) max_nk = nk;
+        }
+        const int wgt = awns::select_wgt(max_nk);
+        if (max_nk < 1 || (wgt == 512 && ntok < 16)) return false;
+        const bool is_r9 = ring9[il] != 0;
+        const bool want_b2_pe =
+            !dump.on() && lq0 == 0 && !xe_keep &&
+            wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, nh * hd, XE_COLS) &&
+            xdPw != nullptr && xdPw_u16 >= (size_t)4 * xw_slot() &&
+            is_xe(l.wo.kind) && wide_fits(l.wo, ob) && (int)l.wo.t->ne[0] == nh * hd;
+        awns::FusedInput fi{};
+        fi.ntok = ntok; fi.nh = nh; fi.nkvh = nkvh; fi.hd = hd;
+        fi.nr = h.n_rel; fi.ext = h.rel_extent; fi.win = h.n_swa;
+        fi.k_cap_pos = is_r9 ? swa9::RING : (kmask[il] == std::numeric_limits<int>::max() ? cap : kvl[il]);
+        fi.vld = kvl[il]; fi.km = is_r9 ? 0 : kmask[il];
+        fi.is_ring9 = is_r9; fi.skip = win_skip_sg;
+        fi.scale = kscale; fi.qk_clip = h.qk_clip; fi.rel_clip_thr = h.rel_clip;
+        fi.eps = h.eps; fi.kv_scale = fz::conv_scale(false);
+        fi.Q = Q; fi.q_clip = f32(l.q_clip);
+        fi.Kr = Kr; fi.Vr = Vr;
+        fi.k_conv = f32(l.k_conv); fi.v_conv = f32(l.v_conv);
+        fi.R = R; fi.rel_clip = f32(l.rel_clip); fi.rel_bias = f32(l.rel_bias);
+        fi.sink = sinks; fi.gate = gate;
+        if (want_b2_pe) {
+            fi.out = nullptr; fi.out_floats = 0;
+            fi.pe_out = xdPw + (size_t)3 * xw_slot();
+            fi.pe_u16_cap = xw_slot();
+            fi.pe_mp = awns::wide_pe_mp(ntok);
+        } else {
+            fi.out = att; fi.out_floats = att_floats;
+            fi.pe_out = nullptr; fi.pe_u16_cap = 0; fi.pe_mp = 0;
+        }
+        fi.mr = mrow_dev + (size_t)il * (size_t)ntok;
+        fi.mr_host = mr_host_il; fi.mr_count = (size_t)ntok;
+        fi.q_floats = q_floats; fi.q_clip_floats = awp_q_clip_f[ip];
+        fi.kr_floats = xe_y_bytes[1] / sizeof(float);
+        fi.vr_floats = xe_y_bytes[2] / sizeof(float);
+        fi.k_conv_floats = awp_k_conv_f[ip]; fi.v_conv_floats = awp_v_conv_f[ip];
+        fi.r_floats = xe_y_bytes[5] / sizeof(float);
+        fi.rel_clip_floats = awp_rel_clip_f[ip]; fi.rel_bias_floats = awp_rel_bias_f[ip];
+        fi.sink_floats = sinks_floats; fi.gate_floats = gate_floats;
+        fi.st_slot_floats = conv_slot_floats;
+        fi.k_slot_halves = swa_k_halves[il]; fi.v_slot_halves = swa_v_halves[il];
+        auto try_fused = [&]<int WGT, bool FPE>() -> bool {
+            std::optional<awns::FusedPlan<WGT, FPE>> plan;
+            try { plan.emplace(awns::FusedPlan<WGT, FPE>::make(fi)); } catch (const std::exception &) { return false; }
+            pr("attn_prep_win_w", awns::launch_fused<WGT, FPE>(d.q, *plan));
+            return true;
+        };
+        bool done = false;
+        if (want_b2_pe) {
+            if (wgt == 128) done = try_fused.template operator()<128, true>();
+            else if (wgt == 256) done = try_fused.template operator()<256, true>();
+            else if (wgt == 512) done = try_fused.template operator()<512, true>();
+            else done = try_fused.template operator()<1024, true>();
+            wide_b2_pe_ready = done;
+        } else {
+            if (wgt == 128) done = try_fused.template operator()<128, false>();
+            else if (wgt == 256) done = try_fused.template operator()<256, false>();
+            else if (wgt == 512) done = try_fused.template operator()<512, false>();
+            else done = try_fused.template operator()<1024, false>();
+        }
+        return done;
+    }
+
+    [[gnu::noinline]] bool try_run_wide_short_attn(int il, int ntok, int nh, int nkvh, int hd, int win,
+                                                   float kscale, const fz::SeqRow *mr) {
+        const HParams &h = m.hp;
+        const bool is_r9 = ring9[il] != 0;
+        const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
+        int max_nk = 0;
+        for (int t = 0; t < ntok; ++t) {
+            const int p = mr_host_il[t].pos;
+            if (p < 0) return false;
+            const int lo = std::max(0, p - win + 1);
+            const int nk = p - lo + 1;
+            if (nk > max_nk) max_nk = nk;
+        }
+        if (max_nk < 1 || max_nk > 256) return false;
+        awns::Input in{};
+        in.Q = Q; in.tab = tab; in.sink = sinks; in.gate = gate; in.out = att;
+        in.mr = mr; in.mr_host = mr_host_il; in.mr_count = (size_t)ntok;
+        in.vld = kvl[il]; in.ntok = ntok; in.nh = nh; in.nkvh = nkvh; in.hd = hd;
+        in.ext = h.rel_extent; in.win = win; in.scale = kscale;
+        in.km = is_r9 ? 0 : kmask[il]; in.is_ring9 = is_r9; in.skip = win_skip_sg;
+        in.q_floats = q_floats; in.tab_floats = tab_floats; in.sink_floats = sinks_floats;
+        in.gate_floats = gate_floats; in.out_floats = att_floats;
+        in.k_slot_halves = swa_k_halves[il]; in.v_slot_halves = swa_v_halves[il];
+        in.st_slot_floats = conv_slot_floats;
+        if (max_nk <= 128) {
+            std::optional<awns::ShortPlan<128>> plan;
+            try { plan.emplace(awns::ShortPlan<128>::make(in)); } catch (const std::exception &) { plan.reset(); }
+            if (plan.has_value()) { pr("attn_win", awns::launch_short<128>(d.q, *plan)); return true; }
+        } else {
+            std::optional<awns::ShortPlan<256>> plan;
+            try { plan.emplace(awns::ShortPlan<256>::make(in)); } catch (const std::exception &) { plan.reset(); }
+            if (plan.has_value()) { pr("attn_win", awns::launch_short<256>(d.q, *plan)); return true; }
+        }
+        return false;
+    }
+#else
+    [[gnu::noinline]] bool try_run_nvgu_m1_k9(int ip, int E, int nff, int tl, const MoeGroups &gg, size_t gcap_m1,
+                                              const xm::ActOp &aop, size_t gu_esc_cap, int hp_rows) {
+        std::optional<nvgu_m1::Plan> k9_plan;
+        try {
+            nvgu_m1::Spec sp{};
+            sp.cert = nvsp_view_gu[ip];
+            sp.cols = E; sp.nff = nff; sp.tiles = tl;
+            sp.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gcap_m1};
+            sp.P = xP; sp.pp = (size_t)E; sp.p_cap = xP_u16; sp.p_rows = 1; sp.one = true;
+            sp.escale = aop.escale; sp.escale_cap = aop.escale ? gu_esc_cap : 0u;
+            sp.beta = aop.beta; sp.lb = aop.lb;
+            sp.Hp = xHp; sp.hpp = xhpp; sp.hp_cap = xHp_u16; sp.hp_rows = hp_rows;
+            k9_plan.emplace(nvgu_m1::Plan::make(sp, nvgu_m1::Arm::K9_9SG));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr("moe_gate_up", nvgu_m1::launch_arm<nvgu_m1::Arm::K9_9SG>(d.q, *k9_plan));
+        return true;
+    }
+
+    [[gnu::noinline]] void launch_nvgu_m24_small(const nvsp::Small3SlmGuPlan &gu_slm_plan) {
+        pr("moe_gate_up", nvgu_m24::launch_arm<nvgu_m24::Arm::K9_9SG_M24>(d.q, gu_slm_plan));
+    }
+#endif
+
+    [[gnu::noinline]] bool try_run_mcd_attn_m1(const Layer &l, int ip, bool swa, int nq, int E,
+                                               const std::vector<const float *> &blocks, const float *cur,
+                                               const float *const mg[4], float *const msg[4], const float *in_out[3]) {
+        const HParams &h = m.hp;
+        const int nb = (int)blocks.size();
+        const int R = h.gate_rank;
+        size_t ld_cap[3] = {0, 0, 0};
+        CtlJobs cj;
+        const float *minp[3] = {mixb, mixb + (swa ? 0 : E), mixb + (swa ? 0 : 2 * E)};
+        for (int j = 0; j < 3; ++j) {
+            if (!cdf_down_ok(l.loop_down[j], ld_cap[j]) ||
+                !ctl_join_ok(cj, l.loop_gain[j].view(), l.loop_forget[j].view()))
+                return false;
+            ctl_add(cj, l.loop_gain[j].view(), l.loop_forget[j].view(),
+                    ctl_z3 + (size_t)j * SB_MAX * R, CtlOp{minp[j], mg[j], msg[j], E});
+            cj.j[j].ldx = R;
+        }
+        cj.nt = 1;
+        if (!ctl_rows_ok(cj)) return false;
+        mcd::PlanInput<3> pi{};
+        pi.ns = nb + 1;
+        const size_t st_cap = (size_t)T * (size_t)E;
+        for (int s = 0; s < nb; ++s) {
+            pi.st[(size_t)s] = blocks[nb - 1 - s];
+            pi.st_floats[(size_t)s] = st_cap;
+            pi.slot[(size_t)s] = slot_of(pi.st[(size_t)s]);
+            if (pi.slot[(size_t)s] < 0) return false;
+        }
+        pi.st[(size_t)nb] = cur;
+        pi.st_floats[(size_t)nb] = st_cap;
+        pi.ld = (size_t)E;
+        pi.query = f32(l.attn_res_query);
+        pi.query_floats = aip_attn_q_floats[ip];
+        pi.nq = nq;
+        pi.tinv = tab_inv;
+        pi.tinv_floats = lbuf.size() * (size_t)T;
+        pi.tsc = tab_sc;
+        pi.tsc_floats = lbuf.size() * (size_t)T * (size_t)mix_nqa;
+        pi.T = T; pi.NQA = mix_nqa; pi.qi0 = qi_attn[ip]; pi.t0 = 0;
+        pi.ntok = 1; pi.slot_cap = (int)lbuf.size(); pi.mk_slot = -1;
+        pi.out = mixb; pi.out_floats = mixb_floats;
+        pi.eps = 1e-6f;
+        for (int j = 0; j < 3; ++j) {
+            const W &ld = l.loop_down[j];
+            pi.mods[(size_t)j] = mcd::ModuleInput{
+                mg[j], ld.p, ctl_z3 + (size_t)j * SB_MAX * R,
+                ld.rb, (int)ld.t->rows(), (int)ld.t->ne[0], ld.kind, ld.t->type,
+                R, (size_t)E, ld_cap[j], (size_t)SB_MAX * (size_t)R};
+        }
+        if (pend.nwg > 0) {
+            pi.warm.nW = pend.nwg;
+            pi.warm.k = pend.s.k;
+            pi.warm.sink = pend.sink ? pend.sink : warm_sink;
+            for (int r = 0; r < pend.s.k && r < mcd::WARM_MAX; ++r) {
+                pi.warm.p[(size_t)r] = pend.s.p[r];
+                pi.warm.n[(size_t)r] = pend.s.n[r];
+            }
+        }
+        std::optional<mcd::Plan<3>> mplan;
+        try { mplan.emplace(mcd::Plan<3>::make(pi)); } catch (const std::invalid_argument &) { return false; }
+        auto launch_m1_attn = [&]() {
+            switch (mplan->ns()) {
+            case 2: return mcd::launch_split_ns<2, 8, 3>(d.q, *mplan);
+            case 3: return mcd::launch_split_ns<3, 8, 3>(d.q, *mplan);
+            case 4: return mcd::launch_split_ns<4, 8, 3>(d.q, *mplan);
+            default: return mcd::launch_split_ns<5, 8, 3>(d.q, *mplan);
+            }
+        };
+        pr("mix_ctl_down3", launch_m1_attn());
+        pend = {};
+        bool use_ctl64 = ctl64_pack_on && E == ctl64::ROWS && R == ctl64::COLS && ctl_rows_ok(cj);
+        for (int j = 0; j < 3 && use_ctl64; ++j)
+            use_ctl64 = ctl64_pair_ok(l.loop_gain[j], l.loop_forget[j]);
+        pr("ctl_out", use_ctl64 ? ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16) : ctl_rows(d.q, cj));
+        for (int j = 0; j < 3; ++j) in_out[j] = msg[j];
+        return true;
+    }
+
+    [[gnu::noinline]] bool try_run_mcd_ffn(const Layer &l, int ip, int ntok, int an, int E,
+                                           const std::vector<const float *> &blocks, const float *fi,
+                                           const float *mg3, float *fxl1, float *fyl, uint16_t *xp1) {
+        const HParams &h = m.hp;
+        const int nb = (int)blocks.size();
+        const int R = h.gate_rank;
+        const W &ld = l.loop_down[3], &ga = l.loop_gain[3], &fo = l.loop_forget[3];
+        size_t ld_cap_bytes = 0;
+#ifdef INK_WIDE_MULTI
+        const size_t cur_fx_floats = fx_floats;
+#else
+        const size_t cur_fx_floats = nonwide_fx_floats;
+#endif
+        const size_t ab_f = (size_t)ntok * (size_t)E;
+        if (cur_fx_floats < ab_f || !cdf_down_ok(ld, ld_cap_bytes)) return false;
+
+        auto build_ffn_mcd_plan = [&](float *z_dst, size_t z_cap) -> std::optional<mcd::Plan<1>> {
+            mcd::PlanInput<1> pi{};
+            pi.ns = nb + 1;
+            const size_t st_cap = (size_t)T * (size_t)E;
+            for (int s = 0; s < nb; ++s) {
+                pi.st[(size_t)s] = blocks[nb - 1 - s];
+                pi.st_floats[(size_t)s] = st_cap;
+                pi.slot[(size_t)s] = slot_of(pi.st[(size_t)s]);
+                if (pi.slot[(size_t)s] < 0) return std::nullopt;
+            }
+            pi.st[(size_t)nb] = fi;
+            pi.st_floats[(size_t)nb] = act_e_bytes / sizeof(float);
+            pi.ld = (size_t)E;
+            pi.query = f32(l.ffn_res_query);
+            pi.query_floats = ffn_q_floats[ip];
+            pi.nq = 1;
+            pi.tinv = tab_inv;
+            pi.tinv_floats = lbuf.size() * (size_t)T;
+            pi.tsc = tab_sc;
+            pi.tsc_floats = lbuf.size() * (size_t)T * (size_t)mix_nqa;
+            pi.T = T; pi.NQA = mix_nqa; pi.qi0 = qi_ffn[ip]; pi.t0 = 0;
+            pi.ntok = ntok; pi.slot_cap = (int)lbuf.size(); pi.mk_slot = -1;
+            pi.out = fx; pi.out_floats = cur_fx_floats;
+            pi.eps = 1e-6f;
+            pi.mods[0] = mcd::ModuleInput{
+                mg3, ld.p, z_dst, ld.rb, (int)ld.t->rows(), (int)ld.t->ne[0], ld.kind, ld.t->type,
+                R, ab_f, ld_cap_bytes, z_cap};
+            try { return mcd::Plan<1>::make(pi); } catch (const std::invalid_argument &) { return std::nullopt; }
+        };
+#ifdef INK_WIDE_MULTI
+        if (ntok >= 9 && ntok <= mcd::NTOK_MAX && wide_cfg.ctl_wide_fused && ctl_z) {
+            const size_t z_f = (size_t)T * (size_t)R;
+            auto mplan = build_ffn_mcd_plan(ctl_z, z_f);
+            auto launch_d16 = [&](const mcd::Plan<1> &pl) {
+                switch (pl.ns()) {
+                case 2: return mcd::launch_direct16_ns<2, 1>(d.q, pl);
+                case 3: return mcd::launch_direct16_ns<3, 1>(d.q, pl);
+                case 4: return mcd::launch_direct16_ns<4, 1>(d.q, pl);
+                default: return mcd::launch_direct16_ns<5, 1>(d.q, pl);
+                }
+            };
+            if (mplan.has_value()) {
+                if (ctl_out_norm_on && !fyl && !xp1 && !fxl1 &&
+                    ntok >= 16 && ntok <= ctlnorm::MAX_TOK &&
+                    E == ctlnorm::ROWS && R == ctlnorm::COLS &&
+                    ga && fo && ga.p && fo.p &&
+                    (reinterpret_cast<uintptr_t>(ga.p) % ctlnorm::W_ALIGN) == 0 &&
+                    (reinterpret_cast<uintptr_t>(fo.p) % ctlnorm::W_ALIGN) == 0 &&
+                    ctl64_pairs.count({ga.p, fo.p}) != 0 &&
+                    f32(l.ffn_norm) != nullptr && ffn_norm_floats[ip] >= (size_t)E) {
+                    std::optional<ctlnorm::PlanFfn> ffn_plan;
+                    try {
+                        ctlnorm::FfnSpec fs{};
+                        fs.g = ga.p; fs.g_bytes = ctlnorm::F32_BYTES;
+                        fs.f = fo.p; fs.f_bytes = ctlnorm::F32_BYTES;
+                        fs.x = ctl_z; fs.ldx = R; fs.x_floats = z_f;
+                        fs.cur = fx; fs.cur_floats = fx_floats;
+                        fs.msg = mg3; fs.msg_floats = ab_f;
+                        fs.w = f32(l.ffn_norm); fs.w_floats = ffn_norm_floats[ip];
+                        fs.y = fx; fs.ldy = E; fs.y_floats = fx_floats;
+                        fs.packed_verified = true;
+                        fs.nt = ntok;
+                        fs.eps = h.eps;
+                        ffn_plan.emplace(ctlnorm::PlanFfn::make(fs));
+                    } catch (const std::invalid_argument &) {
+                        ffn_plan.reset();
+                    }
+                    if (ffn_plan.has_value()) {
+                        pr("mix_ctl_down1_w", launch_d16(*mplan));
+                        pr("ctl_out_norm_ffn", ctlnorm::launch_ffn_tok1<3>(d.q, *ffn_plan));
+                        return true;
+                    }
+                }
+                if (ntok <= ctl64w::MAX_TOK && E == ctl64w::ROWS && R == ctl64w::COLS &&
+                    ctl_y && (reinterpret_cast<uintptr_t>(ctl_z) % ctl64w::X_ALIGN) == 0 &&
+                    ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind &&
+                    ctl64w_pair_ok(ga, fo)) {
+                    std::optional<ctl64w::Plan<CtlOp>> c64_plan;
+                    try {
+                        ctl64w::JobsT<CtlOp> jb{};
+                        jb.nm = 1; jb.nt = ntok; jb.wg = ctl64w::WG_DEFAULT;
+                        jb.m[0] = make_ctl64w_mod(ga, fo, ctl_z, z_f, fx, mg3, ctl_y, ntok, E, R);
+                        c64_plan.emplace(ctl64w::Plan<CtlOp>::make(jb));
+                    } catch (const std::invalid_argument &) {
+                        c64_plan.reset();
+                    }
+                    if (c64_plan.has_value()) {
+                        pr("mix_ctl_down1_w", launch_d16(*mplan));
+                        pr("ctl_out", ctl64w::launch_pack16_t1(d.q, *c64_plan));
+                        pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
+                        return true;
+                    }
+                }
+            }
+        }
+#endif
+        if (ntok == 1 && ctl_down_fused_on && ctl_batch && ctl_z && ctl_y &&
+            ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind &&
+            ctl_multi_ok(ga.view(), fo.view())) {
+            CtlJobs cj;
+            ctl_add(cj, ga.view(), fo.view(), ctl_z, CtlOp{fx, mg3, ctl_y, E});
+            if (ctl_rows_ok(cj)) {
+                auto mplan = build_ffn_mcd_plan(ctl_z, (size_t)T * (size_t)R);
+                if (mplan.has_value()) {
+                    auto launch_s2 = [&]() {
+                        switch (mplan->ns()) {
+                        case 2: return mcd::launch_split_ns<2, 2, 1>(d.q, *mplan);
+                        case 3: return mcd::launch_split_ns<3, 2, 1>(d.q, *mplan);
+                        case 4: return mcd::launch_split_ns<4, 2, 1>(d.q, *mplan);
+                        default: return mcd::launch_split_ns<5, 2, 1>(d.q, *mplan);
+                        }
+                    };
+                    pr("mix_ctl_down1", launch_s2());
+                    if (ctl64_pack_on && ctl64_pair_ok(ga, fo) && E == ctl64::ROWS && R == ctl64::COLS)
+                        pr("ctl_out", ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16));
+                    else
+                        pr("ctl_out", ctl_rows(d.q, cj));
+                    pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
+                    return true;
+                }
+            }
+        } else if (ntok >= 2 && ntok <= SB_MAX && ctl_down_m_on && ctl_batch && ctl_z3 && ctl_y &&
+                   ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind) {
+            CtlJobs cj;
+            if (ctl_join_ok(cj, ga.view(), fo.view())) {
+                ctl_add(cj, ga.view(), fo.view(), ctl_z3, CtlOp{fx, mg3, ctl_y, E});
+                cj.j[0].ldx = R;
+                cj.nt = ntok;
+                if (ctl_rows_ok(cj)) {
+                    auto mplan = build_ffn_mcd_plan(ctl_z3, (size_t)SB_MAX * (size_t)R);
+                    if (mplan.has_value()) {
+                        auto launch_s4 = [&]() {
+                            switch (mplan->ns()) {
+                            case 2: return mcd::launch_split_ns<2, 4, 1>(d.q, *mplan);
+                            case 3: return mcd::launch_split_ns<3, 4, 1>(d.q, *mplan);
+                            case 4: return mcd::launch_split_ns<4, 4, 1>(d.q, *mplan);
+                            default: return mcd::launch_split_ns<5, 4, 1>(d.q, *mplan);
+                            }
+                        };
+                        pr("mix_ctl_down1", launch_s4());
+                        const bool use_ctl64 = ctl64_pack_on && E == ctl64::ROWS && R == ctl64::COLS &&
+                                               cj.nt <= ctl64::MAX_TOK && ctl64_pair_ok(ga, fo);
+                        pr("ctl_out", use_ctl64 ? ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16) : ctl_rows(d.q, cj));
+                        pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     void step_local(const int32_t *tok, int ntok) {
 #ifndef INK_WIDE_MULTI
         if (tp2_slice_rank >= 0 && (tp2_rank < 0 || !tp2))
@@ -5647,25 +6109,6 @@ struct Engine {
                 kc.pe_cap = xdPe_u16;
                 return kc;
             };
-#ifdef INK_WIDE_MULTI
-            auto make_mpnp_consumer = [&](const float *in0, const float *in1, const float *in2) -> mpnp::Consumer {
-                mpnp::Consumer kc{};
-                const W *ws[8] = {&l.wq, &l.wk, &l.wv, swa ? nullptr : &l.k_conv_proj, swa ? nullptr : &l.v_conv_proj, &l.rel, &l.sink, &l.wgate};
-                float *ys[8] = {Q, Kr, Vr, dynK, dynV, R, sinks, gate};
-                for (int k = 0; k < 8; ++k) {
-                    kc.present[k] = ws[k] && *ws[k];
-                    kc.xe[k] = kc.present[k] && wide_fits(*ws[k], ys[k]) && (int)ws[k]->t->ne[0] == E;
-                }
-                kc.in[0] = in0; kc.in[1] = in1; kc.in[2] = in2;
-                kc.launch = xdense && multi_proj && wide_cfg.wide_dense == 2 &&
-                            wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, E, XE_COLS);
-                kc.other_reader = dump.on();
-                kc.pe_base = xdPw;
-                kc.pe_cap = xdPw_u16;
-                kc.slot_stride = xw_slot();
-                return kc;
-            };
-#endif
             bool mcd_attn_done = false;
             if (!l.attn_res_query) save_state(cur, mk);
             if (warm_on && ntok == 1) { wsrc = attn_in_set(il); wcur = 0; pend = take_warm(warm_bytes); }
@@ -5730,47 +6173,7 @@ struct Engine {
                         mix_tab && mix_fast && mix_qall && !qi_attn.empty() && qi_attn[ip] >= 0 &&
                         nq == (swa ? 1 : 3) &&
                         (int)blocks.size() + 1 >= mpnp::NS_MIN && (int)blocks.size() + 1 <= mpnp::NS_MAX) {
-                        const int nb = (int)blocks.size();
-                        bool slots_ok = true;
-                        mpnp::MixDesc md{};
-                        md.ns = nb + 1;
-                        const size_t row_cap = (size_t)ntok * (size_t)E;
-                        for (int s = 0; s < nb; ++s) {
-                            md.st[s] = blocks[nb - 1 - s];
-                            md.st_cap[s] = row_cap;
-                            md.slot[s] = slot_of(md.st[s]);
-                            if (md.slot[s] < 0) slots_ok = false;
-                        }
-                        if (slots_ok) {
-                            md.st[nb] = cur;
-                            md.st_cap[nb] = row_cap;
-                            md.ld = (size_t)E;
-                            md.t0 = 0; md.m = ntok; md.mp = mpnp::pe_mp_wide(ntok); md.cols = E;
-                            md.query = f32(l.attn_res_query);
-                            md.q_cap = aip_attn_q_floats[ip];
-                            md.nq = nq; md.qi0 = qi_attn[ip];
-                            md.tinv = tab_inv; md.tsc = tab_sc; md.T = T; md.NQA = mix_nqa; md.slot_cap = (int)lbuf.size();
-                            md.mk_slot = mk;
-                            md.qall = mix_qall; md.qall_cap = mix_qall_host.size();
-                            md.qall_host = mix_qall_host.data(); md.qall_ext = mix_qall_ext.data();
-                            if (swa) {
-                                md.w[0] = f32(l.attn_norm); md.w_cap[0] = aip_attn_norm_floats[ip];
-                                md.y[0] = inp[0]; md.y_cap[0] = row_cap;
-                            } else {
-                                md.w[0] = f32(l.q_inp_norm); md.w_cap[0] = aip_q_norm_floats[ip];
-                                md.w[1] = f32(l.k_inp_norm); md.w_cap[1] = aip_k_norm_floats[ip];
-                                md.w[2] = f32(l.v_inp_norm); md.w_cap[2] = aip_v_norm_floats[ip];
-                                for (int j = 0; j < 3; ++j) { md.y[j] = inp[j]; md.y_cap[j] = row_cap; }
-                            }
-                            md.eps = h.eps;
-                            md.nW = 0;
-                            const mpnp::Consumer kc = make_mpnp_consumer(inp[0], inp[swa ? 0 : 1], inp[swa ? 0 : 2]);
-                            const mpnp::MixPlan mp = mpnp::plan_mix(md, kc);
-                            if (mp.route() == mpnp::ROUTE_PE) {
-                                pr("mix_norm_pe_w", mpnp::launch_mix_pe(d.q, mp));
-                                pe_ready = true;
-                            }
-                        }
+                        pe_ready = try_run_wide_mix_pe(l, ip, swa, nq, ntok, E, mk, xdense, blocks, cur, inp);
                     }
 #endif
                     if (!pe_ready) {
@@ -5794,86 +6197,7 @@ struct Engine {
                         E == mcd::E && h.gate_rank == mcd::ROWS && ctl_z3 && mixb &&
                         nq == (swa ? 1 : 3) &&
                         (int)blocks.size() + 1 >= mcd::NS_MIN && (int)blocks.size() + 1 <= mcd::NS_MAX) {
-                        const int nb = (int)blocks.size();
-                        const int R = h.gate_rank;
-                        bool ok = true;
-                        size_t ld_cap[3] = {0, 0, 0};
-                        CtlJobs cj;
-                        const float *minp[3] = {mixb, mixb + (swa ? 0 : E), mixb + (swa ? 0 : 2 * E)};
-                        for (int j = 0; j < 3 && ok; ++j) {
-                            if (!cdf_down_ok(l.loop_down[j], ld_cap[j]) ||
-                                !ctl_join_ok(cj, l.loop_gain[j].view(), l.loop_forget[j].view())) {
-                                ok = false;
-                                break;
-                            }
-                            ctl_add(cj, l.loop_gain[j].view(), l.loop_forget[j].view(),
-                                    ctl_z3 + (size_t)j * SB_MAX * R, CtlOp{minp[j], mg[j], msg[j], E});
-                            cj.j[j].ldx = R;
-                        }
-                        cj.nt = 1;
-                        if (ok && ctl_rows_ok(cj)) {
-                            mcd::PlanInput<3> pi{};
-                            pi.ns = nb + 1;
-                            const size_t st_cap = (size_t)T * (size_t)E;
-                            for (int s = 0; s < nb; ++s) {
-                                pi.st[(size_t)s] = blocks[nb - 1 - s];
-                                pi.st_floats[(size_t)s] = st_cap;
-                                pi.slot[(size_t)s] = slot_of(pi.st[(size_t)s]);
-                                if (pi.slot[(size_t)s] < 0) ok = false;
-                            }
-                            if (ok) {
-                                pi.st[(size_t)nb] = cur;
-                                pi.st_floats[(size_t)nb] = st_cap;
-                                pi.ld = (size_t)E;
-                                pi.query = f32(l.attn_res_query);
-                                pi.query_floats = aip_attn_q_floats[ip];
-                                pi.nq = nq;
-                                pi.tinv = tab_inv;
-                                pi.tinv_floats = lbuf.size() * (size_t)T;
-                                pi.tsc = tab_sc;
-                                pi.tsc_floats = lbuf.size() * (size_t)T * (size_t)mix_nqa;
-                                pi.T = T; pi.NQA = mix_nqa; pi.qi0 = qi_attn[ip]; pi.t0 = 0;
-                                pi.ntok = 1; pi.slot_cap = (int)lbuf.size(); pi.mk_slot = -1;
-                                pi.out = mixb; pi.out_floats = mixb_floats;
-                                pi.eps = 1e-6f;
-                                for (int j = 0; j < 3; ++j) {
-                                    const W &ld = l.loop_down[j];
-                                    pi.mods[(size_t)j] = mcd::ModuleInput{
-                                        mg[j], ld.p, ctl_z3 + (size_t)j * SB_MAX * R,
-                                        ld.rb, (int)ld.t->rows(), (int)ld.t->ne[0], ld.kind, ld.t->type,
-                                        R, (size_t)E, ld_cap[j], (size_t)SB_MAX * (size_t)R};
-                                }
-                                if (pend.nwg > 0) {
-                                    pi.warm.nW = pend.nwg;
-                                    pi.warm.k = pend.s.k;
-                                    pi.warm.sink = pend.sink ? pend.sink : warm_sink;
-                                    for (int r = 0; r < pend.s.k && r < mcd::WARM_MAX; ++r) {
-                                        pi.warm.p[(size_t)r] = pend.s.p[r];
-                                        pi.warm.n[(size_t)r] = pend.s.n[r];
-                                    }
-                                }
-                                std::optional<mcd::Plan<3>> mplan;
-                                try { mplan.emplace(mcd::Plan<3>::make(pi)); } catch (const std::invalid_argument &) {}
-                                if (mplan.has_value()) {
-                                    auto launch_m1_attn = [&]() {
-                                        switch (mplan->ns()) {
-                                        case 2: return mcd::launch_split_ns<2, 8, 3>(d.q, *mplan);
-                                        case 3: return mcd::launch_split_ns<3, 8, 3>(d.q, *mplan);
-                                        case 4: return mcd::launch_split_ns<4, 8, 3>(d.q, *mplan);
-                                        default: return mcd::launch_split_ns<5, 8, 3>(d.q, *mplan);
-                                        }
-                                    };
-                                    pr("mix_ctl_down3", launch_m1_attn());
-                                    pend = {};
-                                    bool use_ctl64 = ctl64_pack_on && E == ctl64::ROWS && R == ctl64::COLS && ctl_rows_ok(cj);
-                                    for (int j = 0; j < 3 && use_ctl64; ++j)
-                                        use_ctl64 = ctl64_pair_ok(l.loop_gain[j], l.loop_forget[j]);
-                                    pr("ctl_out", use_ctl64 ? ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16) : ctl_rows(d.q, cj));
-                                    for (int j = 0; j < 3; ++j) in[j] = msg[j];
-                                    mcd_attn_done = true;
-                                }
-                            }
-                        }
+                        mcd_attn_done = try_run_mcd_attn_m1(l, ip, swa, nq, E, blocks, cur, mg, msg, in);
                     }
                     if (!mcd_attn_done) {
                         mix(blocks, cur, f32(l.attn_res_query), nq, mixb, E, qi_attn.empty() ? -1 : qi_attn[ip], mk);
@@ -6082,16 +6406,9 @@ struct Engine {
                 if (wide_mix_pe_on && !pe_ready && !dump.on() && ntok >= 9 && ntok <= mpnp::M_MAX &&
                     xdense && multi_proj && wide_cfg.wide_dense == 2 && wide_dense_at(ntok, ntok) &&
                     multi::wide_pe_fits(ntok, E, XE_COLS) && xdPw) {
-                    const size_t row_cap = (size_t)ntok * (size_t)E;
-                    mpnp::NormDesc nd{};
-                    nd.nj = 1; nd.m = ntok; nd.mp = mpnp::pe_mp_wide(ntok); nd.cols = E; nd.eps = h.eps;
-                    nd.j[0] = {in[0], (size_t)E, row_cap, f32(l.attn_norm), aip_attn_norm_floats[ip],
-                               inp[0], (size_t)E, row_cap, nullptr, 0};
-                    const mpnp::NormPlan np = mpnp::plan_norm(nd, make_mpnp_consumer(inp[0], inp[0], inp[0]));
-                    if (np.route() == mpnp::ROUTE_PE) {
-                        pr("rms_norm_pe_w", mpnp::launch_rms_pe(d.q, np));
-                        pe_ready = true;
-                    }
+                    const float *w0[1] = {f32(l.attn_norm)};
+                    const size_t wc0[1] = {aip_attn_norm_floats[ip]};
+                    pe_ready = try_run_wide_rms_pe(l, swa, ntok, E, xdense, 1, in, inp, w0, wc0);
                 }
 #endif
                 if (!pe_ready)
@@ -6121,16 +6438,7 @@ struct Engine {
                 if (wide_mix_pe_on && !pe_ready && !dump.on() && ntok >= 9 && ntok <= mpnp::M_MAX &&
                     xdense && multi_proj && wide_cfg.wide_dense == 2 && wide_dense_at(ntok, ntok) &&
                     multi::wide_pe_fits(ntok, E, XE_COLS) && xdPw) {
-                    const size_t row_cap = (size_t)ntok * (size_t)E;
-                    mpnp::NormDesc nd{};
-                    nd.nj = 3; nd.m = ntok; nd.mp = mpnp::pe_mp_wide(ntok); nd.cols = E; nd.eps = h.eps;
-                    for (int j = 0; j < 3; ++j)
-                        nd.j[j] = {in[j], (size_t)E, row_cap, wn[j], wc[j], inp[j], (size_t)E, row_cap, nullptr, 0};
-                    const mpnp::NormPlan np = mpnp::plan_norm(nd, make_mpnp_consumer(inp[0], inp[1], inp[2]));
-                    if (np.route() == mpnp::ROUTE_PE) {
-                        pr("rms_norm_pe_w", mpnp::launch_rms_pe(d.q, np));
-                        pe_ready = true;
-                    }
+                    pe_ready = try_run_wide_rms_pe(l, swa, ntok, E, xdense, 3, in, inp, wn, wc);
                 }
 #endif
                 if (!pe_ready) {
@@ -6348,76 +6656,7 @@ struct Engine {
                 (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_host.size() &&
                 il < (int)swa_k_halves.size() && swa_k_halves[il] > 0 && swa_v_halves[il] > 0 &&
                 (ring9[il] != 0 || awns::km_mask_ok(kmask[il]))) {
-                const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
-                int max_nk = 0;
-                bool nk_ok = true;
-                for (int t = 0; t < ntok; ++t) {
-                    const int p = mr_host_il[t].pos;
-                    if (p < 0) { nk_ok = false; break; }
-                    const int lo = std::max(0, p - h.n_swa + 1);
-                    const int nk = p - lo + 1;
-                    if (nk > max_nk) max_nk = nk;
-                }
-                const int wgt = awns::select_wgt(max_nk);
-                if (nk_ok && max_nk >= 1 && (wgt != 512 || ntok >= 16)) {
-                    const bool is_r9 = ring9[il] != 0;
-                    const bool want_b2_pe =
-                        !dump.on() && lq0 == 0 && !xe_keep &&
-                        wide_dense_at(ntok, ntok) && multi::wide_pe_fits(ntok, nh * hd, XE_COLS) &&
-                        xdPw != nullptr && xdPw_u16 >= (size_t)4 * xw_slot() &&
-                        is_xe(l.wo.kind) && wide_fits(l.wo, ob) && (int)l.wo.t->ne[0] == nh * hd;
-                    awns::FusedInput fi{};
-                    fi.ntok = ntok; fi.nh = nh; fi.nkvh = nkvh; fi.hd = hd;
-                    fi.nr = h.n_rel; fi.ext = h.rel_extent; fi.win = h.n_swa;
-                    fi.k_cap_pos = is_r9 ? swa9::RING : (kmask[il] == std::numeric_limits<int>::max() ? cap : kvl[il]);
-                    fi.vld = kvl[il]; fi.km = is_r9 ? 0 : kmask[il];
-                    fi.is_ring9 = is_r9; fi.skip = win_skip_sg;
-                    fi.scale = kscale; fi.qk_clip = h.qk_clip; fi.rel_clip_thr = h.rel_clip;
-                    fi.eps = h.eps; fi.kv_scale = fz::conv_scale(false);
-                    fi.Q = Q; fi.q_clip = f32(l.q_clip);
-                    fi.Kr = Kr; fi.Vr = Vr;
-                    fi.k_conv = f32(l.k_conv); fi.v_conv = f32(l.v_conv);
-                    fi.R = R; fi.rel_clip = f32(l.rel_clip); fi.rel_bias = f32(l.rel_bias);
-                    fi.sink = sinks; fi.gate = gate;
-                    if (want_b2_pe) {
-                        fi.out = nullptr; fi.out_floats = 0;
-                        fi.pe_out = xdPw + (size_t)3 * xw_slot();
-                        fi.pe_u16_cap = xw_slot();
-                        fi.pe_mp = awns::wide_pe_mp(ntok);
-                    } else {
-                        fi.out = att; fi.out_floats = att_floats;
-                        fi.pe_out = nullptr; fi.pe_u16_cap = 0; fi.pe_mp = 0;
-                    }
-                    fi.mr = mrow_dev + (size_t)il * (size_t)ntok;
-                    fi.mr_host = mr_host_il; fi.mr_count = (size_t)ntok;
-                    fi.q_floats = q_floats; fi.q_clip_floats = awp_q_clip_f[ip];
-                    fi.kr_floats = xe_y_bytes[1] / sizeof(float);
-                    fi.vr_floats = xe_y_bytes[2] / sizeof(float);
-                    fi.k_conv_floats = awp_k_conv_f[ip]; fi.v_conv_floats = awp_v_conv_f[ip];
-                    fi.r_floats = xe_y_bytes[5] / sizeof(float);
-                    fi.rel_clip_floats = awp_rel_clip_f[ip]; fi.rel_bias_floats = awp_rel_bias_f[ip];
-                    fi.sink_floats = sinks_floats; fi.gate_floats = gate_floats;
-                    fi.st_slot_floats = conv_slot_floats;
-                    fi.k_slot_halves = swa_k_halves[il]; fi.v_slot_halves = swa_v_halves[il];
-                    auto try_fused = [&]<int WGT, bool FPE>() -> bool {
-                        std::optional<awns::FusedPlan<WGT, FPE>> plan;
-                        try { plan.emplace(awns::FusedPlan<WGT, FPE>::make(fi)); } catch (const std::exception &) { return false; }
-                        pr("attn_prep_win_w", awns::launch_fused<WGT, FPE>(d.q, *plan));
-                        return true;
-                    };
-                    if (want_b2_pe) {
-                        if (wgt == 128) wide_fused_attn_done = try_fused.template operator()<128, true>();
-                        else if (wgt == 256) wide_fused_attn_done = try_fused.template operator()<256, true>();
-                        else if (wgt == 512) wide_fused_attn_done = try_fused.template operator()<512, true>();
-                        else wide_fused_attn_done = try_fused.template operator()<1024, true>();
-                        wide_b2_pe_ready = wide_fused_attn_done;
-                    } else {
-                        if (wgt == 128) wide_fused_attn_done = try_fused.template operator()<128, false>();
-                        else if (wgt == 256) wide_fused_attn_done = try_fused.template operator()<256, false>();
-                        else if (wgt == 512) wide_fused_attn_done = try_fused.template operator()<512, false>();
-                        else wide_fused_attn_done = try_fused.template operator()<1024, false>();
-                    }
-                }
+                wide_fused_attn_done = try_run_wide_fused_attn(l, il, ip, ntok, nh, nkvh, hd, lq0, kscale, ob, wide_b2_pe_ready);
             }
             if (!wide_fused_attn_done)
 #endif
@@ -6661,37 +6900,7 @@ struct Engine {
                         il < (int)swa_k_halves.size() && swa_k_halves[il] > 0 && swa_v_halves[il] > 0 &&
                         mrow_dev != nullptr && (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_dev_count &&
                         (size_t)il * (size_t)ntok + (size_t)ntok <= mrow_host.size()) {
-                        const fz::SeqRow *mr_host_il = mrow_host.data() + (size_t)il * (size_t)ntok;
-                        int max_nk = 0;
-                        bool nk_ok = true;
-                        for (int t = 0; t < ntok; ++t) {
-                            const int p = mr_host_il[t].pos;
-                            if (p < 0) { nk_ok = false; break; }
-                            const int lo = std::max(0, p - win + 1);
-                            const int nk = p - lo + 1;
-                            if (nk > max_nk) max_nk = nk;
-                        }
-                        if (nk_ok && max_nk >= 1 && max_nk <= 256) {
-                            awns::Input in{};
-                            in.Q = Q; in.tab = tab; in.sink = sinks; in.gate = gate; in.out = att;
-                            in.mr = mr; in.mr_host = mr_host_il; in.mr_count = (size_t)ntok;
-                            in.vld = kvl[il]; in.ntok = ntok; in.nh = nh; in.nkvh = nkvh; in.hd = hd;
-                            in.ext = h.rel_extent; in.win = win; in.scale = kscale;
-                            in.km = is_r9 ? 0 : kmask[il]; in.is_ring9 = is_r9; in.skip = win_skip_sg;
-                            in.q_floats = q_floats; in.tab_floats = tab_floats; in.sink_floats = sinks_floats;
-                            in.gate_floats = gate_floats; in.out_floats = att_floats;
-                            in.k_slot_halves = swa_k_halves[il]; in.v_slot_halves = swa_v_halves[il];
-                            in.st_slot_floats = conv_slot_floats;
-                            if (max_nk <= 128) {
-                                std::optional<awns::ShortPlan<128>> plan;
-                                try { plan.emplace(awns::ShortPlan<128>::make(in)); } catch (const std::exception &) { plan.reset(); }
-                                if (plan.has_value()) { pr("attn_win", awns::launch_short<128>(d.q, *plan)); wide_win_done = true; }
-                            } else {
-                                std::optional<awns::ShortPlan<256>> plan;
-                                try { plan.emplace(awns::ShortPlan<256>::make(in)); } catch (const std::exception &) { plan.reset(); }
-                                if (plan.has_value()) { pr("attn_win", awns::launch_short<256>(d.q, *plan)); wide_win_done = true; }
-                            }
-                        }
+                        wide_win_done = try_run_wide_short_attn(il, ntok, nh, nkvh, hd, win, kscale, mr);
                     }
                     if (!wide_win_done && wide_cfg.swa_cs1 && wide_cfg.wide_attn_win && mrows && !dump.on() && !wpe.pe &&
                         !(mr_short_ok && mr_nk_max >= 1) && multi::wide_attn_win_rows(ntok, is_r9) &&
@@ -7524,167 +7733,7 @@ struct Engine {
                     mix_tab && mix_fast && !qi_ffn.empty() && qi_ffn[ip] >= 0 &&
                     E == mcd::E && h.gate_rank == mcd::ROWS && fx &&
                     (int)blocks.size() + 1 >= mcd::NS_MIN && (int)blocks.size() + 1 <= mcd::NS_MAX) {
-                    const int nb = (int)blocks.size();
-                    const int R = h.gate_rank;
-                    const W &ld = l.loop_down[3], &ga = l.loop_gain[3], &fo = l.loop_forget[3];
-                    size_t ld_cap_bytes = 0;
-#ifdef INK_WIDE_MULTI
-                    const size_t cur_fx_floats = fx_floats;
-#else
-                    const size_t cur_fx_floats = nonwide_fx_floats;
-#endif
-                    const size_t ab_f = (size_t)ntok * (size_t)E;
-                    if (cur_fx_floats >= ab_f && cdf_down_ok(ld, ld_cap_bytes)) {
-                        auto build_ffn_mcd_plan = [&](float *z_dst, size_t z_cap) -> std::optional<mcd::Plan<1>> {
-                            mcd::PlanInput<1> pi{};
-                            pi.ns = nb + 1;
-                            const size_t st_cap = (size_t)T * (size_t)E;
-                            for (int s = 0; s < nb; ++s) {
-                                pi.st[(size_t)s] = blocks[nb - 1 - s];
-                                pi.st_floats[(size_t)s] = st_cap;
-                                pi.slot[(size_t)s] = slot_of(pi.st[(size_t)s]);
-                                if (pi.slot[(size_t)s] < 0) return std::nullopt;
-                            }
-                            pi.st[(size_t)nb] = fi;
-                            pi.st_floats[(size_t)nb] = act_e_bytes / sizeof(float);
-                            pi.ld = (size_t)E;
-                            pi.query = f32(l.ffn_res_query);
-                            pi.query_floats = ffn_q_floats[ip];
-                            pi.nq = 1;
-                            pi.tinv = tab_inv;
-                            pi.tinv_floats = lbuf.size() * (size_t)T;
-                            pi.tsc = tab_sc;
-                            pi.tsc_floats = lbuf.size() * (size_t)T * (size_t)mix_nqa;
-                            pi.T = T; pi.NQA = mix_nqa; pi.qi0 = qi_ffn[ip]; pi.t0 = 0;
-                            pi.ntok = ntok; pi.slot_cap = (int)lbuf.size(); pi.mk_slot = -1;
-                            pi.out = fx; pi.out_floats = cur_fx_floats;
-                            pi.eps = 1e-6f;
-                            pi.mods[0] = mcd::ModuleInput{
-                                mg[3], ld.p, z_dst, ld.rb, (int)ld.t->rows(), (int)ld.t->ne[0], ld.kind, ld.t->type,
-                                R, ab_f, ld_cap_bytes, z_cap};
-                            try { return mcd::Plan<1>::make(pi); } catch (const std::invalid_argument &) { return std::nullopt; }
-                        };
-#ifdef INK_WIDE_MULTI
-                        if (ntok >= 9 && ntok <= mcd::NTOK_MAX && wide_cfg.ctl_wide_fused && ctl_z) {
-                            const size_t z_f = (size_t)T * (size_t)R;
-                            auto mplan = build_ffn_mcd_plan(ctl_z, z_f);
-                            auto launch_d16 = [&](const mcd::Plan<1> &pl) {
-                                switch (pl.ns()) {
-                                case 2: return mcd::launch_direct16_ns<2, 1>(d.q, pl);
-                                case 3: return mcd::launch_direct16_ns<3, 1>(d.q, pl);
-                                case 4: return mcd::launch_direct16_ns<4, 1>(d.q, pl);
-                                default: return mcd::launch_direct16_ns<5, 1>(d.q, pl);
-                                }
-                            };
-                            if (mplan.has_value()) {
-                                if (ctl_out_norm_on && !fyl && !xp1 && !fxl1 &&
-                                    ntok >= 16 && ntok <= ctlnorm::MAX_TOK &&
-                                    E == ctlnorm::ROWS && R == ctlnorm::COLS &&
-                                    ga && fo && ga.p && fo.p &&
-                                    (reinterpret_cast<uintptr_t>(ga.p) % ctlnorm::W_ALIGN) == 0 &&
-                                    (reinterpret_cast<uintptr_t>(fo.p) % ctlnorm::W_ALIGN) == 0 &&
-                                    ctl64_pairs.count({ga.p, fo.p}) != 0 &&
-                                    f32(l.ffn_norm) != nullptr && ffn_norm_floats[ip] >= (size_t)E) {
-                                    std::optional<ctlnorm::PlanFfn> ffn_plan;
-                                    try {
-                                        ctlnorm::FfnSpec fs{};
-                                        fs.g = ga.p; fs.g_bytes = ctlnorm::F32_BYTES;
-                                        fs.f = fo.p; fs.f_bytes = ctlnorm::F32_BYTES;
-                                        fs.x = ctl_z; fs.ldx = R; fs.x_floats = z_f;
-                                        fs.cur = fx; fs.cur_floats = fx_floats;
-                                        fs.msg = mg[3]; fs.msg_floats = ab_f;
-                                        fs.w = f32(l.ffn_norm); fs.w_floats = ffn_norm_floats[ip];
-                                        fs.y = fx; fs.ldy = E; fs.y_floats = fx_floats;
-                                        fs.packed_verified = true;
-                                        fs.nt = ntok;
-                                        fs.eps = h.eps;
-                                        ffn_plan.emplace(ctlnorm::PlanFfn::make(fs));
-                                    } catch (const std::invalid_argument &) {
-                                        ffn_plan.reset();
-                                    }
-                                    if (ffn_plan.has_value()) {
-                                        pr("mix_ctl_down1_w", launch_d16(*mplan));
-                                        pr("ctl_out_norm_ffn", ctlnorm::launch_ffn_tok1<3>(d.q, *ffn_plan));
-                                        ffn_mcd_done = true;
-                                    }
-                                }
-                                if (!ffn_mcd_done && ntok <= ctl64w::MAX_TOK && E == ctl64w::ROWS && R == ctl64w::COLS &&
-                                    ctl_y && (reinterpret_cast<uintptr_t>(ctl_z) % ctl64w::X_ALIGN) == 0 &&
-                                    ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind &&
-                                    ctl64w_pair_ok(ga, fo)) {
-                                    std::optional<ctl64w::Plan<CtlOp>> c64_plan;
-                                    try {
-                                        ctl64w::JobsT<CtlOp> jb{};
-                                        jb.nm = 1; jb.nt = ntok; jb.wg = ctl64w::WG_DEFAULT;
-                                        jb.m[0] = make_ctl64w_mod(ga, fo, ctl_z, z_f, fx, mg[3], ctl_y, ntok, E, R);
-                                        c64_plan.emplace(ctl64w::Plan<CtlOp>::make(jb));
-                                    } catch (const std::invalid_argument &) {
-                                        c64_plan.reset();
-                                    }
-                                    if (c64_plan.has_value()) {
-                                        pr("mix_ctl_down1_w", launch_d16(*mplan));
-                                        pr("ctl_out", ctl64w::launch_pack16_t1(d.q, *c64_plan));
-                                        pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
-                                        ffn_mcd_done = true;
-                                    }
-                                }
-                            }
-                        }
-#endif
-                        if (!ffn_mcd_done && ntok == 1 && ctl_down_fused_on && ctl_batch && ctl_z && ctl_y &&
-                            ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind &&
-                            ctl_multi_ok(ga.view(), fo.view())) {
-                            CtlJobs cj;
-                            ctl_add(cj, ga.view(), fo.view(), ctl_z, CtlOp{fx, mg[3], ctl_y, E});
-                            if (ctl_rows_ok(cj)) {
-                                auto mplan = build_ffn_mcd_plan(ctl_z, (size_t)T * (size_t)R);
-                                if (mplan.has_value()) {
-                                    auto launch_s2 = [&]() {
-                                        switch (mplan->ns()) {
-                                        case 2: return mcd::launch_split_ns<2, 2, 1>(d.q, *mplan);
-                                        case 3: return mcd::launch_split_ns<3, 2, 1>(d.q, *mplan);
-                                        case 4: return mcd::launch_split_ns<4, 2, 1>(d.q, *mplan);
-                                        default: return mcd::launch_split_ns<5, 2, 1>(d.q, *mplan);
-                                        }
-                                    };
-                                    pr("mix_ctl_down1", launch_s2());
-                                    if (ctl64_pack_on && ctl64_pair_ok(ga, fo) && E == ctl64::ROWS && R == ctl64::COLS)
-                                        pr("ctl_out", ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16));
-                                    else
-                                        pr("ctl_out", ctl_rows(d.q, cj));
-                                    pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
-                                    ffn_mcd_done = true;
-                                }
-                            }
-                        } else if (!ffn_mcd_done && ntok >= 2 && ntok <= SB_MAX && ctl_down_m_on && ctl_batch && ctl_z3 && ctl_y &&
-                                   ga && fo && ga.t->type == fo.t->type && ga.rb == fo.rb && ga.kind == fo.kind) {
-                            CtlJobs cj;
-                            if (ctl_join_ok(cj, ga.view(), fo.view())) {
-                                ctl_add(cj, ga.view(), fo.view(), ctl_z3, CtlOp{fx, mg[3], ctl_y, E});
-                                cj.j[0].ldx = R;
-                                cj.nt = ntok;
-                                if (ctl_rows_ok(cj)) {
-                                    auto mplan = build_ffn_mcd_plan(ctl_z3, (size_t)SB_MAX * (size_t)R);
-                                    if (mplan.has_value()) {
-                                        auto launch_s4 = [&]() {
-                                            switch (mplan->ns()) {
-                                            case 2: return mcd::launch_split_ns<2, 4, 1>(d.q, *mplan);
-                                            case 3: return mcd::launch_split_ns<3, 4, 1>(d.q, *mplan);
-                                            case 4: return mcd::launch_split_ns<4, 4, 1>(d.q, *mplan);
-                                            default: return mcd::launch_split_ns<5, 4, 1>(d.q, *mplan);
-                                            }
-                                        };
-                                        pr("mix_ctl_down1", launch_s4());
-                                        const bool use_ctl64 = ctl64_pack_on && E == ctl64::ROWS && R == ctl64::COLS &&
-                                                               cj.nt <= ctl64::MAX_TOK && ctl64_pair_ok(ga, fo);
-                                        pr("ctl_out", use_ctl64 ? ctl64::ctl_rows64(d.q, cj, ctl64::CTL64_PACK16) : ctl_rows(d.q, cj));
-                                        pr("rms_norm", ops::rms_norm(d.q, ctl_y, fxl1 ? nullptr : fx, f32(l.ffn_norm), E, an, h.eps, -1, -1, fyl, xp1));
-                                        ffn_mcd_done = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    ffn_mcd_done = try_run_mcd_ffn(l, ip, ntok, an, E, blocks, fi, mg[3], fxl1, fyl, xp1);
                 }
                 if (!ffn_mcd_done) {
                 mix(blocks, fi, f32(l.ffn_res_query), 1, fx, E, qi_ffn.empty() ? -1 : qi_ffn[ip], -1, lq0);
@@ -7951,24 +8000,7 @@ struct Engine {
                                 const size_t gcap_m1 = (tp2_decode && !tp2_nff_split) ? grp_tiles_cap : (size_t)h.n_used;
                                 bool k9_done = false;
                                 if (nvgu_m1_k9_on && !dump.on() && E == nvgu_m1::COLS_REQ && nff >= 16 && (nff % 16) == 0) {
-                                    std::optional<nvgu_m1::Plan> k9_plan;
-                                    try {
-                                        nvgu_m1::Spec sp{};
-                                        sp.cert = nvsp_view_gu[ip];
-                                        sp.cols = E; sp.nff = nff; sp.tiles = tl;
-                                        sp.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, gcap_m1};
-                                        sp.P = xP; sp.pp = (size_t)E; sp.p_cap = xP_u16; sp.p_rows = 1; sp.one = true;
-                                        sp.escale = aop.escale; sp.escale_cap = aop.escale ? gu_esc_cap : 0u;
-                                        sp.beta = aop.beta; sp.lb = aop.lb;
-                                        sp.Hp = xHp; sp.hpp = xhpp; sp.hp_cap = xHp_u16; sp.hp_rows = h.n_used;
-                                        k9_plan.emplace(nvgu_m1::Plan::make(sp, nvgu_m1::Arm::K9_9SG));
-                                    } catch (const std::invalid_argument &) {
-                                        k9_plan.reset();
-                                    }
-                                    if (k9_plan.has_value()) {
-                                        pr("moe_gate_up", nvgu_m1::launch_arm<nvgu_m1::Arm::K9_9SG>(d.q, *k9_plan));
-                                        k9_done = true;
-                                    }
+                                    k9_done = try_run_nvgu_m1_k9(ip, E, nff, tl, gg, gcap_m1, aop, gu_esc_cap, h.n_used);
                                 }
                                 if (!k9_done) {
                                     nvsp::GateViewArgs ga{};
@@ -8088,7 +8120,7 @@ struct Engine {
                                 }
                                 if (gu_slm_plan.has_value()) {
                                     if (nvgu_m24_small_on && !dump.on() && ntok >= 2 && ntok <= 4 && an >= 2 && an <= 4)
-                                        pr("moe_gate_up", nvgu_m24::launch_arm<nvgu_m24::Arm::K9_9SG_M24>(d.q, *gu_slm_plan));
+                                        launch_nvgu_m24_small(*gu_slm_plan);
                                     else if (slm_gu_1bar_on)
                                         pr("moe_gate_up", slmgu1::launch(d.q, *gu_slm_plan));
                                     else
