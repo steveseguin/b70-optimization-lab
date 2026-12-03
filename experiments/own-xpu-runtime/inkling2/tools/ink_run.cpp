@@ -2375,6 +2375,10 @@ int main(int argc, char **argv) {
                 }
                 std::vector<int32_t> tk(1, x);
                 tk.insert(tk.end(), g.begin(), g.end());
+                struct PendingInjGuard {
+                    AnyDrafter *p;
+                    ~PendingInjGuard() noexcept { if (p) p->clear_pending_inject(); }
+                } pend_inj_guard{dr.get()};
                 const std::vector<int32_t> y = e.check(tk.data(), (int)tk.size());
                 int a = 0; // guesses that match the model's choices
                 while (a < (int)g.size() && g[a] == y[a] && y[a] != e.m.hp.eos) ++a;
@@ -2392,7 +2396,9 @@ int main(int argc, char **argv) {
                         if (j < a) ++pb_k[b];
                         if (qlearn && e.n_past >= qmin) qk[b] = (float)((pb_k[b] + 4.0 * base_qk.v[b]) / (pb_n[b] + 4.0));
                     }
-                e.accept(a + 1);
+                e.accept(a + 1); // commits DFlash2 deferred accepted-prefix injection via Engine::on_drafter_accept (#61C-1)
+                if (dr) dr->on_accept(a); // DSpark updates r_last; DFlash2 no-op since Engine::accept already committed
+                pend_inj_guard.p = nullptr;
                 if (lk && lnn_round) { // lookup's guesses of this round against the model's tokens y[0..a]
                     for (int n = 2; n <= 4; ++n) { lk_n[n] *= lk_decay; lk_k[n] *= lk_decay; }
                     for (int j = 0; j < (int)gl_round.size() && j <= a; ++j) {
@@ -2401,7 +2407,6 @@ int main(int argc, char **argv) {
                         lk_k[lnn_round] += 1;
                     }
                 }
-                if (dr) dr->on_accept(a); // DSpark updates r_last; DFlash2 has no recurrent head state
                 xdev = e.cids + a;
                 if (gen_out.is_open()) save_rows(a + 1);
                 const size_t o0 = out.size();

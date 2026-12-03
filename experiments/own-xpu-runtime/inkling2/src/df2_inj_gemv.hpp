@@ -229,8 +229,8 @@ struct RawQ8P {
 
 inline RawQ8P load_q8p_raw(const uint8_t *row, size_t cols, size_t c) noexcept {
     RawQ8P r{};
-    r.wa = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(row + c * 32u);
-    r.wb = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(row + c * 32u + 16u);
+    std::memcpy(&r.wa, row + c * 32u, sizeof(r.wa));
+    std::memcpy(&r.wb, row + c * 32u + 16u, sizeof(r.wb));
     uint16_t dh = 0u;
     std::memcpy(&dh, row + cols + c * 2u, 2u);
     r.d = dev_h2f_u16(dh);
@@ -648,7 +648,8 @@ struct Q8PR1SeqK {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    const auto xv = *reinterpret_cast<const sycl::vec<float, 4> *>(xm + static_cast<size_t>(Q) * 4u);
+                    sycl::vec<float, 4> xv{};
+                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
                     s = detail::mac4(s, o.template at<Q>(), xv);
                 });
                 acc.template at<Im>() += s;
@@ -709,8 +710,8 @@ struct Q8PR2Il4K {
                                      : sycl::vec<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
                 const size_t x_off = c_sz * 32u + static_cast<size_t>(Q) * 4u;
                 detail::unroll<M>([&]<int Im>() {
-                    const auto xv = *reinterpret_cast<const sycl::vec<float, 4> *>(
-                        xg + static_cast<size_t>(Im) * ldx_sz + x_off);
+                    sycl::vec<float, 4> xv{};
+                    std::memcpy(&xv, xg + static_cast<size_t>(Im) * ldx_sz + x_off, sizeof(xv));
                     s0.template at<Im>() = detail::mac4(s0.template get<Im>(), o0, xv);
                     if (has1) s1.template at<Im>() = detail::mac4(s1.template get<Im>(), o1, xv);
                 });
@@ -778,7 +779,8 @@ struct Q8PR2Seq128K {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s0 = 0.0f, s1 = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    const auto xv = *reinterpret_cast<const sycl::vec<float, 4> *>(xm + static_cast<size_t>(Q) * 4u);
+                    sycl::vec<float, 4> xv{};
+                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
                     const auto o0 = detail::decode_word4(r0_raw.template word<Q>(), r0_raw.d);
                     s0 = detail::mac4(s0, o0, xv);
                     if (has1) {
@@ -848,7 +850,8 @@ struct Q8PR2Seq256K {
                 const float *xm = xg + static_cast<size_t>(Im) * ldx_sz + c_sz * 32u;
                 float s0 = 0.0f, s1 = 0.0f;
                 detail::unroll<8>([&]<int Q>() {
-                    const auto xv = *reinterpret_cast<const sycl::vec<float, 4> *>(xm + static_cast<size_t>(Q) * 4u);
+                    sycl::vec<float, 4> xv{};
+                    std::memcpy(&xv, xm + static_cast<size_t>(Q) * 4u, sizeof(xv));
                     s0 = detail::mac4(s0, o0.template at<Q>(), xv);
                     if (has1) s1 = detail::mac4(s1, o1.template at<Q>(), xv);
                 });
@@ -919,6 +922,27 @@ inline sycl::event launch_r2_il4_m48(sycl::queue &q, const Plan &p) {
     case 7: return go.template operator()<7>();
     case 8: return go.template operator()<8>();
     default: throw std::invalid_argument("df2inj::launch_r2_il4_m48: M must be in [4, 8]");
+    }
+}
+
+// Win #61C-1 launcher instantiating R2_IL4_G128 across M in [1, 8] (including accepted prefixes M=1..3, 0 B priv/spill).
+inline sycl::event launch_r2_il4_m18(sycl::queue &q, const Plan &p) {
+    if (p.arm() != Arm::R2_IL4_G128) throw std::invalid_argument("df2inj::launch_r2_il4_m18: arm must be R2_IL4_G128");
+    const Spec &s = p.spec();
+    const sycl::nd_range<1> nr(sycl::range<1>(p.global_wi()), sycl::range<1>(p.local_wi()));
+    auto go = [&]<int Im>() {
+        return q.parallel_for(nr, Q8PR2Il4K<Im>{s.W, s.rb, s.rows, s.cols, s.x, s.ldx, s.y, s.ldy, s.sgw});
+    };
+    switch (s.M) {
+    case 1: return go.template operator()<1>();
+    case 2: return go.template operator()<2>();
+    case 3: return go.template operator()<3>();
+    case 4: return go.template operator()<4>();
+    case 5: return go.template operator()<5>();
+    case 6: return go.template operator()<6>();
+    case 7: return go.template operator()<7>();
+    case 8: return go.template operator()<8>();
+    default: throw std::invalid_argument("df2inj::launch_r2_il4_m18: M must be in [1, 8]");
     }
 }
 

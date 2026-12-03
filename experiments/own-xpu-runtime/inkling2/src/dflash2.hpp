@@ -24,6 +24,8 @@
 #include "df2_qkv_fuse.hpp"
 #include "df2_q4_reg.hpp"
 #include "df2_attn_xmx.hpp"
+#include "df2_packed_side0.hpp"
+#include "df2_attn_short1c.hpp"
 #include "w60c_router_df2_fuse.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
@@ -664,6 +666,14 @@ struct DFlash2Drafter {
     bool df2_qkv_fuse_on = live_env_flag("INK_DF2_QKV_FUSE", true);                // Win #58B fused Q+K+V projection (15 -> 5)
     bool df2_conv1_fuse_on = live_env_flag("INK_DF2_CONV1_FUSE", true);            // Win #60C-2 fused df2_o/df2_down + side-1 conv + residual
     bool df2_norm_reg_on = live_env_flag("INK_DF2_NORM_REG", true);                // Win #60C-3 register-resident NormBothRegK + FinalNormCast16K
+    bool df2_inj_accepted_on = live_env_flag("INK_DF2_INJ_ACCEPTED", true);        // Win #61C-1 defer check-step feature injection until accept(a+1)
+    bool df2_packed_side0_on = live_env_flag("INK_DF2_PACKED_SIDE0", true);        // Win #61C-2 packed side-0 conv -> QKV/GUS DPAS (2 vs 8 block reads)
+    bool df2_attn_short1c_on = live_env_flag("INK_DF2_ATTN_SHORT1C", true);        // Win #61C-3 single-chunk short attention (nk<=320 && span==CH)
+    struct PendingInj {
+        bool active = false;
+        int pos0 = 0;
+        int orig_n = 0;
+    } pending_inj{};
     int df2_q4_mode = 0; // Win #41 backbone Q4 mode (0=Q8, 1=FFN-only Q4 default, 2=all-45 Q4; forced 0 if !df2_fast_on)
 
     // Optional 48K vocab shortlist (exact same INK_DSP_VOCAB contract as dspark.hpp).
@@ -1386,23 +1396,29 @@ struct DFlash2Drafter {
         // Wire target Engine hooks last (atomic commit).
         for (int j = 0; j < 3; ++j) e.feat_vis[j] = static_cast<int>(tl[j]);
         e.drafter_ring = RING;
-        e.on_drafter_step = [this](int pos0, int n) { inject(pos0, n); };
+        e.on_drafter_step = [this](int pos0, int n) { on_engine_step(pos0, n); };
+        e.on_drafter_accept = [this](int n_acc) { on_engine_accept(n_acc); };
+        e.on_drafter_reset = [this]() { clear_pending_inject(); };
         committed = true;
 
         std::fprintf(stderr,
                      "[dflash2] loaded %d layers (E=%d F=%d HQ=%d HKV=%d B=%d WIN=%d RING=%d R=%d K=%d; "
                      "repacked %.0f MB dspreg, vocab=%d%s, softcap=%.1f mode=%d, df2_fast=%d, "
-                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d, df2_conv_fuse=%d, df2_inj_batch=%d, df2_qkv_fuse=%d)\n",
+                     "df2_q4=%d, df2_lm_q4=%d, df2_attn_xmx=%d, df2_conv_fuse=%d, df2_inj_batch=%d, "
+                     "df2_qkv_fuse=%d, df2_inj_acc=%d, df2_ps0=%d, df2_s1c=%d)\n",
                      NL, E, F, HQ, HKV, B, WIN, RING, R, TOP_K,
                      x8_tot / 1e6, Vs, hmap ? (hsub_q4 ? " shortlist-q4" : " shortlist") : " full",
                      softcap_val, static_cast<int>(softcap_mode), df2_fast_on ? 1 : 0,
                      df2_q4_mode, hsub_q4 ? 1 : 0, df2_attn_xmx_on ? 1 : 0,
-                     df2_conv_fuse_on ? 1 : 0, df2_inj_batch_on ? 1 : 0, df2_qkv_fuse_on ? 1 : 0);
+                     df2_conv_fuse_on ? 1 : 0, df2_inj_batch_on ? 1 : 0, df2_qkv_fuse_on ? 1 : 0,
+                     df2_inj_accepted_on ? 1 : 0, df2_packed_side0_on ? 1 : 0, df2_attn_short1c_on ? 1 : 0);
     }
 
     ~DFlash2Drafter() {
         try { d.q.wait(); } catch (...) {}
         e.on_drafter_step = nullptr;
+        e.on_drafter_accept = nullptr;
+        e.on_drafter_reset = nullptr;
         e.drafter_ring = 0;
         e.feat = nullptr;
         for (int j = 0; j < 3; ++j) e.feat_vis[j] = saved_vis[j];
@@ -1557,10 +1573,41 @@ struct DFlash2Drafter {
         }
     }
 
-    // No per-step recurrent state: rejected KV positions are overwritten by the next inject().
-    void on_accept(int /*a*/) noexcept {}
+    // Win #61C-1: Commit deferred check-step injection strictly for the accepted prefix.
+    void clear_pending_inject() noexcept {
+        if (pending_inj.active) {
+            pending_inj = {};
+            has_injected = false;
+        }
+    }
+
+    void on_engine_accept(int n_acc) {
+        if (!pending_inj.active) return;
+        const PendingInj pi = pending_inj;
+        if (n_acc < 1 || n_acc > pi.orig_n) {
+            throw std::runtime_error("dflash2: accept count out of pending range");
+        }
+        try {
+            inject_accepted(pi.pos0, pi.orig_n, n_acc);
+            pending_inj = {};
+        } catch (...) {
+            pending_inj = {};
+            has_injected = false;
+            throw;
+        }
+    }
+
+    void on_accept(int a) {
+        if (!pending_inj.active) return;
+        const PendingInj pi = pending_inj;
+        if (a < 0 || a >= pi.orig_n) {
+            throw std::runtime_error("dflash2: on_accept count out of pending range");
+        }
+        on_engine_accept(a + 1);
+    }
 
     void reset() {
+        pending_inj = {};
         const size_t nbytes = sizeof(sycl::half) * static_cast<size_t>(RING) * static_cast<size_t>(kd);
         for (int l = 0; l < NL; ++l) {
             d.q.memset(Kc[l], 0, nbytes);
@@ -1782,11 +1829,34 @@ struct DFlash2Drafter {
         return true;
     }
 
-    // Win #57C: Full 5-layer batched inject K/V GEMV + batched CtxKvK (15 -> 2 launches, 0-ULP vs incumbent).
-    bool try_inject_kv_batch5(int pos0, int c0, int nc) {
+    // Shared builder for FC df2inj::Spec (used by both can_defer_inject and inject_accepted).
+    df2inj::Spec make_fc_df2inj_spec(int nc) const noexcept {
+        df2inj::Spec sp{};
+        const int fc_cols = static_cast<int>(fc.t->ne[0]);
+        const int fc_rows = static_cast<int>(fc.t->rows());
+        sp.W = fc.p;
+        sp.rb = fc.rb;
+        sp.w_bytes = fc.w_bytes ? fc.w_bytes : e.owned_rem_of(fc.p);
+        sp.rows = fc_rows;
+        sp.cols = fc_cols;
+        sp.M = nc;
+        sp.sgw = 0;
+        sp.x = fcat;
+        sp.ldx = fc_cols;
+        sp.x_cap = e.owned_rem_of(fcat) / sizeof(float);
+        sp.y = inp_g;
+        sp.ldy = fc_rows;
+        sp.y_cap = e.owned_rem_of(inp_g) / sizeof(float);
+        return sp;
+    }
+
+    // Shared builder for 5-layer KV5 specs (uses live sycl::half * rings directly, zero uint16_t* aliasing).
+    bool build_kv_batch5_specs(int pos0, int c0, int nc, int dispatch_nc,
+                               df2ib::KvBatch5Spec &ks, df2ib::CtxKvBatch5Spec &cs) const {
         if (!df2_inj_batch_on || !e.df2_inj_gemv_on || !kc5 || !vc5) return false;
         if (NL != df2ib::NL || HKV != df2ib::HKV_DEF || HD != df2ib::HD_DEF) return false;
-        if (nc < df2ib::M_BATCH_MIN || nc > df2ib::M_BATCH_MAX) return false;
+        if (dispatch_nc < df2ib::M_BATCH_MIN || dispatch_nc > df2ib::M_BATCH_MAX) return false;
+        if (nc < df2inj::M_MIN || nc > dispatch_nc) return false;
 
         const size_t x_need = static_cast<size_t>(nc) * static_cast<size_t>(E);
         const size_t y_need = static_cast<size_t>(nc) * static_cast<size_t>(kd);
@@ -1795,13 +1865,13 @@ struct DFlash2Drafter {
         const size_t vc_cap = e.owned_rem_of(vc) / sizeof(float);
         if (x_cap < x_need || kc_cap < y_need || vc_cap < y_need) return false;
 
-        df2ib::KvBatch5Spec ks{};
-        df2ib::CtxKvBatch5Spec cs{};
+        ks = {};
+        cs = {};
         size_t rb0 = 0;
         size_t min_w_cap = std::numeric_limits<size_t>::max();
         for (int l = 0; l < NL; ++l) {
             size_t wk_cap = 0, wv_cap = 0;
-            if (!mm_would_use_df2inj(L[l].wk, nc, wk_cap) || !mm_would_use_df2inj(L[l].wv, nc, wv_cap)) {
+            if (!mm_would_use_df2inj(L[l].wk, dispatch_nc, wk_cap) || !mm_would_use_df2inj(L[l].wv, dispatch_nc, wv_cap)) {
                 return false;
             }
             if (kmask[l] != RING - 1) return false;
@@ -1813,8 +1883,8 @@ struct DFlash2Drafter {
             ks.wk[lu] = L[l].wk.p;
             ks.wv[lu] = L[l].wv.p;
             cs.kn[lu] = f32(L[l].k_norm);
-            cs.k_ring[lu] = reinterpret_cast<uint16_t *>(Kc[l]);
-            cs.v_ring[lu] = reinterpret_cast<uint16_t *>(Vc[l]);
+            cs.k_ring_h[lu] = Kc[l];
+            cs.v_ring_h[lu] = Vc[l];
         }
         size_t w_need = 0;
         if (!dflash2::detail::mul_ok(static_cast<size_t>(kd), rb0, w_need) || min_w_cap < w_need) return false;
@@ -1850,18 +1920,100 @@ struct DFlash2Drafter {
         cs.hd = HD;
         cs.theta = theta;
         cs.eps = eps;
+        return true;
+    }
+
+    // Win #57C + #61C-1: Full 5-layer batched inject K/V GEMV + batched CtxKv (15 -> 2 launches, 0-ULP vs incumbent).
+    // When orig_nc > 0 (Win #61C-1), selects R2Il4 family by orig_nc in [4, 8] and runs exact R2Il4<nc> for nc in [1, orig_nc].
+    bool try_inject_kv_batch5(int pos0, int c0, int nc, int orig_nc = 0) {
+        const int dispatch_nc = (orig_nc > 0) ? orig_nc : nc;
+        df2ib::KvBatch5Spec ks{};
+        df2ib::CtxKvBatch5Spec cs{};
+        if (!build_kv_batch5_specs(pos0, c0, nc, dispatch_nc, ks, cs)) return false;
 
         std::optional<df2ib::KvBatch5Plan> kvp;
         std::optional<df2ib::CtxKvBatch5Plan> ckp;
         try {
-            kvp.emplace(df2ib::KvBatch5Plan::make(ks));
+            kvp.emplace(df2ib::KvBatch5Plan::make_m18(ks));
             ckp.emplace(df2ib::CtxKvBatch5Plan::make(cs));
         } catch (const std::invalid_argument &) {
             return false;
         }
-        e.pr("df2_inj_kv5", df2ib::launch_kv_batch5(d.q, *kvp));
-        e.pr("df2_ctx_kv5", df2ib::launch_ctx_kv_batch5(d.q, *ckp));
+        e.pr("df2_inj_kv5", df2ib::launch_kv_batch5_m18(d.q, *kvp));
+        e.pr("df2_ctx_kv5", df2ib::launch_ctx_kv_batch5_half(d.q, *ckp));
         return true;
+    }
+
+    // Win #61C-1: Validate FULL FC df2inj::Plan + 5-layer KvBatch5Plan + CtxKvBatch5Plan at orig_n BEFORE admitting deferral.
+    // If any plan rejects (row-stride, extent, alignment, overlap), returns false and falls back immediately to eager inject().
+    bool can_defer_inject(int pos0, int orig_n) const {
+        if (!df2_inj_accepted_on || !e.keep_states || e.dump.on()) return false;
+        if (!df2_inj_batch_on || !e.df2_inj_gemv_on || !kc5 || !vc5 || !e.feat) return false;
+        if (orig_n < df2ib::M_BATCH_MIN || orig_n > df2ib::M_BATCH_MAX || orig_n > inj || orig_n > T) return false;
+        if (pos0 < 0 || pos0 > cap - orig_n || pos0 > INT_MAX - orig_n) return false;
+        if (NL != df2ib::NL || HKV != df2ib::HKV_DEF || HD != df2ib::HD_DEF) return false;
+        // 1. Verify fc selects df2inj::Q8PR2Il4K at orig_n AND passes full df2inj::Plan::make validation.
+        if (!fc.t || !fc.p || Engine::is_xe(fc.kind) || fc.kind != K_Q8_0P) return false;
+        const int fc_cols = static_cast<int>(fc.t->ne[0]);
+        const int fc_rows = static_cast<int>(fc.t->rows());
+        if (fc_cols <= 0 || (fc_cols % 32) != 0 || fc_rows <= 0) return false;
+        DTune dt{};
+        if (e.dense_tiles(fc, orig_n, dt)) return false;
+        if (e.mm_multi > 0 && orig_n <= 8 && fc_rows >= e.mm_multi_minrows && multi_ok(fc.view())) return false;
+        // 2. Build 5-layer KV5 specs and validate ALL three real plans at orig_n.
+        df2ib::KvBatch5Spec ks{};
+        df2ib::CtxKvBatch5Spec cs{};
+        if (!build_kv_batch5_specs(pos0, 0, orig_n, orig_n, ks, cs)) return false;
+        try {
+            (void)df2inj::Plan::make(make_fc_df2inj_spec(orig_n), df2inj::Arm::R2_IL4_G128);
+            (void)df2ib::KvBatch5Plan::make_m18(ks);
+            (void)df2ib::CtxKvBatch5Plan::make(cs);
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        return true;
+    }
+
+    void on_engine_step(int pos0, int n) {
+        // Fail-closed: if a prior check() left an unaccepted pending injection, invalidate ring snapshot eligibility.
+        if (pending_inj.active) {
+            pending_inj = {};
+            has_injected = false;
+        }
+        if (can_defer_inject(pos0, n)) {
+            pending_inj = PendingInj{true, pos0, n};
+            return;
+        }
+        inject(pos0, n);
+    }
+
+    void inject_accepted(int pos0, int orig_n, int n_acc) {
+        if (pos0 < 0 || n_acc < 1 || n_acc > orig_n || orig_n > T || pos0 > cap - n_acc || pos0 > INT_MAX - n_acc || !e.feat) {
+            throw std::runtime_error("dflash2: invalid inject_accepted arguments");
+        }
+        // Validate exact pre-admitted R2Il4 FC & KV5 plans BEFORE submitting any work (100% kernel-family preservation).
+        const df2inj::Plan fc_plan = df2inj::Plan::make(make_fc_df2inj_spec(n_acc), df2inj::Arm::R2_IL4_G128);
+        df2ib::KvBatch5Spec ks{};
+        df2ib::CtxKvBatch5Spec cs{};
+        if (!build_kv_batch5_specs(pos0, 0, n_acc, orig_n, ks, cs)) {
+            throw std::runtime_error("dflash2: deferred kv_batch5 specs rejected");
+        }
+        const df2ib::KvBatch5Plan kvp = df2ib::KvBatch5Plan::make_m18(ks);
+        const df2ib::CtxKvBatch5Plan ckp = df2ib::CtxKvBatch5Plan::make(cs);
+
+        const size_t total = static_cast<size_t>(n_acc) * static_cast<size_t>(4) * static_cast<size_t>(E);
+        const size_t nwg = (total + df2_detail::ConcatFeatK::WG - 1u) / df2_detail::ConcatFeatK::WG;
+        e.pr("df2_fcat", d.q.submit([&](sycl::handler &hd) {
+            hd.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * df2_detail::ConcatFeatK::WG),
+                                  sycl::range<1>(df2_detail::ConcatFeatK::WG)),
+                df2_detail::ConcatFeatK{e.feat, fcat, T, E, 0, n_acc});
+        }));
+        e.pr(e.wlabel(fc), df2inj::launch_r2_il4_m18(d.q, fc_plan));
+        e.pr("df2_enc_norm", ops::rms_norm(d.q, inp_g, inp_g, f32(enc_onorm), E, n_acc, eps));
+        e.pr("df2_inj_kv5", df2ib::launch_kv_batch5_m18(d.q, kvp));
+        e.pr("df2_ctx_kv5", df2ib::launch_ctx_kv_batch5_half(d.q, ckp));
+        has_injected = true;
     }
 
     void attend_split2(int l, int P0) {
@@ -1902,11 +2054,29 @@ struct DFlash2Drafter {
             ai.pM_elems = pM_elems;
             ai.pL = pL;
             ai.pL_elems = pL_elems;
-            const df2fast::AttnFastPlan plan = df2fast::AttnFastPlan::make(ai, /*require_ah=*/false);
-            e.pr("df2_attn",
-                 fast_ch == 32 ? df2fast::launch_attn_span_fast_cfg<32, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan)
-                               : df2fast::launch_attn_span_fast_cfg<64, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan));
-            const int fast_nch = plan.nch();
+            // Win #61C-3 (INK_DF2_ATTN_SHORT1C=1): single-chunk short attention strictly when nk<=320 && plan.span()==CH.
+            int fast_nch = 0;
+            bool short1c_done = false;
+            if (df2_attn_short1c_on) {
+                std::optional<df2a1c::AttnShort1cPlan> s1c_plan;
+                try {
+                    s1c_plan.emplace(df2a1c::AttnShort1cPlan::make(ai, /*require_ah=*/false));
+                } catch (const std::invalid_argument &) {
+                    s1c_plan.reset();
+                }
+                if (s1c_plan.has_value() && s1c_plan->span() == s1c_plan->ch()) {
+                    e.pr("df2_attn", df2a1c::launch_attn_short1c(d.q, *s1c_plan));
+                    fast_nch = s1c_plan->nch();
+                    short1c_done = true;
+                }
+            }
+            if (!short1c_done) {
+                const df2fast::AttnFastPlan plan = df2fast::AttnFastPlan::make(ai, /*require_ah=*/false);
+                e.pr("df2_attn",
+                     fast_ch == 32 ? df2fast::launch_attn_span_fast_cfg<32, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan)
+                                   : df2fast::launch_attn_span_fast_cfg<64, 8, df2fast::DEFAULT_USE_FMA>(d.q, plan));
+                fast_nch = plan.nch();
+            }
             e.pr("df2_attn_comb", d.q.submit([&](sycl::handler &hd) {
                 hd.parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(HKV) * NR * HD), sycl::range<1>(HD)),
@@ -2021,6 +2191,7 @@ struct DFlash2Drafter {
     // Draft up to n (1..7) speculative tokens for positions P0+1..P0+n given anchor token t0 at P0.
     // Returns draft tokens and populates this->probs[0..draft.size()-1].
     std::vector<int32_t> draft(int P0, const int32_t *t0, int n, int32_t t0h = -1) {
+        if (pending_inj.active) throw std::runtime_error("dflash2: pending deferred injection not committed before draft");
         if (n < 1 || n > B - 1) throw std::runtime_error("dflash2: draft n must be in 1..7");
         if (P0 < 0 || P0 > cap - B || P0 > INT_MAX - B)
             throw std::runtime_error("dflash2: context full or invalid P0");
@@ -2070,33 +2241,66 @@ struct DFlash2Drafter {
             // Pre-attention norm -> dynamic conv proj -> conv(side=0, fused FP16) -> Q/K/V.
             norm_both(x, a.attn_norm, hh, xh16);
             mm_reg(l, 0, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_attn_cproj");
-            if (df2_conv_fuse_on) {
-                run_conv_side0_h16(hh, hh_elems, a.attn_conv_base, xh16, xh16_elems, "df2_attn_conv0");
-            } else {
-                run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
-            }
-
-            std::optional<df2qkv::QkvPlan> qkvp;
-            if (df2_qkv_fuse_on && df2_fast_on &&
+            // Win #61C-2 (INK_DF2_PACKED_SIDE0=1): validate packed QKV consumer BEFORE selecting ConvSide0PackedTileK.
+            bool attn_ps0_done = false;
+            if (df2_packed_side0_on && df2_conv_fuse_on && df2_qkv_fuse_on && df2_fast_on &&
                 !x_is_q4[l][1] && !x_is_q4[l][2] && !x_is_q4[l][3] &&
                 x8_ks[l][1] == df2qkv::KS_FIXED && x8_ks[l][2] == df2qkv::KS_FIXED && x8_ks[l][3] == df2qkv::KS_FIXED &&
                 x8_K[l][1] == x8_K[l][2] && x8_K[l][1] == x8_K[l][3] &&
                 X8[l][1] && X8[l][2] && X8[l][3]) {
+                std::optional<df2ps0::ConvSide0PackedPlan> cplan;
+                std::optional<df2ps0::QkvPackedPlan> qplan;
                 try {
-                    qkvp.emplace(df2qkv::QkvPlan::make(df2qkv::make_qkv_spec(
+                    df2ps0::ConvSide0PackedInput ci{};
+                    ci.block_size = B; ci.hidden_size = E; ci.kernel_size = CONV_K; ci.group_size = CONV_G; ci.side = 0;
+                    ci.hidden = hh; ci.hidden_elems = hh_elems;
+                    ci.dynamic = conv_dyn; ci.dynamic_elems = conv_dyn_elems;
+                    ci.base = f32(a.attn_conv_base); ci.base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+                    ci.out_half = xh16; ci.out_h16_elems = xh16_elems;
+                    cplan.emplace(df2ps0::ConvSide0PackedPlan::make(ci));
+                    qplan.emplace(df2ps0::QkvPackedPlan::make(df2qkv::make_qkv_spec(
                         x8_N[l][1], x8_N[l][2], x8_N[l][3], x8_K[l][1],
                         X8[l][1], x8_bytes[l][1], X8[l][2], x8_bytes[l][2], X8[l][3], x8_bytes[l][3],
                         xh16, xh16_elems, q, q_elems, k, k_elems, v, v_elems)));
                 } catch (const std::invalid_argument &) {
-                    qkvp.reset();
+                    cplan.reset();
+                    qplan.reset();
+                }
+                if (cplan.has_value() && qplan.has_value()) {
+                    e.pr("df2_attn_conv0", df2ps0::launch_conv_side0_packed_tile_half(d.q, *cplan));
+                    e.pr("df2_qkv", df2ps0::launch_qkv_packed(d.q, *qplan));
+                    attn_ps0_done = true;
                 }
             }
-            if (qkvp.has_value()) {
-                e.pr("df2_qkv", df2qkv::launch(d.q, *qkvp));
-            } else {
-                mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
-                mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
-                mm_reg(l, 3, xh16, xh16_elems, v, v_elems, "df2_v");
+            if (!attn_ps0_done) {
+                if (df2_conv_fuse_on) {
+                    run_conv_side0_h16(hh, hh_elems, a.attn_conv_base, xh16, xh16_elems, "df2_attn_conv0");
+                } else {
+                    run_conv(hh, hh_elems, a.attn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_attn_conv0");
+                }
+
+                std::optional<df2qkv::QkvPlan> qkvp;
+                if (df2_qkv_fuse_on && df2_fast_on &&
+                    !x_is_q4[l][1] && !x_is_q4[l][2] && !x_is_q4[l][3] &&
+                    x8_ks[l][1] == df2qkv::KS_FIXED && x8_ks[l][2] == df2qkv::KS_FIXED && x8_ks[l][3] == df2qkv::KS_FIXED &&
+                    x8_K[l][1] == x8_K[l][2] && x8_K[l][1] == x8_K[l][3] &&
+                    X8[l][1] && X8[l][2] && X8[l][3]) {
+                    try {
+                        qkvp.emplace(df2qkv::QkvPlan::make(df2qkv::make_qkv_spec(
+                            x8_N[l][1], x8_N[l][2], x8_N[l][3], x8_K[l][1],
+                            X8[l][1], x8_bytes[l][1], X8[l][2], x8_bytes[l][2], X8[l][3], x8_bytes[l][3],
+                            xh16, xh16_elems, q, q_elems, k, k_elems, v, v_elems)));
+                    } catch (const std::invalid_argument &) {
+                        qkvp.reset();
+                    }
+                }
+                if (qkvp.has_value()) {
+                    e.pr("df2_qkv", df2qkv::launch(d.q, *qkvp));
+                } else {
+                    mm_reg(l, 1, xh16, xh16_elems, q, q_elems, "df2_q");
+                    mm_reg(l, 2, xh16, xh16_elems, k, k_elems, "df2_k");
+                    mm_reg(l, 3, xh16, xh16_elems, v, v_elems, "df2_v");
+                }
             }
 
             // Per-head Q/K RMSNorm + NeoX RoPE at P0 + slot.
@@ -2126,42 +2330,75 @@ struct DFlash2Drafter {
             // Pre-FFN norm -> dynamic conv proj -> conv(side=0, fused FP16) -> SwiGLU -> conv(side=1) + residual.
             norm_both(x, a.ffn_norm, hh, xh16);
             mm_reg(l, 5, xh16, xh16_elems, conv_dyn, conv_dyn_elems, "df2_ffn_cproj");
-            if (df2_conv_fuse_on) {
-                run_conv_side0_h16(hh, hh_elems, a.ffn_conv_base, xh16, xh16_elems, "df2_ffn_conv0");
-            } else {
-                run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
-            }
+            // Win #61C-2 (INK_DF2_PACKED_SIDE0=1): validate packed Q4 GateUpSilu consumer BEFORE selecting ConvSide0PackedTileK.
+            bool ffn_ps0_done = false;
+            if (df2_packed_side0_on && df2_conv_fuse_on && df2_fast_on && x_is_q4[l][6] && x_is_q4[l][7]) {
+                std::optional<df2ps0::ConvSide0PackedPlan> cplan;
+                std::optional<df2ps0::GateUpSiluPackedPlan> gplan;
+                try {
+                    df2ps0::ConvSide0PackedInput ci{};
+                    ci.block_size = B; ci.hidden_size = E; ci.kernel_size = CONV_K; ci.group_size = CONV_G; ci.side = 0;
+                    ci.hidden = hh; ci.hidden_elems = hh_elems;
+                    ci.dynamic = conv_dyn; ci.dynamic_elems = conv_dyn_elems;
+                    ci.base = f32(a.ffn_conv_base); ci.base_elems = static_cast<size_t>(2) * CONV_K * static_cast<size_t>(E);
+                    ci.out_half = xh16; ci.out_h16_elems = xh16_elems;
+                    cplan.emplace(df2ps0::ConvSide0PackedPlan::make(ci));
 
-            if (df2_fast_on && x_is_q4[l][6] && x_is_q4[l][7]) {
-                df2q4::GateUpSiluPlanInput gusi{};
-                gusi.N = F;
-                gusi.K = E;
-                gusi.W_gate = X8[l][6];
-                gusi.w_gate_bytes = x8_bytes[l][6];
-                gusi.W_up = X8[l][7];
-                gusi.w_up_bytes = x8_bytes[l][7];
-                gusi.X = reinterpret_cast<const uint16_t *>(xh16);
-                gusi.x_elems = xh16_elems;
-                gusi.GH = reinterpret_cast<uint16_t *>(gh);
-                gusi.gh_elems = gh_elems;
-                e.pr("df2_ffn_gus", df2q4::launch_gate_up_silu(d.q, df2q4::GateUpSiluPlan::make(gusi)));
-            } else if (df2_fast_on) {
-                df2fast::GateUpSiluPlanInput gusi{};
-                gusi.N = F;
-                gusi.K = E;
-                gusi.W_gate = X8[l][6];
-                gusi.w_gate_bytes = x8_bytes[l][6];
-                gusi.W_up = X8[l][7];
-                gusi.w_up_bytes = x8_bytes[l][7];
-                gusi.X = reinterpret_cast<const uint16_t *>(xh16);
-                gusi.x_elems = xh16_elems;
-                gusi.GH = reinterpret_cast<uint16_t *>(gh);
-                gusi.gh_elems = gh_elems;
-                e.pr("df2_ffn_gus", df2fast::launch_gate_up_silu(d.q, df2fast::GateUpSiluPlan::make(gusi)));
-            } else {
-                mm_reg(l, 6, xh16, xh16_elems, gt, gt_elems, "df2_gate");
-                mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
-                silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
+                    df2q4::GateUpSiluPlanInput gusi{};
+                    gusi.N = F; gusi.K = E;
+                    gusi.W_gate = X8[l][6]; gusi.w_gate_bytes = x8_bytes[l][6];
+                    gusi.W_up = X8[l][7]; gusi.w_up_bytes = x8_bytes[l][7];
+                    gusi.X = reinterpret_cast<const uint16_t *>(xh16); gusi.x_elems = xh16_elems;
+                    gusi.GH = reinterpret_cast<uint16_t *>(gh); gusi.gh_elems = gh_elems;
+                    gplan.emplace(df2ps0::GateUpSiluPackedPlan::make(gusi));
+                } catch (const std::invalid_argument &) {
+                    cplan.reset();
+                    gplan.reset();
+                }
+                if (cplan.has_value() && gplan.has_value()) {
+                    e.pr("df2_ffn_conv0", df2ps0::launch_conv_side0_packed_tile_half(d.q, *cplan));
+                    e.pr("df2_ffn_gus", df2ps0::launch_gate_up_silu_packed(d.q, *gplan));
+                    ffn_ps0_done = true;
+                }
+            }
+            if (!ffn_ps0_done) {
+                if (df2_conv_fuse_on) {
+                    run_conv_side0_h16(hh, hh_elems, a.ffn_conv_base, xh16, xh16_elems, "df2_ffn_conv0");
+                } else {
+                    run_conv(hh, hh_elems, a.ffn_conv_base, /*side=*/0, hh2, hh2_elems, xh16, xh16_elems, "df2_ffn_conv0");
+                }
+
+                if (df2_fast_on && x_is_q4[l][6] && x_is_q4[l][7]) {
+                    df2q4::GateUpSiluPlanInput gusi{};
+                    gusi.N = F;
+                    gusi.K = E;
+                    gusi.W_gate = X8[l][6];
+                    gusi.w_gate_bytes = x8_bytes[l][6];
+                    gusi.W_up = X8[l][7];
+                    gusi.w_up_bytes = x8_bytes[l][7];
+                    gusi.X = reinterpret_cast<const uint16_t *>(xh16);
+                    gusi.x_elems = xh16_elems;
+                    gusi.GH = reinterpret_cast<uint16_t *>(gh);
+                    gusi.gh_elems = gh_elems;
+                    e.pr("df2_ffn_gus", df2q4::launch_gate_up_silu(d.q, df2q4::GateUpSiluPlan::make(gusi)));
+                } else if (df2_fast_on) {
+                    df2fast::GateUpSiluPlanInput gusi{};
+                    gusi.N = F;
+                    gusi.K = E;
+                    gusi.W_gate = X8[l][6];
+                    gusi.w_gate_bytes = x8_bytes[l][6];
+                    gusi.W_up = X8[l][7];
+                    gusi.w_up_bytes = x8_bytes[l][7];
+                    gusi.X = reinterpret_cast<const uint16_t *>(xh16);
+                    gusi.x_elems = xh16_elems;
+                    gusi.GH = reinterpret_cast<uint16_t *>(gh);
+                    gusi.gh_elems = gh_elems;
+                    e.pr("df2_ffn_gus", df2fast::launch_gate_up_silu(d.q, df2fast::GateUpSiluPlan::make(gusi)));
+                } else {
+                    mm_reg(l, 6, xh16, xh16_elems, gt, gt_elems, "df2_gate");
+                    mm_reg(l, 7, xh16, xh16_elems, upb, upb_elems, "df2_up");
+                    silu_mul_h16(gt, upb, gh, static_cast<size_t>(B) * static_cast<size_t>(F));
+                }
             }
             if (!try_mm_conv1_resid(l, 8, gh, gh_elems, a.ffn_conv_base, x, x_elems, "df2_down_conv1")) {
                 mm_reg(l, 8, gh, gh_elems, ao, ao_elems, "df2_down");
@@ -2401,11 +2638,16 @@ struct AnyDrafter {
 #endif
         return dspark->draft(P0, t0, n, t0h);
     }
-    void on_accept(int a) noexcept {
+    void on_accept(int a) {
 #ifndef INK_WIDE_MULTI
         if (dflash2) { dflash2->on_accept(a); return; }
 #endif
         dspark->r_last = a;
+    }
+    void clear_pending_inject() noexcept {
+#ifndef INK_WIDE_MULTI
+        if (dflash2) dflash2->clear_pending_inject();
+#endif
     }
     void reset() {
 #ifndef INK_WIDE_MULTI
@@ -2500,7 +2742,7 @@ struct AnyDrafter {
     bool has_rrows() const noexcept { return dspark != nullptr; }
     bool ready_to_save() const noexcept {
 #ifndef INK_WIDE_MULTI
-        if (dflash2) return dflash2->has_injected;
+        if (dflash2) return dflash2->has_injected && !dflash2->pending_inj.active;
 #endif
         return dspark->r_last >= 0;
     }
@@ -2513,6 +2755,7 @@ struct AnyDrafter {
     void mark_restored(bool has_ctx = true) noexcept {
 #ifndef INK_WIDE_MULTI
         if (dflash2) {
+            dflash2->clear_pending_inject();
             dflash2->has_injected = has_ctx;
             dflash2->probs.clear();
             return;

@@ -121,8 +121,19 @@ class KvBatch5Plan {
     KvBatch5Plan &operator=(KvBatch5Plan &&) = delete;
 
     static KvBatch5Plan make(const KvBatch5Spec &s) {
+        detail::require(s.M >= M_BATCH_MIN && s.M <= M_BATCH_MAX, "df2ib::KvBatch5Plan: M must be in [4, 8]");
+        return make_checked(s);
+    }
+
+    // Win #61C-1: accepts M in [1, 8] when original check width was in [4, 8] (exact R2Il4<M> arithmetic).
+    static KvBatch5Plan make_m18(const KvBatch5Spec &s) {
+        detail::require(s.M >= df2inj::M_MIN && s.M <= M_BATCH_MAX, "df2ib::KvBatch5Plan: M must be in [1, 8]");
+        return make_checked(s);
+    }
+
+  private:
+    static KvBatch5Plan make_checked(const KvBatch5Spec &s) {
         using namespace detail;
-        require(s.M >= M_BATCH_MIN && s.M <= M_BATCH_MAX, "df2ib::KvBatch5Plan: M must be in [4, 8]");
         require(s.rows > 0 && s.rows <= INT_MAX - 16, "df2ib::KvBatch5Plan: rows out of range");
         require(s.cols > 0 && (s.cols % df2inj::CHUNK_EL) == 0, "df2ib::KvBatch5Plan: cols must be multiple of 32");
         const int sgw = (s.sgw == 0) ? 2 : s.sgw;
@@ -193,6 +204,7 @@ class KvBatch5Plan {
         return KvBatch5Plan(norm, ngr, wi_dim1);
     }
 
+  public:
     const KvBatch5Spec &spec() const noexcept { return s_; }
     size_t ngr() const noexcept { return ngr_; }
     size_t global_dim1() const noexcept { return wi_dim1_; }
@@ -321,8 +333,12 @@ struct CtxKvBatch5Spec {
     std::array<const float *, NL> kn{}; // 5 layers' k_norm weights [HD]
     size_t kn_cap = HD_DEF;
 
-    std::array<uint16_t *, NL> k_ring{}; // 5 layers' FP16 K ring buffers [ring_size][kd] (uint16_t / sycl::half bits)
-    std::array<uint16_t *, NL> v_ring{}; // 5 layers' FP16 V ring buffers [ring_size][kd]
+    std::array<uint16_t *, NL> k_ring{}; // 5 layers' FP16 K ring buffers [ring_size][kd] (uint16_t storage)
+    std::array<uint16_t *, NL> v_ring{}; // 5 layers' FP16 V ring buffers [ring_size][kd] (uint16_t storage)
+#ifndef INK_DF2IB_HOST_ONLY
+    std::array<sycl::half *, NL> k_ring_h{}; // 5 layers' live sycl::half K ring buffers [ring_size][kd]
+    std::array<sycl::half *, NL> v_ring_h{}; // 5 layers' live sycl::half V ring buffers [ring_size][kd]
+#endif
     size_t ring_elems = 0;               // >= ring_size * kd per ring buffer
 
     int M = 0;            // token count in [1, 8]
@@ -349,6 +365,8 @@ class CtxKvBatch5Plan {
         const int kd = s.hkv * s.hd;
         require(s.ring_size > 0 && (s.ring_size & (s.ring_size - 1)) == 0,
                 "df2ib::CtxKvBatch5Plan: ring_size must be power of 2");
+        require(s.ring_size >= s.M,
+                "df2ib::CtxKvBatch5Plan: ring_size must be >= M");
         require(s.p0 >= 0 && s.p0 <= INT_MAX - s.M, "df2ib::CtxKvBatch5Plan: p0 out of range");
         require(std::isfinite(s.theta) && s.theta > 0.0f && std::isfinite(s.eps) && s.eps >= 0.0f,
                 "df2ib::CtxKvBatch5Plan: bad theta/eps");
@@ -377,11 +395,33 @@ class CtxKvBatch5Plan {
                     mul_ok(s.ring_elems, sizeof(uint16_t), ring_cap_b),
                 "df2ib::CtxKvBatch5Plan: ring_elems too small or overflow");
 
+#ifndef INK_DF2IB_HOST_ONLY
+        const bool uses_half = (s.k_ring_h[0] != nullptr || s.v_ring_h[0] != nullptr);
+#else
+        const bool uses_half = false;
+#endif
         std::array<const void *, 2 * NL> outs{};
         for (int l = 0; l < NL; ++l) {
             const size_t lu = static_cast<size_t>(l);
             require(s.kn[lu] != nullptr && aligned_ok(s.kn[lu], alignof(float)) && no_addr_wrap(s.kn[lu], kn_b),
                     "df2ib::CtxKvBatch5Plan: kn null/misaligned/wrap");
+#ifndef INK_DF2IB_HOST_ONLY
+            if (uses_half) {
+                require(s.k_ring[lu] == nullptr && s.v_ring[lu] == nullptr,
+                        "df2ib::CtxKvBatch5Plan: cannot mix k_ring_h/v_ring_h with k_ring/v_ring");
+                require(s.k_ring_h[lu] != nullptr && aligned_ok(s.k_ring_h[lu], alignof(sycl::half)) &&
+                            no_addr_wrap(s.k_ring_h[lu], ring_cap_b),
+                        "df2ib::CtxKvBatch5Plan: k_ring_h null/misaligned/wrap");
+                require(s.v_ring_h[lu] != nullptr && aligned_ok(s.v_ring_h[lu], alignof(sycl::half)) &&
+                            no_addr_wrap(s.v_ring_h[lu], ring_cap_b),
+                        "df2ib::CtxKvBatch5Plan: v_ring_h null/misaligned/wrap");
+                outs[2u * lu] = s.k_ring_h[lu];
+                outs[2u * lu + 1u] = s.v_ring_h[lu];
+                continue;
+            }
+            require(s.k_ring_h[lu] == nullptr && s.v_ring_h[lu] == nullptr,
+                    "df2ib::CtxKvBatch5Plan: cannot mix k_ring/v_ring with k_ring_h/v_ring_h");
+#endif
             require(s.k_ring[lu] != nullptr && aligned_ok(s.k_ring[lu], alignof(uint16_t)) &&
                         no_addr_wrap(s.k_ring[lu], ring_cap_b),
                     "df2ib::CtxKvBatch5Plan: k_ring null/misaligned/wrap");
@@ -410,19 +450,22 @@ class CtxKvBatch5Plan {
         const size_t total_wi = static_cast<size_t>(NL) * static_cast<size_t>(s.M) * static_cast<size_t>(s.hkv) *
                                 static_cast<size_t>(s.hd);
         require(total_wi <= static_cast<size_t>(INT_MAX), "df2ib::CtxKvBatch5Plan: grid overflow");
-        return CtxKvBatch5Plan(s, total_wi);
+        return CtxKvBatch5Plan(s, total_wi, uses_half);
     }
 
     const CtxKvBatch5Spec &spec() const noexcept { return s_; }
+    bool uses_half() const noexcept { return uses_half_; }
     int km() const noexcept { return s_.ring_size - 1; }
     int kd() const noexcept { return s_.hkv * s_.hd; }
     size_t global_wi() const noexcept { return total_wi_; }
     size_t local_wi() const noexcept { return static_cast<size_t>(s_.hd); }
 
   private:
-    CtxKvBatch5Plan(const CtxKvBatch5Spec &s, size_t total_wi) noexcept : s_(s), total_wi_(total_wi) {}
+    CtxKvBatch5Plan(const CtxKvBatch5Spec &s, size_t total_wi, bool uses_half) noexcept
+        : s_(s), total_wi_(total_wi), uses_half_(uses_half) {}
     CtxKvBatch5Spec s_;
     size_t total_wi_;
+    bool uses_half_;
 };
 
 static_assert(!std::is_default_constructible_v<CtxKvBatch5Plan> && !std::is_copy_assignable_v<CtxKvBatch5Plan>,
@@ -545,8 +588,8 @@ template <int M>
                                  : sycl::vec<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
             const size_t x_off = c_sz * 32u + static_cast<size_t>(Q) * 4u;
             df2inj::detail::unroll<M>([&]<int Im>() {
-                const auto xv = *reinterpret_cast<const sycl::vec<float, 4> *>(
-                    xg + static_cast<size_t>(Im) * ldx_sz + x_off);
+                sycl::vec<float, 4> xv{};
+                std::memcpy(&xv, xg + static_cast<size_t>(Im) * ldx_sz + x_off, sizeof(xv));
                 s0.template at<Im>() = df2inj::detail::mac4(s0.template get<Im>(), o0, xv);
                 if (has1) s1.template at<Im>() = df2inj::detail::mac4(s1.template get<Im>(), o1, xv);
             });
@@ -571,7 +614,7 @@ template <int M>
 // Kernel 1: Full 5-layer batched K+V Q8_0P GEMV (10 matrices in 1 launch, flat scalar pointers -> 0 B priv / 0 B spill).
 template <int M>
 struct Q8PR2Il4KvBatch5K {
-    static_assert(M >= M_BATCH_MIN && M <= M_BATCH_MAX, "Q8PR2Il4KvBatch5K: M in [4, 8]");
+    static_assert(M >= df2inj::M_MIN && M <= M_BATCH_MAX, "Q8PR2Il4KvBatch5K: M in [1, 8]");
     const uint8_t *wk0, *wk1, *wk2, *wk3, *wk4;
     const uint8_t *wv0, *wv1, *wv2, *wv3, *wv4;
     size_t rb;
@@ -650,16 +693,18 @@ struct Q8PR2Il4KvPairK {
 
 // Kernel 3: Batched 5-layer CtxKvK<HKV, HD> (5 launches -> 1 launch, flat scalar pointers -> 0 B priv / 0 B spill).
 // Uses nd_range<1>(NL * M * HKV * HD, HD) so it calls the EXACT ops::wg_sum<HD> used by df2_detail::CtxKvK<8, 128>!
-template <int HKV = HKV_DEF, int HD = HD_DEF>
+template <int HKV = HKV_DEF, int HD = HD_DEF, typename RingT = uint16_t>
 struct CtxKvBatch5K {
     static_assert(HKV == HKV_DEF && HD == HD_DEF, "CtxKvBatch5K: HKV=8, HD=128");
+    static_assert(std::is_same_v<RingT, uint16_t> || std::is_same_v<RingT, sycl::half>,
+                  "CtxKvBatch5K: RingT must be uint16_t or sycl::half");
     const float *kc5;
     const float *vc5;
     int ldy;
     size_t layer_stride_y;
     const float *kn0, *kn1, *kn2, *kn3, *kn4;
-    uint16_t *kr0, *kr1, *kr2, *kr3, *kr4;
-    uint16_t *vr0, *vr1, *vr2, *vr3, *vr4;
+    RingT *kr0, *kr1, *kr2, *kr3, *kr4;
+    RingT *vr0, *vr1, *vr2, *vr3, *vr4;
     int M;
     int p0;
     int km;
@@ -683,8 +728,8 @@ struct CtxKvBatch5K {
 
         // Constant-index scalar switch (ZERO C-array -> 0 B private stack!)
         const float *kn = nullptr;
-        uint16_t *K = nullptr;
-        uint16_t *V = nullptr;
+        RingT *K = nullptr;
+        RingT *V = nullptr;
         switch (layer) {
         case 0: kn = kn0; K = kr0; V = vr0; break;
         case 1: kn = kn1; K = kr1; V = vr1; break;
@@ -713,8 +758,13 @@ struct CtxKvBatch5K {
 
         const size_t o =
             static_cast<size_t>((p0 + t) & km) * static_cast<size_t>(kd) + static_cast<size_t>(hh * HD + dd);
-        K[o] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(ko));
-        V[o] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(vc5[i]));
+        if constexpr (std::is_same_v<RingT, sycl::half>) {
+            K[o] = static_cast<sycl::half>(ko);
+            V[o] = static_cast<sycl::half>(vc5[i]);
+        } else {
+            K[o] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(ko));
+            V[o] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(vc5[i]));
+        }
     }
 };
 
@@ -745,6 +795,21 @@ inline sycl::event launch_kv_batch5(sycl::queue &q, const KvBatch5Plan &p) {
     }
 }
 
+// Win #61C-1: M in [1, 8] launcher for deferred accepted-prefix KV5 injection (0 B priv/spill).
+inline sycl::event launch_kv_batch5_m18(sycl::queue &q, const KvBatch5Plan &p) {
+    switch (p.spec().M) {
+    case 1: return launch_kv_batch5_m<1>(q, p);
+    case 2: return launch_kv_batch5_m<2>(q, p);
+    case 3: return launch_kv_batch5_m<3>(q, p);
+    case 4: return launch_kv_batch5_m<4>(q, p);
+    case 5: return launch_kv_batch5_m<5>(q, p);
+    case 6: return launch_kv_batch5_m<6>(q, p);
+    case 7: return launch_kv_batch5_m<7>(q, p);
+    case 8: return launch_kv_batch5_m<8>(q, p);
+    default: throw std::invalid_argument("df2ib::launch_kv_batch5_m18: M must be in [1, 8]");
+    }
+}
+
 template <int M>
 inline sycl::event launch_kv_pair_m(sycl::queue &q, const KvPairPlan &p) {
     const auto &s = p.spec();
@@ -769,16 +834,34 @@ inline sycl::event launch_kv_pair(sycl::queue &q, const KvPairPlan &p) {
 }
 
 inline sycl::event launch_ctx_kv_batch5(sycl::queue &q, const CtxKvBatch5Plan &p) {
+    if (p.uses_half())
+        throw std::invalid_argument("df2ib::launch_ctx_kv_batch5: use launch_ctx_kv_batch5_half for sycl::half rings");
     const auto &s = p.spec();
     return q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> slm(static_cast<size_t>(HD_DEF / SG_SIZE + HD_DEF), h);
         h.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(p.global_wi()), sycl::range<1>(p.local_wi())),
-            CtxKvBatch5K<HKV_DEF, HD_DEF>{s.kc5, s.vc5, s.ldy, s.layer_stride_y,
-                                          s.kn[0], s.kn[1], s.kn[2], s.kn[3], s.kn[4],
-                                          s.k_ring[0], s.k_ring[1], s.k_ring[2], s.k_ring[3], s.k_ring[4],
-                                          s.v_ring[0], s.v_ring[1], s.v_ring[2], s.v_ring[3], s.v_ring[4],
-                                          s.M, s.p0, p.km(), p.kd(), s.theta, s.eps, slm});
+            CtxKvBatch5K<HKV_DEF, HD_DEF, uint16_t>{s.kc5, s.vc5, s.ldy, s.layer_stride_y,
+                                                    s.kn[0], s.kn[1], s.kn[2], s.kn[3], s.kn[4],
+                                                    s.k_ring[0], s.k_ring[1], s.k_ring[2], s.k_ring[3], s.k_ring[4],
+                                                    s.v_ring[0], s.v_ring[1], s.v_ring[2], s.v_ring[3], s.v_ring[4],
+                                                    s.M, s.p0, p.km(), p.kd(), s.theta, s.eps, slm});
+    });
+}
+
+inline sycl::event launch_ctx_kv_batch5_half(sycl::queue &q, const CtxKvBatch5Plan &p) {
+    if (!p.uses_half())
+        throw std::invalid_argument("df2ib::launch_ctx_kv_batch5_half: plan must specify k_ring_h/v_ring_h");
+    const auto &s = p.spec();
+    return q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> slm(static_cast<size_t>(HD_DEF / SG_SIZE + HD_DEF), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(p.global_wi()), sycl::range<1>(p.local_wi())),
+            CtxKvBatch5K<HKV_DEF, HD_DEF, sycl::half>{s.kc5, s.vc5, s.ldy, s.layer_stride_y,
+                                                      s.kn[0], s.kn[1], s.kn[2], s.kn[3], s.kn[4],
+                                                      s.k_ring_h[0], s.k_ring_h[1], s.k_ring_h[2], s.k_ring_h[3], s.k_ring_h[4],
+                                                      s.v_ring_h[0], s.v_ring_h[1], s.v_ring_h[2], s.v_ring_h[3], s.v_ring_h[4],
+                                                      s.M, s.p0, p.km(), p.kd(), s.theta, s.eps, slm});
     });
 }
 
