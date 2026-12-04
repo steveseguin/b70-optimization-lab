@@ -324,19 +324,43 @@ def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
     return sorted(ggufs)
 
 
+def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
+    try:
+        for spec in files:
+            path = primary.parent / spec.filename
+            if not path.is_file() or (spec.bytes_size and path.stat().st_size != spec.bytes_size):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEntry]:
     """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
     entries = built_in_catalog()
     search_dirs = get_model_search_dirs(extra_dirs)
     local_ggufs = _scan_local_ggufs(search_dirs)
-    by_name: dict[str, Path] = {p.name.lower(): p for p in local_ggufs}
+    by_name: dict[str, list[Path]] = {}
+    for path in local_ggufs:
+        by_name.setdefault(path.name.lower(), []).append(path)
 
     matched_paths: set[str] = set()
     for entry in entries:
+        shards = [f for f in entry.files if f.role == "shard"]
         for fspec in entry.files:
-            hit = by_name.get(fspec.filename.lower())
-            if not hit:
+            candidates = by_name.get(fspec.filename.lower(), [])
+            if not candidates:
                 continue
+            hit = candidates[-1]
+            if fspec.role == "main" and shards:
+                # Incomplete copies should not appear as separate installed models.
+                matched_paths.update(str(p.resolve()) for p in candidates)
+                hit = next(
+                    (p for p in reversed(candidates) if _complete_shard_set(p, [fspec, *shards])),
+                    None,
+                )
+                if hit is None:
+                    continue
             if fspec.role == "main" and not entry.local_path:
                 entry.local_path = str(hit)
                 entry.size_bytes = split_shard_total_bytes(hit)
