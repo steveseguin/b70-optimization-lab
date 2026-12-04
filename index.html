@@ -595,9 +595,14 @@ Style genome (duotone-hixffp):
           </thead>
           <tbody>
             <tr>
+              <td><strong>Qwen4-35B-A3B</strong> <small style="color:var(--muted);">(UD-Q4_K_XL)</small></td>
+              <td><strong>162</strong> (1&times; LMX #5) &middot; <strong>190</strong> (2&times; #4) &middot; <strong>221</strong> (4&times; <strong>#1 LMX!</strong>) &middot; <strong>644 tok/s</strong> (wide)</td>
+              <td>Single-binary <code>b70_engine</code> &middot; 1&times; beats RTX PRO 6000 Blackwell &middot; 4,065 P512</td>
+            </tr>
+            <tr>
               <td><strong>Inkling-2-Mini</strong></td>
-              <td><strong>222</strong> (1&times;) &middot; <strong>279</strong> (2&times;) &middot; <strong>295&ndash;337</strong> (4&times;) &middot; <strong>807 tok/s</strong> (wide)</td>
-              <td>Live 1M&ndash;2M context &middot; 128/128 LMX verified</td>
+              <td><strong>222</strong> (1&times;) &middot; <strong>279</strong> (2&times;) &middot; <strong>295&ndash;339</strong> (4&times;) &middot; <strong>807 tok/s</strong> (wide)</td>
+              <td>Embedded Mega-Win #62 &middot; Live 1M&ndash;2M context &middot; 128/128 LMX verified</td>
             </tr>
             <tr>
               <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
@@ -647,9 +652,10 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <p class="eyebrow">1 Card &middot; 32 GB VRAM</p>
         <h3>Everyday fast local chat</h3>
         <ul>
-          <li><strong>Inkling-2-Mini</strong> &mdash; 194&ndash;218 tok/s (<code>b70 run inkling-2-mini</code>)</li>
-          <li><strong>Qwen3.5-9B / Gemma 4 12B &amp; 26B MoE / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;62 tok/s native B70</li>
-          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (122 tok/s spec)</li>
+          <li><strong>Qwen4-35B-A3B</strong> &mdash; 161.8 tok/s LMX #5 / 182.6 CLI (beats 1&times; RTX PRO 6000 Blackwell; <code>b70 run qwen4-35b-a3b</code>)</li>
+          <li><strong>Inkling-2-Mini</strong> &mdash; 195&ndash;255 tok/s (<code>b70 run inkling-2-mini</code>)</li>
+          <li><strong>Qwen3.5-9B / Gemma 4 12B &amp; 26B MoE / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;68 tok/s native B70</li>
+          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (854 tok/s XMX pref)</li>
         </ul>
         <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>
       </article>
@@ -658,7 +664,8 @@ b70 serve /path/to/any-model.gguf</pre></div>
         <p class="eyebrow">2&ndash;4 Cards &middot; 64&ndash;128 GB VRAM</p>
         <h3>Multi-card speed &amp; big models</h3>
         <ul>
-          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 246&ndash;337 tok/s (278.5 2&times; / 295.4 4&times; LMX), live 1M&ndash;2M context</li>
+          <li><strong>Qwen4-35B-A3B TP=2 / TP=4</strong> &mdash; 190.1 (2&times; #4) / <strong>221.3 tok/s (4&times; #1 overall LMX!)</strong>, 253&ndash;267 CLI, 4,065 P512</li>
+          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 246&ndash;339 tok/s (278.5 2&times; / 295.4 4&times; LMX), live 1M&ndash;2M context</li>
           <li><strong>Qwen3.8 27B FP8 shared chat</strong> &mdash; 875 tok/s combined across 64 users (2&times;)</li>
           <li><strong>Flash-Next 125B</strong> (94 tok/s) &middot; <strong>Laguna S 2.1</strong> code (125 tok/s, 4&times;)</li>
         </ul>

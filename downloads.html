@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: flagship Inkling-2-Mini (Mega-Win #62 finale, up to 262.2 cold / 295.4 LMX / 336.6 tok/s CLI / 806.6 tok/s wide / 222.1 1x LMX), Unified Shared Xe2 b70_engine v0.8 (4.30x Gemma-4-26B-A4B Grouped MoE XMX DPAS prefill at 854.1 tok/s &amp; +24% Qwen3.8-27B at 291.6 tok/s, FP16 &amp; Q8 KV, 1x/2x/4x TP, --slots 1..32), and b70 CLI v0.7.0 with multi-card serving and live Web Dashboard.">
+<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: single-binary unified b70_engine v0.9-universal running Qwen4-35B-A3B (#1 overall LocalMaxxing: 221.3 4x / 190.1 2x / 161.8 1x beating RTX PRO 6000 Blackwell, up to 253–267 CLI / 4,065 P512 / 644 Wide-32), embedded Inkling-2-Mini (Mega-Win #62: 262.2 cold / 295.4 LMX / 338.9 CLI / 806.6 wide / 222.1 1x LMX), Gemma 4 dense/MoE (854.1 tok/s XMX), Qwen 3.5/3.6/3.8, Llama, Phi-3/4, and b70 CLI v0.8.0.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "b70-runtime-v0.8-win62",
+  "softwareVersion": "b70-runtime-v0.9-universal",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.8-win62/b70-runtime-v0.8-win62-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.9-universal/b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -187,35 +187,36 @@ b70 ui</pre>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">b70-runtime-v0.8-win62 · Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">b70-runtime-v0.9-universal · Single-Binary Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.8-win62</code>)</h3>
-          <p style="margin:0;color:var(--muted);">One 83.4 MiB tarball · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI install required</p>
+          <h3 style="margin:10px 0 4px;">B70 Runtime (<code>b70-runtime-v0.9-universal</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 89.2 MiB tarball · ONE single unified <code>bin/b70_engine</code> binary · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI &amp; zero <code>llama.cpp</code></p>
         </div>
       </div>
 
-      <p><strong>Included in one verified download (with bundled Intel SYCL + Level Zero runtime in <code>lib/</code>):</strong></p>
+      <p><strong>Included in one verified download (single unified <code>bin/b70_engine</code> + compat symlinks <code>ink_run</code>/<code>ink_run_multi</code> + bundled Intel SYCL/Level Zero/UMF runtime in <code>lib/</code>):</strong></p>
       <ul>
-        <li><strong>Inkling-2-Mini (Mega-Win #62 finale, <code>d2d1c7db82</code>):</strong> 1×/2×/4× B70 TP (<strong>195.2</strong> 1× FIRST 195+ &amp; <strong>245.9</strong> FIRST 245+ TP=2 cold records / <strong>262.2</strong> 4× peak [259.0 W62] / <strong>125.4</strong> M=1 <code>+3.4%</code> world record / <strong>295.4</strong> 4× &amp; <strong>278.5/259.8</strong> 2× &amp; <strong>222.1/219.8</strong> FIRST 220+ 1× LMX / <strong>336.6 tok/s</strong> peak code, 128/128 verified, live 2M ctx) and wide c=32 serving (<strong>692.9</strong> 1× W=32 / <strong>806.6 tok/s</strong> 2× Split+Pipe W=32 NEW 2× WIDE RECORD!).</li>
-        <li><strong>Dense, Hybrid &amp; MoE GGUF models (unified <code>shared/</code> Xe2 core, <code>b70_engine v0.8</code>, <code>17b7d83b2c</code>):</strong> Grouped MoE exact-split Xe2 XMX DPAS prefill + <code>MAX_PREFILL_CHUNK=256</code> (<strong>Gemma 4 26B-A4B MoE</strong> 256t prefill <code>198.5 → 854.1 tok/s</code> steady / <code>729.2</code> cold <strong>4.30×</strong> vs v0.7 [7.06× vs scalar; 77t <code>641.5 tok/s</code> 3.22×], decode 62.15 f16 / 61.71 q8_0; <strong>Qwen3.8-27B Q4_K_M</strong> 256t prefill <code>235.1 → 291.6 tok/s</code> steady / <code>276.5</code> cold <strong>+24.0%</strong> vs v0.7 [13.31× vs scalar; 77t <code>228.5 tok/s</code> +10.7%]; 25/25 new kernels 0 B spill/priv, 432/432 GPU parity PASS) across <strong>Gemma 4, Qwen 3.5/3.6/3.8, Llama, Mistral, Qwen2/3/3-MoE, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV, 1×/2×/4× TP, <code>--slots 1..32</code>).</li>
-        <li><strong>Complete serving stack:</strong> OpenAI-compatible HTTP servers, GGUF tokenizer, multi-card locking, preset configs, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
+        <li><strong>Qwen4-35B-A3B (<code>qwen4exp</code>, Wave-4, <code>#1</code> OVERALL on LocalMaxxing):</strong> Pure native Xe2 (HC=4, lazy-<code>mmap</code> + lockless <code>pread()</code> PLE, planar <code>Q6_K_P</code>, <code>grf_size&lt;128&gt;</code> 256×8 MoE XMX, <code>--mtp 0..7 --mtp-adaptive</code>, local <code>blk.40</code> MTP, L0 BCS||CCS pipelined TP=1/2/4, continuous wide-batching <code>--slots 1..32</code>). <strong>Live APPROVED LocalMaxxing:</strong> <strong>221.28 tok/s</strong> (4× TP=4 <strong>#1 overall</strong>, <code>49.8 ms</code> TTFT), <strong>190.06 tok/s</strong> (2× TP=2 <strong>#4</strong>), <strong>161.76 tok/s</strong> (1× <strong>#5</strong> — beats 1× RTX PRO 6000 Blackwell @ <code>152.50</code>!). <strong>CLI Wave-4:</strong> 1× <strong>120.5</strong> plain / <strong>182.6–190.5</strong> MTP / <strong>2,952–2,998</strong> P256 / <strong>643.9</strong> Wide-32; 2× <strong>213.2</strong> Adapt5 / <strong>4,065</strong> P512; 4× <strong>253.0–267.1</strong> Adapt5 / <strong>4,027</strong> P512.</li>
+        <li><strong>Inkling-2-Mini (Mega-Win #62 finale, embedded directly inside <code>b70_engine</code>):</strong> Zero codegen drift across all 7,993 <code>.ze_info</code> kernels — 1×/2×/4× B70 TP (<strong>195.2</strong> 1× FIRST 195+ &amp; <strong>245.9</strong> FIRST 245+ TP=2 cold records / <strong>262.2</strong> 4× peak / <strong>125.4</strong> M=1 world record / <strong>295.4</strong> 4× &amp; <strong>278.5/259.8</strong> 2× &amp; <strong>222.1/219.8</strong> 1× LMX / <strong>338.9 tok/s</strong> 4× DF2 CLI, 128/128 verified, live 2M ctx) and wide c=32 serving (<strong>697.9</strong> 1× W=32 / <strong>806.6 tok/s</strong> 2× Split+Pipe W=32, <code>IDENTICAL</code> vs frozen Win #19 oracle).</li>
+        <li><strong>Dense, Hybrid &amp; MoE GGUF models (unified <code>shared/</code> Xe2 core):</strong> Grouped MoE exact-split Xe2 XMX DPAS prefill (<strong>Gemma 4 26B-A4B MoE</strong> 256t prefill <strong>854.1 tok/s</strong> steady / <code>729.2</code> cold, decode 62.2–68.3 tok/s; <strong>Qwen3.8-27B Q4_K_M</strong> 256t prefill <strong>291.6 tok/s</strong> steady) across <strong>Gemma 4, Qwen 3.5/3.6/3.8, Llama, Mistral, Qwen2/3/3-MoE, DeepSeek-R1-Distill, and Phi-3/4</strong> (<code>Q8_0</code>, <code>Q4_K</code>–<code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, <code>NVFP4</code>, <code>F16</code>, <code>BF16</code>, <code>F32</code>; FP16 <code>lossless</code> &amp; Q8_0 <code>balanced</code> KV, 1×/2×/4× TP, <code>--slots 1..32</code>).</li>
+        <li><strong>Complete serving stack:</strong> Native GGUF BPE tokenizer built into <code>b70_engine</code>, zero-dep OpenAI HTTP servers (<code>serve/universal_server.py</code> with continuous wide-batching &amp; multi-replica DP + <code>server.py</code>), multi-card locking, <code>manifest.json</code>, and <code>SHA256SUMS.txt</code>.</li>
       </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.8-win62/b70-runtime-v0.8-win62-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 83.4 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.8-win62">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.8-win62/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.8-win62/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.9-universal/b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Unified B70 Runtime (.tar.gz · 89.2 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.9-universal">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.9-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/b70-runtime-v0.9-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>67532bb4db4d153b71c79eb901db72fbb251f37dec21bf8ee42b46d17ed262a7</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>40559441e7801a1beacd1ed5f227dfd07267d9c2668dbd779139cad17f510591</code></p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf b70-runtime-v0.8-win62-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd b70-runtime-v0.8-win62-bmg_g31-ubuntu2404-x86_64
+tar -xzf b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
@@ -273,7 +274,7 @@ sha256sum -c SHA256SUMS.txt</pre>
     </div>
     <p>Model weights: <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">unsloth/Inkling-2-Mini-GGUF</a> (<code>Inkling-2-Mini-UD-IQ4_XS.gguf</code>, 15.73 GB, + optional lossless <code>dflash2-Inkling-2-Mini-Q8_0.gguf</code>). Full proof logs: <a href="models/inkling-2-mini.html">Inkling-2-Mini Model Page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/inkling2/SCOREBOARD.md">SCOREBOARD.md</a>.</p>
 
-    <h3>Verified Dense, Hybrid &amp; MoE GGUF Speeds (Arc Pro B70, <code>b70_engine v0.8</code>, Native FP16 &amp; Q8_0 KV + Grouped MoE Exact-Split XMX Prefill)</h3>
+    <h3>Verified Dense, Hybrid &amp; MoE GGUF Speeds (Arc Pro B70, Single-Binary <code>b70_engine v0.9-universal</code>, Native FP16 &amp; Q8_0 KV + XMX Prefill)</h3>
     <div class="table-wrap">
       <table class="dl-table">
         <thead>
@@ -287,6 +288,14 @@ sha256sum -c SHA256SUMS.txt</pre>
           </tr>
         </thead>
         <tbody>
+          <tr>
+            <td><strong>Qwen4-35B-A3B</strong> (256-expert MoE + HC4 + PLE)</td>
+            <td><code>qwen4exp</code></td>
+            <td><code>UD-Q4_K_XL</code></td>
+            <td>22.7–23.7 GiB (1×) · 28.1 GiB tot (4× TP=4)</td>
+            <td><strong>1×:</strong> <strong>161.76 LMX #5</strong> (beats RTX PRO 6000 Blackwell!), <strong>120.5</strong> plain / <strong>182.6–190.5</strong> MTP / <strong>2,952–2,998</strong> P256 / <strong>643.9</strong> Wide-32 · <strong>2× TP=2:</strong> <strong>190.06 LMX #4</strong>, <strong>213.2</strong> Adapt5 / <strong>4,065</strong> P512 · <strong>4× TP=4:</strong> <strong>221.28 LMX #1 OVERALL!</strong>, <strong>253.0–267.1</strong> Adapt5 / <strong>4,027</strong> P512</td>
+            <td>128/128 &amp; 32/32 exact + 3/3 LocalMaxxing APPROVED</td>
+          </tr>
           <tr>
             <td><strong>Gemma 4 26B-A4B-it</strong> (128-expert MoE)</td>
             <td><code>gemma4</code></td>
