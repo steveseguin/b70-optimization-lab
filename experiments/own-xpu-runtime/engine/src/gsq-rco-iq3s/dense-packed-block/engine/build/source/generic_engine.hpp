@@ -130,7 +130,7 @@ void gsq_prepare_fusion() {
   gsq_fusion_ready=true;
 #ifdef OWN_RT_HOST_ONLY
   return; // the host build has no fused kopt launch; every site computes its own rows
-#endif
+#else
   static const bool enabled=[]{const char* e=std::getenv("OWNRT_DECODE_FUSE");return !e||e[0]!='0';}();
   if(!enabled||a.mini)return;
   static const std::array<std::pair<const char*,const char*>,5> pairs{{{".hc.a.low",".hc.a.inject"},{".hc.f.low",".hc.f.inject"},{".gdn.a",".gdn.b"},{".qsa.iq",".qsa.ik"},{"router","shared_gate"}}};
@@ -186,14 +186,17 @@ void gsq_prepare_fusion() {
     expert_pair_of[&gate]=ExpertPair{&up,&act,family};expert_pair_follower.insert(&up);expert_pair_follower.insert(&act);
   }
   save(a.output/"decode-fusion.json","{\"pairs\":"+std::to_string(gsq_partner.size())+",\"gate_mix\":"+std::to_string(gsq_mix_partner.size())+",\"expert_pairs\":"+std::to_string(expert_pair_of.size())+"}");
+#endif
 }
 void gsq_linear(const flash::Launch& l) {
   if(!gsq_fusion_ready)gsq_prepare_fusion();
   if(gsq_follower.count(&l))return; // written by its fused sibling's launch
+#ifndef OWN_RT_HOST_ONLY
   if(dev(l.card).view_row<0) { // OWNRT_TP_EXPERT_PAIR (decode only)
     if(expert_pair_follower.count(&l))return; // the up GEMV: written by its gate's paired launch
     if(auto pr=expert_pair_of.find(&l);pr!=expert_pair_of.end()){gsq_expert_pair(l,pr->second);return;}
   }
+#endif
   auto it=matrices.find(&l);
   if(it==matrices.end())it=matrices.emplace(&l,std::vector<Matrix>{matrix(l)}).first;
 #ifndef OWN_RT_HOST_ONLY
@@ -214,6 +217,7 @@ void gsq_linear(const flash::Launch& l) {
 #endif
   gsq_linear_matrix(l,it->second.at(0));
 }
+#ifndef OWN_RT_HOST_ONLY
 // OWNRT_TP_EXPERT_PAIR: the gate site's paired launch (gate, up, act = silu(gate) * up) with the activation site's own
 // output and guard bindings (its prepared ng bindings: inputs gate y, up y (then active, error), output, then scratch,
 // error, position, active: adapter.cpp a[15], a[17], a[18]).
@@ -233,6 +237,7 @@ void gsq_expert_pair(const flash::Launch& g,const ExpertPair& pr) {
   finish(c,iq3::kopt::routed_pair(dev(c),mg.type,mg.w,mu.w,mg.x,mg.y,mu.y,mg.routes,mg.status,mu.status,uint32_t(mg.experts),uint32_t(mg.rows),mg.columns,
                                   uint32_t(mg.count),uint32_t(mg.span),act,active,error,position,limit));
 }
+#endif
 // One site-selected dispatch for a single row (m.tokens==1, m.count = expert slots) and for batched prefill rows
 // (dense: m.tokens rows of per-slot input; routed: m.count = rows*top slots). Kernel choice, weights and per-row
 // arithmetic are the same in both cases.

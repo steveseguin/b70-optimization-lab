@@ -2,6 +2,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -181,8 +182,12 @@ class BulkTests(unittest.TestCase):
     def test_two_parities_partial_tail_and_two_row_seam(self):self.run_prefix()
     def test_bad_actual_ack_never_adopts_or_reuses_owner(self):self.run_prefix(True)
     def test_actual_native_emitted_terminal_wire(self):
-        # Files emitted by the actual C++ run_loop CPU test, not Python fixtures.
-        root=Path('/home/steve/llm-optimizations/experiments/own-xpu-runtime/research/pp4-review-2026-10-28/dedicated-gate/bulk-candidate/native-wire-fixture')
+        # The C++ run_loop CPU test emits four .bin files not tracked in Git.
+        # Point to the complete capture (including fixture.json and prompt).
+        fixture_dir = os.environ.get('OWNRT_NATIVE_WIRE_FIXTURE_DIR')
+        if not fixture_dir:
+            self.skipTest('set OWNRT_NATIVE_WIRE_FIXTURE_DIR to a complete native wire capture')
+        root = Path(fixture_dir)
         f=json.loads((root/'fixture.json').read_text());prompt=f['prompt_tokens']
         self.assertEqual((root/'prompt').read_bytes(),struct.pack(f'<{len(prompt)}i',*prompt))
         self.assertEqual(sha256((root/'prompt').read_bytes()).hexdigest(),f['prompt_sha256'])
