@@ -487,6 +487,55 @@ struct DeviceContext {
         return w;
     }
 
+    // Upload multiple contiguous column slices per row concatenated into [0 .. total_cols) (Grouped row-parallel TP shard)
+    DevWeight upload_weight_col_slices(const TensorInfo& ti, const std::vector<std::pair<int, int>>& col_ranges,
+                                       std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
+        DevWeight w;
+        w.type = ti.type;
+        w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = 1;
+        size_t bl = ggml_block_elems(ti.type);
+        size_t full_rb = ggml_row_bytes(ti.type, ti.ne[0]);
+        struct Seg { size_t src_off; size_t dst_off; size_t bytes; };
+        std::vector<Seg> segs;
+        segs.reserve(col_ranges.size());
+        int total_cols = 0;
+        size_t sub_rb = 0;
+        for (const auto& [col0, n_cols] : col_ranges) {
+            if (col0 < 0 || n_cols <= 0 || col0 + n_cols > static_cast<int>(ti.ne[0]) ||
+                (col0 % static_cast<int>(bl) != 0) || (n_cols % static_cast<int>(bl) != 0)) {
+                throw std::runtime_error("TP col slices invalid or not aligned to quant block size for " + ti.name);
+            }
+            size_t s_off = ggml_row_bytes(ti.type, col0);
+            size_t s_bytes = ggml_row_bytes(ti.type, n_cols);
+            segs.push_back(Seg{s_off, sub_rb, s_bytes});
+            sub_rb += s_bytes;
+            total_cols += n_cols;
+        }
+        w.K = total_cols;
+        w.row_bytes = sub_rb;
+        w.expert_bytes = sub_rb * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_rows_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, sub_rb));
+        int r = 0;
+        while (r < w.N) {
+            int cnt = static_cast<int>(std::min<size_t>(max_rows_per_chunk, static_cast<size_t>(w.N - r)));
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* srow = ti.host_ptr + static_cast<size_t>(r + i) * full_rb;
+                uint8_t* drow = stage.data() + static_cast<size_t>(i) * sub_rb;
+                for (const auto& sg : segs) {
+                    std::memcpy(drow + sg.dst_off, srow + sg.src_off, sg.bytes);
+                }
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(r) * sub_rb, stage.data(), static_cast<size_t>(cnt) * sub_rb).wait();
+            if (mf) mf->release_pages(ti.host_ptr + static_cast<size_t>(r) * full_rb, static_cast<size_t>(cnt) * full_rb);
+            r += cnt;
+        }
+        return w;
+    }
+
     // Upload a contiguous slice of experts [exp0 .. exp0 + n_exp - 1] from 3D MoE tensor [K, N, E] (Expert-parallel TP!)
     DevWeight upload_weight_expert_slice(const TensorInfo& ti, int exp0, int n_exp,
                                          std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {

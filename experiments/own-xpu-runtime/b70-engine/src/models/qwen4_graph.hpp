@@ -131,8 +131,10 @@ public:
         std::vector<LayerShard> layers;   // size = n_layers (trunk + optional MTP blk.40)
 
         int32_t* d_tokens = nullptr;
-        int32_t* d_argmax_ids = nullptr;  // [MAX_LOGIT_BATCH]
-        float*   d_argmax_vals = nullptr; // [MAX_LOGIT_BATCH]
+        int32_t* d_argmax_ids = nullptr;     // [MAX_LOGIT_BATCH]
+        float*   d_argmax_vals = nullptr;    // [MAX_LOGIT_BATCH]
+        int32_t* d_argmax_tmp_ids = nullptr; // [MAX_LOGIT_BATCH * B70_ARGMAX_PARTS]
+        float*   d_argmax_tmp_vals = nullptr;// [MAX_LOGIT_BATCH * B70_ARGMAX_PARTS]
         float* d_emb = nullptr;           // [MAX_PREFILL_CHUNK, E]
         float* d_res_hc = nullptr;        // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
@@ -189,6 +191,12 @@ public:
         float* d_mtp_h_in = nullptr;      // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_mtp_eh_cat = nullptr;    // [MAX_PREFILL_CHUNK * hc, 2 * E]
         float* d_mtp_res_hc = nullptr;    // [MAX_PREFILL_CHUNK, hc_dim]
+
+        // Contiguous per-rank GDN recurrent state & MTP snapshot slabs (30 layers -> 2 memcpys on rollback!)
+        float* d_conv_state_slab = nullptr; // [n_rec_layers, conv_dim_loc, 3]
+        float* d_ssm_state_slab  = nullptr; // [n_rec_layers, hv_local, S, S]
+        float* d_conv_snaps_slab = nullptr; // [mtp_draft, n_rec_layers, conv_dim_loc, 3]
+        float* d_ssm_snaps_slab  = nullptr; // [mtp_draft, n_rec_layers, hv_local, S, S]
     };
 
     ModelConfig cfg;
@@ -199,6 +207,9 @@ public:
     bool has_mtp = false;
     int mtp_draft = 0;
     int n_trunk = 40;
+    int n_rec_layers = 0;
+    size_t conv_snap_stride = 0;
+    size_t ssm_snap_stride = 0;
     int tp = 1;
     int cur_pos = 0;
     int mtp_pos = 0;
@@ -214,11 +225,14 @@ public:
     int shexp_ff = 0;
     int H_k = 16;
     int H_v = 32;
+    int hk_local = 16;
     int hv_local = 32;
     int S = 128;
+    int qk_dim_full = 2048;
     int qk_dim = 2048;
     int v_dim_loc = 4096;
     int conv_dim_loc = 8192;
+    bool gdn_shard_qk = false;
 
     int idx_n_head = 4;
     int idx_dim = 128;
@@ -229,8 +243,7 @@ public:
     bool qsa_can_trigger = false;
 
     // Lazy mmap PLE host table (kept alive via shared/owned reference to GGUF MappedFile!)
-    // Note: UniversalEngine keeps GGUFFile alive or we copy the MappedFile? Wait: UniversalEngine constructs
-    // GGUFFile as a local inside its constructor! So Qwen4Graph MUST keep the PLE MappedFile alive!
+    // Note: UniversalEngine keeps GGUFFile as a local inside its constructor! So Qwen4Graph MUST keep the PLE MappedFile alive!
     std::unique_ptr<MappedFile> ple_owned_file;
     const uint8_t* ple_table_ptr = nullptr;
     uint32_t ple_table_type = GGML_IQ4_NL;
@@ -240,12 +253,16 @@ public:
     int ple_emb_dim = 2048;
     float ple_scale = 1.0f;
 
+    static constexpr int ARGMAX_STRIDE = 16; // 64-byte cache-line stride >= MAX_LOGIT_BATCH (zero false sharing)
+
     // Host staging buffers & TPAllReduce MUST be declared BEFORE devs so they always outlive every device queue!
     std::vector<int32_t> token_history;
     std::vector<int32_t> ple_rows_buf;
     PageAlignedBuffer<float> ple_host_buf;
-    std::vector<int32_t> h_tok_stage;
-    std::vector<int32_t> h_mtp_tok_stage;
+    std::vector<PageAlignedBuffer<int32_t>> h_tok_stage;
+    std::vector<PageAlignedBuffer<int32_t>> h_mtp_tok_stage;
+    PageAlignedBuffer<int32_t> argmax_ids_host;
+    PageAlignedBuffer<float> argmax_vals_host;
     TPAllReduce allreduce;
 
     std::vector<DeviceContext> devs;
@@ -253,6 +270,9 @@ public:
     std::vector<sycl::event> ple_upload_evs;
     std::vector<sycl::event> tok_upload_evs;
     std::vector<sycl::event> mtp_tok_upload_evs;
+    std::vector<uint8_t> ple_ev_valid;
+    std::vector<uint8_t> tok_ev_valid;
+    std::vector<uint8_t> mtp_tok_ev_valid;
 
     bool prof_on = false;
     ProfAccum prof_prefill;
@@ -342,7 +362,12 @@ public:
         exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
         shexp_ff     = has_moe ? cfg.expert_shared_ff_len : 0;
         hv_local     = H_v / tp;
-        qk_dim       = H_k * S;
+        // Shard GDN Q/K heads across TP when H_v is an integer multiple of H_k, H_k divides cleanly by tp,
+        // and each contiguous Q/K-group V-head block (hk_local * S) aligns to 256 (all GGML quant block sizes).
+        gdn_shard_qk = (tp > 1) && (H_v % H_k == 0) && (H_k % tp == 0) && (((H_k / tp) * S) % 256 == 0);
+        hk_local     = gdn_shard_qk ? (H_k / tp) : H_k;
+        qk_dim_full  = H_k * S;
+        qk_dim       = hk_local * S;
         v_dim_loc    = hv_local * S;
         conv_dim_loc = 2 * qk_dim + v_dim_loc;
 
@@ -396,12 +421,21 @@ public:
             ple_rows_buf.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.ple_n_heads);
             ple_host_buf.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_emb_dim);
             ple_upload_evs.resize(tp);
+            ple_ev_valid.assign(tp, 0);
         }
 
-        h_tok_stage.resize(MAX_PREFILL_CHUNK);
-        h_mtp_tok_stage.resize(MAX_PREFILL_CHUNK);
+        h_tok_stage.resize(tp);
+        h_mtp_tok_stage.resize(tp);
+        for (int r = 0; r < tp; ++r) {
+            h_tok_stage[r].resize(MAX_PREFILL_CHUNK);
+            h_mtp_tok_stage[r].resize(MAX_PREFILL_CHUNK);
+        }
+        argmax_ids_host.resize(static_cast<size_t>(tp) * ARGMAX_STRIDE);
+        argmax_vals_host.resize(static_cast<size_t>(tp) * ARGMAX_STRIDE);
         tok_upload_evs.resize(tp);
         mtp_tok_upload_evs.resize(tp);
+        tok_ev_valid.assign(tp, 0);
+        mtp_tok_ev_valid.assign(tp, 0);
 
         auto gpus = enumerate_intel_gpus();
         devs.reserve(tp);
@@ -588,7 +622,8 @@ public:
                 const TensorInfo& dt_ti    = gguf.require(pre + "ssm_dt.bias");
                 const TensorInfo& sn_ti    = gguf.require(pre + "ssm_norm.weight");
 
-                const int full_conv_dim = 2 * qk_dim + H_v * S;
+                const int full_conv_dim = 2 * qk_dim_full + H_v * S;
+                const int v_per_k = gdn_shard_qk ? (H_v / H_k) : 1;
 
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
@@ -607,13 +642,30 @@ public:
                             w.nbytes = w.expert_bytes;
                             w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
                             const MappedFile* mf_r = release_if_last(*wqkvz_ti, r);
-                            size_t qk_b = rb * static_cast<size_t>(2 * qk_dim);
-                            size_t v_b  = rb * static_cast<size_t>(v_dim_loc);
-                            devs[r].upload_bytes_staged(w.ptr, wqkvz_ti->host_ptr, qk_b, stage, mf_r);
-                            const uint8_t* v_src = wqkvz_ti->host_ptr + static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * rb;
-                            devs[r].upload_bytes_staged(w.ptr + qk_b, v_src, v_b, stage, mf_r);
-                            const uint8_t* z_src = wqkvz_ti->host_ptr + static_cast<size_t>(full_conv_dim + r * v_dim_loc) * rb;
-                            devs[r].upload_bytes_staged(w.ptr + qk_b + v_b, z_src, v_b, stage, mf_r);
+                            if (gdn_shard_qk) {
+                                size_t q_b = rb * static_cast<size_t>(qk_dim);
+                                // Q_loc and K_loc slices for rank r's Q/K heads
+                                devs[r].upload_bytes_staged(w.ptr,       wqkvz_ti->host_ptr + static_cast<size_t>(r * qk_dim) * rb, q_b, stage, mf_r);
+                                devs[r].upload_bytes_staged(w.ptr + q_b, wqkvz_ti->host_ptr + static_cast<size_t>(qk_dim_full + r * qk_dim) * rb, q_b, stage, mf_r);
+                                // Grouped V_loc and Z_loc slices: g = 0..v_per_k-1, heads [g*H_k + r*hk_local .. +hk_local]
+                                size_t seg_b = rb * static_cast<size_t>(hk_local * S);
+                                for (int g = 0; g < v_per_k; ++g) {
+                                    size_t v_row = static_cast<size_t>(2 * qk_dim_full + (g * H_k + r * hk_local) * S);
+                                    size_t z_row = static_cast<size_t>(full_conv_dim   + (g * H_k + r * hk_local) * S);
+                                    devs[r].upload_bytes_staged(w.ptr + 2 * q_b + static_cast<size_t>(g) * seg_b,
+                                                                wqkvz_ti->host_ptr + v_row * rb, seg_b, stage, mf_r);
+                                    devs[r].upload_bytes_staged(w.ptr + 2 * q_b + rb * static_cast<size_t>(v_dim_loc) + static_cast<size_t>(g) * seg_b,
+                                                                wqkvz_ti->host_ptr + z_row * rb, seg_b, stage, mf_r);
+                                }
+                            } else {
+                                size_t qk_b = rb * static_cast<size_t>(2 * qk_dim);
+                                size_t v_b  = rb * static_cast<size_t>(v_dim_loc);
+                                devs[r].upload_bytes_staged(w.ptr, wqkvz_ti->host_ptr, qk_b, stage, mf_r);
+                                const uint8_t* v_src = wqkvz_ti->host_ptr + static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * rb;
+                                devs[r].upload_bytes_staged(w.ptr + qk_b, v_src, v_b, stage, mf_r);
+                                const uint8_t* z_src = wqkvz_ti->host_ptr + static_cast<size_t>(full_conv_dim + r * v_dim_loc) * rb;
+                                devs[r].upload_bytes_staged(w.ptr + qk_b + v_b, z_src, v_b, stage, mf_r);
+                            }
                             lw.wqkv_z = w;
                         }
                     } else {
@@ -632,12 +684,43 @@ public:
                             w.nbytes = w.expert_bytes;
                             w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
                             const MappedFile* mf_r = release_if_last(*wqkv_ti, r);
-                            size_t qk_b = rb * static_cast<size_t>(2 * qk_dim);
-                            size_t v_b  = rb * static_cast<size_t>(v_dim_loc);
-                            devs[r].upload_bytes_staged(w.ptr, wqkv_ti->host_ptr, qk_b, stage, mf_r);
-                            devs[r].upload_bytes_staged(w.ptr + qk_b, wqkv_ti->host_ptr + static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * rb, v_b, stage, mf_r);
-                            lw.wqkv    = w;
-                            lw.wgate_z = devs[r].upload_weight_row_slice(*wga_ti, r * v_dim_loc, v_dim_loc, stage, release_if_last(*wga_ti, r));
+                            if (gdn_shard_qk) {
+                                size_t q_b = rb * static_cast<size_t>(qk_dim);
+                                devs[r].upload_bytes_staged(w.ptr,       wqkv_ti->host_ptr + static_cast<size_t>(r * qk_dim) * rb, q_b, stage, mf_r);
+                                devs[r].upload_bytes_staged(w.ptr + q_b, wqkv_ti->host_ptr + static_cast<size_t>(qk_dim_full + r * qk_dim) * rb, q_b, stage, mf_r);
+                                size_t seg_b = rb * static_cast<size_t>(hk_local * S);
+                                for (int g = 0; g < v_per_k; ++g) {
+                                    size_t v_row = static_cast<size_t>(2 * qk_dim_full + (g * H_k + r * hk_local) * S);
+                                    devs[r].upload_bytes_staged(w.ptr + 2 * q_b + static_cast<size_t>(g) * seg_b,
+                                                                wqkv_ti->host_ptr + v_row * rb, seg_b, stage, mf_r);
+                                }
+                                lw.wqkv = w;
+
+                                size_t zrb = ggml_row_bytes(wga_ti->type, wga_ti->ne[0]);
+                                DevWeight wz;
+                                wz.type = wga_ti->type;
+                                wz.K = static_cast<int>(wga_ti->ne[0]);
+                                wz.N = v_dim_loc;
+                                wz.row_bytes = zrb;
+                                wz.expert_bytes = zrb * static_cast<size_t>(v_dim_loc);
+                                wz.nbytes = wz.expert_bytes;
+                                wz.ptr = devs[r].alloc_dev<uint8_t>(wz.nbytes);
+                                size_t zseg_b = zrb * static_cast<size_t>(hk_local * S);
+                                const MappedFile* zmf_r = release_if_last(*wga_ti, r);
+                                for (int g = 0; g < v_per_k; ++g) {
+                                    size_t z_row = static_cast<size_t>((g * H_k + r * hk_local) * S);
+                                    devs[r].upload_bytes_staged(wz.ptr + static_cast<size_t>(g) * zseg_b,
+                                                                wga_ti->host_ptr + z_row * zrb, zseg_b, stage, zmf_r);
+                                }
+                                lw.wgate_z = wz;
+                            } else {
+                                size_t qk_b = rb * static_cast<size_t>(2 * qk_dim);
+                                size_t v_b  = rb * static_cast<size_t>(v_dim_loc);
+                                devs[r].upload_bytes_staged(w.ptr, wqkv_ti->host_ptr, qk_b, stage, mf_r);
+                                devs[r].upload_bytes_staged(w.ptr + qk_b, wqkv_ti->host_ptr + static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * rb, v_b, stage, mf_r);
+                                lw.wqkv    = w;
+                                lw.wgate_z = devs[r].upload_weight_row_slice(*wga_ti, r * v_dim_loc, v_dim_loc, stage, release_if_last(*wga_ti, r));
+                            }
                         }
                     }
 
@@ -656,9 +739,21 @@ public:
                             w.nbytes = w.expert_bytes;
                             w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
                             const MappedFile* mf_r = release_if_last(*wba_ti, r);
-                            size_t b_b = rb * static_cast<size_t>(hv_local);
-                            devs[r].upload_bytes_staged(w.ptr,       wba_ti->host_ptr + static_cast<size_t>(r * hv_local) * rb,       b_b, stage, mf_r);
-                            devs[r].upload_bytes_staged(w.ptr + b_b, wba_ti->host_ptr + static_cast<size_t>(H_v + r * hv_local) * rb, b_b, stage, mf_r);
+                            if (gdn_shard_qk) {
+                                size_t seg_b = rb * static_cast<size_t>(hk_local);
+                                size_t b_b = rb * static_cast<size_t>(hv_local);
+                                for (int g = 0; g < v_per_k; ++g) {
+                                    size_t h0 = static_cast<size_t>(g * H_k + r * hk_local);
+                                    devs[r].upload_bytes_staged(w.ptr + static_cast<size_t>(g) * seg_b,
+                                                                wba_ti->host_ptr + h0 * rb, seg_b, stage, mf_r);
+                                    devs[r].upload_bytes_staged(w.ptr + b_b + static_cast<size_t>(g) * seg_b,
+                                                                wba_ti->host_ptr + (static_cast<size_t>(H_v) + h0) * rb, seg_b, stage, mf_r);
+                                }
+                            } else {
+                                size_t b_b = rb * static_cast<size_t>(hv_local);
+                                devs[r].upload_bytes_staged(w.ptr,       wba_ti->host_ptr + static_cast<size_t>(r * hv_local) * rb,       b_b, stage, mf_r);
+                                devs[r].upload_bytes_staged(w.ptr + b_b, wba_ti->host_ptr + static_cast<size_t>(H_v + r * hv_local) * rb, b_b, stage, mf_r);
+                            }
                             lw.w_ba = w;
                         }
                     } else {
@@ -666,6 +761,28 @@ public:
                         if (tp == 1) {
                             lw.w_beta  = devs[r].upload_weight(*wb_ti, stage, release_if_last(*wb_ti, r));
                             lw.w_alpha = devs[r].upload_weight(*wa_ti, stage, release_if_last(*wa_ti, r));
+                        } else if (gdn_shard_qk) {
+                            auto upload_ba_grouped = [&](const TensorInfo& ti) -> DevWeight {
+                                size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
+                                DevWeight w;
+                                w.type = ti.type;
+                                w.K = static_cast<int>(ti.ne[0]);
+                                w.N = hv_local;
+                                w.row_bytes = rb;
+                                w.expert_bytes = rb * static_cast<size_t>(hv_local);
+                                w.nbytes = w.expert_bytes;
+                                w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
+                                size_t seg_b = rb * static_cast<size_t>(hk_local);
+                                const MappedFile* mf_r = release_if_last(ti, r);
+                                for (int g = 0; g < v_per_k; ++g) {
+                                    size_t h0 = static_cast<size_t>(g * H_k + r * hk_local);
+                                    devs[r].upload_bytes_staged(w.ptr + static_cast<size_t>(g) * seg_b,
+                                                                ti.host_ptr + h0 * rb, seg_b, stage, mf_r);
+                                }
+                                return w;
+                            };
+                            lw.w_beta  = upload_ba_grouped(*wb_ti);
+                            lw.w_alpha = upload_ba_grouped(*wa_ti);
                         } else {
                             lw.w_beta  = devs[r].upload_weight_row_slice(*wb_ti, r * hv_local, hv_local, stage, release_if_last(*wb_ti, r));
                             lw.w_alpha = devs[r].upload_weight_row_slice(*wa_ti, r * hv_local, hv_local, stage, release_if_last(*wa_ti, r));
@@ -678,7 +795,6 @@ public:
                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
                     } else {
-                        lw.ssm_out = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, release_if_last(wout_ti, r));
                         auto read_f32_slice = [](const TensorInfo& ti, size_t off_elems, size_t count, float* dst) {
                             if (ti.type == GGML_F32) {
                                 std::memcpy(dst, ti.host_ptr + off_elems * sizeof(float), count * sizeof(float));
@@ -693,22 +809,51 @@ public:
                             }
                         };
                         std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4);
-                        read_f32_slice(conv_ti, 0, static_cast<size_t>(2 * qk_dim) * 4, conv_buf.data());
-                        read_f32_slice(conv_ti, static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * 4,
-                                       static_cast<size_t>(v_dim_loc) * 4,
-                                       conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4);
-                        lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
-                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
-                        lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
-                        lw.ssm_dt_bias = devs[r].upload_f32(dt_ti, r * hv_local, hv_local);
+                        if (gdn_shard_qk) {
+                            std::vector<std::pair<int, int>> out_ranges;
+                            out_ranges.reserve(static_cast<size_t>(v_per_k));
+                            for (int g = 0; g < v_per_k; ++g) {
+                                out_ranges.emplace_back((g * H_k + r * hk_local) * S, hk_local * S);
+                            }
+                            lw.ssm_out = devs[r].upload_weight_col_slices(wout_ti, out_ranges, stage, release_if_last(wout_ti, r));
+
+                            // ssm_conv1d: Q_loc, K_loc, then grouped V_loc
+                            read_f32_slice(conv_ti, static_cast<size_t>(r * qk_dim) * 4,
+                                           static_cast<size_t>(qk_dim) * 4, conv_buf.data());
+                            read_f32_slice(conv_ti, static_cast<size_t>(qk_dim_full + r * qk_dim) * 4,
+                                           static_cast<size_t>(qk_dim) * 4, conv_buf.data() + static_cast<size_t>(qk_dim) * 4);
+                            for (int g = 0; g < v_per_k; ++g) {
+                                size_t v_off = static_cast<size_t>(2 * qk_dim_full + (g * H_k + r * hk_local) * S);
+                                read_f32_slice(conv_ti, v_off * 4, static_cast<size_t>(hk_local * S) * 4,
+                                               conv_buf.data() + static_cast<size_t>(2 * qk_dim + g * hk_local * S) * 4);
+                            }
+                            lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
+                            devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
+
+                            std::vector<float> sa_buf(static_cast<size_t>(hv_local));
+                            std::vector<float> dt_buf(static_cast<size_t>(hv_local));
+                            for (int g = 0; g < v_per_k; ++g) {
+                                size_t h0 = static_cast<size_t>(g * H_k + r * hk_local);
+                                read_f32_slice(sa_ti, h0, static_cast<size_t>(hk_local), sa_buf.data() + static_cast<size_t>(g * hk_local));
+                                read_f32_slice(dt_ti, h0, static_cast<size_t>(hk_local), dt_buf.data() + static_cast<size_t>(g * hk_local));
+                            }
+                            lw.ssm_a = devs[r].alloc_dev<float>(sa_buf.size());
+                            lw.ssm_dt_bias = devs[r].alloc_dev<float>(dt_buf.size());
+                            devs[r].q.memcpy(lw.ssm_a, sa_buf.data(), sa_buf.size() * sizeof(float)).wait();
+                            devs[r].q.memcpy(lw.ssm_dt_bias, dt_buf.data(), dt_buf.size() * sizeof(float)).wait();
+                        } else {
+                            lw.ssm_out = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, release_if_last(wout_ti, r));
+                            read_f32_slice(conv_ti, 0, static_cast<size_t>(2 * qk_dim) * 4, conv_buf.data());
+                            read_f32_slice(conv_ti, static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * 4,
+                                           static_cast<size_t>(v_dim_loc) * 4,
+                                           conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4);
+                            lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
+                            devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
+                            lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
+                            lw.ssm_dt_bias = devs[r].upload_f32(dt_ti, r * hv_local, hv_local);
+                        }
                     }
                     lw.ssm_norm   = devs[r].upload_f32(sn_ti);
-                    lw.conv_state = devs[r].alloc_dev<float>(static_cast<size_t>(conv_dim_loc) * 3);
-                    lw.ssm_state  = devs[r].alloc_dev<float>(static_cast<size_t>(hv_local) * S * S);
-                    if (mtp_draft > 0) {
-                        lw.conv_snaps = devs[r].alloc_dev<float>(static_cast<size_t>(mtp_draft) * conv_dim_loc * 3);
-                        lw.ssm_snaps  = devs[r].alloc_dev<float>(static_cast<size_t>(mtp_draft) * hv_local * S * S);
-                    }
                 }
             }
 
@@ -728,7 +873,11 @@ public:
                 if (n_shexp_tensors > 0 && n_shexp_tensors < 3) {
                     throw std::runtime_error("Incomplete shared-expert tensor group on layer " + std::to_string(l));
                 }
-                if (gs_ti && shexp_ff == 0) shexp_ff = static_cast<int>(gs_ti->ne[1]);
+                const int sff_full = gs_ti ? static_cast<int>(gs_ti->ne[1]) : 0;
+                if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
+                const bool can_shard_shexp = (gs_ti && us_ti && ds_ti && tp > 1 &&
+                                              (sff_full % tp == 0) &&
+                                              ((sff_full / tp) % static_cast<int>(ggml_block_elems(ds_ti->type)) == 0));
 
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
@@ -752,12 +901,21 @@ public:
                         ? devs[r].upload_weight(de_ti, stage, release_if_last(de_ti, r))
                         : devs[r].upload_weight_expert_slice(de_ti, r * exp_local, exp_local, stage, release_if_last(de_ti, r));
 
-                    if (gs_ti && us_ti && ds_ti && r == 0) {
-                        lw.has_shexp = true;
-                        lw.w_gate_shexp = devs[0].upload_weight(*gs_ti, stage, gs_ti->file_ptr);
-                        lw.w_up_shexp   = devs[0].upload_weight(*us_ti, stage, us_ti->file_ptr);
-                        lw.w_down_shexp = devs[0].upload_weight(*ds_ti, stage, ds_ti->file_ptr);
-                        if (gis_ti) lw.w_gate_inp_shexp = devs[0].upload_f32(*gis_ti);
+                    if (gs_ti && us_ti && ds_ti) {
+                        if (can_shard_shexp) {
+                            const int sff_loc = sff_full / tp;
+                            lw.has_shexp = true;
+                            lw.w_gate_shexp = devs[r].upload_weight_row_slice(*gs_ti, r * sff_loc, sff_loc, stage, release_if_last(*gs_ti, r));
+                            lw.w_up_shexp   = devs[r].upload_weight_row_slice(*us_ti, r * sff_loc, sff_loc, stage, release_if_last(*us_ti, r));
+                            lw.w_down_shexp = devs[r].upload_weight_col_slice(*ds_ti, r * sff_loc, sff_loc, stage, release_if_last(*ds_ti, r));
+                            if (gis_ti) lw.w_gate_inp_shexp = devs[r].upload_f32(*gis_ti);
+                        } else if (r == 0) {
+                            lw.has_shexp = true;
+                            lw.w_gate_shexp = devs[0].upload_weight(*gs_ti, stage, gs_ti->file_ptr);
+                            lw.w_up_shexp   = devs[0].upload_weight(*us_ti, stage, us_ti->file_ptr);
+                            lw.w_down_shexp = devs[0].upload_weight(*ds_ti, stage, ds_ti->file_ptr);
+                            if (gis_ti) lw.w_gate_inp_shexp = devs[0].upload_f32(*gis_ti);
+                        }
                     }
                     devs[r].q.wait();
                 }
@@ -798,13 +956,45 @@ public:
             }
         }
 
+        // Allocate contiguous GDN recurrent state & MTP snapshot slabs per rank (turns 60 rollback memcpys into 2!)
+        n_rec_layers = 0;
+        for (int l = 0; l < total_layers_to_load; ++l) {
+            if (ranks[0].layers[l].is_recurrent) ++n_rec_layers;
+        }
+        const size_t conv_layer_elems = static_cast<size_t>(conv_dim_loc) * 3;
+        const size_t ssm_layer_elems  = static_cast<size_t>(hv_local) * S * S;
+        conv_snap_stride = static_cast<size_t>(n_rec_layers) * conv_layer_elems;
+        ssm_snap_stride  = static_cast<size_t>(n_rec_layers) * ssm_layer_elems;
+
         // Allocate activation scratch buffers per rank
         const int scratch_ff = std::max(ff_local, shexp_ff);
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
-            rk.d_tokens     = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-            rk.d_argmax_ids = devs[r].alloc_dev<int32_t>(MAX_LOGIT_BATCH);
-            rk.d_argmax_vals= devs[r].alloc_dev<float>(MAX_LOGIT_BATCH);
+            if (n_rec_layers > 0) {
+                rk.d_conv_state_slab = devs[r].alloc_dev<float>(conv_snap_stride);
+                rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(ssm_snap_stride);
+                if (mtp_draft > 0) {
+                    rk.d_conv_snaps_slab = devs[r].alloc_dev<float>(static_cast<size_t>(mtp_draft) * conv_snap_stride);
+                    rk.d_ssm_snaps_slab  = devs[r].alloc_dev<float>(static_cast<size_t>(mtp_draft) * ssm_snap_stride);
+                }
+                int rec_idx = 0;
+                for (int l = 0; l < total_layers_to_load; ++l) {
+                    auto& lw = rk.layers[l];
+                    if (!lw.is_recurrent) continue;
+                    lw.conv_state = rk.d_conv_state_slab + static_cast<size_t>(rec_idx) * conv_layer_elems;
+                    lw.ssm_state  = rk.d_ssm_state_slab  + static_cast<size_t>(rec_idx) * ssm_layer_elems;
+                    if (mtp_draft > 0) {
+                        lw.conv_snaps = rk.d_conv_snaps_slab + static_cast<size_t>(rec_idx) * conv_layer_elems;
+                        lw.ssm_snaps  = rk.d_ssm_snaps_slab  + static_cast<size_t>(rec_idx) * ssm_layer_elems;
+                    }
+                    ++rec_idx;
+                }
+            }
+            rk.d_tokens          = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
+            rk.d_argmax_ids      = devs[r].alloc_dev<int32_t>(MAX_LOGIT_BATCH);
+            rk.d_argmax_vals     = devs[r].alloc_dev<float>(MAX_LOGIT_BATCH);
+            rk.d_argmax_tmp_ids  = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_LOGIT_BATCH) * B70_ARGMAX_PARTS);
+            rk.d_argmax_tmp_vals = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_LOGIT_BATCH) * B70_ARGMAX_PARTS);
             rk.d_emb        = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
             rk.d_res_hc     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hc_dim);
             rk.d_hc_xn      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hc_dim);
@@ -854,7 +1044,7 @@ public:
                 rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
                 rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
                 rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
-                if (r == 0) rk.d_shexp_out = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+                rk.d_shexp_out     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
             }
 
             rk.d_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_LOGIT_BATCH) * rk.v_count);
@@ -887,11 +1077,11 @@ public:
             prof_decode.reset_all();
         }
         for (int r = 0; r < tp; ++r) {
+            if (n_rec_layers > 0) {
+                devs[r].q.memset(ranks[r].d_conv_state_slab, 0, conv_snap_stride * sizeof(float));
+                devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_snap_stride  * sizeof(float));
+            }
             for (auto& lw : ranks[r].layers) {
-                if (lw.is_recurrent) {
-                    devs[r].q.memset(lw.conv_state, 0, static_cast<size_t>(conv_dim_loc) * 3 * sizeof(float));
-                    devs[r].q.memset(lw.ssm_state,  0, static_cast<size_t>(hv_local) * S * S * sizeof(float));
-                }
                 if (lw.is_ple && lw.ple_conv_state) {
                     devs[r].q.memset(lw.ple_conv_state, 0, static_cast<size_t>(hc_dim) * 9 * sizeof(float));
                 }
@@ -902,6 +1092,9 @@ public:
             }
             devs[r].q.wait();
         }
+        std::fill(ple_ev_valid.begin(), ple_ev_valid.end(), 0);
+        std::fill(tok_ev_valid.begin(), tok_ev_valid.end(), 0);
+        std::fill(mtp_tok_ev_valid.begin(), mtp_tok_ev_valid.end(), 0);
     }
 
     int current_pos() const override { return cur_pos; }
@@ -917,18 +1110,33 @@ private:
         return (active_prof && r == 0) ? active_prof : nullptr;
     }
 
-    inline void prof_allreduce(const char* lbl, const std::vector<float*>& partial_ptrs, size_t x_elems) {
-        if (!active_prof) {
-            allreduce.sum_overwrite(devs, partial_ptrs, x_elems);
+    template <class PreWaitFn>
+    inline void prof_allreduce_rank_overlap(int r, const char* lbl, float* partial_ptr, size_t x_elems,
+                                            PreWaitFn&& while_d2h_inflight) {
+        if (tp <= 1) {
+            while_d2h_inflight();
+            return;
+        }
+        ProfAccum* pr = prof_for_rank(r);
+        if (!pr) {
+            allreduce.sum_overwrite_rank_overlap(r, devs[r].q, partial_ptr, x_elems,
+                                                 std::forward<PreWaitFn>(while_d2h_inflight));
             return;
         }
         sycl::event ev_d2h0, ev_h2d0;
         double t0 = now_s();
-        allreduce.sum_overwrite(devs, partial_ptrs, x_elems, &ev_d2h0, &ev_h2d0);
-        active_prof->add_host(lbl, (now_s() - t0) * 1e3);
-        active_prof->add_sync_pair(lbl, std::move(ev_d2h0), std::move(ev_h2d0),
-                                   static_cast<double>(x_elems) * sizeof(float) * 2.0,
-                                   /*count_in_busy=*/false);
+        allreduce.sum_overwrite_rank_overlap(r, devs[r].q, partial_ptr, x_elems,
+                                             std::forward<PreWaitFn>(while_d2h_inflight),
+                                             &ev_d2h0, &ev_h2d0);
+        pr->add_host(lbl, (now_s() - t0) * 1e3);
+        pr->add_sync_pair(lbl, std::move(ev_d2h0), std::move(ev_h2d0),
+                          static_cast<double>(x_elems) * sizeof(float) * 2.0,
+                          /*count_in_busy=*/false);
+    }
+
+    inline void prof_allreduce_rank(int r, const char* lbl, float* partial_ptr, size_t x_elems) {
+        if (tp <= 1) return;
+        prof_allreduce_rank_overlap(r, lbl, partial_ptr, x_elems, []() noexcept {});
     }
 
     void run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
@@ -947,22 +1155,40 @@ private:
             launch_hc_grouped_rmsnorm(q, x_hc, hw.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps);
         }
         if (want_inject && hw.fused_down_inject) {
-            {
+            const bool can_fuse_di = (M <= 4) &&
+                ((hw.down_inject.type == GGML_Q8_0 && (hc_dim % 32 == 0)) ||
+                 (hw.down_inject.type == GGML_Q5_K && (hc_dim % 256 == 0)));
+            if (can_fuse_di) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
-                launch_gemm(q, hw.down_inject.type, hw.down_inject.ptr, rk.d_hc_xn, rk.d_hc_lo_inj, hc_lr + hc, hc_dim, M);
-            }
-            {
-                ScopedProfSink _(pr, l_silu, static_cast<double>(M) * (hc_lr + hc) * 8.0);
-                launch_hc_silu_scale_split(q, rk.d_hc_lo_inj, rk.d_hc_lo, rk.d_hc_inject, M, hc_lr, hc);
+                launch_hc_down_inject_silu(q, hw.down_inject.type, hw.down_inject.ptr, rk.d_hc_xn,
+                                           rk.d_hc_lo, rk.d_hc_inject, hc_lr, hc, hc_dim, M);
+            } else {
+                {
+                    ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
+                    launch_gemm(q, hw.down_inject.type, hw.down_inject.ptr, rk.d_hc_xn, rk.d_hc_lo_inj, hc_lr + hc, hc_dim, M);
+                }
+                {
+                    ScopedProfSink _(pr, l_silu, static_cast<double>(M) * (hc_lr + hc) * 8.0);
+                    launch_hc_silu_scale_split(q, rk.d_hc_lo_inj, rk.d_hc_lo, rk.d_hc_inject, M, hc_lr, hc);
+                }
             }
         } else {
-            {
+            const bool can_fuse_d = (M <= 4) &&
+                ((hw.down.type == GGML_Q8_0 && (hc_dim % 32 == 0)) ||
+                 (hw.down.type == GGML_Q5_K && (hc_dim % 256 == 0)));
+            if (can_fuse_d) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
-                launch_gemm(q, hw.down.type, hw.down.ptr, rk.d_hc_xn, rk.d_hc_lo, hc_lr, hc_dim, M);
-            }
-            {
-                ScopedProfSink _(pr, l_silu, static_cast<double>(M) * hc_lr * 8.0);
-                launch_hc_silu_scale_split(q, rk.d_hc_lo, rk.d_hc_lo, nullptr, M, hc_lr, hc);
+                launch_hc_down_inject_silu(q, hw.down.type, hw.down.ptr, rk.d_hc_xn,
+                                           rk.d_hc_lo, nullptr, hc_lr, hc, hc_dim, M);
+            } else {
+                {
+                    ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
+                    launch_gemm(q, hw.down.type, hw.down.ptr, rk.d_hc_xn, rk.d_hc_lo, hc_lr, hc_dim, M);
+                }
+                {
+                    ScopedProfSink _(pr, l_silu, static_cast<double>(M) * hc_lr * 8.0);
+                    launch_hc_silu_scale_split(q, rk.d_hc_lo, rk.d_hc_lo, nullptr, M, hc_lr, hc);
+                }
             }
             if (want_inject) {
                 {
@@ -981,13 +1207,21 @@ private:
                 }));
             }
         }
-        {
+        const bool can_fuse_up = (M <= 4) && (hc == 4) &&
+            ((hw.up.type == GGML_Q8_0 && (hc_lr % 32 == 0)) ||
+             (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)));
+        if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-            launch_gemm(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M);
-        }
-        {
-            ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-            launch_hc_pre_gated_mean(q, rk.d_hc_xn, rk.d_hc_gate, rk.d_cur, M, hc, cfg.n_embd);
+            launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_xn, rk.d_cur, cfg.n_embd, hc_lr, M);
+        } else {
+            {
+                ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
+                launch_gemm(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M);
+            }
+            {
+                ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+                launch_hc_pre_gated_mean(q, rk.d_hc_xn, rk.d_hc_gate, rk.d_cur, M, hc, cfg.n_embd);
+            }
         }
     }
 
@@ -1165,13 +1399,19 @@ private:
         }
 
         if (lw.fused_ba) {
-            {
+            if (M <= 4 && lw.w_ba.type == GGML_Q8_0 && (cfg.n_embd % 32 == 0)) {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
-                launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
-            }
-            {
-                ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(M) * hv_local * 16.0);
-                launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, rk.d_beta, rk.d_g, M, hv_local);
+                launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
+                                            rk.d_beta, rk.d_g, hv_local, cfg.n_embd, M);
+            } else {
+                {
+                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
+                    launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
+                }
+                {
+                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(M) * hv_local * 16.0);
+                    launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, rk.d_beta, rk.d_g, M, hv_local);
+                }
             }
         } else {
             float* b_raw = rk.d_ba_raw;
@@ -1196,28 +1436,29 @@ private:
             ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
             launch_conv1d_silu_split_strided(q, rk.d_qkvz, in_stride, lw.ssm_conv1d, lw.conv_state,
                                              rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc,
-                                             save_snaps ? lw.conv_snaps : nullptr);
+                                             save_snaps ? lw.conv_snaps : nullptr, conv_snap_stride);
         }
         {
             ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
-            launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+            launch_head_l2_norm(q, rk.d_gdn_q, M, hk_local, S, cfg.rms_eps);
         }
         {
             ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
-            launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+            launch_head_l2_norm(q, rk.d_gdn_k, M, hk_local, S, cfg.rms_eps);
         }
         {
             const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
             const double gdn_step_bytes = 2.0 * ssm_state_bytes + (save_snaps && M > 1 ? static_cast<double>(M - 1) * ssm_state_bytes : 0.0);
+            const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
             ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta,
-                                                lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, r * hv_local,
-                                                save_snaps ? lw.ssm_snaps : nullptr);
+                                                lw.ssm_state, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
+                                                save_snaps ? lw.ssm_snaps : nullptr, ssm_snap_stride);
             } else {
                 launch_gdn_step_qwen4_impl<64>(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta,
-                                               lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, r * hv_local,
-                                               save_snaps ? lw.ssm_snaps : nullptr);
+                                               lw.ssm_state, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
+                                               save_snaps ? lw.ssm_snaps : nullptr, ssm_snap_stride);
             }
         }
         {
@@ -1263,7 +1504,7 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (M < 4) {
+            if (M == 1) {
                 {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
@@ -1296,19 +1537,28 @@ private:
                     if (i < cnt) p[i] *= sc;
                 }));
             }
-            if (lw.has_shexp && r == 0) {
+            if (lw.has_shexp) {
                 int sff = lw.w_gate_shexp.N;
-                {
-                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                    launch_gemm(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M);
-                }
-                {
-                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_up_shexp.nbytes));
-                    launch_gemm(q, lw.w_up_shexp.type, lw.w_up_shexp.ptr, rk.d_cur, rk.d_up, sff, cfg.n_embd, M);
-                }
-                {
-                    ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
-                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
+                const bool can_fuse_sgu = (M <= 4) && (lw.w_gate_shexp.type == lw.w_up_shexp.type) &&
+                    ((lw.w_gate_shexp.type == GGML_Q8_0 && (cfg.n_embd % 32 == 0)) ||
+                     (lw.w_gate_shexp.type == GGML_Q5_K && (cfg.n_embd % 256 == 0)));
+                if (can_fuse_sgu) {
+                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes + lw.w_up_shexp.nbytes));
+                    launch_shexp_gate_up_swiglu(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, lw.w_up_shexp.ptr,
+                                                rk.d_cur, rk.d_act, sff, cfg.n_embd, M);
+                } else {
+                    {
+                        ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                        launch_gemm(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_up_shexp.nbytes));
+                        launch_gemm(q, lw.w_up_shexp.type, lw.w_up_shexp.ptr, rk.d_cur, rk.d_up, sff, cfg.n_embd, M);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
+                        launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
+                    }
                 }
                 {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
@@ -1327,73 +1577,96 @@ private:
         }
     }
 
-    // Vocab-sharded LM head + exact global deterministic argmax for B_out rows (1 <= B_out <= MAX_LOGIT_BATCH)
-    void run_lm_head_argmax(bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids) {
-        std::vector<int32_t> local_ids(static_cast<size_t>(tp) * B_out);
-        std::vector<float>   local_vals(static_cast<size_t>(tp) * B_out);
-        std::vector<sycl::event> ev_id(tp), ev_val(tp);
+    // Vocab-sharded LM head + exact global deterministic argmax for B_out rows (1 <= B_out <= MAX_LOGIT_BATCH).
+    // Must be called concurrently by all `tp` ranks inside allreduce.run_parallel()!
+    void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
         const char* l_lm  = use_mtp_res ? "mtp_lm_head" : "lm_head";
         const char* l_arg = use_mtp_res ? "mtp_lm_head" : "argmax";
         const char* l_hc  = use_mtp_res ? "mtp_lm_head" : nullptr;
         const char* l_d2h = (tp > 1) ? "tp_argmax" : "argmax";
 
-        for (int r = 0; r < tp; ++r) {
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            ProfAccum* pr = prof_for_rank(r);
-            const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
-            const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
-            run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc);
-            {
-                ScopedProfSink _(pr, l_lm, static_cast<double>(rk.lm_head.nbytes));
-                launch_gemm(q, rk.lm_head.type, rk.lm_head.ptr, rk.d_cur, rk.d_logits, rk.v_count, cfg.n_embd, B_out);
-            }
-            {
-                ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * rk.v_count * 4.0);
-                launch_argmax_val_batched(q, rk.d_logits, B_out, rk.v_count, rk.v_start, rk.d_argmax_ids, rk.d_argmax_vals);
-            }
-            ev_id[r]  = q.memcpy(local_ids.data()  + static_cast<size_t>(r) * B_out, rk.d_argmax_ids,  sizeof(int32_t) * B_out);
-            ev_val[r] = q.memcpy(local_vals.data() + static_cast<size_t>(r) * B_out, rk.d_argmax_vals, sizeof(float)   * B_out);
+        const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
+        const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
+        run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc);
+        {
+            ScopedProfSink _(pr, l_lm, static_cast<double>(rk.lm_head.nbytes));
+            launch_gemm(q, rk.lm_head.type, rk.lm_head.ptr, rk.d_cur, rk.d_logits, rk.v_count, cfg.n_embd, B_out);
         }
-        double sync_t0 = active_prof ? now_s() : 0.0;
-        for (int r = 0; r < tp; ++r) {
-            ev_id[r].wait();
-            ev_val[r].wait();
+        {
+            ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * rk.v_count * 4.0);
+            launch_argmax_val_batched(q, rk.d_logits, B_out, rk.v_count, rk.v_start,
+                                      rk.d_argmax_ids, rk.d_argmax_vals,
+                                      rk.d_argmax_tmp_vals, rk.d_argmax_tmp_ids);
         }
+
+        int32_t* dst_ids = argmax_ids_host.data() + static_cast<size_t>(r) * ARGMAX_STRIDE;
+        float*   dst_val = argmax_vals_host.data() + static_cast<size_t>(r) * ARGMAX_STRIDE;
+        sycl::event ev_id  = q.memcpy(dst_ids, rk.d_argmax_ids,  sizeof(int32_t) * static_cast<size_t>(B_out));
+        sycl::event ev_val = q.memcpy(dst_val, rk.d_argmax_vals, sizeof(float)   * static_cast<size_t>(B_out));
+
+        double sync_t0 = pr ? now_s() : 0.0;
+        // Queue is in_order, so completion of ev_val guarantees ev_id is also complete!
+        sync_event_bounded(ev_val, allreduce.poll_us);
+        if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
+
         for (int b = 0; b < B_out; ++b) {
             float best_v = -1e38f;
             int32_t best_i = 0;
-            for (int r = 0; r < tp; ++r) {
-                float v = local_vals[static_cast<size_t>(r) * B_out + b];
-                int32_t id = local_ids[static_cast<size_t>(r) * B_out + b];
-                if (r == 0 || v > best_v || (v == best_v && id < best_i)) {
+            for (int k = 0; k < tp; ++k) {
+                const float v = argmax_vals_host[static_cast<size_t>(k) * ARGMAX_STRIDE + b];
+                const int32_t id = argmax_ids_host[static_cast<size_t>(k) * ARGMAX_STRIDE + b];
+                if (k == 0 || v > best_v || (v == best_v && id < best_i)) {
                     best_v = v;
                     best_i = id;
                 }
             }
             out_ids[b] = best_i;
         }
-        if (active_prof) {
-            active_prof->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
-            active_prof->add_sync_pair(l_d2h, ev_id[0], ev_val[0],
-                                       static_cast<double>(B_out) * 8.0, /*count_in_busy=*/false);
+        if (pr) {
+            pr->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
+            pr->add_sync_pair(l_d2h, std::move(ev_id), std::move(ev_val),
+                              static_cast<double>(B_out) * 8.0, /*count_in_busy=*/false);
         }
     }
 
-    // Prepare lazy-mmap PLE embeddings on CPU and upload to every rank
-    void prepare_and_upload_ple(int pos0, int M) {
-        if (!has_ple) return;
-        double t0 = active_prof ? now_s() : 0.0;
-        for (auto& ev : ple_upload_evs) ev.wait();
+    // Thread-safe read-only PLE n-gram row computation from immutable token_history[0..pos0-1] + tokens[0..M-1]
+    void compute_ple_rows_window(int pos0, const int32_t* tokens, int M, int32_t* out_rows) const {
+        const int pre_len = std::min(pos0, cfg.ple_ngram_size - 1);
+        int32_t win[MAX_PREFILL_CHUNK + 8];
+        for (int i = 0; i < pre_len; ++i) {
+            win[i] = token_history[static_cast<size_t>(pos0 - pre_len + i)];
+        }
+        std::memcpy(win + pre_len, tokens, sizeof(int32_t) * static_cast<size_t>(M));
         ple_compute_ngram_rows(
-            token_history.data(), pos0, M,
+            win, pre_len, M,
             cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
             cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(), cfg.ple_head_vocab_sizes.data(),
-            ple_rows_buf.data()
+            out_rows
         );
-        const int n_rows_total = M * cfg.ple_n_heads;
-        for (int i = 0; i < n_rows_total; ++i) {
-            int32_t row = ple_rows_buf[static_cast<size_t>(i)];
+    }
+
+    void prefetch_ple_rows(const int32_t* rows, int n_rows) const {
+        if (!has_ple || !ple_owned_file || n_rows <= 0) return;
+        for (int i = 0; i < n_rows; ++i) {
+            int32_t row = rows[i];
+            if (row < 0 || static_cast<int64_t>(row) >= ple_n_rows) {
+                throw std::out_of_range("PLE hash row index out of range");
+            }
+            ple_owned_file->advise_willneed(ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes, ple_row_bytes);
+        }
+    }
+
+    // Dequantize rank r's disjoint slice of PLE rows into persistent pageable ple_host_buf
+    void dequant_ple_slice_rank(int r, const int32_t* rows, int n_rows_total, bool do_prefetch) {
+        const int i0 = (n_rows_total * r) / tp;
+        const int i1 = (n_rows_total * (r + 1)) / tp;
+        if (i1 <= i0) return;
+        if (do_prefetch) prefetch_ple_rows(rows + i0, i1 - i0);
+        for (int i = i0; i < i1; ++i) {
+            int32_t row = rows[i];
             if (row < 0 || static_cast<int64_t>(row) >= ple_n_rows) {
                 throw std::out_of_range("PLE hash row index out of range");
             }
@@ -1404,203 +1677,201 @@ private:
                 for (int d = 0; d < ple_head_dim; ++d) dst[d] *= ple_scale;
             }
         }
-        const size_t bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
-        for (int r = 0; r < tp; ++r) {
-            ple_upload_evs[r] = devs[r].q.memcpy(ranks[r].d_ple_emb, ple_host_buf.data(), bytes);
-        }
-        if (active_prof) {
-            active_prof->add_host("ple_host_gather", (now_s() - t0) * 1e3);
-            active_prof->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(bytes));
-        }
     }
 
-    // Run Layer-40 MTP block on M pairs: (tokens[0..M-1], rk.d_mtp_h_in[0..M-1]) at mtp_pos0 .. mtp_pos0+M-1
-    // Output res_hc lands in rk.d_mtp_res_hc[0..M-1]. If compute_last_logit, predicts next draft token from row M-1.
-    int32_t run_mtp_layers(const int32_t* tokens, int M, int mtp_pos0, bool compute_last_logit) {
+    // Run Layer-40 MTP block on rank r (called concurrently by all `tp` ranks inside allreduce.run_parallel()).
+    // Output res_hc lands in rk.d_mtp_res_hc[0..M-1]. If compute_last_logit, writes identical draft token to *out_draft_tok.
+    void run_mtp_layers_rank(int r, const int32_t* tokens, int M, int mtp_pos0,
+                             bool compute_last_logit, int32_t* out_draft_tok) {
         validate_token_ids(tokens, M, cfg.vocab_size);
-        for (auto& ev : mtp_tok_upload_evs) ev.wait();
-        std::memcpy(h_mtp_tok_stage.data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
-
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
+        const auto& lw = rk.layers[n_trunk];
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
-        std::vector<float*> partial_ptrs(tp);
-        for (int r = 0; r < tp; ++r) {
-            partial_ptrs[r] = ranks[r].d_partial;
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            ProfAccum* pr = prof_for_rank(r);
-            const auto& lw = rk.layers[n_trunk];
-            mtp_tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_mtp_tok_stage.data(), sizeof(int32_t) * static_cast<size_t>(M));
-            if (pr) pr->add_event("mtp_eh", mtp_tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
-            {
-                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
-                launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
-            }
-            {
-                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
-                launch_mtp_eh_concat(q, rk.d_emb, rk.d_mtp_h_in, lw.mtp_enorm, lw.mtp_hnorm,
-                                     rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
-            }
-            {
-                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
-                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
-            }
 
-            run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer");
-            run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer");
+        if (mtp_tok_ev_valid[r]) sync_event_bounded(mtp_tok_upload_evs[r], allreduce.poll_us);
+        std::memcpy(h_mtp_tok_stage[r].data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
+        mtp_tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_mtp_tok_stage[r].data(), sizeof(int32_t) * static_cast<size_t>(M));
+        mtp_tok_ev_valid[r] = 1;
+        if (pr) pr->add_event("mtp_eh", mtp_tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
+        {
+            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
+            launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
         }
-        if (tp > 1) prof_allreduce("tp_allreduce_attn", partial_ptrs, x_elems);
-        for (int r = 0; r < tp; ++r) {
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            ProfAccum* pr = prof_for_rank(r);
-            const auto& lw = rk.layers[n_trunk];
-            {
-                ScopedProfSink _(pr, "mtp_layer", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                launch_hc_post_combine(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
-            }
+        {
+            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
+            launch_mtp_eh_concat(q, rk.d_emb, rk.d_mtp_h_in, lw.mtp_enorm, lw.mtp_hnorm,
+                                 rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
+        }
+        {
+            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
+            launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                        rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+        }
 
-            run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_ffn, M, true, "mtp_layer");
-            run_ffn_block_rank(r, lw, M, "mtp_layer");
-        }
-        if (tp > 1) prof_allreduce("tp_allreduce_moe", partial_ptrs, x_elems);
-        for (int r = 0; r < tp; ++r) {
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            ScopedProfSink _(prof_for_rank(r), "mtp_layer", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+        run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer");
+        run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer");
+        if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_attn", rk.d_partial, x_elems);
+
+        {
+            ScopedProfSink _(pr, "mtp_layer", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
         }
 
-        if (!compute_last_logit) return -1;
-        int32_t draft_tok = 0;
-        run_lm_head_argmax(/*use_mtp_res=*/true, M - 1, 1, &draft_tok);
-        return draft_tok;
+        run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_ffn, M, true, "mtp_layer");
+        run_ffn_block_rank(r, lw, M, "mtp_layer");
+        if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
+
+        {
+            ScopedProfSink _(pr, "mtp_layer", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_post_combine(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+        }
+
+        if (compute_last_logit && out_draft_tok) {
+            run_lm_head_argmax_rank(r, /*use_mtp_res=*/true, M - 1, 1, out_draft_tok);
+        }
     }
 
-    // Run 40 trunk layers on tokens[0..M-1] at pos0 = cur_pos.
-    // Does NOT advance cur_pos (caller commits cur_pos after optional MTP verification).
-    void run_trunk_layers(const int32_t* tokens, int M, int pos0, bool save_snaps) {
-        validate_token_ids(tokens, M, cfg.vocab_size);
-        for (auto& ev : tok_upload_evs) ev.wait();
-        std::memcpy(h_tok_stage.data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
-
+    // Run 40 trunk layers on rank r (called concurrently by all `tp` ranks inside allreduce.run_parallel()).
+    // Overlaps parallel PLE gather/dequant with Layer 0 GPU compute whenever Layer 0 is not itself a PLE layer!
+    void run_trunk_layers_rank(int r, const int32_t* tokens, int M, int pos0, bool save_snaps,
+                               const int32_t* ple_rows, bool ple_already_prefetched) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
-        std::vector<float*> partial_ptrs(tp);
+        const int n_ple_rows = has_ple ? (M * cfg.ple_n_heads) : 0;
+        const size_t ple_bytes = has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(float)) : 0u;
+        const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
 
-        // Append tokens to history for PLE n-gram hashing
-        token_history.resize(static_cast<size_t>(pos0 + M));
-        for (int i = 0; i < M; ++i) token_history[static_cast<size_t>(pos0 + i)] = tokens[i];
-        prepare_and_upload_ple(pos0, M);
-
-        for (int r = 0; r < tp; ++r) {
-            partial_ptrs[r] = ranks[r].d_partial;
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            ProfAccum* pr = prof_for_rank(r);
-            tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_tok_stage.data(), sizeof(int32_t) * static_cast<size_t>(M));
-            if (pr) pr->add_event("embed_init", tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
-            {
-                ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
-                launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
-            }
-            {
-                ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * (hc_dim + cfg.n_embd) * 4.0);
-                launch_hc_init(q, rk.d_emb, rk.d_res_hc, M, hc, cfg.n_embd);
+        if (has_ple) {
+            if (ple_ev_valid[r]) sync_event_bounded(ple_upload_evs[r], allreduce.poll_us);
+            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted before PLE stage reuse");
+            if (!defer_ple_to_l0) {
+                double pt0 = pr ? now_s() : 0.0;
+                dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched);
+                if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted after PLE gather");
+                ple_upload_evs[r] = q.memcpy(rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
+                ple_ev_valid[r] = 1;
+                if (pr) {
+                    pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
+                    pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
+                }
             }
         }
 
+        if (tok_ev_valid[r]) sync_event_bounded(tok_upload_evs[r], allreduce.poll_us);
+        std::memcpy(h_tok_stage[r].data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
+        tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_tok_stage[r].data(), sizeof(int32_t) * static_cast<size_t>(M));
+        tok_ev_valid[r] = 1;
+        if (pr) pr->add_event("embed_init", tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
+        {
+            ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
+            launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
+        }
+        {
+            ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * (hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_init(q, rk.d_emb, rk.d_res_hc, M, hc, cfg.n_embd);
+        }
+
         for (int l = 0; l < n_trunk; ++l) {
-            for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                ProfAccum* pr = prof_for_rank(r);
-                const auto& lw = rk.layers[l];
+            const auto& lw = rk.layers[l];
 
-                if (lw.is_ple) {
-                    {
-                        ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
-                        launch_gemm(q, lw.ple_key.type, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M);
-                    }
-                    {
-                        ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
-                        launch_gemm(q, lw.ple_value.type, lw.ple_value.ptr, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M);
-                    }
-                    {
-                        ScopedProfSink _(pr, "ple_gate_norm", static_cast<double>(M) * hc_dim * 16.0);
-                        launch_ple_gate_norm(q, rk.d_ple_key, rk.d_res_hc, rk.d_ple_val,
-                                             lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
-                                             rk.d_ple_gated, rk.d_ple_norm, M, hc, cfg.n_embd, cfg.rms_eps);
-                    }
-                    {
-                        double ple_conv_bytes = static_cast<double>(hc_dim) * (18.0 + 4.0 * M + (save_snaps && M > 1 ? 9.0 * (M - 1) : 0.0)) * 4.0;
-                        ScopedProfSink _(pr, "ple_conv_add", ple_conv_bytes);
-                        launch_ple_dilated_conv1d_add(q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
-                                                      lw.ple_conv_state, rk.d_res_hc, M, hc_dim,
-                                                      save_snaps ? lw.ple_conv_snaps : nullptr);
-                    }
-                }
-
-                run_hc_mix_rank(r, rk.d_res_hc, lw.hc_attn, M, true);
-                if (lw.is_recurrent) {
-                    run_gdn_block_rank(r, lw, M, save_snaps);
-                } else {
-                    run_qsa_block_rank(r, lw, M, pos0);
-                }
-            }
-            if (tp > 1) prof_allreduce("tp_allreduce_attn", partial_ptrs, x_elems);
-
-            for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                const auto& lw = rk.layers[l];
+            if (lw.is_ple) {
                 {
-                    ScopedProfSink _(prof_for_rank(r), "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                    launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+                    ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
+                    launch_gemm(q, lw.ple_key.type, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M);
                 }
-
-                run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true);
-                run_ffn_block_rank(r, lw, M);
+                {
+                    ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
+                    launch_gemm(q, lw.ple_value.type, lw.ple_value.ptr, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M);
+                }
+                {
+                    ScopedProfSink _(pr, "ple_gate_norm", static_cast<double>(M) * hc_dim * 16.0);
+                    launch_ple_gate_norm(q, rk.d_ple_key, rk.d_res_hc, rk.d_ple_val,
+                                         lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
+                                         rk.d_ple_gated, rk.d_ple_norm, M, hc, cfg.n_embd, cfg.rms_eps);
+                }
+                {
+                    double ple_conv_bytes = static_cast<double>(hc_dim) * (18.0 + 4.0 * M + (save_snaps && M > 1 ? 9.0 * (M - 1) : 0.0)) * 4.0;
+                    ScopedProfSink _(pr, "ple_conv_add", ple_conv_bytes);
+                    launch_ple_dilated_conv1d_add(q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
+                                                  lw.ple_conv_state, rk.d_res_hc, M, hc_dim,
+                                                  save_snaps ? lw.ple_conv_snaps : nullptr);
+                }
             }
-            if (tp > 1) prof_allreduce("tp_allreduce_moe", partial_ptrs, x_elems);
 
-            for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                ScopedProfSink _(prof_for_rank(r), "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+            run_hc_mix_rank(r, rk.d_res_hc, lw.hc_attn, M, true);
+            if (lw.is_recurrent) {
+                run_gdn_block_rank(r, lw, M, save_snaps);
+            } else {
+                run_qsa_block_rank(r, lw, M, pos0);
+            }
+
+            if (l == 0 && defer_ple_to_l0) {
+                double ple_host_ms = 0.0;
+                prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems, [&]() {
+                    double pt0 = pr ? now_s() : 0.0;
+                    dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched);
+                    if (pr) ple_host_ms = (now_s() - pt0) * 1e3;
+                });
+                // For tp > 1, Layer 0 allreduce's barrier already guaranteed every rank finished its PLE slice!
+                double ut0 = pr ? now_s() : 0.0;
+                ple_upload_evs[r] = q.memcpy(rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
+                ple_ev_valid[r] = 1;
+                if (pr) {
+                    pr->add_host("ple_host_gather", ple_host_ms + (now_s() - ut0) * 1e3);
+                    pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
+                }
+            } else if (tp > 1) {
+                prof_allreduce_rank(r, "tp_allreduce_attn", rk.d_partial, x_elems);
+            }
+
+            {
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+                launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+            }
+
+            run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true);
+            run_ffn_block_rank(r, lw, M);
+            if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
+
+            {
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
                 launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
             }
         }
     }
 
-    // Rollback GDN + PLE recurrent states to snapshot index snap_idx (0 <= snap_idx < mtp_draft)
-    void rollback_recurrent_states(int snap_idx) {
-        double t0 = active_prof ? now_s() : 0.0;
-        const size_t conv_bytes = static_cast<size_t>(conv_dim_loc) * 3 * sizeof(float);
-        const size_t ssm_bytes  = static_cast<size_t>(hv_local) * S * S * sizeof(float);
-        const size_t ple_bytes  = static_cast<size_t>(hc_dim) * 9 * sizeof(float);
-        for (int r = 0; r < tp; ++r) {
-            auto& q = devs[r].q;
-            for (int l = 0; l < n_trunk; ++l) {
-                auto& lw = ranks[r].layers[l];
-                if (lw.is_recurrent) {
-                    auto e1 = q.memcpy(lw.conv_state, lw.conv_snaps + static_cast<size_t>(snap_idx) * conv_dim_loc * 3, conv_bytes);
-                    auto e2 = q.memcpy(lw.ssm_state,  lw.ssm_snaps  + static_cast<size_t>(snap_idx) * hv_local * S * S, ssm_bytes);
-                    if (active_prof && r == 0) {
-                        active_prof->add_event("mtp_snapshot_restore", e1, static_cast<double>(conv_bytes) * 2.0);
-                        active_prof->add_event("mtp_snapshot_restore", e2, static_cast<double>(ssm_bytes) * 2.0);
-                    }
-                }
-                if (lw.is_ple && lw.ple_conv_state && lw.ple_conv_snaps) {
-                    auto e3 = q.memcpy(lw.ple_conv_state, lw.ple_conv_snaps + static_cast<size_t>(snap_idx) * hc_dim * 9, ple_bytes);
-                    if (active_prof && r == 0) {
-                        active_prof->add_event("mtp_snapshot_restore", e3, static_cast<double>(ple_bytes) * 2.0);
-                    }
+    // Rollback GDN + PLE recurrent states on rank r to snapshot index snap_idx (0 <= snap_idx < mtp_draft).
+    // Uses 2 contiguous slab memcpys across all 30 GDN layers + 1 PLE memcpy (3 launches total instead of 61!).
+    void rollback_recurrent_states_rank(int r, int snap_idx) {
+        ProfAccum* pr = prof_for_rank(r);
+        double t0 = pr ? now_s() : 0.0;
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        if (n_rec_layers > 0) {
+            const size_t conv_slab_bytes = conv_snap_stride * sizeof(float);
+            const size_t ssm_slab_bytes  = ssm_snap_stride  * sizeof(float);
+            auto e1 = q.memcpy(rk.d_conv_state_slab, rk.d_conv_snaps_slab + static_cast<size_t>(snap_idx) * conv_snap_stride, conv_slab_bytes);
+            auto e2 = q.memcpy(rk.d_ssm_state_slab,  rk.d_ssm_snaps_slab  + static_cast<size_t>(snap_idx) * ssm_snap_stride,  ssm_slab_bytes);
+            if (pr) {
+                pr->add_event("mtp_snapshot_restore", std::move(e1), static_cast<double>(conv_slab_bytes) * 2.0);
+                pr->add_event("mtp_snapshot_restore", std::move(e2), static_cast<double>(ssm_slab_bytes) * 2.0);
+            }
+        }
+        const size_t ple_bytes = static_cast<size_t>(hc_dim) * 9 * sizeof(float);
+        for (int l = 0; l < n_trunk; ++l) {
+            auto& lw = rk.layers[l];
+            if (lw.is_ple && lw.ple_conv_state && lw.ple_conv_snaps) {
+                auto e3 = q.memcpy(lw.ple_conv_state, lw.ple_conv_snaps + static_cast<size_t>(snap_idx) * hc_dim * 9, ple_bytes);
+                if (pr) {
+                    pr->add_event("mtp_snapshot_restore", std::move(e3), static_cast<double>(ple_bytes) * 2.0);
                 }
             }
         }
-        if (active_prof) {
-            active_prof->add_host("mtp_snapshot_restore", (now_s() - t0) * 1e3);
-        }
+        if (pr) pr->add_host("mtp_snapshot_restore", (now_s() - t0) * 1e3);
     }
 
 public:
@@ -1617,45 +1888,53 @@ public:
         }
 
         const int pos0 = cur_pos;
-        run_trunk_layers(tokens, M, pos0, /*save_snaps=*/false);
-        cur_pos = pos0 + M;
-
-        // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
-        //   - pos 0 receives (tokens[0], zeros) because reset() zeroes d_last_h
-        //   - pos p > 0 receives (tokens[p], h_trunk[p - 1])
-        // Invariant: mtp_pos == cur_pos ALWAYS (every 4-token kpool block boundary matches llama.cpp 100%)!
-        if (mtp_draft > 0) {
-            double mtp_t0 = active_prof ? now_s() : 0.0;
-            for (int r = 0; r < tp; ++r) {
-                auto e1 = devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
-                if (active_prof && r == 0) {
-                    active_prof->add_event("mtp_eh", e1, static_cast<double>(hc_dim) * sizeof(float) * 2.0);
-                }
-                if (M > 1) {
-                    auto e2 = devs[r].q.memcpy(ranks[r].d_mtp_h_in + hc_dim, ranks[r].d_res_hc,
-                                               static_cast<size_t>(M - 1) * hc_dim * sizeof(float));
-                    if (active_prof && r == 0) {
-                        active_prof->add_event("mtp_eh", e2, static_cast<double>(M - 1) * hc_dim * sizeof(float) * 2.0);
-                    }
-                }
-            }
-            run_mtp_layers(tokens, M, pos0, /*compute_last_logit=*/false);
-            mtp_pos = pos0 + M;
-            for (int r = 0; r < tp; ++r) {
-                auto e3 = devs[r].q.memcpy(ranks[r].d_last_h,
-                                           ranks[r].d_res_hc + static_cast<size_t>(M - 1) * hc_dim,
-                                           static_cast<size_t>(hc_dim) * sizeof(float));
-                if (active_prof && r == 0) {
-                    active_prof->add_event("mtp_snapshot_save", e3, static_cast<double>(hc_dim) * sizeof(float) * 2.0);
-                }
-            }
-            if (active_prof) active_prof->add_host("mtp_resync", (now_s() - mtp_t0) * 1e3);
+        if (has_ple) {
+            compute_ple_rows_window(pos0, tokens, M, ple_rows_buf.data());
+            prefetch_ple_rows(ple_rows_buf.data(), M * cfg.ple_n_heads);
         }
 
         int32_t next_tok = -1;
-        if (compute_logits) {
-            run_lm_head_argmax(/*use_mtp_res=*/false, M - 1, 1, &next_tok);
-        }
+        allreduce.run_parallel([&](int r) {
+            run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
+                                  has_ple ? ple_rows_buf.data() : nullptr, /*ple_already_prefetched=*/true);
+
+            // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
+            //   - pos 0 receives (tokens[0], zeros) because reset() zeroes d_last_h
+            //   - pos p > 0 receives (tokens[p], h_trunk[p - 1])
+            // Invariant: mtp_pos == cur_pos ALWAYS (every 4-token kpool block boundary matches llama.cpp 100%)!
+            if (mtp_draft > 0) {
+                ProfAccum* pr = prof_for_rank(r);
+                double mtp_t0 = pr ? now_s() : 0.0;
+                auto& q = devs[r].q;
+                auto& rk = ranks[r];
+                auto e1 = q.memcpy(rk.d_mtp_h_in, rk.d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
+                if (pr) pr->add_event("mtp_eh", std::move(e1), static_cast<double>(hc_dim) * sizeof(float) * 2.0);
+                if (M > 1) {
+                    auto e2 = q.memcpy(rk.d_mtp_h_in + hc_dim, rk.d_res_hc,
+                                       static_cast<size_t>(M - 1) * hc_dim * sizeof(float));
+                    if (pr) pr->add_event("mtp_eh", std::move(e2), static_cast<double>(M - 1) * hc_dim * sizeof(float) * 2.0);
+                }
+                run_mtp_layers_rank(r, tokens, M, pos0, /*compute_last_logit=*/false, nullptr);
+                auto e3 = q.memcpy(rk.d_last_h,
+                                   rk.d_res_hc + static_cast<size_t>(M - 1) * hc_dim,
+                                   static_cast<size_t>(hc_dim) * sizeof(float));
+                if (pr) {
+                    pr->add_event("mtp_snapshot_save", std::move(e3), static_cast<double>(hc_dim) * sizeof(float) * 2.0);
+                    pr->add_host("mtp_resync", (now_s() - mtp_t0) * 1e3);
+                }
+            }
+
+            if (compute_logits) {
+                int32_t tok_r = -1;
+                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
+                if (r == 0) next_tok = tok_r;
+            }
+        });
+
+        token_history.resize(static_cast<size_t>(pos0 + M));
+        for (int i = 0; i < M; ++i) token_history[static_cast<size_t>(pos0 + i)] = tokens[i];
+        cur_pos = pos0 + M;
+        if (mtp_draft > 0) mtp_pos = cur_pos;
 
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();
@@ -1696,42 +1975,16 @@ public:
             step_t0 = now_s();
         }
 
-        // 1. Draft nd tokens autoregressively with Layer-40 MTP at exact positions pos0 .. pos0 + nd - 1
-        //    (matches llama.cpp/common/speculative.cpp:2278: mtp_pos == cur_pos == pos0)
         const int pos0 = cur_pos;
         const int saved_mtp_pos = mtp_pos; // == pos0
-        int32_t ver_toks[MAX_MTP_DRAFT + 1];
-        ver_toks[0] = cur_tok;
-
-        double draft_t0 = active_prof ? now_s() : 0.0;
-        for (int r = 0; r < tp; ++r) {
-            auto e = devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
-            if (active_prof && r == 0) {
-                active_prof->add_event("mtp_eh", e, static_cast<double>(hc_dim) * sizeof(float) * 2.0);
-            }
-        }
-        ver_toks[1] = run_mtp_layers(&cur_tok, 1, saved_mtp_pos, /*compute_last_logit=*/true);
-        for (int j = 1; j < nd; ++j) {
-            for (int r = 0; r < tp; ++r) {
-                auto e = devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_mtp_res_hc, static_cast<size_t>(hc_dim) * sizeof(float));
-                if (active_prof && r == 0) {
-                    active_prof->add_event("mtp_eh", e, static_cast<double>(hc_dim) * sizeof(float) * 2.0);
-                }
-            }
-            ver_toks[j + 1] = run_mtp_layers(&ver_toks[j], 1, saved_mtp_pos + j, /*compute_last_logit=*/true);
-        }
-        if (active_prof) active_prof->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
-
-        // 2. Verify all M_ver = 1 + nd tokens in ONE batched trunk forward pass (saving per-step state snapshots)
-        double ver_t0 = active_prof ? now_s() : 0.0;
         const int M_ver = 1 + nd;
-        run_trunk_layers(ver_toks, M_ver, pos0, /*save_snaps=*/true);
 
-        int32_t pred_toks[MAX_MTP_DRAFT + 1];
-        run_lm_head_argmax(/*use_mtp_res=*/false, 0, M_ver, pred_toks);
-        if (active_prof) active_prof->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
+        // Speculatively issue NVMe readahead for ver_toks[0] (= cur_tok) BEFORE Draft step 0 launches!
+        if (has_ple) {
+            compute_ple_rows_window(pos0, &cur_tok, 1, ple_rows_buf.data());
+            prefetch_ple_rows(ple_rows_buf.data(), cfg.ple_n_heads);
+        }
 
-        // 3. Greedy target verification with stop-token boundary check BEFORE committing state rollback
         auto is_stop_tok = [&](int32_t id) -> bool {
             if (stop_ids) {
                 for (int32_t s : *stop_ids) if (s == id) return true;
@@ -1739,54 +1992,111 @@ public:
             }
             return (cfg.eos_id >= 0 && id == cfg.eos_id) || (cfg.eot_id >= 0 && id == cfg.eot_id);
         };
-        out_tokens.clear();
-        out_tokens.push_back(pred_toks[0]);
-        int k_accept = 1;
-        for (int j = 0; j < nd; ++j) {
-            if (is_stop_tok(pred_toks[j]) || static_cast<int>(out_tokens.size()) >= max_new) {
-                break;
-            }
-            if (pred_toks[j] == ver_toks[j + 1]) {
-                ++k_accept;
-                out_tokens.push_back(pred_toks[j + 1]);
-            } else {
-                break;
-            }
-        }
-        if (out_drafted) *out_drafted = nd;
-        if (out_accepted) *out_accepted = k_accept - 1;
 
-        // 4. Commit or rollback recurrent states & sync Layer-40 MTP KV cache to exact trunk hidden states
-        cur_pos = pos0 + k_accept;
-        token_history.resize(static_cast<size_t>(cur_pos));
-        if (k_accept < M_ver) {
-            rollback_recurrent_states(k_accept - 1);
-        }
-        for (int r = 0; r < tp; ++r) {
-            auto e = devs[r].q.memcpy(ranks[r].d_last_h,
-                                      ranks[r].d_res_hc + static_cast<size_t>(k_accept - 1) * hc_dim,
-                                      static_cast<size_t>(hc_dim) * sizeof(float));
-            if (active_prof && r == 0) {
-                active_prof->add_event("mtp_snapshot_save", e, static_cast<double>(hc_dim) * sizeof(float) * 2.0);
-            }
-        }
+        int32_t final_ver_toks[MAX_MTP_DRAFT + 1]{};
+        int final_k_accept = 1;
 
-        // Slot saved_mtp_pos (= pos0) already ran exact (cur_tok, h_trunk[pos0-1]) in Draft step 0!
-        // For k_accept >= 2, overwrite slots pos0+1 .. pos0+k_accept-1 with exact (ver_toks[1..k-1], h_trunk[pos0..pos0+k-2])
-        if (k_accept >= 2) {
-            double rs_t0 = active_prof ? now_s() : 0.0;
-            const int n_sync = k_accept - 1;
-            for (int r = 0; r < tp; ++r) {
-                auto e = devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_res_hc,
-                                          static_cast<size_t>(n_sync) * hc_dim * sizeof(float));
-                if (active_prof && r == 0) {
-                    active_prof->add_event("mtp_eh", e, static_cast<double>(n_sync) * hc_dim * sizeof(float) * 2.0);
+        // Run the ENTIRE speculative step (draft -> verify -> argmax -> rollback -> resync) inside ONE parallel pool entry!
+        allreduce.run_parallel([&](int r) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            ProfAccum* pr = prof_for_rank(r);
+
+            // 1. Draft nd tokens autoregressively with Layer-40 MTP at exact positions pos0 .. pos0 + nd - 1
+            int32_t ver_toks[MAX_MTP_DRAFT + 1]{};
+            ver_toks[0] = cur_tok;
+
+            double draft_t0 = pr ? now_s() : 0.0;
+            {
+                auto e = q.memcpy(rk.d_mtp_h_in, rk.d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
+                if (pr) pr->add_event("mtp_eh", std::move(e), static_cast<double>(hc_dim) * sizeof(float) * 2.0);
+            }
+            run_mtp_layers_rank(r, &cur_tok, 1, saved_mtp_pos, /*compute_last_logit=*/true, &ver_toks[1]);
+            for (int j = 1; j < nd; ++j) {
+                {
+                    auto e = q.memcpy(rk.d_mtp_h_in, rk.d_mtp_res_hc, static_cast<size_t>(hc_dim) * sizeof(float));
+                    if (pr) pr->add_event("mtp_eh", std::move(e), static_cast<double>(hc_dim) * sizeof(float) * 2.0);
+                }
+                run_mtp_layers_rank(r, &ver_toks[j], 1, saved_mtp_pos + j, /*compute_last_logit=*/true, &ver_toks[j + 1]);
+            }
+            if (pr) pr->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
+
+            // 2. Verify all M_ver = 1 + nd tokens in ONE batched trunk forward pass (saving per-step state snapshots)
+            double ver_t0 = pr ? now_s() : 0.0;
+            int32_t local_ple_stack[MAX_LOGIT_BATCH * 64];
+            std::vector<int32_t> local_ple_vec;
+            int32_t* local_ple_ptr = nullptr;
+            if (has_ple) {
+                const int n_ple = M_ver * cfg.ple_n_heads;
+                if (n_ple <= static_cast<int>(sizeof(local_ple_stack) / sizeof(local_ple_stack[0]))) {
+                    local_ple_ptr = local_ple_stack;
+                } else {
+                    local_ple_vec.resize(static_cast<size_t>(n_ple));
+                    local_ple_ptr = local_ple_vec.data();
+                }
+                compute_ple_rows_window(pos0, ver_toks, M_ver, local_ple_ptr);
+            }
+            run_trunk_layers_rank(r, ver_toks, M_ver, pos0, /*save_snaps=*/true,
+                                  local_ple_ptr, /*ple_already_prefetched=*/false);
+
+            int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
+            run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver, pred_toks);
+            if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
+
+            // 3. Deterministic greedy target verification on every rank (identical pred_toks & ver_toks, 0 extra barrier!)
+            int k_accept = 1;
+            int out_len = 1;
+            for (int j = 0; j < nd; ++j) {
+                if (is_stop_tok(pred_toks[j]) || out_len >= max_new) break;
+                if (pred_toks[j] == ver_toks[j + 1]) {
+                    ++k_accept;
+                    ++out_len;
+                } else {
+                    break;
                 }
             }
-            run_mtp_layers(ver_toks + 1, n_sync, pos0 + 1, /*compute_last_logit=*/false);
-            if (active_prof) active_prof->add_host("mtp_resync", (now_s() - rs_t0) * 1e3);
-        }
+            if (r == 0) {
+                out_tokens.clear();
+                out_tokens.push_back(pred_toks[0]);
+                for (int j = 0; j < k_accept - 1; ++j) out_tokens.push_back(pred_toks[j + 1]);
+                if (out_drafted) *out_drafted = nd;
+                if (out_accepted) *out_accepted = k_accept - 1;
+                for (int j = 0; j < M_ver; ++j) final_ver_toks[j] = ver_toks[j];
+                final_k_accept = k_accept;
+            }
+
+            // 4. Commit or rollback recurrent states & sync Layer-40 MTP KV cache to exact trunk hidden states
+            if (k_accept < M_ver) {
+                rollback_recurrent_states_rank(r, k_accept - 1);
+            }
+            {
+                auto e = q.memcpy(rk.d_last_h,
+                                  rk.d_res_hc + static_cast<size_t>(k_accept - 1) * hc_dim,
+                                  static_cast<size_t>(hc_dim) * sizeof(float));
+                if (pr) pr->add_event("mtp_snapshot_save", std::move(e), static_cast<double>(hc_dim) * sizeof(float) * 2.0);
+            }
+
+            // Slot saved_mtp_pos (= pos0) already ran exact (cur_tok, h_trunk[pos0-1]) in Draft step 0!
+            // For k_accept >= 2, overwrite slots pos0+1 .. pos0+k_accept-1 with exact (ver_toks[1..k-1], h_trunk[pos0..pos0+k-2])
+            if (k_accept >= 2) {
+                double rs_t0 = pr ? now_s() : 0.0;
+                const int n_sync = k_accept - 1;
+                {
+                    auto e = q.memcpy(rk.d_mtp_h_in, rk.d_res_hc,
+                                      static_cast<size_t>(n_sync) * hc_dim * sizeof(float));
+                    if (pr) pr->add_event("mtp_eh", std::move(e), static_cast<double>(n_sync) * hc_dim * sizeof(float) * 2.0);
+                }
+                run_mtp_layers_rank(r, ver_toks + 1, n_sync, pos0 + 1, /*compute_last_logit=*/false, nullptr);
+                if (pr) pr->add_host("mtp_resync", (now_s() - rs_t0) * 1e3);
+            }
+        });
+
+        cur_pos = pos0 + final_k_accept;
         mtp_pos = cur_pos;
+        token_history.resize(static_cast<size_t>(cur_pos));
+        for (int i = 0; i < final_k_accept; ++i) {
+            token_history[static_cast<size_t>(pos0 + i)] = final_ver_toks[i];
+        }
 
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();

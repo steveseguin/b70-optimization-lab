@@ -196,6 +196,21 @@ struct MappedFile {
 #endif
     }
 
+    void advise_willneed(const uint8_t* ptr, size_t len) const {
+#ifndef _WIN32
+        if (!data || !ptr || len == 0) return;
+        size_t off = static_cast<size_t>(ptr - data);
+        size_t p0 = off & ~size_t(4095);
+        size_t p1 = (off + len + 4095) & ~size_t(4095);
+        if (p1 > size) p1 = size;
+        if (p1 > p0) {
+            ::madvise(const_cast<uint8_t*>(data) + p0, p1 - p0, MADV_WILLNEED);
+        }
+#else
+        (void)ptr; (void)len;
+#endif
+    }
+
     ~MappedFile() {
 #ifdef _WIN32
         if (data) UnmapViewOfFile(data);

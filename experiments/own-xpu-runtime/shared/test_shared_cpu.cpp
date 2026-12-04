@@ -677,10 +677,94 @@ static void test_qwen4_mtp_pos0_and_softplus() {
     std::printf("[PASS] P1 #1/#6 & P2 #1 (MTP pos-0 alignment, log1p softplus @ -17, max_ctx<=2051 boundary)\n");
 }
 
+static void test_tp_worker_pool_and_simd_bit_exact() {
+    // 1. 0-ULP bit-exact SIMD vs scalar across odd & aligned sizes (including 2048, 6144, 65536, 523)
+    const size_t sizes[] = {1u, 15u, 16u, 255u, 256u, 523u, 2048u, 6144u, 65536u};
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-50.0f, 50.0f);
+    for (size_t N : sizes) {
+        b70::PageAlignedBuffer<float> p0, p1, p2, p3, o2, o4, ref2, ref4;
+        p0.resize(N); p1.resize(N); p2.resize(N); p3.resize(N);
+        o2.resize(N); o4.resize(N); ref2.resize(N); ref4.resize(N);
+        for (size_t i = 0; i < N; ++i) {
+            p0[i] = dist(rng); p1[i] = dist(rng); p2[i] = dist(rng); p3[i] = dist(rng);
+        }
+        b70::reduce_sum_f32_2(o2.data(), p0.data(), p1.data(), N);
+        b70::reduce_sum_f32_4(o4.data(), p0.data(), p1.data(), p2.data(), p3.data(), N);
+        b70::reduce_sum_f32_2_scalar(ref2.data(), p0.data(), p1.data(), N);
+        b70::reduce_sum_f32_4_scalar(ref4.data(), p0.data(), p1.data(), p2.data(), p3.data(), N);
+        for (size_t i = 0; i < N; ++i) {
+            assert(std::bit_cast<uint32_t>(o2[i]) == std::bit_cast<uint32_t>(ref2[i]));
+            assert(std::bit_cast<uint32_t>(o4[i]) == std::bit_cast<uint32_t>(ref4[i]));
+        }
+    }
+
+    // 2. Disjoint 64-byte partition coverage & zero-overlap across TP=2 and TP=4
+    for (int world : {2, 4}) {
+        for (size_t total : {size_t(1), size_t(16), size_t(2048), size_t(6144), size_t(65537)}) {
+            size_t prev_hi = 0;
+            for (int r = 0; r < world; ++r) {
+                size_t lo = 0, hi = 0;
+                b70::tp_partition_range_64(total, r, world, lo, hi);
+                assert(lo == prev_hi);
+                assert(hi >= lo && hi <= total);
+                if (lo < total) assert(lo % 16u == 0u);
+                prev_hi = hi;
+            }
+            assert(prev_hi == total);
+        }
+    }
+
+    // 3. Persistent TPWorkerPool + TPSyncBarrier parallel partitioned 0-ULP reduction (TP=4) & abort safety
+    b70::TPWorkerPool pool;
+    pool.init(3, /*pin_cpus=*/true, 2048u);
+    b70::TPSyncBarrier bar(4);
+    const size_t N = 16384u;
+    b70::PageAlignedBuffer<float> p[4], shared_out, ref_out;
+    for (int r = 0; r < 4; ++r) p[r].resize(N);
+    shared_out.resize(N);
+    ref_out.resize(N);
+    for (size_t i = 0; i < N; ++i) {
+        for (int r = 0; r < 4; ++r) p[r][i] = dist(rng);
+    }
+    b70::reduce_sum_f32_4_scalar(ref_out.data(), p[0].data(), p[1].data(), p[2].data(), p[3].data(), N);
+    for (int iter = 0; iter < 10; ++iter) {
+        pool.run_all(4, [&](int r) {
+            size_t lo = 0, hi = 0;
+            b70::tp_partition_range_64(N, r, 4, lo, hi);
+            if (hi > lo) {
+                b70::reduce_sum_f32_4(shared_out.data() + lo,
+                                      p[0].data() + lo, p[1].data() + lo,
+                                      p[2].data() + lo, p[3].data() + lo, hi - lo);
+            }
+            bar.arrive();
+        }, &bar);
+    }
+    for (size_t i = 0; i < N; ++i) {
+        assert(std::bit_cast<uint32_t>(shared_out[i]) == std::bit_cast<uint32_t>(ref_out[i]));
+    }
+
+    // Verify exception propagation aborts peers cleanly without deadlock
+    bool caught = false;
+    try {
+        pool.run_all(4, [&](int r) {
+            if (r == 2) throw std::runtime_error("injected rank-2 fault");
+            bar.arrive();
+        }, &bar);
+    } catch (const std::runtime_error& e) {
+        caught = (std::string(e.what()) == "injected rank-2 fault");
+    }
+    assert(caught);
+    pool.shutdown();
+    std::printf("[PASS] TPWorkerPool, TPSyncBarrier, 64B partition, abort safety & 0-ULP AVX2/AVX-512F SIMD (tier=%d)\n",
+                b70::tp_simd_tier());
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_tp_reduction_and_alignment();
+    test_tp_worker_pool_and_simd_bit_exact();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
