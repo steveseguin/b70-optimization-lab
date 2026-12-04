@@ -268,6 +268,85 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
 
 
 class TestDownloaderAndReleaseInstall(unittest.TestCase):
+    def test_qwen4_pulls_both_pinned_shards_but_opens_only_the_first(self):
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "qwen4-35b-a3b")
+        origin = (
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+            "85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL/"
+        )
+        calls = []
+
+        def fake_download(url, dest, expected_sha256, headers):
+            calls.append((url, dest, expected_sha256))
+            dest.write_bytes(b"x" * (1 + len(calls)))
+            return dest
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            downloader, "download_file", side_effect=fake_download
+        ):
+            downloader.pull_model(entry, models_dir=Path(td), include_engine=False)
+            self.assertEqual(len(calls), 2)
+            for index, (url, dest, sha) in enumerate(calls, start=1):
+                name = f"Qwen4-35B-A3B-UD-Q4_K_XL-{index:05d}-of-00002.gguf"
+                self.assertEqual(url, origin + name + "?download=true")
+                self.assertEqual(dest, Path(td) / "unsloth--Qwen4-35B-A3B-GGUF" / name)
+                self.assertRegex(sha, r"^[0-9a-f]{64}$")
+            self.assertEqual(entry.local_path, str(calls[0][1]))
+            self.assertEqual(entry.size_bytes, 5)
+
+    def test_qwen4_discovery_resumes_incomplete_shard_sets(self):
+        with tempfile.TemporaryDirectory() as td:
+            early, late = Path(td) / "a", Path(td) / "z"
+            early.mkdir()
+            late.mkdir()
+            real_catalog = catalog.built_in_catalog
+            qwen4 = next(e for e in real_catalog() if e.id == "qwen4-35b-a3b")
+            primary, second = qwen4.files
+            first = _make_synthetic_gguf(early / primary.filename, "qwen4exp", "Synthetic Qwen4")
+            later_first = late / primary.filename
+            later_first.write_bytes(first.read_bytes())
+            other_second = late / second.filename
+            # Only filenames are shared with the real artifact; use small fixture sizes.
+            payload = b"tiny shard"
+
+            def fixture_catalog():
+                entries = real_catalog()
+                item = next(e for e in entries if e.id == qwen4.id)
+                item.files[0].bytes_size = first.stat().st_size
+                item.files[1].bytes_size = len(payload)
+                return entries
+
+            with (
+                mock.patch.object(catalog, "get_model_search_dirs", return_value=[early, late]),
+                mock.patch.object(catalog, "built_in_catalog", side_effect=fixture_catalog),
+                mock.patch.object(main, "pull_model", side_effect=lambda entry: entry) as pull,
+            ):
+                for variant in ("absent", "part", "wrong-size", "other-root"):
+                    with self.subTest(variant=variant):
+                        if variant == "part":
+                            (early / (second.filename + ".part")).write_bytes(payload)
+                        elif variant == "wrong-size":
+                            (early / second.filename).write_bytes(b"short")
+                        elif variant == "other-root":
+                            (early / second.filename).unlink()
+                            later_first.unlink()
+                            other_second.write_bytes(payload)
+                        pull.reset_mock()
+                        self.assertIsNone(main._ensure_model_present("qwen4", yes=True).local_path)
+                        pull.assert_called_once()
+                        entries = catalog.discover_models()
+                        self.assertFalse(any(entry.local_path for entry in entries))
+
+                # A complete set must beat a later-sorted incomplete copy.
+                other_second.unlink()
+                later_first.write_bytes(first.read_bytes())
+                (early / second.filename).write_bytes(payload)
+                pull.reset_mock()
+                entry = main._ensure_model_present("qwen4", yes=True)
+                pull.assert_not_called()
+                self.assertEqual(entry.local_path, str(first))
+                self.assertEqual(entry.size_bytes, first.stat().st_size + len(payload))
+
     def test_resumable_download_and_sha256(self):
         payload = b"0123456789abcdef" * 4096
         expected = hashlib.sha256(payload).hexdigest()

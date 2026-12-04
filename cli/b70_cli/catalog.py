@@ -63,7 +63,8 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | drafter | vision
+    role: str = "main"  # main | drafter | vision | shard
+    hf_subdir: str = ""
 
 
 @dataclass
@@ -171,7 +172,20 @@ def built_in_catalog() -> list[ModelEntry]:
                 ModelFileSpec(
                     filename="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
                     hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    revision="85a51187d937d87d799be9a10fa30732ee31432c",
+                    bytes_size=24719106144,
+                    sha256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
                     role="main",
+                    hf_subdir="UD-Q4_K_XL",
+                ),
+                ModelFileSpec(
+                    filename="Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                    hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    revision="85a51187d937d87d799be9a10fa30732ee31432c",
+                    bytes_size=11520258240,
+                    sha256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    role="shard",
+                    hf_subdir="UD-Q4_K_XL",
                 ),
             ],
             release=B70_RUNTIME_RELEASE,
@@ -310,19 +324,43 @@ def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
     return sorted(ggufs)
 
 
+def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
+    try:
+        for spec in files:
+            path = primary.parent / spec.filename
+            if not path.is_file() or (spec.bytes_size and path.stat().st_size != spec.bytes_size):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEntry]:
     """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
     entries = built_in_catalog()
     search_dirs = get_model_search_dirs(extra_dirs)
     local_ggufs = _scan_local_ggufs(search_dirs)
-    by_name: dict[str, Path] = {p.name.lower(): p for p in local_ggufs}
+    by_name: dict[str, list[Path]] = {}
+    for path in local_ggufs:
+        by_name.setdefault(path.name.lower(), []).append(path)
 
     matched_paths: set[str] = set()
     for entry in entries:
+        shards = [f for f in entry.files if f.role == "shard"]
         for fspec in entry.files:
-            hit = by_name.get(fspec.filename.lower())
-            if not hit:
+            candidates = by_name.get(fspec.filename.lower(), [])
+            if not candidates:
                 continue
+            hit = candidates[-1]
+            if fspec.role == "main" and shards:
+                # Incomplete copies should not appear as separate installed models.
+                matched_paths.update(str(p.resolve()) for p in candidates)
+                hit = next(
+                    (p for p in reversed(candidates) if _complete_shard_set(p, [fspec, *shards])),
+                    None,
+                )
+                if hit is None:
+                    continue
             if fspec.role == "main" and not entry.local_path:
                 entry.local_path = str(hit)
                 entry.size_bytes = split_shard_total_bytes(hit)
