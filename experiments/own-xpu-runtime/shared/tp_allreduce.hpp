@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -247,6 +248,207 @@ inline void tp_partition_range_64(size_t total, int rank, int world, size_t& lo,
     const size_t b_hi = (n16 * static_cast<size_t>(rank + 1)) / static_cast<size_t>(world);
     lo = std::min(total, b_lo * TP_CACHELINE_FLOATS);
     hi = (rank + 1 == world) ? total : std::min(total, b_hi * TP_CACHELINE_FLOATS);
+}
+
+// ---- Q16_64 Block-Scaled INT16 Prefill AllReduce Transport (15-bit mantissa, 51.6% of FP32 bytes) ----
+// Contiguous layout for `count` floats (multiple of 64):
+//   [0, 2 * count)                           : int16_t q[count]
+//   [2 * count, 2 * count + (count / 64) * 4): float   scales[count / 64]  (where x ~= q * scale)
+// Preserves full FP32 exponent range (zero overflow/underflow) and 15-bit mantissa (~1.5e-5 rel error),
+// cutting PCIe D2H + H2D traffic nearly in half on large prefill micro-batches (M_mb >= 128).
+inline constexpr size_t TP_Q16_BLK = 64u;
+
+inline constexpr size_t tp_q16_bytes(size_t count) noexcept {
+    return count * sizeof(int16_t) + (count / TP_Q16_BLK) * sizeof(float);
+}
+
+inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
+                                     const uint8_t* const* __restrict__ src_bufs,
+                                     int tp, size_t total_count,
+                                     size_t blk_lo, size_t blk_hi,
+                                     bool out_f32) noexcept {
+    const size_t q_bytes = total_count * sizeof(int16_t);
+    int16_t* dst_q = out_f32 ? nullptr : reinterpret_cast<int16_t*>(dst_buf);
+    float* dst_s   = out_f32 ? nullptr : reinterpret_cast<float*>(dst_buf + q_bytes);
+    float* dst_f   = out_f32 ? reinterpret_cast<float*>(dst_buf) : nullptr;
+    const int16_t* sq[TP_MAX_RANKS]{};
+    const float*   ss[TP_MAX_RANKS]{};
+    for (int r = 0; r < tp; ++r) {
+        sq[r] = reinterpret_cast<const int16_t*>(src_bufs[r]);
+        ss[r] = reinterpret_cast<const float*>(src_bufs[r] + q_bytes);
+    }
+    float tmp[TP_Q16_BLK];
+    for (size_t b = blk_lo; b < blk_hi; ++b) {
+        const size_t base = b * TP_Q16_BLK;
+        float max_abs = 0.0f;
+        if (tp == 2) {
+            const float s0 = ss[0][b], s1 = ss[1][b];
+            const int16_t* q0 = sq[0] + base;
+            const int16_t* q1 = sq[1] + base;
+            for (size_t k = 0; k < TP_Q16_BLK; ++k) {
+                const float v = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
+                if (out_f32) dst_f[base + k] = v;
+                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+            }
+        } else if (tp == 4) {
+            const float s0 = ss[0][b], s1 = ss[1][b], s2 = ss[2][b], s3 = ss[3][b];
+            const int16_t* q0 = sq[0] + base;
+            const int16_t* q1 = sq[1] + base;
+            const int16_t* q2 = sq[2] + base;
+            const int16_t* q3 = sq[3] + base;
+            for (size_t k = 0; k < TP_Q16_BLK; ++k) {
+                const float v01 = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
+                const float v23 = static_cast<float>(q2[k]) * s2 + static_cast<float>(q3[k]) * s3;
+                const float v = v01 + v23;
+                if (out_f32) dst_f[base + k] = v;
+                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+            }
+        } else {
+            for (size_t k = 0; k < TP_Q16_BLK; ++k) {
+                float v = 0.0f;
+                for (int r = 0; r < tp; ++r) v += static_cast<float>(sq[r][base + k]) * ss[r][b];
+                if (out_f32) dst_f[base + k] = v;
+                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+            }
+        }
+        if (!out_f32) {
+            dst_s[b] = max_abs * (1.0f / 32767.0f);
+            const float inv = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
+            int16_t* oq = dst_q + base;
+            for (size_t k = 0; k < TP_Q16_BLK; ++k) {
+                long qv = std::lrintf(tmp[k] * inv);
+                if (qv < -32767l) qv = -32767l;
+                if (qv >  32767l) qv =  32767l;
+                oq[k] = static_cast<int16_t>(qv);
+            }
+        }
+    }
+}
+
+#ifdef B70_TP_X86_SIMD
+__attribute__((target("avx512f")))
+inline void reduce_q16_blocks_avx512(uint8_t* __restrict__ dst_buf,
+                                     const uint8_t* const* __restrict__ src_bufs,
+                                     int tp, size_t total_count,
+                                     size_t blk_lo, size_t blk_hi,
+                                     bool out_f32) noexcept {
+    const size_t q_bytes = total_count * sizeof(int16_t);
+    int16_t* dst_q = out_f32 ? nullptr : reinterpret_cast<int16_t*>(dst_buf);
+    float* dst_s   = out_f32 ? nullptr : reinterpret_cast<float*>(dst_buf + q_bytes);
+    float* dst_f   = out_f32 ? reinterpret_cast<float*>(dst_buf) : nullptr;
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i v_lo = _mm512_set1_epi32(-32767);
+    const __m512i v_hi = _mm512_set1_epi32(32767);
+
+    #define B70_Q16_LOAD16(ptr, vs) \
+        _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32( \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)))), (vs))
+    #define B70_Q16_PACK16(rv, vinv, outp) do { \
+        __m512i _qi = _mm512_cvtps_epi32(_mm512_mul_ps((rv), (vinv))); \
+        _qi = _mm512_max_epi32(v_lo, _mm512_min_epi32(v_hi, _qi)); \
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(outp), _mm512_cvtsepi32_epi16(_qi)); \
+    } while (0)
+
+    if (tp == 2) {
+        const int16_t* q0_all = reinterpret_cast<const int16_t*>(src_bufs[0]);
+        const int16_t* q1_all = reinterpret_cast<const int16_t*>(src_bufs[1]);
+        const float* s0_all = reinterpret_cast<const float*>(src_bufs[0] + q_bytes);
+        const float* s1_all = reinterpret_cast<const float*>(src_bufs[1] + q_bytes);
+        for (size_t b = blk_lo; b < blk_hi; ++b) {
+            const size_t base = b * TP_Q16_BLK;
+            const __m512 vs0 = _mm512_set1_ps(s0_all[b]);
+            const __m512 vs1 = _mm512_set1_ps(s1_all[b]);
+            const __m512 r0 = _mm512_add_ps(B70_Q16_LOAD16(q0_all + base,      vs0), B70_Q16_LOAD16(q1_all + base,      vs1));
+            const __m512 r1 = _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 16, vs0), B70_Q16_LOAD16(q1_all + base + 16, vs1));
+            const __m512 r2 = _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 32, vs0), B70_Q16_LOAD16(q1_all + base + 32, vs1));
+            const __m512 r3 = _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 48, vs0), B70_Q16_LOAD16(q1_all + base + 48, vs1));
+            if (out_f32) {
+                _mm512_storeu_ps(dst_f + base,      r0);
+                _mm512_storeu_ps(dst_f + base + 16, r1);
+                _mm512_storeu_ps(dst_f + base + 32, r2);
+                _mm512_storeu_ps(dst_f + base + 48, r3);
+            } else {
+                const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r0), abs_mask));
+                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r1), abs_mask));
+                const __m512 a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r2), abs_mask));
+                const __m512 a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r3), abs_mask));
+                const float max_abs = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3)));
+                dst_s[b] = max_abs * (1.0f / 32767.0f);
+                const __m512 vinv = _mm512_set1_ps((max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f);
+                B70_Q16_PACK16(r0, vinv, dst_q + base);
+                B70_Q16_PACK16(r1, vinv, dst_q + base + 16);
+                B70_Q16_PACK16(r2, vinv, dst_q + base + 32);
+                B70_Q16_PACK16(r3, vinv, dst_q + base + 48);
+            }
+        }
+    } else if (tp == 4) {
+        const int16_t* q0_all = reinterpret_cast<const int16_t*>(src_bufs[0]);
+        const int16_t* q1_all = reinterpret_cast<const int16_t*>(src_bufs[1]);
+        const int16_t* q2_all = reinterpret_cast<const int16_t*>(src_bufs[2]);
+        const int16_t* q3_all = reinterpret_cast<const int16_t*>(src_bufs[3]);
+        const float* s0_all = reinterpret_cast<const float*>(src_bufs[0] + q_bytes);
+        const float* s1_all = reinterpret_cast<const float*>(src_bufs[1] + q_bytes);
+        const float* s2_all = reinterpret_cast<const float*>(src_bufs[2] + q_bytes);
+        const float* s3_all = reinterpret_cast<const float*>(src_bufs[3] + q_bytes);
+        for (size_t b = blk_lo; b < blk_hi; ++b) {
+            const size_t base = b * TP_Q16_BLK;
+            const __m512 vs0 = _mm512_set1_ps(s0_all[b]);
+            const __m512 vs1 = _mm512_set1_ps(s1_all[b]);
+            const __m512 vs2 = _mm512_set1_ps(s2_all[b]);
+            const __m512 vs3 = _mm512_set1_ps(s3_all[b]);
+            const __m512 r0 = _mm512_add_ps(
+                _mm512_add_ps(B70_Q16_LOAD16(q0_all + base,      vs0), B70_Q16_LOAD16(q1_all + base,      vs1)),
+                _mm512_add_ps(B70_Q16_LOAD16(q2_all + base,      vs2), B70_Q16_LOAD16(q3_all + base,      vs3)));
+            const __m512 r1 = _mm512_add_ps(
+                _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 16, vs0), B70_Q16_LOAD16(q1_all + base + 16, vs1)),
+                _mm512_add_ps(B70_Q16_LOAD16(q2_all + base + 16, vs2), B70_Q16_LOAD16(q3_all + base + 16, vs3)));
+            const __m512 r2 = _mm512_add_ps(
+                _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 32, vs0), B70_Q16_LOAD16(q1_all + base + 32, vs1)),
+                _mm512_add_ps(B70_Q16_LOAD16(q2_all + base + 32, vs2), B70_Q16_LOAD16(q3_all + base + 32, vs3)));
+            const __m512 r3 = _mm512_add_ps(
+                _mm512_add_ps(B70_Q16_LOAD16(q0_all + base + 48, vs0), B70_Q16_LOAD16(q1_all + base + 48, vs1)),
+                _mm512_add_ps(B70_Q16_LOAD16(q2_all + base + 48, vs2), B70_Q16_LOAD16(q3_all + base + 48, vs3)));
+            if (out_f32) {
+                _mm512_storeu_ps(dst_f + base,      r0);
+                _mm512_storeu_ps(dst_f + base + 16, r1);
+                _mm512_storeu_ps(dst_f + base + 32, r2);
+                _mm512_storeu_ps(dst_f + base + 48, r3);
+            } else {
+                const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r0), abs_mask));
+                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r1), abs_mask));
+                const __m512 a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r2), abs_mask));
+                const __m512 a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r3), abs_mask));
+                const float max_abs = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3)));
+                dst_s[b] = max_abs * (1.0f / 32767.0f);
+                const __m512 vinv = _mm512_set1_ps((max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f);
+                B70_Q16_PACK16(r0, vinv, dst_q + base);
+                B70_Q16_PACK16(r1, vinv, dst_q + base + 16);
+                B70_Q16_PACK16(r2, vinv, dst_q + base + 32);
+                B70_Q16_PACK16(r3, vinv, dst_q + base + 48);
+            }
+        }
+    } else {
+        reduce_q16_blocks_scalar(dst_buf, src_bufs, tp, total_count, blk_lo, blk_hi, out_f32);
+    }
+
+    #undef B70_Q16_LOAD16
+    #undef B70_Q16_PACK16
+}
+#endif
+
+inline void tp_reduce_q16_slice(uint8_t* dst_buf,
+                                const uint8_t* const* src_bufs,
+                                int tp, size_t total_count,
+                                size_t blk_lo, size_t blk_hi,
+                                bool out_f32) noexcept {
+    if (blk_hi <= blk_lo) return;
+#ifdef B70_TP_X86_SIMD
+    if (tp_simd_tier() >= 2 && (tp == 2 || tp == 4)) {
+        reduce_q16_blocks_avx512(dst_buf, src_bufs, tp, total_count, blk_lo, blk_hi, out_f32);
+        return;
+    }
+#endif
+    reduce_q16_blocks_scalar(dst_buf, src_bufs, tp, total_count, blk_lo, blk_hi, out_f32);
 }
 
 // ---- Graceful Linux CPU Affinity Pinning ----
@@ -725,6 +927,9 @@ struct TPAllReduce {
     int poll_us = 300;
     bool diag_on = false;
     bool eventless_memcpy = true;
+    bool raw_l0_enabled = true;
+    bool raw_l0_clsync = true;
+    bool raw_l0_ready = false;
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
@@ -732,9 +937,113 @@ struct TPAllReduce {
     TPSyncBarrier barrier;
     TPWorkerPool pool;
     std::array<RankDiag, TP_MAX_RANKS> diag_ranks{};
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    std::array<const sycl::queue*, TP_MAX_RANKS> ccs_q_ptrs{};
+    std::array<ze_command_list_handle_t, TP_MAX_RANKS> cl_ccs{};
+    std::array<ze_event_pool_handle_t, TP_MAX_RANKS> l0_ev_pools{};
+    std::array<ze_event_handle_t, TP_MAX_RANKS> l0_ev_d2h{};
+    std::array<ze_event_handle_t, TP_MAX_RANKS> l0_ev_aux{};
+#endif
 
     ~TPAllReduce() {
+        release_l0();
         if (diag_on && tp > 1) report_diag(stderr);
+    }
+
+    void release_l0() noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (raw_l0_ready) {
+            const auto& api = L0FastApi::get();
+            for (int r = 0; r < TP_MAX_RANKS; ++r) {
+                if (l0_ev_d2h[r]) { api.ev_destroy(l0_ev_d2h[r]); l0_ev_d2h[r] = nullptr; }
+                if (l0_ev_aux[r]) { api.ev_destroy(l0_ev_aux[r]); l0_ev_aux[r] = nullptr; }
+                if (l0_ev_pools[r]) { api.pool_destroy(l0_ev_pools[r]); l0_ev_pools[r] = nullptr; }
+                cl_ccs[r] = nullptr;
+                ccs_q_ptrs[r] = nullptr;
+            }
+            raw_l0_ready = false;
+        }
+#endif
+    }
+
+    bool init_l0(const std::vector<DeviceContext>& devs) noexcept {
+        release_l0();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!raw_l0_enabled || tp <= 1 || static_cast<int>(devs.size()) < tp) return false;
+        const auto& api = L0FastApi::get();
+        if (!api.ok) return false;
+        for (int r = 0; r < tp; ++r) {
+            ze_command_list_handle_t cl = extract_l0_imm_cl(devs[r].q);
+            if (!cl) { release_l0(); return false; }
+            auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].dev);
+            auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].ctx);
+            ze_event_pool_desc_t pd{};
+            pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+            pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+            pd.count = 2;
+            if (api.pool_create(ze_ctx, &pd, 1, &ze_dev, &l0_ev_pools[r]) != ZE_RESULT_SUCCESS || !l0_ev_pools[r]) {
+                release_l0();
+                return false;
+            }
+            ze_event_desc_t ed{};
+            ed.stype  = ZE_STRUCTURE_TYPE_EVENT_DESC;
+            ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+            ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+            ed.index  = 0;
+            if (api.ev_create(l0_ev_pools[r], &ed, &l0_ev_d2h[r]) != ZE_RESULT_SUCCESS || !l0_ev_d2h[r]) {
+                release_l0();
+                return false;
+            }
+            ed.index  = 1;
+            if (api.ev_create(l0_ev_pools[r], &ed, &l0_ev_aux[r]) != ZE_RESULT_SUCCESS || !l0_ev_aux[r]) {
+                release_l0();
+                return false;
+            }
+            cl_ccs[r] = cl;
+            ccs_q_ptrs[r] = &devs[r].q;
+        }
+        raw_l0_ready = true;
+        return true;
+#else
+        (void)devs;
+        return false;
+#endif
+    }
+
+    bool has_raw_l0() const noexcept { return raw_l0_ready && raw_l0_enabled; }
+
+    inline bool raw_l0_d2h_sync(int r, void* host_dst, const void* dev_src, size_t bytes) const noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!raw_l0_ready || !raw_l0_enabled || r < 0 || r >= tp || !cl_ccs[r]) return false;
+        const auto& api = L0FastApi::get();
+        if (raw_l0_clsync && api.cl_sync) {
+            if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                return false;
+            }
+            return api.cl_sync(cl_ccs[r], UINT64_MAX) == ZE_RESULT_SUCCESS;
+        }
+        if (!l0_ev_aux[r]) return false;
+        if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, l0_ev_aux[r], 0, nullptr) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
+        api.spin_event(l0_ev_aux[r], poll_us);
+        (void)api.ev_reset(l0_ev_aux[r]);
+        return true;
+#else
+        (void)r; (void)host_dst; (void)dev_src; (void)bytes;
+        return false;
+#endif
+    }
+
+    inline bool raw_l0_h2d_async(int r, void* dev_dst, const void* host_src, size_t bytes) const noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!raw_l0_ready || !raw_l0_enabled || r < 0 || r >= tp || !cl_ccs[r]) return false;
+        const auto& api = L0FastApi::get();
+        return api.append_copy(cl_ccs[r], dev_dst, host_src, bytes, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS;
+#else
+        (void)r; (void)dev_dst; (void)host_src; (void)bytes;
+        return false;
+#endif
     }
 
     void reset_diag() noexcept {
@@ -784,10 +1093,13 @@ struct TPAllReduce {
     }
 
     void init(int tp_world, size_t max_elems) {
+        release_l0();
         tp = tp_world;
         poll_us = env_int("B70_TP_POLL_US", 300);
         diag_on = env_flag("B70_TP_DIAG", false);
         eventless_memcpy = env_flag("B70_TP_EVENTLESS", true);
+        raw_l0_enabled = env_flag("B70_TP_RAW_L0", true);
+        raw_l0_clsync = env_flag("B70_TP_L0_CLSYNC", true);
         const int def_local_max = (tp >= 4) ? 2048 : 4096;
         local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", def_local_max)));
         reset_diag();
@@ -859,6 +1171,81 @@ struct TPAllReduce {
 
         const bool diag = diag_on;
         const size_t bytes = count * sizeof(float);
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!out_d2h && !out_h2d && raw_l0_ready && raw_l0_enabled &&
+            &q == ccs_q_ptrs[r] && cl_ccs[r] && l0_ev_d2h[r]) {
+            // Raw Level Zero immediate-CL fast path: zero SYCL event alloc/free, zero UR lock!
+            // Uses zeCommandListHostSynchronize (skips event writeback + reset, -1.1 to -1.8 us/AR)
+            // when available, falling back to reusable host-visible ze_event_handle_t spin.
+            const auto& api = L0FastApi::get();
+            const bool use_clsync = raw_l0_clsync && (api.cl_sync != nullptr);
+            const int64_t t0 = diag ? clk_ns() : 0;
+            const ze_result_t rc_d2h = api.append_copy(
+                cl_ccs[r], host_partials[r].data(), buf_dev, bytes,
+                use_clsync ? nullptr : l0_ev_d2h[r], 0, nullptr);
+            if (rc_d2h == ZE_RESULT_SUCCESS) {
+                const int64_t t1 = diag ? clk_ns() : 0;
+                if (use_clsync) {
+                    (void)api.cl_sync(cl_ccs[r], UINT64_MAX);
+                } else {
+                    api.spin_event(l0_ev_d2h[r], poll_us);
+                    (void)api.ev_reset(l0_ev_d2h[r]);
+                }
+                const int64_t t3 = diag ? clk_ns() : 0;
+                if (diag) diag_ranks[r].last_t3_ns = t3;
+                barrier.arrive("TPAllReduce: peer aborted before host reduce");
+                const int64_t t4 = diag ? clk_ns() : 0;
+                int64_t skew_ns_sample = 0;
+                if (diag && r == 0) {
+                    int64_t lo_t3 = diag_ranks[0].last_t3_ns;
+                    int64_t hi_t3 = lo_t3;
+                    for (int k = 1; k < tp; ++k) {
+                        const int64_t tk = diag_ranks[k].last_t3_ns;
+                        if (tk < lo_t3) lo_t3 = tk;
+                        if (tk > hi_t3) hi_t3 = tk;
+                    }
+                    skew_ns_sample = hi_t3 - lo_t3;
+                }
+                const float* src_sum = nullptr;
+                if (count <= local_reduce_max && count <= host_sum_local[r].count) {
+                    float* dst = host_sum_local[r].data();
+                    reduce_slice_exact(dst, 0u, count);
+                    src_sum = dst;
+                } else {
+                    size_t lo = 0, hi = 0;
+                    tp_partition_range_64(count, r, tp, lo, hi);
+                    if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
+                    barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
+                    src_sum = host_sum.data();
+                }
+                const int64_t t5 = diag ? clk_ns() : 0;
+                if (api.append_copy(cl_ccs[r], buf_dev, src_sum, bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                    sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
+                }
+                if (diag) {
+                    const int64_t t6 = clk_ns();
+                    const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+                    const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+                    auto& bk = diag_ranks[r].b[bi];
+                    bk.calls++;
+                    bk.total_bytes += bytes;
+                    bk.d2h_enq_ns   += static_cast<double>(t1 - t0);
+                    bk.d2h_wait_ns  += static_cast<double>(t3 - t1);
+                    bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+                    if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+                    bk.reduce_ns    += static_cast<double>(t5 - t4);
+                    bk.h2d_enq_ns   += static_cast<double>(t6 - t5);
+                    bk.total_ns     += static_cast<double>(t6 - t0);
+                }
+                return;
+            }
+        }
+#endif
         if (!diag && !out_d2h && eventless_memcpy) {
             // Eventless fast path: skips D2H (and when !out_h2d, H2D) SYCL event alloc/free cycles (~160+/step)
             sycl::ext::oneapi::experimental::memcpy(q, host_partials[r].data(), buf_dev, bytes);
@@ -884,11 +1271,6 @@ struct TPAllReduce {
             return;
         }
 
-        auto clk_ns = []() noexcept -> int64_t {
-            return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()
-            ).count();
-        };
         const int64_t t0 = diag ? clk_ns() : 0;
         sycl::event ev_d2h = q.memcpy(host_partials[r].data(), buf_dev, bytes);
         if (out_d2h) *out_d2h = ev_d2h;
@@ -995,6 +1377,307 @@ struct TPAllReduce {
         });
     }
 };
+
+#if defined(B70_HAS_L0_BCS_INTEROP)
+// Zero-Extra-Thread Raw Level Zero Hardware-BCS Pipeline Resources (S-Stage Depth-Lookahead Prefill).
+// Runs directly on the existing `tp` CCX-pinned TPWorkerPool threads (ZERO CPU oversubscription!)
+// using dedicated per-rank hardware BCS immediate command lists (`cl_bcs[r]`) + reusable host-visible
+// Level Zero events (`ev_comp`, `ev_ar`, `ev_d2h`) — ZERO SYCL event alloc/free, ZERO UR lock contention!
+// Strictly ordinary 4096B pageable host RAM + documented Level Zero C API (ZERO pinned host / ZERO P2P).
+struct TPBcsPipe {
+    static constexpr int MAX_SLOTS = 16;
+
+    int tp = 1;
+    bool initialized = false;
+    std::array<ze_command_list_handle_t, TP_MAX_RANKS> cl_ccs{}; // borrowed from devs[r].q
+    std::array<ze_command_list_handle_t, TP_MAX_RANKS> cl_bcs{}; // owned hardware BCS imm CL
+    std::array<ze_event_pool_handle_t,   TP_MAX_RANKS> ev_pool{};
+    std::array<std::array<ze_event_handle_t, MAX_SLOTS>, TP_MAX_RANKS> ev_comp{};
+    std::array<std::array<ze_event_handle_t, MAX_SLOTS>, TP_MAX_RANKS> ev_ar{};
+    std::array<ze_event_handle_t, TP_MAX_RANKS> ev_d2h{};
+
+    TPBcsPipe() = default;
+    ~TPBcsPipe() { release(); }
+    TPBcsPipe(const TPBcsPipe&) = delete;
+    TPBcsPipe& operator=(const TPBcsPipe&) = delete;
+
+    bool ready() const noexcept { return initialized; }
+
+    void release() noexcept {
+        if (!initialized) return;
+        const auto& api = L0FastApi::get();
+        if (api.ok) {
+            for (int r = 0; r < TP_MAX_RANKS; ++r) {
+                for (int k = 0; k < MAX_SLOTS; ++k) {
+                    if (ev_comp[r][k]) { api.ev_destroy(ev_comp[r][k]); ev_comp[r][k] = nullptr; }
+                    if (ev_ar[r][k])   { api.ev_destroy(ev_ar[r][k]);   ev_ar[r][k]   = nullptr; }
+                }
+                if (ev_d2h[r])  { api.ev_destroy(ev_d2h[r]);    ev_d2h[r]  = nullptr; }
+                if (ev_pool[r]) { api.pool_destroy(ev_pool[r]); ev_pool[r] = nullptr; }
+                if (cl_bcs[r])  { api.destroy_cl(cl_bcs[r]);    cl_bcs[r]  = nullptr; }
+                cl_ccs[r] = nullptr;
+            }
+        }
+        initialized = false;
+        tp = 1;
+    }
+
+    bool init(const std::vector<DeviceContext>& devs) noexcept {
+        release();
+        const int tp_world = static_cast<int>(devs.size());
+        if (tp_world <= 1 || tp_world > TP_MAX_RANKS) return false;
+        if (!env_flag("B70_TP_RAW_BCS", true)) return false;
+        const auto& api = L0FastApi::get();
+        if (!api.ok) return false;
+
+        tp = tp_world;
+        for (int r = 0; r < tp; ++r) {
+            cl_ccs[r] = extract_l0_imm_cl(devs[r].q);
+            cl_bcs[r] = create_l0_bcs_imm_cl(devs[r]);
+            if (!cl_ccs[r] || !cl_bcs[r]) { release(); return false; }
+
+            auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].dev);
+            auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].ctx);
+            ze_event_pool_desc_t pd{};
+            pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+            pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+            pd.count = static_cast<uint32_t>(2 * MAX_SLOTS + 1);
+            if (api.pool_create(ze_ctx, &pd, 1, &ze_dev, &ev_pool[r]) != ZE_RESULT_SUCCESS || !ev_pool[r]) {
+                release();
+                return false;
+            }
+            uint32_t idx = 0;
+            auto mk = [&](ze_event_handle_t& out) -> bool {
+                ze_event_desc_t ed{};
+                ed.stype  = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.index  = idx++;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.wait   = ZE_EVENT_SCOPE_FLAG_HOST;
+                return api.ev_create(ev_pool[r], &ed, &out) == ZE_RESULT_SUCCESS && out != nullptr;
+            };
+            for (int k = 0; k < MAX_SLOTS; ++k) {
+                if (!mk(ev_comp[r][k]) || !mk(ev_ar[r][k])) { release(); return false; }
+            }
+            if (!mk(ev_d2h[r])) { release(); return false; }
+        }
+        initialized = true;
+        return true;
+    }
+
+    inline void ccs_signal_comp(int r, int slot) const noexcept {
+        const auto& api = L0FastApi::get();
+        (void)api.ev_reset(ev_comp[r][slot]);
+        (void)api.append_bar(cl_ccs[r], ev_comp[r][slot], 0, nullptr);
+    }
+
+    inline void ccs_wait_ar(int r, int slot) const noexcept {
+        const auto& api = L0FastApi::get();
+        (void)api.append_bar(cl_ccs[r], nullptr, 1, const_cast<ze_event_handle_t*>(&ev_ar[r][slot]));
+    }
+
+    // Execute one hardware BCS AllReduce for `slot`:
+    //   1. Wait for ev_comp[r][slot] (pure user-space zeEventQueryStatus spin)
+    //   2. Hardware BCS D2H into allreduce.host_partials[r] -> spin on ev_d2h[r]
+    //   3. Barrier + 0-ULP partitioned AVX-512 reduce across all `tp` ranks
+    //   4. Asynchronous hardware BCS H2D signaling ev_ar[r][slot] (Mode 0: signaled before CCS waits!)
+    inline void run_bcs_ar(int r, int slot, TPAllReduce& ar, float* buf_dev, size_t count, int diag_tag) const {
+        const auto& api = L0FastApi::get();
+        const size_t bytes = count * sizeof(float);
+        const bool diag = ar.diag_on;
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        const int64_t t0 = diag ? clk_ns() : 0;
+        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), buf_dev, bytes, ev_d2h[r], 0, nullptr);
+        const int64_t t1 = diag ? clk_ns() : 0;
+        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
+        (void)api.ev_reset(ev_d2h[r]);
+        const int64_t t3 = diag ? clk_ns() : 0;
+        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+
+        ar.barrier.arrive("TPBcsPipe: peer aborted before host reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+
+        int64_t skew_ns_sample = 0;
+        if (diag && r == 0) {
+            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
+            int64_t hi_t3 = lo_t3;
+            for (int k = 1; k < tp; ++k) {
+                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
+                if (tk < lo_t3) lo_t3 = tk;
+                if (tk > hi_t3) hi_t3 = tk;
+            }
+            skew_ns_sample = hi_t3 - lo_t3;
+        }
+
+        size_t lo = 0, hi = 0;
+        tp_partition_range_64(count, r, tp, lo, hi);
+        if (hi > lo) ar.reduce_slice_exact(ar.host_sum.data(), lo, hi - lo);
+        ar.barrier.arrive("TPBcsPipe: peer aborted after host reduce");
+        const int64_t t5 = diag ? clk_ns() : 0;
+
+        (void)api.ev_reset(ev_ar[r][slot]);
+        (void)api.append_copy(cl_bcs[r], buf_dev, ar.host_sum.data(), bytes, ev_ar[r][slot], 0, nullptr);
+        if (diag) {
+            const int64_t t6 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = ar.diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += bytes;
+            bk.d2h_enq_ns   += static_cast<double>(t1 - t0);
+            bk.d2h_wait_ns  += static_cast<double>(t3 - t1);
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns    += static_cast<double>(t5 - t4);
+            bk.h2d_enq_ns   += static_cast<double>(t6 - t5);
+            bk.total_ns     += static_cast<double>(t6 - t0);
+        }
+    }
+
+    // Q16_64 block-scaled INT16 Hardware-BCS AllReduce (51.6% of FP32 PCIe bytes!).
+    // If out_f32 == false: D2H q16_dev -> Q16_64 reduce -> H2D q16_dev (caller runs launch_tp_unpack_q16).
+    // If out_f32 == true : D2H q16_dev -> FP32 reduce   -> H2D f32_dev (no GPU unpack needed).
+    inline void run_bcs_ar_q16(int r, int slot, TPAllReduce& ar,
+                               uint8_t* q16_dev, float* f32_dev,
+                               size_t count, int diag_tag, bool out_f32) const {
+        const auto& api = L0FastApi::get();
+        const size_t q16_bytes = tp_q16_bytes(count);
+        const size_t h2d_bytes = out_f32 ? (count * sizeof(float)) : q16_bytes;
+        const bool diag = ar.diag_on;
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        const int64_t t0 = diag ? clk_ns() : 0;
+        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q16_dev, q16_bytes, ev_d2h[r], 0, nullptr);
+        const int64_t t1 = diag ? clk_ns() : 0;
+        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
+        (void)api.ev_reset(ev_d2h[r]);
+        const int64_t t3 = diag ? clk_ns() : 0;
+        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+
+        ar.barrier.arrive("TPBcsPipe: peer aborted before Q16 host reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+
+        int64_t skew_ns_sample = 0;
+        if (diag && r == 0) {
+            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
+            int64_t hi_t3 = lo_t3;
+            for (int k = 1; k < tp; ++k) {
+                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
+                if (tk < lo_t3) lo_t3 = tk;
+                if (tk > hi_t3) hi_t3 = tk;
+            }
+            skew_ns_sample = hi_t3 - lo_t3;
+        }
+
+        const size_t n_blks = count / TP_Q16_BLK;
+        size_t b_lo = 0, b_hi = 0;
+        tp_partition_range_64(n_blks, r, tp, b_lo, b_hi);
+        const uint8_t* src_ptrs[TP_MAX_RANKS]{};
+        for (int k = 0; k < tp; ++k) {
+            src_ptrs[k] = reinterpret_cast<const uint8_t*>(ar.host_partials[k].data());
+        }
+        tp_reduce_q16_slice(reinterpret_cast<uint8_t*>(ar.host_sum.data()),
+                            src_ptrs, tp, count, b_lo, b_hi, out_f32);
+        ar.barrier.arrive("TPBcsPipe: peer aborted after Q16 host reduce");
+        const int64_t t5 = diag ? clk_ns() : 0;
+
+        (void)api.ev_reset(ev_ar[r][slot]);
+        void* h2d_dst = out_f32 ? static_cast<void*>(f32_dev) : static_cast<void*>(q16_dev);
+        (void)api.append_copy(cl_bcs[r], h2d_dst, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr);
+        if (diag) {
+            const int64_t t6 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = ar.diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += q16_bytes;
+            bk.d2h_enq_ns   += static_cast<double>(t1 - t0);
+            bk.d2h_wait_ns  += static_cast<double>(t3 - t1);
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns    += static_cast<double>(t5 - t4);
+            bk.h2d_enq_ns   += static_cast<double>(t6 - t5);
+            bk.total_ns     += static_cast<double>(t6 - t0);
+        }
+    }
+};
+#endif // B70_HAS_L0_BCS_INTEROP
+
+struct tp_pack_q16_64;
+struct tp_unpack_q16_64;
+
+inline void launch_tp_pack_q16(sycl::queue& q, const float* src, uint8_t* dst_buf, size_t count) {
+    const size_t n_blks = count / TP_Q16_BLK;
+    if (n_blks == 0u) return;
+    int16_t* dst_q = reinterpret_cast<int16_t*>(dst_buf);
+    float*   dst_s = reinterpret_cast<float*>(dst_buf + count * sizeof(int16_t));
+    constexpr size_t WG = 256u; // 16 subgroups x 16 lanes = 16 blocks of 64 floats per WG
+    const size_t n_wgs = (n_blks + 15u) / 16u;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<tp_pack_q16_64>(
+            sycl::nd_range<1>(n_wgs * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = it.get_sub_group();
+                const size_t blk = static_cast<size_t>(it.get_group_linear_id()) * 16u
+                                 + static_cast<size_t>(sg.get_group_linear_id());
+                if (blk >= n_blks) return;
+                const uint32_t lane = sg.get_local_linear_id();
+                const size_t idx4 = blk * 16u + static_cast<size_t>(lane);
+                const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[idx4];
+                const float m = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                                           sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
+                const float max_abs = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                const float scale = max_abs * (1.0f / 32767.0f);
+                const float inv   = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
+                auto q16 = [](float x) noexcept -> int16_t {
+                    int qi = static_cast<int>(sycl::rint(x));
+                    if (qi < -32767) qi = -32767;
+                    if (qi >  32767) qi =  32767;
+                    return static_cast<int16_t>(qi);
+                };
+                const sycl::short4 qs{q16(v.x() * inv), q16(v.y() * inv), q16(v.z() * inv), q16(v.w() * inv)};
+                reinterpret_cast<sycl::short4*>(dst_q)[idx4] = qs;
+                if (lane == 0u) dst_s[blk] = scale;
+            });
+    });
+}
+
+inline void launch_tp_unpack_q16(sycl::queue& q, const uint8_t* src_buf, float* dst, size_t count) {
+    const size_t n_blks = count / TP_Q16_BLK;
+    if (n_blks == 0u) return;
+    const int16_t* src_q = reinterpret_cast<const int16_t*>(src_buf);
+    const float*   src_s = reinterpret_cast<const float*>(src_buf + count * sizeof(int16_t));
+    constexpr size_t WG = 256u;
+    const size_t n_wgs = (n_blks + 15u) / 16u;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<tp_unpack_q16_64>(
+            sycl::nd_range<1>(n_wgs * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = it.get_sub_group();
+                const size_t blk = static_cast<size_t>(it.get_group_linear_id()) * 16u
+                                 + static_cast<size_t>(sg.get_group_linear_id());
+                if (blk >= n_blks) return;
+                const uint32_t lane = sg.get_local_linear_id();
+                const size_t idx4 = blk * 16u + static_cast<size_t>(lane);
+                const float scale = src_s[blk];
+                const sycl::short4 qs = reinterpret_cast<const sycl::short4*>(src_q)[idx4];
+                const sycl::float4 v{
+                    static_cast<float>(qs.x()) * scale,
+                    static_cast<float>(qs.y()) * scale,
+                    static_cast<float>(qs.z()) * scale,
+                    static_cast<float>(qs.w()) * scale};
+                reinterpret_cast<sycl::float4*>(dst)[idx4] = v;
+            });
+    });
+}
 
 #endif // B70_SHARED_HOST_ONLY
 

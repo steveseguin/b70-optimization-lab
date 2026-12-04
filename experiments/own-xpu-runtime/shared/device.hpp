@@ -872,4 +872,147 @@ inline sycl::queue make_bcs_copy_queue(const DeviceContext& dc, bool prof_on) {
     return sycl::queue(dc.ctx, dc.dev, DeviceContext::make_queue_props(prof_on));
 }
 
+#if defined(B70_HAS_L0_BCS_INTEROP)
+// Documented Level Zero C API fast-dispatch table (resolved via dlopen(RTLD_NOLOAD), zero extra link flags).
+// Enables zero-SYCL-event, zero-UR-lock D2H/H2D memory copies and direct CCS <-> hardware BCS event handoff
+// using strictly ordinary 4096B pageable host RAM (ZERO sycl::malloc_host / ZERO mlock / ZERO GPU P2P).
+struct L0FastApi {
+    using FnAppendCopy  = ze_result_t (*)(ze_command_list_handle_t, void*, const void*, size_t,
+                                          ze_event_handle_t, uint32_t, ze_event_handle_t*);
+    using FnAppendBar   = ze_result_t (*)(ze_command_list_handle_t, ze_event_handle_t,
+                                          uint32_t, ze_event_handle_t*);
+    using FnAppendWait  = ze_result_t (*)(ze_command_list_handle_t, uint32_t, ze_event_handle_t*);
+    using FnEvQuery     = ze_result_t (*)(ze_event_handle_t);
+    using FnEvReset     = ze_result_t (*)(ze_event_handle_t);
+    using FnEvSync      = ze_result_t (*)(ze_event_handle_t, uint64_t);
+    using FnEvHostSig   = ze_result_t (*)(ze_event_handle_t);
+    using FnPoolCreate  = ze_result_t (*)(ze_context_handle_t, const ze_event_pool_desc_t*,
+                                          uint32_t, ze_device_handle_t*, ze_event_pool_handle_t*);
+    using FnPoolDestroy = ze_result_t (*)(ze_event_pool_handle_t);
+    using FnEvCreate    = ze_result_t (*)(ze_event_pool_handle_t, const ze_event_desc_t*,
+                                          ze_event_handle_t*);
+    using FnEvDestroy   = ze_result_t (*)(ze_event_handle_t);
+    using FnGetProps    = ze_result_t (*)(ze_device_handle_t, uint32_t*,
+                                          ze_command_queue_group_properties_t*);
+    using FnCreateImm   = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t,
+                                          const ze_command_queue_desc_t*,
+                                          ze_command_list_handle_t*);
+    using FnDestroyCl   = ze_result_t (*)(ze_command_list_handle_t);
+    using FnClSync      = ze_result_t (*)(ze_command_list_handle_t, uint64_t);
+
+    FnAppendCopy  append_copy  = nullptr;
+    FnAppendBar   append_bar   = nullptr;
+    FnAppendWait  append_wait  = nullptr;
+    FnEvQuery     ev_query     = nullptr;
+    FnEvReset     ev_reset     = nullptr;
+    FnEvSync      ev_sync      = nullptr;
+    FnEvHostSig   ev_host_sig  = nullptr;
+    FnPoolCreate  pool_create  = nullptr;
+    FnPoolDestroy pool_destroy = nullptr;
+    FnEvCreate    ev_create    = nullptr;
+    FnEvDestroy   ev_destroy   = nullptr;
+    FnGetProps    get_props    = nullptr;
+    FnCreateImm   create_imm   = nullptr;
+    FnDestroyCl   destroy_cl   = nullptr;
+    FnClSync      cl_sync      = nullptr;
+    bool ok = false;
+
+    static const L0FastApi& get() noexcept {
+        static const L0FastApi api = []() noexcept {
+            L0FastApi a;
+            void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) return a;
+            a.append_copy  = reinterpret_cast<FnAppendCopy>(dlsym(h, "zeCommandListAppendMemoryCopy"));
+            a.append_bar   = reinterpret_cast<FnAppendBar>(dlsym(h, "zeCommandListAppendBarrier"));
+            a.append_wait  = reinterpret_cast<FnAppendWait>(dlsym(h, "zeCommandListAppendWaitOnEvents"));
+            a.ev_query     = reinterpret_cast<FnEvQuery>(dlsym(h, "zeEventQueryStatus"));
+            a.ev_reset     = reinterpret_cast<FnEvReset>(dlsym(h, "zeEventHostReset"));
+            a.ev_sync      = reinterpret_cast<FnEvSync>(dlsym(h, "zeEventHostSynchronize"));
+            a.ev_host_sig  = reinterpret_cast<FnEvHostSig>(dlsym(h, "zeEventHostSignal"));
+            a.pool_create  = reinterpret_cast<FnPoolCreate>(dlsym(h, "zeEventPoolCreate"));
+            a.pool_destroy = reinterpret_cast<FnPoolDestroy>(dlsym(h, "zeEventPoolDestroy"));
+            a.ev_create    = reinterpret_cast<FnEvCreate>(dlsym(h, "zeEventCreate"));
+            a.ev_destroy   = reinterpret_cast<FnEvDestroy>(dlsym(h, "zeEventDestroy"));
+            a.get_props    = reinterpret_cast<FnGetProps>(dlsym(h, "zeDeviceGetCommandQueueGroupProperties"));
+            a.create_imm   = reinterpret_cast<FnCreateImm>(dlsym(h, "zeCommandListCreateImmediate"));
+            a.destroy_cl   = reinterpret_cast<FnDestroyCl>(dlsym(h, "zeCommandListDestroy"));
+            a.cl_sync      = reinterpret_cast<FnClSync>(dlsym(h, "zeCommandListHostSynchronize"));
+            a.ok = a.append_copy && a.append_bar && a.append_wait &&
+                   a.ev_query && a.ev_reset && a.ev_sync && a.ev_host_sig &&
+                   a.pool_create && a.pool_destroy && a.ev_create && a.ev_destroy &&
+                   a.get_props && a.create_imm && a.destroy_cl;
+            return a;
+        }();
+        return api;
+    }
+
+    inline void spin_event(ze_event_handle_t ev, int poll_us = 300) const noexcept {
+        if (poll_us > 0) {
+            if (ev_query(ev) == ZE_RESULT_SUCCESS) return;
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::microseconds(poll_us);
+            uint32_t it = 0;
+            while (true) {
+                if (ev_query(ev) == ZE_RESULT_SUCCESS) return;
+                if ((++it & 15u) == 0u && std::chrono::steady_clock::now() >= dl) break;
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+        (void)ev_sync(ev, UINT64_MAX);
+    }
+};
+
+inline ze_command_list_handle_t extract_l0_imm_cl(const sycl::queue& q) noexcept {
+    try {
+        if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
+        auto nat = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q);
+        if (std::holds_alternative<ze_command_list_handle_t>(nat)) {
+            return std::get<ze_command_list_handle_t>(nat);
+        }
+    } catch (...) {}
+    return nullptr;
+}
+
+inline ze_command_list_handle_t create_l0_bcs_imm_cl(const DeviceContext& dc) noexcept {
+    const auto& api = L0FastApi::get();
+    if (!api.ok) return nullptr;
+    try {
+        if (dc.dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
+        auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.dev);
+        auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.ctx);
+        uint32_t n_groups = 0;
+        if (api.get_props(ze_dev, &n_groups, nullptr) != ZE_RESULT_SUCCESS || n_groups == 0) return nullptr;
+        std::vector<ze_command_queue_group_properties_t> props(n_groups);
+        for (auto& p : props) {
+            std::memset(&p, 0, sizeof(p));
+            p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+        }
+        if (api.get_props(ze_dev, &n_groups, props.data()) != ZE_RESULT_SUCCESS) return nullptr;
+        uint32_t bcs_ord = UINT32_MAX;
+        for (uint32_t i = 0; i < n_groups; ++i) {
+            const bool is_copy = (props[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) != 0;
+            const bool is_comp = (props[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) != 0;
+            if (is_copy && !is_comp) { bcs_ord = i; break; }
+        }
+        if (bcs_ord == UINT32_MAX) return nullptr;
+        ze_command_queue_desc_t qdesc{};
+        qdesc.stype    = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qdesc.ordinal  = bcs_ord;
+        qdesc.index    = 0;
+        qdesc.flags    = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        qdesc.mode     = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+        ze_command_list_handle_t ze_cl = nullptr;
+        if (api.create_imm(ze_ctx, ze_dev, &qdesc, &ze_cl) == ZE_RESULT_SUCCESS && ze_cl != nullptr) {
+            return ze_cl;
+        }
+    } catch (...) {}
+    return nullptr;
+}
+#endif
+
 } // namespace b70

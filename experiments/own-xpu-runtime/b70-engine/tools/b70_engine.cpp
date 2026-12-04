@@ -76,10 +76,10 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 }
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d tok=%d\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.q8_kv ? "q8" : "f16",
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
-                eng.mtp_draft_count(), tok ? 1 : 0);
+                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0);
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -193,37 +193,53 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             int gen_n = 0;
             int32_t cur = pending_tok;
             std::vector<int32_t> step_toks;
-            while (gen_n < max_gen && cur >= 0) {
+            char out_buf[256];
+            if (gen_n < max_gen && cur >= 0) {
                 if (is_stop(cur)) {
                     std::printf("@@EOS %d\n", cur);
                     std::fflush(stdout);
-                    break;
+                    cur = -1;
+                } else {
+                    std::printf("@@TOK %d\n", cur);
+                    std::fflush(stdout);
+                    gen_n++;
                 }
-                std::printf("@@TOK %d\n", cur);
-                std::fflush(stdout);
-                gen_n++;
-                if (gen_n >= max_gen || eng.cur_pos + 1 >= eng.max_ctx) break;
+            }
+            while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
                 if (eng.mtp_draft_count() > 0) {
                     int rem = max_gen - gen_n;
                     eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
+                    if (step_toks.empty()) break;
+                    int bpos = 0;
                     bool stopped = false;
-                    for (size_t si = 0; si + 1 < step_toks.size(); ++si) {
+                    for (size_t si = 0; si < step_toks.size(); ++si) {
                         int32_t t = step_toks[si];
                         if (is_stop(t)) {
-                            std::printf("@@EOS %d\n", t);
-                            std::fflush(stdout);
+                            bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
                             stopped = true;
                             break;
                         }
-                        std::printf("@@TOK %d\n", t);
-                        std::fflush(stdout);
+                        bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@TOK %d\n", t);
                         gen_n++;
+                        cur = t;
                         if (gen_n >= max_gen) { stopped = true; break; }
                     }
+                    if (bpos > 0) {
+                        std::fwrite(out_buf, 1, static_cast<size_t>(bpos), stdout);
+                        std::fflush(stdout);
+                    }
                     if (stopped) break;
-                    cur = step_toks.empty() ? -1 : step_toks.back();
                 } else {
                     cur = eng.decode_step(cur);
+                    if (cur < 0) break;
+                    if (is_stop(cur)) {
+                        std::printf("@@EOS %d\n", cur);
+                        std::fflush(stdout);
+                        break;
+                    }
+                    std::printf("@@TOK %d\n", cur);
+                    std::fflush(stdout);
+                    gen_n++;
                 }
             }
             pending_tok = -1;
@@ -618,8 +634,8 @@ int main(int argc, char** argv) {
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..32] [--wide] [--kv f16|q8]\n"
-                "                  [--serve | --wide-bench 1..32 --gen 64 | --print-dispatch |\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8]\n"
+                "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"

@@ -2388,11 +2388,11 @@ inline void launch_conv1d_silu_split_strided_wide(
 //   - Identical IEEE FP32 recurrence order to launch_gdn_step_qwen4_impl -> 0-ULP bit-exact, 0 B spill/private/scratch!
 struct GdnPrefillSlm128Kernel {
     static constexpr int SG = 16;
-    static constexpr int WG_SG = 8;    // 128 threads/WG
+    static constexpr int WG_SG = 16;   // 256 threads/WG -> 128 WGs x 16 SGs = 2048 SGs = 100% BMG occupancy!
     static constexpr int S = 128;
     static constexpr int N_P = S / SG; // 8 floats/lane
-    static constexpr int T = 16;       // 16 tokens per SLM batch
-    static constexpr int ROWS_WG = 32; // 4 rows per SG x 8 SGs
+    static constexpr int T = 16;       // 16 tokens per SLM batch (1 token/SG cooperative load, 72.5 KB/core <= 128 KB!)
+    static constexpr int ROWS_WG = 32; // 2 rows per SG x 16 SGs
 
     const float* Q;
     const float* K;
@@ -2418,44 +2418,38 @@ struct GdnPrefillSlm128Kernel {
 
     void operator()(sycl::nd_item<1> it) const {
         auto sg = it.get_sub_group();
-        const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..7
+        const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..15
         const int lane  = static_cast<int>(sg.get_local_linear_id()); // 0..15
         const int wg_id = static_cast<int>(it.get_group(0));
         const int h_v   = wg_id >> 2;             // 0..H_v-1
         const int j_wg  = (wg_id & 3) * ROWS_WG;  // 0, 32, 64, 96
         const int h_k   = (hv_offset + h_v) % H_k;
-        const int j0    = j_wg + sg_id * 4 + 0;
-        const int j1    = j_wg + sg_id * 4 + 1;
-        const int j2    = j_wg + sg_id * 4 + 2;
-        const int j3    = j_wg + sg_id * 4 + 3;
+        const int j0    = j_wg + sg_id * 2 + 0;
+        const int j1    = j_wg + sg_id * 2 + 1;
         const float qs  = q_scale;
 
         float* mptr0 = ssm_state + (static_cast<size_t>(h_v) * S + j0) * S;
         float* mptr1 = ssm_state + (static_cast<size_t>(h_v) * S + j1) * S;
-        float* mptr2 = ssm_state + (static_cast<size_t>(h_v) * S + j2) * S;
-        float* mptr3 = ssm_state + (static_cast<size_t>(h_v) * S + j3) * S;
 
-        float m0_reg[N_P], m1_reg[N_P], m2_reg[N_P], m3_reg[N_P];
+        float m0_reg[N_P], m1_reg[N_P];
         #pragma unroll
         for (int p = 0; p < N_P; ++p) {
             const int d = lane + p * SG;
             m0_reg[p] = mptr0[d];
             m1_reg[p] = mptr1[d];
-            m2_reg[p] = mptr2[d];
-            m3_reg[p] = mptr3[d];
         }
 
         for (int m0 = 0; m0 < M; m0 += T) {
             const int L = (m0 + T <= M) ? T : (M - m0);
 
-            // 1. Cooperative coalesced load of T tokens of K, Q, V, decay, beta into SLM (2 tokens/SG)
-            for (int t = sg_id; t < L; t += WG_SG) {
-                const int m = m0 + t;
+            // 1. Cooperative coalesced load of T=16 tokens of K, Q, V, decay, beta into SLM (1 token/SG!)
+            if (sg_id < L) {
+                const int m = m0 + sg_id;
                 const size_t kq_base = (static_cast<size_t>(m) * H_k + h_k) * S;
                 const float* kp = K + kq_base;
                 const float* qp = Q + kq_base;
-                float* ks   = &K_slm[t * S];
-                float* qs_p = &Q_slm[t * S];
+                float* ks   = &K_slm[sg_id * S];
+                float* qs_p = &Q_slm[sg_id * S];
                 #pragma unroll
                 for (int p = 0; p < N_P; ++p) {
                     const int d = lane + p * SG;
@@ -2463,7 +2457,7 @@ struct GdnPrefillSlm128Kernel {
                     qs_p[d] = qp[d];
                 }
                 const float* vp = V + (static_cast<size_t>(m) * H_v + h_v) * S + j_wg;
-                float* vs = &V_slm[t * ROWS_WG];
+                float* vs = &V_slm[sg_id * ROWS_WG];
                 vs[lane]      = vp[lane];
                 vs[16 + lane] = vp[16 + lane];
             }
@@ -2474,20 +2468,18 @@ struct GdnPrefillSlm128Kernel {
             }
             it.barrier(sycl::access::fence_space::local_space);
 
-            // 2. Pure-SLM, zero-branch, 4-row-per-SG recurrence across L <= 16 tokens
+            // 2. Pure-SLM, zero-branch, 2-row-per-SG recurrence across L <= 16 tokens (100% BMG occupancy!)
             for (int t = 0; t < L; ++t) {
                 const float decay = D_slm[t];
                 const float bv    = B_slm[t];
-                const int voff    = t * ROWS_WG + sg_id * 4;
+                const int voff    = t * ROWS_WG + sg_id * 2;
                 const float vv0   = V_slm[voff + 0];
                 const float vv1   = V_slm[voff + 1];
-                const float vv2   = V_slm[voff + 2];
-                const float vv3   = V_slm[voff + 3];
                 const float* ks   = &K_slm[t * S];
                 const float* qs_p = &Q_slm[t * S];
 
                 float k_reg[N_P];
-                float dot_mk0 = 0.0f, dot_mk1 = 0.0f, dot_mk2 = 0.0f, dot_mk3 = 0.0f;
+                float dot_mk0 = 0.0f, dot_mk1 = 0.0f;
                 #pragma unroll
                 for (int p = 0; p < N_P; ++p) {
                     const int d = lane + p * SG;
@@ -2495,19 +2487,13 @@ struct GdnPrefillSlm128Kernel {
                     k_reg[p] = kv;
                     m0_reg[p] *= decay;
                     m1_reg[p] *= decay;
-                    m2_reg[p] *= decay;
-                    m3_reg[p] *= decay;
                     dot_mk0 += m0_reg[p] * kv;
                     dot_mk1 += m1_reg[p] * kv;
-                    dot_mk2 += m2_reg[p] * kv;
-                    dot_mk3 += m3_reg[p] * kv;
                 }
                 const float delta0 = (vv0 - sycl::reduce_over_group(sg, dot_mk0, sycl::plus<float>())) * bv;
                 const float delta1 = (vv1 - sycl::reduce_over_group(sg, dot_mk1, sycl::plus<float>())) * bv;
-                const float delta2 = (vv2 - sycl::reduce_over_group(sg, dot_mk2, sycl::plus<float>())) * bv;
-                const float delta3 = (vv3 - sycl::reduce_over_group(sg, dot_mk3, sycl::plus<float>())) * bv;
 
-                float dot_mq0 = 0.0f, dot_mq1 = 0.0f, dot_mq2 = 0.0f, dot_mq3 = 0.0f;
+                float dot_mq0 = 0.0f, dot_mq1 = 0.0f;
                 #pragma unroll
                 for (int p = 0; p < N_P; ++p) {
                     const int d = lane + p * SG;
@@ -2515,31 +2501,23 @@ struct GdnPrefillSlm128Kernel {
                     const float kv = k_reg[p];
                     m0_reg[p] += delta0 * kv;
                     m1_reg[p] += delta1 * kv;
-                    m2_reg[p] += delta2 * kv;
-                    m3_reg[p] += delta3 * kv;
                     dot_mq0 += m0_reg[p] * qv;
                     dot_mq1 += m1_reg[p] * qv;
-                    dot_mq2 += m2_reg[p] * qv;
-                    dot_mq3 += m3_reg[p] * qv;
                 }
                 const float o0 = sycl::reduce_over_group(sg, dot_mq0, sycl::plus<float>()) * qs;
                 const float o1 = sycl::reduce_over_group(sg, dot_mq1, sycl::plus<float>()) * qs;
-                const float o2 = sycl::reduce_over_group(sg, dot_mq2, sycl::plus<float>()) * qs;
-                const float o3 = sycl::reduce_over_group(sg, dot_mq3, sycl::plus<float>()) * qs;
                 if (lane == 0) {
                     V_slm[voff + 0] = o0;
                     V_slm[voff + 1] = o1;
-                    V_slm[voff + 2] = o2;
-                    V_slm[voff + 3] = o3;
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
 
             // 3. Cooperative coalesced 64B global store of out[m0..m0+L-1, h_v, j_wg..j_wg+31]
-            for (int t = sg_id; t < L; t += WG_SG) {
-                const int m = m0 + t;
+            if (sg_id < L) {
+                const int m = m0 + sg_id;
                 float* op = out + (static_cast<size_t>(m) * H_v + h_v) * S + j_wg;
-                const float* os = &V_slm[t * ROWS_WG];
+                const float* os = &V_slm[sg_id * ROWS_WG];
                 op[lane]      = os[lane];
                 op[16 + lane] = os[16 + lane];
             }
@@ -2551,8 +2529,6 @@ struct GdnPrefillSlm128Kernel {
             const int d = lane + p * SG;
             mptr0[d] = m0_reg[p];
             mptr1[d] = m1_reg[p];
-            mptr2[d] = m2_reg[p];
-            mptr3[d] = m3_reg[p];
         }
     }
 };

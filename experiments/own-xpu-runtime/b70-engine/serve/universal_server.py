@@ -17,6 +17,7 @@ import codecs
 import collections
 import concurrent.futures
 import json
+import json.encoder
 import os
 import queue
 import signal
@@ -36,13 +37,20 @@ class Utf8StreamDecoder:
 
     def __init__(self) -> None:
         self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self._clean = True
+
+    def is_clean(self) -> bool:
+        return self._clean
 
     def push(self, raw: bytes) -> str:
         if not raw:
             return ""
-        return self._dec.decode(raw, final=False)
+        out = self._dec.decode(raw, final=False)
+        self._clean = not self._dec.getstate()[0]
+        return out
 
     def flush(self) -> str:
+        self._clean = True
         return self._dec.decode(b"", final=True)
 
 
@@ -133,6 +141,21 @@ class NativeEngineTokenizer:
     def __init__(self, worker: "EngineWorker"):
         self.worker = worker
         self.pieces: list[bytes] = worker.load_vocab_pieces()
+        self._short_cache: dict[tuple[str, bool], tuple[int, ...]] = {}
+        self._short_cache_lock = threading.Lock()
+        # Pre-encode standalone UTF-8 pieces as JSON strings once at startup (zero per-token json.dumps!).
+        _enc_str = json.encoder.encode_basestring
+        json_pieces: list[bytes | None] = [None] * len(self.pieces)
+        for tid, raw in enumerate(self.pieces):
+            if not raw:
+                continue
+            try:
+                s = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if s:
+                json_pieces[tid] = _enc_str(s).encode("utf-8")
+        self.piece_json_bytes: list[bytes | None] = json_pieces
 
     def encode(
         self,
@@ -142,6 +165,17 @@ class NativeEngineTokenizer:
     ) -> list[int]:
         if not text:
             return []
+        if len(text) <= 64:
+            key = (text, parse_special)
+            cached = self._short_cache.get(key)
+            if cached is not None:
+                return list(cached)
+            target = worker if worker is not None else self.worker
+            ids = target.encode_text(text, parse_special=parse_special)
+            with self._short_cache_lock:
+                if len(self._short_cache) < 4096:
+                    self._short_cache[key] = tuple(ids)
+            return ids
         target = worker if worker is not None else self.worker
         return target.encode_text(text, parse_special=parse_special)
 
@@ -414,8 +448,8 @@ class EngineWorker:
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
-        if slots < 1 or slots > 32:
-            raise ValueError(f"Invalid --slots {slots}; expected 1..32")
+        if slots < 1 or slots > 64:
+            raise ValueError(f"Invalid --slots {slots}; expected 1..64")
 
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
@@ -465,9 +499,13 @@ class EngineWorker:
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
             env=proc_env,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
+        assert self.proc.stdin and self.proc.stdout
+        self._in_fd = self.proc.stdin.fileno()
+        self._out_fd = self.proc.stdout.fileno()
+        self._rx_buf = bytearray()
         self.lock = threading.Lock()
         self.arch = "llama"
         self.ctx = ctx
@@ -481,12 +519,11 @@ class EngineWorker:
         self.tp = len(card_list) or 1
         self.has_native_tok = False
         self.ready = False
-        assert self.proc.stdout
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
+            raw_line = self._readline_bytes()
+            if not raw_line:
                 raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
-            line = line.strip()
+            line = raw_line.decode("utf-8", errors="replace").strip()
             if line.startswith("@@READY"):
                 for tok in line.split()[1:]:
                     if "=" in tok:
@@ -512,39 +549,78 @@ class EngineWorker:
                 self.ready = True
                 break
 
+    def _write_all(self, data: bytes) -> None:
+        mv = memoryview(data)
+        total = 0
+        n = len(mv)
+        while total < n:
+            written = os.write(self._in_fd, mv[total:])
+            if written <= 0:
+                raise BrokenPipeError("b70_engine stdin closed")
+            total += written
+
+    def _readline_bytes(self) -> bytes:
+        buf = self._rx_buf
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return line
+            chunk = os.read(self._out_fd, 65536)
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return line
+                return b""
+            buf.extend(chunk)
+
+    def _read_lines_batch(self) -> list[bytes]:
+        """Read at least one newline-terminated line, draining all lines currently in the OS pipe."""
+        buf = self._rx_buf
+        while True:
+            nl = buf.rfind(b"\n")
+            if nl != -1:
+                block = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return block.splitlines()
+            chunk = os.read(self._out_fd, 4096)
+            if not chunk:
+                if buf:
+                    rem = bytes(buf)
+                    buf.clear()
+                    return rem.splitlines()
+                return []
+            buf.extend(chunk)
+
     def load_vocab_pieces(self) -> list[bytes]:
-        assert self.proc.stdin and self.proc.stdout
         with self.lock:
-            self.proc.stdin.write("V\n")
-            self.proc.stdin.flush()
-            hdr = self.proc.stdout.readline().strip().split()
+            self._write_all(b"V\n")
+            hdr = self._readline_bytes().decode("ascii", errors="replace").strip().split()
             if not hdr or hdr[0] != "@@VOCAB":
                 raise RuntimeError(f"b70_engine native vocab dump failed: {hdr!r}")
             n = int(hdr[1])
-            return [bytes.fromhex(self.proc.stdout.readline().strip()) for _ in range(n)]
+            return [bytes.fromhex(self._readline_bytes().strip().decode("ascii")) for _ in range(n)]
 
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
-        assert self.proc.stdin and self.proc.stdout
         hx = text.encode("utf-8").hex()
         cmd = "E" if parse_special else "E0"
         with self.lock:
-            self.proc.stdin.write(f"{cmd} {hx}\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline().strip()
+            self._write_all(f"{cmd} {hx}\n".encode("ascii"))
+            line = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not line.startswith("@@IDS"):
                 raise RuntimeError(f"b70_engine native encode failed: {line!r}")
             parts = line.split()[1:]
             return [int(x) for x in parts]
 
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
-        assert self.proc.stdin and self.proc.stdout
         if not slot_pos_toks:
             return []
         tup_s = " ".join(f"{s}:{p}:{t}" for s, p, t in slot_pos_toks)
         with self.lock:
-            self.proc.stdin.write(f"W {len(slot_pos_toks)} {tup_s}\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline().strip()
+            self._write_all(f"W {len(slot_pos_toks)} {tup_s}\n".encode("ascii"))
+            line = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not line.startswith("@@WTOK"):
                 raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
             parts = line.split()[1:]
@@ -559,51 +635,61 @@ class EngineWorker:
         max_tokens: int,
         stop_ids: list[int],
         on_token: Callable[[int], None],
+        on_flush: Callable[[], None] | None = None,
     ) -> tuple[int, str]:
-        assert self.proc.stdin and self.proc.stdout
         if max_tokens <= 0:
             return 0, "length"
         if not prompt_ids:
             prompt_ids = [0]
+        stop_s = " ".join(str(s) for s in stop_ids)
+        # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
+        req_wire = (
+            "R\nF "
+            + " ".join(str(t) for t in prompt_ids)
+            + f"\nG {max_tokens}"
+            + (f" {stop_s}" if stop_s else "")
+            + "\n"
+        ).encode("ascii")
         with self.lock:
-            self.proc.stdin.write("R\n")
-            self.proc.stdin.flush()
-            ok = self.proc.stdout.readline().strip()
+            self._write_all(req_wire)
+            ok = self._readline_bytes().decode("ascii", errors="replace").strip()
             if ok.startswith("@@ERR"):
                 raise RuntimeError(ok)
-
-            self.proc.stdin.write("F " + " ".join(str(t) for t in prompt_ids) + "\n")
-            self.proc.stdin.flush()
-            fed = self.proc.stdout.readline().strip()
+            fed = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not fed.startswith("@@FED"):
                 raise RuntimeError(f"Unexpected prefill reply: {fed}")
 
-            stop_s = " ".join(str(s) for s in stop_ids)
-            self.proc.stdin.write(f"G {max_tokens}" + (f" {stop_s}" if stop_s else "") + "\n")
-            self.proc.stdin.flush()
             gen_n = 0
             saw_eos = False
+            done = False
             client_err: Exception | None = None
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
+            while not done:
+                lines = self._read_lines_batch()
+                if not lines:
                     raise RuntimeError("Engine terminated during generation")
-                line = line.strip()
-                if line.startswith("@@TOK "):
-                    tid = int(line.split()[1])
-                    gen_n += 1
-                    if client_err is None:
-                        try:
-                            on_token(tid)
-                        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                            client_err = exc
-                elif line.startswith("@@EOS"):
-                    saw_eos = True
-                    continue
-                elif line.startswith("@@DONE"):
-                    break
-                elif line.startswith("@@ERR"):
-                    raise RuntimeError(line)
+                batch_emitted = False
+                for raw in lines:
+                    if raw.startswith(b"@@TOK "):
+                        tid = int(raw[6:])
+                        gen_n += 1
+                        if client_err is None:
+                            try:
+                                on_token(tid)
+                                batch_emitted = True
+                            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                                client_err = exc
+                    elif raw.startswith(b"@@EOS"):
+                        saw_eos = True
+                    elif raw.startswith(b"@@DONE"):
+                        done = True
+                        break
+                    elif raw.startswith(b"@@ERR"):
+                        raise RuntimeError(raw.decode("utf-8", errors="replace"))
+                if batch_emitted and on_flush is not None and client_err is None:
+                    try:
+                        on_flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                        client_err = exc
             if client_err is not None:
                 raise client_err
             finish_reason = "stop" if saw_eos else ("length" if gen_n >= max_tokens else "stop")
@@ -622,9 +708,7 @@ class EngineWorker:
     def close(self) -> None:
         if self.proc.poll() is None:
             try:
-                assert self.proc.stdin
-                self.proc.stdin.write("Q\n")
-                self.proc.stdin.flush()
+                self._write_all(b"Q\n")
                 self.proc.wait(timeout=5)
             except Exception:
                 self.proc.terminate()
@@ -889,13 +973,18 @@ class ReplicaWorker:
         stop_ids: list[int],
         on_token: Callable[[int], None],
         cancel_event: threading.Event | None = None,
+        on_flush: Callable[[], None] | None = None,
     ) -> tuple[int, str]:
         if self.scheduler is not None:
+            def _tok_and_flush(tid: int) -> None:
+                on_token(tid)
+                if on_flush is not None:
+                    on_flush()
             return self.scheduler.generate_with_reason(
-                prompt_ids, max_tokens, stop_ids, on_token, cancel_event=cancel_event
+                prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event
             )
-        # Single-slot ultra-low-latency MTP fast path (untouched!)
-        return self.engine.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token)
+        # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
+        return self.engine.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush)
 
     def close(self) -> None:
         if self.scheduler is not None:
@@ -1041,7 +1130,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
-    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..32 (>1 enables continuous wide-batching)")
+    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
     return ap
@@ -1059,6 +1148,7 @@ def make_http_handler(
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, *a):
             pass
@@ -1167,31 +1257,61 @@ def make_http_handler(
                     utf8_dec = Utf8StreamDecoder()
                     think_split = ThinkStreamSplitter(started_in_think)
                     cancel_ev = threading.Event()
+                    frame_buf: list[bytes] = []
+                    piece_json_tbl = getattr(tok, "piece_json_bytes", None)
+                    piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
+                    _enc_str = json.encoder.encode_basestring
+                    cid_j = _enc_str(cid)
+                    model_j = _enc_str(model_name)
+                    if is_chat:
+                        sse_pre_c = (
+                            f'data: {{"id":{cid_j},"object":"chat.completion.chunk","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"delta":{{"content":'
+                        ).encode("utf-8")
+                        sse_pre_rc = (
+                            f'data: {{"id":{cid_j},"object":"chat.completion.chunk","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"delta":{{"reasoning_content":'
+                        ).encode("utf-8")
+                        sse_suf = b'},"finish_reason":null}]}\n\n'
+                    else:
+                        sse_pre_c = (
+                            f'data: {{"id":{cid_j},"object":"text_completion","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"text":'
+                        ).encode("utf-8")
+                        sse_pre_rc = sse_pre_c
+                        sse_suf = b',"finish_reason":null}]}\n\n'
+
+                    def _flush_frames() -> None:
+                        if frame_buf:
+                            self.wfile.write(b"".join(frame_buf))
+                            self.wfile.flush()
+                            frame_buf.clear()
 
                     def _emit(rc: str, txt: str) -> None:
-                        delta: dict[str, Any] = {}
-                        if rc:
-                            delta["reasoning_content"] = rc
-                        if txt:
-                            delta["content"] = txt
-                        if not delta:
-                            return
-                        if is_chat:
-                            ev = {
-                                "id": cid, "object": "chat.completion.chunk", "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                            }
-                        else:
-                            ev = {
-                                "id": cid, "object": "text_completion", "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "text": txt or rc, "finish_reason": None}],
-                            }
-                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
+                        if rc and txt and is_chat:
+                            frame_buf.append(
+                                sse_pre_rc
+                                + _enc_str(rc).encode("utf-8")
+                                + b',"content":'
+                                + _enc_str(txt).encode("utf-8")
+                                + sse_suf
+                            )
+                        elif txt:
+                            frame_buf.append(sse_pre_c + _enc_str(txt).encode("utf-8") + sse_suf)
+                        elif rc:
+                            frame_buf.append(sse_pre_rc + _enc_str(rc).encode("utf-8") + sse_suf)
 
                     def on_tok(tid: int) -> None:
+                        if (
+                            not think_split.in_think
+                            and utf8_dec.is_clean()
+                            and piece_json_tbl is not None
+                            and 0 <= tid < piece_json_len
+                        ):
+                            jb = piece_json_tbl[tid]
+                            if jb is not None:
+                                frame_buf.append(sse_pre_c + jb + sse_suf)
+                                return
                         piece = utf8_dec.push(tok.piece_bytes(tid))
                         if not piece:
                             return
@@ -1200,7 +1320,7 @@ def make_http_handler(
 
                     try:
                         gen_n, finish_reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev
+                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev, on_flush=_flush_frames
                         )
                         tail = utf8_dec.flush()
                         if tail:
@@ -1208,6 +1328,7 @@ def make_http_handler(
                             _emit(rc, txt)
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
+                        _flush_frames()
                         usage_obj = {
                             "prompt_tokens": len(prompt_ids),
                             "completion_tokens": gen_n,
@@ -1299,8 +1420,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mtp < -1 or args.mtp > 7:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
-    if args.slots < 1 or args.slots > 32:
-        ap.error(f"--slots must be 1..32 (got {args.slots})")
+    if args.slots < 1 or args.slots > 64:
+        ap.error(f"--slots must be 1..64 (got {args.slots})")
 
     card_groups = parse_replica_card_groups(
         card=args.card,
