@@ -136,6 +136,7 @@ struct ScopedThreadPin {
 };
 
 struct MappedFile {
+    std::string path;
     const uint8_t* data = nullptr;
     size_t size = 0;
 #ifdef _WIN32
@@ -145,8 +146,9 @@ struct MappedFile {
     int fd = -1;
 #endif
 
-    explicit MappedFile(const std::string& path) {
+    explicit MappedFile(const std::string& p_in, bool random_access = false) : path(p_in) {
 #ifdef _WIN32
+        (void)random_access;
         hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile == INVALID_HANDLE_VALUE)
@@ -174,8 +176,23 @@ struct MappedFile {
             ::close(fd);
             throw std::runtime_error("mmap failed: " + path);
         }
-        ::madvise(p, size, MADV_SEQUENTIAL);
+        ::madvise(p, size, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
         data = static_cast<const uint8_t*>(p);
+#endif
+    }
+
+    void advise_random(const uint8_t* ptr, size_t len) const {
+#ifndef _WIN32
+        if (!data || !ptr || len == 0) return;
+        size_t off = static_cast<size_t>(ptr - data);
+        size_t p0 = off & ~size_t(4095);
+        size_t p1 = (off + len + 4095) & ~size_t(4095);
+        if (p1 > size) p1 = size;
+        if (p1 > p0) {
+            ::madvise(const_cast<uint8_t*>(data) + p0, p1 - p0, MADV_RANDOM);
+        }
+#else
+        (void)ptr; (void)len;
 #endif
     }
 

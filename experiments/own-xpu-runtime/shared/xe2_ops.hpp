@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -65,6 +68,237 @@ inline void moe_route_cpu_ref(
     if (per_expert_scale) {
         for (int k = 0; k < top_k; ++k) out_wts[k] *= per_expert_scale[out_ids[k]];
     }
+}
+
+// -----------------------------------------------------------------------------
+// Qwen4 (qwen4exp) Host-Safe Helpers & CPU References (shared by Qwen4Graph & CPU unit tests!)
+// Exact match to llama.cpp/src/models/qwen4exp.cpp!
+// -----------------------------------------------------------------------------
+
+// Token ID bounds validation (throws std::out_of_range on invalid token IDs)
+inline void validate_token_ids(const int32_t* tokens, int count, int vocab_size) {
+    if (vocab_size <= 0) {
+        throw std::out_of_range("Invalid vocab_size " + std::to_string(vocab_size));
+    }
+    if (count > 0 && !tokens) {
+        throw std::invalid_argument("Null token buffer");
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= vocab_size) {
+            throw std::out_of_range(
+                "Token ID " + std::to_string(tokens[i]) +
+                " out of range [0, " + std::to_string(vocab_size) + ")"
+            );
+        }
+    }
+}
+
+// Validate PLE n-gram metadata against per_layer_token_embd.weight geometry
+inline void validate_ple_metadata(
+    int ngram_size,
+    int heads_per_ngram,
+    int ple_n_heads,
+    int ple_head_dim,
+    uint64_t ple_tensor_ne0,
+    int64_t ple_n_rows,
+    const std::vector<uint64_t>& layer_multipliers,
+    const std::vector<uint32_t>& head_offsets,
+    const std::vector<uint32_t>& head_vocab_sizes
+) {
+    if (ngram_size < 2 || heads_per_ngram <= 0 || ple_n_heads != (ngram_size - 1) * heads_per_ngram) {
+        throw std::runtime_error("Invalid PLE ngram_size / heads_per_ngram / ple_n_heads metadata");
+    }
+    if (static_cast<int>(layer_multipliers.size()) < ngram_size) {
+        throw std::runtime_error("PLE layer_multipliers too short (need >= ngram_size)");
+    }
+    if (static_cast<int>(head_offsets.size()) < ple_n_heads ||
+        static_cast<int>(head_vocab_sizes.size()) < ple_n_heads) {
+        throw std::runtime_error("PLE head_offsets/head_vocab_sizes too short (need >= ple_n_heads)");
+    }
+    if (ple_head_dim <= 0 || static_cast<uint64_t>(ple_head_dim) != ple_tensor_ne0) {
+        throw std::runtime_error("PLE head_dim mismatch with per_layer_token_embd.weight ne[0]");
+    }
+    if (ple_n_rows <= 0) {
+        throw std::runtime_error("PLE table has zero rows");
+    }
+    for (int h = 0; h < ple_n_heads; ++h) {
+        uint64_t vs = head_vocab_sizes[static_cast<size_t>(h)];
+        uint64_t off = head_offsets[static_cast<size_t>(h)];
+        if (vs == 0) {
+            throw std::runtime_error("PLE head_vocab_sizes[" + std::to_string(h) + "] == 0");
+        }
+        if (off > static_cast<uint64_t>(ple_n_rows) || vs > static_cast<uint64_t>(ple_n_rows) - off) {
+            throw std::runtime_error("PLE head " + std::to_string(h) + " range exceeds table rows");
+        }
+        if (off + vs - 1 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::runtime_error("PLE head " + std::to_string(h) + " row index overflows int32");
+        }
+    }
+}
+
+// Host-testable DeltaNet softplus reference (matches llama.cpp element_wise.cpp:182 even at a = -17)
+inline float gdn_softplus_f32(float a) {
+    return (a > 20.0f) ? a : std::log1p(std::exp(a));
+}
+
+// Host-testable Layer-40 MTP position-0 pairing descriptor (matches llama.cpp speculative.cpp:2036, 2155, 2278)
+// For a trunk chunk at [pos0 .. pos0 + M - 1], Layer 40 receives ALL M tokens at positions [pos0 .. pos0 + M - 1]:
+//   - index 0: (tokens[0], h = zeros if pos0 == 0 else h_trunk[pos0 - 1])
+//   - index i >= 1: (tokens[i], h_trunk[pos0 + i - 1])
+// Maintaining invariant mtp_pos == cur_pos == pos0 + M!
+struct MtpPairEntry {
+    int mtp_pos = 0;
+    int32_t token = 0;
+    int trunk_h_pos = -1; // -1 means zero hidden state (position 0), >= 0 means trunk hidden at that global pos
+};
+
+inline std::vector<MtpPairEntry> mtp_chunk_pairs(const int32_t* tokens, int pos0, int M) {
+    std::vector<MtpPairEntry> out;
+    out.reserve(static_cast<size_t>(M));
+    for (int i = 0; i < M; ++i) {
+        int p = pos0 + i;
+        out.push_back(MtpPairEntry{ p, tokens[i], p - 1 });
+    }
+    return out;
+}
+
+// PLE n-gram hash row indices for tokens at global positions [pos0 .. pos0 + M - 1]
+// history[0 .. pos0 + M - 1] contains the token sequence up through the current chunk.
+// Exact match to qwen4exp.cpp:1344-1370 (EOS resets preceding window; EOS itself does not cut its own context).
+inline void ple_compute_ngram_rows(
+    const int32_t* history,
+    int pos0,
+    int M,
+    int ngram_size,
+    int heads_per_ngram,
+    int eos_token_id,
+    const uint64_t* layer_multipliers,
+    const uint32_t* head_offsets,
+    const uint32_t* head_vocab_sizes,
+    int32_t* out_rows // [M * (ngram_size - 1) * heads_per_ngram]
+) {
+    const int n_heads = (ngram_size - 1) * heads_per_ngram;
+    for (int h = 0; h < n_heads; ++h) {
+        if (head_vocab_sizes[h] == 0) {
+            throw std::runtime_error("PLE head_vocab_sizes[" + std::to_string(h) + "] == 0");
+        }
+    }
+    std::vector<int64_t> ctx(static_cast<size_t>(ngram_size));
+    for (int i = 0; i < M; ++i) {
+        const int p = pos0 + i;
+        ctx[0] = static_cast<int64_t>(history[p]);
+        bool cut = false;
+        for (int s = 1; s < ngram_size; ++s) {
+            const int32_t t = (cut || p < s) ? -1 : history[p - s];
+            cut = cut || (t < 0) || (t == eos_token_id);
+            ctx[static_cast<size_t>(s)] = cut ? static_cast<int64_t>(eos_token_id) : static_cast<int64_t>(t);
+        }
+        for (int n = 2; n <= ngram_size; ++n) {
+            uint64_t mixed = static_cast<uint64_t>(ctx[0]) * layer_multipliers[0];
+            for (int j = 1; j < n; ++j) {
+                mixed ^= static_cast<uint64_t>(ctx[static_cast<size_t>(j)]) * layer_multipliers[static_cast<size_t>(j)];
+            }
+            const int base = (n - 2) * heads_per_ngram;
+            for (int g = 0; g < heads_per_ngram; ++g) {
+                const int h_i = base + g;
+                uint64_t row_u64 = (mixed % static_cast<uint64_t>(head_vocab_sizes[h_i])) +
+                                   static_cast<uint64_t>(head_offsets[h_i]);
+                out_rows[static_cast<size_t>(i) * n_heads + h_i] = static_cast<int32_t>(row_u64);
+            }
+        }
+    }
+}
+
+// Hyper-Connection mix CPU reference (matches qwen4exp.cpp:361-428)
+inline void hc_mix_cpu_ref(
+    const float* x,       // [hc, E]
+    const float* w_norm,  // [hc, E]
+    const float* w_down,  // [hc_lr, hc*E] row-major
+    const float* w_up,    // [hc*E, hc_lr] row-major
+    const float* w_inject,// [hc, hc*E] row-major (nullable)
+    int hc, int E, int hc_lr, float eps,
+    float* out_mixed,     // [E]
+    float* out_inject     // [hc] (nullable)
+) {
+    const int hc_dim = hc * E;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    std::vector<float> xn(static_cast<size_t>(hc_dim));
+    for (int s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (int e = 0; e < E; ++e) {
+            float v = x[s * E + e];
+            ss += static_cast<double>(v) * static_cast<double>(v);
+        }
+        float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(E)) + eps);
+        for (int e = 0; e < E; ++e) {
+            xn[static_cast<size_t>(s * E + e)] = x[s * E + e] * inv * w_norm[s * E + e];
+        }
+    }
+    std::vector<float> lo(static_cast<size_t>(hc_lr), 0.0f);
+    for (int r = 0; r < hc_lr; ++r) {
+        float acc = 0.0f;
+        for (int c = 0; c < hc_dim; ++c) acc += w_down[static_cast<size_t>(r) * hc_dim + c] * xn[static_cast<size_t>(c)];
+        float v = acc * inv_hc;
+        lo[static_cast<size_t>(r)] = v / (1.0f + std::exp(-v));
+    }
+    std::vector<float> gate(static_cast<size_t>(hc_dim), 0.0f);
+    for (int r = 0; r < hc_dim; ++r) {
+        float acc = 0.0f;
+        for (int c = 0; c < hc_lr; ++c) acc += w_up[static_cast<size_t>(r) * hc_lr + c] * lo[static_cast<size_t>(c)];
+        gate[static_cast<size_t>(r)] = acc;
+    }
+    for (int e = 0; e < E; ++e) {
+        float sum = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            float g = gate[static_cast<size_t>(s * E + e)];
+            sum += xn[static_cast<size_t>(s * E + e)] * (1.0f / (1.0f + std::exp(-g)));
+        }
+        out_mixed[e] = sum * inv_hc;
+    }
+    if (w_inject && out_inject) {
+        for (int s = 0; s < hc; ++s) {
+            float acc = 0.0f;
+            for (int c = 0; c < hc_dim; ++c) acc += w_inject[static_cast<size_t>(s) * hc_dim + c] * xn[static_cast<size_t>(c)];
+            out_inject[s] = acc * inv_hc;
+        }
+    }
+}
+
+// Hyper-Connection combine CPU reference (matches qwen4exp.cpp:430-458)
+inline void hc_combine_cpu_ref(
+    float* residual,      // [hc, E] updated in-place
+    const float* block_out,// [E]
+    const float* inject,  // [hc]
+    int hc, int E
+) {
+    for (int s = 0; s < hc; ++s) {
+        float w = 2.0f / (1.0f + std::exp(-inject[s]));
+        for (int e = 0; e < E; ++e) {
+            residual[s * E + e] += block_out[e] * w;
+        }
+    }
+}
+
+// QSA kpool block pooling & tail selection planner (exact match to llama-memory-hybrid-idx.cpp:884-1002)
+struct QsaKpoolPlan {
+    int b_first = 0;      // first newly completed block index
+    int b_last_excl = 0;  // exclusive end of newly completed block indices
+    int nv_blocks = 0;    // visible complete blocks for a token at pos
+    int n_tail = 0;       // incomplete tail token count in [0 .. kpool-1]
+    int tail_start = 0;   // first tail token position (nv_blocks * kpool)
+    bool needs_sparse = false;
+};
+
+inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) {
+    QsaKpoolPlan pl;
+    pl.b_first     = pos0 / kpool;
+    pl.b_last_excl = (pos0 + M) / kpool;
+    int last_pos   = pos0 + M - 1;
+    pl.nv_blocks   = (last_pos + 1) / kpool;
+    pl.n_tail      = (last_pos + 1) % kpool;
+    pl.tail_start  = pl.nv_blocks * kpool;
+    pl.needs_sparse = (pl.nv_blocks > (top_k / kpool));
+    return pl;
 }
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -548,6 +782,10 @@ inline void launch_moe_route(
 ) {
     constexpr int SG = 16;
     constexpr int MAX_PER_LANE = 32; // supports up to 512 experts
+    if (n_experts <= 0 || n_experts > SG * MAX_PER_LANE || top_k <= 0 || top_k > 16 || top_k > n_experts) {
+        throw std::runtime_error("launch_moe_route: unsupported n_experts=" + std::to_string(n_experts) +
+                                 " top_k=" + std::to_string(top_k));
+    }
     q.parallel_for(
         sycl::nd_range<1>(M * SG, SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -784,7 +1022,7 @@ inline void launch_gdn_beta_g(
         int h = idx % H_v;
         beta_out[idx] = 1.0f / (1.0f + sycl::exp(-beta_raw[idx]));
         float a = alpha_raw[idx] + dt_bias[h];
-        float sp = (a > 20.0f) ? a : sycl::log(1.0f + sycl::exp(a));
+        float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
         g_out[idx] = sp * ssm_a[h];
     });
 }
@@ -938,6 +1176,933 @@ inline void launch_gated_rmsnorm_silu(
             }
         }
     );
+}
+
+// =============================================================================
+// Qwen4 (qwen4exp) Fused Xe2 Kernels (0 B spill / 0 B private memory verified!)
+// =============================================================================
+
+// Broadcast [M, E] token embeddings -> [M, hc, E] wide Hyper-Connection residual
+inline void launch_hc_init(
+    sycl::queue& q, const float* emb, float* res_hc, int M, int hc, int E
+) {
+    const size_t total = static_cast<size_t>(M) * hc * E;
+    const int wg = 256;
+    const size_t glob = ((total + wg - 1) / wg) * wg;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        size_t g = it.get_global_id(0);
+        if (g >= total) return;
+        size_t e = g % static_cast<size_t>(E);
+        size_t m = g / (static_cast<size_t>(hc) * E);
+        res_hc[g] = emb[m * static_cast<size_t>(E) + e];
+    });
+}
+
+// Grouped RMSNorm over each HC stream independently: xn[m, s, e] = rmsnorm(x[m, s]) * w[s, e]
+inline void launch_hc_grouped_rmsnorm(
+    sycl::queue& q, const float* x, const float* w_norm, float* xn,
+    int M, int hc, int E, float eps
+) {
+    constexpr int WG = 256;
+    const int n_groups = M * hc;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ssum(WG, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
+            int ms = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int s = ms % hc;
+            const float* xp = x + static_cast<size_t>(ms) * E;
+            const float* wp = w_norm + static_cast<size_t>(s) * E;
+            float* op = xn + static_cast<size_t>(ms) * E;
+
+            float acc = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float v = xp[i];
+                acc += v * v;
+            }
+            ssum[tid] = acc;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) ssum[tid] += ssum[tid + st];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            float inv = sycl::rsqrt(ssum[0] / static_cast<float>(E) + eps);
+            for (int i = tid; i < E; i += WG) {
+                op[i] = xp[i] * inv * wp[i];
+            }
+        });
+    });
+}
+
+// Scale by 1/hc + SiLU on hc_down rows + optional split of hc_inject rows
+inline void launch_hc_silu_scale_split(
+    sycl::queue& q, const float* lo_inject, float* lo_out, float* inject_out,
+    int M, int hc_lr, int hc
+) {
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const int wg = 256;
+    if (inject_out != nullptr) {
+        const int stride = hc_lr + hc;
+        const size_t total = static_cast<size_t>(M) * stride;
+        const size_t glob = ((total + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+            size_t g = it.get_global_id(0);
+            if (g >= total) return;
+            int m = static_cast<int>(g / static_cast<size_t>(stride));
+            int c = static_cast<int>(g % static_cast<size_t>(stride));
+            float v = lo_inject[g] * inv_hc;
+            if (c < hc_lr) {
+                lo_out[static_cast<size_t>(m) * hc_lr + c] = v / (1.0f + sycl::exp(-v));
+            } else {
+                inject_out[static_cast<size_t>(m) * hc + (c - hc_lr)] = v;
+            }
+        });
+    } else {
+        const size_t total = static_cast<size_t>(M) * hc_lr;
+        const size_t glob = ((total + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+            size_t g = it.get_global_id(0);
+            if (g >= total) return;
+            float v = lo_inject[g] * inv_hc;
+            lo_out[g] = v / (1.0f + sycl::exp(-v));
+        });
+    }
+}
+
+// Pre-gated mean across HC streams: mixed[m, e] = (1/hc) * sum_s xn[m, s, e] * sigmoid(gate[m, s, e])
+inline void launch_hc_pre_gated_mean(
+    sycl::queue& q, const float* xn, const float* gate, float* mixed,
+    int M, int hc, int E
+) {
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const size_t total = static_cast<size_t>(M) * E;
+    const int wg = 256;
+    const size_t glob = ((total + wg - 1) / wg) * wg;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        size_t g = it.get_global_id(0);
+        if (g >= total) return;
+        size_t m = g / static_cast<size_t>(E);
+        size_t e = g % static_cast<size_t>(E);
+        const size_t base = m * static_cast<size_t>(hc) * E + e;
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            size_t idx = base + static_cast<size_t>(s) * E;
+            float gv = gate[idx];
+            acc += xn[idx] * (1.0f / (1.0f + sycl::exp(-gv)));
+        }
+        mixed[g] = acc * inv_hc;
+    });
+}
+
+// Post-combine scatter: res_hc[m, s, e] += block_out[m, e] * (2 * sigmoid(inject[m, s]))
+inline void launch_hc_post_combine(
+    sycl::queue& q, float* res_hc, const float* block_out, const float* inject,
+    int M, int hc, int E
+) {
+    const size_t total = static_cast<size_t>(M) * E;
+    const int wg = 256;
+    const size_t glob = ((total + wg - 1) / wg) * wg;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        size_t g = it.get_global_id(0);
+        if (g >= total) return;
+        size_t m = g / static_cast<size_t>(E);
+        size_t e = g % static_cast<size_t>(E);
+        float bv = block_out[g];
+        const float* inj = inject + m * static_cast<size_t>(hc);
+        float* rhc = res_hc + m * static_cast<size_t>(hc) * E + e;
+        for (int s = 0; s < hc; ++s) {
+            float w = 2.0f / (1.0f + sycl::exp(-inj[s]));
+            rhc[static_cast<size_t>(s) * E] += bv * w;
+        }
+    });
+}
+
+// Fused PLE gate + value gating + conv pre-norm (replaces 7 ops with 1 WG kernel, 0 B spill!)
+// Exact match to qwen4exp.cpp:1454-1480.
+inline void launch_ple_gate_norm(
+    sycl::queue& q,
+    const float* key,          // [M, hc, E]
+    const float* hidden,       // [M, hc, E]
+    const float* value,        // [M, E]
+    const float* w_norm_key,   // [hc, E]
+    const float* w_norm_query, // [hc, E]
+    const float* w_norm_conv,  // [hc, E]
+    float* gated_out,          // [M, hc, E]
+    float* norm_conv_out,      // [M, hc, E]
+    int M, int hc, int E, float eps
+) {
+    constexpr int WG = 256;
+    const int n_groups = M * hc;
+    const float inv_sqrt_e = 1.0f / std::sqrt(static_cast<float>(E));
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sk(WG, h);
+        sycl::local_accessor<float, 1> sq(WG, h);
+        sycl::local_accessor<float, 1> sdot(WG, h);
+        sycl::local_accessor<float, 1> sgate(WG, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
+            int ms  = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int m   = ms / hc;
+            int s   = ms % hc;
+            const float* kp = key    + static_cast<size_t>(ms) * E;
+            const float* qp = hidden + static_cast<size_t>(ms) * E;
+            const float* vp = value  + static_cast<size_t>(m)  * E;
+            const float* wk = w_norm_key   + static_cast<size_t>(s) * E;
+            const float* wq = w_norm_query + static_cast<size_t>(s) * E;
+            const float* wc = w_norm_conv  + static_cast<size_t>(s) * E;
+            float* go = gated_out     + static_cast<size_t>(ms) * E;
+            float* no = norm_conv_out + static_cast<size_t>(ms) * E;
+
+            // Pass 1: RMS norms of key and hidden simultaneously (dedicated sk/sq SLM buffers)
+            float acc_k = 0.0f, acc_q = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float kv = kp[i], qv = qp[i];
+                acc_k += kv * kv;
+                acc_q += qv * qv;
+            }
+            sk[tid] = acc_k;
+            sq[tid] = acc_q;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) { sk[tid] += sk[tid + st]; sq[tid] += sq[tid + st]; }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            float inv_k = sycl::rsqrt(sk[0] / static_cast<float>(E) + eps);
+            float inv_q = sycl::rsqrt(sq[0] / static_cast<float>(E) + eps);
+
+            // Pass 2: per-stream dot product of normed key & normed query (dedicated sdot SLM buffer)
+            float acc_dot = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float kn = kp[i] * inv_k * wk[i];
+                float qn = qp[i] * inv_q * wq[i];
+                acc_dot += kn * qn;
+            }
+            sdot[tid] = acc_dot;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) sdot[tid] += sdot[tid + st];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            float sc = sdot[0] * inv_sqrt_e;
+            float asc = sycl::fabs(sc);
+            float mag = sycl::sqrt(asc > 1e-6f ? asc : 1e-6f);
+            float sgn = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 0.0f);
+            float gate = 1.0f / (1.0f + sycl::exp(-(sgn * mag)));
+
+            // Pass 3: gated = value * gate, plus RMS norm sum of gated (dedicated sgate SLM buffer)
+            float acc_g = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float gv = vp[i] * gate;
+                go[i] = gv;
+                acc_g += gv * gv;
+            }
+            sgate[tid] = acc_g;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) sgate[tid] += sgate[tid + st];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            float inv_g = sycl::rsqrt(sgate[0] / static_cast<float>(E) + eps);
+
+            // Pass 4: normalized gated value for dilated conv1d
+            for (int i = tid; i < E; i += WG) {
+                no[i] = go[i] * inv_g * wc[i];
+            }
+        });
+    });
+}
+
+// Fused PLE Dilated Causal Conv1d (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out
+// All 9 history slots held in pure scalar SSA registers (0 B spill / 0 B private memory!).
+// Exact match to qwen4exp.cpp:1482-1513.
+inline void launch_ple_dilated_conv1d_add(
+    sycl::queue& q,
+    const float* norm_conv_in, // [M, hc_dim]
+    const float* gated_in,     // [M, hc_dim]
+    const float* conv_w,       // [hc_dim, 4]
+    float* conv_state,         // [hc_dim, 9]
+    float* res_hc,             // [M, hc_dim] updated in-place
+    int M, int hc_dim,
+    float* state_snaps = nullptr // optional [(M-1), hc_dim, 9] for MTP rollback
+) {
+    constexpr int WG = 256;
+    const size_t glob = ((static_cast<size_t>(hc_dim) + WG - 1) / WG) * WG;
+    const size_t snap_stride = static_cast<size_t>(hc_dim) * 9;
+    q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+        int c = static_cast<int>(it.get_global_id(0));
+        if (c >= hc_dim) return;
+        const float* cw = conv_w + static_cast<size_t>(c) * 4;
+        float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+        float* st = conv_state + static_cast<size_t>(c) * 9;
+        float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3], s4 = st[4];
+        float s5 = st[5], s6 = st[6], s7 = st[7], s8 = st[8];
+
+        for (int m = 0; m < M; ++m) {
+            size_t idx = static_cast<size_t>(m) * hc_dim + c;
+            float cur = norm_conv_in[idx];
+            float y = s0 * w0 + s3 * w1 + s6 * w2 + cur * w3;
+            s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5;
+            s5 = s6; s6 = s7; s7 = s8; s8 = cur;
+            float act = y / (1.0f + sycl::exp(-y));
+            res_hc[idx] += gated_in[idx] + act;
+            if (state_snaps && m < M - 1) {
+                float* sp = state_snaps + static_cast<size_t>(m) * snap_stride + static_cast<size_t>(c) * 9;
+                sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
+                sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8;
+            }
+        }
+        st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3; st[4] = s4;
+        st[5] = s5; st[6] = s6; st[7] = s7; st[8] = s8;
+    });
+}
+
+// Qwen4 GDN beta & gate from merged [M, 2*H_v] (rows 0..H_v-1 = beta, H_v..2*H_v-1 = alpha)
+inline void launch_gdn_beta_g_merged(
+    sycl::queue& q,
+    const float* ba_raw,
+    const float* dt_bias, const float* ssm_a,
+    float* beta_out, float* g_out,
+    int M, int H_v
+) {
+    const int total = M * H_v;
+    const int wg = 128;
+    const int glob = ((total + wg - 1) / wg) * wg;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        int idx = static_cast<int>(it.get_global_id(0));
+        if (idx >= total) return;
+        int m = idx / H_v;
+        int h = idx % H_v;
+        const float* row = ba_raw + static_cast<size_t>(m) * (2 * H_v);
+        float br = row[h];
+        float ar = row[H_v + h];
+        beta_out[idx] = 1.0f / (1.0f + sycl::exp(-br));
+        float a = ar + dt_bias[h];
+        float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
+        g_out[idx] = sp * ssm_a[h];
+    });
+}
+
+// Strided GDN Conv1d + SiLU + Q/K/V split with optional per-step snapshot for MTP rollback
+inline void launch_conv1d_silu_split_strided(
+    sycl::queue& q,
+    const float* qkvz_in, int in_row_stride,
+    const float* conv_w, float* conv_state,
+    float* q_out, float* k_out, float* v_out,
+    int M, int qk_dim, int v_dim,
+    float* state_snaps = nullptr // optional [(M-1), conv_dim, 3]
+) {
+    const int conv_dim = 2 * qk_dim + v_dim;
+    const int wg = 256;
+    const int glob = ((conv_dim + wg - 1) / wg) * wg;
+    const size_t snap_stride = static_cast<size_t>(conv_dim) * 3;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        int c = static_cast<int>(it.get_global_id(0));
+        if (c >= conv_dim) return;
+        const float* cw = conv_w + static_cast<size_t>(c) * 4;
+        float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+        float* st = conv_state + static_cast<size_t>(c) * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+
+        for (int m = 0; m < M; ++m) {
+            float cur = qkvz_in[static_cast<size_t>(m) * in_row_stride + c];
+            float y = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+            s0 = s1; s1 = s2; s2 = cur;
+            float act = y / (1.0f + sycl::exp(-y));
+            if (c < qk_dim)          q_out[static_cast<size_t>(m) * qk_dim + c] = act;
+            else if (c < 2 * qk_dim) k_out[static_cast<size_t>(m) * qk_dim + (c - qk_dim)] = act;
+            else                     v_out[static_cast<size_t>(m) * v_dim  + (c - 2 * qk_dim)] = act;
+            if (state_snaps && m < M - 1) {
+                float* sp = state_snaps + static_cast<size_t>(m) * snap_stride + static_cast<size_t>(c) * 3;
+                sp[0] = s0; sp[1] = s1; sp[2] = s2;
+            }
+        }
+        st[0] = s0; st[1] = s1; st[2] = s2;
+    });
+}
+
+// Compile-time unrolled 0-spill Qwen4 GDN recurrence with optional MTP per-step state snapshots
+template <int S_CONST>
+inline void launch_gdn_step_qwen4_impl(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state, float* out,
+    int M, int H_k, int H_v, int hv_offset = 0,
+    float* state_snaps = nullptr // optional [(M-1), H_v * S_CONST * S_CONST]
+) {
+    constexpr int SG = 16;
+    constexpr int WG_SG = 16;
+    constexpr int N_P = S_CONST / SG;
+    const int total_rows = H_v * S_CONST;
+    const int num_wgs = (total_rows + WG_SG - 1) / WG_SG;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
+    const size_t snap_stride = static_cast<size_t>(H_v) * S_CONST * S_CONST;
+
+    q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int row   = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (row >= total_rows) return;
+
+            int h_v = row / S_CONST, j = row % S_CONST;
+            int h_k = (hv_offset + h_v) % H_k;
+
+            float* mptr = ssm_state + static_cast<size_t>(row) * S_CONST;
+            float m_reg[N_P];
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) m_reg[p] = mptr[lane + p * SG];
+
+            for (int m = 0; m < M; ++m) {
+                float decay = sycl::exp(g[static_cast<size_t>(m) * H_v + h_v]);
+                float bv    = beta[static_cast<size_t>(m) * H_v + h_v];
+                float vv    = V[(static_cast<size_t>(m) * H_v + h_v) * S_CONST + j];
+                const float* kp = K + (static_cast<size_t>(m) * H_k + h_k) * S_CONST;
+                const float* qp = Q + (static_cast<size_t>(m) * H_k + h_k) * S_CONST;
+
+                float k_reg[N_P];
+                float dot_mk = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    int d = lane + p * SG;
+                    m_reg[p] *= decay;
+                    k_reg[p] = kp[d];
+                    dot_mk += m_reg[p] * k_reg[p];
+                }
+                float pred = sycl::reduce_over_group(sg, dot_mk, sycl::plus<float>());
+                float delta = (vv - pred) * bv;
+
+                float dot_mq = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    int d = lane + p * SG;
+                    m_reg[p] += delta * k_reg[p];
+                    dot_mq += m_reg[p] * qp[d];
+                }
+                float o = sycl::reduce_over_group(sg, dot_mq, sycl::plus<float>()) * q_scale;
+                if (lane == 0) out[(static_cast<size_t>(m) * H_v + h_v) * S_CONST + j] = o;
+
+                if (state_snaps && m < M - 1) {
+                    float* sptr = state_snaps + static_cast<size_t>(m) * snap_stride + static_cast<size_t>(row) * S_CONST;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) sptr[lane + p * SG] = m_reg[p];
+                }
+            }
+
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) mptr[lane + p * SG] = m_reg[p];
+        }
+    );
+}
+
+// Qwen4 GDN Gated RMSNorm with SIGMOID gate (qwen4exp.cpp:719-724), reading Z from strided qkvz buffer
+inline void launch_gated_rmsnorm_sigmoid_strided(
+    sycl::queue& q,
+    const float* x, const float* z_base, int z_row_stride, int z_col_offset,
+    const float* weight, float* out,
+    int M, int n_heads, int head_dim, float eps
+) {
+    constexpr int SG = 16;
+    const int total_heads = M * n_heads;
+    const int wg_heads = 16;
+    const int num_wgs = (total_heads + wg_heads - 1) / wg_heads;
+    q.parallel_for(
+        sycl::nd_range<1>(num_wgs * wg_heads * SG, wg_heads * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int idx   = static_cast<int>(it.get_group(0)) * wg_heads + sg_id;
+            if (idx >= total_heads) return;
+            int m = idx / n_heads;
+            int h = idx % n_heads;
+            const float* xp = x + static_cast<size_t>(idx) * head_dim;
+            const float* zp = z_base + static_cast<size_t>(m) * z_row_stride + z_col_offset + static_cast<size_t>(h) * head_dim;
+            float* op       = out + static_cast<size_t>(idx) * head_dim;
+            float s = 0.0f;
+            for (int i = lane; i < head_dim; i += SG) { float v = xp[i]; s += v * v; }
+            s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+            float inv = sycl::rsqrt(s / static_cast<float>(head_dim) + eps);
+            for (int i = lane; i < head_dim; i += SG) {
+                float zv = zp[i];
+                op[i] = xp[i] * inv * weight[i] * (1.0f / (1.0f + sycl::exp(-zv)));
+            }
+        }
+    );
+}
+
+// QSA Indexer: store raw un-normed un-rotated indexer keys into circular ring buffer
+inline void launch_qsa_store_k_raw(
+    sycl::queue& q, const float* k_raw, float* k_raw_ring,
+    int M, int pos0, int raw_ring, int idx_dim
+) {
+    const size_t total = static_cast<size_t>(M) * idx_dim;
+    const int wg = 256;
+    const size_t glob = ((total + wg - 1) / wg) * wg;
+    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        size_t g = it.get_global_id(0);
+        if (g >= total) return;
+        int m = static_cast<int>(g / static_cast<size_t>(idx_dim));
+        int d = static_cast<int>(g % static_cast<size_t>(idx_dim));
+        int slot = (pos0 + m) % raw_ring;
+        k_raw_ring[static_cast<size_t>(slot) * idx_dim + d] = k_raw[g];
+    });
+}
+
+// QSA Indexer: pool newly completed blocks [b_first .. b_last_excl - 1]
+// Exact match to qwen4exp.cpp:852-868 (mean over kpool -> RMSNorm -> partial NEOX RoPE=64 at pos=b*kpool -> F16)
+inline void launch_qsa_pool_blocks_128(
+    sycl::queue& q,
+    const float* k_raw_ring, int raw_ring,
+    const float* k_norm_w,
+    sycl::half* idx_k_pooled,
+    int b_first, int n_new, int kpool,
+    float eps, float theta
+) {
+    if (n_new <= 0) return;
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    constexpr int WG_SG = 16;
+    const int num_wgs = (n_new + WG_SG - 1) / WG_SG;
+    const float inv_kp = 1.0f / static_cast<float>(kpool);
+
+    q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int bi    = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (bi >= n_new) return;
+            int b = b_first + bi;
+            int pos_first = b * kpool;
+
+            float val[N_P];
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) val[p] = 0.0f;
+
+            for (int j = 0; j < kpool; ++j) {
+                int slot = (pos_first + j) % raw_ring;
+                const float* kr = k_raw_ring + static_cast<size_t>(slot) * D;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) val[p] += kr[lane + p * SG];
+            }
+
+            float ss = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) {
+                val[p] *= inv_kp;
+                ss += val[p] * val[p];
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            float inv_rms = sycl::rsqrt(ss / static_cast<float>(D) + eps);
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) {
+                val[p] = val[p] * inv_rms * k_norm_w[lane + p * SG];
+            }
+
+            // Partial NEOX RoPE (rope_dim = 64, half = 32): pairs (val[0], val[2]) and (val[1], val[3])
+            {
+                float f0 = sycl::pow(theta, -2.0f * static_cast<float>(lane) / 64.0f);
+                float a0 = static_cast<float>(pos_first) * f0;
+                float c0 = sycl::cos(a0), s0 = sycl::sin(a0);
+                float x0 = val[0], x1 = val[2];
+                val[0] = x0 * c0 - x1 * s0;
+                val[2] = x0 * s0 + x1 * c0;
+
+                float f1 = sycl::pow(theta, -2.0f * static_cast<float>(lane + 16) / 64.0f);
+                float a1 = static_cast<float>(pos_first) * f1;
+                float c1 = sycl::cos(a1), s1 = sycl::sin(a1);
+                float y0 = val[1], y1 = val[3];
+                val[1] = y0 * c1 - y1 * s1;
+                val[3] = y0 * s1 + y1 * c1;
+            }
+
+            sycl::half* dst = idx_k_pooled + static_cast<size_t>(b) * D;
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) dst[lane + p * SG] = static_cast<sycl::half>(val[p]);
+        }
+    );
+}
+
+// QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
+inline void launch_qsa_score_128(
+    sycl::queue& q,
+    const float* q_idx,         // [M, idx_n_head, 128]
+    const sycl::half* k_pooled, // [max_blocks, 128]
+    float* scores,              // [M, n_pool_stride]
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head
+) {
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    constexpr int WG_SG = 16;
+    const int total = M * n_pool_stride;
+    const int num_wgs = (total + WG_SG - 1) / WG_SG;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    q.parallel_for(
+        sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            int sg_id = static_cast<int>(sg.get_group_linear_id());
+            int lane  = static_cast<int>(sg.get_local_linear_id());
+            int mb    = static_cast<int>(it.get_group(0)) * WG_SG + sg_id;
+            if (mb >= total) return;
+            int m = mb / n_pool_stride;
+            int b = mb % n_pool_stride;
+            int nv = (pos0 + m + 1) / kpool;
+            if (nv <= n_top_pool || b >= nv) return;
+
+            const sycl::half* kp = k_pooled + static_cast<size_t>(b) * D;
+            float kv[N_P];
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) kv[p] = static_cast<float>(kp[lane + p * SG]);
+
+            float total_s = 0.0f;
+            for (int h = 0; h < idx_n_head; ++h) {
+                const float* qp = q_idx + (static_cast<size_t>(m) * idx_n_head + h) * D;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) dot += qp[lane + p * SG] * kv[p];
+                dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                if (dot > 0.0f) total_s += dot;
+            }
+            if (lane == 0) scores[static_cast<size_t>(m) * n_pool_stride + b] = total_s * scale;
+        }
+    );
+}
+
+// QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM (80 B SLM, 0 B spill!)
+// Exact deterministic tie-breaking by lowest block index b.
+inline void launch_qsa_topk_blocks(
+    sycl::queue& q,
+    const float* scores,   // [M, n_pool_stride]
+    int32_t* top_blocks,   // [M, n_top_pool]
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride
+) {
+    constexpr int WG = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(16, h);
+        sycl::local_accessor<uint32_t, 1> state(4, h); // [0]=prefix, [1]=rem_k, [2]=count_gt, [3]=chunk_eq
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+            int m   = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int nv  = (pos0 + m + 1) / kpool;
+            if (nv <= n_top_pool) return;
+
+            const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
+            int32_t* out_row  = top_blocks + static_cast<size_t>(m) * n_top_pool;
+
+            if (tid == 0) {
+                state[0] = 0u;
+                state[1] = static_cast<uint32_t>(n_top_pool);
+                state[2] = 0u;
+                state[3] = 0u;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            uint32_t prefix_mask = 0u;
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                if (tid < 16) hist[tid] = 0u;
+                it.barrier(sycl::access::fence_space::local_space);
+
+                uint32_t cur_prefix = state[0];
+                for (int b = tid; b < nv; b += WG) {
+                    float v = srow[b];
+                    uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    if ((u & prefix_mask) == cur_prefix) {
+                        uint32_t bin = (u >> shift) & 0xFu;
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                            sycl::memory_scope::work_group, sycl::access::address_space::local_space> aref(hist[bin]);
+                        aref.fetch_add(1u);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+
+                if (tid == 0) {
+                    uint32_t rem = state[1];
+                    for (int bin = 15; bin >= 0; --bin) {
+                        uint32_t cnt = hist[bin];
+                        if (cnt < rem) {
+                            rem -= cnt;
+                        } else {
+                            state[0] = cur_prefix | (static_cast<uint32_t>(bin) << shift);
+                            state[1] = rem;
+                            break;
+                        }
+                    }
+                }
+                prefix_mask |= (0xFu << shift);
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+
+            const uint32_t thresh = state[0];
+            // Pass 2a: collect all strictly greater blocks
+            for (int b = tid; b < nv; b += WG) {
+                float v = srow[b];
+                uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if (u > thresh) {
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                        sycl::memory_scope::work_group, sycl::access::address_space::local_space> aref(state[2]);
+                    uint32_t slot = aref.fetch_add(1u);
+                    if (slot < static_cast<uint32_t>(n_top_pool)) out_row[slot] = b;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // Pass 2b: deterministic lowest-b fill for exact ties u == thresh
+            for (int base = 0; base < nv; base += WG) {
+                uint32_t filled = state[2];
+                if (filled >= static_cast<uint32_t>(n_top_pool)) break;
+                int b = base + tid;
+                uint32_t eq = 0u;
+                if (b < nv) {
+                    float v = srow[b];
+                    uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
+                    if (u == thresh) eq = 1u;
+                }
+                uint32_t rank = sycl::exclusive_scan_over_group(it.get_group(), eq, sycl::plus<uint32_t>());
+                if (eq && (filled + rank < static_cast<uint32_t>(n_top_pool))) {
+                    out_row[filled + rank] = b;
+                }
+                if (tid == WG - 1) state[2] = filled + rank + eq;
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+        });
+    });
+}
+
+// Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
+// Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
+template <bool Q8_KV>
+inline void launch_qsa_sparse_attn_256(
+    sycl::queue& q,
+    const float* Q,
+    const sycl::half* k_f16, const sycl::half* v_f16,
+    const int8_t* k_q8, const sycl::half* k_sc,
+    const int8_t* v_q8, const sycl::half* v_sc,
+    const int32_t* top_blocks, // [M, n_top_pool]
+    float* out,
+    int M, int pos0, int kpool, int n_top_pool,
+    int n_heads, int n_kv_heads, float scale
+) {
+    constexpr int SG = 16;
+    constexpr int NSG = 16;
+    constexpr int HD = 256;
+    constexpr int N_PER_LANE = HD / SG; // 16
+    const int kv_dim = n_kv_heads * HD;
+    const int kv_blks = kv_dim / 32;
+    const int hd_blks = HD / 32;
+    const int gqa_ratio = n_heads / n_kv_heads;
+    const int total_wg = M * n_heads;
+
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smax(NSG, h);
+        sycl::local_accessor<float, 1> ssum(NSG, h);
+        sycl::local_accessor<float, 1> sscale(NSG, h);
+        sycl::local_accessor<float, 1> sout(NSG * HD, h);
+
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(total_wg) * NSG * SG, NSG * SG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                int wg_id = static_cast<int>(it.get_group(0));
+                int sg_id = static_cast<int>(sg.get_group_linear_id());
+                int lane  = static_cast<int>(sg.get_local_linear_id());
+                int m = wg_id / n_heads;
+                int qh = wg_id % n_heads;
+                int kvh = qh / gqa_ratio;
+
+                int p = pos0 + m;
+                int seq_len = p + 1;
+                int nv = seq_len / kpool;
+                int n_tail = seq_len % kpool;
+                bool use_sparse = (nv > n_top_pool);
+                int n_top_toks = n_top_pool * kpool;
+                int n_attend = use_sparse ? (n_top_toks + n_tail) : seq_len;
+                const int32_t* tb = top_blocks + static_cast<size_t>(m) * n_top_pool;
+
+                const float* qptr = Q + (static_cast<size_t>(m) * n_heads + qh) * HD;
+                float q_reg[N_PER_LANE];
+                float acc[N_PER_LANE];
+                #pragma unroll
+                for (int j = 0; j < N_PER_LANE; ++j) {
+                    q_reg[j] = qptr[lane + j * SG];
+                    acc[j] = 0.0f;
+                }
+
+                float max_s = -1e38f;
+                float sum_e = 0.0f;
+
+                for (int idx = sg_id; idx < n_attend; idx += NSG) {
+                    int t;
+                    if (!use_sparse) {
+                        t = idx;
+                    } else if (idx < n_top_toks) {
+                        t = tb[idx / kpool] * kpool + (idx % kpool);
+                    } else {
+                        t = nv * kpool + (idx - n_top_toks);
+                    }
+                    size_t tg = static_cast<size_t>(t);
+                    size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * HD;
+                    float dot = 0.0f;
+                    if constexpr (!Q8_KV) {
+                        const sycl::half* kp = k_f16 + kv_off;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
+                    } else {
+                        const int8_t* kp = k_q8 + kv_off;
+                        const sycl::half* ksp = k_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
+                        }
+                    }
+                    float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+
+                    float new_max = (score > max_s) ? score : max_s;
+                    float alpha = (sum_e > 0.0f) ? sycl::exp(max_s - new_max) : 0.0f;
+                    float beta = sycl::exp(score - new_max);
+                    sum_e = sum_e * alpha + beta;
+                    max_s = new_max;
+
+                    if constexpr (!Q8_KV) {
+                        const sycl::half* vp = v_f16 + kv_off;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
+                    } else {
+                        const int8_t* vp = v_q8 + kv_off;
+                        const sycl::half* vsp = v_sc + tg * kv_blks + static_cast<size_t>(kvh) * hd_blks;
+                        #pragma unroll
+                        for (int j = 0; j < N_PER_LANE; ++j) {
+                            int d = lane + j * SG;
+                            acc[j] = acc[j] * alpha + beta * (static_cast<float>(vsp[d >> 5]) * static_cast<float>(vp[d]));
+                        }
+                    }
+                }
+
+                if (lane == 0) { smax[sg_id] = max_s; ssum[sg_id] = sum_e; }
+                #pragma unroll
+                for (int j = 0; j < N_PER_LANE; ++j) sout[sg_id * HD + lane + j * SG] = acc[j];
+                it.barrier(sycl::access::fence_space::local_space);
+
+                if (sg_id == 0) {
+                    float g_max = -1e38f;
+                    for (int s = 0; s < NSG; ++s) if (ssum[s] > 0.0f && smax[s] > g_max) g_max = smax[s];
+                    float g_sum = 0.0f;
+                    for (int s = 0; s < NSG; ++s) {
+                        float ws = (ssum[s] > 0.0f) ? sycl::exp(smax[s] - g_max) : 0.0f;
+                        if (lane == 0) sscale[s] = ws;
+                        g_sum += ssum[s] * ws;
+                    }
+                    sycl::group_barrier(sg);
+                    float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+                    float* optr = out + (static_cast<size_t>(m) * n_heads + qh) * HD;
+                    #pragma unroll
+                    for (int j = 0; j < N_PER_LANE; ++j) {
+                        int d = lane + j * SG;
+                        float val = 0.0f;
+                        for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
+                        optr[d] = val * inv_sum;
+                    }
+                }
+            }
+        );
+    });
+}
+
+// MTP input prep: eh_cat[m*hc + s] = [rmsnorm(tok_embd[m], enorm), rmsnorm(h[m, s], hnorm[s])]
+inline void launch_mtp_eh_concat(
+    sycl::queue& q,
+    const float* tok_embd, // [M, E]
+    const float* h_in,     // [M, hc, E]
+    const float* enorm,    // [E]
+    const float* hnorm,    // [hc, E]
+    float* eh_cat,         // [M * hc, 2 * E]
+    int M, int hc, int E, float eps
+) {
+    constexpr int WG = 256;
+    const int n_groups = M * hc;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> se(WG, h);
+        sycl::local_accessor<float, 1> sh(WG, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
+            int ms  = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            int m   = ms / hc;
+            int s   = ms % hc;
+            const float* ep = tok_embd + static_cast<size_t>(m)  * E;
+            const float* hp = h_in     + static_cast<size_t>(ms) * E;
+            const float* wn = hnorm    + static_cast<size_t>(s)  * E;
+            float* out_row  = eh_cat   + static_cast<size_t>(ms) * (2 * E);
+
+            float ae = 0.0f, ah = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float ev = ep[i], hv = hp[i];
+                ae += ev * ev;
+                ah += hv * hv;
+            }
+            se[tid] = ae;
+            sh[tid] = ah;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) { se[tid] += se[tid + st]; sh[tid] += sh[tid + st]; }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            float inv_e = sycl::rsqrt(se[0] / static_cast<float>(E) + eps);
+            float inv_h = sycl::rsqrt(sh[0] / static_cast<float>(E) + eps);
+            for (int i = tid; i < E; i += WG) {
+                out_row[i]     = ep[i] * inv_e * enorm[i];
+                out_row[E + i] = hp[i] * inv_h * wn[i];
+            }
+        });
+    });
+}
+
+// Vocab-sharded batched deterministic argmax: returns global vocab ID + max logit value per row
+inline void launch_argmax_val_batched(
+    sycl::queue& q, const float* logits, int B, int local_vocab, int vocab_offset,
+    int32_t* out_ids, float* out_vals
+) {
+    constexpr int WG = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smax(WG, h);
+        sycl::local_accessor<int32_t, 1> sidx(WG, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * WG, WG), [=](sycl::nd_item<1> it) {
+            int b = static_cast<int>(it.get_group(0));
+            int tid = static_cast<int>(it.get_local_id(0));
+            const float* lb = logits + static_cast<size_t>(b) * local_vocab;
+            float best_v = -1e38f;
+            int32_t best_i = vocab_offset;
+            for (int i = tid; i < local_vocab; i += WG) {
+                float v = lb[i];
+                if (v > best_v) { best_v = v; best_i = vocab_offset + i; }
+            }
+            smax[tid] = best_v;
+            sidx[tid] = best_i;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int stride = WG / 2; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    float ov = smax[tid + stride];
+                    int32_t oi = sidx[tid + stride];
+                    if (ov > smax[tid] || (ov == smax[tid] && oi < sidx[tid])) {
+                        smax[tid] = ov;
+                        sidx[tid] = oi;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            if (tid == 0) {
+                out_ids[b]  = sidx[0];
+                out_vals[b] = smax[0];
+            }
+        });
+    });
 }
 
 #endif // B70_SHARED_HOST_ONLY

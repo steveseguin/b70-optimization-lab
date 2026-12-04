@@ -4,11 +4,13 @@
 //   - DenseGraph  : llama, qwen2, qwen3, phi3, qwen3moe  (1x/2x/4x TP, XMX prefill, wide batch B<=32)
 //   - Gemma4Graph : gemma4 dense (12B) & MoE (26B-A4B)   (1x, SWA+Global HD=512, XMX prefill, wide batch B<=32)
 //   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
+//   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
 
 #include "../../shared/gguf.hpp"
 #include "models/dense_graph.hpp"
 #include "models/gemma4_graph.hpp"
 #include "models/qwen35_graph.hpp"
+#include "models/qwen4_graph.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -37,12 +39,13 @@ public:
     std::unique_ptr<ModelGraph> graph;
 
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
-                    int ctx_limit, bool use_q8_kv, int num_slots = 1)
+                    int ctx_limit, bool use_q8_kv, int num_slots = 1,
+                    const std::string& ple_path = "", int mtp_draft = -1)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
-        GGUFFile gguf(gguf_path);
+        GGUFFile gguf(gguf_path, ple_path);
         cfg = gguf.cfg;
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
 
@@ -56,8 +59,16 @@ public:
             graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
         } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
             graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
+        } else if (cfg.arch == "qwen4exp") {
+            if (wide_slots > 1) {
+                throw std::runtime_error("qwen4exp supports 1 slot only (got --slots " + std::to_string(wide_slots) + ")");
+            }
+            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft);
         } else {
             throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+        }
+        if (!graph->supports_wide_batch()) {
+            wide_slots = graph->max_wide_slots();
         }
 
         total_vram_bytes = graph->total_vram_bytes();
@@ -72,19 +83,22 @@ public:
         std::fprintf(
             stderr,
             "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d slots=%d kv=%s | VRAM=%.2f GiB | %.2fs\n",
+            "ctx=%d slots=%d kv=%s mtp=%d | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             card_s.c_str(), cards.size(),
             max_ctx, wide_slots, q8_kv ? "q8_0 (balanced)" : "f16 (lossless)",
+            graph->mtp_draft_count(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
     }
 
     UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
         : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
+
+    int mtp_draft_count() const { return graph ? graph->mtp_draft_count() : 0; }
 
     void reset() {
         graph->reset();
@@ -113,6 +127,13 @@ public:
 
     int32_t decode_step(int32_t tok) {
         return forward_chunk(&tok, 1, true);
+    }
+
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted = nullptr, int* out_accepted = nullptr,
+                         const std::vector<int32_t>* stop_ids = nullptr) {
+        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        cur_pos = graph->current_pos();
     }
 
     void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,

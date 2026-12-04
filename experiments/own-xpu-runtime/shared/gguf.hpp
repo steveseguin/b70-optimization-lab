@@ -7,10 +7,15 @@
 
 #include "platform.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -99,7 +104,11 @@ inline size_t ggml_row_bytes(uint32_t t, uint64_t ne0) {
     size_t bl = ggml_block_elems(t);
     size_t bb = ggml_block_bytes(t);
     if (ne0 % bl != 0) throw std::runtime_error("Tensor ne0 not divisible by block size");
-    return static_cast<size_t>(ne0 / bl) * bb;
+    uint64_t n_blocks = ne0 / bl;
+    if (n_blocks > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / bb)) {
+        throw std::runtime_error("Tensor row byte size overflow");
+    }
+    return static_cast<size_t>(n_blocks) * bb;
 }
 
 inline const char* ggml_type_name(uint32_t t) {
@@ -243,6 +252,163 @@ inline float ue4m3_to_f32(uint8_t x) {
     return raw * 0.5f;
 }
 
+// Host/device row dequantizers for lazy-mmap PLE lookup (IQ4_NL primary, plus generic fallback)
+inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int n) {
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        const float d = f16_bits_to_f32(rd_u16(blk));
+        const uint8_t* qs = blk + 2;
+        float* out = dst + static_cast<size_t>(b) * 32;
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t byte = qs[i];
+            out[i]      = d * iq4nl_val(byte & 0x0F);
+            out[i + 16] = d * iq4nl_val(byte >> 4);
+        }
+    }
+}
+
+inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
+    if (wtype == GGML_IQ4_NL) {
+        dequant_iq4_nl_row(src, dst, n);
+        return;
+    }
+    if (wtype == GGML_F32) {
+        std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
+        return;
+    }
+    if (wtype == GGML_F16) {
+        for (int i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(rd_u16(src + static_cast<size_t>(i) * 2));
+        return;
+    }
+    if (wtype == GGML_BF16) {
+        for (int i = 0; i < n; ++i) dst[i] = bf16_bits_to_f32(rd_u16(src + static_cast<size_t>(i) * 2));
+        return;
+    }
+    if (wtype == GGML_Q8_0) {
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 34;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            float* out = dst + static_cast<size_t>(b) * 32;
+            for (int i = 0; i < 32; ++i) out[i] = d * static_cast<float>(qs[i]);
+        }
+        return;
+    }
+    if (wtype == GGML_Q4_0) {
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const uint8_t* qs = blk + 2;
+            float* out = dst + static_cast<size_t>(b) * 32;
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t byte = qs[i];
+                out[i]      = d * static_cast<float>((byte & 0x0F) - 8);
+                out[i + 16] = d * static_cast<float>((byte >> 4) - 8);
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_Q4_K) {
+        const int nb = n / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 144;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const float dmin = f16_bits_to_f32(rd_u16(blk + 2));
+            float* out = dst + static_cast<size_t>(b) * 256;
+            for (int grp = 0; grp < 4; ++grp) {
+                uint8_t sc0, mn0, sc1, mn1;
+                get_scale_min_k4(grp * 2 + 0, blk + 4, sc0, mn0);
+                get_scale_min_k4(grp * 2 + 1, blk + 4, sc1, mn1);
+                const float d0 = d * sc0, m0 = dmin * mn0;
+                const float d1 = d * sc1, m1 = dmin * mn1;
+                const uint8_t* q = blk + 16 + grp * 32;
+                for (int l = 0; l < 32; ++l) {
+                    out[grp * 64 + l]      = d0 * static_cast<float>(q[l] & 0x0F) - m0;
+                    out[grp * 64 + 32 + l] = d1 * static_cast<float>(q[l] >> 4)   - m1;
+                }
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_Q5_K) {
+        const int nb = n / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 176;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const float dmin = f16_bits_to_f32(rd_u16(blk + 2));
+            float* out = dst + static_cast<size_t>(b) * 256;
+            for (int grp = 0; grp < 4; ++grp) {
+                uint8_t sc0, mn0, sc1, mn1;
+                get_scale_min_k4(grp * 2 + 0, blk + 4, sc0, mn0);
+                get_scale_min_k4(grp * 2 + 1, blk + 4, sc1, mn1);
+                const float d0 = d * sc0, m0 = dmin * mn0;
+                const float d1 = d * sc1, m1 = dmin * mn1;
+                const uint8_t* q = blk + 48 + grp * 32;
+                const uint8_t* hb = blk + 16;
+                const uint8_t bit0 = static_cast<uint8_t>(1u << (grp * 2));
+                const uint8_t bit1 = static_cast<uint8_t>(1u << (grp * 2 + 1));
+                for (int l = 0; l < 32; ++l) {
+                    int q0 = (q[l] & 0x0F) + ((hb[l] & bit0) ? 16 : 0);
+                    int q1 = (q[l] >> 4)   + ((hb[l] & bit1) ? 16 : 0);
+                    out[grp * 64 + l]      = d0 * static_cast<float>(q0) - m0;
+                    out[grp * 64 + 32 + l] = d1 * static_cast<float>(q1) - m1;
+                }
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_Q6_K) {
+        const int nb = n / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 210;
+            const float d = f16_bits_to_f32(rd_u16(blk + 208));
+            float* out = dst + static_cast<size_t>(b) * 256;
+            for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                const uint8_t* ql = blk + half_idx * 64;
+                const uint8_t* qh = blk + 128 + half_idx * 32;
+                const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192) + half_idx * 8;
+                float* ho = out + half_idx * 128;
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    int q1 = ((ql[l]      & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    int q3 = ((ql[l]      >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    int q4 = ((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    ho[l +  0] = d * sc[is + 0] * q1;
+                    ho[l + 32] = d * sc[is + 2] * q2;
+                    ho[l + 64] = d * sc[is + 4] * q3;
+                    ho[l + 96] = d * sc[is + 6] * q4;
+                }
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_IQ4_XS) {
+        const int nb = n / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 136;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const uint16_t scales_h = rd_u16(blk + 2);
+            const uint8_t* scales_l = blk + 4;
+            float* out = dst + static_cast<size_t>(b) * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+                float dl = d * static_cast<float>(ls - 32);
+                const uint8_t* qs = blk + 8 + ib * 16;
+                for (int j = 0; j < 16; ++j) {
+                    out[ib * 32 + j]      = dl * iq4nl_val(qs[j] & 0x0F);
+                    out[ib * 32 + j + 16] = dl * iq4nl_val(qs[j] >> 4);
+                }
+            }
+        }
+        return;
+    }
+    throw std::runtime_error("dequant_row unsupported GGML type: " + std::to_string(wtype));
+}
+
 // -----------------------------------------------------------------------------
 // GGUF Tensor & Unified ModelConfig
 // -----------------------------------------------------------------------------
@@ -255,12 +421,14 @@ struct TensorInfo {
     uint64_t offset = 0;
     size_t nbytes = 0;
     const uint8_t* host_ptr = nullptr;
+    const MappedFile* file_ptr = nullptr;
 };
 
 struct ModelConfig {
     std::string arch;
     std::string name;
     int n_layers = 0;
+    int nextn_predict_layers = 0;
     int n_embd = 0;
     int n_ff = 0;
     int n_heads = 0;
@@ -271,11 +439,14 @@ struct ModelConfig {
     int max_ctx_train = 4096;
     int orig_ctx_len = 4096;
 
-    // MoE extensions (Gemma-4-26B-A4B, Qwen3.6-35B-A3B / qwen35moe, qwen3moe)
+    int n_trunk_layers() const { return n_layers - nextn_predict_layers; }
+
+    // MoE extensions (Gemma-4-26B-A4B, Qwen3.6-35B-A3B / qwen35moe, qwen3moe, qwen4exp)
     int expert_count = 0;
     int expert_used_count = 0;
     int expert_ff_len = 0;
     int expert_shared_ff_len = 0;
+    float expert_weights_scale = 1.0f;
 
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
@@ -296,7 +467,7 @@ struct ModelConfig {
     std::vector<int> layer_kv_heads;
     std::vector<bool> layer_is_swa;
 
-    // Qwen 3.5 / 3.6 / 3.8 hybrid Gated DeltaNet extensions
+    // Qwen 3.5 / 3.6 / 3.8 / 4 hybrid Gated DeltaNet extensions
     int full_attn_interval = 4;
     int ssm_conv_kernel = 4;
     int ssm_state_size = 128;
@@ -304,11 +475,33 @@ struct ModelConfig {
     int ssm_time_step_rank = 32;
     int ssm_inner_size = 0;
     std::vector<bool> layer_is_recurrent;
+
+    // Qwen 4 (qwen4exp) Hyper-Connections, QSA MQA Indexer, & PLE n-gram hash extensions
+    int hc_mult = 0;
+    int hc_low_rank = 0;
+    int indexer_n_head = 0;
+    int indexer_head_dim = 0;
+    int indexer_top_k = 0;
+    int indexer_kpool = 0;
+    std::vector<int> compress_ratios;
+    std::vector<int> rope_sections;
+
+    std::vector<bool> layer_is_ple;
+    int ple_ngram_size = 0;
+    int ple_heads_per_ngram = 0;
+    int ple_n_heads = 0;
+    int ple_conv_kernel = 0;
+    int ple_eos_token_id = -1;
+    int ple_image_token_id = 0;
+    std::vector<uint64_t> ple_layer_multipliers;
+    std::vector<uint32_t> ple_head_offsets;
+    std::vector<uint32_t> ple_head_vocab_sizes;
 };
 
 class GGUFFile {
 public:
     MappedFile file;
+    std::vector<std::unique_ptr<MappedFile>> extra_files;
     ModelConfig cfg;
     std::unordered_map<std::string, TensorInfo> tensors;
     std::unordered_map<std::string, int64_t> meta_i;
@@ -318,7 +511,12 @@ public:
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
 
-    explicit GGUFFile(const std::string& path) : file(path) { parse(); }
+    explicit GGUFFile(const std::string& path, const std::string& extra_ple_path = "")
+        : file(path) {
+        parse_file(file, true);
+        discover_and_load_splits(path, extra_ple_path);
+        finalize_config();
+    }
 
     const TensorInfo* find(const std::string& name) const {
         auto it = tensors.find(name);
@@ -332,21 +530,22 @@ public:
     }
 
 private:
+    const MappedFile* cur_file_ = nullptr;
     size_t pos_ = 0;
 
     template <typename T>
     T read_pod() {
-        if (pos_ + sizeof(T) > file.size) throw std::runtime_error("GGUF truncated");
+        if (sizeof(T) > cur_file_->size - pos_) throw std::runtime_error("GGUF truncated");
         T v{};
-        std::memcpy(&v, file.data + pos_, sizeof(T));
+        std::memcpy(&v, cur_file_->data + pos_, sizeof(T));
         pos_ += sizeof(T);
         return v;
     }
 
     std::string read_str() {
         uint64_t len = read_pod<uint64_t>();
-        if (pos_ + len > file.size) throw std::runtime_error("GGUF string truncated");
-        std::string s(reinterpret_cast<const char*>(file.data + pos_), static_cast<size_t>(len));
+        if (len > static_cast<uint64_t>(cur_file_->size - pos_)) throw std::runtime_error("GGUF string truncated");
+        std::string s(reinterpret_cast<const char*>(cur_file_->data + pos_), static_cast<size_t>(len));
         pos_ += static_cast<size_t>(len);
         return s;
     }
@@ -376,26 +575,35 @@ private:
         }
     }
 
-    void read_or_skip_array(const std::string& k) {
+    void read_or_skip_array(const std::string& k, bool store_meta) {
         uint32_t at = read_pod<uint32_t>();
         uint64_t cnt = read_pod<uint64_t>();
         if (at == 8) {
             for (uint64_t i = 0; i < cnt; ++i) {
                 uint64_t len = read_pod<uint64_t>();
+                if (len > static_cast<uint64_t>(cur_file_->size - pos_)) {
+                    throw std::runtime_error("GGUF string array truncated");
+                }
                 pos_ += static_cast<size_t>(len);
             }
-        } else if (cnt <= 512 && (at == 0 || at == 1 || at == 2 || at == 3 || at == 4 || at == 5 || at == 7 || at == 10 || at == 11)) {
+        } else if (store_meta && cnt <= 512 &&
+                   (at == 0 || at == 1 || at == 2 || at == 3 || at == 4 || at == 5 || at == 7 || at == 10 || at == 11)) {
             std::vector<int64_t> arr;
             arr.reserve(static_cast<size_t>(cnt));
             for (uint64_t i = 0; i < cnt; ++i) arr.push_back(read_int_scalar(at));
             meta_ia[k] = std::move(arr);
         } else {
-            pos_ += scalar_size(at) * static_cast<size_t>(cnt);
+            size_t elem_sz = scalar_size(at);
+            if (cnt > static_cast<uint64_t>((cur_file_->size - pos_) / elem_sz)) {
+                throw std::runtime_error("GGUF scalar array truncated");
+            }
+            pos_ += elem_sz * static_cast<size_t>(cnt);
         }
     }
 
-    void parse() {
-        if (file.size < 24 || std::memcmp(file.data, "GGUF", 4) != 0)
+    void parse_file(const MappedFile& mf, bool is_primary) {
+        cur_file_ = &mf;
+        if (mf.size < 24 || std::memcmp(mf.data, "GGUF", 4) != 0)
             throw std::runtime_error("Not a valid GGUF file");
         pos_ = 4;
         uint32_t ver = read_pod<uint32_t>();
@@ -403,53 +611,163 @@ private:
         uint64_t n_tensors = read_pod<uint64_t>();
         uint64_t n_kv = read_pod<uint64_t>();
 
+        uint64_t file_align = 32;
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k = read_str();
             uint32_t t = read_pod<uint32_t>();
             switch (t) {
-                case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 10: case 11:
-                    meta_i[k] = read_int_scalar(t); break;
-                case 6:  meta_f[k] = read_pod<float>(); break;
-                case 12: meta_f[k] = read_pod<double>(); break;
+                case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 10: case 11: {
+                    int64_t v = read_int_scalar(t);
+                    if (k == "general.alignment") file_align = static_cast<uint64_t>(v);
+                    if (is_primary || !meta_i.count(k)) meta_i[k] = v;
+                    break;
+                }
+                case 6: {
+                    float v = read_pod<float>();
+                    if (is_primary || !meta_f.count(k)) meta_f[k] = v;
+                    break;
+                }
+                case 12: {
+                    double v = read_pod<double>();
+                    if (is_primary || !meta_f.count(k)) meta_f[k] = v;
+                    break;
+                }
                 case 8: {
                     std::string s = read_str();
-                    if (s.size() <= 4096) meta_s[k] = std::move(s);
+                    if (s.size() <= 4096 && (is_primary || !meta_s.count(k))) meta_s[k] = std::move(s);
                     break;
                 }
                 case 9:
-                    read_or_skip_array(k); break;
+                    read_or_skip_array(k, is_primary || !meta_ia.count(k));
+                    break;
                 default:
                     throw std::runtime_error("Unknown GGUF kv type: " + std::to_string(t));
             }
         }
 
-        if (meta_i.count("general.alignment")) alignment = static_cast<uint64_t>(meta_i["general.alignment"]);
+        if (file_align == 0 || (file_align & (file_align - 1)) != 0) {
+            throw std::runtime_error("Invalid GGUF alignment (must be non-zero power of two)");
+        }
+        if (is_primary) alignment = file_align;
 
+        if (n_tensors > static_cast<uint64_t>(mf.size / 16)) {
+            throw std::runtime_error("GGUF n_tensors exceeds file capacity");
+        }
         std::vector<TensorInfo> list;
         list.reserve(static_cast<size_t>(n_tensors));
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo ti;
             ti.name = read_str();
             ti.n_dims = read_pod<uint32_t>();
+            if (ti.n_dims == 0 || ti.n_dims > 4) {
+                throw std::runtime_error("Invalid tensor n_dims=" + std::to_string(ti.n_dims) + " for " + ti.name);
+            }
             for (uint32_t d = 0; d < ti.n_dims; ++d) {
                 uint64_t dim = read_pod<uint64_t>();
-                if (d < 4) ti.ne[d] = dim;
+                if (dim == 0) {
+                    throw std::runtime_error("Zero tensor dimension for " + ti.name);
+                }
+                ti.ne[d] = dim;
             }
             ti.type = read_pod<uint32_t>();
             ti.offset = read_pod<uint64_t>();
-            uint64_t rows = ti.ne[1] * ti.ne[2] * ti.ne[3];
-            ti.nbytes = ggml_row_bytes(ti.type, ti.ne[0]) * static_cast<size_t>(rows);
+            uint64_t rows = 1;
+            for (uint32_t d = 1; d < 4; ++d) {
+                if (ti.ne[d] > std::numeric_limits<uint64_t>::max() / rows) {
+                    throw std::runtime_error("Tensor dimension overflow: " + ti.name);
+                }
+                rows *= ti.ne[d];
+            }
+            size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
+            if (rb > 0 && rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / rb)) {
+                throw std::runtime_error("Tensor byte size overflow: " + ti.name);
+            }
+            ti.nbytes = rb * static_cast<size_t>(rows);
             list.push_back(std::move(ti));
         }
 
-        data_offset = (pos_ + alignment - 1) & ~(alignment - 1);
+        if (static_cast<uint64_t>(pos_) > std::numeric_limits<uint64_t>::max() - (file_align - 1)) {
+            throw std::runtime_error("GGUF data offset overflow");
+        }
+        uint64_t d_off = (static_cast<uint64_t>(pos_) + file_align - 1) & ~(file_align - 1);
+        if (is_primary) data_offset = d_off;
+
         for (auto& ti : list) {
-            if (data_offset + ti.offset + ti.nbytes > file.size)
+            if (d_off > mf.size || ti.offset > mf.size - d_off || ti.nbytes > mf.size - d_off - ti.offset)
                 throw std::runtime_error("Tensor out of bounds: " + ti.name);
-            ti.host_ptr = file.data + data_offset + ti.offset;
-            tensors[ti.name] = ti;
+            if (tensors.count(ti.name))
+                throw std::runtime_error("Duplicate GGUF tensor name: " + ti.name);
+            ti.host_ptr = mf.data + d_off + ti.offset;
+            ti.file_ptr = &mf;
+            if (ti.name == "per_layer_token_embd.weight") {
+                mf.advise_random(ti.host_ptr, ti.nbytes);
+            }
+            tensors.emplace(ti.name, std::move(ti));
+        }
+    }
+
+    void discover_and_load_splits(const std::string& primary_path, const std::string& extra_ple_path) {
+        std::vector<std::string> loaded_paths;
+        loaded_paths.push_back(primary_path);
+
+        // Auto-discover sibling GGUF shards matching "*-NNNNN-of-MMMMM.gguf"
+        // (e.g. Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -> -00002-of-00002.gguf)
+        const std::string suffix = ".gguf";
+        if (primary_path.size() > 20 &&
+            primary_path.compare(primary_path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            // Pattern length: "-00001-of-00002.gguf" = 20 chars
+            const size_t pat_pos = primary_path.size() - 20;
+            if (primary_path[pat_pos] == '-' &&
+                primary_path.compare(pat_pos + 6, 4, "-of-") == 0) {
+                auto parse5 = [&](size_t p) -> int {
+                    int val = 0;
+                    for (int i = 0; i < 5; ++i) {
+                        char c = primary_path[p + i];
+                        if (c < '0' || c > '9') return -1;
+                        val = val * 10 + (c - '0');
+                    }
+                    return val;
+                };
+                int cur_idx = parse5(pat_pos + 1);
+                int total_n = parse5(pat_pos + 10);
+                if (cur_idx >= 1 && total_n >= 2 && total_n <= 99999) {
+                    std::string prefix = primary_path.substr(0, pat_pos);
+                    for (int s = 1; s <= total_n; ++s) {
+                        if (s == cur_idx) continue;
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", s, total_n);
+                        std::string sib = prefix + buf;
+                        if (std::filesystem::exists(sib)) {
+                            // Shard 2+ may hold lazy mmap PLE table; use random access advice on extra shards
+                            auto mf = std::make_unique<MappedFile>(sib, true);
+                            parse_file(*mf, false);
+                            extra_files.push_back(std::move(mf));
+                            loaded_paths.push_back(sib);
+                        }
+                    }
+                }
+            }
         }
 
+        if (!extra_ple_path.empty()) {
+            bool already = false;
+            std::error_code ec;
+            auto canon_extra = std::filesystem::weakly_canonical(extra_ple_path, ec);
+            for (const auto& lp : loaded_paths) {
+                if (lp == extra_ple_path || (!ec && std::filesystem::weakly_canonical(lp, ec) == canon_extra)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                auto mf = std::make_unique<MappedFile>(extra_ple_path, true);
+                parse_file(*mf, false);
+                extra_files.push_back(std::move(mf));
+            }
+        }
+    }
+
+    void finalize_config() {
         cfg.arch = meta_s.count("general.architecture") ? meta_s["general.architecture"] : "llama";
         cfg.name = meta_s.count("general.name") ? meta_s["general.name"] : cfg.arch;
         const std::string p = cfg.arch + ".";
@@ -464,6 +782,7 @@ private:
         };
 
         cfg.n_layers = gi("block_count", 0);
+        cfg.nextn_predict_layers = gi("nextn_predict_layers", 0);
         cfg.n_embd = gi("embedding_length", 0);
         cfg.n_ff = gi("feed_forward_length", 0);
         cfg.n_heads = gi("attention.head_count", 0);
@@ -476,7 +795,13 @@ private:
         cfg.expert_count = gi("expert_count", 0);
         cfg.expert_used_count = gi("expert_used_count", 0);
         cfg.expert_ff_len = gi("expert_feed_forward_length", cfg.n_ff);
+        if (cfg.expert_ff_len == 0) {
+            if (auto it = meta_ia.find(p + "expert_feed_forward_length"); it != meta_ia.end() && !it->second.empty()) {
+                cfg.expert_ff_len = static_cast<int>(it->second[0]);
+            }
+        }
         cfg.expert_shared_ff_len = gi("expert_shared_feed_forward_length", cfg.expert_ff_len);
+        cfg.expert_weights_scale = gf("expert_weights_scale", 1.0f);
 
         cfg.rms_eps = gf("attention.layer_norm_rms_epsilon", 1e-5f);
         cfg.rope_theta = gf("rope.freq_base", 10000.0f);
@@ -484,7 +809,8 @@ private:
 
         cfg.rope_neox = (cfg.arch == "qwen2" || cfg.arch == "qwen3" || cfg.arch == "qwen3moe" ||
                          cfg.arch == "phi3" || cfg.arch == "gemma4" ||
-                         cfg.arch == "qwen35" || cfg.arch == "qwen35moe");
+                         cfg.arch == "qwen35" || cfg.arch == "qwen35moe" ||
+                         cfg.arch == "qwen4exp");
 
         // Gemma 4 per-layer arrays & parameters
         cfg.swa_window = gi("attention.sliding_window", 0);
@@ -507,7 +833,7 @@ private:
                 cfg.layer_is_swa[l] = (it->second[l] != 0);
         }
 
-        // Qwen 3.5 / 3.6 / 3.8 hybrid Gated DeltaNet parameters
+        // Qwen 3.5 / 3.6 / 3.8 / 4 hybrid Gated DeltaNet parameters
         cfg.full_attn_interval = gi("full_attention_interval", 4);
         cfg.ssm_conv_kernel = gi("ssm.conv_kernel", 4);
         cfg.ssm_state_size = gi("ssm.state_size", 128);
@@ -515,13 +841,73 @@ private:
         cfg.ssm_time_step_rank = gi("ssm.time_step_rank", 32);
         cfg.ssm_inner_size = gi("ssm.inner_size", 0);
         cfg.layer_is_recurrent.assign(cfg.n_layers, false);
-        if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
+        if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe" || cfg.arch == "qwen4exp") {
+            const int n_trunk = cfg.n_trunk_layers();
             if (auto it = meta_ia.find(p + "attention.recurrent_layers"); it != meta_ia.end()) {
                 for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
                     cfg.layer_is_recurrent[l] = (it->second[l] != 0);
             } else {
                 for (int l = 0; l < cfg.n_layers; ++l)
-                    cfg.layer_is_recurrent[l] = ((l + 1) % cfg.full_attn_interval != 0);
+                    cfg.layer_is_recurrent[l] = (l < n_trunk) && ((l + 1) % cfg.full_attn_interval != 0);
+            }
+        }
+
+        // Qwen 4 (qwen4exp) Hyper-Connections, QSA Indexer, & PLE n-gram hash parameters
+        cfg.hc_mult = gi("hyper_connection.count", 0);
+        cfg.hc_low_rank = gi("hyper_connection.low_rank", 0);
+        cfg.indexer_n_head = gi("attention.indexer.head_count", 0);
+        cfg.indexer_head_dim = gi("attention.indexer.key_length", 0);
+        cfg.indexer_top_k = gi("attention.indexer.top_k", 0);
+
+        cfg.compress_ratios.assign(cfg.n_layers, 0);
+        if (auto it = meta_ia.find(p + "attention.compress_ratios"); it != meta_ia.end()) {
+            for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l) {
+                cfg.compress_ratios[l] = static_cast<int>(it->second[l]);
+                if (cfg.compress_ratios[l] > 0 && cfg.indexer_kpool == 0)
+                    cfg.indexer_kpool = cfg.compress_ratios[l];
+            }
+        } else if (int r_scalar = gi("attention.compress_ratios", 0); r_scalar > 0) {
+            cfg.compress_ratios.assign(cfg.n_layers, r_scalar);
+            cfg.indexer_kpool = r_scalar;
+        }
+        if (auto it = meta_ia.find(p + "rope.dimension_sections"); it != meta_ia.end()) {
+            cfg.rope_sections.reserve(it->second.size());
+            for (int64_t v : it->second) cfg.rope_sections.push_back(static_cast<int>(v));
+        }
+
+        cfg.layer_is_ple.assign(cfg.n_layers, false);
+        if (auto it = meta_ia.find(p + "ple.layers"); it != meta_ia.end() && !it->second.empty()) {
+            for (int64_t il : it->second) {
+                if (il >= 0 && il < cfg.n_layers) cfg.layer_is_ple[static_cast<size_t>(il)] = true;
+            }
+            cfg.ple_ngram_size = gi("ple.ngram_size", 0);
+            cfg.ple_heads_per_ngram = gi("ple.heads_per_ngram", 0);
+            cfg.ple_n_heads = (cfg.ple_ngram_size > 1) ? (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram : 0;
+            cfg.ple_conv_kernel = gi("ple.conv_kernel", 0);
+            cfg.ple_eos_token_id = gi("ple.eos_token_id", -1);
+            cfg.ple_image_token_id = gi("ple.image_token_id", 0);
+
+            if (auto mit = meta_ia.find(p + "ple.layer_multipliers"); mit != meta_ia.end()) {
+                cfg.ple_layer_multipliers.reserve(mit->second.size());
+                for (int64_t v : mit->second) cfg.ple_layer_multipliers.push_back(static_cast<uint64_t>(v));
+            }
+            if (auto oit = meta_ia.find(p + "ple.head_offsets"); oit != meta_ia.end()) {
+                cfg.ple_head_offsets.reserve(oit->second.size());
+                for (int64_t v : oit->second) {
+                    if (v < 0 || static_cast<uint64_t>(v) > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("PLE head_offsets value out of uint32 range");
+                    }
+                    cfg.ple_head_offsets.push_back(static_cast<uint32_t>(v));
+                }
+            }
+            if (auto vit = meta_ia.find(p + "ple.head_vocab_sizes"); vit != meta_ia.end()) {
+                cfg.ple_head_vocab_sizes.reserve(vit->second.size());
+                for (int64_t v : vit->second) {
+                    if (v <= 0 || static_cast<uint64_t>(v) > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("PLE head_vocab_sizes value out of valid positive uint32 range");
+                    }
+                    cfg.ple_head_vocab_sizes.push_back(static_cast<uint32_t>(v));
+                }
             }
         }
 
