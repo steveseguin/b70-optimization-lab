@@ -6,7 +6,7 @@
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
   "repository": {
     "url": "https://github.com/steveseguin/b70-optimization-lab",
-    "source_commit": "8c76e143b7273bf87cbe0555f2287a464e712fd0",
+    "source_commit": "d2d1c7db8214a2aa62b46a340d90511b039bf570",
     "build_scripts": [
       {
         "path": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
@@ -44,7 +44,7 @@
   "evidence": [
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "sha256": "cd4a4dd0c5cbd0f0b2aa44f7fa37d4a39aa4859ddc1001350ece66d1b5e8508b"
+      "sha256": "0ffbaf5cc1ae1862bda02e9ea1d80d5a806495afcfe7d7807e559c0bac3640e4"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-plain-server1-c0.json",
@@ -64,19 +64,19 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server1-c1.json",
-      "sha256": "7b22defb0e0f23bf9581b76f0f14d85936da0fa79d47349fe4c013acba00be8f"
+      "sha256": "7df5593360c9331ab54d6eb0b0be358482ae8c452585462b8819d89fcd540d96"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-server2-c3.json",
-      "sha256": "364cd9c189cddd3db0bd45568e447869ffb0dcaa28b79b7aecb665c03b07c6f2"
+      "sha256": "99f26172bb130f0d337096530a57d021175f0739ae528a7f70e1a61ebdee37e2"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp2-c01.json",
-      "sha256": "ecfe75043726b333afaf18f558a0aff6c34025c1ce112ed8e47385c2c5ed1a60"
+      "sha256": "f79b338e1f45aaa923ed54149f454191e5d70cafa17e6b29e207fbf86fd88162"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json",
-      "sha256": "bc356cbd6ccdf269d9287dcf6ac75602a47dc5b672efc212d5a39a154585a604"
+      "sha256": "3736e2a15dd823bf181067b5febe5da1e738c63aebaf12529b3ff0ae8bfcefe6"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
@@ -92,15 +92,15 @@
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-c1.json",
-      "sha256": "df57f13979b26c33a87576f6146a902e51c9030b57012618d8fc12b3a8d33215"
+      "sha256": "786463ae8317d450556e88485a58cbc8cc5574756bc3b6d3d7a2bcb3523cee20"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp2-c01.json",
-      "sha256": "c96ce0ef427b6f28cb6b76a039d3fff9fae2ae1786c9d87f51ef2ce037e19247"
+      "sha256": "dc2d22bbcca50417ca602537a05222c9024d915aabd8e5dc008db18467fe8f6a"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp4-c0123.json",
-      "sha256": "af21d881f233ea125368d7e4922477e980b1c609a68c2ac0675c463a885d91e2"
+      "sha256": "09ba3cab180b0b90e8517f1d8fe0e3018ce1b6132d37fe96a3109b4b2489a88f"
     },
     {
       "path": "results/inkling-2-mini-iq4xs-ownrt-b70/vram-plain-c0.txt",
@@ -112,11 +112,11 @@
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.md.txt",
-      "sha256": "e8ebbcc0efe69698261be303bec61726935cebed6a4ce24fe0485428040903c2"
+      "sha256": "3c189ec8b69e42deb00876616a899d53ff018c63d885140bab165f49c133524a"
     },
     {
       "path": "repro/inkling-2-mini-iq4xs-ownrt-b70/evidence/scoreboard.csv",
-      "sha256": "cdc76724250d0f0bcf351859f69317fb784cab969ca1be8a4bc3af7d51a21095"
+      "sha256": "08d420c306d74748775b40dcd1b372a9736ef4a356693a9dd53d80fb5d71e619"
     }
   ],
   "missing": [
@@ -124,5 +124,5 @@
     "Independent full-512 external reference-oracle promotion attestation",
     "External neural.download release asset promotion (requires explicit owner approval)"
   ],
-  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, ZERO_GPU_FAULTS=PASS) with Mega-Win #61 (8c76e143b7) setting NEW ALL-TIME CB100 RECORDS on 1×B70 c3, 1×B70 c1, and 2×B70 TP=2: six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Mega-Win #61 DFlash2 190.34 FIRST 190+ c1 [191.26 med100 / 155.26 full / 144.76 wall / 229.4 ms TTFT, 6.82 s boot] & 194.36 c3 ALL 5 NEW 1×B70 RECORDS [195.35 med100 / 159.52 full / 148.55 wall / 225.4 ms TTFT, 6.82 s boot], 12/12 6,144 tokens 100% bit-identical), Mega-Win #61 2×B70 TP=2 DFlash2 (FIRST 240+ TP=2 RECORD 240.84 CB100 [241.01 on a75fc3ec95], 234.55 med100, 185.65 full, 172.89 wall, 166.3 ms TTFT, 12.98 s boot), and Mega-Win #61 4×B70 TP=4 DFlash2 (256.25 CB100, 261.97 med100, 204.95 full, 193.46 wall, 138.2 ms TTFT, 17.71 s boot, 0.0% idle CPU, 0-ULP parity; Win #60 262.16 remains 4× 12-prompt CB100 peak); SOLO ABBAAB wins over Win #60 include 4× TP=4 Plain M=1 122.20/pk 123.01 (+10.28% NEW ALL-TIME M=1 WORLD RECORD!) and 2× Split+Pipe Wide W=32 802.85/pk 803.31 (+1.29% FIRST 800+ ON 2×B70!); 122/122 LocalMaxxing runs passed verifiedRun=true led by 4×B70 TP=4 records 295.4 code-v1 [ALL-TIME WORLD RECORD!] / 286.5 reasoning-v1 1024t (Win #61 285.7 / 343.0 tot / 1,140.5 pref, 270.3 code-v1), 326.3 code-v1 256t, 2×B70 TP=2 records 278.5 code-v1 / 259.8 reasoning-v1 [NEW ALL-TIME 2×B70 reasoning-v1 & 291.09 ms TTFT RECORD!], and 1×B70 records 218.0 reasoning-v1 / 212.6 code-v1 [347.23 ms TTFT RECORD!]; unified zero-oneAPI release b70-runtime-v0.7-win61 bundles Win #61 inkling2 + unified shared/ Xe2 b70_engine v0.7 (21be69532b, 8.88x Qwen3.8-27B exact-split XMX DPAS prefill)."
+  "measurement_scope": "Eight fresh OpenAI-compatible servers ran the full 12-prompt realistic suite (512-token cap, cached_tokens=0 on every row, --return-token-ids, --require-natural-eos, ZERO_GPU_FAULTS=PASS) with Mega-Win #62 finale (d2d1c7db82) setting NEW ALL-TIME CB100 RECORDS on 1×B70 c3, 1×B70 c1, and 2×B70 TP=2: six 1×B70 servers (2 Plain 102.94–103.67, 2 DSpark 138.59–141.44, 2 Mega-Win #62 DFlash2 191.13 FIRST 191+ c1 [192.19 med100 / 156.13 full / 145.48 wall / 229.8 ms TTFT, 6.96 s boot] & 195.23 c3 FIRST 195+ ALL 5 NEW/TIED 1×B70 RECORDS [196.30 med100 / 160.26 FIRST 160+ full / 149.17 wall / 225.4 ms TTFT], 12/12 6,144 tokens 100% bit-identical), Mega-Win #62 2×B70 TP=2 DFlash2 (FIRST 245+ TP=2 RECORD +5.05 at 245.89 CB100, 237.05 med100, 187.71 full, 174.69 wall, 166.6 ms TTFT, 13.47 s boot), and Mega-Win #62 4×B70 TP=4 DFlash2 (259.04 CB100 +2.79 vs Win #61, 265.30 med100, 205.47 full, 193.94 wall, 138.6 ms TTFT, 18.61 s boot, 0.0% idle CPU, 0-ULP parity; Win #60 262.16 remains 4× 12-prompt CB100 peak); 15/15 SOLO ABBAAB wins over Win #61 include 4× TP=4 Plain M=1 125.43 (+3.35% NEW ALL-TIME M=1 WORLD RECORD!), 4× DF2 code 336.19 (+3.05%), 4× DF2 p300 316.88 (+3.64%), 1× Wide W=32 692.89 (+1.17%), and 2× Split+Pipe Wide W=32 806.59 (+0.64% NEW ALL-TIME 2× WIDE RECORD!); 128/128 LocalMaxxing runs passed verifiedRun=true led by 1×B70 NEW ALL-TIME WORLD RECORDS 222.1 reasoning-v1 [FIRST 220+ ON 1×B70! 367.73 ms TTFT RECORD!] / 219.8 code-v1 [+7.2!], 2×B70 TP=2 records 278.5 code-v1 [Win #62 276.0] / 259.8 reasoning-v1, and 4×B70 TP=4 records 295.4 code-v1 [ALL-TIME WORLD RECORD!] / 286.5 reasoning-v1 (Win #62 283.3 / 267.3), 326.3 code-v1 256t; unified zero-oneAPI release b70-runtime-v0.8-win62 bundles Win #62 finale inkling2 + unified shared/ Xe2 b70_engine v0.8 (17b7d83b2c, 4.30x Gemma-4-26B-A4B Grouped MoE XMX prefill at 854.1 tok/s & +24% Qwen3.8-27B prefill at 291.6 tok/s)."
 }
