@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace b70 {
 
@@ -15,6 +16,18 @@ public:
     virtual int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) = 0;
     virtual int current_pos() const = 0;
     virtual size_t total_vram_bytes() const = 0;
+
+    // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
+    virtual bool supports_mtp() const { return false; }
+    virtual int mtp_draft_count() const { return 0; }
+    virtual void decode_step_mtp(
+        int32_t cur_tok, int /*max_new*/, std::vector<int32_t>& out_tokens,
+        int* out_drafted = nullptr, int* out_accepted = nullptr
+    ) {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+    }
 
     // Wide-batch concurrent multi-sequence decode (B <= 32 sequences with independent KV slots & positions).
     // Linear projections batch across M = B (engaging Xe2 XMX DPAS for B >= 8!).

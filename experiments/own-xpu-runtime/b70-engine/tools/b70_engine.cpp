@@ -107,7 +107,8 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
             auto t0 = std::chrono::steady_clock::now();
             int gen_n = 0;
             int32_t cur = pending_tok;
-            for (int i = 0; i < max_gen && cur >= 0; ++i) {
+            std::vector<int32_t> step_toks;
+            while (gen_n < max_gen && cur >= 0) {
                 if (is_stop(cur)) {
                     std::printf("@@EOS %d\n", cur);
                     std::fflush(stdout);
@@ -116,8 +117,29 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
                 std::printf("@@TOK %d\n", cur);
                 std::fflush(stdout);
                 gen_n++;
-                if (i + 1 >= max_gen || eng.cur_pos + 1 >= eng.max_ctx) break;
-                cur = eng.decode_step(cur);
+                if (gen_n >= max_gen || eng.cur_pos + 1 >= eng.max_ctx) break;
+                if (eng.mtp_draft_count() > 0) {
+                    int rem = max_gen - gen_n;
+                    eng.decode_step_mtp(cur, rem, step_toks);
+                    bool stopped = false;
+                    for (size_t si = 0; si + 1 < step_toks.size(); ++si) {
+                        int32_t t = step_toks[si];
+                        if (is_stop(t)) {
+                            std::printf("@@EOS %d\n", t);
+                            std::fflush(stdout);
+                            stopped = true;
+                            break;
+                        }
+                        std::printf("@@TOK %d\n", t);
+                        std::fflush(stdout);
+                        gen_n++;
+                        if (gen_n >= max_gen) { stopped = true; break; }
+                    }
+                    if (stopped) break;
+                    cur = step_toks.empty() ? -1 : step_toks.back();
+                } else {
+                    cur = eng.decode_step(cur);
+                }
             }
             pending_tok = -1;
             auto t1 = std::chrono::steady_clock::now();
@@ -133,10 +155,12 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
 
 int main(int argc, char** argv) {
     std::string model_path;
+    std::string ple_path;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
     std::string cards_csv;
     int max_ctx = 8192;
     int slots = 1;
+    int mtp_draft = -1;
     bool q8_kv = false;
     bool serve = false;
     std::string tokens_csv;
@@ -145,6 +169,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
+        else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
         else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
         else if (a == "--cards" && i + 1 < argc) cards_csv = argv[++i];
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
@@ -158,9 +184,9 @@ int main(int argc, char** argv) {
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::printf(
-                "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/qwen3moe/phi3/gemma4/qwen35/qwen35moe)\n"
-                "Usage: b70_engine --model <file.gguf> [--card 0 | --cards 4,5] [--ctx 8192] [--slots 1..32] [--kv f16|q8]\n"
-                "                  [--serve | --tokens 1,2,3 --gen 64]\n"
+                "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/qwen3moe/phi3/gemma4/qwen35/qwen35moe/qwen4exp)\n"
+                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--mtp 0..3] [--card 0 | --cards 4,5]\n"
+                "                  [--ctx 8192] [--slots 1..32] [--kv f16|q8] [--serve | --tokens 1,2,3 --gen 64]\n"
             );
             return 0;
         }
@@ -175,7 +201,7 @@ int main(int argc, char** argv) {
     if (cards.empty()) cards.push_back(card);
 
     try {
-        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots);
+        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft);
         if (serve) {
             run_serve_loop(eng);
             return 0;
@@ -192,12 +218,29 @@ int main(int argc, char** argv) {
 
         std::vector<int32_t> gen;
         gen.reserve(gen_n);
+        int total_drafted = 0, total_accepted = 0;
         auto t2 = std::chrono::steady_clock::now();
         int32_t cur = next_tok;
-        for (int i = 0; i < gen_n; ++i) {
+        if (gen_n > 0) {
             gen.push_back(cur);
-            if (cur == eng.cfg.eos_id || i + 1 >= gen_n) break;
-            cur = eng.decode_step(cur);
+            std::vector<int32_t> step_toks;
+            while (static_cast<int>(gen.size()) < gen_n && cur != eng.cfg.eos_id) {
+                if (eng.mtp_draft_count() > 0) {
+                    int rem = gen_n - static_cast<int>(gen.size());
+                    int dn = 0, an = 0;
+                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an);
+                    total_drafted += dn;
+                    total_accepted += an;
+                    for (int32_t t : step_toks) {
+                        gen.push_back(t);
+                        cur = t;
+                        if (cur == eng.cfg.eos_id || static_cast<int>(gen.size()) >= gen_n) break;
+                    }
+                } else {
+                    cur = eng.decode_step(cur);
+                    gen.push_back(cur);
+                }
+            }
         }
         auto t3 = std::chrono::steady_clock::now();
         double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
@@ -205,9 +248,17 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d]\n",
-                    gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                    q8_kv ? "q8_0" : "f16", cards.size(), slots);
+        if (eng.mtp_draft_count() > 0 && total_drafted > 0) {
+            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, accept=%d/%d (%.1f%%)]\n",
+                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                        q8_kv ? "q8_0" : "f16", cards.size(), slots,
+                        eng.mtp_draft_count(), total_accepted, total_drafted,
+                        100.0 * total_accepted / std::max(total_drafted, 1));
+        } else {
+            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d]\n",
+                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                        q8_kv ? "q8_0" : "f16", cards.size(), slots, eng.mtp_draft_count());
+        }
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
         std::printf("\n");

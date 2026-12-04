@@ -16,7 +16,9 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -194,12 +196,304 @@ static void test_live_gguf_headers_readonly() {
     }
 }
 
+static void test_qwen4_ple_ngram_hash() {
+    // Exact match to llama.cpp/src/models/qwen4exp.cpp:1344-1370
+    const int ngram = 3;
+    const int per_gram = 8;
+    const int n_heads = (ngram - 1) * per_gram; // 16
+    const int eos = 248044;
+    const uint64_t mult[3] = { 1000003ULL, 2000003ULL, 3000017ULL };
+    uint32_t offsets[16], vocabs[16];
+    for (int h = 0; h < 16; ++h) {
+        vocabs[h]  = 10000000u + static_cast<uint32_t>(h * 17);
+        offsets[h] = static_cast<uint32_t>(h) * 10000000u;
+    }
+
+    // Sequence: [10, 20, eos, 30, 40, 50]
+    //   pos 0 (10):  ctx = [10, eos, eos] (missing preds -> eos)
+    //   pos 1 (20):  ctx = [20, 10,  eos]
+    //   pos 2 (eos): ctx = [eos, 20, 10]  (EOS itself does NOT cut its own context!)
+    //   pos 3 (30):  ctx = [30, eos, eos] (pred at pos 2 is EOS -> cuts pos 1 too!)
+    //   pos 4 (40):  ctx = [40, 30,  eos] (pred at pos 2 is EOS -> cuts s=2!)
+    //   pos 5 (50):  ctx = [50, 40,  30]  (clean 3-gram window)
+    const int32_t seq[6] = { 10, 20, eos, 30, 40, 50 };
+    const int64_t expected_ctx[6][3] = {
+        { 10,  eos, eos },
+        { 20,  10,  eos },
+        { eos, 20,  10  },
+        { 30,  eos, eos },
+        { 40,  30,  eos },
+        { 50,  40,  30  },
+    };
+
+    std::vector<int32_t> out_all(6 * n_heads, -1);
+    b70::ple_compute_ngram_rows(seq, 0, 6, ngram, per_gram, eos, mult, offsets, vocabs, out_all.data());
+
+    // Also verify chunked execution (pos0=3, M=3) produces bit-identical rows to full-sequence call!
+    std::vector<int32_t> out_chunk(3 * n_heads, -1);
+    b70::ple_compute_ngram_rows(seq, 3, 3, ngram, per_gram, eos, mult, offsets, vocabs, out_chunk.data());
+
+    for (int i = 0; i < 6; ++i) {
+        uint64_t m2 = (static_cast<uint64_t>(expected_ctx[i][0]) * mult[0]) ^
+                      (static_cast<uint64_t>(expected_ctx[i][1]) * mult[1]);
+        uint64_t m3 = m2 ^ (static_cast<uint64_t>(expected_ctx[i][2]) * mult[2]);
+        for (int g = 0; g < per_gram; ++g) {
+            int32_t e2 = static_cast<int32_t>(m2 % vocabs[g] + offsets[g]);
+            int32_t e3 = static_cast<int32_t>(m3 % vocabs[per_gram + g] + offsets[per_gram + g]);
+            assert(out_all[i * n_heads + g] == e2);
+            assert(out_all[i * n_heads + per_gram + g] == e3);
+            if (i >= 3) {
+                assert(out_chunk[(i - 3) * n_heads + g] == e2);
+                assert(out_chunk[(i - 3) * n_heads + per_gram + g] == e3);
+            }
+        }
+    }
+    std::printf("[PASS] Qwen4 PLE n-gram hash (ngram=3, 16 heads, EOS cutoff & chunk parity)\n");
+}
+
+static void test_qwen4_iq4_nl_dequant() {
+    // 128 elements = 4 IQ4_NL blocks (4 * 18 = 72 bytes, exact PLE head_dim=128 row size!)
+    uint8_t raw[4 * 18] = {};
+    // FP16 scale 0.5 = 0x3800, 1.0 = 0x3C00, -2.0 = 0xC000, 0.25 = 0x3400
+    const uint16_t scales[4] = { 0x3800u, 0x3C00u, 0xC000u, 0x3400u };
+    const float fscales[4] = { 0.5f, 1.0f, -2.0f, 0.25f };
+    for (int b = 0; b < 4; ++b) {
+        raw[b * 18 + 0] = static_cast<uint8_t>(scales[b] & 0xFF);
+        raw[b * 18 + 1] = static_cast<uint8_t>(scales[b] >> 8);
+        for (int i = 0; i < 16; ++i) {
+            uint8_t lo = static_cast<uint8_t>((i + b) & 15);
+            uint8_t hi = static_cast<uint8_t>((15 - i + b) & 15);
+            raw[b * 18 + 2 + i] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+    }
+    float dst1[128] = {}, dst2[128] = {};
+    b70::dequant_iq4_nl_row(raw, dst1, 128);
+    b70::dequant_row(b70::GGML_IQ4_NL, raw, dst2, 128);
+    for (int b = 0; b < 4; ++b) {
+        for (int i = 0; i < 16; ++i) {
+            float exp_lo = fscales[b] * b70::iq4nl_val((i + b) & 15);
+            float exp_hi = fscales[b] * b70::iq4nl_val((15 - i + b) & 15);
+            assert(std::fabs(dst1[b * 32 + i]      - exp_lo) < 1e-6f);
+            assert(std::fabs(dst1[b * 32 + i + 16] - exp_hi) < 1e-6f);
+            assert(dst1[b * 32 + i] == dst2[b * 32 + i]);
+            assert(dst1[b * 32 + i + 16] == dst2[b * 32 + i + 16]);
+        }
+    }
+    std::printf("[PASS] Qwen4 IQ4_NL 128-dim row dequantization (all 16 LUT values & 4 scales)\n");
+}
+
+static void test_qwen4_hc_mix_and_combine() {
+    const int hc = 4, E = 8, lr = 4, hc_dim = hc * E;
+    std::vector<float> x(hc_dim), w_norm(hc_dim, 1.0f);
+    for (int s = 0; s < hc; ++s)
+        for (int e = 0; e < E; ++e)
+            x[s * E + e] = static_cast<float>(s + 1) * (static_cast<float>(e) - 3.5f);
+
+    // Zero w_down & w_up -> gate = 0 -> sigmoid(0) = 0.5 -> mixed = (0.5 / hc) * sum_s rmsnorm(x[s])
+    std::vector<float> w_down(lr * hc_dim, 0.0f);
+    std::vector<float> w_up(hc_dim * lr, 0.0f);
+    std::vector<float> w_inject(hc * hc_dim, 0.0f);
+    std::vector<float> mixed(E, 0.0f), inject(hc, 99.0f);
+    b70::hc_mix_cpu_ref(x.data(), w_norm.data(), w_down.data(), w_up.data(), w_inject.data(),
+                        hc, E, lr, 1e-6f, mixed.data(), inject.data());
+
+    // Since x[s] = (s+1) * base, all 4 streams have IDENTICAL rmsnorm(base)!
+    // Mean across 4 streams * sigmoid(0)=0.5 => mixed[e] = 0.5 * rmsnorm(base)[e]
+    double ss = 0.0;
+    for (int e = 0; e < E; ++e) { double v = e - 3.5; ss += v * v; }
+    float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / E) + 1e-6f);
+    for (int e = 0; e < E; ++e) {
+        float exp_m = 0.5f * (static_cast<float>(e) - 3.5f) * inv_rms;
+        assert(std::fabs(mixed[e] - exp_m) < 1e-5f);
+    }
+    for (int s = 0; s < hc; ++s) assert(std::fabs(inject[s]) < 1e-6f);
+
+    // hc_combine with inject = 0 -> 2*sigmoid(0) = 1.0 (exact plain residual add on every stream!)
+    std::vector<float> res = x;
+    std::vector<float> blk_out(E);
+    for (int e = 0; e < E; ++e) blk_out[e] = 2.5f * static_cast<float>(e + 1);
+    b70::hc_combine_cpu_ref(res.data(), blk_out.data(), inject.data(), hc, E);
+    for (int s = 0; s < hc; ++s)
+        for (int e = 0; e < E; ++e)
+            assert(std::fabs(res[s * E + e] - (x[s * E + e] + blk_out[e])) < 1e-5f);
+
+    // Non-zero inject check: inject[s] = log(3) -> sigmoid = 0.75 -> weight = 1.5
+    std::vector<float> inj_nz(hc, std::log(3.0f));
+    res = x;
+    b70::hc_combine_cpu_ref(res.data(), blk_out.data(), inj_nz.data(), hc, E);
+    for (int s = 0; s < hc; ++s)
+        for (int e = 0; e < E; ++e)
+            assert(std::fabs(res[s * E + e] - (x[s * E + e] + 1.5f * blk_out[e])) < 1e-4f);
+
+    std::printf("[PASS] Qwen4 Hyper-Connections hc_mix & hc_combine (grouped RMSNorm, 1/hc, 2*sigmoid)\n");
+}
+
+static void test_qwen4_qsa_kpool_and_tail() {
+    const int kpool = 4, top_k = 2048;
+
+    // Single-token decode across block completion boundaries
+    auto p0 = b70::qsa_kpool_plan_chunk(0, 1, kpool, top_k);
+    assert(p0.b_first == 0 && p0.b_last_excl == 0 && p0.nv_blocks == 0 && p0.n_tail == 1 && !p0.needs_sparse);
+    auto p3 = b70::qsa_kpool_plan_chunk(3, 1, kpool, top_k);
+    assert(p3.b_first == 0 && p3.b_last_excl == 1 && p3.nv_blocks == 1 && p3.n_tail == 0 && !p3.needs_sparse);
+    auto p4 = b70::qsa_kpool_plan_chunk(4, 1, kpool, top_k);
+    assert(p4.b_first == 1 && p4.b_last_excl == 1 && p4.nv_blocks == 1 && p4.n_tail == 1 && p4.tail_start == 4);
+
+    // Chunked prefill crossing block boundary: pos0=10, M=2 -> completes block 2 (8..11)
+    auto pc = b70::qsa_kpool_plan_chunk(10, 2, kpool, top_k);
+    assert(pc.b_first == 2 && pc.b_last_excl == 3 && pc.nv_blocks == 3 && pc.n_tail == 0);
+
+    // Sparse activation threshold: nv <= 512 is dense (pos <= 2050 has nv=512, n_tail=3 -> all 2051 tokens kept!)
+    auto p_edge_dense = b70::qsa_kpool_plan_chunk(2050, 1, kpool, top_k);
+    assert(p_edge_dense.nv_blocks == 512 && p_edge_dense.n_tail == 3 && !p_edge_dense.needs_sparse);
+
+    // pos = 2051 -> seq_len = 2052 -> nv = 513 > 512 -> SPARSE triggers!
+    auto p_edge_sparse = b70::qsa_kpool_plan_chunk(2051, 1, kpool, top_k);
+    assert(p_edge_sparse.b_first == 512 && p_edge_sparse.b_last_excl == 513);
+    assert(p_edge_sparse.nv_blocks == 513 && p_edge_sparse.n_tail == 0 && p_edge_sparse.needs_sparse);
+
+    // pos = 4099 -> seq_len = 4100 -> nv = 1025, n_tail = 0, sparse; pos = 4101 -> nv = 1025, n_tail = 2, tail_start = 4100
+    auto p_long = b70::qsa_kpool_plan_chunk(4101, 1, kpool, top_k);
+    assert(p_long.nv_blocks == 1025 && p_long.n_tail == 2 && p_long.tail_start == 4100 && p_long.needs_sparse);
+
+    std::printf("[PASS] Qwen4 QSA kpool=4 block completion, tail selection & sparse threshold\n");
+}
+
+static void test_qwen4_split_gguf_autodiscovery() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "b70_test_qwen4_split";
+    fs::create_directories(dir);
+    fs::path s1 = dir / "DemoQwen4-00001-of-00002.gguf";
+    fs::path s2 = dir / "DemoQwen4-00002-of-00002.gguf";
+
+    auto write_str = [](std::vector<uint8_t>& buf, const std::string& s) {
+        uint64_t len = s.size();
+        const uint8_t* lp = reinterpret_cast<const uint8_t*>(&len);
+        buf.insert(buf.end(), lp, lp + 8);
+        buf.insert(buf.end(), s.begin(), s.end());
+    };
+    auto write_pod = [](std::vector<uint8_t>& buf, auto v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(v));
+    };
+
+    // Build Shard 1 with qwen4exp metadata + 1 tiny F32 tensor
+    {
+        std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+        write_pod(buf, uint32_t(3));  // version
+        write_pod(buf, uint64_t(1));  // n_tensors
+        write_pod(buf, uint64_t(16)); // n_kv
+
+        auto add_str = [&](const std::string& k, const std::string& v) {
+            write_str(buf, k); write_pod(buf, uint32_t(8)); write_str(buf, v);
+        };
+        auto add_u32 = [&](const std::string& k, uint32_t v) {
+            write_str(buf, k); write_pod(buf, uint32_t(4)); write_pod(buf, v);
+        };
+        auto add_f32 = [&](const std::string& k, float v) {
+            write_str(buf, k); write_pod(buf, uint32_t(6)); write_pod(buf, v);
+        };
+        auto add_u32_arr = [&](const std::string& k, const std::vector<uint32_t>& v) {
+            write_str(buf, k); write_pod(buf, uint32_t(9)); write_pod(buf, uint32_t(4)); write_pod(buf, uint64_t(v.size()));
+            for (uint32_t x : v) write_pod(buf, x);
+        };
+        auto add_u64_arr = [&](const std::string& k, const std::vector<uint64_t>& v) {
+            write_str(buf, k); write_pod(buf, uint32_t(9)); write_pod(buf, uint32_t(10)); write_pod(buf, uint64_t(v.size()));
+            for (uint64_t x : v) write_pod(buf, x);
+        };
+
+        add_str("general.architecture", "qwen4exp");
+        add_u32("qwen4exp.block_count", 41);
+        add_u32("qwen4exp.nextn_predict_layers", 1);
+        add_u32("qwen4exp.embedding_length", 2048);
+        add_u32("qwen4exp.hyper_connection.count", 4);
+        add_u32("qwen4exp.hyper_connection.low_rank", 256);
+        add_u32("qwen4exp.attention.indexer.head_count", 4);
+        add_u32("qwen4exp.attention.indexer.key_length", 128);
+        add_u32("qwen4exp.attention.indexer.top_k", 2048);
+        add_u32_arr("qwen4exp.attention.compress_ratios", {0, 0, 0, 4});
+        add_u32_arr("qwen4exp.ple.layers", {1});
+        add_u32("qwen4exp.ple.ngram_size", 3);
+        add_u32("qwen4exp.ple.heads_per_ngram", 8);
+        add_u64_arr("qwen4exp.ple.layer_multipliers", {111ULL, 222ULL, 333ULL});
+        add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+
+        // Tensor 0: dummy output_hc_norm.weight [4] F32
+        write_str(buf, "output_hc_norm.weight");
+        write_pod(buf, uint32_t(1));
+        write_pod(buf, uint64_t(4));
+        write_pod(buf, uint32_t(b70::GGML_F32));
+        write_pod(buf, uint64_t(0));
+        while (buf.size() % 32 != 0) buf.push_back(0);
+        for (int i = 0; i < 4; ++i) write_pod(buf, float(1.0f + i));
+
+        std::ofstream os(s1, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    // Build Shard 2 with per_layer_token_embd.weight [128, 2] IQ4_NL
+    {
+        std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+        write_pod(buf, uint32_t(3)); // version
+        write_pod(buf, uint64_t(1)); // n_tensors
+        write_pod(buf, uint64_t(0)); // n_kv
+
+        write_str(buf, "per_layer_token_embd.weight");
+        write_pod(buf, uint32_t(2));
+        write_pod(buf, uint64_t(128));
+        write_pod(buf, uint64_t(2));
+        write_pod(buf, uint32_t(b70::GGML_IQ4_NL));
+        write_pod(buf, uint64_t(0));
+        while (buf.size() % 32 != 0) buf.push_back(0);
+        // 2 rows * 4 blocks * 18 bytes = 144 bytes
+        for (int r = 0; r < 2; ++r) {
+            for (int b = 0; b < 4; ++b) {
+                uint16_t sc = (r == 0) ? 0x3C00u : 0x4000u; // 1.0f / 2.0f
+                write_pod(buf, sc);
+                for (int i = 0; i < 16; ++i) buf.push_back(0x88u); // lo=8 (+1), hi=8 (+1)
+            }
+        }
+        std::ofstream os(s2, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    {
+        b70::GGUFFile gf(s1.string());
+        assert(gf.cfg.arch == "qwen4exp");
+        assert(gf.cfg.n_layers == 41 && gf.cfg.nextn_predict_layers == 1 && gf.cfg.n_trunk_layers() == 40);
+        assert(gf.cfg.hc_mult == 4 && gf.cfg.hc_low_rank == 256);
+        assert(gf.cfg.indexer_kpool == 4 && gf.cfg.indexer_top_k == 2048);
+        assert(gf.cfg.layer_is_ple[1] && !gf.cfg.layer_is_ple[0]);
+        assert(gf.cfg.layer_is_recurrent[0] && gf.cfg.layer_is_recurrent[1] && gf.cfg.layer_is_recurrent[2]);
+        assert(!gf.cfg.layer_is_recurrent[3] && !gf.cfg.layer_is_recurrent[40]);
+        assert(gf.cfg.ple_n_heads == 16);
+        assert(gf.cfg.ple_layer_multipliers.size() == 3 && gf.cfg.ple_layer_multipliers[2] == 333ULL);
+        assert(std::fabs(gf.cfg.rms_eps - 1e-6f) < 1e-12f);
+        assert(std::fabs(gf.cfg.rope_theta - 10000000.0f) < 1.0f);
+        const auto& ple_ti = gf.require("per_layer_token_embd.weight");
+        assert(ple_ti.type == b70::GGML_IQ4_NL && ple_ti.ne[0] == 128 && ple_ti.ne[1] == 2);
+        assert(ple_ti.file_ptr != &gf.file && ple_ti.file_ptr->path == s2.string());
+        float row1[128] = {};
+        b70::dequant_iq4_nl_row(ple_ti.host_ptr + b70::ggml_row_bytes(ple_ti.type, 128), row1, 128);
+        assert(std::fabs(row1[0] - 2.0f) < 1e-6f && std::fabs(row1[127] - 2.0f) < 1e-6f);
+    }
+
+    fs::remove_all(dir);
+    std::printf("[PASS] Qwen4 split GGUF auto-discovery (-00001-of-00002 -> -00002-of-00002) & lazy mmap PLE\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_tp_reduction_and_alignment();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
+    test_qwen4_ple_ngram_hash();
+    test_qwen4_iq4_nl_dequant();
+    test_qwen4_hc_mix_and_combine();
+    test_qwen4_qsa_kpool_and_tail();
+    test_qwen4_split_gguf_autodiscovery();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
