@@ -23,7 +23,9 @@ namespace b70 {
 
 class Gemma4Graph final : public ModelGraph {
 public:
-    static constexpr int MAX_BATCH = 64;
+    static constexpr int MAX_WIDE_BATCH = 64;
+    static constexpr int MAX_PREFILL_CHUNK = 256;
+    static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
     struct Layer {
         bool is_swa = false;
@@ -211,28 +213,28 @@ public:
             dev.q.wait();
         }
 
-        d_tokens = dev.alloc_dev<int32_t>(MAX_BATCH);
-        d_slots  = dev.alloc_dev<int32_t>(MAX_BATCH);
-        d_pos    = dev.alloc_dev<int32_t>(MAX_BATCH);
-        d_argmax = dev.alloc_dev<int32_t>(MAX_BATCH);
-        d_x      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-        d_norm   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-        d_tmp    = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-        d_q      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_q_dim);
-        d_k      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_kv_dim);
-        d_v      = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_kv_dim);
-        d_attn   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * max_q_dim);
-        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
-        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
-        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_ff);
-        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_BATCH : 1) * cfg.vocab_size);
+        d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
+        d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_x      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        d_norm   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        d_tmp    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        d_q      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_q_dim);
+        d_k      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
+        d_v      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
+        d_attn   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_q_dim);
+        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
+        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
+        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
+        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
         if (has_moe) {
-            d_dense_out     = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-            d_moe_out       = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-            d_router_logits = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_count);
-            d_exp_ids       = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
-            d_exp_wts       = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
-            d_moe_act       = dev.alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count * cfg.expert_ff_len);
+            d_dense_out     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            d_moe_out       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            d_router_logits = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
+            d_exp_ids       = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+            d_exp_wts       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+            d_moe_act       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
         }
         dev.q.wait();
     }
@@ -245,7 +247,7 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
-        if (M <= 0 || M > MAX_BATCH) throw std::runtime_error("Invalid chunk size");
+        if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (cur_pos + M > slot_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         run_layers(tokens, nullptr, nullptr, M, false);
         cur_pos += M;
@@ -361,13 +363,10 @@ private:
                                  false, true, lw.down_exp_scale, d_exp_ids, d_exp_wts);
 
                 launch_rmsnorm(q, d_x, lw.pre_ffw_norm_2, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_moe_gate_up_act(q, lw.w_gate_exps.type, true,
-                                       lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
-                                       d_norm, d_exp_ids, d_moe_act,
-                                       M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd);
-                launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, d_moe_act,
-                                       d_exp_ids, d_exp_wts, d_tmp,
-                                       M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, false);
+                launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
+                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                               d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
+                               M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, 0, cfg.expert_count);
                 launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_2, d_moe_out, M, cfg.n_embd, cfg.rms_eps);
 
                 // Merge parallel branches -> post_ffw_norm -> residual add into d_x

@@ -22,7 +22,9 @@ namespace b70 {
 
 class UniversalEngine {
 public:
-    static constexpr int MAX_BATCH = 64;
+    static constexpr int MAX_WIDE_BATCH = 64;
+    static constexpr int MAX_PREFILL_CHUNK = 256;
+    static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
     ModelConfig cfg;
     std::vector<int> cards;
@@ -97,10 +99,11 @@ public:
 
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (toks.empty()) return -1;
+        const int max_chunk = std::max(1, std::min(MAX_PREFILL_CHUNK, env_int("B70_PREFILL_CHUNK", MAX_PREFILL_CHUNK)));
         size_t off = 0;
         int32_t next_tok = -1;
         while (off < toks.size()) {
-            int chunk = static_cast<int>(std::min<size_t>(MAX_BATCH, toks.size() - off));
+            int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
             bool is_last = (off + chunk == toks.size());
             next_tok = forward_chunk(toks.data() + off, chunk, is_last);
             off += chunk;

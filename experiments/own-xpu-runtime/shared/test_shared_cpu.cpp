@@ -116,6 +116,57 @@ static void test_moe_router_determinism() {
     std::printf("[PASS] Deterministic MoE router (ties, Gemma-4 128x8 + per-expert scale, Qwen3.5/3.6 256x8)\n");
 }
 
+static void test_moe_grouping_tile_bounds() {
+    std::mt19937 rng(1337);
+    const int ms[] = {1, 4, 7, 16, 64, 77, 256};
+    const int mts[] = {8, 16, 32};
+    const int nexps[] = {8, 32, 128, 256};
+    int checked = 0;
+    for (int M : ms) {
+        for (int n_exp : nexps) {
+            for (int m_tile : mts) {
+                int top_k = 8;
+                int total_pairs = M * top_k;
+                int max_tiles = std::max(1, std::min(total_pairs, n_exp + total_pairs / m_tile));
+                for (int mode = 0; mode < 3; ++mode) {
+                    std::vector<int32_t> counts(n_exp, 0);
+                    std::vector<int32_t> ids(total_pairs);
+                    std::uniform_int_distribution<int> ed(0, n_exp - 1);
+                    for (int s = 0; s < total_pairs; ++s) {
+                        int e = (mode == 0) ? ed(rng)
+                              : (mode == 1) ? ((s < n_exp - 1) ? s : (n_exp - 1)) // adversarial 1-per-exp + 1 giant
+                              : 0;                                                // all on expert 0
+                        ids[s] = e;
+                        counts[e]++;
+                    }
+                    int actual_tiles = 0, pos_acc = 0;
+                    std::vector<int32_t> offs(n_exp), cursor(n_exp);
+                    for (int e = 0; e < n_exp; ++e) {
+                        offs[e] = pos_acc;
+                        cursor[e] = pos_acc;
+                        pos_acc += counts[e];
+                        if (counts[e] > 0) actual_tiles += (counts[e] + m_tile - 1) / m_tile;
+                    }
+                    assert(pos_acc == total_pairs);
+                    assert(actual_tiles <= max_tiles);
+                    std::vector<int32_t> sorted_slot(total_pairs, -1), slot_to_pos(total_pairs, -1);
+                    for (int s = 0; s < total_pairs; ++s) {
+                        int pos = cursor[ids[s]]++;
+                        sorted_slot[pos] = s;
+                        slot_to_pos[s] = pos;
+                    }
+                    for (int s = 0; s < total_pairs; ++s) {
+                        assert(slot_to_pos[s] >= 0 && slot_to_pos[s] < total_pairs);
+                        assert(sorted_slot[slot_to_pos[s]] == s);
+                    }
+                    checked++;
+                }
+            }
+        }
+    }
+    std::printf("[PASS] MoE grouping static max_tiles bound & slot<->pos bijection (%d cases)\n", checked);
+}
+
 static void test_live_gguf_headers_readonly() {
     const std::string gemma26 = "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf";
     if (std::filesystem::exists(gemma26)) {
@@ -148,6 +199,7 @@ int main() {
     test_ggml_geometry_and_helpers();
     test_tp_reduction_and_alignment();
     test_moe_router_determinism();
+    test_moe_grouping_tile_bounds();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;

@@ -23,7 +23,9 @@ namespace b70 {
 
 class DenseGraph final : public ModelGraph {
 public:
-    static constexpr int MAX_BATCH = 64;
+    static constexpr int MAX_WIDE_BATCH = 64;
+    static constexpr int MAX_PREFILL_CHUNK = 256;
+    static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
     struct LayerShard {
         float* attn_norm = nullptr;
@@ -142,7 +144,7 @@ public:
             devs.emplace_back(gpus[c], c);
         }
         ranks.resize(tp);
-        if (tp > 1) allreduce.init(tp, static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
+        if (tp > 1) allreduce.init(tp, static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         const MappedFile* mf = &gguf.file;
@@ -295,30 +297,30 @@ public:
 
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
-            rk.d_tokens = devs[r].alloc_dev<int32_t>(MAX_BATCH);
-            rk.d_slots  = devs[r].alloc_dev<int32_t>(MAX_BATCH);
-            rk.d_pos    = devs[r].alloc_dev<int32_t>(MAX_BATCH);
-            rk.d_x      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-            rk.d_norm   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-            if (tp > 1) rk.d_partial = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.n_embd);
-            if (any_fused_qkv) rk.d_qkv = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * (q_dim_loc + 2 * kv_dim_loc));
-            rk.d_q      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * q_dim_loc);
-            rk.d_k      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * kv_dim_loc);
-            rk.d_v      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * kv_dim_loc);
-            rk.d_attn   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * q_dim_loc);
+            rk.d_tokens = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
+            rk.d_slots  = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+            rk.d_pos    = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+            rk.d_x      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            rk.d_norm   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            if (tp > 1) rk.d_partial = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            if (any_fused_qkv) rk.d_qkv = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (q_dim_loc + 2 * kv_dim_loc));
+            rk.d_q      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
+            rk.d_k      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
+            rk.d_v      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
+            rk.d_attn   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
             if (has_moe) {
-                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_count);
-                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
-                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count);
-                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * cfg.expert_used_count * cfg.expert_ff_len);
+                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
+                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
             } else {
-                rk.d_gate = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * (2 * ff_local));
-                rk.d_up   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * ff_local);
-                rk.d_act  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_BATCH) * ff_local);
+                rk.d_gate = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (2 * ff_local));
+                rk.d_up   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
+                rk.d_act  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
             }
             if (r == 0) {
-                rk.d_argmax = devs[0].alloc_dev<int32_t>(MAX_BATCH);
-                rk.d_logits = devs[0].alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_BATCH : 1) * cfg.vocab_size);
+                rk.d_argmax = devs[0].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+                rk.d_logits = devs[0].alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
             }
             devs[r].q.wait();
         }
@@ -334,7 +336,7 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
-        if (M <= 0 || M > MAX_BATCH) throw std::runtime_error("Invalid chunk size");
+        if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (cur_pos + M > slot_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         run_layers(tokens, nullptr, nullptr, M, false);
         cur_pos += M;
@@ -451,19 +453,11 @@ private:
                     launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                      false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
-                    launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
-                                           lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
-                                           rk.d_norm, rk.d_exp_ids, rk.d_moe_act,
-                                           M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, e_lo, e_hi);
-                    if (tp == 1) {
-                        launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                               rk.d_exp_ids, rk.d_exp_wts, rk.d_x,
-                                               M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, true, e_lo, e_hi);
-                    } else {
-                        launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                               rk.d_exp_ids, rk.d_exp_wts, rk.d_partial,
-                                               M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, false, e_lo, e_hi);
-                    }
+                    launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
+                                   lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                                   rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act,
+                                   (tp == 1) ? rk.d_x : rk.d_partial,
+                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
                 } else {
                     if (lw.fused_ffn) {
                         launch_gemm(q, lw.wup.type, lw.wup.ptr, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
