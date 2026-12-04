@@ -110,7 +110,7 @@ def hf_download_url(spec: ModelFileSpec) -> str:
 
 
 def find_installed_inkling2_engine() -> Path | None:
-    """Return directory containing bin/ink_run + server.py (preferring unified b70-runtime-*)."""
+    """Return directory containing bin/b70_engine (or legacy bin/ink_run) + server.py (preferring unified b70-runtime-*)."""
     cands: list[Path] = []
     if os.environ.get("B70_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_ENGINE_DIR"]))
@@ -124,7 +124,8 @@ def find_installed_inkling2_engine() -> Path | None:
     if lab_serve.is_dir():
         cands.append(lab_serve)
     for d in cands:
-        if (d / "bin" / "ink_run").is_file() and (d / "server.py").is_file():
+        has_bin = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "ink_run").is_file()
+        if has_bin and (d / "server.py").is_file():
             return d
     return None
 
@@ -160,8 +161,9 @@ def _install_engine_release(
     target_name = rel["asset_name"].removesuffix(".tar.gz")
     dest_dir = engines_root / target_name
 
-    if not force and (dest_dir / check_relpath).is_file() and (dest_dir / "manifest.json").is_file():
-        return dest_dir
+    if not force and (dest_dir / "manifest.json").is_file():
+        if (dest_dir / check_relpath).is_file() or (dest_dir / "bin/b70_engine").is_file():
+            return dest_dir
 
     cache_dir = get_b70_home() / "cache" / "releases"
     cache_dir.mkdir(parents=True, exist_ok=True)

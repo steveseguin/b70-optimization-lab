@@ -351,7 +351,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
         arch = (meta.get("architecture") or "unknown").lower()
         if arch.endswith("-assistant") or arch.endswith("_assistant") or arch.endswith("_draft") or arch == "eagle3":
             continue
-        if arch == "inkling2_loop":
+        if arch in ("inkling2", "inkling2_loop"):
             tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
         elif is_native_universal_meta(meta):
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
@@ -391,7 +391,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
     if p.is_file() and p.suffix.lower() == ".gguf":
         meta = read_gguf_meta(p)
         arch = (meta.get("architecture") or "unknown").lower()
-        if arch == "inkling2_loop":
+        if arch in ("inkling2", "inkling2_loop"):
             tier, engine, rel = 1, "inkling2", INKLING2_RELEASE
         elif is_native_universal_meta(meta):
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
@@ -446,7 +446,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
 
 def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
     if e.engine == "inkling2":
-        tlabel = "B70-Optimized (inkling2)"
+        tlabel = "B70-Native (b70_engine / inkling2)"
     elif e.engine == "b70-universal":
         tlabel = "B70-Native (b70_engine)"
     else:

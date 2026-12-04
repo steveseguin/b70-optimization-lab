@@ -1177,5 +1177,76 @@ class TestLocalMaxxingQwen4Harness(unittest.TestCase):
                 )
 
 
+class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
+    def test_inkling2_routes_through_single_unified_b70_engine(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "b70home"
+            eng = home / "engines" / "b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64"
+            (eng / "bin").mkdir(parents=True)
+            (eng / "serve").mkdir(parents=True)
+            (eng / "scripts").mkdir(parents=True)
+            # ONLY one binary: bin/b70_engine (no separate ink_run or ink_run_multi!)
+            (eng / "bin" / "b70_engine").write_bytes(b"fake-unified")
+            (eng / "server.py").write_text("# fake", encoding="utf-8")
+            (eng / "serve" / "universal_server.py").write_text("# fake", encoding="utf-8")
+            (eng / "scripts" / "on-card.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (eng / "manifest.json").write_text(
+                json.dumps({
+                    "format": "b70-runtime-release-v1",
+                    "unified_single_binary": True,
+                    "version": "v0.9-universal",
+                    "qualities": {
+                        "lossless": {"supported": True, "default": True},
+                        "balanced": {"supported": False, "fallback": "lossless"},
+                        "speed": {"supported": False, "fallback": "lossless"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            # Both real arch ("inkling2") and legacy alias ("inkling2_loop") resolve cleanly
+            gguf_real = _make_synthetic_gguf(td_path / "Inkling-2-Mini-UD-IQ4_XS.gguf", "inkling2", "Inkling-2-Mini")
+            draft_gguf = _make_synthetic_gguf(td_path / "dflash2-Inkling-2-Mini-Q8_0.gguf", "inkling2_draft", "DFlash2")
+            resolved = catalog.resolve_model(str(gguf_real))
+            self.assertEqual(resolved.tier, 1)
+            self.assertEqual(resolved.engine, "inkling2")
+            self.assertEqual(resolved.architecture, "inkling2")
+            self.assertEqual(resolved.drafter_path, str(draft_gguf))
+            self.assertIn("b70_engine", catalog.entry_to_dict(resolved)["tier_label"])
+
+            with mock.patch.dict(os.environ, {"B70_HOME": str(home), "B70_ENGINE_DIR": str(eng)}):
+                self.assertEqual(downloader.find_installed_inkling2_engine(), eng)
+                self.assertEqual(downloader.find_installed_universal_engine(), eng)
+
+                with mock.patch.object(planner, "find_server_python", return_value=sys.executable):
+                    # 1. Single + DFlash2 + TP=4 routes through bin/b70_engine with INK_DRAFT & INK_SPEC=7
+                    plan_tp4 = planner.build_launch_plan(
+                        resolved,
+                        planner.LaunchOptions(quality="lossless", profile="single", gpus=4, use_drafter=True),
+                        free_cards=[0, 1, 2, 3],
+                    )
+                    cfg_tp4 = json.loads(Path(plan_tp4.temp_files[0]).read_text())
+                    self.assertEqual(cfg_tp4["engine_bin"], str(eng / "bin" / "b70_engine"))
+                    self.assertEqual(cfg_tp4["engine_multi_bin"], str(eng / "bin" / "b70_engine"))
+                    self.assertEqual(cfg_tp4["engine_env"]["INK_DRAFT"], str(draft_gguf.resolve()))
+                    self.assertEqual(cfg_tp4["engine_env"]["INK_SPEC"], "7")
+                    self.assertTrue(cfg_tp4["tp4"])
+                    Path(plan_tp4.temp_files[0]).unlink(missing_ok=True)
+
+                    # 2. Concurrent wide profile routes through the SAME bin/b70_engine (no separate ink_run_multi!)
+                    plan_wide = planner.build_launch_plan(
+                        resolved,
+                        planner.LaunchOptions(profile="concurrent", concurrency=32, ctx_per_session=8192, gpus=2),
+                        free_cards=[0, 1],
+                    )
+                    cfg_wide = json.loads(Path(plan_wide.temp_files[0]).read_text())
+                    self.assertEqual(cfg_wide["engine_bin"], str(eng / "bin" / "b70_engine"))
+                    self.assertEqual(cfg_wide["engine_multi_bin"], str(eng / "bin" / "b70_engine"))
+                    self.assertEqual(cfg_wide["seqs_per_card"], 16)
+                    self.assertEqual(cfg_wide["engine_env"]["INK_RING9"], "auto")
+                    Path(plan_wide.temp_files[0]).unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

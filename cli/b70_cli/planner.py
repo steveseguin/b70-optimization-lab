@@ -194,7 +194,7 @@ class Inkling2Adapter:
 
     @staticmethod
     def supports(entry: ModelEntry) -> int:
-        if entry.engine == "inkling2" or entry.architecture == "inkling2_loop":
+        if entry.engine == "inkling2" or entry.architecture in ("inkling2", "inkling2_loop"):
             return 100
         return 0
 
@@ -262,8 +262,15 @@ class Inkling2Adapter:
             if lab_oc.is_file():
                 on_card = lab_oc
 
-        engine_bin = engine_dir / "bin" / "ink_run"
-        multi_bin = engine_dir / "bin" / "ink_run_multi"
+        # Prefer the single unified b70_engine binary (embeds Mega-Win #62 single/TP/DFlash2 + wide);
+        # fall back to legacy bin/ink_run & bin/ink_run_multi only on older release bundles.
+        unified_bin = engine_dir / "bin" / "b70_engine"
+        if unified_bin.is_file():
+            engine_bin = unified_bin
+            multi_bin = unified_bin
+        else:
+            engine_bin = engine_dir / "bin" / "ink_run"
+            multi_bin = engine_dir / "bin" / "ink_run_multi"
 
         engine_env: dict[str, str] = {
             "INK_SERVE": "1",
