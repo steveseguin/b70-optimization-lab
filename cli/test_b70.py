@@ -1095,6 +1095,7 @@ class TestLocalMaxxingQwen4Harness(unittest.TestCase):
                 "prompt_tokens": 50 + idx,
                 "completion_tokens": 512,
                 "cached_tokens": 0,
+                "usage_reported": True,
                 "ttft_s": ttft_s,
                 "tok_s_wall_full": rate_target * 0.98,
                 "tok_s_after_ttft_full": rate_target,
