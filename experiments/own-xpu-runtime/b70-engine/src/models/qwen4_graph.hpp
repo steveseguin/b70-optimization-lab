@@ -226,6 +226,7 @@ public:
     int top_k = 2048;
     int n_top_pool = 512;
     int max_blocks = 2049;
+    bool qsa_can_trigger = false;
 
     // Lazy mmap PLE host table (kept alive via shared/owned reference to GGUF MappedFile!)
     // Note: UniversalEngine keeps GGUFFile alive or we copy the MappedFile? Wait: UniversalEngine constructs
@@ -239,14 +240,19 @@ public:
     int ple_emb_dim = 2048;
     float ple_scale = 1.0f;
 
+    // Host staging buffers & TPAllReduce MUST be declared BEFORE devs so they always outlive every device queue!
     std::vector<int32_t> token_history;
     std::vector<int32_t> ple_rows_buf;
     PageAlignedBuffer<float> ple_host_buf;
-    std::vector<sycl::event> ple_upload_evs;
+    std::vector<int32_t> h_tok_stage;
+    std::vector<int32_t> h_mtp_tok_stage;
+    TPAllReduce allreduce;
 
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
-    TPAllReduce allreduce;
+    std::vector<sycl::event> ple_upload_evs;
+    std::vector<sycl::event> tok_upload_evs;
+    std::vector<sycl::event> mtp_tok_upload_evs;
 
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1)
@@ -262,6 +268,12 @@ public:
         }
         if (cfg.head_dim != 256) {
             throw std::runtime_error("Qwen4Graph expects attention head_dim == 256 (got " + std::to_string(cfg.head_dim) + ")");
+        }
+        if (cfg.rope_dim != 64) {
+            throw std::runtime_error("Qwen4Graph expects rope_dim == 64 (got " + std::to_string(cfg.rope_dim) + ")");
+        }
+        if (cfg.vocab_size <= 0) {
+            throw std::runtime_error("Qwen4Graph invalid vocab_size=" + std::to_string(cfg.vocab_size));
         }
 
         hc      = cfg.hc_mult;
@@ -302,8 +314,16 @@ public:
                 throw std::runtime_error("Qwen4 TP must be a multiple of n_kv_heads");
             kv_local = 1;
         }
-        if (has_moe && cfg.expert_count % tp != 0) {
-            throw std::runtime_error("Qwen4 MoE expert_count not divisible by TP=" + std::to_string(tp));
+        if (has_moe) {
+            if (cfg.expert_count > 512) {
+                throw std::runtime_error("Qwen4Graph MoE expert_count exceeds router limit 512 (got " + std::to_string(cfg.expert_count) + ")");
+            }
+            if (cfg.expert_used_count <= 0 || cfg.expert_used_count > 16 || cfg.expert_used_count > cfg.expert_count) {
+                throw std::runtime_error("Qwen4Graph MoE expert_used_count out of valid range 1..16 (got " + std::to_string(cfg.expert_used_count) + ")");
+            }
+            if (cfg.expert_count % tp != 0) {
+                throw std::runtime_error("Qwen4 MoE expert_count not divisible by TP=" + std::to_string(tp));
+            }
         }
         if (!has_moe && cfg.n_ff % tp != 0) {
             throw std::runtime_error("Qwen4 dense FFN not divisible by TP=" + std::to_string(tp));
@@ -322,8 +342,18 @@ public:
         idx_dim    = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : 128;
         kpool      = cfg.indexer_kpool > 0 ? cfg.indexer_kpool : 4;
         top_k      = cfg.indexer_top_k > 0 ? cfg.indexer_top_k : 2048;
+        if (idx_dim != 128) {
+            throw std::runtime_error("Qwen4Graph expects indexer_head_dim == 128 (got " + std::to_string(idx_dim) + ")");
+        }
+        if (kpool <= 0 || top_k <= 0 || (top_k % kpool) != 0) {
+            throw std::runtime_error("Qwen4Graph invalid QSA indexer kpool=" + std::to_string(kpool) +
+                                     " / top_k=" + std::to_string(top_k));
+        }
         n_top_pool = top_k / kpool;
         max_blocks = max_ctx / kpool + 1;
+        // Sparse attention can only trigger once seq_len >= top_k + kpool (nv_blocks > top_k / kpool).
+        // When max_ctx <= top_k + kpool - 1 (<= 2051), skip indexer projection/pooling completely!
+        qsa_can_trigger = (max_ctx > top_k + kpool - 1);
 
         // Setup lazy-mmap PLE table (re-open its own MappedFile so it outlives the temporary GGUFFile!)
         if (has_ple) {
@@ -339,13 +369,18 @@ public:
             ple_table_type = ple_ti->type;
             ple_row_bytes  = ggml_row_bytes(ple_ti->type, ple_ti->ne[0]);
             ple_n_rows     = static_cast<int64_t>(ple_ti->ne[1]);
+            validate_ple_metadata(
+                cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
+                ple_head_dim, ple_ti->ne[0], ple_n_rows,
+                cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
+            );
             if (const TensorInfo* ps_ti = gguf.find("per_layer_token_embd.scale")) {
                 ple_scale = rd_f32(ps_ti->host_ptr);
             }
             // Re-open persistent lazy mmap on the exact shard holding per_layer_token_embd.weight
             const size_t ple_byte_off = static_cast<size_t>(ple_ti->host_ptr - ple_ti->file_ptr->data);
             ple_owned_file = std::make_unique<MappedFile>(ple_ti->file_ptr->path, /*random_access=*/true);
-            if (ple_byte_off + ple_ti->nbytes > ple_owned_file->size) {
+            if (ple_byte_off > ple_owned_file->size || ple_ti->nbytes > ple_owned_file->size - ple_byte_off) {
                 throw std::runtime_error("PLE shard mmap size mismatch");
             }
             ple_table_ptr = ple_owned_file->data + ple_byte_off;
@@ -354,6 +389,11 @@ public:
             ple_host_buf.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_emb_dim);
             ple_upload_evs.resize(tp);
         }
+
+        h_tok_stage.resize(MAX_PREFILL_CHUNK);
+        h_mtp_tok_stage.resize(MAX_PREFILL_CHUNK);
+        tok_upload_evs.resize(tp);
+        mtp_tok_upload_evs.resize(tp);
 
         auto gpus = enumerate_intel_gpus();
         devs.reserve(tp);
@@ -478,8 +518,13 @@ public:
                 const TensorInfo* ikp_ti = gguf.find(pre + "indexer.k_proj.weight");
                 const TensorInfo* iqn_ti = gguf.find(pre + "indexer.q_norm.weight");
                 const TensorInfo* ikn_ti = gguf.find(pre + "indexer.k_norm.weight");
-                bool layer_qsa = (iqp_ti && ikp_ti && iqn_ti && ikn_ti &&
-                                  l < static_cast<int>(cfg.compress_ratios.size()) && cfg.compress_ratios[l] > 0);
+                const int n_idx_tensors = (iqp_ti != nullptr) + (ikp_ti != nullptr) +
+                                          (iqn_ti != nullptr) + (ikn_ti != nullptr);
+                const bool expects_qsa = (l < static_cast<int>(cfg.compress_ratios.size()) && cfg.compress_ratios[l] > 0);
+                if ((n_idx_tensors > 0 && n_idx_tensors < 4) || (expects_qsa && n_idx_tensors != 4)) {
+                    throw std::runtime_error("Incomplete QSA indexer tensor group on layer " + std::to_string(l));
+                }
+                bool layer_qsa = (n_idx_tensors == 4 && expects_qsa && qsa_can_trigger);
 
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
@@ -626,12 +671,24 @@ public:
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
                     } else {
                         lw.ssm_out = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, release_if_last(wout_ti, r));
+                        auto read_f32_slice = [](const TensorInfo& ti, size_t off_elems, size_t count, float* dst) {
+                            if (ti.type == GGML_F32) {
+                                std::memcpy(dst, ti.host_ptr + off_elems * sizeof(float), count * sizeof(float));
+                            } else if (ti.type == GGML_F16) {
+                                for (size_t i = 0; i < count; ++i)
+                                    dst[i] = f16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off_elems + i)));
+                            } else if (ti.type == GGML_BF16) {
+                                for (size_t i = 0; i < count; ++i)
+                                    dst[i] = bf16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off_elems + i)));
+                            } else {
+                                throw std::runtime_error("Expected F32/F16/BF16 tensor: " + ti.name);
+                            }
+                        };
                         std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4);
-                        const float* csrc = reinterpret_cast<const float*>(conv_ti.host_ptr);
-                        std::memcpy(conv_buf.data(), csrc, static_cast<size_t>(2 * qk_dim) * 4 * sizeof(float));
-                        std::memcpy(conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4,
-                                    csrc + static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * 4,
-                                    static_cast<size_t>(v_dim_loc) * 4 * sizeof(float));
+                        read_f32_slice(conv_ti, 0, static_cast<size_t>(2 * qk_dim) * 4, conv_buf.data());
+                        read_f32_slice(conv_ti, static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * 4,
+                                       static_cast<size_t>(v_dim_loc) * 4,
+                                       conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4);
                         lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
                         devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
                         lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
@@ -659,6 +716,10 @@ public:
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
                 const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
                 const TensorInfo* gis_ti = gguf.find(pre + "ffn_gate_inp_shexp.weight");
+                const int n_shexp_tensors = (gs_ti != nullptr) + (us_ti != nullptr) + (ds_ti != nullptr);
+                if (n_shexp_tensors > 0 && n_shexp_tensors < 3) {
+                    throw std::runtime_error("Incomplete shared-expert tensor group on layer " + std::to_string(l));
+                }
                 if (gs_ti && shexp_ff == 0) shexp_ff = static_cast<int>(gs_ti->ne[1]);
 
                 for (int r = 0; r < tp; ++r) {
@@ -760,9 +821,9 @@ public:
             rk.d_k         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
             rk.d_v         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
             rk.d_attn      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
-            rk.d_idx_q     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * idx_n_head * idx_dim);
-            rk.d_idx_k_raw = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * idx_dim);
-            if (max_ctx > top_k) {
+            if (qsa_can_trigger) {
+                rk.d_idx_q      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * idx_n_head * idx_dim);
+                rk.d_idx_k_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * idx_dim);
                 rk.d_idx_scores = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_blocks);
                 rk.d_top_blocks = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * n_top_pool);
             }
@@ -799,6 +860,12 @@ public:
         reset();
     }
 
+    ~Qwen4Graph() override {
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+    }
+
     void reset() override {
         cur_pos = 0;
         mtp_pos = 0;
@@ -812,6 +879,10 @@ public:
                 if (lw.is_ple && lw.ple_conv_state) {
                     devs[r].q.memset(lw.ple_conv_state, 0, static_cast<size_t>(hc_dim) * 9 * sizeof(float));
                 }
+            }
+            if (mtp_draft > 0 && ranks[r].d_last_h) {
+                // Position-0 MTP starts with zero pending hidden state (matches llama.cpp speculative.cpp:2036)
+                devs[r].q.memset(ranks[r].d_last_h, 0, static_cast<size_t>(hc_dim) * sizeof(float));
             }
             devs[r].q.wait();
         }
@@ -861,8 +932,8 @@ private:
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
         bool do_sparse = false;
-        if (lw.has_qsa) {
-            // ALWAYS update raw indexer keys & pool any newly completed blocks!
+        if (lw.has_qsa && qsa_can_trigger) {
+            // ALWAYS update raw indexer keys & pool any newly completed blocks when max_ctx > top_k + kpool - 1!
             launch_gemm(q, lw.idx_k_proj.type, lw.idx_k_proj.ptr, rk.d_cur, rk.d_idx_k_raw, idx_dim, cfg.n_embd, M);
             launch_qsa_store_k_raw(q, rk.d_idx_k_raw, lw.idx_k_raw_ring, M, pos0, RAW_RING, idx_dim);
             QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, M, kpool, top_k);
@@ -1063,6 +1134,9 @@ private:
         const int n_rows_total = M * cfg.ple_n_heads;
         for (int i = 0; i < n_rows_total; ++i) {
             int32_t row = ple_rows_buf[static_cast<size_t>(i)];
+            if (row < 0 || static_cast<int64_t>(row) >= ple_n_rows) {
+                throw std::out_of_range("PLE hash row index out of range");
+            }
             const uint8_t* src = ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes;
             float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
             dequant_row(ple_table_type, src, dst, ple_head_dim);
@@ -1079,6 +1153,10 @@ private:
     // Run Layer-40 MTP block on M pairs: (tokens[0..M-1], rk.d_mtp_h_in[0..M-1]) at mtp_pos0 .. mtp_pos0+M-1
     // Output res_hc lands in rk.d_mtp_res_hc[0..M-1]. If compute_last_logit, predicts next draft token from row M-1.
     int32_t run_mtp_layers(const int32_t* tokens, int M, int mtp_pos0, bool compute_last_logit) {
+        validate_token_ids(tokens, M, cfg.vocab_size);
+        for (auto& ev : mtp_tok_upload_evs) ev.wait();
+        std::memcpy(h_mtp_tok_stage.data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
+
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         std::vector<float*> partial_ptrs(tp);
         for (int r = 0; r < tp; ++r) {
@@ -1086,7 +1164,7 @@ private:
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             const auto& lw = rk.layers[n_trunk];
-            q.memcpy(rk.d_tokens, tokens, sizeof(int32_t) * M);
+            mtp_tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_mtp_tok_stage.data(), sizeof(int32_t) * static_cast<size_t>(M));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
             launch_mtp_eh_concat(q, rk.d_emb, rk.d_mtp_h_in, lw.mtp_enorm, lw.mtp_hnorm,
                                  rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
@@ -1122,6 +1200,10 @@ private:
     // Run 40 trunk layers on tokens[0..M-1] at pos0 = cur_pos.
     // Does NOT advance cur_pos (caller commits cur_pos after optional MTP verification).
     void run_trunk_layers(const int32_t* tokens, int M, int pos0, bool save_snaps) {
+        validate_token_ids(tokens, M, cfg.vocab_size);
+        for (auto& ev : tok_upload_evs) ev.wait();
+        std::memcpy(h_tok_stage.data(), tokens, sizeof(int32_t) * static_cast<size_t>(M));
+
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         std::vector<float*> partial_ptrs(tp);
 
@@ -1134,7 +1216,7 @@ private:
             partial_ptrs[r] = ranks[r].d_partial;
             auto& q = devs[r].q;
             auto& rk = ranks[r];
-            q.memcpy(rk.d_tokens, tokens, sizeof(int32_t) * M);
+            tok_upload_evs[r] = q.memcpy(rk.d_tokens, h_tok_stage.data(), sizeof(int32_t) * static_cast<size_t>(M));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
             launch_hc_init(q, rk.d_emb, rk.d_res_hc, M, hc, cfg.n_embd);
         }
@@ -1208,34 +1290,26 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (cur_pos + M > max_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        validate_token_ids(tokens, M, cfg.vocab_size);
 
         const int pos0 = cur_pos;
         run_trunk_layers(tokens, M, pos0, /*save_snaps=*/false);
         cur_pos = pos0 + M;
 
-        // Keep Layer-40 MTP KV cache synchronized: invariant mtp_pos == cur_pos - 1, d_last_h == h_trunk[cur_pos - 1]
+        // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
+        //   - pos 0 receives (tokens[0], zeros) because reset() zeroes d_last_h
+        //   - pos p > 0 receives (tokens[p], h_trunk[p - 1])
+        // Invariant: mtp_pos == cur_pos ALWAYS (every 4-token kpool block boundary matches llama.cpp 100%)!
         if (mtp_draft > 0) {
-            if (pos0 == 0) {
+            for (int r = 0; r < tp; ++r) {
+                devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
                 if (M > 1) {
-                    for (int r = 0; r < tp; ++r) {
-                        devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_res_hc,
-                                         static_cast<size_t>(M - 1) * hc_dim * sizeof(float));
-                    }
-                    run_mtp_layers(tokens + 1, M - 1, 0, /*compute_last_logit=*/false);
-                    mtp_pos = M - 1;
+                    devs[r].q.memcpy(ranks[r].d_mtp_h_in + hc_dim, ranks[r].d_res_hc,
+                                     static_cast<size_t>(M - 1) * hc_dim * sizeof(float));
                 }
-            } else {
-                // Feed pair (tokens[0], d_last_h) at pos0-1, plus (tokens[1..M-1], d_res_hc[0..M-2]) at pos0..pos0+M-2
-                for (int r = 0; r < tp; ++r) {
-                    devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_last_h, static_cast<size_t>(hc_dim) * sizeof(float));
-                    if (M > 1) {
-                        devs[r].q.memcpy(ranks[r].d_mtp_h_in + hc_dim, ranks[r].d_res_hc,
-                                         static_cast<size_t>(M - 1) * hc_dim * sizeof(float));
-                    }
-                }
-                run_mtp_layers(tokens, M, pos0 - 1, /*compute_last_logit=*/false);
-                mtp_pos = pos0 + M - 1;
             }
+            run_mtp_layers(tokens, M, pos0, /*compute_last_logit=*/false);
+            mtp_pos = pos0 + M;
             for (int r = 0; r < tp; ++r) {
                 devs[r].q.memcpy(ranks[r].d_last_h,
                                  ranks[r].d_res_hc + static_cast<size_t>(M - 1) * hc_dim,
@@ -1250,7 +1324,15 @@ public:
     }
 
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
-                         int* out_drafted = nullptr, int* out_accepted = nullptr) override {
+                         int* out_drafted = nullptr, int* out_accepted = nullptr,
+                         const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (max_new <= 0) {
+            if (out_drafted) *out_drafted = 0;
+            if (out_accepted) *out_accepted = 0;
+            out_tokens.clear();
+            return;
+        }
+        validate_token_ids(&cur_tok, 1, cfg.vocab_size);
         if (mtp_draft <= 0 || cur_pos <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
@@ -1265,9 +1347,10 @@ public:
             return;
         }
 
-        // 1. Draft nd tokens autoregressively with Layer-40 MTP
+        // 1. Draft nd tokens autoregressively with Layer-40 MTP at exact positions pos0 .. pos0 + nd - 1
+        //    (matches llama.cpp/common/speculative.cpp:2278: mtp_pos == cur_pos == pos0)
         const int pos0 = cur_pos;
-        const int saved_mtp_pos = mtp_pos; // == pos0 - 1
+        const int saved_mtp_pos = mtp_pos; // == pos0
         int32_t ver_toks[MAX_MTP_DRAFT + 1];
         ver_toks[0] = cur_tok;
 
@@ -1289,12 +1372,22 @@ public:
         int32_t pred_toks[MAX_MTP_DRAFT + 1];
         run_lm_head_argmax(/*use_mtp_res=*/false, 0, M_ver, pred_toks);
 
-        // 3. Greedy verification (bit-exact match to --mtp 0!)
+        // 3. Greedy target verification with stop-token boundary check BEFORE committing state rollback
+        auto is_stop_tok = [&](int32_t id) -> bool {
+            if (stop_ids) {
+                for (int32_t s : *stop_ids) if (s == id) return true;
+                return false;
+            }
+            return (cfg.eos_id >= 0 && id == cfg.eos_id) || (cfg.eot_id >= 0 && id == cfg.eot_id);
+        };
         out_tokens.clear();
         out_tokens.push_back(pred_toks[0]);
         int k_accept = 1;
         for (int j = 0; j < nd; ++j) {
-            if (pred_toks[j] == ver_toks[j + 1] && static_cast<int>(out_tokens.size()) < max_new) {
+            if (is_stop_tok(pred_toks[j]) || static_cast<int>(out_tokens.size()) >= max_new) {
+                break;
+            }
+            if (pred_toks[j] == ver_toks[j + 1]) {
                 ++k_accept;
                 out_tokens.push_back(pred_toks[j + 1]);
             } else {
@@ -1316,17 +1409,17 @@ public:
                              static_cast<size_t>(hc_dim) * sizeof(float));
         }
 
-        // Slot saved_mtp_pos (= pos0 - 1) already ran exact (cur_tok, h_trunk[pos0-1]) in Draft step 0!
-        // For k_accept >= 2, overwrite slots pos0 .. pos0 + k_accept - 2 with exact (ver_toks[1..k-1], h_trunk[pos0..pos0+k-2])
+        // Slot saved_mtp_pos (= pos0) already ran exact (cur_tok, h_trunk[pos0-1]) in Draft step 0!
+        // For k_accept >= 2, overwrite slots pos0+1 .. pos0+k_accept-1 with exact (ver_toks[1..k-1], h_trunk[pos0..pos0+k-2])
         if (k_accept >= 2) {
             const int n_sync = k_accept - 1;
             for (int r = 0; r < tp; ++r) {
                 devs[r].q.memcpy(ranks[r].d_mtp_h_in, ranks[r].d_res_hc,
                                  static_cast<size_t>(n_sync) * hc_dim * sizeof(float));
             }
-            run_mtp_layers(ver_toks + 1, n_sync, pos0, /*compute_last_logit=*/false);
+            run_mtp_layers(ver_toks + 1, n_sync, pos0 + 1, /*compute_last_logit=*/false);
         }
-        mtp_pos = cur_pos - 1;
+        mtp_pos = cur_pos;
     }
 };
 

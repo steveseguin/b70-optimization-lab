@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -103,7 +104,11 @@ inline size_t ggml_row_bytes(uint32_t t, uint64_t ne0) {
     size_t bl = ggml_block_elems(t);
     size_t bb = ggml_block_bytes(t);
     if (ne0 % bl != 0) throw std::runtime_error("Tensor ne0 not divisible by block size");
-    return static_cast<size_t>(ne0 / bl) * bb;
+    uint64_t n_blocks = ne0 / bl;
+    if (n_blocks > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / bb)) {
+        throw std::runtime_error("Tensor row byte size overflow");
+    }
+    return static_cast<size_t>(n_blocks) * bb;
 }
 
 inline const char* ggml_type_name(uint32_t t) {
@@ -530,7 +535,7 @@ private:
 
     template <typename T>
     T read_pod() {
-        if (pos_ + sizeof(T) > cur_file_->size) throw std::runtime_error("GGUF truncated");
+        if (sizeof(T) > cur_file_->size - pos_) throw std::runtime_error("GGUF truncated");
         T v{};
         std::memcpy(&v, cur_file_->data + pos_, sizeof(T));
         pos_ += sizeof(T);
@@ -539,7 +544,7 @@ private:
 
     std::string read_str() {
         uint64_t len = read_pod<uint64_t>();
-        if (pos_ + len > cur_file_->size) throw std::runtime_error("GGUF string truncated");
+        if (len > static_cast<uint64_t>(cur_file_->size - pos_)) throw std::runtime_error("GGUF string truncated");
         std::string s(reinterpret_cast<const char*>(cur_file_->data + pos_), static_cast<size_t>(len));
         pos_ += static_cast<size_t>(len);
         return s;
@@ -576,6 +581,9 @@ private:
         if (at == 8) {
             for (uint64_t i = 0; i < cnt; ++i) {
                 uint64_t len = read_pod<uint64_t>();
+                if (len > static_cast<uint64_t>(cur_file_->size - pos_)) {
+                    throw std::runtime_error("GGUF string array truncated");
+                }
                 pos_ += static_cast<size_t>(len);
             }
         } else if (store_meta && cnt <= 512 &&
@@ -585,7 +593,11 @@ private:
             for (uint64_t i = 0; i < cnt; ++i) arr.push_back(read_int_scalar(at));
             meta_ia[k] = std::move(arr);
         } else {
-            pos_ += scalar_size(at) * static_cast<size_t>(cnt);
+            size_t elem_sz = scalar_size(at);
+            if (cnt > static_cast<uint64_t>((cur_file_->size - pos_) / elem_sz)) {
+                throw std::runtime_error("GGUF scalar array truncated");
+            }
+            pos_ += elem_sz * static_cast<size_t>(cnt);
         }
     }
 
@@ -633,37 +645,64 @@ private:
             }
         }
 
+        if (file_align == 0 || (file_align & (file_align - 1)) != 0) {
+            throw std::runtime_error("Invalid GGUF alignment (must be non-zero power of two)");
+        }
         if (is_primary) alignment = file_align;
 
+        if (n_tensors > static_cast<uint64_t>(mf.size / 16)) {
+            throw std::runtime_error("GGUF n_tensors exceeds file capacity");
+        }
         std::vector<TensorInfo> list;
         list.reserve(static_cast<size_t>(n_tensors));
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo ti;
             ti.name = read_str();
             ti.n_dims = read_pod<uint32_t>();
+            if (ti.n_dims == 0 || ti.n_dims > 4) {
+                throw std::runtime_error("Invalid tensor n_dims=" + std::to_string(ti.n_dims) + " for " + ti.name);
+            }
             for (uint32_t d = 0; d < ti.n_dims; ++d) {
                 uint64_t dim = read_pod<uint64_t>();
-                if (d < 4) ti.ne[d] = dim;
+                if (dim == 0) {
+                    throw std::runtime_error("Zero tensor dimension for " + ti.name);
+                }
+                ti.ne[d] = dim;
             }
             ti.type = read_pod<uint32_t>();
             ti.offset = read_pod<uint64_t>();
-            uint64_t rows = ti.ne[1] * ti.ne[2] * ti.ne[3];
-            ti.nbytes = ggml_row_bytes(ti.type, ti.ne[0]) * static_cast<size_t>(rows);
+            uint64_t rows = 1;
+            for (uint32_t d = 1; d < 4; ++d) {
+                if (ti.ne[d] > std::numeric_limits<uint64_t>::max() / rows) {
+                    throw std::runtime_error("Tensor dimension overflow: " + ti.name);
+                }
+                rows *= ti.ne[d];
+            }
+            size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
+            if (rb > 0 && rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / rb)) {
+                throw std::runtime_error("Tensor byte size overflow: " + ti.name);
+            }
+            ti.nbytes = rb * static_cast<size_t>(rows);
             list.push_back(std::move(ti));
         }
 
-        uint64_t d_off = (pos_ + file_align - 1) & ~(file_align - 1);
+        if (static_cast<uint64_t>(pos_) > std::numeric_limits<uint64_t>::max() - (file_align - 1)) {
+            throw std::runtime_error("GGUF data offset overflow");
+        }
+        uint64_t d_off = (static_cast<uint64_t>(pos_) + file_align - 1) & ~(file_align - 1);
         if (is_primary) data_offset = d_off;
 
         for (auto& ti : list) {
-            if (d_off + ti.offset + ti.nbytes > mf.size)
+            if (d_off > mf.size || ti.offset > mf.size - d_off || ti.nbytes > mf.size - d_off - ti.offset)
                 throw std::runtime_error("Tensor out of bounds: " + ti.name);
+            if (tensors.count(ti.name))
+                throw std::runtime_error("Duplicate GGUF tensor name: " + ti.name);
             ti.host_ptr = mf.data + d_off + ti.offset;
             ti.file_ptr = &mf;
             if (ti.name == "per_layer_token_embd.weight") {
                 mf.advise_random(ti.host_ptr, ti.nbytes);
             }
-            tensors[ti.name] = ti;
+            tensors.emplace(ti.name, std::move(ti));
         }
     }
 
@@ -854,11 +893,21 @@ private:
             }
             if (auto oit = meta_ia.find(p + "ple.head_offsets"); oit != meta_ia.end()) {
                 cfg.ple_head_offsets.reserve(oit->second.size());
-                for (int64_t v : oit->second) cfg.ple_head_offsets.push_back(static_cast<uint32_t>(v));
+                for (int64_t v : oit->second) {
+                    if (v < 0 || static_cast<uint64_t>(v) > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("PLE head_offsets value out of uint32 range");
+                    }
+                    cfg.ple_head_offsets.push_back(static_cast<uint32_t>(v));
+                }
             }
             if (auto vit = meta_ia.find(p + "ple.head_vocab_sizes"); vit != meta_ia.end()) {
                 cfg.ple_head_vocab_sizes.reserve(vit->second.size());
-                for (int64_t v : vit->second) cfg.ple_head_vocab_sizes.push_back(static_cast<uint32_t>(v));
+                for (int64_t v : vit->second) {
+                    if (v <= 0 || static_cast<uint64_t>(v) > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("PLE head_vocab_sizes value out of valid positive uint32 range");
+                    }
+                    cfg.ple_head_vocab_sizes.push_back(static_cast<uint32_t>(v));
+                }
             }
         }
 

@@ -60,9 +60,15 @@ public:
         } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
             graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
         } else if (cfg.arch == "qwen4exp") {
+            if (wide_slots > 1) {
+                throw std::runtime_error("qwen4exp supports 1 slot only (got --slots " + std::to_string(wide_slots) + ")");
+            }
             graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft);
         } else {
             throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+        }
+        if (!graph->supports_wide_batch()) {
+            wide_slots = graph->max_wide_slots();
         }
 
         total_vram_bytes = graph->total_vram_bytes();
@@ -124,8 +130,9 @@ public:
     }
 
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
-                         int* out_drafted = nullptr, int* out_accepted = nullptr) {
-        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted);
+                         int* out_drafted = nullptr, int* out_accepted = nullptr,
+                         const std::vector<int32_t>* stop_ids = nullptr) {
+        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
         cur_pos = graph->current_pos();
     }
 

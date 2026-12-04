@@ -21,11 +21,16 @@ public:
     virtual bool supports_mtp() const { return false; }
     virtual int mtp_draft_count() const { return 0; }
     virtual void decode_step_mtp(
-        int32_t cur_tok, int /*max_new*/, std::vector<int32_t>& out_tokens,
-        int* out_drafted = nullptr, int* out_accepted = nullptr
+        int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+        int* out_drafted = nullptr, int* out_accepted = nullptr,
+        const std::vector<int32_t>* /*stop_ids*/ = nullptr
     ) {
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
+        if (max_new <= 0) {
+            out_tokens.clear();
+            return;
+        }
         out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
     }
 

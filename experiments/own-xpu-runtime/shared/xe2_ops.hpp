@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -72,6 +75,93 @@ inline void moe_route_cpu_ref(
 // Exact match to llama.cpp/src/models/qwen4exp.cpp!
 // -----------------------------------------------------------------------------
 
+// Token ID bounds validation (throws std::out_of_range on invalid token IDs)
+inline void validate_token_ids(const int32_t* tokens, int count, int vocab_size) {
+    if (vocab_size <= 0) {
+        throw std::out_of_range("Invalid vocab_size " + std::to_string(vocab_size));
+    }
+    if (count > 0 && !tokens) {
+        throw std::invalid_argument("Null token buffer");
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= vocab_size) {
+            throw std::out_of_range(
+                "Token ID " + std::to_string(tokens[i]) +
+                " out of range [0, " + std::to_string(vocab_size) + ")"
+            );
+        }
+    }
+}
+
+// Validate PLE n-gram metadata against per_layer_token_embd.weight geometry
+inline void validate_ple_metadata(
+    int ngram_size,
+    int heads_per_ngram,
+    int ple_n_heads,
+    int ple_head_dim,
+    uint64_t ple_tensor_ne0,
+    int64_t ple_n_rows,
+    const std::vector<uint64_t>& layer_multipliers,
+    const std::vector<uint32_t>& head_offsets,
+    const std::vector<uint32_t>& head_vocab_sizes
+) {
+    if (ngram_size < 2 || heads_per_ngram <= 0 || ple_n_heads != (ngram_size - 1) * heads_per_ngram) {
+        throw std::runtime_error("Invalid PLE ngram_size / heads_per_ngram / ple_n_heads metadata");
+    }
+    if (static_cast<int>(layer_multipliers.size()) < ngram_size) {
+        throw std::runtime_error("PLE layer_multipliers too short (need >= ngram_size)");
+    }
+    if (static_cast<int>(head_offsets.size()) < ple_n_heads ||
+        static_cast<int>(head_vocab_sizes.size()) < ple_n_heads) {
+        throw std::runtime_error("PLE head_offsets/head_vocab_sizes too short (need >= ple_n_heads)");
+    }
+    if (ple_head_dim <= 0 || static_cast<uint64_t>(ple_head_dim) != ple_tensor_ne0) {
+        throw std::runtime_error("PLE head_dim mismatch with per_layer_token_embd.weight ne[0]");
+    }
+    if (ple_n_rows <= 0) {
+        throw std::runtime_error("PLE table has zero rows");
+    }
+    for (int h = 0; h < ple_n_heads; ++h) {
+        uint64_t vs = head_vocab_sizes[static_cast<size_t>(h)];
+        uint64_t off = head_offsets[static_cast<size_t>(h)];
+        if (vs == 0) {
+            throw std::runtime_error("PLE head_vocab_sizes[" + std::to_string(h) + "] == 0");
+        }
+        if (off > static_cast<uint64_t>(ple_n_rows) || vs > static_cast<uint64_t>(ple_n_rows) - off) {
+            throw std::runtime_error("PLE head " + std::to_string(h) + " range exceeds table rows");
+        }
+        if (off + vs - 1 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::runtime_error("PLE head " + std::to_string(h) + " row index overflows int32");
+        }
+    }
+}
+
+// Host-testable DeltaNet softplus reference (matches llama.cpp element_wise.cpp:182 even at a = -17)
+inline float gdn_softplus_f32(float a) {
+    return (a > 20.0f) ? a : std::log1p(std::exp(a));
+}
+
+// Host-testable Layer-40 MTP position-0 pairing descriptor (matches llama.cpp speculative.cpp:2036, 2155, 2278)
+// For a trunk chunk at [pos0 .. pos0 + M - 1], Layer 40 receives ALL M tokens at positions [pos0 .. pos0 + M - 1]:
+//   - index 0: (tokens[0], h = zeros if pos0 == 0 else h_trunk[pos0 - 1])
+//   - index i >= 1: (tokens[i], h_trunk[pos0 + i - 1])
+// Maintaining invariant mtp_pos == cur_pos == pos0 + M!
+struct MtpPairEntry {
+    int mtp_pos = 0;
+    int32_t token = 0;
+    int trunk_h_pos = -1; // -1 means zero hidden state (position 0), >= 0 means trunk hidden at that global pos
+};
+
+inline std::vector<MtpPairEntry> mtp_chunk_pairs(const int32_t* tokens, int pos0, int M) {
+    std::vector<MtpPairEntry> out;
+    out.reserve(static_cast<size_t>(M));
+    for (int i = 0; i < M; ++i) {
+        int p = pos0 + i;
+        out.push_back(MtpPairEntry{ p, tokens[i], p - 1 });
+    }
+    return out;
+}
+
 // PLE n-gram hash row indices for tokens at global positions [pos0 .. pos0 + M - 1]
 // history[0 .. pos0 + M - 1] contains the token sequence up through the current chunk.
 // Exact match to qwen4exp.cpp:1344-1370 (EOS resets preceding window; EOS itself does not cut its own context).
@@ -88,6 +178,11 @@ inline void ple_compute_ngram_rows(
     int32_t* out_rows // [M * (ngram_size - 1) * heads_per_ngram]
 ) {
     const int n_heads = (ngram_size - 1) * heads_per_ngram;
+    for (int h = 0; h < n_heads; ++h) {
+        if (head_vocab_sizes[h] == 0) {
+            throw std::runtime_error("PLE head_vocab_sizes[" + std::to_string(h) + "] == 0");
+        }
+    }
     std::vector<int64_t> ctx(static_cast<size_t>(ngram_size));
     for (int i = 0; i < M; ++i) {
         const int p = pos0 + i;
@@ -106,8 +201,9 @@ inline void ple_compute_ngram_rows(
             const int base = (n - 2) * heads_per_ngram;
             for (int g = 0; g < heads_per_ngram; ++g) {
                 const int h_i = base + g;
-                out_rows[static_cast<size_t>(i) * n_heads + h_i] =
-                    static_cast<int32_t>(mixed % head_vocab_sizes[h_i] + head_offsets[h_i]);
+                uint64_t row_u64 = (mixed % static_cast<uint64_t>(head_vocab_sizes[h_i])) +
+                                   static_cast<uint64_t>(head_offsets[h_i]);
+                out_rows[static_cast<size_t>(i) * n_heads + h_i] = static_cast<int32_t>(row_u64);
             }
         }
     }
@@ -686,6 +782,10 @@ inline void launch_moe_route(
 ) {
     constexpr int SG = 16;
     constexpr int MAX_PER_LANE = 32; // supports up to 512 experts
+    if (n_experts <= 0 || n_experts > SG * MAX_PER_LANE || top_k <= 0 || top_k > 16 || top_k > n_experts) {
+        throw std::runtime_error("launch_moe_route: unsupported n_experts=" + std::to_string(n_experts) +
+                                 " top_k=" + std::to_string(top_k));
+    }
     q.parallel_for(
         sycl::nd_range<1>(M * SG, SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -922,7 +1022,7 @@ inline void launch_gdn_beta_g(
         int h = idx % H_v;
         beta_out[idx] = 1.0f / (1.0f + sycl::exp(-beta_raw[idx]));
         float a = alpha_raw[idx] + dt_bias[h];
-        float sp = (a > 20.0f) ? a : sycl::log(1.0f + sycl::exp(a));
+        float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
         g_out[idx] = sp * ssm_a[h];
     });
 }
@@ -1237,6 +1337,8 @@ inline void launch_ple_gate_norm(
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sk(WG, h);
         sycl::local_accessor<float, 1> sq(WG, h);
+        sycl::local_accessor<float, 1> sdot(WG, h);
+        sycl::local_accessor<float, 1> sgate(WG, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
             int ms  = static_cast<int>(it.get_group(0));
             int tid = static_cast<int>(it.get_local_id(0));
@@ -1251,7 +1353,7 @@ inline void launch_ple_gate_norm(
             float* go = gated_out     + static_cast<size_t>(ms) * E;
             float* no = norm_conv_out + static_cast<size_t>(ms) * E;
 
-            // Pass 1: RMS norms of key and hidden simultaneously
+            // Pass 1: RMS norms of key and hidden simultaneously (dedicated sk/sq SLM buffers)
             float acc_k = 0.0f, acc_q = 0.0f;
             for (int i = tid; i < E; i += WG) {
                 float kv = kp[i], qv = qp[i];
@@ -1268,39 +1370,39 @@ inline void launch_ple_gate_norm(
             float inv_k = sycl::rsqrt(sk[0] / static_cast<float>(E) + eps);
             float inv_q = sycl::rsqrt(sq[0] / static_cast<float>(E) + eps);
 
-            // Pass 2: per-stream dot product of normed key & normed query
+            // Pass 2: per-stream dot product of normed key & normed query (dedicated sdot SLM buffer)
             float acc_dot = 0.0f;
             for (int i = tid; i < E; i += WG) {
                 float kn = kp[i] * inv_k * wk[i];
                 float qn = qp[i] * inv_q * wq[i];
                 acc_dot += kn * qn;
             }
-            sk[tid] = acc_dot;
+            sdot[tid] = acc_dot;
             it.barrier(sycl::access::fence_space::local_space);
             for (int st = WG / 2; st > 0; st >>= 1) {
-                if (tid < st) sk[tid] += sk[tid + st];
+                if (tid < st) sdot[tid] += sdot[tid + st];
                 it.barrier(sycl::access::fence_space::local_space);
             }
-            float sc = sk[0] * inv_sqrt_e;
+            float sc = sdot[0] * inv_sqrt_e;
             float asc = sycl::fabs(sc);
             float mag = sycl::sqrt(asc > 1e-6f ? asc : 1e-6f);
             float sgn = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 0.0f);
             float gate = 1.0f / (1.0f + sycl::exp(-(sgn * mag)));
 
-            // Pass 3: gated = value * gate, plus RMS norm sum of gated
+            // Pass 3: gated = value * gate, plus RMS norm sum of gated (dedicated sgate SLM buffer)
             float acc_g = 0.0f;
             for (int i = tid; i < E; i += WG) {
                 float gv = vp[i] * gate;
                 go[i] = gv;
                 acc_g += gv * gv;
             }
-            sk[tid] = acc_g;
+            sgate[tid] = acc_g;
             it.barrier(sycl::access::fence_space::local_space);
             for (int st = WG / 2; st > 0; st >>= 1) {
-                if (tid < st) sk[tid] += sk[tid + st];
+                if (tid < st) sgate[tid] += sgate[tid + st];
                 it.barrier(sycl::access::fence_space::local_space);
             }
-            float inv_g = sycl::rsqrt(sk[0] / static_cast<float>(E) + eps);
+            float inv_g = sycl::rsqrt(sgate[0] / static_cast<float>(E) + eps);
 
             // Pass 4: normalized gated value for dilated conv1d
             for (int i = tid; i < E; i += WG) {
@@ -1375,7 +1477,7 @@ inline void launch_gdn_beta_g_merged(
         float ar = row[H_v + h];
         beta_out[idx] = 1.0f / (1.0f + sycl::exp(-br));
         float a = ar + dt_bias[h];
-        float sp = (a > 20.0f) ? a : sycl::log(1.0f + sycl::exp(a));
+        float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
         g_out[idx] = sp * ssm_a[h];
     });
 }
@@ -1801,6 +1903,7 @@ inline void launch_qsa_sparse_attn_256(
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(NSG, h);
         sycl::local_accessor<float, 1> ssum(NSG, h);
+        sycl::local_accessor<float, 1> sscale(NSG, h);
         sycl::local_accessor<float, 1> sout(NSG * HD, h);
 
         h.parallel_for(
@@ -1894,7 +1997,7 @@ inline void launch_qsa_sparse_attn_256(
                     float g_sum = 0.0f;
                     for (int s = 0; s < NSG; ++s) {
                         float ws = (ssum[s] > 0.0f) ? sycl::exp(smax[s] - g_max) : 0.0f;
-                        if (lane == 0) smax[s] = ws;
+                        if (lane == 0) sscale[s] = ws;
                         g_sum += ssum[s] * ws;
                     }
                     sycl::group_barrier(sg);
@@ -1904,7 +2007,7 @@ inline void launch_qsa_sparse_attn_256(
                     for (int j = 0; j < N_PER_LANE; ++j) {
                         int d = lane + j * SG;
                         float val = 0.0f;
-                        for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * smax[s];
+                        for (int s = 0; s < NSG; ++s) val += sout[s * HD + d] * sscale[s];
                         optr[d] = val * inv_sum;
                     }
                 }

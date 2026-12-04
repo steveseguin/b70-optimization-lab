@@ -120,7 +120,7 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
                 if (gen_n >= max_gen || eng.cur_pos + 1 >= eng.max_ctx) break;
                 if (eng.mtp_draft_count() > 0) {
                     int rem = max_gen - gen_n;
-                    eng.decode_step_mtp(cur, rem, step_toks);
+                    eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
                     bool stopped = false;
                     for (size_t si = 0; si + 1 < step_toks.size(); ++si) {
                         int32_t t = step_toks[si];
@@ -224,11 +224,13 @@ int main(int argc, char** argv) {
         if (gen_n > 0) {
             gen.push_back(cur);
             std::vector<int32_t> step_toks;
+            std::vector<int32_t> stops;
+            if (eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
             while (static_cast<int>(gen.size()) < gen_n && cur != eng.cfg.eos_id) {
                 if (eng.mtp_draft_count() > 0) {
                     int rem = gen_n - static_cast<int>(gen.size());
                     int dn = 0, an = 0;
-                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an);
+                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
                     total_drafted += dn;
                     total_accepted += an;
                     for (int32_t t : step_toks) {

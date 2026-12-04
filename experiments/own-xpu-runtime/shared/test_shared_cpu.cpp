@@ -194,6 +194,23 @@ static void test_live_gguf_headers_readonly() {
         assert(f.cfg.expert_count == 0);
         std::printf("[PASS] Real GGUF header parse: Qwen3.8-27B-Q4_K_M (L=64, GDN+Attn)\n");
     }
+    const std::string qwen4 = "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    if (std::filesystem::exists(qwen4)) {
+        b70::GGUFFile f(qwen4);
+        assert(f.cfg.arch == "qwen4exp");
+        assert(f.cfg.n_layers == 41 && f.cfg.nextn_predict_layers == 1);
+        assert(f.cfg.vocab_size == 248320);
+        assert(f.cfg.rope_dim == 64 && f.cfg.indexer_head_dim == 128);
+        assert(f.cfg.expert_count == 256 && f.cfg.expert_used_count == 8);
+        const auto& ple_ti = f.require("per_layer_token_embd.weight");
+        int ple_hd = f.cfg.n_embd_per_layer > 0 ? f.cfg.n_embd_per_layer : static_cast<int>(ple_ti.ne[0]);
+        b70::validate_ple_metadata(
+            f.cfg.ple_ngram_size, f.cfg.ple_heads_per_ngram, f.cfg.ple_n_heads,
+            ple_hd, ple_ti.ne[0], static_cast<int64_t>(ple_ti.ne[1]),
+            f.cfg.ple_layer_multipliers, f.cfg.ple_head_offsets, f.cfg.ple_head_vocab_sizes
+        );
+        std::printf("[PASS] Real GGUF header & PLE metadata validation: Qwen4-35B-A3B-UD-Q4_K_XL (912 tensors, 2 shards)\n");
+    }
 }
 
 static void test_qwen4_ple_ngram_hash() {
@@ -483,6 +500,183 @@ static void test_qwen4_split_gguf_autodiscovery() {
     std::printf("[PASS] Qwen4 split GGUF auto-discovery (-00001-of-00002 -> -00002-of-00002) & lazy mmap PLE\n");
 }
 
+static void test_qwen4_p0_bounds_and_metadata_validation() {
+    // P0 #6: Token ID bounds validation
+    {
+        const int32_t ok_toks[3] = { 0, 12345, 248319 };
+        b70::validate_token_ids(ok_toks, 3, 248320);
+
+        auto expect_oor = [](const int32_t* t, int n, int v) {
+            bool threw = false;
+            try { b70::validate_token_ids(t, n, v); }
+            catch (const std::out_of_range&) { threw = true; }
+            assert(threw);
+        };
+        const int32_t neg_tok[1] = { -1 };
+        const int32_t hi_tok[1]  = { 248320 };
+        const int32_t min_tok[1] = { std::numeric_limits<int32_t>::min() };
+        const int32_t max_tok[1] = { std::numeric_limits<int32_t>::max() };
+        expect_oor(neg_tok, 1, 248320);
+        expect_oor(hi_tok, 1, 248320);
+        expect_oor(min_tok, 1, 248320);
+        expect_oor(max_tok, 1, 248320);
+        expect_oor(ok_toks, 1, 0);
+
+        bool threw_null = false;
+        try { b70::validate_token_ids(nullptr, 1, 248320); }
+        catch (const std::invalid_argument&) { threw_null = true; }
+        assert(threw_null);
+    }
+
+    // P0 #7a: PLE metadata validation
+    {
+        std::vector<uint64_t> mult = { 11ULL, 22ULL, 33ULL };
+        std::vector<uint32_t> offs(16), vocs(16, 100u);
+        for (int h = 0; h < 16; ++h) offs[static_cast<size_t>(h)] = static_cast<uint32_t>(h * 100);
+        // Valid baseline
+        b70::validate_ple_metadata(3, 8, 16, 128, 128, 1600, mult, offs, vocs);
+
+        auto expect_ple_err = [&](auto fn) {
+            bool threw = false;
+            try { fn(); }
+            catch (const std::runtime_error&) { threw = true; }
+            assert(threw);
+        };
+        // Short multipliers
+        expect_ple_err([&] {
+            std::vector<uint64_t> short_m = { 11ULL, 22ULL };
+            b70::validate_ple_metadata(3, 8, 16, 128, 128, 1600, short_m, offs, vocs);
+        });
+        // Short offsets
+        expect_ple_err([&] {
+            std::vector<uint32_t> short_o(15, 0u);
+            b70::validate_ple_metadata(3, 8, 16, 128, 128, 1600, mult, short_o, vocs);
+        });
+        // Zero head vocab size
+        expect_ple_err([&] {
+            auto bad_v = vocs;
+            bad_v[7] = 0u;
+            b70::validate_ple_metadata(3, 8, 16, 128, 128, 1600, mult, offs, bad_v);
+        });
+        // Range exceeds ple_n_rows
+        expect_ple_err([&] {
+            b70::validate_ple_metadata(3, 8, 16, 128, 128, 1599, mult, offs, vocs);
+        });
+        // head_dim != ple_tensor_ne0
+        expect_ple_err([&] {
+            b70::validate_ple_metadata(3, 8, 16, 128, 64, 1600, mult, offs, vocs);
+        });
+        // Direct zero vocab guard in ple_compute_ngram_rows
+        expect_ple_err([&] {
+            int32_t hist[2] = { 1, 2 };
+            int32_t out_r[16] = {};
+            auto bad_v = vocs;
+            bad_v[0] = 0u;
+            b70::ple_compute_ngram_rows(hist, 0, 1, 3, 8, 0, mult.data(), offs.data(), bad_v.data(), out_r);
+        });
+    }
+
+    // P0 #7b: GGUF duplicate tensor rejection across shards & overflow rejection
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "b70_test_gguf_safety";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        auto write_str = [](std::vector<uint8_t>& buf, const std::string& s) {
+            uint64_t len = s.size();
+            const uint8_t* lp = reinterpret_cast<const uint8_t*>(&len);
+            buf.insert(buf.end(), lp, lp + 8);
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        auto write_pod = [](std::vector<uint8_t>& buf, auto v) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            buf.insert(buf.end(), p, p + sizeof(v));
+        };
+        auto write_tiny_gguf = [&](const fs::path& p, const std::string& tname, uint64_t ne0, uint64_t off) {
+            std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+            write_pod(buf, uint32_t(3));
+            write_pod(buf, uint64_t(1));
+            write_pod(buf, uint64_t(0));
+            write_str(buf, tname);
+            write_pod(buf, uint32_t(1));
+            write_pod(buf, ne0);
+            write_pod(buf, uint32_t(b70::GGML_F32));
+            write_pod(buf, off);
+            while (buf.size() % 32 != 0) buf.push_back(0);
+            for (int i = 0; i < 4; ++i) write_pod(buf, float(i));
+            std::ofstream os(p, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        };
+
+        // Duplicate tensor across shards must throw
+        fs::path d1 = dir / "Dup-00001-of-00002.gguf";
+        fs::path d2 = dir / "Dup-00002-of-00002.gguf";
+        write_tiny_gguf(d1, "shared.weight", 4, 0);
+        write_tiny_gguf(d2, "shared.weight", 4, 0);
+        bool threw_dup = false;
+        try { b70::GGUFFile gf(d1.string()); }
+        catch (const std::runtime_error&) { threw_dup = true; }
+        assert(threw_dup);
+
+        // Overflowing tensor offset (uint64 wraparound) must throw
+        fs::path ovf = dir / "Overflow.gguf";
+        write_tiny_gguf(ovf, "bad.weight", 4, std::numeric_limits<uint64_t>::max() - 8);
+        bool threw_ovf = false;
+        try { b70::GGUFFile gf(ovf.string()); }
+        catch (const std::runtime_error&) { threw_ovf = true; }
+        assert(threw_ovf);
+
+        fs::remove_all(dir);
+    }
+
+    std::printf("[PASS] P0 #6/#7 bounds checks (token IDs, PLE metadata, GGUF duplicate tensor & offset overflow)\n");
+}
+
+static void test_qwen4_mtp_pos0_and_softplus() {
+    // P1 #1: Layer-40 MTP position-0 pairing matches llama.cpp/common/speculative.cpp:2036, 2155, 2278
+    const int32_t prompt[7] = { 101, 102, 103, 104, 105, 106, 107 };
+    auto full = b70::mtp_chunk_pairs(prompt, 0, 7);
+    assert(full.size() == 7);
+    // Position 0 gets (prompt[0], trunk_h_pos = -1 [zeros])
+    assert(full[0].mtp_pos == 0 && full[0].token == 101 && full[0].trunk_h_pos == -1);
+    // Position i >= 1 gets (prompt[i], trunk_h_pos = i - 1)
+    for (int i = 1; i < 7; ++i) {
+        assert(full[static_cast<size_t>(i)].mtp_pos == i);
+        assert(full[static_cast<size_t>(i)].token == prompt[i]);
+        assert(full[static_cast<size_t>(i)].trunk_h_pos == i - 1);
+    }
+    // Multi-chunk prefill [0..3] then [4..6] produces bit-identical pairing & kpool block boundaries!
+    auto c1 = b70::mtp_chunk_pairs(prompt, 0, 4);
+    auto c2 = b70::mtp_chunk_pairs(prompt + 4, 4, 3);
+    assert(c1.size() == 4 && c2.size() == 3);
+    for (int i = 0; i < 4; ++i) {
+        assert(c1[static_cast<size_t>(i)].mtp_pos == full[static_cast<size_t>(i)].mtp_pos);
+        assert(c1[static_cast<size_t>(i)].token == full[static_cast<size_t>(i)].token);
+        assert(c1[static_cast<size_t>(i)].trunk_h_pos == full[static_cast<size_t>(i)].trunk_h_pos);
+    }
+    for (int i = 0; i < 3; ++i) {
+        assert(c2[static_cast<size_t>(i)].mtp_pos == full[static_cast<size_t>(4 + i)].mtp_pos);
+        assert(c2[static_cast<size_t>(i)].token == full[static_cast<size_t>(4 + i)].token);
+        assert(c2[static_cast<size_t>(i)].trunk_h_pos == full[static_cast<size_t>(4 + i)].trunk_h_pos);
+    }
+    // Block 0 completes at pos 3 (4 tokens: 0,1,2,3) -> mtp_pos == cur_pos == 4!
+    auto bp = b70::qsa_kpool_plan_chunk(0, 4, 4, 2048);
+    assert(bp.b_first == 0 && bp.b_last_excl == 1 && bp.nv_blocks == 1);
+
+    // P1 #6: DeltaNet softplus precision at a = -17 (log1p retains ~4.14e-8 vs 0 from log(1+exp(a)))
+    float sp_neg17 = b70::gdn_softplus_f32(-17.0f);
+    assert(sp_neg17 > 4.13e-8f && sp_neg17 < 4.15e-8f);
+    assert(b70::gdn_softplus_f32(25.0f) == 25.0f);
+    assert(std::fabs(b70::gdn_softplus_f32(0.0f) - std::log(2.0f)) < 1e-6f);
+
+    // P2 #1: max_ctx <= 2051 never triggers sparse attention; max_ctx == 2052 does!
+    assert(!b70::qsa_kpool_plan_chunk(2050, 1, 4, 2048).needs_sparse);
+    assert(b70::qsa_kpool_plan_chunk(2051, 1, 4, 2048).needs_sparse);
+
+    std::printf("[PASS] P1 #1/#6 & P2 #1 (MTP pos-0 alignment, log1p softplus @ -17, max_ctx<=2051 boundary)\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -494,6 +688,8 @@ int main() {
     test_qwen4_hc_mix_and_combine();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_split_gguf_autodiscovery();
+    test_qwen4_p0_bounds_and_metadata_validation();
+    test_qwen4_mtp_pos0_and_softplus();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
