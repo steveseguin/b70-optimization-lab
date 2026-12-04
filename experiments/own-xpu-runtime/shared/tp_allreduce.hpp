@@ -107,13 +107,16 @@ struct TPAllReduce {
     void sum_overwrite(
         std::vector<DeviceContext>& devs,
         const std::vector<float*>& buf_dev,
-        size_t count
+        size_t count,
+        sycl::event* out_d2h0 = nullptr,
+        sycl::event* out_h2d0 = nullptr
     ) {
         if (tp <= 1) return;
         std::vector<sycl::event> evs(tp);
         for (int r = 0; r < tp; ++r) {
             evs[r] = devs[r].q.memcpy(host_partials[r].data(), buf_dev[r], count * sizeof(float));
         }
+        if (out_d2h0) *out_d2h0 = evs[0];
         for (int r = 0; r < tp; ++r) sync_event_bounded(evs[r], poll_us);
 
         if (tp == 2) {
@@ -130,7 +133,8 @@ struct TPAllReduce {
         }
 
         for (int r = 0; r < tp; ++r) {
-            devs[r].q.memcpy(buf_dev[r], host_sum.data(), count * sizeof(float));
+            sycl::event hev = devs[r].q.memcpy(buf_dev[r], host_sum.data(), count * sizeof(float));
+            if (r == 0 && out_h2d0) *out_h2d0 = hev;
         }
     }
 };

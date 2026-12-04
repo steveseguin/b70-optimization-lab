@@ -10,6 +10,7 @@
 //   4. Fused 3D MoE Expert GEMV/GEMM (Gate+Up+GeGLU/SwiGLU & Deterministic Weighted Down-Reduce).
 //   5. GPU Embedding Lookup (with optional scale) & Deterministic Argmax.
 
+#include "device.hpp"
 #include "gguf.hpp"
 
 #include <sycl/sycl.hpp>
@@ -46,7 +47,7 @@ inline void launch_gemv_m1_r4(
     const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
     const int num_wgs = (N + WG_ROWS - 1) / WG_ROWS;
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -185,7 +186,7 @@ inline void launch_gemv_m1_r4(
                 }
             }
         }
-    );
+    ));
 }
 
 // -----------------------------------------------------------------------------
@@ -209,7 +210,7 @@ inline void launch_gemv_m1_slm_r2(
     const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
     const int num_wgs = (N + WG_ROWS - 1) / WG_ROWS;
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sx(256, h);
         h.parallel_for(
             sycl::nd_range<1>(num_wgs * WG_SIZE, WG_SIZE),
@@ -419,7 +420,7 @@ inline void launch_gemv_m1_slm_r2(
                 }
             }
         );
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -514,7 +515,7 @@ inline void launch_xmx_split_x(
     const int total_sg = Mpad * n_blk32;
     constexpr int WG_SG = 16;
     const int num_wgs = (total_sg + WG_SG - 1) / WG_SG;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -546,7 +547,7 @@ inline void launch_xmx_split_x(
                 if (lane == 0) SX_T[static_cast<size_t>(b) * Mpad + m] = sx;
             }
         }
-    );
+    ));
 }
 
 template <uint32_t WType, int MT>
@@ -978,13 +979,13 @@ inline void launch_gemm_xmx_dpas(
     const int gm = Mpad / M_TILE;
     const int gn = (N + NSG * 16 - 1) / (NSG * 16);
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
         h.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(gm, gn * NSG * SG), sycl::range<2>(1, NSG * SG)),
             XmxExactGemmKernel<WType, MT>{W, dP, dSX, Y, bias, row_bytes, plane, N, K, M, Mpad, add_to_y, c_slm}
         );
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -1011,7 +1012,7 @@ inline void launch_gemm_typed(
     const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
     const int num_wgs = (N + B70_WG_ROWS - 1) / B70_WG_ROWS;
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * B70_WG_ROWS * B70_SG, B70_WG_ROWS * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -1248,7 +1249,7 @@ inline void launch_gemm_typed(
                 }
             }
         }
-    );
+    ));
 }
 
 inline void launch_gemm(
@@ -1492,7 +1493,7 @@ inline void launch_moe_gate_up_act_typed(
     constexpr int WG_SG = 16;
     const int num_wgs = (total_jobs + WG_SG - 1) / WG_SG;
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -1530,7 +1531,7 @@ inline void launch_moe_gate_up_act_typed(
                 act_out[job] = a * uv;
             }
         }
-    );
+    ));
 }
 
 inline void launch_moe_gate_up_act_scalar(
@@ -1579,7 +1580,7 @@ inline void launch_moe_down_reduce_typed(
     constexpr int WG_SG = 16;
     const int num_wgs = (total_rows + WG_SG - 1) / WG_SG;
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -1606,7 +1607,7 @@ inline void launch_moe_down_reduce_typed(
                 else            out[idx]  = sum;
             }
         }
-    );
+    ));
 }
 
 inline void launch_moe_down_reduce_scalar(
@@ -1786,7 +1787,7 @@ inline void launch_moe_group_plan(
     int32_t* d_sorted_slot = plan.d_sorted_slot;
     int32_t* d_slot_to_pos = plan.d_slot_to_pos;
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> counts(MAX_E, h);
         sycl::local_accessor<int32_t, 1> offsets(MAX_E, h);
         sycl::local_accessor<int32_t, 1> tile_offs(MAX_E, h);
@@ -1893,7 +1894,7 @@ inline void launch_moe_group_plan(
                 }
             }
         );
-    });
+    }));
 }
 
 // 1-pass Gather + Exact 3-part FP32->BF16 Split (P[3][Mpad][K] + optional SX_T[K/32][Mpad])
@@ -1911,7 +1912,7 @@ inline void launch_xmx_split_x_gathered(
     const int total_sg = Mpad * n_blk32;
     constexpr int WG_SG = 16;
     const int num_wgs = (total_sg + WG_SG - 1) / WG_SG;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -1945,7 +1946,7 @@ inline void launch_xmx_split_x_gathered(
                 if (lane == 0) SX_T[static_cast<size_t>(b) * Mpad + pos] = sx;
             }
         }
-    );
+    ));
 }
 
 // Unified Grouped MoE Exact-Split Xe2 XMX DPAS Kernel (grf_size<256>, 0 B spill/priv!)
@@ -2392,7 +2393,7 @@ inline void launch_moe_grouped_xmx_gemm(
     const int gm = plan.max_tiles;
     const int gn = (N + NSG * 16 - 1) / (NSG * 16);
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
         h.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(gm, gn * NSG * SG), sycl::range<2>(1, NSG * SG)),
@@ -2402,7 +2403,7 @@ inline void launch_moe_grouped_xmx_gemm(
                 row_bytes, exp_bytes, plane, N, K, Mpad, c_slm
             }
         );
-    });
+    }));
 }
 
 // Dispatch helper for MoeGroupedXmxGemmKernel across all 6 XMX types & MT in {1, 2, 4}
@@ -2445,7 +2446,7 @@ inline void launch_moe_act_and_split_x(
     const int total_sg = Mpad * n_blk32;
     constexpr int WG_SG = 16;
     const int num_wgs = (total_sg + WG_SG - 1) / WG_SG;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
@@ -2487,7 +2488,7 @@ inline void launch_moe_act_and_split_x(
                 if (lane == 0) SX_T_down[static_cast<size_t>(b) * Mpad + pos] = sx;
             }
         }
-    );
+    ));
 }
 
 // Activation + slot-ordered write for standalone launch_moe_gate_up_act calls
@@ -2504,7 +2505,7 @@ inline void launch_moe_act_scatter(
     const int total = total_pairs * FF_exp;
     constexpr int WG = 256;
     const int glob = ((total + WG - 1) / WG) * WG;
-    q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
         int idx = static_cast<int>(it.get_global_id(0));
         if (idx >= total) return;
         int slot = idx / FF_exp;
@@ -2524,7 +2525,7 @@ inline void launch_moe_act_scatter(
             a = gv / (1.0f + sycl::exp(-gv));
         }
         act_out[idx] = a * uv;
-    });
+    }));
 }
 
 // Deterministic Zero-Atomic Weighted Reduce across k_i = 0..top_k-1 in strict ascending order!
@@ -2540,7 +2541,7 @@ inline void launch_moe_weighted_reduce(
     const int total = M * E;
     constexpr int WG = 256;
     const int glob = ((total + WG - 1) / WG) * WG;
-    q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
         int idx = static_cast<int>(it.get_global_id(0));
         if (idx >= total) return;
         int m   = idx / E;
@@ -2556,7 +2557,7 @@ inline void launch_moe_weighted_reduce(
         }
         if (add_to_out) out[idx] += sum;
         else            out[idx]  = sum;
-    });
+    }));
 }
 
 // Standalone XMX Grouped Gate+Up+Act (writes slot-ordered act_out[M*top_k, FF_exp])
@@ -2681,6 +2682,13 @@ inline void launch_moe_ffn_xmx(
     xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
 
     // 1. Build expert grouping plan ONCE on GPU
+    const double active_exp_est = std::min<double>(
+        static_cast<double>(exp_hi - exp_lo),
+        static_cast<double>(M) * static_cast<double>(top_k)
+    );
+    const double gu_b = active_exp_est * static_cast<double>(ggml_row_bytes(w_gu_type, E)) * static_cast<double>(2 * FF_exp);
+    const double dn_b = active_exp_est * static_cast<double>(ggml_row_bytes(w_down_type, FF_exp)) * static_cast<double>(E);
+    prof_set_sub_phase("moe_gate_up", gu_b);
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
 
     // 2. Gather + exact bf16_split3 of X[M, E] -> P[3][Mpad][E]
@@ -2706,6 +2714,7 @@ inline void launch_moe_ffn_xmx(
     else           launch_moe_act_and_split_x<false>(q, gate_grp, up_grp, gu_stride, plan.d_num_tiles, dP, down_has_dmin ? dSX : nullptr, Mpad, FF_exp);
 
     // 5. Grouped XMX DPAS Down -> d_work[active_pairs, E] (reusing d_work safely after Step 4!)
+    prof_set_sub_phase("moe_down", dn_b);
     dispatch_moe_grouped_xmx_gemm(q, w_down_type, mt, W_down, dP, dSX, d_work, plan, E, FF_exp, Mpad);
 
     // 6. Deterministic zero-atomic weighted reduce in strict ascending k=0..top_k-1 order!
@@ -2782,7 +2791,7 @@ inline void launch_embed_lookup(
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
     const int wg = 256;
     const int blocks_per_row = (embd + wg - 1) / wg;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(M, blocks_per_row * wg), sycl::range<2>(1, wg)),
         [=](sycl::nd_item<2> it) {
             int m = static_cast<int>(it.get_global_id(0));
@@ -2857,13 +2866,13 @@ inline void launch_embed_lookup(
             }
             out[static_cast<size_t>(m) * embd + k] = val * scale;
         }
-    );
+    ));
 }
 
 // Batched Deterministic Argmax (handles B=1 single decode OR B<=32 wide batching!)
 inline void launch_argmax_batched(sycl::queue& q, const float* logits, int B, int vocab_size, int32_t* out_ids) {
     constexpr int WG = 256;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(WG, h);
         sycl::local_accessor<int32_t, 1> sidx(WG, h);
         h.parallel_for(sycl::nd_range<1>(B * WG, WG), [=](sycl::nd_item<1> it) {
@@ -2892,7 +2901,7 @@ inline void launch_argmax_batched(sycl::queue& q, const float* logits, int B, in
             }
             if (tid == 0) out_ids[b] = sidx[0];
         });
-    });
+    }));
 }
 
 inline void launch_argmax(sycl::queue& q, const float* logits, int vocab_size, int32_t* out_id) {

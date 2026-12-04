@@ -13,13 +13,294 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace b70 {
+
+inline bool b70_prof_enabled() {
+    static const bool on = env_flag("B70_PROF", false);
+    return on;
+}
+
+// Opt-in zero-overhead GPU hardware-event + host-wall profiler (active ONLY when B70_PROF=1).
+// Tracks exact GPU kernel busy time (command_end - command_start), GPU span (last_end - first_start),
+// TP/sync stalls, inter-kernel idle gaps (span - busy), achieved GB/s, and host-side wall buckets.
+struct ProfAccum {
+    struct EvRec {
+        const char* label = nullptr;
+        sycl::event ev;
+        std::optional<sycl::event> ev_start; // when set: duration = ev.end - ev_start.start (sync pair: D2H..H2D)
+        double bytes = 0.0;
+        bool count_in_busy = true;
+    };
+    struct Row {
+        double ms = 0.0;
+        double bytes = 0.0;
+        long launches = 0;
+    };
+    struct HostRow {
+        double ms = 0.0;
+        long calls = 0;
+    };
+    struct GapRow {
+        double ms = 0.0;
+        long count = 0;
+    };
+
+    bool on = false;
+    std::string tag;
+    std::vector<EvRec> pending;
+    std::map<std::string, Row> rows;
+    std::map<std::string, HostRow> host_rows;
+    std::map<std::string, GapRow> gap_rows;
+    double busy_ms = 0.0;
+    double sync_ms = 0.0;
+    double span_ms = 0.0;
+    double wall_ms = 0.0;
+    long steps = 0;
+    long total_tokens = 0;
+
+    ProfAccum() = default;
+    explicit ProfAccum(std::string name, bool enable = b70_prof_enabled())
+        : on(enable), tag(std::move(name)) {
+        if (on) pending.reserve(2048);
+    }
+
+    void reset_all() {
+        pending.clear();
+        rows.clear();
+        host_rows.clear();
+        gap_rows.clear();
+        busy_ms = 0.0;
+        sync_ms = 0.0;
+        span_ms = 0.0;
+        wall_ms = 0.0;
+        steps = 0;
+        total_tokens = 0;
+    }
+
+    void add_event(const char* label, sycl::event e, double bytes = 0.0, bool count_in_busy = true) {
+        if (!on) return;
+        pending.push_back(EvRec{label, std::move(e), std::nullopt, bytes, count_in_busy});
+    }
+
+    // Record a GPU-timeline span from first_ev.command_start() to last_ev.command_end() (e.g. D2H..H2D allreduce)
+    void add_sync_pair(const char* label, sycl::event first_ev, sycl::event last_ev,
+                       double bytes = 0.0, bool count_in_busy = false) {
+        if (!on) return;
+        pending.push_back(EvRec{label, std::move(last_ev), std::move(first_ev), bytes, count_in_busy});
+    }
+
+    void add_host(const char* label, double ms) {
+        if (!on) return;
+        auto& hr = host_rows[label];
+        hr.ms += ms;
+        hr.calls++;
+    }
+
+    // Fold pending GPU events into summary buckets AFTER q.wait().
+    void collect(double step_wall_ms, int step_tokens = 1) {
+        if (!on) return;
+        wall_ms += step_wall_ms;
+        steps++;
+        total_tokens += step_tokens;
+        if (pending.empty()) return;
+
+        uint64_t first = UINT64_MAX;
+        uint64_t last = 0;
+        uint64_t prev_end = 0;
+        const char* prev_lbl = nullptr;
+
+        for (auto& rec : pending) {
+            uint64_t a = 0, b = 0;
+            try {
+                b = rec.ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (rec.ev_start.has_value()) {
+                    a = rec.ev_start->get_profiling_info<sycl::info::event_profiling::command_start>();
+                } else {
+                    a = rec.ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                }
+            } catch (...) {
+                continue;
+            }
+            if (b < a) b = a;
+            double dms = static_cast<double>(b - a) * 1e-6;
+            auto& r = rows[rec.label];
+            r.ms += dms;
+            r.bytes += rec.bytes;
+            r.launches++;
+            if (rec.count_in_busy) {
+                busy_ms += dms;
+            } else {
+                sync_ms += dms;
+            }
+
+            if (b > a) {
+                if (a < first) first = a;
+                if (b > last) last = b;
+                if (prev_lbl && a > prev_end) {
+                    double gap_ms = static_cast<double>(a - prev_end) * 1e-6;
+                    if (gap_ms > 0.0005) {
+                        std::string k = std::string(prev_lbl) + " -> " + rec.label;
+                        auto& g = gap_rows[k];
+                        g.ms += gap_ms;
+                        g.count++;
+                    }
+                }
+                if (b > prev_end) {
+                    prev_end = b;
+                    prev_lbl = rec.label;
+                }
+            }
+        }
+        if (last > first && first != UINT64_MAX) {
+            span_ms += static_cast<double>(last - first) * 1e-6;
+        }
+        pending.clear();
+    }
+
+    void report(FILE* f) const {
+        if (!on || steps <= 0) return;
+        const double inv_s = 1.0 / static_cast<double>(steps);
+        const double toks_per_step = static_cast<double>(total_tokens) * inv_s;
+        const double inv_t = total_tokens > 0 ? (1.0 / static_cast<double>(total_tokens)) : inv_s;
+        long total_launches = 0;
+        for (const auto& kv : rows) total_launches += kv.second.launches;
+
+        std::vector<std::pair<std::string, Row>> sorted(rows.begin(), rows.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.second.ms > b.second.ms;
+        });
+
+        const double span_minus_busy = std::max(0.0, span_ms - busy_ms);
+        const double idle_non_sync = std::max(0.0, span_ms - busy_ms - sync_ms);
+        const double host_out_ms = std::max(0.0, wall_ms - span_ms);
+
+        std::fprintf(
+            f,
+            "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
+            "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
+            "span-busy=%.3f ms/step (tp_sync=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
+            tag.c_str(), steps, total_tokens, toks_per_step,
+            wall_ms * inv_s, wall_ms * inv_t,
+            span_ms * inv_s, busy_ms * inv_s,
+            span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
+            span_minus_busy * inv_s, sync_ms * inv_s, idle_non_sync * inv_s,
+            host_out_ms * inv_s,
+            static_cast<double>(total_launches) * inv_s
+        );
+        std::fprintf(
+            f,
+            "[B70_PROF:%s] %-24s %9s %9s %7s %8s %9s %9s\n",
+            tag.c_str(), "bucket", "ms/step", "ms/tok", "%wall", "lnch/stp", "us/lnch", "GB/s"
+        );
+        for (const auto& [lbl, r] : sorted) {
+            double ms_s = r.ms * inv_s;
+            double ms_t = r.ms * inv_t;
+            double pct = wall_ms > 0.0 ? (100.0 * r.ms / wall_ms) : 0.0;
+            double lnch_s = static_cast<double>(r.launches) * inv_s;
+            double us_l = r.launches > 0 ? (1e3 * r.ms / static_cast<double>(r.launches)) : 0.0;
+            double gbps = (r.ms > 0.0 && r.bytes > 0.0) ? (r.bytes / (r.ms * 1e6)) : 0.0;
+            std::fprintf(
+                f,
+                "[B70_PROF:%s] %-24s %9.3f %9.3f %6.2f%% %8.1f %9.2f %9.1f\n",
+                tag.c_str(), lbl.c_str(), ms_s, ms_t, pct, lnch_s, us_l, gbps
+            );
+        }
+
+        if (!host_rows.empty()) {
+            std::vector<std::pair<std::string, HostRow>> hsorted(host_rows.begin(), host_rows.end());
+            std::sort(hsorted.begin(), hsorted.end(), [](const auto& a, const auto& b) {
+                return a.second.ms > b.second.ms;
+            });
+            std::fprintf(f, "[B70_PROF:%s:host] %-24s %9s %9s %8s %9s\n",
+                         tag.c_str(), "host_bucket", "ms/step", "ms/tok", "call/stp", "us/call");
+            for (const auto& [lbl, hr] : hsorted) {
+                double ms_s = hr.ms * inv_s;
+                double ms_t = hr.ms * inv_t;
+                double c_s = static_cast<double>(hr.calls) * inv_s;
+                double us_c = hr.calls > 0 ? (1e3 * hr.ms / static_cast<double>(hr.calls)) : 0.0;
+                std::fprintf(f, "[B70_PROF:%s:host] %-24s %9.3f %9.3f %8.1f %9.2f\n",
+                             tag.c_str(), lbl.c_str(), ms_s, ms_t, c_s, us_c);
+            }
+        }
+
+        if (!gap_rows.empty()) {
+            std::vector<std::pair<std::string, GapRow>> gsorted(gap_rows.begin(), gap_rows.end());
+            std::sort(gsorted.begin(), gsorted.end(), [](const auto& a, const auto& b) {
+                return a.second.ms > b.second.ms;
+            });
+            std::fprintf(f, "[B70_PROF:%s:gaps] Top GPU idle gaps between consecutive events:\n", tag.c_str());
+            int shown = 0;
+            for (const auto& [k, g] : gsorted) {
+                if (shown++ >= 12) break;
+                std::fprintf(f, "[B70_PROF:%s:gaps]   %-44s %8.3f ms/step (%5.1f/step, %7.2f us avg)\n",
+                             tag.c_str(), k.c_str(), g.ms * inv_s,
+                             static_cast<double>(g.count) * inv_s,
+                             g.count > 0 ? (1e3 * g.ms / static_cast<double>(g.count)) : 0.0);
+            }
+        }
+        std::fflush(f);
+    }
+};
+
+// Lightweight opt-in thread-local event sink for kernel launchers (zero overhead when B70_PROF is unset)
+struct ProfSubSink {
+    ProfAccum* acc = nullptr;
+    const char* label = nullptr;
+    const char* sub_label = nullptr;
+    double pending_bytes = 0.0;
+};
+
+inline ProfSubSink& prof_sub_sink() {
+    thread_local ProfSubSink s;
+    return s;
+}
+
+struct ScopedProfSink {
+    ProfSubSink prev;
+    bool active = false;
+    ScopedProfSink(ProfAccum* acc, const char* lbl, double bytes = 0.0) {
+        if (acc && acc->on) {
+            active = true;
+            auto& s = prof_sub_sink();
+            prev = s;
+            s.acc = acc;
+            s.label = lbl;
+            s.sub_label = nullptr;
+            s.pending_bytes = bytes;
+        }
+    }
+    ~ScopedProfSink() {
+        if (active) prof_sub_sink() = prev;
+    }
+};
+
+inline void prof_set_sub_phase(const char* sub_lbl, double bytes) {
+    auto& s = prof_sub_sink();
+    if (s.acc && s.label && std::strcmp(s.label, "moe_ffn_xmx") == 0) {
+        s.sub_label = sub_lbl;
+        s.pending_bytes = bytes;
+    }
+}
+
+inline sycl::event prof_emit(sycl::event ev) {
+    auto& s = prof_sub_sink();
+    if (s.acc) {
+        double b = s.pending_bytes;
+        s.pending_bytes = 0.0;
+        s.acc->add_event(s.sub_label ? s.sub_label : s.label, ev, b);
+    }
+    return ev;
+}
 
 struct DevWeight {
     uint8_t* ptr = nullptr;
@@ -34,20 +315,33 @@ struct DevWeight {
 
 struct DeviceContext {
     int card_idx = 0;
+    bool prof_enabled = false;
     sycl::device dev;
     sycl::context ctx;
     sycl::queue q;
     size_t total_vram_bytes = 0;
     std::vector<void*> allocs;
 
+    static sycl::property_list make_queue_props(bool prof) {
+        if (prof) {
+            return sycl::property_list{
+                sycl::property::queue::in_order{},
+                sycl::property::queue::enable_profiling{}
+            };
+        }
+        return sycl::property_list{sycl::property::queue::in_order{}};
+    }
+
     DeviceContext() = default;
     explicit DeviceContext(const sycl::device& d, int idx)
-        : card_idx(idx), dev(d), ctx(d), q(ctx, d, sycl::property::queue::in_order{}) {}
+        : card_idx(idx), prof_enabled(b70_prof_enabled()), dev(d), ctx(d),
+          q(ctx, d, make_queue_props(prof_enabled)) {}
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
     DeviceContext(DeviceContext&& o) noexcept
-        : card_idx(o.card_idx), dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)),
+        : card_idx(o.card_idx), prof_enabled(o.prof_enabled), dev(std::move(o.dev)),
+          ctx(std::move(o.ctx)), q(std::move(o.q)),
           total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
@@ -59,6 +353,7 @@ struct DeviceContext {
                 for (void* p : allocs) sycl::free(p, ctx);
             }
             card_idx = o.card_idx;
+            prof_enabled = o.prof_enabled;
             dev = std::move(o.dev);
             ctx = std::move(o.ctx);
             q = std::move(o.q);

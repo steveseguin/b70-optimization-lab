@@ -13,6 +13,7 @@
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
+  #include "device.hpp"
   #include <sycl/sycl.hpp>
 #endif
 
@@ -315,7 +316,7 @@ inline void launch_rmsnorm(
     float post_scale = 1.0f
 ) {
     constexpr int WG = 256;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> ssum(WG, h);
         h.parallel_for(sycl::nd_range<1>(M * WG, WG), [=](sycl::nd_item<1> it) {
             int m = static_cast<int>(it.get_group(0));
@@ -339,7 +340,7 @@ inline void launch_rmsnorm(
                 om[i] = xm[i] * inv * w;
             }
         });
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -355,7 +356,7 @@ inline void launch_head_rmsnorm(
     const int total_heads = M * n_heads;
     const int wg_heads = 16;
     const int num_wgs = (total_heads + wg_heads - 1) / wg_heads;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * wg_heads * SG, wg_heads * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -376,7 +377,7 @@ inline void launch_head_rmsnorm(
                 hptr[i] = hptr[i] * inv * w;
             }
         }
-    );
+    ));
 }
 
 // -----------------------------------------------------------------------------
@@ -393,7 +394,7 @@ inline void launch_rope(
     const int total = M * n_heads * half;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(glob, wg),
         [=](sycl::nd_item<1> it) {
             int g = static_cast<int>(it.get_global_id(0));
@@ -420,7 +421,7 @@ inline void launch_rope(
             p[i0] = x0 * c - x1 * s;
             p[i1] = x0 * s + x1 * c;
         }
-    );
+    ));
 }
 
 // -----------------------------------------------------------------------------
@@ -437,7 +438,7 @@ inline void launch_rope_wide(
     const int total = B * n_heads * half;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(glob, wg),
         [=](sycl::nd_item<1> it) {
             int g = static_cast<int>(it.get_global_id(0));
@@ -463,7 +464,7 @@ inline void launch_rope_wide(
             p[i0] = x0 * c - x1 * s;
             p[i1] = x0 * s + x1 * c;
         }
-    );
+    ));
 }
 
 // -----------------------------------------------------------------------------
@@ -478,7 +479,7 @@ inline void launch_split_qkv(
     const int total = M * total_dim;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         int m = g / total_dim, c = g % total_dim;
@@ -486,7 +487,7 @@ inline void launch_split_qkv(
         if (c < q_dim)               Q[static_cast<size_t>(m) * q_dim  + c] = v;
         else if (c < q_dim + kv_dim) K[static_cast<size_t>(m) * kv_dim + (c - q_dim)] = v;
         else                         V[static_cast<size_t>(m) * kv_dim + (c - q_dim - kv_dim)] = v;
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -502,14 +503,14 @@ inline void launch_kv_write_f16(
     const int total = M * kv_dim;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         int m = g / kv_dim, c = g % kv_dim;
         size_t dst = static_cast<size_t>(pos0 + m) * kv_dim + c;
         k_cache[dst] = static_cast<sycl::half>(K[g]);
         v_cache[dst] = static_cast<sycl::half>(V[g]);
-    });
+    }));
 }
 
 inline void launch_kv_write_q8(
@@ -524,7 +525,7 @@ inline void launch_kv_write_q8(
     const int total_blks = M * n_blks;
     const int wg = 128;
     const int glob = ((total_blks + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int gb = static_cast<int>(it.get_global_id(0));
         if (gb >= total_blks) return;
         int m = gb / n_blks, b = gb % n_blks;
@@ -549,7 +550,7 @@ inline void launch_kv_write_q8(
         };
         quant32(K + src0, k_q8 + dst0, k_sc + sc_i);
         quant32(V + src0, v_q8 + dst0, v_sc + sc_i);
-    });
+    }));
 }
 
 // Wide-batch KV write: slot s = d_slot[b] writes to (s * slot_ctx + d_pos[b]) * kv_dim
@@ -564,7 +565,7 @@ inline void launch_kv_write_wide_f16(
     const int total = B * kv_dim;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         int b = g / kv_dim, c = g % kv_dim;
@@ -572,7 +573,7 @@ inline void launch_kv_write_wide_f16(
         size_t dst = pos_global * kv_dim + c;
         k_cache[dst] = static_cast<sycl::half>(K[g]);
         v_cache[dst] = static_cast<sycl::half>(V[g]);
-    });
+    }));
 }
 
 inline void launch_kv_write_wide_q8(
@@ -588,7 +589,7 @@ inline void launch_kv_write_wide_q8(
     const int total_blks = B * n_blks;
     const int wg = 128;
     const int glob = ((total_blks + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int gb = static_cast<int>(it.get_global_id(0));
         if (gb >= total_blks) return;
         int b = gb / n_blks, blk = gb % n_blks;
@@ -614,7 +615,7 @@ inline void launch_kv_write_wide_q8(
         };
         quant32(K + src0, k_q8 + dst0, k_sc + sc_i);
         quant32(V + src0, v_q8 + dst0, v_sc + sc_i);
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -641,7 +642,7 @@ inline void launch_gqa_attn_kernel(
     const int gqa_ratio = n_heads / n_kv_heads;
     const int total_wg = M * n_heads;
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(NSG, h);
         sycl::local_accessor<float, 1> ssum(NSG, h);
         sycl::local_accessor<float, 1> sout(NSG * head_dim, h);
@@ -732,7 +733,7 @@ inline void launch_gqa_attn_kernel(
                 }
             }
         );
-    });
+    }));
 }
 
 template <bool Q8_KV>
@@ -786,7 +787,7 @@ inline void launch_moe_route(
         throw std::runtime_error("launch_moe_route: unsupported n_experts=" + std::to_string(n_experts) +
                                  " top_k=" + std::to_string(top_k));
     }
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(M * SG, SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -869,7 +870,7 @@ inline void launch_moe_route(
                 }
             }
         }
-    );
+    ));
 }
 
 // Qwen 3.5/3.6 MoE shared-expert scalar sigmoid gate: out[m, i] += sigmoid(dot(x[m], w_gate)) * shexp[m, i]
@@ -882,7 +883,7 @@ inline void launch_add_sigmoid_gated_shexp(
     int M, int E
 ) {
     constexpr int WG = 256;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> ssum(WG, h);
         h.parallel_for(sycl::nd_range<1>(M * WG, WG), [=](sycl::nd_item<1> it) {
             int m = static_cast<int>(it.get_group(0));
@@ -905,7 +906,7 @@ inline void launch_add_sigmoid_gated_shexp(
             }
             for (int i = tid; i < E; i += WG) dm[i] += g * sm[i];
         });
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -918,7 +919,7 @@ inline void launch_swiglu(
     const int total = M * n_ff;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         int m = g / n_ff, i = g % n_ff;
@@ -930,7 +931,7 @@ inline void launch_swiglu(
             gv = gate[g]; uv = up[g];
         }
         out[g] = (gv / (1.0f + sycl::exp(-gv))) * uv;
-    });
+    }));
 }
 
 inline void launch_geglu(
@@ -939,42 +940,42 @@ inline void launch_geglu(
     const int total = M * n_ff;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         float x = gate[g];
         constexpr float kSqrt2OverPi = 0.7978845608028654f;
         float gelu = 0.5f * x * (1.0f + sycl::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
         out[g] = gelu * up[g];
-    });
+    }));
 }
 
 inline void launch_add_inplace(sycl::queue& q, float* dst, const float* src, size_t count) {
     const int wg = 256;
     const size_t glob = ((count + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t i = it.get_global_id(0);
         if (i < count) dst[i] += src[i];
-    });
+    }));
 }
 
 inline void launch_scale_by_dev_scalar(sycl::queue& q, float* dst, const float* scalar_ptr, size_t count) {
     const int wg = 256;
     const size_t glob = ((count + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t i = it.get_global_id(0);
         if (i < count) dst[i] *= scalar_ptr[0];
-    });
+    }));
 }
 
 inline void launch_logit_softcap(sycl::queue& q, float* logits, int count, float cap) {
     if (cap <= 0.0f) return;
     const int wg = 256;
     const int glob = ((count + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int i = static_cast<int>(it.get_global_id(0));
         if (i < count) logits[i] = cap * sycl::tanh(logits[i] / cap);
-    });
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -987,23 +988,23 @@ inline void launch_split_q_gate(
     const int total = M * n_heads * head_dim;
     const int wg = 256;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int g = static_cast<int>(it.get_global_id(0));
         if (g >= total) return;
         int d = g % head_dim, mh = g / head_dim;
         const float* src = q_full + static_cast<size_t>(mh) * (2 * head_dim);
         Q[g]    = src[d];
         gate[g] = src[head_dim + d];
-    });
+    }));
 }
 
 inline void launch_mul_sigmoid_gate(sycl::queue& q, float* x, const float* gate, size_t count) {
     const int wg = 256;
     const size_t glob = ((count + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t i = it.get_global_id(0);
         if (i < count) x[i] *= 1.0f / (1.0f + sycl::exp(-gate[i]));
-    });
+    }));
 }
 
 inline void launch_gdn_beta_g(
@@ -1016,7 +1017,7 @@ inline void launch_gdn_beta_g(
     const int total = M * H_v;
     const int wg = 128;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int idx = static_cast<int>(it.get_global_id(0));
         if (idx >= total) return;
         int h = idx % H_v;
@@ -1024,7 +1025,7 @@ inline void launch_gdn_beta_g(
         float a = alpha_raw[idx] + dt_bias[h];
         float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
         g_out[idx] = sp * ssm_a[h];
-    });
+    }));
 }
 
 inline void launch_conv1d_silu_split(
@@ -1036,7 +1037,7 @@ inline void launch_conv1d_silu_split(
     const int conv_dim = 2 * qk_dim + v_dim;
     const int wg = 256;
     const int glob = ((conv_dim + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int c = static_cast<int>(it.get_global_id(0));
         if (c >= conv_dim) return;
         const float* cw = conv_w + static_cast<size_t>(c) * 4;
@@ -1054,7 +1055,7 @@ inline void launch_conv1d_silu_split(
             else                     v_out[static_cast<size_t>(m) * v_dim  + (c - 2 * qk_dim)] = act;
         }
         st[0] = s0; st[1] = s1; st[2] = s2;
-    });
+    }));
 }
 
 inline void launch_head_l2_norm(
@@ -1064,7 +1065,7 @@ inline void launch_head_l2_norm(
     const int total_heads = M * n_heads;
     const int wg_heads = 16;
     const int num_wgs = (total_heads + wg_heads - 1) / wg_heads;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * wg_heads * SG, wg_heads * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1079,7 +1080,7 @@ inline void launch_head_l2_norm(
             float inv = sycl::rsqrt(s + eps);
             for (int i = lane; i < head_dim; i += SG) hptr[i] *= inv;
         }
-    );
+    ));
 }
 
 inline void launch_gdn_step(
@@ -1096,7 +1097,7 @@ inline void launch_gdn_step(
     const int num_wgs = (total_rows + WG_SG - 1) / WG_SG;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S));
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1143,7 +1144,7 @@ inline void launch_gdn_step(
 
             for (int p = 0; p < n_p; ++p) mptr[lane + p * SG] = m_reg[p];
         }
-    );
+    ));
 }
 
 inline void launch_gated_rmsnorm_silu(
@@ -1155,7 +1156,7 @@ inline void launch_gated_rmsnorm_silu(
     const int total_heads = M * n_heads;
     const int wg_heads = 16;
     const int num_wgs = (total_heads + wg_heads - 1) / wg_heads;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * wg_heads * SG, wg_heads * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1175,7 +1176,7 @@ inline void launch_gated_rmsnorm_silu(
                 op[i] = xp[i] * inv * weight[i] * (zv / (1.0f + sycl::exp(-zv)));
             }
         }
-    );
+    ));
 }
 
 // =============================================================================
@@ -1189,13 +1190,13 @@ inline void launch_hc_init(
     const size_t total = static_cast<size_t>(M) * hc * E;
     const int wg = 256;
     const size_t glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t g = it.get_global_id(0);
         if (g >= total) return;
         size_t e = g % static_cast<size_t>(E);
         size_t m = g / (static_cast<size_t>(hc) * E);
         res_hc[g] = emb[m * static_cast<size_t>(E) + e];
-    });
+    }));
 }
 
 // Grouped RMSNorm over each HC stream independently: xn[m, s, e] = rmsnorm(x[m, s]) * w[s, e]
@@ -1205,7 +1206,7 @@ inline void launch_hc_grouped_rmsnorm(
 ) {
     constexpr int WG = 256;
     const int n_groups = M * hc;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> ssum(WG, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
             int ms = static_cast<int>(it.get_group(0));
@@ -1231,7 +1232,7 @@ inline void launch_hc_grouped_rmsnorm(
                 op[i] = xp[i] * inv * wp[i];
             }
         });
-    });
+    }));
 }
 
 // Scale by 1/hc + SiLU on hc_down rows + optional split of hc_inject rows
@@ -1245,7 +1246,7 @@ inline void launch_hc_silu_scale_split(
         const int stride = hc_lr + hc;
         const size_t total = static_cast<size_t>(M) * stride;
         const size_t glob = ((total + wg - 1) / wg) * wg;
-        q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
             size_t g = it.get_global_id(0);
             if (g >= total) return;
             int m = static_cast<int>(g / static_cast<size_t>(stride));
@@ -1256,16 +1257,16 @@ inline void launch_hc_silu_scale_split(
             } else {
                 inject_out[static_cast<size_t>(m) * hc + (c - hc_lr)] = v;
             }
-        });
+        }));
     } else {
         const size_t total = static_cast<size_t>(M) * hc_lr;
         const size_t glob = ((total + wg - 1) / wg) * wg;
-        q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
             size_t g = it.get_global_id(0);
             if (g >= total) return;
             float v = lo_inject[g] * inv_hc;
             lo_out[g] = v / (1.0f + sycl::exp(-v));
-        });
+        }));
     }
 }
 
@@ -1278,7 +1279,7 @@ inline void launch_hc_pre_gated_mean(
     const size_t total = static_cast<size_t>(M) * E;
     const int wg = 256;
     const size_t glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t g = it.get_global_id(0);
         if (g >= total) return;
         size_t m = g / static_cast<size_t>(E);
@@ -1291,7 +1292,7 @@ inline void launch_hc_pre_gated_mean(
             acc += xn[idx] * (1.0f / (1.0f + sycl::exp(-gv)));
         }
         mixed[g] = acc * inv_hc;
-    });
+    }));
 }
 
 // Post-combine scatter: res_hc[m, s, e] += block_out[m, e] * (2 * sigmoid(inject[m, s]))
@@ -1302,7 +1303,7 @@ inline void launch_hc_post_combine(
     const size_t total = static_cast<size_t>(M) * E;
     const int wg = 256;
     const size_t glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t g = it.get_global_id(0);
         if (g >= total) return;
         size_t m = g / static_cast<size_t>(E);
@@ -1314,7 +1315,7 @@ inline void launch_hc_post_combine(
             float w = 2.0f / (1.0f + sycl::exp(-inj[s]));
             rhc[static_cast<size_t>(s) * E] += bv * w;
         }
-    });
+    }));
 }
 
 // Fused PLE gate + value gating + conv pre-norm (replaces 7 ops with 1 WG kernel, 0 B spill!)
@@ -1334,7 +1335,7 @@ inline void launch_ple_gate_norm(
     constexpr int WG = 256;
     const int n_groups = M * hc;
     const float inv_sqrt_e = 1.0f / std::sqrt(static_cast<float>(E));
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sk(WG, h);
         sycl::local_accessor<float, 1> sq(WG, h);
         sycl::local_accessor<float, 1> sdot(WG, h);
@@ -1409,7 +1410,7 @@ inline void launch_ple_gate_norm(
                 no[i] = go[i] * inv_g * wc[i];
             }
         });
-    });
+    }));
 }
 
 // Fused PLE Dilated Causal Conv1d (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out
@@ -1428,7 +1429,7 @@ inline void launch_ple_dilated_conv1d_add(
     constexpr int WG = 256;
     const size_t glob = ((static_cast<size_t>(hc_dim) + WG - 1) / WG) * WG;
     const size_t snap_stride = static_cast<size_t>(hc_dim) * 9;
-    q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
         int c = static_cast<int>(it.get_global_id(0));
         if (c >= hc_dim) return;
         const float* cw = conv_w + static_cast<size_t>(c) * 4;
@@ -1453,7 +1454,7 @@ inline void launch_ple_dilated_conv1d_add(
         }
         st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3; st[4] = s4;
         st[5] = s5; st[6] = s6; st[7] = s7; st[8] = s8;
-    });
+    }));
 }
 
 // Qwen4 GDN beta & gate from merged [M, 2*H_v] (rows 0..H_v-1 = beta, H_v..2*H_v-1 = alpha)
@@ -1467,7 +1468,7 @@ inline void launch_gdn_beta_g_merged(
     const int total = M * H_v;
     const int wg = 128;
     const int glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int idx = static_cast<int>(it.get_global_id(0));
         if (idx >= total) return;
         int m = idx / H_v;
@@ -1479,7 +1480,7 @@ inline void launch_gdn_beta_g_merged(
         float a = ar + dt_bias[h];
         float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
         g_out[idx] = sp * ssm_a[h];
-    });
+    }));
 }
 
 // Strided GDN Conv1d + SiLU + Q/K/V split with optional per-step snapshot for MTP rollback
@@ -1495,7 +1496,7 @@ inline void launch_conv1d_silu_split_strided(
     const int wg = 256;
     const int glob = ((conv_dim + wg - 1) / wg) * wg;
     const size_t snap_stride = static_cast<size_t>(conv_dim) * 3;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         int c = static_cast<int>(it.get_global_id(0));
         if (c >= conv_dim) return;
         const float* cw = conv_w + static_cast<size_t>(c) * 4;
@@ -1517,7 +1518,7 @@ inline void launch_conv1d_silu_split_strided(
             }
         }
         st[0] = s0; st[1] = s1; st[2] = s2;
-    });
+    }));
 }
 
 // Compile-time unrolled 0-spill Qwen4 GDN recurrence with optional MTP per-step state snapshots
@@ -1538,7 +1539,7 @@ inline void launch_gdn_step_qwen4_impl(
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const size_t snap_stride = static_cast<size_t>(H_v) * S_CONST * S_CONST;
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1594,7 +1595,7 @@ inline void launch_gdn_step_qwen4_impl(
             #pragma unroll
             for (int p = 0; p < N_P; ++p) mptr[lane + p * SG] = m_reg[p];
         }
-    );
+    ));
 }
 
 // Qwen4 GDN Gated RMSNorm with SIGMOID gate (qwen4exp.cpp:719-724), reading Z from strided qkvz buffer
@@ -1608,7 +1609,7 @@ inline void launch_gated_rmsnorm_sigmoid_strided(
     const int total_heads = M * n_heads;
     const int wg_heads = 16;
     const int num_wgs = (total_heads + wg_heads - 1) / wg_heads;
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * wg_heads * SG, wg_heads * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1630,7 +1631,7 @@ inline void launch_gated_rmsnorm_sigmoid_strided(
                 op[i] = xp[i] * inv * weight[i] * (1.0f / (1.0f + sycl::exp(-zv)));
             }
         }
-    );
+    ));
 }
 
 // QSA Indexer: store raw un-normed un-rotated indexer keys into circular ring buffer
@@ -1641,14 +1642,14 @@ inline void launch_qsa_store_k_raw(
     const size_t total = static_cast<size_t>(M) * idx_dim;
     const int wg = 256;
     const size_t glob = ((total + wg - 1) / wg) * wg;
-    q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
         size_t g = it.get_global_id(0);
         if (g >= total) return;
         int m = static_cast<int>(g / static_cast<size_t>(idx_dim));
         int d = static_cast<int>(g % static_cast<size_t>(idx_dim));
         int slot = (pos0 + m) % raw_ring;
         k_raw_ring[static_cast<size_t>(slot) * idx_dim + d] = k_raw[g];
-    });
+    }));
 }
 
 // QSA Indexer: pool newly completed blocks [b_first .. b_last_excl - 1]
@@ -1669,7 +1670,7 @@ inline void launch_qsa_pool_blocks_128(
     const int num_wgs = (n_new + WG_SG - 1) / WG_SG;
     const float inv_kp = 1.0f / static_cast<float>(kpool);
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1725,7 +1726,7 @@ inline void launch_qsa_pool_blocks_128(
             #pragma unroll
             for (int p = 0; p < N_P; ++p) dst[lane + p * SG] = static_cast<sycl::half>(val[p]);
         }
-    );
+    ));
 }
 
 // QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
@@ -1744,7 +1745,7 @@ inline void launch_qsa_score_128(
     const int num_wgs = (total + WG_SG - 1) / WG_SG;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-    q.parallel_for(
+    prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1773,7 +1774,7 @@ inline void launch_qsa_score_128(
             }
             if (lane == 0) scores[static_cast<size_t>(m) * n_pool_stride + b] = total_s * scale;
         }
-    );
+    ));
 }
 
 // QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM (80 B SLM, 0 B spill!)
@@ -1785,7 +1786,7 @@ inline void launch_qsa_topk_blocks(
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride
 ) {
     constexpr int WG = 256;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(16, h);
         sycl::local_accessor<uint32_t, 1> state(4, h); // [0]=prefix, [1]=rem_k, [2]=count_gt, [3]=chunk_eq
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
@@ -1873,7 +1874,7 @@ inline void launch_qsa_topk_blocks(
                 it.barrier(sycl::access::fence_space::local_space);
             }
         });
-    });
+    }));
 }
 
 // Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
@@ -1900,7 +1901,7 @@ inline void launch_qsa_sparse_attn_256(
     const int gqa_ratio = n_heads / n_kv_heads;
     const int total_wg = M * n_heads;
 
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(NSG, h);
         sycl::local_accessor<float, 1> ssum(NSG, h);
         sycl::local_accessor<float, 1> sscale(NSG, h);
@@ -2013,7 +2014,7 @@ inline void launch_qsa_sparse_attn_256(
                 }
             }
         );
-    });
+    }));
 }
 
 // MTP input prep: eh_cat[m*hc + s] = [rmsnorm(tok_embd[m], enorm), rmsnorm(h[m, s], hnorm[s])]
@@ -2028,7 +2029,7 @@ inline void launch_mtp_eh_concat(
 ) {
     constexpr int WG = 256;
     const int n_groups = M * hc;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> se(WG, h);
         sycl::local_accessor<float, 1> sh(WG, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
@@ -2061,7 +2062,7 @@ inline void launch_mtp_eh_concat(
                 out_row[E + i] = hp[i] * inv_h * wn[i];
             }
         });
-    });
+    }));
 }
 
 // Vocab-sharded batched deterministic argmax: returns global vocab ID + max logit value per row
@@ -2070,7 +2071,7 @@ inline void launch_argmax_val_batched(
     int32_t* out_ids, float* out_vals
 ) {
     constexpr int WG = 256;
-    q.submit([&](sycl::handler& h) {
+    prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(WG, h);
         sycl::local_accessor<int32_t, 1> sidx(WG, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * WG, WG), [=](sycl::nd_item<1> it) {
@@ -2102,7 +2103,7 @@ inline void launch_argmax_val_batched(
                 out_vals[b] = smax[0];
             }
         });
-    });
+    }));
 }
 
 #endif // B70_SHARED_HOST_ONLY
