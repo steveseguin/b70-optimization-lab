@@ -268,6 +268,32 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
 
 
 class TestDownloaderAndReleaseInstall(unittest.TestCase):
+    def test_qwen4_pulls_both_pinned_shards_but_opens_only_the_first(self):
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "qwen4-35b-a3b")
+        origin = (
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+            "85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL/"
+        )
+        calls = []
+
+        def fake_download(url, dest, expected_sha256, headers):
+            calls.append((url, dest, expected_sha256))
+            dest.write_bytes(b"x" * (1 + len(calls)))
+            return dest
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            downloader, "download_file", side_effect=fake_download
+        ):
+            downloader.pull_model(entry, models_dir=Path(td), include_engine=False)
+            self.assertEqual(len(calls), 2)
+            for index, (url, dest, sha) in enumerate(calls, start=1):
+                name = f"Qwen4-35B-A3B-UD-Q4_K_XL-{index:05d}-of-00002.gguf"
+                self.assertEqual(url, origin + name + "?download=true")
+                self.assertEqual(dest, Path(td) / "unsloth--Qwen4-35B-A3B-GGUF" / name)
+                self.assertRegex(sha, r"^[0-9a-f]{64}$")
+            self.assertEqual(entry.local_path, str(calls[0][1]))
+            self.assertEqual(entry.size_bytes, 5)
+
     def test_resumable_download_and_sha256(self):
         payload = b"0123456789abcdef" * 4096
         expected = hashlib.sha256(payload).hexdigest()

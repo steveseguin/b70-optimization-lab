@@ -63,7 +63,8 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | drafter | vision
+    role: str = "main"  # main | drafter | vision | shard
+    hf_subdir: str = ""
 
 
 @dataclass
@@ -171,7 +172,20 @@ def built_in_catalog() -> list[ModelEntry]:
                 ModelFileSpec(
                     filename="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
                     hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    revision="85a51187d937d87d799be9a10fa30732ee31432c",
+                    bytes_size=24719106144,
+                    sha256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
                     role="main",
+                    hf_subdir="UD-Q4_K_XL",
+                ),
+                ModelFileSpec(
+                    filename="Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                    hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    revision="85a51187d937d87d799be9a10fa30732ee31432c",
+                    bytes_size=11520258240,
+                    sha256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    role="shard",
+                    hf_subdir="UD-Q4_K_XL",
                 ),
             ],
             release=B70_RUNTIME_RELEASE,
