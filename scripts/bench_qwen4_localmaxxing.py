@@ -551,7 +551,7 @@ def build_localmaxxing_submission_item(
         "engineVersion": eng_ver,
         "engineRepository": "https://github.com/steveseguin/b70-optimization-lab",
         "engineCommit": commit,
-        "backend": "sycl",
+        "backend": "xpu",
         "quantization": quantization,
         "hardware": result.get("hardware") or detect_host_hardware(tp),
         "contextLength": int(ctx),
@@ -996,7 +996,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"LocalMaxxing {'dry-run' if is_srv_dry else 'submit'}: HTTP {status}")
     try:
         parsed = json.loads(resp_text)
-        if is_srv_dry:
+        if status != expected:
+            print(json.dumps({k: parsed.get(k) for k in ("valid", "error", "errors", "details") if parsed.get(k) is not None}))
+        elif is_srv_dry:
             print(json.dumps({"valid": parsed.get("valid"), "errors": parsed.get("errors")}))
         else:
             print(json.dumps({"id": parsed.get("id"), "status": parsed.get("status")}))
