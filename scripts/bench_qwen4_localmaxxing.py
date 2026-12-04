@@ -310,12 +310,10 @@ def post_stream_prompt(
                     finish_reasons.append(fr)
                 if api_mode == "chat":
                     delta = choice.get("delta") or {}
-                    piece = (
-                        delta.get("content")
-                        or delta.get("reasoning_content")
-                        or delta.get("reasoning")
-                        or ""
-                    )
+                    # The closing think marker can leave both fragments in one delta.
+                    # Preserve the full text without counting that delta twice for timing.
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    piece = reasoning + (delta.get("content") or "")
                 else:
                     piece = choice.get("text") or ""
                 if piece:

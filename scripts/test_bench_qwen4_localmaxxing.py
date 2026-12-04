@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -16,8 +17,9 @@ REPORTED_USAGE = {
 }
 
 
-def fake_sse(usage):
-    events = [{"choices": [{"delta": {"content": "x"}}]}] * 105
+def fake_sse(usage, events=None):
+    if events is None:
+        events = [{"choices": [{"delta": {"content": "x"}}]}] * 105
     if usage is not None:
         events.append({"choices": [], "usage": usage})
     return contextlib.nullcontext(
@@ -46,6 +48,23 @@ class PromotionUsageTest(unittest.TestCase):
         return bench.evaluate_promotion_gate(
             rows=suite_rows(row), suite_prompt_count=12, max_tokens=512, metric_tokens=100,
         )
+
+    def test_preserves_both_fragments_in_one_timed_event(self):
+        events = [
+            {"choices": [{"delta": {"reasoning_content": "think ", "content": "answer",
+                                    "reasoning": "alternate alias"}}]},
+            {"choices": [{"delta": {"content": "!"}}]},
+        ]
+        with patch.object(
+            bench.urllib.request, "urlopen", return_value=fake_sse(REPORTED_USAGE, events)
+        ):
+            row = bench.post_stream_prompt(
+                base_url="http://127.0.0.1:1", model="synthetic",
+                prompt="synthetic prompt", max_tokens=512, timeout=1, enable_thinking=True,
+            )
+        self.assertEqual(row["chunk_count"], 2)
+        self.assertEqual(row["text_preview"], "think answer!")
+        self.assertEqual(row["output_sha256"], hashlib.sha256(b"think answer!").hexdigest())
 
     def test_complete_usage_with_explicit_zero_passes(self):
         row = self.read_row(REPORTED_USAGE)
