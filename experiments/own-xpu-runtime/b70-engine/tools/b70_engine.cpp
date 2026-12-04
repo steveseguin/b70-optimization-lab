@@ -1,18 +1,28 @@
-// b70_engine.cpp — Single-binary unified Xe2 SYCL GGUF engine CLI & persistent --serve worker.
-// Supports llama, qwen2, qwen3, phi3, qwen3moe, gemma4 (dense & 26B-A4B MoE), qwen35 / qwen35moe, and qwen4exp (Qwen4-35B-A3B)
-// with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, MTP 0..3, & wide batching (B<=32).
+// b70_engine.cpp — Single-binary unified Xe2 SYCL/ESIMD GGUF engine CLI & persistent --serve worker.
+// Supports ALL models in ONE executable:
+//   - Inkling-2-Mini (inkling2 / inkling2_loop): embedded Mega-Win #62 single/TP2/TP4/DFlash2 & Wide B<=32/Split+Pipe
+//   - Qwen4-35B-A3B (qwen4exp): HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..7 + adaptive, TP=1/2/4, wide B<=32
+//   - Gemma 4 (gemma4), Qwen 3.5/3.6/3.8 (qwen35 / qwen35moe), Llama / Qwen2 / Qwen3 / Qwen3MoE / Phi3
+// with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching.
 
 #include "../src/engine.hpp"
+#include "../src/inkling2_backend.hpp"
 #include "../../shared/tokenizer.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 static std::string hex_encode(std::string_view raw) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -390,9 +400,157 @@ static int run_wide_bench(
     return 0;
 }
 
+static std::string path_basename(const char* p) {
+    if (!p) return "";
+    std::string_view sv(p);
+    auto slash = sv.find_last_of("/\\");
+    return std::string(slash == std::string_view::npos ? sv : sv.substr(slash + 1));
+}
+
+static bool is_inkling2_arch(std::string_view arch) {
+    return arch == "inkling2" || arch == "inkling2_loop";
+}
+
+static bool env_wants_inkling2_wide() {
+    if (const char* sp = std::getenv("INK_SPLIT_PIPE"); sp && sp[0] != '\0' && std::strcmp(sp, "0") != 0) {
+        return true;
+    }
+    if (const char* sq = std::getenv("INK_SEQS"); sq && sq[0] != '\0') {
+        if (std::atoi(sq) > 8) return true;
+    }
+    return false;
+}
+
+// Fast, zero-GPU GGUF header metadata peeker for `general.architecture`.
+// Only reads the leading KV table (never maps tensors or touches any GPU).
+static std::string peek_gguf_architecture(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    auto rd_u32 = [&](uint32_t& v) -> bool {
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 4));
+    };
+    auto rd_u64 = [&](uint64_t& v) -> bool {
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 8));
+    };
+    auto rd_str = [&](std::string& s) -> bool {
+        uint64_t n = 0;
+        if (!rd_u64(n) || n > (1ull << 24)) return false;
+        s.resize(static_cast<size_t>(n));
+        if (n == 0) return true;
+        return static_cast<bool>(f.read(s.data(), static_cast<std::streamsize>(n)));
+    };
+    auto skip_bytes = [&](uint64_t n) -> bool {
+        f.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+        return static_cast<bool>(f);
+    };
+    auto scalar_size = [](uint32_t t) -> uint64_t {
+        switch (t) {
+            case 0: case 1: case 7: return 1;
+            case 2: case 3: return 2;
+            case 4: case 5: case 6: return 4;
+            case 10: case 11: case 12: return 8;
+            default: return 0;
+        }
+    };
+    auto skip_val = [&](uint32_t t) -> bool {
+        if (t == 8) {
+            uint64_t n = 0;
+            return rd_u64(n) && skip_bytes(n);
+        }
+        if (t == 9) {
+            uint32_t at = 0;
+            uint64_t cnt = 0;
+            if (!rd_u32(at) || !rd_u64(cnt)) return false;
+            if (at == 8) {
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    uint64_t n = 0;
+                    if (!rd_u64(n) || !skip_bytes(n)) return false;
+                }
+                return true;
+            }
+            const uint64_t sz = scalar_size(at);
+            return sz > 0 && skip_bytes(sz * cnt);
+        }
+        const uint64_t sz = scalar_size(t);
+        return sz > 0 && skip_bytes(sz);
+    };
+
+    char magic[4] = {};
+    if (!f.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) return "";
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_u32(ver) || (ver != 2 && ver != 3) || !rd_u64(n_tensors) || !rd_u64(n_kv)) return "";
+    (void)n_tensors;
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!rd_str(key) || !rd_u32(vtype)) return "";
+        if (key == "general.architecture" && vtype == 8) {
+            std::string arch;
+            return rd_str(arch) ? arch : "";
+        }
+        if (!skip_val(vtype)) return "";
+    }
+    return "";
+}
+
+struct ScopedTempFile {
+    std::string path;
+    ~ScopedTempFile() {
+        if (!path.empty()) std::remove(path.c_str());
+    }
+};
+
+static int dispatch_shifted_inkling2(int argc, char** argv, bool wide) {
+    std::vector<char*> sub_argv;
+    sub_argv.reserve(static_cast<size_t>(argc));
+    sub_argv.push_back(argv[0]);
+    for (int i = 2; i < argc; ++i) sub_argv.push_back(argv[i]);
+    const int sub_argc = static_cast<int>(sub_argv.size());
+    return wide ? b70::inkling2_wide_main(sub_argc, sub_argv.data())
+                : b70::inkling2_single_main(sub_argc, sub_argv.data());
+}
+
 int main(int argc, char** argv) {
+    // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
+    const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
+    if (prog_name == "ink_run") {
+        return b70::inkling2_single_main(argc, argv);
+    }
+    if (prog_name == "ink_run_multi") {
+        return b70::inkling2_wide_main(argc, argv);
+    }
+
+    // 2) Explicit embedded Inkling-2-Mini submodes & native positional invocation
+    if (argc > 1) {
+        std::string_view a1(argv[1]);
+        if (a1 == "--inkling2-single") {
+            return dispatch_shifted_inkling2(argc, argv, false);
+        }
+        if (a1 == "--inkling2-wide") {
+            return dispatch_shifted_inkling2(argc, argv, true);
+        }
+        if (a1 == "-multi-bench") {
+            return b70::inkling2_wide_main(argc, argv);
+        }
+        if (argc >= 4 && !a1.empty() && a1[0] != '-') {
+            const std::string pos_arch = peek_gguf_architecture(std::string(a1));
+            if (is_inkling2_arch(pos_arch)) {
+                return env_wants_inkling2_wide()
+                    ? b70::inkling2_wide_main(argc, argv)
+                    : b70::inkling2_single_main(argc, argv);
+            }
+        }
+    }
+
     std::string model_path;
     std::string ple_path;
+    std::string draft_path;
+    std::string vision_path;
+    int spec_k = -1;
+    bool force_wide = false;
+    bool print_dispatch = false;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
     std::string cards_csv;
     int max_ctx = 8192;
@@ -423,6 +581,11 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
+        else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+        else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
+        else if (a == "--wide") force_wide = true;
+        else if (a == "--print-dispatch") print_dispatch = true;
         else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
@@ -450,13 +613,18 @@ int main(int argc, char** argv) {
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::printf(
-                "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/qwen3moe/phi3/gemma4/qwen35/qwen35moe/qwen4exp)\n"
-                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--mtp 0..7] [--mtp-adaptive] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
-                "                  [--card 0 | --cards 4,5] [--ctx 8192] [--slots 1..32] [--kv f16|q8]\n"
-                "                  [--serve | --wide-bench 1..32 --gen 64 |\n"
+                "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
+                "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
+                "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
+                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..32] [--wide] [--kv f16|q8]\n"
+                "                  [--serve | --wide-bench 1..32 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
+                "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
+                "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
             );
             return 0;
         }
@@ -502,6 +670,125 @@ int main(int argc, char** argv) {
 
     std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
     if (cards.empty()) cards.push_back(card);
+    std::string cards_joined;
+    for (size_t i = 0; i < cards.size(); ++i) {
+        if (i) cards_joined += ",";
+        cards_joined += std::to_string(cards[i]);
+    }
+
+    // 3) Auto-dispatch Inkling-2-Mini GGUFs to the compiled-in Mega-Win #62 backend
+    const std::string detected_arch = peek_gguf_architecture(model_path);
+    if (is_inkling2_arch(detected_arch)) {
+        const bool use_wide = force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide();
+        const int eff_seqs = std::max(slots, wide_bench);
+        if (print_dispatch) {
+            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d\n",
+                        use_wide ? "inkling2-wide" : "inkling2-single",
+                        detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
+                        max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(),
+                        serve ? 1 : 0);
+            return 0;
+        }
+#if defined(__linux__)
+        if (!draft_path.empty()) {
+            setenv("INK_DRAFT", draft_path.c_str(), 1);
+            if (spec_k >= 0) setenv("INK_SPEC", std::to_string(spec_k).c_str(), 1);
+            else setenv("INK_SPEC", "7", 0);
+        } else if (spec_k > 0) {
+            setenv("INK_SPEC", std::to_string(spec_k).c_str(), 1);
+        }
+        if (!vision_path.empty()) {
+            setenv("INK_VISION", vision_path.c_str(), 1);
+        }
+        if (serve) {
+            setenv("INK_SERVE", "1", 1);
+        }
+        if (use_wide) {
+            if (eff_seqs > 1) setenv("INK_SEQS", std::to_string(eff_seqs).c_str(), 1);
+        } else {
+            if (eff_seqs > 1) setenv("INK_SEQS", std::to_string(eff_seqs).c_str(), 1);
+            if (cards.size() == 2) {
+                setenv("INK_TP2", cards_joined.c_str(), 1);
+            } else if (cards.size() == 4) {
+                setenv("INK_TP4", cards_joined.c_str(), 1);
+            } else if (cards.size() != 1) {
+                std::fprintf(stderr, "[b70_engine] ERROR: Inkling-2-Mini supports 1, 2 (TP=2), or 4 (TP=4) cards (got %zu)\n", cards.size());
+                return 2;
+            }
+        }
+#endif
+        ScopedTempFile tmp_toks;
+        std::string tok_arg = "/dev/null";
+        std::string gen_arg = serve ? "0" : std::to_string(gen_n);
+        if (!serve) {
+            std::vector<int32_t> prompt_ids;
+            if (has_prompt || has_chat) {
+                try {
+                    auto tok = b70::GGUFTokenizer::from_gguf(model_path);
+                    if (has_chat) {
+                        std::vector<b70::ChatMessage> msgs;
+                        if (!system_text.empty()) msgs.push_back({"system", system_text});
+                        msgs.push_back({"user", chat_text});
+                        prompt_ids = tok.encode_chat(msgs, chat_think);
+                    } else {
+                        prompt_ids = tok.encode(prompt_text, false, true);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] FATAL (inkling2 tokenize): %s\n", e.what());
+                    return 1;
+                }
+            } else if (!tokens_csv.empty()) {
+                prompt_ids = parse_csv_tokens(tokens_csv);
+            } else {
+                prompt_ids = {1};
+            }
+            if (prompt_ids.empty()) prompt_ids = {1};
+#if defined(__linux__)
+            char tmpl[] = "/tmp/b70_ink_tok_XXXXXX";
+            int fd = mkstemp(tmpl);
+            if (fd < 0) {
+                std::fprintf(stderr, "[b70_engine] FATAL: mkstemp failed for Inkling-2-Mini prompt tokens\n");
+                return 1;
+            }
+            tmp_toks.path = tmpl;
+            FILE* fp = fdopen(fd, "w");
+            if (!fp) {
+                close(fd);
+                std::fprintf(stderr, "[b70_engine] FATAL: fdopen failed for Inkling-2-Mini prompt tokens\n");
+                return 1;
+            }
+            for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                std::fprintf(fp, "%s%d", i ? " " : "", prompt_ids[i]);
+            }
+            std::fprintf(fp, "\n");
+            std::fclose(fp);
+            tok_arg = tmp_toks.path;
+#endif
+        }
+
+        std::string card_arg = std::to_string(cards[0]);
+        std::string ctx_arg  = std::to_string(max_ctx);
+        std::vector<char*> ink_argv = {
+            argv[0],
+            model_path.data(),
+            card_arg.data(),
+            tok_arg.data(),
+            gen_arg.data(),
+            ctx_arg.data(),
+        };
+        return use_wide
+            ? b70::inkling2_wide_main(static_cast<int>(ink_argv.size()), ink_argv.data())
+            : b70::inkling2_single_main(static_cast<int>(ink_argv.size()), ink_argv.data());
+    }
+
+    if (print_dispatch) {
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d\n",
+                    detected_arch.empty() ? "unknown" : detected_arch.c_str(),
+                    model_path.c_str(), cards_joined.c_str(),
+                    max_ctx, slots, q8_kv ? "q8" : "f16", serve ? 1 : 0);
+        return 0;
+    }
+
 #if defined(__linux__)
     // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default on primary compute
     // queues (pure CCS -> lowest decode TPAllReduce latency); q_copy binds directly to hardware BCS

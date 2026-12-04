@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # make-b70-runtime-release.sh — Package ONE unified zero-oneAPI Intel Arc Pro B70 runtime tarball
-# containing BOTH:
-#   1) Flagship Inkling-2-Mini Xe2 engine (bin/ink_run, bin/ink_run_multi, server.py, configs/)
-#   2) Universal Xe2 multi-arch engine (bin/b70_engine with built-in native GGUF BPE tokenizer,
-#      serve/universal_server.py with continuous wide-batching & multi-replica DP) for
-#      qwen4exp / gemma4 / qwen35 / qwen35moe / qwen3 / qwen3moe / qwen2 / llama / phi3
+# built around ONE single universal `bin/b70_engine` executable powering ALL architectures:
+#   1) Flagship Inkling-2-Mini Mega-Win #62 (embedded single/TP2/TP4/DFlash2 + Wide B<=32/Split+Pipe,
+#      with compatibility symlinks bin/ink_run -> b70_engine, bin/ink_run_multi -> b70_engine,
+#      bin/inkling2 -> b70_engine, plus server.py, chat_template.jinja, configs/)
+#   2) Universal Xe2 multi-arch engine (qwen4exp / gemma4 / qwen35 / qwen35moe / qwen3 / qwen3moe /
+#      qwen2 / llama / phi3 with built-in native GGUF BPE tokenizer + serve/universal_server.py)
 # sharing ONE copy of lib/ (Intel SYCL + Level Zero UR + UMF libs; zero oneAPI, zero llama.cpp!).
 set -euo pipefail
 
@@ -37,16 +38,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$INK_SRC_DIR" && -d "$INK_SRC_DIR" ]] || { echo "ERROR: --ink-dir <unpacked inkling2 release dir> required" >&2; exit 1; }
 [[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/b70_engine> required" >&2; exit 1; }
 
 UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
 [[ -f "$UNIV_SERVER" ]] || { echo "ERROR: missing $UNIV_SERVER" >&2; exit 1; }
 
-for req in "$INK_SRC_DIR/bin/ink_run" "$INK_SRC_DIR/bin/ink_run_multi" \
-           "$INK_SRC_DIR/server.py" "$INK_SRC_DIR/chat_template.jinja" "$INK_SRC_DIR/lib/libsycl.so.9"; do
-  [[ -f "$req" ]] || { echo "ERROR: missing $req" >&2; exit 1; }
-done
+INK_SERVE_SRC="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/serve"
+if [[ -n "$INK_SRC_DIR" ]]; then
+  [[ -d "$INK_SRC_DIR" ]] || { echo "ERROR: --ink-dir $INK_SRC_DIR not found" >&2; exit 1; }
+fi
 
 STAGE_BASE="$(mktemp -d /tmp/b70-runtime-stage-XXXXXX)"
 VDIR=""
@@ -57,36 +57,70 @@ PKG="b70-runtime-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
 STAGE="$STAGE_BASE/$PKG"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/configs" "$OUT_DIR"
 
-# 1) Copy ALL binaries (Inkling-2-Mini flagship + Universal Xe2 engine; b70_engine has native tokenizer)
-cp -p "$INK_SRC_DIR/bin/ink_run" "$STAGE/bin/ink_run"
-cp -p "$INK_SRC_DIR/bin/ink_run_multi" "$STAGE/bin/ink_run_multi"
-if [[ -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
-  cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
-fi
+# 1) Copy the SINGLE unified b70_engine binary + zero-overhead compatibility symlinks
 cp -p "$UNIV_BIN" "$STAGE/bin/b70_engine"
-chmod 0755 "$STAGE/bin/"*
+chmod 0755 "$STAGE/bin/b70_engine"
+ln -sf b70_engine "$STAGE/bin/ink_run"
+ln -sf b70_engine "$STAGE/bin/ink_run_multi"
+ln -sf b70_engine "$STAGE/bin/inkling2"
+if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
+  cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
+  chmod 0755 "$STAGE/bin/tokhelper"
+fi
 
 # 2) ONE shared copy of the 9 redistributable Intel SYCL + Level Zero UR + UMF runtime libs
-cp -p "$INK_SRC_DIR/lib/"* "$STAGE/lib/"
-chmod 0755 "$STAGE/lib/"*.so*
+if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/lib/libsycl.so.9" ]]; then
+  cp -p "$INK_SRC_DIR/lib/"* "$STAGE/lib/"
+  chmod 0755 "$STAGE/lib/"*.so*
+else
+  ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
+  [[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/latest/lib"
+  ONEAPI_UMF="/opt/intel/oneapi/umf/latest/lib"
+  for lib in libsycl.so.9 libur_loader.so.0 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
+    cp -L "$ONEAPI_COMP/$lib" "$STAGE/lib/$lib"
+    chmod 0755 "$STAGE/lib/$lib"
+  done
+  cp -L "$ONEAPI_UMF/libumf.so.1" "$STAGE/lib/libumf.so.1"
+  chmod 0755 "$STAGE/lib/libumf.so.1"
+  cat > "$STAGE/lib/INTEL-RUNTIME-NOTICE.txt" <<'EON'
+Redistributable Intel oneAPI DPC++/C++ Compiler & Unified Runtime libraries distributed under
+the Intel Simplified Software License (Version October 2022) for zero-oneAPI Linux Arc Pro B70 execution.
+EON
+fi
 
 # 3) Copy servers, UI, templates, and preset configs
-cp -p "$INK_SRC_DIR/server.py" "$STAGE/server.py"
-cp -p "$INK_SRC_DIR/chat_template.jinja" "$STAGE/chat_template.jinja"
-[[ -f "$INK_SRC_DIR/chat.html" ]] && cp -p "$INK_SRC_DIR/chat.html" "$STAGE/chat.html"
-[[ -d "$INK_SRC_DIR/configs" ]] && cp -p "$INK_SRC_DIR/configs/"* "$STAGE/configs/"
-[[ -f "$INK_SRC_DIR/scripts/run-server.sh" ]] && cp -p "$INK_SRC_DIR/scripts/run-server.sh" "$STAGE/scripts/run-server.sh"
+if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/server.py" ]]; then
+  cp -p "$INK_SRC_DIR/server.py" "$STAGE/server.py"
+elif [[ -f "$INK_SERVE_SRC/server.py" ]]; then
+  cp -p "$INK_SERVE_SRC/server.py" "$STAGE/server.py"
+else
+  echo "ERROR: missing server.py" >&2
+  exit 1
+fi
+chmod 0755 "$STAGE/server.py"
+
+if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/chat_template.jinja" ]]; then
+  cp -p "$INK_SRC_DIR/chat_template.jinja" "$STAGE/chat_template.jinja"
+fi
+if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/chat.html" ]]; then
+  cp -p "$INK_SRC_DIR/chat.html" "$STAGE/chat.html"
+elif [[ -f "$INK_SERVE_SRC/chat.html" ]]; then
+  cp -p "$INK_SERVE_SRC/chat.html" "$STAGE/chat.html"
+fi
+[[ -n "$INK_SRC_DIR" && -d "$INK_SRC_DIR/configs" ]] && cp -p "$INK_SRC_DIR/configs/"* "$STAGE/configs/" 2>/dev/null || true
+[[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/scripts/run-server.sh" ]] && cp -p "$INK_SRC_DIR/scripts/run-server.sh" "$STAGE/scripts/run-server.sh"
 cp -p "$UNIV_SERVER" "$STAGE/serve/universal_server.py"
 chmod 0755 "$STAGE/serve/universal_server.py"
 
 # 4) Unified portable on-card.sh:
 #    - Injects shared lib/ (zero Intel oneAPI install required)
 #    - Locks single, split, TP=2, and TP=4 cards via flock
-#    - Sets ONEAPI_DEVICE_SELECTOR=level_zero:$card when launching b70_engine for strict single-card isolation
+#    - Preserves full hardware card indices for Inkling-2-Mini mode (INK_SERVE / INK_TP2 / INK_TP4 /
+#      INK_SPLIT / INK_SEQS / positional GGUF) and sets ONEAPI_DEVICE_SELECTOR for UniversalEngine isolation
 cat > "$STAGE/scripts/on-card.sh" <<'EOF'
 #!/usr/bin/env bash
 # Unified portable on-card.sh <card> <command ...>
-# Handles ink_run (1x/2x/4x TP & split), ink_run_multi (wide/DP), and b70_engine (strict card isolation).
+# Handles unified b70_engine across BOTH Inkling-2-Mini (1x/2x/4x TP, split, wide) and Universal models.
 set -u
 card_arg=${1:-}; shift || true
 IFS=',' read -r -a card_list <<< "$card_arg"
@@ -144,7 +178,7 @@ for c in $([ -n "${INK_SPLIT:-}" ] && echo "${INK_SPLIT_CARDS:-${INK_SPLIT_CARD:
 done
 
 cmd_base=$(basename "${1:-}")
-if [ "$cmd_base" != "ink_run_multi" ] && [ "$cmd_base" != "b70_engine" ]; then
+if [ "$cmd_base" != "ink_run_multi" ]; then
   for tp_val in "${INK_TP2:-}" "${INK_TP4:-}"; do
     for c in $([ -n "$tp_val" ] && [ "$tp_val" != "0" ] && echo "$tp_val" | tr ',' ' '); do
       case " $owned " in *" $c "*) continue ;; esac
@@ -166,7 +200,18 @@ if [ -d "$PKG_ROOT/lib" ]; then
 fi
 
 export ZES_ENABLE_SYSMAN=1 B70_CARD="$card" INK_CARD="$card"
-if [ "$cmd_base" = "b70_engine" ]; then
+ink_mode=0
+case "$cmd_base" in
+  ink_run|ink_run_multi|inkling2) ink_mode=1 ;;
+esac
+if [ -n "${INK_SERVE:-}" ] || [ -n "${INK_TP2:-}" ] || [ -n "${INK_TP4:-}" ] || [ -n "${INK_SPLIT:-}" ] || [ -n "${INK_SEQS:-}" ]; then
+  ink_mode=1
+fi
+case "${2:-}" in
+  --inkling2-single|--inkling2-wide|-multi-bench|*.gguf) ink_mode=1 ;;
+esac
+
+if [ "$cmd_base" = "b70_engine" ] && [ "$ink_mode" -eq 0 ]; then
   sel=""
   for c in "${card_list[@]}"; do
     sel="${sel:+$sel;}level_zero:$c"
@@ -187,7 +232,7 @@ exit $rc
 EOF
 chmod 0755 "$STAGE/scripts/on-card.sh"
 
-# 5) Unified manifest.json
+# 5) Unified manifest.json (single unified b70_engine binary for ALL architectures!)
 python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$INK_VER" "$INK_COMMIT" "$UNIV_VER" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -203,9 +248,12 @@ def finfo(rel):
             h.update(chunk)
     return {"path": rel, "bytes": p.stat().st_size, "sha256": h.hexdigest()}
 
+engine_info = finfo("bin/b70_engine")
+
 manifest = {
     "format": "b70-runtime-release-v1",
     "engine": "b70-runtime",
+    "unified_single_binary": True,
     "version": version,
     "tag": tag,
     "gpu_target": f"intel_gpu_{gpu_target}",
@@ -218,9 +266,10 @@ manifest = {
         "inkling2": {
             "version": ink_ver,
             "source_commit": ink_commit,
-            "architectures": ["inkling2_loop"],
-            "binary": "bin/ink_run",
-            "wide_binary": "bin/ink_run_multi",
+            "architectures": ["inkling2", "inkling2_loop"],
+            "binary": "bin/b70_engine",
+            "wide_binary": "bin/b70_engine",
+            "compat_symlinks": ["bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
             "server": "server.py",
             "qualities": {
                 "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
@@ -230,7 +279,7 @@ manifest = {
         },
         "b70-universal": {
             "version": univ_ver,
-            "architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
+            "architectures": ["inkling2", "inkling2_loop", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
             "tensor_parallel": [1, 2, 4],
             "wide_batch_max_slots": 32,
             "continuous_wide_batching": True,
@@ -256,9 +305,10 @@ manifest = {
         "speed": {"supported": False, "fallback": "lossless"},
     },
     "binaries": {
-        "single": finfo("bin/ink_run"),
-        "wide": finfo("bin/ink_run_multi"),
-        "universal": finfo("bin/b70_engine"),
+        "engine": engine_info,
+        "universal": engine_info,
+        "single": engine_info,
+        "wide": engine_info,
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
@@ -277,7 +327,7 @@ tar -C "$STAGE_BASE" -czf "$TARBALL" "$PKG"
 cp -p "$STAGE/manifest.json" "$OUT_DIR/manifest.json"
 (cd "$OUT_DIR" && sha256sum "${PKG}.tar.gz" manifest.json > SHA256SUMS.txt)
 
-# Strict zero-oneAPI verification across ALL 4 binaries
+# Strict zero-oneAPI verification across the unified b70_engine binary + symlinks
 VDIR="$(mktemp -d /tmp/b70-runtime-verify-XXXXXX)"
 tar -C "$VDIR" -xzf "$TARBALL"
 UNP="$VDIR/$PKG"
@@ -285,7 +335,10 @@ UNP="$VDIR/$PKG"
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py"
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
-check_bins=("$UNP/bin/ink_run" "$UNP/bin/ink_run_multi" "$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0")
+for link in ink_run ink_run_multi inkling2; do
+  [[ -L "$UNP/bin/$link" && -x "$UNP/bin/$link" ]] || { echo "ERROR: missing symlink bin/$link" >&2; exit 1; }
+done
+check_bins=("$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0")
 [[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
 for b in "${check_bins[@]}"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
@@ -295,4 +348,4 @@ for b in "${check_bins[@]}"; do
 done
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
 cat "$OUT_DIR/SHA256SUMS.txt"
-echo "==> Unified zero-oneAPI b70-runtime verification PASSED cleanly!"
+echo "==> Unified single-binary zero-oneAPI b70-runtime verification PASSED cleanly!"

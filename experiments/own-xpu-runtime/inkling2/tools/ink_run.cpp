@@ -21,6 +21,8 @@
 #include <iostream>
 #endif
 
+namespace {
+
 // prompt lookup through an index: for n = 2..4, each n-gram's most recent start among the n-grams that end before the
 // newest token (the guesses are the tokens after it). The same choice as scanning back from the end.
 struct NgramIndex {
@@ -373,7 +375,13 @@ int multi_protocol(ink::Engine &e, ink::Device &d, int n_gen) {
 }
 #endif
 
+} // namespace
+
+#ifdef INK_EMBEDDED_ENTRY
+int INK_EMBEDDED_ENTRY(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     using namespace ink;
 #ifdef INK_WIDE_MULTI
     int multi_seqs = 0, multi_n_gen = 0, multi_ctx = 0;
