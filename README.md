@@ -25,7 +25,7 @@ Or download the single self-contained Linux `x86_64` tarball directly from [GitH
 
 ### Serve a native MoE model directly
 
-The v0.6 and v0.7 bundles support Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE in `b70_engine`, but `b70 serve` in CLI 0.5.0 and 0.6.0 selects the `llama-server` adapter for these models. This includes the built-in `gemma4` alias for Gemma 4 26B-A4B. To use the native engine, run the bundled server from the extracted release directory. For example, with the already-downloaded Gemma 4 GGUF and an idle card 0:
+The Win #62 bundle (`v0.8`) supports Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE in `b70_engine`. In CLI 0.7.0, `b70 serve` still selects `llama-server` for these models, including the built-in `gemma4` alias for Gemma 4 26B-A4B. The native Gemma 4 MoE prefill figure above does not apply to that fallback. To use the native engine, run the bundled server from the extracted release directory. For example, with the already-downloaded Gemma 4 GGUF and an idle card 0:
 
 ```bash
 python3 serve/universal_server.py \
