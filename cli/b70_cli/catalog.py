@@ -36,14 +36,16 @@ B70_RUNTIME_RELEASE = {
 
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35"})
-B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35"})
+B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35", "qwen4exp"})
+B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp"})
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 
 
 def is_native_universal_meta(meta: dict[str, Any]) -> bool:
-    """Return True if a GGUF is supported natively by the unified Xe2 runtime (excluding MoE/PLE variants)."""
+    """Return True if a GGUF is supported natively by the unified Xe2 runtime."""
     arch = (meta.get("architecture") or "").lower()
+    if arch == "qwen4exp":
+        return True
     if arch not in B70_UNIVERSAL_ARCHS:
         return False
     if int(meta.get("expert_count") or 0) > 0:
@@ -153,6 +155,26 @@ def built_in_catalog() -> list[ModelEntry]:
                     role="main",
                 )
             ],
+        ),
+        ModelEntry(
+            id="qwen4-35b-a3b",
+            name="Qwen4-35B-A3B (UD-Q4_K_XL)",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen4exp",
+            aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
+            summary="Native Xe2 B70 Runtime (HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..3, 1x/2x/4x TP/EP, B<=32 wide).",
+            verified_tps="173.6 tok/s (1x MTP=1) | 206.1 tok/s (2x TP=2 MTP=1) | 237.9 tok/s (4x TP=4 MTP=2) | 504.6 tok/s (B=32 wide)",
+            min_b70_cards=1,
+            hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+            files=[
+                ModelFileSpec(
+                    filename="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                    hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    role="main",
+                ),
+            ],
+            release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
             id="qwen3.8-27b-q4km",
@@ -303,7 +325,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 continue
             if fspec.role == "main" and not entry.local_path:
                 entry.local_path = str(hit)
-                entry.size_bytes = hit.stat().st_size
+                entry.size_bytes = split_shard_total_bytes(hit)
                 matched_paths.add(str(hit.resolve()))
                 drafter, vision = _find_sidecars(hit)
                 if drafter:
@@ -386,7 +408,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
             local_path=str(p.resolve()),
             drafter_path=drafter,
             vision_path=vision,
-            size_bytes=p.stat().st_size,
+            size_bytes=split_shard_total_bytes(p),
             release=rel,
         )
 

@@ -781,6 +781,297 @@ inline void launch_gqa_attn_kernel(
     }));
 }
 
+// -----------------------------------------------------------------------------
+// Tiled Xe2 XMX FP16 FlashAttention for Dense GQA Prefill (HD=256, FP16 KV, M >= 32)
+// Register-tiled Q (4 MatA) and O (4 MatC) split across 4 D-slices (64 dims/SG) x 2 GQA heads/WG = 8 SGs/WG!
+// Only 25.7 KB SLM/WG -> 4 WGs x 8 SGs = 32 SGs/Xe2-core (100% occupancy at grf_size<256>, 0 B spill!).
+// -----------------------------------------------------------------------------
+struct GqaFlashAttn256XmxKernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 8;        // 2 GQA heads x 4 D-slices (64 dims/SG)
+    static constexpr int H_WG = 2;       // 2 GQA heads per WG (sharing same kvh!)
+    static constexpr int BQ = 8;         // 8 queries per WG
+    static constexpr int BK = 32;        // 32 keys per K/V tile
+    static constexpr int HD = 256;
+    static constexpr int KV_STRIDE = 260;
+
+    const float* Q;
+    const sycl::half* k_f16;
+    const sycl::half* v_f16;
+    float* out;
+    int M, pos0, n_heads, n_kv_heads, gqa_ratio;
+    float scale;
+    sycl::local_accessor<sycl::half, 1> kv_slm;    // 32 * 260      (16.6 KB, also Q-preload staging)
+    sycl::local_accessor<float, 1>      s_slm;     // 8 * 8 * 32    (8 KB, partial S & final O store)
+    sycl::local_accessor<sycl::half, 1> p_slm;     // 2 * 8 * 32    (1 KB, softmax P)
+    sycl::local_accessor<float, 1>      alpha_slm; // 2 * 8         (64 B, online softmax rescale)
+    sycl::local_accessor<float, 1>      inv_slm;   // 2 * 8         (64 B, final 1/sum_e)
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using hf = sycl::half;
+        using MatA = jm::joint_matrix<sycl::sub_group, hf, jm::use::a, 8, 16, jm::layout::row_major>;
+        using MatB = jm::joint_matrix<sycl::sub_group, hf, jm::use::b, 16, 16, jm::layout::ext_intel_packed>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
+
+        auto sg = it.get_sub_group();
+        const int h_grp = static_cast<int>(it.get_group(0));
+        const int q_blk = static_cast<int>(it.get_group(1));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int tid   = sg_id * SG + lane; // 0..127
+
+        const int h_sub  = sg_id >> 2;       // 0 or 1
+        const int d_sub  = sg_id & 3;        // 0..3 -> 64 dims/SG
+        const int d_base = d_sub * 64;
+        const int m0     = q_blk * BQ;
+        const int qh     = h_grp * H_WG + h_sub;
+        const int kvh    = qh / gqa_ratio;   // uniform across all 8 SGs!
+        const int kv_dim = n_kv_heads * HD;
+        const int last_m = (m0 + BQ - 1 < M) ? (m0 + BQ - 1) : (M - 1);
+        const int max_k  = pos0 + last_m;
+
+        float* s_sg = &s_slm[0] + static_cast<size_t>(sg_id) * (BQ * BK);
+        auto s_sg_mp = s_slm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<size_t>(sg_id) * (BQ * BK);
+        auto p_h_mp  = p_slm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<size_t>(h_sub) * (BQ * BK);
+
+        // 1. Preload scaled Q[8, 64] into 4 MatA registers (qa0..qa3) using kv_slm as temporary staging (0 persistent q_slm!)
+        {
+            hf* q_tmp = &kv_slm[0] + static_cast<size_t>(sg_id) * (BQ * 64);
+            for (int r = 0; r < BQ; ++r) {
+                const int mr = m0 + r;
+                const float* qsrc = (mr < M) ? (Q + (static_cast<size_t>(mr) * n_heads + qh) * HD + d_base) : nullptr;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = j * SG + lane;
+                    q_tmp[r * 64 + d] = qsrc ? static_cast<hf>(qsrc[d] * scale) : static_cast<hf>(0.0f);
+                }
+            }
+            sycl::group_barrier(sg);
+        }
+        auto q_tmp_mp = kv_slm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<size_t>(sg_id) * (BQ * 64);
+        MatA qa0, qa1, qa2, qa3;
+        jm::joint_matrix_load(sg, qa0, q_tmp_mp + 0,  64);
+        jm::joint_matrix_load(sg, qa1, q_tmp_mp + 16, 64);
+        jm::joint_matrix_load(sg, qa2, q_tmp_mp + 32, 64);
+        jm::joint_matrix_load(sg, qa3, q_tmp_mp + 48, 64);
+        it.barrier(sycl::access::fence_space::local_space);
+
+        // 4 register MatC accumulators for O[8, d_base..d_base+63] (0 o_slm!)
+        MatC oa0, oa1, oa2, oa3;
+        jm::joint_matrix_fill(sg, oa0, 0.0f);
+        jm::joint_matrix_fill(sg, oa1, 0.0f);
+        jm::joint_matrix_fill(sg, oa2, 0.0f);
+        jm::joint_matrix_fill(sg, oa3, 0.0f);
+
+        // Online softmax state owned by d_sub == 0 (8 rows = 8 scalar registers, no dynamic array indexing!)
+        float ms0 = -1e38f, ms1 = -1e38f, ms2 = -1e38f, ms3 = -1e38f;
+        float ms4 = -1e38f, ms5 = -1e38f, ms6 = -1e38f, ms7 = -1e38f;
+        float se0 = 0.0f, se1 = 0.0f, se2 = 0.0f, se3 = 0.0f;
+        float se4 = 0.0f, se5 = 0.0f, se6 = 0.0f, se7 = 0.0f;
+
+        MatB mb0, mb1;
+        MatC sc0, sc1;
+        jm::joint_matrix_fill(sg, mb0, static_cast<hf>(0.0f));
+        jm::joint_matrix_fill(sg, mb1, static_cast<hf>(0.0f));
+
+        // 2. Causal FlashAttention K/V tile loop
+        for (int k0 = 0; k0 <= max_k; k0 += BK) {
+            // 2a. Cooperative load K[k0..k0+31, kvh, 0..255] -> kv_slm (128 threads x 16 half4 = 8192 halfs)
+            for (int idx = tid; idx < BK * (HD / 4); idx += NSG * SG) {
+                const int tk = idx / (HD / 4);
+                const int d4 = (idx % (HD / 4)) * 4;
+                const int kt = k0 + tk;
+                hf* dst = &kv_slm[tk * KV_STRIDE + d4];
+                if (kt <= max_k) {
+                    const hf* src = k_f16 + static_cast<size_t>(kt) * kv_dim + static_cast<size_t>(kvh) * HD + d4;
+                    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+                } else {
+                    dst[0] = static_cast<hf>(0.0f); dst[1] = static_cast<hf>(0.0f);
+                    dst[2] = static_cast<hf>(0.0f); dst[3] = static_cast<hf>(0.0f);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 2b. Partial S[8, 32] over this SG's 64 dims via 8 FP16 XMX DPAS!
+            jm::joint_matrix_fill(sg, sc0, 0.0f);
+            jm::joint_matrix_fill(sg, sc1, 0.0f);
+            auto qk_step = [&](const MatA& qa, int d_off) {
+                const hf* kr0 = &kv_slm[lane * KV_STRIDE + d_base + d_off];
+                const hf* kr1 = &kv_slm[(16 + lane) * KV_STRIDE + d_base + d_off];
+                int ei0 = 0;
+                jm::joint_matrix_apply(sg, mb0, [&](hf& x) { x = kr0[ei0++]; });
+                jm::joint_matrix_mad(sg, sc0, qa, mb0, sc0);
+                int ei1 = 0;
+                jm::joint_matrix_apply(sg, mb1, [&](hf& x) { x = kr1[ei1++]; });
+                jm::joint_matrix_mad(sg, sc1, qa, mb1, sc1);
+            };
+            qk_step(qa0, 0);
+            qk_step(qa1, 16);
+            qk_step(qa2, 32);
+            qk_step(qa3, 48);
+
+            jm::joint_matrix_store(sg, sc0, s_sg_mp,      BK, jm::layout::row_major);
+            jm::joint_matrix_store(sg, sc1, s_sg_mp + 16, BK, jm::layout::row_major);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 2c. Reduce 4 D-slices + causal mask + online FP32 softmax (d_sub == 0 per head)
+            if (d_sub == 0) {
+                const float* s0p = &s_slm[static_cast<size_t>(h_sub * 4 + 0) * (BQ * BK)];
+                const float* s1p = &s_slm[static_cast<size_t>(h_sub * 4 + 1) * (BQ * BK)];
+                const float* s2p = &s_slm[static_cast<size_t>(h_sub * 4 + 2) * (BQ * BK)];
+                const float* s3p = &s_slm[static_cast<size_t>(h_sub * 4 + 3) * (BQ * BK)];
+                hf* p_h = &p_slm[static_cast<size_t>(h_sub) * (BQ * BK)];
+
+                auto sm_row = [&](int r, float& ms, float& se) {
+                    const int mr = m0 + r;
+                    const int q_pos = pos0 + mr;
+                    const bool v0 = (mr < M) && (k0 + lane <= q_pos);
+                    const bool v1 = (mr < M) && (k0 + 16 + lane <= q_pos);
+                    const int i0 = r * BK + lane;
+                    const int i1 = r * BK + 16 + lane;
+                    const float x0 = v0 ? (s0p[i0] + s1p[i0] + s2p[i0] + s3p[i0]) : -1e38f;
+                    const float x1 = v1 ? (s0p[i1] + s1p[i1] + s2p[i1] + s3p[i1]) : -1e38f;
+                    const float tmax = sycl::reduce_over_group(sg, sycl::fmax(x0, x1), sycl::maximum<float>());
+                    if (tmax > -1e30f) {
+                        const float nmax = (tmax > ms) ? tmax : ms;
+                        const float a = (se > 0.0f) ? sycl::exp(ms - nmax) : 0.0f;
+                        const float e0 = v0 ? sycl::exp(x0 - nmax) : 0.0f;
+                        const float e1 = v1 ? sycl::exp(x1 - nmax) : 0.0f;
+                        const float tsum = sycl::reduce_over_group(sg, e0 + e1, sycl::plus<float>());
+                        se = se * a + tsum;
+                        ms = nmax;
+                        if (lane == 0) alpha_slm[h_sub * BQ + r] = a;
+                        p_h[i0] = static_cast<hf>(e0);
+                        p_h[i1] = static_cast<hf>(e1);
+                    } else {
+                        if (lane == 0) alpha_slm[h_sub * BQ + r] = 1.0f;
+                        p_h[i0] = static_cast<hf>(0.0f);
+                        p_h[i1] = static_cast<hf>(0.0f);
+                    }
+                };
+                sm_row(0, ms0, se0); sm_row(1, ms1, se1); sm_row(2, ms2, se2); sm_row(3, ms3, se3);
+                sm_row(4, ms4, se4); sm_row(5, ms5, se5); sm_row(6, ms6, se6); sm_row(7, ms7, se7);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 2d. Rescale register O accumulators by alpha_slm[h_sub][0..7] & cooperatively load V -> kv_slm
+            {
+                const float* a_h = &alpha_slm[h_sub * BQ];
+                auto rescale = [&](MatC& m) {
+                    int e = 0;
+                    jm::joint_matrix_apply(sg, m, [&](float& x) { x *= a_h[e++]; });
+                };
+                rescale(oa0); rescale(oa1); rescale(oa2); rescale(oa3);
+            }
+            for (int idx = tid; idx < BK * (HD / 4); idx += NSG * SG) {
+                const int tk = idx / (HD / 4);
+                const int d4 = (idx % (HD / 4)) * 4;
+                const int kt = k0 + tk;
+                hf* dst = &kv_slm[tk * KV_STRIDE + d4];
+                if (kt <= max_k) {
+                    const hf* src = v_f16 + static_cast<size_t>(kt) * kv_dim + static_cast<size_t>(kvh) * HD + d4;
+                    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+                } else {
+                    dst[0] = static_cast<hf>(0.0f); dst[1] = static_cast<hf>(0.0f);
+                    dst[2] = static_cast<hf>(0.0f); dst[3] = static_cast<hf>(0.0f);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 2e. XMX DPAS: O[8, d_base..d_base+63] += P[8, 32] @ V[32, d_base..d_base+63] (ZERO SLM stores/barriers!)
+            MatA pa0, pa1;
+            jm::joint_matrix_load(sg, pa0, p_h_mp,      BK);
+            jm::joint_matrix_load(sg, pa1, p_h_mp + 16, BK);
+            auto pv_step = [&](MatC& oa, int d_off) {
+                const int col = d_base + d_off + lane;
+                int ei0 = 0;
+                jm::joint_matrix_apply(sg, mb0, [&](hf& x) { x = kv_slm[(ei0++) * KV_STRIDE + col]; });
+                jm::joint_matrix_mad(sg, oa, pa0, mb0, oa);
+                int ei1 = 0;
+                jm::joint_matrix_apply(sg, mb1, [&](hf& x) { x = kv_slm[(16 + (ei1++)) * KV_STRIDE + col]; });
+                jm::joint_matrix_mad(sg, oa, pa1, mb1, oa);
+            };
+            pv_step(oa0, 0);
+            pv_step(oa1, 16);
+            pv_step(oa2, 32);
+            pv_step(oa3, 48);
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        // 3. Broadcast 1/sum_e from d_sub == 0 and writeback normalized O[8, d_base..d_base+63]
+        if (d_sub == 0 && lane == 0) {
+            inv_slm[h_sub * BQ + 0] = (se0 > 0.0f) ? (1.0f / se0) : 0.0f;
+            inv_slm[h_sub * BQ + 1] = (se1 > 0.0f) ? (1.0f / se1) : 0.0f;
+            inv_slm[h_sub * BQ + 2] = (se2 > 0.0f) ? (1.0f / se2) : 0.0f;
+            inv_slm[h_sub * BQ + 3] = (se3 > 0.0f) ? (1.0f / se3) : 0.0f;
+            inv_slm[h_sub * BQ + 4] = (se4 > 0.0f) ? (1.0f / se4) : 0.0f;
+            inv_slm[h_sub * BQ + 5] = (se5 > 0.0f) ? (1.0f / se5) : 0.0f;
+            inv_slm[h_sub * BQ + 6] = (se6 > 0.0f) ? (1.0f / se6) : 0.0f;
+            inv_slm[h_sub * BQ + 7] = (se7 > 0.0f) ? (1.0f / se7) : 0.0f;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const float* inv_h = &inv_slm[h_sub * BQ];
+        auto store_tile = [&](MatC& oa, int d_off) {
+            int e = 0;
+            jm::joint_matrix_apply(sg, oa, [&](float& x) { x *= inv_h[e++]; });
+            if (m0 + BQ <= M) {
+                jm::joint_matrix_store(
+                    sg, oa,
+                    sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        out + (static_cast<size_t>(m0) * n_heads + qh) * HD + d_base + d_off),
+                    static_cast<size_t>(n_heads) * HD, jm::layout::row_major);
+            } else {
+                jm::joint_matrix_store(sg, oa, s_sg_mp, 16, jm::layout::row_major);
+                sycl::group_barrier(sg);
+                for (int r = 0; r < BQ; ++r) {
+                    if (m0 + r < M) {
+                        out[(static_cast<size_t>(m0 + r) * n_heads + qh) * HD + d_base + d_off + lane] = s_sg[r * 16 + lane];
+                    }
+                }
+                sycl::group_barrier(sg);
+            }
+        };
+        store_tile(oa0, 0);
+        store_tile(oa1, 16);
+        store_tile(oa2, 32);
+        store_tile(oa3, 48);
+    }
+};
+
+inline void launch_gqa_flash_attn_256_xmx(
+    sycl::queue& q,
+    const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
+) {
+    using KType = GqaFlashAttn256XmxKernel;
+    const int gqa_ratio = n_heads / n_kv_heads;
+    const int n_h_groups = n_heads / KType::H_WG;
+    const int n_q_blocks = (M + KType::BQ - 1) / KType::BQ;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half, 1> kv_slm(KType::BK * KType::KV_STRIDE, h);
+        sycl::local_accessor<float, 1>      s_slm(KType::NSG * KType::BQ * KType::BK, h);
+        sycl::local_accessor<sycl::half, 1> p_slm(KType::H_WG * KType::BQ * KType::BK, h);
+        sycl::local_accessor<float, 1>      alpha_slm(KType::H_WG * KType::BQ, h);
+        sycl::local_accessor<float, 1>      inv_slm(KType::H_WG * KType::BQ, h);
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_h_groups),
+                                             static_cast<size_t>(n_q_blocks) * KType::NSG * KType::SG),
+                              sycl::range<2>(1, KType::NSG * KType::SG)),
+            KType{Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, gqa_ratio, scale,
+                  kv_slm, s_slm, p_slm, alpha_slm, inv_slm}
+        );
+    }));
+}
+
 template <bool Q8_KV>
 inline void launch_gqa_attn_impl(
     sycl::queue& q, const float* Q,
@@ -790,6 +1081,14 @@ inline void launch_gqa_attn_impl(
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0
 ) {
+    if constexpr (!Q8_KV) {
+        static const bool use_fa_xmx = env_flag("B70_FA_XMX", true);
+        if (use_fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
+            (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
+            launch_gqa_flash_attn_256_xmx(q, Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, scale);
+            return;
+        }
+    }
     if (head_dim > 256)
         launch_gqa_attn_kernel<Q8_KV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
     else
@@ -1940,6 +2239,209 @@ inline void launch_conv1d_silu_split_strided_wide(
     }));
 }
 
+// High-Occupancy 0-ULP Bit-Exact SLM-Batched Qwen4 GDN Prefill (S=128, T=16 tokens/batch, 4 rows/SG).
+//   - 8 SGs/WG x 4 rows/SG = 32 rows/WG -> 4 WGs/head x 32 heads = 128 WGs (grf_size<128>, 0 B spill!).
+//   - 18.5 KB SLM per WG: loads K[16,128], Q[16,128], V[16,32], decay[16], beta[16] cooperatively ONCE per 16 tokens:
+//     * 16x fewer global K/Q loads & 0-cycle SLM 1-to-8 broadcast across all 8 SGs!
+//     * 128x fewer sycl::exp() calls (only 16 threads in SG0 compute exp(g) per 16 tokens)!
+//     * 4 rows/SG quadruples FMA ILP (hiding reduce_over_group latency) and quarters SLM K/Q reads!
+//     * 100% coalesced 64B global stores of out via in-place V_slm reuse!
+//   - Identical IEEE FP32 recurrence order to launch_gdn_step_qwen4_impl -> 0-ULP bit-exact, 0 B spill/private/scratch!
+struct GdnPrefillSlm128Kernel {
+    static constexpr int SG = 16;
+    static constexpr int WG_SG = 8;    // 128 threads/WG
+    static constexpr int S = 128;
+    static constexpr int N_P = S / SG; // 8 floats/lane
+    static constexpr int T = 16;       // 16 tokens per SLM batch
+    static constexpr int ROWS_WG = 32; // 4 rows per SG x 8 SGs
+
+    const float* Q;
+    const float* K;
+    const float* V;
+    const float* g;
+    const float* beta;
+    float* ssm_state;
+    float* out;
+    int M, H_k, H_v, hv_offset;
+    float q_scale;
+    sycl::local_accessor<float, 1> K_slm; // T * S = 2048 f32 (8 KB)
+    sycl::local_accessor<float, 1> Q_slm; // T * S = 2048 f32 (8 KB)
+    sycl::local_accessor<float, 1> V_slm; // T * 32 = 512 f32 (2 KB, reused as out_slm)
+    sycl::local_accessor<float, 1> D_slm; // T f32 (decay)
+    sycl::local_accessor<float, 1> B_slm; // T f32 (beta)
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..7
+        const int lane  = static_cast<int>(sg.get_local_linear_id()); // 0..15
+        const int wg_id = static_cast<int>(it.get_group(0));
+        const int h_v   = wg_id >> 2;             // 0..H_v-1
+        const int j_wg  = (wg_id & 3) * ROWS_WG;  // 0, 32, 64, 96
+        const int h_k   = (hv_offset + h_v) % H_k;
+        const int j0    = j_wg + sg_id * 4 + 0;
+        const int j1    = j_wg + sg_id * 4 + 1;
+        const int j2    = j_wg + sg_id * 4 + 2;
+        const int j3    = j_wg + sg_id * 4 + 3;
+        const float qs  = q_scale;
+
+        float* mptr0 = ssm_state + (static_cast<size_t>(h_v) * S + j0) * S;
+        float* mptr1 = ssm_state + (static_cast<size_t>(h_v) * S + j1) * S;
+        float* mptr2 = ssm_state + (static_cast<size_t>(h_v) * S + j2) * S;
+        float* mptr3 = ssm_state + (static_cast<size_t>(h_v) * S + j3) * S;
+
+        float m0_reg[N_P], m1_reg[N_P], m2_reg[N_P], m3_reg[N_P];
+        #pragma unroll
+        for (int p = 0; p < N_P; ++p) {
+            const int d = lane + p * SG;
+            m0_reg[p] = mptr0[d];
+            m1_reg[p] = mptr1[d];
+            m2_reg[p] = mptr2[d];
+            m3_reg[p] = mptr3[d];
+        }
+
+        for (int m0 = 0; m0 < M; m0 += T) {
+            const int L = (m0 + T <= M) ? T : (M - m0);
+
+            // 1. Cooperative coalesced load of T tokens of K, Q, V, decay, beta into SLM (2 tokens/SG)
+            for (int t = sg_id; t < L; t += WG_SG) {
+                const int m = m0 + t;
+                const size_t kq_base = (static_cast<size_t>(m) * H_k + h_k) * S;
+                const float* kp = K + kq_base;
+                const float* qp = Q + kq_base;
+                float* ks   = &K_slm[t * S];
+                float* qs_p = &Q_slm[t * S];
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    const int d = lane + p * SG;
+                    ks[d]   = kp[d];
+                    qs_p[d] = qp[d];
+                }
+                const float* vp = V + (static_cast<size_t>(m) * H_v + h_v) * S + j_wg;
+                float* vs = &V_slm[t * ROWS_WG];
+                vs[lane]      = vp[lane];
+                vs[16 + lane] = vp[16 + lane];
+            }
+            if (sg_id == 0 && lane < L) {
+                const size_t gb_idx = static_cast<size_t>(m0 + lane) * H_v + h_v;
+                D_slm[lane] = sycl::exp(g[gb_idx]);
+                B_slm[lane] = beta[gb_idx];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 2. Pure-SLM, zero-branch, 4-row-per-SG recurrence across L <= 16 tokens
+            for (int t = 0; t < L; ++t) {
+                const float decay = D_slm[t];
+                const float bv    = B_slm[t];
+                const int voff    = t * ROWS_WG + sg_id * 4;
+                const float vv0   = V_slm[voff + 0];
+                const float vv1   = V_slm[voff + 1];
+                const float vv2   = V_slm[voff + 2];
+                const float vv3   = V_slm[voff + 3];
+                const float* ks   = &K_slm[t * S];
+                const float* qs_p = &Q_slm[t * S];
+
+                float k_reg[N_P];
+                float dot_mk0 = 0.0f, dot_mk1 = 0.0f, dot_mk2 = 0.0f, dot_mk3 = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    const int d = lane + p * SG;
+                    const float kv = ks[d];
+                    k_reg[p] = kv;
+                    m0_reg[p] *= decay;
+                    m1_reg[p] *= decay;
+                    m2_reg[p] *= decay;
+                    m3_reg[p] *= decay;
+                    dot_mk0 += m0_reg[p] * kv;
+                    dot_mk1 += m1_reg[p] * kv;
+                    dot_mk2 += m2_reg[p] * kv;
+                    dot_mk3 += m3_reg[p] * kv;
+                }
+                const float delta0 = (vv0 - sycl::reduce_over_group(sg, dot_mk0, sycl::plus<float>())) * bv;
+                const float delta1 = (vv1 - sycl::reduce_over_group(sg, dot_mk1, sycl::plus<float>())) * bv;
+                const float delta2 = (vv2 - sycl::reduce_over_group(sg, dot_mk2, sycl::plus<float>())) * bv;
+                const float delta3 = (vv3 - sycl::reduce_over_group(sg, dot_mk3, sycl::plus<float>())) * bv;
+
+                float dot_mq0 = 0.0f, dot_mq1 = 0.0f, dot_mq2 = 0.0f, dot_mq3 = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    const int d = lane + p * SG;
+                    const float qv = qs_p[d];
+                    const float kv = k_reg[p];
+                    m0_reg[p] += delta0 * kv;
+                    m1_reg[p] += delta1 * kv;
+                    m2_reg[p] += delta2 * kv;
+                    m3_reg[p] += delta3 * kv;
+                    dot_mq0 += m0_reg[p] * qv;
+                    dot_mq1 += m1_reg[p] * qv;
+                    dot_mq2 += m2_reg[p] * qv;
+                    dot_mq3 += m3_reg[p] * qv;
+                }
+                const float o0 = sycl::reduce_over_group(sg, dot_mq0, sycl::plus<float>()) * qs;
+                const float o1 = sycl::reduce_over_group(sg, dot_mq1, sycl::plus<float>()) * qs;
+                const float o2 = sycl::reduce_over_group(sg, dot_mq2, sycl::plus<float>()) * qs;
+                const float o3 = sycl::reduce_over_group(sg, dot_mq3, sycl::plus<float>()) * qs;
+                if (lane == 0) {
+                    V_slm[voff + 0] = o0;
+                    V_slm[voff + 1] = o1;
+                    V_slm[voff + 2] = o2;
+                    V_slm[voff + 3] = o3;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // 3. Cooperative coalesced 64B global store of out[m0..m0+L-1, h_v, j_wg..j_wg+31]
+            for (int t = sg_id; t < L; t += WG_SG) {
+                const int m = m0 + t;
+                float* op = out + (static_cast<size_t>(m) * H_v + h_v) * S + j_wg;
+                const float* os = &V_slm[t * ROWS_WG];
+                op[lane]      = os[lane];
+                op[16 + lane] = os[16 + lane];
+            }
+            if (m0 + T < M) it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        #pragma unroll
+        for (int p = 0; p < N_P; ++p) {
+            const int d = lane + p * SG;
+            mptr0[d] = m0_reg[p];
+            mptr1[d] = m1_reg[p];
+            mptr2[d] = m2_reg[p];
+            mptr3[d] = m3_reg[p];
+        }
+    }
+};
+
+inline void launch_gdn_chunkwise_prefill_128(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    float* ssm_state, float* out,
+    int M, int H_k, int H_v, int hv_offset = 0
+) {
+    using KType = GdnPrefillSlm128Kernel;
+    const int num_wgs = H_v * 4;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(KType::S));
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> K_slm(KType::T * KType::S, h);
+        sycl::local_accessor<float, 1> Q_slm(KType::T * KType::S, h);
+        sycl::local_accessor<float, 1> V_slm(KType::T * KType::ROWS_WG, h);
+        sycl::local_accessor<float, 1> D_slm(KType::T, h);
+        sycl::local_accessor<float, 1> B_slm(KType::T, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(num_wgs) * KType::WG_SG * KType::SG, KType::WG_SG * KType::SG),
+            KType{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, q_scale,
+                  K_slm, Q_slm, V_slm, D_slm, B_slm}
+        );
+    }));
+}
+
 // Compile-time unrolled 0-spill Qwen4 GDN recurrence with optional MTP ring-slab OR lazy-replay final-only write
 template <int S_CONST>
 inline void launch_gdn_step_qwen4_impl(
@@ -1954,6 +2456,13 @@ inline void launch_gdn_step_qwen4_impl(
     int ring_active = 0,
     float* final_only_dst = nullptr     // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
 ) {
+    if constexpr (S_CONST == 128) {
+        static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
+        if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
+            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset);
+            return;
+        }
+    }
     constexpr int SG = 16;
     constexpr int WG_SG = 16;
     constexpr int N_P = S_CONST / SG;
@@ -2254,6 +2763,86 @@ struct Conv1dSiluL2NormSplitKernel {
     }
 };
 
+// Parallel Prefill Conv1d + SiLU + L2-Norm + Split (M >= 16, non-ring, non-snap):
+// Embarrassingly parallel across all M tokens x (2*H_k + H_v) heads (zero sequential token loop!).
+// Strictly race-free: reads conv_state[0..2] read-only for m < 3, then tiny tail kernel updates conv_state.
+template <int S_CONST>
+struct Conv1dSiluL2NormSplitPrefillKernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = S_CONST / SG;
+    static constexpr int WG = S_CONST;
+    const float* qkvz_in;
+    int in_row_stride;
+    const float* conv_w;
+    const float* conv_state;
+    float* q_out;
+    float* k_out;
+    float* v_out;
+    int M, H_k, H_v, qk_dim, v_dim;
+    float eps;
+    sycl::local_accessor<float, 1> ssum;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        auto sg = it.get_sub_group();
+        const int m     = static_cast<int>(it.get_group(0));
+        const int h_tot = static_cast<int>(it.get_group(1));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane  = static_cast<int>(sg.get_local_linear_id());
+        const int tid   = sg_id * SG + lane;
+        const int c     = h_tot * S_CONST + tid;
+
+        const float* cw = conv_w + static_cast<size_t>(c) * 4;
+        const float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+        const float* st = conv_state + static_cast<size_t>(c) * 3;
+
+        const float cur = qkvz_in[static_cast<size_t>(m) * in_row_stride + c];
+        float s0, s1, s2;
+        if (m >= 3) {
+            s0 = qkvz_in[static_cast<size_t>(m - 3) * in_row_stride + c];
+            s1 = qkvz_in[static_cast<size_t>(m - 2) * in_row_stride + c];
+            s2 = qkvz_in[static_cast<size_t>(m - 1) * in_row_stride + c];
+        } else if (m == 2) {
+            s0 = st[2];
+            s1 = qkvz_in[static_cast<size_t>(0) * in_row_stride + c];
+            s2 = qkvz_in[static_cast<size_t>(1) * in_row_stride + c];
+        } else if (m == 1) {
+            s0 = st[1];
+            s1 = st[2];
+            s2 = qkvz_in[static_cast<size_t>(0) * in_row_stride + c];
+        } else {
+            s0 = st[0];
+            s1 = st[1];
+            s2 = st[2];
+        }
+
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+        float act = y / (1.0f + sycl::exp(-y));
+
+        const bool is_q = (h_tot < H_k);
+        const bool is_k = (!is_q) && (h_tot < 2 * H_k);
+        const int dst_col = is_q ? c : (is_k ? (c - qk_dim) : (c - 2 * qk_dim));
+        if (is_q || is_k) {
+            const float sg_s = sycl::reduce_over_group(sg, act * act, sycl::plus<float>());
+            if (lane == 0) ssum[sg_id] = sg_s;
+            it.barrier(sycl::access::fence_space::local_space);
+            const float v = (lane < NSG) ? ssum[lane] : 0.0f;
+            const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+            act *= sycl::rsqrt(tot + eps);
+            if (is_q) q_out[static_cast<size_t>(m) * qk_dim + dst_col] = act;
+            else      k_out[static_cast<size_t>(m) * qk_dim + dst_col] = act;
+        } else {
+            v_out[static_cast<size_t>(m) * v_dim + dst_col] = act;
+        }
+    }
+};
+
 template <int S_CONST>
 inline void launch_conv1d_silu_l2norm_split_strided(
     sycl::queue& q,
@@ -2269,6 +2858,33 @@ inline void launch_conv1d_silu_l2norm_split_strided(
     const int qk_dim = H_k * S_CONST;
     const int v_dim  = H_v * S_CONST;
     const int n_heads_tot = 2 * H_k + H_v;
+    if (M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr) {
+        constexpr int WG  = Conv1dSiluL2NormSplitPrefillKernel<S_CONST>::WG;
+        constexpr int NSG = Conv1dSiluL2NormSplitPrefillKernel<S_CONST>::NSG;
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(NSG, h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(n_heads_tot) * WG),
+                                  sycl::range<2>(1, WG)),
+                Conv1dSiluL2NormSplitPrefillKernel<S_CONST>{
+                    qkvz_in, in_row_stride, conv_w, conv_state,
+                    q_out, k_out, v_out, M, H_k, H_v, qk_dim, v_dim, eps, ssum
+                }
+            );
+        }));
+        const int conv_dim = 2 * qk_dim + v_dim;
+        constexpr int UWG = 256;
+        const int uglob = ((conv_dim + UWG - 1) / UWG) * UWG;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(uglob, UWG), [=](sycl::nd_item<1> it) {
+            const int c = static_cast<int>(it.get_global_id(0));
+            if (c >= conv_dim) return;
+            float* st = conv_state + static_cast<size_t>(c) * 3;
+            st[0] = qkvz_in[static_cast<size_t>(M - 3) * in_row_stride + c];
+            st[1] = qkvz_in[static_cast<size_t>(M - 2) * in_row_stride + c];
+            st[2] = qkvz_in[static_cast<size_t>(M - 1) * in_row_stride + c];
+        }));
+        return;
+    }
     const size_t snap_stride = snap_stride_elems ? snap_stride_elems : (static_cast<size_t>(2 * qk_dim + v_dim) * 3);
     constexpr int WG  = Conv1dSiluL2NormSplitKernel<S_CONST>::WG;
     constexpr int NSG = Conv1dSiluL2NormSplitKernel<S_CONST>::NSG;

@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for f in "$ENGINE_BIN" "$TOKHELPER" "$ENG_ROOT/serve/universal_server.py"; do
+for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
 
@@ -38,9 +38,12 @@ STAGE="$STAGE_BASE/$PKG"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$OUT_DIR"
 
 cp -p "$ENGINE_BIN" "$STAGE/bin/b70_engine"
-cp -p "$TOKHELPER" "$STAGE/bin/tokhelper"
 cp -p "$ENG_ROOT/serve/universal_server.py" "$STAGE/serve/universal_server.py"
-chmod 0755 "$STAGE/bin/b70_engine" "$STAGE/bin/tokhelper" "$STAGE/serve/universal_server.py"
+chmod 0755 "$STAGE/bin/b70_engine" "$STAGE/serve/universal_server.py"
+if [[ -f "$TOKHELPER" ]]; then
+  cp -p "$TOKHELPER" "$STAGE/bin/tokhelper"
+  chmod 0755 "$STAGE/bin/tokhelper"
+fi
 
 # Bundle redistributable Intel SYCL + Level Zero UR runtime libs (zero oneAPI install needed!)
 ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
@@ -108,7 +111,7 @@ manifest = {
     "sycl_runtime": "bundled (zero Intel oneAPI install required)",
     "sycl_bundled": True,
     "python_deps": "none (Python 3 stdlib only)",
-    "gguf_architectures": ["llama", "qwen2", "qwen3", "phi3"],
+    "gguf_architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
     "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ4_XS", "IQ4_NL", "F16", "BF16", "F32"],
     "qualities": {
         "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
@@ -117,7 +120,7 @@ manifest = {
     },
     "binaries": {
         "engine": finfo("bin/b70_engine"),
-        "tokenizer": finfo("bin/tokhelper"),
+        **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
         "entrypoint": finfo("serve/universal_server.py"),
@@ -142,7 +145,7 @@ UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/serve/universal_server.py"
-for b in "$UNP/bin/b70_engine" "$UNP/bin/tokhelper" "$UNP/lib/libur_adapter_level_zero.so.0"; do
+for b in "$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
     echo "ERROR: unresolved shared lib in $b" >&2
     exit 1

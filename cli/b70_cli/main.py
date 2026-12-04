@@ -17,6 +17,8 @@ from . import __version__
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import daemon_state_path, run_daemon
+from .gguf import read_gguf_meta, split_shard_total_bytes
+from .tokenizer import GGUFTokenizer
 from .downloader import (
     find_installed_inkling2_engine,
     find_installed_universal_engine,
@@ -108,7 +110,9 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> No
         default="8k",
         help="Context per session for --profile concurrent (default: 8k).",
     )
-    p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter (run plain target).")
+    p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter / MTP (run plain target).")
+    p.add_argument("--mtp", type=int, choices=(0, 1, 2, 3), default=None, help="MTP speculative draft depth 0..3 (native b70_engine, e.g. qwen4exp).")
+    p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine).")
     p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
     p.add_argument("--ctxkeeper", action="store_true", help="Opt-in: launch ctxkeeper proxy to extend long sessions.")
     p.add_argument("--ctxkeeper-port", type=int, default=None, help="Port for ctxkeeper proxy (default: port+100).")
@@ -136,6 +140,8 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         ctxkeeper_port=args.ctxkeeper_port,
         ctxkeeper_budget=args.ctxkeeper_budget,
         ctxkeeper_recipe=args.ctxkeeper_recipe,
+        mtp=getattr(args, "mtp", None),
+        slots=getattr(args, "slots", None),
     )
 
 
@@ -399,6 +405,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctxkeeper_port": args.ctxkeeper_port,
             "ctxkeeper_budget": args.ctxkeeper_budget,
             "ctxkeeper_recipe": args.ctxkeeper_recipe,
+            "mtp": args.mtp,
+            "slots": args.slots,
         }
 
     if args.daemon:
@@ -421,6 +429,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cmd.extend(["--concurrency", str(args.concurrency), "--ctx-per-session", args.ctx_per_session])
         if args.no_drafter:
             cmd.append("--no-drafter")
+        if args.mtp is not None:
+            cmd.extend(["--mtp", str(args.mtp)])
+        if args.slots is not None:
+            cmd.extend(["--slots", str(args.slots)])
         if args.vision:
             cmd.append("--vision")
         if args.ctxkeeper:
@@ -488,6 +500,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_port": args.ctxkeeper_port,
         "ctxkeeper_budget": args.ctxkeeper_budget,
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
+        "mtp": args.mtp,
+        "slots": args.slots,
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])
@@ -782,6 +796,66 @@ def cmd_bench(args: argparse.Namespace) -> int:
         stop_worker(handle)
 
 
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """CPU-only GGUF metadata, engine routing, and native tokenizer inspector."""
+    entry = resolve_model(args.model)
+    if not entry.local_path or not Path(entry.local_path).is_file():
+        raise FileNotFoundError(f"Model '{entry.id}' is not installed locally.")
+    meta = read_gguf_meta(entry.local_path, include_chat_template=False)
+    total_bytes = split_shard_total_bytes(entry.local_path)
+
+    info: dict[str, Any] = {
+        "model": entry_to_dict(entry),
+        "gguf": meta,
+        "total_shard_bytes": total_bytes,
+    }
+
+    if args.tokenize is not None or args.chat is not None:
+        tok = GGUFTokenizer.from_gguf(entry.local_path)
+        if args.chat is not None:
+            msgs = [{"role": "user", "content": args.chat}]
+            ids, stops = tok.encode_chat(msgs, enable_thinking=bool(args.think))
+            info["tokenization"] = {
+                "mode": "chat",
+                "enable_thinking": bool(args.think),
+                "token_count": len(ids),
+                "token_ids": ids,
+                "stop_ids": stops,
+                "roundtrip": tok.decode(ids, skip_special=False),
+            }
+        else:
+            ids = tok.encode(args.tokenize, add_special=False, parse_special=True)
+            info["tokenization"] = {
+                "mode": "raw",
+                "token_count": len(ids),
+                "token_ids": ids,
+                "roundtrip": tok.decode(ids, skip_special=False),
+            }
+
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+
+    print(f"Model        : {entry.id} ({meta.get('name') or entry.name})")
+    print(f"Path         : {entry.local_path}")
+    print(f"Size (total) : {_fmt_gb(total_bytes)}")
+    print(f"Engine       : {entry.engine} (Tier {entry.tier})")
+    print(f"Architecture : {meta.get('architecture')}  quant={meta.get('file_type_name') or 'unknown'}")
+    print(f"Context Max  : {meta.get('context_length')}")
+    if meta.get("block_count"):
+        print(f"Layers / Dim : L={meta['block_count']}  E={meta.get('embedding_length') or '?'}  HC={meta.get('hyper_connection_count') or 0}")
+    if meta.get("expert_count"):
+        print(f"MoE Experts  : {meta['expert_count']}x{meta.get('expert_used_count') or '?'}  MTP={meta.get('nextn_predict_layers') or 0}")
+    print(
+        f"Tokenizer    : model={meta.get('tokenizer_model') or '?'}  pre={meta.get('tokenizer_pre') or '-'}  "
+        f"vocab={meta.get('vocab_size') or '?'}  bos={meta.get('bos_token_id')}  eos={meta.get('eos_token_id')}"
+    )
+    if "tokenization" in info:
+        tinfo = info["tokenization"]
+        print(f"Tokens ({tinfo['token_count']}): {','.join(str(x) for x in tinfo['token_ids'])}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="b70",
@@ -798,6 +872,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="List B70-optimized Tier-1 models and discovered local GGUF models.")
     p_list.add_argument("--json", action="store_true", help="Output JSON.")
     p_list.set_defaults(func=cmd_list)
+
+    p_insp = sub.add_parser("inspect", help="Inspect GGUF metadata, routing, and native tokenizer (CPU-only).")
+    p_insp.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
+    p_insp.add_argument("--tokenize", default=None, help="Tokenize raw text with native GGUF tokenizer.")
+    p_insp.add_argument("--chat", default=None, help="Format & tokenize a user chat message.")
+    p_insp.add_argument("--think", action="store_true", help="Enable thinking mode with --chat.")
+    p_insp.add_argument("--json", action="store_true", help="Output JSON.")
+    p_insp.set_defaults(func=cmd_inspect)
 
     p_pull = sub.add_parser("pull", help="Download a model (GGUF + drafter) and its matching engine binary release.")
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")

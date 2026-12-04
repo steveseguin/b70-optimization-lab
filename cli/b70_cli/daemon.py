@@ -286,6 +286,8 @@ class DaemonController:
             else:
                 ck_port = pick_free_port("127.0.0.1")
 
+        mtp_raw = payload.get("mtp")
+        slots_raw = payload.get("slots")
         opts = LaunchOptions(
             quality=str(payload.get("quality") or "lossless"),
             strict_quality=bool(payload.get("strict_quality", False)),
@@ -303,6 +305,8 @@ class DaemonController:
             ctxkeeper_port=ck_port,
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),
             ctxkeeper_recipe=str(payload.get("ctxkeeper_recipe") or "agent"),
+            mtp=int(mtp_raw) if mtp_raw is not None else None,
+            slots=int(slots_raw) if slots_raw is not None else None,
         )
 
         with self.lock:

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """universal_server.py — Zero-dependency (Python 3 stdlib only!) OpenAI-compatible HTTP server
-wrapping b70_engine --serve + tokhelper for llama / qwen2 / qwen3 / phi3 GGUF models on Intel Arc Pro B70."""
+wrapping b70_engine --serve (with native built-in GGUF BPE tokenizer — zero llama.cpp/tokhelper required!)
+for qwen4exp / qwen35 / qwen35moe / gemma4 / llama / qwen2 / qwen3 / phi3 GGUF models on Intel Arc Pro B70."""
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -17,8 +18,60 @@ from pathlib import Path
 from typing import Any
 
 
+class Utf8StreamDecoder:
+    """Incremental UTF-8 byte-stream decoder (cleanly buffers split multi-byte chars across tokens)."""
+
+    def __init__(self) -> None:
+        self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def push(self, raw: bytes) -> str:
+        if not raw:
+            return ""
+        return self._dec.decode(raw, final=False)
+
+    def flush(self) -> str:
+        return self._dec.decode(b"", final=True)
+
+
+class ThinkStreamSplitter:
+    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
+
+    def __init__(self, in_think: bool) -> None:
+        self.in_think = in_think
+        self._buf = ""
+        self._end_tag = "</think>"
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        if not self.in_think:
+            return "", chunk
+        self._buf += chunk
+        idx = self._buf.find(self._end_tag)
+        if idx != -1:
+            rc = self._buf[:idx]
+            rest = self._buf[idx + len(self._end_tag):].lstrip("\n")
+            self._buf = ""
+            self.in_think = False
+            return rc, rest
+        # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
+        keep = len(self._end_tag) - 1
+        if len(self._buf) > keep:
+            emit = self._buf[:-keep]
+            self._buf = self._buf[-keep:]
+            return emit, ""
+        return "", ""
+
+    def flush(self) -> tuple[str, str]:
+        if not self._buf:
+            return "", ""
+        rem = self._buf
+        self._buf = ""
+        return (rem, "") if self.in_think else ("", rem)
+
+
 class TokHelper:
-    """Wraps bin/tokhelper (exact llama.cpp GGUF vocabulary tokenizer)."""
+    """Optional legacy tokenizer subprocess wrapper (only used when explicitly requested)."""
 
     def __init__(self, tok_bin: str, gguf_path: str):
         self.p = subprocess.Popen(
@@ -37,7 +90,8 @@ class TokHelper:
         n = int(hdr[1])
         self.pieces = [bytes.fromhex(self.p.stdout.readline().strip().decode()) for _ in range(n)]
 
-    def encode(self, text: str) -> list[int]:
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        del parse_special
         raw = text.encode("utf-8")
         with self.lock:
             assert self.p.stdin and self.p.stdout
@@ -60,94 +114,239 @@ class TokHelper:
                 self.p.kill()
 
 
-def format_chat_prompt(arch: str, messages: list[dict[str, Any]], model_name: str = "") -> tuple[str, list[str]]:
-    """Clean, architecture-accurate chat prompt formatter (zero jinja2 dependency)."""
+class NativeEngineTokenizer:
+    """Zero-dependency tokenizer backed directly by b70_engine --serve (V / E / E0 commands)."""
+
+    def __init__(self, worker: "EngineWorker"):
+        self.worker = worker
+        self.pieces: list[bytes] = worker.load_vocab_pieces()
+
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        if not text:
+            return []
+        return self.worker.encode_text(text, parse_special=parse_special)
+
+    def piece_bytes(self, tid: int) -> bytes:
+        return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
+
+    def close(self) -> None:
+        pass
+
+
+def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
+    """Determine whether Qwen4/Qwen3.5 thinking mode should be active for this request."""
+    if arch not in ("qwen4exp", "qwen35", "qwen35moe"):
+        return False
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and "enable_thinking" in ctk:
+        return bool(ctk["enable_thinking"])
+    if "enable_thinking" in req:
+        return bool(req["enable_thinking"])
+    effort = str(req.get("reasoning_effort") or "").strip().lower()
+    if effort in ("none", "off", "disabled", "false", "0"):
+        return False
+    if effort in ("low", "medium", "high", "on", "true", "1"):
+        return True
+    req_model = str(req.get("model") or model_name).lower()
+    if req_model.endswith("-chat"):
+        return False
+    return False
+
+
+def format_chat_segments(
+    arch: str,
+    messages: list[dict[str, Any]],
+    model_name: str = "",
+    enable_thinking: bool = False,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
+
+    Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
+    prevents prompt injection via control tokens inside user content.
+    """
     low = f"{arch} {model_name}".lower()
+    segs: list[tuple[str, bool]] = []
+
+    def _msg_text(m: dict[str, Any]) -> str:
+        c = m.get("content")
+        if isinstance(c, list):
+            parts = []
+            for item in c:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+            return "".join(parts)
+        return str(c or "")
+
     if arch == "phi3":
-        parts = []
         for m in messages:
-            role = m.get("role", "user")
-            content = str(m.get("content") or "")
-            parts.append(f"<|{role}|>{content}<|end|>")
-        parts.append("<|assistant|>")
-        return "".join(parts), ["<|end|>", "<|endoftext|>"]
+            role = str(m.get("role") or "user")
+            segs.append((f"<|{role}|>", True))
+            segs.append((_msg_text(m), False))
+            segs.append(("<|end|>", True))
+        segs.append(("<|assistant|>", True))
+        return segs, ["<|end|>", "<|endoftext|>"], False
+
     if arch == "gemma4":
-        parts = ["<bos>"]
+        segs.append(("<bos>", True))
         sys_txt = ""
         for m in messages:
-            role = m.get("role", "user")
-            content = str(m.get("content") or "")
-            if role == "system":
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
                 sys_txt += content + "\n\n"
             elif role == "user":
-                parts.append(f"<|turn>user\n{sys_txt}{content}<turn|>\n")
+                segs.append(("<|turn>", True))
+                segs.append((f"user\n{sys_txt}{content}", False))
+                segs.append(("<turn|>", True))
+                segs.append(("\n", False))
                 sys_txt = ""
             elif role == "assistant":
-                parts.append(f"<|turn>model\n{content}<turn|>\n")
-        parts.append("<|turn>model\n")
-        return "".join(parts), ["<turn|>", "<eos>"]
-    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe") and "deepseek" not in low:
-        parts = []
+                segs.append(("<|turn>", True))
+                segs.append((f"model\n{content}", False))
+                segs.append(("<turn|>", True))
+                segs.append(("\n", False))
+        segs.append(("<|turn>", True))
+        segs.append(("model\n", False))
+        return segs, ["<turn|>", "<eos>"], False
+
+    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in low:
         for m in messages:
-            role = m.get("role", "user")
-            content = str(m.get("content") or "")
-            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-        parts.append("<|im_start|>assistant\n")
-        return "".join(parts), ["<|im_end|>", "<|endoftext|>"]
+            role = str(m.get("role") or "user")
+            if role == "developer":
+                role = "system"
+            content = _msg_text(m)
+            segs.append(("<|im_start|>", True))
+            segs.append((f"{role}\n", False))
+            segs.append((content, False))
+            segs.append(("<|im_end|>", True))
+            segs.append(("\n", False))
+        segs.append(("<|im_start|>", True))
+        segs.append(("assistant\n", False))
+        started_in_think = False
+        if arch in ("qwen4exp", "qwen35", "qwen35moe"):
+            if enable_thinking:
+                segs.append(("<think>", True))
+                segs.append(("\n", False))
+                started_in_think = True
+            else:
+                segs.append(("<think>", True))
+                segs.append(("\n\n", False))
+                segs.append(("</think>", True))
+                segs.append(("\n\n", False))
+        return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
     if "deepseek" in low:
-        parts = []
         for m in messages:
-            role = m.get("role", "user")
-            content = str(m.get("content") or "")
-            if role == "system":
-                parts.append(content + "\n")
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                segs.append((content + "\n", False))
             elif role == "user":
-                parts.append(f"<｜User｜>{content}")
+                segs.append(("<｜User｜>", True))
+                segs.append((content, False))
             elif role == "assistant":
-                parts.append(f"<｜Assistant｜>{content}<｜end▁of▁sentence｜>")
-        parts.append("<｜Assistant｜>")
-        return "".join(parts), ["<｜end▁of▁sentence｜>"]
+                segs.append(("<｜Assistant｜>", True))
+                segs.append((content, False))
+                segs.append(("<｜end▁of▁sentence｜>", True))
+        segs.append(("<｜Assistant｜>", True))
+        return segs, ["<｜end▁of▁sentence｜>"], False
+
     if "mistral" in low:
-        parts = []
         sys_txt = ""
         for m in messages:
-            role = m.get("role", "user")
-            content = str(m.get("content") or "")
-            if role == "system":
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
                 sys_txt = f"[SYSTEM_PROMPT]{content}[/SYSTEM_PROMPT]"
             elif role == "user":
-                parts.append(f"[INST]{content}[/INST]")
+                if sys_txt:
+                    segs.append((sys_txt, True))
+                    sys_txt = ""
+                segs.append(("[INST]", True))
+                segs.append((content, False))
+                segs.append(("[/INST]", True))
             elif role == "assistant":
-                parts.append(f"{content}</s>")
-        return sys_txt + "".join(parts), ["</s>"]
+                segs.append((content, False))
+                segs.append(("</s>", True))
+        return segs, ["</s>"], False
+
     # Default Llama-3 style
-    parts = ["<|begin_of_text|>"]
+    segs.append(("<|begin_of_text|>", True))
     for m in messages:
-        role = m.get("role", "user")
-        content = str(m.get("content") or "")
-        parts.append(f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>")
-    parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    return "".join(parts), ["<|eot_id|>", "<|end_of_text|>"]
+        role = str(m.get("role") or "user")
+        content = _msg_text(m)
+        segs.append(("<|start_header_id|>", True))
+        segs.append((role, False))
+        segs.append(("<|end_header_id|>", True))
+        segs.append((f"\n\n{content}", False))
+        segs.append(("<|eot_id|>", True))
+    segs.append(("<|start_header_id|>", True))
+    segs.append(("assistant", False))
+    segs.append(("<|end_header_id|>", True))
+    segs.append(("\n\n", False))
+    return segs, ["<|eot_id|>", "<|end_of_text|>"], False
+
+
+def format_chat_prompt(
+    arch: str,
+    messages: list[dict[str, Any]],
+    model_name: str = "",
+    enable_thinking: bool = False,
+) -> tuple[str, list[str]]:
+    """Clean, architecture-accurate flat chat prompt formatter (zero jinja2 dependency)."""
+    segs, stops, _ = format_chat_segments(arch, messages, model_name, enable_thinking=enable_thinking)
+    return "".join(t for t, _ in segs), stops
+
+
+def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]]) -> list[int]:
+    ids: list[int] = []
+    for text, allow_special in segs:
+        if text:
+            ids.extend(tok.encode(text, parse_special=allow_special))
+    return ids
 
 
 class EngineWorker:
-    def __init__(self, engine_bin: str, on_card: str | None, card: int, cards: str, gguf: str, ctx: int, kv: str):
+    def __init__(
+        self,
+        engine_bin: str,
+        on_card: str | None,
+        card: int,
+        cards: str,
+        gguf: str,
+        ctx: int,
+        kv: str,
+        mtp: int = -1,
+        slots: int = 1,
+        ple: str = "",
+    ):
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
+        extra: list[str] = []
+        if ple:
+            extra.extend(["--ple", ple])
+        if mtp >= 0:
+            extra.extend(["--mtp", str(mtp)])
+        if slots > 1:
+            extra.extend(["--slots", str(slots)])
+
         if on_card and Path(on_card).is_file():
             if is_multi:
                 # on-card.sh sets ONEAPI_DEVICE_SELECTOR="level_zero:c0;level_zero:c1;...", exposing 0..k-1 inside
                 local_cards = ",".join(str(i) for i in range(len(card_list)))
-                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--cards", local_cards, "--ctx", str(ctx), "--kv", kv, "--serve"]
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--cards", local_cards, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
             else:
                 # on-card.sh isolates ONEAPI_DEVICE_SELECTOR=level_zero:<card>, so device index inside is 0
-                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--card", "0", "--ctx", str(ctx), "--kv", kv, "--serve"]
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--card", "0", "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
         else:
             if is_multi:
-                cmd = [engine_bin, "--model", gguf, "--cards", card_spec, "--ctx", str(ctx), "--kv", kv, "--serve"]
+                cmd = [engine_bin, "--model", gguf, "--cards", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
             else:
-                cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, "--serve"]
+                cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
+
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -161,6 +360,9 @@ class EngineWorker:
         self.ctx = ctx
         self.kv = kv
         self.eos_id = -1
+        self.mtp = max(0, mtp)
+        self.slots = max(1, slots)
+        self.has_native_tok = False
         self.ready = False
         assert self.proc.stdout
         while True:
@@ -180,8 +382,53 @@ class EngineWorker:
                             self.kv = v
                         elif k == "eos":
                             self.eos_id = int(v)
+                        elif k == "mtp":
+                            self.mtp = int(v)
+                        elif k == "slots":
+                            self.slots = int(v)
+                        elif k == "tok":
+                            self.has_native_tok = (v == "1")
                 self.ready = True
                 break
+
+    def load_vocab_pieces(self) -> list[bytes]:
+        assert self.proc.stdin and self.proc.stdout
+        with self.lock:
+            self.proc.stdin.write("V\n")
+            self.proc.stdin.flush()
+            hdr = self.proc.stdout.readline().strip().split()
+            if not hdr or hdr[0] != "@@VOCAB":
+                raise RuntimeError(f"b70_engine native vocab dump failed: {hdr!r}")
+            n = int(hdr[1])
+            return [bytes.fromhex(self.proc.stdout.readline().strip()) for _ in range(n)]
+
+    def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
+        assert self.proc.stdin and self.proc.stdout
+        hx = text.encode("utf-8").hex()
+        cmd = "E" if parse_special else "E0"
+        with self.lock:
+            self.proc.stdin.write(f"{cmd} {hx}\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline().strip()
+            if not line.startswith("@@IDS"):
+                raise RuntimeError(f"b70_engine native encode failed: {line!r}")
+            parts = line.split()[1:]
+            return [int(x) for x in parts]
+
+    def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
+        assert self.proc.stdin and self.proc.stdout
+        if not slot_pos_toks:
+            return []
+        tup_s = " ".join(f"{s}:{p}:{t}" for s, p, t in slot_pos_toks)
+        with self.lock:
+            self.proc.stdin.write(f"W {len(slot_pos_toks)} {tup_s}\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline().strip()
+            if not line.startswith("@@WTOK"):
+                raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
+            parts = line.split()[1:]
+            # Last field is elapsed ms
+            return [int(x) for x in parts[: len(slot_pos_toks)]]
 
     def generate(self, prompt_ids: list[int], max_tokens: int, stop_ids: list[int], on_token):
         assert self.proc.stdin and self.proc.stdout
@@ -233,22 +480,57 @@ class EngineWorker:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine")
+    ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
-    ap.add_argument("--tokhelper", required=True)
+    ap.add_argument("--tokhelper", default="", help="Optional legacy tokhelper path; omit or pass 'native' for built-in GGUF tokenizer")
     ap.add_argument("--on-card", default="")
     ap.add_argument("--model", required=True, help="Path to GGUF file")
+    ap.add_argument("--ple", default="", help="Optional secondary shard / PLE GGUF path")
     ap.add_argument("--model-name", default="b70-model")
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--kv", choices=("f16", "q8"), default="f16")
+    ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..3 (-1 = auto)")
+    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..32")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
     args = ap.parse_args()
 
-    tok = TokHelper(args.tokhelper, args.model)
-    eng = EngineWorker(args.engine_bin, args.on_card or None, args.card, args.cards, args.model, args.ctx, args.kv)
+    eng = EngineWorker(
+        args.engine_bin,
+        args.on_card or None,
+        args.card,
+        args.cards,
+        args.model,
+        args.ctx,
+        args.kv,
+        mtp=args.mtp,
+        slots=args.slots,
+        ple=args.ple,
+    )
+
+    tok_mode = "native"
+    tok: Any = None
+    want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
+    if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp"):
+        tok = NativeEngineTokenizer(eng)
+    elif want_legacy:
+        try:
+            tok = TokHelper(args.tokhelper, args.model)
+            tok_mode = "tokhelper"
+        except Exception as exc:
+            if eng.has_native_tok:
+                print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
+                tok = NativeEngineTokenizer(eng)
+            else:
+                eng.close()
+                raise
+    elif eng.has_native_tok:
+        tok = NativeEngineTokenizer(eng)
+    else:
+        eng.close()
+        raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -274,6 +556,10 @@ def main() -> int:
                     "kv": eng.kv,
                     "max_context": eng.ctx,
                     "card": args.card,
+                    "cards": args.cards or str(args.card),
+                    "mtp": eng.mtp,
+                    "slots": eng.slots,
+                    "tokenizer": tok_mode,
                 })
                 return
             if self.path == "/v1/models":
@@ -290,24 +576,35 @@ def main() -> int:
             self._json(404, {"error": {"message": "Not found"}})
 
         def do_POST(self) -> None:
-            if self.path != "/v1/chat/completions":
+            if self.path not in ("/v1/chat/completions", "/v1/completions"):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
             length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            messages = req.get("messages") or []
             max_tokens = int(req.get("max_tokens") or 512)
             stream = bool(req.get("stream", False))
 
-            prompt_text, stop_strs = format_chat_prompt(eng.arch, messages, args.model_name)
-            prompt_ids = tok.encode(prompt_text)
+            is_chat = (self.path == "/v1/chat/completions")
+            started_in_think = False
+            if is_chat:
+                messages = req.get("messages") or []
+                enable_thinking = _resolve_thinking(eng.arch, req, args.model_name)
+                segs, stop_strs, started_in_think = format_chat_segments(
+                    eng.arch, messages, args.model_name, enable_thinking=enable_thinking
+                )
+                prompt_ids = encode_chat_segments(tok, segs)
+            else:
+                prompt_str = str(req.get("prompt") or "")
+                prompt_ids = tok.encode(prompt_str, parse_special=True)
+                stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
+
             stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
             for ss in stop_strs:
-                enc = tok.encode(ss)
+                enc = tok.encode(ss, parse_special=True)
                 if len(enc) == 1 and enc[0] not in stop_ids:
                     stop_ids.append(enc[0])
 
-            cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+            cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
             if stream:
@@ -316,59 +613,107 @@ def main() -> int:
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                buf = bytearray()
+                utf8_dec = Utf8StreamDecoder()
+                think_split = ThinkStreamSplitter(started_in_think)
 
-                def on_tok(tid: int) -> None:
-                    buf.extend(tok.piece_bytes(tid))
-                    try:
-                        txt = buf.decode("utf-8")
-                        buf.clear()
-                    except UnicodeDecodeError:
+                def _emit(rc: str, txt: str) -> None:
+                    delta: dict[str, Any] = {}
+                    if rc:
+                        delta["reasoning_content"] = rc
+                    if txt:
+                        delta["content"] = txt
+                    if not delta:
                         return
-                    ev = {
-                        "id": cid, "object": "chat.completion.chunk", "created": created,
-                        "model": args.model_name,
-                        "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": None}],
-                    }
+                    if is_chat:
+                        ev = {
+                            "id": cid, "object": "chat.completion.chunk", "created": created,
+                            "model": args.model_name,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        }
+                    else:
+                        ev = {
+                            "id": cid, "object": "text_completion", "created": created,
+                            "model": args.model_name,
+                            "choices": [{"index": 0, "text": txt or rc, "finish_reason": None}],
+                        }
                     self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                     self.wfile.flush()
 
+                def on_tok(tid: int) -> None:
+                    piece = utf8_dec.push(tok.piece_bytes(tid))
+                    if not piece:
+                        return
+                    rc, txt = think_split.push(piece)
+                    _emit(rc, txt)
+
                 eng.generate(prompt_ids, max_tokens, stop_ids, on_tok)
-                if buf:
-                    txt = buf.decode("utf-8", errors="replace")
-                    ev = {
+                tail = utf8_dec.flush()
+                if tail:
+                    rc, txt = think_split.push(tail)
+                    _emit(rc, txt)
+                rc, txt = think_split.flush()
+                _emit(rc, txt)
+                if is_chat:
+                    end_ev = {
                         "id": cid, "object": "chat.completion.chunk", "created": created,
                         "model": args.model_name,
-                        "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                end_ev = {
-                    "id": cid, "object": "chat.completion.chunk", "created": created,
-                    "model": args.model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
+                else:
+                    end_ev = {
+                        "id": cid, "object": "text_completion", "created": created,
+                        "model": args.model_name,
+                        "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+                    }
                 self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 self.wfile.flush()
             else:
                 out_bytes = bytearray()
                 gen_n = eng.generate(prompt_ids, max_tokens, stop_ids, lambda tid: out_bytes.extend(tok.piece_bytes(tid)))
-                text = out_bytes.decode("utf-8", errors="replace")
-                self._json(200, {
-                    "id": cid,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": args.model_name,
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": "stop",
-                    }],
-                    "usage": {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": gen_n,
-                        "total_tokens": len(prompt_ids) + gen_n,
-                    },
-                })
+                full_text = out_bytes.decode("utf-8", errors="replace")
+                if is_chat:
+                    msg: dict[str, Any] = {"role": "assistant", "content": full_text}
+                    if started_in_think:
+                        idx = full_text.find("</think>")
+                        if idx != -1:
+                            msg["reasoning_content"] = full_text[:idx]
+                            msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
+                        else:
+                            msg["reasoning_content"] = full_text
+                            msg["content"] = ""
+                    self._json(200, {
+                        "id": cid,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": args.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": "stop",
+                        }],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": gen_n,
+                            "total_tokens": len(prompt_ids) + gen_n,
+                        },
+                    })
+                else:
+                    self._json(200, {
+                        "id": cid,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": args.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "text": full_text,
+                            "finish_reason": "stop",
+                        }],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": gen_n,
+                            "total_tokens": len(prompt_ids) + gen_n,
+                        },
+                    })
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
@@ -378,7 +723,13 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
-    print(f"[universal_server] Ready: {args.model_name} ({eng.arch}, kv={eng.kv}) on http://{args.host}:{args.port}", file=sys.stderr, flush=True)
+    print(
+        f"[universal_server] Ready: {args.model_name} "
+        f"({eng.arch}, kv={eng.kv}, mtp={eng.mtp}, slots={eng.slots}, tok={tok_mode}) "
+        f"on http://{args.host}:{args.port}",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         srv.serve_forever(poll_interval=0.5)
     finally:

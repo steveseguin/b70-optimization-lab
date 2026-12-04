@@ -81,6 +81,8 @@ class LaunchOptions:
     ctxkeeper_port: int | None = None
     ctxkeeper_budget: int = 24576
     ctxkeeper_recipe: str = "agent"
+    mtp: int | None = None           # Native b70_engine MTP draft depth 0..3 (None = auto)
+    slots: int | None = None         # Native b70_engine wide-batch slot count 1..32
 
 
 @dataclass
@@ -464,16 +466,32 @@ class B70UniversalAdapter:
         default_ctx = 32768 if opts.profile == "long-ctx" else 8192
         eff_ctx = opts.ctx or default_ctx
 
+        if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 3):
+            raise ValueError(f"Invalid --mtp {opts.mtp}; expected 0..3")
+        eff_mtp = opts.mtp
+        if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
+            eff_mtp = 0
+
+        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
+            raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
+        if opts.slots is not None:
+            eff_slots = opts.slots
+        elif opts.profile == "concurrent":
+            eff_slots = max(1, min(32, int(opts.concurrency)))
+        else:
+            eff_slots = 1
+
         engine_bin = engine_dir / "bin" / "b70_engine"
         tok_bin = engine_dir / "bin" / "tokhelper"
         on_card = engine_dir / "scripts" / "on-card.sh"
         server_py = engine_dir / "serve" / "universal_server.py"
+        tok_arg = "native" if (arch_low == "qwen4exp" or not tok_bin.is_file()) else str(tok_bin)
 
         cmd = [
             sys.executable,
             str(server_py),
             "--engine-bin", str(engine_bin),
-            "--tokhelper", str(tok_bin),
+            "--tokhelper", tok_arg,
             "--on-card", str(on_card) if on_card.is_file() else "",
             "--model", str(Path(entry.local_path).resolve()),
             "--model-name", entry.id,
@@ -485,6 +503,10 @@ class B70UniversalAdapter:
         ]
         if len(cards) > 1:
             cmd.extend(["--cards", ",".join(map(str, cards))])
+        if eff_mtp is not None:
+            cmd.extend(["--mtp", str(eff_mtp)])
+        if eff_slots > 1:
+            cmd.extend(["--slots", str(eff_slots)])
 
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
@@ -493,10 +515,19 @@ class B70UniversalAdapter:
             env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
         env["INK_LOCKS"] = str(get_locks_dir())
 
+        extra_lbl = []
+        if eff_mtp is not None:
+            extra_lbl.append(f"mtp={eff_mtp}")
+        elif arch_low == "qwen4exp":
+            extra_lbl.append("mtp=auto")
+        if eff_slots > 1:
+            extra_lbl.append(f"slots={eff_slots}")
+        extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
+
         if len(cards) > 1:
-            topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg})"
+            topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
-            topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg})"
+            topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
         return LaunchPlan(
@@ -512,7 +543,7 @@ class B70UniversalAdapter:
             cards=cards,
             topology_label=topology,
             ctx=eff_ctx,
-            concurrency=1,
+            concurrency=eff_slots,
             host=opts.host,
             port=opts.port,
             command=cmd,

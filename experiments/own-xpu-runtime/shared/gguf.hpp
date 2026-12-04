@@ -203,6 +203,11 @@ inline void bf16_split3(float x, uint16_t& a, uint16_t& b, uint16_t& c) {
     c = bf_rn(r1 - bf16_bits_to_f32(b));
 }
 
+inline void bf16_split2(float x, uint16_t& a, uint16_t& b) {
+    a = bf_rn(x);
+    b = bf_rn(x - bf16_bits_to_f32(a));
+}
+
 inline uint16_t rd_u16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }

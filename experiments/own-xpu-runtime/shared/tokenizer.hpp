@@ -1,0 +1,1107 @@
+#pragma once
+// shared/tokenizer.hpp — Native Zero-Dependency GGUF BPE / SentencePiece Tokenizer
+// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3.
+//
+// Host-only safe (pure C++20 STL + shared/platform.hpp; zero SYCL, zero llama.cpp, zero external deps).
+// Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
+
+#include "platform.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <queue>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace b70 {
+
+// -----------------------------------------------------------------------------
+// Incremental UTF-8 Streaming Decoder (handles multi-byte chars split across tokens)
+// -----------------------------------------------------------------------------
+class Utf8StreamDecoder {
+public:
+    std::string push(std::string_view raw) {
+        buf_.append(raw.data(), raw.size());
+        std::string out;
+        out.reserve(buf_.size());
+        size_t i = 0;
+        const size_t n = buf_.size();
+        while (i < n) {
+            const uint8_t c0 = static_cast<uint8_t>(buf_[i]);
+            if (c0 < 0x80u) {
+                out.push_back(static_cast<char>(c0));
+                ++i;
+                continue;
+            }
+            size_t need = 0;
+            uint32_t min_cp = 0;
+            if ((c0 & 0xE0u) == 0xC0u) { need = 2; min_cp = 0x80u; }
+            else if ((c0 & 0xF0u) == 0xE0u) { need = 3; min_cp = 0x800u; }
+            else if ((c0 & 0xF8u) == 0xF0u) { need = 4; min_cp = 0x10000u; }
+            else {
+                // Invalid leading/continuation byte: emit U+FFFD and advance 1 byte
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+            if (i + need > n) {
+                // Check if bytes we DO have so far are valid continuations; if not, recover now
+                bool prefix_ok = true;
+                for (size_t k = 1; i + k < n; ++k) {
+                    if ((static_cast<uint8_t>(buf_[i + k]) & 0xC0u) != 0x80u) {
+                        prefix_ok = false;
+                        break;
+                    }
+                }
+                if (prefix_ok) break; // Valid incomplete trailing sequence: wait for next token
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+            bool ok = true;
+            uint32_t cp = c0 & ((need == 2) ? 0x1Fu : (need == 3 ? 0x0Fu : 0x07u));
+            for (size_t k = 1; k < need; ++k) {
+                const uint8_t ck = static_cast<uint8_t>(buf_[i + k]);
+                if ((ck & 0xC0u) != 0x80u) {
+                    ok = false;
+                    break;
+                }
+                cp = (cp << 6) | (ck & 0x3Fu);
+            }
+            if (!ok || cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+            out.append(buf_, i, need);
+            i += need;
+        }
+        buf_.erase(0, i);
+        return out;
+    }
+
+    std::string flush() {
+        std::string out;
+        if (!buf_.empty()) {
+            out.append("\xEF\xBF\xBD", 3);
+            buf_.clear();
+        }
+        return out;
+    }
+
+    void reset() { buf_.clear(); }
+    bool has_pending() const { return !buf_.empty(); }
+
+private:
+    std::string buf_;
+};
+
+// -----------------------------------------------------------------------------
+// Chat Message Struct
+// -----------------------------------------------------------------------------
+struct ChatMessage {
+    std::string role;
+    std::string content;
+};
+
+// -----------------------------------------------------------------------------
+// Native Zero-Dependency GGUF Tokenizer (GPT-2 Byte-BPE + SentencePiece/Gemma4)
+// -----------------------------------------------------------------------------
+class GGUFTokenizer {
+public:
+    static constexpr int32_t TOK_TYPE_NORMAL       = 1;
+    static constexpr int32_t TOK_TYPE_UNKNOWN      = 2;
+    static constexpr int32_t TOK_TYPE_CONTROL      = 3;
+    static constexpr int32_t TOK_TYPE_USER_DEFINED = 4;
+    static constexpr int32_t TOK_TYPE_UNUSED       = 5;
+    static constexpr int32_t TOK_TYPE_BYTE         = 6;
+
+    std::string arch;
+    std::string model_name;
+    std::string model_type = "gpt2"; // "gpt2", "gemma4", "llama"
+    std::string pre_type;            // "qwen4", "qwen35", "qwen2", "llama-bpe", ...
+    std::string chat_template;
+
+    int32_t bos_id = -1;
+    int32_t eos_id = -1;
+    int32_t eot_id = -1;
+    int32_t pad_id = -1;
+    int32_t unk_id = -1;
+
+    bool add_bos = false;
+    bool add_eos = false;
+    bool add_space_prefix = false;
+    bool has_add_space_prefix = false;
+
+    std::vector<std::string> tokens;
+    std::vector<int32_t> token_types;
+    std::vector<float> scores;
+
+    static GGUFTokenizer from_gguf(const std::string& path) {
+        GGUFTokenizer tok;
+        tok.init_gpt2_tables();
+        tok.load_from_gguf(path);
+        return tok;
+    }
+
+    int32_t vocab_size() const { return static_cast<int32_t>(tokens.size()); }
+
+    int32_t token_id(std::string_view piece) const {
+        auto it = token_to_id_.find(std::string(piece));
+        return (it == token_to_id_.end()) ? -1 : it->second;
+    }
+
+    int32_t token_type(int32_t id) const {
+        if (id < 0 || static_cast<size_t>(id) >= tokens.size()) return TOK_TYPE_UNKNOWN;
+        if (static_cast<size_t>(id) < token_types.size()) return token_types[static_cast<size_t>(id)];
+        return TOK_TYPE_NORMAL;
+    }
+
+    bool is_special(int32_t id) const {
+        int32_t t = token_type(id);
+        return (t == TOK_TYPE_CONTROL || t == TOK_TYPE_USER_DEFINED || t == TOK_TYPE_UNUSED);
+    }
+
+    // Raw decoded bytes for a single token ID (may contain partial UTF-8 sequence).
+    std::string piece_bytes(int32_t id, bool skip_special = false) const {
+        if (id < 0 || static_cast<size_t>(id) >= tokens.size()) return {};
+        int32_t tt = token_type(id);
+        if (tt == TOK_TYPE_UNUSED) return {};
+        if (tt == TOK_TYPE_CONTROL || tt == TOK_TYPE_USER_DEFINED) {
+            return skip_special ? std::string{} : tokens[static_cast<size_t>(id)];
+        }
+        if (tt == TOK_TYPE_BYTE) {
+            int b = parse_hex_byte_token(tokens[static_cast<size_t>(id)]);
+            if (b >= 0) return std::string(1, static_cast<char>(b));
+        }
+        return decoded_pieces_[static_cast<size_t>(id)];
+    }
+
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const {
+        Utf8StreamDecoder dec;
+        std::string out;
+        out.reserve(ids.size() * 4u);
+        for (int32_t id : ids) {
+            out += dec.push(piece_bytes(id, skip_special));
+        }
+        out += dec.flush();
+        return out;
+    }
+
+    std::vector<int32_t> encode(std::string_view text, bool add_special = false, bool parse_special = true) const {
+        std::vector<int32_t> out;
+        out.reserve(text.size() / 3u + 8u);
+        if (add_special && add_bos && bos_id >= 0) {
+            out.push_back(bos_id);
+        }
+
+        if (!parse_special || special_count_ == 0) {
+            encode_segment(text, out, true);
+        } else {
+            size_t pos = 0;
+            size_t seg_start = 0;
+            const size_t n = text.size();
+            bool first_seg = true;
+            while (pos < n) {
+                const auto& bucket = special_by_first_[static_cast<uint8_t>(text[pos])];
+                int32_t matched_id = -1;
+                size_t matched_len = 0;
+                for (const SpecialTok& sp : bucket) {
+                    if (pos + sp.text.size() <= n &&
+                        std::memcmp(text.data() + pos, sp.text.data(), sp.text.size()) == 0) {
+                        matched_id = sp.id;
+                        matched_len = sp.text.size();
+                        break; // bucket sorted by descending length
+                    }
+                }
+                if (matched_id >= 0) {
+                    if (pos > seg_start) {
+                        encode_segment(text.substr(seg_start, pos - seg_start), out, first_seg);
+                        first_seg = false;
+                    }
+                    out.push_back(matched_id);
+                    pos += matched_len;
+                    seg_start = pos;
+                    first_seg = false;
+                } else {
+                    ++pos;
+                }
+            }
+            if (seg_start < n) {
+                encode_segment(text.substr(seg_start, n - seg_start), out, first_seg);
+            }
+        }
+
+        if (add_special && add_eos && eos_id >= 0) {
+            out.push_back(eos_id);
+        }
+        return out;
+    }
+
+    std::vector<int32_t> default_stop_ids() const {
+        std::vector<int32_t> stops;
+        auto add_id = [&](int32_t id) {
+            if (id < 0) return;
+            for (int32_t s : stops) if (s == id) return;
+            stops.push_back(id);
+        };
+        add_id(eos_id);
+        add_id(eot_id);
+        if (is_qwen_chat_arch()) {
+            add_id(token_id("<|im_end|>"));
+            add_id(token_id("<|endoftext|>"));
+        } else if (arch == "gemma4") {
+            add_id(token_id("<turn|>"));
+            add_id(token_id("<eos>"));
+        } else if (arch == "phi3") {
+            add_id(token_id("<|end|>"));
+            add_id(token_id("<|endoftext|>"));
+        } else {
+            add_id(token_id("<|eot_id|>"));
+            add_id(token_id("<|end_of_text|>"));
+        }
+        return stops;
+    }
+
+    // Format messages into a flat chat prompt string (plus optional stop token IDs).
+    std::string format_chat(const std::vector<ChatMessage>& msgs,
+                            bool enable_thinking = false,
+                            std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::string s;
+        if (is_qwen_chat_arch()) {
+            for (const auto& m : msgs) {
+                std::string role = (m.role == "developer") ? "system" : m.role;
+                s += "<|im_start|>";
+                s += role;
+                s += "\n";
+                s += m.content;
+                s += "<|im_end|>\n";
+            }
+            s += "<|im_start|>assistant\n";
+            if (is_thinking_qwen_arch()) {
+                if (enable_thinking) {
+                    s += "<think>\n";
+                } else {
+                    s += "<think>\n\n</think>\n\n";
+                }
+            }
+            return s;
+        }
+        if (arch == "gemma4") {
+            s += "<bos>";
+            std::string sys_txt;
+            for (const auto& m : msgs) {
+                if (m.role == "system" || m.role == "developer") {
+                    sys_txt += m.content + "\n\n";
+                } else if (m.role == "user") {
+                    s += "<|turn>user\n" + sys_txt + m.content + "<turn|>\n";
+                    sys_txt.clear();
+                } else if (m.role == "assistant") {
+                    s += "<|turn>model\n" + m.content + "<turn|>\n";
+                }
+            }
+            s += "<|turn>model\n";
+            return s;
+        }
+        if (arch == "phi3") {
+            for (const auto& m : msgs) {
+                s += "<|" + m.role + "|>" + m.content + "<|end|>";
+            }
+            s += "<|assistant|>";
+            return s;
+        }
+        // Default Llama-3 style
+        s += "<|begin_of_text|>";
+        for (const auto& m : msgs) {
+            s += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+        }
+        s += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        return s;
+    }
+
+    // Anti-injection chat encoder: structural framing uses parse_special=true, message content uses parse_special=false.
+    std::vector<int32_t> encode_chat(const std::vector<ChatMessage>& msgs,
+                                     bool enable_thinking = false,
+                                     std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::vector<int32_t> out;
+        auto append = [&](std::string_view piece, bool allow_special) {
+            auto ids = encode(piece, false, allow_special);
+            out.insert(out.end(), ids.begin(), ids.end());
+        };
+        if (is_qwen_chat_arch()) {
+            for (const auto& m : msgs) {
+                std::string role = (m.role == "developer") ? "system" : m.role;
+                append("<|im_start|>", true);
+                append(role + "\n", false);
+                append(m.content, false);
+                append("<|im_end|>", true);
+                append("\n", false);
+            }
+            append("<|im_start|>", true);
+            append("assistant\n", false);
+            if (is_thinking_qwen_arch()) {
+                if (enable_thinking) {
+                    append("<think>", true);
+                    append("\n", false);
+                } else {
+                    append("<think>", true);
+                    append("\n\n", false);
+                    append("</think>", true);
+                    append("\n\n", false);
+                }
+            }
+            return out;
+        }
+        if (arch == "gemma4") {
+            if (bos_id >= 0) out.push_back(bos_id);
+            std::string sys_txt;
+            for (const auto& m : msgs) {
+                if (m.role == "system" || m.role == "developer") {
+                    sys_txt += m.content + "\n\n";
+                } else if (m.role == "user") {
+                    append("<|turn>", true);
+                    append("user\n" + sys_txt + m.content, false);
+                    append("<turn|>", true);
+                    append("\n", false);
+                    sys_txt.clear();
+                } else if (m.role == "assistant") {
+                    append("<|turn>", true);
+                    append("model\n" + m.content, false);
+                    append("<turn|>", true);
+                    append("\n", false);
+                }
+            }
+            append("<|turn>", true);
+            append("model\n", false);
+            return out;
+        }
+        if (arch == "phi3") {
+            for (const auto& m : msgs) {
+                append("<|" + m.role + "|>", true);
+                append(m.content, false);
+                append("<|end|>", true);
+            }
+            append("<|assistant|>", true);
+            return out;
+        }
+        // Llama-3 default
+        append("<|begin_of_text|>", true);
+        for (const auto& m : msgs) {
+            append("<|start_header_id|>", true);
+            append(m.role, false);
+            append("<|end_header_id|>", true);
+            append("\n\n" + m.content, false);
+            append("<|eot_id|>", true);
+        }
+        append("<|start_header_id|>", true);
+        append("assistant", false);
+        append("<|end_header_id|>", true);
+        append("\n\n", false);
+        return out;
+    }
+
+private:
+    struct MergeEntry {
+        uint32_t rank;
+        int32_t merged_id;
+    };
+
+    struct SpecialTok {
+        std::string text;
+        int32_t id;
+    };
+
+    std::unordered_map<std::string, int32_t> token_to_id_;
+    std::unordered_map<uint64_t, MergeEntry> merges_;
+    std::array<std::vector<SpecialTok>, 256> special_by_first_;
+    size_t special_count_ = 0;
+
+    std::array<std::string, 256> byte_to_utf8_{};
+    std::array<int32_t, 256> byte_to_id_{};
+    std::array<int16_t, 324> cp_to_byte_{};
+    std::vector<std::string> decoded_pieces_;
+
+    bool is_qwen_chat_arch() const {
+        return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe" ||
+               arch == "qwen3" || arch == "qwen3moe" || arch == "qwen2";
+    }
+
+    bool is_thinking_qwen_arch() const {
+        return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe";
+    }
+
+    int pre_max_digits() const {
+        if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
+            pre_type == "deepseek-v3" || pre_type == "gpt-4o" || pre_type == "smaug-bpe") {
+            return 3;
+        }
+        // Qwen2 / Qwen3 / Qwen3.5 / Qwen4 split digits 1-by-1
+        return 1;
+    }
+
+    static uint64_t pair_key(int32_t a, int32_t b) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(b));
+    }
+
+    static std::string encode_utf8_cp(uint32_t cp) {
+        std::string s;
+        if (cp < 0x80u) {
+            s.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            s.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+        return s;
+    }
+
+    static uint32_t decode_utf8_cp(const char* s, size_t len, size_t& pos) noexcept {
+        const uint8_t c0 = static_cast<uint8_t>(s[pos]);
+        if (c0 < 0x80u) { ++pos; return c0; }
+        size_t need = 0;
+        uint32_t cp = 0;
+        if ((c0 & 0xE0u) == 0xC0u) { need = 2; cp = c0 & 0x1Fu; }
+        else if ((c0 & 0xF0u) == 0xE0u) { need = 3; cp = c0 & 0x0Fu; }
+        else if ((c0 & 0xF8u) == 0xF0u) { need = 4; cp = c0 & 0x07u; }
+        else { ++pos; return 0xFFFDu; }
+        if (pos + need > len) { ++pos; return 0xFFFDu; }
+        for (size_t k = 1; k < need; ++k) {
+            const uint8_t ck = static_cast<uint8_t>(s[pos + k]);
+            if ((ck & 0xC0u) != 0x80u) { ++pos; return 0xFFFDu; }
+            cp = (cp << 6) | (ck & 0x3Fu);
+        }
+        pos += need;
+        return cp;
+    }
+
+    static int parse_hex_byte_token(std::string_view s) noexcept {
+        // Matches "<0xAB>"
+        if (s.size() != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return -1;
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        };
+        int hi = hex(s[3]), lo = hex(s[4]);
+        if (hi < 0 || lo < 0) return -1;
+        return (hi << 4) | lo;
+    }
+
+    static bool is_unicode_ws(uint32_t cp) noexcept {
+        if (cp == ' ' || (cp >= 0x09u && cp <= 0x0Du)) return true;
+        if (cp == 0x85u || cp == 0xA0u || cp == 0x1680u ||
+            (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+            cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u) {
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_unicode_number(uint32_t cp) noexcept {
+        if (cp >= '0' && cp <= '9') return true;
+        if (cp < 0x80u) return false;
+        if (cp == 0xB2u || cp == 0xB3u || cp == 0xB9u || (cp >= 0xBCu && cp <= 0xBEu)) return true;
+        if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u) ||
+            (cp >= 0x0966u && cp <= 0x096Fu) || (cp >= 0x0E50u && cp <= 0x0E59u) ||
+            (cp >= 0x2150u && cp <= 0x2189u) || (cp >= 0x2460u && cp <= 0x249Bu) ||
+            (cp >= 0xFF10u && cp <= 0xFF19u)) {
+            return true;
+        }
+        return false;
+    }
+
+    // Matches Unicode \p{L} and \p{M} (letters & combining marks) cleanly without external ICU.
+    static bool is_unicode_letter_or_mark(uint32_t cp) noexcept {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+        if (cp < 0x80u) return false;
+        if (is_unicode_ws(cp) || is_unicode_number(cp)) return false;
+        // Latin-1 Supplement letters
+        if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00F6u) ||
+            (cp >= 0x00F8u && cp <= 0x00FFu)) return true;
+        // Latin Extended A/B, IPA, Spacing Modifiers, Combining Diacritical Marks, Greek, Cyrillic, Armenian
+        if (cp >= 0x0100u && cp <= 0x058Fu) {
+            if (cp == 0x037Eu || cp == 0x0387u || (cp >= 0x0482u && cp <= 0x0489u) ||
+                (cp >= 0x055Au && cp <= 0x055Fu) || cp == 0x0589u || cp == 0x058Au) return false;
+            return true;
+        }
+        // Hebrew, Arabic, Syriac, Thaana, Devanagari..Malayalam, Thai, Lao, Tibetan, Myanmar, Georgian
+        if (cp >= 0x0590u && cp <= 0x10FFu) {
+            if (cp == 0x060Cu || cp == 0x061Bu || cp == 0x061Fu || cp == 0x066Au ||
+                cp == 0x066Bu || cp == 0x066Cu || cp == 0x0964u || cp == 0x0965u) return false;
+            return true;
+        }
+        // Hangul Jamo, Ethiopic, Cherokee, Latin Extended Additional, Greek Extended
+        if ((cp >= 0x1100u && cp <= 0x167Fu) || (cp >= 0x1681u && cp <= 0x1FFFu)) return true;
+        // Combining Diacritical Marks for Symbols
+        if (cp >= 0x20D0u && cp <= 0x20FFu) return true;
+        // CJK Hiragana, Katakana, Bopomofo, Hangul Compatibility Jamo
+        if ((cp >= 0x3041u && cp <= 0x309Fu) || (cp >= 0x30A1u && cp <= 0x30FFu) ||
+            (cp >= 0x3105u && cp <= 0x318Eu) || (cp >= 0x31F0u && cp <= 0x31FFu)) return true;
+        // CJK Unified Ideographs Extension A, CJK Unified Ideographs, Yi, Hangul Syllables
+        if ((cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+            (cp >= 0xA000u && cp <= 0xA48Cu) || (cp >= 0xAC00u && cp <= 0xD7A3u)) return true;
+        // CJK Compatibility Ideographs, Alphabetic/Arabic Presentation Forms, Combining Half Marks
+        if ((cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0xFB00u && cp <= 0xFDFFu) ||
+            (cp >= 0xFE20u && cp <= 0xFE2Fu) || (cp >= 0xFE70u && cp <= 0xFEFCu)) return true;
+        // Fullwidth Latin letters & Halfwidth Katakana
+        if ((cp >= 0xFF21u && cp <= 0xFF3Au) || (cp >= 0xFF41u && cp <= 0xFF5Au) ||
+            (cp >= 0xFF66u && cp <= 0xFFDCu)) return true;
+        // CJK Unified Ideographs Extensions B-G (Plane 2 & 3)
+        if (cp >= 0x20000u && cp <= 0x323AFu) return true;
+        return false;
+    }
+
+    static char ascii_lower(uint32_t cp) noexcept {
+        if (cp >= 'A' && cp <= 'Z') return static_cast<char>(cp + ('a' - 'A'));
+        if (cp < 0x80u) return static_cast<char>(cp);
+        return '\0';
+    }
+
+    void init_gpt2_tables() {
+        cp_to_byte_.fill(-1);
+        byte_to_id_.fill(-1);
+        std::array<bool, 256> direct{};
+        for (int b = 33; b <= 126; ++b) direct[static_cast<size_t>(b)] = true;
+        for (int b = 161; b <= 172; ++b) direct[static_cast<size_t>(b)] = true;
+        for (int b = 174; b <= 255; ++b) direct[static_cast<size_t>(b)] = true;
+
+        int next_cp = 256;
+        for (int b = 0; b < 256; ++b) {
+            int cp = direct[static_cast<size_t>(b)] ? b : next_cp++;
+            byte_to_utf8_[static_cast<size_t>(b)] = encode_utf8_cp(static_cast<uint32_t>(cp));
+            if (cp >= 0 && cp < static_cast<int>(cp_to_byte_.size())) {
+                cp_to_byte_[static_cast<size_t>(cp)] = static_cast<int16_t>(b);
+            }
+        }
+    }
+
+    std::string decode_gpt2_piece(std::string_view tok) const {
+        std::string out;
+        out.reserve(tok.size());
+        size_t pos = 0;
+        const size_t n = tok.size();
+        while (pos < n) {
+            size_t prev = pos;
+            uint32_t cp = decode_utf8_cp(tok.data(), n, pos);
+            if (cp < cp_to_byte_.size() && cp_to_byte_[cp] >= 0) {
+                out.push_back(static_cast<char>(cp_to_byte_[cp]));
+            } else {
+                out.append(tok.data() + prev, pos - prev);
+            }
+        }
+        return out;
+    }
+
+    static std::string decode_spm_piece(std::string_view tok) {
+        // Replace U+2581 (\xE2\x96\x81) with ASCII space ' '
+        std::string out;
+        out.reserve(tok.size());
+        for (size_t i = 0; i < tok.size(); ) {
+            if (i + 2 < tok.size() &&
+                static_cast<uint8_t>(tok[i])     == 0xE2u &&
+                static_cast<uint8_t>(tok[i + 1]) == 0x96u &&
+                static_cast<uint8_t>(tok[i + 2]) == 0x81u) {
+                out.push_back(' ');
+                i += 3;
+            } else {
+                out.push_back(tok[i]);
+                ++i;
+            }
+        }
+        return out;
+    }
+
+    void pretokenize_qwen(std::string_view text, std::vector<std::pair<size_t, size_t>>& spans) const {
+        // Decode UTF-8 into codepoints + byte offsets
+        std::vector<uint32_t> cps;
+        std::vector<size_t> offs;
+        cps.reserve(text.size());
+        offs.reserve(text.size() + 1u);
+        size_t bp = 0;
+        while (bp < text.size()) {
+            offs.push_back(bp);
+            cps.push_back(decode_utf8_cp(text.data(), text.size(), bp));
+        }
+        offs.push_back(text.size());
+
+        const size_t N = cps.size();
+        const int max_digits = pre_max_digits();
+        size_t i = 0;
+        while (i < N) {
+            const uint32_t cp = cps[i];
+
+            // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (cp == '\'' && i + 1 < N) {
+                char c1 = ascii_lower(cps[i + 1]);
+                if (i + 2 < N) {
+                    char c2 = ascii_lower(cps[i + 2]);
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        spans.emplace_back(offs[i], offs[i + 3]);
+                        i += 3;
+                        continue;
+                    }
+                }
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    spans.emplace_back(offs[i], offs[i + 2]);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+            if (is_unicode_letter_or_mark(cp)) {
+                size_t j = i + 1;
+                while (j < N && is_unicode_letter_or_mark(cps[j])) ++j;
+                spans.emplace_back(offs[i], offs[j]);
+                i = j;
+                continue;
+            }
+            if (cp != '\r' && cp != '\n' && !is_unicode_number(cp) &&
+                i + 1 < N && is_unicode_letter_or_mark(cps[i + 1])) {
+                size_t j = i + 2;
+                while (j < N && is_unicode_letter_or_mark(cps[j])) ++j;
+                spans.emplace_back(offs[i], offs[j]);
+                i = j;
+                continue;
+            }
+
+            // 3. \p{N}{1,max_digits}
+            if (is_unicode_number(cp)) {
+                size_t j = i + 1;
+                while (j < N && static_cast<int>(j - i) < max_digits && is_unicode_number(cps[j])) ++j;
+                spans.emplace_back(offs[i], offs[j]);
+                i = j;
+                continue;
+            }
+
+            // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            auto is_sym = [](uint32_t c) noexcept {
+                return !is_unicode_ws(c) && !is_unicode_letter_or_mark(c) && !is_unicode_number(c);
+            };
+            if (is_sym(cp) || (cp == ' ' && i + 1 < N && is_sym(cps[i + 1]))) {
+                size_t j = (cp == ' ') ? (i + 1) : i;
+                while (j < N && is_sym(cps[j])) ++j;
+                while (j < N && (cps[j] == '\r' || cps[j] == '\n')) ++j;
+                spans.emplace_back(offs[i], offs[j]);
+                i = j;
+                continue;
+            }
+
+            // 5. \s*[\r\n]+  |  6. \s+(?!\S)  |  7. \s+
+            if (is_unicode_ws(cp)) {
+                size_t j = i;
+                size_t last_nl = N;
+                while (j < N && is_unicode_ws(cps[j])) {
+                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
+                    ++j;
+                }
+                if (last_nl < N) {
+                    spans.emplace_back(offs[i], offs[last_nl + 1]);
+                    i = last_nl + 1;
+                    continue;
+                }
+                if (j == N) {
+                    spans.emplace_back(offs[i], offs[j]);
+                    i = j;
+                    continue;
+                }
+                if (j - i > 1) {
+                    spans.emplace_back(offs[i], offs[j - 1]);
+                    i = j - 1;
+                    continue;
+                }
+                spans.emplace_back(offs[i], offs[i + 1]);
+                ++i;
+                continue;
+            }
+
+            spans.emplace_back(offs[i], offs[i + 1]);
+            ++i;
+        }
+    }
+
+    // O(L log L) exact integer-ID BPE merge with deterministic left-to-right tie-breaking.
+    void bpe_merge_ids(std::vector<int32_t>& ids) const {
+        const size_t n = ids.size();
+        if (n <= 1 || merges_.empty()) return;
+
+        struct Node {
+            int32_t id;
+            int32_t prev;
+            int32_t next;
+            uint32_t ver;
+            bool alive;
+        };
+        std::vector<Node> nodes(n);
+        for (size_t i = 0; i < n; ++i) {
+            nodes[i] = Node{
+                ids[i],
+                (i == 0) ? -1 : static_cast<int32_t>(i - 1),
+                (i + 1 == n) ? -1 : static_cast<int32_t>(i + 1),
+                0u,
+                true
+            };
+        }
+
+        struct Cand {
+            uint32_t rank;
+            int32_t left;
+            int32_t right;
+            uint32_t ver_l;
+            uint32_t ver_r;
+            int32_t merged_id;
+            bool operator>(const Cand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+
+        auto push_pair = [&](int32_t l, int32_t r) {
+            if (l < 0 || r < 0) return;
+            auto it = merges_.find(pair_key(nodes[static_cast<size_t>(l)].id, nodes[static_cast<size_t>(r)].id));
+            if (it != merges_.end()) {
+                pq.push(Cand{
+                    it->second.rank, l, r,
+                    nodes[static_cast<size_t>(l)].ver,
+                    nodes[static_cast<size_t>(r)].ver,
+                    it->second.merged_id
+                });
+            }
+        };
+
+        for (size_t i = 0; i + 1 < n; ++i) {
+            push_pair(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+        }
+
+        while (!pq.empty()) {
+            Cand c = pq.top();
+            pq.pop();
+            Node& nl = nodes[static_cast<size_t>(c.left)];
+            Node& nr = nodes[static_cast<size_t>(c.right)];
+            if (!nl.alive || !nr.alive || nl.next != c.right || nl.ver != c.ver_l || nr.ver != c.ver_r) {
+                continue;
+            }
+            nl.id = c.merged_id;
+            nl.ver++;
+            nl.next = nr.next;
+            nr.alive = false;
+            if (nl.next >= 0) {
+                nodes[static_cast<size_t>(nl.next)].prev = c.left;
+            }
+            push_pair(nl.prev, c.left);
+            push_pair(c.left, nl.next);
+        }
+
+        ids.clear();
+        for (int32_t cur = 0; cur >= 0; cur = nodes[static_cast<size_t>(cur)].next) {
+            if (nodes[static_cast<size_t>(cur)].alive) {
+                ids.push_back(nodes[static_cast<size_t>(cur)].id);
+            }
+        }
+    }
+
+    // Score-based SentencePiece BPE fallback (when merges absent, e.g. Llama-2 / Phi-3)
+    void spm_merge_by_score(std::vector<int32_t>& ids) const {
+        if (ids.size() <= 1 || scores.empty()) return;
+        while (ids.size() > 1) {
+            float best_score = -1e30f;
+            int32_t best_merged = -1;
+            size_t best_pos = ids.size();
+            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+                std::string comb = tokens[static_cast<size_t>(ids[i])] + tokens[static_cast<size_t>(ids[i + 1])];
+                auto it = token_to_id_.find(comb);
+                if (it != token_to_id_.end()) {
+                    float sc = (static_cast<size_t>(it->second) < scores.size())
+                                   ? scores[static_cast<size_t>(it->second)]
+                                   : 0.0f;
+                    if (best_merged < 0 || sc > best_score) {
+                        best_score = sc;
+                        best_merged = it->second;
+                        best_pos = i;
+                    }
+                }
+            }
+            if (best_merged < 0) break;
+            ids[best_pos] = best_merged;
+            ids.erase(ids.begin() + static_cast<ptrdiff_t>(best_pos + 1));
+        }
+    }
+
+    void encode_segment(std::string_view seg, std::vector<int32_t>& out, bool is_start) const {
+        if (seg.empty()) return;
+        if (model_type == "gpt2") {
+            std::vector<std::pair<size_t, size_t>> spans;
+            spans.reserve(seg.size() / 3u + 4u);
+            pretokenize_qwen(seg, spans);
+            std::vector<int32_t> piece_ids;
+            for (const auto& [st, en] : spans) {
+                piece_ids.clear();
+                piece_ids.reserve(en - st);
+                for (size_t k = st; k < en; ++k) {
+                    int32_t bid = byte_to_id_[static_cast<uint8_t>(seg[k])];
+                    if (bid >= 0) piece_ids.push_back(bid);
+                    else if (unk_id >= 0) piece_ids.push_back(unk_id);
+                }
+                bpe_merge_ids(piece_ids);
+                out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+            }
+            return;
+        }
+
+        // SentencePiece / Gemma4 mode (' ' -> U+2581)
+        std::string norm;
+        norm.reserve(seg.size() + 16u);
+        bool prefix_sp = has_add_space_prefix ? add_space_prefix : (model_type == "llama");
+        if (is_start && prefix_sp && !seg.empty() && seg[0] != ' ') {
+            norm.append("\xE2\x96\x81", 3);
+        }
+        for (char c : seg) {
+            if (c == ' ') norm.append("\xE2\x96\x81", 3);
+            else norm.push_back(c);
+        }
+
+        std::vector<int32_t> piece_ids;
+        piece_ids.reserve(norm.size());
+        size_t pos = 0;
+        while (pos < norm.size()) {
+            size_t prev = pos;
+            (void)decode_utf8_cp(norm.data(), norm.size(), pos);
+            std::string sym(norm.data() + prev, pos - prev);
+            auto it = token_to_id_.find(sym);
+            if (it != token_to_id_.end()) {
+                piece_ids.push_back(it->second);
+            } else {
+                // Byte fallback <0xXX>
+                for (size_t k = prev; k < pos; ++k) {
+                    int32_t bid = byte_to_id_[static_cast<uint8_t>(norm[k])];
+                    if (bid >= 0) piece_ids.push_back(bid);
+                    else if (unk_id >= 0) piece_ids.push_back(unk_id);
+                }
+            }
+        }
+        if (!merges_.empty()) {
+            bpe_merge_ids(piece_ids);
+        } else {
+            spm_merge_by_score(piece_ids);
+        }
+        out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+    }
+
+    // Minimal zero-copy GGUF header metadata reader (never touches tensor table or shard 2)
+    void load_from_gguf(const std::string& path) {
+        MappedFile mf(path, false);
+        if (mf.size < 24 || std::memcmp(mf.data, "GGUF", 4) != 0) {
+            throw std::runtime_error("GGUFTokenizer: not a valid GGUF file: " + path);
+        }
+        size_t pos = 4;
+        auto read_pod = [&]<typename T>() -> T {
+            if (sizeof(T) > mf.size - pos) throw std::runtime_error("GGUFTokenizer: truncated header");
+            T v{};
+            std::memcpy(&v, mf.data + pos, sizeof(T));
+            pos += sizeof(T);
+            return v;
+        };
+        auto read_str = [&]() -> std::string {
+            uint64_t len = read_pod.template operator()<uint64_t>();
+            if (len > static_cast<uint64_t>(mf.size - pos)) throw std::runtime_error("GGUFTokenizer: truncated string");
+            std::string s(reinterpret_cast<const char*>(mf.data + pos), static_cast<size_t>(len));
+            pos += static_cast<size_t>(len);
+            return s;
+        };
+        auto scalar_size = [](uint32_t t) -> size_t {
+            switch (t) {
+                case 0: case 1: case 7: return 1;
+                case 2: case 3: return 2;
+                case 4: case 5: case 6: return 4;
+                case 10: case 11: case 12: return 8;
+                default: throw std::runtime_error("GGUFTokenizer: unknown scalar type " + std::to_string(t));
+            }
+        };
+        auto read_int = [&](uint32_t t) -> int64_t {
+            switch (t) {
+                case 0:  return read_pod.template operator()<uint8_t>();
+                case 1:  return read_pod.template operator()<int8_t>();
+                case 2:  return read_pod.template operator()<uint16_t>();
+                case 3:  return read_pod.template operator()<int16_t>();
+                case 4:  return read_pod.template operator()<uint32_t>();
+                case 5:  return read_pod.template operator()<int32_t>();
+                case 7:  return read_pod.template operator()<uint8_t>();
+                case 10: return static_cast<int64_t>(read_pod.template operator()<uint64_t>());
+                case 11: return read_pod.template operator()<int64_t>();
+                default: throw std::runtime_error("GGUFTokenizer: non-integer scalar type");
+            }
+        };
+
+        uint32_t ver = read_pod.template operator()<uint32_t>();
+        if (ver < 2 || ver > 3) throw std::runtime_error("GGUFTokenizer: unsupported GGUF version " + std::to_string(ver));
+        (void)read_pod.template operator()<uint64_t>(); // n_tensors
+        uint64_t n_kv = read_pod.template operator()<uint64_t>();
+
+        std::vector<std::string> raw_merges;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            std::string k = read_str();
+            uint32_t vt = read_pod.template operator()<uint32_t>();
+            if (vt == 8) {
+                std::string v = read_str();
+                if (k == "general.architecture") arch = std::move(v);
+                else if (k == "general.name") model_name = std::move(v);
+                else if (k == "tokenizer.ggml.model") model_type = std::move(v);
+                else if (k == "tokenizer.ggml.pre") pre_type = std::move(v);
+                else if (k == "tokenizer.chat_template") chat_template = std::move(v);
+            } else if (vt == 9) {
+                uint32_t at = read_pod.template operator()<uint32_t>();
+                uint64_t cnt = read_pod.template operator()<uint64_t>();
+                if (k == "tokenizer.ggml.tokens" && at == 8) {
+                    tokens.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) tokens.push_back(read_str());
+                } else if (k == "tokenizer.ggml.merges" && at == 8) {
+                    raw_merges.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) raw_merges.push_back(read_str());
+                } else if (k == "tokenizer.ggml.token_type" && (at == 4 || at == 5)) {
+                    size_t esz = scalar_size(at);
+                    if (cnt > static_cast<uint64_t>((mf.size - pos) / esz))
+                        throw std::runtime_error("GGUFTokenizer: token_type array truncated");
+                    token_types.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        token_types.push_back(static_cast<int32_t>(read_int(at)));
+                    }
+                } else if (k == "tokenizer.ggml.scores" && at == 6) {
+                    if (cnt > static_cast<uint64_t>((mf.size - pos) / 4u))
+                        throw std::runtime_error("GGUFTokenizer: scores array truncated");
+                    scores.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        scores.push_back(read_pod.template operator()<float>());
+                    }
+                } else if (at == 8) {
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        uint64_t sl = read_pod.template operator()<uint64_t>();
+                        if (sl > static_cast<uint64_t>(mf.size - pos))
+                            throw std::runtime_error("GGUFTokenizer: string array truncated");
+                        pos += static_cast<size_t>(sl);
+                    }
+                } else {
+                    size_t esz = scalar_size(at);
+                    if (cnt > static_cast<uint64_t>((mf.size - pos) / esz))
+                        throw std::runtime_error("GGUFTokenizer: scalar array truncated");
+                    pos += esz * static_cast<size_t>(cnt);
+                }
+            } else if (vt == 6 || vt == 12) {
+                pos += scalar_size(vt);
+            } else {
+                int64_t v = read_int(vt);
+                if (k == "tokenizer.ggml.bos_token_id") bos_id = static_cast<int32_t>(v);
+                else if (k == "tokenizer.ggml.eos_token_id") eos_id = static_cast<int32_t>(v);
+                else if (k == "tokenizer.ggml.eot_token_id") eot_id = static_cast<int32_t>(v);
+                else if (k == "tokenizer.ggml.padding_token_id") pad_id = static_cast<int32_t>(v);
+                else if (k == "tokenizer.ggml.unknown_token_id") unk_id = static_cast<int32_t>(v);
+                else if (k == "tokenizer.ggml.add_bos_token") add_bos = (v != 0);
+                else if (k == "tokenizer.ggml.add_eos_token") add_eos = (v != 0);
+                else if (k == "tokenizer.ggml.add_space_prefix") {
+                    add_space_prefix = (v != 0);
+                    has_add_space_prefix = true;
+                }
+            }
+        }
+
+        if (tokens.empty()) {
+            throw std::runtime_error("GGUFTokenizer: missing tokenizer.ggml.tokens in " + path);
+        }
+
+        // Build token_to_id_, decoded_pieces_, byte_to_id_, and special token buckets
+        token_to_id_.reserve(tokens.size() * 2u);
+        decoded_pieces_.resize(tokens.size());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const int32_t id = static_cast<int32_t>(i);
+            const std::string& t = tokens[i];
+            const int32_t tt = (i < token_types.size()) ? token_types[i] : TOK_TYPE_NORMAL;
+            if (tt != TOK_TYPE_UNUSED) {
+                token_to_id_.emplace(t, id);
+            }
+            if (tt == TOK_TYPE_CONTROL || tt == TOK_TYPE_USER_DEFINED) {
+                if (!t.empty()) {
+                    special_by_first_[static_cast<uint8_t>(t[0])].push_back(SpecialTok{t, id});
+                    ++special_count_;
+                }
+                decoded_pieces_[i] = t;
+            } else if (tt == TOK_TYPE_UNUSED) {
+                decoded_pieces_[i].clear();
+            } else if (tt == TOK_TYPE_BYTE) {
+                int b = parse_hex_byte_token(t);
+                if (b >= 0) {
+                    byte_to_id_[static_cast<size_t>(b)] = id;
+                    decoded_pieces_[i] = std::string(1, static_cast<char>(b));
+                }
+            } else {
+                decoded_pieces_[i] = (model_type == "gpt2") ? decode_gpt2_piece(t) : decode_spm_piece(t);
+            }
+        }
+
+        if (model_type == "gpt2") {
+            for (int b = 0; b < 256; ++b) {
+                auto it = token_to_id_.find(byte_to_utf8_[static_cast<size_t>(b)]);
+                if (it != token_to_id_.end()) {
+                    byte_to_id_[static_cast<size_t>(b)] = it->second;
+                }
+            }
+        } else {
+            // Ensure <0xXX> byte fallback is mapped even if token_type array was omitted
+            for (int b = 0; b < 256; ++b) {
+                if (byte_to_id_[static_cast<size_t>(b)] >= 0) continue;
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+                auto it = token_to_id_.find(buf);
+                if (it != token_to_id_.end()) byte_to_id_[static_cast<size_t>(b)] = it->second;
+            }
+        }
+
+        // Sort each special-token first-byte bucket by descending length (longest-match-first)
+        for (auto& bucket : special_by_first_) {
+            if (bucket.size() > 1) {
+                std::sort(bucket.begin(), bucket.end(), [](const SpecialTok& a, const SpecialTok& b) {
+                    if (a.text.size() != b.text.size()) return a.text.size() > b.text.size();
+                    return a.id < b.id;
+                });
+            }
+        }
+
+        // Build integer-pair BPE merge map
+        if (!raw_merges.empty()) {
+            merges_.reserve(raw_merges.size() * 2u);
+            for (size_t r = 0; r < raw_merges.size(); ++r) {
+                const std::string& m = raw_merges[r];
+                size_t sp = m.find(' ');
+                if (sp == std::string::npos || sp == 0 || sp + 1 >= m.size()) continue;
+                std::string left = m.substr(0, sp);
+                std::string right = m.substr(sp + 1);
+                auto it_l = token_to_id_.find(left);
+                auto it_r = token_to_id_.find(right);
+                if (it_l == token_to_id_.end() || it_r == token_to_id_.end()) continue;
+                auto it_m = token_to_id_.find(left + right);
+                if (it_m == token_to_id_.end()) continue;
+                uint64_t key = pair_key(it_l->second, it_r->second);
+                merges_.emplace(key, MergeEntry{static_cast<uint32_t>(r), it_m->second});
+            }
+        }
+    }
+};
+
+} // namespace b70

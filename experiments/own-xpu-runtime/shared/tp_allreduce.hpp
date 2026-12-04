@@ -51,7 +51,7 @@ inline constexpr int TP_MAX_RANKS = 4;
 inline constexpr size_t TP_CACHELINE_FLOATS = 16u;       // 64 bytes = 16 FP32 elements
 inline constexpr size_t TP_SIMD_MIN_ELEMS = 256u;        // engage AVX-512F / AVX2 down to 256 floats
 inline constexpr size_t TP_LOCAL_REDUCE_MAX = 8192u;     // <= 32 KiB: single-barrier per-rank AVX-512 reduce
-inline constexpr uint32_t TP_SPIN_BARRIER_ITERS = 8192u;
+inline constexpr uint32_t TP_SPIN_BARRIER_ITERS = 32768u;
 inline constexpr uint32_t TP_SPIN_WORKER_ITERS = 8192u;
 
 inline void tp_cpu_pause() noexcept {
@@ -724,6 +724,7 @@ struct TPAllReduce {
     int tp = 1;
     int poll_us = 300;
     bool diag_on = false;
+    bool eventless_memcpy = true;
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
@@ -786,6 +787,7 @@ struct TPAllReduce {
         tp = tp_world;
         poll_us = env_int("B70_TP_POLL_US", 300);
         diag_on = env_flag("B70_TP_DIAG", false);
+        eventless_memcpy = env_flag("B70_TP_EVENTLESS", true);
         const int def_local_max = (tp >= 4) ? 2048 : 4096;
         local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", def_local_max)));
         reset_diag();
@@ -832,7 +834,8 @@ struct TPAllReduce {
     }
 
     // Per-rank collective executed concurrently by all `tp` ranks inside run_parallel()!
-    // Runs `while_d2h_inflight()` on CPU after enqueueing D2H and before polling/barrier (e.g. overlapped PLE gather).
+    // Runs `while_d2h_inflight()` on CPU BEFORE blocking pageable D2H so CPU work (e.g. Layer-0 PLE
+    // dequant) truly overlaps with the preceding GPU kernels already running on the in-order queue!
     // Uses 1-barrier local AVX-512 reduce for small decode vectors (<= local_reduce_max) and 2-barrier
     // partitioned same-CCX AVX-512 reduction for larger vectors (MTP verify / prefill). Bit-exact 0-ULP IEEE-754.
     template <class PreWaitFn>
@@ -850,19 +853,43 @@ struct TPAllReduce {
             while_d2h_inflight();
             return;
         }
+        // Pageable D2H blocks synchronously inside Level Zero, so execute overlapped CPU work
+        // while preceding GPU kernels are already executing on hardware BEFORE entering D2H!
+        while_d2h_inflight();
+
         const bool diag = diag_on;
+        const size_t bytes = count * sizeof(float);
+        if (!diag && !out_d2h && !out_h2d && eventless_memcpy) {
+            // Eventless fast path: skips 2 SYCL event alloc/free cycles per AllReduce (~160+/step)
+            sycl::ext::oneapi::experimental::memcpy(q, host_partials[r].data(), buf_dev, bytes);
+            q.wait();
+            barrier.arrive("TPAllReduce: peer aborted before host reduce");
+            const float* src_sum = nullptr;
+            if (count <= local_reduce_max && count <= host_sum_local[r].count) {
+                float* dst = host_sum_local[r].data();
+                reduce_slice_exact(dst, 0u, count);
+                src_sum = dst;
+            } else {
+                size_t lo = 0, hi = 0;
+                tp_partition_range_64(count, r, tp, lo, hi);
+                if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
+                barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
+                src_sum = host_sum.data();
+            }
+            sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
+            return;
+        }
+
         auto clk_ns = []() noexcept -> int64_t {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()
             ).count();
         };
         const int64_t t0 = diag ? clk_ns() : 0;
-        const size_t bytes = count * sizeof(float);
         sycl::event ev_d2h = q.memcpy(host_partials[r].data(), buf_dev, bytes);
         if (out_d2h) *out_d2h = ev_d2h;
         const int64_t t1 = diag ? clk_ns() : 0;
-        while_d2h_inflight();
-        const int64_t t2 = diag ? clk_ns() : 0;
+        const int64_t t2 = t1;
         sync_event_bounded(ev_d2h, poll_us);
         const int64_t t3 = diag ? clk_ns() : 0;
         if (diag) diag_ranks[r].last_t3_ns = t3;

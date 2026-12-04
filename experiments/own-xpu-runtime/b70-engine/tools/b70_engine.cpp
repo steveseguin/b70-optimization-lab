@@ -1,16 +1,49 @@
 // b70_engine.cpp — Single-binary unified Xe2 SYCL GGUF engine CLI & persistent --serve worker.
-// Supports llama, qwen2, qwen3, phi3, qwen3moe, gemma4 (dense & 26B-A4B MoE), and qwen35 / qwen35moe (35B-A3B)
-// with FP16 KV (lossless), Q8_0 KV (balanced), 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching (B<=32).
+// Supports llama, qwen2, qwen3, phi3, qwen3moe, gemma4 (dense & 26B-A4B MoE), qwen35 / qwen35moe, and qwen4exp (Qwen4-35B-A3B)
+// with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, MTP 0..3, & wide batching (B<=32).
 
 #include "../src/engine.hpp"
+#include "../../shared/tokenizer.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
+
+static std::string hex_encode(std::string_view raw) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(raw.size() * 2u);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        uint8_t b = static_cast<uint8_t>(raw[i]);
+        out[i * 2u]      = kHex[b >> 4];
+        out[i * 2u + 1u] = kHex[b & 0xFu];
+    }
+    return out;
+}
+
+static bool hex_decode(std::string_view hx, std::string& out) {
+    out.clear();
+    if (hx.size() % 2u != 0u) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.reserve(hx.size() / 2u);
+    for (size_t i = 0; i < hx.size(); i += 2u) {
+        int hi = nib(hx[i]);
+        int lo = nib(hx[i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
 
 static std::vector<int32_t> parse_csv_tokens(const std::string& s) {
     std::vector<int32_t> out;
@@ -32,10 +65,11 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
     return out;
 }
 
-static void run_serve_loop(b70::UniversalEngine& eng) {
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d\n",
+static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d tok=%d\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.q8_kv ? "q8" : "f16",
-                eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots);
+                eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
+                eng.mtp_draft_count(), tok ? 1 : 0);
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -49,6 +83,47 @@ static void run_serve_loop(b70::UniversalEngine& eng) {
             std::printf("@@BYE\n");
             std::fflush(stdout);
             break;
+        } else if (cmd == "V") {
+            if (!tok) {
+                std::printf("@@ERR no_tokenizer\n");
+            } else {
+                const int32_t nv = tok->vocab_size();
+                std::printf("@@VOCAB %d\n", nv);
+                for (int32_t i = 0; i < nv; ++i) {
+                    std::string hx = hex_encode(tok->piece_bytes(i, false));
+                    std::printf("%s\n", hx.c_str());
+                }
+            }
+            std::fflush(stdout);
+        } else if (cmd == "E" || cmd == "E0") {
+            if (!tok) {
+                std::printf("@@ERR no_tokenizer\n");
+            } else {
+                std::string hx;
+                iss >> hx;
+                std::string raw;
+                if (!hx.empty() && !hex_decode(hx, raw)) {
+                    std::printf("@@ERR bad_hex\n");
+                } else {
+                    const bool parse_special = (cmd == "E");
+                    auto ids = tok->encode(raw, false, parse_special);
+                    std::printf("@@IDS");
+                    for (int32_t id : ids) std::printf(" %d", id);
+                    std::printf("\n");
+                }
+            }
+            std::fflush(stdout);
+        } else if (cmd == "D") {
+            if (!tok) {
+                std::printf("@@ERR no_tokenizer\n");
+            } else {
+                std::vector<int32_t> ids;
+                int32_t id = 0;
+                while (iss >> id) ids.push_back(id);
+                std::string hx = hex_encode(tok->decode(ids, false));
+                std::printf("@@HEX %s\n", hx.c_str());
+            }
+            std::fflush(stdout);
         } else if (cmd == "R") {
             eng.reset();
             pending_tok = -1;
@@ -326,7 +401,15 @@ int main(int argc, char** argv) {
     int wide_bench = 0;
     bool q8_kv = false;
     bool serve = false;
+    bool tokenize_only = false;
+    bool chat_think = false;
+    bool has_prompt = false;
+    bool has_chat = false;
+    std::string prompt_text;
+    std::string chat_text;
+    std::string system_text;
     std::string tokens_csv;
+    std::string decode_csv;
     int gen_n = 32;
 
     for (int i = 1; i < argc; ++i) {
@@ -344,14 +427,24 @@ int main(int argc, char** argv) {
             q8_kv = (kv == "q8" || kv == "q8_0" || kv == "balanced");
         }
         else if (a == "--serve") serve = true;
-        else if (a == "--tokens" && i + 1 < argc) tokens_csv = argv[++i];
+        else if (a == "--tokenize-only") tokenize_only = true;
+        else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
+        else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
+        else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
+        else if (a == "--think") chat_think = true;
+        else if (a == "--no-think") chat_think = false;
+        else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
+        else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::printf(
                 "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/qwen3moe/phi3/gemma4/qwen35/qwen35moe/qwen4exp)\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--mtp 0..3] [--card 0 | --cards 4,5]\n"
                 "                  [--ctx 8192] [--slots 1..32] [--kv f16|q8]\n"
-                "                  [--serve | --wide-bench 1..32 --gen 64 | --tokens 1,2,3 --gen 64]\n"
+                "                  [--serve | --wide-bench 1..32 --gen 64 |\n"
+                "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
+                "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
+                "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
             );
             return 0;
         }
@@ -362,6 +455,34 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (tokenize_only) {
+        try {
+            auto tok = b70::GGUFTokenizer::from_gguf(model_path);
+            if (!decode_csv.empty()) {
+                auto ids = parse_csv_tokens(decode_csv);
+                std::string text = tok.decode(ids, false);
+                std::printf("TEXT %s\n", text.c_str());
+                return 0;
+            }
+            std::vector<int32_t> ids;
+            if (has_chat) {
+                std::vector<b70::ChatMessage> msgs;
+                if (!system_text.empty()) msgs.push_back({"system", system_text});
+                msgs.push_back({"user", chat_text});
+                ids = tok.encode_chat(msgs, chat_think);
+            } else {
+                ids = tok.encode(prompt_text, false, true);
+            }
+            std::printf("TOKENS ");
+            for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
+            std::printf("\n");
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[b70_engine] FATAL (tokenize-only): %s\n", e.what());
+            return 1;
+        }
+    }
+
     if (wide_bench > 0) {
         if (slots < wide_bench) slots = wide_bench;
         if (mtp_draft < 0) mtp_draft = 0;
@@ -369,28 +490,71 @@ int main(int argc, char** argv) {
 
     std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
     if (cards.empty()) cards.push_back(card);
+#if defined(__linux__)
+    // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default for lower TPAllReduce
+    // latency (keeps small D2H/H2D on the CCS immediate command list; respects explicit overrides).
+    // On single-card TP==1, keep copy offload enabled so async per-draft D2H overlaps MTP PLE gather!
+    if (cards.size() > 1 && !b70::env_flag("B70_COPY_OFFLOAD", false)) {
+        setenv("UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD", "1", 0);
+    }
+#endif
 
     try {
-        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft);
-        if (serve) {
-            run_serve_loop(eng);
-            return 0;
-        }
-        if (wide_bench > 0) {
-            std::vector<int32_t> user_prompt = tokens_csv.empty()
-                ? std::vector<int32_t>{}
-                : parse_csv_tokens(tokens_csv);
-            return run_wide_bench(eng, wide_bench, user_prompt, gen_n);
+        std::unique_ptr<b70::GGUFTokenizer> tok;
+        if (serve || has_prompt || has_chat) {
+            try {
+                tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
+            } catch (const std::exception& e) {
+                if (has_prompt || has_chat) throw;
+                std::fprintf(stderr, "[b70_engine] WARN: native tokenizer unavailable (%s)\n", e.what());
+            }
         }
 
-        std::vector<int32_t> prompt = tokens_csv.empty()
-            ? std::vector<int32_t>{eng.cfg.bos_id >= 0 ? eng.cfg.bos_id : 1}
-            : parse_csv_tokens(tokens_csv);
+        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft);
+        if (serve) {
+            run_serve_loop(eng, tok.get());
+            return 0;
+        }
+
+        std::vector<int32_t> chat_stops;
+        std::vector<int32_t> prompt;
+        if (has_chat && tok) {
+            std::vector<b70::ChatMessage> msgs;
+            if (!system_text.empty()) msgs.push_back({"system", system_text});
+            msgs.push_back({"user", chat_text});
+            prompt = tok->encode_chat(msgs, chat_think, &chat_stops);
+        } else if (has_prompt && tok) {
+            prompt = tok->encode(prompt_text, false, true);
+            chat_stops = tok->default_stop_ids();
+        } else if (!tokens_csv.empty()) {
+            prompt = parse_csv_tokens(tokens_csv);
+        }
+
+        if (wide_bench > 0) {
+            return run_wide_bench(eng, wide_bench, prompt, gen_n);
+        }
+
+        if (prompt.empty()) {
+            prompt = {eng.cfg.bos_id >= 0 ? eng.cfg.bos_id : 1};
+        }
 
         auto t0 = std::chrono::steady_clock::now();
         int32_t next_tok = eng.prefill(prompt);
         auto t1 = std::chrono::steady_clock::now();
         double pref_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        std::vector<int32_t> stops = chat_stops;
+        auto add_stop = [&](int32_t id) {
+            if (id < 0) return;
+            for (int32_t s : stops) if (s == id) return;
+            stops.push_back(id);
+        };
+        add_stop(eng.cfg.eos_id);
+        add_stop(eng.cfg.eot_id);
+        auto is_stop = [&](int32_t id) {
+            for (int32_t s : stops) if (s == id) return true;
+            return false;
+        };
 
         std::vector<int32_t> gen;
         gen.reserve(gen_n);
@@ -400,9 +564,7 @@ int main(int argc, char** argv) {
         if (gen_n > 0) {
             gen.push_back(cur);
             std::vector<int32_t> step_toks;
-            std::vector<int32_t> stops;
-            if (eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
-            while (static_cast<int>(gen.size()) < gen_n && cur != eng.cfg.eos_id) {
+            while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur)) {
                 if (eng.mtp_draft_count() > 0) {
                     int rem = gen_n - static_cast<int>(gen.size());
                     int dn = 0, an = 0;
@@ -412,7 +574,7 @@ int main(int argc, char** argv) {
                     for (int32_t t : step_toks) {
                         gen.push_back(t);
                         cur = t;
-                        if (cur == eng.cfg.eos_id || static_cast<int>(gen.size()) >= gen_n) break;
+                        if (is_stop(cur) || static_cast<int>(gen.size()) >= gen_n) break;
                     }
                 } else {
                     cur = eng.decode_step(cur);
@@ -440,6 +602,12 @@ int main(int argc, char** argv) {
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
         std::printf("\n");
+        if (tok && (has_prompt || has_chat)) {
+            std::vector<int32_t> clean_gen = gen;
+            if (!clean_gen.empty() && is_stop(clean_gen.back())) clean_gen.pop_back();
+            std::string decoded = tok->decode(clean_gen, true);
+            std::printf("TEXT %s\n", decoded.c_str());
+        }
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());

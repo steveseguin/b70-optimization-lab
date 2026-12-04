@@ -66,6 +66,10 @@ DEFAULT_WANT_KEYS = frozenset({
     "general.file_type",
     "general.quantization_version",
     "general.type",
+    "tokenizer.ggml.model",
+    "tokenizer.ggml.pre",
+    "tokenizer.ggml.bos_token_id",
+    "tokenizer.ggml.eos_token_id",
     "tokenizer.chat_template",
 })
 
@@ -138,9 +142,19 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
         "file_type": None,
         "file_type_name": None,
         "context_length": None,
+        "block_count": 0,
+        "embedding_length": 0,
         "expert_count": 0,
+        "expert_used_count": 0,
+        "nextn_predict_layers": 0,
+        "hyper_connection_count": 0,
         "shared_kv_layers": 0,
         "n_embd_per_layer": 0,
+        "vocab_size": 0,
+        "tokenizer_model": None,
+        "tokenizer_pre": None,
+        "bos_token_id": None,
+        "eos_token_id": None,
         "gguf_type": None,
     }
     with p.open("rb") as fh:
@@ -156,10 +170,26 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
         for _ in range(kv_count):
             key = _read_str(fh).decode("utf-8", errors="replace")
             (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
+            if key == "tokenizer.ggml.tokens" and vtype == 9:
+                atype, count = struct.unpack("<IQ", _read_exact(fh, 12))
+                meta["vocab_size"] = int(count)
+                if atype == 8:
+                    for _ in range(count):
+                        (length,) = struct.unpack("<Q", _read_exact(fh, 8))
+                        fh.seek(length, 1)
+                else:
+                    _, sz = _SCALAR_FMT[atype]
+                    fh.seek(sz * count, 1)
+                continue
             want = (
                 key in DEFAULT_WANT_KEYS
                 or key.endswith(".context_length")
+                or key.endswith(".block_count")
+                or key.endswith(".embedding_length")
                 or key.endswith(".expert_count")
+                or key.endswith(".expert_used_count")
+                or key.endswith(".nextn_predict_layers")
+                or key.endswith(".hyper_connection.count")
                 or key.endswith(".attention.shared_kv_layers")
                 or key.endswith(".embedding_length_per_layer_input")
             )
@@ -181,6 +211,14 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
                 meta["file_type_name"] = FILE_TYPE_NAMES.get(int(val), str(val))
             elif key == "general.type":
                 meta["gguf_type"] = str(val)
+            elif key == "tokenizer.ggml.model":
+                meta["tokenizer_model"] = str(val)
+            elif key == "tokenizer.ggml.pre":
+                meta["tokenizer_pre"] = str(val)
+            elif key == "tokenizer.ggml.bos_token_id":
+                meta["bos_token_id"] = int(val)
+            elif key == "tokenizer.ggml.eos_token_id":
+                meta["eos_token_id"] = int(val)
             elif key == "tokenizer.chat_template":
                 meta["chat_template"] = str(val)
             elif key.endswith(".context_length"):
@@ -189,10 +227,40 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
                         meta["context_length"] = int(val)
                     except (TypeError, ValueError):
                         pass
+            elif key.endswith(".block_count"):
+                if arch is None or key == f"{arch}.block_count":
+                    try:
+                        meta["block_count"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".embedding_length"):
+                if arch is None or key == f"{arch}.embedding_length":
+                    try:
+                        meta["embedding_length"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
             elif key.endswith(".expert_count"):
                 if arch is None or key == f"{arch}.expert_count":
                     try:
                         meta["expert_count"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".expert_used_count"):
+                if arch is None or key == f"{arch}.expert_used_count":
+                    try:
+                        meta["expert_used_count"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".nextn_predict_layers"):
+                if arch is None or key == f"{arch}.nextn_predict_layers":
+                    try:
+                        meta["nextn_predict_layers"] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            elif key.endswith(".hyper_connection.count"):
+                if arch is None or key == f"{arch}.hyper_connection.count":
+                    try:
+                        meta["hyper_connection_count"] = int(val)
                     except (TypeError, ValueError):
                         pass
             elif key.endswith(".attention.shared_kv_layers"):
