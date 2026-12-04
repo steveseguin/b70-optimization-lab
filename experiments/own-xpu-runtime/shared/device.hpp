@@ -452,6 +452,80 @@ struct DeviceContext {
         return w;
     }
 
+    // Upload arbitrary list of output rows `row_ids[0..n_rows-1]` into a compact contiguous 2D weight
+    // (e.g. MTP draft shortlist slice from output.weight, bounded 16 MiB pageable staging buffer).
+    DevWeight upload_weight_row_indices(const TensorInfo& ti, const int32_t* row_ids, int n_rows,
+                                        std::vector<uint8_t>& stage) {
+        if (n_rows <= 0) throw std::runtime_error("upload_weight_row_indices: n_rows <= 0 for " + ti.name);
+        DevWeight w;
+        w.type = ti.type;
+        w.K = static_cast<int>(ti.ne[0]);
+        w.N = n_rows;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const int64_t max_rows = static_cast<int64_t>(ti.ne[1]);
+        const size_t max_rows_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, w.row_bytes));
+        int off = 0;
+        while (off < n_rows) {
+            int cnt = static_cast<int>(std::min<size_t>(max_rows_per_chunk, static_cast<size_t>(n_rows - off)));
+            for (int i = 0; i < cnt; ++i) {
+                const int32_t rid = row_ids[off + i];
+                if (rid < 0 || static_cast<int64_t>(rid) >= max_rows) {
+                    throw std::out_of_range("upload_weight_row_indices: row id out of range for " + ti.name);
+                }
+                std::memcpy(stage.data() + static_cast<size_t>(i) * w.row_bytes,
+                            ti.host_ptr + static_cast<size_t>(rid) * w.row_bytes,
+                            w.row_bytes);
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(off) * w.row_bytes,
+                     stage.data(),
+                     static_cast<size_t>(cnt) * w.row_bytes).wait();
+            off += cnt;
+        }
+        return w;
+    }
+
+    // Upload 2D F32 weight as lossless GGML_BF16 iff certified 0-ULP exact ((bits & 0xFFFF) == 0 across all elements).
+    // Falls back to upload_weight() unchanged if any element has non-zero lower 16 bits or tensor is not 2D F32.
+    DevWeight upload_weight_bf16_if_exact(const TensorInfo& ti, std::vector<uint8_t>& stage,
+                                          const MappedFile* mf = nullptr, bool* out_was_bf16 = nullptr) {
+        if (out_was_bf16) *out_was_bf16 = false;
+        if (ti.type != GGML_F32 || ti.n_dims != 2) {
+            return upload_weight(ti, stage, mf);
+        }
+        const size_t n_elems = static_cast<size_t>(ti.ne[0]) * static_cast<size_t>(ti.ne[1]);
+        if (!certify_f32_exact_bf16(ti.host_ptr, n_elems)) {
+            return upload_weight(ti, stage, mf);
+        }
+        DevWeight w;
+        w.type = GGML_BF16;
+        w.K = static_cast<int>(ti.ne[0]);
+        w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(GGML_BF16, ti.ne[0]);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t chunk_elems = std::max<size_t>(1, stage.size() / sizeof(uint16_t));
+        size_t off = 0;
+        while (off < n_elems) {
+            size_t cnt = std::min(chunk_elems, n_elems - off);
+            pack_f32_to_bf16_exact(ti.host_ptr + off * 4u,
+                                   reinterpret_cast<uint16_t*>(stage.data()),
+                                   cnt);
+            q.memcpy(w.ptr + off * 2u, stage.data(), cnt * 2u).wait();
+            if (mf) mf->release_pages(ti.host_ptr + off * 4u, cnt * 4u);
+            off += cnt;
+        }
+        if (out_was_bf16) *out_was_bf16 = true;
+        return w;
+    }
+
     // Upload contiguous slice of input columns [col0 .. col0 + n_cols - 1] per row (Row-parallel TP shard)
     DevWeight upload_weight_col_slice(const TensorInfo& ti, int col0, int n_cols,
                                       std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
@@ -550,6 +624,138 @@ struct DeviceContext {
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
         const uint8_t* src = ti.host_ptr + static_cast<size_t>(exp0) * w.expert_bytes;
         upload_bytes_staged(w.ptr, src, w.nbytes, stage, mf);
+        return w;
+    }
+
+    // Upload a 2D slice of experts [exp0 .. exp0 + n_exp) x output rows [row0 .. row0 + n_rows)
+    // from 3D MoE tensor [K, N_full, E_full] (n_ff-split / 2x2 hybrid TP for ffn_gate_exps / ffn_up_exps!).
+    DevWeight upload_weight_expert_row_slice(const TensorInfo& ti, int exp0, int n_exp,
+                                             int row0, int n_rows,
+                                             std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
+        if (exp0 < 0 || n_exp <= 0 || exp0 + n_exp > static_cast<int>(ti.ne[2]) ||
+            row0 < 0 || n_rows <= 0 || row0 + n_rows > static_cast<int>(ti.ne[1])) {
+            throw std::runtime_error("TP expert row slice out of bounds for " + ti.name);
+        }
+        DevWeight w;
+        w.type = ti.type;
+        w.K = static_cast<int>(ti.ne[0]);
+        w.N = n_rows;
+        w.n_experts = n_exp;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        const size_t full_exp_bytes = w.row_bytes * static_cast<size_t>(ti.ne[1]);
+        const size_t row_byte_off   = w.row_bytes * static_cast<size_t>(row0);
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+        w.nbytes = w.expert_bytes * static_cast<size_t>(n_exp);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_exp_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, w.expert_bytes));
+        int e = 0;
+        while (e < n_exp) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_exp_per_chunk, static_cast<size_t>(n_exp - e)));
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* src = ti.host_ptr + static_cast<size_t>(exp0 + e + i) * full_exp_bytes + row_byte_off;
+                std::memcpy(stage.data() + static_cast<size_t>(i) * w.expert_bytes, src, w.expert_bytes);
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+            if (mf) {
+                mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
+                                  static_cast<size_t>(cnt) * full_exp_bytes);
+            }
+            e += cnt;
+        }
+        return w;
+    }
+
+    // Upload a 2D slice of fused gate_up MoE tensor [K, 2*FF_full, E_full]:
+    // for each expert in [exp0 .. exp0+n_exp), packs gate[row0..row0+n_rows) followed by up[ff_full+row0..+n_rows).
+    DevWeight upload_weight_expert_gate_up_row_slice(const TensorInfo& ti, int exp0, int n_exp,
+                                                     int ff_full, int row0, int n_rows,
+                                                     std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
+        if (exp0 < 0 || n_exp <= 0 || exp0 + n_exp > static_cast<int>(ti.ne[2]) ||
+            row0 < 0 || n_rows <= 0 || row0 + n_rows > ff_full || 2 * ff_full > static_cast<int>(ti.ne[1])) {
+            throw std::runtime_error("TP expert fused gate_up row slice out of bounds for " + ti.name);
+        }
+        DevWeight w;
+        w.type = ti.type;
+        w.K = static_cast<int>(ti.ne[0]);
+        w.N = 2 * n_rows;
+        w.n_experts = n_exp;
+        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+        const size_t full_exp_bytes = w.row_bytes * static_cast<size_t>(ti.ne[1]);
+        const size_t half_bytes     = w.row_bytes * static_cast<size_t>(n_rows);
+        const size_t gate_off       = w.row_bytes * static_cast<size_t>(row0);
+        const size_t up_off         = w.row_bytes * static_cast<size_t>(ff_full + row0);
+        w.expert_bytes = 2u * half_bytes;
+        w.nbytes = w.expert_bytes * static_cast<size_t>(n_exp);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_exp_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, w.expert_bytes));
+        int e = 0;
+        while (e < n_exp) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_exp_per_chunk, static_cast<size_t>(n_exp - e)));
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* esrc = ti.host_ptr + static_cast<size_t>(exp0 + e + i) * full_exp_bytes;
+                uint8_t* edst = stage.data() + static_cast<size_t>(i) * w.expert_bytes;
+                std::memcpy(edst,              esrc + gate_off, half_bytes);
+                std::memcpy(edst + half_bytes, esrc + up_off,   half_bytes);
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+            if (mf) {
+                mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
+                                  static_cast<size_t>(cnt) * full_exp_bytes);
+            }
+            e += cnt;
+        }
+        return w;
+    }
+
+    // Upload a 2D slice of experts [exp0 .. exp0 + n_exp) x input columns [col0 .. col0 + n_cols)
+    // from 3D MoE tensor [K_full, N, E_full] (lossless quant-block-aligned n_ff-split / 2x2 hybrid for ffn_down_exps!).
+    DevWeight upload_weight_expert_col_slice(const TensorInfo& ti, int exp0, int n_exp,
+                                             int col0, int n_cols,
+                                             std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
+        const size_t bl = ggml_block_elems(ti.type);
+        if (exp0 < 0 || n_exp <= 0 || exp0 + n_exp > static_cast<int>(ti.ne[2]) ||
+            col0 < 0 || n_cols <= 0 || col0 + n_cols > static_cast<int>(ti.ne[0]) ||
+            (col0 % static_cast<int>(bl) != 0) || (n_cols % static_cast<int>(bl) != 0)) {
+            throw std::runtime_error("TP expert col slice invalid or not aligned to quant block size for " + ti.name);
+        }
+        DevWeight w;
+        w.type = ti.type;
+        w.K = n_cols;
+        w.N = static_cast<int>(ti.ne[1]);
+        w.n_experts = n_exp;
+        const size_t full_rb        = ggml_row_bytes(ti.type, ti.ne[0]);
+        const size_t sub_rb         = ggml_row_bytes(ti.type, n_cols);
+        const size_t col_byte_off   = ggml_row_bytes(ti.type, col0);
+        const size_t full_exp_bytes = full_rb * static_cast<size_t>(w.N);
+        w.row_bytes = sub_rb;
+        w.expert_bytes = sub_rb * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes * static_cast<size_t>(n_exp);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_exp_per_chunk = std::max<size_t>(1, stage.size() / std::max<size_t>(1, w.expert_bytes));
+        int e = 0;
+        while (e < n_exp) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_exp_per_chunk, static_cast<size_t>(n_exp - e)));
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* esrc = ti.host_ptr + static_cast<size_t>(exp0 + e + i) * full_exp_bytes + col_byte_off;
+                uint8_t* edst = stage.data() + static_cast<size_t>(i) * w.expert_bytes;
+                for (int row = 0; row < w.N; ++row) {
+                    std::memcpy(edst + static_cast<size_t>(row) * sub_rb,
+                                esrc + static_cast<size_t>(row) * full_rb, sub_rb);
+                }
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+            if (mf) {
+                mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
+                                  static_cast<size_t>(cnt) * full_exp_bytes);
+            }
+            e += cnt;
+        }
         return w;
     }
 

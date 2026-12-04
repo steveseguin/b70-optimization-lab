@@ -60,15 +60,15 @@ public:
         } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
             graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
         } else if (cfg.arch == "qwen4exp") {
-            if (wide_slots > 1) {
-                throw std::runtime_error("qwen4exp supports 1 slot only (got --slots " + std::to_string(wide_slots) + ")");
-            }
-            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft);
+            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots);
         } else {
             throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
         }
         if (!graph->supports_wide_batch()) {
             wide_slots = graph->max_wide_slots();
+        }
+        if (graph->slot_ctx_limit() > 0) {
+            max_ctx = graph->slot_ctx_limit();
         }
 
         total_vram_bytes = graph->total_vram_bytes();

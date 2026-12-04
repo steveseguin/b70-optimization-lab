@@ -60,6 +60,8 @@ enum GGMLType : uint32_t {
     GGML_BF16    = 30,
     GGML_MXFP4   = 39,
     GGML_NVFP4   = 40,
+    // Internal runtime-only repacked layouts (0 extra VRAM, never written to GGUF files)
+    GGML_Q8_0_P  = 1008, // Planar Q8_0: [N, K] contiguous int8 qs followed by [N, K/32] contiguous fp16 scales
 };
 
 inline size_t ggml_block_elems(uint32_t t) {
@@ -71,6 +73,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_Q4_0:   return 32;
         case GGML_Q5_0:   return 32;
         case GGML_Q8_0:   return 32;
+        case GGML_Q8_0_P: return 32;
         case GGML_Q4_K:   return 256;
         case GGML_Q5_K:   return 256;
         case GGML_Q6_K:   return 256;
@@ -90,6 +93,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_Q4_0:   return 18;
         case GGML_Q5_0:   return 22;
         case GGML_Q8_0:   return 34;
+        case GGML_Q8_0_P: return 34;
         case GGML_Q4_K:   return 144;
         case GGML_Q5_K:   return 176;
         case GGML_Q6_K:   return 210;
@@ -120,6 +124,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_Q4_0:   return "Q4_0";
         case GGML_Q5_0:   return "Q5_0";
         case GGML_Q8_0:   return "Q8_0";
+        case GGML_Q8_0_P: return "Q8_0_P";
         case GGML_Q4_K:   return "Q4_K";
         case GGML_Q5_K:   return "Q5_K";
         case GGML_Q6_K:   return "Q6_K";
@@ -455,6 +460,7 @@ struct ModelConfig {
     int bos_id = -1;
     int eos_id = -1;
     int eot_id = -1;
+    std::vector<int32_t> control_token_ids;
 
     // Gemma 4 extensions
     int swa_window = 0;
@@ -532,6 +538,7 @@ public:
 private:
     const MappedFile* cur_file_ = nullptr;
     size_t pos_ = 0;
+    std::vector<int32_t> control_token_ids_;
 
     template <typename T>
     T read_pod() {
@@ -585,6 +592,19 @@ private:
                     throw std::runtime_error("GGUF string array truncated");
                 }
                 pos_ += static_cast<size_t>(len);
+            }
+        } else if (store_meta && k == "tokenizer.ggml.token_type" && (at == 4 || at == 5)) {
+            size_t elem_sz = scalar_size(at);
+            if (cnt > static_cast<uint64_t>((cur_file_->size - pos_) / elem_sz)) {
+                throw std::runtime_error("GGUF token_type array truncated");
+            }
+            control_token_ids_.clear();
+            for (uint64_t i = 0; i < cnt; ++i) {
+                int64_t v = read_int_scalar(at);
+                // LLAMA_TOKEN_TYPE_CONTROL == 3 (e.g. <|endoftext|>, <|im_start|>, <|im_end|>, <think>, </think>)
+                if (v == 3 && control_token_ids_.size() < 1024u) {
+                    control_token_ids_.push_back(static_cast<int32_t>(i));
+                }
             }
         } else if (store_meta && cnt <= 512 &&
                    (at == 0 || at == 1 || at == 2 || at == 3 || at == 4 || at == 5 || at == 7 || at == 10 || at == 11)) {
@@ -918,7 +938,61 @@ private:
         if (meta_i.count("tokenizer.ggml.bos_token_id")) cfg.bos_id = static_cast<int>(meta_i["tokenizer.ggml.bos_token_id"]);
         if (meta_i.count("tokenizer.ggml.eos_token_id")) cfg.eos_id = static_cast<int>(meta_i["tokenizer.ggml.eos_token_id"]);
         if (meta_i.count("tokenizer.ggml.eot_token_id")) cfg.eot_id = static_cast<int>(meta_i["tokenizer.ggml.eot_token_id"]);
+        cfg.control_token_ids = control_token_ids_;
     }
 };
+
+// Lossless F32 -> BF16 certification: returns true iff every FP32 element has zero lower 16 bits
+// ((u32 & 0xFFFF) == 0), guaranteeing 0-ULP bit-identical IEEE-754 round-trip via hi16 packing.
+inline bool certify_f32_exact_bf16(const uint8_t* src, size_t n_elems) noexcept {
+    for (size_t i = 0; i < n_elems; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, src + i * 4u, 4u);
+        if ((bits & 0xFFFFu) != 0u) return false;
+    }
+    return true;
+}
+
+inline void pack_f32_to_bf16_exact(const uint8_t* src, uint16_t* dst, size_t n_elems) noexcept {
+    for (size_t i = 0; i < n_elems; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, src + i * 4u, 4u);
+        dst[i] = static_cast<uint16_t>(bits >> 16);
+    }
+}
+
+// Build strictly ascending deduplicated MTP draft shortlist of exact size min(target_size, vocab_size).
+// Includes all valid special/control token IDs in [0, vocab_size) plus lowest-ID (highest-frequency BPE) tokens.
+inline std::vector<int32_t> build_mtp_shortlist_ids(
+    int vocab_size, int target_size, const std::vector<int32_t>& special_ids
+) {
+    if (vocab_size <= 0 || target_size <= 0) return {};
+    const int S = std::min(target_size, vocab_size);
+    std::vector<int32_t> specials;
+    specials.reserve(special_ids.size());
+    for (int32_t id : special_ids) {
+        if (id >= 0 && id < vocab_size) specials.push_back(id);
+    }
+    std::sort(specials.begin(), specials.end());
+    specials.erase(std::unique(specials.begin(), specials.end()), specials.end());
+    if (static_cast<int>(specials.size()) > S) {
+        specials.resize(static_cast<size_t>(S));
+    }
+
+    std::vector<int32_t> out;
+    out.reserve(static_cast<size_t>(S));
+    const int need_low = S - static_cast<int>(specials.size());
+    int low_added = 0;
+    size_t sp_idx = 0;
+    for (int32_t id = 0; id < vocab_size && low_added < need_low; ++id) {
+        while (sp_idx < specials.size() && specials[sp_idx] < id) ++sp_idx;
+        if (sp_idx < specials.size() && specials[sp_idx] == id) continue;
+        out.push_back(id);
+        ++low_added;
+    }
+    for (int32_t id : specials) out.push_back(id);
+    std::sort(out.begin(), out.end());
+    return out;
+}
 
 } // namespace b70

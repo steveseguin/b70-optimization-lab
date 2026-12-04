@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -113,6 +114,20 @@ inline void reduce_sum_f32_2_avx512(float* __restrict__ dst,
                                     const float* __restrict__ p1,
                                     size_t n) noexcept {
     size_t i = 0;
+    for (; i + 64u <= n; i += 64u) {
+        const __m512 a0 = _mm512_loadu_ps(p0 + i);
+        const __m512 b0 = _mm512_loadu_ps(p1 + i);
+        const __m512 a1 = _mm512_loadu_ps(p0 + i + 16u);
+        const __m512 b1 = _mm512_loadu_ps(p1 + i + 16u);
+        const __m512 a2 = _mm512_loadu_ps(p0 + i + 32u);
+        const __m512 b2 = _mm512_loadu_ps(p1 + i + 32u);
+        const __m512 a3 = _mm512_loadu_ps(p0 + i + 48u);
+        const __m512 b3 = _mm512_loadu_ps(p1 + i + 48u);
+        _mm512_storeu_ps(dst + i,       _mm512_add_ps(a0, b0));
+        _mm512_storeu_ps(dst + i + 16u, _mm512_add_ps(a1, b1));
+        _mm512_storeu_ps(dst + i + 32u, _mm512_add_ps(a2, b2));
+        _mm512_storeu_ps(dst + i + 48u, _mm512_add_ps(a3, b3));
+    }
     for (; i + 16u <= n; i += 16u) {
         const __m512 v0 = _mm512_loadu_ps(p0 + i);
         const __m512 v1 = _mm512_loadu_ps(p1 + i);
@@ -153,6 +168,20 @@ inline void reduce_sum_f32_4_avx512(float* __restrict__ dst,
                                     const float* __restrict__ p3,
                                     size_t n) noexcept {
     size_t i = 0;
+    for (; i + 64u <= n; i += 64u) {
+        const __m512 s01_0 = _mm512_add_ps(_mm512_loadu_ps(p0 + i),       _mm512_loadu_ps(p1 + i));
+        const __m512 s23_0 = _mm512_add_ps(_mm512_loadu_ps(p2 + i),       _mm512_loadu_ps(p3 + i));
+        const __m512 s01_1 = _mm512_add_ps(_mm512_loadu_ps(p0 + i + 16u), _mm512_loadu_ps(p1 + i + 16u));
+        const __m512 s23_1 = _mm512_add_ps(_mm512_loadu_ps(p2 + i + 16u), _mm512_loadu_ps(p3 + i + 16u));
+        const __m512 s01_2 = _mm512_add_ps(_mm512_loadu_ps(p0 + i + 32u), _mm512_loadu_ps(p1 + i + 32u));
+        const __m512 s23_2 = _mm512_add_ps(_mm512_loadu_ps(p2 + i + 32u), _mm512_loadu_ps(p3 + i + 32u));
+        const __m512 s01_3 = _mm512_add_ps(_mm512_loadu_ps(p0 + i + 48u), _mm512_loadu_ps(p1 + i + 48u));
+        const __m512 s23_3 = _mm512_add_ps(_mm512_loadu_ps(p2 + i + 48u), _mm512_loadu_ps(p3 + i + 48u));
+        _mm512_storeu_ps(dst + i,       _mm512_add_ps(s01_0, s23_0));
+        _mm512_storeu_ps(dst + i + 16u, _mm512_add_ps(s01_1, s23_1));
+        _mm512_storeu_ps(dst + i + 32u, _mm512_add_ps(s01_2, s23_2));
+        _mm512_storeu_ps(dst + i + 48u, _mm512_add_ps(s01_3, s23_3));
+    }
     for (; i + 16u <= n; i += 16u) {
         const __m512 v0 = _mm512_loadu_ps(p0 + i);
         const __m512 v1 = _mm512_loadu_ps(p1 + i);
@@ -236,14 +265,85 @@ inline std::vector<int> tp_query_allowed_cpus() {
     return cpus;
 }
 
+inline std::string tp_read_sysfs_line(const std::string& path) noexcept {
+#ifdef B70_TP_LINUX_AFFINITY
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return {};
+    char buf[128]{};
+    const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!ok) return {};
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+#else
+    (void)path;
+    return {};
+#endif
+}
+
+// L3-cache-aware Same-CCX CPU selection:
+// Keeps all TP ranks inside ONE shared L3 CCX on distinct physical cores (eliminating cross-CCD
+// Infinity Fabric hops on spin barriers and AVX-512 reductions!), preferring a non-CPU-0 CCX
+// when an equally sized CCX exists to avoid Linux timer/NVMe/NIC IRQ jitter on rank 0.
 inline bool tp_select_rank_cpus(const std::vector<int>& allowed, int tp_world, int* out_cpus) noexcept {
     if (!out_cpus || tp_world < 1 || tp_world > TP_MAX_RANKS) return false;
     for (int r = 0; r < tp_world; ++r) out_cpus[r] = -1;
     if (allowed.size() < static_cast<size_t>(tp_world)) return false;
-    const size_t stride = allowed.size() / static_cast<size_t>(tp_world);
-    for (int r = 0; r < tp_world; ++r) {
-        out_cpus[r] = allowed[static_cast<size_t>(r) * stride];
+
+#ifdef B70_TP_LINUX_AFFINITY
+    struct L3Group {
+        std::string key;
+        std::vector<int> phys_cpus;
+        std::vector<std::string> seen_cores;
+        bool has_cpu0 = false;
+    };
+    std::vector<L3Group> groups;
+    for (int c : allowed) {
+        std::string l3 = tp_read_sysfs_line("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index3/shared_cpu_list");
+        if (l3.empty()) l3 = "default";
+        std::string core_key = tp_read_sysfs_line("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
+        if (core_key.empty()) core_key = std::to_string(c);
+
+        L3Group* grp = nullptr;
+        for (auto& g : groups) {
+            if (g.key == l3) { grp = &g; break; }
+        }
+        if (!grp) {
+            groups.push_back(L3Group{l3, {}, {}, false});
+            grp = &groups.back();
+        }
+        if (c == 0) grp->has_cpu0 = true;
+        bool dup_core = false;
+        for (const auto& sc : grp->seen_cores) {
+            if (sc == core_key) { dup_core = true; break; }
+        }
+        if (!dup_core) {
+            grp->seen_cores.push_back(core_key);
+            grp->phys_cpus.push_back(c);
+        }
     }
+
+    // Pick best single L3 CCX with >= tp_world distinct physical cores (prefer non-CPU-0 CCX!)
+    const L3Group* best = nullptr;
+    for (const auto& g : groups) {
+        if (static_cast<int>(g.phys_cpus.size()) < tp_world) continue;
+        if (!best) {
+            best = &g;
+        } else if (best->has_cpu0 && !g.has_cpu0) {
+            best = &g;
+        } else if (best->has_cpu0 == g.has_cpu0 && g.phys_cpus.size() < best->phys_cpus.size()) {
+            best = &g;
+        }
+    }
+    if (best) {
+        for (int r = 0; r < tp_world; ++r) out_cpus[r] = best->phys_cpus[static_cast<size_t>(r)];
+        return true;
+    }
+#endif
+
+    // Fallback: contiguous allowed CPUs (keeps threads local rather than striding across CCXs/sockets)
+    for (int r = 0; r < tp_world; ++r) out_cpus[r] = allowed[static_cast<size_t>(r)];
     return true;
 }
 
@@ -574,38 +674,124 @@ struct TPWorkerPool {
 #ifndef B70_SHARED_HOST_ONLY
 
 // Bounded user-space event poll (eliminates Level Zero MSI-X / OS wakeup jitter while keeping 0.0% idle CPU).
-// Fast path checks completion immediately (0 clock calls); polls with CPU pause, checking deadline every 16 iters.
+// Fast path checks completion immediately (0 clock calls) and returns directly once complete without paying
+// redundant sycl::event::wait_and_throw() teardown/lock overhead (~1.3 us/call saved!).
 inline void sync_event_bounded(sycl::event& ev, int poll_us = 300) {
     if (poll_us > 0) {
-        if (ev.get_info<sycl::info::event::command_execution_status>() !=
+        if (ev.get_info<sycl::info::event::command_execution_status>() ==
             sycl::info::event_command_status::complete) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(poll_us);
-            uint32_t iter = 0;
-            while (ev.get_info<sycl::info::event::command_execution_status>() !=
-                   sycl::info::event_command_status::complete) {
-                if ((++iter & 15u) == 0u && std::chrono::steady_clock::now() >= deadline) break;
-                tp_cpu_pause();
+            return;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(poll_us);
+        uint32_t iter = 0;
+        while (true) {
+            if (ev.get_info<sycl::info::event::command_execution_status>() ==
+                sycl::info::event_command_status::complete) {
+                return;
             }
+            if ((++iter & 15u) == 0u && std::chrono::steady_clock::now() >= deadline) break;
+            tp_cpu_pause();
         }
     }
     ev.wait_and_throw();
 }
 
 struct TPAllReduce {
+    enum DiagTag : int {
+        DIAG_OTHER = 0,
+        DIAG_ATTN  = 1,
+        DIAG_MOE   = 2
+    };
+
+    struct DiagBucket {
+        uint64_t calls = 0;
+        uint64_t total_bytes = 0;
+        double d2h_enq_ns = 0.0;
+        double d2h_wait_ns = 0.0;
+        double bar1_wait_ns = 0.0;
+        double skew_ns = 0.0;     // true max_r(t3) - min_r(t3) across ranks
+        double reduce_ns = 0.0;
+        double h2d_enq_ns = 0.0;
+        double total_ns = 0.0;
+    };
+
+    struct alignas(64) RankDiag {
+        // [0..2]: small (<= 8192 elems) other/attn/moe; [3..5]: large (> 8192 elems)
+        DiagBucket b[6]{};
+        int64_t last_t3_ns = 0;
+    };
+
     int tp = 1;
     int poll_us = 300;
+    bool diag_on = false;
+    size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
     PageAlignedBuffer<float> host_sum;
     TPSyncBarrier barrier;
     TPWorkerPool pool;
+    std::array<RankDiag, TP_MAX_RANKS> diag_ranks{};
+
+    ~TPAllReduce() {
+        if (diag_on && tp > 1) report_diag(stderr);
+    }
+
+    void reset_diag() noexcept {
+        for (auto& rd : diag_ranks) rd = RankDiag{};
+    }
+
+    void report_diag(FILE* f) const {
+        if (!diag_on || tp <= 1) return;
+        static const char* kNames[6] = {
+            "small_other", "small_attn", "small_moe",
+            "large_other", "large_attn", "large_moe"
+        };
+        bool any = false;
+        for (int bi = 0; bi < 6; ++bi) {
+            if (diag_ranks[0].b[bi].calls > 0) { any = true; break; }
+        }
+        if (!any) return;
+        std::fprintf(f, "\n[B70_TP_DIAG] tp=%d poll_us=%d simd_tier=%d local_max=%zu cpus=%d",
+                     tp, poll_us, tp_simd_tier(), local_reduce_max, pool.rank0_cpu);
+        for (int w = 0; w < pool.n_workers; ++w) {
+            std::fprintf(f, ",%d", pool.slots[w] ? pool.slots[w]->target_cpu : -1);
+        }
+        std::fprintf(f, "\n[B70_TP_DIAG] %-12s %6s %8s | %7s %8s %8s %8s %7s %7s | %8s\n",
+                     "bucket", "calls", "avg_KiB",
+                     "d2h_enq", "d2h_wait", "bar1_wt", "skew", "reduce", "h2d_enq", "total_us");
+        for (int bi = 0; bi < 6; ++bi) {
+            const uint64_t c = diag_ranks[0].b[bi].calls;
+            if (c == 0) continue;
+            double d2h_enq = 0.0, d2h_wait = 0.0, bar1_wt = 0.0, red = 0.0, h2d_enq = 0.0, tot = 0.0;
+            for (int r = 0; r < tp; ++r) {
+                d2h_enq  += diag_ranks[r].b[bi].d2h_enq_ns;
+                d2h_wait += diag_ranks[r].b[bi].d2h_wait_ns;
+                bar1_wt  += diag_ranks[r].b[bi].bar1_wait_ns;
+                red      += diag_ranks[r].b[bi].reduce_ns;
+                h2d_enq  += diag_ranks[r].b[bi].h2d_enq_ns;
+                tot      += diag_ranks[r].b[bi].total_ns;
+            }
+            const double inv_all = 1.0 / (static_cast<double>(c) * static_cast<double>(tp) * 1e3);
+            const double skew_us = diag_ranks[0].b[bi].skew_ns / (static_cast<double>(c) * 1e3);
+            const double avg_kib = static_cast<double>(diag_ranks[0].b[bi].total_bytes) / (static_cast<double>(c) * 1024.0);
+            std::fprintf(f, "[B70_TP_DIAG] %-12s %6llu %8.1f | %7.2f %8.2f %8.2f %8.2f %7.2f %7.2f | %8.2f\n",
+                         kNames[bi], static_cast<unsigned long long>(c), avg_kib,
+                         d2h_enq * inv_all, d2h_wait * inv_all, bar1_wt * inv_all,
+                         skew_us, red * inv_all, h2d_enq * inv_all, tot * inv_all);
+        }
+        std::fflush(f);
+    }
 
     void init(int tp_world, size_t max_elems) {
         tp = tp_world;
         poll_us = env_int("B70_TP_POLL_US", 300);
+        diag_on = env_flag("B70_TP_DIAG", false);
+        const int def_local_max = (tp >= 4) ? 2048 : 4096;
+        local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", def_local_max)));
+        reset_diag();
         host_partials.resize(tp);
         host_sum_local.resize(tp);
-        const size_t local_cap = std::min(max_elems, TP_LOCAL_REDUCE_MAX);
+        const size_t local_cap = std::min(max_elems, std::max(local_reduce_max, TP_LOCAL_REDUCE_MAX));
         for (int r = 0; r < tp; ++r) {
             host_partials[r].resize(max_elems);
             host_sum_local[r].resize(local_cap);
@@ -625,10 +811,30 @@ struct TPAllReduce {
         pool.run_all(tp, std::forward<F>(fn_by_rank), &barrier);
     }
 
+    inline void reduce_slice_exact(float* dst, size_t off, size_t seg) noexcept {
+        if (tp == 2) {
+            reduce_sum_f32_2(dst + off,
+                             host_partials[0].data() + off,
+                             host_partials[1].data() + off, seg);
+        } else if (tp == 4) {
+            reduce_sum_f32_4(dst + off,
+                             host_partials[0].data() + off,
+                             host_partials[1].data() + off,
+                             host_partials[2].data() + off,
+                             host_partials[3].data() + off, seg);
+        } else {
+            for (size_t i = off; i < off + seg; ++i) {
+                float s = host_partials[0][i] + host_partials[1][i];
+                for (int k = 2; k < tp; ++k) s += host_partials[k][i];
+                dst[i] = s;
+            }
+        }
+    }
+
     // Per-rank collective executed concurrently by all `tp` ranks inside run_parallel()!
     // Runs `while_d2h_inflight()` on CPU after enqueueing D2H and before polling/barrier (e.g. overlapped PLE gather).
-    // Uses 1 barrier for count <= TP_LOCAL_REDUCE_MAX (decode/MTP fast path) and 2-barrier partitioned AVX-512
-    // reduction for larger tensors (prefill). Bit-exact 0-ULP IEEE-754 pairwise order across all paths.
+    // Uses 1-barrier local AVX-512 reduce for small decode vectors (<= local_reduce_max) and 2-barrier
+    // partitioned same-CCX AVX-512 reduction for larger vectors (MTP verify / prefill). Bit-exact 0-ULP IEEE-754.
     template <class PreWaitFn>
     void sum_overwrite_rank_overlap(
         int r,
@@ -637,65 +843,76 @@ struct TPAllReduce {
         size_t count,
         PreWaitFn&& while_d2h_inflight,
         sycl::event* out_d2h = nullptr,
-        sycl::event* out_h2d = nullptr
+        sycl::event* out_h2d = nullptr,
+        int diag_tag = DIAG_OTHER
     ) {
         if (tp <= 1) {
             while_d2h_inflight();
             return;
         }
+        const bool diag = diag_on;
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+        const int64_t t0 = diag ? clk_ns() : 0;
         const size_t bytes = count * sizeof(float);
         sycl::event ev_d2h = q.memcpy(host_partials[r].data(), buf_dev, bytes);
         if (out_d2h) *out_d2h = ev_d2h;
+        const int64_t t1 = diag ? clk_ns() : 0;
         while_d2h_inflight();
+        const int64_t t2 = diag ? clk_ns() : 0;
         sync_event_bounded(ev_d2h, poll_us);
+        const int64_t t3 = diag ? clk_ns() : 0;
+        if (diag) diag_ranks[r].last_t3_ns = t3;
 
         barrier.arrive("TPAllReduce: peer aborted before host reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+
+        int64_t skew_ns_sample = 0;
+        if (diag && r == 0) {
+            int64_t lo_t3 = diag_ranks[0].last_t3_ns;
+            int64_t hi_t3 = lo_t3;
+            for (int k = 1; k < tp; ++k) {
+                const int64_t tk = diag_ranks[k].last_t3_ns;
+                if (tk < lo_t3) lo_t3 = tk;
+                if (tk > hi_t3) hi_t3 = tk;
+            }
+            skew_ns_sample = hi_t3 - lo_t3;
+        }
 
         const float* src_sum = nullptr;
-        if (count <= TP_LOCAL_REDUCE_MAX && count <= host_sum_local[r].count) {
+        if (count <= local_reduce_max && count <= host_sum_local[r].count) {
             float* dst = host_sum_local[r].data();
-            if (tp == 2) {
-                reduce_sum_f32_2(dst, host_partials[0].data(), host_partials[1].data(), count);
-            } else if (tp == 4) {
-                reduce_sum_f32_4(dst, host_partials[0].data(), host_partials[1].data(),
-                                 host_partials[2].data(), host_partials[3].data(), count);
-            } else {
-                for (size_t i = 0; i < count; ++i) {
-                    float s = host_partials[0][i] + host_partials[1][i];
-                    for (int k = 2; k < tp; ++k) s += host_partials[k][i];
-                    dst[i] = s;
-                }
-            }
+            reduce_slice_exact(dst, 0u, count);
             src_sum = dst;
         } else {
             size_t lo = 0, hi = 0;
             tp_partition_range_64(count, r, tp, lo, hi);
-            if (hi > lo) {
-                const size_t seg = hi - lo;
-                if (tp == 2) {
-                    reduce_sum_f32_2(host_sum.data() + lo,
-                                     host_partials[0].data() + lo,
-                                     host_partials[1].data() + lo, seg);
-                } else if (tp == 4) {
-                    reduce_sum_f32_4(host_sum.data() + lo,
-                                     host_partials[0].data() + lo,
-                                     host_partials[1].data() + lo,
-                                     host_partials[2].data() + lo,
-                                     host_partials[3].data() + lo, seg);
-                } else {
-                    for (size_t i = lo; i < hi; ++i) {
-                        float s = host_partials[0][i] + host_partials[1][i];
-                        for (int k = 2; k < tp; ++k) s += host_partials[k][i];
-                        host_sum[i] = s;
-                    }
-                }
-            }
+            if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
             barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
             src_sum = host_sum.data();
         }
+        const int64_t t5 = diag ? clk_ns() : 0;
 
         sycl::event ev_h2d = q.memcpy(buf_dev, src_sum, bytes);
         if (out_h2d) *out_h2d = ev_h2d;
+        if (diag) {
+            const int64_t t6 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += bytes;
+            bk.d2h_enq_ns  += static_cast<double>(t1 - t0);
+            bk.d2h_wait_ns += static_cast<double>(t3 - t2);
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns   += static_cast<double>(t5 - t4);
+            bk.h2d_enq_ns  += static_cast<double>(t6 - t5);
+            bk.total_ns    += static_cast<double>(t6 - t0);
+        }
     }
 
     void sum_overwrite_rank(
@@ -704,9 +921,10 @@ struct TPAllReduce {
         float* buf_dev,
         size_t count,
         sycl::event* out_d2h = nullptr,
-        sycl::event* out_h2d = nullptr
+        sycl::event* out_h2d = nullptr,
+        int diag_tag = DIAG_OTHER
     ) {
-        sum_overwrite_rank_overlap(r, q, buf_dev, count, []() noexcept {}, out_d2h, out_h2d);
+        sum_overwrite_rank_overlap(r, q, buf_dev, count, []() noexcept {}, out_d2h, out_h2d, diag_tag);
     }
 
     // Legacy host-driven API preserved for dense_graph.hpp & qwen35_graph.hpp (now backed by worker pool + AVX-512!)

@@ -268,6 +268,104 @@ static void test_qwen4_ple_ngram_hash() {
     std::printf("[PASS] Qwen4 PLE n-gram hash (ngram=3, 16 heads, EOS cutoff & chunk parity)\n");
 }
 
+static void test_qwen4_ple_wide_slot_history() {
+    const int ngram = 3;
+    const int per_gram = 8;
+    const int n_heads = (ngram - 1) * per_gram; // 16
+    const int eos = 248044;
+    const uint64_t mult[3] = { 1000003ULL, 2000003ULL, 3000017ULL };
+    uint32_t offsets[16], vocabs[16];
+    for (int h = 0; h < 16; ++h) {
+        vocabs[h]  = 10000000u + static_cast<uint32_t>(h * 17);
+        offsets[h] = static_cast<uint32_t>(h) * 10000000u;
+    }
+
+    constexpr int NS = 32;
+    constexpr int LEN = 12;
+    std::vector<std::vector<int32_t>> seqs(NS, std::vector<int32_t>(LEN));
+    std::vector<std::vector<int32_t>> ref_rows(NS, std::vector<int32_t>(LEN * n_heads, -1));
+    for (int s = 0; s < NS; ++s) {
+        for (int p = 0; p < LEN; ++p) {
+            seqs[s][p] = ((p == 4 && (s % 3 == 0)) || (p == 7 && (s % 5 == 0)))
+                ? eos
+                : (1000 + s * 97 + p * 13);
+        }
+        b70::ple_compute_ngram_rows(
+            seqs[s].data(), 0, LEN, ngram, per_gram, eos, mult, offsets, vocabs, ref_rows[s].data()
+        );
+    }
+
+    // Step all 32 slots in staggered/heterogeneous order (different positions & shuffled slots in the same batch!)
+    std::vector<std::vector<int32_t>> slot_hist(NS);
+    std::vector<int> slot_pos(NS, 0);
+    for (int tick = 0; tick < LEN + NS; ++tick) {
+        std::vector<int32_t> batch_toks, batch_slots, batch_pos;
+        for (int idx = 0; idx < NS; ++idx) {
+            int s = (idx * 7 + tick * 5) % NS; // shuffled slot permutation
+            if (tick >= (s % 6) && slot_pos[s] < LEN) {
+                batch_slots.push_back(s);
+                batch_pos.push_back(slot_pos[s]);
+                batch_toks.push_back(seqs[s][slot_pos[s]]);
+            }
+        }
+        if (batch_toks.empty()) continue;
+        int B = static_cast<int>(batch_toks.size());
+        std::vector<int32_t> wide_rows(static_cast<size_t>(B) * n_heads, -1);
+        b70::ple_compute_ngram_rows_wide(
+            slot_hist, batch_toks.data(), batch_slots.data(), batch_pos.data(), B,
+            ngram, per_gram, eos, mult, offsets, vocabs, wide_rows.data()
+        );
+        for (int b = 0; b < B; ++b) {
+            int s = batch_slots[b];
+            int p = batch_pos[b];
+            for (int h = 0; h < n_heads; ++h) {
+                assert(wide_rows[static_cast<size_t>(b) * n_heads + h] ==
+                       ref_rows[s][static_cast<size_t>(p) * n_heads + h]);
+            }
+            if (p == 0) slot_hist[s].clear();
+            slot_hist[s].resize(static_cast<size_t>(p + 1), eos);
+            slot_hist[s][static_cast<size_t>(p)] = batch_toks[b];
+            slot_pos[s] = p + 1;
+        }
+    }
+    for (int s = 0; s < NS; ++s) assert(slot_pos[s] == LEN);
+
+    // Verify slot reuse at pos=0 ignores stale history from the previous sequence
+    {
+        int32_t fresh_seq[3] = { 777, 888, 999 };
+        std::vector<int32_t> fresh_ref(3 * n_heads, -1);
+        b70::ple_compute_ngram_rows(fresh_seq, 0, 3, ngram, per_gram, eos, mult, offsets, vocabs, fresh_ref.data());
+        for (int p = 0; p < 3; ++p) {
+            int32_t sl = 5, po = p, tk = fresh_seq[p];
+            std::vector<int32_t> out(n_heads, -1);
+            b70::ple_compute_ngram_rows_wide(
+                slot_hist, &tk, &sl, &po, 1,
+                ngram, per_gram, eos, mult, offsets, vocabs, out.data()
+            );
+            for (int h = 0; h < n_heads; ++h) assert(out[h] == fresh_ref[static_cast<size_t>(p) * n_heads + h]);
+            if (p == 0) slot_hist[5].clear();
+            slot_hist[5].resize(static_cast<size_t>(p + 1), eos);
+            slot_hist[5][static_cast<size_t>(p)] = tk;
+        }
+    }
+
+    // Verify bounds guards on invalid slot / negative position
+    {
+        int32_t tk = 42, bad_sl = NS, ok_sl = 0, ok_p = 0, neg_p = -1;
+        std::vector<int32_t> out(n_heads, -1);
+        bool threw_sl = false, threw_p = false;
+        try {
+            b70::ple_compute_ngram_rows_wide(slot_hist, &tk, &bad_sl, &ok_p, 1, ngram, per_gram, eos, mult, offsets, vocabs, out.data());
+        } catch (const std::out_of_range&) { threw_sl = true; }
+        try {
+            b70::ple_compute_ngram_rows_wide(slot_hist, &tk, &ok_sl, &neg_p, 1, ngram, per_gram, eos, mult, offsets, vocabs, out.data());
+        } catch (const std::out_of_range&) { threw_p = true; }
+        assert(threw_sl && threw_p);
+    }
+
+    std::printf("[PASS] Qwen4 wide-slot PLE history (32 slots, heterogeneous pos, shuffled order, pos=0 reuse)\n");
+}
+
 static void test_qwen4_iq4_nl_dequant() {
     // 128 elements = 4 IQ4_NL blocks (4 * 18 = 72 bytes, exact PLE head_dim=128 row size!)
     uint8_t raw[4 * 18] = {};
@@ -760,6 +858,49 @@ static void test_tp_worker_pool_and_simd_bit_exact() {
                 b70::tp_simd_tier());
 }
 
+static void test_w2a_bf16_cert_and_shortlist() {
+    // 1. Lossless F32 -> BF16 certification & bit-exact round-trip
+    std::vector<uint32_t> exact_u32 = {
+        0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
+        0x40490000u, 0xC1200000u, 0x7F7F0000u, 0x00800000u
+    };
+    assert(b70::certify_f32_exact_bf16(reinterpret_cast<const uint8_t*>(exact_u32.data()), exact_u32.size()));
+    std::vector<uint16_t> packed(exact_u32.size());
+    b70::pack_f32_to_bf16_exact(reinterpret_cast<const uint8_t*>(exact_u32.data()), packed.data(), exact_u32.size());
+    for (size_t i = 0; i < exact_u32.size(); ++i) {
+        float orig = 0.0f;
+        std::memcpy(&orig, &exact_u32[i], 4u);
+        float rt = b70::bf16_bits_to_f32(packed[i]);
+        uint32_t rt_bits = 0;
+        std::memcpy(&rt_bits, &rt, 4u);
+        assert(rt_bits == exact_u32[i]);
+    }
+    // Single non-zero lower-16 bit must fail certification
+    std::vector<uint32_t> inexact_u32 = exact_u32;
+    inexact_u32[5] |= 0x0001u;
+    assert(!b70::certify_f32_exact_bf16(reinterpret_cast<const uint8_t*>(inexact_u32.data()), inexact_u32.size()));
+
+    // 2. MTP draft shortlist builder: strictly sorted ascending, exact target size, includes all specials
+    std::vector<int32_t> specials = {248046, 248044, 248068, 248069, 248046, -1, 300000, 5};
+    auto sl = b70::build_mtp_shortlist_ids(248320, 49152, specials);
+    assert(sl.size() == 49152u);
+    for (size_t i = 1; i < sl.size(); ++i) {
+        assert(sl[i - 1] < sl[i]);
+    }
+    assert(sl.front() == 0);
+    assert(sl.back() == 248069);
+    // Verify specials 5, 248044, 248046, 248068, 248069 are all present
+    for (int32_t sp : {5, 248044, 248046, 248068, 248069}) {
+        assert(std::binary_search(sl.begin(), sl.end(), sp));
+    }
+    // Clamps cleanly to vocab_size
+    auto sl_full = b70::build_mtp_shortlist_ids(100, 49152, {99, 0, 50});
+    assert(sl_full.size() == 100u);
+    for (int i = 0; i < 100; ++i) assert(sl_full[static_cast<size_t>(i)] == i);
+
+    std::printf("[PASS] W2-A F32->BF16 exact certification & MTP shortlist builder\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -768,12 +909,14 @@ int main() {
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
     test_qwen4_ple_ngram_hash();
+    test_qwen4_ple_wide_slot_history();
     test_qwen4_iq4_nl_dequant();
     test_qwen4_hc_mix_and_combine();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_split_gguf_autodiscovery();
     test_qwen4_p0_bounds_and_metadata_validation();
     test_qwen4_mtp_pos0_and_softplus();
+    test_w2a_bf16_cert_and_shortlist();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
