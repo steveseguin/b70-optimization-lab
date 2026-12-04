@@ -62,6 +62,9 @@ enum GGMLType : uint32_t {
     GGML_NVFP4   = 40,
     // Internal runtime-only repacked layouts (0 extra VRAM, never written to GGUF files)
     GGML_Q8_0_P  = 1008, // Planar Q8_0: [N, K] contiguous int8 qs followed by [N, K/32] contiguous fp16 scales
+    GGML_Q4_K_P  = 1012, // Planar Q4_K (per-expert): [N*nb, 128B qs | 16B hdr], 0 extra VRAM, 16B-aligned
+    GGML_Q5_K_P  = 1013, // Planar Q5_K (per-expert): [N*nb, 128B qs | 32B qh | 16B hdr], 0 extra VRAM, 16B-aligned
+    GGML_Q6_K_P  = 1014, // Planar Q6_K (per-expert): [N*nb, 128B ql | 64B qh | 16B sc | 2B d], 0 extra VRAM, 16B-aligned
 };
 
 inline size_t ggml_block_elems(uint32_t t) {
@@ -75,8 +78,11 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_Q8_0:   return 32;
         case GGML_Q8_0_P: return 32;
         case GGML_Q4_K:   return 256;
+        case GGML_Q4_K_P: return 256;
         case GGML_Q5_K:   return 256;
+        case GGML_Q5_K_P: return 256;
         case GGML_Q6_K:   return 256;
+        case GGML_Q6_K_P: return 256;
         case GGML_IQ4_NL: return 32;
         case GGML_IQ4_XS: return 256;
         case GGML_NVFP4:  return 64;
@@ -95,8 +101,11 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_Q8_0:   return 34;
         case GGML_Q8_0_P: return 34;
         case GGML_Q4_K:   return 144;
+        case GGML_Q4_K_P: return 144;
         case GGML_Q5_K:   return 176;
+        case GGML_Q5_K_P: return 176;
         case GGML_Q6_K:   return 210;
+        case GGML_Q6_K_P: return 210;
         case GGML_IQ4_NL: return 18;
         case GGML_IQ4_XS: return 136;
         case GGML_NVFP4:  return 36;
@@ -126,8 +135,11 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_Q8_0:   return "Q8_0";
         case GGML_Q8_0_P: return "Q8_0_P";
         case GGML_Q4_K:   return "Q4_K";
+        case GGML_Q4_K_P: return "Q4_K_P";
         case GGML_Q5_K:   return "Q5_K";
+        case GGML_Q5_K_P: return "Q5_K_P";
         case GGML_Q6_K:   return "Q6_K";
+        case GGML_Q6_K_P: return "Q6_K_P";
         case GGML_IQ4_NL: return "IQ4_NL";
         case GGML_IQ4_XS: return "IQ4_XS";
         case GGML_NVFP4:  return "NVFP4";

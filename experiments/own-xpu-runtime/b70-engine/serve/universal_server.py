@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
 """universal_server.py — Zero-dependency (Python 3 stdlib only!) OpenAI-compatible HTTP server
 wrapping b70_engine --serve (with native built-in GGUF BPE tokenizer — zero llama.cpp/tokhelper required!)
-for qwen4exp / qwen35 / qwen35moe / gemma4 / llama / qwen2 / qwen3 / phi3 GGUF models on Intel Arc Pro B70."""
+for qwen4exp / qwen35 / qwen35moe / gemma4 / llama / qwen2 / qwen3 / phi3 GGUF models on Intel Arc Pro B70.
+
+Supports:
+  - Single-slot ultra-low-latency MTP fast path (--slots 1, --mtp 0..7, --mtp-adaptive, --mtp-tau, --mtp-tau-cum)
+  - True Continuous Wide-Batching Scheduler (--slots 2..32) driving concurrent prefill + decode in one
+    `W <k> <slot:pos:tok>...` step per tick with live concurrent SSE streaming & immediate slot reclamation
+  - Multi-Replica Data-Parallel Proxy (--replicas N / --replica-cards "0;1;2;3;4;5" or "0,1;2,3;4,5")
+    with least-in-flight routing behind a single OpenAI-compatible HTTP endpoint
+"""
 from __future__ import annotations
 
 import argparse
 import codecs
+import collections
+import concurrent.futures
 import json
+import os
+import queue
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 class Utf8StreamDecoder:
@@ -90,8 +103,8 @@ class TokHelper:
         n = int(hdr[1])
         self.pieces = [bytes.fromhex(self.p.stdout.readline().strip().decode()) for _ in range(n)]
 
-    def encode(self, text: str, parse_special: bool = True) -> list[int]:
-        del parse_special
+    def encode(self, text: str, parse_special: bool = True, worker: Any = None) -> list[int]:
+        del parse_special, worker
         raw = text.encode("utf-8")
         with self.lock:
             assert self.p.stdin and self.p.stdout
@@ -121,16 +134,87 @@ class NativeEngineTokenizer:
         self.worker = worker
         self.pieces: list[bytes] = worker.load_vocab_pieces()
 
-    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+    def encode(
+        self,
+        text: str,
+        parse_special: bool = True,
+        worker: "EngineWorker | None" = None,
+    ) -> list[int]:
         if not text:
             return []
-        return self.worker.encode_text(text, parse_special=parse_special)
+        target = worker if worker is not None else self.worker
+        return target.encode_text(text, parse_special=parse_special)
 
     def piece_bytes(self, tid: int) -> bytes:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
     def close(self) -> None:
         pass
+
+
+def parse_replica_card_groups(
+    card: int = 0,
+    cards: str = "",
+    replicas: int = 1,
+    replica_cards: str = "",
+) -> list[str]:
+    """Resolve replica card assignments into disjoint comma-separated card specs.
+
+    Examples:
+      - replica_cards="0;1;2;3;4;5" -> ["0", "1", "2", "3", "4", "5"]
+      - replica_cards="0,1;2,3;4,5" -> ["0,1", "2,3", "4,5"]
+      - cards="0,1,2,3,4,5", replicas=3 -> ["0,1", "2,3", "4,5"]
+      - card=0, replicas=2 -> ["0", "1"]
+      - card=0, cards="", replicas=1 -> ["0"]
+    """
+    if replicas < 1:
+        raise ValueError(f"--replicas must be >= 1 (got {replicas})")
+
+    rc_clean = replica_cards.strip()
+    if rc_clean:
+        groups: list[str] = []
+        for raw_grp in rc_clean.split(";"):
+            parts = [c.strip() for c in raw_grp.split(",") if c.strip()]
+            if parts:
+                groups.append(",".join(parts))
+        if not groups:
+            raise ValueError(f"Empty --replica-cards specification: {replica_cards!r}")
+        if replicas > 1 and len(groups) != replicas:
+            raise ValueError(
+                f"--replicas ({replicas}) does not match --replica-cards group count ({len(groups)})"
+            )
+    elif replicas > 1:
+        card_list = [c.strip() for c in cards.split(",") if c.strip()]
+        if card_list:
+            if len(card_list) < replicas:
+                raise ValueError(
+                    f"--replicas {replicas} requires at least {replicas} cards in --cards (got {card_list}); "
+                    "or pass explicit --replica-cards"
+                )
+            if len(card_list) % replicas != 0:
+                raise ValueError(
+                    f"--cards count ({len(card_list)}) must be divisible by --replicas ({replicas}); "
+                    "or pass explicit --replica-cards"
+                )
+            tp = len(card_list) // replicas
+            groups = [",".join(card_list[i * tp : (i + 1) * tp]) for i in range(replicas)]
+        else:
+            groups = [str(card + i) for i in range(replicas)]
+    else:
+        spec = cards.strip() if cards.strip() else str(card)
+        parts = [c.strip() for c in spec.split(",") if c.strip()]
+        groups = [",".join(parts) if parts else str(card)]
+
+    # Verify disjoint card indices across groups
+    seen: set[str] = set()
+    for g in groups:
+        for c in g.split(","):
+            if c in seen:
+                raise ValueError(
+                    f"Duplicate card '{c}' across replica groups {groups}; each replica must use disjoint cards"
+                )
+            seen.add(c)
+    return groups
 
 
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
@@ -300,11 +384,14 @@ def format_chat_prompt(
     return "".join(t for t, _ in segs), stops
 
 
-def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]]) -> list[int]:
+def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = None) -> list[int]:
     ids: list[int] = []
     for text, allow_special in segs:
         if text:
-            ids.extend(tok.encode(text, parse_special=allow_special))
+            if worker is not None and isinstance(tok, NativeEngineTokenizer):
+                ids.extend(tok.encode(text, parse_special=allow_special, worker=worker))
+            else:
+                ids.extend(tok.encode(text, parse_special=allow_special))
     return ids
 
 
@@ -321,7 +408,15 @@ class EngineWorker:
         mtp: int = -1,
         slots: int = 1,
         ple: str = "",
+        mtp_adaptive: bool = False,
+        mtp_tau: float | None = None,
+        mtp_tau_cum: float | None = None,
     ):
+        if mtp < -1 or mtp > 7:
+            raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
+        if slots < 1 or slots > 32:
+            raise ValueError(f"Invalid --slots {slots}; expected 1..32")
+
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
@@ -330,6 +425,12 @@ class EngineWorker:
             extra.extend(["--ple", ple])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
+        if mtp_adaptive:
+            extra.append("--mtp-adaptive")
+        if mtp_tau is not None:
+            extra.extend(["--mtp-tau", str(mtp_tau)])
+        if mtp_tau_cum is not None:
+            extra.extend(["--mtp-tau-cum", str(mtp_tau_cum)])
         if slots > 1:
             extra.extend(["--slots", str(slots)])
 
@@ -347,11 +448,23 @@ class EngineWorker:
             else:
                 cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
 
+        proc_env = dict(os.environ)
+        # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
+        if mtp_adaptive:
+            proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
+        if mtp_tau is not None:
+            proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
+        if mtp_tau_cum is not None:
+            proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
+
+        self.cmd = cmd
+        self.card_spec = card_spec
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
+            env=proc_env,
             text=True,
             bufsize=1,
         )
@@ -361,7 +474,11 @@ class EngineWorker:
         self.kv = kv
         self.eos_id = -1
         self.mtp = max(0, mtp)
+        self.mtp_adaptive = bool(mtp_adaptive)
+        self.mtp_tau = mtp_tau
+        self.mtp_tau_cum = mtp_tau_cum
         self.slots = max(1, slots)
+        self.tp = len(card_list) or 1
         self.has_native_tok = False
         self.ready = False
         assert self.proc.stdout
@@ -384,8 +501,12 @@ class EngineWorker:
                             self.eos_id = int(v)
                         elif k == "mtp":
                             self.mtp = int(v)
+                        elif k == "mtp_adaptive":
+                            self.mtp_adaptive = v in ("1", "true", "True")
                         elif k == "slots":
                             self.slots = int(v)
+                        elif k == "tp":
+                            self.tp = int(v)
                         elif k == "tok":
                             self.has_native_tok = (v == "1")
                 self.ready = True
@@ -427,15 +548,29 @@ class EngineWorker:
             if not line.startswith("@@WTOK"):
                 raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
             parts = line.split()[1:]
-            # Last field is elapsed ms
+            if len(parts) < len(slot_pos_toks):
+                raise RuntimeError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
+            # Trailing field is elapsed ms
             return [int(x) for x in parts[: len(slot_pos_toks)]]
 
-    def generate(self, prompt_ids: list[int], max_tokens: int, stop_ids: list[int], on_token):
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+    ) -> tuple[int, str]:
         assert self.proc.stdin and self.proc.stdout
+        if max_tokens <= 0:
+            return 0, "length"
+        if not prompt_ids:
+            prompt_ids = [0]
         with self.lock:
             self.proc.stdin.write("R\n")
             self.proc.stdin.flush()
-            self.proc.stdout.readline()  # @@OK
+            ok = self.proc.stdout.readline().strip()
+            if ok.startswith("@@ERR"):
+                raise RuntimeError(ok)
 
             self.proc.stdin.write("F " + " ".join(str(t) for t in prompt_ids) + "\n")
             self.proc.stdin.flush()
@@ -447,6 +582,8 @@ class EngineWorker:
             self.proc.stdin.write(f"G {max_tokens}" + (f" {stop_s}" if stop_s else "") + "\n")
             self.proc.stdin.flush()
             gen_n = 0
+            saw_eos = False
+            client_err: Exception | None = None
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
@@ -455,14 +592,32 @@ class EngineWorker:
                 if line.startswith("@@TOK "):
                     tid = int(line.split()[1])
                     gen_n += 1
-                    on_token(tid)
+                    if client_err is None:
+                        try:
+                            on_token(tid)
+                        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                            client_err = exc
                 elif line.startswith("@@EOS"):
+                    saw_eos = True
                     continue
                 elif line.startswith("@@DONE"):
                     break
                 elif line.startswith("@@ERR"):
                     raise RuntimeError(line)
-            return gen_n
+            if client_err is not None:
+                raise client_err
+            finish_reason = "stop" if saw_eos else ("length" if gen_n >= max_tokens else "stop")
+            return gen_n, finish_reason
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+    ) -> int:
+        gen_n, _ = self.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token)
+        return gen_n
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -477,9 +632,394 @@ class EngineWorker:
                     self.proc.wait(timeout=3)
                 except Exception:
                     self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
 
-def main() -> int:
+@dataclass
+class _BatchRequest:
+    prompt_ids: list[int]
+    max_tokens: int
+    stop_ids: set[int]
+    out_queue: "queue.Queue[tuple[str, Any]]" = field(default_factory=queue.Queue)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    slot: int = -1
+    pos: int = 0
+    prompt_idx: int = 0
+    cur_tok: int = -1
+    gen_count: int = 0
+    phase: str = "prefill"
+
+
+class ContinuousBatchScheduler:
+    """True continuous wide-batching scheduler driving b70_engine `W <B> <slot:pos:tok>...`.
+
+    Every tick batches ALL active slots (both newly admitted prefilling slots starting at pos=0
+    and actively decoding slots) into ONE `W` wide-batch call, streaming generated tokens back
+    to each client's queue concurrently and immediately freeing slots on EOS, max_tokens,
+    context limit, or client disconnect.
+    """
+
+    def __init__(self, worker: EngineWorker) -> None:
+        self.worker = worker
+        self.max_slots = max(1, worker.slots)
+        self._cond = threading.Condition()
+        self._waiting: collections.deque[_BatchRequest] = collections.deque()
+        self._free_slots: collections.deque[int] = collections.deque(range(self.max_slots))
+        self._active: dict[int, _BatchRequest] = {}
+        self._stopped = False
+
+        # Live telemetry (updated by scheduler thread, read under _cond)
+        self.total_wide_steps = 0
+        self.total_wide_tokens = 0
+        self.max_batch_seen = 0
+        self.active_count = 0
+        self.waiting_count = 0
+
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"wide-sched-{worker.card_spec}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        cancel_event: threading.Event | None = None,
+    ) -> _BatchRequest:
+        req = _BatchRequest(
+            prompt_ids=list(prompt_ids) if prompt_ids else [0],
+            max_tokens=max(0, int(max_tokens)),
+            stop_ids=set(stop_ids),
+            cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+        )
+        if req.max_tokens <= 0:
+            req.out_queue.put(("done", ("length", 0)))
+            return req
+        with self._cond:
+            if self._stopped:
+                req.out_queue.put(("err", RuntimeError("Continuous batch scheduler is stopped")))
+                return req
+            self._waiting.append(req)
+            self.waiting_count = len(self._waiting)
+            self._cond.notify()
+        return req
+
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, str]:
+        cancel = cancel_event if cancel_event is not None else threading.Event()
+        req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel)
+        gen_n = 0
+        finish_reason = "stop"
+        try:
+            while True:
+                kind, payload = req.out_queue.get()
+                if kind == "tok":
+                    gen_n += 1
+                    on_token(int(payload))
+                elif kind == "done":
+                    finish_reason, _ = payload
+                    return gen_n, finish_reason
+                elif kind == "err":
+                    raise payload
+        except BaseException:
+            cancel.set()
+            with self._cond:
+                self._cond.notify()
+            raise
+        finally:
+            cancel.set()
+
+    def _release_slot(self, slot: int) -> None:
+        self._active.pop(slot, None)
+        self._free_slots.append(slot)
+
+    def _run_loop(self) -> None:
+        while True:
+            # 1. Reap any cancelled active slots before building the batch
+            for s in list(self._active.keys()):
+                if self._active[s].cancel_event.is_set():
+                    self._release_slot(s)
+
+            # 2. Wait for work when idle and admit waiting requests into any free slots
+            with self._cond:
+                while not self._active and not self._waiting and not self._stopped:
+                    self.active_count = 0
+                    self.waiting_count = 0
+                    self._cond.wait(timeout=0.5)
+                if self._stopped:
+                    # Fail any remaining requests cleanly
+                    while self._waiting:
+                        w = self._waiting.popleft()
+                        w.out_queue.put(("err", RuntimeError("Server shutting down")))
+                    for req in self._active.values():
+                        req.out_queue.put(("err", RuntimeError("Server shutting down")))
+                    self._active.clear()
+                    self.active_count = 0
+                    self.waiting_count = 0
+                    return
+
+                while self._free_slots and self._waiting:
+                    req = self._waiting.popleft()
+                    if req.cancel_event.is_set():
+                        continue
+                    slot = self._free_slots.popleft()
+                    req.slot = slot
+                    req.pos = 0
+                    req.prompt_idx = 0
+                    req.cur_tok = -1
+                    req.gen_count = 0
+                    req.phase = "prefill"
+                    self._active[slot] = req
+
+                self.active_count = len(self._active)
+                self.waiting_count = len(self._waiting)
+
+            if not self._active:
+                continue
+
+            # 3. Assemble ONE wide batch W <B> <slot:pos:tok>... across all active slots
+            batch_entries: list[tuple[int, int, int, _BatchRequest]] = []
+            for slot in sorted(self._active.keys()):
+                req = self._active[slot]
+                if req.cancel_event.is_set():
+                    self._release_slot(slot)
+                    continue
+                if req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(slot)
+                    continue
+                tok = req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok
+                batch_entries.append((slot, req.pos, tok, req))
+
+            if not batch_entries:
+                continue
+
+            step_args = [(s, p, t) for s, p, t, _ in batch_entries]
+            try:
+                out_toks = self.worker.wide_step(step_args)
+            except Exception as exc:
+                for slot, _p, _t, req in batch_entries:
+                    req.out_queue.put(("err", exc))
+                    self._release_slot(slot)
+                continue
+
+            # 4. Update telemetry and dispatch tokens concurrently to each slot's queue
+            b_size = len(batch_entries)
+            with self._cond:
+                self.total_wide_steps += 1
+                self.total_wide_tokens += b_size
+                if b_size > self.max_batch_seen:
+                    self.max_batch_seen = b_size
+
+            for (slot, _pos, _in_tok, req), next_tok in zip(batch_entries, out_toks):
+                req.pos += 1
+                if req.cancel_event.is_set():
+                    self._release_slot(slot)
+                    continue
+
+                if req.phase == "prefill":
+                    req.prompt_idx += 1
+                    if req.prompt_idx < len(req.prompt_ids):
+                        # Still stepping through prompt tokens
+                        if req.pos >= self.worker.ctx:
+                            req.out_queue.put(("done", ("length", req.gen_count)))
+                            self._release_slot(slot)
+                        continue
+                    # Last prompt token finished -> next_tok is first generated token!
+                    req.phase = "decode"
+
+                # Decode output handling
+                if next_tok in req.stop_ids:
+                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    self._release_slot(slot)
+                else:
+                    req.gen_count += 1
+                    req.out_queue.put(("tok", next_tok))
+                    if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                        req.out_queue.put(("done", ("length", req.gen_count)))
+                        self._release_slot(slot)
+                    else:
+                        req.cur_tok = next_tok
+
+    def stats(self) -> dict[str, int]:
+        with self._cond:
+            return {
+                "active_slots": self.active_count,
+                "waiting_requests": self.waiting_count,
+                "wide_steps": self.total_wide_steps,
+                "wide_tokens": self.total_wide_tokens,
+                "max_batch_seen": self.max_batch_seen,
+            }
+
+    def close(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        self._thread.join(timeout=5.0)
+
+
+@dataclass
+class ReplicaWorker:
+    index: int
+    card_spec: str
+    engine: EngineWorker
+    scheduler: ContinuousBatchScheduler | None
+    in_flight: int = 0
+    requests_total: int = 0
+    tokens_generated: int = 0
+
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, str]:
+        if self.scheduler is not None:
+            return self.scheduler.generate_with_reason(
+                prompt_ids, max_tokens, stop_ids, on_token, cancel_event=cancel_event
+            )
+        # Single-slot ultra-low-latency MTP fast path (untouched!)
+        return self.engine.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token)
+
+    def close(self) -> None:
+        if self.scheduler is not None:
+            self.scheduler.close()
+        self.engine.close()
+
+
+class ReplicaPool:
+    """Manages 1..N independent b70_engine replicas with least-in-flight request routing."""
+
+    def __init__(self, replicas: list[ReplicaWorker]) -> None:
+        if not replicas:
+            raise ValueError("ReplicaPool requires at least one replica")
+        self.replicas = replicas
+        self.lock = threading.Lock()
+
+    @property
+    def primary(self) -> ReplicaWorker:
+        return self.replicas[0]
+
+    def acquire(self) -> ReplicaWorker:
+        """Select the least-in-flight replica (tie-broken by total requests, then index)."""
+        with self.lock:
+            chosen = min(
+                self.replicas,
+                key=lambda r: (r.in_flight, r.requests_total, r.index),
+            )
+            chosen.in_flight += 1
+            chosen.requests_total += 1
+            return chosen
+
+    def release(self, replica: ReplicaWorker, gen_tokens: int = 0) -> None:
+        with self.lock:
+            replica.in_flight = max(0, replica.in_flight - 1)
+            replica.tokens_generated += max(0, gen_tokens)
+
+    def health_summary(self) -> dict[str, Any]:
+        with self.lock:
+            rep_status = []
+            total_in_flight = 0
+            total_slots = 0
+            for r in self.replicas:
+                total_in_flight += r.in_flight
+                total_slots += r.engine.slots
+                st: dict[str, Any] = {
+                    "index": r.index,
+                    "cards": r.card_spec,
+                    "ready": r.engine.ready,
+                    "slots": r.engine.slots,
+                    "in_flight": r.in_flight,
+                    "requests_total": r.requests_total,
+                    "tokens_generated": r.tokens_generated,
+                    "continuous_batching": r.scheduler is not None,
+                }
+                if r.scheduler is not None:
+                    st.update(r.scheduler.stats())
+                rep_status.append(st)
+        return {
+            "replicas": len(self.replicas),
+            "total_slots": total_slots,
+            "in_flight": total_in_flight,
+            "continuous_batching": any(r.scheduler is not None for r in self.replicas),
+            "replica_status": rep_status,
+        }
+
+    def close(self) -> None:
+        for r in self.replicas:
+            r.close()
+
+
+def _spawn_replicas(
+    *,
+    engine_bin: str,
+    on_card: str | None,
+    card_groups: list[str],
+    gguf: str,
+    ctx: int,
+    kv: str,
+    mtp: int,
+    slots: int,
+    ple: str,
+    mtp_adaptive: bool,
+    mtp_tau: float | None,
+    mtp_tau_cum: float | None,
+) -> ReplicaPool:
+    def _build_one(idx: int, cspec: str) -> ReplicaWorker:
+        first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
+        eng = EngineWorker(
+            engine_bin,
+            on_card,
+            first_card,
+            cspec,
+            gguf,
+            ctx,
+            kv,
+            mtp=mtp,
+            slots=slots,
+            ple=ple,
+            mtp_adaptive=mtp_adaptive,
+            mtp_tau=mtp_tau,
+            mtp_tau_cum=mtp_tau_cum,
+        )
+        sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
+
+    if len(card_groups) == 1:
+        return ReplicaPool([_build_one(0, card_groups[0])])
+
+    replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(card_groups)) as ex:
+            futs = {ex.submit(_build_one, idx, grp): idx for idx, grp in enumerate(card_groups)}
+            for fut in concurrent.futures.as_completed(futs):
+                idx = futs[fut]
+                replicas[idx] = fut.result()
+    except Exception:
+        for r in replicas:
+            if r is not None:
+                r.close()
+        raise
+    return ReplicaPool([r for r in replicas if r is not None])
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
     ap.add_argument("--tokhelper", default="", help="Optional legacy tokhelper path; omit or pass 'native' for built-in GGUF tokenizer")
@@ -489,27 +1029,302 @@ def main() -> int:
     ap.add_argument("--model-name", default="b70-model")
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
+    ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
+    ap.add_argument(
+        "--replica-cards",
+        default="",
+        help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5')",
+    )
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--kv", choices=("f16", "q8"), default="f16")
-    ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..3 (-1 = auto)")
-    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..32")
+    ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..7 (-1 = auto)")
+    ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
+    ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
+    ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
+    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..32 (>1 enables continuous wide-batching)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
-    args = ap.parse_args()
+    return ap
 
-    eng = EngineWorker(
-        args.engine_bin,
-        args.on_card or None,
-        args.card,
-        args.cards,
-        args.model,
-        args.ctx,
-        args.kv,
+
+def make_http_handler(
+    pool: ReplicaPool,
+    tok: Any,
+    tok_mode: str,
+    model_name: str,
+    card_groups: list[str],
+    default_card: int,
+) -> type[BaseHTTPRequestHandler]:
+    primary_eng = pool.primary.engine
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
+            raw = (json.dumps(obj) + "\n").encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                phealth = pool.health_summary()
+                cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
+                self._json(200, {
+                    "status": "ready" if all(r.engine.ready for r in pool.replicas) else "loading",
+                    "model": model_name,
+                    "arch": primary_eng.arch,
+                    "kv": primary_eng.kv,
+                    "max_context": primary_eng.ctx,
+                    "card": default_card,
+                    "cards": cards_display,
+                    "tp": primary_eng.tp,
+                    "mtp": primary_eng.mtp,
+                    "mtp_adaptive": primary_eng.mtp_adaptive,
+                    "mtp_tau": primary_eng.mtp_tau,
+                    "mtp_tau_cum": primary_eng.mtp_tau_cum,
+                    "slots": primary_eng.slots,
+                    "tokenizer": tok_mode,
+                    **phealth,
+                })
+                return
+            if self.path == "/v1/models":
+                self._json(200, {
+                    "object": "list",
+                    "data": [{
+                        "id": model_name,
+                        "object": "model",
+                        "created": int(time.time()),
+                        "owned_by": f"b70_engine:{primary_eng.arch}",
+                    }],
+                })
+                return
+            self._json(404, {"error": {"message": "Not found"}})
+
+        def do_POST(self) -> None:
+            if self.path not in ("/v1/chat/completions", "/v1/completions"):
+                self._json(404, {"error": {"message": "Unsupported endpoint"}})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            max_tokens = int(req.get("max_tokens") or 512)
+            stream = bool(req.get("stream", False))
+            stream_opts = req.get("stream_options")
+            include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
+            req_id = self.headers.get("X-Request-Id")
+            extra_hdrs = {"X-Request-Id": req_id} if req_id else None
+
+            replica = pool.acquire()
+            eng = replica.engine
+            gen_n = 0
+            try:
+                is_chat = (self.path == "/v1/chat/completions")
+                started_in_think = False
+                if is_chat:
+                    messages = req.get("messages") or []
+                    enable_thinking = _resolve_thinking(eng.arch, req, model_name)
+                    segs, stop_strs, started_in_think = format_chat_segments(
+                        eng.arch, messages, model_name, enable_thinking=enable_thinking
+                    )
+                    prompt_ids = encode_chat_segments(tok, segs, worker=eng)
+                else:
+                    prompt_str = str(req.get("prompt") or "")
+                    if isinstance(tok, NativeEngineTokenizer):
+                        prompt_ids = tok.encode(prompt_str, parse_special=True, worker=eng)
+                    else:
+                        prompt_ids = tok.encode(prompt_str, parse_special=True)
+                    stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
+
+                stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
+                for ss in stop_strs:
+                    if isinstance(tok, NativeEngineTokenizer):
+                        enc = tok.encode(ss, parse_special=True, worker=eng)
+                    else:
+                        enc = tok.encode(ss, parse_special=True)
+                    if len(enc) == 1 and enc[0] not in stop_ids:
+                        stop_ids.append(enc[0])
+
+                cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
+
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    if req_id:
+                        self.send_header("X-Request-Id", req_id)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    utf8_dec = Utf8StreamDecoder()
+                    think_split = ThinkStreamSplitter(started_in_think)
+                    cancel_ev = threading.Event()
+
+                    def _emit(rc: str, txt: str) -> None:
+                        delta: dict[str, Any] = {}
+                        if rc:
+                            delta["reasoning_content"] = rc
+                        if txt:
+                            delta["content"] = txt
+                        if not delta:
+                            return
+                        if is_chat:
+                            ev = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                            }
+                        else:
+                            ev = {
+                                "id": cid, "object": "text_completion", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": txt or rc, "finish_reason": None}],
+                            }
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    def on_tok(tid: int) -> None:
+                        piece = utf8_dec.push(tok.piece_bytes(tid))
+                        if not piece:
+                            return
+                        rc, txt = think_split.push(piece)
+                        _emit(rc, txt)
+
+                    try:
+                        gen_n, finish_reason = replica.generate_with_reason(
+                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev
+                        )
+                        tail = utf8_dec.flush()
+                        if tail:
+                            rc, txt = think_split.push(tail)
+                            _emit(rc, txt)
+                        rc, txt = think_split.flush()
+                        _emit(rc, txt)
+                        usage_obj = {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": gen_n,
+                            "total_tokens": len(prompt_ids) + gen_n,
+                            "prompt_tokens_details": {"cached_tokens": 0},
+                        }
+                        if is_chat:
+                            end_ev: dict[str, Any] = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            }
+                        else:
+                            end_ev = {
+                                "id": cid, "object": "text_completion", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                            }
+                        if include_usage:
+                            end_ev["usage"] = usage_obj
+                        self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        cancel_ev.set()
+                else:
+                    out_bytes = bytearray()
+                    gen_n, finish_reason = replica.generate_with_reason(
+                        prompt_ids,
+                        max_tokens,
+                        stop_ids,
+                        lambda tid: out_bytes.extend(tok.piece_bytes(tid)),
+                    )
+                    full_text = out_bytes.decode("utf-8", errors="replace")
+                    usage_obj = {
+                        "prompt_tokens": len(prompt_ids),
+                        "completion_tokens": gen_n,
+                        "total_tokens": len(prompt_ids) + gen_n,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    }
+                    if is_chat:
+                        msg: dict[str, Any] = {"role": "assistant", "content": full_text}
+                        if started_in_think:
+                            idx = full_text.find("</think>")
+                            if idx != -1:
+                                msg["reasoning_content"] = full_text[:idx]
+                                msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
+                            else:
+                                msg["reasoning_content"] = full_text
+                                msg["content"] = ""
+                        self._json(200, {
+                            "id": cid,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "message": msg,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": usage_obj,
+                        }, extra_headers=extra_hdrs)
+                    else:
+                        self._json(200, {
+                            "id": cid,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "text": full_text,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": usage_obj,
+                        }, extra_headers=extra_hdrs)
+            except Exception as exc:
+                try:
+                    self._json(500, {"error": {"message": str(exc)}})
+                except Exception:
+                    pass
+            finally:
+                pool.release(replica, gen_tokens=gen_n)
+
+    return Handler
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    if args.mtp < -1 or args.mtp > 7:
+        ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
+    if args.slots < 1 or args.slots > 32:
+        ap.error(f"--slots must be 1..32 (got {args.slots})")
+
+    card_groups = parse_replica_card_groups(
+        card=args.card,
+        cards=args.cards,
+        replicas=args.replicas,
+        replica_cards=args.replica_cards,
+    )
+
+    pool = _spawn_replicas(
+        engine_bin=args.engine_bin,
+        on_card=args.on_card or None,
+        card_groups=card_groups,
+        gguf=args.model,
+        ctx=args.ctx,
+        kv=args.kv,
         mtp=args.mtp,
         slots=args.slots,
         ple=args.ple,
+        mtp_adaptive=args.mtp_adaptive,
+        mtp_tau=args.mtp_tau,
+        mtp_tau_cum=args.mtp_tau_cum,
     )
 
+    eng = pool.primary.engine
     tok_mode = "native"
     tok: Any = None
     want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
@@ -524,198 +1339,23 @@ def main() -> int:
                 print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
                 tok = NativeEngineTokenizer(eng)
             else:
-                eng.close()
+                pool.close()
                 raise
     elif eng.has_native_tok:
         tok = NativeEngineTokenizer(eng)
     else:
-        eng.close()
+        pool.close()
         raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *a):
-            pass
-
-        def _json(self, code: int, obj: Any) -> None:
-            raw = (json.dumps(obj) + "\n").encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_GET(self) -> None:
-            if self.path == "/health":
-                self._json(200, {
-                    "status": "ready" if eng.ready else "loading",
-                    "model": args.model_name,
-                    "arch": eng.arch,
-                    "kv": eng.kv,
-                    "max_context": eng.ctx,
-                    "card": args.card,
-                    "cards": args.cards or str(args.card),
-                    "mtp": eng.mtp,
-                    "slots": eng.slots,
-                    "tokenizer": tok_mode,
-                })
-                return
-            if self.path == "/v1/models":
-                self._json(200, {
-                    "object": "list",
-                    "data": [{
-                        "id": args.model_name,
-                        "object": "model",
-                        "created": int(time.time()),
-                        "owned_by": f"b70_engine:{eng.arch}",
-                    }],
-                })
-                return
-            self._json(404, {"error": {"message": "Not found"}})
-
-        def do_POST(self) -> None:
-            if self.path not in ("/v1/chat/completions", "/v1/completions"):
-                self._json(404, {"error": {"message": "Unsupported endpoint"}})
-                return
-            length = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            max_tokens = int(req.get("max_tokens") or 512)
-            stream = bool(req.get("stream", False))
-
-            is_chat = (self.path == "/v1/chat/completions")
-            started_in_think = False
-            if is_chat:
-                messages = req.get("messages") or []
-                enable_thinking = _resolve_thinking(eng.arch, req, args.model_name)
-                segs, stop_strs, started_in_think = format_chat_segments(
-                    eng.arch, messages, args.model_name, enable_thinking=enable_thinking
-                )
-                prompt_ids = encode_chat_segments(tok, segs)
-            else:
-                prompt_str = str(req.get("prompt") or "")
-                prompt_ids = tok.encode(prompt_str, parse_special=True)
-                stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
-
-            stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
-            for ss in stop_strs:
-                enc = tok.encode(ss, parse_special=True)
-                if len(enc) == 1 and enc[0] not in stop_ids:
-                    stop_ids.append(enc[0])
-
-            cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
-            created = int(time.time())
-
-            if stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                utf8_dec = Utf8StreamDecoder()
-                think_split = ThinkStreamSplitter(started_in_think)
-
-                def _emit(rc: str, txt: str) -> None:
-                    delta: dict[str, Any] = {}
-                    if rc:
-                        delta["reasoning_content"] = rc
-                    if txt:
-                        delta["content"] = txt
-                    if not delta:
-                        return
-                    if is_chat:
-                        ev = {
-                            "id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": args.model_name,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                        }
-                    else:
-                        ev = {
-                            "id": cid, "object": "text_completion", "created": created,
-                            "model": args.model_name,
-                            "choices": [{"index": 0, "text": txt or rc, "finish_reason": None}],
-                        }
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-
-                def on_tok(tid: int) -> None:
-                    piece = utf8_dec.push(tok.piece_bytes(tid))
-                    if not piece:
-                        return
-                    rc, txt = think_split.push(piece)
-                    _emit(rc, txt)
-
-                eng.generate(prompt_ids, max_tokens, stop_ids, on_tok)
-                tail = utf8_dec.flush()
-                if tail:
-                    rc, txt = think_split.push(tail)
-                    _emit(rc, txt)
-                rc, txt = think_split.flush()
-                _emit(rc, txt)
-                if is_chat:
-                    end_ev = {
-                        "id": cid, "object": "chat.completion.chunk", "created": created,
-                        "model": args.model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    }
-                else:
-                    end_ev = {
-                        "id": cid, "object": "text_completion", "created": created,
-                        "model": args.model_name,
-                        "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
-                    }
-                self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
-                self.wfile.flush()
-            else:
-                out_bytes = bytearray()
-                gen_n = eng.generate(prompt_ids, max_tokens, stop_ids, lambda tid: out_bytes.extend(tok.piece_bytes(tid)))
-                full_text = out_bytes.decode("utf-8", errors="replace")
-                if is_chat:
-                    msg: dict[str, Any] = {"role": "assistant", "content": full_text}
-                    if started_in_think:
-                        idx = full_text.find("</think>")
-                        if idx != -1:
-                            msg["reasoning_content"] = full_text[:idx]
-                            msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
-                        else:
-                            msg["reasoning_content"] = full_text
-                            msg["content"] = ""
-                    self._json(200, {
-                        "id": cid,
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": args.model_name,
-                        "choices": [{
-                            "index": 0,
-                            "message": msg,
-                            "finish_reason": "stop",
-                        }],
-                        "usage": {
-                            "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": gen_n,
-                            "total_tokens": len(prompt_ids) + gen_n,
-                        },
-                    })
-                else:
-                    self._json(200, {
-                        "id": cid,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": args.model_name,
-                        "choices": [{
-                            "index": 0,
-                            "text": full_text,
-                            "finish_reason": "stop",
-                        }],
-                        "usage": {
-                            "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": gen_n,
-                            "total_tokens": len(prompt_ids) + gen_n,
-                        },
-                    })
-
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    handler_cls = make_http_handler(
+        pool=pool,
+        tok=tok,
+        tok_mode=tok_mode,
+        model_name=args.model_name,
+        card_groups=card_groups,
+        default_card=args.card,
+    )
+    srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
     srv.daemon_threads = True
 
     def _sig(*_a):
@@ -723,9 +1363,12 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
+    cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
+    mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
     print(
         f"[universal_server] Ready: {args.model_name} "
-        f"({eng.arch}, kv={eng.kv}, mtp={eng.mtp}, slots={eng.slots}, tok={tok_mode}) "
+        f"({eng.arch}, kv={eng.kv}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+        f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
         f"on http://{args.host}:{args.port}",
         file=sys.stderr,
         flush=True,
@@ -734,7 +1377,7 @@ def main() -> int:
         srv.serve_forever(poll_interval=0.5)
     finally:
         srv.server_close()
-        eng.close()
+        pool.close()
         tok.close()
     return 0
 

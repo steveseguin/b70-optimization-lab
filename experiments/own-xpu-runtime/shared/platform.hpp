@@ -177,6 +177,9 @@ struct MappedFile {
             throw std::runtime_error("mmap failed: " + path);
         }
         ::madvise(p, size, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
+        if (random_access) {
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+        }
         data = static_cast<const uint8_t*>(p);
 #endif
     }
@@ -239,7 +242,7 @@ struct MappedFile {
     }
 
 #ifndef _WIN32
-    // Direct pread helper matching inkling2/src/gguf.hpp (zero mmap page-cache competition)
+    // Direct pread helper matching inkling2/src/gguf.hpp (zero mmap page-cache / mmap_lock / PTE contention)
     void read_at(void* dst, size_t n, uint64_t off) const {
         uint8_t* d = static_cast<uint8_t*>(dst);
         while (n) {
@@ -248,6 +251,19 @@ struct MappedFile {
             d += g; n -= static_cast<size_t>(g); off += static_cast<uint64_t>(g);
         }
     }
+
+    // Lockless async page-cache readahead on fd (zero mmap_lock / zero PTE allocation!)
+    void advise_fd_willneed(uint64_t off, size_t len) const noexcept {
+        if (fd < 0 || len == 0 || off >= size) return;
+        const uint64_t p0 = off & ~uint64_t(4095u);
+        uint64_t p1 = (off + len + 4095u) & ~uint64_t(4095u);
+        if (p1 > size) p1 = size;
+        if (p1 > p0) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(p0), static_cast<off_t>(p1 - p0), POSIX_FADV_WILLNEED);
+        }
+    }
+#else
+    void advise_fd_willneed(uint64_t, size_t) const noexcept {}
 #endif
 
     MappedFile(const MappedFile&) = delete;

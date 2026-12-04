@@ -2,18 +2,20 @@
 # make-b70-runtime-release.sh — Package ONE unified zero-oneAPI Intel Arc Pro B70 runtime tarball
 # containing BOTH:
 #   1) Flagship Inkling-2-Mini Xe2 engine (bin/ink_run, bin/ink_run_multi, server.py, configs/)
-#   2) Universal Xe2 multi-arch engine (bin/b70_engine, serve/universal_server.py) for llama/qwen2/qwen3/phi3
-# sharing ONE copy of bin/tokhelper and ONE copy of lib/ (Intel SYCL + Level Zero UR + UMF libs).
+#   2) Universal Xe2 multi-arch engine (bin/b70_engine with built-in native GGUF BPE tokenizer,
+#      serve/universal_server.py with continuous wide-batching & multi-replica DP) for
+#      qwen4exp / gemma4 / qwen35 / qwen35moe / qwen3 / qwen3moe / qwen2 / llama / phi3
+# sharing ONE copy of lib/ (Intel SYCL + Level Zero UR + UMF libs; zero oneAPI, zero llama.cpp!).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v0.8-win62"
-TAG="b70-runtime-v0.8-win62"
+VERSION="v0.9-universal"
+TAG="b70-runtime-v0.9-universal"
 INK_VER="win62"
 INK_COMMIT="d2d1c7db82"
-UNIV_VER="v0.8"
+UNIV_VER="v0.9"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -41,7 +43,7 @@ done
 UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
 [[ -f "$UNIV_SERVER" ]] || { echo "ERROR: missing $UNIV_SERVER" >&2; exit 1; }
 
-for req in "$INK_SRC_DIR/bin/ink_run" "$INK_SRC_DIR/bin/ink_run_multi" "$INK_SRC_DIR/bin/tokhelper" \
+for req in "$INK_SRC_DIR/bin/ink_run" "$INK_SRC_DIR/bin/ink_run_multi" \
            "$INK_SRC_DIR/server.py" "$INK_SRC_DIR/chat_template.jinja" "$INK_SRC_DIR/lib/libsycl.so.9"; do
   [[ -f "$req" ]] || { echo "ERROR: missing $req" >&2; exit 1; }
 done
@@ -55,10 +57,12 @@ PKG="b70-runtime-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
 STAGE="$STAGE_BASE/$PKG"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/configs" "$OUT_DIR"
 
-# 1) Copy ALL binaries (Inkling-2-Mini flagship + Universal Xe2 engine + shared tokenizer)
+# 1) Copy ALL binaries (Inkling-2-Mini flagship + Universal Xe2 engine; b70_engine has native tokenizer)
 cp -p "$INK_SRC_DIR/bin/ink_run" "$STAGE/bin/ink_run"
 cp -p "$INK_SRC_DIR/bin/ink_run_multi" "$STAGE/bin/ink_run_multi"
-cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
+if [[ -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
+  cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
+fi
 cp -p "$UNIV_BIN" "$STAGE/bin/b70_engine"
 chmod 0755 "$STAGE/bin/"*
 
@@ -226,9 +230,14 @@ manifest = {
         },
         "b70-universal": {
             "version": univ_ver,
-            "architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe"],
+            "architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
             "tensor_parallel": [1, 2, 4],
             "wide_batch_max_slots": 32,
+            "continuous_wide_batching": True,
+            "multi_replica_dp": True,
+            "mtp_max_depth": 7,
+            "mtp_adaptive": True,
+            "native_tokenizer": True,
             "xmx_dpas_prefill": True,
             "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
             "binary": "bin/b70_engine",
@@ -250,7 +259,7 @@ manifest = {
         "single": finfo("bin/ink_run"),
         "wide": finfo("bin/ink_run_multi"),
         "universal": finfo("bin/b70_engine"),
-        "tokenizer": finfo("bin/tokhelper"),
+        **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
         "inkling_entrypoint": finfo("server.py"),
@@ -275,7 +284,10 @@ UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py"
-for b in "$UNP/bin/ink_run" "$UNP/bin/ink_run_multi" "$UNP/bin/b70_engine" "$UNP/bin/tokhelper" "$UNP/lib/libur_adapter_level_zero.so.0"; do
+python3 "$UNP/serve/universal_server.py" --help >/dev/null
+check_bins=("$UNP/bin/ink_run" "$UNP/bin/ink_run_multi" "$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0")
+[[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
+for b in "${check_bins[@]}"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
     echo "ERROR: unresolved shared lib in $b" >&2
     exit 1

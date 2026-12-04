@@ -10,6 +10,12 @@
 #include "gguf.hpp"
 
 #include <sycl/sycl.hpp>
+#if defined(__linux__) && __has_include(<level_zero/ze_api.h>)
+#include <dlfcn.h>
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#define B70_HAS_L0_BCS_INTEROP 1
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -793,6 +799,77 @@ inline std::vector<sycl::device> enumerate_intel_gpus() {
     }
     if (gpus.empty()) gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     return gpus;
+}
+
+// Construct an in-order SYCL queue bound directly to the device's dedicated hardware Blitter Copy
+// Engine (BCS, copy-only command queue group) via Level Zero immediate-command-list interop.
+// Works even when UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 is set process-wide (keeping primary
+// compute queues on pure CCS for lowest decode AllReduce latency while enabling 100% hardware
+// BCS || CCS concurrency on pipelined prefill!). Uses dlopen(RTLD_NOLOAD) so no extra link flag
+// is required, and falls back cleanly to a standard SYCL in-order queue if unavailable.
+inline sycl::queue make_bcs_copy_queue(const DeviceContext& dc, bool prof_on) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    if (dc.dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
+        if (h) {
+            using FnGetProps = ze_result_t (*)(ze_device_handle_t, uint32_t*,
+                                               ze_command_queue_group_properties_t*);
+            using FnCreateImm = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t,
+                                                const ze_command_queue_desc_t*,
+                                                ze_command_list_handle_t*);
+            auto fn_get_props = reinterpret_cast<FnGetProps>(
+                dlsym(h, "zeDeviceGetCommandQueueGroupProperties"));
+            auto fn_create_imm = reinterpret_cast<FnCreateImm>(
+                dlsym(h, "zeCommandListCreateImmediate"));
+            if (fn_get_props && fn_create_imm) {
+                auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.dev);
+                auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.ctx);
+                uint32_t n_groups = 0;
+                if (fn_get_props(ze_dev, &n_groups, nullptr) == ZE_RESULT_SUCCESS && n_groups > 0) {
+                    std::vector<ze_command_queue_group_properties_t> props(n_groups);
+                    for (auto& p : props) {
+                        std::memset(&p, 0, sizeof(p));
+                        p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+                    }
+                    if (fn_get_props(ze_dev, &n_groups, props.data()) == ZE_RESULT_SUCCESS) {
+                        uint32_t bcs_ord = UINT32_MAX;
+                        for (uint32_t i = 0; i < n_groups; ++i) {
+                            const bool is_copy =
+                                (props[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) != 0;
+                            const bool is_comp =
+                                (props[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) != 0;
+                            if (is_copy && !is_comp) {
+                                bcs_ord = i;
+                                break;
+                            }
+                        }
+                        if (bcs_ord != UINT32_MAX) {
+                            ze_command_queue_desc_t qdesc{};
+                            qdesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+                            qdesc.ordinal = bcs_ord;
+                            qdesc.index = 0;
+                            qdesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+                            qdesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+                            qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+                            ze_command_list_handle_t ze_cl = nullptr;
+                            if (fn_create_imm(ze_ctx, ze_dev, &qdesc, &ze_cl) == ZE_RESULT_SUCCESS &&
+                                ze_cl != nullptr) {
+                                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::queue>
+                                    bi{ze_cl, dc.dev,
+                                       sycl::ext::oneapi::level_zero::ownership::transfer,
+                                       DeviceContext::make_queue_props(prof_on)};
+                                return sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
+                                    bi, dc.ctx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return sycl::queue(dc.ctx, dc.dev, DeviceContext::make_queue_props(prof_on));
 }
 
 } // namespace b70

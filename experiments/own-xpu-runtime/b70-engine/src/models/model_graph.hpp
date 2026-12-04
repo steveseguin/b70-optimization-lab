@@ -16,10 +16,14 @@ public:
     virtual int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) = 0;
     virtual int current_pos() const = 0;
     virtual size_t total_vram_bytes() const = 0;
+    virtual int max_prefill_chunk() const { return 256; }
 
     // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
     virtual bool supports_mtp() const { return false; }
     virtual int mtp_draft_count() const { return 0; }
+    virtual bool mtp_is_adaptive() const { return false; }
+    virtual float mtp_tau_step() const { return 0.0f; }
+    virtual float mtp_tau_cum() const { return 0.0f; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

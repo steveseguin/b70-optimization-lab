@@ -527,11 +527,47 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
                 )
                 self.assertEqual(pl_nodraft.command[pl_nodraft.command.index("--mtp") + 1], "0")
 
-                # 3. Invalid --mtp or --slots rejected
+                # 3. Extended --mtp 0..7 + --mtp-adaptive + --mtp-tau + --mtp-tau-cum
+                pl_mtp7 = planner.build_launch_plan(
+                    entry,
+                    planner.LaunchOptions(
+                        quality="lossless",
+                        mtp=7,
+                        mtp_adaptive=True,
+                        mtp_tau=0.85,
+                        mtp_tau_cum=0.65,
+                    ),
+                    free_cards=[0],
+                )
+                self.assertEqual(pl_mtp7.command[pl_mtp7.command.index("--mtp") + 1], "7")
+                self.assertIn("--mtp-adaptive", pl_mtp7.command)
+                self.assertEqual(pl_mtp7.command[pl_mtp7.command.index("--mtp-tau") + 1], "0.85")
+                self.assertEqual(pl_mtp7.command[pl_mtp7.command.index("--mtp-tau-cum") + 1], "0.65")
+                self.assertIn("mtp=7+adaptive", pl_mtp7.topology_label)
+
+                # 4. Multi-replica --replica-cards & --replicas planning
+                pl_rep = planner.build_launch_plan(
+                    entry,
+                    planner.LaunchOptions(
+                        quality="lossless",
+                        replica_cards="0,1;2,3;4,5",
+                        slots=8,
+                    ),
+                    free_cards=[0, 1, 2, 3, 4, 5],
+                )
+                self.assertEqual(pl_rep.cards, [0, 1, 2, 3, 4, 5])
+                self.assertEqual(pl_rep.concurrency, 24)
+                self.assertEqual(pl_rep.command[pl_rep.command.index("--replicas") + 1], "3")
+                self.assertEqual(pl_rep.command[pl_rep.command.index("--replica-cards") + 1], "0,1;2,3;4,5")
+                self.assertIn("3xB70 DP replicas", pl_rep.topology_label)
+
+                # 5. Invalid --mtp (>7) or --slots (>32) or duplicate --replica-cards rejected
                 with self.assertRaises(ValueError):
-                    planner.build_launch_plan(entry, planner.LaunchOptions(mtp=4), free_cards=[0])
+                    planner.build_launch_plan(entry, planner.LaunchOptions(mtp=8), free_cards=[0])
                 with self.assertRaises(ValueError):
                     planner.build_launch_plan(entry, planner.LaunchOptions(slots=64), free_cards=[0])
+                with self.assertRaises(ValueError):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(replica_cards="0;0"), free_cards=[0, 1])
 
                 # 4. CLI inspect works CPU-only on synthetic qwen4exp GGUF
                 import io, contextlib
@@ -649,6 +685,496 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
             sdec = tokenizer.Utf8StreamDecoder()
             streamed = "".join(sdec.push(tok.piece_bytes(tid)) for tid in ids) + sdec.flush()
             self.assertEqual(streamed, sample)
+
+
+MOCK_ENGINE_SCRIPT = r'''#!/usr/bin/env python3
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+def _get(flag, default):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return default
+
+slots = int(_get("--slots", "1"))
+mtp = int(_get("--mtp", "0"))
+mtp_adaptive = 1 if ("--mtp-adaptive" in args or os.environ.get("B70_MTP_ADAPTIVE") == "1") else 0
+card_id = _get("--cards", _get("--card", "0"))
+ctx = int(_get("--ctx", "2048"))
+kv = _get("--kv", "f16")
+step_delay = float(os.environ.get("MOCK_STEP_DELAY_S", "0.025"))
+
+vocab = [
+    b"<pad>", b"a", b"b", b"c", b"d", b" ", b"ok", b"!",
+    b"c0", b"c1", b"hi", b"bye", b"<|im_start|>", b"<think>", b"</think>", b"<|im_end|>",
+]
+EOS_ID = 15
+
+# Emit @@READY
+sys.stdout.write(
+    f"@@READY arch=qwen4exp ctx={ctx} kv={kv} vocab={len(vocab)} eos={EOS_ID} "
+    f"tp=1 slots={slots} mtp={mtp} mtp_adaptive={mtp_adaptive} tok=1\n"
+)
+sys.stdout.flush()
+
+card_tok = 8 if card_id == "0" else 9
+slot_steps = {}
+last_fed_len = 0
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    parts = line.split()
+    cmd = parts[0]
+    if cmd == "Q":
+        sys.stdout.write("@@BYE\n")
+        sys.stdout.flush()
+        break
+    elif cmd == "V":
+        sys.stdout.write(f"@@VOCAB {len(vocab)}\n")
+        for p in vocab:
+            sys.stdout.write(p.hex() + "\n")
+        sys.stdout.flush()
+    elif cmd in ("E", "E0"):
+        hx = parts[1] if len(parts) > 1 else ""
+        text = bytes.fromhex(hx).decode("utf-8", errors="replace") if hx else ""
+        if text == "<|im_end|>":
+            ids = [EOS_ID]
+        elif text == "<|endoftext|>":
+            ids = [EOS_ID]
+        else:
+            # Deterministic compact 2-token encoding for fast mock tests
+            ids = [1, 2] if len(text) > 1 else ([1] if text else [])
+        sys.stdout.write("@@IDS" + ("".join(f" {i}" for i in ids)) + "\n")
+        sys.stdout.flush()
+    elif cmd == "R":
+        last_fed_len = 0
+        sys.stdout.write("@@OK\n")
+        sys.stdout.flush()
+    elif cmd == "F":
+        toks = [int(x) for x in parts[1:]]
+        last_fed_len = len(toks)
+        sys.stdout.write(f"@@FED {len(toks)} {card_tok} 1.00\n")
+        sys.stdout.flush()
+    elif cmd == "G":
+        max_gen = int(parts[1]) if len(parts) > 1 else 4
+        stops = {int(x) for x in parts[2:]}
+        seq = [card_tok, 6, 7, EOS_ID]
+        gen_n = 0
+        for tid in seq:
+            if gen_n >= max_gen:
+                break
+            time.sleep(step_delay)
+            if tid in stops:
+                sys.stdout.write(f"@@EOS {tid}\n")
+                sys.stdout.flush()
+                break
+            sys.stdout.write(f"@@TOK {tid}\n")
+            sys.stdout.flush()
+            gen_n += 1
+        sys.stdout.write(f"@@DONE {gen_n} 5.00\n")
+        sys.stdout.flush()
+    elif cmd == "W":
+        B = int(parts[1])
+        time.sleep(step_delay)
+        out = []
+        for tup in parts[2 : 2 + B]:
+            s_s, p_s, _t_s = tup.split(":")
+            s, p = int(s_s), int(p_s)
+            if p == 0:
+                slot_steps[s] = 0
+            else:
+                slot_steps[s] = slot_steps.get(s, 0) + 1
+            # Emit slot-tagged tokens during decode, then EOS after 3 generated tokens
+            # Prompt for mock chat has 10 segments -> ~14 tokens; we emit EOS once p >= 25 or deterministic seq
+            # Actually let universal_server's max_tokens control or emit EOS cleanly when p >= 20
+            step_n = slot_steps[s]
+            if step_n >= 26:
+                out.append(EOS_ID)
+            else:
+                out.append(1 + ((s + step_n) % 4))
+        sys.stdout.write("@@WTOK " + " ".join(str(x) for x in out) + f" {step_delay * 1000:.2f}\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write("@@ERR unknown_cmd\n")
+        sys.stdout.flush()
+'''
+
+
+def _write_mock_engine(td: Path) -> Path:
+    p = td / "mock_b70_engine.py"
+    p.write_text(MOCK_ENGINE_SCRIPT, encoding="utf-8")
+    p.chmod(0o755)
+    return p
+
+
+class TestUniversalServerContinuousBatchAndReplicas(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        if str(srv_dir) not in sys.path:
+            sys.path.insert(0, str(srv_dir))
+        import universal_server  # type: ignore
+        cls.us = universal_server
+
+    def _start_test_server(self, engine_bin: Path, **kwargs):
+        us = self.us
+        port = planner.pick_free_port("127.0.0.1")
+        card_groups = us.parse_replica_card_groups(
+            card=kwargs.get("card", 0),
+            cards=kwargs.get("cards", ""),
+            replicas=kwargs.get("replicas", 1),
+            replica_cards=kwargs.get("replica_cards", ""),
+        )
+        pool = us._spawn_replicas(
+            engine_bin=str(engine_bin),
+            on_card=None,
+            card_groups=card_groups,
+            gguf="/tmp/fake-qwen4.gguf",
+            ctx=kwargs.get("ctx", 2048),
+            kv=kwargs.get("kv", "f16"),
+            mtp=kwargs.get("mtp", -1),
+            slots=kwargs.get("slots", 1),
+            ple="",
+            mtp_adaptive=kwargs.get("mtp_adaptive", False),
+            mtp_tau=kwargs.get("mtp_tau", None),
+            mtp_tau_cum=kwargs.get("mtp_tau_cum", None),
+        )
+        tok = us.NativeEngineTokenizer(pool.primary.engine)
+        handler_cls = us.make_http_handler(
+            pool=pool,
+            tok=tok,
+            tok_mode="native",
+            model_name="qwen4-35b-a3b",
+            card_groups=card_groups,
+            default_card=kwargs.get("card", 0),
+        )
+        srv = us.ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+        srv.daemon_threads = True
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        return port, srv, pool, tok
+
+    def _stream_chat_request(self, port: int, prompt: str, max_tokens: int = 4) -> dict:
+        body = json.dumps({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "X-Request-Id": f"req-{prompt[:8]}"},
+            method="POST",
+        )
+        chunks = []
+        usage = None
+        finish_reason = None
+        saw_done = False
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    saw_done = True
+                    break
+                ev = json.loads(data)
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                for ch in ev.get("choices") or []:
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    if delta.get("content"):
+                        chunks.append(delta["content"])
+        return {
+            "text": "".join(chunks),
+            "chunk_count": len(chunks),
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "saw_done": saw_done,
+        }
+
+    def test_continuous_wide_batching_4_concurrent_streaming_requests(self):
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as td:
+            mock_bin = _write_mock_engine(Path(td))
+            with mock.patch.dict(os.environ, {"MOCK_STEP_DELAY_S": "0.02"}):
+                port, srv, pool, tok = self._start_test_server(mock_bin, slots=4, mtp=0)
+                try:
+                    # Fire 6 concurrent streaming requests against 4 wide slots (tests both batching & slot reuse!)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                        futs = [
+                            ex.submit(self._stream_chat_request, port, f"prompt-{i}", 4)
+                            for i in range(6)
+                        ]
+                        results = [f.result(timeout=20) for f in futs]
+
+                    for res in results:
+                        self.assertTrue(res["saw_done"])
+                        self.assertEqual(res["chunk_count"], 4)
+                        self.assertEqual(res["finish_reason"], "length")
+                        self.assertIsNotNone(res["usage"])
+                        self.assertEqual(res["usage"]["completion_tokens"], 4)
+                        self.assertEqual(res["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                        health = json.loads(r.read().decode())
+                    self.assertTrue(health["continuous_batching"])
+                    self.assertEqual(health["slots"], 4)
+                    self.assertEqual(health["in_flight"], 0)
+                    rep0 = health["replica_status"][0]
+                    self.assertGreaterEqual(rep0["max_batch_seen"], 2)
+                    self.assertGreater(rep0["wide_steps"], 0)
+                    self.assertEqual(rep0["active_slots"], 0)
+                    self.assertEqual(rep0["requests_total"], 6)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    pool.close()
+                    tok.close()
+
+    def test_multi_replica_least_in_flight_routing(self):
+        import concurrent.futures
+
+        # Verify card group parser first
+        self.assertEqual(
+            self.us.parse_replica_card_groups(replica_cards="0;1;2;3;4;5"),
+            ["0", "1", "2", "3", "4", "5"],
+        )
+        self.assertEqual(
+            self.us.parse_replica_card_groups(replica_cards="0,1;2,3;4,5"),
+            ["0,1", "2,3", "4,5"],
+        )
+        self.assertEqual(
+            self.us.parse_replica_card_groups(cards="0,1,2,3,4,5", replicas=3),
+            ["0,1", "2,3", "4,5"],
+        )
+        with self.assertRaises(ValueError):
+            self.us.parse_replica_card_groups(replica_cards="0;0")
+        with self.assertRaises(ValueError):
+            self.us.parse_replica_card_groups(replica_cards="0;1", replicas=3)
+
+        with tempfile.TemporaryDirectory() as td:
+            mock_bin = _write_mock_engine(Path(td))
+            with mock.patch.dict(os.environ, {"MOCK_STEP_DELAY_S": "0.03"}):
+                port, srv, pool, tok = self._start_test_server(
+                    mock_bin, replica_cards="0;1", slots=1, mtp=2
+                )
+                try:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                        futs = [
+                            ex.submit(self._stream_chat_request, port, f"rep-req-{i}", 3)
+                            for i in range(4)
+                        ]
+                        results = [f.result(timeout=20) for f in futs]
+
+                    texts = [r["text"] for r in results]
+                    self.assertTrue(all(r["saw_done"] for r in results))
+                    # Card 0 emits "c0ok!", Card 1 emits "c1ok!" -> both replicas MUST have served traffic!
+                    self.assertTrue(any(t.startswith("c0") for t in texts), f"expected card 0 traffic in {texts}")
+                    self.assertTrue(any(t.startswith("c1") for t in texts), f"expected card 1 traffic in {texts}")
+
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                        health = json.loads(r.read().decode())
+                    self.assertEqual(health["replicas"], 2)
+                    self.assertEqual(health["cards"], "0;1")
+                    self.assertFalse(health["continuous_batching"])
+                    self.assertEqual(health["in_flight"], 0)
+                    counts = [rs["requests_total"] for rs in health["replica_status"]]
+                    self.assertEqual(sum(counts), 4)
+                    self.assertTrue(all(c >= 1 for c in counts), f"unbalanced replica counts: {counts}")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    pool.close()
+                    tok.close()
+
+    def test_single_slot_mtp_0_to_7_and_adaptive_cli_plumbing(self):
+        with tempfile.TemporaryDirectory() as td:
+            mock_bin = _write_mock_engine(Path(td))
+            with mock.patch.dict(os.environ, {"MOCK_STEP_DELAY_S": "0.005"}):
+                port, srv, pool, tok = self._start_test_server(
+                    mock_bin,
+                    slots=1,
+                    mtp=5,
+                    mtp_adaptive=True,
+                    mtp_tau=0.82,
+                    mtp_tau_cum=0.60,
+                )
+                try:
+                    eng = pool.primary.engine
+                    self.assertIn("--mtp", eng.cmd)
+                    self.assertEqual(eng.cmd[eng.cmd.index("--mtp") + 1], "5")
+                    self.assertIn("--mtp-adaptive", eng.cmd)
+                    self.assertEqual(eng.cmd[eng.cmd.index("--mtp-tau") + 1], "0.82")
+                    self.assertEqual(eng.cmd[eng.cmd.index("--mtp-tau-cum") + 1], "0.6")
+                    self.assertIsNone(pool.primary.scheduler)
+
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                        health = json.loads(r.read().decode())
+                    self.assertEqual(health["mtp"], 5)
+                    self.assertTrue(health["mtp_adaptive"])
+                    self.assertAlmostEqual(health["mtp_tau"], 0.82)
+                    self.assertAlmostEqual(health["mtp_tau_cum"], 0.60)
+                    self.assertFalse(health["continuous_batching"])
+
+                    res = self._stream_chat_request(port, "hello-mtp", max_tokens=4)
+                    self.assertTrue(res["saw_done"])
+                    self.assertEqual(res["finish_reason"], "stop")
+                    self.assertEqual(res["text"], "c0ok!")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    pool.close()
+                    tok.close()
+
+        # Also verify CLI argparse accepts --mtp 7 --mtp-adaptive --mtp-tau --mtp-tau-cum --replicas --replica-cards
+        parser = main.build_parser()
+        parsed = parser.parse_args([
+            "serve", "qwen4-35b-a3b",
+            "--mtp", "7",
+            "--mtp-adaptive",
+            "--mtp-tau", "0.85",
+            "--mtp-tau-cum", "0.65",
+            "--slots", "8",
+            "--replicas", "3",
+            "--replica-cards", "0,1;2,3;4,5",
+        ])
+        opts = main._opts_from_args(parsed)
+        self.assertEqual(opts.mtp, 7)
+        self.assertTrue(opts.mtp_adaptive)
+        self.assertAlmostEqual(opts.mtp_tau, 0.85)
+        self.assertAlmostEqual(opts.mtp_tau_cum, 0.65)
+        self.assertEqual(opts.slots, 8)
+        self.assertEqual(opts.replicas, 3)
+        self.assertEqual(opts.replica_cards, "0,1;2,3;4,5")
+
+
+class TestLocalMaxxingQwen4Harness(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scripts_dir = CLI_ROOT.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import bench_qwen4_localmaxxing  # type: ignore
+        cls.lmx = bench_qwen4_localmaxxing
+
+    def test_offline_payload_schema_validation_and_metric(self):
+        lmx = self.lmx
+        suite_path = CLI_ROOT.parent / "repro" / "gemma4-26b-a4b-q8-b70" / "realistic-suite-v1.json"
+        meta, prompts = lmx.load_realistic_suite(suite_path)
+        self.assertEqual(len(prompts), 12)
+
+        # Construct realistic synthetic 12-prompt benchmark result (no GPU, no network)
+        rows = []
+        for idx, item in enumerate(prompts):
+            # Simulate 100 tok/s + slight class variation
+            rate_target = 110.0 + (idx % 6) * 5.0
+            dt_step = 1.0 / rate_target
+            ttft_s = 0.045
+            offsets = [ttft_s + k * dt_step for k in range(512)]
+            interval_rate = lmx.event_window_interval_rate(offsets, 100)
+            self.assertAlmostEqual(interval_rate, rate_target, places=4)
+            rows.append({
+                "prompt_index": idx,
+                "prompt_id": item["id"],
+                "prompt_class": item["prompt_class"],
+                "prompt_sha256": hashlib.sha256(item["prompt"].encode("utf-8")).hexdigest(),
+                "output_sha256": hashlib.sha256(f"out-{idx}".encode("utf-8")).hexdigest(),
+                "prompt_tokens": 50 + idx,
+                "completion_tokens": 512,
+                "cached_tokens": 0,
+                "ttft_s": ttft_s,
+                "tok_s_wall_full": rate_target * 0.98,
+                "tok_s_after_ttft_full": rate_target,
+                "tok_s_1_100_intervals_after_ttft": interval_rate,
+                "finish_reasons": ["length"],
+            })
+
+        gate = lmx.evaluate_promotion_gate(
+            rows=rows, suite_prompt_count=12, max_tokens=512, metric_tokens=100
+        )
+        self.assertTrue(gate["passed"], f"unexpected gate failures: {gate}")
+        cb = lmx.compute_class_balanced_metric(rows)
+        self.assertEqual(cb["count"], 6)
+        self.assertIsNotNone(cb["median"])
+
+        result = {
+            "suite_id": meta.get("suite_id", "gemma4-26b-a4b-q8-b70-realistic-v1"),
+            "hardware": lmx.detect_host_hardware(2),
+            "realistic_final_gate": gate,
+            "summary": {
+                "class_balanced_tok_s_1_100_intervals_after_ttft": cb,
+                "tok_s_wall_full": {"median": 118.0},
+                "ttft_ms": {"median": 45.0},
+            },
+            "rows": rows,
+        }
+
+        item = lmx.build_localmaxxing_submission_item(
+            result=result,
+            cards=[0, 1],
+            kv="f16",
+            ctx=8192,
+            mtp=2,
+            mtp_adaptive=True,
+            slots=1,
+        )
+        problems = lmx.validate_localmaxxing_payload(item)
+        self.assertEqual(problems, [], f"unexpected validation problems: {problems}")
+
+        api_body = lmx.project_api_payload(item["payload"])
+        self.assertEqual(api_body["hfId"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(api_body["engineName"], "custom")
+        self.assertEqual(api_body["quantization"], "UD-Q4_K_XL")
+        self.assertEqual(api_body["hardware"]["gpuName"], "Intel Arc Pro B70")
+        self.assertEqual(api_body["hardware"]["gpuCount"], 2)
+        self.assertEqual(api_body["engineFlags"]["kvCacheDtype"], "fp16")
+        self.assertEqual(api_body["engineFlags"]["attentionBackend"], "flash_attn")
+        self.assertTrue(api_body["engineFlags"]["specDecoding"])
+        self.assertTrue(api_body["engineFlags"]["mtpEnabled"])
+        self.assertEqual(api_body["engineFlags"]["specNumTokens"], 2)
+        self.assertEqual(api_body["engineFlags"]["tensorParallel"], 2)
+        self.assertLessEqual(len(api_body["engineFlags"]["extraFlags"]), 1000)
+
+        # Negative test: nonzero cached_tokens must fail closed!
+        bad_rows = [dict(r) for r in rows]
+        bad_rows[0]["cached_tokens"] = 16
+        bad_gate = lmx.evaluate_promotion_gate(
+            rows=bad_rows, suite_prompt_count=12, max_tokens=512, metric_tokens=100
+        )
+        self.assertFalse(bad_gate["passed"])
+        self.assertIn("nonzero_or_missing_cached_tokens", bad_gate["promotion_failures"])
+
+        # Key loader test using isolated temp files (never reads real ~/.config/localmaxxing)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg_p = td_p / "config.json"
+            key_p = td_p / "api_key"
+            cfg_p.write_text(json.dumps({"apiKey": "dummy-cfg-token"}), encoding="utf-8")
+            key_p.write_text("dummy-file-token\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LMX_API_KEY", None)
+                self.assertEqual(
+                    lmx.load_localmaxxing_api_key(config_path=cfg_p, key_path=key_p),
+                    "dummy-cfg-token",
+                )
+                cfg_p.unlink()
+                self.assertEqual(
+                    lmx.load_localmaxxing_api_key(config_path=cfg_p, key_path=key_p),
+                    "dummy-file-token",
+                )
 
 
 if __name__ == "__main__":

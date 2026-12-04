@@ -398,6 +398,13 @@ int main(int argc, char** argv) {
     int max_ctx = 8192;
     int slots = 1;
     int mtp_draft = -1;
+    b70::AdaptiveMtpConfig mtp_adaptive{};
+    mtp_adaptive.enabled = b70::env_flag("B70_MTP_ADAPTIVE", false);
+    if (const char* s = std::getenv("B70_MTP_TAU"))         mtp_adaptive.tau_step    = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_TAU_CUM"))     mtp_adaptive.tau_cum     = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_TAU_SKIP"))    mtp_adaptive.tau_skip    = std::strtof(s, nullptr);
+    if (const char* s = std::getenv("B70_MTP_DEPTH_DECAY")) mtp_adaptive.depth_decay = std::strtof(s, nullptr);
+    mtp_adaptive.drop_tail = b70::env_flag("B70_MTP_DROP_TAIL", mtp_adaptive.drop_tail);
     int wide_bench = 0;
     bool q8_kv = false;
     bool serve = false;
@@ -417,6 +424,11 @@ int main(int argc, char** argv) {
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
+        else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
+        else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
+        else if (a == "--mtp-tau" && i + 1 < argc) mtp_adaptive.tau_step = std::strtof(argv[++i], nullptr);
+        else if (a == "--mtp-tau-cum" && i + 1 < argc) mtp_adaptive.tau_cum = std::strtof(argv[++i], nullptr);
+        else if (a == "--mtp-tau-skip" && i + 1 < argc) mtp_adaptive.tau_skip = std::strtof(argv[++i], nullptr);
         else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
         else if (a == "--cards" && i + 1 < argc) cards_csv = argv[++i];
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
@@ -439,8 +451,8 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") {
             std::printf(
                 "b70_engine — Unified Xe2 SYCL GGUF Engine (llama/qwen2/qwen3/qwen3moe/phi3/gemma4/qwen35/qwen35moe/qwen4exp)\n"
-                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--mtp 0..3] [--card 0 | --cards 4,5]\n"
-                "                  [--ctx 8192] [--slots 1..32] [--kv f16|q8]\n"
+                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--mtp 0..7] [--mtp-adaptive] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                  [--card 0 | --cards 4,5] [--ctx 8192] [--slots 1..32] [--kv f16|q8]\n"
                 "                  [--serve | --wide-bench 1..32 --gen 64 |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
@@ -491,9 +503,9 @@ int main(int argc, char** argv) {
     std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
     if (cards.empty()) cards.push_back(card);
 #if defined(__linux__)
-    // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default for lower TPAllReduce
-    // latency (keeps small D2H/H2D on the CCS immediate command list; respects explicit overrides).
-    // On single-card TP==1, keep copy offload enabled so async per-draft D2H overlaps MTP PLE gather!
+    // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default on primary compute
+    // queues (pure CCS -> lowest decode TPAllReduce latency); q_copy binds directly to hardware BCS
+    // via Level Zero immediate-command-list interop for 100% hardware BCS||CCS prefill overlap!
     if (cards.size() > 1 && !b70::env_flag("B70_COPY_OFFLOAD", false)) {
         setenv("UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD", "1", 0);
     }
@@ -510,7 +522,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft);
+        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive);
         if (serve) {
             run_serve_loop(eng, tok.get());
             return 0;
@@ -558,7 +570,7 @@ int main(int argc, char** argv) {
 
         std::vector<int32_t> gen;
         gen.reserve(gen_n);
-        int total_drafted = 0, total_accepted = 0;
+        int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
         auto t2 = std::chrono::steady_clock::now();
         int32_t cur = next_tok;
         if (gen_n > 0) {
@@ -571,6 +583,7 @@ int main(int argc, char** argv) {
                     eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
                     total_drafted += dn;
                     total_accepted += an;
+                    ++mtp_steps;
                     for (int32_t t : step_toks) {
                         gen.push_back(t);
                         cur = t;
@@ -588,12 +601,25 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        if (eng.mtp_draft_count() > 0 && total_drafted > 0) {
-            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, accept=%d/%d (%.1f%%)]\n",
-                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                        q8_kv ? "q8_0" : "f16", cards.size(), slots,
-                        eng.mtp_draft_count(), total_accepted, total_drafted,
-                        100.0 * total_accepted / std::max(total_drafted, 1));
+        if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
+            if (eng.mtp_is_adaptive()) {
+                const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
+                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
+                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            q8_kv ? "q8_0" : "f16", cards.size(), slots,
+                            eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
+                            total_accepted, total_drafted,
+                            100.0 * total_accepted / std::max(total_drafted, 1));
+            } else {
+                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
+                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            q8_kv ? "q8_0" : "f16", cards.size(), slots,
+                            eng.mtp_draft_count(), mtp_steps, tok_per_step,
+                            total_accepted, total_drafted,
+                            100.0 * total_accepted / std::max(total_drafted, 1));
+            }
         } else {
             std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d]\n",
                         gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),

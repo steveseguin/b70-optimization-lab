@@ -6,13 +6,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 INK_MAKE="$ENG_ROOT/../inkling2/scripts/make-release.sh"
 
-VERSION="v0.1"
-TAG="engine-b70-universal-v0.1"
+VERSION="v0.9"
+TAG="b70-universal-v0.9"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 ENGINE_BIN="/tmp/b70-engine-build/b70_engine"
-TOKHELPER="/home/steve/inkling-serve/bin/tokhelper"
+TOKHELPER=""
 OUT_DIR="/tmp/b70-universal-dist"
 
 while [[ $# -gt 0 ]]; do
@@ -63,19 +63,36 @@ EON
 
 cat > "$STAGE/scripts/on-card.sh" <<'EOF'
 #!/usr/bin/env bash
+# Portable multi-card on-card.sh <card|c0,c1,...> <command ...>
 set -u
-card=${1:-}; shift || true
-case "$card" in [0-9]) ;; *) echo "on-card: '$card' is not a card number" >&2; exit 2 ;; esac
+card_arg=${1:-}; shift || true
+IFS=',' read -r -a card_list <<< "$card_arg"
+[ "${#card_list[@]}" -ge 1 ] || { echo "on-card: missing card number" >&2; exit 2; }
+for c in "${card_list[@]}"; do
+  case "$c" in [0-9]) ;; *) echo "on-card: '$c' is not a card number" >&2; exit 2 ;; esac
+done
+card="${card_list[0]}"
 LOCKS=${INK_LOCKS:-${XDG_RUNTIME_DIR:-/tmp}/b70-locks}
 mkdir -p "$LOCKS"
-exec 9> "$LOCKS/card$card.lock"
-flock -n 9 || { echo "on-card: card $card is busy" >&2; exit 4; }
-echo "$$ $(date +%FT%T) $*" > "$LOCKS/card$card.owner"
-cleanup() { rm -f "$LOCKS/card$card.owner"; }
+owned=""
+cleanup() {
+  for o in $owned; do rm -f "$LOCKS/card$o.owner"; done
+}
 trap 'cleanup; exit 143' TERM INT HUP
+for c in "${card_list[@]}"; do
+  case " $owned " in *" $c "*) continue ;; esac
+  exec {fd}> "$LOCKS/card$c.lock"
+  flock -n "$fd" || { echo "on-card: card $c is busy" >&2; cleanup; exit 4; }
+  owned="${owned:+$owned }$c"
+  echo "$$ $(date +%FT%T) $*" > "$LOCKS/card$c.owner"
+done
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export LD_LIBRARY_PATH="$PKG_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ONEAPI_DEVICE_SELECTOR="level_zero:$card"
+sel=""
+for c in "${card_list[@]}"; do
+  sel="${sel:+$sel;}level_zero:$c"
+done
+export ONEAPI_DEVICE_SELECTOR="$sel"
 export ZES_ENABLE_SYSMAN=1 B70_CARD="$card" INK_CARD="$card"
 "$@"
 rc=$?
@@ -110,9 +127,16 @@ manifest = {
     "glibc_min": "2.39",
     "sycl_runtime": "bundled (zero Intel oneAPI install required)",
     "sycl_bundled": True,
+    "native_tokenizer": True,
+    "tensor_parallel": [1, 2, 4],
+    "wide_batch_max_slots": 32,
+    "continuous_wide_batching": True,
+    "multi_replica_dp": True,
+    "mtp_max_depth": 7,
+    "mtp_adaptive": True,
     "python_deps": "none (Python 3 stdlib only)",
     "gguf_architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
-    "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ4_XS", "IQ4_NL", "F16", "BF16", "F32"],
+    "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
     "qualities": {
         "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
         "balanced": {"supported": True, "kv_cache": "Q8_0 (-47% KV VRAM & bandwidth)"},

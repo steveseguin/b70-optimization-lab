@@ -40,7 +40,8 @@ public:
 
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
                     int ctx_limit, bool use_q8_kv, int num_slots = 1,
-                    const std::string& ple_path = "", int mtp_draft = -1)
+                    const std::string& ple_path = "", int mtp_draft = -1,
+                    const AdaptiveMtpConfig& mtp_adaptive = {})
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -60,7 +61,7 @@ public:
         } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
             graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
         } else if (cfg.arch == "qwen4exp") {
-            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots);
+            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
         } else {
             throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
         }
@@ -80,17 +81,24 @@ public:
             if (i) card_s += ",";
             card_s += std::to_string(cards[i]);
         }
+        std::string mtp_s = std::to_string(graph->mtp_draft_count());
+        if (graph->mtp_is_adaptive()) {
+            char mbuf[96];
+            std::snprintf(mbuf, sizeof(mbuf), "%d(adapt tau=%.2f,cum=%.2f)",
+                          graph->mtp_draft_count(), graph->mtp_tau_step(), graph->mtp_tau_cum());
+            mtp_s = mbuf;
+        }
         std::fprintf(
             stderr,
             "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d slots=%d kv=%s mtp=%d | VRAM=%.2f GiB | %.2fs\n",
+            "ctx=%d slots=%d kv=%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             card_s.c_str(), cards.size(),
             max_ctx, wide_slots, q8_kv ? "q8_0 (balanced)" : "f16 (lossless)",
-            graph->mtp_draft_count(),
+            mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
     }
@@ -99,6 +107,7 @@ public:
         : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
 
     int mtp_draft_count() const { return graph ? graph->mtp_draft_count() : 0; }
+    bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
 
     void reset() {
         graph->reset();
@@ -113,7 +122,8 @@ public:
 
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (toks.empty()) return -1;
-        const int max_chunk = std::max(1, std::min(MAX_PREFILL_CHUNK, env_int("B70_PREFILL_CHUNK", MAX_PREFILL_CHUNK)));
+        const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
+        const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
         size_t off = 0;
         int32_t next_tok = -1;
         while (off < toks.size()) {

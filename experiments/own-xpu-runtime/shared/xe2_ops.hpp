@@ -347,6 +347,85 @@ inline QsaKpoolPlan qsa_kpool_plan_chunk(int pos0, int M, int kpool, int top_k) 
     return pl;
 }
 
+// Exact Milakov-Gimelshein global (argmax, max_logit, sum_exp, p_max) reduction across TP >= 1 shards.
+// Breaks logit ties deterministically by lower global token ID (bit-exact match to argmax!).
+struct ArgmaxProbResult {
+    int32_t best_id   = 0;
+    float   max_logit = -1e38f;
+    float   sum_exp   = 1.0f;
+    float   p_max     = 1.0f;
+};
+
+inline ArgmaxProbResult combine_tp_argmax_prob(
+    const int32_t* ids, const float* max_logits, const float* sum_exps, int tp
+) {
+    ArgmaxProbResult res{};
+    if (tp <= 0 || !ids || !max_logits || !sum_exps) return res;
+    for (int r = 0; r < tp; ++r) {
+        if (r == 0 || max_logits[r] > res.max_logit ||
+            (max_logits[r] == res.max_logit && ids[r] < res.best_id)) {
+            res.max_logit = max_logits[r];
+            res.best_id   = ids[r];
+        }
+    }
+    double total_se = 0.0;
+    for (int r = 0; r < tp; ++r) {
+        if (sum_exps[r] > 0.0f) {
+            total_se += static_cast<double>(sum_exps[r]) *
+                        std::exp(static_cast<double>(max_logits[r]) - static_cast<double>(res.max_logit));
+        }
+    }
+    res.sum_exp = static_cast<float>(total_se);
+    res.p_max   = (total_se > 0.0) ? static_cast<float>(1.0 / total_se) : 0.0f;
+    return res;
+}
+
+// 100% Lossless Confidence-Gated Adaptive MTP configuration & per-draft stopping decision.
+// Target trunk always verifies with exact greedy argmax over full vocab -> 0% quality loss!
+struct AdaptiveMtpConfig {
+    bool  enabled     = false;
+    float tau_step    = 0.70f; // stop drafting further once p_max_d < tau_step
+    float tau_cum     = 0.30f; // stop drafting further once discounted cum_prob < tau_cum
+    float tau_skip    = 0.0f;  // if > 0 and d == 0 && p_max_0 < tau_skip, skip draft 0 (verify M=1 only)
+    float depth_decay = 0.70f; // per-step Markov confidence discount for recursive drafts d >= 1
+    bool  drop_tail   = true;  // if true and stopping due to cum_prob < tau_cum (d > 0), drop low-conf tail draft d
+};
+
+struct AdaptiveMtpStepDecision {
+    bool  keep_draft    = true;  // whether to include draft d in the verify batch (cur_nd = d + 1 vs d)
+    bool  continue_next = false; // whether to proceed to draft d + 1
+    float new_cum_prob  = 1.0f;
+};
+
+inline AdaptiveMtpStepDecision adaptive_mtp_step_decision(
+    const AdaptiveMtpConfig& cfg, int d, int max_nd, float p_max_d, float prev_cum_prob
+) {
+    AdaptiveMtpStepDecision dec{};
+    const float p = (p_max_d < 0.0f) ? 0.0f : ((p_max_d > 1.0f) ? 1.0f : p_max_d);
+    const float gamma = (d > 0) ? ((cfg.depth_decay < 0.0f) ? 0.0f : ((cfg.depth_decay > 1.0f) ? 1.0f : cfg.depth_decay)) : 1.0f;
+    const float cum = prev_cum_prob * p * gamma;
+    dec.new_cum_prob = cum;
+    if (!cfg.enabled) {
+        dec.keep_draft    = true;
+        dec.continue_next = (d + 1 < max_nd);
+        return dec;
+    }
+    if (d == 0 && cfg.tau_skip > 0.0f && p < cfg.tau_skip) {
+        dec.keep_draft    = false;
+        dec.continue_next = false;
+        return dec;
+    }
+    const bool low_conf = (p < cfg.tau_step) || (cum < cfg.tau_cum);
+    if (low_conf) {
+        dec.keep_draft    = !(cfg.drop_tail && d > 0 && cum < cfg.tau_cum);
+        dec.continue_next = false;
+        return dec;
+    }
+    dec.keep_draft    = true;
+    dec.continue_next = (d + 1 < max_nd);
+    return dec;
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // -----------------------------------------------------------------------------
@@ -851,7 +930,7 @@ struct GqaFlashAttn256XmxKernel {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = j * SG + lane;
-                    q_tmp[r * 64 + d] = qsrc ? static_cast<hf>(qsrc[d] * scale) : static_cast<hf>(0.0f);
+                    q_tmp[r * 64 + d] = qsrc ? static_cast<hf>(qsrc[d]) : static_cast<hf>(0.0f);
                 }
             }
             sycl::group_barrier(sg);
@@ -937,8 +1016,8 @@ struct GqaFlashAttn256XmxKernel {
                     const bool v1 = (mr < M) && (k0 + 16 + lane <= q_pos);
                     const int i0 = r * BK + lane;
                     const int i1 = r * BK + 16 + lane;
-                    const float x0 = v0 ? (s0p[i0] + s1p[i0] + s2p[i0] + s3p[i0]) : -1e38f;
-                    const float x1 = v1 ? (s0p[i1] + s1p[i1] + s2p[i1] + s3p[i1]) : -1e38f;
+                    const float x0 = v0 ? (((s0p[i0] + s1p[i0]) + (s2p[i0] + s3p[i0])) * scale) : -1e38f;
+                    const float x1 = v1 ? (((s0p[i1] + s1p[i1]) + (s2p[i1] + s3p[i1])) * scale) : -1e38f;
                     const float tmax = sycl::reduce_over_group(sg, sycl::fmax(x0, x1), sycl::maximum<float>());
                     if (tmax > -1e30f) {
                         const float nmax = (tmax > ms) ? tmax : ms;
@@ -1782,11 +1861,57 @@ inline void launch_hc_silu_scale_split(
 }
 
 // Pre-gated mean across HC streams: mixed[m, e] = (1/hc) * sum_s xn[m, s, e] * sigmoid(gate[m, s, e])
+// Vectorized float4 fast path for hc=4 & 16B-aligned E%4==0 (4x fewer memory ops, 0 B spill!).
+// Optional mixed_fp16 dual-stores clamped FP16 directly into XMX dP to eliminate downstream split_x<1>!
 inline void launch_hc_pre_gated_mean(
     sycl::queue& q, const float* xn, const float* gate, float* mixed,
-    int M, int hc, int E
+    int M, int hc, int E, sycl::half* mixed_fp16 = nullptr
 ) {
     const float inv_hc = 1.0f / static_cast<float>(hc);
+    const bool vec4_hc4 = (hc == 4) && ((E & 3) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(xn) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(mixed) & 15u) == 0u) &&
+                          (!mixed_fp16 || ((reinterpret_cast<uintptr_t>(mixed_fp16) & 7u) == 0u));
+    if (vec4_hc4) {
+        const int E4 = E >> 2;
+        const size_t total4 = static_cast<size_t>(M) * static_cast<size_t>(E4);
+        constexpr size_t wg = 256;
+        const size_t glob = ((total4 + wg - 1) / wg) * wg;
+        const sycl::float4* xn4   = reinterpret_cast<const sycl::float4*>(xn);
+        const sycl::float4* gate4 = reinterpret_cast<const sycl::float4*>(gate);
+        sycl::float4* mix4        = reinterpret_cast<sycl::float4*>(mixed);
+        sycl::half4* mix4_h       = reinterpret_cast<sycl::half4*>(mixed_fp16);
+        prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+            const size_t g = it.get_global_id(0);
+            if (g >= total4) return;
+            const size_t m  = g / static_cast<size_t>(E4);
+            const size_t e4 = g % static_cast<size_t>(E4);
+            const size_t base = m * (4u * static_cast<size_t>(E4)) + e4;
+            float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const size_t idx = base + static_cast<size_t>(s) * static_cast<size_t>(E4);
+                const sycl::float4 gv = gate4[idx];
+                const sycl::float4 xv = xn4[idx];
+                ax += xv.x() * (1.0f / (1.0f + sycl::exp(-gv.x())));
+                ay += xv.y() * (1.0f / (1.0f + sycl::exp(-gv.y())));
+                az += xv.z() * (1.0f / (1.0f + sycl::exp(-gv.z())));
+                aw += xv.w() * (1.0f / (1.0f + sycl::exp(-gv.w())));
+            }
+            const float ox = ax * 0.25f, oy = ay * 0.25f, oz = az * 0.25f, ow = aw * 0.25f;
+            mix4[g] = sycl::float4(ox, oy, oz, ow);
+            if (mix4_h) {
+                mix4_h[g] = sycl::half4(
+                    static_cast<sycl::half>(sycl::clamp(ox, -65504.0f, 65504.0f)),
+                    static_cast<sycl::half>(sycl::clamp(oy, -65504.0f, 65504.0f)),
+                    static_cast<sycl::half>(sycl::clamp(oz, -65504.0f, 65504.0f)),
+                    static_cast<sycl::half>(sycl::clamp(ow, -65504.0f, 65504.0f))
+                );
+            }
+        }));
+        return;
+    }
     const size_t total = static_cast<size_t>(M) * E;
     const int wg = 256;
     const size_t glob = ((total + wg - 1) / wg) * wg;
@@ -1802,7 +1927,9 @@ inline void launch_hc_pre_gated_mean(
             float gv = gate[idx];
             acc += xn[idx] * (1.0f / (1.0f + sycl::exp(-gv)));
         }
-        mixed[g] = acc * inv_hc;
+        const float outv = acc * inv_hc;
+        mixed[g] = outv;
+        if (mixed_fp16) mixed_fp16[g] = static_cast<sycl::half>(sycl::clamp(outv, -65504.0f, 65504.0f));
     }));
 }
 
@@ -1841,6 +1968,7 @@ struct HcPostCombineAndNorm2048Kernel {
     const float* inject;
     const float* next_w_norm;
     float* next_xn;
+    sycl::half* next_xn_fp16;
     int hc;
     float eps;
     sycl::local_accessor<float, 1> ssum;
@@ -1889,10 +2017,19 @@ struct HcPostCombineAndNorm2048Kernel {
 
         const sycl::float4 wv0 = w4[tid];
         const sycl::float4 wv1 = w4[tid + 256];
-        o4[tid]       = sycl::float4(v0.x() * inv * wv0.x(), v0.y() * inv * wv0.y(),
-                                     v0.z() * inv * wv0.z(), v0.w() * inv * wv0.w());
-        o4[tid + 256] = sycl::float4(v1.x() * inv * wv1.x(), v1.y() * inv * wv1.y(),
-                                     v1.z() * inv * wv1.z(), v1.w() * inv * wv1.w());
+        const sycl::float4 y0(v0.x() * inv * wv0.x(), v0.y() * inv * wv0.y(),
+                              v0.z() * inv * wv0.z(), v0.w() * inv * wv0.w());
+        const sycl::float4 y1(v1.x() * inv * wv1.x(), v1.y() * inv * wv1.y(),
+                              v1.z() * inv * wv1.z(), v1.w() * inv * wv1.w());
+        o4[tid]       = y0;
+        o4[tid + 256] = y1;
+        if (next_xn_fp16) {
+            sycl::half4* h4 = reinterpret_cast<sycl::half4*>(next_xn_fp16 + static_cast<size_t>(ms) * 2048);
+            h4[tid]       = sycl::half4(static_cast<sycl::half>(y0.x()), static_cast<sycl::half>(y0.y()),
+                                        static_cast<sycl::half>(y0.z()), static_cast<sycl::half>(y0.w()));
+            h4[tid + 256] = sycl::half4(static_cast<sycl::half>(y1.x()), static_cast<sycl::half>(y1.y()),
+                                        static_cast<sycl::half>(y1.z()), static_cast<sycl::half>(y1.w()));
+        }
     }
 };
 
@@ -1900,13 +2037,15 @@ inline void launch_hc_post_combine_and_norm(
     sycl::queue& q,
     float* res_hc, const float* block_out, const float* inject,
     const float* next_w_norm, float* next_xn,
-    int M, int hc, int E, float eps
+    int M, int hc, int E, float eps,
+    sycl::half* next_xn_fp16 = nullptr
 ) {
     const bool vec4_2048 = (E == 2048) &&
                            ((reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(block_out) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(next_w_norm) & 15u) == 0u) &&
-                           ((reinterpret_cast<uintptr_t>(next_xn) & 15u) == 0u);
+                           ((reinterpret_cast<uintptr_t>(next_xn) & 15u) == 0u) &&
+                           (!next_xn_fp16 || ((reinterpret_cast<uintptr_t>(next_xn_fp16) & 7u) == 0u));
     if (vec4_2048) {
         const int n_groups = M * hc;
         constexpr int WG = HcPostCombineAndNorm2048Kernel::WG;
@@ -1915,7 +2054,7 @@ inline void launch_hc_post_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(NSG, h);
             h.parallel_for(
                 sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
-                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, hc, eps, ssum}
+                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, hc, eps, ssum}
             );
         }));
         return;
@@ -4006,6 +4145,209 @@ inline void launch_argmax_val_batched(
                             out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
                         }
                         out_vals[b] = g_max;
+                    }
+                }
+            }
+        );
+    }));
+}
+
+// Exact deterministic 2-stage 128-WG online Milakov-Gimelshein (argmax_id, max_logit, sum_exp) kernel!
+// Computes sum_i exp(logit_i - max_logit) in a single pass (~2-3 us on 80K shortlist, 0 B spill)
+// so exact softmax confidence p_max = 1 / sum_exp (or TP-combined global p_max) costs ~0.000 ms!
+inline void launch_argmax_prob_batched(
+    sycl::queue& q, const float* logits, int B, int local_vocab, int vocab_offset,
+    int32_t* out_ids, float* out_vals, float* out_sums,
+    float* tmp_vals = nullptr, int32_t* tmp_ids = nullptr, float* tmp_sums = nullptr,
+    const int32_t* id_map = nullptr
+) {
+    constexpr int SG = 16;
+    const int base_off = id_map ? 0 : vocab_offset;
+    if (tmp_vals != nullptr && tmp_ids != nullptr && tmp_sums != nullptr && local_vocab >= 4096) {
+        constexpr int PARTS = B70_ARGMAX_PARTS;
+        constexpr int NSG1 = 16;
+        constexpr int WG1 = NSG1 * SG;
+        const int chunk = (local_vocab + PARTS - 1) / PARTS;
+
+        // Stage 1: B * 128 WGs compute exact partial (max, argmax_id, sum_exp) in parallel
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smax(NSG1, h);
+            sycl::local_accessor<int32_t, 1> sidx(NSG1, h);
+            sycl::local_accessor<float, 1> ssum(NSG1, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(B) * PARTS * WG1, WG1),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    auto sg = it.get_sub_group();
+                    int wg_id = static_cast<int>(it.get_group(0));
+                    int b     = wg_id / PARTS;
+                    int part  = wg_id % PARTS;
+                    int sg_id = static_cast<int>(sg.get_group_linear_id());
+                    int lane  = static_cast<int>(sg.get_local_linear_id());
+                    int tid   = sg_id * SG + lane;
+
+                    int start = part * chunk;
+                    int end   = start + chunk;
+                    if (end > local_vocab) end = local_vocab;
+
+                    const float* lb = logits + static_cast<size_t>(b) * local_vocab;
+                    float best_v = -3.4e38f;
+                    int32_t best_i = base_off + local_vocab;
+                    float sum_e = 0.0f;
+                    for (int i = start + tid; i < end; i += WG1) {
+                        const float v = lb[i];
+                        const int32_t gi = base_off + i;
+                        if (sum_e == 0.0f) {
+                            best_v = v;
+                            best_i = gi;
+                            sum_e  = 1.0f;
+                        } else if (v > best_v) {
+                            sum_e  = sum_e * sycl::exp(best_v - v) + 1.0f;
+                            best_v = v;
+                            best_i = gi;
+                        } else {
+                            if (v == best_v && gi < best_i) best_i = gi;
+                            sum_e += sycl::exp(v - best_v);
+                        }
+                    }
+
+                    const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
+                    const int32_t cand = (sum_e > 0.0f && best_v == sg_max) ? best_i : 0x7FFFFFFF;
+                    const int32_t sg_i = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
+                    const float lane_se = (sum_e > 0.0f) ? (sum_e * sycl::exp(best_v - sg_max)) : 0.0f;
+                    const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
+                    if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    if (sg_id == 0) {
+                        const float v     = smax[lane];
+                        const int32_t idx = sidx[lane];
+                        const float se    = ssum[lane];
+                        const float wg_max = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
+                        const int32_t wc   = (se > 0.0f && v == wg_max) ? idx : 0x7FFFFFFF;
+                        const int32_t wg_i = sycl::reduce_over_group(sg, wc, sycl::minimum<int32_t>());
+                        const float wse    = (se > 0.0f) ? (se * sycl::exp(v - wg_max)) : 0.0f;
+                        const float wg_se  = sycl::reduce_over_group(sg, wse, sycl::plus<float>());
+                        if (lane == 0) {
+                            tmp_vals[static_cast<size_t>(b) * PARTS + part] = wg_max;
+                            tmp_ids[static_cast<size_t>(b) * PARTS + part]  = wg_i;
+                            tmp_sums[static_cast<size_t>(b) * PARTS + part] = wg_se;
+                        }
+                    }
+                }
+            );
+        }));
+
+        // Stage 2: B WGs x 128 threads merge the 128 partial (val, idx, sum_exp) triples
+        constexpr int NSG2 = PARTS / SG; // 8
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smax(NSG2, h);
+            sycl::local_accessor<int32_t, 1> sidx(NSG2, h);
+            sycl::local_accessor<float, 1> ssum(NSG2, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(B) * PARTS, PARTS),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    auto sg = it.get_sub_group();
+                    int b     = static_cast<int>(it.get_group(0));
+                    int sg_id = static_cast<int>(sg.get_group_linear_id());
+                    int lane  = static_cast<int>(sg.get_local_linear_id());
+                    int tid   = sg_id * SG + lane;
+
+                    const float v     = tmp_vals[static_cast<size_t>(b) * PARTS + tid];
+                    const int32_t idx = tmp_ids[static_cast<size_t>(b) * PARTS + tid];
+                    const float se    = tmp_sums[static_cast<size_t>(b) * PARTS + tid];
+                    const float sg_max  = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
+                    const int32_t cand  = (se > 0.0f && v == sg_max) ? idx : 0x7FFFFFFF;
+                    const int32_t sg_i  = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
+                    const float lane_se = (se > 0.0f) ? (se * sycl::exp(v - sg_max)) : 0.0f;
+                    const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
+                    if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    if (sg_id == 0) {
+                        const float sv    = (lane < NSG2) ? smax[lane] : -3.4e38f;
+                        const int32_t si  = (lane < NSG2) ? sidx[lane] : 0x7FFFFFFF;
+                        const float sse   = (lane < NSG2) ? ssum[lane] : 0.0f;
+                        const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>());
+                        const int32_t gc  = (sse > 0.0f && sv == g_max) ? si : 0x7FFFFFFF;
+                        const int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
+                        const float gse   = (sse > 0.0f) ? (sse * sycl::exp(sv - g_max)) : 0.0f;
+                        const float g_se  = sycl::reduce_over_group(sg, gse, sycl::plus<float>());
+                        if (lane == 0) {
+                            if (id_map) {
+                                int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                                out_ids[b] = id_map[li];
+                            } else {
+                                out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
+                            }
+                            out_vals[b] = g_max;
+                            out_sums[b] = g_se;
+                        }
+                    }
+                }
+            );
+        }));
+        return;
+    }
+
+    constexpr int NSG = 16;
+    constexpr int WG = NSG * SG;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smax(NSG, h);
+        sycl::local_accessor<int32_t, 1> sidx(NSG, h);
+        sycl::local_accessor<float, 1> ssum(NSG, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(B) * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                int b     = static_cast<int>(it.get_group(0));
+                int sg_id = static_cast<int>(sg.get_group_linear_id());
+                int lane  = static_cast<int>(sg.get_local_linear_id());
+                int tid   = sg_id * SG + lane;
+                const float* lb = logits + static_cast<size_t>(b) * local_vocab;
+                float best_v = -3.4e38f;
+                int32_t best_i = base_off + local_vocab;
+                float sum_e = 0.0f;
+                for (int i = tid; i < local_vocab; i += WG) {
+                    const float v = lb[i];
+                    const int32_t gi = base_off + i;
+                    if (sum_e == 0.0f) {
+                        best_v = v;
+                        best_i = gi;
+                        sum_e  = 1.0f;
+                    } else if (v > best_v) {
+                        sum_e  = sum_e * sycl::exp(best_v - v) + 1.0f;
+                        best_v = v;
+                        best_i = gi;
+                    } else {
+                        if (v == best_v && gi < best_i) best_i = gi;
+                        sum_e += sycl::exp(v - best_v);
+                    }
+                }
+                const float sg_max  = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
+                const int32_t cand  = (sum_e > 0.0f && best_v == sg_max) ? best_i : 0x7FFFFFFF;
+                const int32_t sg_i  = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
+                const float lane_se = (sum_e > 0.0f) ? (sum_e * sycl::exp(best_v - sg_max)) : 0.0f;
+                const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
+                if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (sg_id == 0) {
+                    const float v     = smax[lane];
+                    const int32_t idx = sidx[lane];
+                    const float se    = ssum[lane];
+                    const float g_max = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
+                    const int32_t gc  = (se > 0.0f && v == g_max) ? idx : 0x7FFFFFFF;
+                    const int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
+                    const float gse   = (se > 0.0f) ? (se * sycl::exp(v - g_max)) : 0.0f;
+                    const float g_se  = sycl::reduce_over_group(sg, gse, sycl::plus<float>());
+                    if (lane == 0) {
+                        if (id_map) {
+                            int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                            out_ids[b] = id_map[li];
+                        } else {
+                            out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
+                        }
+                        out_vals[b] = g_max;
+                        out_sums[b] = g_se;
                     }
                 }
             }

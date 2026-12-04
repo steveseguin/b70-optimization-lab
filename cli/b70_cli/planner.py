@@ -81,8 +81,13 @@ class LaunchOptions:
     ctxkeeper_port: int | None = None
     ctxkeeper_budget: int = 24576
     ctxkeeper_recipe: str = "agent"
-    mtp: int | None = None           # Native b70_engine MTP draft depth 0..3 (None = auto)
+    mtp: int | None = None           # Native b70_engine MTP draft depth 0..7 (None = auto)
+    mtp_adaptive: bool = False       # Adaptive MTP draft depth (Wave-4A)
+    mtp_tau: float | None = None     # Adaptive MTP per-step confidence threshold
+    mtp_tau_cum: float | None = None # Adaptive MTP cumulative confidence threshold
     slots: int | None = None         # Native b70_engine wide-batch slot count 1..32
+    replicas: int = 1                # Multi-replica DP count for b70-universal
+    replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
 
 
 @dataclass
@@ -451,23 +456,73 @@ class B70UniversalAdapter:
                 "running at 'balanced' (Q8_0 KV)."
             )
 
-        cards = select_cards(opts, free_cards, "single", opts.ctx)
         arch_low = (entry.architecture or "").lower()
-        if arch_low in B70_UNIVERSAL_TP_ARCHS:
-            if len(cards) >= 4:
-                cards = cards[:4]
-            elif len(cards) >= 2:
-                cards = cards[:2]
+        replica_groups: list[str] = []
+        if opts.replicas < 1:
+            raise ValueError(f"Invalid --replicas {opts.replicas}; expected >= 1")
+        if opts.replica_cards:
+            parsed_groups: list[list[int]] = []
+            seen_cards: set[int] = set()
+            for raw_grp in opts.replica_cards.split(";"):
+                grp = [int(x.strip()) for x in raw_grp.split(",") if x.strip() != ""]
+                if not grp:
+                    continue
+                for c in grp:
+                    if c in seen_cards:
+                        raise ValueError(
+                            f"Duplicate card {c} across --replica-cards '{opts.replica_cards}'"
+                        )
+                    seen_cards.add(c)
+                parsed_groups.append(grp)
+            if not parsed_groups:
+                raise ValueError(f"Empty --replica-cards '{opts.replica_cards}'")
+            if opts.replicas > 1 and len(parsed_groups) != opts.replicas:
+                raise ValueError(
+                    f"--replicas ({opts.replicas}) does not match --replica-cards group count ({len(parsed_groups)})"
+                )
+            cards = [c for g in parsed_groups for c in g]
+            replica_groups = [",".join(map(str, g)) for g in parsed_groups]
+        elif opts.replicas > 1:
+            n_rep = opts.replicas
+            if opts.cards:
+                if len(opts.cards) < n_rep or len(opts.cards) % n_rep != 0:
+                    raise ValueError(
+                        f"--cards ({opts.cards}) count must be a positive multiple of --replicas ({n_rep})"
+                    )
+                tp_per_rep = len(opts.cards) // n_rep
+                cards = list(opts.cards)
+            else:
+                tp_per_rep = int(opts.gpus) if opts.gpus is not None else 1
+                if arch_low not in B70_UNIVERSAL_TP_ARCHS:
+                    tp_per_rep = 1
+                total_needed = n_rep * tp_per_rep
+                if len(free_cards) < total_needed:
+                    raise RuntimeError(
+                        f"Requested {n_rep} replica(s) x {tp_per_rep} GPU(s) ({total_needed} cards), "
+                        f"but only {len(free_cards)} free B70 card(s) detected: {free_cards}"
+                    )
+                cards = list(free_cards[:total_needed])
+            replica_groups = [
+                ",".join(map(str, cards[i * tp_per_rep : (i + 1) * tp_per_rep]))
+                for i in range(n_rep)
+            ]
+        else:
+            cards = select_cards(opts, free_cards, "single", opts.ctx)
+            if arch_low in B70_UNIVERSAL_TP_ARCHS:
+                if len(cards) >= 4:
+                    cards = cards[:4]
+                elif len(cards) >= 2:
+                    cards = cards[:2]
+                else:
+                    cards = cards[:1]
             else:
                 cards = cards[:1]
-        else:
-            cards = cards[:1]
 
         default_ctx = 32768 if opts.profile == "long-ctx" else 8192
         eff_ctx = opts.ctx or default_ctx
 
-        if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 3):
-            raise ValueError(f"Invalid --mtp {opts.mtp}; expected 0..3")
+        if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 7):
+            raise ValueError(f"Invalid --mtp {opts.mtp}; expected 0..7")
         eff_mtp = opts.mtp
         if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
             eff_mtp = 0
@@ -501,10 +556,18 @@ class B70UniversalAdapter:
             "--host", opts.host,
             "--port", str(opts.port),
         ]
-        if len(cards) > 1:
+        if len(replica_groups) > 1:
+            cmd.extend(["--replicas", str(len(replica_groups)), "--replica-cards", ";".join(replica_groups)])
+        elif len(cards) > 1:
             cmd.extend(["--cards", ",".join(map(str, cards))])
         if eff_mtp is not None:
             cmd.extend(["--mtp", str(eff_mtp)])
+        if opts.mtp_adaptive:
+            cmd.append("--mtp-adaptive")
+        if opts.mtp_tau is not None:
+            cmd.extend(["--mtp-tau", str(opts.mtp_tau)])
+        if opts.mtp_tau_cum is not None:
+            cmd.extend(["--mtp-tau-cum", str(opts.mtp_tau_cum)])
         if eff_slots > 1:
             cmd.extend(["--slots", str(eff_slots)])
 
@@ -517,14 +580,19 @@ class B70UniversalAdapter:
 
         extra_lbl = []
         if eff_mtp is not None:
-            extra_lbl.append(f"mtp={eff_mtp}")
+            extra_lbl.append(f"mtp={eff_mtp}{'+adaptive' if opts.mtp_adaptive else ''}")
+        elif opts.mtp_adaptive:
+            extra_lbl.append("mtp=adaptive")
         elif arch_low == "qwen4exp":
             extra_lbl.append("mtp=auto")
         if eff_slots > 1:
             extra_lbl.append(f"slots={eff_slots}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
 
-        if len(cards) > 1:
+        num_replicas = max(1, len(replica_groups))
+        if len(replica_groups) > 1:
+            topology = f"{num_replicas}xB70 DP replicas ({';'.join(replica_groups)}, {entry.architecture}, kv={kv_arg}{extra_s})"
+        elif len(cards) > 1:
             topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
             topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
@@ -543,7 +611,7 @@ class B70UniversalAdapter:
             cards=cards,
             topology_label=topology,
             ctx=eff_ctx,
-            concurrency=eff_slots,
+            concurrency=eff_slots * num_replicas,
             host=opts.host,
             port=opts.port,
             command=cmd,

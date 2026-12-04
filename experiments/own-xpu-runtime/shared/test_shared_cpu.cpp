@@ -53,6 +53,9 @@ static void test_ggml_geometry_and_helpers() {
     assert(b70::ggml_block_elems(b70::GGML_Q4_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q4_K) == 144);
     assert(b70::ggml_block_elems(b70::GGML_Q5_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q5_K) == 176);
     assert(b70::ggml_block_elems(b70::GGML_Q6_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q6_K) == 210);
+    assert(b70::ggml_block_elems(b70::GGML_Q4_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q4_K_P) == 144);
+    assert(b70::ggml_block_elems(b70::GGML_Q5_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q5_K_P) == 176);
+    assert(b70::ggml_block_elems(b70::GGML_Q6_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q6_K_P) == 210);
     assert(b70::ggml_block_elems(b70::GGML_IQ4_XS) == 256 && b70::ggml_block_bytes(b70::GGML_IQ4_XS) == 136);
     assert(b70::ggml_block_elems(b70::GGML_NVFP4) == 64 && b70::ggml_block_bytes(b70::GGML_NVFP4) == 36);
     assert(b70::ue4m3_to_f32(0) == 0.0f && b70::ue4m3_to_f32(0x7F) == 0.0f);
@@ -1013,9 +1016,338 @@ static void test_qwen4_native_tokenizer() {
     std::printf("[PASS] Qwen4 native GGUF BPE tokenizer (248,320 vocab, 32/32 LRU, 75/75 native code, UTF-8 stream)\n");
 }
 
+static void test_planar_kquant_repack_and_dequant() {
+    std::mt19937 rng(2026);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+
+    // Helper: dequantize raw Q6_K block (210B -> 256 floats)
+    auto dequant_q6k_raw = [](const uint8_t* blk, float* out) {
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+        const float d = b70::f16_bits_to_f32(static_cast<uint16_t>(blk[208] | (blk[209] << 8)));
+        for (int half_i = 0; half_i < 2; ++half_i) {
+            const uint8_t* ql_h = ql + half_i * 64;
+            const uint8_t* qh_h = qh + half_i * 32;
+            const int8_t*  sc_h = sc + half_i * 8;
+            for (int l = 0; l < 32; ++l) {
+                int is = l / 16;
+                int q1 = static_cast<int>((ql_h[l]      & 0xFu) | (((qh_h[l] >> 0) & 3u) << 4)) - 32;
+                int q2 = static_cast<int>((ql_h[l + 32] & 0xFu) | (((qh_h[l] >> 2) & 3u) << 4)) - 32;
+                int q3 = static_cast<int>((ql_h[l]      >> 4)   | (((qh_h[l] >> 4) & 3u) << 4)) - 32;
+                int q4 = static_cast<int>((ql_h[l + 32] >> 4)   | (((qh_h[l] >> 6) & 3u) << 4)) - 32;
+                out[half_i * 128 + l +  0] = d * static_cast<float>(sc_h[is + 0]) * static_cast<float>(q1);
+                out[half_i * 128 + l + 32] = d * static_cast<float>(sc_h[is + 2]) * static_cast<float>(q2);
+                out[half_i * 128 + l + 64] = d * static_cast<float>(sc_h[is + 4]) * static_cast<float>(q3);
+                out[half_i * 128 + l + 96] = d * static_cast<float>(sc_h[is + 6]) * static_cast<float>(q4);
+            }
+        }
+    };
+
+    // Helper: dequantize raw Q4_K / Q5_K block (144B / 176B -> 256 floats)
+    auto dequant_k45_raw = [](const uint8_t* blk, bool is_q5, float* out) {
+        uint32_t hdr[4];
+        std::memcpy(hdr, blk, 16);
+        const float d    = b70::f16_bits_to_f32(static_cast<uint16_t>(hdr[0] & 0xFFFFu));
+        const float dmin = b70::f16_bits_to_f32(static_cast<uint16_t>(hdr[0] >> 16));
+        const uint32_t s0 = hdr[1], s1 = hdr[2], s2 = hdr[3];
+        const uint8_t* qh = is_q5 ? (blk + 16) : nullptr;
+        const uint8_t* qs = blk + (is_q5 ? 48 : 16);
+        for (int grp = 0; grp < 4; ++grp) {
+            uint32_t sc0, mn0, sc1, mn1;
+            if (grp < 2) {
+                int sh = grp * 16;
+                sc0 = (s0 >> (sh + 0)) & 63u; mn0 = (s1 >> (sh + 0)) & 63u;
+                sc1 = (s0 >> (sh + 8)) & 63u; mn1 = (s1 >> (sh + 8)) & 63u;
+            } else {
+                int sh = (grp - 2) * 16;
+                uint32_t b0s = (s2 >> (sh + 0)) & 0xFFu, b1s = (s2 >> (sh + 8)) & 0xFFu;
+                sc0 = (b0s & 0xFu) | (((s0 >> (sh + 0)) & 0xC0u) >> 2);
+                mn0 = (b0s >> 4)   | (((s1 >> (sh + 0)) & 0xC0u) >> 2);
+                sc1 = (b1s & 0xFu) | (((s0 >> (sh + 8)) & 0xC0u) >> 2);
+                mn1 = (b1s >> 4)   | (((s1 >> (sh + 8)) & 0xC0u) >> 2);
+            }
+            const float d1 = d * static_cast<float>(sc0), dm1 = dmin * static_cast<float>(mn0);
+            const float d2 = d * static_cast<float>(sc1), dm2 = dmin * static_cast<float>(mn1);
+            const uint8_t u1 = static_cast<uint8_t>(1u << (grp * 2));
+            const uint8_t u2 = static_cast<uint8_t>(2u << (grp * 2));
+            for (int l = 0; l < 32; ++l) {
+                uint8_t qb = qs[grp * 32 + l];
+                int q_lo = (qb & 0x0F) + (is_q5 && (qh[l] & u1) ? 16 : 0);
+                int q_hi = (qb >> 4)   + (is_q5 && (qh[l] & u2) ? 16 : 0);
+                out[grp * 64 + l +  0] = d1 * static_cast<float>(q_lo) - dm1;
+                out[grp * 64 + l + 32] = d2 * static_cast<float>(q_hi) - dm2;
+            }
+        }
+    };
+
+    // Test both even nb=2 (TP=1 FF=512) and odd nb=1 (TP=2/4 FF=256), across 3D n_experts=3!
+    const int nb_cases[2] = {2, 1};
+    const int N_rows = 16; // b_per_exp = N_rows * nb is multiple of 8 for both nb=2 and nb=1!
+    const int n_exp = 3;
+    const uint16_t valid_f16[4] = {0x3800u, 0x3C00u, 0x3400u, 0xBC00u}; // 0.5, 1.0, 0.25, -1.0
+
+    for (int nb : nb_cases) {
+        const size_t b_per_exp = static_cast<size_t>(N_rows) * static_cast<size_t>(nb);
+        const int K = nb * 256;
+        std::vector<float> X(static_cast<size_t>(K));
+        for (int k = 0; k < K; ++k) X[k] = x_dist(rng);
+
+        // 1. Q6_K -> Q6_K_P bit-exact 0-ULP repack + 16-lane planar dot verification
+        {
+            const size_t exp_bytes = b_per_exp * 210u;
+            std::vector<uint8_t> raw(static_cast<size_t>(n_exp) * exp_bytes);
+            std::vector<uint8_t> pln(static_cast<size_t>(n_exp) * exp_bytes, 0);
+            for (auto& v : raw) v = static_cast<uint8_t>(byte_dist(rng));
+            for (int e = 0; e < n_exp; ++e) {
+                for (size_t b = 0; b < b_per_exp; ++b) {
+                    uint8_t* blk = raw.data() + e * exp_bytes + b * 210u;
+                    uint16_t d16 = valid_f16[(e + b) & 3u];
+                    blk[208] = static_cast<uint8_t>(d16 & 0xFFu);
+                    blk[209] = static_cast<uint8_t>(d16 >> 8);
+                    // Repack matching RepackQ6KToPlanarKernel
+                    uint8_t* dexp = pln.data() + e * exp_bytes;
+                    std::memcpy(dexp + b * 128u, blk, 128u);
+                    std::memcpy(dexp + b_per_exp * 128u + b * 64u, blk + 128u, 64u);
+                    std::memcpy(dexp + b_per_exp * 192u + b * 16u, blk + 192u, 16u);
+                    std::memcpy(dexp + b_per_exp * 208u + b * 2u,  blk + 208u, 2u);
+                }
+            }
+            for (int e = 0; e < n_exp; ++e) {
+                const uint8_t* rexp = raw.data() + e * exp_bytes;
+                const uint8_t* pexp = pln.data() + e * exp_bytes;
+                for (int r = 0; r < N_rows; ++r) {
+                    double ref_dot = 0.0;
+                    for (int b = 0; b < nb; ++b) {
+                        const size_t bi = static_cast<size_t>(r) * nb + b;
+                        float w_raw[256], w_pln[256];
+                        dequant_q6k_raw(rexp + bi * 210u, w_raw);
+                        // Reconstruct contiguous block from planar planes & verify 0-ULP identical dequant!
+                        uint8_t tmp[210];
+                        std::memcpy(tmp,       pexp + bi * 128u, 128u);
+                        std::memcpy(tmp + 128, pexp + b_per_exp * 128u + bi * 64u, 64u);
+                        std::memcpy(tmp + 192, pexp + b_per_exp * 192u + bi * 16u, 16u);
+                        std::memcpy(tmp + 208, pexp + b_per_exp * 208u + bi * 2u,  2u);
+                        dequant_q6k_raw(tmp, w_pln);
+                        for (int i = 0; i < 256; ++i) {
+                            assert(std::bit_cast<uint32_t>(w_raw[i]) == std::bit_cast<uint32_t>(w_pln[i]));
+                            ref_dot += static_cast<double>(w_raw[i]) * static_cast<double>(X[b * 256 + i]);
+                        }
+                    }
+                    // Also verify exact 16-lane even-nb planar lane mapping from dot_q6kp_row_multi!
+                    if ((nb & 1) == 0) {
+                        const size_t rb0 = static_cast<size_t>(r) * nb;
+                        const uint8_t* ql_r = pexp + rb0 * 128u;
+                        const uint8_t* qh_r = pexp + b_per_exp * 128u + rb0 * 64u;
+                        const int8_t*  sc_r = reinterpret_cast<const int8_t*>(pexp + b_per_exp * 192u + rb0 * 16u);
+                        const uint16_t* d_r = reinterpret_cast<const uint16_t*>(pexp + b_per_exp * 208u) + rb0;
+                        double lane_sum = 0.0;
+                        for (int lane = 0; lane < 16; ++lane) {
+                            const int blk_i = lane >> 3, half_i = (lane >> 2) & 1, q_sel = (lane >> 1) & 1, is_sub = lane & 1;
+                            const int qh_sh_lo = q_sel * 2, qh_sh_hi = 4 + q_sel * 2;
+                            const int sc_idx_lo = (lane >> 2) * 8 + (lane & 3), sc_idx_hi = sc_idx_lo + 4;
+                            const int ql_lane_b = lane * 16, qh_lane_b = (lane >> 2) * 32 + is_sub * 16;
+                            const int x_lane_lo = blk_i * 256 + half_i * 128 + q_sel * 32 + is_sub * 16;
+                            for (int b = 0; b < nb; b += 2) {
+                                const float d = b70::f16_bits_to_f32(d_r[b + blk_i]);
+                                const float sc_lo = d * static_cast<float>(sc_r[b * 16 + sc_idx_lo]);
+                                const float sc_hi = d * static_cast<float>(sc_r[b * 16 + sc_idx_hi]);
+                                const uint8_t* qlp = ql_r + b * 128 + ql_lane_b;
+                                const uint8_t* qhp = qh_r + b * 64 + qh_lane_b;
+                                for (int i = 0; i < 16; ++i) {
+                                    int wl = static_cast<int>((qlp[i] & 0xFu) | (((qhp[i] >> qh_sh_lo) & 3u) << 4)) - 32;
+                                    int wh = static_cast<int>((qlp[i] >> 4)   | (((qhp[i] >> qh_sh_hi) & 3u) << 4)) - 32;
+                                    lane_sum += static_cast<double>(sc_lo * wl) * static_cast<double>(X[b * 256 + x_lane_lo + i]);
+                                    lane_sum += static_cast<double>(sc_hi * wh) * static_cast<double>(X[b * 256 + x_lane_lo + 64 + i]);
+                                }
+                            }
+                        }
+                        assert(std::fabs(lane_sum - ref_dot) <= std::fabs(ref_dot) * 1e-5 + 1e-4);
+                    }
+                }
+            }
+        }
+
+        // 2. Q5_K -> Q5_K_P and Q4_K -> Q4_K_P bit-exact 0-ULP repack + dequant verification
+        for (int q5 = 0; q5 <= 1; ++q5) {
+            const bool is_q5 = (q5 == 1);
+            const size_t blk_b = is_q5 ? 176u : 144u;
+            const size_t exp_bytes = b_per_exp * blk_b;
+            std::vector<uint8_t> raw(static_cast<size_t>(n_exp) * exp_bytes);
+            std::vector<uint8_t> pln(static_cast<size_t>(n_exp) * exp_bytes, 0);
+            for (auto& v : raw) v = static_cast<uint8_t>(byte_dist(rng));
+            for (int e = 0; e < n_exp; ++e) {
+                for (size_t b = 0; b < b_per_exp; ++b) {
+                    uint8_t* blk = raw.data() + e * exp_bytes + b * blk_b;
+                    uint16_t d16 = valid_f16[(e + b) & 3u], dm16 = valid_f16[(e + b + 1) & 3u];
+                    blk[0] = static_cast<uint8_t>(d16 & 0xFFu);  blk[1] = static_cast<uint8_t>(d16 >> 8);
+                    blk[2] = static_cast<uint8_t>(dm16 & 0xFFu); blk[3] = static_cast<uint8_t>(dm16 >> 8);
+                    uint8_t* dexp = pln.data() + e * exp_bytes;
+                    std::memcpy(dexp + b * 128u, blk + (is_q5 ? 48u : 16u), 128u);
+                    if (is_q5) std::memcpy(dexp + b_per_exp * 128u + b * 32u, blk + 16u, 32u);
+                    std::memcpy(dexp + b_per_exp * (is_q5 ? 160u : 128u) + b * 16u, blk, 16u);
+                }
+            }
+            for (int e = 0; e < n_exp; ++e) {
+                const uint8_t* rexp = raw.data() + e * exp_bytes;
+                const uint8_t* pexp = pln.data() + e * exp_bytes;
+                for (size_t bi = 0; bi < b_per_exp; ++bi) {
+                    float w_raw[256], w_pln[256];
+                    dequant_k45_raw(rexp + bi * blk_b, is_q5, w_raw);
+                    uint8_t tmp[176];
+                    std::memcpy(tmp, pexp + b_per_exp * (is_q5 ? 160u : 128u) + bi * 16u, 16u);
+                    if (is_q5) std::memcpy(tmp + 16, pexp + b_per_exp * 128u + bi * 32u, 32u);
+                    std::memcpy(tmp + (is_q5 ? 48 : 16), pexp + bi * 128u, 128u);
+                    dequant_k45_raw(tmp, is_q5, w_pln);
+                    for (int i = 0; i < 256; ++i) {
+                        assert(std::bit_cast<uint32_t>(w_raw[i]) == std::bit_cast<uint32_t>(w_pln[i]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Verify 0-ULP IEEE-754 FP16 magic-bias integer unpack (0x6400) across full domains!
+    for (int q = 0; q <= 31; ++q) {
+        float got = b70::f16_bits_to_f32(static_cast<uint16_t>(0x6400u | static_cast<uint32_t>(q))) - 1024.0f;
+        assert(got == static_cast<float>(q));
+    }
+    for (int q = 0; q <= 63; ++q) {
+        float got = b70::f16_bits_to_f32(static_cast<uint16_t>(0x6400u | static_cast<uint32_t>(q))) - 1056.0f;
+        assert(got == static_cast<float>(q - 32));
+    }
+    for (int s = -128; s <= 127; ++s) {
+        uint32_t u = static_cast<uint8_t>(static_cast<int8_t>(s)) ^ 0x80u;
+        float got = b70::f16_bits_to_f32(static_cast<uint16_t>(0x6400u | u)) - 1152.0f;
+        assert(got == static_cast<float>(s));
+    }
+    std::printf("[PASS] Planar K-quants Q6_K_P / Q5_K_P / Q4_K_P (0-ULP repack, 16-lane dot, even/odd nb TP1-4, FP16 0x6400 unpack)\n");
+}
+
+static void test_w4a_argmax_prob_and_adaptive_mtp() {
+    // 1. Exact Milakov-Gimelshein global softmax p_max reduction across TP=1, TP=2, TP=4
+    const std::vector<float> logits = {
+        -12.5f, 4.25f, 10.0f, 8.5f, 10.0f, 9.25f, -3.0f, 7.0f,
+        6.5f, 9.9f, -100.0f, 2.0f, 8.0f, 10.0f, 3.5f, 1.0f
+    };
+    const double shift = 1000.0; // test huge-logit numerical stability!
+    double ref_max = -1e300;
+    int32_t ref_id = 0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        double v = static_cast<double>(logits[i]) + shift;
+        if (i == 0 || v > ref_max) {
+            ref_max = v;
+            ref_id = static_cast<int32_t>(i);
+        }
+    }
+    double ref_se = 0.0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        ref_se += std::exp((static_cast<double>(logits[i]) + shift) - ref_max);
+    }
+    const double ref_pmax = 1.0 / ref_se;
+    assert(ref_id == 2); // deterministic lowest-ID tie-break among indices 2, 4, 13!
+
+    for (int tp : {1, 2, 4}) {
+        int32_t ids[4]{};
+        float maxs[4]{};
+        float sums[4]{};
+        const int n = static_cast<int>(logits.size());
+        for (int r = 0; r < tp; ++r) {
+            const int i0 = (n * r) / tp;
+            const int i1 = (n * (r + 1)) / tp;
+            float best_v = -3.4e38f;
+            int32_t best_i = 0x7FFFFFFF;
+            float se = 0.0f;
+            for (int i = i0; i < i1; ++i) {
+                const float v = logits[static_cast<size_t>(i)] + static_cast<float>(shift);
+                if (se == 0.0f) {
+                    best_v = v;
+                    best_i = i;
+                    se = 1.0f;
+                } else if (v > best_v) {
+                    se = se * std::exp(best_v - v) + 1.0f;
+                    best_v = v;
+                    best_i = i;
+                } else {
+                    if (v == best_v && i < best_i) best_i = i;
+                    se += std::exp(v - best_v);
+                }
+            }
+            ids[r] = best_i;
+            maxs[r] = best_v;
+            sums[r] = se;
+        }
+        auto res = b70::combine_tp_argmax_prob(ids, maxs, sums, tp);
+        assert(res.best_id == ref_id);
+        assert(std::fabs(static_cast<double>(res.max_logit) - ref_max) < 1e-4);
+        assert(std::fabs(static_cast<double>(res.sum_exp) - ref_se) < 1e-4 * ref_se);
+        assert(std::fabs(static_cast<double>(res.p_max) - ref_pmax) < 1e-5);
+    }
+
+    // 2. Adaptive MTP stopping policy: disabled, tau_step, tau_cum, tau_skip, and drop_tail
+    {
+        b70::AdaptiveMtpConfig off{};
+        off.enabled = false;
+        auto d0 = b70::adaptive_mtp_step_decision(off, 0, 5, 0.01f, 1.0f);
+        assert(d0.keep_draft && d0.continue_next);
+        auto d4 = b70::adaptive_mtp_step_decision(off, 4, 5, 0.99f, 0.99f);
+        assert(d4.keep_draft && !d4.continue_next);
+    }
+    {
+        b70::AdaptiveMtpConfig cfg{};
+        cfg.enabled = true;
+        cfg.tau_step = 0.60f;
+        cfg.tau_cum  = 0.30f;
+        cfg.tau_skip = 0.0f;
+        cfg.depth_decay = 1.0f;
+        cfg.drop_tail = false;
+
+        // Easy chain: 0.95 -> 0.90 (cum 0.855) -> 0.85 (cum 0.727) -> 0.40 (stops at d=3, keeps d=3)
+        float cum = 1.0f;
+        auto s0 = b70::adaptive_mtp_step_decision(cfg, 0, 6, 0.95f, cum);
+        assert(s0.keep_draft && s0.continue_next);
+        cum = s0.new_cum_prob;
+        auto s1 = b70::adaptive_mtp_step_decision(cfg, 1, 6, 0.90f, cum);
+        assert(s1.keep_draft && s1.continue_next);
+        cum = s1.new_cum_prob;
+        auto s2 = b70::adaptive_mtp_step_decision(cfg, 2, 6, 0.85f, cum);
+        assert(s2.keep_draft && s2.continue_next);
+        cum = s2.new_cum_prob;
+        auto s3 = b70::adaptive_mtp_step_decision(cfg, 3, 6, 0.40f, cum);
+        assert(s3.keep_draft && !s3.continue_next);
+
+        // Cumulative drop: 0.62 -> 0.62 (cum 0.3844) -> 0.62 (cum 0.238 < 0.30 -> stops!)
+        cum = 1.0f;
+        auto c0 = b70::adaptive_mtp_step_decision(cfg, 0, 5, 0.62f, cum);
+        assert(c0.keep_draft && c0.continue_next);
+        cum = c0.new_cum_prob;
+        auto c1 = b70::adaptive_mtp_step_decision(cfg, 1, 5, 0.62f, cum);
+        assert(c1.keep_draft && c1.continue_next);
+        cum = c1.new_cum_prob;
+        auto c2 = b70::adaptive_mtp_step_decision(cfg, 2, 5, 0.62f, cum);
+        assert(c2.keep_draft && !c2.continue_next);
+
+        // With drop_tail=true, tau_skip=0.25, and Markov depth_decay=0.75:
+        cfg.tau_skip = 0.25f;
+        cfg.drop_tail = true;
+        cfg.depth_decay = 0.75f;
+        auto sk = b70::adaptive_mtp_step_decision(cfg, 0, 5, 0.18f, 1.0f);
+        assert(!sk.keep_draft && !sk.continue_next);
+        // d=0 uses gamma=1.0 -> cum=0.62 >= 0.30 (continue); d=1 uses gamma=0.75 -> cum=0.62*0.62*0.75=0.288 < 0.30 (stop & drop!)
+        auto m0 = b70::adaptive_mtp_step_decision(cfg, 0, 5, 0.62f, 1.0f);
+        assert(m0.keep_draft && m0.continue_next && std::fabs(m0.new_cum_prob - 0.62f) < 1e-5f);
+        auto m1 = b70::adaptive_mtp_step_decision(cfg, 1, 5, 0.62f, m0.new_cum_prob);
+        assert(!m1.keep_draft && !m1.continue_next && std::fabs(m1.new_cum_prob - 0.62f * 0.62f * 0.75f) < 1e-5f);
+    }
+
+    std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
+    test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_worker_pool_and_simd_bit_exact();
     test_moe_router_determinism();
@@ -1031,6 +1363,7 @@ int main() {
     test_w2a_bf16_cert_and_shortlist();
     test_utf8_stream_decoder();
     test_qwen4_native_tokenizer();
+    test_w4a_argmax_prob_and_adaptive_mtp();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;

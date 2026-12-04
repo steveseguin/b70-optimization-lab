@@ -111,8 +111,18 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> No
         help="Context per session for --profile concurrent (default: 8k).",
     )
     p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter / MTP (run plain target).")
-    p.add_argument("--mtp", type=int, choices=(0, 1, 2, 3), default=None, help="MTP speculative draft depth 0..3 (native b70_engine, e.g. qwen4exp).")
-    p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine).")
+    p.add_argument("--mtp", type=int, choices=tuple(range(8)), default=None, help="MTP speculative draft depth 0..7 (native b70_engine, e.g. qwen4exp).")
+    p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
+    p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
+    p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
+    p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine; >1 enables continuous wide-batching).")
+    p.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel replicas (native b70_engine).")
+    p.add_argument(
+        "--replica-cards",
+        type=str,
+        default=None,
+        help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5').",
+    )
     p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
     p.add_argument("--ctxkeeper", action="store_true", help="Opt-in: launch ctxkeeper proxy to extend long sessions.")
     p.add_argument("--ctxkeeper-port", type=int, default=None, help="Port for ctxkeeper proxy (default: port+100).")
@@ -141,7 +151,12 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         ctxkeeper_budget=args.ctxkeeper_budget,
         ctxkeeper_recipe=args.ctxkeeper_recipe,
         mtp=getattr(args, "mtp", None),
+        mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
+        mtp_tau=getattr(args, "mtp_tau", None),
+        mtp_tau_cum=getattr(args, "mtp_tau_cum", None),
         slots=getattr(args, "slots", None),
+        replicas=int(getattr(args, "replicas", 1) or 1),
+        replica_cards=getattr(args, "replica_cards", None),
     )
 
 
@@ -406,7 +421,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctxkeeper_budget": args.ctxkeeper_budget,
             "ctxkeeper_recipe": args.ctxkeeper_recipe,
             "mtp": args.mtp,
+            "mtp_adaptive": args.mtp_adaptive,
+            "mtp_tau": args.mtp_tau,
+            "mtp_tau_cum": args.mtp_tau_cum,
             "slots": args.slots,
+            "replicas": args.replicas,
+            "replica_cards": args.replica_cards,
         }
 
     if args.daemon:
@@ -431,8 +451,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.append("--no-drafter")
         if args.mtp is not None:
             cmd.extend(["--mtp", str(args.mtp)])
+        if args.mtp_adaptive:
+            cmd.append("--mtp-adaptive")
+        if args.mtp_tau is not None:
+            cmd.extend(["--mtp-tau", str(args.mtp_tau)])
+        if args.mtp_tau_cum is not None:
+            cmd.extend(["--mtp-tau-cum", str(args.mtp_tau_cum)])
         if args.slots is not None:
             cmd.extend(["--slots", str(args.slots)])
+        if args.replicas and args.replicas > 1:
+            cmd.extend(["--replicas", str(args.replicas)])
+        if args.replica_cards:
+            cmd.extend(["--replica-cards", args.replica_cards])
         if args.vision:
             cmd.append("--vision")
         if args.ctxkeeper:
@@ -501,7 +531,12 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_budget": args.ctxkeeper_budget,
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
         "mtp": args.mtp,
+        "mtp_adaptive": args.mtp_adaptive,
+        "mtp_tau": args.mtp_tau,
+        "mtp_tau_cum": args.mtp_tau_cum,
         "slots": args.slots,
+        "replicas": args.replicas,
+        "replica_cards": args.replica_cards,
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])

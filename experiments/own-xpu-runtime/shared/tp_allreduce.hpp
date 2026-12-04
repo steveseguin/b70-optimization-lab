@@ -859,8 +859,8 @@ struct TPAllReduce {
 
         const bool diag = diag_on;
         const size_t bytes = count * sizeof(float);
-        if (!diag && !out_d2h && !out_h2d && eventless_memcpy) {
-            // Eventless fast path: skips 2 SYCL event alloc/free cycles per AllReduce (~160+/step)
+        if (!diag && !out_d2h && eventless_memcpy) {
+            // Eventless fast path: skips D2H (and when !out_h2d, H2D) SYCL event alloc/free cycles (~160+/step)
             sycl::ext::oneapi::experimental::memcpy(q, host_partials[r].data(), buf_dev, bytes);
             q.wait();
             barrier.arrive("TPAllReduce: peer aborted before host reduce");
@@ -876,7 +876,11 @@ struct TPAllReduce {
                 barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
                 src_sum = host_sum.data();
             }
-            sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
+            if (out_h2d) {
+                *out_h2d = q.memcpy(buf_dev, src_sum, bytes);
+            } else {
+                sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
+            }
             return;
         }
 
