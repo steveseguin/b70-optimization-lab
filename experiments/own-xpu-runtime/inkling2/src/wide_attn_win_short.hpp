@@ -46,6 +46,7 @@
 #include "bfsplit.hpp"
 #include "fused.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/experimental/prefetch.hpp>
 #endif
 
 namespace ink::awns {
@@ -982,7 +983,7 @@ inline float sg_sum0(sycl::sub_group sg, float v) {
     return sycl::group_broadcast(sg, ink::sg_sum(sg, v), 0);
 }
 
-template <int WGT, bool FUSE_PREP, bool FUSE_PE>
+template <int WGT, bool FUSE_PREP, bool FUSE_PE, bool PF_K = false>
 struct WideAttnWinShortK {
     static_assert(wgt_ok(WGT), "WideAttnWinShortK: WGT must be 128, 256, 512, or 1024");
     static_assert(!FUSE_PE || FUSE_PREP, "FUSE_PE currently requires FUSE_PREP");
@@ -1071,6 +1072,21 @@ struct WideAttnWinShortK {
         auto slot_of = [&](int pos) -> int {
             return is_ring9 ? swa9::ring_slot_mod9(pos) : (pos & km);
         };
+
+        // Win #62B-3: K-ONLY entry L3 prefetch (4 cache lines = 256 B per live key j_pf = lo + l)
+        if constexpr (PF_K) {
+            const int j_pf = lo + l;
+            if (l < nk && (!FUSE_PREP || j_pf < p)) {
+                const uint8_t *kp = reinterpret_cast<const uint8_t *>(
+                    Kb + static_cast<size_t>(slot_of(j_pf)) * static_cast<size_t>(nkvh) * HD +
+                    static_cast<size_t>(kvh) * HD);
+                namespace sx = sycl::ext::oneapi::experimental;
+#pragma unroll
+                for (int cl = 0; cl < 4; ++cl) {
+                    sx::prefetch(const_cast<uint8_t *>(kp + cl * 64), 64, sx::properties{sx::prefetch_hint_L3});
+                }
+            }
+        }
 
         // ---- Phase 0 (Fused Prep) OR Phase 1 (Load Q -> SLM) ----
         if constexpr (FUSE_PREP) {
@@ -1448,7 +1464,7 @@ inline sycl::event launch_short(sycl::queue &q, const ShortPlan<WGT> &plan) {
     });
 }
 
-template <int WGT, bool FUSE_PE = false>
+template <int WGT, bool FUSE_PE = false, bool PF_K = false>
 inline sycl::event launch_fused(sycl::queue &q, const FusedPlan<WGT, FUSE_PE> &plan) {
     detail::require(plan.valid(), "launch_fused: invalid plan");
     const FusedInput &s = plan.in();
@@ -1465,7 +1481,7 @@ inline sycl::event launch_fused(sycl::queue &q, const FusedPlan<WGT, FUSE_PE> &p
         sycl::local_accessor<sycl::half, 1> kh(static_cast<size_t>(HD), h);
         sycl::local_accessor<sycl::half, 1> vh(static_cast<size_t>(HD), h);
         sycl::local_accessor<float, 1> rv(static_cast<size_t>(GH * NR_REQ), h);
-        h.parallel_for(nr, WideAttnWinShortK<WGT, true, FUSE_PE>{
+        h.parallel_for(nr, WideAttnWinShortK<WGT, true, FUSE_PE, PF_K>{
                                s.Q, nullptr, s.sink, s.gate, s.out, s.mr,
                                s.vld, s.ntok, s.nh, s.nkvh, s.ext, s.win, s.km,
                                s.scale, s.is_ring9, s.skip,

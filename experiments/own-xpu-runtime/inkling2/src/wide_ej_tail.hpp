@@ -463,7 +463,8 @@ SYCL_ESIMD_FUNCTION inline es::simd<float, 16> mac16(const es::simd<float, 16> &
 
 template <int NT, int TS>
 struct XWideWoTailK {
-    static_assert((NT == 2 && TS == 1) || (NT == 2 && TS == 2), "XWideWoTailK: <2,1> (MP=16) or <2,2> (MP=32)");
+    static_assert((NT == 2 && TS == 1) || (NT == 2 && TS == 2) || (NT == 4 && TS == 1),
+                  "XWideWoTailK: <2,1> (MP=16), <2,2> or <4,1> (MP=32)");
     static constexpr int NTT = NT * TS;
     static constexpr int MP = 8 * NTT;
     static constexpr int AN = 128;
@@ -594,13 +595,18 @@ struct XWideWoTailK {
     }
 };
 
-inline sycl::event launch_wo_tail(sycl::queue &q, const Plan &plan) {
+inline sycl::event launch_wo_tail(sycl::queue &q, const Plan &plan, bool nt4 = true) {
     detail::require(plan.valid(), "launch_wo_tail: invalid plan");
     const Spec &s = plan.spec();
     if (s.mp == 16) {
         constexpr size_t WG = static_cast<size_t>(1 * NG);
         return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(NRB) * WG), sycl::range<1>(WG)),
                               XWideWoTailK<2, 1>{s.W, s.P, s.cw, s.mr, s.attn_out, s.inpSA, s.ffn_inp, s.off, s.mst, s.scale});
+    }
+    if (nt4) {
+        constexpr size_t WG = static_cast<size_t>(1 * NG);
+        return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(NRB) * WG), sycl::range<1>(WG)),
+                              XWideWoTailK<4, 1>{s.W, s.P, s.cw, s.mr, s.attn_out, s.inpSA, s.ffn_inp, s.off, s.mst, s.scale});
     }
     constexpr size_t WG = static_cast<size_t>(2 * NG);
     return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(NRB) * WG), sycl::range<1>(WG)),

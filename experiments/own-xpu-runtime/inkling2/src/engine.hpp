@@ -36,6 +36,7 @@
 #include "xmx_moe_wide_v3.hpp"
 #include "ctl_wide_batch.hpp"
 #include "xmx_q_wide.hpp"
+#include "xmx_q_wide_direct.hpp"
 #include "swa_ring_wide.hpp"
 #include "xmx_dense_wide.hpp"
 #include "xmx_dense_wide_r2.hpp"
@@ -107,6 +108,9 @@
 #include "ctl_down_direct_m.hpp"
 #include "nvfp4_gate_m1_c1c23.hpp"
 #include "nvfp4_gu_m24_slm4k.hpp"
+#include "nvfp4_dn_strip_tail.hpp"
+#include "attn_prep_win_m18.hpp"
+#include "router_m1_prob_fuse.hpp"
 #endif
 #include "xmx_small3_scale4.hpp"
 #include "ffn_tail_reuse_par.hpp"
@@ -408,6 +412,13 @@ struct Engine {
     bool wide_attn_short_on = live_env_flag("INK_WIDE_ATTN_SHORT", true);
     bool wide_mix_pe_on = live_env_flag("INK_WIDE_MIX_PE", true);
     bool ctl_down_wide_tok4_on = live_env_flag("INK_CTL_DOWN_WIDE_TOK4", true);
+    // Win #62B-1b, #62B-2a, #62B-3 strict 0/1 wide levers (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_WIDE_WO_NT4: XWideWoTailK<4,1> (WG=12, grf_size<128>) for MP=32 wide w:attn_output + attn_tail
+    // INK_WIDE_XQ_DIRECT: XSmallQWideD direct-B BF16-DPAS for Wide L20-23 XQ MoE gate|up & down
+    // INK_WIDE_ATTN_PF: K-only L3 entry prefetch for WideAttnWinShortK (WGT=128 W<=24, WGT=256 W<=32)
+    bool wide_wo_nt4_on = live_env_flag("INK_WIDE_WO_NT4", true);
+    bool wide_xq_direct_on = live_env_flag("INK_WIDE_XQ_DIRECT", true);
+    bool wide_attn_pf_on = live_env_flag("INK_WIDE_ATTN_PF", true);
     mrpw::BufBytes mrpw_base_caps{};
     std::vector<size_t> mrpw_bias_bytes;
     // Win #42 verified device-owned extents for wide_router_f32h & wide_ej_tail (0 per-step scans, 0 extra VRAM)
@@ -415,7 +426,6 @@ struct Engine {
     // Round 24-B verified device-owned extents for wide_attn_win_norm & wide_attn_prep (0 per-step scans, 0 extra VRAM)
     size_t rc_floats = 0, tau_all_floats = 0;
     std::vector<size_t> awp_k_halves, awp_v_halves;
-    std::vector<size_t> awp_q_clip_f, awp_k_conv_f, awp_v_conv_f, awp_rel_clip_f, awp_rel_bias_f;
 #ifndef INK_NO_FMA
     std::vector<size_t> xwt_wo_bytes, xwt_conv_w_floats;
 #endif
@@ -477,10 +487,17 @@ struct Engine {
     // INK_NVGU_M24_SMALL: XGuM24K9PairedSmallK<4> (K9_9SG_M24, 1-bar M<=4) for M=2..4 NVFP4 SEP_PACK moe_gate_up
     bool nvgu_m1_k9_on = live_env_flag("INK_NVGU_M1_K9", true);
     bool nvgu_m24_small_on = live_env_flag("INK_NVGU_M24_SMALL", true);
+    // Win #62A-1, #62C-1, #62C-4 strict 0/1 levers (default 1, 0 B priv / 0 B spill, 0-ULP bit-exact):
+    // INK_NVDN_STRIP_TAIL: XSmall3SlmDnStripTail<1,{0,4},2> for M=5..8 TP=4 NVFP4 SEP_PACK moe_down (nff in {256,320})
+    // INK_ATTN_PREP_WIN_M18: fused single-seq SWA AttnPrepWinM18K at 1-wave sweet spot (nk>512 M=1..4; 448<=nk<=512 M in {2,4,6,8})
+    // INK_ROUTER_M1_PROB_FUSE: parallel M=1 sigmoid+bias fused RouterM1ProbK + RouteM1PreProbK (1x & n_ff-split TP)
+    bool nvdn_strip_tail_on = live_env_flag("INK_NVDN_STRIP_TAIL", true);
+    bool attn_prep_win_m18_on = live_env_flag("INK_ATTN_PREP_WIN_M18", true);
+    bool router_m1_prob_fuse_on = live_env_flag("INK_ROUTER_M1_PROB_FUSE", true);
     float *rprob = nullptr, *rscore = nullptr;
     size_t rprob_floats = 0, rscore_floats = 0;
     size_t xdP_bytes = 0, ob_bytes = 0, xqX_floats = 0;
-    size_t nonwide_fx_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
+    size_t nonwide_fx_floats = 0, nonwide_fxl_floats = 0, nonwide_finl_floats = 0, nonwide_lg_floats = 0;
     std::vector<size_t> wo_conv_w_floats;
     std::vector<nvsp::CertView> nvsp_view_gu, nvsp_view_dn;
     std::vector<uint32_t *> nvsp_raw8_gu, nvsp_raw8_dn;
@@ -490,6 +507,7 @@ struct Engine {
 #endif
     size_t xe_y_bytes[8] = {};
     std::vector<size_t> swa_k_halves, swa_v_halves;
+    std::vector<size_t> awp_q_clip_f, awp_k_conv_f, awp_v_conv_f, awp_rel_clip_f, awp_rel_bias_f;
     std::vector<size_t> gu_w_bytes, dn_w_bytes;
     // steps of at least att_tile tokens: attention scores and P.V as register tiles (attn_tiles.hpp, the bias computed
     // in place); INK_ATT_TILE (0 = never)
@@ -1318,6 +1336,10 @@ struct Engine {
                     peer->nvgu_m24_small_on != nvgu_m24_small_on ||
                     peer->mix_ctl_down_on != mix_ctl_down_on)
                     throw std::invalid_argument("tp2_attach: peer Win #61 flag mismatch");
+                if (peer->nvdn_strip_tail_on != nvdn_strip_tail_on ||
+                    peer->attn_prep_win_m18_on != attn_prep_win_m18_on ||
+                    peer->router_m1_prob_fuse_on != router_m1_prob_fuse_on)
+                    throw std::invalid_argument("tp2_attach: peer Win #62 flag mismatch");
                 if (peer->T != T || peer->cap != cap || peer->tp2_lg_rows != tp2_lg_rows ||
                     peer->xmx != xmx || peer->xq != xq || peer->xdense != xdense || peer->xq6 != xq6 || peer->out_lane != out_lane ||
                     peer->xsmall3_slm_on != xsmall3_slm_on || peer->xsmall_q_slm_on != xsmall_q_slm_on ||
@@ -2560,6 +2582,9 @@ struct Engine {
         nonwide_fx_floats = fx ? std::min<size_t>((size_t)T * (size_t)h.n_embd,
                                                   owned_rem(reinterpret_cast<const uint8_t *>(fx)) / sizeof(float))
                                : 0;
+        nonwide_fxl_floats = fxl ? std::min<size_t>(xlane_floats(h.n_embd),
+                                                    owned_rem(reinterpret_cast<const uint8_t *>(fxl)) / sizeof(float))
+                                 : 0;
         nonwide_finl_floats = finl ? std::min<size_t>((size_t)SB_MAX * xlane_floats(h.n_embd),
                                                       owned_rem(reinterpret_cast<const uint8_t *>(finl)) / sizeof(float))
                                    : 0;
@@ -2649,6 +2674,7 @@ struct Engine {
                 awp_v_halves[a] = vc;
             }
         }
+#endif
         awp_q_clip_f.assign(m.L.size(), 0);
         awp_k_conv_f.assign(m.L.size(), 0);
         awp_v_conv_f.assign(m.L.size(), 0);
@@ -2662,7 +2688,6 @@ struct Engine {
             awp_rel_clip_f[ip] = owned_f32(l.rel_clip);
             awp_rel_bias_f[ip] = owned_f32(l.rel_bias);
         }
-#endif
         for (size_t ip = 0; ip < gu_dec.size(); ++ip) {
             if (gu_dec[ip].kind == K_NVFP4P && gu_dec[ip].p && gu_dec[ip].t) {
                 const size_t exact = gu_dec[ip].rb * (size_t)gu_dec[ip].t->rows();
@@ -4186,6 +4211,135 @@ struct Engine {
             return false;
         }
     }
+    // Win #62C-4 (INK_ROUTER_M1_PROB_FUSE=1): parallel M=1 sigmoid+bias fused RouterM1ProbK + RouteM1PreProbK
+    [[gnu::noinline]] bool try_run_router_m1_prob_fuse(const Layer &l, int ip, int E, int an, int ntok,
+                                                       const float *fxl1, bool tp2_active) {
+        const HParams &h = m.hp;
+        const W &gi = l.gate_inp;
+        if (!router_m1_prob_fuse_on || dump.on() || ntok != 1 || an != 1 || !route_sg || !route_opt_on ||
+            (tp2_active && !tp2_nff_split) ||
+            h.n_expert != rm1p::NE || h.n_used != rm1p::NU ||
+            !gi || gi.kind != K_F32H || !gi.t || gi.w_bytes == 0 || (int)gi.t->rows() != rm1p::NE ||
+            !rprob || !rscore)
+            return false;
+        const float *bp = f32(l.exp_probs_b);
+        const size_t bp_f = (bp && ip >= 0 && ip < (int)tp2_bias_floats.size()) ? tp2_bias_floats[ip] : 0;
+        if (bp && bp_f < (size_t)rm1p::NE) return false;
+        try {
+            rm1p::RouterM1ProbSpec rs{};
+            rs.w = gi.p; rs.w_bytes = gi.w_bytes;
+            rs.xl = (fxl1 != nullptr);
+            rs.x = fxl1 ? fxl1 : fx;
+            rs.x_floats = fxl1 ? nonwide_fxl_floats : nonwide_fx_floats;
+            rs.bias = bp; rs.bias_floats = bp_f;
+            rs.rprob = rprob; rs.rprob_floats = rprob_floats;
+            rs.rscore = rscore; rs.rscore_floats = rscore_floats;
+            rs.rlog = nullptr; rs.rlog_floats = 0;
+            rs.rows = rm1p::NE; rs.cols = E;
+            const rm1p::RouterM1ProbPlan rp = rm1p::RouterM1ProbPlan::make(rs);
+
+            rm1p::RouteM1PreProbSpec gs{};
+            gs.rprob = rprob; gs.rprob_floats = rprob_floats;
+            gs.rscore = rscore; gs.rscore_floats = rscore_floats;
+            gs.ne = h.n_expert; gs.nu = h.n_used; gs.wscale = h.expert_scale;
+            gs.ids = eids; gs.ids_words = eids_cap;
+            gs.wts = wts; gs.wts_words = wts_cap;
+            const rm1p::RouteM1PreProbPlan gp = rm1p::RouteM1PreProbPlan::make(gs);
+
+            pr(wlabel(gi), rm1p::launch_router_m1_prob<false>(d.q, rp));
+            pr("moe_route", rm1p::launch_route_m1_preprob(d.q, gp));
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    }
+    // Win #62A-1 (INK_NVDN_STRIP_TAIL=1): Strip-Tail grouped NVFP4 MoE down at M=5..8 for nff in {256, 320}
+    [[gnu::noinline]] bool try_run_nvdn_strip_tail(int ip, int nff, int E, int tl, int K, int s3_p_rows,
+                                                   const MoeGroups &gg) {
+        if (!nvdn_strip_tail_on || !nvdn_st::shape_ok(nff, E) || !nvsp_view_dn[ip].ok() ||
+            tl < 0 || K < 1 || yk == nullptr)
+            return false;
+        std::optional<nvdn_st::Plan> st_plan;
+        try {
+            nvsp::Small3SlmDnViewArgs da{};
+            da.cert = nvsp_view_dn[ip];
+            da.cols = nff; da.E = E; da.tiles = tl;
+            da.g = {gg.ntiles, gg.tile_exp, gg.tile_s0, gg.tile_n, grp_tiles_cap};
+            da.slots = gg.slots; da.slots_cap = grp_slots_cap;
+            da.P = xHp; da.pp = xhpp; da.p_cap = xHp_u16; da.p_rows = s3_p_rows; da.one = false;
+            da.Y = yk; da.ldy = E; da.y_rows = K; da.y_cap = yk_floats;
+            st_plan.emplace(nvdn_st::Plan::make(da));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr("moe_down", nvdn_st::launch(d.q, *st_plan));
+        return true;
+    }
+    // Win #62C-1 (INK_ATTN_PREP_WIN_M18=1): Fused single-seq SWA prep + window attention at 1-wave sweet spot
+    [[gnu::noinline]] bool try_run_attn_prep_win_m18(const Layer &l, int il, int ip, int pos0, int ntok,
+                                                     int nh, int nkvh, int hd, float kscale,
+                                                     const float *st_in, float *st_out, float *st_tok, size_t sst,
+                                                     const PeOut &wpe) {
+        const HParams &h = m.hp;
+        if (!attn_prep_win_m18_on || !prep_opt || !dec_attn || dump.on() || !fz::att_win_fused_on() ||
+            ntok < apwm18::M_MIN || ntok > apwm18::M_MAX || pos0 < 0 || vld <= 0 ||
+            hd != apwm18::HD || nh != apwm18::G * nkvh ||
+            h.n_rel != apwm18::NR || h.n_conv != apwm18::CONV_W ||
+            h.n_swa < 1 || h.n_swa > apwm18::WIN_MAX ||
+            il < 0 || il >= (int)swa_k_halves.size() || il >= (int)swa_v_halves.size() ||
+            ip < 0 || ip >= (int)awp_q_clip_f.size())
+            return false;
+        const int p_last = pos0 + ntok - 1;
+        const int nk_max = p_last - std::max(0, p_last - h.n_swa + 1) + 1;
+        int cs = 0;
+        if (nk_max > 512 && ntok >= 1 && ntok <= 4) {
+            cs = (ntok <= 2) ? 2 : 1;
+        } else if (nk_max >= 448 && nk_max <= 512 && (ntok == 2 || ntok == 4 || ntok == 6 || ntok == 8)) {
+            cs = (ntok == 2) ? 2 : 1;
+        } else {
+            return false;
+        }
+        apwm18::Input in{};
+        in.Q = Q; in.q_clip = f32(l.q_clip);
+        in.Kr = Kr; in.Vr = Vr;
+        in.k_conv = f32(l.k_conv); in.v_conv = f32(l.v_conv);
+        in.st_in = st_in; in.st_out = st_out;
+        in.keep_states = (keep_states && ntok > 1);
+        in.st_tok = in.keep_states ? st_tok : nullptr;
+        in.sst = in.keep_states ? sst : 0u;
+        in.R = R; in.rel_clip = f32(l.rel_clip); in.rel_bias = f32(l.rel_bias);
+        in.sink = sinks; in.gate = gate;
+        in.Kc = Kc[il]; in.Vc = Vc[il];
+        in.out = att; in.pe = wpe;
+        in.pos0 = pos0; in.ntok = ntok; in.nh = nh; in.nkvh = nkvh; in.hd = hd;
+        in.nr = h.n_rel; in.ext = h.rel_extent; in.win = h.n_swa;
+        in.vld = kvl[il]; in.km = kmask[il];
+        in.r_head_off = 0; in.r_head_stride = nh;
+        in.cs = cs; in.skip = win_skip_sg;
+        in.scale = kscale; in.qk_clip = h.qk_clip; in.rel_clip_thr = h.rel_clip;
+        in.eps = h.eps; in.kv_scale = fz::conv_scale(false);
+        in.q_floats = q_floats; in.q_clip_floats = awp_q_clip_f[ip];
+        in.kr_floats = xe_y_bytes[1] / sizeof(float);
+        in.vr_floats = xe_y_bytes[2] / sizeof(float);
+        in.k_conv_floats = awp_k_conv_f[ip]; in.v_conv_floats = awp_v_conv_f[ip];
+        in.st_in_floats = conv_slot_floats; in.st_out_floats = conv_slot_floats;
+        const size_t st_tok_off = (size_t)il * (size_t)conv_n;
+        in.st_tok_floats = (in.keep_states && st_tok && cst_floats > st_tok_off) ? (cst_floats - st_tok_off) : 0u;
+        in.r_floats = xe_y_bytes[5] / sizeof(float);
+        in.rel_clip_floats = awp_rel_clip_f[ip]; in.rel_bias_floats = awp_rel_bias_f[ip];
+        in.sink_floats = sinks_floats; in.gate_floats = gate_floats;
+        in.kc_halves = swa_k_halves[il]; in.vc_halves = swa_v_halves[il];
+        in.out_floats = att_floats;
+        in.pe_halfwords = wpe.pe ? (xdPe_u16 > 3 * xe_slot() ? xdPe_u16 - 3 * xe_slot() : 0) : 0;
+        std::optional<apwm18::Plan> plan;
+        try {
+            plan.emplace(apwm18::Plan::make(in));
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        pr("attn_win", apwm18::launch(d.q, *plan));
+        return true;
+    }
     [[gnu::noinline]] bool try_run_tp2_combine_all8(const tp2m::CombineSpec &cs) {
         if (!tp_combine_all8_on || !tp2_nff_split || tp2_e_lo != 0 || tp2_e_hi != m.hp.n_expert ||
             m.hp.n_expert != tp2c8::NE_EXPERTS) {
@@ -5494,7 +5648,19 @@ struct Engine {
         auto try_fused = [&]<int WGT, bool FPE>() -> bool {
             std::optional<awns::FusedPlan<WGT, FPE>> plan;
             try { plan.emplace(awns::FusedPlan<WGT, FPE>::make(fi)); } catch (const std::exception &) { return false; }
-            pr("attn_prep_win_w", awns::launch_fused<WGT, FPE>(d.q, *plan));
+            if constexpr (WGT == 128) {
+                if (wide_attn_pf_on && ntok <= 24)
+                    pr("attn_prep_win_w", awns::launch_fused<WGT, FPE, true>(d.q, *plan));
+                else
+                    pr("attn_prep_win_w", awns::launch_fused<WGT, FPE, false>(d.q, *plan));
+            } else if constexpr (WGT == 256) {
+                if (wide_attn_pf_on && ntok <= 32)
+                    pr("attn_prep_win_w", awns::launch_fused<WGT, FPE, true>(d.q, *plan));
+                else
+                    pr("attn_prep_win_w", awns::launch_fused<WGT, FPE, false>(d.q, *plan));
+            } else {
+                pr("attn_prep_win_w", awns::launch_fused<WGT, FPE, false>(d.q, *plan));
+            }
             return true;
         };
         bool done = false;
@@ -5511,6 +5677,24 @@ struct Engine {
             else done = try_fused.template operator()<1024, false>();
         }
         return done;
+    }
+
+    // Win #62B-2a (INK_WIDE_XQ_DIRECT=1): direct-B BF16-DPAS Wide L20-23 XQ MoE gate|up + down
+    [[gnu::noinline]] bool try_run_wide_xq_direct(const char *lab_gu, const char *lab_dn,
+                                                  int fg, int fd, const uint8_t *gp, size_t gs,
+                                                  const uint8_t *dp, size_t ds, int E, int nff,
+                                                  const MoeGroups &grp, int ch, int prs, const xm::ActOp &aop) {
+        if (!wide_xq_direct_on) return false;
+        if (!(fg == xq::F_Q5_K || fg == xq::F_Q4_K || fg == xq::F_IQ4_XS)) return false;
+        if (!(fd == xq::F_Q5_0 || fd == xq::F_IQ4_NL)) return false;
+        if (E <= 0 || (E % 256) != 0 || nff <= 0 || (nff % 64) != 0 || ((E / 16) % 4) != 0) return false;
+        if (!xqwd::a4_ok(wide_xq.P, wide_xq.pp, E) || !xqwd::a4_ok(wide_xq.Hp, wide_xq.hpp, nff)) return false;
+        const int nu = m.hp.n_used;
+        pr(lab_gu, xqwd::small_q_wide_direct<0>(d.q, fg, gp, gs, E, nff, 2 * nff, grp, wide_xq.p, ch, prs,
+                                                wide_xq.P, wide_xq.pp, xqX, nu, aop, wide_xq.Hp, wide_xq.hpp, nullptr, 0));
+        pr(lab_dn, xqwd::small_q_wide_direct<1>(d.q, fd, dp, ds, nff, nff, E, grp, wide_xq.p, ch, prs,
+                                                wide_xq.Hp, wide_xq.hpp, nullptr, nu, aop, nullptr, 0, yk, E));
+        return true;
     }
 
     [[gnu::noinline]] bool try_run_wide_short_attn(int il, int ntok, int nh, int nkvh, int hd, int win,
@@ -6641,6 +6825,16 @@ struct Engine {
                 xd_keep = false; xd_src = nullptr;
                 xe_keep = false; xe_src = nullptr;
             }
+            // INK_WO_MR_PE (wo_mr_at): pre-computed ahead of attn_prep so Win #62C-1 fused single-seq SWA prep+win
+            // can also emit PE parts directly into mm_xe's slot of xdPe (counted in pe_rows).
+            PeOut wpe{};
+            if (wo_mr_pe && wo_mr_at(l.wo, l.attn_post_conv, ntok, ntok, false)) wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh * hd};
+#ifndef INK_WIDE_MULTI
+            else if (tp2_full_app && wo_mr_pe && lq0 == 0 && ntok >= 2 && ntok <= SB_MAX && !mrows && xdPe &&
+                     l.wo.kind == K_Q8_0E && (int)l.wo.t->ne[0] == nh_a * hd)
+                wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh_a * hd};
+#endif
+            int pe_rows = 0;
 #ifdef INK_WIDE_MULTI
             Ring9Stage rs(*this, il, pos0, ntok, kd, h.n_swa); // before tiles: remains live through every attention path
             // Win #61B-2 (+ B2-PE): Fused Wide attn_prep + SWA attn_win (WGT in {128,256,512,1024}; WGT=512 strictly W>=16)
@@ -6659,6 +6853,14 @@ struct Engine {
                 wide_fused_attn_done = try_run_wide_fused_attn(l, il, ip, ntok, nh, nkvh, hd, lq0, kscale, ob, wide_b2_pe_ready);
             }
             if (!wide_fused_attn_done)
+#else
+            bool apwm18_done = false;
+            if (attn_prep_win_m18_on && swa && !mrows && !tiles && !dump.on() && qp0 == 0 && ntok <= SB_MAX) {
+                apwm18_done = try_run_attn_prep_win_m18(l, il, ip, pos0, ntok, nh, nkvh, hd, kscale,
+                                                        st_in, st_out, st_tok, sst, wpe);
+                if (apwm18_done && wpe.pe) pe_rows += ntok;
+            }
+            if (!apwm18_done)
 #endif
             {   // convolutions, clips, positions, cache store, bias table (one launch)
                 fz::PrepArgs a{};
@@ -6840,17 +7042,6 @@ struct Engine {
             // values; INK_ATT_WINF=0 off). 2 work-groups per KV head split the channels for 1-2 tokens (bench_attn card 3,
             // full window: 1 token 16.0 -> 15.2 us, 4 tokens 22.3 -> 18.1; 400 keys 10.4 -> 7.5, 12.0 -> 8.4)
             const bool winf = !mrows && fast && win > 0 && win <= 1024 && ntok <= SB_MAX && fz::att_win_fused_on();
-            // INK_WO_MR_PE (wo_mr_at): the final attention kernels below also write the output's PE parts into mm_xe's slot
-            // of xdPe (rows ntok..MP-1 zero), counted in pe_rows; wo_mr then runs no split. A row whose attention takes any
-            // other path (other kernels, a shared cache's partners) leaves pe_rows short, and the split runs as before.
-            PeOut wpe{};
-            if (wo_mr_pe && wo_mr_at(l.wo, l.attn_post_conv, ntok, ntok, false)) wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh * hd};
-#ifndef INK_WIDE_MULTI
-            else if (tp2_full_app && wo_mr_pe && lq0 == 0 && ntok >= 2 && ntok <= SB_MAX && !mrows && xdPe &&
-                     l.wo.kind == K_Q8_0E && (int)l.wo.t->ne[0] == nh_a * hd)
-                wpe = PeOut{xdPe + 3 * xe_slot(), pe_mp(ntok), ntok, 0, nh_a * hd};
-#endif
-            int pe_rows = 0;
             const auto wpe_at = [&](int t0) { PeOut o = wpe; o.t0 = t0; return o; };
             // rows of different sequences: every row's attention in one launch with the per-row table (the one-token
             // kernels' values: windowed attn_win_fused<3, 3, 2>, else attn_flash_dec<3, 1> over the most blocks of any row
@@ -7055,7 +7246,11 @@ struct Engine {
                                                                nh, nkvh, hd, h.rel_extent, kscale, pvpart, pml, nblk, kmask[il]));
                     pr("attn_pv_sum_full", fz::attn_flash_sum(d.q, pvpart, pml, nblk, p, 1, nh, hd, sct, gt, at));
                 }
+#ifndef INK_WIDE_MULTI
+            if (winf && !apwm18_done) {
+#else
             if (winf) {
+#endif
                 const bool win_short = attn_win_short_ok(attn_short_on, pos0, ntok, win);
                 const bool win_long_geom = !attn_win_short_ok(true, pos0, ntok, win);
                 const bool use_awn = [&] {
@@ -7590,7 +7785,7 @@ struct Engine {
                         const uint16_t *pe_used = xw_parts(att, xwt::COLS, ntok, mp);
                         if (pe_used != pe_slot3) throw std::runtime_error("engine: wide_ej_tail: unexpected PE slot");
                     }
-                    pr(wlabel(l.wo), xwt::launch_wo_tail(d.q, xplan));
+                    pr(wlabel(l.wo), xwt::launch_wo_tail(d.q, xplan, wide_wo_nt4_on));
                     w_ej_tail_done = true;
                 }
             }
@@ -7805,7 +8000,9 @@ struct Engine {
             const bool route_grouped = (!tp2_active || tp2_nff_split) && route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
                                        h.n_expert > 0 && h.n_expert <= 8 * SG && h.n_used > 0 && h.n_used <= 8 &&
                                        h.n_used <= h.n_expert;
-            const bool router_prob_done = !fxl1 && route_grouped && try_run_router_prob_fuse(l, ip, E, an, ntok);
+            const bool router_prob_done =
+                (!fxl1 && route_grouped && try_run_router_prob_fuse(l, ip, E, an, ntok)) ||
+                (ntok == 1 && an == 1 && try_run_router_m1_prob_fuse(l, ip, E, an, ntok, fxl1, tp2_active));
             if (!router_prob_done) {
 #else
             const bool route_grouped = route_group && route_sg && ntok >= 2 && ntok <= SB_MAX && an >= 2 && an <= SB_MAX &&
@@ -8247,6 +8444,10 @@ struct Engine {
                                     }
                                 }
                             }
+                            if (!dn_slm_done && nvdn_strip_tail_on && ntok >= 5 && an >= 5 &&
+                                mm == SB_MAX && nvdn_st::shape_ok(nff, E)) {
+                                dn_slm_done = try_run_nvdn_strip_tail(ip, nff, E, tl, K, s3_p_rows, gg);
+                            }
                             if (!dn_slm_done && xsmall3_slm_on && nvsp_view_dn[ip].ok() && ntok >= 6 && an >= 6 &&
                                 nff > 0 && (nff % 64) == 0 && (ndn == 1 || ndn == 2 || ndn == 3 || ndn == nvsp::SLM_DN_NSEG) &&
                                 mm == SB_MAX && E > 0 && E % 32 == 0 && tl >= 0 && K >= 1 &&
@@ -8446,10 +8647,12 @@ struct Engine {
                         }
                         pr("moe_tiles", xw::split_once_wide(d.q, wide_xq.p, ntok, h.n_used, fx, E, E, wide_xq.P, wide_xq.pp));
                         if (kq) pr("moe_xsum", xq::xsum(d.q, fx, E, nullptr, 0, ntok, E, xqX));
-                        pr(INK_MOE_GU_XQ, xqw::small_q_wide<0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, grp, wide_xq.p, ch, prs,
-                                                               wide_xq.P, wide_xq.pp, xqX, h.n_used, aop, wide_xq.Hp, wide_xq.hpp, nullptr, 0));
-                        pr(INK_MOE_DN_XQ, xqw::small_q_wide<1>(d.q, fd, dv.p, ds, nff, nff, E, grp, wide_xq.p, ch, prs,
-                                                               wide_xq.Hp, wide_xq.hpp, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                        if (!try_run_wide_xq_direct(INK_MOE_GU_XQ, INK_MOE_DN_XQ, fg, fd, gv.p, gs, dv.p, ds, E, nff, grp, ch, prs, aop)) {
+                            pr(INK_MOE_GU_XQ, xqw::small_q_wide<0>(d.q, fg, gv.p, gs, E, nff, 2 * nff, grp, wide_xq.p, ch, prs,
+                                                                   wide_xq.P, wide_xq.pp, xqX, h.n_used, aop, wide_xq.Hp, wide_xq.hpp, nullptr, 0));
+                            pr(INK_MOE_DN_XQ, xqw::small_q_wide<1>(d.q, fd, dv.p, ds, nff, nff, E, grp, wide_xq.p, ch, prs,
+                                                                   wide_xq.Hp, wide_xq.hpp, nullptr, h.n_used, aop, nullptr, 0, yk, E));
+                        }
                     } else
 #endif
                     if (ntok <= SB_MAX) { // a sub-group per (tile, 16 rows) over all inputs
