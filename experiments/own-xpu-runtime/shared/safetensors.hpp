@@ -567,6 +567,9 @@ struct SFTensorInfo {
     }
 };
 
+// Tag for SafetensorsSet(dir, RawTensorsOnly{}): map shards + parse tensor headers only.
+struct RawTensorsOnly {};
+
 class SafetensorsSet {
 public:
     std::string dir_path;
@@ -632,36 +635,7 @@ public:
         }
 
         // 2. Discover and mmap safetensors shards (mark PLE-containing shards MADV_RANDOM to avoid 41GB page-cache thrash)
-        std::vector<std::string> shard_names;
-        std::unordered_map<std::string, std::string> weight_map;
-        const fs::path idx_path = root / "model.safetensors.index.json";
-        if (fs::is_regular_file(idx_path)) {
-            const JsonVal idx = parse_json_file(idx_path.string());
-            const JsonVal& wm = idx.require("weight_map");
-            if (!wm.is_obj() || wm.obj.empty()) throw std::runtime_error("Safetensors invalid weight_map");
-            std::map<std::string, bool> seen;
-            for (const auto& [tname, sfv] : wm.obj) {
-                const std::string& sfn = sfv.as_str();
-                if (sfn.empty())
-                    throw std::runtime_error("Safetensors invalid shard path for " + tname);
-                seen[sfn] = true;
-                weight_map.emplace(tname, sfn);
-            }
-            for (const auto& [sfn, _] : seen) shard_names.push_back(sfn);
-        } else {
-            shard_names.push_back("model.safetensors");
-        }
-
-        shards.reserve(shard_names.size());
-        for (const auto& sfn : shard_names) {
-            // Keep sequential read-ahead during weight load; runtime PLE reader opens its own MADV_RANDOM mmap!
-            auto mf = std::make_unique<MappedFile>((root / sfn).string(), /*random_access=*/false);
-            parse_safetensors_shard(*mf, sfn, weight_map);
-            shards.push_back(std::move(mf));
-        }
-
-        if (!weight_map.empty() && tensors.size() != weight_map.size())
-            throw std::runtime_error("Safetensors index references missing tensors");
+        map_shards(root);
         if (is_xebit4) {
             for (const auto& [name, q] : tensors) {
                 if (!name.ends_with(".q_pack")) continue;
@@ -905,6 +879,20 @@ public:
         }
     }
 
+    // Raw tensor table only (Wave-8B): mmap the shards and parse every tensor header, but do not interpret
+    // config.json as a Qwen4 target (no ModelConfig, no XeBit4/PLE discovery). Used for side models such as
+    // the DFlash-2 drafter; the caller validates the config and tensor set itself (validate_dflash2_set).
+    SafetensorsSet(const std::string& model_dir, RawTensorsOnly)
+        : dir_path(model_dir) {
+        namespace fs = std::filesystem;
+        const fs::path root(model_dir);
+        if (!fs::is_directory(root)) {
+            throw std::runtime_error("SafetensorsSet: not a directory: " + model_dir);
+        }
+        map_shards(root);
+        cfg.name = root.filename().string();
+    }
+
     const SFTensorInfo* find(const std::string& name) const {
         auto it = tensors.find(name);
         return (it == tensors.end()) ? nullptr : &it->second;
@@ -923,6 +911,40 @@ public:
     }
 
 private:
+    void map_shards(const std::filesystem::path& root) {
+        namespace fs = std::filesystem;
+        std::vector<std::string> shard_names;
+        std::unordered_map<std::string, std::string> weight_map;
+        const fs::path idx_path = root / "model.safetensors.index.json";
+        if (fs::is_regular_file(idx_path)) {
+            const JsonVal idx = parse_json_file(idx_path.string());
+            const JsonVal& wm = idx.require("weight_map");
+            if (!wm.is_obj() || wm.obj.empty()) throw std::runtime_error("Safetensors invalid weight_map");
+            std::map<std::string, bool> seen;
+            for (const auto& [tname, sfv] : wm.obj) {
+                const std::string& sfn = sfv.as_str();
+                if (sfn.empty())
+                    throw std::runtime_error("Safetensors invalid shard path for " + tname);
+                seen[sfn] = true;
+                weight_map.emplace(tname, sfn);
+            }
+            for (const auto& [sfn, _] : seen) shard_names.push_back(sfn);
+        } else {
+            shard_names.push_back("model.safetensors");
+        }
+
+        shards.reserve(shard_names.size());
+        for (const auto& sfn : shard_names) {
+            // Keep sequential read-ahead during weight load; runtime PLE reader opens its own MADV_RANDOM mmap!
+            auto mf = std::make_unique<MappedFile>((root / sfn).string(), /*random_access=*/false);
+            parse_safetensors_shard(*mf, sfn, weight_map);
+            shards.push_back(std::move(mf));
+        }
+
+        if (!weight_map.empty() && tensors.size() != weight_map.size())
+            throw std::runtime_error("Safetensors index references missing tensors");
+    }
+
     static uint32_t sf_dtype_to_ggml(const std::string& dt) {
         if (dt == "BF16") return GGML_BF16;
         if (dt == "F32")  return GGML_F32;
@@ -987,5 +1009,250 @@ private:
         }
     }
 };
+
+// -----------------------------------------------------------------------------
+// 6. Wave-8B: Qwen4 DFlash-2 drafter detection + fail-closed config/tensor validation
+//    (Qwen4-35B-A3B-Dflash2: 81 BF16 tensors, 395,158,784 parameters, architectures[0] = DFlash2DraftModel).
+//    Every field the native drafter hard-codes is checked; anything unexpected throws.
+// -----------------------------------------------------------------------------
+inline bool is_dflash2_dir(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    const fs::path cfg_p = fs::path(path) / "config.json";
+    if (!fs::is_regular_file(cfg_p, ec)) return false;
+    try {
+        const JsonVal c = parse_json_file(cfg_p.string());
+        const JsonVal* a = c.find("architectures");
+        if (!a || !a->is_arr() || a->arr.empty()) return false;
+        return a->arr[0].as_str() == "DFlash2DraftModel";
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+struct DFlash2Config {
+    int hidden = 0;
+    int intermediate = 0;
+    int n_layers = 0;
+    int n_heads = 0;
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    int vocab = 0;
+    int block_size = 0;
+    int mask_token_id = -1;
+    int sliding_window = 0;
+    int conv_k = 0;
+    int conv_g = 0;
+    int sel_rank = 0;
+    int sel_topk = 0;
+    float rms_eps = 0.0f;
+    double rope_theta = 0.0;
+    std::vector<int> target_layer_ids;
+    size_t n_tensors = 0;
+    uint64_t n_params = 0;
+};
+
+// Expected values for the Qwen4 native drafter (b70::qdf2). Kept here so the CPU test and the runtime
+// share one definition.
+struct DFlash2Expect {
+    int hidden = 2048;
+    int intermediate = 6144;
+    int n_layers = 5;
+    int n_heads = 16;
+    int n_kv_heads = 2;
+    int head_dim = 128;
+    int vocab = 248320;
+    int block_size = 8;
+    int mask_token_id = 248077;
+    int sliding_window = 2048;
+    int conv_k = 2;
+    int conv_g = 16;
+    int sel_rank = 256;
+    int sel_topk = 16;
+    double rms_eps = 1e-6;
+    double rope_theta = 1e7;
+    size_t n_tensors = 81;
+    uint64_t n_params = 395158784ull;
+};
+
+inline DFlash2Config validate_dflash2_set(const SafetensorsSet& st, const DFlash2Expect& want = DFlash2Expect{}) {
+    namespace fs = std::filesystem;
+    auto fail = [](const std::string& why) -> std::runtime_error {
+        return std::runtime_error("DFlash-2 drafter validation failed: " + why);
+    };
+    const JsonVal c = parse_json_file((fs::path(st.dir_path) / "config.json").string());
+    if (!c.is_obj()) throw fail("config.json is not an object");
+
+    auto req = [&](const JsonVal& o, const char* key) -> const JsonVal& {
+        const JsonVal* v = o.find(key);
+        if (!v) throw fail(std::string("missing config key '") + key + "'");
+        return *v;
+    };
+    auto req_int = [&](const JsonVal& o, const char* key, int64_t expect) -> int {
+        const JsonVal& v = req(o, key);
+        if (!v.is_int() || v.as_int() != expect)
+            throw fail(std::string("config '") + key + "' must be " + std::to_string(expect));
+        return static_cast<int>(v.as_int());
+    };
+    auto req_num = [&](const JsonVal& o, const char* key, double expect) -> double {
+        const JsonVal& v = req(o, key);
+        const double d = v.as_double(std::numeric_limits<double>::quiet_NaN());
+        if (!v.is_num() || !(std::fabs(d - expect) <= 1e-12 * std::max(1.0, std::fabs(expect))))
+            throw fail(std::string("config '") + key + "' has an unexpected value");
+        return d;
+    };
+    auto req_bool = [&](const JsonVal& o, const char* key, bool expect) {
+        const JsonVal& v = req(o, key);
+        if (!v.is_bool() || v.as_bool() != expect)
+            throw fail(std::string("config '") + key + "' must be " + (expect ? "true" : "false"));
+    };
+    auto req_str = [&](const JsonVal& o, const char* key, const char* expect) {
+        const JsonVal& v = req(o, key);
+        if (!v.is_str() || v.as_str() != expect)
+            throw fail(std::string("config '") + key + "' must be '" + expect + "'");
+    };
+    auto opt_bool = [&](const JsonVal& o, const char* key, bool expect) {
+        if (const JsonVal* v = o.find(key)) {
+            if (!v->is_bool() || v->as_bool() != expect)
+                throw fail(std::string("config '") + key + "' must be " + (expect ? "true" : "false"));
+        }
+    };
+    auto opt_num = [&](const JsonVal& o, const char* key, double expect) {
+        if (const JsonVal* v = o.find(key)) {
+            const double d = v->as_double(std::numeric_limits<double>::quiet_NaN());
+            if (!v->is_num() || !(std::fabs(d - expect) <= 1e-12 * std::max(1.0, std::fabs(expect))))
+                throw fail(std::string("config '") + key + "' has an unexpected value");
+        }
+    };
+    auto req_null = [&](const JsonVal& o, const char* key) {
+        if (const JsonVal* v = o.find(key); v && !v->is_null())
+            throw fail(std::string("config '") + key + "' must be null or absent");
+    };
+
+    DFlash2Config out;
+    {
+        const JsonVal& a = req(c, "architectures");
+        if (!a.is_arr() || a.arr.size() != 1 || a.arr[0].as_str() != "DFlash2DraftModel")
+            throw fail("architectures must be [\"DFlash2DraftModel\"]");
+    }
+    out.hidden       = req_int(c, "hidden_size", want.hidden);
+    out.intermediate = req_int(c, "intermediate_size", want.intermediate);
+    out.n_layers     = req_int(c, "num_hidden_layers", want.n_layers);
+    out.n_heads      = req_int(c, "num_attention_heads", want.n_heads);
+    out.n_kv_heads   = req_int(c, "num_key_value_heads", want.n_kv_heads);
+    out.head_dim     = req_int(c, "head_dim", want.head_dim);
+    out.vocab        = req_int(c, "vocab_size", want.vocab);
+    if (const JsonVal* dv = c.find("draft_vocab_size"); dv && (!dv->is_int() || dv->as_int() != want.vocab))
+        throw fail("draft_vocab_size must equal vocab_size");
+    out.rms_eps = static_cast<float>(req_num(c, "rms_norm_eps", want.rms_eps));
+    req_str(c, "hidden_act", "silu");
+    req_bool(c, "is_causal", true);
+    req_bool(c, "use_gemma_norm", false);
+    req_bool(c, "attention_bias", false);
+    opt_bool(c, "attention_sink_bias", false);
+    opt_bool(c, "is_neox_style", true);
+    opt_bool(c, "rope_is_neox_style", true);
+    if (!c.find("is_neox_style") && !c.find("rope_is_neox_style")) throw fail("missing is_neox_style");
+    out.sliding_window = req_int(c, "sliding_window", want.sliding_window);
+    {
+        const JsonVal& lt = req(c, "layer_types");
+        if (!lt.is_arr() || static_cast<int>(lt.arr.size()) != want.n_layers) throw fail("layer_types length");
+        for (const auto& v : lt.arr)
+            if (v.as_str() != "sliding_attention") throw fail("every layer must be sliding_attention");
+    }
+    // RoPE: theta 1e7, full rotary, default type, no FoPE; checked wherever the config states it.
+    bool theta_seen = false;
+    if (c.find("rope_theta")) { out.rope_theta = req_num(c, "rope_theta", want.rope_theta); theta_seen = true; }
+    opt_num(c, "partial_rotary_factor", 1.0);
+    for (const char* sub : {"rope_scaling", "rope_parameters"}) {
+        const JsonVal* rs = c.find(sub);
+        if (!rs || rs->is_null()) continue;
+        if (!rs->is_obj()) throw fail(std::string(sub) + " must be an object");
+        if (rs->find("rope_theta")) { out.rope_theta = req_num(*rs, "rope_theta", want.rope_theta); theta_seen = true; }
+        opt_num(*rs, "partial_rotary_factor", 1.0);
+        opt_bool(*rs, "use_fope", false);
+        if (const JsonVal* rt = rs->find("rope_type"); rt && rt->as_str() != "default")
+            throw fail(std::string(sub) + ".rope_type must be 'default'");
+    }
+    if (!theta_seen) throw fail("missing rope_theta");
+
+    const JsonVal& dc = req(c, "dflash_config");
+    if (!dc.is_obj()) throw fail("dflash_config must be an object");
+    out.block_size = req_int(dc, "block_size", want.block_size);
+    if (const JsonVal* bs = c.find("block_size"); bs && (!bs->is_int() || bs->as_int() != want.block_size))
+        throw fail("top-level block_size mismatch");
+    out.mask_token_id = req_int(dc, "mask_token_id", want.mask_token_id);
+    req_str(dc, "attention_mode", "gqa");
+    out.conv_k   = req_int(dc, "conv_kernel_size", want.conv_k);
+    out.conv_g   = req_int(dc, "conv_group_size", want.conv_g);
+    out.sel_rank = req_int(dc, "selector_rank", want.sel_rank);
+    out.sel_topk = req_int(dc, "selector_top_k", want.sel_topk);
+    req_num(dc, "output_multiplier", 1.0);
+    req_null(dc, "final_logit_softcapping");
+    req_null(dc, "projector_type");
+    req_null(dc, "attention_value_scale");
+    opt_bool(dc, "attention_sink_bias", false);
+    {
+        const JsonVal& tl = req(dc, "target_layer_ids");
+        if (!tl.is_arr() || tl.arr.size() != 5u) throw fail("target_layer_ids must list 5 layers");
+        int prev = -1;
+        for (const auto& v : tl.arr) {
+            if (!v.is_int() || v.as_int() <= prev || v.as_int() > 1024) throw fail("target_layer_ids must be ascending");
+            prev = static_cast<int>(v.as_int());
+            out.target_layer_ids.push_back(prev);
+        }
+    }
+
+    // Tensor set: exact names, BF16, exact shapes, exact parameter total.
+    std::vector<std::pair<std::string, std::vector<int64_t>>> spec;
+    const int64_t E = want.hidden, F = want.intermediate, HD = want.head_dim;
+    const int64_t QD = static_cast<int64_t>(want.n_heads) * HD, KVD = static_cast<int64_t>(want.n_kv_heads) * HD;
+    const int64_t NG = E / want.conv_g;
+    const int64_t CPROJ = 2 * static_cast<int64_t>(want.conv_k) * NG;
+    spec.push_back({"fc.weight", {E, 5 * E}});
+    spec.push_back({"hidden_norm.weight", {E}});
+    spec.push_back({"norm.weight", {E}});
+    for (int l = 0; l < want.n_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        spec.push_back({p + "input_layernorm.weight", {E}});
+        spec.push_back({p + "post_attention_layernorm.weight", {E}});
+        spec.push_back({p + "attention_conv.base_kernel", {2, want.conv_k, E}});
+        spec.push_back({p + "attention_conv.kernel_projection.weight", {CPROJ, E}});
+        spec.push_back({p + "mlp_conv.base_kernel", {2, want.conv_k, E}});
+        spec.push_back({p + "mlp_conv.kernel_projection.weight", {CPROJ, E}});
+        spec.push_back({p + "self_attn.q_proj.weight", {QD, E}});
+        spec.push_back({p + "self_attn.k_proj.weight", {KVD, E}});
+        spec.push_back({p + "self_attn.v_proj.weight", {KVD, E}});
+        spec.push_back({p + "self_attn.o_proj.weight", {E, QD}});
+        spec.push_back({p + "self_attn.q_norm.weight", {HD}});
+        spec.push_back({p + "self_attn.k_norm.weight", {HD}});
+        spec.push_back({p + "mlp.gate_proj.weight", {F, E}});
+        spec.push_back({p + "mlp.up_proj.weight", {F, E}});
+        spec.push_back({p + "mlp.down_proj.weight", {E, F}});
+    }
+    spec.push_back({"candidate_selector.hidden_projection.weight", {want.sel_rank, E}});
+    spec.push_back({"candidate_selector.predecessor_codebook", {want.vocab, want.sel_rank}});
+    spec.push_back({"candidate_selector.successor_codebook", {want.vocab, want.sel_rank}});
+
+    if (st.tensors.size() != spec.size() || spec.size() != want.n_tensors)
+        throw fail("expected " + std::to_string(want.n_tensors) + " tensors, found " + std::to_string(st.tensors.size()));
+    uint64_t params = 0;
+    for (const auto& [name, shape] : spec) {
+        const SFTensorInfo* ti = st.find(name);
+        if (!ti) throw fail("missing tensor " + name);
+        if (ti->dtype != "BF16" || ti->ggml_type != GGML_BF16) throw fail("tensor " + name + " is not BF16");
+        if (ti->shape != shape) throw fail("tensor " + name + " has an unexpected shape");
+        uint64_t n = 1;
+        for (int64_t d : shape) n *= static_cast<uint64_t>(d);
+        if (ti->nbytes != n * 2u) throw fail("tensor " + name + " byte size mismatch");
+        params += n;
+    }
+    if (params != want.n_params)
+        throw fail("parameter total " + std::to_string(params) + " != " + std::to_string(want.n_params));
+    out.n_tensors = spec.size();
+    out.n_params = params;
+    return out;
+}
 
 } // namespace b70

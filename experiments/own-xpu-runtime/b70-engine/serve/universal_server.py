@@ -429,6 +429,18 @@ def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = N
     return ids
 
 
+def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) -> None:
+    """Wave-8B native Qwen4 DFlash-2: single sequence, replaces blk.40 MTP, 1..7 drafts."""
+    if not dflash:
+        return
+    if slots > 1:
+        raise ValueError(f"--dflash requires --slots 1 (got {slots})")
+    if mtp > 0:
+        raise ValueError(f"--dflash and --mtp {mtp} are mutually exclusive (DFlash-2 replaces blk.40 MTP)")
+    if dflash_spec < 1 or dflash_spec > 7:
+        raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
+
+
 class EngineWorker:
     def __init__(
         self,
@@ -445,11 +457,14 @@ class EngineWorker:
         mtp_adaptive: bool = False,
         mtp_tau: float | None = None,
         mtp_tau_cum: float | None = None,
+        dflash: str = "",
+        dflash_spec: int = 7,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
         if slots < 1 or slots > 64:
             raise ValueError(f"Invalid --slots {slots}; expected 1..64")
+        validate_dflash_args(dflash, dflash_spec, mtp, slots)
 
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
@@ -467,6 +482,8 @@ class EngineWorker:
             extra.extend(["--mtp-tau-cum", str(mtp_tau_cum)])
         if slots > 1:
             extra.extend(["--slots", str(slots)])
+        if dflash:
+            extra.extend(["--dflash", dflash, "--spec", str(dflash_spec)])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -517,6 +534,9 @@ class EngineWorker:
         self.mtp_tau_cum = mtp_tau_cum
         self.slots = max(1, slots)
         self.tp = len(card_list) or 1
+        self.dflash = dflash
+        self.dflash_spec = dflash_spec if dflash else 0
+        self.spec_kind = "dflash2" if dflash else ("mtp" if mtp > 0 else "none")
         self.has_native_tok = False
         self.ready = False
         while True:
@@ -546,6 +566,8 @@ class EngineWorker:
                             self.tp = int(v)
                         elif k == "tok":
                             self.has_native_tok = (v == "1")
+                        elif k == "spec":
+                            self.spec_kind = v
                 self.ready = True
                 break
 
@@ -1069,6 +1091,8 @@ def _spawn_replicas(
     mtp_adaptive: bool,
     mtp_tau: float | None,
     mtp_tau_cum: float | None,
+    dflash: str = "",
+    dflash_spec: int = 7,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -1086,6 +1110,8 @@ def _spawn_replicas(
             mtp_adaptive=mtp_adaptive,
             mtp_tau=mtp_tau,
             mtp_tau_cum=mtp_tau_cum,
+            dflash=dflash,
+            dflash_spec=dflash_spec,
         )
         sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
@@ -1131,6 +1157,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
+    ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1, no --mtp > 0)")
+    ap.add_argument("--dflash-spec", type=int, default=7, help="DFlash-2 maximum drafts per step 1..7 (default 7)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
     return ap
@@ -1182,6 +1210,8 @@ def make_http_handler(
                     "mtp_adaptive": primary_eng.mtp_adaptive,
                     "mtp_tau": primary_eng.mtp_tau,
                     "mtp_tau_cum": primary_eng.mtp_tau_cum,
+                    "spec": primary_eng.spec_kind,
+                    "dflash_spec": primary_eng.dflash_spec,
                     "slots": primary_eng.slots,
                     "tokenizer": tok_mode,
                     **phealth,
@@ -1422,6 +1452,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
     if args.slots < 1 or args.slots > 64:
         ap.error(f"--slots must be 1..64 (got {args.slots})")
+    try:
+        validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     card_groups = parse_replica_card_groups(
         card=args.card,
@@ -1443,6 +1477,8 @@ def main(argv: list[str] | None = None) -> int:
         mtp_adaptive=args.mtp_adaptive,
         mtp_tau=args.mtp_tau,
         mtp_tau_cum=args.mtp_tau_cum,
+        dflash=args.dflash,
+        dflash_spec=args.dflash_spec,
     )
 
     eng = pool.primary.engine
@@ -1486,6 +1522,8 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _sig)
     cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
     mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
+    if eng.spec_kind == "dflash2":
+        mtp_lbl = f"dflash2(k={eng.dflash_spec})"
     print(
         f"[universal_server] Ready: {args.model_name} "
         f"({eng.arch}, kv={eng.kv}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "

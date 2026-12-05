@@ -1637,10 +1637,27 @@ inline void launch_qkv_bf16_esimd(
             QkvBf16EsimdKernel<MC>{wq16, wk16, wv16, X, Yq, Yk, Yv, Nq, Nkv, K}
         ));
     };
-    if (M == 1)      go(std::integral_constant<int, 1>{});
-    else if (M == 2) go(std::integral_constant<int, 2>{});
-    else if (M == 3) go(std::integral_constant<int, 3>{});
-    else             go(std::integral_constant<int, 4>{});
+    // Rows are processed in chunks of <= 4 (the kernel's widest variant); in
+    // verify mode the chunk follows verify_chunk_cap() so one-row chunks run
+    // the exact M=1 kernel. Previously M > 4 silently computed only 4 rows.
+    const int max_ch = ::b70::verify_chunk_cap(4);
+    const float* X0 = X;
+    float* Yq0 = Yq;
+    float* Yk0 = Yk;
+    float* Yv0 = Yv;
+    for (int off = 0; off < M;) {
+        const int rem = M - off;
+        const int chunk = (rem > max_ch) ? max_ch : rem;
+        X  = X0  + static_cast<size_t>(off) * static_cast<size_t>(K);
+        Yq = Yq0 + static_cast<size_t>(off) * static_cast<size_t>(Nq);
+        Yk = Yk0 + static_cast<size_t>(off) * static_cast<size_t>(Nkv);
+        Yv = Yv0 + static_cast<size_t>(off) * static_cast<size_t>(Nkv);
+        if (chunk == 1)      go(std::integral_constant<int, 1>{});
+        else if (chunk == 2) go(std::integral_constant<int, 2>{});
+        else if (chunk == 3) go(std::integral_constant<int, 3>{});
+        else                 go(std::integral_constant<int, 4>{});
+        off += chunk;
+    }
 }
 
 template <uint32_t WType, int M_BATCH>
@@ -5874,7 +5891,7 @@ inline void launch_gemv_kpar(
     int off = 0;
     while (off < M) {
         const int rem = M - off;
-        const int chunk = (rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem));
+        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
         run_chunk(off, chunk);
         off += chunk;
     }
@@ -6558,7 +6575,7 @@ inline void launch_hc_down_inject_silu(
             else                  launch_hc_down_inject_silu_rx<GGML_Q5_K, 1, 8, 4>(q, W, xc, loc, injc, hc_lr, hc, K);
         }
     };
-    const int max_ch = (wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q5_K) ? 16 : 32);
+    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q5_K) ? 16 : 32));
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -7254,7 +7271,7 @@ inline void launch_hc_up_pre_mean(
             else                 launch_hc_up_pre_mean_typed<T, 4>(q, W_up, loc, xnc, outc, E, hc_lr);
         }
     };
-    const int max_ch = (wtype == GGML_Q8_0_P) ? 32 : 4;
+    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_Q8_0_P) ? 32 : 4);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -7744,7 +7761,7 @@ inline void launch_shexp_gate_up_swiglu(
         else                 launch_shexp_gate_up_swiglu_typed<T, WG_SG, 4>(q, W_gate, W_up, xc, outc, N, K);
         }
     };
-    const int max_ch = (wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q8_0_P) ? 32 : 16);
+    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q8_0_P) ? 32 : 16));
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -7999,7 +8016,7 @@ inline void launch_gdn_beta_alpha_fused(
         int off = 0;
         while (off < M) {
             const int rem = M - off;
-            const int chunk = (rem >= 4) ? 4 : rem;
+            const int chunk = ::b70::verify_chunk_cap((rem >= 4) ? 4 : rem);
             const float* xc = X + static_cast<size_t>(off) * K;
             float* bc = beta_out + static_cast<size_t>(off) * hv_local;
             float* gc = g_out    + static_cast<size_t>(off) * hv_local;
@@ -8027,7 +8044,7 @@ inline void launch_gdn_beta_alpha_fused(
     int off = 0;
     while (off < M) {
         const int rem = M - off;
-        const int chunk = (rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem));
+        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
         const float* xc = X + static_cast<size_t>(off) * K;
         float* bc = beta_out + static_cast<size_t>(off) * hv_local;
         float* gc = g_out    + static_cast<size_t>(off) * hv_local;
@@ -8059,12 +8076,14 @@ inline void launch_gemm(
     // - All larger projections at M >= 8 use Xe2 XMX DPAS with NSG >= 2 (NEVER NSG=1!) + K-split for small/mid N.
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
     static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
+    // Wave-8B VerifyScope: family selection uses Md (1 in verify mode), kernels use the real M.
+    const int Md = ::b70::dispatch_m(M);
     const int eff_simd_max = wide_fp32 ? ((simd_wide_max > 64) ? simd_wide_max : 64) : simd_wide_max;
-    const bool prefer_simd_wide = (M <= eff_simd_max) && (
+    const bool prefer_simd_wide = (Md <= eff_simd_max) && (
         (N <= 256 && K <= 2048) ||
         (K <= 512 && N <= 2048)
     );
-    if (use_xmx && !prefer_simd_wide && M >= 8 && (N >= 16)) {
+    if (use_xmx && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
         auto dispatch_xmx_wide = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             if (M <= 32) {
@@ -8188,7 +8207,7 @@ inline void launch_gemm(
 
     // Small-N K-parallel high-occupancy GEMV for decode / MTP verify / Wide-Batch (M <= max(7, eff_simd_max), N <= 512, K >= 512)
     const int kpar_m_max = (eff_simd_max > 7) ? eff_simd_max : 7;
-    if (M <= kpar_m_max && N <= 512 && K >= 512) {
+    if (Md <= kpar_m_max && N <= 512 && K >= 512) {
         if (wtype == GGML_Q8_0_P && (K % 64 == 0)) { launch_gemv_kpar<GGML_Q8_0_P>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
         if (wtype == GGML_Q8_0 && (K % 32 == 0))   { launch_gemv_kpar<GGML_Q8_0>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
         if (wtype == GGML_F32)                     { launch_gemv_kpar<GGML_F32>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
@@ -8208,9 +8227,9 @@ inline void launch_gemm(
                 const bool x_ok = ((reinterpret_cast<uintptr_t>(x_p) & 15u) == 0u);
                 if (w_ok && x_ok) {
                     const int max_mr = (T == GGML_Q4_K || T == GGML_Q5_K) ? 16 : 32;
-                    const int chunk = (rem >= 32 && max_mr >= 32) ? 32 :
+                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 :
                                       ((rem >= 16) ? 16 :
-                                      ((rem >= 8)  ? 8  : rem));
+                                      ((rem >= 8)  ? 8  : rem)));
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (T != GGML_Q4_K && T != GGML_Q5_K) {
                         if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 32; continue; }
@@ -8231,6 +8250,10 @@ inline void launch_gemm(
             if (rem == 1) {
                 launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
                 off += 1;
+            } else if (::b70::verify_mode_on()) {
+                // Verify mode: same M=1 typed kernel per row as serial decode.
+                launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
+                off += 1;
             } else {
                 int chunk = rem > 8 ? 8 : rem;
                 launch_gemm_typed<T, 8>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, chunk, bias, add_to_y);
@@ -8249,7 +8272,7 @@ inline void launch_gemm(
                 int off = 0;
                 while (off < M) {
                     const int rem = M - off;
-                    const int chunk = (rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem));
+                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
                     const float* x_p = X + static_cast<size_t>(off) * K;
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (T != GGML_Q4_K_P && T != GGML_Q5_K_P) {
@@ -9359,15 +9382,21 @@ inline void launch_moe_down_reduce_typed(
     const size_t exp_bytes = rb * static_cast<size_t>(E);
     if constexpr (WType == GGML_Q6_K_P) {
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_ESIMD_MOE_DOWN", true);
-        if (use_esimd && M == 1 && (FF_exp % 256 == 0) &&
+        // Wave-8B VerifyScope: in verify mode every row runs the M=1 ESIMD kernel serial decode runs.
+        if (use_esimd && (M == 1 || ::b70::verify_mode_on()) && (FF_exp % 256 == 0) &&
             ((reinterpret_cast<uintptr_t>(W_down) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(act_in) & 15u) == 0u)) {
             constexpr int WG = 16;
             const size_t glob = static_cast<size_t>((E + WG - 1) / WG) * WG;
-            prof_emit(q.parallel_for(
-                sycl::nd_range<1>(glob, WG),
-                MoeDownM1Q6KPEsimdKernel{W_down, act_in, exp_ids, exp_wts, out, exp_bytes, top_k, E, FF_exp, exp_lo, exp_hi, add_to_out}
-            ));
+            for (int m = 0; m < M; ++m) {
+                const size_t tk = static_cast<size_t>(m) * static_cast<size_t>(top_k);
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<1>(glob, WG),
+                    MoeDownM1Q6KPEsimdKernel{W_down, act_in + tk * static_cast<size_t>(FF_exp), exp_ids + tk, exp_wts + tk,
+                                             out + static_cast<size_t>(m) * static_cast<size_t>(E),
+                                             exp_bytes, top_k, E, FF_exp, exp_lo, exp_hi, add_to_out}
+                ));
+            }
             return;
         }
     }
@@ -12637,7 +12666,7 @@ inline void launch_moe_gate_up_act(
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
     const int n_out = W_up ? FF_exp : (2 * FF_exp);
-    if (use_xmx && use_moe_xmx && M >= 4 && moe_xmx_type_supported(wtype, K, n_out)) {
+    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, K, n_out)) {
         launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return;
     }
@@ -12658,7 +12687,7 @@ inline void launch_moe_down_reduce(
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
-    if (use_xmx && use_moe_xmx && M >= 4 && moe_xmx_type_supported(wtype, FF_exp, E)) {
+    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, FF_exp, E)) {
         launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
@@ -12681,7 +12710,7 @@ inline void launch_moe_ffn(
     static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
     if (w_gu_type == GGML_XEBIT4 && w_down_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
-        if (use_xmx && use_moe_xmx && !exact_fp32 && M >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
+        if (use_xmx && use_moe_xmx && !exact_fp32 && ::b70::dispatch_m(M) >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
             launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16);
             return;
         }
@@ -12693,7 +12722,7 @@ inline void launch_moe_ffn(
     const int eff_small_m_max = exact_fp32 ? std::max(small_m_max, 64) : small_m_max;
     const bool small_m_pairs_ok = (M * top_k <= 64) ||
         ((M * top_k <= 512) && (exp_hi > exp_lo) && ((exp_hi - exp_lo) <= B70_MOE_MAX_EXP));
-    if (M >= 2 && M <= eff_small_m_max && small_m_pairs_ok &&
+    if (::b70::dispatch_m(M) >= 2 && M <= eff_small_m_max && small_m_pairs_ok &&
         moe_small_m_type_supported(w_gu_type, E) &&
         moe_small_m_type_supported(w_down_type, FF_exp)) {
         launch_moe_ffn_grouped_small_m(q, w_gu_type, w_down_type, use_geglu,
@@ -12703,7 +12732,7 @@ inline void launch_moe_ffn(
         return;
     }
     const int n_gu = W_up ? FF_exp : (2 * FF_exp);
-    if (use_xmx && use_moe_xmx && M >= 4 && (FF_exp % 32 == 0) &&
+    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && (FF_exp % 32 == 0) &&
         moe_xmx_type_supported(w_gu_type, E, n_gu) &&
         moe_xmx_type_supported(w_down_type, FF_exp, E)) {
         launch_moe_ffn_xmx(q, w_gu_type, w_down_type, use_geglu, W_gate, W_up, W_down,

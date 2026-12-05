@@ -10,6 +10,7 @@
 //   - Prefill M>=8: Xe2 XMX FP16 DPAS (exact integer q*u in [-128,112] -> 0-ULP FP16 MatB!) for Dense & Grouped MoE
 
 #include "device.hpp"
+#include "dispatch_m.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -633,9 +634,12 @@ inline void launch_gemv_xebit4_prerotated(
     sycl::queue& q, const uint8_t* W, const float* X_rot, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
 ) {
+    // Wave-8B VerifyScope: in verify mode chunks are capped (default 1 row = the M=1 kernel).
+    const int max_ch = ::b70::verify_chunk_cap(6);
     int off = 0;
     while (off < M) {
         int rem = M - off;
+        if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* ym       = Y     + static_cast<size_t>(off) * static_cast<size_t>(N);
         if (rem >= 6)      { launch_gemv_xebit4_m_prerotated<6>(q, W, xm, ym, N, K, bias, add_to_y); off += 6; }
@@ -1096,7 +1100,7 @@ inline void launch_xebit4_gemm(
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W, K);
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
 
-    if (use_xmx && M >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
+    if (use_xmx && ::b70::dispatch_m(M) >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         if (!reuse_rot) {
@@ -1619,9 +1623,11 @@ inline void launch_xebit4_shexp_gate_up_swiglu(
     if (!reuse_rot) {
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
+    const int max_ch = ::b70::verify_chunk_cap(6);  // Wave-8B VerifyScope (default 1 row in verify)
     int off = 0;
     while (off < M) {
         int rem = M - off;
+        if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot   + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* am       = act_out + static_cast<size_t>(off) * static_cast<size_t>(sff);
         if (rem >= 6)      { launch_xebit4_shexp_gu_m_prerotated<6>(q, W_gu, xm, am, sff, K); off += 6; }
@@ -2403,28 +2409,42 @@ inline bool launch_xebit4_hc_up_pre_mean_fwht_q8p(
     static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
     const bool mgpu = xebit4_is_multi_gpu();
     const int eff_fuse = (fuse_hc >= 0) ? fuse_hc : (mgpu ? 0 : 2);
-    if (eff_fuse <= 0 || M <= 0 || M > 6 || (E % 128) != 0) return false;
-    if (M == 1 && eff_fuse < 2) return false;
+    // Wave-8B VerifyScope: in verify mode the decision follows M=1 (dispatch_m) and rows run in
+    // chunks of verify_chunk_cap(6) (default 1 = the M=1 kernel), so M_ver = 7..8 no longer falls
+    // back to a different family than serial decode.
+    const bool vmode = ::b70::verify_mode_on();
+    if (eff_fuse <= 0 || M <= 0 || (M > 6 && !vmode) || (E % 128) != 0) return false;
+    if (::b70::dispatch_m(M) == 1 && eff_fuse < 2) return false;
     if (((reinterpret_cast<uintptr_t>(W_up) & 15u) != 0u) || ((reinterpret_cast<uintptr_t>(lo) & 15u) != 0u)) return false;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
     const size_t n_blks = static_cast<size_t>(E / 128);
-    auto dispatch_wg = [&](auto wg_tag) {
-        constexpr int WG = decltype(wg_tag)::value;
-        auto dispatch_m = [&](auto m_tag) {
-            constexpr int MC = decltype(m_tag)::value;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(n_blks * static_cast<size_t>(WG), static_cast<size_t>(WG)),
-                HcUpPreMeanFwhtQ8PEsimdKernel<MC, WG>{W_up, lo, xn, d_signs, cur_out, X_rot, E}));
+    const size_t E_sz = static_cast<size_t>(E);
+    const int max_ch = ::b70::verify_chunk_cap(6);
+    for (int off = 0; off < M;) {
+        const int ch = (M - off > max_ch) ? max_ch : (M - off);
+        const float* lo_c  = lo + static_cast<size_t>(off) * 256u;
+        const float* xn_c  = xn + static_cast<size_t>(off) * 4u * E_sz;
+        float* out_c       = cur_out + static_cast<size_t>(off) * E_sz;
+        float* rot_c       = X_rot + static_cast<size_t>(off) * E_sz;
+        auto dispatch_wg = [&](auto wg_tag) {
+            constexpr int WG = decltype(wg_tag)::value;
+            auto go_m = [&](auto m_tag) {
+                constexpr int MC = decltype(m_tag)::value;
+                prof_emit(q.parallel_for(sycl::nd_range<1>(n_blks * static_cast<size_t>(WG), static_cast<size_t>(WG)),
+                    HcUpPreMeanFwhtQ8PEsimdKernel<MC, WG>{W_up, lo_c, xn_c, d_signs, out_c, rot_c, E}));
+            };
+            if (ch == 1)      go_m(std::integral_constant<int, 1>{});
+            else if (ch == 2) go_m(std::integral_constant<int, 2>{});
+            else if (ch == 3) go_m(std::integral_constant<int, 3>{});
+            else if (ch == 4) go_m(std::integral_constant<int, 4>{});
+            else if (ch == 5) go_m(std::integral_constant<int, 5>{});
+            else              go_m(std::integral_constant<int, 6>{});
         };
-        if (M == 1)      dispatch_m(std::integral_constant<int, 1>{});
-        else if (M == 2) dispatch_m(std::integral_constant<int, 2>{});
-        else if (M == 3) dispatch_m(std::integral_constant<int, 3>{});
-        else if (M == 4) dispatch_m(std::integral_constant<int, 4>{});
-        else if (M == 5) dispatch_m(std::integral_constant<int, 5>{});
-        else             dispatch_m(std::integral_constant<int, 6>{});
-    };
-    if (mgpu) dispatch_wg(std::integral_constant<int, 8>{});
-    else      dispatch_wg(std::integral_constant<int, 64>{});
+        if (mgpu) dispatch_wg(std::integral_constant<int, 8>{});
+        else      dispatch_wg(std::integral_constant<int, 64>{});
+        off += ch;
+    }
     return true;
 }
 
@@ -2487,7 +2507,7 @@ inline void launch_xebit4_mul_sigmoid_gate_fwht(
     const int n_blks_k = K / 128;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-    if (use_xmx && M >= 8) {
+    if (use_xmx && ::b70::dispatch_m(M) >= 8) {
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         const int total = Mpad * n_blks_k;
@@ -2711,9 +2731,10 @@ inline void launch_xebit4_qkv_gemv_esimd(
     if (!reuse_rot) {
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
+    const int max_ch = ::b70::verify_chunk_cap(6);  // Wave-8B VerifyScope (default 1 row in verify)
     int off = 0;
     while (off < M) {
-        const int rem = M - off;
+        const int rem = (M - off > max_ch) ? max_ch : (M - off);
         const float* xm = X_rot + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* yqm = Yq + static_cast<size_t>(off) * static_cast<size_t>(Nq);
         float* ykm = Yk + static_cast<size_t>(off) * static_cast<size_t>(Nk);
@@ -3124,7 +3145,10 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const float* x_cur, const float* w_gate, float* dst,
     int E, int sff, int M
 ) {
-    if (M <= 0 || M > 6 || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
+    // Wave-8B VerifyScope: verify mode chunks rows (verify_chunk_cap, default 1) instead of
+    // refusing M_ver = 7..8, so verify uses the same family as serial M=1 decode.
+    const bool vmode = ::b70::verify_mode_on();
+    if (M <= 0 || (M > 6 && !vmode) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, sff);
     if (meta.had_block != 128) return false;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff);
@@ -3132,25 +3156,33 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_down + xebit4_u_offset(E, sff));
     const float*    dr = reinterpret_cast<const float*>(W_down + xebit4_d_offset(E, sff));
     constexpr size_t wg = 8u;
-    auto launch_sff = [&](auto sff_tag) {
-        constexpr int SFFC = decltype(sff_tag)::value;
-        constexpr int TPWC = 8 / (SFFC / 64);
-        const size_t n_wgs = static_cast<size_t>(E / (16 * TPWC));
-        auto launch_m = [&](auto m_tag) {
-            constexpr int MC = decltype(m_tag)::value;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(n_wgs * wg, wg),
-                ShexpDownGateAddXeBit4EsimdKernel<MC, SFFC>{qp, up, dr, act_in, d_signs, x_cur, w_gate, dst, E, meta.had_k_off}));
+    const int max_ch = ::b70::verify_chunk_cap(6);
+    for (int off = 0; off < M;) {
+        const int ch = (M - off > max_ch) ? max_ch : (M - off);
+        const float* act_c = act_in + static_cast<size_t>(off) * static_cast<size_t>(sff);
+        const float* xc_c  = x_cur  + static_cast<size_t>(off) * static_cast<size_t>(E);
+        float* dst_c       = dst    + static_cast<size_t>(off) * static_cast<size_t>(E);
+        auto launch_sff = [&](auto sff_tag) {
+            constexpr int SFFC = decltype(sff_tag)::value;
+            constexpr int TPWC = 8 / (SFFC / 64);
+            const size_t n_wgs = static_cast<size_t>(E / (16 * TPWC));
+            auto launch_m = [&](auto m_tag) {
+                constexpr int MC = decltype(m_tag)::value;
+                prof_emit(q.parallel_for(sycl::nd_range<1>(n_wgs * wg, wg),
+                    ShexpDownGateAddXeBit4EsimdKernel<MC, SFFC>{qp, up, dr, act_c, d_signs, xc_c, w_gate, dst_c, E, meta.had_k_off}));
+            };
+            if (ch == 1)      launch_m(std::integral_constant<int, 1>{});
+            else if (ch == 2) launch_m(std::integral_constant<int, 2>{});
+            else if (ch == 3) launch_m(std::integral_constant<int, 3>{});
+            else if (ch == 4) launch_m(std::integral_constant<int, 4>{});
+            else if (ch == 5) launch_m(std::integral_constant<int, 5>{});
+            else              launch_m(std::integral_constant<int, 6>{});
         };
-        if (M == 1)      launch_m(std::integral_constant<int, 1>{});
-        else if (M == 2) launch_m(std::integral_constant<int, 2>{});
-        else if (M == 3) launch_m(std::integral_constant<int, 3>{});
-        else if (M == 4) launch_m(std::integral_constant<int, 4>{});
-        else if (M == 5) launch_m(std::integral_constant<int, 5>{});
-        else             launch_m(std::integral_constant<int, 6>{});
-    };
-    if (sff == 512)      launch_sff(std::integral_constant<int, 512>{});
-    else if (sff == 256) launch_sff(std::integral_constant<int, 256>{});
-    else                 launch_sff(std::integral_constant<int, 128>{});
+        if (sff == 512)      launch_sff(std::integral_constant<int, 512>{});
+        else if (sff == 256) launch_sff(std::integral_constant<int, 256>{});
+        else                 launch_sff(std::integral_constant<int, 128>{});
+        off += ch;
+    }
     return true;
 }
 

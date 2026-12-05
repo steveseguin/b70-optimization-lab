@@ -12,16 +12,21 @@
 //   - Built-in Layer-40 MTP Speculative Drafting (--mtp 0..3, default 2 when blk.40 present) with exact state rollback
 
 #include "model_graph.hpp"
+#include "qwen4_dflash2.hpp"
 #include "../../../shared/device.hpp"
+#include "../../../shared/dispatch_m.hpp"
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,6 +48,8 @@ public:
     static constexpr int MAX_PREFILL_CHUNK_1X = 2048;
     static constexpr int MAX_MTP_DRAFT = 7;
     static constexpr int MAX_LOGIT_BATCH = MAX_MTP_DRAFT + 1;
+    static constexpr int MV_MAX = MAX_MTP_DRAFT + 1;  // max verify rows (anchor + 7 drafts) = DC-GDN replay slice rows
+    static_assert(MV_MAX == qdf2::B, "DFlash-2 block size must equal the verify row cap");
     static constexpr int MAX_WIDE_SLOTS = 64;
     static constexpr int RAW_RING = 1024; // minimum raw ring; dynamically sized to raw_ring_cap >= prefill_chunk_cap + kpool + MAX_MTP_DRAFT
 
@@ -227,11 +234,12 @@ public:
         // Contiguous per-rank GDN recurrent state pools [state_slabs, n_rec_layers, ...]
         // Serves either wide_slots (W=1..32) OR zero-copy MTP ring slabs (1+mtp_draft, 0.000 ms rollback!)
         float* d_conv_state_slab = nullptr; // [state_slabs, n_rec_layers, conv_dim_loc, 3]
-        float* d_ssm_state_slab  = nullptr; // [state_slabs, n_rec_layers, hv_local, S, S]
-        float* d_gdn_replay_buf  = nullptr; // [n_rec_layers, 2 * (2*qk_dim + v_dim_loc + 2*hv_local)] (MTP=1 lazy replay)
+        float* d_ssm_state_slab  = nullptr; // [max(wide_slots, n_ssm_slabs), n_rec_layers, hv_local, S, S]
+        float* d_gdn_replay_buf  = nullptr; // [n_rec_layers, MV_MAX * (2*qk_dim + v_dim_loc + 2*hv_local)] (DC-GDN / lazy-M2 replay)
         int active_conv_slab = 0;
         int active_ssm_slab  = 0;
         int active_ple_slab  = 0;
+        bool dc_used = false;               // last save_snaps verify took the DC-GDN (or legacy lazy-M2) path
     };
 
     // Lightweight persistent CPU helper pool for async overlapped PLE gather/dequant (0.0% idle CPU).
@@ -491,6 +499,23 @@ public:
     int mtp_drop_tail_min_d = 1;
     int n_state_slabs = 1;
     int state_slabs = 1;
+    // Wave-8B native DFlash-2 speculative decoding (--dflash <dir> --spec k). spec_max > 0 <=> drafter attached.
+    int spec_max = 0;
+    int n_ssm_slabs = 1;        // SSM slabs used by save_snaps verify (2 with DC-GDN, else n_state_slabs)
+    bool dcgdn_on = false;      // Deferred-Commit GDN for M = 2..MV_MAX (DFlash only; B70_DCGDN=0 -> legacy ring)
+    std::string dflash_dir;
+    std::unique_ptr<qdf2::Qwen4DFlash2> df2;
+    std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
+    bool df2_stats = false;
+    float df2_pmin = 0.0f;
+    long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
+    long long df2_tot_steps = 0, df2_tot_drafted = 0, df2_tot_accepted = 0, df2_tot_emitted = 0;
+    std::array<long long, qdf2::MAX_DRAFT> df2_slot_drafted{};    // per draft slot: times drafted / accepted
+    std::array<long long, qdf2::MAX_DRAFT> df2_slot_accepted{};
+    std::vector<qdf2::Cand> df2_host_cands;   // [2 phases][MAX_DRAFT][tp][TOPK] per-rank top-16 for the exact merge
+    std::array<std::array<int32_t, qdf2::MAX_DRAFT>, 2> df2_host_draft{};
+    std::array<int, 2> df2_host_nd{};
+    unsigned df2_phase = 0;
     bool use_mtp_shortlist = false;
     int mtp_shortlist_size = 0;
     bool tp_local_mtp = false;
@@ -995,7 +1020,8 @@ public:
     ProfAccum* active_prof = nullptr;
 
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
-               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {})
+               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
+               const std::string& req_dflash_dir = "", int req_spec_k = -1)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
@@ -1039,6 +1065,7 @@ public:
         } else {
             mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
         }
+        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -1050,11 +1077,11 @@ public:
             mtp_min_nd = 1;
             mtp_drop_tail_min_d = 1;
         }
-        n_state_slabs = (mtp_draft > 0) ? (1 + mtp_draft) : 1;
-        state_slabs = std::max(wide_slots, n_state_slabs);
+        configure_state_slabs();
         router_bf16_enabled = env_flag("B70_ROUTER_BF16", true);
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
-        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+        use_mtp_shortlist = (((mtp_draft > 0 && has_mtp) || spec_max > 0) &&
+                             mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
         mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
@@ -2013,13 +2040,15 @@ public:
         }
 
         finish_init_runtime_buffers(total_layers_to_load);
+        attach_dflash();
     }
 
     // Unified HuggingFace Safetensors Constructor:
     //   - Clean-Room Native XeBit4 (xebit_qwen4/1 + ngram_int8_row128.bin + lm_head_draft, 1x / 2x / 4x TP)
     //   - Pure Lossless Native BF16 (direct 128-shard BF16 PLE + 4-way n_ff MoE + fast 1-pass loader, 1x / 2x / 4x TP)
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
-               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {})
+               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
+               const std::string& req_dflash_dir = "", int req_spec_k = -1)
         : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
@@ -2054,6 +2083,7 @@ public:
         } else {
             mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
         }
+        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -2065,14 +2095,14 @@ public:
             mtp_min_nd = 1;
             mtp_drop_tail_min_d = 1;
         }
-        n_state_slabs = (mtp_draft > 0) ? (1 + mtp_draft) : 1;
-        state_slabs = std::max(wide_slots, n_state_slabs);
+        configure_state_slabs();
         router_bf16_enabled = true;
 
         const bool has_draft_lmh = is_xe && sf.has_xebit4("lm_head_draft");
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
-        const bool want_shortlist_ids = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
-        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && (want_shortlist_ids || has_draft_lmh));
+        const bool want_draft_head = (mtp_draft > 0 && has_mtp) || (spec_max > 0);
+        const bool want_shortlist_ids = (want_draft_head && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+        use_mtp_shortlist = (want_draft_head && (want_shortlist_ids || has_draft_lmh));
         mtp_shortlist_size = want_shortlist_ids ? mtp_shortlist_req : 0;
 
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -2982,9 +3012,82 @@ public:
         }
 
         finish_init_runtime_buffers(total_layers_to_load);
+        attach_dflash();
     }
 
 private:
+    // Wave-8B: --dflash <dir> --spec k request. DFlash-2 replaces blk.40 MTP (mtp_draft = 0, blk.40 is not loaded),
+    // needs a single sequence (--slots 1) and is mutually exclusive with an explicit --mtp > 0.
+    void apply_spec_request(int req_mtp_draft, const std::string& req_dflash_dir, int req_spec_k) {
+        if (req_dflash_dir.empty()) {
+            if (req_spec_k > 0) throw std::runtime_error("Qwen4Graph: --spec requires --dflash <drafter dir>");
+            return;
+        }
+        if (wide_slots > 1) throw std::runtime_error("Qwen4Graph: --dflash requires --slots 1 (got " + std::to_string(wide_slots) + ")");
+        if (req_mtp_draft > 0) throw std::runtime_error("Qwen4Graph: --dflash and --mtp > 0 are mutually exclusive");
+        const int k = (req_spec_k < 0) ? qdf2::MAX_DRAFT : req_spec_k;
+        if (k < 1 || k > qdf2::MAX_DRAFT) throw std::runtime_error("Qwen4Graph: --spec must be 1..7 (got " + std::to_string(k) + ")");
+        if (!is_dflash2_dir(req_dflash_dir))
+            throw std::runtime_error("Qwen4Graph: --dflash is not a DFlash-2 drafter directory: " + req_dflash_dir);
+        dflash_dir = req_dflash_dir;
+        spec_max = k;
+        mtp_draft = 0;
+    }
+
+    // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash
+    // (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
+    void configure_state_slabs() {
+        const int nd = (mtp_draft > 0) ? mtp_draft : spec_max;
+        n_state_slabs = (nd > 0) ? (1 + nd) : 1;
+        state_slabs = std::max(wide_slots, n_state_slabs);
+        dcgdn_on = (spec_max > 0) && env_flag("B70_DCGDN", true);
+        n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
+    }
+
+    qdf2::Qwen4DFlash2::LmSlice df2_lm_slice(int r) const {
+        const auto& rk = ranks[r];
+        qdf2::Qwen4DFlash2::LmSlice s;
+        const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0);
+        s.w = use_short ? &rk.mtp_lm_head_short : &rk.lm_head;
+        s.v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
+        s.id_map = use_short ? rk.d_shortlist_map : nullptr;
+        s.v_off = s.id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
+        return s;
+    }
+
+    void attach_dflash() {
+        if (spec_max <= 0) return;
+        if (n_trunk <= 0) throw std::runtime_error("Qwen4Graph: DFlash-2 needs trunk layers");
+        std::vector<int> lm_rows(static_cast<size_t>(tp));
+        for (int r = 0; r < tp; ++r) lm_rows[static_cast<size_t>(r)] = df2_lm_slice(r).v_cnt;
+        const int rows = std::max(prefill_mb_cap, MV_MAX);
+        df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd);
+        if (df2->max_tap_layer() >= n_trunk)
+            throw std::runtime_error("Qwen4Graph: DFlash-2 tap layer " + std::to_string(df2->max_tap_layer()) +
+                                     " is outside the " + std::to_string(n_trunk) + "-layer trunk");
+        df2_tap_of_layer.assign(static_cast<size_t>(n_trunk), -1);
+        int n_taps = 0;
+        for (int l = 0; l < n_trunk; ++l) {
+            df2_tap_of_layer[static_cast<size_t>(l)] = df2->tap_for_layer(l);
+            if (df2_tap_of_layer[static_cast<size_t>(l)] >= 0) ++n_taps;
+        }
+        if (n_taps != qdf2::NTAP) throw std::runtime_error("Qwen4Graph: DFlash-2 tap layers are not distinct");
+        df2_host_cands.assign(static_cast<size_t>(2) * qdf2::MAX_DRAFT * static_cast<size_t>(tp) * qdf2::TOPK,
+                              qdf2::make_sentinel_cand());
+        if (const char* s = std::getenv("B70_DF2_P_MIN"); s && *s) {
+            const float v = std::strtof(s, nullptr);
+            df2_pmin = (std::isfinite(v) && v > 0.0f) ? std::min(v, 1.0f) : 0.0f;
+        }
+        df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
+        std::fprintf(stderr,
+                     "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
+                     "verify_chunk=%d p_min=%.3f\n",
+                     spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
+                     (use_mtp_shortlist && ranks[0].mtp_v_count > 0) ? "shortlist" : "full",
+                     df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin));
+        reset();
+    }
+
     void finish_init_runtime_buffers(int total_layers_to_load) {
         const int q_dim_loc  = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
@@ -2998,8 +3101,11 @@ private:
         const size_t ssm_layer_elems  = static_cast<size_t>(hv_local) * S * S;
         conv_snap_stride = static_cast<size_t>(n_rec_layers) * conv_layer_elems;
         ssm_snap_stride  = static_cast<size_t>(n_rec_layers) * ssm_layer_elems;
-        // Per-layer M=2 lazy-replay slice: Q[2*qk] + K[2*qk] + V[2*v] + g[2*hv] + beta[2*hv] (total ~1.98 MiB for 30 layers)
-        gdn_replay_layer_stride = static_cast<size_t>(2) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
+        // Per-layer replay slice for up to MV_MAX verify rows: Q[MV*qk] + K[MV*qk] + V[MV*v] + g[MV*hv] + beta[MV*hv].
+        // Lazy-M2 (MTP) uses the first two rows of each sub-array; DC-GDN (DFlash) uses up to MV_MAX rows.
+        gdn_replay_layer_stride = static_cast<size_t>(MV_MAX) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
+        // SSM slabs: wide slots, the MTP ring (1 + drafts) or the DC-GDN pair (2): DFlash never pays 1 + spec slabs.
+        const size_t ssm_slabs_alloc = static_cast<size_t>(std::max(wide_slots, n_ssm_slabs));
 
         // Allocate activation scratch buffers per rank
         const int scratch_ff = std::max(ff_local, shexp_ff);
@@ -3007,8 +3113,8 @@ private:
             auto& rk = ranks[r];
             if (n_rec_layers > 0) {
                 rk.d_conv_state_slab = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * conv_snap_stride);
-                rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * ssm_snap_stride);
-                if (mtp_draft > 0) {
+                rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(ssm_slabs_alloc * ssm_snap_stride);
+                if (mtp_draft > 0 || spec_max > 0) {
                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
                 }
                 int rec_idx = 0;
@@ -3135,6 +3241,7 @@ private:
 
 public:
     ~Qwen4Graph() override {
+        df2_finish_request_stats();
         try { ple_pool.wait_async(); } catch (...) {}
         ple_uring.shutdown();
         for (auto& qc : q_copy) {
@@ -3167,15 +3274,19 @@ public:
         // On single-slot (wide_slots == 1), active slabs always reset to 0 and future MTP ring writes
         // overwrite slabs 1..nd before reading them -> zero ONLY slab 0 (~65 MB = ~0.12 ms vs ~380 MB!)
         // asynchronously on in-order devs[r].q (NEVER clear PLERowCache; never block on q.wait()!).
+        // The DC-GDN pair works the same way: slab 1 is written (S_M) before it is ever read.
         const size_t slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(state_slabs) : 1u;
+        const size_t ssm_slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(std::max(wide_slots, n_ssm_slabs)) : 1u;
+        df2_finish_request_stats();
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
             ranks[r].active_ssm_slab  = 0;
             ranks[r].active_ple_slab  = 0;
+            ranks[r].dc_used = false;
             if (n_rec_layers > 0) {
                 devs[r].q.memset(ranks[r].d_conv_state_slab, 0, slabs_to_zero * conv_snap_stride * sizeof(float));
-                devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, slabs_to_zero * ssm_snap_stride  * sizeof(float));
+                devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_slabs_to_zero * ssm_snap_stride  * sizeof(float));
             }
             for (auto& lw : ranks[r].layers) {
                 if (lw.is_ple && lw.ple_conv_state) {
@@ -3195,8 +3306,11 @@ public:
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
-    bool supports_mtp() const override { return mtp_draft > 0; }
-    int mtp_draft_count() const override { return mtp_draft; }
+    // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
+    bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
+    int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
+    void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
+    const char* spec_kind() const override { return (spec_max > 0) ? "dflash2" : ((mtp_draft > 0) ? "mtp" : "none"); }
     bool mtp_is_adaptive() const override { return mtp_adaptive.enabled; }
     float mtp_tau_step() const override { return mtp_adaptive.tau_step; }
     float mtp_tau_cum() const override { return mtp_adaptive.tau_cum; }
@@ -3206,6 +3320,8 @@ public:
 
 private:
     bool prefill_pipeline_available() const {
+        // DFlash-2 taps rk.d_cur per micro-batch inside the flat trunk loop; the pipelined path is not tapped.
+        if (spec_max > 0) return false;
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
@@ -3297,11 +3413,12 @@ private:
 
         static const bool xmx_prefill_on = env_flag("B70_XMX_PREFILL", true);
         static const bool esimd_decode_on = env_flag("B70_ESIMD_DECODE", true);
+        const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
         const bool up_q8_ok = (hw.up.type == GGML_Q8_0_P && (hc_lr % 64 == 0)) ||
                               (hw.up.type == GGML_Q8_0   && (hc_lr % 32 == 0));
         const bool up_bf16_ok = (hw.up.type == GGML_BF16 && (hc_lr % 32 == 0));
         const bool want_up_p1 = (!wide) && xmx_prefill_on &&
-                                ((M >= 64 && up_q8_ok) || (M >= 33 && up_bf16_ok));
+                                ((Md >= 64 && up_q8_ok) || (Md >= 33 && up_bf16_ok));
         bool up_p1_ready = false;
 
         if (!skip_norm) {
@@ -3316,8 +3433,8 @@ private:
                 (hw.down_inject.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
                 (hw.down_inject.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
                 di_bf16_ok;
-            const bool can_fuse_di = (M <= 7) && di_type_ok && (!di_bf16_ok || esimd_decode_on);
-            const bool can_fuse_di_xmx = (M >= 8) && di_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
+            const bool can_fuse_di = (Md <= 7) && di_type_ok && (!di_bf16_ok || esimd_decode_on);
+            const bool can_fuse_di_xmx = (Md >= 8) && di_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
             if (can_fuse_di) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
                 launch_hc_down_inject_silu(q, hw.down_inject.type, hw.down_inject.ptr, hc_xn,
@@ -3344,8 +3461,8 @@ private:
                 (hw.down.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
                 (hw.down.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
                 d_bf16_ok;
-            const bool can_fuse_d = (M <= 7) && d_type_ok && (!d_bf16_ok || esimd_decode_on);
-            const bool can_fuse_d_xmx = (M >= 8) && d_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
+            const bool can_fuse_d = (Md <= 7) && d_type_ok && (!d_bf16_ok || esimd_decode_on);
+            const bool can_fuse_d_xmx = (Md >= 8) && d_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
             if (can_fuse_d) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
                 launch_hc_down_inject_silu(q, hw.down.type, hw.down.ptr, hc_xn,
@@ -3384,12 +3501,12 @@ private:
             }
         }
         const bool want_xe_rot = emit_cur_fp16 && !wide && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
-        const bool can_fuse_up = (M <= 8) && (hc == 4) &&
+        const bool can_fuse_up = (Md <= 8) && (hc == 4) &&
             (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
         if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-            if (want_xe_rot && hw.up.type == GGML_Q8_0_P && hc_lr == 256 && M <= 6) {
+            if (want_xe_rot && hw.up.type == GGML_Q8_0_P && hc_lr == 256 && Md <= 6) {
                 if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, cfg.n_embd, M, cfg.had_seed)) {
                     return CurPack::xebit_rotated;
                 }
@@ -3398,7 +3515,7 @@ private:
             return CurPack::none;
         } else {
             if (!wide && up_p1_ready && hc == 4 && xmx_prefill_on && cfg.n_embd >= hc_lr) {
-                if (hw.up.type == GGML_BF16 && M >= 33) {
+                if (hw.up.type == GGML_BF16 && Md >= 33) {
                     bool cur_p_ok = false;
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
@@ -3406,7 +3523,7 @@ private:
                                                                  cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok)) {
                         return cur_p_ok ? CurPack::xmx_bf16 : CurPack::none;
                     }
-                } else if (M >= 64) {
+                } else if (Md >= 64) {
                     bool cur_p16_ok = false;
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
@@ -3418,21 +3535,21 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-                if (!wide && M >= 64) {
+                if (!wide && Md >= 64) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
                     launch_gemm_normed_xmx(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
                 } else {
                     launch_gemm(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, false, wide);
                 }
             }
-            if (want_xe_rot && (hc == 4) && xmx_prefill_on && M >= 8) {
+            if (want_xe_rot && (hc == 4) && xmx_prefill_on && Md >= 8) {
                 const int mpad_xe = xebit4_xmx_mpad(M);
                 ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0 + static_cast<double>(M) * cfg.n_embd * 2.0);
                 launch_xebit4_hc_pre_gated_mean_fwht_f16(q, hc_xn, rk.d_hc_gate, rk.d_cur, M, mpad_xe, cfg.n_embd, cfg.had_seed);
                 return CurPack::xebit_rotated;
             }
             sycl::half* cur_p16 = nullptr;
-            if (emit_cur_fp16 && !wide && !cfg.is_xebit4_hf && M >= 33 && xmx_prefill_on && hw.up.type != GGML_BF16) {
+            if (emit_cur_fp16 && !wide && !cfg.is_xebit4_hf && Md >= 33 && xmx_prefill_on && hw.up.type != GGML_BF16) {
                 const size_t mpad32 = static_cast<size_t>(((M + 31) / 32) * 32);
                 sycl::ext::oneapi::bfloat16* dP = nullptr;
                 float* dSX = nullptr;
@@ -3515,10 +3632,11 @@ private:
         const bool xe_reuse = cur_pack == CurPack::xebit_rotated;
         const bool q_reuse = !run_indexer && can_reuse_cur(cur_pack, lw.wq.type);
         static const bool esimd_qkv_on = env_flag("B70_ESIMD_DECODE", true);
-        const bool can_fuse_qkv_bf16_esimd = (!kv_only) && esimd_qkv_on && (M >= 1) && (M <= 4) &&
+        const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
+        const bool can_fuse_qkv_bf16_esimd = (!kv_only) && esimd_qkv_on && (M >= 1) && (Md <= 4) &&
             (lw.wq.type == GGML_BF16) && (lw.wk.type == GGML_BF16) && (lw.wv.type == GGML_BF16) &&
             ((cfg.n_embd % 64) == 0);
-        const bool can_fuse_qkv_xmx = (!kv_only) && (M >= 8) &&
+        const bool can_fuse_qkv_xmx = (!kv_only) && (Md >= 8) &&
             (lw.wq.type == lw.wk.type) && (lw.wq.type == lw.wv.type) &&
             ((lw.wq.type == GGML_Q8_0_P && (cfg.n_embd % 64 == 0)) ||
              (lw.wq.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
@@ -3535,7 +3653,7 @@ private:
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
         } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
-            if (!kv_only && M <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
+            if (!kv_only && Md <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
                 launch_xebit4_qkv_gemv_esimd(q,
                     lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
@@ -3772,23 +3890,29 @@ private:
         const float* z_ptr = nullptr;
         int z_stride = 0, z_off = 0;
 
-        // For MTP=1 (M == 2, save_snaps), route Q/K/V/g/beta directly into this layer's lazy-replay slice
-        // so gdn_step writes ONLY S_2 to alt_slab (saving 60 MiB/step!), replaying M=1 only on 1.6% rejects!
-        const bool use_lazy_m2 = (!wide) && save_snaps && (M == 2) && (n_state_slabs > 1) &&
-                                 (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0);
+        // Deferred-Commit GDN (Wave-8B DC-GDN, generalises the MTP=1 lazy-M2 path to M = 2..MV_MAX):
+        // route Q/K/V/g/beta of the verify rows into this layer's replay slice and let gdn_step write ONLY
+        // S_M to the alternate SSM slab (final_only_dst). The active slab keeps S_0 untouched; commit either
+        // flips the slab (all rows accepted) or replays the first k rows in place (replay_gdn_rank).
+        // Legacy (B70_DCGDN=0 or plain --mtp): M == 2 with the state ring, exactly as before.
+        const bool use_dc = (!wide) && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
+                            (dcgdn_on ? (M >= 2 && M <= MV_MAX && n_ssm_slabs == 2)
+                                      : (M == 2 && n_state_slabs > 1));
+        if (save_snaps && !wide) rk.dc_used = use_dc;  // read by commit_or_rollback_recurrent_states_rank
         float* q_buf    = rk.d_gdn_q;
         float* k_buf    = rk.d_gdn_k;
         float* v_buf    = rk.d_gdn_v;
         float* g_buf    = rk.d_g;
         float* beta_buf = rk.d_beta;
-        if (use_lazy_m2) {
+        if (use_dc) {
             float* rp = rk.d_gdn_replay_buf + static_cast<size_t>(lw.rec_idx) * gdn_replay_layer_stride;
             q_buf    = rp;
-            k_buf    = q_buf + static_cast<size_t>(2) * qk_dim;
-            v_buf    = k_buf + static_cast<size_t>(2) * qk_dim;
-            g_buf    = v_buf + static_cast<size_t>(2) * v_dim_loc;
-            beta_buf = g_buf + static_cast<size_t>(2) * hv_local;
+            k_buf    = q_buf + static_cast<size_t>(MV_MAX) * qk_dim;
+            v_buf    = k_buf + static_cast<size_t>(MV_MAX) * qk_dim;
+            g_buf    = v_buf + static_cast<size_t>(MV_MAX) * v_dim_loc;
+            beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
         }
+        const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
 
         if (lw.fused_qkv_z) {
             ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv_z.nbytes));
@@ -3821,8 +3945,8 @@ private:
             const bool ba_type_ok =
                 (lw.w_ba.type == GGML_Q8_0_P && (cfg.n_embd % 64 == 0)) ||
                 (lw.w_ba.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0));
-            const bool can_fuse_ba = ((M <= fuse_m_max) && ba_type_ok) || ((M <= 4) && ba_bf16_esimd);
-            const bool can_fuse_ba_bf16_xmx = (!wide) && xmx_prefill_on && (M >= 33) &&
+            const bool can_fuse_ba = ((Md <= fuse_m_max) && ba_type_ok) || ((Md <= 4) && ba_bf16_esimd);
+            const bool can_fuse_ba_bf16_xmx = (!wide) && xmx_prefill_on && (Md >= 33) &&
                 (lw.w_ba.type == GGML_BF16) && (2 * hv_local >= 16) && (cfg.n_embd % 256 == 0);
             if (can_fuse_ba) {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
@@ -3835,7 +3959,7 @@ private:
             } else {
                 {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
-                    if (!(!wide && M >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
+                    if (!(!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
                           try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M))) {
                         launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
                     }
@@ -3920,7 +4044,7 @@ private:
             }
             {
                 const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
-                const bool ssm_ring = save_snaps && !use_lazy_m2 && (n_state_slabs > 1);
+                const bool ssm_ring = save_snaps && !use_dc && (n_ssm_slabs > 1);
                 const double gdn_step_bytes = (ssm_ring
                     ? (static_cast<double>(1 + M) * ssm_state_bytes)
                     : (2.0 * ssm_state_bytes)) + (M <= 8 ? static_cast<double>(M) * v_dim_loc * 8.0 : 0.0);
@@ -3929,11 +4053,14 @@ private:
                 float* ssm_in_ptr = ssm_ring
                     ? lw.ssm_state
                     : (lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride);
-                float* final_dst = use_lazy_m2
-                    ? (lw.ssm_state + static_cast<size_t>((rk.active_ssm_slab + 1) % n_state_slabs) * ssm_snap_stride)
+                // DC-GDN: S_M goes to the other slab of the pair (legacy lazy-M2: the next ring slab).
+                float* final_dst = use_dc
+                    ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
+                                                                   : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
                     : nullptr;
-                const bool gdn_xe_fuse_dec = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (M <= 7);
-                const bool gdn_xe_fuse_prf = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (M >= 8) && env_flag("B70_XMX_PREFILL", true);
+                static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
+                const bool gdn_xe_fuse_dec = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (Md <= 7);
+                const bool gdn_xe_fuse_prf = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (Md >= 8) && xmx_prefill_gdn;
                 if (M <= 8 && !gdn_xe_fuse_prf) {
                     const int8_t* xe_signs = nullptr;
                     int xe_sign_off = 0;
@@ -3949,7 +4076,7 @@ private:
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k,
+                            ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k,
                             xe_signs, xe_sign_off);
                     } else {
                         launch_gdn_step_norm_sig_qwen4_impl<64>(
@@ -3957,7 +4084,7 @@ private:
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                            ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                     }
                 } else {
                     {
@@ -3967,13 +4094,13 @@ private:
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         }
                     }
                     if (gdn_xe_fuse_prf) {
@@ -3998,7 +4125,7 @@ private:
             ScopedProfSink _(pr, "gdn_out", static_cast<double>(lw.ssm_out.nbytes));
             float* p_out = partial_override ? partial_override : rk.d_partial;
             if (!wide && lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128) {
-                if (M <= 7) {
+                if (Md <= 7) {  // must match gdn_xe_fuse_dec: d_gdn_norm already holds the FWHT-rotated rows
                     launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
                                        nullptr, false, /*reuse_rot=*/true, /*X_prerot_f32=*/rk.d_gdn_norm);
                 } else {
@@ -4011,8 +4138,13 @@ private:
         }
     }
 
-    // Rare M=1 DeltaNet replay on MTP=1 draft rejection (~1.6% of steps): computes exact S_1 in-place on active_ssm_slab
-    void replay_gdn_m1_rank(int r) {
+    // DC-GDN partial-accept replay (Wave-8B; generalises the MTP=1 M=1 replay): the active SSM slab still
+    // holds S_0, untouched by the verify (which wrote only S_M to the other slab). Feed the first k stored
+    // verify rows (q/k/v/g/beta, MV_MAX-strided slices) through the same per-token register recurrence
+    // in place, which yields exactly the S_k the verify computed. k <= MV_MAX < 16, so the chunked
+    // prefill GDN kernel is never selected.
+    void replay_gdn_rank(int r, int k) {
+        if (k <= 0) return;
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -4024,23 +4156,26 @@ private:
             if (!lw.is_recurrent) continue;
             float* rp = rk.d_gdn_replay_buf + static_cast<size_t>(lw.rec_idx) * gdn_replay_layer_stride;
             float* q_buf    = rp;
-            float* k_buf    = q_buf + static_cast<size_t>(2) * qk_dim;
-            float* v_buf    = k_buf + static_cast<size_t>(2) * qk_dim;
-            float* g_buf    = v_buf + static_cast<size_t>(2) * v_dim_loc;
-            float* beta_buf = g_buf + static_cast<size_t>(2) * hv_local;
+            float* k_buf    = q_buf + static_cast<size_t>(MV_MAX) * qk_dim;
+            float* v_buf    = k_buf + static_cast<size_t>(MV_MAX) * qk_dim;
+            float* g_buf    = v_buf + static_cast<size_t>(MV_MAX) * v_dim_loc;
+            float* beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
             float* ssm_ptr  = lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride;
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                                ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                                ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
                                                 nullptr, 0, 0, 0, nullptr, hf_v_per_k);
             } else {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                               ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                               ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k);
             }
         }
     }
+
+    // Rare M=1 DeltaNet replay on MTP=1 draft rejection (~1.6% of steps): computes exact S_1 in-place on active_ssm_slab
+    void replay_gdn_m1_rank(int r) { replay_gdn_rank(r, 1); }
 
     void run_ffn_block_rank(int r, const LayerShard& lw, int M,
                             const char* prof_override = nullptr, CurPack cur_pack = CurPack::none,
@@ -4062,9 +4197,11 @@ private:
             const char* l_sgu = prof_override ? prof_override : "shexp_gate_up";
             const char* l_sdn = prof_override ? prof_override : "shexp_down";
             const char* l_sga = prof_override ? prof_override : "shexp_gate_add";
+            const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
+            const bool vmode = ::b70::verify_mode_on();
             // Consume the HC pack before another operation can reuse its scratch.
             bool shexp_gu_done = false;
-            if (lw.has_shexp && !wide && M >= 33 && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
+            if (lw.has_shexp && !wide && Md >= 33 && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
                 const int sff = lw.fused_shexp_gu ? (lw.w_gate_shexp.N / 2) : lw.w_gate_shexp.N;
                 if (lw.w_gate_shexp.type == GGML_BF16 && (lw.fused_shexp_gu || lw.w_up_shexp.type == GGML_BF16) &&
                     (cfg.n_embd >= 1024) && ((cfg.n_embd % 1024) == 0)) {
@@ -4101,7 +4238,7 @@ private:
                 shexp_gu_done = true;
             }
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
-            if (use_fused_rtr && !wide && M >= 1 && M <= 4 &&
+            if (use_fused_rtr && !wide && M >= 1 && (M <= 4 || vmode) &&
                 lw.w_router.type == GGML_BF16 &&
                 cfg.expert_count == 256 && cfg.expert_used_count <= 16 &&
                 (cfg.n_embd % 512) == 0 &&
@@ -4110,16 +4247,30 @@ private:
                 ((reinterpret_cast<uintptr_t>(rk.d_router_logits) & 15u) == 0u)) {
                 ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) +
                                             static_cast<double>(M) * cfg.expert_count * 4.0);
-                launch_fused_moe_router_topk_bf16_256(
-                    q, reinterpret_cast<const uint16_t*>(lw.w_router.ptr),
-                    rk.d_cur, rk.d_router_logits,
-                    reinterpret_cast<int32_t*>(rk.d_draft_prob + 3),
-                    rk.d_exp_ids, rk.d_exp_wts,
-                    cfg.n_embd, M, cfg.expert_used_count);
+                if (vmode) {
+                    // Verify: one M=1 fused-router launch per row, exactly as serial decode runs it.
+                    const size_t ek = static_cast<size_t>(cfg.expert_used_count);
+                    for (int m = 0; m < M; ++m) {
+                        launch_fused_moe_router_topk_bf16_256(
+                            q, reinterpret_cast<const uint16_t*>(lw.w_router.ptr),
+                            rk.d_cur + static_cast<size_t>(m) * cfg.n_embd,
+                            rk.d_router_logits + static_cast<size_t>(m) * cfg.expert_count,
+                            reinterpret_cast<int32_t*>(rk.d_draft_prob + 3),
+                            rk.d_exp_ids + static_cast<size_t>(m) * ek, rk.d_exp_wts + static_cast<size_t>(m) * ek,
+                            cfg.n_embd, 1, cfg.expert_used_count);
+                    }
+                } else {
+                    launch_fused_moe_router_topk_bf16_256(
+                        q, reinterpret_cast<const uint16_t*>(lw.w_router.ptr),
+                        rk.d_cur, rk.d_router_logits,
+                        reinterpret_cast<int32_t*>(rk.d_draft_prob + 3),
+                        rk.d_exp_ids, rk.d_exp_wts,
+                        cfg.n_embd, M, cfg.expert_used_count);
+                }
             } else {
                 {
                     ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes));
-                    if (!wide && M >= 33 && lw.w_router.type == GGML_BF16 && (cfg.n_embd % 32) == 0) {
+                    if (!wide && Md >= 33 && lw.w_router.type == GGML_BF16 && (cfg.n_embd % 32) == 0) {
                         launch_gemm_normed_xmx(q, lw.w_router.type, lw.w_router.ptr, rk.d_cur, rk.d_router_logits,
                                                cfg.expert_count, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, true);
                     } else {
@@ -4140,7 +4291,7 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (M == 1 || (M <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+            if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 bool moe_act_rot = false;
                 if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -4210,8 +4361,8 @@ private:
                      (lw.w_gate_shexp.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
                      (lw.w_gate_shexp.type == GGML_Q5_K   && (cfg.n_embd % 256 == 0)) ||
                      sgu_bf16_ok);
-                const bool can_fuse_sgu = (M <= 7) && sgu_type_ok && (!sgu_bf16_ok || esimd_decode_on);
-                const bool can_fuse_sgu_xmx = (M >= 8) && sgu_type_ok && (cfg.n_embd >= 1024) && ((cfg.n_embd % 1024) == 0);
+                const bool can_fuse_sgu = (Md <= 7) && sgu_type_ok && (!sgu_bf16_ok || esimd_decode_on);
+                const bool can_fuse_sgu_xmx = (Md >= 8) && sgu_type_ok && (cfg.n_embd >= 1024) && ((cfg.n_embd % 1024) == 0);
                 const double sgu_bytes = lw.fused_shexp_gu
                     ? static_cast<double>(lw.w_gate_shexp.nbytes)
                     : static_cast<double>(lw.w_gate_shexp.nbytes + lw.w_up_shexp.nbytes);
@@ -4249,7 +4400,7 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
-                if (!wide && lw.w_down_shexp.type == GGML_XEBIT4 && M <= 6 &&
+                if (!wide && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 6 &&
                     (sff == 512 || sff == 256 || sff == 128) && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
@@ -4258,7 +4409,7 @@ private:
                 if (!shexp_down_fused) {
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
-                        if (!wide && M >= 64) {
+                        if (!wide && Md >= 64) {
                             launch_gemm_normed_xmx(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
                             launch_gemm(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);
@@ -5377,6 +5528,11 @@ private:
             const CurPack attn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_attn, M, true, nullptr, /*skip_norm=*/attn_norm_done, /*reuse_xn_p=*/attn_xn_p_ready, /*emit_cur_fp16=*/!wide, nullptr, nullptr, wide);
             attn_norm_done = false;
             attn_xn_p_ready = false;
+            // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
+            if (df2 && !wide) {
+                const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
+                if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
+            }
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, M, save_snaps, wide, attn_cur_p_ready);
             } else {
@@ -5493,23 +5649,30 @@ private:
     // - conv_state & ple_conv_state: ALWAYS O(1) integer ring-slab rotation (0 bytes copied, 0.000 ms!).
     // - ssm_state (M_ver == 2, MTP=1): O(1) pointer swap on accept (98.4% -> 0.000 ms!), M=1 lazy replay on reject (1.6%).
     // - ssm_state (M_ver >= 3, MTP>=2): ALWAYS O(1) integer ring-slab rotation (0 bytes copied, 0.000 ms!).
+    // - ssm_state with DC-GDN (DFlash, M_ver = 2..MV_MAX): all rows kept -> flip the 2-slab pair (S_M is already in the
+    //   other slab); otherwise replay the first k_accept stored rows in place on the untouched S_0 slab.
     void commit_or_rollback_recurrent_states_rank(int r, int M_ver, int k_accept) {
         if (n_state_slabs <= 1) return;
+        if (k_accept < 1 || k_accept > M_ver || M_ver > MV_MAX)
+            throw std::logic_error("Qwen4Graph: commit with k_accept outside 1..M_ver");
         auto& rk = ranks[r];
         const int delta = k_accept - 1;
         rk.active_conv_slab = (rk.active_conv_slab + delta) % n_state_slabs;
         rk.active_ple_slab  = (rk.active_ple_slab  + delta) % n_state_slabs;
 
         if (n_rec_layers > 0) {
-            const bool used_lazy_m2 = (M_ver == 2) && (rk.d_gdn_replay_buf != nullptr);
-            if (used_lazy_m2) {
-                if (k_accept == 2) {
-                    rk.active_ssm_slab = (rk.active_ssm_slab + 1) % n_state_slabs;
+            if (rk.dc_used) {
+                rk.dc_used = false;
+                if (dcgdn_on) {
+                    if (k_accept == M_ver) rk.active_ssm_slab ^= 1;
+                    else replay_gdn_rank(r, k_accept);
+                } else if (k_accept == 2) {          // legacy MTP=1 lazy-M2 (M_ver == 2)
+                    rk.active_ssm_slab = (rk.active_ssm_slab + 1) % n_ssm_slabs;
                 } else {
                     replay_gdn_m1_rank(r);
                 }
             } else {
-                rk.active_ssm_slab = (rk.active_ssm_slab + delta) % n_state_slabs;
+                rk.active_ssm_slab = (rk.active_ssm_slab + delta) % n_ssm_slabs;
             }
         }
     }
@@ -5655,6 +5818,8 @@ public:
                 run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
                 if (r == 0) next_tok = tok_r;
             }
+            // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
+            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M);
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
@@ -5783,6 +5948,10 @@ public:
             return;
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);
+        if (df2) {
+            decode_step_dflash(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+            return;
+        }
         if (mtp_draft <= 0 || cur_pos <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
@@ -6228,6 +6397,207 @@ public:
         for (int i = 0; i < final_k_accept; ++i) {
             slot_token_history[0][static_cast<size_t>(pos0 + i)] = final_ver_toks[i];
         }
+
+        if (own_prof) {
+            for (int r = 0; r < tp; ++r) devs[r].q.wait();
+            active_prof->collect((now_s() - step_t0) * 1e3, static_cast<int>(out_tokens.size()));
+            active_prof = nullptr;
+        }
+    }
+
+private:
+    // [phase][draft row][rank][TOPK] host record of every rank's top-16 (TP > 1 merge).
+    size_t df2_cand_index(unsigned ph, int row, int r) const noexcept {
+        return ((static_cast<size_t>(ph) * qdf2::MAX_DRAFT + static_cast<size_t>(row)) * static_cast<size_t>(tp) +
+                static_cast<size_t>(r)) * qdf2::TOPK;
+    }
+
+    void df2_count_step(int drafted, int emitted) noexcept {
+        ++df2_steps;
+        df2_drafted += drafted;
+        df2_accepted += std::max(0, emitted - 1);
+        df2_emitted += emitted;
+        for (int s = 0; s < drafted && s < qdf2::MAX_DRAFT; ++s) {
+            ++df2_slot_drafted[static_cast<size_t>(s)];
+            if (s < emitted - 1) ++df2_slot_accepted[static_cast<size_t>(s)];
+        }
+    }
+
+    // Per-request acceptance line on stderr (--serve or B70_DF2_STATS=1); called by reset() and the destructor.
+    void df2_finish_request_stats() noexcept {
+        if (!df2 || df2_steps <= 0) return;
+        df2_tot_steps += df2_steps;
+        df2_tot_drafted += df2_drafted;
+        df2_tot_accepted += df2_accepted;
+        df2_tot_emitted += df2_emitted;
+        if (df2_stats) {
+            char slots[160];
+            int off = 0;
+            for (int s = 0; s < qdf2::MAX_DRAFT && off < static_cast<int>(sizeof(slots)); ++s) {
+                const long long d = df2_slot_drafted[static_cast<size_t>(s)];
+                const double a = (d > 0) ? static_cast<double>(df2_slot_accepted[static_cast<size_t>(s)]) / static_cast<double>(d) : 0.0;
+                const int w = std::snprintf(slots + off, sizeof(slots) - static_cast<size_t>(off), "%s%.2f", s ? "," : "", a);
+                if (w < 0) break;
+                off += w;
+            }
+            std::fprintf(stderr,
+                         "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
+                         "accept=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f\n",
+                         df2_steps, df2_drafted, df2_accepted, df2_emitted,
+                         static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
+                         (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
+                         slots, df2_tot_steps,
+                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps));
+            std::fflush(stderr);
+        }
+        df2_steps = df2_drafted = df2_accepted = df2_emitted = 0;
+        df2_slot_drafted.fill(0);
+        df2_slot_accepted.fill(0);
+    }
+
+    // Wave-8B DFlash-2 speculative step (TP = 1/2/4):
+    //   1. draft: drafter block at P0 = cur_pos (anchor cur_tok + n mask slots) -> per-rank top-16 of the target LM
+    //      head -> host merge (TP > 1) -> rank-0 selector score + lattice walk -> nd <= n drafts, broadcast via host;
+    //   2. verify M = 1 + nd rows under VerifyScope (kernel families of M = 1, DC-GDN keeps S_0 untouched);
+    //   3. greedy acceptance (identical on every rank);
+    //   4. commit/rollback recurrent state, then the deferred drafter-context inject of the k committed rows.
+    void decode_step_dflash(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                            int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
+        const int n_req = std::min(spec_max, std::min(max_new - 1, max_ctx - cur_pos - 1));
+        if (n_req <= 0 || cur_pos <= 0) {
+            if (out_drafted) *out_drafted = 0;
+            if (out_accepted) *out_accepted = 0;
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            df2_count_step(0, 1);
+            return;
+        }
+
+        const bool own_prof = prof_on && (active_prof == nullptr);
+        double step_t0 = 0.0;
+        if (own_prof) {
+            active_prof = &prof_decode;
+            step_t0 = now_s();
+        }
+
+        const int pos0 = cur_pos;
+        const unsigned ph = df2_phase & 1u;
+        df2_phase ^= 1u;
+        const qdf2::WalkParams wp{n_req, 0, df2_pmin, 1.0f, cfg.vocab_size};
+
+        auto is_stop_tok = [&](int32_t id) -> bool {
+            if (stop_ids) {
+                for (int32_t s : *stop_ids) if (s == id) return true;
+                return false;
+            }
+            return (cfg.eos_id >= 0 && id == cfg.eos_id) || (cfg.eot_id >= 0 && id == cfg.eot_id);
+        };
+
+        if (has_ple) {
+            for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+        }
+
+        int32_t final_ver[MV_MAX]{};
+        int32_t final_pred[MV_MAX]{};
+        int final_k = 1;
+        int final_nd = 0;
+
+        allreduce.run_parallel([&](int r) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            ProfAccum* pr = prof_for_rank(r);
+
+            // 1. Draft (never under VerifyScope).
+            const double draft_t0 = pr ? now_s() : 0.0;
+            df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
+            int32_t ver_toks[MV_MAX]{};
+            ver_toks[0] = cur_tok;
+            int nd = 0;
+            if (tp == 1) {
+                const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp);
+                nd = wr.n_out;
+                for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
+            } else {
+                std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
+                df2->read_topk_rank(r, q, n_req, mine.data());
+                for (int s = 0; s < n_req; ++s) {
+                    std::copy_n(mine.data() + static_cast<size_t>(s) * qdf2::TOPK, qdf2::TOPK,
+                                df2_host_cands.data() + df2_cand_index(ph, s, r));
+                }
+                allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
+                if (r == 0) {
+                    std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> merged{};
+                    for (int s = 0; s < n_req; ++s) {
+                        qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(ph, s, 0), tp,
+                                           merged.data() + static_cast<size_t>(s) * qdf2::TOPK);
+                    }
+                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp);
+                    df2_host_nd[ph] = wr.n_out;
+                    for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
+                }
+                allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
+                nd = df2_host_nd[ph];
+                for (int s = 0; s < nd; ++s) ver_toks[s + 1] = df2_host_draft[ph][static_cast<size_t>(s)];
+            }
+            if (nd < 0 || nd > n_req) throw std::logic_error("Qwen4 DFlash-2: walk returned an invalid draft count");
+            if (pr) pr->add_host("df2_draft", (now_s() - draft_t0) * 1e3);
+
+            // 2. Verify M = 1 + nd rows in one trunk pass under the batch-invariance guard.
+            const int M = 1 + nd;
+            const double ver_t0 = pr ? now_s() : 0.0;
+            int32_t local_ple_stack[MAX_LOGIT_BATCH * 64];
+            std::vector<int32_t> local_ple_vec;
+            int32_t* ple_ptr = nullptr;
+            if (has_ple) {
+                const int n_ple = M * cfg.ple_n_heads;
+                if (n_ple <= static_cast<int>(sizeof(local_ple_stack) / sizeof(local_ple_stack[0]))) {
+                    ple_ptr = local_ple_stack;
+                } else {
+                    local_ple_vec.resize(static_cast<size_t>(n_ple));
+                    ple_ptr = local_ple_vec.data();
+                }
+                compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
+            }
+            int32_t pred[MV_MAX]{};
+            {
+                ::b70::VerifyScope vs;
+                run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
+                                      /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
+                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
+            }
+            if (has_ple && tp == 1) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
+            if (pr) pr->add_host("df2_verify", (now_s() - ver_t0) * 1e3);
+
+            // 3. Greedy acceptance (identical inputs on every rank -> identical k).
+            int k = 1;
+            for (int j = 0; j < nd; ++j) {
+                if (is_stop_tok(pred[j]) || k >= max_new) break;
+                if (pred[j] != ver_toks[j + 1]) break;
+                ++k;
+            }
+
+            // 4. Commit / roll back, then inject the k committed rows into the drafter context.
+            if (nd > 0) commit_or_rollback_recurrent_states_rank(r, M, k);
+            df2->inject_rows_rank(r, q, pos0, 0, k);
+
+            if (r == 0) {
+                for (int j = 0; j < M; ++j) {
+                    final_ver[j] = ver_toks[j];
+                    final_pred[j] = pred[j];
+                }
+                final_k = k;
+                final_nd = nd;
+            }
+        });
+
+        out_tokens.assign(final_pred, final_pred + final_k);
+        if (out_drafted) *out_drafted = final_nd;
+        if (out_accepted) *out_accepted = final_k - 1;
+        df2_count_step(final_nd, final_k);
+
+        cur_pos = pos0 + final_k;
+        mtp_pos = cur_pos;
+        slot_token_history[0].resize(static_cast<size_t>(cur_pos));
+        for (int i = 0; i < final_k; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = final_ver[i];
 
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();
