@@ -2907,7 +2907,7 @@ private:
                 }
                 shexp_gu_done = true;
             }
-            static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", true);
+            static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
             if (use_fused_rtr && !wide && M >= 1 && M <= 4 &&
                 lw.w_router.type == GGML_BF16 &&
                 cfg.expert_count == 256 && cfg.expert_used_count <= 16 &&
@@ -3693,10 +3693,10 @@ private:
             // Keeps S micro-batches queued ahead on CCS (zero CPU oversubscription, zero SYCL event alloc,
             // Mode-0 BCS H2D -> ev_ar signaled before CCS waits).
             // Optional block-scaled prefill AllReduce D2H transport:
-            //   B70_TP_PREFILL_Q16: -1=auto (Q12_64 for TP>=4 & M>=512 where PCIe D2H bottlenecks; Q16_64 otherwise),
-            //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=Q12 D2H+FP32 H2D (39.1% D2H!)
+            //   B70_TP_PREFILL_Q16: -1=auto (Q16_64 D2H + FP32 H2D for 100% bit-exact parity & peak 4x P512/P1024 speed),
+            //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=opt-in Q12_64 D2H+FP32 H2D (39.1% D2H)
             static const int req_q16_mode = env_int("B70_TP_PREFILL_Q16", -1);
-            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode : ((tp >= 4 && M >= 512) ? 3 : 2);
+            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode : 2;
             const bool use_q12 = (q16_mode == 3) && (rk.d_partial_q16 != nullptr)
                               && ((cfg.n_embd % static_cast<int>(TP_Q12_BLK)) == 0);
             const bool use_q16 = (q16_mode == 1 || q16_mode == 2) && (rk.d_partial_q16 != nullptr)

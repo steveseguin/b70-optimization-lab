@@ -4740,18 +4740,17 @@ struct FusedRouterTopkBf16EsimdKernel {
             for (int m = 0; m < M_CONST; ++m) {
                 logits[static_cast<size_t>(m) * 256u + static_cast<size_t>(row)] = tot[m];
             }
+            es::fence<es::memory_kind::global, es::fence_flush_op::evict, es::fence_scope::gpu>();
         }
         es::barrier();
 
         if (tid == 0) {
-            es::fence<es::memory_kind::global, es::fence_flush_op::evict, es::fence_scope::gpu>();
             es::simd<uint32_t, 1> off0 = 0;
             es::simd<uint32_t, 1> one = 1;
             es::simd<uint32_t, 1> prev = es::atomic_update<es::atomic_op::add>(
                 reinterpret_cast<uint32_t*>(d_counter), off0, one);
             const int32_t is_last = (static_cast<int32_t>(prev[0]) == num_wgs - 1) ? 1 : 0;
             if (is_last) {
-                es::fence<es::memory_kind::global, es::fence_flush_op::invalidate, es::fence_scope::gpu>();
                 es::simd<uint32_t, 1> zero = 0;
                 (void)es::atomic_update<es::atomic_op::store>(reinterpret_cast<uint32_t*>(d_counter), off0, zero);
             }
@@ -4760,6 +4759,7 @@ struct FusedRouterTopkBf16EsimdKernel {
         es::barrier();
 
         if (es::slm_scalar_load<int32_t>(static_cast<uint32_t>(WG_TH * R * 16)) != 0 && tid < M_CONST) {
+            es::fence<es::memory_kind::global, es::fence_flush_op::invalidate, es::fence_scope::gpu>();
             const int m = tid;
             const float* lm = logits + static_cast<size_t>(m) * 256u;
             es::simd<float, 64> v0 = es::block_load<float, 64>(lm +   0, al);
@@ -7954,8 +7954,8 @@ inline int moe_choose_mt(int M, int top_k, int exp_lo, int exp_hi, int n_exp_tot
         if (avg >= 4) return 2; // TP=4 EP=2 P256/P512/P1024: fused MT=2 NSG=4 (grf_size<128>, 2x HW occupancy!)
         return 1;
     }
-    if (avg >= 16) return 4; // M_TILE = 32 (SLM-staged fused Gate+Up+Act with uniform active_mt skip!)
-    if (avg >= 4)  return 2; // M_TILE = 16 (fused grf_size<128> Gate+Up+Act + minimal tile splits!)
+    if (avg >= 32) return 4; // M_TILE = 32 (SLM-staged fused Gate+Up+Act with uniform active_mt skip!)
+    if (avg >= 4)  return 2; // M_TILE = 16 (fused grf_size<128> Gate+Up+Act + Q6_K/Q6_K_P GRF128 Down!)
     return 1;                // M_TILE = 8
 }
 
