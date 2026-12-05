@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -36,6 +37,7 @@ DEFAULT_KEY_PATH = Path.home() / ".config" / "localmaxxing" / "api_key"
 DEFAULT_HF_ID = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MODEL_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"
 DEFAULT_QUANTIZATION = "UD-Q4_K_XL"
+DEFAULT_MODEL_FILE = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 
 PRIMARY_METRIC = "median_of_prompt_class_medians_tok_s_1_100_intervals_after_ttft"
 PROMOTION_OUTPUT_TOKENS = 512
@@ -434,6 +436,7 @@ def build_localmaxxing_submission_item(
     model_revision: str = DEFAULT_MODEL_REVISION,
     quantization: str = DEFAULT_QUANTIZATION,
     cards: list[int],
+    model_file: str = DEFAULT_MODEL_FILE,
     kv: str = "f16",
     ctx: int = 8192,
     mtp: int = 0,
@@ -483,7 +486,7 @@ def build_localmaxxing_submission_item(
     cards_csv = ",".join(str(c) for c in cards)
     cmd_parts = [
         "b70_engine",
-        "--model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        f"--model {shlex.quote(model_file)}",
         f"--cards {cards_csv}" if tp > 1 else f"--card {cards[0]}",
         f"--ctx {ctx}",
         f"--kv {kv_cli}",
@@ -866,7 +869,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8001", help="OpenAI server base URL")
     ap.add_argument("--model", default="", help="Model id for API calls (auto-detected from /v1/models if omitted)")
     ap.add_argument("--hf-id", default=DEFAULT_HF_ID, help=f"HuggingFace model ID (default: {DEFAULT_HF_ID})")
-    ap.add_argument("--model-revision", default=DEFAULT_MODEL_REVISION, help="HuggingFace revision commit")
+    ap.add_argument("--model-revision", default=None, help="HuggingFace revision commit (required for non-default model variants)")
+    ap.add_argument("--model-file", default=None, help="Model filename used in the recorded launch command; use the first shard for split GGUFs (required for non-default model variants)")
     ap.add_argument("--quantization", default=DEFAULT_QUANTIZATION, help=f"Quantization label (default: {DEFAULT_QUANTIZATION})")
     ap.add_argument("--cards", default="0", help="Comma-separated B70 card indices (e.g. 0 or 0,1 or 0,1,2,3)")
     ap.add_argument("--mtp", type=int, default=None, help="MTP draft depth 0..7 (auto-detected from /health if omitted)")
@@ -895,6 +899,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.submit and (args.dry_run or args.server_dry_run):
         ap.error("--submit is mutually exclusive with --dry-run / --server-dry-run")
+
+    default_variant = (args.hf_id, args.quantization) == (DEFAULT_HF_ID, DEFAULT_QUANTIZATION)
+    if not default_variant and not (args.model_revision and args.model_file):
+        ap.error("--model-revision and --model-file are required with a non-default --hf-id or --quantization")
 
     cards = _parse_cards_csv(args.cards)
     health: dict[str, Any] = {}
@@ -933,7 +941,8 @@ def main(argv: list[str] | None = None) -> int:
     submission_item = build_localmaxxing_submission_item(
         result=result,
         hf_id=args.hf_id,
-        model_revision=args.model_revision,
+        model_revision=args.model_revision or DEFAULT_MODEL_REVISION,
+        model_file=args.model_file or DEFAULT_MODEL_FILE,
         quantization=args.quantization,
         cards=cards,
         kv=eff_kv,
