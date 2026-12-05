@@ -38,7 +38,7 @@ class Qwen4Graph final : public ModelGraph {
 public:
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_PREFILL_CHUNK_MB_TP = 512;
-    static constexpr int MAX_PREFILL_CHUNK_TP = 1024;
+    static constexpr int MAX_PREFILL_CHUNK_TP = 2048;
     static constexpr int MAX_PREFILL_CHUNK_1X = 2048;
     static constexpr int MAX_MTP_DRAFT = 7;
     static constexpr int MAX_LOGIT_BATCH = MAX_MTP_DRAFT + 1;
@@ -1049,9 +1049,11 @@ public:
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
         pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
         if (pipelined_prefill_enabled) {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK_TP;
+            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP));
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP, prefill_chunk_cap)));
         } else if (tp == 1 && wide_slots == 1) {
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
@@ -2016,6 +2018,7 @@ public:
             throw std::runtime_error(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
                                      ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
+        if (is_xe) xebit4_set_multi_gpu(tp > 1);
         if (num_slots > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
                                      " wide slots (got " + std::to_string(num_slots) + ")");
@@ -2063,9 +2066,11 @@ public:
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
         pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
         if (pipelined_prefill_enabled) {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK_TP;
+            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP));
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP, prefill_chunk_cap)));
         } else if (tp == 1 && wide_slots == 1) {
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
@@ -4188,7 +4193,8 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
-                if (!wide && lw.w_down_shexp.type == GGML_XEBIT4 && M <= 6 && sff == 512 && cfg.n_embd == 2048) {
+                if (!wide && lw.w_down_shexp.type == GGML_XEBIT4 && M <= 6 &&
+                    (sff == 512 || sff == 256 || sff == 128) && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
                         q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
@@ -4797,7 +4803,8 @@ private:
         if (req_stages > 0) {
             S = std::max(min_s, std::min(req_stages, MAX_PIPE_STAGES));
         }
-        if ((M % 32) == 0 && M >= 32 * S) {
+        const int max_mb32 = ((M / 32) / S + (((M / 32) % S) ? 1 : 0)) * 32;
+        if ((M % 32) == 0 && M >= 32 * S && max_mb32 <= prefill_mb_cap) {
             const int n32 = M / 32;
             const int base32 = n32 / S;
             const int rem32  = n32 % S;

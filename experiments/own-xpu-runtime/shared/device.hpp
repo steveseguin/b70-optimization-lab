@@ -360,13 +360,26 @@ struct XeBit4MetaRegistry {
             uint64_t seen_gen = 0;
             XeBit4PtrMeta val{};
         };
-        static constexpr size_t CACHE_SZ = 512u;
-        thread_local CacheSlot cache[CACHE_SZ]{};
+        static constexpr size_t NUM_SETS = 512u;
+        static constexpr size_t WAYS = 4u;
+        struct CacheSet {
+            CacheSlot ways[WAYS]{};
+            uint8_t rr = 0;
+        };
+        thread_local CacheSet cache[NUM_SETS]{};
         const uint64_t cur_gen = gen.load(std::memory_order_acquire);
-        const size_t idx = (reinterpret_cast<uintptr_t>(ptr) >> 6) & (CACHE_SZ - 1u);
-        CacheSlot& sl = cache[idx];
-        if (sl.ptr == ptr && sl.seen_gen == cur_gen && sl.default_K == default_K) {
-            return sl.val;
+        // Level Zero device USM allocations are >=4KiB..64KiB aligned, so shifting by 6 loses all
+        // entropy in the low bits! Use Fibonacci/splitmix64 mixing across all address bits.
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+        h ^= h >> 16;
+        h *= 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        CacheSet& set = cache[static_cast<size_t>(h) & (NUM_SETS - 1u)];
+        for (size_t w = 0; w < WAYS; ++w) {
+            const CacheSlot& sl = set.ways[w];
+            if (sl.ptr == ptr && sl.seen_gen == cur_gen && sl.default_K == default_K) {
+                return sl.val;
+            }
         }
         XeBit4PtrMeta res{101, default_K, 0, (default_K % 128 == 0) ? 128 : 64};
         uint64_t snap_gen = cur_gen;
@@ -376,7 +389,12 @@ struct XeBit4MetaRegistry {
             auto it = map.find(ptr);
             if (it != map.end()) res = it->second;
         }
-        sl = CacheSlot{ptr, default_K, snap_gen, res};
+        size_t victim = static_cast<size_t>(set.rr & (WAYS - 1u));
+        for (size_t w = 0; w < WAYS; ++w) {
+            if (set.ways[w].seen_gen != snap_gen) { victim = w; break; }
+        }
+        set.ways[victim] = CacheSlot{ptr, default_K, snap_gen, res};
+        set.rr = static_cast<uint8_t>((victim + 1u) & (WAYS - 1u));
         return res;
     }
 

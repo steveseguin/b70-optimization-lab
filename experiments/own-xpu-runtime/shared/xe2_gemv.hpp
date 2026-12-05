@@ -7038,28 +7038,44 @@ struct HcUpPreMeanQ8PEsimdKernel {
                 const size_t row = static_cast<size_t>(s * E + e);
                 es::simd<uint16_t, 8> d_u16 = es::block_load<uint16_t, 8>(ds_base + row * 8u, al);
                 const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
-                es::simd<float, 32> acc[M_CONST];
-                #pragma unroll
-                for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
-                #pragma unroll
-                for (int s4 = 0; s4 < 2; ++s4) {
-                    es::simd<uint32_t, 32> qw = es::block_load<uint32_t, 32>(
-                        reinterpret_cast<const uint32_t*>(qs_base + row * 256u + static_cast<size_t>(s4) * 128u), al);
-                    auto cb = qw.bit_cast_view<int8_t>();
+                es::simd<uint32_t, 32> q0 = es::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
+                es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
+                // Match M_CONST==1 dot128(q00) + dot128(q01) reduction order for 0-ULP M=1..4 parity!
+                es::simd<float, 32> a0[M_CONST];
+                es::simd<float, 32> a1[M_CONST];
+                {
+                    auto cb0 = q0.bit_cast_view<int8_t>();
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int bi = s4 * 4 + j;
-                        const es::simd<float, 32> wfd = es::simd<float, 32>(cb.template select<32, 1>(j * 32)) * float(df[bi]);
-                        const int k_off = bi * 32;
+                        const es::simd<float, 32> wfd = es::simd<float, 32>(cb0.template select<32, 1>(j * 32)) * float(df[j]);
+                        const int k_off = j * 32;
                         #pragma unroll
                         for (int m = 0; m < M_CONST; ++m) {
-                            acc[m] += wfd * es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
+                            const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
+                            if (j == 0) a0[m] = wfd * lv;
+                            else        a0[m] += wfd * lv;
+                        }
+                    }
+                }
+                {
+                    auto cb1 = q1.bit_cast_view<int8_t>();
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const es::simd<float, 32> wfd = es::simd<float, 32>(cb1.template select<32, 1>(j * 32)) * float(df[4 + j]);
+                        const int k_off = (4 + j) * 32;
+                        #pragma unroll
+                        for (int m = 0; m < M_CONST; ++m) {
+                            const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
+                            if (j == 0) a1[m] = wfd * lv;
+                            else        a1[m] += wfd * lv;
                         }
                     }
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
-                    const float gv = es::reduce<float>(acc[m], std::plus<>{});
+                    const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
                     sum[m] += xn[static_cast<size_t>(m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
                 }
             }
@@ -7075,7 +7091,8 @@ template <int M_CONST>
 inline void launch_hc_up_pre_mean_q8p_esimd(
     sycl::queue& q, const uint8_t* W_up, const float* lo, const float* xn, float* cur_out, int E
 ) {
-    constexpr int WG = 16;
+    // WG=8 (256 WGs = 2048 HW threads, 0 SLM, 0 barriers): identical 1x BW, half NEO IOH rwlock skew on TP=2/4!
+    constexpr int WG = 8;
     const size_t glob = static_cast<size_t>((E + WG - 1) / WG) * WG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(glob, WG),
@@ -7190,7 +7207,8 @@ template <int M_CONST>
 inline void launch_hc_up_pre_mean_bf16_esimd(
     sycl::queue& q, const uint16_t* W_up, const float* lo, const float* xn, float* cur_out, int E
 ) {
-    constexpr int WG = 16;
+    // WG=8 (256 WGs = 2048 HW threads, 0 SLM, 0 barriers): identical 1x BW, half NEO IOH rwlock skew on TP=2/4!
+    constexpr int WG = 8;
     const size_t glob = static_cast<size_t>((E + WG - 1) / WG) * WG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(glob, WG),
@@ -11132,7 +11150,7 @@ inline void launch_moe_ffn_xebit4_xmx(
         const int blk = (meta_dn.had_block == 64 || (FF_exp % 128 != 0)) ? 64 : 128;
         const int n_blks_k = FF_exp / blk;
         const int total = Mpad * n_blks_k;
-        const int wg = 64;
+        const int wg = 8; // Keep ESIMD WG<=8 to avoid Intel NEO IOH per-thread payload rwlock_wrlock cliff!
         const int glob = ((total + wg - 1) / wg) * wg;
         const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
             q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);

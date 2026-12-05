@@ -212,6 +212,21 @@ inline XeBit4ScratchPool& xebit4_scratch_pool() {
     return pool;
 }
 
+// Multi-GPU TP>1 flag: on TP>1, Intel Level Zero NEO's per-thread Indirect Object Heap (IOH)
+// takes a driver-global pthread_rwlock_wrlock on ESIMD (simd_size=1) launches with WG>=16..64.
+// Keeping ESIMD WG<=8 on TP>1 cuts 4-GPU barrier skew by 8-10x (75us -> 9us), while TP=1
+// keeps peak-BW WG=16/32 configurations with zero multi-GPU contention.
+inline std::atomic<bool>& xebit4_multi_gpu_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline void xebit4_set_multi_gpu(bool multi_gpu) noexcept {
+    xebit4_multi_gpu_flag().store(multi_gpu, std::memory_order_relaxed);
+}
+inline bool xebit4_is_multi_gpu() noexcept {
+    return xebit4_multi_gpu_flag().load(std::memory_order_relaxed);
+}
+
 // -----------------------------------------------------------------------------
 // 2. In-Register ESIMD Block-128/64 Signed FWHT (0 SLM, 0 barriers, grf_size<128>, 0 B spill!)
 //    1 thread = 1 Hadamard block of BLOCK (128 or 64) elements.
@@ -325,7 +340,8 @@ inline void launch_xebit4_fwht_f32(
     const int blk = (meta.had_block == 64 || (K % 128 != 0)) ? 64 : 128;
     const int n_blks_k = K / blk;
     const int total = M * n_blks_k;
-    const int wg = (total >= 64) ? 64 : ((total >= 16) ? 16 : 1);
+    // On TP>1, keep ESIMD (simd_size=1) WG<=8 to avoid Intel NEO IOH rwlock_wrlock cliff; TP=1 uses peak WG=64!
+    const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
     const int glob = ((total + wg - 1) / wg) * wg;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     if (blk == 128) {
@@ -344,7 +360,8 @@ inline void launch_xebit4_fwht_f16(
     const int blk = (meta.had_block == 64 || (K % 128 != 0)) ? 64 : 128;
     const int n_blks_k = K / blk;
     const int total = Mpad * n_blks_k;
-    const int wg = 64;
+    // On TP>1, keep ESIMD (simd_size=1) WG<=8 to avoid Intel NEO IOH rwlock_wrlock cliff; TP=1 uses peak WG=64!
+    const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
     const int glob = ((total + wg - 1) / wg) * wg;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     if (blk == 128) {
@@ -545,29 +562,44 @@ inline void launch_gemv_xebit4_m_prerotated(
     const float*    dr = reinterpret_cast<const float*>(W + xebit4_d_offset(N, K));
     const int n_urows = K / 64;
 
+    const bool low_wg = xebit4_is_multi_gpu();
     if ((N % 32) == 0) {
         if constexpr (M_CONST <= 2) {
             if (N >= 32768) {
-                // TPW=16 -> 160 WGs for 80K shortlist (5 exact 32-core waves, 0% tail waste -> 540+ GB/s!)
-                dispatch_gemv_xebit4_cfg<M_CONST, 32, 1, 16>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                // TPW=8, KS=1 -> WG=8 (320 WGs for 80K shortlist = 10 exact 32-core waves, minimal NEO IOH skew!)
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 1, 8>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
                 return;
             }
         }
-        if (N >= 4096 && n_urows >= 4) {
-            dispatch_gemv_xebit4_cfg<M_CONST, 32, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
-            return;
-        }
-        if (N >= 1024 && n_urows >= 16) {
-            dispatch_gemv_xebit4_cfg<M_CONST, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
-            return;
-        }
-        if (N >= 1024 && n_urows >= 8) {
-            dispatch_gemv_xebit4_cfg<M_CONST, 32, 8, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
-            return;
+        if (low_wg) {
+            // TP>1: keep ESIMD WG = TPW * KS <= 8 to minimize Intel NEO IOH rwlock skew!
+            if (N >= 4096 && n_urows >= 4) {
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 4, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                return;
+            }
+            if (N >= 1024 && n_urows >= 8) {
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                return;
+            }
+        } else {
+            if (N >= 4096 && n_urows >= 4) {
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                return;
+            }
+            if (N >= 1024 && n_urows >= 16) {
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                return;
+            }
+            if (N >= 1024 && n_urows >= 8) {
+                dispatch_gemv_xebit4_cfg<M_CONST, 32, 8, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+                return;
+            }
         }
     }
-    if (n_urows >= 16 && N < 1024) {
+    if (!low_wg && n_urows >= 16 && N < 1024) {
         dispatch_gemv_xebit4_cfg<M_CONST, 16, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+    } else if (n_urows >= 8 && N < 1024) {
+        dispatch_gemv_xebit4_cfg<M_CONST, 16, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
     } else if (n_urows >= 4) {
         dispatch_gemv_xebit4_cfg<M_CONST, 16, 4, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
     } else {
@@ -1533,10 +1565,20 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_gu + xebit4_u_offset(N_gu, K));
     const float*    dr = reinterpret_cast<const float*>(W_gu + xebit4_d_offset(N_gu, K));
     const int n_urows = K / 64;
+    if (xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 8) {
+        // On TP=2/4 (sff=256/128), NT=8 doubles WG count (16..32 WGs) to fill Xe2 cores while keeping WG=8!
+        const int n_tiles8 = sff / 8;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles8) * 8u, 8u),
+            ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+        return;
+    }
     const int n_tiles = sff / 16;
-    if (n_urows >= 16) {
+    if (!xebit4_is_multi_gpu() && n_urows >= 16) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 16u, 16u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 16, 16>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+    } else if (n_urows >= 8) {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 8u, 8u),
+            ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 16, 8>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
     } else if (n_urows >= 4) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 4u, 4u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 16, 4>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
@@ -1584,7 +1626,7 @@ inline void launch_xebit4_moe_gate_up_act_esimd(
     const size_t d_off = xebit4_d_offset(N_gu, K);
     const int n_urows = K / 64;
 
-    if ((FF_exp % 32) == 0 && n_urows >= 16) {
+    if (!xebit4_is_multi_gpu() && (FF_exp % 32) == 0 && n_urows >= 16) {
         const int n_wgs = M * top_k * (FF_exp / 32);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 16u, 16u),
             MoeGateUpSwigluXeBit4EsimdKernel<32, 16>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
@@ -1627,7 +1669,9 @@ inline void launch_xebit4_moe_down_reduce_esimd(
     const size_t d_off = xebit4_d_offset(E, FF_exp);
     const int n_urows = FF_exp / 64;
 
-    if ((E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
+    // TP=1: KS_DOWN=4 (534 GB/s peak BW, zero multi-GPU skew).
+    // TP>1: KS_DOWN=1 (WG = top_k = 8, 1 barrier only -> 481 GB/s + minimum Intel NEO IOH rwlock skew!).
+    if (!xebit4_is_multi_gpu() && (E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
         const int n_wgs = M * (E / 32);
         const size_t wg = static_cast<size_t>(top_k) * 4u;
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
@@ -2144,7 +2188,7 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 ) {
     const int n_blks = E / 128;
     const int total = Mpad * n_blks;
-    constexpr int wg = 64;
+    constexpr int wg = 8; // Keep ESIMD WG<=8 to avoid Intel NEO IOH per-thread payload rwlock_wrlock cliff!
     const int glob = ((total + wg - 1) / wg) * wg;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
     sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(E));
@@ -2153,8 +2197,9 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 }
 
 // 7c. Fused Decode HC Up (Q8_0_P, hc=4, hc_lr=256) + Pre-Gated Mean + Block-128 Signed FWHT (M=1..6)
-//     1 WG = 1 (m, blk) Hadamard block of 128 cols -> 16*M WGs (32/48/64 WGs at M=2/3/4 => 100% 32-core fill!!),
-//     lo[256] held permanently in registers (W_up is 2.2 MB -> 100% L2 cache hit across M tokens!), dual-stores cur_f32 + cur_rot!
+//     1 WG = 1 (m, blk) Hadamard block of 128 cols -> 16*M WGs x WG_TH threads (WG_TH=16 on 1x, WG_TH=8 on TP>1
+//     to eliminate NEO IOH rwlock skew!), dual-stores cur_f32 + cur_rot!
+template <int M_CONST, int WG_TH>
 struct HcUpPreMeanFwhtQ8PEsimdKernel {
     const uint8_t* W_up;
     const float* lo;
@@ -2162,7 +2207,7 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
     const int8_t* signs;
     float* cur_out;
     float* cur_rot;
-    int E, n_blks;
+    int E;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -2173,81 +2218,139 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init(static_cast<uint32_t>(128 * sizeof(float)));
+        es::slm_init(static_cast<uint32_t>(M_CONST * 128 * sizeof(float)));
 
-        const int wg_id  = static_cast<int>(it.get_group(0));
-        const int lid    = static_cast<int>(it.get_local_id(0)); // 0..63
-        const int m      = wg_id / n_blks;
-        const int blk    = wg_id % n_blks;
+        const int blk    = static_cast<int>(it.get_group(0));
+        const int lid    = static_cast<int>(it.get_local_id(0)); // 0..WG_TH-1
         const int e_base = blk * 128;
         const size_t total_n = static_cast<size_t>(4) * static_cast<size_t>(E);
         const uint8_t* qs_base = W_up;
         const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(W_up + total_n * 256u);
 
-        const float* lo_m = lo + static_cast<size_t>(m) * 256u;
-        const float* xn_m = xn + static_cast<size_t>(m) * total_n;
-        float* out_m      = cur_out + static_cast<size_t>(m) * static_cast<size_t>(E);
-        float* rot_m      = cur_rot + static_cast<size_t>(m) * static_cast<size_t>(E);
+        constexpr int N_ITERS = 128 / WG_TH;
+        if constexpr (M_CONST == 1) {
+            es::simd<float, 64> lo0 = es::block_load<float, 64>(lo +   0, al);
+            es::simd<float, 64> lo1 = es::block_load<float, 64>(lo +  64, al);
+            es::simd<float, 64> lo2 = es::block_load<float, 64>(lo + 128, al);
+            es::simd<float, 64> lo3 = es::block_load<float, 64>(lo + 192, al);
 
-        es::simd<float, 64> lo0 = es::block_load<float, 64>(lo_m +   0, al);
-        es::simd<float, 64> lo1 = es::block_load<float, 64>(lo_m +  64, al);
-        es::simd<float, 64> lo2 = es::block_load<float, 64>(lo_m + 128, al);
-        es::simd<float, 64> lo3 = es::block_load<float, 64>(lo_m + 192, al);
+            auto dot128 = [&](es::simd<uint32_t, 32>& qw, const es::simd<float, 8>& df, int off_d,
+                              es::simd<float, 64>& la, es::simd<float, 64>& lb) SYCL_ESIMD_FUNCTION -> es::simd<float, 32> {
+                auto cb = qw.bit_cast_view<int8_t>();
+                es::simd<float, 32> a = (es::simd<float, 32>(cb.template select<32, 1>( 0)) * float(df[off_d + 0])) * la.template select<32, 1>( 0);
+                a += (es::simd<float, 32>(cb.template select<32, 1>(32)) * float(df[off_d + 1])) * la.template select<32, 1>(32);
+                a += (es::simd<float, 32>(cb.template select<32, 1>(64)) * float(df[off_d + 2])) * lb.template select<32, 1>( 0);
+                a += (es::simd<float, 32>(cb.template select<32, 1>(96)) * float(df[off_d + 3])) * lb.template select<32, 1>(32);
+                return a;
+            };
 
-        auto dot128 = [&](es::simd<uint32_t, 32>& qw, const es::simd<float, 8>& df, int off_d,
-                          es::simd<float, 64>& la, es::simd<float, 64>& lb) SYCL_ESIMD_FUNCTION -> es::simd<float, 32> {
-            auto cb = qw.bit_cast_view<int8_t>();
-            es::simd<float, 32> a = (es::simd<float, 32>(cb.template select<32, 1>( 0)) * float(df[off_d + 0])) * la.template select<32, 1>( 0);
-            a += (es::simd<float, 32>(cb.template select<32, 1>(32)) * float(df[off_d + 1])) * la.template select<32, 1>(32);
-            a += (es::simd<float, 32>(cb.template select<32, 1>(64)) * float(df[off_d + 2])) * lb.template select<32, 1>( 0);
-            a += (es::simd<float, 32>(cb.template select<32, 1>(96)) * float(df[off_d + 3])) * lb.template select<32, 1>(32);
-            return a;
-        };
+            #pragma nounroll
+            for (int iter = 0; iter < N_ITERS; ++iter) {
+                const int local_e = iter * WG_TH + lid;
+                const int e = e_base + local_e;
+                const size_t r0 = static_cast<size_t>(0 * E + e);
+                const size_t r1 = static_cast<size_t>(1 * E + e);
+                const size_t r2 = static_cast<size_t>(2 * E + e);
+                const size_t r3 = static_cast<size_t>(3 * E + e);
+                es::simd<uint16_t, 8> du0 = es::block_load<uint16_t, 8>(ds_base + r0 * 8u, al);
+                es::simd<uint16_t, 8> du1 = es::block_load<uint16_t, 8>(ds_base + r1 * 8u, al);
+                es::simd<uint16_t, 8> du2 = es::block_load<uint16_t, 8>(ds_base + r2 * 8u, al);
+                es::simd<uint16_t, 8> du3 = es::block_load<uint16_t, 8>(ds_base + r3 * 8u, al);
+                es::simd<uint32_t, 32> q00 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r0 * 256u), al);
+                es::simd<uint32_t, 32> q10 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r1 * 256u), al);
+                es::simd<uint32_t, 32> q20 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r2 * 256u), al);
+                es::simd<uint32_t, 32> q30 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r3 * 256u), al);
 
-        #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int local_e = half * 64 + lid;
-            const int e = e_base + local_e;
-            const size_t r0 = static_cast<size_t>(0 * E + e);
-            const size_t r1 = static_cast<size_t>(1 * E + e);
-            const size_t r2 = static_cast<size_t>(2 * E + e);
-            const size_t r3 = static_cast<size_t>(3 * E + e);
-            es::simd<uint16_t, 8> du0 = es::block_load<uint16_t, 8>(ds_base + r0 * 8u, al);
-            es::simd<uint16_t, 8> du1 = es::block_load<uint16_t, 8>(ds_base + r1 * 8u, al);
-            es::simd<uint16_t, 8> du2 = es::block_load<uint16_t, 8>(ds_base + r2 * 8u, al);
-            es::simd<uint16_t, 8> du3 = es::block_load<uint16_t, 8>(ds_base + r3 * 8u, al);
-            es::simd<uint32_t, 32> q00 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r0 * 256u), al);
-            es::simd<uint32_t, 32> q10 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r1 * 256u), al);
-            es::simd<uint32_t, 32> q20 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r2 * 256u), al);
-            es::simd<uint32_t, 32> q30 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r3 * 256u), al);
+                const es::simd<float, 8> df0 = es::simd<sycl::half, 8>(du0.bit_cast_view<sycl::half>());
+                const es::simd<float, 8> df1 = es::simd<sycl::half, 8>(du1.bit_cast_view<sycl::half>());
+                const es::simd<float, 8> df2 = es::simd<sycl::half, 8>(du2.bit_cast_view<sycl::half>());
+                const es::simd<float, 8> df3 = es::simd<sycl::half, 8>(du3.bit_cast_view<sycl::half>());
 
-            const es::simd<float, 8> df0 = es::simd<sycl::half, 8>(du0.bit_cast_view<sycl::half>());
-            const es::simd<float, 8> df1 = es::simd<sycl::half, 8>(du1.bit_cast_view<sycl::half>());
-            const es::simd<float, 8> df2 = es::simd<sycl::half, 8>(du2.bit_cast_view<sycl::half>());
-            const es::simd<float, 8> df3 = es::simd<sycl::half, 8>(du3.bit_cast_view<sycl::half>());
+                es::simd<uint32_t, 32> q01 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r0 * 256u + 128u), al);
+                es::simd<uint32_t, 32> q11 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r1 * 256u + 128u), al);
+                es::simd<uint32_t, 32> q21 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r2 * 256u + 128u), al);
+                es::simd<uint32_t, 32> q31 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r3 * 256u + 128u), al);
 
-            es::simd<uint32_t, 32> q01 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r0 * 256u + 128u), al);
-            es::simd<uint32_t, 32> q11 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r1 * 256u + 128u), al);
-            es::simd<uint32_t, 32> q21 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r2 * 256u + 128u), al);
-            es::simd<uint32_t, 32> q31 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + r3 * 256u + 128u), al);
+                const float g0 = es::reduce<float>(dot128(q00, df0, 0, lo0, lo1) + dot128(q01, df0, 4, lo2, lo3), std::plus<>{});
+                const float g1 = es::reduce<float>(dot128(q10, df1, 0, lo0, lo1) + dot128(q11, df1, 4, lo2, lo3), std::plus<>{});
+                const float g2 = es::reduce<float>(dot128(q20, df2, 0, lo0, lo1) + dot128(q21, df2, 4, lo2, lo3), std::plus<>{});
+                const float g3 = es::reduce<float>(dot128(q30, df3, 0, lo0, lo1) + dot128(q31, df3, 4, lo2, lo3), std::plus<>{});
+                const float outv = (xn[r0] * (1.0f / (1.0f + es::exp(-g0)))
+                                  + xn[r1] * (1.0f / (1.0f + es::exp(-g1)))
+                                  + xn[r2] * (1.0f / (1.0f + es::exp(-g2)))
+                                  + xn[r3] * (1.0f / (1.0f + es::exp(-g3)))) * 0.25f;
+                cur_out[e] = outv;
+                es::slm_scalar_store<float>(static_cast<uint32_t>(local_e * sizeof(float)), outv);
+            }
+        } else {
+            // M=2..6: M-batched weight reuse (reads W_up ONCE for all M_CONST tokens, 0-ULP bit-exact with M=1!)
+            #pragma nounroll
+            for (int iter = 0; iter < N_ITERS; ++iter) {
+                const int local_e = iter * WG_TH + lid;
+                const int e = e_base + local_e;
+                float sum[M_CONST];
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) sum[m] = 0.0f;
 
-            const float g0 = es::reduce<float>(dot128(q00, df0, 0, lo0, lo1) + dot128(q01, df0, 4, lo2, lo3), std::plus<>{});
-            const float g1 = es::reduce<float>(dot128(q10, df1, 0, lo0, lo1) + dot128(q11, df1, 4, lo2, lo3), std::plus<>{});
-            const float g2 = es::reduce<float>(dot128(q20, df2, 0, lo0, lo1) + dot128(q21, df2, 4, lo2, lo3), std::plus<>{});
-            const float g3 = es::reduce<float>(dot128(q30, df3, 0, lo0, lo1) + dot128(q31, df3, 4, lo2, lo3), std::plus<>{});
-            const float outv = (xn_m[r0] * (1.0f / (1.0f + es::exp(-g0)))
-                              + xn_m[r1] * (1.0f / (1.0f + es::exp(-g1)))
-                              + xn_m[r2] * (1.0f / (1.0f + es::exp(-g2)))
-                              + xn_m[r3] * (1.0f / (1.0f + es::exp(-g3)))) * 0.25f;
-            out_m[e] = outv;
-            es::slm_scalar_store<float>(static_cast<uint32_t>(local_e * sizeof(float)), outv);
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const size_t row = static_cast<size_t>(s * E + e);
+                    es::simd<uint16_t, 8> d_u16 = es::block_load<uint16_t, 8>(ds_base + row * 8u, al);
+                    const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
+                    es::simd<uint32_t, 32> q0 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
+                    es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
+                    es::simd<float, 32> a0[M_CONST];
+                    es::simd<float, 32> a1[M_CONST];
+                    {
+                        auto cb0 = q0.bit_cast_view<int8_t>();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const es::simd<float, 32> wfd = es::simd<float, 32>(cb0.template select<32, 1>(j * 32)) * float(df[j]);
+                            const int k_off = j * 32;
+                            #pragma unroll
+                            for (int m = 0; m < M_CONST; ++m) {
+                                const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
+                                if (j == 0) a0[m] = wfd * lv;
+                                else        a0[m] += wfd * lv;
+                            }
+                        }
+                    }
+                    {
+                        auto cb1 = q1.bit_cast_view<int8_t>();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const es::simd<float, 32> wfd = es::simd<float, 32>(cb1.template select<32, 1>(j * 32)) * float(df[4 + j]);
+                            const int k_off = (4 + j) * 32;
+                            #pragma unroll
+                            for (int m = 0; m < M_CONST; ++m) {
+                                const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
+                                if (j == 0) a1[m] = wfd * lv;
+                                else        a1[m] += wfd * lv;
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
+                        sum[m] += xn[static_cast<size_t>(m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float outv = sum[m] * 0.25f;
+                    cur_out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(e)] = outv;
+                    es::slm_scalar_store<float>(static_cast<uint32_t>((m * 128 + local_e) * sizeof(float)), outv);
+                }
+            }
         }
         es::barrier();
-        if (lid == 0) {
-            es::simd<float, 128> v = es::slm_block_load<float, 128>(0u);
+        // Parallel FWHT_128 across all M_CONST tokens simultaneously (M_CONST <= 6 <= WG_TH)!
+        if (lid < M_CONST) {
+            const int m = lid;
+            es::simd<float, 128> v = es::slm_block_load<float, 128>(static_cast<uint32_t>(m * 128 * sizeof(float)));
             es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + e_base);
             detail::fwht_inplace_esimd<128>(v, s8);
-            es::block_store<float, 128>(rot_m + e_base, v, al);
+            es::block_store<float, 128>(cur_rot + static_cast<size_t>(m) * static_cast<size_t>(E) + e_base, v, al);
         }
     }
 };
@@ -2256,17 +2359,33 @@ inline bool launch_xebit4_hc_up_pre_mean_fwht_q8p(
     sycl::queue& q, const uint8_t* W_up, const float* lo, const float* xn,
     float* cur_out, int E, int M, int had_seed
 ) {
-    // 0 = disabled, 1 = fuse M>=2 only, 2 = fuse M>=1 (default: 0-ULP identical across M=1..6, +5 tok/s on MTP=0!)
-    static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", 2);
-    if (fuse_hc <= 0 || M <= 0 || M > 6 || (E % 128) != 0) return false;
-    if (M == 1 && fuse_hc < 2) return false;
+    // 0 = disabled (TP>1 default: 2048-thread WG=8 M-batched HcUpPreMeanQ8P [392 GB/s] + WG=8 FWHT!),
+    // 2 = fuse M>=1 (TP=1 default: WG=64 M-batched, 0-ULP identical across M=1..6!)
+    static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
+    const bool mgpu = xebit4_is_multi_gpu();
+    const int eff_fuse = (fuse_hc >= 0) ? fuse_hc : (mgpu ? 0 : 2);
+    if (eff_fuse <= 0 || M <= 0 || M > 6 || (E % 128) != 0) return false;
+    if (M == 1 && eff_fuse < 2) return false;
     if (((reinterpret_cast<uintptr_t>(W_up) & 15u) != 0u) || ((reinterpret_cast<uintptr_t>(lo) & 15u) != 0u)) return false;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
-    const int n_blks = E / 128;
-    const size_t n_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_blks);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(n_wgs * 64u, 64u),
-        HcUpPreMeanFwhtQ8PEsimdKernel{W_up, lo, xn, d_signs, cur_out, X_rot, E, n_blks}));
+    const size_t n_blks = static_cast<size_t>(E / 128);
+    auto dispatch_wg = [&](auto wg_tag) {
+        constexpr int WG = decltype(wg_tag)::value;
+        auto dispatch_m = [&](auto m_tag) {
+            constexpr int MC = decltype(m_tag)::value;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(n_blks * static_cast<size_t>(WG), static_cast<size_t>(WG)),
+                HcUpPreMeanFwhtQ8PEsimdKernel<MC, WG>{W_up, lo, xn, d_signs, cur_out, X_rot, E}));
+        };
+        if (M == 1)      dispatch_m(std::integral_constant<int, 1>{});
+        else if (M == 2) dispatch_m(std::integral_constant<int, 2>{});
+        else if (M == 3) dispatch_m(std::integral_constant<int, 3>{});
+        else if (M == 4) dispatch_m(std::integral_constant<int, 4>{});
+        else if (M == 5) dispatch_m(std::integral_constant<int, 5>{});
+        else             dispatch_m(std::integral_constant<int, 6>{});
+    };
+    if (mgpu) dispatch_wg(std::integral_constant<int, 8>{});
+    else      dispatch_wg(std::integral_constant<int, 64>{});
     return true;
 }
 
@@ -2333,14 +2452,14 @@ inline void launch_xebit4_mul_sigmoid_gate_fwht(
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         const int total = Mpad * n_blks_k;
-        constexpr int wg = 64;
+        const int wg = xebit4_is_multi_gpu() ? 8 : 64;
         const int glob = ((total + wg - 1) / wg) * wg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             MulSigmoidGateFwhtEsimdKernel<true>{attn, gate, d_signs, nullptr, P_rot, M, Mpad, K, n_blks_k, meta.had_k_off}));
     } else {
         float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
         const int total = M * n_blks_k;
-        const int wg = (total >= 64) ? 64 : ((total >= 16) ? 16 : 1);
+        const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
         const int glob = ((total + wg - 1) / wg) * wg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             MulSigmoidGateFwhtEsimdKernel<false>{attn, gate, d_signs, X_rot, nullptr, M, M, K, n_blks_k, meta.had_k_off}));
@@ -2520,21 +2639,25 @@ inline void launch_xebit4_qkv_gemv_m(
     const float* X_rot, int K
 ) {
     constexpr int NT = 32;
-    constexpr int KS = 16;
-    constexpr int TPW = 1; // 288 WGs = 9.0 exact 32-core waves (0% tail waste!)
+    constexpr int TPW = 1;
     const int t_q = Nq / NT, t_qk = t_q + Nk / NT, t_tot = t_qk + Nv / NT;
     const int n_wgs = (t_tot + TPW - 1) / TPW;
-    const size_t wg = static_cast<size_t>(TPW * KS);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
-        GemvXeBit4QkvEsimdKernel<M_CONST, NT, KS, TPW>{
-            reinterpret_cast<const uint32_t*>(Wq), reinterpret_cast<const uint16_t*>(Wq + xebit4_u_offset(Nq, K)),
-            reinterpret_cast<const float*>(Wq + xebit4_d_offset(Nq, K)), Yq, Nq,
-            reinterpret_cast<const uint32_t*>(Wk), reinterpret_cast<const uint16_t*>(Wk + xebit4_u_offset(Nk, K)),
-            reinterpret_cast<const float*>(Wk + xebit4_d_offset(Nk, K)), Yk, Nk,
-            reinterpret_cast<const uint32_t*>(Wv), reinterpret_cast<const uint16_t*>(Wv + xebit4_u_offset(Nv, K)),
-            reinterpret_cast<const float*>(Wv + xebit4_d_offset(Nv, K)), Yv, Nv,
-            X_rot, K, K / 64, t_q, t_qk, t_tot
-        }));
+    auto launch_ks = [&](auto ks_tag) {
+        constexpr int KS = decltype(ks_tag)::value;
+        const size_t wg = static_cast<size_t>(TPW * KS);
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
+            GemvXeBit4QkvEsimdKernel<M_CONST, NT, KS, TPW>{
+                reinterpret_cast<const uint32_t*>(Wq), reinterpret_cast<const uint16_t*>(Wq + xebit4_u_offset(Nq, K)),
+                reinterpret_cast<const float*>(Wq + xebit4_d_offset(Nq, K)), Yq, Nq,
+                reinterpret_cast<const uint32_t*>(Wk), reinterpret_cast<const uint16_t*>(Wk + xebit4_u_offset(Nk, K)),
+                reinterpret_cast<const float*>(Wk + xebit4_d_offset(Nk, K)), Yk, Nk,
+                reinterpret_cast<const uint32_t*>(Wv), reinterpret_cast<const uint16_t*>(Wv + xebit4_u_offset(Nv, K)),
+                reinterpret_cast<const float*>(Wv + xebit4_d_offset(Nv, K)), Yv, Nv,
+                X_rot, K, K / 64, t_q, t_qk, t_tot
+            }));
+    };
+    if (xebit4_is_multi_gpu()) launch_ks(std::integral_constant<int, 8>{});
+    else                       launch_ks(std::integral_constant<int, 16>{});
 }
 
 inline void launch_xebit4_qkv_gemv_esimd(
@@ -2746,7 +2869,10 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false
 ) {
     const XeBit4PtrMeta meta_dn = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
-    if ((FF_exp % 128) != 0 || meta_dn.had_block != 128 || (K / 64) < 8) return false;
+    // On TP>1, fused 128-col WG has WG=32 (or underfills 32 Xe-cores at FF_exp=128);
+    // fall back to MoeGateUpSwigluXeBit4EsimdKernel<32,8> (WG=8, 32*M..64*M WGs -> 100% 32-core fill + minimal NEO skew!).
+    // On TP=1 (zero multi-GPU skew), fused <32,8> (WG=32, 32*M WGs) hits peak 568 GB/s in 1 launch!
+    if (xebit4_is_multi_gpu() || FF_exp < 256 || (FF_exp % 128) != 0 || meta_dn.had_block != 128 || (K / 64) < 8) return false;
 
     const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, K);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
@@ -2761,7 +2887,7 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     const size_t d_off = xebit4_d_offset(N_gu, K);
     const int n_urows  = K / 64;
     const int n_wgs    = M * top_k * (FF_exp / 128);
-    constexpr size_t wg = 4u * 8u; // 32 threads/WG
+    constexpr size_t wg = 4u * 8u; // 32 threads/WG (TP=1 peak BW)
     prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
         MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8>{
             W_gu, X_rot, exp_ids, d_signs_dn, act_rot_out, exp_b, u_off, d_off,
@@ -2772,23 +2898,25 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
 
 // 7g. Fused Shared-Expert Down + Parallel In-SLM FWHT_128(act) + In-SLM Sigmoid(dot(x, w_gate)) + Add to p_out!
 //     Eliminates 80 decode launches/step (40 FWHT + 40 shexp_gate_add) + 40 global d_shexp_out round-trips!
-//     (M=1..6, sff=512, E=2048, NT=16, KS=8, TPW=2 -> 64 WGs x 16 threads = 2 full 32-core waves, 2 barriers, 0 B spill!)
-template <int M_CONST>
+//     Supports SFF_CONST in {128, 256, 512} (TP=4 / TP=2 / TP=1) with WG = TPW * KS = 8 ALWAYS (2x WGs = full 32-core
+//     fill even at sff=128 AND half Intel NEO IOH rwlock skew!), 2 barriers, 0 B spill!
+template <int M_CONST, int SFF_CONST>
 struct ShexpDownGateAddXeBit4EsimdKernel {
     static constexpr int NT = 16;
-    static constexpr int KS = 8;
-    static constexpr int TPW = 2;
-    static constexpr int WG = TPW * KS; // 16
+    static constexpr int KS = SFF_CONST / 64;   // 8 (512), 4 (256), 2 (128)
+    static constexpr int TPW = 8 / KS;          // 1 (512), 2 (256), 4 (128)
+    static constexpr int WG = TPW * KS;         // 8 always
+    static constexpr int N_BLKS = SFF_CONST / 128; // 4, 2, 1
 
-    const uint32_t* q_pack; // [512/8, E]
-    const uint16_t* u_pack; // [512/64, E]
+    const uint32_t* q_pack; // [SFF_CONST/8, E]
+    const uint16_t* u_pack; // [SFF_CONST/64, E]
     const float* d_row;     // [E]
-    const float* act_in;    // [M_CONST, 512]
-    const int8_t* signs;    // [512]
+    const float* act_in;    // [M_CONST, SFF_CONST]
+    const int8_t* signs;    // [K_global]
     const float* x_cur;     // [M_CONST, 2048]
     const float* w_gate;    // [2048] (nullable; if null -> gate = 1.0)
     float* dst;             // [M_CONST, E] (added in-place!)
-    int E, sff, k_sign_off;
+    int E, k_sign_off;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -2800,49 +2928,55 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
         // Non-overlapping SLM regions eliminate the mid-kernel reuse barrier (only 2 barriers total!):
-        //   [0 .. SLM_DOT_BYTES):                       M_CONST * 16 floats (gate dot partials)
-        //   [SLM_DOT_BYTES .. SLM_RED_OFF):             M_CONST * 512 floats (rotated act)
+        //   [0 .. SLM_DOT_BYTES):                       M_CONST * 16 floats (exact 16 logical gate dot partials!)
+        //   [SLM_DOT_BYTES .. SLM_RED_OFF):             M_CONST * SFF_CONST floats (rotated act)
         //   [SLM_RED_OFF .. SLM_RED_OFF+SLM_RED_BYTES): TPW * KS * M_CONST * NT floats (KS reduce)
         constexpr uint32_t SLM_DOT_BYTES = static_cast<uint32_t>(M_CONST * 16 * sizeof(float));
-        constexpr uint32_t SLM_ACT_BYTES = static_cast<uint32_t>(M_CONST * 512 * sizeof(float));
+        constexpr uint32_t SLM_ACT_BYTES = static_cast<uint32_t>(M_CONST * SFF_CONST * sizeof(float));
         constexpr uint32_t SLM_RED_OFF   = SLM_DOT_BYTES + SLM_ACT_BYTES;
         constexpr uint32_t SLM_RED_BYTES = static_cast<uint32_t>(TPW * KS * M_CONST * NT * sizeof(float));
         es::slm_init(SLM_RED_OFF + SLM_RED_BYTES);
 
-        const int lid = static_cast<int>(it.get_local_id(0)); // 0..15
-        const int lt  = lid / KS; // 0..1
-        const int ks  = lid % KS; // 0..7
+        const int lid = static_cast<int>(it.get_local_id(0)); // 0..7
+        const int lt  = lid / KS; // 0..TPW-1
+        const int ks  = lid % KS; // 0..KS-1
         const int n0  = (static_cast<int>(it.get_group(0)) * TPW + lt) * NT;
         if (n0 >= E) return;
 
-        // 1a. Compute gate dot product partials (16 threads x 128 floats = 2048!)
+        // 1a. Compute exact 16 logical gate dot partials (8 threads x 2 chunks of 128 floats = 2048!)
         if (w_gate != nullptr) {
-            const int e_off = lid * 128;
-            const es::simd<float, 64> w0 = es::block_load<float, 64>(w_gate + e_off,      al);
-            const es::simd<float, 64> w1 = es::block_load<float, 64>(w_gate + e_off + 64, al);
             #pragma unroll
-            for (int m = 0; m < M_CONST; ++m) {
-                const float* xm = x_cur + static_cast<size_t>(m) * static_cast<size_t>(E) + e_off;
-                es::simd<float, 64> p = es::block_load<float, 64>(xm, al) * w0
-                                      + es::block_load<float, 64>(xm + 64, al) * w1;
-                const float s = es::reduce<float>(p, std::plus<>{});
-                es::slm_scalar_store<float>(static_cast<uint32_t>((m * 16 + lid) * sizeof(float)), s);
+            for (int c = 0; c < 2; ++c) {
+                const int p_idx = lid * 2 + c;
+                const int e_off = p_idx * 128;
+                const es::simd<float, 64> w0 = es::block_load<float, 64>(w_gate + e_off +  0, al);
+                const es::simd<float, 64> w1 = es::block_load<float, 64>(w_gate + e_off + 64, al);
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float* xm = x_cur + static_cast<size_t>(m) * static_cast<size_t>(E) + e_off;
+                    es::simd<float, 64> p = es::block_load<float, 64>(xm +  0, al) * w0
+                                          + es::block_load<float, 64>(xm + 64, al) * w1;
+                    const float s = es::reduce<float>(p, std::plus<>{});
+                    es::slm_scalar_store<float>(static_cast<uint32_t>((m * 16 + p_idx) * sizeof(float)), s);
+                }
             }
         }
 
-        // 1b. Parallel FWHT_128 across ALL 4 * M_CONST blocks using all 16 threads!
-        for (int idx = lid; idx < 4 * M_CONST; idx += WG) {
-            const int m   = idx >> 2;
-            const int blk = idx & 3;
+        // 1b. Parallel FWHT_128 across ALL N_BLKS * M_CONST blocks using all 8 threads!
+        for (int idx = lid; idx < N_BLKS * M_CONST; idx += WG) {
+            const int m   = idx / N_BLKS;
+            const int blk = idx % N_BLKS;
             const int k0  = blk * 128;
             const es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + k_sign_off + k0);
-            es::simd<float, 128> v = es::block_load<float, 128>(act_in + static_cast<size_t>(m) * 512u + k0, al);
+            es::simd<float, 128> v = es::block_load<float, 128>(
+                act_in + static_cast<size_t>(m) * static_cast<size_t>(SFF_CONST) + k0, al);
             detail::fwht_inplace_esimd<128>(v, s8);
-            es::slm_block_store<float, 128>(SLM_DOT_BYTES + static_cast<uint32_t>((m * 512 + k0) * sizeof(float)), v);
+            es::slm_block_store<float, 128>(
+                SLM_DOT_BYTES + static_cast<uint32_t>((m * SFF_CONST + k0) * sizeof(float)), v);
         }
         es::barrier();
 
-        // 2. XeBit4 GEMV reading rotated act directly from SLM (KS=8 -> 1 ur per thread!)
+        // 2. XeBit4 GEMV reading rotated act directly from SLM (KS == SFF_CONST/64 -> 1 ur per thread!)
         const int ur = ks;
         const size_t E_sz = static_cast<size_t>(E);
         const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(u_pack + static_cast<size_t>(ur) * E_sz + n0);
@@ -2863,7 +2997,8 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
             float sx[M_CONST];
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) {
-                xv[m] = es::slm_block_load<float, 16>(SLM_DOT_BYTES + static_cast<uint32_t>((m * 512 + k_g) * sizeof(float)));
+                xv[m] = es::slm_block_load<float, 16>(
+                    SLM_DOT_BYTES + static_cast<uint32_t>((m * SFF_CONST + k_g) * sizeof(float)));
                 sx[m] = es::reduce<float>(xv[m], std::plus<>{});
             }
             es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
@@ -2950,26 +3085,33 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const float* x_cur, const float* w_gate, float* dst,
     int E, int sff, int M
 ) {
-    if (M <= 0 || M > 6 || sff != 512 || E != 2048) return false;
+    if (M <= 0 || M > 6 || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, sff);
     if (meta.had_block != 128) return false;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff);
     const uint32_t* qp = reinterpret_cast<const uint32_t*>(W_down);
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_down + xebit4_u_offset(E, sff));
     const float*    dr = reinterpret_cast<const float*>(W_down + xebit4_d_offset(E, sff));
-    const size_t n_wgs = static_cast<size_t>(E / (16 * 2)); // 64 WGs = 2 full 32-core waves!
-    constexpr size_t wg = 16u;
-    auto launch = [&](auto m_tag) {
-        constexpr int MC = decltype(m_tag)::value;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(n_wgs * wg, wg),
-            ShexpDownGateAddXeBit4EsimdKernel<MC>{qp, up, dr, act_in, d_signs, x_cur, w_gate, dst, E, sff, meta.had_k_off}));
+    constexpr size_t wg = 8u;
+    auto launch_sff = [&](auto sff_tag) {
+        constexpr int SFFC = decltype(sff_tag)::value;
+        constexpr int TPWC = 8 / (SFFC / 64);
+        const size_t n_wgs = static_cast<size_t>(E / (16 * TPWC));
+        auto launch_m = [&](auto m_tag) {
+            constexpr int MC = decltype(m_tag)::value;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(n_wgs * wg, wg),
+                ShexpDownGateAddXeBit4EsimdKernel<MC, SFFC>{qp, up, dr, act_in, d_signs, x_cur, w_gate, dst, E, meta.had_k_off}));
+        };
+        if (M == 1)      launch_m(std::integral_constant<int, 1>{});
+        else if (M == 2) launch_m(std::integral_constant<int, 2>{});
+        else if (M == 3) launch_m(std::integral_constant<int, 3>{});
+        else if (M == 4) launch_m(std::integral_constant<int, 4>{});
+        else if (M == 5) launch_m(std::integral_constant<int, 5>{});
+        else             launch_m(std::integral_constant<int, 6>{});
     };
-    if (M == 1)      launch(std::integral_constant<int, 1>{});
-    else if (M == 2) launch(std::integral_constant<int, 2>{});
-    else if (M == 3) launch(std::integral_constant<int, 3>{});
-    else if (M == 4) launch(std::integral_constant<int, 4>{});
-    else if (M == 5) launch(std::integral_constant<int, 5>{});
-    else             launch(std::integral_constant<int, 6>{});
+    if (sff == 512)      launch_sff(std::integral_constant<int, 512>{});
+    else if (sff == 256) launch_sff(std::integral_constant<int, 256>{});
+    else                 launch_sff(std::integral_constant<int, 128>{});
     return true;
 }
 
