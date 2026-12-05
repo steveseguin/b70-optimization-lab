@@ -8,7 +8,11 @@
 //   - 20 ms destructor drain after q.wait() + sycl::free() to prevent copy-engine resets on rapid exit.
 
 #include "gguf.hpp"
+#include "safetensors.hpp"
 
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <sycl/sycl.hpp>
 #if defined(__linux__) && __has_include(<level_zero/ze_api.h>)
 #include <dlfcn.h>
@@ -319,6 +323,48 @@ struct DevWeight {
     size_t nbytes = 0;
 };
 
+struct XeBit4PtrMeta {
+    int had_seed = 101;
+    int had_k_global = 0;
+    int had_k_off = 0;
+    int had_block = 128;
+};
+
+struct XeBit4MetaRegistry {
+    std::mutex mu;
+    std::unordered_map<const uint8_t*, XeBit4PtrMeta> map;
+    std::atomic<bool> has_nondefault{false};
+
+    static XeBit4MetaRegistry& instance() {
+        static XeBit4MetaRegistry reg;
+        return reg;
+    }
+
+    void set(const uint8_t* ptr, const XeBit4PtrMeta& m) {
+        if (!ptr) return;
+        const bool nondef = (m.had_seed != 101 || m.had_k_off != 0 || m.had_block != 128);
+        std::lock_guard<std::mutex> lk(mu);
+        map[ptr] = m;
+        if (nondef) has_nondefault.store(true, std::memory_order_release);
+    }
+
+    XeBit4PtrMeta get(const uint8_t* ptr, int default_K) {
+        if (!has_nondefault.load(std::memory_order_acquire)) {
+            return XeBit4PtrMeta{101, default_K, 0, (default_K % 128 == 0) ? 128 : 64};
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = map.find(ptr);
+        if (it != map.end()) return it->second;
+        return XeBit4PtrMeta{101, default_K, 0, (default_K % 128 == 0) ? 128 : 64};
+    }
+
+    void erase(const void* ptr) {
+        if (!ptr) return;
+        std::lock_guard<std::mutex> lk(mu);
+        map.erase(static_cast<const uint8_t*>(ptr));
+    }
+};
+
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
@@ -356,7 +402,7 @@ struct DeviceContext {
         if (this != &o) {
             if (!allocs.empty()) {
                 try { q.wait(); } catch (...) {}
-                for (void* p : allocs) sycl::free(p, ctx);
+                for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
             }
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
@@ -374,7 +420,7 @@ struct DeviceContext {
     ~DeviceContext() {
         if (!allocs.empty()) {
             try { q.wait(); } catch (...) {}
-            for (void* p : allocs) sycl::free(p, ctx);
+            for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
@@ -788,6 +834,519 @@ struct DeviceContext {
             throw std::runtime_error("Expected F32/F16/BF16 vector tensor: " + ti.name);
         }
         return p;
+    }
+
+    // -------------------------------------------------------------------------
+    // Safetensors / XeBit4 Clean-Room Upload Helpers (1x / 2x / 4x TP)
+    // -------------------------------------------------------------------------
+    static inline uint16_t f32_to_f16_bits_host(float f) {
+        sycl::half h = static_cast<sycl::half>(f);
+        return sycl::bit_cast<uint16_t>(h);
+    }
+
+    static inline void quantize_bf16_rows_to_q8p(
+        const uint8_t* src_bf16, int n_rows, int K,
+        int8_t* dst_qs, uint16_t* dst_sc
+    ) {
+        const int nb = K / 32;
+        auto worker = [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t* row_p = src_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K) * 2u;
+                int8_t* qr = dst_qs + static_cast<size_t>(r) * static_cast<size_t>(K);
+                uint16_t* sr = dst_sc + static_cast<size_t>(r) * static_cast<size_t>(nb);
+                for (int b = 0; b < nb; ++b) {
+                    float vals[32];
+                    float amax = 0.0f;
+                    const uint8_t* bp = row_p + static_cast<size_t>(b) * 64u;
+                    for (int i = 0; i < 32; ++i) {
+                        const float v = bf16_bits_to_f32(rd_u16(bp + 2 * i));
+                        vals[i] = v;
+                        const float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const float d = amax / 127.0f;
+                    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    sr[b] = f32_to_f16_bits_host(d);
+                    for (int i = 0; i < 32; ++i) {
+                        int qv = static_cast<int>(std::lround(vals[i] * id));
+                        if (qv > 127) qv = 127;
+                        if (qv < -127) qv = -127;
+                        qr[b * 32 + i] = static_cast<int8_t>(qv);
+                    }
+                }
+            }
+        };
+        const int n_thr = (n_rows >= 512)
+            ? std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())))
+            : 1;
+        if (n_thr <= 1) {
+            worker(0, n_rows);
+            return;
+        }
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<size_t>(n_thr - 1));
+        const int chunk = (n_rows + n_thr - 1) / n_thr;
+        for (int t = 1; t < n_thr; ++t) {
+            const int r0 = t * chunk;
+            const int r1 = std::min(n_rows, r0 + chunk);
+            if (r0 < r1) ths.emplace_back(worker, r0, r1);
+        }
+        worker(0, std::min(n_rows, chunk));
+        for (auto& th : ths) th.join();
+    }
+
+    float* upload_sf_f32(const SFTensorInfo& ti, float add_offset = 0.0f, bool neg_exp = false,
+                         size_t elem_off = 0, size_t elem_cnt = 0) {
+        size_t total = 1;
+        for (int64_t d : ti.shape) total *= static_cast<size_t>(d);
+        const size_t count = (elem_cnt == 0) ? (total - elem_off) : elem_cnt;
+        float* p = alloc_dev<float>(count);
+        std::vector<float> tmp(count);
+        if (ti.ggml_type == GGML_F32) {
+            std::memcpy(tmp.data(), ti.host_ptr + elem_off * 4u, count * 4u);
+        } else if (ti.ggml_type == GGML_BF16) {
+            for (size_t i = 0; i < count; ++i) tmp[i] = bf16_bits_to_f32(rd_u16(ti.host_ptr + 2u * (elem_off + i)));
+        } else if (ti.ggml_type == GGML_F16) {
+            for (size_t i = 0; i < count; ++i) tmp[i] = f16_bits_to_f32(rd_u16(ti.host_ptr + 2u * (elem_off + i)));
+        } else {
+            throw std::runtime_error("upload_sf_f32: unsupported dtype " + ti.dtype + " for " + ti.name);
+        }
+        if (neg_exp) {
+            for (size_t i = 0; i < count; ++i) tmp[i] = -std::exp(tmp[i]);
+        } else if (add_offset != 0.0f) {
+            for (size_t i = 0; i < count; ++i) tmp[i] += add_offset;
+        }
+        q.memcpy(p, tmp.data(), count * sizeof(float)).wait();
+        return p;
+    }
+
+    // Upload BF16 2D weight [N_tot, K] (row slice [row0, row0+n_rows)) either as BF16 or quantized to Q8_0_P.
+    DevWeight upload_sf_2d_bf16_or_q8p(
+        const SFTensorInfo& ti, bool to_q8p, int row0, int n_rows,
+        std::vector<uint8_t>& stage, const MappedFile* mf = nullptr
+    ) {
+        if (ti.shape.size() != 2 || ti.ggml_type != GGML_BF16) {
+            throw std::runtime_error("upload_sf_2d_bf16_or_q8p: expected 2D BF16 tensor " + ti.name);
+        }
+        const int N_tot = static_cast<int>(ti.shape[0]);
+        const int K     = static_cast<int>(ti.shape[1]);
+        if (n_rows <= 0) n_rows = N_tot - row0;
+        if (row0 < 0 || row0 + n_rows > N_tot) {
+            throw std::out_of_range("upload_sf_2d_bf16_or_q8p: slice out of range for " + ti.name);
+        }
+        DevWeight w;
+        w.N = n_rows;
+        w.K = K;
+        w.n_experts = 1;
+        if (!to_q8p || (K % 32 != 0)) {
+            w.type = GGML_BF16;
+            w.row_bytes = static_cast<size_t>(K) * 2u;
+            w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+            w.nbytes = w.expert_bytes;
+            w.ptr = alloc_dev<uint8_t>(w.nbytes);
+            upload_bytes_staged(w.ptr, ti.host_ptr + static_cast<size_t>(row0) * w.row_bytes, w.nbytes, stage, mf);
+            return w;
+        }
+        w.type = GGML_Q8_0_P;
+        const size_t nb = static_cast<size_t>(K / 32);
+        w.row_bytes = nb * 34u;
+        w.expert_bytes = static_cast<size_t>(n_rows) * w.row_bytes;
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t qs_total_bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(K);
+        uint8_t* d_qs = w.ptr;
+        uint8_t* d_sc = w.ptr + qs_total_bytes;
+
+        const size_t max_chunk_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        int done = 0;
+        while (done < n_rows) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_chunk_rows, static_cast<size_t>(n_rows - done)));
+            const size_t q_bytes = static_cast<size_t>(cnt) * static_cast<size_t>(K);
+            const size_t s_bytes = static_cast<size_t>(cnt) * nb * 2u;
+            int8_t* h_qs = reinterpret_cast<int8_t*>(stage.data());
+            uint16_t* h_sc = reinterpret_cast<uint16_t*>(stage.data() + q_bytes);
+            const uint8_t* src_p = ti.host_ptr + static_cast<size_t>(row0 + done) * static_cast<size_t>(K) * 2u;
+            quantize_bf16_rows_to_q8p(src_p, cnt, K, h_qs, h_sc);
+            q.memcpy(d_qs + static_cast<size_t>(done) * static_cast<size_t>(K), h_qs, q_bytes);
+            q.memcpy(d_sc + static_cast<size_t>(done) * nb * 2u, h_sc, s_bytes).wait();
+            if (mf) mf->release_pages(src_p, static_cast<size_t>(cnt) * static_cast<size_t>(K) * 2u);
+            done += cnt;
+        }
+        return w;
+    }
+
+    // Fuse two BF16 2D tensors [Na, K] (slice a0..a0+na) and [Nb, K] (slice b0..b0+nb) vertically into [na+nb, K] Q8_0_P or BF16.
+    DevWeight upload_sf_2d_concat_bf16_or_q8p(
+        const SFTensorInfo& ta, int a0, int na,
+        const SFTensorInfo& tb, int b0, int nb_rows,
+        bool to_q8p, std::vector<uint8_t>& stage,
+        const MappedFile* mfa = nullptr, const MappedFile* mfb = nullptr
+    ) {
+        const int K = static_cast<int>(ta.shape[1]);
+        if (static_cast<int>(tb.shape[1]) != K || ta.ggml_type != GGML_BF16 || tb.ggml_type != GGML_BF16) {
+            throw std::runtime_error("upload_sf_2d_concat_bf16_or_q8p: shape/dtype mismatch");
+        }
+        const int N_tot = na + nb_rows;
+        DevWeight w;
+        w.N = N_tot;
+        w.K = K;
+        w.n_experts = 1;
+        if (!to_q8p || (K % 32 != 0)) {
+            w.type = GGML_BF16;
+            w.row_bytes = static_cast<size_t>(K) * 2u;
+            w.expert_bytes = w.row_bytes * static_cast<size_t>(N_tot);
+            w.nbytes = w.expert_bytes;
+            w.ptr = alloc_dev<uint8_t>(w.nbytes);
+            const size_t ba = static_cast<size_t>(na) * w.row_bytes;
+            const size_t bb = static_cast<size_t>(nb_rows) * w.row_bytes;
+            upload_bytes_staged(w.ptr,      ta.host_ptr + static_cast<size_t>(a0) * w.row_bytes, ba, stage, mfa);
+            upload_bytes_staged(w.ptr + ba, tb.host_ptr + static_cast<size_t>(b0) * w.row_bytes, bb, stage, mfb);
+            return w;
+        }
+        w.type = GGML_Q8_0_P;
+        const size_t nblk = static_cast<size_t>(K / 32);
+        w.row_bytes = nblk * 34u;
+        w.expert_bytes = static_cast<size_t>(N_tot) * w.row_bytes;
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+        uint8_t* d_qs = w.ptr;
+        uint8_t* d_sc = w.ptr + static_cast<size_t>(N_tot) * static_cast<size_t>(K);
+
+        auto upload_part = [&](const SFTensorInfo& ti, int r0, int cnt, int dst_row0, const MappedFile* mf) {
+            const size_t max_r = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+            int done = 0;
+            while (done < cnt) {
+                const int c = static_cast<int>(std::min<size_t>(max_r, static_cast<size_t>(cnt - done)));
+                const size_t qb = static_cast<size_t>(c) * static_cast<size_t>(K);
+                const size_t sb = static_cast<size_t>(c) * nblk * 2u;
+                int8_t* h_qs = reinterpret_cast<int8_t*>(stage.data());
+                uint16_t* h_sc = reinterpret_cast<uint16_t*>(stage.data() + qb);
+                const uint8_t* src_p = ti.host_ptr + static_cast<size_t>(r0 + done) * static_cast<size_t>(K) * 2u;
+                quantize_bf16_rows_to_q8p(src_p, c, K, h_qs, h_sc);
+                q.memcpy(d_qs + static_cast<size_t>(dst_row0 + done) * static_cast<size_t>(K), h_qs, qb);
+                q.memcpy(d_sc + static_cast<size_t>(dst_row0 + done) * nblk * 2u, h_sc, sb).wait();
+                if (mf) mf->release_pages(src_p, static_cast<size_t>(c) * static_cast<size_t>(K) * 2u);
+                done += c;
+            }
+        };
+        upload_part(ta, a0, na, 0, mfa);
+        upload_part(tb, b0, nb_rows, na, mfb);
+        return w;
+    }
+
+    // Upload 2D XeBit4 (q_pack[K/8, N], u_pack[K/64, N], d_row[N]) with optional row slice [n0..n0+n_cnt)
+    // and optional Hadamard-block-aligned column slice [k0..k0+k_cnt).
+    DevWeight upload_sf_xebit4_2d(
+        const SFTensorInfo& q_ti, const SFTensorInfo& u_ti, const SFTensorInfo& d_ti,
+        int had_seed, int had_block,
+        int n0 = 0, int n_cnt = -1,
+        int k0 = 0, int k_cnt = -1,
+        std::vector<uint8_t>* stage_opt = nullptr,
+        const MappedFile* mf_release = nullptr
+    ) {
+        if (q_ti.shape.size() != 2 || u_ti.shape.size() != 2 || d_ti.shape.size() != 1) {
+            throw std::runtime_error("upload_sf_xebit4_2d: rank mismatch for " + q_ti.name);
+        }
+        const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
+        const int N_full = static_cast<int>(q_ti.shape[1]);
+        if (n_cnt < 0) n_cnt = N_full - n0;
+        if (k_cnt < 0) k_cnt = K_full - k0;
+        if (n0 < 0 || n0 + n_cnt > N_full || k0 < 0 || k0 + k_cnt > K_full ||
+            (k0 % 64) != 0 || (k_cnt % 64) != 0) {
+            throw std::runtime_error("upload_sf_xebit4_2d: invalid slice on " + q_ti.name);
+        }
+
+        DevWeight w;
+        w.type = GGML_XEBIT4;
+        w.N = n_cnt;
+        w.K = k_cnt;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(GGML_XEBIT4, static_cast<uint64_t>(k_cnt));
+        w.expert_bytes = xebit4_expert_bytes(n_cnt, k_cnt);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t u_off = xebit4_u_offset(n_cnt, k_cnt);
+        const size_t d_off = xebit4_d_offset(n_cnt, k_cnt);
+        std::vector<uint8_t> local_stage;
+        std::vector<uint8_t>& st = stage_opt ? *stage_opt : local_stage;
+        if (st.size() < 4u * 1024u * 1024u) st.resize(4u * 1024u * 1024u);
+
+        const int qr0 = k0 / 8, qr_cnt = k_cnt / 8;
+        const int ur0 = k0 / 64, ur_cnt = k_cnt / 64;
+        if (n0 == 0 && n_cnt == N_full) {
+            const size_t qb = static_cast<size_t>(qr_cnt) * static_cast<size_t>(N_full) * 4u;
+            const size_t ub = static_cast<size_t>(ur_cnt) * static_cast<size_t>(N_full) * 2u;
+            const size_t db = static_cast<size_t>(N_full) * 4u;
+            upload_bytes_staged(w.ptr,         q_ti.host_ptr + static_cast<size_t>(qr0) * static_cast<size_t>(N_full) * 4u, qb, st, mf_release);
+            upload_bytes_staged(w.ptr + u_off, u_ti.host_ptr + static_cast<size_t>(ur0) * static_cast<size_t>(N_full) * 2u, ub, st, mf_release);
+            upload_bytes_staged(w.ptr + d_off, d_ti.host_ptr, db, st, mf_release);
+        } else {
+            // Row-sliced [n0..n0+n_cnt) across K/8 q_pack rows and K/64 u_pack rows
+            const size_t q_row_dst_b = static_cast<size_t>(n_cnt) * 4u;
+            const size_t q_row_src_b = static_cast<size_t>(N_full) * 4u;
+            const size_t max_qr = std::max<size_t>(1u, st.size() / std::max<size_t>(q_row_dst_b, 1u));
+            for (int r = 0; r < qr_cnt; ) {
+                const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
+                for (int i = 0; i < c; ++i) {
+                    std::memcpy(st.data() + static_cast<size_t>(i) * q_row_dst_b,
+                                q_ti.host_ptr + static_cast<size_t>(qr0 + r + i) * q_row_src_b + static_cast<size_t>(n0) * 4u,
+                                q_row_dst_b);
+                }
+                q.memcpy(w.ptr + static_cast<size_t>(r) * q_row_dst_b, st.data(), static_cast<size_t>(c) * q_row_dst_b).wait();
+                r += c;
+            }
+            const size_t u_row_dst_b = static_cast<size_t>(n_cnt) * 2u;
+            const size_t u_row_src_b = static_cast<size_t>(N_full) * 2u;
+            const size_t max_ur = std::max<size_t>(1u, st.size() / std::max<size_t>(u_row_dst_b, 1u));
+            for (int r = 0; r < ur_cnt; ) {
+                const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
+                for (int i = 0; i < c; ++i) {
+                    std::memcpy(st.data() + static_cast<size_t>(i) * u_row_dst_b,
+                                u_ti.host_ptr + static_cast<size_t>(ur0 + r + i) * u_row_src_b + static_cast<size_t>(n0) * 2u,
+                                u_row_dst_b);
+                }
+                q.memcpy(w.ptr + u_off + static_cast<size_t>(r) * u_row_dst_b, st.data(), static_cast<size_t>(c) * u_row_dst_b).wait();
+                r += c;
+            }
+            upload_bytes_staged(w.ptr + d_off, d_ti.host_ptr + static_cast<size_t>(n0) * 4u, static_cast<size_t>(n_cnt) * 4u, st, mf_release);
+        }
+
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block});
+        return w;
+    }
+
+    // Upload 2D XeBit4 gathering arbitrary output row indices row_ids[0..n_rows-1] (e.g. 80K MTP shortlist of lm_head_draft).
+    DevWeight upload_sf_xebit4_2d_row_indices(
+        const SFTensorInfo& q_ti, const SFTensorInfo& u_ti, const SFTensorInfo& d_ti,
+        const int32_t* row_ids, int n_rows,
+        int had_seed, int had_block, std::vector<uint8_t>& stage
+    ) {
+        const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
+        const int N_full = static_cast<int>(q_ti.shape[1]);
+        const int qr_cnt = K_full / 8;
+        const int ur_cnt = K_full / 64;
+        DevWeight w;
+        w.type = GGML_XEBIT4;
+        w.N = n_rows;
+        w.K = K_full;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(GGML_XEBIT4, static_cast<uint64_t>(K_full));
+        w.expert_bytes = xebit4_expert_bytes(n_rows, K_full);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t u_off = xebit4_u_offset(n_rows, K_full);
+        const size_t d_off = xebit4_d_offset(n_rows, K_full);
+        const uint32_t* q_src = reinterpret_cast<const uint32_t*>(q_ti.host_ptr);
+        const uint16_t* u_src = reinterpret_cast<const uint16_t*>(u_ti.host_ptr);
+        const float*    d_src = reinterpret_cast<const float*>(d_ti.host_ptr);
+
+        const size_t q_row_b = static_cast<size_t>(n_rows) * 4u;
+        const size_t max_qr = std::max<size_t>(1u, stage.size() / std::max<size_t>(q_row_b, 1u));
+        for (int r = 0; r < qr_cnt; ) {
+            const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
+            for (int i = 0; i < c; ++i) {
+                uint32_t* dst_r = reinterpret_cast<uint32_t*>(stage.data() + static_cast<size_t>(i) * q_row_b);
+                const uint32_t* src_r = q_src + static_cast<size_t>(r + i) * static_cast<size_t>(N_full);
+                for (int j = 0; j < n_rows; ++j) dst_r[j] = src_r[row_ids[j]];
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(r) * q_row_b, stage.data(), static_cast<size_t>(c) * q_row_b).wait();
+            r += c;
+        }
+        const size_t u_row_b = static_cast<size_t>(n_rows) * 2u;
+        const size_t max_ur = std::max<size_t>(1u, stage.size() / std::max<size_t>(u_row_b, 1u));
+        for (int r = 0; r < ur_cnt; ) {
+            const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
+            for (int i = 0; i < c; ++i) {
+                uint16_t* dst_r = reinterpret_cast<uint16_t*>(stage.data() + static_cast<size_t>(i) * u_row_b);
+                const uint16_t* src_r = u_src + static_cast<size_t>(r + i) * static_cast<size_t>(N_full);
+                for (int j = 0; j < n_rows; ++j) dst_r[j] = src_r[row_ids[j]];
+            }
+            q.memcpy(w.ptr + u_off + static_cast<size_t>(r) * u_row_b, stage.data(), static_cast<size_t>(c) * u_row_b).wait();
+            r += c;
+        }
+        std::vector<float> h_d(static_cast<size_t>(n_rows));
+        for (int j = 0; j < n_rows; ++j) h_d[static_cast<size_t>(j)] = d_src[row_ids[j]];
+        q.memcpy(w.ptr + d_off, h_d.data(), static_cast<size_t>(n_rows) * 4u).wait();
+
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block});
+        return w;
+    }
+
+    // Fuse multiple N-slices from 1 or more 2D XeBit4 tensors sharing the same K into ONE contiguous XeBit4 DevWeight!
+    // Used to fuse (in_proj_qkv + in_proj_z) -> wqkv_z and (shared_expert.gate_proj + up_proj) -> w_gate_shexp (TP=1/2/4!).
+    struct XeBit4NSegment {
+        const SFTensorInfo* q_ti = nullptr;
+        const SFTensorInfo* u_ti = nullptr;
+        const SFTensorInfo* d_ti = nullptr;
+        int n0 = 0;
+        int n_cnt = 0;
+    };
+    DevWeight upload_sf_xebit4_2d_concat_n(
+        const std::vector<XeBit4NSegment>& segs,
+        int had_seed, int had_block, std::vector<uint8_t>& stage
+    ) {
+        if (segs.empty()) throw std::runtime_error("upload_sf_xebit4_2d_concat_n: empty segments");
+        const int K_full = static_cast<int>(segs[0].q_ti->shape[0]) * 8;
+        int N_tot = 0;
+        for (const auto& s : segs) N_tot += s.n_cnt;
+        const int qr_cnt = K_full / 8;
+        const int ur_cnt = K_full / 64;
+
+        DevWeight w;
+        w.type = GGML_XEBIT4;
+        w.N = N_tot;
+        w.K = K_full;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(GGML_XEBIT4, static_cast<uint64_t>(K_full));
+        w.expert_bytes = xebit4_expert_bytes(N_tot, K_full);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t u_off = xebit4_u_offset(N_tot, K_full);
+        const size_t d_off = xebit4_d_offset(N_tot, K_full);
+
+        const size_t q_row_b = static_cast<size_t>(N_tot) * 4u;
+        const size_t max_qr = std::max<size_t>(1u, stage.size() / std::max<size_t>(q_row_b, 1u));
+        for (int r = 0; r < qr_cnt; ) {
+            const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
+            for (int i = 0; i < c; ++i) {
+                uint8_t* dst = stage.data() + static_cast<size_t>(i) * q_row_b;
+                size_t col_off_b = 0;
+                for (const auto& s : segs) {
+                    const size_t src_N = static_cast<size_t>(s.q_ti->shape[1]);
+                    const size_t seg_b = static_cast<size_t>(s.n_cnt) * 4u;
+                    std::memcpy(dst + col_off_b,
+                                s.q_ti->host_ptr + static_cast<size_t>(r + i) * src_N * 4u + static_cast<size_t>(s.n0) * 4u,
+                                seg_b);
+                    col_off_b += seg_b;
+                }
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(r) * q_row_b, stage.data(), static_cast<size_t>(c) * q_row_b).wait();
+            r += c;
+        }
+
+        const size_t u_row_b = static_cast<size_t>(N_tot) * 2u;
+        const size_t max_ur = std::max<size_t>(1u, stage.size() / std::max<size_t>(u_row_b, 1u));
+        for (int r = 0; r < ur_cnt; ) {
+            const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
+            for (int i = 0; i < c; ++i) {
+                uint8_t* dst = stage.data() + static_cast<size_t>(i) * u_row_b;
+                size_t col_off_b = 0;
+                for (const auto& s : segs) {
+                    const size_t src_N = static_cast<size_t>(s.u_ti->shape[1]);
+                    const size_t seg_b = static_cast<size_t>(s.n_cnt) * 2u;
+                    std::memcpy(dst + col_off_b,
+                                s.u_ti->host_ptr + static_cast<size_t>(r + i) * src_N * 2u + static_cast<size_t>(s.n0) * 2u,
+                                seg_b);
+                    col_off_b += seg_b;
+                }
+            }
+            q.memcpy(w.ptr + u_off + static_cast<size_t>(r) * u_row_b, stage.data(), static_cast<size_t>(c) * u_row_b).wait();
+            r += c;
+        }
+
+        std::vector<uint8_t> h_d(static_cast<size_t>(N_tot) * 4u);
+        size_t d_col_b = 0;
+        for (const auto& s : segs) {
+            const size_t seg_b = static_cast<size_t>(s.n_cnt) * 4u;
+            std::memcpy(h_d.data() + d_col_b, s.d_ti->host_ptr + static_cast<size_t>(s.n0) * 4u, seg_b);
+            d_col_b += seg_b;
+        }
+        q.memcpy(w.ptr + d_off, h_d.data(), h_d.size()).wait();
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block});
+        return w;
+    }
+
+    // Upload 3D MoE XeBit4 (q_pack[E, K/8, N], u_pack[E, K/64, N], d_row[E, N]) with:
+    //   - expert slice [exp0 .. exp0+exp_cnt)
+    //   - optional gate+up paired row slice (when is_gate_up_split: takes [ff0..ff0+ff_loc) AND [ff_full+ff0..ff_full+ff0+ff_loc))
+    //   - optional column slice [k0 .. k0+k_cnt) (for down_proj on TP>1 with moe_ff_ways>1)
+    DevWeight upload_sf_xebit4_3d_moe(
+        const SFTensorInfo& q_ti, const SFTensorInfo& u_ti, const SFTensorInfo& d_ti,
+        int had_seed, int had_block,
+        int exp0, int exp_cnt,
+        bool is_gate_up_split, int ff_full, int ff0, int ff_loc,
+        int k0, int k_cnt,
+        std::vector<uint8_t>& stage,
+        const MappedFile* mf_release = nullptr
+    ) {
+        if (q_ti.shape.size() != 3 || u_ti.shape.size() != 3 || d_ti.shape.size() != 2) {
+            throw std::runtime_error("upload_sf_xebit4_3d_moe: rank mismatch for " + q_ti.name);
+        }
+        const int E_full = static_cast<int>(q_ti.shape[0]);
+        const int K_full = static_cast<int>(q_ti.shape[1]) * 8;
+        const int N_full = static_cast<int>(q_ti.shape[2]);
+        if (exp_cnt <= 0) exp_cnt = E_full - exp0;
+        if (k_cnt <= 0) k_cnt = K_full - k0;
+        const int N_out = is_gate_up_split ? (2 * ff_loc) : N_full;
+
+        DevWeight w;
+        w.type = GGML_XEBIT4;
+        w.N = N_out;
+        w.K = k_cnt;
+        w.n_experts = exp_cnt;
+        w.row_bytes = ggml_row_bytes(GGML_XEBIT4, static_cast<uint64_t>(k_cnt));
+        w.expert_bytes = xebit4_expert_bytes(N_out, k_cnt);
+        w.nbytes = w.expert_bytes * static_cast<size_t>(exp_cnt);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t u_off = xebit4_u_offset(N_out, k_cnt);
+        const size_t d_off = xebit4_d_offset(N_out, k_cnt);
+        const size_t q_exp_src_b = static_cast<size_t>(K_full / 8) * static_cast<size_t>(N_full) * 4u;
+        const size_t u_exp_src_b = static_cast<size_t>(K_full / 64) * static_cast<size_t>(N_full) * 2u;
+        const size_t d_exp_src_b = static_cast<size_t>(N_full) * 4u;
+
+        const int qr0 = k0 / 8, qr_cnt = k_cnt / 8;
+        const int ur0 = k0 / 64, ur_cnt = k_cnt / 64;
+        const size_t max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.expert_bytes, 1u));
+        for (int e = 0; e < exp_cnt; ) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_e, static_cast<size_t>(exp_cnt - e)));
+            for (int i = 0; i < cnt; ++i) {
+                const size_t eid = static_cast<size_t>(exp0 + e + i);
+                uint8_t* edst = stage.data() + static_cast<size_t>(i) * w.expert_bytes;
+                const uint8_t* qsrc = q_ti.host_ptr + eid * q_exp_src_b;
+                const uint8_t* usrc = u_ti.host_ptr + eid * u_exp_src_b;
+                const uint8_t* dsrc = d_ti.host_ptr + eid * d_exp_src_b;
+                if (!is_gate_up_split) {
+                    const size_t qb = static_cast<size_t>(qr_cnt) * static_cast<size_t>(N_full) * 4u;
+                    const size_t ub = static_cast<size_t>(ur_cnt) * static_cast<size_t>(N_full) * 2u;
+                    std::memcpy(edst,         qsrc + static_cast<size_t>(qr0) * static_cast<size_t>(N_full) * 4u, qb);
+                    std::memcpy(edst + u_off, usrc + static_cast<size_t>(ur0) * static_cast<size_t>(N_full) * 2u, ub);
+                    std::memcpy(edst + d_off, dsrc, d_exp_src_b);
+                } else {
+                    const size_t half_q_b = static_cast<size_t>(ff_loc) * 4u;
+                    for (int r = 0; r < qr_cnt; ++r) {
+                        uint8_t* dr = edst + static_cast<size_t>(r) * (2u * half_q_b);
+                        const uint8_t* sr = qsrc + static_cast<size_t>(qr0 + r) * static_cast<size_t>(N_full) * 4u;
+                        std::memcpy(dr,            sr + static_cast<size_t>(ff0) * 4u, half_q_b);
+                        std::memcpy(dr + half_q_b, sr + static_cast<size_t>(ff_full + ff0) * 4u, half_q_b);
+                    }
+                    const size_t half_u_b = static_cast<size_t>(ff_loc) * 2u;
+                    for (int r = 0; r < ur_cnt; ++r) {
+                        uint8_t* dr = edst + u_off + static_cast<size_t>(r) * (2u * half_u_b);
+                        const uint8_t* sr = usrc + static_cast<size_t>(ur0 + r) * static_cast<size_t>(N_full) * 2u;
+                        std::memcpy(dr,            sr + static_cast<size_t>(ff0) * 2u, half_u_b);
+                        std::memcpy(dr + half_u_b, sr + static_cast<size_t>(ff_full + ff0) * 2u, half_u_b);
+                    }
+                    std::memcpy(edst + d_off,            dsrc + static_cast<size_t>(ff0) * 4u, half_q_b);
+                    std::memcpy(edst + d_off + half_q_b, dsrc + static_cast<size_t>(ff_full + ff0) * 4u, half_q_b);
+                }
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+            if (mf_release) {
+                mf_release->release_pages(q_ti.host_ptr + static_cast<size_t>(exp0 + e) * q_exp_src_b,
+                                          static_cast<size_t>(cnt) * q_exp_src_b);
+                mf_release->release_pages(u_ti.host_ptr + static_cast<size_t>(exp0 + e) * u_exp_src_b,
+                                          static_cast<size_t>(cnt) * u_exp_src_b);
+            }
+            e += cnt;
+        }
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block});
+        return w;
     }
 };
 

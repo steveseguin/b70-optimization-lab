@@ -2402,6 +2402,7 @@ struct GdnPrefillSlm128Kernel {
     float* ssm_state;
     float* out;
     int M, H_k, H_v, hv_offset;
+    int hf_v_per_k; // 0 => GGUF planar (hv_offset+h_v)%H_k; >0 => HF grouped ((hv_offset+h_v)/hf_v_per_k)%H_k
     float q_scale;
     sycl::local_accessor<float, 1> K_slm; // T * S = 2048 f32 (8 KB)
     sycl::local_accessor<float, 1> Q_slm; // T * S = 2048 f32 (8 KB)
@@ -2423,7 +2424,7 @@ struct GdnPrefillSlm128Kernel {
         const int wg_id = static_cast<int>(it.get_group(0));
         const int h_v   = wg_id >> 2;             // 0..H_v-1
         const int j_wg  = (wg_id & 3) * ROWS_WG;  // 0, 32, 64, 96
-        const int h_k   = (hv_offset + h_v) % H_k;
+        const int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
         const int j0    = j_wg + sg_id * 2 + 0;
         const int j1    = j_wg + sg_id * 2 + 1;
         const float qs  = q_scale;
@@ -2538,10 +2539,12 @@ inline void launch_gdn_chunkwise_prefill_128(
     const float* Q, const float* K, const float* V,
     const float* g, const float* beta,
     float* ssm_state, float* out,
-    int M, int H_k, int H_v, int hv_offset = 0
+    int M, int H_k, int H_v, int hv_offset = 0,
+    bool hf_gdn_grouped = false
 ) {
     using KType = GdnPrefillSlm128Kernel;
     const int num_wgs = H_v * 4;
+    const int hf_v_per_k = (hf_gdn_grouped && H_k > 0 && H_v >= H_k) ? (H_v / H_k) : 0;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(KType::S));
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> K_slm(KType::T * KType::S, h);
@@ -2551,7 +2554,7 @@ inline void launch_gdn_chunkwise_prefill_128(
         sycl::local_accessor<float, 1> B_slm(KType::T, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(num_wgs) * KType::WG_SG * KType::SG, KType::WG_SG * KType::SG),
-            KType{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, q_scale,
+            KType{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k, q_scale,
                   K_slm, Q_slm, V_slm, D_slm, B_slm}
         );
     }));
@@ -2569,12 +2572,13 @@ inline void launch_gdn_step_qwen4_impl(
     size_t snap_stride_elems = 0,       // 0 => default H_v * S_CONST * S_CONST
     int ring_n_slabs = 0,               // >1 => zero-copy ring-slab mode on ssm_state[0..ring_n_slabs-1]
     int ring_active = 0,
-    float* final_only_dst = nullptr     // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
+    float* final_only_dst = nullptr,    // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
+    bool hf_gdn_grouped = false
 ) {
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
         if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
-            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset);
+            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_gdn_grouped);
             return;
         }
     }
@@ -2585,6 +2589,7 @@ inline void launch_gdn_step_qwen4_impl(
     const int num_wgs = (total_rows + WG_SG - 1) / WG_SG;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const size_t snap_stride = snap_stride_elems ? snap_stride_elems : (static_cast<size_t>(H_v) * S_CONST * S_CONST);
+    const int hf_v_per_k = (hf_gdn_grouped && H_k > 0 && H_v >= H_k) ? (H_v / H_k) : 0;
 
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * SG, WG_SG * SG),
@@ -2596,7 +2601,7 @@ inline void launch_gdn_step_qwen4_impl(
             if (row >= total_rows) return;
 
             int h_v = row / S_CONST, j = row % S_CONST;
-            int h_k = (hv_offset + h_v) % H_k;
+            int h_k = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
 
             const bool ring_mode = (final_only_dst == nullptr) && (ring_n_slabs > 1);
             float* mptr = ssm_state + (ring_mode ? (static_cast<size_t>(ring_active) * snap_stride) : 0u)
@@ -2668,13 +2673,15 @@ inline void launch_gdn_step_qwen4_wide_impl(
     size_t slot_stride_elems,           // stride in floats between slot s and slot s+1
     float* out,
     int B, int H_k, int H_v, int hv_offset,
-    const int32_t* d_slots, const int32_t* d_pos
+    const int32_t* d_slots, const int32_t* d_pos,
+    bool hf_gdn_grouped = false
 ) {
     constexpr int SG = 16;
     constexpr int WG_SG = 16;
     constexpr int N_P = S_CONST / SG;
     const int num_wgs = B * H_v;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
+    const int hf_v_per_k = (hf_gdn_grouped && H_k > 0 && H_v >= H_k) ? (H_v / H_k) : 0;
 
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
@@ -2685,7 +2692,7 @@ inline void launch_gdn_step_qwen4_wide_impl(
             int lane  = static_cast<int>(sg.get_local_linear_id());
             int b     = wg_id / H_v;
             int h_v   = wg_id % H_v;
-            int h_k   = (hv_offset + h_v) % H_k;
+            int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
             int s     = d_slots[b];
             int pos   = d_pos[b];
 
@@ -2748,14 +2755,15 @@ inline void launch_gdn_step_qwen4_wide(
     const float* g, const float* beta,
     float* ssm_state_base, size_t slot_stride_elems, float* out,
     int B, int H_k, int H_v, int S, int hv_offset,
-    const int32_t* d_slots, const int32_t* d_pos
+    const int32_t* d_slots, const int32_t* d_pos,
+    bool hf_gdn_grouped = false
 ) {
     if (S == 128) {
         launch_gdn_step_qwen4_wide_impl<128>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
-                                             B, H_k, H_v, hv_offset, d_slots, d_pos);
+                                             B, H_k, H_v, hv_offset, d_slots, d_pos, hf_gdn_grouped);
     } else {
         launch_gdn_step_qwen4_wide_impl<64>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
-                                            B, H_k, H_v, hv_offset, d_slots, d_pos);
+                                            B, H_k, H_v, hv_offset, d_slots, d_pos, hf_gdn_grouped);
     }
 }
 
@@ -3036,6 +3044,7 @@ struct GdnStepNormSigQwen4Kernel {
     float* ssm_state;
     float* norm_out;
     int M, H_k, H_v, hv_offset;
+    int hf_v_per_k;
     float eps, q_scale;
     float* state_snaps;
     size_t snap_stride;
@@ -3056,7 +3065,7 @@ struct GdnStepNormSigQwen4Kernel {
         const int h_v   = static_cast<int>(it.get_group(0));
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane  = static_cast<int>(sg.get_local_linear_id());
-        const int h_k   = (hv_offset + h_v) % H_k;
+        const int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
 
         const int j0 = sg_id;
         const int j1 = sg_id + WG_SG;
@@ -3190,19 +3199,21 @@ inline void launch_gdn_step_norm_sig_qwen4_impl(
     size_t snap_stride_elems = 0,
     int ring_n_slabs = 0,
     int ring_active = 0,
-    float* final_only_dst = nullptr
+    float* final_only_dst = nullptr,
+    bool hf_gdn_grouped = false
 ) {
     constexpr int SG    = GdnStepNormSigQwen4Kernel<S_CONST>::SG;
     constexpr int WG_SG = GdnStepNormSigQwen4Kernel<S_CONST>::WG_SG;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const size_t snap_stride = snap_stride_elems ? snap_stride_elems : (static_cast<size_t>(H_v) * S_CONST * S_CONST);
+    const int hf_v_per_k = (hf_gdn_grouped && H_k > 0 && H_v >= H_k) ? (H_v / H_k) : 0;
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_o(static_cast<size_t>(M) * S_CONST, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(H_v) * WG_SG * SG, WG_SG * SG),
             GdnStepNormSigQwen4Kernel<S_CONST>{
                 Q, K, V, g, beta, z_base, z_row_stride, z_col_offset, ssm_norm,
-                ssm_state, norm_out, M, H_k, H_v, hv_offset, eps, q_scale,
+                ssm_state, norm_out, M, H_k, H_v, hv_offset, hf_v_per_k, eps, q_scale,
                 state_snaps, snap_stride, ring_n_slabs, ring_active, final_only_dst, s_o
             }
         );
@@ -3963,6 +3974,76 @@ inline void launch_mtp_eh_concat(
                 out_row[E + i] = hp[i] * inv_h * wn[i];
             }
         });
+    }));
+}
+
+// Split MTP input norm for separate fc_embedding [E, E] and fc_hidden [E, E]:
+//   emb_out[m]     = rmsnorm(tok_embd[m], enorm)     (M rows)
+//   h_out[m*hc+s]  = rmsnorm(h_in[m*hc+s], hnorm[s]) (M*hc rows)
+inline void launch_mtp_eh_norm_split(
+    sycl::queue& q,
+    const float* tok_embd,
+    const float* h_in,
+    const float* enorm,
+    const float* hnorm,
+    float* emb_out,
+    float* h_out,
+    int M, int hc, int E, float eps
+) {
+    constexpr int WG = 256;
+    const int n_groups = M * (hc + 1); // groups 0..M-1: emb, groups M..M*(hc+1)-1: h
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ss(WG, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG), [=](sycl::nd_item<1> it) {
+            const int g   = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const float* src = nullptr;
+            const float* w   = nullptr;
+            float* dst       = nullptr;
+            if (g < M) {
+                src = tok_embd + static_cast<size_t>(g) * E;
+                w   = enorm;
+                dst = emb_out + static_cast<size_t>(g) * E;
+            } else {
+                const int ms = g - M;
+                const int s  = ms % hc;
+                src = h_in  + static_cast<size_t>(ms) * E;
+                w   = hnorm + static_cast<size_t>(s)  * E;
+                dst = h_out + static_cast<size_t>(ms) * E;
+            }
+            float acc = 0.0f;
+            for (int i = tid; i < E; i += WG) {
+                float v = src[i];
+                acc += v * v;
+            }
+            ss[tid] = acc;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int st = WG / 2; st > 0; st >>= 1) {
+                if (tid < st) ss[tid] += ss[tid + st];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            const float inv = sycl::rsqrt(ss[0] / static_cast<float>(E) + eps);
+            for (int i = tid; i < E; i += WG) dst[i] = src[i] * inv * w[i];
+        });
+    }));
+}
+
+// Broadcast-add emb_proj[m, i] into res_hc[(m*hc + s)*E + i] for all streams s in [0, hc)
+inline void launch_mtp_add_emb_broadcast(
+    sycl::queue& q,
+    const float* emb_proj, // [M, E]
+    float* res_hc,         // [M * hc, E]
+    int M, int hc, int E
+) {
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(hc) * static_cast<size_t>(E);
+    const int wg = 256;
+    const size_t glob = ((total + wg - 1) / wg) * wg;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg), [=](sycl::nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const size_t i = idx % static_cast<size_t>(E);
+        const size_t m = idx / static_cast<size_t>(hc * E);
+        res_hc[idx] += emb_proj[m * static_cast<size_t>(E) + i];
     }));
 }
 

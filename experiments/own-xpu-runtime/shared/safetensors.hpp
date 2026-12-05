@@ -1,0 +1,781 @@
+#pragma once
+// shared/safetensors.hpp — Clean-Room Multi-Shard Safetensors Reader, Config/JSON Parser,
+// FIPS 180-4 SHA-256 Verifier, XeBit4 HadAutoNoPerm Sign/FWHT/Dequant Math, and
+// ngram_int8_row128.bin (XE4NGR1) PLE Table Header Parser.
+//
+// Host-only safe under -DB70_SHARED_HOST_ONLY (pure C++20 STL + shared/gguf.hpp).
+
+#include "gguf.hpp"
+
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace b70 {
+
+// -----------------------------------------------------------------------------
+// 1. Minimal Strict JSON Parser (RFC 8259, UTF-8 escapes & surrogate pairs)
+// -----------------------------------------------------------------------------
+struct JsonVal {
+    enum Kind { Null, Bool, Int, Double, String, Array, Object };
+    Kind kind = Null;
+    bool b = false;
+    int64_t i = 0;
+    double d = 0.0;
+    std::string s;
+    std::vector<JsonVal> arr;
+    std::map<std::string, JsonVal> obj;
+
+    bool is_null()   const { return kind == Null; }
+    bool is_bool()   const { return kind == Bool; }
+    bool is_int()    const { return kind == Int; }
+    bool is_num()    const { return kind == Int || kind == Double; }
+    bool is_str()    const { return kind == String; }
+    bool is_arr()    const { return kind == Array; }
+    bool is_obj()    const { return kind == Object; }
+
+    int64_t as_int(int64_t def = 0) const {
+        if (kind == Int) return i;
+        if (kind == Double) return static_cast<int64_t>(d);
+        return def;
+    }
+    double as_double(double def = 0.0) const {
+        if (kind == Double) return d;
+        if (kind == Int) return static_cast<double>(i);
+        return def;
+    }
+    bool as_bool(bool def = false) const {
+        return (kind == Bool) ? b : def;
+    }
+    const std::string& as_str() const {
+        static const std::string kEmpty;
+        return (kind == String) ? s : kEmpty;
+    }
+    const JsonVal* find(const std::string& k) const {
+        if (kind != Object) return nullptr;
+        auto it = obj.find(k);
+        return (it == obj.end()) ? nullptr : &it->second;
+    }
+    const JsonVal& require(const std::string& k) const {
+        const JsonVal* v = find(k);
+        if (!v) throw std::runtime_error("JSON missing required key: " + k);
+        return *v;
+    }
+};
+
+namespace detail {
+
+inline void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+struct JsonCursor {
+    const char* p = nullptr;
+    const char* end = nullptr;
+
+    void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+
+    static uint32_t parse_hex4(const char* q) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = q[i];
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+            else throw std::runtime_error("JSON invalid \\uXXXX hex escape");
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+
+    std::string parse_string() {
+        skip_ws();
+        if (p >= end || *p != '"') throw std::runtime_error("JSON expected '\"'");
+        ++p;
+        std::string out;
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') return out;
+            if (c != '\\') {
+                out.push_back(c);
+                continue;
+            }
+            if (p >= end) throw std::runtime_error("JSON truncated string escape");
+            char e = *p++;
+            switch (e) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    if (end - p < 4) throw std::runtime_error("JSON truncated \\u escape");
+                    uint32_t cp = parse_hex4(p);
+                    p += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                        uint32_t lo = parse_hex4(p + 2);
+                        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            p += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        }
+                    }
+                    append_utf8_cp(out, cp);
+                    break;
+                }
+                default:
+                    throw std::runtime_error("JSON unknown escape char");
+            }
+        }
+        throw std::runtime_error("JSON unterminated string");
+    }
+
+    JsonVal parse_value() {
+        skip_ws();
+        if (p >= end) throw std::runtime_error("JSON unexpected EOF");
+        char c = *p;
+        if (c == '"') {
+            JsonVal v;
+            v.kind = JsonVal::String;
+            v.s = parse_string();
+            return v;
+        }
+        if (c == '{') {
+            ++p;
+            JsonVal v;
+            v.kind = JsonVal::Object;
+            skip_ws();
+            if (p < end && *p == '}') { ++p; return v; }
+            for (;;) {
+                std::string k = parse_string();
+                skip_ws();
+                if (p >= end || *p != ':') throw std::runtime_error("JSON expected ':'");
+                ++p;
+                v.obj.emplace(std::move(k), parse_value());
+                skip_ws();
+                if (p >= end) throw std::runtime_error("JSON unterminated object");
+                if (*p == '}') { ++p; return v; }
+                if (*p != ',') throw std::runtime_error("JSON expected ',' or '}'");
+                ++p;
+            }
+        }
+        if (c == '[') {
+            ++p;
+            JsonVal v;
+            v.kind = JsonVal::Array;
+            skip_ws();
+            if (p < end && *p == ']') { ++p; return v; }
+            for (;;) {
+                v.arr.push_back(parse_value());
+                skip_ws();
+                if (p >= end) throw std::runtime_error("JSON unterminated array");
+                if (*p == ']') { ++p; return v; }
+                if (*p != ',') throw std::runtime_error("JSON expected ',' or ']'");
+                ++p;
+            }
+        }
+        if (c == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0) {
+            p += 4;
+            JsonVal v; v.kind = JsonVal::Bool; v.b = true; return v;
+        }
+        if (c == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0) {
+            p += 5;
+            JsonVal v; v.kind = JsonVal::Bool; v.b = false; return v;
+        }
+        if (c == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
+            p += 4;
+            return JsonVal{};
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            const char* start = p;
+            bool is_fp = false;
+            if (*p == '-') ++p;
+            while (p < end && *p >= '0' && *p <= '9') ++p;
+            if (p < end && *p == '.') {
+                is_fp = true;
+                ++p;
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
+            if (p < end && (*p == 'e' || *p == 'E')) {
+                is_fp = true;
+                ++p;
+                if (p < end && (*p == '+' || *p == '-')) ++p;
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
+            std::string num_s(start, static_cast<size_t>(p - start));
+            JsonVal v;
+            if (is_fp) {
+                v.kind = JsonVal::Double;
+                v.d = std::strtod(num_s.c_str(), nullptr);
+            } else {
+                v.kind = JsonVal::Int;
+                v.i = std::strtoll(num_s.c_str(), nullptr, 10);
+                v.d = static_cast<double>(v.i);
+            }
+            return v;
+        }
+        throw std::runtime_error(std::string("JSON unexpected token: ") + c);
+    }
+};
+
+} // namespace detail
+
+inline JsonVal parse_json(std::string_view text) {
+    detail::JsonCursor cur{text.data(), text.data() + text.size()};
+    return cur.parse_value();
+}
+
+inline JsonVal parse_json_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open JSON file: " + path);
+    std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return parse_json(buf);
+}
+
+// -----------------------------------------------------------------------------
+// 2. Pure C++20 SHA-256 (FIPS 180-4) for Fail-Closed Hadamard Sign Verification
+// -----------------------------------------------------------------------------
+inline std::string sha256_hex(const void* data, size_t len) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    auto compress = [&](const uint8_t blk[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[4 * i + 0]) << 24)
+                 | (static_cast<uint32_t>(blk[4 * i + 1]) << 16)
+                 | (static_cast<uint32_t>(blk[4 * i + 2]) << 8)
+                 |  static_cast<uint32_t>(blk[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t off = 0;
+    while (off + 64u <= len) {
+        compress(p + off);
+        off += 64u;
+    }
+    uint8_t tail[128]{};
+    const size_t rem = len - off;
+    if (rem > 0) std::memcpy(tail, p + off, rem);
+    tail[rem] = 0x80u;
+    const size_t pad_blocks = (rem + 9u <= 64u) ? 1u : 2u;
+    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ull;
+    const size_t len_off = pad_blocks * 64u - 8u;
+    for (int i = 0; i < 8; ++i) {
+        tail[len_off + static_cast<size_t>(i)] = static_cast<uint8_t>((bit_len >> (56 - 8 * i)) & 0xFFu);
+    }
+    for (size_t b = 0; b < pad_blocks; ++b) compress(tail + b * 64u);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            out[static_cast<size_t>(i * 8 + j)] = kHex[(h[i] >> (28 - 4 * j)) & 0xFu];
+        }
+    }
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// 3. XeBit4 HadAutoNoPerm Sign Vector Generator, CPU FWHT & Dequant Reference
+// -----------------------------------------------------------------------------
+inline std::vector<int8_t> xebit4_generate_signs(int K, int had_seed = 101) {
+    if (K <= 0 || (K % 64) != 0) {
+        throw std::runtime_error("xebit4_generate_signs: K must be positive multiple of 64, got " + std::to_string(K));
+    }
+    const uint32_t seed = static_cast<uint32_t>(static_cast<uint64_t>(had_seed) * 100003ull + static_cast<uint64_t>(K));
+    std::mt19937 gen(seed);
+    std::vector<int8_t> out(static_cast<size_t>(K));
+    for (int i = 0; i < K; ++i) {
+        out[static_cast<size_t>(i)] = (gen() & 1u) ? int8_t(1) : int8_t(-1);
+    }
+    return out;
+}
+
+inline std::string xebit4_sign_sha256(int K, int had_seed = 101) {
+    auto signs = xebit4_generate_signs(K, had_seed);
+    return sha256_hex(signs.data(), signs.size());
+}
+
+inline void xebit4_fwht_cpu(const float* in, float* out, int K, const int8_t* signs, int block = 128) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(block));
+    for (int base = 0; base < K; base += block) {
+        for (int i = 0; i < block; ++i) {
+            out[base + i] = signs ? (in[base + i] * static_cast<float>(signs[base + i])) : in[base + i];
+        }
+        for (int step = 1; step < block; step <<= 1) {
+            for (int i = 0; i < block; i += (step << 1)) {
+                for (int j = 0; j < step; ++j) {
+                    const float a = out[base + i + j];
+                    const float b = out[base + i + j + step];
+                    out[base + i + j]        = a + b;
+                    out[base + i + j + step] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < block; ++i) out[base + i] *= scale;
+    }
+}
+
+// Reference CPU dequantization of column-major XeBit4 (q_pack[K/8, N], u_pack[K/64, N], d_row[N])
+// into row-major rotated FP32 weights W_rot[N, K].
+inline void xebit4_dequant_rot_cpu(
+    const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row,
+    float* out_w_rot, int N, int K
+) {
+    const int n_qrows = K / 8;
+    const int n_urows = K / 64;
+    for (int n = 0; n < N; ++n) {
+        const float dr = d_row[n];
+        for (int ur = 0; ur < n_urows; ++ur) {
+            const uint16_t uw = u_pack[static_cast<size_t>(ur) * N + n];
+            for (int g = 0; g < 4; ++g) {
+                const float ug = static_cast<float>(((uw >> (4 * g)) & 0xFu) + 1u);
+                const float sc = dr * ug;
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int r = ur * 8 + g * 2 + sub;
+                    if (r >= n_qrows) break;
+                    const uint32_t qw = q_pack[static_cast<size_t>(r) * N + n];
+                    const int k0 = r * 8;
+                    for (int b = 0; b < 4; ++b) {
+                        const int q_lo = static_cast<int>((qw >> (8 * b))     & 0xFu) - 8;
+                        const int q_hi = static_cast<int>((qw >> (8 * b + 4)) & 0xFu) - 8;
+                        out_w_rot[static_cast<size_t>(n) * K + k0 + b]     = sc * static_cast<float>(q_lo);
+                        out_w_rot[static_cast<size_t>(n) * K + k0 + 4 + b] = sc * static_cast<float>(q_hi);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. PLE ngram_int8_row128.bin (XE4NGR1) Header Parser
+// -----------------------------------------------------------------------------
+struct PleNgramBinHeader {
+    uint32_t version = 0;
+    uint32_t format = 0;
+    uint64_t num_rows = 0;
+    uint32_t row_dim = 0;
+    uint32_t row_stride = 0;
+    uint64_t bos_token_id = 0;
+    std::vector<uint64_t> multipliers;
+    std::vector<uint32_t> vocab_sizes;
+    std::vector<uint32_t> head_offsets;
+    uint64_t data_offset = 4096;
+};
+
+inline PleNgramBinHeader parse_ple_ngram_bin_header(const uint8_t* data, size_t file_size) {
+    if (file_size < 4096u) {
+        throw std::runtime_error("PLE ngram bin file too small (<4096 B)");
+    }
+    if (std::memcmp(data, "XE4NGR1\0", 8) != 0) {
+        throw std::runtime_error("PLE ngram bin bad magic (expected XE4NGR1\\0)");
+    }
+    auto rd_u32_le = [&](size_t off) -> uint32_t {
+        uint32_t v = 0; std::memcpy(&v, data + off, 4); return v;
+    };
+    auto rd_u64_le = [&](size_t off) -> uint64_t {
+        uint64_t v = 0; std::memcpy(&v, data + off, 8); return v;
+    };
+    PleNgramBinHeader h;
+    h.version      = rd_u32_le(8);
+    h.format       = rd_u32_le(12);
+    h.num_rows     = rd_u64_le(16);
+    h.row_dim      = rd_u32_le(24);
+    h.row_stride   = rd_u32_le(28);
+    h.bos_token_id = rd_u64_le(32);
+    if (h.version != 1u || h.format != 1u || h.row_dim != 128u || h.row_stride != 130u) {
+        throw std::runtime_error("Unsupported XE4NGR1 header: ver=" + std::to_string(h.version) +
+                                 " fmt=" + std::to_string(h.format) +
+                                 " dim=" + std::to_string(h.row_dim) +
+                                 " stride=" + std::to_string(h.row_stride));
+    }
+    const uint64_t expected_bytes = 4096ull + h.num_rows * static_cast<uint64_t>(h.row_stride);
+    if (file_size < expected_bytes) {
+        throw std::runtime_error("PLE ngram bin truncated: size=" + std::to_string(file_size) +
+                                 " expected>=" + std::to_string(expected_bytes));
+    }
+    h.multipliers.resize(3);
+    for (int i = 0; i < 3; ++i) h.multipliers[static_cast<size_t>(i)] = rd_u64_le(40u + static_cast<size_t>(i) * 8u);
+    h.vocab_sizes.resize(16);
+    h.head_offsets.resize(16);
+    for (int i = 0; i < 16; ++i) {
+        h.vocab_sizes[static_cast<size_t>(i)]  = static_cast<uint32_t>(rd_u64_le(64u + static_cast<size_t>(i) * 8u));
+        h.head_offsets[static_cast<size_t>(i)] = static_cast<uint32_t>(rd_u64_le(192u + static_cast<size_t>(i) * 8u));
+    }
+    h.data_offset = 4096u;
+    return h;
+}
+
+// -----------------------------------------------------------------------------
+// 5. Multi-Shard Safetensors Directory Reader & Qwen4-XeBit4 Config Loader
+// -----------------------------------------------------------------------------
+inline bool is_safetensors_dir(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    const fs::path d(path);
+    return fs::is_regular_file(d / "config.json", ec) &&
+           (fs::is_regular_file(d / "model.safetensors.index.json", ec) ||
+            fs::is_regular_file(d / "model.safetensors", ec));
+}
+
+struct SFTensorInfo {
+    std::string name;
+    std::string dtype; // "BF16", "F32", "F16", "I32", "U16", "I16", "I64", "U8"
+    uint32_t ggml_type = GGML_BF16;
+    std::vector<int64_t> shape;
+    const uint8_t* host_ptr = nullptr;
+    size_t nbytes = 0;
+    const MappedFile* file_ptr = nullptr;
+};
+
+class SafetensorsSet {
+public:
+    std::string dir_path;
+    std::string ple_bin_path;
+    PleNgramBinHeader ple_header;
+    bool has_ple_bin = false;
+
+    ModelConfig cfg;
+    std::vector<std::unique_ptr<MappedFile>> shards;
+    std::unordered_map<std::string, SFTensorInfo> tensors;
+
+    explicit SafetensorsSet(const std::string& model_dir, const std::string& ple_override = "")
+        : dir_path(model_dir) {
+        namespace fs = std::filesystem;
+        const fs::path root(model_dir);
+        if (!fs::is_directory(root)) {
+            throw std::runtime_error("SafetensorsSet: not a directory: " + model_dir);
+        }
+
+        // 1. Parse config.json
+        const JsonVal root_cfg = parse_json_file((root / "config.json").string());
+        const JsonVal& tc = root_cfg.find("text_config") ? *root_cfg.find("text_config") : root_cfg;
+        const JsonVal* qc = root_cfg.find("quantization_config");
+        if (!qc || !qc->is_obj()) {
+            throw std::runtime_error("SafetensorsSet: missing quantization_config in config.json");
+        }
+        const std::string fmt_ver = qc->find("format_version") ? qc->find("format_version")->as_str() : "";
+        if (fmt_ver != "xebit_qwen4/1") {
+            throw std::runtime_error("SafetensorsSet: unsupported format_version '" + fmt_ver +
+                                     "' (expected 'xebit_qwen4/1')");
+        }
+        const int gsize = static_cast<int>(qc->find("group_size") ? qc->find("group_size")->as_int(0) : 0);
+        if (gsize != 16) {
+            throw std::runtime_error("SafetensorsSet: unsupported group_size=" + std::to_string(gsize) + " (expected 16)");
+        }
+        const int had_blk = static_cast<int>(qc->find("had_block") ? qc->find("had_block")->as_int(128) : 128);
+        const int had_sd  = static_cast<int>(qc->find("had_seed")  ? qc->find("had_seed")->as_int(101)  : 101);
+        if (had_blk != 128 && had_blk != 64) {
+            throw std::runtime_error("SafetensorsSet: unsupported had_block=" + std::to_string(had_blk));
+        }
+
+        // Fail-closed verify EVERY hadamard_sign_sha256 entry!
+        const JsonVal* sha_map = qc->find("hadamard_sign_sha256");
+        if (!sha_map || !sha_map->is_obj() || sha_map->obj.empty()) {
+            throw std::runtime_error("SafetensorsSet: missing hadamard_sign_sha256 in quantization_config");
+        }
+        for (const auto& [k_str, exp_v] : sha_map->obj) {
+            const int k_dim = std::stoi(k_str);
+            const std::string got = xebit4_sign_sha256(k_dim, had_sd);
+            if (got != exp_v.as_str()) {
+                throw std::runtime_error("SafetensorsSet: hadamard_sign_sha256 MISMATCH for K=" + k_str +
+                                         " (expected " + exp_v.as_str() + ", got " + got + ")");
+            }
+        }
+
+        // 2. Discover and mmap safetensors shards
+        std::vector<std::string> shard_names;
+        const fs::path idx_path = root / "model.safetensors.index.json";
+        if (fs::is_regular_file(idx_path)) {
+            const JsonVal idx = parse_json_file(idx_path.string());
+            const JsonVal& wm = idx.require("weight_map");
+            std::map<std::string, bool> seen;
+            for (const auto& [tname, sfv] : wm.obj) {
+                (void)tname;
+                seen[sfv.as_str()] = true;
+            }
+            for (const auto& [sfn, _] : seen) shard_names.push_back(sfn);
+        } else {
+            shard_names.push_back("model.safetensors");
+        }
+
+        shards.reserve(shard_names.size());
+        for (const auto& sfn : shard_names) {
+            auto mf = std::make_unique<MappedFile>((root / sfn).string());
+            parse_safetensors_shard(*mf);
+            shards.push_back(std::move(mf));
+        }
+
+        // 3. Populate ModelConfig
+        cfg.arch = "qwen4exp";
+        cfg.name = fs::path(model_dir).filename().string();
+        if (cfg.name.empty()) cfg.name = "Qwen4-XeBit4";
+        cfg.is_xebit4_hf = true;
+        cfg.hf_gdn_grouped = true;
+        cfg.had_seed = had_sd;
+        cfg.had_block = had_blk;
+
+        const int n_trunk = static_cast<int>(tc.require("num_hidden_layers").as_int());
+        const int n_mtp   = static_cast<int>(tc.find("mtp_num_hidden_layers") ? tc.find("mtp_num_hidden_layers")->as_int(0) : 0);
+        cfg.nextn_predict_layers = n_mtp;
+        cfg.n_layers = n_trunk + n_mtp;
+        cfg.n_embd   = static_cast<int>(tc.require("hidden_size").as_int());
+        cfg.n_heads  = static_cast<int>(tc.require("num_attention_heads").as_int());
+        cfg.n_kv_heads = static_cast<int>(tc.require("num_key_value_heads").as_int());
+        cfg.head_dim = static_cast<int>(tc.require("head_dim").as_int());
+        cfg.vocab_size = static_cast<int>(tc.require("vocab_size").as_int());
+        cfg.max_ctx_train = static_cast<int>(tc.find("max_position_embeddings") ? tc.find("max_position_embeddings")->as_int(1048576) : 1048576);
+        cfg.rms_eps = static_cast<float>(tc.find("rms_norm_eps") ? tc.find("rms_norm_eps")->as_double(1e-6) : 1e-6);
+
+        double prf = tc.find("partial_rotary_factor") ? tc.find("partial_rotary_factor")->as_double(0.25) : 0.25;
+        double rtheta = 10000000.0;
+        if (const JsonVal* rp = tc.find("rope_parameters")) {
+            if (const JsonVal* v = rp->find("rope_theta")) rtheta = v->as_double(rtheta);
+            if (const JsonVal* v = rp->find("partial_rotary_factor")) prf = v->as_double(prf);
+        }
+        cfg.rope_theta = static_cast<float>(rtheta);
+        cfg.rope_dim = static_cast<int>(std::lround(static_cast<double>(cfg.head_dim) * prf));
+        cfg.rope_neox = true;
+
+        cfg.expert_count = static_cast<int>(tc.find("num_experts") ? tc.find("num_experts")->as_int(0) : 0);
+        cfg.expert_used_count = static_cast<int>(tc.find("num_experts_per_tok") ? tc.find("num_experts_per_tok")->as_int(0) : 0);
+        cfg.expert_ff_len = static_cast<int>(tc.find("moe_intermediate_size") ? tc.find("moe_intermediate_size")->as_int(0) : 0);
+        cfg.expert_shared_ff_len = static_cast<int>(tc.find("shared_expert_intermediate_size") ? tc.find("shared_expert_intermediate_size")->as_int(0) : 0);
+        cfg.n_ff = cfg.expert_ff_len;
+        cfg.expert_weights_scale = 1.0f;
+
+        cfg.hc_mult = static_cast<int>(tc.find("hc_count") ? tc.find("hc_count")->as_int(4) : 4);
+        cfg.hc_low_rank = static_cast<int>(tc.find("hc_lowrank") ? tc.find("hc_lowrank")->as_int(256) : 256);
+
+        cfg.full_attn_interval = static_cast<int>(tc.find("full_attention_interval") ? tc.find("full_attention_interval")->as_int(4) : 4);
+        cfg.ssm_conv_kernel = static_cast<int>(tc.find("linear_conv_kernel_dim") ? tc.find("linear_conv_kernel_dim")->as_int(4) : 4);
+        cfg.ssm_state_size = static_cast<int>(tc.find("linear_key_head_dim") ? tc.find("linear_key_head_dim")->as_int(128) : 128);
+        cfg.ssm_group_count = static_cast<int>(tc.find("linear_num_key_heads") ? tc.find("linear_num_key_heads")->as_int(16) : 16);
+        cfg.ssm_time_step_rank = static_cast<int>(tc.find("linear_num_value_heads") ? tc.find("linear_num_value_heads")->as_int(32) : 32);
+        cfg.ssm_inner_size = cfg.ssm_time_step_rank * static_cast<int>(tc.find("linear_value_head_dim") ? tc.find("linear_value_head_dim")->as_int(128) : 128);
+
+        cfg.indexer_n_head = static_cast<int>(tc.find("indexer_n_heads") ? tc.find("indexer_n_heads")->as_int(4) : 4);
+        cfg.indexer_head_dim = static_cast<int>(tc.find("indexer_head_dim") ? tc.find("indexer_head_dim")->as_int(128) : 128);
+        cfg.indexer_kpool = static_cast<int>(tc.find("indexer_compress_ratio") ? tc.find("indexer_compress_ratio")->as_int(4) : 4);
+        cfg.indexer_top_k = static_cast<int>(tc.find("indexer_budget") ? tc.find("indexer_budget")->as_int(2048) : 2048);
+
+        // Layer types & PLE detection (authoritative from safetensors tensor presence!)
+        cfg.layer_is_recurrent.assign(static_cast<size_t>(cfg.n_layers), false);
+        cfg.layer_is_ple.assign(static_cast<size_t>(cfg.n_layers), false);
+        cfg.compress_ratios.assign(static_cast<size_t>(cfg.n_layers), 0);
+        const JsonVal* lt = tc.find("layer_types");
+        for (int l = 0; l < n_trunk; ++l) {
+            bool is_rec = ((l + 1) % cfg.full_attn_interval != 0);
+            if (lt && lt->is_arr() && l < static_cast<int>(lt->arr.size())) {
+                is_rec = (lt->arr[static_cast<size_t>(l)].as_str() == "linear_attention");
+            }
+            cfg.layer_is_recurrent[static_cast<size_t>(l)] = is_rec;
+            if (!is_rec) cfg.compress_ratios[static_cast<size_t>(l)] = cfg.indexer_kpool;
+            const std::string pfx = "model.language_model.layers." + std::to_string(l) + ".";
+            if (find(pfx + "ple.key_proj.weight") != nullptr) {
+                cfg.layer_is_ple[static_cast<size_t>(l)] = true;
+            }
+        }
+        for (int l = n_trunk; l < cfg.n_layers; ++l) {
+            cfg.layer_is_recurrent[static_cast<size_t>(l)] = false;
+            cfg.compress_ratios[static_cast<size_t>(l)] = cfg.indexer_kpool;
+        }
+
+        // Token IDs (BOS / EOS / EOT)
+        cfg.bos_id = static_cast<int32_t>(tc.find("bos_token_id") ? tc.find("bos_token_id")->as_int(248044) : 248044);
+        cfg.eos_id = static_cast<int32_t>(tc.find("eos_token_id") ? tc.find("eos_token_id")->as_int(248044) : 248044);
+        cfg.eot_id = cfg.eos_id;
+        const fs::path gen_cfg_p = root / "generation_config.json";
+        if (fs::is_regular_file(gen_cfg_p)) {
+            const JsonVal gc = parse_json_file(gen_cfg_p.string());
+            if (const JsonVal* ev = gc.find("eos_token_id")) {
+                if (ev->is_arr() && !ev->arr.empty()) {
+                    cfg.eos_id = static_cast<int32_t>(ev->arr[0].as_int(cfg.eos_id));
+                    if (ev->arr.size() >= 2) cfg.eot_id = static_cast<int32_t>(ev->arr[1].as_int(cfg.eot_id));
+                } else if (ev->is_int()) {
+                    cfg.eos_id = static_cast<int32_t>(ev->as_int(cfg.eos_id));
+                }
+            }
+        }
+        // Populate control token IDs from tokenizer_config.json added_tokens_decoder (for MTP shortlist coverage!)
+        const fs::path tok_cfg_p = root / "tokenizer_config.json";
+        if (fs::is_regular_file(tok_cfg_p)) {
+            const JsonVal tcj = parse_json_file(tok_cfg_p.string());
+            if (const JsonVal* atd = tcj.find("added_tokens_decoder"); atd && atd->is_obj()) {
+                for (const auto& [id_str, info] : atd->obj) {
+                    const int32_t tid = static_cast<int32_t>(std::stoi(id_str));
+                    if (tid >= 0 && tid < cfg.vocab_size) {
+                        cfg.control_token_ids.push_back(tid);
+                    }
+                    if (info.is_obj()) {
+                        const JsonVal* c = info.find("content");
+                        if (c && c->as_str() == "<|im_end|>") cfg.eos_id = tid;
+                        if (c && c->as_str() == "<|endoftext|>") cfg.eot_id = tid;
+                    }
+                }
+            }
+        }
+
+        // 4. PLE n-gram table auto-discovery (or --ple override)
+        bool any_ple = false;
+        for (bool f : cfg.layer_is_ple) if (f) { any_ple = true; break; }
+        if (any_ple) {
+            cfg.ple_ngram_size = static_cast<int>(tc.find("ngram_size") ? tc.find("ngram_size")->as_int(3) : 3);
+            cfg.ple_heads_per_ngram = static_cast<int>(tc.find("heads_per_ngram") ? tc.find("heads_per_ngram")->as_int(8) : 8);
+            cfg.ple_n_heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram; // 16
+            cfg.ple_conv_kernel = static_cast<int>(tc.find("ple_conv_kernel_size") ? tc.find("ple_conv_kernel_size")->as_int(4) : 4);
+            cfg.n_embd_per_layer = static_cast<int>(tc.find("split_ngram_parts") ? tc.find("split_ngram_parts")->as_int(128) : 128);
+
+            std::string ng_path = ple_override;
+            if (ng_path.empty()) {
+                fs::path cand = root / "ngram_int8_row128.bin";
+                if (fs::is_regular_file(cand)) ng_path = cand.string();
+            }
+            if (ng_path.empty()) {
+                throw std::runtime_error("SafetensorsSet: missing ngram_int8_row128.bin (place in model dir or pass --ple <path>)");
+            }
+            ple_bin_path = ng_path;
+            MappedFile ng_hdr_mf(ple_bin_path, /*random_access=*/true);
+            ple_header = parse_ple_ngram_bin_header(ng_hdr_mf.data, ng_hdr_mf.size);
+            has_ple_bin = true;
+            cfg.ple_eos_token_id = static_cast<int>(ple_header.bos_token_id);
+            cfg.ple_layer_multipliers = ple_header.multipliers;
+            cfg.ple_head_offsets = ple_header.head_offsets;
+            cfg.ple_head_vocab_sizes = ple_header.vocab_sizes;
+        }
+    }
+
+    const SFTensorInfo* find(const std::string& name) const {
+        auto it = tensors.find(name);
+        return (it == tensors.end()) ? nullptr : &it->second;
+    }
+
+    const SFTensorInfo& require(const std::string& name) const {
+        const SFTensorInfo* t = find(name);
+        if (!t) throw std::runtime_error("Missing required safetensors tensor: " + name);
+        return *t;
+    }
+
+    bool has_xebit4(const std::string& prefix) const {
+        return find(prefix + ".q_pack") != nullptr &&
+               find(prefix + ".u_pack") != nullptr &&
+               find(prefix + ".d_row")  != nullptr;
+    }
+
+private:
+    static uint32_t sf_dtype_to_ggml(const std::string& dt) {
+        if (dt == "BF16") return GGML_BF16;
+        if (dt == "F32")  return GGML_F32;
+        if (dt == "F16")  return GGML_F16;
+        if (dt == "I32")  return GGML_I32;
+        if (dt == "I64")  return GGML_I64;
+        if (dt == "U16" || dt == "I16") return GGML_I16;
+        if (dt == "I8" || dt == "U8") return GGML_I8;
+        throw std::runtime_error("Unsupported safetensors dtype: " + dt);
+    }
+
+    void parse_safetensors_shard(const MappedFile& mf) {
+        if (mf.size < 8u) throw std::runtime_error("Safetensors file too small: " + mf.path);
+        uint64_t hlen = 0;
+        std::memcpy(&hlen, mf.data, 8);
+        if (hlen > mf.size - 8u || hlen > (256ull << 20)) {
+            throw std::runtime_error("Safetensors invalid header length in: " + mf.path);
+        }
+        const size_t data_base = 8u + static_cast<size_t>(hlen);
+        const JsonVal hdr = parse_json(std::string_view(reinterpret_cast<const char*>(mf.data + 8u), static_cast<size_t>(hlen)));
+        if (!hdr.is_obj()) throw std::runtime_error("Safetensors header is not a JSON object");
+        for (const auto& [name, val] : hdr.obj) {
+            if (name == "__metadata__") continue;
+            SFTensorInfo ti;
+            ti.name = name;
+            ti.dtype = val.require("dtype").as_str();
+            ti.ggml_type = sf_dtype_to_ggml(ti.dtype);
+            const JsonVal& sh = val.require("shape");
+            ti.shape.reserve(sh.arr.size());
+            for (const auto& d : sh.arr) ti.shape.push_back(d.as_int());
+            const JsonVal& offs = val.require("data_offsets");
+            if (!offs.is_arr() || offs.arr.size() != 2) {
+                throw std::runtime_error("Safetensors invalid data_offsets for: " + name);
+            }
+            const uint64_t s0 = static_cast<uint64_t>(offs.arr[0].as_int());
+            const uint64_t s1 = static_cast<uint64_t>(offs.arr[1].as_int());
+            if (s1 < s0 || data_base + s1 > mf.size) {
+                throw std::runtime_error("Safetensors data_offsets out of bounds for: " + name);
+            }
+            ti.host_ptr = mf.data + data_base + static_cast<size_t>(s0);
+            ti.nbytes   = static_cast<size_t>(s1 - s0);
+            ti.file_ptr = &mf;
+            tensors.emplace(name, std::move(ti));
+        }
+    }
+};
+
+} // namespace b70

@@ -6,6 +6,7 @@
 // Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
 
 #include "platform.hpp"
+#include "safetensors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -146,7 +147,20 @@ public:
     static GGUFTokenizer from_gguf(const std::string& path) {
         GGUFTokenizer tok;
         tok.init_gpt2_tables();
-        tok.load_from_gguf(path);
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec) &&
+            std::filesystem::is_regular_file(std::filesystem::path(path) / "tokenizer.json", ec)) {
+            tok.load_from_hf_dir(path);
+        } else {
+            tok.load_from_gguf(path);
+        }
+        return tok;
+    }
+
+    static GGUFTokenizer from_hf_dir(const std::string& dir_path) {
+        GGUFTokenizer tok;
+        tok.init_gpt2_tables();
+        tok.load_from_hf_dir(dir_path);
         return tok;
     }
 
@@ -1025,6 +1039,230 @@ private:
         if (tokens.empty()) {
             throw std::runtime_error("GGUFTokenizer: missing tokenizer.ggml.tokens in " + path);
         }
+        finalize_tables(raw_merges);
+    }
+
+    // Fast streaming JSON parser for HuggingFace tokenizer.json (ByteLevel BPE + added_tokens).
+    // Avoids building a 250k-node generic DOM tree (~30 ms load time for 248K vocab).
+    void load_from_hf_dir(const std::string& dir_path) {
+        namespace fs = std::filesystem;
+        const fs::path root(dir_path);
+        const fs::path tj_path = root / "tokenizer.json";
+        MappedFile mf(tj_path.string());
+
+        arch = "qwen4exp";
+        model_type = "gpt2";
+        pre_type = "qwen4";
+        add_bos = false;
+        add_eos = false;
+
+        // Read optional chat_template.jinja & config.json / generation_config.json
+        std::error_code ec;
+        if (fs::is_regular_file(root / "chat_template.jinja", ec)) {
+            std::ifstream tf((root / "chat_template.jinja").string(), std::ios::binary);
+            chat_template.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        }
+        if (fs::is_regular_file(root / "config.json", ec)) {
+            const JsonVal cfg_j = parse_json_file((root / "config.json").string());
+            const JsonVal& tc = cfg_j.find("text_config") ? *cfg_j.find("text_config") : cfg_j;
+            if (const JsonVal* v = tc.find("bos_token_id"); v && v->is_int()) bos_id = static_cast<int32_t>(v->as_int());
+            if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = static_cast<int32_t>(v->as_int());
+            if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = static_cast<int32_t>(v->as_int());
+        }
+        if (fs::is_regular_file(root / "generation_config.json", ec)) {
+            const JsonVal gc = parse_json_file((root / "generation_config.json").string());
+            if (const JsonVal* ev = gc.find("eos_token_id")) {
+                if (ev->is_arr() && !ev->arr.empty()) {
+                    eos_id = static_cast<int32_t>(ev->arr[0].as_int(eos_id));
+                    if (ev->arr.size() >= 2) eot_id = static_cast<int32_t>(ev->arr[1].as_int(eot_id));
+                } else if (ev->is_int()) {
+                    eos_id = static_cast<int32_t>(ev->as_int(eos_id));
+                }
+            }
+        }
+
+        // Stream-parse tokenizer.json top-level keys ("added_tokens" and "model")
+        detail::JsonCursor cur{
+            reinterpret_cast<const char*>(mf.data),
+            reinterpret_cast<const char*>(mf.data + mf.size)
+        };
+        auto skip_any_value = [&](auto&& self) -> void {
+            cur.skip_ws();
+            if (cur.p >= cur.end) throw std::runtime_error("tokenizer.json unexpected EOF");
+            char c = *cur.p;
+            if (c == '"') {
+                (void)cur.parse_string();
+            } else if (c == '{') {
+                ++cur.p;
+                cur.skip_ws();
+                if (cur.p < cur.end && *cur.p == '}') { ++cur.p; return; }
+                for (;;) {
+                    (void)cur.parse_string();
+                    cur.skip_ws();
+                    if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':'");
+                    ++cur.p;
+                    self(self);
+                    cur.skip_ws();
+                    if (cur.p >= cur.end) throw std::runtime_error("tokenizer.json unterminated object");
+                    if (*cur.p == '}') { ++cur.p; return; }
+                    if (*cur.p != ',') throw std::runtime_error("tokenizer.json expected ',' or '}'");
+                    ++cur.p;
+                }
+            } else if (c == '[') {
+                ++cur.p;
+                cur.skip_ws();
+                if (cur.p < cur.end && *cur.p == ']') { ++cur.p; return; }
+                for (;;) {
+                    self(self);
+                    cur.skip_ws();
+                    if (cur.p >= cur.end) throw std::runtime_error("tokenizer.json unterminated array");
+                    if (*cur.p == ']') { ++cur.p; return; }
+                    if (*cur.p != ',') throw std::runtime_error("tokenizer.json expected ',' or ']'");
+                    ++cur.p;
+                }
+            } else {
+                while (cur.p < cur.end && *cur.p != ',' && *cur.p != '}' && *cur.p != ']' &&
+                       *cur.p != ' ' && *cur.p != '\t' && *cur.p != '\r' && *cur.p != '\n') {
+                    ++cur.p;
+                }
+            }
+        };
+
+        auto parse_int64 = [&]() -> int64_t {
+            cur.skip_ws();
+            const char* s0 = cur.p;
+            if (cur.p < cur.end && *cur.p == '-') ++cur.p;
+            while (cur.p < cur.end && *cur.p >= '0' && *cur.p <= '9') ++cur.p;
+            if (cur.p == s0) throw std::runtime_error("tokenizer.json expected integer");
+            return std::strtoll(std::string(s0, static_cast<size_t>(cur.p - s0)).c_str(), nullptr, 10);
+        };
+
+        std::vector<std::pair<int32_t, std::string>> vocab_entries;
+        std::vector<std::pair<int32_t, std::pair<std::string, bool>>> added_entries;
+        std::vector<std::string> raw_merges;
+        vocab_entries.reserve(250000);
+        raw_merges.reserve(250000);
+
+        cur.skip_ws();
+        if (cur.p >= cur.end || *cur.p != '{') throw std::runtime_error("tokenizer.json expected root object");
+        ++cur.p;
+        cur.skip_ws();
+        while (cur.p < cur.end && *cur.p != '}') {
+            std::string key = cur.parse_string();
+            cur.skip_ws();
+            if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':'");
+            ++cur.p;
+            cur.skip_ws();
+            if (key == "added_tokens") {
+                JsonVal arr = cur.parse_value();
+                if (arr.is_arr()) {
+                    for (const auto& item : arr.arr) {
+                        if (!item.is_obj()) continue;
+                        const JsonVal* idv = item.find("id");
+                        const JsonVal* cv  = item.find("content");
+                        const JsonVal* spv = item.find("special");
+                        if (!idv || !cv) continue;
+                        added_entries.emplace_back(
+                            static_cast<int32_t>(idv->as_int()),
+                            std::make_pair(cv->as_str(), spv ? spv->as_bool(true) : true)
+                        );
+                    }
+                }
+            } else if (key == "model") {
+                if (cur.p >= cur.end || *cur.p != '{') throw std::runtime_error("tokenizer.json model not object");
+                ++cur.p;
+                cur.skip_ws();
+                while (cur.p < cur.end && *cur.p != '}') {
+                    std::string mkey = cur.parse_string();
+                    cur.skip_ws();
+                    if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':' in model");
+                    ++cur.p;
+                    cur.skip_ws();
+                    if (mkey == "vocab") {
+                        if (cur.p >= cur.end || *cur.p != '{') throw std::runtime_error("tokenizer.json vocab not object");
+                        ++cur.p;
+                        cur.skip_ws();
+                        while (cur.p < cur.end && *cur.p != '}') {
+                            std::string piece = cur.parse_string();
+                            cur.skip_ws();
+                            if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':' in vocab");
+                            ++cur.p;
+                            int32_t id = static_cast<int32_t>(parse_int64());
+                            vocab_entries.emplace_back(id, std::move(piece));
+                            cur.skip_ws();
+                            if (cur.p < cur.end && *cur.p == ',') { ++cur.p; cur.skip_ws(); }
+                        }
+                        if (cur.p >= cur.end || *cur.p != '}') throw std::runtime_error("tokenizer.json unterminated vocab");
+                        ++cur.p;
+                    } else if (mkey == "merges") {
+                        if (cur.p >= cur.end || *cur.p != '[') throw std::runtime_error("tokenizer.json merges not array");
+                        ++cur.p;
+                        cur.skip_ws();
+                        while (cur.p < cur.end && *cur.p != ']') {
+                            if (*cur.p == '"') {
+                                raw_merges.push_back(cur.parse_string());
+                            } else if (*cur.p == '[') {
+                                ++cur.p;
+                                std::string a = cur.parse_string();
+                                cur.skip_ws();
+                                if (cur.p < cur.end && *cur.p == ',') ++cur.p;
+                                std::string b = cur.parse_string();
+                                cur.skip_ws();
+                                if (cur.p < cur.end && *cur.p == ']') ++cur.p;
+                                raw_merges.push_back(a + " " + b);
+                            } else {
+                                skip_any_value(skip_any_value);
+                            }
+                            cur.skip_ws();
+                            if (cur.p < cur.end && *cur.p == ',') { ++cur.p; cur.skip_ws(); }
+                        }
+                        if (cur.p >= cur.end || *cur.p != ']') throw std::runtime_error("tokenizer.json unterminated merges");
+                        ++cur.p;
+                    } else {
+                        skip_any_value(skip_any_value);
+                    }
+                    cur.skip_ws();
+                    if (cur.p < cur.end && *cur.p == ',') { ++cur.p; cur.skip_ws(); }
+                }
+                if (cur.p >= cur.end || *cur.p != '}') throw std::runtime_error("tokenizer.json unterminated model");
+                ++cur.p;
+            } else {
+                skip_any_value(skip_any_value);
+            }
+            cur.skip_ws();
+            if (cur.p < cur.end && *cur.p == ',') { ++cur.p; cur.skip_ws(); }
+        }
+
+        int32_t max_id = -1;
+        for (const auto& [id, _] : vocab_entries) if (id > max_id) max_id = id;
+        for (const auto& [id, _] : added_entries) if (id > max_id) max_id = id;
+        if (max_id < 0) throw std::runtime_error("tokenizer.json empty vocab in " + tj_path.string());
+
+        const size_t nv = static_cast<size_t>(max_id) + 1u;
+        tokens.assign(nv, "");
+        token_types.assign(nv, TOK_TYPE_UNUSED);
+        for (auto& [id, piece] : vocab_entries) {
+            if (id >= 0) {
+                tokens[static_cast<size_t>(id)] = std::move(piece);
+                token_types[static_cast<size_t>(id)] = TOK_TYPE_NORMAL;
+            }
+        }
+        for (auto& [id, info] : added_entries) {
+            if (id >= 0) {
+                if (info.first == "<|im_end|>") eos_id = id;
+                if (info.first == "<|endoftext|>") {
+                    if (eot_id < 0) eot_id = id;
+                    if (bos_id < 0) bos_id = id;
+                }
+                tokens[static_cast<size_t>(id)] = std::move(info.first);
+                token_types[static_cast<size_t>(id)] = info.second ? TOK_TYPE_CONTROL : TOK_TYPE_USER_DEFINED;
+            }
+        }
+        if (eot_id < 0) eot_id = eos_id;
+        finalize_tables(raw_merges);
+    }
+
+    void finalize_tables(const std::vector<std::string>& raw_merges) {
 
         // Build token_to_id_, decoded_pieces_, byte_to_id_, and special token buckets
         token_to_id_.reserve(tokens.size() * 2u);

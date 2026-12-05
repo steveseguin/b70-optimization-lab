@@ -1344,6 +1344,114 @@ static void test_w4a_argmax_prob_and_adaptive_mtp() {
     std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy\n");
 }
 
+static void test_xebit4_format_and_safetensors() {
+    // 1. Verify ALL 5 hadamard_sign_sha256 digests for had_seed=101 (K in {256, 512, 2048, 4096, 8192})
+    const std::pair<int, const char*> kExpectedSha[] = {
+        {256,  "3c4275e613bba1463b856798772f2de6a44bb3b3e1d46f743d3ebf71c3f8a457"},
+        {512,  "9656c7da1b7e56512dd48f540de6737f19ed24e8013638709865094ac54ee0df"},
+        {2048, "9dcf7a8262048c3dc65e6c63b7ebee90b9e49a39ed1c58da0708b633f74d385e"},
+        {4096, "f651fbbb9dd239d1d7a128b71d19383975a5062ea32629d0c90f243f2fa4d7c9"},
+        {8192, "b200609873c48faab4558a694328b1cccb1483531d410e5bbece991d783417ab"},
+    };
+    for (const auto& [k, exp] : kExpectedSha) {
+        const std::string got = b70::xebit4_sign_sha256(k, 101);
+        assert(got == exp);
+    }
+
+    // 2. Verify FWHT_128 involution & orthogonality: <R(x), R(y)> == <x, y> and R^-1(R(x)) == x
+    {
+        constexpr int K = 512;
+        auto signs = b70::xebit4_generate_signs(K, 101);
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+        std::vector<float> x(K), y(K), xr(K), yr(K), xback(K);
+        float dot_xy = 0.0f;
+        for (int i = 0; i < K; ++i) {
+            x[i] = dist(rng);
+            y[i] = dist(rng);
+            dot_xy += x[i] * y[i];
+        }
+        b70::xebit4_fwht_cpu(x.data(), xr.data(), K, signs.data(), 128);
+        b70::xebit4_fwht_cpu(y.data(), yr.data(), K, signs.data(), 128);
+        float dot_rot = 0.0f;
+        for (int i = 0; i < K; ++i) dot_rot += xr[i] * yr[i];
+        assert(std::fabs(dot_rot - dot_xy) < 1e-3f);
+        // Inverse: (xr @ H_128) * signs == x
+        b70::xebit4_fwht_cpu(xr.data(), xback.data(), K, nullptr, 128);
+        for (int i = 0; i < K; ++i) {
+            assert(std::fabs(xback[i] * static_cast<float>(signs[i]) - x[i]) < 1e-4f);
+        }
+    }
+
+    // 3. Verify XeBit4 split-half nibble packing + u_pack (u-1) + d_row dequant math & PLE INT8+BF16 row dequant
+    {
+        constexpr int N = 16, K = 128;
+        std::vector<uint32_t> qp((K / 8) * N, 0u);
+        std::vector<uint16_t> up((K / 64) * N, 0u);
+        std::vector<float> dr(N, 0.0f);
+        std::vector<float> expected(N * K, 0.0f);
+        for (int n = 0; n < N; ++n) {
+            dr[n] = 0.001f * static_cast<float>(n + 1);
+            for (int ur = 0; ur < K / 64; ++ur) {
+                uint16_t uw = 0;
+                for (int g = 0; g < 4; ++g) {
+                    const uint16_t um1 = static_cast<uint16_t>((n + ur * 3 + g) & 0xF);
+                    uw |= static_cast<uint16_t>(um1 << (4 * g));
+                    const float ug = static_cast<float>(um1 + 1);
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int r = ur * 8 + g * 2 + sub;
+                        uint32_t qw = 0;
+                        for (int b = 0; b < 4; ++b) {
+                            const int q_lo = ((n + r + b) % 15) - 7;       // [-7..7]
+                            const int q_hi = ((n + r + b + 5) % 16) - 8;   // [-8..7]
+                            qw |= static_cast<uint32_t>(q_lo + 8) << (8 * b);
+                            qw |= static_cast<uint32_t>(q_hi + 8) << (8 * b + 4);
+                            expected[static_cast<size_t>(n) * K + r * 8 + b]     = dr[n] * ug * static_cast<float>(q_lo);
+                            expected[static_cast<size_t>(n) * K + r * 8 + 4 + b] = dr[n] * ug * static_cast<float>(q_hi);
+                        }
+                        qp[static_cast<size_t>(r) * N + n] = qw;
+                    }
+                }
+                up[static_cast<size_t>(ur) * N + n] = uw;
+            }
+        }
+        std::vector<float> got(N * K, 0.0f);
+        b70::xebit4_dequant_rot_cpu(qp.data(), up.data(), dr.data(), got.data(), N, K);
+        for (size_t i = 0; i < got.size(); ++i) {
+            assert(std::fabs(got[i] - expected[i]) < 1e-6f);
+        }
+
+        // PLE INT8 + BF16 direct scale (130 B/row)
+        uint8_t ple_raw[130]{};
+        for (int i = 0; i < 128; ++i) ple_raw[i] = static_cast<uint8_t>(static_cast<int8_t>((i % 25) - 12));
+        const uint16_t sc_bf16 = b70::bf_rn(0.005f);
+        ple_raw[128] = static_cast<uint8_t>(sc_bf16 & 0xFFu);
+        ple_raw[129] = static_cast<uint8_t>(sc_bf16 >> 8);
+        const float sc_f32 = b70::bf16_bits_to_f32(sc_bf16);
+        float ple_out[128]{};
+        b70::dequant_row(b70::GGML_PLE_INT8_BF16, ple_raw, ple_out, 128);
+        for (int i = 0; i < 128; ++i) {
+            assert(std::fabs(ple_out[i] - static_cast<float>(static_cast<int8_t>(ple_raw[i])) * sc_f32) < 1e-7f);
+        }
+    }
+
+    // 4. Optional live read-only check of Qwen4-35B-A3B-XeBit4 directory (safetensors + tokenizer.json + PLE bin)
+    const std::string live_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-XeBit4";
+    if (b70::is_safetensors_dir(live_dir)) {
+        b70::SafetensorsSet sf(live_dir);
+        assert(sf.tensors.size() == 1702u);
+        assert(sf.cfg.arch == "qwen4exp" && sf.cfg.is_xebit4_hf && sf.cfg.hf_gdn_grouped);
+        assert(sf.has_ple_bin && sf.ple_header.num_rows == 160003584ull);
+        assert(sf.has_xebit4("lm_head_draft"));
+        auto tok = b70::GGUFTokenizer::from_gguf(live_dir);
+        assert(tok.vocab_size() > 248000 && tok.eos_id == 248046 && tok.eot_id == 248044);
+        auto ids = tok.encode("Hello Qwen4 XeBit4!", false, false);
+        assert(!ids.empty() && tok.decode(ids, false) == "Hello Qwen4 XeBit4!");
+    }
+
+    std::printf("[PASS] XeBit4 format (5/5 hadamard_sign_sha256, FWHT_128, split-half dequant, PLE INT8+BF16, safetensors/tokenizer.json)\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -1364,6 +1472,7 @@ int main() {
     test_utf8_stream_decoder();
     test_qwen4_native_tokenizer();
     test_w4a_argmax_prob_and_adaptive_mtp();
+    test_xebit4_format_and_safetensors();
     test_live_gguf_headers_readonly();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;

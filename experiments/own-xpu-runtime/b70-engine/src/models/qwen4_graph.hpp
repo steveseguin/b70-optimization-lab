@@ -124,7 +124,10 @@ public:
         float* w_gate_inp_shexp = nullptr;
 
         // MTP extra weights (blk.40 only)
-        DevWeight mtp_eh_proj;            // [2*E, E]
+        bool mtp_split_eh = false;
+        DevWeight mtp_eh_proj;            // [2*E, E] (GGUF fused)
+        DevWeight mtp_fc_emb;             // [E, E] (HF split)
+        DevWeight mtp_fc_hid;             // [E, E] (HF split)
         float* mtp_enorm = nullptr;       // [E]
         float* mtp_hnorm = nullptr;       // [hc*E]
         HCWeights mtp_hc_head;
@@ -1634,6 +1637,577 @@ public:
             }
         }
 
+        finish_init_runtime_buffers(total_layers_to_load);
+    }
+
+    // Clean-Room Native XeBit4 HuggingFace Safetensors Constructor (1x / 2x / 4x TP + PLE + MTP lm_head_draft!)
+    Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
+               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {})
+        : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+          prof_on(b70_prof_enabled()),
+          prof_prefill("prefill", prof_on),
+          prof_decode("decode", prof_on) {
+        if (tp != 1 && tp != 2 && tp != 4) {
+            throw std::runtime_error("Qwen4Graph(XeBit4) supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+        }
+        if (num_slots > MAX_WIDE_SLOTS) {
+            throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
+                                     " wide slots (got " + std::to_string(num_slots) + ")");
+        }
+        wide_slots = std::max(1, num_slots);
+        logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
+        slot_token_history.resize(static_cast<size_t>(wide_slots));
+
+        hc      = cfg.hc_mult;
+        hc_dim  = hc * cfg.n_embd;
+        hc_lr   = cfg.hc_low_rank;
+        n_trunk = cfg.n_trunk_layers();
+        has_moe = (cfg.expert_count > 0);
+        has_ple = sf.has_ple_bin && (cfg.ple_n_heads > 0);
+        has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
+                   sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden"));
+        if (req_mtp_draft < 0) {
+            mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
+        } else {
+            mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
+        }
+        mtp_adaptive = req_mtp_adaptive;
+        if (mtp_draft <= 0) mtp_adaptive.enabled = false;
+        n_state_slabs = (mtp_draft > 0) ? (1 + mtp_draft) : 1;
+        state_slabs = std::max(wide_slots, n_state_slabs);
+        router_bf16_enabled = true;
+
+        const bool has_draft_lmh = sf.has_xebit4("lm_head_draft");
+        const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
+        const bool want_shortlist_ids = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && (want_shortlist_ids || has_draft_lmh));
+        mtp_shortlist_size = want_shortlist_ids ? mtp_shortlist_req : 0;
+
+        tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
+        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
+        prefill_chunk_cap = pipelined_prefill_enabled ? MAX_PREFILL_CHUNK_TP : MAX_PREFILL_CHUNK;
+        const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+        prefill_mb_cap = pipelined_prefill_enabled
+            ? std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP))
+            : MAX_PREFILL_CHUNK;
+
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        H_k = cfg.ssm_group_count;
+        H_v = cfg.ssm_time_step_rank;
+        S   = cfg.ssm_state_size;
+        if (cfg.n_heads % tp != 0 || H_v % tp != 0) {
+            throw std::runtime_error("Qwen4(XeBit4) attention/GDN head counts not divisible by TP=" + std::to_string(tp));
+        }
+        kv_local = (cfg.n_kv_heads >= tp) ? (cfg.n_kv_heads / tp) : 1;
+        h_local  = cfg.n_heads / tp;
+
+        // XeBit4 had_block=128: FF=512 splits cleanly by 2 (256 % 128 == 0)!
+        moe_ep_ways  = has_moe ? tp : 1;
+        moe_ff_ways  = 1;
+        moe_ff_local = has_moe ? cfg.expert_ff_len : 0;
+        if (has_moe && tp > 1 && env_flag("B70_MOE_FF_SPLIT", true)) {
+            for (int ff_w = tp; ff_w >= 2; ff_w /= 2) {
+                if ((tp % ff_w) != 0) continue;
+                const int ep_w = tp / ff_w;
+                if ((cfg.expert_ff_len % ff_w) != 0 || (cfg.expert_count % ep_w) != 0) continue;
+                const int ff_loc = cfg.expert_ff_len / ff_w;
+                if ((ff_loc % cfg.had_block) != 0) continue;
+                moe_ff_ways  = ff_w;
+                moe_ep_ways  = ep_w;
+                moe_ff_local = ff_loc;
+                break;
+            }
+        }
+        ff_local     = has_moe ? moe_ff_local : (cfg.n_ff / tp);
+        exp_local    = has_moe ? (cfg.expert_count / moe_ep_ways) : 0;
+        shexp_ff     = has_moe ? cfg.expert_shared_ff_len : 0;
+        hv_local     = H_v / tp;
+        // HF interleaved GDN layout: V heads [r*hv_local..(r+1)*hv_local) belong strictly to Q/K heads [r*hk_local..(r+1)*hk_local)!
+        gdn_shard_qk = (tp > 1) && (H_v % H_k == 0) && (H_k % tp == 0) && (((H_k / tp) * S) % cfg.had_block == 0);
+        hk_local     = gdn_shard_qk ? (H_k / tp) : H_k;
+        qk_dim_full  = H_k * S;
+        qk_dim       = hk_local * S;
+        v_dim_loc    = hv_local * S;
+        conv_dim_loc = 2 * qk_dim + v_dim_loc;
+
+        idx_n_head = cfg.indexer_n_head > 0 ? cfg.indexer_n_head : 4;
+        idx_dim    = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : 128;
+        kpool      = cfg.indexer_kpool > 0 ? cfg.indexer_kpool : 4;
+        top_k      = cfg.indexer_top_k > 0 ? cfg.indexer_top_k : 2048;
+        if (wide_slots > 1 && max_ctx > top_k + kpool - 1) max_ctx = top_k;
+        slot_ctx   = max_ctx;
+        n_top_pool = top_k / kpool;
+        max_blocks = max_ctx / kpool + 1;
+        qsa_can_trigger = (max_ctx > top_k + kpool - 1);
+
+        // Setup lazy-mmap / pread PLE table from ngram_int8_row128.bin (XE4NGR1: 4096B hdr + 130B/row INT8+BF16)
+        if (has_ple) {
+            ple_head_dim   = static_cast<int>(sf.ple_header.row_dim);
+            ple_emb_dim    = ple_head_dim * cfg.ple_n_heads;
+            ple_table_type = GGML_PLE_INT8_BF16;
+            ple_row_bytes  = static_cast<size_t>(sf.ple_header.row_stride);
+            ple_n_rows     = static_cast<int64_t>(sf.ple_header.num_rows);
+            ple_scale      = 1.0f;
+            validate_ple_metadata(
+                cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
+                ple_head_dim, static_cast<uint64_t>(ple_head_dim), ple_n_rows,
+                cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
+            );
+            ple_owned_file = std::make_unique<MappedFile>(sf.ple_bin_path, /*random_access=*/true);
+            ple_file_off   = sf.ple_header.data_offset;
+            ple_table_ptr  = ple_owned_file->data + ple_file_off;
+            ple_owned_file->advise_random(ple_table_ptr, static_cast<size_t>(ple_n_rows) * ple_row_bytes);
+            ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
+            ple_dedup_pages.reserve(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
+            ple_host_buf.resize(static_cast<size_t>(prefill_chunk_cap) * ple_emb_dim);
+            const int req_cache_rows = env_int("B70_PLE_CACHE_ROWS", 262144);
+            if (req_cache_rows > 0) ple_cache.init(static_cast<size_t>(req_cache_rows), ple_row_bytes);
+            ple_upload_evs.resize(tp);
+            ple_ev_valid.assign(tp, 0);
+            ple_madvise = env_flag("B70_PLE_MADVISE", true);
+#ifndef _WIN32
+            ple_use_pread = env_flag("B70_PLE_PREAD", true);
+            ple_fadvise   = env_flag("B70_PLE_FADVISE", false);
+#else
+            ple_use_pread = false;
+            ple_fadvise   = false;
+#endif
+        }
+
+        h_tok_stage.resize(tp);
+        h_slot_stage.resize(tp);
+        h_pos_stage.resize(tp);
+        h_mtp_tok_stage.resize(tp);
+        for (int r = 0; r < tp; ++r) {
+            h_tok_stage[r].resize(prefill_chunk_cap);
+            h_slot_stage[r].resize(MAX_WIDE_SLOTS);
+            h_pos_stage[r].resize(MAX_WIDE_SLOTS);
+            h_mtp_tok_stage[r].resize(MAX_PREFILL_CHUNK);
+        }
+        h_draft_stage.resize(MAX_MTP_DRAFT);
+        h_draft_prob.resize(static_cast<size_t>(tp) * DRAFT_PROB_STRIDE);
+        argmax_pair_host.resize(static_cast<size_t>(tp) * ARGMAX_STRIDE);
+        tok_upload_evs.resize(tp);
+        slot_upload_evs.resize(tp);
+        pos_upload_evs.resize(tp);
+        mtp_tok_upload_evs.resize(tp);
+        tok_ev_valid.assign(tp, 0);
+        slot_ev_valid.assign(tp, 0);
+        pos_ev_valid.assign(tp, 0);
+        mtp_tok_ev_valid.assign(tp, 0);
+
+        auto gpus = enumerate_intel_gpus();
+        devs.reserve(tp);
+        for (int c : cards) {
+            if (c < 0 || c >= static_cast<int>(gpus.size())) {
+                throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
+            }
+            devs.emplace_back(gpus[c], c);
+        }
+        if (tp > 1) {
+            q_copy.reserve(tp);
+            for (int r = 0; r < tp; ++r) q_copy.emplace_back(make_bcs_copy_queue(devs[r], prof_on));
+        }
+        ranks.resize(tp);
+        if (tp > 1) {
+            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
+            (void)allreduce.init_l0(devs);
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (pipelined_prefill_enabled) (void)bcs_pipe.init(devs);
+#endif
+        }
+        if (has_ple) {
+            const int hw_thr = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+            const int def_thr = (tp == 1) ? std::max(4, std::min(16, hw_thr)) : 12;
+            const int req_thr = env_int("B70_PLE_THREADS", def_thr);
+            if (tp == 1) {
+                ple_n_threads = std::max(1, std::min({req_thr, hw_thr, 1 + PLEAsyncPool::MAX_BG}));
+                const int bg = (req_thr <= 0) ? 0 : std::max(1, std::min(PLEAsyncPool::MAX_BG, std::max(1, ple_n_threads - 1)));
+                if (bg > 0) ple_pool.init(bg);
+            } else if (req_thr > 0) {
+                std::vector<int> used_cpus;
+                if (allreduce.pool.rank0_cpu >= 0) used_cpus.push_back(allreduce.pool.rank0_cpu);
+                for (int w = 0; w < allreduce.pool.n_workers; ++w) {
+                    if (allreduce.pool.slots[w] && allreduce.pool.slots[w]->target_cpu >= 0) {
+                        used_cpus.push_back(allreduce.pool.slots[w]->target_cpu);
+                    }
+                }
+                const auto allowed = tp_query_allowed_cpus();
+                std::vector<int> spare_cpus;
+                for (int c : allowed) {
+                    bool in_use = false;
+                    for (int u : used_cpus) if (u == c) { in_use = true; break; }
+                    if (!in_use) spare_cpus.push_back(c);
+                }
+                const int max_bg = std::min(PLEAsyncPool::MAX_BG, req_thr);
+                if (max_bg > 0 && !spare_cpus.empty()) {
+                    std::vector<int> bg_cpus(static_cast<size_t>(max_bg));
+                    for (int w = 0; w < max_bg; ++w) bg_cpus[static_cast<size_t>(w)] = spare_cpus[static_cast<size_t>(w) % spare_cpus.size()];
+                    ple_n_threads = max_bg;
+                    ple_pool.init(max_bg, bg_cpus);
+                }
+            }
+        }
+
+        const bool q8_hc  = !env_flag("B70_XEBIT4_BF16_HC",  false);
+        const bool q8_lmh = !env_flag("B70_XEBIT4_BF16_LMH", false);
+        const bool q8_ba  = !env_flag("B70_XEBIT4_BF16_BA",  false);
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+
+        auto rel_sf = [&](const SFTensorInfo& ti, int r) -> const MappedFile* {
+            return (r == tp - 1) ? ti.file_ptr : nullptr;
+        };
+        auto upload_xe2d = [&](int r, const std::string& pfx, int n0 = 0, int nc = -1, int k0 = 0, int kc = -1) -> DevWeight {
+            const auto& qt = sf.require(pfx + ".q_pack");
+            const auto& ut = sf.require(pfx + ".u_pack");
+            const auto& dt = sf.require(pfx + ".d_row");
+            return devs[r].upload_sf_xebit4_2d(qt, ut, dt, cfg.had_seed, cfg.had_block, n0, nc, k0, kc, &stage, rel_sf(qt, r));
+        };
+        auto load_sf_hc = [&](int r, const std::string& pfx, bool need_inject) -> HCWeights {
+            HCWeights w;
+            w.norm = devs[r].upload_sf_f32(sf.require(pfx + ".hc_norm.weight"), /*add_offset=*/1.0f);
+            const bool is_xe_hc = sf.has_xebit4(pfx + ".input_mix_weight_down");
+            if (is_xe_hc) {
+                w.fused_down_inject = false;
+                w.down = upload_xe2d(r, pfx + ".input_mix_weight_down");
+                w.up   = upload_xe2d(r, pfx + ".input_mix_weight_up");
+                if (need_inject) {
+                    const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                    w.inject = devs[r].upload_sf_2d_bf16_or_q8p(it, false, 0, 0, stage, rel_sf(it, r));
+                }
+            } else {
+                const auto& dt = sf.require(pfx + ".input_mix_weight_down.weight");
+                const auto& ut = sf.require(pfx + ".input_mix_weight_up.weight");
+                w.up = devs[r].upload_sf_2d_bf16_or_q8p(ut, q8_hc, 0, 0, stage, rel_sf(ut, r));
+                if (need_inject) {
+                    const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                    w.fused_down_inject = true;
+                    w.down_inject = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                        dt, 0, static_cast<int>(dt.shape[0]),
+                        it, 0, static_cast<int>(it.shape[0]),
+                        q8_hc, stage, rel_sf(dt, r), rel_sf(it, r));
+                } else {
+                    w.fused_down_inject = false;
+                    w.down = devs[r].upload_sf_2d_bf16_or_q8p(dt, q8_hc, 0, 0, stage, rel_sf(dt, r));
+                }
+            }
+            return w;
+        };
+
+        const auto& emb_ti = sf.require("model.language_model.embed_tokens.weight");
+        const auto& lm_ti  = sf.require("lm_head.weight");
+        const int total_layers_to_load = (mtp_draft > 0 && has_mtp) ? (n_trunk + 1) : n_trunk;
+
+        std::vector<int32_t> shortlist_ids;
+        if (want_shortlist_ids) {
+            std::vector<int32_t> specials = cfg.control_token_ids;
+            if (cfg.bos_id >= 0) specials.push_back(cfg.bos_id);
+            if (cfg.eos_id >= 0) specials.push_back(cfg.eos_id);
+            if (cfg.eot_id >= 0) specials.push_back(cfg.eot_id);
+            if (cfg.ple_eos_token_id >= 0) specials.push_back(cfg.ple_eos_token_id);
+            shortlist_ids = build_mtp_shortlist_ids(cfg.vocab_size, mtp_shortlist_size, specials);
+            // Round down/pad to multiple of 16 per rank for clean 16-col XeBit4 ESIMD alignment
+            if (has_draft_lmh && !shortlist_ids.empty()) {
+                const int align_v = 16 * tp;
+                const int aligned_n = (static_cast<int>(shortlist_ids.size()) / align_v) * align_v;
+                if (aligned_n >= align_v) {
+                    // Keep highest special tokens at the end while trimming mid-vocab IDs
+                    std::vector<int32_t> trimmed;
+                    trimmed.reserve(static_cast<size_t>(aligned_n));
+                    const int trim_drop = static_cast<int>(shortlist_ids.size()) - aligned_n;
+                    int drop_start = aligned_n - static_cast<int>(specials.size());
+                    if (drop_start < 0) drop_start = 0;
+                    for (int i = 0; i < static_cast<int>(shortlist_ids.size()); ++i) {
+                        if (i >= drop_start && i < drop_start + trim_drop) continue;
+                        trimmed.push_back(shortlist_ids[static_cast<size_t>(i)]);
+                    }
+                    shortlist_ids.swap(trimmed);
+                }
+            }
+            mtp_shortlist_size = static_cast<int>(shortlist_ids.size());
+        }
+
+        for (int r = 0; r < tp; ++r) {
+            ranks[r].tok_embd = devs[r].upload_sf_2d_bf16_or_q8p(emb_ti, false, 0, 0, stage, rel_sf(emb_ti, r));
+            ranks[r].v_start  = (cfg.vocab_size * r) / tp;
+            const int v_end   = (cfg.vocab_size * (r + 1)) / tp;
+            ranks[r].v_count  = v_end - ranks[r].v_start;
+            ranks[r].lm_head  = devs[r].upload_sf_2d_bf16_or_q8p(lm_ti, q8_lmh, ranks[r].v_start, ranks[r].v_count, stage, rel_sf(lm_ti, r));
+
+            if (use_mtp_shortlist) {
+                if (has_draft_lmh && !shortlist_ids.empty()) {
+                    ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                    const int mv_end     = (mtp_shortlist_size * (r + 1)) / tp;
+                    ranks[r].mtp_v_count = mv_end - ranks[r].mtp_v_start;
+                    ranks[r].mtp_lm_head_short = devs[r].upload_sf_xebit4_2d_row_indices(
+                        sf.require("lm_head_draft.q_pack"), sf.require("lm_head_draft.u_pack"), sf.require("lm_head_draft.d_row"),
+                        shortlist_ids.data() + ranks[r].mtp_v_start, ranks[r].mtp_v_count,
+                        cfg.had_seed, cfg.had_block, stage);
+                    ranks[r].d_shortlist_map = devs[r].alloc_dev<int32_t>(static_cast<size_t>(ranks[r].mtp_v_count));
+                    devs[r].q.memcpy(ranks[r].d_shortlist_map,
+                                     shortlist_ids.data() + ranks[r].mtp_v_start,
+                                     static_cast<size_t>(ranks[r].mtp_v_count) * sizeof(int32_t)).wait();
+                } else if (has_draft_lmh) {
+                    // Full-vocab 4-bit lm_head_draft (133 MB on 1x, 0 shortlist map needed!)
+                    ranks[r].mtp_v_start = ranks[r].v_start;
+                    ranks[r].mtp_v_count = ranks[r].v_count;
+                    ranks[r].mtp_lm_head_short = upload_xe2d(r, "lm_head_draft", ranks[r].v_start, ranks[r].v_count);
+                    ranks[r].d_shortlist_map = nullptr;
+                }
+            }
+            ranks[r].hc_head = load_sf_hc(r, "model.language_model.hyper_connection_mixer", false);
+            ranks[r].layers.resize(total_layers_to_load);
+        }
+
+        const int q_dim_loc  = h_local * cfg.head_dim;
+        const int kv_dim_loc = kv_local * cfg.head_dim;
+        const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
+
+        for (int l = 0; l < total_layers_to_load; ++l) {
+            const bool is_mtp_l = (l >= n_trunk);
+            const std::string pfx = is_mtp_l
+                ? "mtp.layers.0."
+                : ("model.language_model.layers." + std::to_string(l) + ".");
+            const bool is_rec   = cfg.layer_is_recurrent[static_cast<size_t>(l)];
+            const bool is_ple_l = cfg.layer_is_ple[static_cast<size_t>(l)];
+            const bool local_mtp_layer = tp_local_mtp && is_mtp_l;
+
+            for (int r = 0; r < tp; ++r) {
+                auto& lw = ranks[r].layers[l];
+                lw.is_recurrent = is_rec;
+                lw.is_ple       = is_ple_l;
+                lw.hc_attn = load_sf_hc(r, pfx + "attn_hyper_connection", true);
+                lw.hc_ffn  = load_sf_hc(r, pfx + "mlp_hyper_connection", true);
+            }
+
+            if (is_ple_l) {
+                const auto& pk = sf.require(pfx + "ple.key_proj.weight");
+                const auto& pv = sf.require(pfx + "ple.value_proj.weight");
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.ple_key        = devs[r].upload_sf_2d_bf16_or_q8p(pk, false, 0, 0, stage, rel_sf(pk, r));
+                    lw.ple_value      = devs[r].upload_sf_2d_bf16_or_q8p(pv, false, 0, 0, stage, rel_sf(pv, r));
+                    lw.ple_norm_key   = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_key.weight"), 1.0f);
+                    lw.ple_norm_query = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_query.weight"), 1.0f);
+                    lw.ple_norm_conv  = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_conv.weight"), 1.0f);
+                    lw.ple_conv1d     = devs[r].upload_sf_f32(sf.require(pfx + "ple.conv1d.weight"), 0.0f);
+                    lw.ple_conv_state = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * hc_dim * 9);
+                }
+            }
+
+            if (!is_rec) {
+                const auto* iqk = sf.find(pfx + "self_attn.indexer.index_qk_proj.weight");
+                const auto* iqn = sf.find(pfx + "self_attn.indexer.q_layernorm.weight");
+                const auto* ikn = sf.find(pfx + "self_attn.indexer.k_layernorm.weight");
+                const bool layer_qsa = (iqk != nullptr && iqn != nullptr && ikn != nullptr && qsa_can_trigger);
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    const bool unsharded = (tp == 1) || local_mtp_layer;
+                    lw.h_heads  = unsharded ? cfg.n_heads    : h_local;
+                    lw.kv_heads = unsharded ? cfg.n_kv_heads : kv_local;
+                    const int l_kv_dim  = lw.kv_heads * cfg.head_dim;
+                    const int l_kv_blks = l_kv_dim / 32;
+                    const int kv_head_start = (cfg.n_kv_heads >= tp) ? (r * kv_local) : (r / ranks_per_kv);
+                    const int kv_row0 = kv_head_start * cfg.head_dim;
+                    if (unsharded) {
+                        lw.wq = upload_xe2d(r, pfx + "self_attn.q_proj");
+                        lw.wk = upload_xe2d(r, pfx + "self_attn.k_proj");
+                        lw.wv = upload_xe2d(r, pfx + "self_attn.v_proj");
+                        lw.wo = upload_xe2d(r, pfx + "self_attn.o_proj");
+                    } else {
+                        lw.wq = upload_xe2d(r, pfx + "self_attn.q_proj", r * 2 * q_dim_loc, 2 * q_dim_loc);
+                        lw.wk = upload_xe2d(r, pfx + "self_attn.k_proj", kv_row0, kv_dim_loc);
+                        lw.wv = upload_xe2d(r, pfx + "self_attn.v_proj", kv_row0, kv_dim_loc);
+                        lw.wo = upload_xe2d(r, pfx + "self_attn.o_proj", 0, -1, r * q_dim_loc, q_dim_loc);
+                    }
+                    lw.q_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.q_norm.weight"), 1.0f);
+                    lw.k_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.k_norm.weight"), 1.0f);
+
+                    const size_t layer_kv_pos = (!is_mtp_l)
+                        ? (static_cast<size_t>(wide_slots) * static_cast<size_t>(slot_ctx))
+                        : static_cast<size_t>(max_ctx);
+                    const size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
+                    if (!q8_kv) {
+                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                    } else {
+                        const size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
+                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                    }
+                    if (layer_qsa) {
+                        lw.has_qsa = true;
+                        lw.idx_q_proj = devs[r].upload_sf_2d_bf16_or_q8p(*iqk, false, 0, idx_n_head * idx_dim, stage, nullptr);
+                        lw.idx_k_proj = devs[r].upload_sf_2d_bf16_or_q8p(*iqk, false, idx_n_head * idx_dim, idx_dim, stage, rel_sf(*iqk, r));
+                        lw.idx_q_norm = devs[r].upload_sf_f32(*iqn, 1.0f);
+                        lw.idx_k_norm = devs[r].upload_sf_f32(*ikn, 1.0f);
+                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(RAW_RING) * idx_dim);
+                        lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
+                    }
+                }
+            } else {
+                // Gated DeltaNet: native HF interleaved V-head layout (fuse in_proj_qkv + in_proj_z -> wqkv_z; in_proj_b + in_proj_a -> w_ba)
+                const auto& qkv_q = sf.require(pfx + "linear_attn.in_proj_qkv.q_pack");
+                const auto& qkv_u = sf.require(pfx + "linear_attn.in_proj_qkv.u_pack");
+                const auto& qkv_d = sf.require(pfx + "linear_attn.in_proj_qkv.d_row");
+                const auto& z_q   = sf.require(pfx + "linear_attn.in_proj_z.q_pack");
+                const auto& z_u   = sf.require(pfx + "linear_attn.in_proj_z.u_pack");
+                const auto& z_d   = sf.require(pfx + "linear_attn.in_proj_z.d_row");
+                const auto& in_b  = sf.require(pfx + "linear_attn.in_proj_b.weight");
+                const auto& in_a  = sf.require(pfx + "linear_attn.in_proj_a.weight");
+                const auto& c1d   = sf.require(pfx + "linear_attn.conv1d.weight");
+                const auto& alog  = sf.require(pfx + "linear_attn.A_log");
+                const auto& dtb   = sf.require(pfx + "linear_attn.dt_bias");
+                const auto& snrm  = sf.require(pfx + "linear_attn.norm.weight");
+
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.fused_qkv_z = true;
+                    lw.fused_ba    = true;
+                    if (tp == 1) {
+                        lw.wqkv_z = devs[r].upload_sf_xebit4_2d_concat_n({
+                            {&qkv_q, &qkv_u, &qkv_d, 0, static_cast<int>(qkv_q.shape[1])},
+                            {&z_q,   &z_u,   &z_d,   0, static_cast<int>(z_q.shape[1])}
+                        }, cfg.had_seed, cfg.had_block, stage);
+                        lw.w_ba = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                            in_b, 0, H_v, in_a, 0, H_v, q8_ba, stage, rel_sf(in_b, r), rel_sf(in_a, r));
+                        lw.ssm_out     = upload_xe2d(r, pfx + "linear_attn.out_proj");
+                        lw.ssm_conv1d  = devs[r].upload_sf_f32(c1d, 0.0f);
+                        lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true);
+                        lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f);
+                    } else {
+                        std::vector<DeviceContext::XeBit4NSegment> segs;
+                        if (gdn_shard_qk) {
+                            segs.push_back({&qkv_q, &qkv_u, &qkv_d, r * qk_dim, qk_dim});
+                            segs.push_back({&qkv_q, &qkv_u, &qkv_d, qk_dim_full + r * qk_dim, qk_dim});
+                        } else {
+                            segs.push_back({&qkv_q, &qkv_u, &qkv_d, 0, 2 * qk_dim_full});
+                        }
+                        segs.push_back({&qkv_q, &qkv_u, &qkv_d, 2 * qk_dim_full + r * v_dim_loc, v_dim_loc});
+                        segs.push_back({&z_q,   &z_u,   &z_d,   r * v_dim_loc, v_dim_loc});
+                        lw.wqkv_z = devs[r].upload_sf_xebit4_2d_concat_n(segs, cfg.had_seed, cfg.had_block, stage);
+                        lw.w_ba = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                            in_b, r * hv_local, hv_local, in_a, r * hv_local, hv_local, q8_ba, stage, rel_sf(in_b, r), rel_sf(in_a, r));
+                        lw.ssm_out = upload_xe2d(r, pfx + "linear_attn.out_proj", 0, -1, r * v_dim_loc, v_dim_loc);
+
+                        std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4u);
+                        auto rd_bf16_slice = [&](size_t off_e, size_t cnt_e, float* dst) {
+                            for (size_t i = 0; i < cnt_e; ++i) dst[i] = bf16_bits_to_f32(rd_u16(c1d.host_ptr + 2u * (off_e + i)));
+                        };
+                        if (gdn_shard_qk) {
+                            rd_bf16_slice(static_cast<size_t>(r * qk_dim) * 4u, static_cast<size_t>(qk_dim) * 4u, conv_buf.data());
+                            rd_bf16_slice(static_cast<size_t>(qk_dim_full + r * qk_dim) * 4u, static_cast<size_t>(qk_dim) * 4u,
+                                          conv_buf.data() + static_cast<size_t>(qk_dim) * 4u);
+                        } else {
+                            rd_bf16_slice(0, static_cast<size_t>(2 * qk_dim) * 4u, conv_buf.data());
+                        }
+                        rd_bf16_slice(static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * 4u, static_cast<size_t>(v_dim_loc) * 4u,
+                                      conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4u);
+                        lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
+                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
+                        lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
+                        lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f, false, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
+                    }
+                    // linear_attn.norm.weight is DIRECT (no +1 offset!)
+                    lw.ssm_norm = devs[r].upload_sf_f32(snrm, 0.0f);
+                }
+            }
+
+            // MoE FFN (256 experts + shared expert)
+            const auto& rtr = sf.require(pfx + "mlp.gate.weight");
+            const auto& gu_q = sf.require(pfx + "mlp.experts.gate_up_proj.q_pack");
+            const auto& gu_u = sf.require(pfx + "mlp.experts.gate_up_proj.u_pack");
+            const auto& gu_d = sf.require(pfx + "mlp.experts.gate_up_proj.d_row");
+            const auto& dn_q = sf.require(pfx + "mlp.experts.down_proj.q_pack");
+            const auto& dn_u = sf.require(pfx + "mlp.experts.down_proj.u_pack");
+            const auto& dn_d = sf.require(pfx + "mlp.experts.down_proj.d_row");
+            const auto& sg_q = sf.require(pfx + "mlp.shared_expert.gate_proj.q_pack");
+            const auto& sg_u = sf.require(pfx + "mlp.shared_expert.gate_proj.u_pack");
+            const auto& sg_d = sf.require(pfx + "mlp.shared_expert.gate_proj.d_row");
+            const auto& su_q = sf.require(pfx + "mlp.shared_expert.up_proj.q_pack");
+            const auto& su_u = sf.require(pfx + "mlp.shared_expert.up_proj.u_pack");
+            const auto& su_d = sf.require(pfx + "mlp.shared_expert.up_proj.d_row");
+            const auto& sig  = sf.require(pfx + "mlp.shared_expert_gate.weight");
+
+            const int sff_full = static_cast<int>(sg_q.shape[1]);
+            int shexp_ways = 1;
+            if (tp > 1 && !local_mtp_layer) {
+                for (int sw = tp; sw >= 2; sw /= 2) {
+                    if ((tp % sw == 0) && (sff_full % sw == 0) && ((sff_full / sw) % cfg.had_block == 0)) {
+                        shexp_ways = sw;
+                        break;
+                    }
+                }
+            }
+
+            for (int r = 0; r < tp; ++r) {
+                auto& lw = ranks[r].layers[l];
+                const bool unsharded = (tp == 1) || local_mtp_layer;
+                lw.is_moe = true;
+                lw.fused_moe_gu = true;
+                lw.w_router = devs[r].upload_sf_2d_bf16_or_q8p(rtr, false, 0, 0, stage, rel_sf(rtr, r));
+                if (r == 0) ++router_bf16_certified_layers;
+
+                const int ep_idx = r / moe_ff_ways;
+                const int ff_idx = r % moe_ff_ways;
+                const int exp0   = unsharded ? 0 : (ep_idx * exp_local);
+                const int exp_c  = unsharded ? cfg.expert_count : exp_local;
+                const int ff0    = unsharded ? 0 : (ff_idx * moe_ff_local);
+                const int ff_loc = unsharded ? cfg.expert_ff_len : moe_ff_local;
+                const bool gu_split = (!unsharded) && (moe_ff_ways > 1);
+                lw.moe_e_lo   = exp0;
+                lw.moe_e_hi   = exp0 + exp_c;
+                lw.moe_ff_loc = ff_loc;
+                lw.moe_ep_w   = unsharded ? 1 : moe_ep_ways;
+
+                lw.w_gate_exps = devs[r].upload_sf_xebit4_3d_moe(
+                    gu_q, gu_u, gu_d, cfg.had_seed, cfg.had_block,
+                    exp0, exp_c, gu_split, cfg.expert_ff_len, ff0, ff_loc, 0, -1, stage, rel_sf(gu_q, r));
+                lw.w_down_exps = devs[r].upload_sf_xebit4_3d_moe(
+                    dn_q, dn_u, dn_d, cfg.had_seed, cfg.had_block,
+                    exp0, exp_c, false, 0, 0, 0, gu_split ? ff0 : 0, gu_split ? ff_loc : -1, stage, rel_sf(dn_q, r));
+
+                const bool spread_ep = (tp == 4 && shexp_ways == 2);
+                const bool rank_owns_shexp = local_mtp_layer
+                    ? true
+                    : ((shexp_ways == 1) ? (r == 0) : (spread_ep ? ((r & 1) == 0) : (r < shexp_ways)));
+                if (rank_owns_shexp) {
+                    const int s_idx = (local_mtp_layer || shexp_ways == 1) ? 0 : (spread_ep ? (r >> 1) : r);
+                    const int sff_loc = sff_full / shexp_ways;
+                    lw.has_shexp = true;
+                    lw.fused_shexp_gu = true;
+                    lw.w_gate_shexp = devs[r].upload_sf_xebit4_2d_concat_n({
+                        {&sg_q, &sg_u, &sg_d, s_idx * sff_loc, sff_loc},
+                        {&su_q, &su_u, &su_d, s_idx * sff_loc, sff_loc}
+                    }, cfg.had_seed, cfg.had_block, stage);
+                    lw.w_down_shexp = upload_xe2d(r, pfx + "mlp.shared_expert.down_proj", 0, -1, s_idx * sff_loc, sff_loc);
+                    lw.w_gate_inp_shexp = devs[r].upload_sf_f32(sig, 0.0f);
+                }
+                devs[r].q.wait();
+            }
+
+            if (is_mtp_l) {
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.mtp_split_eh = true;
+                    lw.mtp_fc_emb   = upload_xe2d(r, "mtp.fc_embedding");
+                    lw.mtp_fc_hid   = upload_xe2d(r, "mtp.fc_hidden");
+                    lw.mtp_enorm    = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_embedding.weight"), 1.0f);
+                    lw.mtp_hnorm    = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_hidden.weight"), 1.0f);
+                    lw.mtp_hc_head  = load_sf_hc(r, "mtp.hyper_connection_mixer", false);
+                }
+            }
+        }
+
+        finish_init_runtime_buffers(total_layers_to_load);
+    }
+
+private:
+    void finish_init_runtime_buffers(int total_layers_to_load) {
+        const int q_dim_loc  = h_local * cfg.head_dim;
+        const int kv_dim_loc = kv_local * cfg.head_dim;
         // Allocate contiguous zero-copy GDN recurrent state ring pools per rank [n_state_slabs, n_rec_layers, ...]
         // Commit & rollback are pure integer slab index rotations (0 bytes copied, 0.000 ms!)
         n_rec_layers = 0;
@@ -1777,6 +2351,7 @@ public:
         }
     }
 
+public:
     ~Qwen4Graph() override {
         try { ple_pool.wait_async(); } catch (...) {}
         for (auto& qc : q_copy) {
@@ -2084,6 +2659,19 @@ private:
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
+        } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
+            if (!kv_only) {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
+                launch_xebit4_gemm(q, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/false);
+            }
+            {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
+                launch_xebit4_gemm(q, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/!kv_only);
+            }
+            {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
+                launch_xebit4_gemm(q, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/true);
+            }
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
@@ -2387,7 +2975,7 @@ private:
                 ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                 launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                            lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
-                                           M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos);
+                                           M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, cfg.hf_gdn_grouped);
             }
             {
                 ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
@@ -2437,14 +3025,14 @@ private:
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, cfg.hf_gdn_grouped);
                     } else {
                         launch_gdn_step_norm_sig_qwen4_impl<64>(
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, cfg.hf_gdn_grouped);
                     }
                 } else {
                     {
@@ -2454,13 +3042,13 @@ private:
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, cfg.hf_gdn_grouped);
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, cfg.hf_gdn_grouped);
                         }
                     }
                     {
@@ -2499,10 +3087,12 @@ private:
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                                ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off);
+                                                ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                                nullptr, 0, 0, 0, nullptr, cfg.hf_gdn_grouped);
             } else {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                               ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off);
+                                               ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                               nullptr, 0, 0, 0, nullptr, cfg.hf_gdn_grouped);
             }
         }
     }
@@ -2574,13 +3164,22 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (M == 1) {
+            if (M == 1 || (M <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
                                            lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
                                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                                            M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi);
+                }
+                // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
+                if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
+                    lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
+                    const int sff = lw.w_gate_shexp.N / 2;
+                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                    launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
+                                                       sff, cfg.n_embd, M, /*reuse_rot=*/true);
+                    shexp_gu_done = true;
                 }
                 {
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
@@ -2693,8 +3292,8 @@ private:
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
         const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-        const int v_off       = use_short ? 0                    : rk.v_start;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+        const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
         const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
         const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
@@ -2773,8 +3372,8 @@ private:
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
         const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-        const int v_off       = use_short ? 0                    : rk.v_start;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+        const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
         const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
         const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
@@ -3004,15 +3603,35 @@ private:
             ScopedProfSink _(pr, "mtp_eh", static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, nullptr, rk.d_emb, 1, cfg.n_embd, 1.0f, it8);
         }
-        {
-            ScopedProfSink _(pr, "mtp_eh", (hc_dim * 3.0 + cfg.n_embd) * 4.0);
-            launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
-                                 rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
-        }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-            launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
-                        rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, hc);
+        if (lw.mtp_split_eh) {
+            {
+                ScopedProfSink _(pr, "mtp_eh", (hc_dim * 2.0 + cfg.n_embd * 2.0) * 4.0);
+                launch_mtp_eh_norm_split(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                         rk.d_cur, rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
+                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, 1);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
+                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, hc);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(hc_dim) * 8.0);
+                launch_mtp_add_emb_broadcast(q, rk.d_partial, rk.d_mtp_res_hc, 1, hc, cfg.n_embd);
+            }
+        } else {
+            {
+                ScopedProfSink _(pr, "mtp_eh", (hc_dim * 3.0 + cfg.n_embd) * 4.0);
+                launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                     rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
+                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, hc);
+            }
         }
 
         run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_attn, 1, true, "mtp_layer");
@@ -3034,8 +3653,8 @@ private:
             const bool use_short  = use_mtp_shortlist && (rk.mtp_v_count > 0);
             const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
             const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-            const int v_off       = use_short ? 0                    : rk.v_start;
             const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+            const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
             run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.mtp_hc_head, 1, false, "mtp_lm_head");
             {
@@ -3090,15 +3709,35 @@ private:
             ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
         }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
-            launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
-                                 rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
-        }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-            launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
-                        rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+        if (lw.mtp_split_eh) {
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 2.0 + cfg.n_embd * 2.0) * 4.0);
+                launch_mtp_eh_norm_split(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                         rk.d_cur, rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
+                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, M);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
+                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, M * hc);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * hc_dim * 8.0);
+                launch_mtp_add_emb_broadcast(q, rk.d_partial, rk.d_mtp_res_hc, M, hc, cfg.n_embd);
+            }
+        } else {
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
+                launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                     rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
+                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+            }
         }
 
         run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer");
