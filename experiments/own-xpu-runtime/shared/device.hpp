@@ -8,6 +8,7 @@
 //   - 20 ms destructor drain after q.wait() + sycl::free() to prevent copy-engine resets on rapid exit.
 
 #include "gguf.hpp"
+#include "safetensors.hpp"
 
 #include <sycl/sycl.hpp>
 #if defined(__linux__) && __has_include(<level_zero/ze_api.h>)
@@ -815,6 +816,262 @@ struct DeviceContext {
             throw std::runtime_error("Expected F32/F16/BF16 vector tensor: " + ti.name);
         }
         return p;
+    }
+
+    // -------------------------------------------------------------------------
+    // Lossless Native BF16 Safetensors Uploaders (1x / 2x / 4x TP, 4-way n_ff MoE)
+    // -------------------------------------------------------------------------
+    struct SfBF16NSegment {
+        const SFTensorInfo* ti = nullptr;
+        int row0 = 0;
+        int n_rows = 0;
+    };
+
+    float* upload_sf_f32(const SFTensorInfo& ti, float add_offset = 0.0f, bool neg_exp = false,
+                         size_t elem_off = 0, size_t elem_cnt = 0) {
+        const size_t esz = (ti.ggml_type == GGML_F32) ? 4u : 2u;
+        if (ti.ggml_type != GGML_BF16 && ti.ggml_type != GGML_F16 && ti.ggml_type != GGML_F32) {
+            throw std::runtime_error("upload_sf_f32: unsupported dtype " + ti.dtype + " for " + ti.name);
+        }
+        const size_t total = ti.nbytes / esz;
+        if (elem_off > total) throw std::out_of_range("upload_sf_f32: elem_off out of range for " + ti.name);
+        const size_t count = (elem_cnt == 0) ? (total - elem_off) : elem_cnt;
+        if (elem_off + count > total) throw std::out_of_range("upload_sf_f32: slice out of range for " + ti.name);
+
+        std::vector<float> tmp(count);
+        for (size_t i = 0; i < count; ++i) {
+            float v = 0.0f;
+            if (ti.ggml_type == GGML_BF16) {
+                v = bf16_bits_to_f32(rd_u16(ti.host_ptr + 2u * (elem_off + i)));
+            } else if (ti.ggml_type == GGML_F16) {
+                v = f16_bits_to_f32(rd_u16(ti.host_ptr + 2u * (elem_off + i)));
+            } else {
+                v = rd_f32(ti.host_ptr + 4u * (elem_off + i));
+            }
+            v += add_offset;
+            if (neg_exp) v = -std::exp(v);
+            tmp[i] = v;
+        }
+        float* p = alloc_dev<float>(count);
+        q.memcpy(p, tmp.data(), count * sizeof(float));
+        q.wait();
+        return p;
+    }
+
+    DevWeight upload_sf_bf16_2d(
+        const SFTensorInfo& ti,
+        int row0, int n_rows,
+        int col0, int n_cols,
+        std::vector<uint8_t>& stage,
+        const MappedFile* mf_release = nullptr
+    ) {
+        if (ti.ggml_type != GGML_BF16 || ti.shape.size() != 2) {
+            throw std::runtime_error("upload_sf_bf16_2d: expected 2D BF16 tensor for " + ti.name);
+        }
+        const int N_full = static_cast<int>(ti.shape[0]);
+        const int K_full = static_cast<int>(ti.shape[1]);
+        if (n_rows <= 0) n_rows = N_full - row0;
+        if (n_cols <= 0) n_cols = K_full - col0;
+        if (row0 < 0 || row0 + n_rows > N_full || col0 < 0 || col0 + n_cols > K_full) {
+            throw std::out_of_range("upload_sf_bf16_2d: slice out of bounds for " + ti.name);
+        }
+
+        DevWeight w;
+        w.type = GGML_BF16;
+        w.N = n_rows;
+        w.K = n_cols;
+        w.n_experts = 1;
+        w.row_bytes = static_cast<size_t>(n_cols) * 2u;
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t src_rb = static_cast<size_t>(K_full) * 2u;
+        const size_t col_off_b = static_cast<size_t>(col0) * 2u;
+        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        for (int r = 0; r < n_rows; ) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(n_rows - r)));
+            if (col0 == 0 && n_cols == K_full) {
+                const uint8_t* sp = ti.host_ptr + static_cast<size_t>(row0 + r) * src_rb;
+                const size_t bytes = static_cast<size_t>(cnt) * w.row_bytes;
+                std::memcpy(stage.data(), sp, bytes);
+                q.memcpy(w.ptr + static_cast<size_t>(r) * w.row_bytes, stage.data(), bytes);
+                q.wait();
+            } else {
+                for (int i = 0; i < cnt; ++i) {
+                    const uint8_t* sp = ti.host_ptr + static_cast<size_t>(row0 + r + i) * src_rb + col_off_b;
+                    std::memcpy(stage.data() + static_cast<size_t>(i) * w.row_bytes, sp, w.row_bytes);
+                }
+                q.memcpy(w.ptr + static_cast<size_t>(r) * w.row_bytes, stage.data(),
+                         static_cast<size_t>(cnt) * w.row_bytes);
+                q.wait();
+            }
+            if (mf_release && col0 == 0 && n_cols == K_full) {
+                mf_release->release_pages(ti.host_ptr + static_cast<size_t>(row0 + r) * src_rb,
+                                          static_cast<size_t>(cnt) * src_rb);
+            }
+            r += cnt;
+        }
+        if (mf_release && !(col0 == 0 && n_cols == K_full)) {
+            mf_release->release_pages(ti.host_ptr + static_cast<size_t>(row0) * src_rb,
+                                      static_cast<size_t>(n_rows) * src_rb);
+        }
+        return w;
+    }
+
+    DevWeight upload_sf_bf16_2d_concat_n(
+        const std::vector<SfBF16NSegment>& segs,
+        std::vector<uint8_t>& stage
+    ) {
+        if (segs.empty()) throw std::runtime_error("upload_sf_bf16_2d_concat_n: empty segments");
+        const int K_full = static_cast<int>(segs[0].ti->shape[1]);
+        int N_total = 0;
+        for (const auto& s : segs) {
+            if (!s.ti || s.ti->ggml_type != GGML_BF16 || s.ti->shape.size() != 2 ||
+                static_cast<int>(s.ti->shape[1]) != K_full) {
+                throw std::runtime_error("upload_sf_bf16_2d_concat_n: shape/dtype mismatch");
+            }
+            if (s.row0 < 0 || s.n_rows <= 0 || s.row0 + s.n_rows > static_cast<int>(s.ti->shape[0])) {
+                throw std::out_of_range("upload_sf_bf16_2d_concat_n: row slice out of bounds");
+            }
+            N_total += s.n_rows;
+        }
+
+        DevWeight w;
+        w.type = GGML_BF16;
+        w.N = N_total;
+        w.K = K_full;
+        w.n_experts = 1;
+        w.row_bytes = static_cast<size_t>(K_full) * 2u;
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(N_total);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        int dst_row = 0;
+        for (const auto& s : segs) {
+            for (int r = 0; r < s.n_rows; ) {
+                const int cnt = static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(s.n_rows - r)));
+                const size_t bytes = static_cast<size_t>(cnt) * w.row_bytes;
+                const uint8_t* sp = s.ti->host_ptr + static_cast<size_t>(s.row0 + r) * w.row_bytes;
+                std::memcpy(stage.data(), sp, bytes);
+                q.memcpy(w.ptr + static_cast<size_t>(dst_row + r) * w.row_bytes, stage.data(), bytes);
+                q.wait();
+                r += cnt;
+            }
+            dst_row += s.n_rows;
+        }
+        return w;
+    }
+
+    DevWeight upload_sf_bf16_2d_row_indices(
+        const SFTensorInfo& ti,
+        const int32_t* row_ids, int n_rows,
+        std::vector<uint8_t>& stage
+    ) {
+        if (ti.ggml_type != GGML_BF16 || ti.shape.size() != 2 || n_rows <= 0) {
+            throw std::runtime_error("upload_sf_bf16_2d_row_indices: invalid tensor or n_rows");
+        }
+        const int N_full = static_cast<int>(ti.shape[0]);
+        const int K_full = static_cast<int>(ti.shape[1]);
+
+        DevWeight w;
+        w.type = GGML_BF16;
+        w.N = n_rows;
+        w.K = K_full;
+        w.n_experts = 1;
+        w.row_bytes = static_cast<size_t>(K_full) * 2u;
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(n_rows);
+        w.nbytes = w.expert_bytes;
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        for (int r = 0; r < n_rows; ) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(n_rows - r)));
+            for (int i = 0; i < cnt; ++i) {
+                const int32_t rid = row_ids[r + i];
+                if (rid < 0 || rid >= N_full) throw std::out_of_range("upload_sf_bf16_2d_row_indices: rid out of bounds");
+                std::memcpy(stage.data() + static_cast<size_t>(i) * w.row_bytes,
+                            ti.host_ptr + static_cast<size_t>(rid) * w.row_bytes, w.row_bytes);
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(r) * w.row_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.row_bytes);
+            q.wait();
+            r += cnt;
+        }
+        return w;
+    }
+
+    // Lossless BF16 3D MoE uploader: supports pure 4-way n_ff-split (0.0% expert skew!)
+    //   - gate_up_proj [E, 2*FF, K]: is_gate_up_split=true slices [ff0..ff0+ff_loc) + [ff_full+ff0..ff_full+ff0+ff_loc)
+    //   - down_proj    [E, N, FF]:   is_gate_up_split=false, k0=ff0, k_cnt=ff_loc slices columns per row!
+    DevWeight upload_sf_bf16_3d_moe(
+        const SFTensorInfo& ti,
+        int exp0, int exp_cnt,
+        bool is_gate_up_split, int ff_full, int ff0, int ff_loc,
+        int k0, int k_cnt,
+        std::vector<uint8_t>& stage,
+        const MappedFile* mf_release = nullptr
+    ) {
+        if (ti.ggml_type != GGML_BF16 || ti.shape.size() != 3) {
+            throw std::runtime_error("upload_sf_bf16_3d_moe: expected 3D BF16 tensor for " + ti.name);
+        }
+        const int E_full = static_cast<int>(ti.shape[0]);
+        const int N_full = static_cast<int>(ti.shape[1]);
+        const int K_full = static_cast<int>(ti.shape[2]);
+        if (exp_cnt <= 0) exp_cnt = E_full - exp0;
+        if (k_cnt <= 0) k_cnt = K_full - k0;
+        const int N_out = is_gate_up_split ? (2 * ff_loc) : N_full;
+        if (exp0 < 0 || exp0 + exp_cnt > E_full || k0 < 0 || k0 + k_cnt > K_full) {
+            throw std::out_of_range("upload_sf_bf16_3d_moe: bounds error for " + ti.name);
+        }
+        if (is_gate_up_split && (2 * ff_full != N_full || ff0 < 0 || ff0 + ff_loc > ff_full)) {
+            throw std::out_of_range("upload_sf_bf16_3d_moe: gate_up split bounds error for " + ti.name);
+        }
+
+        DevWeight w;
+        w.type = GGML_BF16;
+        w.N = N_out;
+        w.K = k_cnt;
+        w.n_experts = exp_cnt;
+        w.row_bytes = static_cast<size_t>(k_cnt) * 2u;
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(N_out);
+        w.nbytes = w.expert_bytes * static_cast<size_t>(exp_cnt);
+        w.ptr = alloc_dev<uint8_t>(w.nbytes);
+
+        const size_t src_rb = static_cast<size_t>(K_full) * 2u;
+        const size_t src_exp_b = src_rb * static_cast<size_t>(N_full);
+        const size_t col_off_b = static_cast<size_t>(k0) * 2u;
+        const size_t max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.expert_bytes, 1u));
+
+        for (int e = 0; e < exp_cnt; ) {
+            const int cnt = static_cast<int>(std::min<size_t>(max_e, static_cast<size_t>(exp_cnt - e)));
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* esrc = ti.host_ptr + static_cast<size_t>(exp0 + e + i) * src_exp_b;
+                uint8_t* edst = stage.data() + static_cast<size_t>(i) * w.expert_bytes;
+                if (is_gate_up_split) {
+                    const size_t half_b = static_cast<size_t>(ff_loc) * w.row_bytes;
+                    std::memcpy(edst,          esrc + static_cast<size_t>(ff0) * src_rb,           half_b);
+                    std::memcpy(edst + half_b, esrc + static_cast<size_t>(ff_full + ff0) * src_rb, half_b);
+                } else if (k0 == 0 && k_cnt == K_full) {
+                    std::memcpy(edst, esrc, w.expert_bytes);
+                } else {
+                    for (int n = 0; n < N_full; ++n) {
+                        std::memcpy(edst + static_cast<size_t>(n) * w.row_bytes,
+                                    esrc + static_cast<size_t>(n) * src_rb + col_off_b, w.row_bytes);
+                    }
+                }
+            }
+            q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
+                     static_cast<size_t>(cnt) * w.expert_bytes);
+            q.wait();
+            if (mf_release) {
+                mf_release->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * src_exp_b,
+                                          static_cast<size_t>(cnt) * src_exp_b);
+            }
+            e += cnt;
+        }
+        return w;
     }
 };
 

@@ -6,12 +6,15 @@
 // Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
 
 #include "platform.hpp"
+#include "safetensors.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -146,7 +149,23 @@ public:
     static GGUFTokenizer from_gguf(const std::string& path) {
         GGUFTokenizer tok;
         tok.init_gpt2_tables();
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            const std::filesystem::path root(path);
+            if (std::filesystem::is_regular_file(root / "tiktoken.model", ec)) {
+                tok.load_tiktoken_model(path);
+                return tok;
+            }
+            throw std::runtime_error("GGUFTokenizer: directory missing tiktoken.model: " + path);
+        }
         tok.load_from_gguf(path);
+        return tok;
+    }
+
+    static GGUFTokenizer from_tiktoken_dir(const std::string& dir_path) {
+        GGUFTokenizer tok;
+        tok.init_gpt2_tables();
+        tok.load_tiktoken_model(dir_path);
         return tok;
     }
 
@@ -419,8 +438,24 @@ private:
         int32_t id;
     };
 
+    struct SvHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+    struct SvEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::unordered_map<uint64_t, MergeEntry> merges_;
+    std::unordered_map<std::string, int32_t, SvHash, SvEq> tiktoken_bytes_to_id_;
+    bool tiktoken_mode_ = false;
     std::array<std::vector<SpecialTok>, 256> special_by_first_;
     size_t special_count_ = 0;
 
@@ -846,12 +881,113 @@ private:
         }
     }
 
+    // Exact O(L log L) tiktoken byte-pair merge directly over raw byte spans (zero inner allocations).
+    void tiktoken_bpe_encode(std::string_view piece, std::vector<int32_t>& out) const {
+        const size_t n = piece.size();
+        if (n == 0) return;
+        if (auto it = tiktoken_bytes_to_id_.find(piece); it != tiktoken_bytes_to_id_.end()) {
+            out.push_back(it->second);
+            return;
+        }
+        if (n == 1) {
+            int32_t bid = byte_to_id_[static_cast<uint8_t>(piece[0])];
+            if (bid >= 0) out.push_back(bid);
+            else if (unk_id >= 0) out.push_back(unk_id);
+            return;
+        }
+
+        struct TNode {
+            size_t start;
+            size_t end;
+            int32_t id;
+            int32_t prev;
+            int32_t next;
+            uint32_t ver;
+            bool alive;
+        };
+        std::vector<TNode> nodes(n);
+        for (size_t i = 0; i < n; ++i) {
+            int32_t bid = byte_to_id_[static_cast<uint8_t>(piece[i])];
+            if (bid < 0) bid = unk_id;
+            nodes[i] = TNode{
+                i, i + 1, bid,
+                (i == 0) ? -1 : static_cast<int32_t>(i - 1),
+                (i + 1 == n) ? -1 : static_cast<int32_t>(i + 1),
+                0u, true
+            };
+        }
+
+        struct TCand {
+            uint32_t rank;
+            int32_t left;
+            int32_t right;
+            uint32_t ver_l;
+            uint32_t ver_r;
+            int32_t merged_id;
+            bool operator>(const TCand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<TCand, std::vector<TCand>, std::greater<TCand>> pq;
+
+        auto push_pair = [&](int32_t l, int32_t r) {
+            if (l < 0 || r < 0) return;
+            const TNode& nl = nodes[static_cast<size_t>(l)];
+            const TNode& nr = nodes[static_cast<size_t>(r)];
+            std::string_view merged = piece.substr(nl.start, nr.end - nl.start);
+            auto it = tiktoken_bytes_to_id_.find(merged);
+            if (it != tiktoken_bytes_to_id_.end()) {
+                pq.push(TCand{
+                    static_cast<uint32_t>(it->second), l, r,
+                    nl.ver, nr.ver, it->second
+                });
+            }
+        };
+
+        for (size_t i = 0; i + 1 < n; ++i) {
+            push_pair(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+        }
+
+        while (!pq.empty()) {
+            TCand c = pq.top();
+            pq.pop();
+            TNode& nl = nodes[static_cast<size_t>(c.left)];
+            TNode& nr = nodes[static_cast<size_t>(c.right)];
+            if (!nl.alive || !nr.alive || nl.next != c.right || nl.ver != c.ver_l || nr.ver != c.ver_r) {
+                continue;
+            }
+            nl.end = nr.end;
+            nl.id = c.merged_id;
+            nl.ver++;
+            nl.next = nr.next;
+            nr.alive = false;
+            if (nl.next >= 0) {
+                nodes[static_cast<size_t>(nl.next)].prev = c.left;
+            }
+            push_pair(nl.prev, c.left);
+            push_pair(c.left, nl.next);
+        }
+
+        for (int32_t cur = 0; cur >= 0; cur = nodes[static_cast<size_t>(cur)].next) {
+            if (nodes[static_cast<size_t>(cur)].alive && nodes[static_cast<size_t>(cur)].id >= 0) {
+                out.push_back(nodes[static_cast<size_t>(cur)].id);
+            }
+        }
+    }
+
     void encode_segment(std::string_view seg, std::vector<int32_t>& out, bool is_start) const {
         if (seg.empty()) return;
         if (model_type == "gpt2") {
             std::vector<std::pair<size_t, size_t>> spans;
             spans.reserve(seg.size() / 3u + 4u);
             pretokenize_qwen(seg, spans);
+            if (tiktoken_mode_) {
+                for (const auto& [st, en] : spans) {
+                    tiktoken_bpe_encode(seg.substr(st, en - st), out);
+                }
+                return;
+            }
             std::vector<int32_t> piece_ids;
             for (const auto& [st, en] : spans) {
                 piece_ids.clear();
@@ -1099,6 +1235,200 @@ private:
                 if (it_m == token_to_id_.end()) continue;
                 uint64_t key = pair_key(it_l->second, it_r->second);
                 merges_.emplace(key, MergeEntry{static_cast<uint32_t>(r), it_m->second});
+            }
+        }
+    }
+
+    static std::string base64_decode_sv(std::string_view b64) {
+        static constexpr int8_t kDec[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        };
+        std::string out;
+        out.reserve((b64.size() * 3u) / 4u);
+        uint32_t val = 0;
+        int valb = -8;
+        for (unsigned char c : b64) {
+            int8_t d = kDec[c];
+            if (d == -2) break; // '=' padding
+            if (d < 0) continue;
+            val = (val << 6) + static_cast<uint32_t>(d);
+            valb += 6;
+            if (valb >= 0) {
+                out.push_back(static_cast<char>((val >> valb) & 0xFFu));
+                valb -= 8;
+            }
+        }
+        return out;
+    }
+
+    // Zero-dependency native tiktoken.model + tokenizer_config.json loader (Qwen4 / OpenAI tiktoken BPE).
+    void load_tiktoken_model(const std::string& dir_path) {
+        namespace fs = std::filesystem;
+        const fs::path root(dir_path);
+        const fs::path tk_path = root / "tiktoken.model";
+        MappedFile mf(tk_path.string());
+
+        arch = "qwen4exp";
+        model_name = root.filename().string();
+        model_type = "gpt2";
+        pre_type = "qwen4";
+        add_bos = false;
+        add_eos = false;
+        tiktoken_mode_ = true;
+
+        std::error_code ec;
+        if (fs::is_regular_file(root / "chat_template.jinja", ec)) {
+            std::ifstream tf((root / "chat_template.jinja").string(), std::ios::binary);
+            chat_template.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        }
+
+        int32_t target_vocab_size = 0;
+        if (fs::is_regular_file(root / "config.json", ec)) {
+            const JsonVal cfg_j = parse_json_file((root / "config.json").string());
+            const JsonVal& tc = cfg_j.find("text_config") ? *cfg_j.find("text_config") : cfg_j;
+            if (const JsonVal* v = tc.find("vocab_size"); v && v->is_int()) {
+                target_vocab_size = static_cast<int32_t>(v->as_int());
+            }
+            if (const JsonVal* v = tc.find("bos_token_id"); v && v->is_int()) bos_id = static_cast<int32_t>(v->as_int());
+            if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = static_cast<int32_t>(v->as_int());
+            if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = static_cast<int32_t>(v->as_int());
+        }
+        if (fs::is_regular_file(root / "generation_config.json", ec)) {
+            const JsonVal gc = parse_json_file((root / "generation_config.json").string());
+            if (const JsonVal* ev = gc.find("eos_token_id")) {
+                if (ev->is_arr() && !ev->arr.empty()) {
+                    eos_id = static_cast<int32_t>(ev->arr[0].as_int(eos_id));
+                    if (ev->arr.size() >= 2) eot_id = static_cast<int32_t>(ev->arr[1].as_int(eot_id));
+                } else if (ev->is_int()) {
+                    eos_id = static_cast<int32_t>(ev->as_int(eos_id));
+                }
+            }
+        }
+
+        // Parse <base64_bytes> <rank> lines from tiktoken.model
+        std::vector<std::pair<int32_t, std::string>> entries;
+        entries.reserve(250000);
+        int32_t max_rank = -1;
+        const char* p = reinterpret_cast<const char*>(mf.data);
+        const char* end = p + mf.size;
+        while (p < end) {
+            const char* line_end = p;
+            while (line_end < end && *line_end != '\n') ++line_end;
+            const char* trim_end = line_end;
+            while (trim_end > p && (trim_end[-1] == '\r' || trim_end[-1] == ' ' || trim_end[-1] == '\t')) --trim_end;
+            if (trim_end > p) {
+                const char* sp = p;
+                while (sp < trim_end && *sp != ' ' && *sp != '\t') ++sp;
+                if (sp > p && sp < trim_end) {
+                    std::string_view b64(p, static_cast<size_t>(sp - p));
+                    while (sp < trim_end && (*sp == ' ' || *sp == '\t')) ++sp;
+                    int32_t rank = 0;
+                    for (const char* q = sp; q < trim_end; ++q) {
+                        if (*q < '0' || *q > '9') {
+                            throw std::runtime_error("load_tiktoken_model: non-digit rank in " + tk_path.string());
+                        }
+                        rank = rank * 10 + (*q - '0');
+                    }
+                    std::string raw = base64_decode_sv(b64);
+                    if (rank > max_rank) max_rank = rank;
+                    entries.emplace_back(rank, std::move(raw));
+                }
+            }
+            p = (line_end < end) ? (line_end + 1) : end;
+        }
+        if (entries.empty() || max_rank < 0) {
+            throw std::runtime_error("load_tiktoken_model: empty tiktoken.model in " + dir_path);
+        }
+
+        const int32_t num_base = max_rank + 1;
+        int32_t final_vocab = std::max(target_vocab_size, num_base);
+
+        // Parse special tokens from tokenizer_config.json added_tokens_decoder
+        std::unordered_map<int32_t, std::string> added_specials;
+        if (fs::is_regular_file(root / "tokenizer_config.json", ec)) {
+            const JsonVal tcj = parse_json_file((root / "tokenizer_config.json").string());
+            if (const JsonVal* atd = tcj.find("added_tokens_decoder"); atd && atd->is_obj()) {
+                for (const auto& [id_str, info] : atd->obj) {
+                    const int32_t tid = static_cast<int32_t>(std::stoi(id_str));
+                    if (tid + 1 > final_vocab) final_vocab = tid + 1;
+                    if (info.is_obj()) {
+                        if (const JsonVal* c = info.find("content"); c && c->is_str()) {
+                            added_specials[tid] = c->as_str();
+                            if (c->as_str() == "<|im_end|>") eos_id = tid;
+                            if (c->as_str() == "<|endoftext|>") {
+                                eot_id = tid;
+                                if (pad_id < 0) pad_id = tid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokens.assign(static_cast<size_t>(final_vocab), std::string{});
+        token_types.assign(static_cast<size_t>(final_vocab), TOK_TYPE_UNUSED);
+        decoded_pieces_.assign(static_cast<size_t>(final_vocab), std::string{});
+        token_to_id_.reserve(static_cast<size_t>(final_vocab) * 2u);
+        tiktoken_bytes_to_id_.reserve(entries.size() * 2u);
+
+        // Populate base BPE tokens (0..num_base-1)
+        for (auto& [rank, raw] : entries) {
+            const size_t idx = static_cast<size_t>(rank);
+            // GPT-2 surface form for tokens[rank] compatibility
+            std::string surf;
+            surf.reserve(raw.size() * 2u);
+            for (unsigned char b : raw) surf += byte_to_utf8_[b];
+            tokens[idx] = std::move(surf);
+            token_types[idx] = TOK_TYPE_NORMAL;
+            decoded_pieces_[idx] = raw;
+            token_to_id_.emplace(tokens[idx], rank);
+            if (raw.size() == 1u) {
+                byte_to_id_[static_cast<uint8_t>(raw[0])] = rank;
+            }
+            tiktoken_bytes_to_id_.emplace(std::move(raw), rank);
+        }
+
+        // Populate special & reserved tokens (num_base..final_vocab-1)
+        for (int32_t tid = num_base; tid < final_vocab; ++tid) {
+            const size_t idx = static_cast<size_t>(tid);
+            auto it = added_specials.find(tid);
+            if (it != added_specials.end()) {
+                tokens[idx] = it->second;
+                token_types[idx] = TOK_TYPE_CONTROL;
+                decoded_pieces_[idx] = it->second;
+                token_to_id_.emplace(it->second, tid);
+                if (!it->second.empty()) {
+                    special_by_first_[static_cast<uint8_t>(it->second[0])].push_back(SpecialTok{it->second, tid});
+                    ++special_count_;
+                }
+            } else {
+                tokens[idx] = "<|reserved_token_" + std::to_string(tid) + "|>";
+                token_types[idx] = TOK_TYPE_UNUSED;
+                decoded_pieces_[idx].clear();
+            }
+        }
+
+        for (auto& bucket : special_by_first_) {
+            if (bucket.size() > 1) {
+                std::sort(bucket.begin(), bucket.end(), [](const SpecialTok& a, const SpecialTok& b) {
+                    if (a.text.size() != b.text.size()) return a.text.size() > b.text.size();
+                    return a.id < b.id;
+                });
             }
         }
     }

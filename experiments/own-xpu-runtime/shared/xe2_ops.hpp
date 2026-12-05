@@ -2896,7 +2896,7 @@ struct GdnPrefillSlm128Kernel {
     const float* beta;
     float* ssm_state;
     float* out;
-    int M, H_k, H_v, hv_offset;
+    int M, H_k, H_v, hv_offset, hf_v_per_k;
     float q_scale;
     sycl::local_accessor<float, 1> K_slm; // T * S = 2048 f32 (8 KB)
     sycl::local_accessor<float, 1> Q_slm; // T * S = 2048 f32 (8 KB)
@@ -2918,7 +2918,7 @@ struct GdnPrefillSlm128Kernel {
         const int wg_id = static_cast<int>(it.get_group(0));
         const int h_v   = wg_id >> 2;             // 0..H_v-1
         const int j_wg  = (wg_id & 3) * ROWS_WG;  // 0, 32, 64, 96
-        const int h_k   = (hv_offset + h_v) % H_k;
+        const int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
         const int j0    = j_wg + sg_id * 2 + 0;
         const int j1    = j_wg + sg_id * 2 + 1;
         const float qs  = q_scale;
@@ -3048,7 +3048,7 @@ struct GdnPrefill128EsimdKernel {
     const float* beta;
     float* ssm_state;
     float* out;
-    int M, H_k, H_v, hv_offset;
+    int M, H_k, H_v, hv_offset, hf_v_per_k;
     float q_scale;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -3066,7 +3066,7 @@ struct GdnPrefill128EsimdKernel {
         const int tid   = static_cast<int>(it.get_local_id(0));
         const int h_v   = wg_id >> 2;
         const int j_wg  = (wg_id & 3) * ROWS_WG;
-        const int h_k   = (hv_offset + h_v) % H_k;
+        const int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
         const float qs  = q_scale;
 
         float* mp0 = ssm_state + (static_cast<size_t>(h_v) * S + static_cast<size_t>(j_wg + tid * 2 + 0)) * S;
@@ -3139,7 +3139,8 @@ inline void launch_gdn_chunkwise_prefill_128(
     const float* Q, const float* K, const float* V,
     const float* g, const float* beta,
     float* ssm_state, float* out,
-    int M, int H_k, int H_v, int hv_offset = 0
+    int M, int H_k, int H_v, int hv_offset = 0,
+    int hf_v_per_k = 0
 ) {
     using KType = GdnPrefillSlm128Kernel;
     const int num_wgs = H_v * 4;
@@ -3153,7 +3154,7 @@ inline void launch_gdn_chunkwise_prefill_128(
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
         prof_emit(q.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(num_wgs) * GdnPrefill128EsimdKernel::WG_TH, GdnPrefill128EsimdKernel::WG_TH),
-            GdnPrefill128EsimdKernel{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, q_scale}
+            GdnPrefill128EsimdKernel{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k, q_scale}
         ));
         return;
     }
@@ -3165,7 +3166,7 @@ inline void launch_gdn_chunkwise_prefill_128(
         sycl::local_accessor<float, 1> B_slm(KType::T, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(num_wgs) * KType::WG_SG * KType::SG, KType::WG_SG * KType::SG),
-            KType{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, q_scale,
+            KType{Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k, q_scale,
                   K_slm, Q_slm, V_slm, D_slm, B_slm}
         );
     }));
@@ -3183,12 +3184,13 @@ inline void launch_gdn_step_qwen4_impl(
     size_t snap_stride_elems = 0,       // 0 => default H_v * S_CONST * S_CONST
     int ring_n_slabs = 0,               // >1 => zero-copy ring-slab mode on ssm_state[0..ring_n_slabs-1]
     int ring_active = 0,
-    float* final_only_dst = nullptr     // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
+    float* final_only_dst = nullptr,    // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
+    int hf_v_per_k = 0
 ) {
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
         if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
-            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset);
+            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k);
             return;
         }
     }
@@ -3210,7 +3212,7 @@ inline void launch_gdn_step_qwen4_impl(
             if (row >= total_rows) return;
 
             int h_v = row / S_CONST, j = row % S_CONST;
-            int h_k = (hv_offset + h_v) % H_k;
+            int h_k = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
 
             const bool ring_mode = (final_only_dst == nullptr) && (ring_n_slabs > 1);
             float* mptr = ssm_state + (ring_mode ? (static_cast<size_t>(ring_active) * snap_stride) : 0u)
@@ -3282,7 +3284,8 @@ inline void launch_gdn_step_qwen4_wide_impl(
     size_t slot_stride_elems,           // stride in floats between slot s and slot s+1
     float* out,
     int B, int H_k, int H_v, int hv_offset,
-    const int32_t* d_slots, const int32_t* d_pos
+    const int32_t* d_slots, const int32_t* d_pos,
+    int hf_v_per_k = 0
 ) {
     constexpr int SG = 16;
     constexpr int WG_SG = 16;
@@ -3299,7 +3302,7 @@ inline void launch_gdn_step_qwen4_wide_impl(
             int lane  = static_cast<int>(sg.get_local_linear_id());
             int b     = wg_id / H_v;
             int h_v   = wg_id % H_v;
-            int h_k   = (hv_offset + h_v) % H_k;
+            int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
             int s     = d_slots[b];
             int pos   = d_pos[b];
 
@@ -3362,14 +3365,15 @@ inline void launch_gdn_step_qwen4_wide(
     const float* g, const float* beta,
     float* ssm_state_base, size_t slot_stride_elems, float* out,
     int B, int H_k, int H_v, int S, int hv_offset,
-    const int32_t* d_slots, const int32_t* d_pos
+    const int32_t* d_slots, const int32_t* d_pos,
+    int hf_v_per_k = 0
 ) {
     if (S == 128) {
         launch_gdn_step_qwen4_wide_impl<128>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
-                                             B, H_k, H_v, hv_offset, d_slots, d_pos);
+                                             B, H_k, H_v, hv_offset, d_slots, d_pos, hf_v_per_k);
     } else {
         launch_gdn_step_qwen4_wide_impl<64>(q, Q, K, V, g, beta, ssm_state_base, slot_stride_elems, out,
-                                            B, H_k, H_v, hv_offset, d_slots, d_pos);
+                                            B, H_k, H_v, hv_offset, d_slots, d_pos, hf_v_per_k);
     }
 }
 
@@ -3649,7 +3653,7 @@ struct GdnStepNormSigQwen4Kernel {
     const float* ssm_norm;
     float* ssm_state;
     float* norm_out;
-    int M, H_k, H_v, hv_offset;
+    int M, H_k, H_v, hv_offset, hf_v_per_k;
     float eps, q_scale;
     float* state_snaps;
     size_t snap_stride;
@@ -3670,7 +3674,7 @@ struct GdnStepNormSigQwen4Kernel {
         const int h_v   = static_cast<int>(it.get_group(0));
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane  = static_cast<int>(sg.get_local_linear_id());
-        const int h_k   = (hv_offset + h_v) % H_k;
+        const int h_k   = (hf_v_per_k > 0) ? (((hv_offset + h_v) / hf_v_per_k) % H_k) : ((hv_offset + h_v) % H_k);
 
         const int j0 = sg_id;
         const int j1 = sg_id + WG_SG;
@@ -3804,7 +3808,8 @@ inline void launch_gdn_step_norm_sig_qwen4_impl(
     size_t snap_stride_elems = 0,
     int ring_n_slabs = 0,
     int ring_active = 0,
-    float* final_only_dst = nullptr
+    float* final_only_dst = nullptr,
+    int hf_v_per_k = 0
 ) {
     constexpr int SG    = GdnStepNormSigQwen4Kernel<S_CONST>::SG;
     constexpr int WG_SG = GdnStepNormSigQwen4Kernel<S_CONST>::WG_SG;
@@ -3816,7 +3821,7 @@ inline void launch_gdn_step_norm_sig_qwen4_impl(
             sycl::nd_range<1>(static_cast<size_t>(H_v) * WG_SG * SG, WG_SG * SG),
             GdnStepNormSigQwen4Kernel<S_CONST>{
                 Q, K, V, g, beta, z_base, z_row_stride, z_col_offset, ssm_norm,
-                ssm_state, norm_out, M, H_k, H_v, hv_offset, eps, q_scale,
+                ssm_state, norm_out, M, H_k, H_v, hv_offset, hf_v_per_k, eps, q_scale,
                 state_snaps, snap_stride, ring_n_slabs, ring_active, final_only_dst, s_o
             }
         );

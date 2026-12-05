@@ -13,6 +13,7 @@
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
+#include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
@@ -532,9 +533,11 @@ public:
     int max_blocks = 2049;
     bool qsa_can_trigger = false;
 
-    // Lazy mmap PLE host table (kept alive via shared/owned reference to GGUF MappedFile!)
-    // Note: UniversalEngine keeps GGUFFile as a local inside its constructor! So Qwen4Graph MUST keep the PLE MappedFile alive!
+    // Lazy mmap / pread / io_uring PLE host table (GGUF single-blob OR HF sharded BF16 safetensors!)
     std::unique_ptr<MappedFile> ple_owned_file;
+    std::vector<std::unique_ptr<MappedFile>> ple_sharded_files;
+    PleShardedTable ple_sharded_tbl;
+    bool ple_is_sharded = false;
     const uint8_t* ple_table_ptr = nullptr;
     uint64_t ple_file_off = 0;
     uint32_t ple_table_type = GGML_IQ4_NL;
@@ -543,6 +546,44 @@ public:
     int ple_head_dim = 128;
     int ple_emb_dim = 2048;
     float ple_scale = 1.0f;
+
+    inline uint64_t ple_row_file_off(int32_t row, int& out_fidx) const {
+        if (ple_is_sharded) {
+            uint64_t foff = 0;
+            if (!ple_sharded_tbl.resolve_row(static_cast<int64_t>(row), out_fidx, foff)) {
+                throw std::out_of_range("PLE sharded row index out of range");
+            }
+            return foff;
+        }
+        out_fidx = 0;
+        return ple_file_off + static_cast<uint64_t>(row) * static_cast<uint64_t>(ple_row_bytes);
+    }
+
+    inline const MappedFile* ple_file_for_idx(int fidx) const noexcept {
+        if (ple_is_sharded) {
+            return (fidx >= 0 && static_cast<size_t>(fidx) < ple_sharded_files.size())
+                ? ple_sharded_files[static_cast<size_t>(fidx)].get()
+                : nullptr;
+        }
+        return ple_owned_file.get();
+    }
+
+    inline const uint8_t* ple_row_mmap_ptr(int32_t row) const {
+        if (ple_is_sharded) {
+            int fidx = 0;
+            const uint64_t foff = ple_row_file_off(row, fidx);
+            const MappedFile* mf = ple_file_for_idx(fidx);
+            return mf->data + static_cast<size_t>(foff);
+        }
+        return ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes;
+    }
+
+    inline void ple_read_row_pread(int32_t row, uint8_t* dst) const {
+        int fidx = 0;
+        const uint64_t foff = ple_row_file_off(row, fidx);
+        const MappedFile* mf = ple_file_for_idx(fidx);
+        mf->read_at(dst, ple_row_bytes, foff);
+    }
 
     static constexpr int ARGMAX_STRIDE = 128; // 512-byte cache-line-aligned stride >= 2 * MAX_WIDE_SLOTS (zero false sharing)
     static constexpr int DRAFT_PROB_STRIDE = 16; // 64-byte cache-line-aligned stride per rank for (id, max, sum_exp)
@@ -775,8 +816,7 @@ public:
                 inflight += static_cast<int>(submitted);
                 for (unsigned u = submitted; u < new_sqes; ++u) {
                     const int slot = first_new_slot + static_cast<int>(u);
-                    const uint64_t foff = file_off + static_cast<uint64_t>(pending[slot].row_id) * static_cast<uint64_t>(row_bytes);
-                    self->ple_owned_file->read_at(raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES, row_bytes, foff);
+                    self->ple_read_row_pread(pending[slot].row_id, raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES);
                     pending[slot].completed = true;
                 }
                 new_sqes = 0;
@@ -812,12 +852,15 @@ public:
                 }
                 const int slot = n_pending++;
                 pending[slot] = PendingRow{row, i, false};
+                int fidx = 0;
+                const uint64_t foff = self->ple_row_file_off(row, fidx);
+                const MappedFile* mf = self->ple_file_for_idx(fidx);
                 const unsigned idx = tail & *sq_mask;
                 struct io_uring_sqe& sqe = sqes[idx];
                 std::memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode    = IORING_OP_READ;
-                sqe.fd        = file_fd;
-                sqe.off       = file_off + static_cast<uint64_t>(row) * static_cast<uint64_t>(row_bytes);
+                sqe.fd        = (mf && mf->fd >= 0) ? mf->fd : file_fd;
+                sqe.off       = foff;
                 sqe.addr      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES));
                 sqe.len       = static_cast<uint32_t>(row_bytes);
                 sqe.user_data = static_cast<uint64_t>(slot);
@@ -844,8 +887,7 @@ public:
                         if (cqe.res == static_cast<int32_t>(row_bytes)) {
                             pending[slot].completed = true;
                         } else {
-                            const uint64_t foff = file_off + static_cast<uint64_t>(pending[slot].row_id) * static_cast<uint64_t>(row_bytes);
-                            self->ple_owned_file->read_at(raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES, row_bytes, foff);
+                            self->ple_read_row_pread(pending[slot].row_id, raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES);
                             pending[slot].completed = true;
                         }
                     }
@@ -865,8 +907,7 @@ public:
             for (int k = 0; k < n_pending; ++k) {
                 const uint8_t* src = raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES;
                 if (!pending[k].completed) {
-                    const uint64_t foff = file_off + static_cast<uint64_t>(pending[k].row_id) * static_cast<uint64_t>(row_bytes);
-                    self->ple_owned_file->read_at(raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES, row_bytes, foff);
+                    self->ple_read_row_pread(pending[k].row_id, raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES);
                 }
                 if (use_cache) self->ple_cache.insert(pending[k].row_id, src);
                 float* dst = self->ple_host_buf.data() + static_cast<size_t>(pending[k].dst_idx) * self->ple_head_dim;
@@ -1944,6 +1985,646 @@ public:
             }
         }
 
+        finish_init_runtime_buffers(total_layers_to_load);
+    }
+
+    // Pure Lossless Native BF16 HuggingFace Safetensors Constructor (1x / 2x / 4x TP, 4-way n_ff MoE, Direct Sharded PLE!)
+    Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
+               int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {})
+        : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
+          prof_on(b70_prof_enabled()),
+          prof_prefill("prefill", prof_on),
+          prof_decode("decode", prof_on) {
+        if (tp != 1 && tp != 2 && tp != 4) {
+            throw std::runtime_error("Qwen4Graph(BF16) supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+        }
+        if (num_slots > MAX_WIDE_SLOTS) {
+            throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
+                                     " wide slots (got " + std::to_string(num_slots) + ")");
+        }
+        wide_slots = std::max(1, num_slots);
+        logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
+        slot_token_history.resize(static_cast<size_t>(wide_slots));
+
+        hc      = cfg.hc_mult;
+        hc_dim  = hc * cfg.n_embd;
+        hc_lr   = cfg.hc_low_rank;
+        n_trunk = cfg.n_trunk_layers();
+        has_moe = (cfg.expert_count > 0);
+        has_ple = sf.has_ple_sharded && (cfg.ple_n_heads > 0);
+        has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
+                   sf.find("mtp.fc_embedding.weight") != nullptr &&
+                   sf.find("mtp.fc_hidden.weight") != nullptr);
+        if (req_mtp_draft < 0) {
+            mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
+        } else {
+            mtp_draft = (has_mtp && wide_slots == 1) ? std::max(0, std::min(req_mtp_draft, MAX_MTP_DRAFT)) : 0;
+        }
+        mtp_adaptive = req_mtp_adaptive;
+        if (mtp_draft <= 0) mtp_adaptive.enabled = false;
+        n_state_slabs = (mtp_draft > 0) ? (1 + mtp_draft) : 1;
+        state_slabs = std::max(wide_slots, n_state_slabs);
+        router_bf16_enabled = true;
+
+        const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
+        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+        mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
+
+        tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
+        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
+        prefill_chunk_cap = pipelined_prefill_enabled ? MAX_PREFILL_CHUNK_TP : MAX_PREFILL_CHUNK;
+        const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+        prefill_mb_cap = pipelined_prefill_enabled
+            ? std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP))
+            : MAX_PREFILL_CHUNK;
+
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        H_k = cfg.ssm_group_count;
+        H_v = cfg.ssm_time_step_rank;
+        S   = cfg.ssm_state_size;
+        if (cfg.n_heads % tp != 0 || H_v % tp != 0) {
+            throw std::runtime_error("Qwen4(BF16) attention/GDN head counts not divisible by TP=" + std::to_string(tp));
+        }
+        h_local  = cfg.n_heads / tp;
+        kv_local = (cfg.n_kv_heads >= tp) ? (cfg.n_kv_heads / tp) : 1;
+        gdn_shard_qk = (tp > 1) && (H_v % H_k == 0) && (H_k % tp == 0) && (((H_k / tp) * S) % 256 == 0);
+        hk_local     = gdn_shard_qk ? (H_k / tp) : H_k;
+        hv_local     = H_v / tp;
+        qk_dim_full  = H_k * S;
+        qk_dim       = hk_local * S;
+        v_dim_loc    = hv_local * S;
+        conv_dim_loc = 2 * qk_dim + v_dim_loc;
+
+        // Pure BF16 has NO 256-element K-quant block limit -> PURE 4-WAY n_ff-SPLIT on TP=4 (0.0% expert skew!)
+        ff_local     = cfg.n_ff / tp;
+        moe_ff_ways  = 1;
+        moe_ep_ways  = tp;
+        exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
+        moe_ff_local = has_moe ? cfg.expert_ff_len : 0;
+        if (has_moe && tp > 1) {
+            for (int fw = tp; fw >= 1; fw /= 2) {
+                if ((tp % fw == 0) && (cfg.expert_ff_len % fw == 0) && ((cfg.expert_ff_len / fw) % 16 == 0) &&
+                    (cfg.expert_count % (tp / fw) == 0)) {
+                    moe_ff_ways  = fw;
+                    moe_ep_ways  = tp / fw;
+                    moe_ff_local = cfg.expert_ff_len / fw;
+                    exp_local    = cfg.expert_count / moe_ep_ways;
+                    break;
+                }
+            }
+        }
+        shexp_ff = cfg.expert_shared_ff_len;
+
+        idx_n_head = cfg.indexer_n_head > 0 ? cfg.indexer_n_head : 4;
+        idx_dim    = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : 128;
+        kpool      = cfg.indexer_kpool > 0 ? cfg.indexer_kpool : 4;
+        top_k      = cfg.indexer_top_k > 0 ? cfg.indexer_top_k : 2048;
+        n_top_pool = std::max(1, top_k / kpool);
+        max_blocks = (max_ctx + kpool - 1) / kpool + 1;
+        slot_ctx   = (wide_slots > 1) ? std::min(max_ctx, top_k + (kpool - 1)) : max_ctx;
+        qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
+
+        // Direct Sharded BF16 PLE initialization (0 B VRAM, 0 B extra disk, io_uring + pread + PLERowCache!)
+        if (has_ple) {
+            ple_is_sharded = true;
+            ple_sharded_tbl = sf.ple_sharded;
+            ple_table_type = GGML_PLE_BF16_SHARDED;
+            ple_head_dim = ple_sharded_tbl.row_dim;
+            ple_emb_dim  = cfg.ple_n_heads * ple_head_dim;
+            ple_row_bytes = ple_sharded_tbl.row_bytes;
+            ple_n_rows    = ple_sharded_tbl.total_rows;
+            ple_scale     = 1.0f;
+
+            validate_ple_metadata(
+                cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
+                ple_head_dim, static_cast<int64_t>(ple_head_dim), ple_n_rows,
+                cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
+            );
+
+            ple_sharded_files.reserve(ple_sharded_tbl.file_paths.size());
+            for (const std::string& fp : ple_sharded_tbl.file_paths) {
+                ple_sharded_files.push_back(std::make_unique<MappedFile>(fp, /*random_access=*/true));
+            }
+            ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
+            ple_dedup_pages.reserve(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
+            ple_host_buf.resize(static_cast<size_t>(prefill_chunk_cap) * ple_emb_dim);
+            const int req_cache_rows = env_int("B70_PLE_CACHE_ROWS", 262144);
+            if (req_cache_rows > 0) {
+                ple_cache.init(static_cast<size_t>(req_cache_rows), ple_row_bytes);
+            }
+            ple_upload_evs.resize(tp);
+            ple_ev_valid.assign(tp, 0);
+            ple_madvise = env_flag("B70_PLE_MADVISE", true);
+#ifndef _WIN32
+            ple_use_pread = env_flag("B70_PLE_PREAD", true);
+            ple_fadvise   = env_flag("B70_PLE_FADVISE", false);
+            if (env_flag("B70_PLE_URING", true) && !ple_sharded_files.empty() && ple_sharded_files[0]->fd >= 0) {
+                (void)ple_uring.init(ple_sharded_files[0]->fd, 0u, ple_row_bytes, ple_n_rows);
+            }
+#else
+            ple_use_pread = false;
+            ple_fadvise   = false;
+#endif
+        }
+
+        h_tok_stage.resize(tp);
+        h_slot_stage.resize(tp);
+        h_pos_stage.resize(tp);
+        h_mtp_tok_stage.resize(tp);
+        for (int r = 0; r < tp; ++r) {
+            h_tok_stage[r].resize(prefill_chunk_cap);
+            h_slot_stage[r].resize(MAX_WIDE_SLOTS);
+            h_pos_stage[r].resize(MAX_WIDE_SLOTS);
+            h_mtp_tok_stage[r].resize(MAX_PREFILL_CHUNK);
+        }
+        h_draft_stage.resize(MAX_MTP_DRAFT);
+        h_draft_prob.resize(static_cast<size_t>(tp) * DRAFT_PROB_STRIDE);
+        argmax_pair_host.resize(static_cast<size_t>(tp) * ARGMAX_STRIDE);
+        tok_upload_evs.resize(tp);
+        slot_upload_evs.resize(tp);
+        pos_upload_evs.resize(tp);
+        mtp_tok_upload_evs.resize(tp);
+        tok_ev_valid.assign(tp, 0);
+        slot_ev_valid.assign(tp, 0);
+        pos_ev_valid.assign(tp, 0);
+        mtp_tok_ev_valid.assign(tp, 0);
+
+        auto gpus = enumerate_intel_gpus();
+        const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
+                                     (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
+        devs.reserve(tp);
+        for (int c : cards) {
+            if (c < 0 || c >= static_cast<int>(gpus.size())) {
+                throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
+            }
+            devs.emplace_back(gpus[c], c, want_discard_ev);
+        }
+        if (tp > 1) {
+            q_copy.reserve(tp);
+            for (int r = 0; r < tp; ++r) q_copy.emplace_back(make_bcs_copy_queue(devs[r], prof_on));
+        }
+        ranks.resize(tp);
+        if (tp > 1) {
+            allreduce.init(tp, static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
+            (void)allreduce.init_l0(devs);
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (pipelined_prefill_enabled) (void)bcs_pipe.init(devs);
+#endif
+        }
+        if (has_ple) {
+            const int hw_thr = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+            const int def_thr = (tp == 1) ? std::max(4, std::min(16, hw_thr)) : 12;
+            const int req_thr = env_int("B70_PLE_THREADS", def_thr);
+            if (tp == 1) {
+                ple_n_threads = std::max(1, std::min({req_thr, hw_thr, 1 + PLEAsyncPool::MAX_BG}));
+                const int bg = (req_thr <= 0) ? 0 : std::max(1, std::min(PLEAsyncPool::MAX_BG, std::max(1, ple_n_threads - 1)));
+                if (bg > 0) ple_pool.init(bg);
+            } else if (req_thr > 0) {
+                std::vector<int> used_cpus;
+                if (allreduce.pool.rank0_cpu >= 0) used_cpus.push_back(allreduce.pool.rank0_cpu);
+                for (int w = 0; w < allreduce.pool.n_workers; ++w) {
+                    if (allreduce.pool.slots[w] && allreduce.pool.slots[w]->target_cpu >= 0) {
+                        used_cpus.push_back(allreduce.pool.slots[w]->target_cpu);
+                    }
+                }
+                const auto allowed = tp_query_allowed_cpus();
+                std::vector<int> spare_cpus;
+                for (int c : allowed) {
+                    bool in_use = false;
+                    for (int u : used_cpus) if (u == c) { in_use = true; break; }
+                    if (!in_use) spare_cpus.push_back(c);
+                }
+                const int max_bg = std::min(PLEAsyncPool::MAX_BG, req_thr);
+                if (max_bg > 0 && !spare_cpus.empty()) {
+                    std::vector<int> bg_cpus(static_cast<size_t>(max_bg));
+                    for (int w = 0; w < max_bg; ++w) bg_cpus[static_cast<size_t>(w)] = spare_cpus[static_cast<size_t>(w) % spare_cpus.size()];
+                    ple_n_threads = max_bg;
+                    ple_pool.init(max_bg, bg_cpus);
+                }
+            }
+        }
+
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+        auto rel_sf = [&](const SFTensorInfo& ti, int r) -> const MappedFile* {
+            return (r == tp - 1) ? ti.file_ptr : nullptr;
+        };
+        auto load_sf_hc = [&](int r, const std::string& pfx, bool need_inject) -> HCWeights {
+            HCWeights w;
+            w.norm = devs[r].upload_sf_f32(sf.require(pfx + ".hc_norm.weight"), /*add_offset=*/1.0f);
+            const auto& dt = sf.require(pfx + ".input_mix_weight_down.weight");
+            const auto& ut = sf.require(pfx + ".input_mix_weight_up.weight");
+            w.up = devs[r].upload_sf_bf16_2d(ut, 0, -1, 0, -1, stage, rel_sf(ut, r));
+            if (need_inject) {
+                const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                w.fused_down_inject = true;
+                w.down_inject = devs[r].upload_sf_bf16_2d_concat_n({
+                    {&dt, 0, static_cast<int>(dt.shape[0])},
+                    {&it, 0, static_cast<int>(it.shape[0])}
+                }, stage);
+            } else {
+                w.fused_down_inject = false;
+                w.down = devs[r].upload_sf_bf16_2d(dt, 0, -1, 0, -1, stage, rel_sf(dt, r));
+            }
+            return w;
+        };
+
+        const auto& emb_ti = sf.require("model.language_model.embed_tokens.weight");
+        const auto& lm_ti  = sf.require("lm_head.weight");
+        const int total_layers_to_load = (mtp_draft > 0 && has_mtp) ? (n_trunk + 1) : n_trunk;
+
+        std::vector<int32_t> shortlist_ids;
+        if (use_mtp_shortlist) {
+            std::vector<int32_t> specials = cfg.control_token_ids;
+            if (cfg.bos_id >= 0) specials.push_back(cfg.bos_id);
+            if (cfg.eos_id >= 0) specials.push_back(cfg.eos_id);
+            if (cfg.eot_id >= 0) specials.push_back(cfg.eot_id);
+            if (cfg.ple_eos_token_id >= 0) specials.push_back(cfg.ple_eos_token_id);
+            shortlist_ids = build_mtp_shortlist_ids(cfg.vocab_size, mtp_shortlist_size, specials);
+            mtp_shortlist_size = static_cast<int>(shortlist_ids.size());
+        }
+
+        for (int r = 0; r < tp; ++r) {
+            ranks[r].tok_embd = devs[r].upload_sf_bf16_2d(emb_ti, 0, -1, 0, -1, stage, rel_sf(emb_ti, r));
+            ranks[r].v_start  = (cfg.vocab_size * r) / tp;
+            const int v_end   = (cfg.vocab_size * (r + 1)) / tp;
+            ranks[r].v_count  = v_end - ranks[r].v_start;
+            ranks[r].lm_head  = devs[r].upload_sf_bf16_2d(lm_ti, ranks[r].v_start, ranks[r].v_count, 0, -1, stage, rel_sf(lm_ti, r));
+            if (use_mtp_shortlist && !shortlist_ids.empty()) {
+                ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                const int mv_end     = (mtp_shortlist_size * (r + 1)) / tp;
+                ranks[r].mtp_v_count = mv_end - ranks[r].mtp_v_start;
+                ranks[r].mtp_lm_head_short = devs[r].upload_sf_bf16_2d_row_indices(
+                    lm_ti, shortlist_ids.data() + ranks[r].mtp_v_start, ranks[r].mtp_v_count, stage);
+                ranks[r].d_shortlist_map = devs[r].alloc_dev<int32_t>(static_cast<size_t>(ranks[r].mtp_v_count));
+                devs[r].q.memcpy(ranks[r].d_shortlist_map,
+                                 shortlist_ids.data() + ranks[r].mtp_v_start,
+                                 sizeof(int32_t) * static_cast<size_t>(ranks[r].mtp_v_count)).wait();
+            }
+            ranks[r].hc_head = load_sf_hc(r, "model.language_model.hyper_connection_mixer", false);
+            ranks[r].layers.resize(total_layers_to_load);
+        }
+
+        const int q_dim_loc  = h_local * cfg.head_dim;
+        const int kv_dim_loc = kv_local * cfg.head_dim;
+        const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
+
+        for (int l = 0; l < total_layers_to_load; ++l) {
+            const bool is_mtp_l = (l >= n_trunk);
+            const std::string pfx = is_mtp_l
+                ? "mtp.layers.0."
+                : ("model.language_model.layers." + std::to_string(l) + ".");
+            const bool is_rec   = cfg.layer_is_recurrent[static_cast<size_t>(l)];
+            const bool is_ple_l = cfg.layer_is_ple[static_cast<size_t>(l)];
+            const bool local_mtp_layer = tp_local_mtp && is_mtp_l;
+            const int r_end = local_mtp_layer ? 1 : tp;
+
+            for (int r = 0; r < r_end; ++r) {
+                auto& lw = ranks[r].layers[l];
+                lw.is_recurrent = is_rec;
+                lw.is_ple       = is_ple_l;
+                lw.hc_attn = load_sf_hc(r, pfx + "attn_hyper_connection", true);
+                lw.hc_ffn  = load_sf_hc(r, pfx + "mlp_hyper_connection", true);
+            }
+
+            if (is_ple_l) {
+                const auto& pk = sf.require(pfx + "ple.key_proj.weight");
+                const auto& pv = sf.require(pfx + "ple.value_proj.weight");
+                for (int r = 0; r < r_end; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.ple_key        = devs[r].upload_sf_bf16_2d(pk, 0, -1, 0, -1, stage, rel_sf(pk, r));
+                    lw.ple_value      = devs[r].upload_sf_bf16_2d(pv, 0, -1, 0, -1, stage, rel_sf(pv, r));
+                    lw.ple_norm_key   = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_key.weight"), 1.0f);
+                    lw.ple_norm_query = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_query.weight"), 1.0f);
+                    lw.ple_norm_conv  = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_conv.weight"), 1.0f);
+                    lw.ple_conv1d     = devs[r].upload_sf_f32(sf.require(pfx + "ple.conv1d.weight"), 0.0f);
+                    lw.ple_conv_state = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * hc_dim * 9);
+                }
+            }
+
+            if (!is_rec) {
+                const auto& wq_ti = sf.require(pfx + "self_attn.q_proj.weight");
+                const auto& wk_ti = sf.require(pfx + "self_attn.k_proj.weight");
+                const auto& wv_ti = sf.require(pfx + "self_attn.v_proj.weight");
+                const auto& wo_ti = sf.require(pfx + "self_attn.o_proj.weight");
+                const auto* iqk = sf.find(pfx + "self_attn.indexer.index_qk_proj.weight");
+                const auto* iqn = sf.find(pfx + "self_attn.indexer.q_layernorm.weight");
+                const auto* ikn = sf.find(pfx + "self_attn.indexer.k_layernorm.weight");
+                const bool layer_qsa = (iqk != nullptr && iqn != nullptr && ikn != nullptr && qsa_can_trigger);
+                for (int r = 0; r < r_end; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    const bool unsharded = (tp == 1) || local_mtp_layer;
+                    lw.h_heads  = unsharded ? cfg.n_heads    : h_local;
+                    lw.kv_heads = unsharded ? cfg.n_kv_heads : kv_local;
+                    const int l_kv_dim  = lw.kv_heads * cfg.head_dim;
+                    const int l_kv_blks = l_kv_dim / 32;
+                    const int kv_head_start = (cfg.n_kv_heads >= tp) ? (r * kv_local) : (r / ranks_per_kv);
+                    const int kv_row0 = kv_head_start * cfg.head_dim;
+                    if (unsharded) {
+                        lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, 0, -1, 0, -1, stage, rel_sf(wq_ti, r));
+                        lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, 0, -1, 0, -1, stage, rel_sf(wk_ti, r));
+                        lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, 0, -1, 0, -1, stage, rel_sf(wv_ti, r));
+                        lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, 0, -1, stage, rel_sf(wo_ti, r));
+                    } else {
+                        lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, 0, -1, stage, rel_sf(wq_ti, r));
+                        lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wk_ti, r));
+                        lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wv_ti, r));
+                        lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, r * q_dim_loc, q_dim_loc, stage, rel_sf(wo_ti, r));
+                    }
+                    lw.q_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.q_norm.weight"), 1.0f);
+                    lw.k_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.k_norm.weight"), 1.0f);
+
+                    const size_t layer_kv_pos = (!is_mtp_l)
+                        ? (static_cast<size_t>(wide_slots) * static_cast<size_t>(slot_ctx))
+                        : static_cast<size_t>(max_ctx);
+                    const size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
+                    if (!q8_kv) {
+                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
+                    } else {
+                        const size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
+                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
+                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
+                    }
+                    if (layer_qsa) {
+                        lw.has_qsa = true;
+                        lw.idx_q_proj = devs[r].upload_sf_bf16_2d(*iqk, 0, idx_n_head * idx_dim, 0, -1, stage, nullptr);
+                        lw.idx_k_proj = devs[r].upload_sf_bf16_2d(*iqk, idx_n_head * idx_dim, idx_dim, 0, -1, stage, rel_sf(*iqk, r));
+                        lw.idx_q_norm = devs[r].upload_sf_f32(*iqn, 1.0f);
+                        lw.idx_k_norm = devs[r].upload_sf_f32(*ikn, 1.0f);
+                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(RAW_RING) * idx_dim);
+                        lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
+                    }
+                }
+            } else {
+                // Gated DeltaNet: native HF grouped V-head layout (fuse in_proj_qkv + in_proj_z -> wqkv_z; in_proj_b + in_proj_a -> w_ba)
+                const auto& qkv_ti = sf.require(pfx + "linear_attn.in_proj_qkv.weight");
+                const auto& z_ti   = sf.require(pfx + "linear_attn.in_proj_z.weight");
+                const auto& in_b   = sf.require(pfx + "linear_attn.in_proj_b.weight");
+                const auto& in_a   = sf.require(pfx + "linear_attn.in_proj_a.weight");
+                const auto& out_ti = sf.require(pfx + "linear_attn.out_proj.weight");
+                const auto& c1d    = sf.require(pfx + "linear_attn.conv1d.weight");
+                const auto& alog   = sf.require(pfx + "linear_attn.A_log");
+                const auto& dtb    = sf.require(pfx + "linear_attn.dt_bias");
+                const auto& snrm   = sf.require(pfx + "linear_attn.norm.weight");
+
+                for (int r = 0; r < r_end; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.fused_qkv_z = true;
+                    lw.fused_ba    = true;
+                    if (tp == 1) {
+                        lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n({
+                            {&qkv_ti, 0, static_cast<int>(qkv_ti.shape[0])},
+                            {&z_ti,   0, static_cast<int>(z_ti.shape[0])}
+                        }, stage);
+                        lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
+                            {&in_b, 0, H_v},
+                            {&in_a, 0, H_v}
+                        }, stage);
+                        lw.ssm_out     = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, 0, -1, stage, rel_sf(out_ti, r));
+                        lw.ssm_conv1d  = devs[r].upload_sf_f32(c1d, 0.0f);
+                        lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true);
+                        lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f);
+                    } else {
+                        std::vector<DeviceContext::SfBF16NSegment> segs;
+                        if (gdn_shard_qk) {
+                            segs.push_back({&qkv_ti, r * qk_dim, qk_dim});
+                            segs.push_back({&qkv_ti, qk_dim_full + r * qk_dim, qk_dim});
+                        } else {
+                            segs.push_back({&qkv_ti, 0, 2 * qk_dim_full});
+                        }
+                        segs.push_back({&qkv_ti, 2 * qk_dim_full + r * v_dim_loc, v_dim_loc});
+                        segs.push_back({&z_ti,   r * v_dim_loc, v_dim_loc});
+                        lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n(segs, stage);
+                        lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
+                            {&in_b, r * hv_local, hv_local},
+                            {&in_a, r * hv_local, hv_local}
+                        }, stage);
+                        lw.ssm_out = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, r * v_dim_loc, v_dim_loc, stage, rel_sf(out_ti, r));
+
+                        std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4u);
+                        auto rd_bf16_slice = [&](size_t off_e, size_t cnt_e, float* dst) {
+                            for (size_t i = 0; i < cnt_e; ++i) dst[i] = bf16_bits_to_f32(rd_u16(c1d.host_ptr + 2u * (off_e + i)));
+                        };
+                        if (gdn_shard_qk) {
+                            rd_bf16_slice(static_cast<size_t>(r * qk_dim) * 4u, static_cast<size_t>(qk_dim) * 4u, conv_buf.data());
+                            rd_bf16_slice(static_cast<size_t>(qk_dim_full + r * qk_dim) * 4u, static_cast<size_t>(qk_dim) * 4u,
+                                          conv_buf.data() + static_cast<size_t>(qk_dim) * 4u);
+                        } else {
+                            rd_bf16_slice(0, static_cast<size_t>(2 * qk_dim) * 4u, conv_buf.data());
+                        }
+                        rd_bf16_slice(static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * 4u, static_cast<size_t>(v_dim_loc) * 4u,
+                                      conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4u);
+                        lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
+                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
+                        lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
+                        lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f, false, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
+                    }
+                    // linear_attn.norm.weight is DIRECT (+0.0f offset!)
+                    lw.ssm_norm = devs[r].upload_sf_f32(snrm, 0.0f);
+                }
+            }
+
+            // MoE FFN (256 experts + shared expert — pure 4-way n_ff-split on TP=4!)
+            const auto& rtr   = sf.require(pfx + "mlp.gate.weight");
+            const auto& gu_ti = sf.require(pfx + "mlp.experts.gate_up_proj");
+            const auto& dn_ti = sf.require(pfx + "mlp.experts.down_proj");
+            const auto& sg_ti = sf.require(pfx + "mlp.shared_expert.gate_proj.weight");
+            const auto& su_ti = sf.require(pfx + "mlp.shared_expert.up_proj.weight");
+            const auto& sd_ti = sf.require(pfx + "mlp.shared_expert.down_proj.weight");
+            const auto& sig   = sf.require(pfx + "mlp.shared_expert_gate.weight");
+
+            const int sff_full = static_cast<int>(sg_ti.shape[0]);
+            if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
+            int shexp_ways = 1;
+            if (tp > 1 && !local_mtp_layer) {
+                for (int sw = tp; sw >= 2; sw /= 2) {
+                    if ((tp % sw == 0) && (sff_full % sw == 0) && ((sff_full / sw) % 16 == 0)) {
+                        shexp_ways = sw;
+                        break;
+                    }
+                }
+            }
+
+            const bool fast_1pass_moe = (tp > 1) && !local_mtp_layer && (moe_ep_ways == 1) && (moe_ff_ways == tp);
+            if (fast_1pass_moe) {
+                // Single-pass expert-by-expert BF16 MoE upload across all TP ranks:
+                // reads each expert from SSD EXACTLY ONCE (4x faster cold load on 4x TP=4, zero host RAM blowup!).
+                const int E_full = cfg.expert_count;
+                const int K_gu   = static_cast<int>(gu_ti.shape[2]);
+                const int N_dn   = static_cast<int>(dn_ti.shape[1]);
+                const int ff_loc = moe_ff_local;
+                const size_t gu_src_rb    = static_cast<size_t>(K_gu) * 2u;
+                const size_t gu_src_exp_b = gu_src_rb * static_cast<size_t>(2 * cfg.expert_ff_len);
+                const size_t gu_half_b    = static_cast<size_t>(ff_loc) * gu_src_rb;
+                const size_t gu_dst_exp_b = 2u * gu_half_b;
+
+                const size_t dn_src_rb    = static_cast<size_t>(cfg.expert_ff_len) * 2u;
+                const size_t dn_src_exp_b = dn_src_rb * static_cast<size_t>(N_dn);
+                const size_t dn_dst_rb    = static_cast<size_t>(ff_loc) * 2u;
+                const size_t dn_dst_exp_b = dn_dst_rb * static_cast<size_t>(N_dn);
+
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    lw.is_moe = true;
+                    lw.fused_moe_gu = true;
+                    lw.moe_e_lo   = 0;
+                    lw.moe_e_hi   = E_full;
+                    lw.moe_ff_loc = ff_loc;
+                    lw.moe_ep_w   = 1;
+
+                    lw.w_gate_exps.type = GGML_BF16;
+                    lw.w_gate_exps.N = 2 * ff_loc;
+                    lw.w_gate_exps.K = K_gu;
+                    lw.w_gate_exps.n_experts = E_full;
+                    lw.w_gate_exps.row_bytes = gu_src_rb;
+                    lw.w_gate_exps.expert_bytes = gu_dst_exp_b;
+                    lw.w_gate_exps.nbytes = gu_dst_exp_b * static_cast<size_t>(E_full);
+                    lw.w_gate_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_gate_exps.nbytes);
+
+                    lw.w_down_exps.type = GGML_BF16;
+                    lw.w_down_exps.N = N_dn;
+                    lw.w_down_exps.K = ff_loc;
+                    lw.w_down_exps.n_experts = E_full;
+                    lw.w_down_exps.row_bytes = dn_dst_rb;
+                    lw.w_down_exps.expert_bytes = dn_dst_exp_b;
+                    lw.w_down_exps.nbytes = dn_dst_exp_b * static_cast<size_t>(E_full);
+                    lw.w_down_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_down_exps.nbytes);
+                }
+
+                // Pass 1: gate_up_proj [E_full, 2*FF, K] -> all tp ranks in 1 sequential read
+                const size_t gu_max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(gu_dst_exp_b, 1u));
+                for (int e = 0; e < E_full; ) {
+                    const int cnt = static_cast<int>(std::min<size_t>(gu_max_e, static_cast<size_t>(E_full - e)));
+                    for (int r = 0; r < tp; ++r) {
+                        const int ff0 = r * ff_loc;
+                        for (int i = 0; i < cnt; ++i) {
+                            const uint8_t* esrc = gu_ti.host_ptr + static_cast<size_t>(e + i) * gu_src_exp_b;
+                            uint8_t* edst = stage.data() + static_cast<size_t>(i) * gu_dst_exp_b;
+                            std::memcpy(edst,             esrc + static_cast<size_t>(ff0) * gu_src_rb,                       gu_half_b);
+                            std::memcpy(edst + gu_half_b, esrc + static_cast<size_t>(cfg.expert_ff_len + ff0) * gu_src_rb, gu_half_b);
+                        }
+                        devs[r].q.memcpy(ranks[r].layers[l].w_gate_exps.ptr + static_cast<size_t>(e) * gu_dst_exp_b,
+                                         stage.data(), static_cast<size_t>(cnt) * gu_dst_exp_b).wait();
+                    }
+                    if (gu_ti.file_ptr) {
+                        gu_ti.file_ptr->release_pages(gu_ti.host_ptr + static_cast<size_t>(e) * gu_src_exp_b,
+                                                      static_cast<size_t>(cnt) * gu_src_exp_b);
+                    }
+                    e += cnt;
+                }
+
+                // Pass 2: down_proj [E_full, N, FF] -> all tp ranks in 1 sequential read
+                const size_t dn_max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(dn_dst_exp_b, 1u));
+                for (int e = 0; e < E_full; ) {
+                    const int cnt = static_cast<int>(std::min<size_t>(dn_max_e, static_cast<size_t>(E_full - e)));
+                    for (int r = 0; r < tp; ++r) {
+                        const size_t col_off_b = static_cast<size_t>(r * ff_loc) * 2u;
+                        for (int i = 0; i < cnt; ++i) {
+                            const uint8_t* esrc = dn_ti.host_ptr + static_cast<size_t>(e + i) * dn_src_exp_b;
+                            uint8_t* edst = stage.data() + static_cast<size_t>(i) * dn_dst_exp_b;
+                            for (int n = 0; n < N_dn; ++n) {
+                                std::memcpy(edst + static_cast<size_t>(n) * dn_dst_rb,
+                                            esrc + static_cast<size_t>(n) * dn_src_rb + col_off_b, dn_dst_rb);
+                            }
+                        }
+                        devs[r].q.memcpy(ranks[r].layers[l].w_down_exps.ptr + static_cast<size_t>(e) * dn_dst_exp_b,
+                                         stage.data(), static_cast<size_t>(cnt) * dn_dst_exp_b).wait();
+                    }
+                    if (dn_ti.file_ptr) {
+                        dn_ti.file_ptr->release_pages(dn_ti.host_ptr + static_cast<size_t>(e) * dn_src_exp_b,
+                                                      static_cast<size_t>(cnt) * dn_src_exp_b);
+                    }
+                    e += cnt;
+                }
+            }
+
+            for (int r = 0; r < r_end; ++r) {
+                auto& lw = ranks[r].layers[l];
+                const bool unsharded = (tp == 1) || local_mtp_layer;
+                lw.is_moe = true;
+                lw.fused_moe_gu = true;
+                lw.w_router = devs[r].upload_sf_bf16_2d(rtr, 0, -1, 0, -1, stage, rel_sf(rtr, r));
+                if (r == 0) ++router_bf16_certified_layers;
+
+                if (!fast_1pass_moe) {
+                    const int ep_idx = r / moe_ff_ways;
+                    const int ff_idx = r % moe_ff_ways;
+                    const int exp0   = unsharded ? 0 : (ep_idx * exp_local);
+                    const int exp_c  = unsharded ? cfg.expert_count : exp_local;
+                    const int ff0    = unsharded ? 0 : (ff_idx * moe_ff_local);
+                    const int ff_loc = unsharded ? cfg.expert_ff_len : moe_ff_local;
+                    const bool gu_split = (!unsharded) && (moe_ff_ways > 1);
+                    lw.moe_e_lo   = exp0;
+                    lw.moe_e_hi   = exp0 + exp_c;
+                    lw.moe_ff_loc = ff_loc;
+                    lw.moe_ep_w   = unsharded ? 1 : moe_ep_ways;
+
+                    lw.w_gate_exps = devs[r].upload_sf_bf16_3d_moe(
+                        gu_ti, exp0, exp_c, gu_split, cfg.expert_ff_len, ff0, ff_loc, 0, -1, stage, rel_sf(gu_ti, r));
+                    lw.w_down_exps = devs[r].upload_sf_bf16_3d_moe(
+                        dn_ti, exp0, exp_c, false, 0, 0, 0, gu_split ? ff0 : 0, gu_split ? ff_loc : -1, stage, rel_sf(dn_ti, r));
+                }
+
+                const bool spread_ep = (tp == 4 && shexp_ways == 2);
+                const bool rank_owns_shexp = local_mtp_layer
+                    ? true
+                    : ((shexp_ways == 1) ? (r == 0) : (spread_ep ? ((r & 1) == 0) : (r < shexp_ways)));
+                if (rank_owns_shexp) {
+                    const int s_idx = (local_mtp_layer || shexp_ways == 1) ? 0 : (spread_ep ? (r >> 1) : r);
+                    const int sff_loc = sff_full / shexp_ways;
+                    lw.has_shexp = true;
+                    lw.fused_shexp_gu = true;
+                    lw.w_gate_shexp = devs[r].upload_sf_bf16_2d_concat_n({
+                        {&sg_ti, s_idx * sff_loc, sff_loc},
+                        {&su_ti, s_idx * sff_loc, sff_loc}
+                    }, stage);
+                    lw.w_down_shexp = devs[r].upload_sf_bf16_2d(sd_ti, 0, -1, s_idx * sff_loc, sff_loc, stage, rel_sf(sd_ti, r));
+                    lw.w_gate_inp_shexp = devs[r].upload_sf_f32(sig, 0.0f);
+                }
+                devs[r].q.wait();
+            }
+
+            if (is_mtp_l) {
+                const auto& fce = sf.require("mtp.fc_embedding.weight");
+                const auto& fch = sf.require("mtp.fc_hidden.weight");
+                // Fuse [fc_embedding(E, E) | fc_hidden(E, E)] horizontally into [E, 2*E] BF16!
+                const int E = cfg.n_embd;
+                std::vector<uint8_t> eh_host(static_cast<size_t>(E) * static_cast<size_t>(2 * E) * 2u);
+                const size_t row_e_b = static_cast<size_t>(E) * 2u;
+                for (int row = 0; row < E; ++row) {
+                    uint8_t* dst = eh_host.data() + static_cast<size_t>(row) * (2u * row_e_b);
+                    std::memcpy(dst,           fce.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
+                    std::memcpy(dst + row_e_b, fch.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
+                }
+                for (int r = 0; r < r_end; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    DevWeight w;
+                    w.type = GGML_BF16;
+                    w.N = E;
+                    w.K = 2 * E;
+                    w.n_experts = 1;
+                    w.row_bytes = 2u * row_e_b;
+                    w.expert_bytes = eh_host.size();
+                    w.nbytes = eh_host.size();
+                    w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
+                    devs[r].q.memcpy(w.ptr, eh_host.data(), w.nbytes).wait();
+                    lw.mtp_eh_proj = w;
+                    lw.mtp_enorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_embedding.weight"), 1.0f);
+                    lw.mtp_hnorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_hidden.weight"), 1.0f);
+                    lw.mtp_hc_head = load_sf_hc(r, "mtp.hyper_connection_mixer", false);
+                }
+            }
+        }
+
+        finish_init_runtime_buffers(total_layers_to_load);
+    }
+
+private:
+    void finish_init_runtime_buffers(int total_layers_to_load) {
+        const int q_dim_loc  = h_local * cfg.head_dim;
+        const int kv_dim_loc = kv_local * cfg.head_dim;
         // Allocate contiguous zero-copy GDN recurrent state ring pools per rank [n_state_slabs, n_rec_layers, ...]
         // Commit & rollback are pure integer slab index rotations (0 bytes copied, 0.000 ms!)
         n_rec_layers = 0;
@@ -2089,6 +2770,7 @@ public:
         }
     }
 
+public:
     ~Qwen4Graph() override {
         try { ple_pool.wait_async(); } catch (...) {}
         ple_uring.shutdown();
@@ -2734,10 +3416,11 @@ private:
                 const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
                 const double gdn_step_bytes  = 2.0 * static_cast<double>(M) * ssm_state_bytes;
                 const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
+                const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
                 ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                 launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                            lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
-                                           M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos);
+                                           M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
             }
             {
                 ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
@@ -2773,6 +3456,7 @@ private:
                     ? (static_cast<double>(1 + M) * ssm_state_bytes)
                     : (2.0 * ssm_state_bytes)) + (M <= 8 ? static_cast<double>(M) * v_dim_loc * 8.0 : 0.0);
                 const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
+                const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
                 float* ssm_in_ptr = ssm_ring
                     ? lw.ssm_state
                     : (lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride);
@@ -2787,14 +3471,14 @@ private:
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                     } else {
                         launch_gdn_step_norm_sig_qwen4_impl<64>(
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                     }
                 } else {
                     {
@@ -2804,13 +3488,13 @@ private:
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, ssm_snap_stride,
-                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst);
+                                ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         }
                     }
                     {
@@ -2835,6 +3519,7 @@ private:
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
         const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
+        const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
         const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
         for (int l = 0; l < n_trunk; ++l) {
             const auto& lw = rk.layers[l];
@@ -2849,10 +3534,12 @@ private:
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                                ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off);
+                                                ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k);
             } else {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                               ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off);
+                                               ssm_ptr, rk.d_gdn_out, 1, hk_local, hv_local, hv_off,
+                                               nullptr, 0, 0, 0, nullptr, hf_v_per_k);
             }
         }
     }
@@ -3239,7 +3926,23 @@ private:
     }
 
     void prefetch_ple_rows(const int32_t* rows, int n_rows) const {
-        if (!ple_madvise || !has_ple || !ple_owned_file || n_rows <= 0) return;
+        if (!ple_madvise || !has_ple || n_rows <= 0) return;
+        if (ple_is_sharded) {
+            if (ple_sharded_files.empty()) return;
+            for (int i = 0; i < n_rows; ++i) {
+                const int32_t row = rows[i];
+                if (row < 0 || static_cast<int64_t>(row) >= ple_n_rows) {
+                    throw std::out_of_range("PLE hash row index out of range");
+                }
+                if (ple_cache.likely_hit(row)) continue;
+                int fidx = 0;
+                const uint64_t foff = ple_row_file_off(row, fidx);
+                const MappedFile* mf = ple_file_for_idx(fidx);
+                if (mf) mf->advise_willneed(mf->data + static_cast<size_t>(foff), ple_row_bytes);
+            }
+            return;
+        }
+        if (!ple_owned_file) return;
         if (n_rows <= 16) {
             for (int i = 0; i < n_rows; ++i) {
                 int32_t row = rows[i];
@@ -3277,7 +3980,8 @@ private:
         int n_miss = 0;
 
 #ifndef _WIN32
-        const bool do_pread = use_pread && ple_owned_file && (ple_owned_file->fd >= 0) && (ple_row_bytes <= sizeof(raw_local));
+        const MappedFile* mf0 = ple_file_for_idx(0);
+        const bool do_pread = use_pread && mf0 && (mf0->fd >= 0) && (ple_row_bytes <= sizeof(raw_local));
 #else
         (void)use_pread;
         const bool do_pread = false;
@@ -3296,14 +4000,16 @@ private:
                 }
             } else {
                 miss_idx[n_miss++] = i;
-                if (do_prefetch && ple_owned_file) {
-                    if (do_pread) {
-                        if (ple_fadvise) {
-                            ple_owned_file->advise_fd_willneed(
-                                ple_file_off + static_cast<uint64_t>(row) * static_cast<uint64_t>(ple_row_bytes), ple_row_bytes);
+                if (do_prefetch) {
+                    int fidx = 0;
+                    const uint64_t foff = ple_row_file_off(row, fidx);
+                    const MappedFile* mf = ple_file_for_idx(fidx);
+                    if (mf) {
+                        if (do_pread) {
+                            if (ple_fadvise) mf->advise_fd_willneed(foff, ple_row_bytes);
+                        } else if (ple_madvise) {
+                            mf->advise_willneed(mf->data + static_cast<size_t>(foff), ple_row_bytes);
                         }
-                    } else if (ple_madvise) {
-                        ple_owned_file->advise_willneed(ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes, ple_row_bytes);
                     }
                 }
             }
@@ -3311,9 +4017,18 @@ private:
 #ifndef _WIN32
         if (do_pread && n_miss > 0) {
             if (n_miss > 1) {
-                std::sort(miss_idx, miss_idx + n_miss, [&](int a, int b) {
-                    return rows[a] < rows[b];
-                });
+                if (ple_is_sharded) {
+                    std::sort(miss_idx, miss_idx + n_miss, [&](int a, int b) {
+                        int fa = 0, fb = 0;
+                        const uint64_t oa = ple_row_file_off(rows[a], fa);
+                        const uint64_t ob = ple_row_file_off(rows[b], fb);
+                        return (fa != fb) ? (fa < fb) : (oa < ob);
+                    });
+                } else {
+                    std::sort(miss_idx, miss_idx + n_miss, [&](int a, int b) {
+                        return rows[a] < rows[b];
+                    });
+                }
             }
             int32_t last_row = -1;
             for (int m = 0; m < n_miss; ++m) {
@@ -3321,8 +4036,7 @@ private:
                 const int32_t row = rows[i];
                 if (row != last_row) {
                     if (!use_cache || !ple_cache.lookup(row, raw_local)) {
-                        const uint64_t foff = ple_file_off + static_cast<uint64_t>(row) * static_cast<uint64_t>(ple_row_bytes);
-                        ple_owned_file->read_at(raw_local, ple_row_bytes, foff);
+                        ple_read_row_pread(row, raw_local);
                         if (use_cache) ple_cache.insert(row, raw_local);
                     }
                     last_row = row;
@@ -3339,7 +4053,7 @@ private:
         for (int m = 0; m < n_miss; ++m) {
             const int i = miss_idx[m];
             const int32_t row = rows[i];
-            const uint8_t* src = ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes;
+            const uint8_t* src = ple_row_mmap_ptr(row);
             float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
             dequant_row(ple_table_type, src, dst, ple_head_dim);
             if (use_cache) ple_cache.insert(row, src);

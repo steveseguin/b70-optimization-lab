@@ -7,6 +7,7 @@
 //   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
 
 #include "../../shared/gguf.hpp"
+#include "../../shared/safetensors.hpp"
 #include "models/dense_graph.hpp"
 #include "models/gemma4_graph.hpp"
 #include "models/qwen35_graph.hpp"
@@ -46,24 +47,35 @@ public:
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
-        GGUFFile gguf(gguf_path, ple_path);
-        cfg = gguf.cfg;
-        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
-
-        if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
-            cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
-            graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv, wide_slots);
-        } else if (cfg.arch == "gemma4") {
-            if (cards.size() != 1) {
-                throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
+        if (is_safetensors_dir(gguf_path)) {
+            SafetensorsSet sf(gguf_path, ple_path);
+            cfg = sf.cfg;
+            max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+            if (cfg.arch == "qwen4exp") {
+                graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
+            } else {
+                throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
-            graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
-        } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
-            graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
-        } else if (cfg.arch == "qwen4exp") {
-            graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
         } else {
-            throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+            GGUFFile gguf(gguf_path, ple_path);
+            cfg = gguf.cfg;
+            max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+
+            if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
+                cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
+                graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv, wide_slots);
+            } else if (cfg.arch == "gemma4") {
+                if (cards.size() != 1) {
+                    throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
+                }
+                graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
+            } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
+                graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
+            } else if (cfg.arch == "qwen4exp") {
+                graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
+            } else {
+                throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+            }
         }
         if (!graph->supports_wide_batch()) {
             wide_slots = graph->max_wide_slots();

@@ -65,6 +65,7 @@ enum GGMLType : uint32_t {
     GGML_Q4_K_P  = 1012, // Planar Q4_K (per-expert): [N*nb, 128B qs | 16B hdr], 0 extra VRAM, 16B-aligned
     GGML_Q5_K_P  = 1013, // Planar Q5_K (per-expert): [N*nb, 128B qs | 32B qh | 16B hdr], 0 extra VRAM, 16B-aligned
     GGML_Q6_K_P  = 1014, // Planar Q6_K (per-expert): [N*nb, 128B ql | 64B qh | 16B sc | 2B d], 0 extra VRAM, 16B-aligned
+    GGML_PLE_BF16_SHARDED = 1042, // Sharded BF16 PLE table (128x BF16 = 256B/row across safetensors shards)
 };
 
 inline size_t ggml_block_elems(uint32_t t) {
@@ -72,6 +73,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_F32:    return 1;
         case GGML_F16:    return 1;
         case GGML_BF16:   return 1;
+        case GGML_PLE_BF16_SHARDED: return 1;
         case GGML_I32:    return 1;
         case GGML_Q4_0:   return 32;
         case GGML_Q5_0:   return 32;
@@ -95,6 +97,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_F32:    return 4;
         case GGML_F16:    return 2;
         case GGML_BF16:   return 2;
+        case GGML_PLE_BF16_SHARDED: return 2;
         case GGML_I32:    return 4;
         case GGML_Q4_0:   return 18;
         case GGML_Q5_0:   return 22;
@@ -143,6 +146,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_IQ4_NL: return "IQ4_NL";
         case GGML_IQ4_XS: return "IQ4_XS";
         case GGML_NVFP4:  return "NVFP4";
+        case GGML_PLE_BF16_SHARDED: return "PLE_BF16_SHARDED";
         default:          return "UNKNOWN";
     }
 }
@@ -303,7 +307,7 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
         for (int i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(rd_u16(src + static_cast<size_t>(i) * 2));
         return;
     }
-    if (wtype == GGML_BF16) {
+    if (wtype == GGML_BF16 || wtype == GGML_PLE_BF16_SHARDED) {
         for (int i = 0; i < n; ++i) dst[i] = bf16_bits_to_f32(rd_u16(src + static_cast<size_t>(i) * 2));
         return;
     }
@@ -519,6 +523,10 @@ struct ModelConfig {
     std::vector<uint64_t> ple_layer_multipliers;
     std::vector<uint32_t> ple_head_offsets;
     std::vector<uint32_t> ple_head_vocab_sizes;
+
+    // HuggingFace Safetensors checkpoint metadata
+    bool is_bf16_hf = false;
+    bool hf_gdn_grouped = false; // HF interleaved GDN V-head ordering: h_k = (hv_offset + h_v) / (H_v / H_k)
 };
 
 class GGUFFile {

@@ -1043,10 +1043,44 @@ struct GemvMRKernel {
                                                    hdr_base + blk0, n_blocks, xp, acc[r]);
             }
         } else if constexpr (WType == GGML_BF16 || WType == GGML_F16) {
+            const bool vec8 = (WType == GGML_BF16) && ((K & 127) == 0)
+                           && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u)
+                           && ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
             const bool vec4 = ((K & 63) == 0)
                            && ((reinterpret_cast<uintptr_t>(W) & 7u) == 0u)
                            && ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
-            if (vec4) {
+            if (vec8) {
+                for (int k = lane * 8; k < K; k += B70_SG * 8) {
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(wr[r] + static_cast<size_t>(k) * 2);
+                        const float w0 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() & 0xFFFFu));
+                        const float w1 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() >> 16));
+                        const float w2 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() & 0xFFFFu));
+                        const float w3 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() >> 16));
+                        const float w4 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() & 0xFFFFu));
+                        const float w5 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() >> 16));
+                        const float w6 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() & 0xFFFFu));
+                        const float w7 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() >> 16));
+                        #pragma unroll
+                        for (int m = 0; m < M_BATCH; ++m) {
+                            const float* xp = X + static_cast<size_t>(m) * K + k;
+                            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp);
+                            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xp + 4);
+                            float a = acc[r][m];
+                            a = mac(a, w0, x0.x());
+                            a = mac(a, w1, x0.y());
+                            a = mac(a, w2, x0.z());
+                            a = mac(a, w3, x0.w());
+                            a = mac(a, w4, x1.x());
+                            a = mac(a, w5, x1.y());
+                            a = mac(a, w6, x1.z());
+                            a = mac(a, w7, x1.w());
+                            acc[r][m] = a;
+                        }
+                    }
+                }
+            } else if (vec4) {
                 for (int k = lane * 4; k < K; k += B70_SG * 4) {
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
@@ -4185,6 +4219,9 @@ inline void launch_gemv_kpar_typed(
     const bool f32_vec4 = (WType == GGML_F32) && ((K & 3) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
+    const bool bf_vec8  = (WType == GGML_BF16) && ((K & 7) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
     const bool bf_vec2  = (WType == GGML_BF16 || WType == GGML_F16) && ((K & 1) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 3u) == 0u);
 
@@ -4232,7 +4269,38 @@ inline void launch_gemv_kpar_typed(
                         }
                     }
                 } else if constexpr (WType == GGML_BF16 || WType == GGML_F16) {
-                    if (bf_vec2) {
+                    if (bf_vec8) {
+                        const int k8 = K >> 3;
+                        const sycl::uint4* w8 = reinterpret_cast<const sycl::uint4*>(wrow);
+                        for (int p = tid; p < k8; p += WG_SG * B70_SG) {
+                            const sycl::uint4 raw = w8[p];
+                            const float w0 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() & 0xFFFFu));
+                            const float w1 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() >> 16));
+                            const float w2 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() & 0xFFFFu));
+                            const float w3 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() >> 16));
+                            const float w4 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() & 0xFFFFu));
+                            const float w5 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() >> 16));
+                            const float w6 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() & 0xFFFFu));
+                            const float w7 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() >> 16));
+                            const int k0 = p * 8;
+                            #pragma unroll
+                            for (int m = 0; m < M_CONST; ++m) {
+                                const float* xm = X + static_cast<size_t>(m) * K + k0;
+                                const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xm);
+                                const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xm + 4);
+                                float a = acc[m];
+                                a = mac(a, w0, x0.x());
+                                a = mac(a, w1, x0.y());
+                                a = mac(a, w2, x0.z());
+                                a = mac(a, w3, x0.w());
+                                a = mac(a, w4, x1.x());
+                                a = mac(a, w5, x1.y());
+                                a = mac(a, w6, x1.z());
+                                a = mac(a, w7, x1.w());
+                                acc[m] = a;
+                            }
+                        }
+                    } else if (bf_vec2) {
                         const int k2 = K >> 1;
                         const uint32_t* w2 = reinterpret_cast<const uint32_t*>(wrow);
                         for (int p = tid; p < k2; p += WG_SG * B70_SG) {
@@ -7064,6 +7132,49 @@ inline void dot_row_sg_multi(
                 if constexpr (CNT > 3) accum(a3, x3);
             }
         }
+    } else if constexpr (WType == GGML_BF16) {
+        const bool vec8 = ((K & 127) == 0)
+                       && ((reinterpret_cast<uintptr_t>(wrow) & 15u) == 0u)
+                       && ((reinterpret_cast<uintptr_t>(x0) & 15u) == 0u)
+                       && ((CNT < 2) || ((reinterpret_cast<uintptr_t>(x1) & 15u) == 0u))
+                       && ((CNT < 3) || ((reinterpret_cast<uintptr_t>(x2) & 15u) == 0u))
+                       && ((CNT < 4) || ((reinterpret_cast<uintptr_t>(x3) & 15u) == 0u));
+        if (vec8) {
+            for (int k = lane * 8; k < K; k += B70_SG * 8) {
+                const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(wrow + static_cast<size_t>(k) * 2);
+                const float w0 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() & 0xFFFFu));
+                const float w1 = bf16_bits_to_f32(static_cast<uint16_t>(raw.x() >> 16));
+                const float w2 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() & 0xFFFFu));
+                const float w3 = bf16_bits_to_f32(static_cast<uint16_t>(raw.y() >> 16));
+                const float w4 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() & 0xFFFFu));
+                const float w5 = bf16_bits_to_f32(static_cast<uint16_t>(raw.z() >> 16));
+                const float w6 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() & 0xFFFFu));
+                const float w7 = bf16_bits_to_f32(static_cast<uint16_t>(raw.w() >> 16));
+                auto accum = [&](float& dst, const float* xp) {
+                    const sycl::float4 xv0 = *reinterpret_cast<const sycl::float4*>(xp + k);
+                    const sycl::float4 xv1 = *reinterpret_cast<const sycl::float4*>(xp + k + 4);
+                    float a = dst;
+                    a = mac(a, w0, xv0.x()); a = mac(a, w1, xv0.y());
+                    a = mac(a, w2, xv0.z()); a = mac(a, w3, xv0.w());
+                    a = mac(a, w4, xv1.x()); a = mac(a, w5, xv1.y());
+                    a = mac(a, w6, xv1.z()); a = mac(a, w7, xv1.w());
+                    dst = a;
+                };
+                accum(a0, x0);
+                if constexpr (CNT > 1) accum(a1, x1);
+                if constexpr (CNT > 2) accum(a2, x2);
+                if constexpr (CNT > 3) accum(a3, x3);
+            }
+        } else {
+            const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
+            for (int k = lane; k < K; k += B70_SG) {
+                const float wv = bf16_bits_to_f32(wp[k]);
+                a0 = mac(a0, wv, x0[k]);
+                if constexpr (CNT > 1) a1 = mac(a1, wv, x1[k]);
+                if constexpr (CNT > 2) a2 = mac(a2, wv, x2[k]);
+                if constexpr (CNT > 3) a3 = mac(a3, wv, x3[k]);
+            }
+        }
     }
     o0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
     if constexpr (CNT > 1) o1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
@@ -7073,7 +7184,7 @@ inline void dot_row_sg_multi(
 
 template <uint32_t WType>
 inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const float* x, int K) {
-    if constexpr (WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K) {
+    if constexpr (WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16) {
         float o0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         dot_row_sg_multi<WType, 1>(sg, lane, wrow, x, x, x, x, K, o0, d1, d2, d3);
         return o0;
@@ -7164,7 +7275,7 @@ inline uint32_t rd_u32_odd2(const uint8_t* ptr) {
 template <uint32_t WType, bool USE_GEGLU>
 struct MoeGateUpActScalarKernel {
     static constexpr int WG_SG = (WType == GGML_Q4_K || WType == GGML_Q5_K) ? 4 : 8;
-    static constexpr int R = (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q4_K_P || WType == GGML_Q5_K_P || WType == GGML_Q8_0) ? 2 : 1;
+    static constexpr int R = (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q4_K_P || WType == GGML_Q5_K_P || WType == GGML_Q8_0 || WType == GGML_BF16) ? 2 : 1;
     const uint8_t* W_gate;
     const uint8_t* W_up;
     const float* X;
@@ -7457,6 +7568,58 @@ struct MoeGateUpActScalarKernel {
                 act_out[out_base + 0] = act_mul(gv0, uv0);
                 if (row0 + 1 < FF_exp) act_out[out_base + 1] = act_mul(gv1, uv1);
             }
+        } else if constexpr (WType == GGML_BF16) {
+            const int row1 = (row0 + 1 < FF_exp) ? (row0 + 1) : row0;
+            const uint8_t* g0_row = g_exp + static_cast<size_t>(row0) * rb;
+            const uint8_t* u0_row = u_exp + static_cast<size_t>(row0) * rb;
+            const uint8_t* g1_row = g_exp + static_cast<size_t>(row1) * rb;
+            const uint8_t* u1_row = u_exp + static_cast<size_t>(row1) * rb;
+            float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+            if (((K & 127) == 0) && ((reinterpret_cast<uintptr_t>(g0_row) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(xm) & 15u) == 0u)) {
+                for (int k = lane * 8; k < K; k += B70_SG * 8) {
+                    const sycl::float4 xv0 = *reinterpret_cast<const sycl::float4*>(xm + k);
+                    const sycl::float4 xv1 = *reinterpret_cast<const sycl::float4*>(xm + k + 4);
+                    const size_t koff = static_cast<size_t>(k) * 2u;
+                    auto eval_bf = [&](const uint8_t* rptr, float& acc) {
+                        const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(rptr + koff);
+                        float a = acc;
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.x() & 0xFFFFu)), xv0.x());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.x() >> 16)),     xv0.y());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.y() & 0xFFFFu)), xv0.z());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.y() >> 16)),     xv0.w());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.z() & 0xFFFFu)), xv1.x());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.z() >> 16)),     xv1.y());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.w() & 0xFFFFu)), xv1.z());
+                        a = mac(a, bf16_bits_to_f32(static_cast<uint16_t>(raw.w() >> 16)),     xv1.w());
+                        acc = a;
+                    };
+                    eval_bf(g0_row, ag0);
+                    eval_bf(u0_row, au0);
+                    eval_bf(g1_row, ag1);
+                    eval_bf(u1_row, au1);
+                }
+            } else {
+                const uint16_t* g0p = reinterpret_cast<const uint16_t*>(g0_row);
+                const uint16_t* u0p = reinterpret_cast<const uint16_t*>(u0_row);
+                const uint16_t* g1p = reinterpret_cast<const uint16_t*>(g1_row);
+                const uint16_t* u1p = reinterpret_cast<const uint16_t*>(u1_row);
+                for (int k = lane; k < K; k += B70_SG) {
+                    const float xv = xm[k];
+                    ag0 = mac(ag0, bf16_bits_to_f32(g0p[k]), xv);
+                    au0 = mac(au0, bf16_bits_to_f32(u0p[k]), xv);
+                    ag1 = mac(ag1, bf16_bits_to_f32(g1p[k]), xv);
+                    au1 = mac(au1, bf16_bits_to_f32(u1p[k]), xv);
+                }
+            }
+            const float gv0 = sycl::reduce_over_group(sg, ag0, sycl::plus<float>());
+            const float uv0 = sycl::reduce_over_group(sg, au0, sycl::plus<float>());
+            const float gv1 = sycl::reduce_over_group(sg, ag1, sycl::plus<float>());
+            const float uv1 = sycl::reduce_over_group(sg, au1, sycl::plus<float>());
+            if (lane == 0) {
+                act_out[out_base + 0] = act_mul(gv0, uv0);
+                if (row0 + 1 < FF_exp) act_out[out_base + 1] = act_mul(gv1, uv1);
+            }
         } else {
             const uint8_t* g_row = g_exp + static_cast<size_t>(row0) * rb;
             const uint8_t* u_row = u_exp + static_cast<size_t>(row0) * rb;
@@ -7561,8 +7724,49 @@ struct MoeDownReduceScalarKernel {
         const int row = idx % E;
         const int m   = idx / E;
         constexpr bool FUSED_LANE_REDUCE = (WType == GGML_Q6_K_P || WType == GGML_Q5_K || WType == GGML_Q4_K ||
-                                            WType == GGML_Q5_K_P || WType == GGML_Q4_K_P);
+                                            WType == GGML_Q5_K_P || WType == GGML_Q4_K_P || WType == GGML_BF16);
         if constexpr (FUSED_LANE_REDUCE) {
+            if constexpr (WType == GGML_BF16) {
+                const bool vec8 = ((FF_exp & 127) == 0) && ((reinterpret_cast<uintptr_t>(W_down) & 15u) == 0u) &&
+                                  ((reinterpret_cast<uintptr_t>(act_in) & 15u) == 0u);
+                float lane_sum = 0.0f;
+                for (int k_i = 0; k_i < top_k; ++k_i) {
+                    const int eid = exp_ids[static_cast<size_t>(m) * top_k + k_i];
+                    if (eid < exp_lo || eid >= exp_hi) continue;
+                    const int le = eid - exp_lo;
+                    const float wt = exp_wts[static_cast<size_t>(m) * top_k + k_i];
+                    const float* am = act_in + (static_cast<size_t>(m) * top_k + k_i) * FF_exp;
+                    const uint8_t* wrow = W_down + static_cast<size_t>(le) * exp_bytes + static_cast<size_t>(row) * rb;
+                    float a_val = 0.0f;
+                    if (vec8) {
+                        for (int k = lane * 8; k < FF_exp; k += B70_SG * 8) {
+                            const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(wrow + static_cast<size_t>(k) * 2);
+                            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(am + k);
+                            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(am + k + 4);
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.x() & 0xFFFFu)), x0.x());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.x() >> 16)),     x0.y());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.y() & 0xFFFFu)), x0.z());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.y() >> 16)),     x0.w());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.z() & 0xFFFFu)), x1.x());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.z() >> 16)),     x1.y());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.w() & 0xFFFFu)), x1.z());
+                            a_val = mac(a_val, bf16_bits_to_f32(static_cast<uint16_t>(raw.w() >> 16)),     x1.w());
+                        }
+                    } else {
+                        const uint16_t* wp = reinterpret_cast<const uint16_t*>(wrow);
+                        for (int k = lane; k < FF_exp; k += B70_SG) {
+                            a_val = mac(a_val, bf16_bits_to_f32(wp[k]), am[k]);
+                        }
+                    }
+                    lane_sum = mac(lane_sum, wt, a_val);
+                }
+                const float sum = sycl::reduce_over_group(sg, lane_sum, sycl::plus<float>());
+                if (lane == 0) {
+                    if (add_to_out) out[idx] += sum;
+                    else            out[idx]  = sum;
+                }
+                return;
+            }
             const int nb = FF_exp / 256;
             const size_t b_exp = static_cast<size_t>(E) * static_cast<size_t>(nb);
             const size_t rb0   = static_cast<size_t>(row) * static_cast<size_t>(nb);
@@ -8663,7 +8867,7 @@ inline void dispatch_moe_grouped_xmx_gemm(
     static const int small_n_nsg = env_int("B70_MOE_SMALL_N_NSG", 4);
     auto run_mt = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
-        if constexpr (T == GGML_Q4_K || T == GGML_Q5_K) {
+        if constexpr (T == GGML_Q4_K || T == GGML_Q5_K || T == GGML_BF16) {
             if (N <= 256 && (N % 64) == 0 && small_n_nsg == 4) {
                 if (mt == 4)      launch_moe_grouped_xmx_gemm<T, 4, 4>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
                 else if (mt == 2) launch_moe_grouped_xmx_gemm<T, 2, 4>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
@@ -9467,6 +9671,7 @@ inline bool moe_small_m_type_supported(uint32_t wtype, int K) {
     if (wtype == GGML_Q4_K || wtype == GGML_Q5_K || wtype == GGML_Q6_K ||
         wtype == GGML_Q4_K_P || wtype == GGML_Q5_K_P || wtype == GGML_Q6_K_P) return (K % 256) == 0;
     if (wtype == GGML_Q8_0) return (K % 32) == 0;
+    if (wtype == GGML_BF16) return (K % 16) == 0;
     return false;
 }
 
@@ -10832,6 +11037,7 @@ inline void launch_moe_ffn_grouped_small_m(
         case GGML_Q5_K_P: run_gu(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run_gu(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
         case GGML_Q8_0:   run_gu(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
+        case GGML_BF16:   run_gu(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         default: throw std::runtime_error("launch_moe_ffn_grouped_small_m unsupported gu type");
     }
 
@@ -10873,6 +11079,7 @@ inline void launch_moe_ffn_grouped_small_m(
         case GGML_Q5_K_P: run_dn(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run_dn(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
         case GGML_Q8_0:   run_dn(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
+        case GGML_BF16:   run_dn(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         default: throw std::runtime_error("launch_moe_ffn_grouped_small_m unsupported down type");
     }
 

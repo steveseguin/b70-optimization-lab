@@ -1410,6 +1410,118 @@ static void test_tp_q12_64_pack_and_reduce() {
     std::printf("[PASS] W6-C Q12_64 block-scaled prefill D2H pack/reduce (0-ULP scalar vs AVX-512F, TP=2 & TP=4)\n");
 }
 
+static void test_ple_sharded_bf16_mapping() {
+    // 1. Uniform 128-shard mapping (O(1) division fast-path)
+    b70::PleShardedTable tbl;
+    tbl.file_paths.push_back("shard0.safetensors");
+    tbl.row_dim = 128;
+    tbl.row_bytes = 256;
+    tbl.uniform_rows_per_shard = 1250028;
+    tbl.total_rows = 128ll * 1250028ll;
+    for (int s = 0; s < 128; ++s) {
+        const uint64_t foff = 4096ull + static_cast<uint64_t>((s * 37) % 128) * 320007168ull;
+        tbl.shards.push_back(b70::PleShardSpan{0, foff, static_cast<int64_t>(s) * 1250028ll, 1250028ll});
+    }
+    int fidx = -1;
+    uint64_t off = 0;
+    assert(tbl.resolve_row(0, fidx, off) && fidx == 0 && off == tbl.shards[0].file_offset);
+    assert(tbl.resolve_row(1250027, fidx, off) && off == tbl.shards[0].file_offset + 1250027ull * 256ull);
+    assert(tbl.resolve_row(1250028, fidx, off) && off == tbl.shards[1].file_offset);
+    assert(tbl.resolve_row(tbl.total_rows - 1, fidx, off) &&
+           off == tbl.shards[127].file_offset + 1250027ull * 256ull);
+    assert(!tbl.resolve_row(-1, fidx, off));
+    assert(!tbl.resolve_row(tbl.total_rows, fidx, off));
+
+    // 2. Non-uniform shard mapping (binary search path)
+    b70::PleShardedTable nonu;
+    nonu.file_paths = {"a.safetensors", "b.safetensors"};
+    nonu.row_dim = 128;
+    nonu.row_bytes = 256;
+    nonu.uniform_rows_per_shard = 0;
+    nonu.shards = {
+        b70::PleShardSpan{0, 1000, 0, 10},
+        b70::PleShardSpan{1, 2000, 10, 25},
+        b70::PleShardSpan{1, 9000, 35, 5},
+    };
+    nonu.total_rows = 40;
+    assert(nonu.resolve_row(9, fidx, off) && fidx == 0 && off == 1000 + 9 * 256);
+    assert(nonu.resolve_row(10, fidx, off) && fidx == 1 && off == 2000);
+    assert(nonu.resolve_row(34, fidx, off) && fidx == 1 && off == 2000 + 24 * 256);
+    assert(nonu.resolve_row(35, fidx, off) && fidx == 1 && off == 9000);
+    assert(nonu.resolve_row(39, fidx, off) && fidx == 1 && off == 9000 + 4 * 256);
+    assert(!nonu.resolve_row(40, fidx, off));
+
+    // 3. GGML_PLE_BF16_SHARDED dequant_row roundtrip
+    uint8_t raw[256]{};
+    for (int i = 0; i < 128; ++i) {
+        const float v = static_cast<float>(i - 64) * 0.25f;
+        uint32_t bits = std::bit_cast<uint32_t>(v);
+        uint16_t bf = static_cast<uint16_t>(bits >> 16);
+        raw[2 * i + 0] = static_cast<uint8_t>(bf & 0xFFu);
+        raw[2 * i + 1] = static_cast<uint8_t>(bf >> 8);
+    }
+    float out[128]{};
+    b70::dequant_row(b70::GGML_PLE_BF16_SHARDED, raw, out, 128);
+    for (int i = 0; i < 128; ++i) {
+        assert(std::fabs(out[i] - static_cast<float>(i - 64) * 0.25f) == 0.0f);
+    }
+    std::printf("[PASS] Sharded BF16 PLE row mapping (uniform O(1) + non-uniform binary search + dequant)\n");
+}
+
+static void test_tiktoken_model_loader() {
+    namespace fs = std::filesystem;
+    const std::string bf16_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-OBLITERATED";
+    const std::string gguf_path = "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::path(bf16_dir) / "tiktoken.model", ec)) {
+        std::printf("[SKIP] tiktoken.model live test (checkpoint not mounted)\n");
+        return;
+    }
+
+    auto tk = b70::GGUFTokenizer::from_gguf(bf16_dir);
+    assert(tk.vocab_size() == 248320);
+    assert(tk.arch == "qwen4exp");
+    assert(tk.token_id("<|endoftext|>") == 248044);
+    assert(tk.token_id("<|im_start|>") == 248045);
+    assert(tk.token_id("<|im_end|>") == 248046);
+    assert(tk.token_id("<think>") == 248068);
+    assert(tk.token_id("</think>") == 248069);
+
+    const std::vector<std::string> prompts = {
+        "Write a thread-safe Python LRU cache using collections.OrderedDict and threading.RLock.",
+        "If a train travels 120 miles in 1.5 hours, and then 90 miles in 45 minutes, what is its average speed?",
+        "Explain the differences between TCP and UDP in three concise paragraphs.\nInclude emoji 🚀 and 中文测试 1234567890!",
+        "<|im_start|>user\nHello, Qwen4!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "def fib(n: int) -> int:\n    return n if n <= 1 else fib(n - 1) + fib(n - 2)\n"
+    };
+    for (const auto& p : prompts) {
+        auto ids = tk.encode(p, false, true);
+        assert(!ids.empty());
+        assert(tk.decode(ids, false) == p);
+    }
+
+    if (fs::is_regular_file(gguf_path, ec)) {
+        auto gg = b70::GGUFTokenizer::from_gguf(gguf_path);
+        for (const auto& p : prompts) {
+            auto a = tk.encode(p, false, true);
+            auto b = gg.encode(p, false, true);
+            if (a != b) {
+                std::fprintf(stderr, "MISMATCH on prompt '%s': tk=%zu vs gg=%zu\n", p.c_str(), a.size(), b.size());
+                assert(a == b);
+            }
+        }
+        // Also verify encode_chat parity (thinking off & on)
+        std::vector<b70::ChatMessage> msgs = {
+            {"user", "Write a fast Python LRU cache with O(1) get/put."}
+        };
+        assert(tk.encode_chat(msgs, false) == gg.encode_chat(msgs, false));
+        assert(tk.encode_chat(msgs, true)  == gg.encode_chat(msgs, true));
+        std::printf("[PASS] tiktoken.model loader (100%% EXACT token-for-token match vs Qwen4 GGUF across 5 prompts + chat!)\n");
+    } else {
+        std::printf("[PASS] tiktoken.model loader (248320 vocab + roundtrip)\n");
+    }
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -1432,6 +1544,8 @@ int main() {
     test_qwen4_native_tokenizer();
     test_w4a_argmax_prob_and_adaptive_mtp();
     test_live_gguf_headers_readonly();
+    test_ple_sharded_bf16_mapping();
+    test_tiktoken_model_loader();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
 }
