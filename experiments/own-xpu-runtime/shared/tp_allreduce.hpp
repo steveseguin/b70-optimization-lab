@@ -1084,8 +1084,10 @@ struct TPAllReduce {
     bool raw_l0_ready = false;
     size_t local_reduce_max = 2048u;
     std::vector<PageAlignedBuffer<float>> host_partials;
+    std::vector<PageAlignedBuffer<float>> host_partials_alt;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
     PageAlignedBuffer<float> host_sum;
+    std::array<uint32_t, TP_MAX_RANKS> rank_ar_epoch{};
     TPSyncBarrier barrier;
     TPWorkerPool pool;
     std::array<RankDiag, TP_MAX_RANKS> diag_ranks{};
@@ -1256,10 +1258,13 @@ struct TPAllReduce {
         local_reduce_max = static_cast<size_t>(std::max(0, env_int("B70_TP_LOCAL_MAX", def_local_max)));
         reset_diag();
         host_partials.resize(tp);
+        host_partials_alt.resize(tp);
         host_sum_local.resize(tp);
+        rank_ar_epoch.fill(0u);
         const size_t local_cap = std::min(max_elems, std::max(local_reduce_max, TP_LOCAL_REDUCE_MAX));
         for (int r = 0; r < tp; ++r) {
             host_partials[r].resize(max_elems);
+            host_partials_alt[r].resize(max_elems);
             host_sum_local[r].resize(local_cap);
         }
         host_sum.resize(max_elems);
@@ -1277,21 +1282,26 @@ struct TPAllReduce {
         pool.run_all(tp, std::forward<F>(fn_by_rank), &barrier);
     }
 
-    inline void reduce_slice_exact(float* dst, size_t off, size_t seg) noexcept {
+    inline std::vector<PageAlignedBuffer<float>>& partials_for_phase(uint32_t phase) noexcept {
+        return (phase & 1u) ? host_partials_alt : host_partials;
+    }
+
+    inline void reduce_slice_exact(float* dst, size_t off, size_t seg, uint32_t phase = 0u) noexcept {
+        auto& hp = partials_for_phase(phase);
         if (tp == 2) {
             reduce_sum_f32_2(dst + off,
-                             host_partials[0].data() + off,
-                             host_partials[1].data() + off, seg);
+                             hp[0].data() + off,
+                             hp[1].data() + off, seg);
         } else if (tp == 4) {
             reduce_sum_f32_4(dst + off,
-                             host_partials[0].data() + off,
-                             host_partials[1].data() + off,
-                             host_partials[2].data() + off,
-                             host_partials[3].data() + off, seg);
+                             hp[0].data() + off,
+                             hp[1].data() + off,
+                             hp[2].data() + off,
+                             hp[3].data() + off, seg);
         } else {
             for (size_t i = off; i < off + seg; ++i) {
-                float s = host_partials[0][i] + host_partials[1][i];
-                for (int k = 2; k < tp; ++k) s += host_partials[k][i];
+                float s = hp[0][i] + hp[1][i];
+                for (int k = 2; k < tp; ++k) s += hp[k][i];
                 dst[i] = s;
             }
         }
@@ -1321,6 +1331,12 @@ struct TPAllReduce {
         // while preceding GPU kernels are already executing on hardware BEFORE entering D2H!
         while_d2h_inflight();
 
+        // Ping-pong double-buffered host_partials[phase&1]: guarantees 1-barrier local_reduce_max
+        // is 100% race-free even under heavy OS preemption (no rank can reuse phase k until all
+        // peers have crossed phase k+1's barrier after completing their phase-k reads!).
+        const uint32_t ar_phase = rank_ar_epoch[r]++;
+        auto& hp = partials_for_phase(ar_phase);
+
         const bool diag = diag_on;
         const size_t bytes = count * sizeof(float);
         auto clk_ns = []() noexcept -> int64_t {
@@ -1338,7 +1354,7 @@ struct TPAllReduce {
             const bool use_clsync = raw_l0_clsync && (api.cl_sync != nullptr);
             const int64_t t0 = diag ? clk_ns() : 0;
             const ze_result_t rc_d2h = api.append_copy(
-                cl_ccs[r], host_partials[r].data(), buf_dev, bytes,
+                cl_ccs[r], hp[r].data(), buf_dev, bytes,
                 use_clsync ? nullptr : l0_ev_d2h[r], 0, nullptr);
             if (rc_d2h == ZE_RESULT_SUCCESS) {
                 const int64_t t1 = diag ? clk_ns() : 0;
@@ -1366,12 +1382,12 @@ struct TPAllReduce {
                 const float* src_sum = nullptr;
                 if (count <= local_reduce_max && count <= host_sum_local[r].count) {
                     float* dst = host_sum_local[r].data();
-                    reduce_slice_exact(dst, 0u, count);
+                    reduce_slice_exact(dst, 0u, count, ar_phase);
                     src_sum = dst;
                 } else {
                     size_t lo = 0, hi = 0;
                     tp_partition_range_64(count, r, tp, lo, hi);
-                    if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
+                    if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
                     barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
                     src_sum = host_sum.data();
                 }
@@ -1400,18 +1416,18 @@ struct TPAllReduce {
 #endif
         if (!diag && !out_d2h && eventless_memcpy) {
             // Eventless fast path: skips D2H (and when !out_h2d, H2D) SYCL event alloc/free cycles (~160+/step)
-            sycl::ext::oneapi::experimental::memcpy(q, host_partials[r].data(), buf_dev, bytes);
+            sycl::ext::oneapi::experimental::memcpy(q, hp[r].data(), buf_dev, bytes);
             q.wait();
             barrier.arrive("TPAllReduce: peer aborted before host reduce");
             const float* src_sum = nullptr;
             if (count <= local_reduce_max && count <= host_sum_local[r].count) {
                 float* dst = host_sum_local[r].data();
-                reduce_slice_exact(dst, 0u, count);
+                reduce_slice_exact(dst, 0u, count, ar_phase);
                 src_sum = dst;
             } else {
                 size_t lo = 0, hi = 0;
                 tp_partition_range_64(count, r, tp, lo, hi);
-                if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
+                if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
                 barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
                 src_sum = host_sum.data();
             }
@@ -1424,7 +1440,7 @@ struct TPAllReduce {
         }
 
         const int64_t t0 = diag ? clk_ns() : 0;
-        sycl::event ev_d2h = q.memcpy(host_partials[r].data(), buf_dev, bytes);
+        sycl::event ev_d2h = q.memcpy(hp[r].data(), buf_dev, bytes);
         if (out_d2h) *out_d2h = ev_d2h;
         const int64_t t1 = diag ? clk_ns() : 0;
         const int64_t t2 = t1;
@@ -1450,12 +1466,12 @@ struct TPAllReduce {
         const float* src_sum = nullptr;
         if (count <= local_reduce_max && count <= host_sum_local[r].count) {
             float* dst = host_sum_local[r].data();
-            reduce_slice_exact(dst, 0u, count);
+            reduce_slice_exact(dst, 0u, count, ar_phase);
             src_sum = dst;
         } else {
             size_t lo = 0, hi = 0;
             tp_partition_range_64(count, r, tp, lo, hi);
-            if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo);
+            if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
             barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
             src_sum = host_sum.data();
         }

@@ -65,8 +65,18 @@ enum GGMLType : uint32_t {
     GGML_Q4_K_P  = 1012, // Planar Q4_K (per-expert): [N*nb, 128B qs | 16B hdr], 0 extra VRAM, 16B-aligned
     GGML_Q5_K_P  = 1013, // Planar Q5_K (per-expert): [N*nb, 128B qs | 32B qh | 16B hdr], 0 extra VRAM, 16B-aligned
     GGML_Q6_K_P  = 1014, // Planar Q6_K (per-expert): [N*nb, 128B ql | 64B qh | 16B sc | 2B d], 0 extra VRAM, 16B-aligned
+    GGML_XEBIT4  = 1040, // XeBit4 G16 column-major: per expert [q_pack(I32 [K/8,N]) | u_pack(U16 [K/64,N]) | d_row(F32 [N])]
+    GGML_PLE_INT8_BF16 = 1041, // Host PLE INT8 row128: 128 int8 + 2B BF16 direct scale (130 B/row)
     GGML_PLE_BF16_SHARDED = 1042, // Sharded BF16 PLE table (128x BF16 = 256B/row across safetensors shards)
 };
+
+inline size_t xebit4_align64(size_t n) { return (n + 63u) & ~size_t(63u); }
+inline size_t xebit4_q_bytes(int N, int K) { return static_cast<size_t>(K / 8) * static_cast<size_t>(N) * 4u; }
+inline size_t xebit4_u_bytes(int N, int K) { return static_cast<size_t>(K / 64) * static_cast<size_t>(N) * 2u; }
+inline size_t xebit4_d_bytes(int N)        { return static_cast<size_t>(N) * 4u; }
+inline size_t xebit4_u_offset(int N, int K) { return xebit4_align64(xebit4_q_bytes(N, K)); }
+inline size_t xebit4_d_offset(int N, int K) { return xebit4_u_offset(N, K) + xebit4_align64(xebit4_u_bytes(N, K)); }
+inline size_t xebit4_expert_bytes(int N, int K) { return xebit4_d_offset(N, K) + xebit4_align64(xebit4_d_bytes(N)); }
 
 inline size_t ggml_block_elems(uint32_t t) {
     switch (t) {
@@ -88,6 +98,8 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_IQ4_NL: return 32;
         case GGML_IQ4_XS: return 256;
         case GGML_NVFP4:  return 64;
+        case GGML_XEBIT4: return 64;
+        case GGML_PLE_INT8_BF16: return 128;
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
 }
@@ -112,6 +124,8 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_IQ4_NL: return 18;
         case GGML_IQ4_XS: return 136;
         case GGML_NVFP4:  return 36;
+        case GGML_XEBIT4: return 34; // 32B q_pack + 2B u_pack per 64 elems (excluding 4B/row d_row)
+        case GGML_PLE_INT8_BF16: return 130;
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
 }
@@ -146,6 +160,8 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_IQ4_NL: return "IQ4_NL";
         case GGML_IQ4_XS: return "IQ4_XS";
         case GGML_NVFP4:  return "NVFP4";
+        case GGML_XEBIT4: return "XEBIT4";
+        case GGML_PLE_INT8_BF16: return "PLE_INT8_BF16";
         case GGML_PLE_BF16_SHARDED: return "PLE_BF16_SHARDED";
         default:          return "UNKNOWN";
     }
@@ -295,6 +311,17 @@ inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int n) {
 }
 
 inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
+    if (wtype == GGML_PLE_INT8_BF16) {
+        const int nb = n / 128;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 130u;
+            const float sc = bf16_bits_to_f32(rd_u16(blk + 128));
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk);
+            float* out = dst + static_cast<size_t>(b) * 128;
+            for (int i = 0; i < 128; ++i) out[i] = static_cast<float>(qs[i]) * sc;
+        }
+        return;
+    }
     if (wtype == GGML_IQ4_NL) {
         dequant_iq4_nl_row(src, dst, n);
         return;
@@ -524,9 +551,12 @@ struct ModelConfig {
     std::vector<uint32_t> ple_head_offsets;
     std::vector<uint32_t> ple_head_vocab_sizes;
 
-    // HuggingFace Safetensors checkpoint metadata
+    // HuggingFace Safetensors checkpoint metadata (BF16 and XeBit4)
     bool is_bf16_hf = false;
+    bool is_xebit4_hf = false;
     bool hf_gdn_grouped = false; // HF interleaved GDN V-head ordering: h_k = (hv_offset + h_v) / (H_v / H_k)
+    int had_seed = 101;
+    int had_block = 128;
 };
 
 class GGUFFile {

@@ -12,6 +12,7 @@
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "xe2_xebit4.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -4266,7 +4267,10 @@ inline void launch_hc_down_inject_silu_xmx(
         constexpr uint32_t T = decltype(tag)::value;
         if (allow_fp16 && M >= 128) {
             // RMSNormed HC input at M >= 128: native 1-part FP16 (Q8) or 2-part ESIMD BF16 XMX + fused SiLU/scale/split
-            const int ks = (K >= 8192) ? 8 : 4;
+            // For Q8 at M >= 512, gn*gm >= 80 WGs already saturates Xe2 -> ks=1 avoids 8x dKS write/read traffic!
+            const int ks = (T == GGML_BF16)
+                ? ((K >= 8192) ? 8 : 4)
+                : ((M >= 512) ? 1 : ((M >= 256) ? ((K >= 8192) ? 4 : 2) : ((K >= 8192) ? 8 : 4)));
             launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1);
         } else if (allow_fp16 && M >= 33) {
             // Short/medium prefill M=33..127: MT=2 doubles gm WG occupancy + reuse_p!
@@ -8027,6 +8031,10 @@ inline void launch_gemm(
     bool reuse_p = false,
     bool wide_fp32 = false
 ) {
+    if (wtype == GGML_XEBIT4) {
+        launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
+        return;
+    }
     // Hybrid Wide-Batch (M=8..64) + Prefill (M>32) dispatch:
     // - For M <= eff_simd_max, tiny-N (N<=256, K<=2048: router, beta_alpha) and short-K (K<=512, N<=2048: shexp_down, ple_key_val)
     //   use pure SIMD16 grf_size<128> (1 launch, 100% FP32-exact, faster than XMX split_x + ksplit_reduce!).
@@ -8278,6 +8286,10 @@ inline void launch_gemm_normed_xmx(
     bool add_to_y = false,
     bool allow_fp16 = true
 ) {
+    if (wtype == GGML_XEBIT4) {
+        launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, reuse_p);
+        return;
+    }
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
     if (use_xmx && allow_fp16 && M >= 33 && N >= 128) {
         auto dispatch_fp16 = [&](auto tag) {
@@ -11015,6 +11027,130 @@ inline void launch_moe_ffn_xmx(
     launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
 }
 
+// Grouped MoE XeBit4 XMX DPAS Prefill (M >= 8, 0 B spill at grf_size<128>!)
+// 1 Grouping Plan + FWHT(X) -> Gather FP16 -> XMX GateUp -> Fused SwiGLU+FWHT+FP16 -> XMX Down -> Deterministic Reduce!
+inline void launch_moe_ffn_xebit4_xmx(
+    sycl::queue& q,
+    const uint8_t* W_gu, const uint8_t* W_down,
+    const float* X, const int32_t* exp_ids, const float* exp_wts, float* out,
+    int M, int top_k, int FF_exp, int E,
+    bool add_to_out = false,
+    int exp_lo = 0, int exp_hi = 1 << 30,
+    int n_exp_total = 0,
+    bool reuse_rot_f16 = false
+) {
+    const int n_exp_local = (exp_hi > exp_lo && (exp_hi - exp_lo) <= B70_MOE_MAX_EXP) ? (exp_hi - exp_lo) : 128;
+    const int n_exp_est = (n_exp_total > 0) ? n_exp_total : n_exp_local;
+    const int avg_tok_exp = (M * top_k) / (n_exp_est > 0 ? n_exp_est : 1);
+    static const int forced_xe_mt = env_int("B70_XEBIT4_MOE_MT", 0);
+    static const int nt2_mode = env_int("B70_XEBIT4_XMX_NT2", 2); // 0=off, 1=MT4+NT2, 2=MT8+NT2(avg>=32)
+    const int mt = (forced_xe_mt == 1 || forced_xe_mt == 2 || forced_xe_mt == 4 || forced_xe_mt == 8)
+        ? forced_xe_mt
+        : ((avg_tok_exp >= 32) ? 8
+           : ((nt2_mode >= 1 && avg_tok_exp >= 16) ? 4 : moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total)));
+    const int m_tile = mt * 8;
+    const int total_pairs = M * top_k;
+    const int max_tiles = moe_max_tiles_bound(total_pairs, m_tile, exp_lo, exp_hi);
+    const int Mpad = total_pairs + m_tile;
+
+    const size_t gu_work = static_cast<size_t>(Mpad) * static_cast<size_t>(2 * FF_exp);
+    const size_t dn_work = static_cast<size_t>(Mpad) * static_cast<size_t>(E);
+    const size_t need_work = std::max(gu_work, dn_work);
+
+    MoeGroupPlan plan;
+    plan.m_tile = m_tile;
+    float* d_work = nullptr;
+    moe_scratch_pool().acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
+
+    const size_t max_k = static_cast<size_t>(std::max(E, FF_exp));
+    const size_t need_p = static_cast<size_t>(Mpad) * max_k;
+    sycl::ext::oneapi::bfloat16* dP = nullptr;
+    float* dSX = nullptr;
+    xmx_scratch_pool().acquire(q, need_p, 0, dP, dSX);
+    sycl::half* dPh = reinterpret_cast<sycl::half*>(dP);
+
+    const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, E);
+    const XeBit4PtrMeta meta_dn = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
+    const double active_exp_est = std::min<double>(
+        static_cast<double>(exp_hi - exp_lo),
+        static_cast<double>(M) * static_cast<double>(top_k)
+    );
+    const double gu_b = active_exp_est * static_cast<double>(xebit4_expert_bytes(2 * FF_exp, E));
+    const double dn_b = active_exp_est * static_cast<double>(xebit4_expert_bytes(E, FF_exp));
+
+    prof_set_sub_phase("moe_gate_up", gu_b);
+    launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
+
+    if (reuse_rot_f16 && (E % 64) == 0) {
+        const int Mpad_rot = xebit4_xmx_mpad(M);
+        const sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad_rot) * static_cast<size_t>(E));
+        launch_xebit4_gather_f16(q, P_rot, plan.d_sorted_tok, plan.d_num_tiles, dPh, Mpad, E);
+    } else {
+        float* d_x_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
+        launch_xebit4_fwht_f32(q, X, d_x_rot, M, E, meta_gu);
+        launch_xmx_split_x_gathered<1>(q, d_x_rot, plan.d_sorted_tok, plan.d_num_tiles, dP, nullptr, Mpad, E);
+    }
+
+    auto run_grouped = [&](const uint8_t* W, int N_w, int K_w) {
+        const size_t eb = xebit4_expert_bytes(N_w, K_w);
+        const size_t uo = xebit4_u_offset(N_w, K_w);
+        const size_t doff = xebit4_d_offset(N_w, K_w);
+        if (nt2_mode >= 1 && mt == 4 && (N_w % 128) == 0) {
+            constexpr int NSG = MoeGroupedXmxXeBit4Nt2Kernel::NSG;
+            const int gn = N_w / (NSG * MoeGroupedXmxXeBit4Nt2Kernel::BN_SG);
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
+                h.parallel_for(
+                    sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
+                    MoeGroupedXmxXeBit4Nt2Kernel{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
+                                                 plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, c_slm});
+            }));
+            return;
+        }
+        constexpr int NSG = 8;
+        const int gn = (N_w + NSG * 16 - 1) / (NSG * 16);
+        auto launch_mt = [&](auto mt_tag) {
+            constexpr int MT_C = decltype(mt_tag)::value;
+            prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
+                h.parallel_for(
+                    sycl::nd_range<2>({static_cast<size_t>(plan.max_tiles) * NSG, static_cast<size_t>(gn) * 16u}, {NSG, 16}),
+                    MoeGroupedXmxXeBit4Kernel<MT_C>{W, dPh, d_work, plan.d_num_tiles, plan.d_tile_exp,
+                                                    plan.d_tile_start, plan.d_tile_len, eb, uo, doff, N_w, K_w, c_slm});
+            }));
+        };
+        if (mt == 8)      launch_mt(std::integral_constant<int, 8>{});
+        else if (mt == 4) launch_mt(std::integral_constant<int, 4>{});
+        else if (mt == 2) launch_mt(std::integral_constant<int, 2>{});
+        else              launch_mt(std::integral_constant<int, 1>{});
+    };
+
+    run_grouped(W_gu, 2 * FF_exp, E);
+
+    // Fused SwiGLU + Block-128/64 Signed FWHT + FP16 directly into dPh!
+    {
+        const int blk = (meta_dn.had_block == 64 || (FF_exp % 128 != 0)) ? 64 : 128;
+        const int n_blks_k = FF_exp / blk;
+        const int total = Mpad * n_blks_k;
+        const int wg = 64;
+        const int glob = ((total + wg - 1) / wg) * wg;
+        const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
+            q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);
+        if (blk == 128) {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
+                MoeSwigluFwhtF16EsimdKernel<128>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
+                MoeSwigluFwhtF16EsimdKernel<64>{d_work, d_signs_dn, plan.d_num_tiles, dPh, Mpad, FF_exp, n_blks_k, meta_dn.had_k_off}));
+        }
+    }
+
+    prof_set_sub_phase("moe_down", dn_b);
+    run_grouped(W_down, E, FF_exp);
+
+    launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
+}
+
 // -----------------------------------------------------------------------------
 // 5c. Shared-Expert Deduplicated Grouped Small-M MoE GEMV (M in {2, 3, 4}, ZERO Host Sync!)
 //     Reads every active expert's Q4_K / Q5_K / Q8_0 weights EXACTLY ONCE across all 1..M
@@ -11556,7 +11692,7 @@ struct MoeGroupedSmallMGateUpKernel {
 
 // High-Bandwidth Weight-Once Grouped Small-M Down Kernel (grf_size<128>, 0 B spill!)
 // R=2 uses branchless Q6_K/Q4_K/Q5_K fast paths for FF=512; R=4 halves WG count for n_ff-split FF<=256!
-template <uint32_t WType, int R_ROWS = 2>
+template <uint32_t WType, int R_ROWS = 2, bool EXACT_K45P = false>
 struct MoeGroupedSmallMDownKernel {
     static constexpr int WG_SG = 8;
     static constexpr int R = R_ROWS;
@@ -11920,7 +12056,7 @@ struct MoeGroupedSmallMDownKernel {
                     }
                     return;
                 }
-                if constexpr (WType == GGML_Q4_K_P || WType == GGML_Q5_K_P) {
+                if constexpr (!EXACT_K45P && (WType == GGML_Q4_K_P || WType == GGML_Q5_K_P)) {
                     // Fused R-row single K-loop for Q4_K_P / Q5_K_P down projection (loads act once per block b!)
                     constexpr bool IS_Q5 = (WType == GGML_Q5_K_P);
                     const size_t hdr_off = b_exp * (IS_Q5 ? 160u : 128u);
@@ -12325,7 +12461,8 @@ inline void launch_moe_ffn_grouped_small_m(
     float* d_moe_act_scratch, float* out,
     int M, int top_k, int FF_exp, int E,
     bool add_to_out = false,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30,
+    bool exact_fp32 = false
 ) {
     const int total_pairs = M * top_k; // <= 256
     const int max_u = total_pairs;
@@ -12400,6 +12537,34 @@ inline void launch_moe_ffn_grouped_small_m(
         constexpr uint32_t T = decltype(tag)::value;
         const size_t rb = ggml_row_bytes(T, FF_exp);
         const size_t exp_bytes = rb * static_cast<size_t>(E);
+        if constexpr (T == GGML_Q4_K_P || T == GGML_Q5_K_P) {
+            if (exact_fp32) {
+                if (FF_exp <= 256) {
+                    constexpr int WG_SG = MoeGroupedSmallMDownKernel<T, 4, true>::WG_SG;
+                    constexpr int WG_ROWS = WG_SG * MoeGroupedSmallMDownKernel<T, 4, true>::R;
+                    const int gn = (E + WG_ROWS - 1) / WG_ROWS;
+                    prof_emit(q.parallel_for(
+                        sycl::nd_range<2>(sycl::range<2>(max_u, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                        MoeGroupedSmallMDownKernel<T, 4, true>{
+                            W_down, d_moe_act_scratch, d_n_unique, d_u_exp, d_u_cnt, d_u_slot,
+                            d_down_slot, rb, exp_bytes, E, FF_exp
+                        }
+                    ));
+                } else {
+                    constexpr int WG_SG = MoeGroupedSmallMDownKernel<T, 2, true>::WG_SG;
+                    constexpr int WG_ROWS = WG_SG * MoeGroupedSmallMDownKernel<T, 2, true>::R;
+                    const int gn = (E + WG_ROWS - 1) / WG_ROWS;
+                    prof_emit(q.parallel_for(
+                        sycl::nd_range<2>(sycl::range<2>(max_u, gn * WG_SG * B70_SG), sycl::range<2>(1, WG_SG * B70_SG)),
+                        MoeGroupedSmallMDownKernel<T, 2, true>{
+                            W_down, d_moe_act_scratch, d_n_unique, d_u_exp, d_u_cnt, d_u_slot,
+                            d_down_slot, rb, exp_bytes, E, FF_exp
+                        }
+                    ));
+                }
+                return;
+            }
+        }
         if (FF_exp <= 256) {
             constexpr int WG_SG = MoeGroupedSmallMDownKernel<T, 4>::WG_SG;
             constexpr int WG_ROWS = WG_SG * MoeGroupedSmallMDownKernel<T, 4>::R;
@@ -12447,6 +12612,10 @@ inline void launch_moe_gate_up_act(
     int M, int top_k, int FF_exp, int K,
     int exp_lo = 0, int exp_hi = 1 << 30
 ) {
+    if (wtype == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
+        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+        return;
+    }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
     const int n_out = W_up ? FF_exp : (2 * FF_exp);
@@ -12465,6 +12634,10 @@ inline void launch_moe_down_reduce(
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30
 ) {
+    if (wtype == GGML_XEBIT4) {
+        launch_xebit4_moe_down_reduce_esimd(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        return;
+    }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
     if (use_xmx && use_moe_xmx && M >= 4 && moe_xmx_type_supported(wtype, FF_exp, E)) {
@@ -12484,10 +12657,20 @@ inline void launch_moe_ffn(
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0,
-    bool exact_fp32 = false
+    bool exact_fp32 = false,
+    bool reuse_rot_f16 = false
 ) {
     static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
+    if (w_gu_type == GGML_XEBIT4 && w_down_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
+        if (use_xmx && use_moe_xmx && !exact_fp32 && M >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
+            launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16);
+            return;
+        }
+        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
+        launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        return;
+    }
     static const int small_m_max    = env_int("B70_MOE_SMALL_M_MAX", 32);
     const int eff_small_m_max = exact_fp32 ? std::max(small_m_max, 64) : small_m_max;
     const bool small_m_pairs_ok = (M * top_k <= 64) ||
@@ -12498,7 +12681,7 @@ inline void launch_moe_ffn(
         launch_moe_ffn_grouped_small_m(q, w_gu_type, w_down_type, use_geglu,
                                        W_gate, W_up, W_down, X, exp_ids, exp_wts,
                                        d_moe_act_scratch, out, M, top_k, FF_exp, E,
-                                       add_to_out, exp_lo, exp_hi);
+                                       add_to_out, exp_lo, exp_hi, exact_fp32);
         return;
     }
     const int n_gu = W_up ? FF_exp : (2 * FF_exp);

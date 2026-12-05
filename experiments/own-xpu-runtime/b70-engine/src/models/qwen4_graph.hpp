@@ -39,10 +39,11 @@ public:
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_PREFILL_CHUNK_MB_TP = 512;
     static constexpr int MAX_PREFILL_CHUNK_TP = 1024;
+    static constexpr int MAX_PREFILL_CHUNK_1X = 2048;
     static constexpr int MAX_MTP_DRAFT = 7;
     static constexpr int MAX_LOGIT_BATCH = MAX_MTP_DRAFT + 1;
     static constexpr int MAX_WIDE_SLOTS = 64;
-    static constexpr int RAW_RING = 1024; // >= MAX_PREFILL_CHUNK_MB_TP + kpool + MAX_MTP_DRAFT
+    static constexpr int RAW_RING = 1024; // minimum raw ring; dynamically sized to raw_ring_cap >= prefill_chunk_cap + kpool + MAX_MTP_DRAFT
 
     struct HCWeights {
         float* norm = nullptr;            // [hc * E]
@@ -131,7 +132,10 @@ public:
         float* w_gate_inp_shexp = nullptr;
 
         // MTP extra weights (blk.40 only)
-        DevWeight mtp_eh_proj;            // [2*E, E]
+        bool mtp_split_eh = false;
+        DevWeight mtp_eh_proj;            // [2*E, E] (GGUF fused)
+        DevWeight mtp_fc_emb;             // [E, E] (HF split)
+        DevWeight mtp_fc_hid;             // [E, E] (HF split)
         float* mtp_enorm = nullptr;       // [E]
         float* mtp_hnorm = nullptr;       // [hc*E]
         HCWeights mtp_hc_head;
@@ -491,6 +495,7 @@ public:
     bool pipelined_prefill_enabled = false;
     int prefill_chunk_cap = MAX_PREFILL_CHUNK;
     int prefill_mb_cap = MAX_PREFILL_CHUNK;
+    int raw_ring_cap = RAW_RING;
     bool router_bf16_enabled = true;
     int router_bf16_certified_layers = 0;
     int n_trunk = 40;
@@ -1040,15 +1045,23 @@ public:
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
         use_mtp_shortlist = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
         mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
         pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        prefill_chunk_cap = pipelined_prefill_enabled ? MAX_PREFILL_CHUNK_TP : MAX_PREFILL_CHUNK;
-        const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-        prefill_mb_cap = pipelined_prefill_enabled
-            ? std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP))
-            : MAX_PREFILL_CHUNK;
-
-        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (pipelined_prefill_enabled) {
+            prefill_chunk_cap = MAX_PREFILL_CHUNK_TP;
+            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP));
+        } else if (tp == 1 && wide_slots == 1) {
+            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
+            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
+            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+            prefill_mb_cap = prefill_chunk_cap;
+        } else {
+            prefill_chunk_cap = MAX_PREFILL_CHUNK;
+            prefill_mb_cap = MAX_PREFILL_CHUNK;
+        }
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
         }
@@ -1156,6 +1169,7 @@ public:
         // Sparse attention can only trigger once seq_len >= top_k + kpool (nv_blocks > top_k / kpool).
         // When max_ctx <= top_k + kpool - 1 (<= 2051), skip indexer projection/pooling completely!
         qsa_can_trigger = (max_ctx > top_k + kpool - 1);
+        raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // Setup lazy-mmap PLE table (re-open its own MappedFile so it outlives the temporary GGUFFile!)
         if (has_ple) {
@@ -1500,7 +1514,7 @@ public:
                         lw.idx_k_proj = devs[r].upload_weight(*ikp_ti, stage, release_if_last(*ikp_ti, r));
                         lw.idx_q_norm = devs[r].upload_f32(*iqn_ti);
                         lw.idx_k_norm = devs[r].upload_f32(*ikn_ti);
-                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(RAW_RING) * idx_dim);
+                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
                         lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
                     }
                 }
@@ -1988,15 +2002,19 @@ public:
         finish_init_runtime_buffers(total_layers_to_load);
     }
 
-    // Pure Lossless Native BF16 HuggingFace Safetensors Constructor (1x / 2x / 4x TP, 4-way n_ff MoE, Direct Sharded PLE!)
+    // Unified HuggingFace Safetensors Constructor:
+    //   - Clean-Room Native XeBit4 (xebit_qwen4/1 + ngram_int8_row128.bin + lm_head_draft, 1x / 2x / 4x TP)
+    //   - Pure Lossless Native BF16 (direct 128-shard BF16 PLE + 4-way n_ff MoE + fast 1-pass loader, 1x / 2x / 4x TP)
     Qwen4Graph(const SafetensorsSet& sf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {})
         : cfg(sf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())),
           prof_on(b70_prof_enabled()),
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
+        const bool is_xe = cfg.is_xebit4_hf;
         if (tp != 1 && tp != 2 && tp != 4) {
-            throw std::runtime_error("Qwen4Graph(BF16) supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+            throw std::runtime_error(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
+                                     ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
         if (num_slots > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
@@ -2011,10 +2029,10 @@ public:
         hc_lr   = cfg.hc_low_rank;
         n_trunk = cfg.n_trunk_layers();
         has_moe = (cfg.expert_count > 0);
-        has_ple = sf.has_ple_sharded && (cfg.ple_n_heads > 0);
+        has_ple = (sf.has_ple_bin || sf.has_ple_sharded) && (cfg.ple_n_heads > 0);
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
-                   sf.find("mtp.fc_embedding.weight") != nullptr &&
-                   sf.find("mtp.fc_hidden.weight") != nullptr);
+                   ((sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) ||
+                    (sf.find("mtp.fc_embedding.weight") != nullptr && sf.find("mtp.fc_hidden.weight") != nullptr)));
         if (req_mtp_draft < 0) {
             mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
         } else {
@@ -2022,88 +2040,133 @@ public:
         }
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0) mtp_adaptive.enabled = false;
+        if (mtp_adaptive.enabled) {
+            const int def_min_nd = 1;
+            const int def_dt_min_d = (tp > 1) ? 2 : 1;
+            mtp_min_nd = std::max(1, std::min(mtp_draft, env_int("B70_MTP_MIN_ND", def_min_nd)));
+            mtp_drop_tail_min_d = std::max(1, env_int("B70_MTP_DROP_TAIL_D", def_dt_min_d));
+        } else {
+            mtp_min_nd = 1;
+            mtp_drop_tail_min_d = 1;
+        }
         n_state_slabs = (mtp_draft > 0) ? (1 + mtp_draft) : 1;
         state_slabs = std::max(wide_slots, n_state_slabs);
         router_bf16_enabled = true;
 
+        const bool has_draft_lmh = is_xe && sf.has_xebit4("lm_head_draft");
         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
-        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
-        mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
-
-        tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
-        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        prefill_chunk_cap = pipelined_prefill_enabled ? MAX_PREFILL_CHUNK_TP : MAX_PREFILL_CHUNK;
-        const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-        prefill_mb_cap = pipelined_prefill_enabled
-            ? std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP))
-            : MAX_PREFILL_CHUNK;
+        const bool want_shortlist_ids = (mtp_draft > 0 && has_mtp && mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+        use_mtp_shortlist = (mtp_draft > 0 && has_mtp && (want_shortlist_ids || has_draft_lmh));
+        mtp_shortlist_size = want_shortlist_ids ? mtp_shortlist_req : 0;
 
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
+        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
+        if (pipelined_prefill_enabled) {
+            prefill_chunk_cap = MAX_PREFILL_CHUNK_TP;
+            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, MAX_PREFILL_CHUNK_MB_TP));
+        } else if (tp == 1 && wide_slots == 1) {
+            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
+            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
+            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+            prefill_mb_cap = prefill_chunk_cap;
+        } else {
+            prefill_chunk_cap = MAX_PREFILL_CHUNK;
+            prefill_mb_cap = MAX_PREFILL_CHUNK;
+        }
         H_k = cfg.ssm_group_count;
         H_v = cfg.ssm_time_step_rank;
         S   = cfg.ssm_state_size;
         if (cfg.n_heads % tp != 0 || H_v % tp != 0) {
-            throw std::runtime_error("Qwen4(BF16) attention/GDN head counts not divisible by TP=" + std::to_string(tp));
+            throw std::runtime_error(std::string("Qwen4(") + (is_xe ? "XeBit4" : "BF16") +
+                                     ") attention/GDN head counts not divisible by TP=" + std::to_string(tp));
         }
         h_local  = cfg.n_heads / tp;
         kv_local = (cfg.n_kv_heads >= tp) ? (cfg.n_kv_heads / tp) : 1;
-        gdn_shard_qk = (tp > 1) && (H_v % H_k == 0) && (H_k % tp == 0) && (((H_k / tp) * S) % 256 == 0);
+        hv_local = H_v / tp;
+        // HF grouped GDN layout: V heads [r*hv_local..(r+1)*hv_local) belong strictly to Q/K heads [r*hk_local..(r+1)*hk_local)!
+        const int gdn_k_align = is_xe ? cfg.had_block : 256;
+        gdn_shard_qk = (tp > 1) && (H_v % H_k == 0) && (H_k % tp == 0) && (((H_k / tp) * S) % gdn_k_align == 0);
         hk_local     = gdn_shard_qk ? (H_k / tp) : H_k;
-        hv_local     = H_v / tp;
         qk_dim_full  = H_k * S;
         qk_dim       = hk_local * S;
         v_dim_loc    = hv_local * S;
         conv_dim_loc = 2 * qk_dim + v_dim_loc;
 
-        // Pure BF16 has NO 256-element K-quant block limit -> PURE 4-WAY n_ff-SPLIT on TP=4 (0.0% expert skew!)
-        ff_local     = cfg.n_ff / tp;
+        // MoE n_ff-split:
+        //   - XeBit4 had_block=128: FF=512 splits cleanly 2-way (256%128==0) on TP=2 and 4-way (128%128==0) on TP=4!
+        //   - Pure BF16 has no 256-elem K-quant block limit -> 4-way n_ff-split (128%16==0, 0.0% expert skew!) on TP=4!
+        const int moe_k_align = is_xe ? cfg.had_block : 16;
+        moe_ep_ways  = has_moe ? tp : 1;
         moe_ff_ways  = 1;
-        moe_ep_ways  = tp;
-        exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
         moe_ff_local = has_moe ? cfg.expert_ff_len : 0;
-        if (has_moe && tp > 1) {
-            for (int fw = tp; fw >= 1; fw /= 2) {
-                if ((tp % fw == 0) && (cfg.expert_ff_len % fw == 0) && ((cfg.expert_ff_len / fw) % 16 == 0) &&
-                    (cfg.expert_count % (tp / fw) == 0)) {
-                    moe_ff_ways  = fw;
-                    moe_ep_ways  = tp / fw;
-                    moe_ff_local = cfg.expert_ff_len / fw;
-                    exp_local    = cfg.expert_count / moe_ep_ways;
-                    break;
-                }
+        if (has_moe && tp > 1 && env_flag("B70_MOE_FF_SPLIT", true)) {
+            for (int ff_w = tp; ff_w >= 2; ff_w /= 2) {
+                if ((tp % ff_w) != 0) continue;
+                const int ep_w = tp / ff_w;
+                if ((cfg.expert_ff_len % ff_w) != 0 || (cfg.expert_count % ep_w) != 0) continue;
+                const int ff_loc = cfg.expert_ff_len / ff_w;
+                if ((ff_loc % moe_k_align) != 0) continue;
+                moe_ff_ways  = ff_w;
+                moe_ep_ways  = ep_w;
+                moe_ff_local = ff_loc;
+                break;
             }
         }
-        shexp_ff = cfg.expert_shared_ff_len;
+        ff_local  = has_moe ? moe_ff_local : (cfg.n_ff / tp);
+        exp_local = has_moe ? (cfg.expert_count / moe_ep_ways) : 0;
+        shexp_ff  = has_moe ? cfg.expert_shared_ff_len : 0;
 
         idx_n_head = cfg.indexer_n_head > 0 ? cfg.indexer_n_head : 4;
         idx_dim    = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : 128;
         kpool      = cfg.indexer_kpool > 0 ? cfg.indexer_kpool : 4;
         top_k      = cfg.indexer_top_k > 0 ? cfg.indexer_top_k : 2048;
+        if (wide_slots > 1 && max_ctx > top_k + kpool - 1) max_ctx = top_k;
+        slot_ctx   = (wide_slots > 1) ? std::min(max_ctx, top_k + (kpool - 1)) : max_ctx;
         n_top_pool = std::max(1, top_k / kpool);
         max_blocks = (max_ctx + kpool - 1) / kpool + 1;
-        slot_ctx   = (wide_slots > 1) ? std::min(max_ctx, top_k + (kpool - 1)) : max_ctx;
         qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
+        raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
-        // Direct Sharded BF16 PLE initialization (0 B VRAM, 0 B extra disk, io_uring + pread + PLERowCache!)
+        // PLE table initialization: external INT8+BF16 binary (XeBit4) OR direct 128-shard BF16 PLE (io_uring + pread + PLERowCache!)
         if (has_ple) {
-            ple_is_sharded = true;
-            ple_sharded_tbl = sf.ple_sharded;
-            ple_table_type = GGML_PLE_BF16_SHARDED;
-            ple_head_dim = ple_sharded_tbl.row_dim;
-            ple_emb_dim  = cfg.ple_n_heads * ple_head_dim;
-            ple_row_bytes = ple_sharded_tbl.row_bytes;
-            ple_n_rows    = ple_sharded_tbl.total_rows;
-            ple_scale     = 1.0f;
-
-            validate_ple_metadata(
-                cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
-                ple_head_dim, static_cast<int64_t>(ple_head_dim), ple_n_rows,
-                cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
-            );
-
-            ple_sharded_files.reserve(ple_sharded_tbl.file_paths.size());
-            for (const std::string& fp : ple_sharded_tbl.file_paths) {
-                ple_sharded_files.push_back(std::make_unique<MappedFile>(fp, /*random_access=*/true));
+            if (sf.has_ple_bin) {
+                ple_is_sharded = false;
+                ple_head_dim   = static_cast<int>(sf.ple_header.row_dim);
+                ple_emb_dim    = ple_head_dim * cfg.ple_n_heads;
+                ple_table_type = GGML_PLE_INT8_BF16;
+                ple_row_bytes  = static_cast<size_t>(sf.ple_header.row_stride);
+                ple_n_rows     = static_cast<int64_t>(sf.ple_header.num_rows);
+                ple_scale      = 1.0f;
+                validate_ple_metadata(
+                    cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
+                    ple_head_dim, static_cast<uint64_t>(ple_head_dim), ple_n_rows,
+                    cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
+                );
+                ple_owned_file = std::make_unique<MappedFile>(sf.ple_bin_path, /*random_access=*/true);
+                ple_file_off   = sf.ple_header.data_offset;
+                ple_table_ptr  = ple_owned_file->data + ple_file_off;
+                ple_owned_file->advise_random(ple_table_ptr, static_cast<size_t>(ple_n_rows) * ple_row_bytes);
+            } else {
+                ple_is_sharded = true;
+                ple_sharded_tbl = sf.ple_sharded;
+                ple_table_type = GGML_PLE_BF16_SHARDED;
+                ple_head_dim = ple_sharded_tbl.row_dim;
+                ple_emb_dim  = cfg.ple_n_heads * ple_head_dim;
+                ple_row_bytes = ple_sharded_tbl.row_bytes;
+                ple_n_rows    = ple_sharded_tbl.total_rows;
+                ple_scale     = 1.0f;
+                validate_ple_metadata(
+                    cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_n_heads,
+                    ple_head_dim, static_cast<uint64_t>(ple_head_dim), ple_n_rows,
+                    cfg.ple_layer_multipliers, cfg.ple_head_offsets, cfg.ple_head_vocab_sizes
+                );
+                ple_sharded_files.reserve(ple_sharded_tbl.file_paths.size());
+                for (const std::string& fp : ple_sharded_tbl.file_paths) {
+                    ple_sharded_files.push_back(std::make_unique<MappedFile>(fp, /*random_access=*/true));
+                }
             }
             ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
             ple_dedup_pages.reserve(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
@@ -2118,8 +2181,12 @@ public:
 #ifndef _WIN32
             ple_use_pread = env_flag("B70_PLE_PREAD", true);
             ple_fadvise   = env_flag("B70_PLE_FADVISE", false);
-            if (env_flag("B70_PLE_URING", true) && !ple_sharded_files.empty() && ple_sharded_files[0]->fd >= 0) {
-                (void)ple_uring.init(ple_sharded_files[0]->fd, 0u, ple_row_bytes, ple_n_rows);
+            if (env_flag("B70_PLE_URING", true)) {
+                if (!ple_is_sharded && ple_owned_file && ple_owned_file->fd >= 0) {
+                    (void)ple_uring.init(ple_owned_file->fd, ple_file_off, ple_row_bytes, ple_n_rows);
+                } else if (ple_is_sharded && !ple_sharded_files.empty() && ple_sharded_files[0]->fd >= 0) {
+                    (void)ple_uring.init(ple_sharded_files[0]->fd, 0u, ple_row_bytes, ple_n_rows);
+                }
             }
 #else
             ple_use_pread = false;
@@ -2204,10 +2271,13 @@ public:
             }
         }
 
+        const bool q8_hc  = is_xe && !env_flag("B70_XEBIT4_BF16_HC",  false);
+        const bool q8_lmh = is_xe && !env_flag("B70_XEBIT4_BF16_LMH", false);
+        const bool q8_ba  = is_xe && !env_flag("B70_XEBIT4_BF16_BA",  false);
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         std::vector<uint8_t> moe_src_buf;
         std::vector<std::vector<uint8_t>> moe_rank_stage;
-        if (tp > 1 && moe_ep_ways == 1 && moe_ff_ways == tp) {
+        if (!is_xe && tp > 1 && moe_ep_ways == 1 && moe_ff_ways == tp) {
             moe_src_buf.resize(64u * 1024u * 1024u);
             moe_rank_stage.resize(static_cast<size_t>(tp));
             for (int r = 0; r < tp; ++r) moe_rank_stage[static_cast<size_t>(r)].resize(16u * 1024u * 1024u);
@@ -2235,22 +2305,53 @@ public:
         auto rel_sf = [&](const SFTensorInfo& ti, int r) -> const MappedFile* {
             return (r == tp - 1) ? ti.file_ptr : nullptr;
         };
+        auto upload_xe2d = [&](int r, const std::string& pfx, int n0 = 0, int nc = -1, int k0 = 0, int kc = -1) -> DevWeight {
+            const auto& qt = sf.require(pfx + ".q_pack");
+            const auto& ut = sf.require(pfx + ".u_pack");
+            const auto& dt = sf.require(pfx + ".d_row");
+            return devs[r].upload_sf_xebit4_2d(qt, ut, dt, cfg.had_seed, cfg.had_block, n0, nc, k0, kc, &stage, rel_sf(qt, r));
+        };
         auto load_sf_hc = [&](int r, const std::string& pfx, bool need_inject) -> HCWeights {
             HCWeights w;
             w.norm = devs[r].upload_sf_f32(sf.require(pfx + ".hc_norm.weight"), /*add_offset=*/1.0f);
-            const auto& dt = sf.require(pfx + ".input_mix_weight_down.weight");
-            const auto& ut = sf.require(pfx + ".input_mix_weight_up.weight");
-            w.up = devs[r].upload_sf_bf16_2d(ut, 0, -1, 0, -1, stage, rel_sf(ut, r));
-            if (need_inject) {
-                const auto& it = sf.require(pfx + ".block_inject_weight.weight");
-                w.fused_down_inject = true;
-                w.down_inject = devs[r].upload_sf_bf16_2d_concat_n({
-                    {&dt, 0, static_cast<int>(dt.shape[0])},
-                    {&it, 0, static_cast<int>(it.shape[0])}
-                }, stage);
-            } else {
+            if (is_xe && sf.has_xebit4(pfx + ".input_mix_weight_down")) {
                 w.fused_down_inject = false;
-                w.down = devs[r].upload_sf_bf16_2d(dt, 0, -1, 0, -1, stage, rel_sf(dt, r));
+                w.down = upload_xe2d(r, pfx + ".input_mix_weight_down");
+                w.up   = upload_xe2d(r, pfx + ".input_mix_weight_up");
+                if (need_inject) {
+                    const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                    w.inject = devs[r].upload_sf_2d_bf16_or_q8p(it, false, 0, 0, stage, rel_sf(it, r));
+                }
+            } else if (is_xe) {
+                const auto& dt = sf.require(pfx + ".input_mix_weight_down.weight");
+                const auto& ut = sf.require(pfx + ".input_mix_weight_up.weight");
+                w.up = devs[r].upload_sf_2d_bf16_or_q8p(ut, q8_hc, 0, 0, stage, rel_sf(ut, r));
+                if (need_inject) {
+                    const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                    w.fused_down_inject = true;
+                    w.down_inject = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                        dt, 0, static_cast<int>(dt.shape[0]),
+                        it, 0, static_cast<int>(it.shape[0]),
+                        q8_hc, stage, rel_sf(dt, r), rel_sf(it, r));
+                } else {
+                    w.fused_down_inject = false;
+                    w.down = devs[r].upload_sf_2d_bf16_or_q8p(dt, q8_hc, 0, 0, stage, rel_sf(dt, r));
+                }
+            } else {
+                const auto& dt = sf.require(pfx + ".input_mix_weight_down.weight");
+                const auto& ut = sf.require(pfx + ".input_mix_weight_up.weight");
+                w.up = devs[r].upload_sf_bf16_2d(ut, 0, -1, 0, -1, stage, rel_sf(ut, r));
+                if (need_inject) {
+                    const auto& it = sf.require(pfx + ".block_inject_weight.weight");
+                    w.fused_down_inject = true;
+                    w.down_inject = devs[r].upload_sf_bf16_2d_concat_n({
+                        {&dt, 0, static_cast<int>(dt.shape[0])},
+                        {&it, 0, static_cast<int>(it.shape[0])}
+                    }, stage);
+                } else {
+                    w.fused_down_inject = false;
+                    w.down = devs[r].upload_sf_bf16_2d(dt, 0, -1, 0, -1, stage, rel_sf(dt, r));
+                }
             }
             return w;
         };
@@ -2260,32 +2361,76 @@ public:
         const int total_layers_to_load = (mtp_draft > 0 && has_mtp) ? (n_trunk + 1) : n_trunk;
 
         std::vector<int32_t> shortlist_ids;
-        if (use_mtp_shortlist) {
+        if (want_shortlist_ids) {
             std::vector<int32_t> specials = cfg.control_token_ids;
             if (cfg.bos_id >= 0) specials.push_back(cfg.bos_id);
             if (cfg.eos_id >= 0) specials.push_back(cfg.eos_id);
             if (cfg.eot_id >= 0) specials.push_back(cfg.eot_id);
             if (cfg.ple_eos_token_id >= 0) specials.push_back(cfg.ple_eos_token_id);
             shortlist_ids = build_mtp_shortlist_ids(cfg.vocab_size, mtp_shortlist_size, specials);
+            // Round down/pad to multiple of 16 per rank for clean 16-col XeBit4 ESIMD alignment
+            if (has_draft_lmh && !shortlist_ids.empty()) {
+                const int align_v = 16 * tp;
+                const int aligned_n = (static_cast<int>(shortlist_ids.size()) / align_v) * align_v;
+                if (aligned_n >= align_v) {
+                    std::vector<int32_t> trimmed;
+                    trimmed.reserve(static_cast<size_t>(aligned_n));
+                    const int trim_drop = static_cast<int>(shortlist_ids.size()) - aligned_n;
+                    int drop_start = aligned_n - static_cast<int>(specials.size());
+                    if (drop_start < 0) drop_start = 0;
+                    for (int i = 0; i < static_cast<int>(shortlist_ids.size()); ++i) {
+                        if (i >= drop_start && i < drop_start + trim_drop) continue;
+                        trimmed.push_back(shortlist_ids[static_cast<size_t>(i)]);
+                    }
+                    shortlist_ids.swap(trimmed);
+                }
+            }
             mtp_shortlist_size = static_cast<int>(shortlist_ids.size());
         }
 
         for (int r = 0; r < tp; ++r) {
-            ranks[r].tok_embd = devs[r].upload_sf_bf16_2d(emb_ti, 0, -1, 0, -1, stage, rel_sf(emb_ti, r));
             ranks[r].v_start  = (cfg.vocab_size * r) / tp;
             const int v_end   = (cfg.vocab_size * (r + 1)) / tp;
             ranks[r].v_count  = v_end - ranks[r].v_start;
-            ranks[r].lm_head  = devs[r].upload_sf_bf16_2d(lm_ti, ranks[r].v_start, ranks[r].v_count, 0, -1, stage, rel_sf(lm_ti, r));
-            if (use_mtp_shortlist && !shortlist_ids.empty()) {
-                ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
-                const int mv_end     = (mtp_shortlist_size * (r + 1)) / tp;
-                ranks[r].mtp_v_count = mv_end - ranks[r].mtp_v_start;
-                ranks[r].mtp_lm_head_short = devs[r].upload_sf_bf16_2d_row_indices(
-                    lm_ti, shortlist_ids.data() + ranks[r].mtp_v_start, ranks[r].mtp_v_count, stage);
-                ranks[r].d_shortlist_map = devs[r].alloc_dev<int32_t>(static_cast<size_t>(ranks[r].mtp_v_count));
-                devs[r].q.memcpy(ranks[r].d_shortlist_map,
-                                 shortlist_ids.data() + ranks[r].mtp_v_start,
-                                 sizeof(int32_t) * static_cast<size_t>(ranks[r].mtp_v_count)).wait();
+            if (is_xe) {
+                ranks[r].tok_embd = devs[r].upload_sf_2d_bf16_or_q8p(emb_ti, false, 0, 0, stage, rel_sf(emb_ti, r));
+                ranks[r].lm_head  = devs[r].upload_sf_2d_bf16_or_q8p(lm_ti, q8_lmh, ranks[r].v_start, ranks[r].v_count, stage, rel_sf(lm_ti, r));
+                if (use_mtp_shortlist) {
+                    if (has_draft_lmh && !shortlist_ids.empty()) {
+                        ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                        const int mv_end     = (mtp_shortlist_size * (r + 1)) / tp;
+                        ranks[r].mtp_v_count = mv_end - ranks[r].mtp_v_start;
+                        ranks[r].mtp_lm_head_short = devs[r].upload_sf_xebit4_2d_row_indices(
+                            sf.require("lm_head_draft.q_pack"), sf.require("lm_head_draft.u_pack"), sf.require("lm_head_draft.d_row"),
+                            shortlist_ids.data() + ranks[r].mtp_v_start, ranks[r].mtp_v_count,
+                            cfg.had_seed, cfg.had_block, stage);
+                        ranks[r].d_shortlist_map = devs[r].alloc_dev<int32_t>(static_cast<size_t>(ranks[r].mtp_v_count));
+                        devs[r].q.memcpy(ranks[r].d_shortlist_map,
+                                         shortlist_ids.data() + ranks[r].mtp_v_start,
+                                         static_cast<size_t>(ranks[r].mtp_v_count) * sizeof(int32_t));
+                        devs[r].q.wait();
+                    } else if (has_draft_lmh) {
+                        ranks[r].mtp_v_start = ranks[r].v_start;
+                        ranks[r].mtp_v_count = ranks[r].v_count;
+                        ranks[r].mtp_lm_head_short = upload_xe2d(r, "lm_head_draft", ranks[r].v_start, ranks[r].v_count);
+                        ranks[r].d_shortlist_map = nullptr;
+                    }
+                }
+            } else {
+                ranks[r].tok_embd = devs[r].upload_sf_bf16_2d(emb_ti, 0, -1, 0, -1, stage, rel_sf(emb_ti, r));
+                ranks[r].lm_head  = devs[r].upload_sf_bf16_2d(lm_ti, ranks[r].v_start, ranks[r].v_count, 0, -1, stage, rel_sf(lm_ti, r));
+                if (use_mtp_shortlist && !shortlist_ids.empty()) {
+                    ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                    const int mv_end     = (mtp_shortlist_size * (r + 1)) / tp;
+                    ranks[r].mtp_v_count = mv_end - ranks[r].mtp_v_start;
+                    ranks[r].mtp_lm_head_short = devs[r].upload_sf_bf16_2d_row_indices(
+                        lm_ti, shortlist_ids.data() + ranks[r].mtp_v_start, ranks[r].mtp_v_count, stage);
+                    ranks[r].d_shortlist_map = devs[r].alloc_dev<int32_t>(static_cast<size_t>(ranks[r].mtp_v_count));
+                    devs[r].q.memcpy(ranks[r].d_shortlist_map,
+                                     shortlist_ids.data() + ranks[r].mtp_v_start,
+                                     sizeof(int32_t) * static_cast<size_t>(ranks[r].mtp_v_count));
+                    devs[r].q.wait();
+                }
             }
             ranks[r].hc_head = load_sf_hc(r, "model.language_model.hyper_connection_mixer", false);
             ranks[r].layers.resize(total_layers_to_load);
@@ -2303,9 +2448,8 @@ public:
             const bool is_rec   = cfg.layer_is_recurrent[static_cast<size_t>(l)];
             const bool is_ple_l = cfg.layer_is_ple[static_cast<size_t>(l)];
             const bool local_mtp_layer = tp_local_mtp && is_mtp_l;
-            const int r_end = local_mtp_layer ? 1 : tp;
 
-            for (int r = 0; r < r_end; ++r) {
+            for (int r = 0; r < tp; ++r) {
                 auto& lw = ranks[r].layers[l];
                 lw.is_recurrent = is_rec;
                 lw.is_ple       = is_ple_l;
@@ -2316,10 +2460,15 @@ public:
             if (is_ple_l) {
                 const auto& pk = sf.require(pfx + "ple.key_proj.weight");
                 const auto& pv = sf.require(pfx + "ple.value_proj.weight");
-                for (int r = 0; r < r_end; ++r) {
+                for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
-                    lw.ple_key        = devs[r].upload_sf_bf16_2d(pk, 0, -1, 0, -1, stage, rel_sf(pk, r));
-                    lw.ple_value      = devs[r].upload_sf_bf16_2d(pv, 0, -1, 0, -1, stage, rel_sf(pv, r));
+                    if (is_xe) {
+                        lw.ple_key   = devs[r].upload_sf_2d_bf16_or_q8p(pk, false, 0, 0, stage, rel_sf(pk, r));
+                        lw.ple_value = devs[r].upload_sf_2d_bf16_or_q8p(pv, false, 0, 0, stage, rel_sf(pv, r));
+                    } else {
+                        lw.ple_key   = devs[r].upload_sf_bf16_2d(pk, 0, -1, 0, -1, stage, rel_sf(pk, r));
+                        lw.ple_value = devs[r].upload_sf_bf16_2d(pv, 0, -1, 0, -1, stage, rel_sf(pv, r));
+                    }
                     lw.ple_norm_key   = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_key.weight"), 1.0f);
                     lw.ple_norm_query = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_query.weight"), 1.0f);
                     lw.ple_norm_conv  = devs[r].upload_sf_f32(sf.require(pfx + "ple.norm_conv.weight"), 1.0f);
@@ -2329,15 +2478,11 @@ public:
             }
 
             if (!is_rec) {
-                const auto& wq_ti = sf.require(pfx + "self_attn.q_proj.weight");
-                const auto& wk_ti = sf.require(pfx + "self_attn.k_proj.weight");
-                const auto& wv_ti = sf.require(pfx + "self_attn.v_proj.weight");
-                const auto& wo_ti = sf.require(pfx + "self_attn.o_proj.weight");
                 const auto* iqk = sf.find(pfx + "self_attn.indexer.index_qk_proj.weight");
                 const auto* iqn = sf.find(pfx + "self_attn.indexer.q_layernorm.weight");
                 const auto* ikn = sf.find(pfx + "self_attn.indexer.k_layernorm.weight");
                 const bool layer_qsa = (iqk != nullptr && iqn != nullptr && ikn != nullptr && qsa_can_trigger);
-                for (int r = 0; r < r_end; ++r) {
+                for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
                     const bool unsharded = (tp == 1) || local_mtp_layer;
                     lw.h_heads  = unsharded ? cfg.n_heads    : h_local;
@@ -2346,16 +2491,34 @@ public:
                     const int l_kv_blks = l_kv_dim / 32;
                     const int kv_head_start = (cfg.n_kv_heads >= tp) ? (r * kv_local) : (r / ranks_per_kv);
                     const int kv_row0 = kv_head_start * cfg.head_dim;
-                    if (unsharded) {
-                        lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, 0, -1, 0, -1, stage, rel_sf(wq_ti, r));
-                        lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, 0, -1, 0, -1, stage, rel_sf(wk_ti, r));
-                        lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, 0, -1, 0, -1, stage, rel_sf(wv_ti, r));
-                        lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, 0, -1, stage, rel_sf(wo_ti, r));
+                    if (is_xe) {
+                        if (unsharded) {
+                            lw.wq = upload_xe2d(r, pfx + "self_attn.q_proj");
+                            lw.wk = upload_xe2d(r, pfx + "self_attn.k_proj");
+                            lw.wv = upload_xe2d(r, pfx + "self_attn.v_proj");
+                            lw.wo = upload_xe2d(r, pfx + "self_attn.o_proj");
+                        } else {
+                            lw.wq = upload_xe2d(r, pfx + "self_attn.q_proj", r * 2 * q_dim_loc, 2 * q_dim_loc);
+                            lw.wk = upload_xe2d(r, pfx + "self_attn.k_proj", kv_row0, kv_dim_loc);
+                            lw.wv = upload_xe2d(r, pfx + "self_attn.v_proj", kv_row0, kv_dim_loc);
+                            lw.wo = upload_xe2d(r, pfx + "self_attn.o_proj", 0, -1, r * q_dim_loc, q_dim_loc);
+                        }
                     } else {
-                        lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, 0, -1, stage, rel_sf(wq_ti, r));
-                        lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wk_ti, r));
-                        lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wv_ti, r));
-                        lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, r * q_dim_loc, q_dim_loc, stage, rel_sf(wo_ti, r));
+                        const auto& wq_ti = sf.require(pfx + "self_attn.q_proj.weight");
+                        const auto& wk_ti = sf.require(pfx + "self_attn.k_proj.weight");
+                        const auto& wv_ti = sf.require(pfx + "self_attn.v_proj.weight");
+                        const auto& wo_ti = sf.require(pfx + "self_attn.o_proj.weight");
+                        if (unsharded) {
+                            lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, 0, -1, 0, -1, stage, rel_sf(wq_ti, r));
+                            lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, 0, -1, 0, -1, stage, rel_sf(wk_ti, r));
+                            lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, 0, -1, 0, -1, stage, rel_sf(wv_ti, r));
+                            lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, 0, -1, stage, rel_sf(wo_ti, r));
+                        } else {
+                            lw.wq = devs[r].upload_sf_bf16_2d(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, 0, -1, stage, rel_sf(wq_ti, r));
+                            lw.wk = devs[r].upload_sf_bf16_2d(wk_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wk_ti, r));
+                            lw.wv = devs[r].upload_sf_bf16_2d(wv_ti, kv_row0, kv_dim_loc, 0, -1, stage, rel_sf(wv_ti, r));
+                            lw.wo = devs[r].upload_sf_bf16_2d(wo_ti, 0, -1, r * q_dim_loc, q_dim_loc, stage, rel_sf(wo_ti, r));
+                        }
                     }
                     lw.q_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.q_norm.weight"), 1.0f);
                     lw.k_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.k_norm.weight"), 1.0f);
@@ -2376,60 +2539,100 @@ public:
                     }
                     if (layer_qsa) {
                         lw.has_qsa = true;
-                        lw.idx_q_proj = devs[r].upload_sf_bf16_2d(*iqk, 0, idx_n_head * idx_dim, 0, -1, stage, nullptr);
-                        lw.idx_k_proj = devs[r].upload_sf_bf16_2d(*iqk, idx_n_head * idx_dim, idx_dim, 0, -1, stage, rel_sf(*iqk, r));
+                        if (is_xe) {
+                            lw.idx_q_proj = devs[r].upload_sf_2d_bf16_or_q8p(*iqk, false, 0, idx_n_head * idx_dim, stage, nullptr);
+                            lw.idx_k_proj = devs[r].upload_sf_2d_bf16_or_q8p(*iqk, false, idx_n_head * idx_dim, idx_dim, stage, rel_sf(*iqk, r));
+                        } else {
+                            lw.idx_q_proj = devs[r].upload_sf_bf16_2d(*iqk, 0, idx_n_head * idx_dim, 0, -1, stage, nullptr);
+                            lw.idx_k_proj = devs[r].upload_sf_bf16_2d(*iqk, idx_n_head * idx_dim, idx_dim, 0, -1, stage, rel_sf(*iqk, r));
+                        }
                         lw.idx_q_norm = devs[r].upload_sf_f32(*iqn, 1.0f);
                         lw.idx_k_norm = devs[r].upload_sf_f32(*ikn, 1.0f);
-                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(RAW_RING) * idx_dim);
+                        lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
                         lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
                     }
                 }
             } else {
                 // Gated DeltaNet: native HF grouped V-head layout (fuse in_proj_qkv + in_proj_z -> wqkv_z; in_proj_b + in_proj_a -> w_ba)
-                const auto& qkv_ti = sf.require(pfx + "linear_attn.in_proj_qkv.weight");
-                const auto& z_ti   = sf.require(pfx + "linear_attn.in_proj_z.weight");
-                const auto& in_b   = sf.require(pfx + "linear_attn.in_proj_b.weight");
-                const auto& in_a   = sf.require(pfx + "linear_attn.in_proj_a.weight");
-                const auto& out_ti = sf.require(pfx + "linear_attn.out_proj.weight");
-                const auto& c1d    = sf.require(pfx + "linear_attn.conv1d.weight");
-                const auto& alog   = sf.require(pfx + "linear_attn.A_log");
-                const auto& dtb    = sf.require(pfx + "linear_attn.dt_bias");
-                const auto& snrm   = sf.require(pfx + "linear_attn.norm.weight");
+                const auto& in_b  = sf.require(pfx + "linear_attn.in_proj_b.weight");
+                const auto& in_a  = sf.require(pfx + "linear_attn.in_proj_a.weight");
+                const auto& c1d   = sf.require(pfx + "linear_attn.conv1d.weight");
+                const auto& alog  = sf.require(pfx + "linear_attn.A_log");
+                const auto& dtb   = sf.require(pfx + "linear_attn.dt_bias");
+                const auto& snrm  = sf.require(pfx + "linear_attn.norm.weight");
 
-                for (int r = 0; r < r_end; ++r) {
+                for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
                     lw.fused_qkv_z = true;
                     lw.fused_ba    = true;
+                    if (is_xe) {
+                        const auto& qkv_q = sf.require(pfx + "linear_attn.in_proj_qkv.q_pack");
+                        const auto& qkv_u = sf.require(pfx + "linear_attn.in_proj_qkv.u_pack");
+                        const auto& qkv_d = sf.require(pfx + "linear_attn.in_proj_qkv.d_row");
+                        const auto& z_q   = sf.require(pfx + "linear_attn.in_proj_z.q_pack");
+                        const auto& z_u   = sf.require(pfx + "linear_attn.in_proj_z.u_pack");
+                        const auto& z_d   = sf.require(pfx + "linear_attn.in_proj_z.d_row");
+                        if (tp == 1) {
+                            lw.wqkv_z = devs[r].upload_sf_xebit4_2d_concat_n({
+                                {&qkv_q, &qkv_u, &qkv_d, 0, static_cast<int>(qkv_q.shape[1])},
+                                {&z_q,   &z_u,   &z_d,   0, static_cast<int>(z_q.shape[1])}
+                            }, cfg.had_seed, cfg.had_block, stage);
+                            lw.w_ba = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                                in_b, 0, H_v, in_a, 0, H_v, q8_ba, stage, rel_sf(in_b, r), rel_sf(in_a, r));
+                            lw.ssm_out = upload_xe2d(r, pfx + "linear_attn.out_proj");
+                        } else {
+                            std::vector<DeviceContext::XeBit4NSegment> segs;
+                            if (gdn_shard_qk) {
+                                segs.push_back({&qkv_q, &qkv_u, &qkv_d, r * qk_dim, qk_dim});
+                                segs.push_back({&qkv_q, &qkv_u, &qkv_d, qk_dim_full + r * qk_dim, qk_dim});
+                            } else {
+                                segs.push_back({&qkv_q, &qkv_u, &qkv_d, 0, 2 * qk_dim_full});
+                            }
+                            segs.push_back({&qkv_q, &qkv_u, &qkv_d, 2 * qk_dim_full + r * v_dim_loc, v_dim_loc});
+                            segs.push_back({&z_q,   &z_u,   &z_d,   r * v_dim_loc, v_dim_loc});
+                            lw.wqkv_z = devs[r].upload_sf_xebit4_2d_concat_n(segs, cfg.had_seed, cfg.had_block, stage);
+                            lw.w_ba = devs[r].upload_sf_2d_concat_bf16_or_q8p(
+                                in_b, r * hv_local, hv_local, in_a, r * hv_local, hv_local, q8_ba, stage, rel_sf(in_b, r), rel_sf(in_a, r));
+                            lw.ssm_out = upload_xe2d(r, pfx + "linear_attn.out_proj", 0, -1, r * v_dim_loc, v_dim_loc);
+                        }
+                    } else {
+                        const auto& qkv_ti = sf.require(pfx + "linear_attn.in_proj_qkv.weight");
+                        const auto& z_ti   = sf.require(pfx + "linear_attn.in_proj_z.weight");
+                        const auto& out_ti = sf.require(pfx + "linear_attn.out_proj.weight");
+                        if (tp == 1) {
+                            lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n({
+                                {&qkv_ti, 0, static_cast<int>(qkv_ti.shape[0])},
+                                {&z_ti,   0, static_cast<int>(z_ti.shape[0])}
+                            }, stage);
+                            lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
+                                {&in_b, 0, H_v},
+                                {&in_a, 0, H_v}
+                            }, stage);
+                            lw.ssm_out = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, 0, -1, stage, rel_sf(out_ti, r));
+                        } else {
+                            std::vector<DeviceContext::SfBF16NSegment> segs;
+                            if (gdn_shard_qk) {
+                                segs.push_back({&qkv_ti, r * qk_dim, qk_dim});
+                                segs.push_back({&qkv_ti, qk_dim_full + r * qk_dim, qk_dim});
+                            } else {
+                                segs.push_back({&qkv_ti, 0, 2 * qk_dim_full});
+                            }
+                            segs.push_back({&qkv_ti, 2 * qk_dim_full + r * v_dim_loc, v_dim_loc});
+                            segs.push_back({&z_ti,   r * v_dim_loc, v_dim_loc});
+                            lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n(segs, stage);
+                            lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
+                                {&in_b, r * hv_local, hv_local},
+                                {&in_a, r * hv_local, hv_local}
+                            }, stage);
+                            lw.ssm_out = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, r * v_dim_loc, v_dim_loc, stage, rel_sf(out_ti, r));
+                        }
+                    }
+
                     if (tp == 1) {
-                        lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n({
-                            {&qkv_ti, 0, static_cast<int>(qkv_ti.shape[0])},
-                            {&z_ti,   0, static_cast<int>(z_ti.shape[0])}
-                        }, stage);
-                        lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
-                            {&in_b, 0, H_v},
-                            {&in_a, 0, H_v}
-                        }, stage);
-                        lw.ssm_out     = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, 0, -1, stage, rel_sf(out_ti, r));
                         lw.ssm_conv1d  = devs[r].upload_sf_f32(c1d, 0.0f);
                         lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true);
                         lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f);
                     } else {
-                        std::vector<DeviceContext::SfBF16NSegment> segs;
-                        if (gdn_shard_qk) {
-                            segs.push_back({&qkv_ti, r * qk_dim, qk_dim});
-                            segs.push_back({&qkv_ti, qk_dim_full + r * qk_dim, qk_dim});
-                        } else {
-                            segs.push_back({&qkv_ti, 0, 2 * qk_dim_full});
-                        }
-                        segs.push_back({&qkv_ti, 2 * qk_dim_full + r * v_dim_loc, v_dim_loc});
-                        segs.push_back({&z_ti,   r * v_dim_loc, v_dim_loc});
-                        lw.wqkv_z = devs[r].upload_sf_bf16_2d_concat_n(segs, stage);
-                        lw.w_ba = devs[r].upload_sf_bf16_2d_concat_n({
-                            {&in_b, r * hv_local, hv_local},
-                            {&in_a, r * hv_local, hv_local}
-                        }, stage);
-                        lw.ssm_out = devs[r].upload_sf_bf16_2d(out_ti, 0, -1, r * v_dim_loc, v_dim_loc, stage, rel_sf(out_ti, r));
-
                         std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4u);
                         auto rd_bf16_slice = [&](size_t off_e, size_t cnt_e, float* dst) {
                             for (size_t i = 0; i < cnt_e; ++i) dst[i] = bf16_bits_to_f32(rd_u16(c1d.host_ptr + 2u * (off_e + i)));
@@ -2444,7 +2647,8 @@ public:
                         rd_bf16_slice(static_cast<size_t>(2 * qk_dim_full + r * v_dim_loc) * 4u, static_cast<size_t>(v_dim_loc) * 4u,
                                       conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4u);
                         lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
-                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
+                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float));
+                        devs[r].q.wait();
                         lw.ssm_a       = devs[r].upload_sf_f32(alog, 0.0f, /*neg_exp=*/true, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
                         lw.ssm_dt_bias = devs[r].upload_sf_f32(dtb, 0.0f, false, static_cast<size_t>(r * hv_local), static_cast<size_t>(hv_local));
                     }
@@ -2453,139 +2657,42 @@ public:
                 }
             }
 
-            // MoE FFN (256 experts + shared expert — pure 4-way n_ff-split on TP=4!)
-            const auto& rtr   = sf.require(pfx + "mlp.gate.weight");
-            const auto& gu_ti = sf.require(pfx + "mlp.experts.gate_up_proj");
-            const auto& dn_ti = sf.require(pfx + "mlp.experts.down_proj");
-            const auto& sg_ti = sf.require(pfx + "mlp.shared_expert.gate_proj.weight");
-            const auto& su_ti = sf.require(pfx + "mlp.shared_expert.up_proj.weight");
-            const auto& sd_ti = sf.require(pfx + "mlp.shared_expert.down_proj.weight");
-            const auto& sig   = sf.require(pfx + "mlp.shared_expert_gate.weight");
+            // MoE FFN (256 experts + shared expert)
+            const auto& rtr = sf.require(pfx + "mlp.gate.weight");
+            const auto& sig = sf.require(pfx + "mlp.shared_expert_gate.weight");
+            if (is_xe) {
+                const auto& gu_q = sf.require(pfx + "mlp.experts.gate_up_proj.q_pack");
+                const auto& gu_u = sf.require(pfx + "mlp.experts.gate_up_proj.u_pack");
+                const auto& gu_d = sf.require(pfx + "mlp.experts.gate_up_proj.d_row");
+                const auto& dn_q = sf.require(pfx + "mlp.experts.down_proj.q_pack");
+                const auto& dn_u = sf.require(pfx + "mlp.experts.down_proj.u_pack");
+                const auto& dn_d = sf.require(pfx + "mlp.experts.down_proj.d_row");
+                const auto& sg_q = sf.require(pfx + "mlp.shared_expert.gate_proj.q_pack");
+                const auto& sg_u = sf.require(pfx + "mlp.shared_expert.gate_proj.u_pack");
+                const auto& sg_d = sf.require(pfx + "mlp.shared_expert.gate_proj.d_row");
+                const auto& su_q = sf.require(pfx + "mlp.shared_expert.up_proj.q_pack");
+                const auto& su_u = sf.require(pfx + "mlp.shared_expert.up_proj.u_pack");
+                const auto& su_d = sf.require(pfx + "mlp.shared_expert.up_proj.d_row");
 
-            const int sff_full = static_cast<int>(sg_ti.shape[0]);
-            if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
-            int shexp_ways = 1;
-            if (tp > 1 && !local_mtp_layer) {
-                for (int sw = tp; sw >= 2; sw /= 2) {
-                    if ((tp % sw == 0) && (sff_full % sw == 0) && ((sff_full / sw) % 16 == 0)) {
-                        shexp_ways = sw;
-                        break;
+                const int sff_full = static_cast<int>(sg_q.shape[1]);
+                if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
+                int shexp_ways = 1;
+                if (tp > 1 && !local_mtp_layer) {
+                    for (int sw = tp; sw >= 2; sw /= 2) {
+                        if ((tp % sw == 0) && (sff_full % sw == 0) && ((sff_full / sw) % cfg.had_block == 0)) {
+                            shexp_ways = sw;
+                            break;
+                        }
                     }
                 }
-            }
-
-            const bool fast_1pass_moe = (tp > 1) && !local_mtp_layer && (moe_ep_ways == 1) && (moe_ff_ways == tp);
-            if (fast_1pass_moe) {
-                // Single-pass expert-by-expert BF16 MoE upload across all TP ranks:
-                // reads each expert from SSD EXACTLY ONCE (4x faster cold load on 4x TP=4, zero host RAM blowup!).
-                const int E_full = cfg.expert_count;
-                const int K_gu   = static_cast<int>(gu_ti.shape[2]);
-                const int N_dn   = static_cast<int>(dn_ti.shape[1]);
-                const int ff_loc = moe_ff_local;
-                const size_t gu_src_rb    = static_cast<size_t>(K_gu) * 2u;
-                const size_t gu_src_exp_b = gu_src_rb * static_cast<size_t>(2 * cfg.expert_ff_len);
-                const size_t gu_half_b    = static_cast<size_t>(ff_loc) * gu_src_rb;
-                const size_t gu_dst_exp_b = 2u * gu_half_b;
-
-                const size_t dn_src_rb    = static_cast<size_t>(cfg.expert_ff_len) * 2u;
-                const size_t dn_src_exp_b = dn_src_rb * static_cast<size_t>(N_dn);
-                const size_t dn_dst_rb    = static_cast<size_t>(ff_loc) * 2u;
-                const size_t dn_dst_exp_b = dn_dst_rb * static_cast<size_t>(N_dn);
-
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
+                    const bool unsharded = (tp == 1) || local_mtp_layer;
                     lw.is_moe = true;
                     lw.fused_moe_gu = true;
-                    lw.moe_e_lo   = 0;
-                    lw.moe_e_hi   = E_full;
-                    lw.moe_ff_loc = ff_loc;
-                    lw.moe_ep_w   = 1;
+                    lw.w_router = devs[r].upload_sf_2d_bf16_or_q8p(rtr, false, 0, 0, stage, rel_sf(rtr, r));
+                    if (r == 0) ++router_bf16_certified_layers;
 
-                    lw.w_gate_exps.type = GGML_BF16;
-                    lw.w_gate_exps.N = 2 * ff_loc;
-                    lw.w_gate_exps.K = K_gu;
-                    lw.w_gate_exps.n_experts = E_full;
-                    lw.w_gate_exps.row_bytes = gu_src_rb;
-                    lw.w_gate_exps.expert_bytes = gu_dst_exp_b;
-                    lw.w_gate_exps.nbytes = gu_dst_exp_b * static_cast<size_t>(E_full);
-                    lw.w_gate_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_gate_exps.nbytes);
-
-                    lw.w_down_exps.type = GGML_BF16;
-                    lw.w_down_exps.N = N_dn;
-                    lw.w_down_exps.K = ff_loc;
-                    lw.w_down_exps.n_experts = E_full;
-                    lw.w_down_exps.row_bytes = dn_dst_rb;
-                    lw.w_down_exps.expert_bytes = dn_dst_exp_b;
-                    lw.w_down_exps.nbytes = dn_dst_exp_b * static_cast<size_t>(E_full);
-                    lw.w_down_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_down_exps.nbytes);
-                }
-
-                // Pass 1: gate_up_proj [E_full, 2*FF, K] -> 1 contiguous 64 MiB pread + L1-hot 4-rank slice + parallel H2D!
-                const size_t gu_max_src = std::max<size_t>(1u, moe_src_buf.size() / std::max<size_t>(gu_src_exp_b, 1u));
-                const size_t gu_max_dst = std::max<size_t>(1u, moe_rank_stage[0].size() / std::max<size_t>(gu_dst_exp_b, 1u));
-                const size_t gu_max_e = std::min(gu_max_src, gu_max_dst);
-                std::vector<sycl::event> h2d_evs(static_cast<size_t>(tp));
-                for (int e = 0; e < E_full; ) {
-                    const int cnt = static_cast<int>(std::min<size_t>(gu_max_e, static_cast<size_t>(E_full - e)));
-                    read_sf_chunk_seq(gu_ti, static_cast<size_t>(e) * gu_src_exp_b,
-                                      static_cast<size_t>(cnt) * gu_src_exp_b, moe_src_buf.data());
-                    for (int i = 0; i < cnt; ++i) {
-                        const uint8_t* esrc = moe_src_buf.data() + static_cast<size_t>(i) * gu_src_exp_b;
-                        for (int r = 0; r < tp; ++r) {
-                            const int ff0 = r * ff_loc;
-                            uint8_t* edst = moe_rank_stage[static_cast<size_t>(r)].data() + static_cast<size_t>(i) * gu_dst_exp_b;
-                            std::memcpy(edst,             esrc + static_cast<size_t>(ff0) * gu_src_rb,                       gu_half_b);
-                            std::memcpy(edst + gu_half_b, esrc + static_cast<size_t>(cfg.expert_ff_len + ff0) * gu_src_rb, gu_half_b);
-                        }
-                    }
-                    for (int r = 0; r < tp; ++r) {
-                        h2d_evs[static_cast<size_t>(r)] = devs[r].q.memcpy(
-                            ranks[r].layers[l].w_gate_exps.ptr + static_cast<size_t>(e) * gu_dst_exp_b,
-                            moe_rank_stage[static_cast<size_t>(r)].data(), static_cast<size_t>(cnt) * gu_dst_exp_b);
-                    }
-                    for (int r = 0; r < tp; ++r) h2d_evs[static_cast<size_t>(r)].wait();
-                    e += cnt;
-                }
-
-                // Pass 2: down_proj [E_full, N, FF] -> 1 contiguous 64 MiB pread + L1-hot row scatter + parallel H2D!
-                const size_t dn_max_src = std::max<size_t>(1u, moe_src_buf.size() / std::max<size_t>(dn_src_exp_b, 1u));
-                const size_t dn_max_dst = std::max<size_t>(1u, moe_rank_stage[0].size() / std::max<size_t>(dn_dst_exp_b, 1u));
-                const size_t dn_max_e = std::min(dn_max_src, dn_max_dst);
-                for (int e = 0; e < E_full; ) {
-                    const int cnt = static_cast<int>(std::min<size_t>(dn_max_e, static_cast<size_t>(E_full - e)));
-                    read_sf_chunk_seq(dn_ti, static_cast<size_t>(e) * dn_src_exp_b,
-                                      static_cast<size_t>(cnt) * dn_src_exp_b, moe_src_buf.data());
-                    for (int i = 0; i < cnt; ++i) {
-                        const uint8_t* esrc = moe_src_buf.data() + static_cast<size_t>(i) * dn_src_exp_b;
-                        for (int n = 0; n < N_dn; ++n) {
-                            const uint8_t* rsrc = esrc + static_cast<size_t>(n) * dn_src_rb;
-                            for (int r = 0; r < tp; ++r) {
-                                uint8_t* rdst = moe_rank_stage[static_cast<size_t>(r)].data()
-                                              + static_cast<size_t>(i) * dn_dst_exp_b
-                                              + static_cast<size_t>(n) * dn_dst_rb;
-                                std::memcpy(rdst, rsrc + static_cast<size_t>(r) * dn_dst_rb, dn_dst_rb);
-                            }
-                        }
-                    }
-                    for (int r = 0; r < tp; ++r) {
-                        h2d_evs[static_cast<size_t>(r)] = devs[r].q.memcpy(
-                            ranks[r].layers[l].w_down_exps.ptr + static_cast<size_t>(e) * dn_dst_exp_b,
-                            moe_rank_stage[static_cast<size_t>(r)].data(), static_cast<size_t>(cnt) * dn_dst_exp_b);
-                    }
-                    for (int r = 0; r < tp; ++r) h2d_evs[static_cast<size_t>(r)].wait();
-                    e += cnt;
-                }
-            }
-
-            for (int r = 0; r < r_end; ++r) {
-                auto& lw = ranks[r].layers[l];
-                const bool unsharded = (tp == 1) || local_mtp_layer;
-                lw.is_moe = true;
-                lw.fused_moe_gu = true;
-                lw.w_router = devs[r].upload_sf_bf16_2d(rtr, 0, -1, 0, -1, stage, rel_sf(rtr, r));
-                if (r == 0) ++router_bf16_certified_layers;
-
-                if (!fast_1pass_moe) {
                     const int ep_idx = r / moe_ff_ways;
                     const int ff_idx = r % moe_ff_ways;
                     const int exp0   = unsharded ? 0 : (ep_idx * exp_local);
@@ -2598,59 +2705,237 @@ public:
                     lw.moe_ff_loc = ff_loc;
                     lw.moe_ep_w   = unsharded ? 1 : moe_ep_ways;
 
-                    lw.w_gate_exps = devs[r].upload_sf_bf16_3d_moe(
-                        gu_ti, exp0, exp_c, gu_split, cfg.expert_ff_len, ff0, ff_loc, 0, -1, stage, rel_sf(gu_ti, r));
-                    lw.w_down_exps = devs[r].upload_sf_bf16_3d_moe(
-                        dn_ti, exp0, exp_c, false, 0, 0, 0, gu_split ? ff0 : 0, gu_split ? ff_loc : -1, stage, rel_sf(dn_ti, r));
+                    lw.w_gate_exps = devs[r].upload_sf_xebit4_3d_moe(
+                        gu_q, gu_u, gu_d, cfg.had_seed, cfg.had_block,
+                        exp0, exp_c, gu_split, cfg.expert_ff_len, ff0, ff_loc, 0, -1, stage, rel_sf(gu_q, r));
+                    lw.w_down_exps = devs[r].upload_sf_xebit4_3d_moe(
+                        dn_q, dn_u, dn_d, cfg.had_seed, cfg.had_block,
+                        exp0, exp_c, false, 0, 0, 0, gu_split ? ff0 : 0, gu_split ? ff_loc : -1, stage, rel_sf(dn_q, r));
+
+                    const bool spread_ep = (tp == 4 && shexp_ways == 2);
+                    const bool rank_owns_shexp = local_mtp_layer
+                        ? true
+                        : ((shexp_ways == 1) ? (r == 0) : (spread_ep ? ((r & 1) == 0) : (r < shexp_ways)));
+                    if (rank_owns_shexp) {
+                        const int s_idx = (local_mtp_layer || shexp_ways == 1) ? 0 : (spread_ep ? (r >> 1) : r);
+                        const int sff_loc = sff_full / shexp_ways;
+                        lw.has_shexp = true;
+                        lw.fused_shexp_gu = true;
+                        lw.w_gate_shexp = devs[r].upload_sf_xebit4_2d_concat_n({
+                            {&sg_q, &sg_u, &sg_d, s_idx * sff_loc, sff_loc},
+                            {&su_q, &su_u, &su_d, s_idx * sff_loc, sff_loc}
+                        }, cfg.had_seed, cfg.had_block, stage);
+                        lw.w_down_shexp = upload_xe2d(r, pfx + "mlp.shared_expert.down_proj", 0, -1, s_idx * sff_loc, sff_loc);
+                        lw.w_gate_inp_shexp = devs[r].upload_sf_f32(sig, 0.0f);
+                    }
+                    devs[r].q.wait();
+                }
+            } else {
+                const auto& gu_ti = sf.require(pfx + "mlp.experts.gate_up_proj");
+                const auto& dn_ti = sf.require(pfx + "mlp.experts.down_proj");
+                const auto& sg_ti = sf.require(pfx + "mlp.shared_expert.gate_proj.weight");
+                const auto& su_ti = sf.require(pfx + "mlp.shared_expert.up_proj.weight");
+                const auto& sd_ti = sf.require(pfx + "mlp.shared_expert.down_proj.weight");
+
+                const int sff_full = static_cast<int>(sg_ti.shape[0]);
+                if (sff_full > 0 && shexp_ff == 0) shexp_ff = sff_full;
+                int shexp_ways = 1;
+                if (tp > 1 && !local_mtp_layer) {
+                    for (int sw = tp; sw >= 2; sw /= 2) {
+                        if ((tp % sw == 0) && (sff_full % sw == 0) && ((sff_full / sw) % 16 == 0)) {
+                            shexp_ways = sw;
+                            break;
+                        }
+                    }
                 }
 
-                const bool spread_ep = (tp == 4 && shexp_ways == 2);
-                const bool rank_owns_shexp = local_mtp_layer
-                    ? true
-                    : ((shexp_ways == 1) ? (r == 0) : (spread_ep ? ((r & 1) == 0) : (r < shexp_ways)));
-                if (rank_owns_shexp) {
-                    const int s_idx = (local_mtp_layer || shexp_ways == 1) ? 0 : (spread_ep ? (r >> 1) : r);
-                    const int sff_loc = sff_full / shexp_ways;
-                    lw.has_shexp = true;
-                    lw.fused_shexp_gu = true;
-                    lw.w_gate_shexp = devs[r].upload_sf_bf16_2d_concat_n({
-                        {&sg_ti, s_idx * sff_loc, sff_loc},
-                        {&su_ti, s_idx * sff_loc, sff_loc}
-                    }, stage);
-                    lw.w_down_shexp = devs[r].upload_sf_bf16_2d(sd_ti, 0, -1, s_idx * sff_loc, sff_loc, stage, rel_sf(sd_ti, r));
-                    lw.w_gate_inp_shexp = devs[r].upload_sf_f32(sig, 0.0f);
+                const bool fast_1pass_moe = (tp > 1) && !local_mtp_layer && (moe_ep_ways == 1) && (moe_ff_ways == tp);
+                if (fast_1pass_moe) {
+                    const int E_full = cfg.expert_count;
+                    const int K_gu   = static_cast<int>(gu_ti.shape[2]);
+                    const int N_dn   = static_cast<int>(dn_ti.shape[1]);
+                    const int ff_loc = moe_ff_local;
+                    const size_t gu_src_rb    = static_cast<size_t>(K_gu) * 2u;
+                    const size_t gu_src_exp_b = gu_src_rb * static_cast<size_t>(2 * cfg.expert_ff_len);
+                    const size_t gu_half_b    = static_cast<size_t>(ff_loc) * gu_src_rb;
+                    const size_t gu_dst_exp_b = 2u * gu_half_b;
+
+                    const size_t dn_src_rb    = static_cast<size_t>(cfg.expert_ff_len) * 2u;
+                    const size_t dn_src_exp_b = dn_src_rb * static_cast<size_t>(N_dn);
+                    const size_t dn_dst_rb    = static_cast<size_t>(ff_loc) * 2u;
+                    const size_t dn_dst_exp_b = dn_dst_rb * static_cast<size_t>(N_dn);
+
+                    for (int r = 0; r < tp; ++r) {
+                        auto& lw = ranks[r].layers[l];
+                        lw.is_moe = true;
+                        lw.fused_moe_gu = true;
+                        lw.moe_e_lo   = 0;
+                        lw.moe_e_hi   = E_full;
+                        lw.moe_ff_loc = ff_loc;
+                        lw.moe_ep_w   = 1;
+
+                        lw.w_gate_exps.type = GGML_BF16;
+                        lw.w_gate_exps.N = 2 * ff_loc;
+                        lw.w_gate_exps.K = K_gu;
+                        lw.w_gate_exps.n_experts = E_full;
+                        lw.w_gate_exps.row_bytes = gu_src_rb;
+                        lw.w_gate_exps.expert_bytes = gu_dst_exp_b;
+                        lw.w_gate_exps.nbytes = gu_dst_exp_b * static_cast<size_t>(E_full);
+                        lw.w_gate_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_gate_exps.nbytes);
+
+                        lw.w_down_exps.type = GGML_BF16;
+                        lw.w_down_exps.N = N_dn;
+                        lw.w_down_exps.K = ff_loc;
+                        lw.w_down_exps.n_experts = E_full;
+                        lw.w_down_exps.row_bytes = dn_dst_rb;
+                        lw.w_down_exps.expert_bytes = dn_dst_exp_b;
+                        lw.w_down_exps.nbytes = dn_dst_exp_b * static_cast<size_t>(E_full);
+                        lw.w_down_exps.ptr = devs[r].alloc_dev<uint8_t>(lw.w_down_exps.nbytes);
+                    }
+
+                    // Pass 1: gate_up_proj [E_full, 2*FF, K] -> 1 contiguous 64 MiB pread + L1-hot 4-rank slice + parallel H2D!
+                    const size_t gu_max_src = std::max<size_t>(1u, moe_src_buf.size() / std::max<size_t>(gu_src_exp_b, 1u));
+                    const size_t gu_max_dst = std::max<size_t>(1u, moe_rank_stage[0].size() / std::max<size_t>(gu_dst_exp_b, 1u));
+                    const size_t gu_max_e = std::min(gu_max_src, gu_max_dst);
+                    for (int e = 0; e < E_full; ) {
+                        const int cnt = static_cast<int>(std::min<size_t>(gu_max_e, static_cast<size_t>(E_full - e)));
+                        read_sf_chunk_seq(gu_ti, static_cast<size_t>(e) * gu_src_exp_b,
+                                          static_cast<size_t>(cnt) * gu_src_exp_b, moe_src_buf.data());
+                        for (int i = 0; i < cnt; ++i) {
+                            const uint8_t* esrc = moe_src_buf.data() + static_cast<size_t>(i) * gu_src_exp_b;
+                            for (int r = 0; r < tp; ++r) {
+                                const int ff0 = r * ff_loc;
+                                uint8_t* edst = moe_rank_stage[static_cast<size_t>(r)].data() + static_cast<size_t>(i) * gu_dst_exp_b;
+                                std::memcpy(edst,             esrc + static_cast<size_t>(ff0) * gu_src_rb,                       gu_half_b);
+                                std::memcpy(edst + gu_half_b, esrc + static_cast<size_t>(cfg.expert_ff_len + ff0) * gu_src_rb, gu_half_b);
+                            }
+                        }
+                        for (int r = 0; r < tp; ++r) {
+                            devs[r].q.memcpy(
+                                ranks[r].layers[l].w_gate_exps.ptr + static_cast<size_t>(e) * gu_dst_exp_b,
+                                moe_rank_stage[static_cast<size_t>(r)].data(), static_cast<size_t>(cnt) * gu_dst_exp_b);
+                        }
+                        for (int r = 0; r < tp; ++r) devs[r].q.wait();
+                        e += cnt;
+                    }
+
+                    // Pass 2: down_proj [E_full, N, FF] -> 1 contiguous 64 MiB pread + L1-hot row scatter + parallel H2D!
+                    const size_t dn_max_src = std::max<size_t>(1u, moe_src_buf.size() / std::max<size_t>(dn_src_exp_b, 1u));
+                    const size_t dn_max_dst = std::max<size_t>(1u, moe_rank_stage[0].size() / std::max<size_t>(dn_dst_exp_b, 1u));
+                    const size_t dn_max_e = std::min(dn_max_src, dn_max_dst);
+                    for (int e = 0; e < E_full; ) {
+                        const int cnt = static_cast<int>(std::min<size_t>(dn_max_e, static_cast<size_t>(E_full - e)));
+                        read_sf_chunk_seq(dn_ti, static_cast<size_t>(e) * dn_src_exp_b,
+                                          static_cast<size_t>(cnt) * dn_src_exp_b, moe_src_buf.data());
+                        for (int i = 0; i < cnt; ++i) {
+                            const uint8_t* esrc = moe_src_buf.data() + static_cast<size_t>(i) * dn_src_exp_b;
+                            for (int n = 0; n < N_dn; ++n) {
+                                const uint8_t* rsrc = esrc + static_cast<size_t>(n) * dn_src_rb;
+                                for (int r = 0; r < tp; ++r) {
+                                    uint8_t* rdst = moe_rank_stage[static_cast<size_t>(r)].data()
+                                                  + static_cast<size_t>(i) * dn_dst_exp_b
+                                                  + static_cast<size_t>(n) * dn_dst_rb;
+                                    std::memcpy(rdst, rsrc + static_cast<size_t>(r) * dn_dst_rb, dn_dst_rb);
+                                }
+                            }
+                        }
+                        for (int r = 0; r < tp; ++r) {
+                            devs[r].q.memcpy(
+                                ranks[r].layers[l].w_down_exps.ptr + static_cast<size_t>(e) * dn_dst_exp_b,
+                                moe_rank_stage[static_cast<size_t>(r)].data(), static_cast<size_t>(cnt) * dn_dst_exp_b);
+                        }
+                        for (int r = 0; r < tp; ++r) devs[r].q.wait();
+                        e += cnt;
+                    }
                 }
-                devs[r].q.wait();
+
+                for (int r = 0; r < tp; ++r) {
+                    auto& lw = ranks[r].layers[l];
+                    const bool unsharded = (tp == 1) || local_mtp_layer;
+                    lw.is_moe = true;
+                    lw.fused_moe_gu = true;
+                    lw.w_router = devs[r].upload_sf_bf16_2d(rtr, 0, -1, 0, -1, stage, rel_sf(rtr, r));
+                    if (r == 0) ++router_bf16_certified_layers;
+
+                    if (!fast_1pass_moe) {
+                        const int ep_idx = r / moe_ff_ways;
+                        const int ff_idx = r % moe_ff_ways;
+                        const int exp0   = unsharded ? 0 : (ep_idx * exp_local);
+                        const int exp_c  = unsharded ? cfg.expert_count : exp_local;
+                        const int ff0    = unsharded ? 0 : (ff_idx * moe_ff_local);
+                        const int ff_loc = unsharded ? cfg.expert_ff_len : moe_ff_local;
+                        const bool gu_split = (!unsharded) && (moe_ff_ways > 1);
+                        lw.moe_e_lo   = exp0;
+                        lw.moe_e_hi   = exp0 + exp_c;
+                        lw.moe_ff_loc = ff_loc;
+                        lw.moe_ep_w   = unsharded ? 1 : moe_ep_ways;
+
+                        lw.w_gate_exps = devs[r].upload_sf_bf16_3d_moe(
+                            gu_ti, exp0, exp_c, gu_split, cfg.expert_ff_len, ff0, ff_loc, 0, -1, stage, rel_sf(gu_ti, r));
+                        lw.w_down_exps = devs[r].upload_sf_bf16_3d_moe(
+                            dn_ti, exp0, exp_c, false, 0, 0, 0, gu_split ? ff0 : 0, gu_split ? ff_loc : -1, stage, rel_sf(dn_ti, r));
+                    }
+
+                    const bool spread_ep = (tp == 4 && shexp_ways == 2);
+                    const bool rank_owns_shexp = local_mtp_layer
+                        ? true
+                        : ((shexp_ways == 1) ? (r == 0) : (spread_ep ? ((r & 1) == 0) : (r < shexp_ways)));
+                    if (rank_owns_shexp) {
+                        const int s_idx = (local_mtp_layer || shexp_ways == 1) ? 0 : (spread_ep ? (r >> 1) : r);
+                        const int sff_loc = sff_full / shexp_ways;
+                        lw.has_shexp = true;
+                        lw.fused_shexp_gu = true;
+                        lw.w_gate_shexp = devs[r].upload_sf_bf16_2d_concat_n({
+                            {&sg_ti, s_idx * sff_loc, sff_loc},
+                            {&su_ti, s_idx * sff_loc, sff_loc}
+                        }, stage);
+                        lw.w_down_shexp = devs[r].upload_sf_bf16_2d(sd_ti, 0, -1, s_idx * sff_loc, sff_loc, stage, rel_sf(sd_ti, r));
+                        lw.w_gate_inp_shexp = devs[r].upload_sf_f32(sig, 0.0f);
+                    }
+                    devs[r].q.wait();
+                }
             }
 
             if (is_mtp_l) {
-                const auto& fce = sf.require("mtp.fc_embedding.weight");
-                const auto& fch = sf.require("mtp.fc_hidden.weight");
-                // Fuse [fc_embedding(E, E) | fc_hidden(E, E)] horizontally into [E, 2*E] BF16!
-                const int E = cfg.n_embd;
-                std::vector<uint8_t> eh_host(static_cast<size_t>(E) * static_cast<size_t>(2 * E) * 2u);
-                const size_t row_e_b = static_cast<size_t>(E) * 2u;
-                for (int row = 0; row < E; ++row) {
-                    uint8_t* dst = eh_host.data() + static_cast<size_t>(row) * (2u * row_e_b);
-                    std::memcpy(dst,           fce.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
-                    std::memcpy(dst + row_e_b, fch.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
-                }
-                for (int r = 0; r < r_end; ++r) {
-                    auto& lw = ranks[r].layers[l];
-                    DevWeight w;
-                    w.type = GGML_BF16;
-                    w.N = E;
-                    w.K = 2 * E;
-                    w.n_experts = 1;
-                    w.row_bytes = 2u * row_e_b;
-                    w.expert_bytes = eh_host.size();
-                    w.nbytes = eh_host.size();
-                    w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
-                    devs[r].q.memcpy(w.ptr, eh_host.data(), w.nbytes).wait();
-                    lw.mtp_eh_proj = w;
-                    lw.mtp_enorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_embedding.weight"), 1.0f);
-                    lw.mtp_hnorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_hidden.weight"), 1.0f);
-                    lw.mtp_hc_head = load_sf_hc(r, "mtp.hyper_connection_mixer", false);
+                if (is_xe && sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) {
+                    for (int r = 0; r < tp; ++r) {
+                        auto& lw = ranks[r].layers[l];
+                        lw.mtp_split_eh = true;
+                        lw.mtp_fc_emb   = upload_xe2d(r, "mtp.fc_embedding");
+                        lw.mtp_fc_hid   = upload_xe2d(r, "mtp.fc_hidden");
+                        lw.mtp_enorm    = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_embedding.weight"), 1.0f);
+                        lw.mtp_hnorm    = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_hidden.weight"), 1.0f);
+                        lw.mtp_hc_head  = load_sf_hc(r, "mtp.hyper_connection_mixer", false);
+                    }
+                } else {
+                    const auto& fce = sf.require("mtp.fc_embedding.weight");
+                    const auto& fch = sf.require("mtp.fc_hidden.weight");
+                    const int E = cfg.n_embd;
+                    std::vector<uint8_t> eh_host(static_cast<size_t>(E) * static_cast<size_t>(2 * E) * 2u);
+                    const size_t row_e_b = static_cast<size_t>(E) * 2u;
+                    for (int row = 0; row < E; ++row) {
+                        uint8_t* dst = eh_host.data() + static_cast<size_t>(row) * (2u * row_e_b);
+                        std::memcpy(dst,           fce.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
+                        std::memcpy(dst + row_e_b, fch.host_ptr + static_cast<size_t>(row) * row_e_b, row_e_b);
+                    }
+                    for (int r = 0; r < tp; ++r) {
+                        auto& lw = ranks[r].layers[l];
+                        DevWeight w;
+                        w.type = GGML_BF16;
+                        w.N = E;
+                        w.K = 2 * E;
+                        w.n_experts = 1;
+                        w.row_bytes = 2u * row_e_b;
+                        w.expert_bytes = eh_host.size();
+                        w.nbytes = eh_host.size();
+                        w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
+                        devs[r].q.memcpy(w.ptr, eh_host.data(), w.nbytes);
+                        devs[r].q.wait();
+                        lw.mtp_eh_proj = w;
+                        lw.mtp_enorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_embedding.weight"), 1.0f);
+                        lw.mtp_hnorm   = devs[r].upload_sf_f32(sf.require("mtp.pre_fc_norm_hidden.weight"), 1.0f);
+                        lw.mtp_hc_head = load_sf_hc(r, "mtp.hyper_connection_mixer", false);
+                    }
                 }
             }
         }
@@ -3039,11 +3324,17 @@ private:
                 }));
             }
         }
+        const bool want_xe_rot = emit_cur_fp16 && !wide && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
         const bool can_fuse_up = (M <= 8) && (hc == 4) &&
             (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
         if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
+            if (want_xe_rot && hw.up.type == GGML_Q8_0_P && hc_lr == 256 && M <= 6) {
+                if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, cfg.n_embd, M, cfg.had_seed)) {
+                    return true;
+                }
+            }
             launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, cfg.n_embd, hc_lr, M);
             return false;
         } else {
@@ -3075,8 +3366,14 @@ private:
                     launch_gemm(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, false, wide);
                 }
             }
+            if (want_xe_rot && (hc == 4) && xmx_prefill_on && M >= 8) {
+                const int mpad_xe = xebit4_xmx_mpad(M);
+                ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0 + static_cast<double>(M) * cfg.n_embd * 2.0);
+                launch_xebit4_hc_pre_gated_mean_fwht_f16(q, hc_xn, rk.d_hc_gate, rk.d_cur, M, mpad_xe, cfg.n_embd, cfg.had_seed);
+                return true;
+            }
             sycl::half* cur_p16 = nullptr;
-            if (emit_cur_fp16 && !wide && M >= 33 && xmx_prefill_on && hw.up.type != GGML_BF16) {
+            if (emit_cur_fp16 && !wide && !cfg.is_xebit4_hf && M >= 33 && xmx_prefill_on && hw.up.type != GGML_BF16) {
                 const size_t mpad32 = static_cast<size_t>(((M + 31) / 32) * 32);
                 sycl::ext::oneapi::bfloat16* dP = nullptr;
                 float* dSX = nullptr;
@@ -3117,13 +3414,13 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_dim * 8.0);
-                launch_qsa_store_k_raw(q, rk.d_idx_k_raw, lw.idx_k_raw_ring, M, pos0, RAW_RING, idx_dim);
+                launch_qsa_store_k_raw(q, rk.d_idx_k_raw, lw.idx_k_raw_ring, M, pos0, raw_ring_cap, idx_dim);
             }
             QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, M, kpool, top_k);
             int n_new = pl.b_last_excl - pl.b_first;
             if (n_new > 0) {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
-                launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, RAW_RING, lw.idx_k_norm, lw.idx_k_pooled,
+                launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
                                            pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
             }
             if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks) {
@@ -3175,6 +3472,28 @@ private:
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
+        } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
+            if (!kv_only && M <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+                launch_xebit4_qkv_gemv_esimd(q,
+                    lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
+                    lw.wk.ptr, rk.d_k, kv_dim_loc,
+                    lw.wv.ptr, rk.d_v, kv_dim_loc,
+                    rk.d_cur, cfg.n_embd, M, /*reuse_rot=*/reuse_cur_p);
+            } else {
+                if (!kv_only) {
+                    ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
+                    launch_xebit4_gemm(q, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/reuse_cur_p);
+                }
+                {
+                    ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
+                    launch_xebit4_gemm(q, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/(!kv_only || reuse_cur_p));
+                }
+                {
+                    ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
+                    launch_xebit4_gemm(q, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/true);
+                }
+            }
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
@@ -3358,14 +3677,27 @@ private:
             }
         }
 
-        {
-            ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 12.0);
-            launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
-        }
-        {
-            ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
-            float* p_out = partial_override ? partial_override : rk.d_partial;
-            launch_gemm_normed_xmx(q, lw.wo.type, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, false, nullptr, false, !wide);
+        const bool fuse_qsa_gate_fwht = (lw.wo.type == GGML_XEBIT4) && (cfg.had_block == 128) && ((q_dim_loc % 128) == 0);
+        if (fuse_qsa_gate_fwht) {
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 12.0);
+                launch_xebit4_mul_sigmoid_gate_fwht(q, lw.wo.ptr, rk.d_attn, rk.d_qgate, M, q_dim_loc);
+            }
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+                float* p_out = partial_override ? partial_override : rk.d_partial;
+                launch_xebit4_gemm(q, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, nullptr, false, /*reuse_rot=*/true);
+            }
+        } else {
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 12.0);
+                launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
+            }
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+                float* p_out = partial_override ? partial_override : rk.d_partial;
+                launch_gemm_normed_xmx(q, lw.wo.type, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, false, nullptr, false, !wide);
+            }
         }
     }
 
@@ -3538,7 +3870,16 @@ private:
                 float* final_dst = use_lazy_m2
                     ? (lw.ssm_state + static_cast<size_t>((rk.active_ssm_slab + 1) % n_state_slabs) * ssm_snap_stride)
                     : nullptr;
-                if (M <= 8) {
+                const bool gdn_xe_fuse_dec = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (M <= 7);
+                const bool gdn_xe_fuse_prf = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (M >= 8) && env_flag("B70_XMX_PREFILL", true);
+                if (M <= 8 && !gdn_xe_fuse_prf) {
+                    const int8_t* xe_signs = nullptr;
+                    int xe_sign_off = 0;
+                    if (gdn_xe_fuse_dec) {
+                        const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
+                        xe_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
+                        xe_sign_off = meta_out.had_k_off;
+                    }
                     ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                     if (S == 128) {
                         launch_gdn_step_norm_sig_qwen4_impl<128>(
@@ -3546,7 +3887,8 @@ private:
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
                             nullptr, ssm_snap_stride,
-                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                            ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k,
+                            xe_signs, xe_sign_off);
                     } else {
                         launch_gdn_step_norm_sig_qwen4_impl<64>(
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
@@ -3572,7 +3914,16 @@ private:
                                 ssm_ring ? n_state_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         }
                     }
-                    {
+                    if (gdn_xe_fuse_prf) {
+                        const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
+                        const int8_t* xe_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
+                        const int mpad_xe = xebit4_xmx_mpad(M);
+                        sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad_xe) * static_cast<size_t>(v_dim_loc));
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 10.0);
+                        launch_gated_rmsnorm_sigmoid_fwht_f16_strided(
+                            q, rk.d_gdn_out, z_ptr, z_stride, z_off, lw.ssm_norm, xe_signs, meta_out.had_k_off,
+                            P_rot, M, mpad_xe, hv_local, cfg.rms_eps);
+                    } else {
                         ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
                         launch_gated_rmsnorm_sigmoid_strided(
                             q, rk.d_gdn_out, z_ptr, z_stride, z_off, lw.ssm_norm, rk.d_gdn_norm,
@@ -3584,7 +3935,17 @@ private:
         {
             ScopedProfSink _(pr, "gdn_out", static_cast<double>(lw.ssm_out.nbytes));
             float* p_out = partial_override ? partial_override : rk.d_partial;
-            launch_gemm_normed_xmx(q, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, false, nullptr, false, !wide);
+            if (!wide && lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128) {
+                if (M <= 7) {
+                    launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
+                                       nullptr, false, /*reuse_rot=*/true, /*X_prerot_f32=*/rk.d_gdn_norm);
+                } else {
+                    launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
+                                       nullptr, false, /*reuse_rot=*/env_flag("B70_XMX_PREFILL", true));
+                }
+            } else {
+                launch_gemm_normed_xmx(q, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, false, nullptr, false, !wide);
+            }
         }
     }
 
@@ -3718,19 +4079,45 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (M == 1) {
-                {
+            if (M == 1 || (M <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+                bool moe_act_rot = false;
+                if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
+                    ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                    moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
+                        q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                        M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/reuse_cur_p);
+                    if (!moe_act_rot) {
+                        launch_xebit4_moe_gate_up_act_esimd(
+                            q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/reuse_cur_p);
+                    }
+                } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
                                            lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
                                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                                            M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi);
                 }
+                // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
+                if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
+                    lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
+                    const int sff = lw.w_gate_shexp.N / 2;
+                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                    launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
+                                                       sff, cfg.n_embd, M, /*reuse_rot=*/true);
+                    shexp_gu_done = true;
+                }
                 {
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                    launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
-                                           rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                           M, cfg.expert_used_count, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                    if (lw.w_down_exps.type == GGML_XEBIT4) {
+                        launch_xebit4_moe_down_reduce_esimd(
+                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                            M, cfg.expert_used_count, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
+                    } else {
+                        launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
+                                               rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                                               M, cfg.expert_used_count, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                    }
                 }
             } else {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
@@ -3738,7 +4125,7 @@ private:
                                lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                                M, cfg.expert_used_count, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
-                               /*exact_fp32=*/wide);
+                               /*exact_fp32=*/wide, /*reuse_rot_f16=*/(reuse_cur_p && !wide));
             }
             if (cfg.expert_weights_scale != 1.0f) {
                 const float sc = cfg.expert_weights_scale;
@@ -3780,7 +4167,7 @@ private:
                 } else if (!shexp_gu_done && lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, false, nullptr, false, !wide);
+                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, reuse_cur_p && !wide, nullptr, false, !wide);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -3800,17 +4187,25 @@ private:
                         launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
                     }
                 }
-                {
+                bool shexp_down_fused = false;
+                if (!wide && lw.w_down_shexp.type == GGML_XEBIT4 && M <= 6 && sff == 512 && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
-                    if (!wide && M >= 64) {
-                        launch_gemm_normed_xmx(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
-                    } else {
-                        launch_gemm(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);
-                    }
+                    shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
+                        q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
                 }
-                {
-                    ScopedProfSink _(pr, l_sga, static_cast<double>(M) * cfg.n_embd * 16.0);
-                    launch_add_sigmoid_gated_shexp(q, rk.d_cur, lw.w_gate_inp_shexp, rk.d_shexp_out, p_out, M, cfg.n_embd);
+                if (!shexp_down_fused) {
+                    {
+                        ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                        if (!wide && M >= 64) {
+                            launch_gemm_normed_xmx(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
+                        } else {
+                            launch_gemm(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);
+                        }
+                    }
+                    {
+                        ScopedProfSink _(pr, l_sga, static_cast<double>(M) * cfg.n_embd * 16.0);
+                        launch_add_sigmoid_gated_shexp(q, rk.d_cur, lw.w_gate_inp_shexp, rk.d_shexp_out, p_out, M, cfg.n_embd);
+                    }
                 }
             }
         } else {
@@ -3840,15 +4235,20 @@ private:
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
         const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-        const int v_off       = use_short ? 0                    : rk.v_start;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+        const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
         const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
         const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
-        run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc, false, false, false, nullptr, nullptr, wide);
+        const bool lm_rot_ready = run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc, false, false,
+                                                  (!wide && lm_w.type == GGML_XEBIT4), nullptr, nullptr, wide);
         {
             ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
-            launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+            if (lm_w.type == GGML_XEBIT4) {
+                launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false, lm_rot_ready);
+            } else {
+                launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+            }
         }
         {
             ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * v_cnt * 4.0);
@@ -3920,15 +4320,19 @@ private:
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
         const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-        const int v_off       = use_short ? 0                    : rk.v_start;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+        const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
         const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
         const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
-        run_hc_mix_rank(r, src_hc, hw, 1, false, l_hc);
+        const bool lm_rot_ready = run_hc_mix_rank(r, src_hc, hw, 1, false, l_hc, false, false, lm_w.type == GGML_XEBIT4);
         {
             ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
-            launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+            if (lm_w.type == GGML_XEBIT4) {
+                launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready);
+            } else {
+                launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+            }
         }
         {
             ScopedProfSink _(pr, l_arg, static_cast<double>(v_cnt) * 4.0);
@@ -3982,7 +4386,7 @@ private:
     void compute_ple_rows_window(int pos0, const int32_t* tokens, int M, int32_t* out_rows) const {
         const auto& hist0 = slot_token_history[0];
         const int pre_len = std::min(pos0, cfg.ple_ngram_size - 1);
-        int32_t win[MAX_PREFILL_CHUNK_TP + 8];
+        int32_t win[MAX_PREFILL_CHUNK_1X + 8];
         for (int i = 0; i < pre_len; ++i) {
             win[i] = hist0[static_cast<size_t>(pos0 - pre_len + i)];
         }
@@ -4178,27 +4582,47 @@ private:
             ScopedProfSink _(pr, "mtp_eh", static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, nullptr, rk.d_emb, 1, cfg.n_embd, 1.0f, it8);
         }
-        {
-            ScopedProfSink _(pr, "mtp_eh", (hc_dim * 3.0 + cfg.n_embd) * 4.0);
-            launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
-                                 rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
-        }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-            launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
-                        rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, hc);
+        if (lw.mtp_split_eh) {
+            {
+                ScopedProfSink _(pr, "mtp_eh", (hc_dim * 2.0 + cfg.n_embd * 2.0) * 4.0);
+                launch_mtp_eh_norm_split(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                         rk.d_cur, rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
+                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, 1);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
+                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, hc);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(hc_dim) * 8.0);
+                launch_mtp_add_emb_broadcast(q, rk.d_partial, rk.d_mtp_res_hc, 1, hc, cfg.n_embd);
+            }
+        } else {
+            {
+                ScopedProfSink _(pr, "mtp_eh", (hc_dim * 3.0 + cfg.n_embd) * 4.0);
+                launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                     rk.d_mtp_eh_cat, 1, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
+                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, hc);
+            }
         }
 
-        run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_attn, 1, true, "mtp_layer");
-        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer");
+        const bool mtp_attn_rot = run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_attn, 1, true, "mtp_layer", false, false, true);
+        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer", false, false, mtp_attn_rot);
         {
             ScopedProfSink _(pr, "mtp_layer", (3.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine_and_norm(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject,
                                             lw.hc_ffn.norm, rk.d_hc_xn, 1, hc, cfg.n_embd, cfg.rms_eps);
         }
 
-        run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_ffn, 1, true, "mtp_layer", /*skip_norm=*/true);
-        run_ffn_block_rank(0, lw, 1, "mtp_layer");
+        const bool mtp_ffn_rot = run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_ffn, 1, true, "mtp_layer", /*skip_norm=*/true, false, true);
+        run_ffn_block_rank(0, lw, 1, "mtp_layer", mtp_ffn_rot);
         {
             ScopedProfSink _(pr, "mtp_layer", (2.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject, 1, hc, cfg.n_embd);
@@ -4208,13 +4632,17 @@ private:
             const bool use_short  = use_mtp_shortlist && (rk.mtp_v_count > 0);
             const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
             const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
-            const int v_off       = use_short ? 0                    : rk.v_start;
             const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
+            const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
 
-            run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.mtp_hc_head, 1, false, "mtp_lm_head");
+            const bool lm_rot_ready = run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.mtp_hc_head, 1, false, "mtp_lm_head", false, false, lm_w.type == GGML_XEBIT4);
             {
                 ScopedProfSink _(pr, "mtp_lm_head", static_cast<double>(lm_w.nbytes));
-                launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+                if (lm_w.type == GGML_XEBIT4) {
+                    launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready);
+                } else {
+                    launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+                }
             }
             {
                 ScopedProfSink _(pr, "mtp_lm_head", static_cast<double>(v_cnt) * 4.0);
@@ -4263,15 +4691,35 @@ private:
             ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f);
         }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
-            launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
-                                 rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
-        }
-        {
-            ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-            launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
-                        rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+        if (lw.mtp_split_eh) {
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 2.0 + cfg.n_embd * 2.0) * 4.0);
+                launch_mtp_eh_norm_split(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                         rk.d_cur, rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
+                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, M);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
+                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, M * hc);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * hc_dim * 8.0);
+                launch_mtp_add_emb_broadcast(q, rk.d_partial, rk.d_mtp_res_hc, M, hc, cfg.n_embd);
+            }
+        } else {
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * (hc_dim * 3.0 + cfg.n_embd) * 4.0);
+                launch_mtp_eh_concat(q, rk.d_emb, h_in_dev, lw.mtp_enorm, lw.mtp_hnorm,
+                                     rk.d_mtp_eh_cat, M, hc, cfg.n_embd, cfg.rms_eps);
+            }
+            {
+                ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
+                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+            }
         }
 
         run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer");

@@ -543,6 +543,11 @@ struct SFTensorInfo {
 class SafetensorsSet {
 public:
     std::string dir_path;
+    // XeBit4 external INT8+BF16 PLE n-gram binary (ngram_int8_row128.bin)
+    std::string ple_bin_path;
+    PleNgramBinHeader ple_header;
+    bool has_ple_bin = false;
+    // BF16 direct 128-shard PLE table inside safetensors shards
     PleShardedTable ple_sharded;
     bool has_ple_sharded = false;
 
@@ -552,20 +557,47 @@ public:
 
     explicit SafetensorsSet(const std::string& model_dir, const std::string& ple_override = "")
         : dir_path(model_dir) {
-        (void)ple_override;
         namespace fs = std::filesystem;
         const fs::path root(model_dir);
         if (!fs::is_directory(root)) {
             throw std::runtime_error("SafetensorsSet: not a directory: " + model_dir);
         }
 
-        // 1. Parse config.json
+        // 1. Parse config.json and detect XeBit4 vs unquantized BF16 checkpoint
         const JsonVal root_cfg = parse_json_file((root / "config.json").string());
         const JsonVal& tc = root_cfg.find("text_config") ? *root_cfg.find("text_config") : root_cfg;
+        bool is_xebit4 = false;
+        int had_blk = 128;
+        int had_sd = 101;
         if (const JsonVal* qc = root_cfg.find("quantization_config"); qc && qc->is_obj()) {
-            const std::string fmt_ver = qc->find("format_version") ? qc->find("format_version")->as_str() : "unknown";
-            throw std::runtime_error("SafetensorsSet(BF16): checkpoint has quantization_config (" + fmt_ver +
-                                     "); expected unquantized BF16 checkpoint");
+            const std::string fmt_ver = qc->find("format_version") ? qc->find("format_version")->as_str() : "";
+            if (fmt_ver != "xebit_qwen4/1") {
+                throw std::runtime_error("SafetensorsSet: unsupported format_version '" + fmt_ver +
+                                         "' (expected 'xebit_qwen4/1' or unquantized BF16)");
+            }
+            const int gsize = static_cast<int>(qc->find("group_size") ? qc->find("group_size")->as_int(0) : 0);
+            if (gsize != 16) {
+                throw std::runtime_error("SafetensorsSet: unsupported group_size=" + std::to_string(gsize) + " (expected 16)");
+            }
+            had_blk = static_cast<int>(qc->find("had_block") ? qc->find("had_block")->as_int(128) : 128);
+            had_sd  = static_cast<int>(qc->find("had_seed")  ? qc->find("had_seed")->as_int(101)  : 101);
+            if (had_blk != 128 && had_blk != 64) {
+                throw std::runtime_error("SafetensorsSet: unsupported had_block=" + std::to_string(had_blk));
+            }
+            // Fail-closed verify EVERY hadamard_sign_sha256 entry!
+            const JsonVal* sha_map = qc->find("hadamard_sign_sha256");
+            if (!sha_map || !sha_map->is_obj() || sha_map->obj.empty()) {
+                throw std::runtime_error("SafetensorsSet: missing hadamard_sign_sha256 in quantization_config");
+            }
+            for (const auto& [k_str, exp_v] : sha_map->obj) {
+                const int k_dim = std::stoi(k_str);
+                const std::string got = xebit4_sign_sha256(k_dim, had_sd);
+                if (got != exp_v.as_str()) {
+                    throw std::runtime_error("SafetensorsSet: hadamard_sign_sha256 MISMATCH for K=" + k_str +
+                                             " (expected " + exp_v.as_str() + ", got " + got + ")");
+                }
+            }
+            is_xebit4 = true;
         }
 
         // 2. Discover and mmap safetensors shards (mark PLE-containing shards MADV_RANDOM to avoid 41GB page-cache thrash)
@@ -599,15 +631,19 @@ public:
         // 3. Populate ModelConfig
         cfg.arch = "qwen4exp";
         cfg.name = fs::path(model_dir).filename().string();
-        if (cfg.name.empty()) cfg.name = "Qwen4-BF16";
-        cfg.is_bf16_hf = true;
+        if (cfg.name.empty()) cfg.name = is_xebit4 ? "Qwen4-XeBit4" : "Qwen4-BF16";
+        cfg.is_xebit4_hf = is_xebit4;
+        cfg.is_bf16_hf   = !is_xebit4;
         cfg.hf_gdn_grouped = true;
+        cfg.had_seed = had_sd;
+        cfg.had_block = had_blk;
 
         const int n_trunk = static_cast<int>(tc.require("num_hidden_layers").as_int());
         const int cfg_mtp = static_cast<int>(tc.find("mtp_num_hidden_layers") ? tc.find("mtp_num_hidden_layers")->as_int(0) : 0);
         const bool has_mtp_weights =
-            (find("mtp.fc_embedding.weight") != nullptr && find("mtp.fc_hidden.weight") != nullptr &&
-             find("mtp.layers.0.self_attn.q_proj.weight") != nullptr);
+            (find("mtp.fc_embedding.weight") != nullptr || has_xebit4("mtp.fc_embedding")) &&
+            (find("mtp.fc_hidden.weight") != nullptr || has_xebit4("mtp.fc_hidden")) &&
+            (find("mtp.layers.0.self_attn.q_proj.weight") != nullptr || has_xebit4("mtp.layers.0.self_attn.q_proj"));
         const int n_mtp = (cfg_mtp > 0 && has_mtp_weights) ? 1 : 0;
         cfg.nextn_predict_layers = n_mtp;
         cfg.n_layers = n_trunk + n_mtp;
@@ -712,7 +748,7 @@ public:
             }
         }
 
-        // 4. Direct Sharded BF16 PLE Table Discovery (0 B VRAM, 0 B extra disk!)
+        // 4. PLE Table Discovery: external INT8+BF16 binary (XeBit4 / --ple) OR direct 128-shard BF16 PLE
         if (ple_layer_idx >= 0) {
             cfg.ple_ngram_size = static_cast<int>(tc.find("ngram_size") ? tc.find("ngram_size")->as_int(3) : 3);
             cfg.ple_heads_per_ngram = static_cast<int>(tc.find("heads_per_ngram") ? tc.find("heads_per_ngram")->as_int(8) : 8);
@@ -720,66 +756,87 @@ public:
             cfg.ple_conv_kernel = static_cast<int>(tc.find("ple_conv_kernel_size") ? tc.find("ple_conv_kernel_size")->as_int(4) : 4);
             const int split_parts = static_cast<int>(tc.find("split_ngram_parts") ? tc.find("split_ngram_parts")->as_int(128) : 128);
 
-            const std::string ple_pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) + ".ple.ple_embedding.";
-            auto read_i64_vec = [&](const std::string& tname) -> std::vector<int64_t> {
-                const SFTensorInfo& ti = require(tname);
-                if (ti.ggml_type != GGML_I64 || (ti.nbytes % 8u) != 0u) {
-                    throw std::runtime_error("SafetensorsSet: expected I64 tensor for " + tname);
-                }
-                const size_t cnt = ti.nbytes / 8u;
-                std::vector<int64_t> out(cnt);
-                std::memcpy(out.data(), ti.host_ptr, ti.nbytes);
-                return out;
-            };
-            const auto mults = read_i64_vec(ple_pfx + "layer_multipliers");
-            const auto offs  = read_i64_vec(ple_pfx + "ngram_heads_offsets");
-            const auto vszs  = read_i64_vec(ple_pfx + "ngram_heads_vocab_sizes");
-            cfg.ple_layer_multipliers.assign(mults.begin(), mults.end());
-            cfg.ple_head_offsets.resize(offs.size());
-            cfg.ple_head_vocab_sizes.resize(vszs.size());
-            for (size_t i = 0; i < offs.size(); ++i) cfg.ple_head_offsets[i] = static_cast<uint32_t>(offs[i]);
-            for (size_t i = 0; i < vszs.size(); ++i) cfg.ple_head_vocab_sizes[i] = static_cast<uint32_t>(vszs[i]);
-
-            std::unordered_map<std::string, int> path_to_idx;
-            ple_sharded.shards.reserve(static_cast<size_t>(split_parts));
-            int64_t running_row = 0;
-            bool all_uniform = true;
-            int64_t first_n_rows = -1;
-            for (int s = 0; s < split_parts; ++s) {
-                const std::string sname = ple_pfx + "ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                const SFTensorInfo& st = require(sname);
-                if (st.ggml_type != GGML_BF16 || st.shape.size() != 2) {
-                    throw std::runtime_error("SafetensorsSet: expected 2D BF16 PLE shard for " + sname);
-                }
-                const int64_t nr = st.shape[0];
-                const int dim    = static_cast<int>(st.shape[1]);
-                if (s == 0) {
-                    ple_sharded.row_dim = dim;
-                    ple_sharded.row_bytes = static_cast<size_t>(dim) * 2u;
-                    first_n_rows = nr;
-                } else {
-                    if (dim != ple_sharded.row_dim) {
-                        throw std::runtime_error("SafetensorsSet: PLE shard dim mismatch in " + sname);
-                    }
-                    if (nr != first_n_rows) all_uniform = false;
-                }
-                const std::string& fpath = st.file_ptr->path;
-                auto it = path_to_idx.find(fpath);
-                int fidx = 0;
-                if (it == path_to_idx.end()) {
-                    fidx = static_cast<int>(ple_sharded.file_paths.size());
-                    ple_sharded.file_paths.push_back(fpath);
-                    path_to_idx.emplace(fpath, fidx);
-                } else {
-                    fidx = it->second;
-                }
-                ple_sharded.shards.push_back(PleShardSpan{fidx, st.file_offset, running_row, nr});
-                running_row += nr;
+            std::string ng_path = ple_override;
+            if (ng_path.empty()) {
+                fs::path cand = root / "ngram_int8_row128.bin";
+                if (fs::is_regular_file(cand)) ng_path = cand.string();
             }
-            ple_sharded.total_rows = running_row;
-            ple_sharded.uniform_rows_per_shard = all_uniform ? first_n_rows : 0;
-            cfg.n_embd_per_layer = ple_sharded.row_dim;
-            has_ple_sharded = !ple_sharded.empty();
+
+            if (!ng_path.empty() || is_xebit4) {
+                if (ng_path.empty()) {
+                    throw std::runtime_error("SafetensorsSet: missing ngram_int8_row128.bin (place in model dir or pass --ple <path>)");
+                }
+                cfg.n_embd_per_layer = split_parts;
+                ple_bin_path = ng_path;
+                MappedFile ng_hdr_mf(ple_bin_path, /*random_access=*/true);
+                ple_header = parse_ple_ngram_bin_header(ng_hdr_mf.data, ng_hdr_mf.size);
+                has_ple_bin = true;
+                cfg.ple_eos_token_id = static_cast<int>(ple_header.bos_token_id);
+                cfg.ple_layer_multipliers = ple_header.multipliers;
+                cfg.ple_head_offsets = ple_header.head_offsets;
+                cfg.ple_head_vocab_sizes = ple_header.vocab_sizes;
+            } else {
+                const std::string ple_pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) + ".ple.ple_embedding.";
+                auto read_i64_vec = [&](const std::string& tname) -> std::vector<int64_t> {
+                    const SFTensorInfo& ti = require(tname);
+                    if (ti.ggml_type != GGML_I64 || (ti.nbytes % 8u) != 0u) {
+                        throw std::runtime_error("SafetensorsSet: expected I64 tensor for " + tname);
+                    }
+                    const size_t cnt = ti.nbytes / 8u;
+                    std::vector<int64_t> out(cnt);
+                    std::memcpy(out.data(), ti.host_ptr, ti.nbytes);
+                    return out;
+                };
+                const auto mults = read_i64_vec(ple_pfx + "layer_multipliers");
+                const auto offs  = read_i64_vec(ple_pfx + "ngram_heads_offsets");
+                const auto vszs  = read_i64_vec(ple_pfx + "ngram_heads_vocab_sizes");
+                cfg.ple_layer_multipliers.assign(mults.begin(), mults.end());
+                cfg.ple_head_offsets.resize(offs.size());
+                cfg.ple_head_vocab_sizes.resize(vszs.size());
+                for (size_t i = 0; i < offs.size(); ++i) cfg.ple_head_offsets[i] = static_cast<uint32_t>(offs[i]);
+                for (size_t i = 0; i < vszs.size(); ++i) cfg.ple_head_vocab_sizes[i] = static_cast<uint32_t>(vszs[i]);
+
+                std::unordered_map<std::string, int> path_to_idx;
+                ple_sharded.shards.reserve(static_cast<size_t>(split_parts));
+                int64_t running_row = 0;
+                bool all_uniform = true;
+                int64_t first_n_rows = -1;
+                for (int s = 0; s < split_parts; ++s) {
+                    const std::string sname = ple_pfx + "ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                    const SFTensorInfo& st = require(sname);
+                    if (st.ggml_type != GGML_BF16 || st.shape.size() != 2) {
+                        throw std::runtime_error("SafetensorsSet: expected 2D BF16 PLE shard for " + sname);
+                    }
+                    const int64_t nr = st.shape[0];
+                    const int dim    = static_cast<int>(st.shape[1]);
+                    if (s == 0) {
+                        ple_sharded.row_dim = dim;
+                        ple_sharded.row_bytes = static_cast<size_t>(dim) * 2u;
+                        first_n_rows = nr;
+                    } else {
+                        if (dim != ple_sharded.row_dim) {
+                            throw std::runtime_error("SafetensorsSet: PLE shard dim mismatch in " + sname);
+                        }
+                        if (nr != first_n_rows) all_uniform = false;
+                    }
+                    const std::string& fpath = st.file_ptr->path;
+                    auto it = path_to_idx.find(fpath);
+                    int fidx = 0;
+                    if (it == path_to_idx.end()) {
+                        fidx = static_cast<int>(ple_sharded.file_paths.size());
+                        ple_sharded.file_paths.push_back(fpath);
+                        path_to_idx.emplace(fpath, fidx);
+                    } else {
+                        fidx = it->second;
+                    }
+                    ple_sharded.shards.push_back(PleShardSpan{fidx, st.file_offset, running_row, nr});
+                    running_row += nr;
+                }
+                ple_sharded.total_rows = running_row;
+                ple_sharded.uniform_rows_per_shard = all_uniform ? first_n_rows : 0;
+                cfg.n_embd_per_layer = ple_sharded.row_dim;
+                has_ple_sharded = !ple_sharded.empty();
+            }
         }
     }
 
@@ -792,6 +849,12 @@ public:
         const SFTensorInfo* t = find(name);
         if (!t) throw std::runtime_error("Missing required safetensors tensor: " + name);
         return *t;
+    }
+
+    bool has_xebit4(const std::string& prefix) const {
+        return find(prefix + ".q_pack") != nullptr &&
+               find(prefix + ".u_pack") != nullptr &&
+               find(prefix + ".d_row")  != nullptr;
     }
 
 private:
