@@ -21,6 +21,8 @@ b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 
 Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`b70-runtime-v0.9-universal`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.9-universal) or [neural.download/downloads.html](https://neural.download/downloads.html).
 
+**Upgrading an existing installation?** After updating the CLI, run `b70 pull --engine-only` before trying new models or multi-card options. Updating `b70` alone can leave it using an older runtime. This command updates the runtime without downloading model weights again. Run `b70 doctor` to verify the bundle name matches the linked release.
+
 ## Model highlights
 
 | Model | B70s | What we measured |
