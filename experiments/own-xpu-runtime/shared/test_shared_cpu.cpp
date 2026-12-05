@@ -1478,7 +1478,8 @@ static void test_tiktoken_model_loader() {
         return;
     }
 
-    auto tk = b70::GGUFTokenizer::from_gguf(bf16_dir);
+    auto tk = b70::GGUFTokenizer::from_tiktoken_dir(bf16_dir);
+    assert(tk.encode("・・・。", false, false) == std::vector<int32_t>{188060});
     assert(tk.vocab_size() == 248320);
     assert(tk.arch == "qwen4exp");
     assert(tk.token_id("<|endoftext|>") == 248044);

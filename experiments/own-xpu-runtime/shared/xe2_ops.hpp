@@ -372,8 +372,9 @@ inline ArgmaxProbResult combine_tp_argmax_prob(
     double total_se = 0.0;
     for (int r = 0; r < tp; ++r) {
         if (sum_exps[r] > 0.0f) {
-            total_se += static_cast<double>(sum_exps[r]) *
-                        std::exp(static_cast<double>(max_logits[r]) - static_cast<double>(res.max_logit));
+            const double scale = (max_logits[r] == res.max_logit) ? 1.0 :
+                std::exp(static_cast<double>(max_logits[r]) - static_cast<double>(res.max_logit));
+            total_se += static_cast<double>(sum_exps[r]) * scale;
         }
     }
     res.sum_exp = static_cast<float>(total_se);
@@ -4727,8 +4728,8 @@ inline void launch_qsa_score_128(
     ));
 }
 
-// QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM (80 B SLM, 0 B spill!)
-// Exact deterministic tie-breaking by lowest block index b.
+// QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM
+// Break ties by lowest block index and emit selected indices in ascending order.
 inline void launch_qsa_topk_blocks(
     sycl::queue& q,
     const float* scores,   // [M, n_pool_stride]
@@ -4738,7 +4739,7 @@ inline void launch_qsa_topk_blocks(
     constexpr int WG = 256;
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(16, h);
-        sycl::local_accessor<uint32_t, 1> state(4, h); // [0]=prefix, [1]=rem_k, [2]=count_gt, [3]=chunk_eq
+        sycl::local_accessor<uint32_t, 1> state(2, h); // [0]=prefix, [1]=remaining rank within prefix
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
             int tid = static_cast<int>(it.get_local_id(0));
@@ -4751,8 +4752,6 @@ inline void launch_qsa_topk_blocks(
             if (tid == 0) {
                 state[0] = 0u;
                 state[1] = static_cast<uint32_t>(n_top_pool);
-                state[2] = 0u;
-                state[3] = 0u;
             }
             it.barrier(sycl::access::fence_space::local_space);
 
@@ -4792,36 +4791,27 @@ inline void launch_qsa_topk_blocks(
             }
 
             const uint32_t thresh = state[0];
-            // Pass 2a: collect all strictly greater blocks
-            for (int b = tid; b < nv; b += WG) {
-                float v = srow[b];
-                uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-                if (u > thresh) {
-                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
-                        sycl::memory_scope::work_group, sycl::access::address_space::local_space> aref(state[2]);
-                    uint32_t slot = aref.fetch_add(1u);
-                    if (slot < static_cast<uint32_t>(n_top_pool)) out_row[slot] = b;
-                }
+            const uint32_t tie_budget = state[1];
+            // Each lane owns a contiguous interval. The two prefixes give its
+            // first output slot, including only the earliest tie_budget ties.
+            const int whole = nv / WG, extra = nv % WG;
+            const int begin = tid * whole + sycl::min(tid, extra);
+            const int end = begin + whole + static_cast<int>(tid < extra);
+            uint32_t greater = 0, equal = 0;
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                greater += u > thresh;
+                equal += u == thresh;
             }
-            it.barrier(sycl::access::fence_space::local_space);
-
-            // Pass 2b: deterministic lowest-b fill for exact ties u == thresh
-            for (int base = 0; base < nv; base += WG) {
-                uint32_t filled = state[2];
-                if (filled >= static_cast<uint32_t>(n_top_pool)) break;
-                int b = base + tid;
-                uint32_t eq = 0u;
-                if (b < nv) {
-                    float v = srow[b];
-                    uint32_t u = (v > 0.0f) ? sycl::bit_cast<uint32_t>(v) : 0u;
-                    if (u == thresh) eq = 1u;
-                }
-                uint32_t rank = sycl::exclusive_scan_over_group(it.get_group(), eq, sycl::plus<uint32_t>());
-                if (eq && (filled + rank < static_cast<uint32_t>(n_top_pool))) {
-                    out_row[filled + rank] = b;
-                }
-                if (tid == WG - 1) state[2] = filled + rank + eq;
-                it.barrier(sycl::access::fence_space::local_space);
+            uint32_t slot = sycl::exclusive_scan_over_group(it.get_group(), greater, sycl::plus<uint32_t>());
+            uint32_t ties = sycl::exclusive_scan_over_group(it.get_group(), equal, sycl::plus<uint32_t>());
+            slot += sycl::min(ties, tie_budget);
+            for (int b = begin; b < end; ++b) {
+                const float v = srow[b];
+                const uint32_t u = v > 0.0f ? sycl::bit_cast<uint32_t>(v) : 0u;
+                if (u > thresh || (u == thresh && ties < tie_budget)) out_row[slot++] = b;
+                ties += u == thresh;
             }
         });
     }));
@@ -5599,6 +5589,7 @@ inline void launch_argmax_val_batched(
     const int32_t* id_map = nullptr
 ) {
     constexpr int SG = 16;
+    if (local_vocab <= 0) throw std::invalid_argument("argmax requires a nonempty vocabulary shard");
     const int base_off = id_map ? 0 : vocab_offset;
     if (tmp_vals != nullptr && tmp_ids != nullptr && local_vocab >= 4096) {
         constexpr int PARTS = B70_ARGMAX_PARTS;
@@ -5626,8 +5617,8 @@ inline void launch_argmax_val_batched(
                     if (end > local_vocab) end = local_vocab;
 
                     const float* lb = logits + static_cast<size_t>(b) * local_vocab;
-                    float best_v = -1e38f;
-                    int32_t best_i = base_off + local_vocab;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    int32_t best_i = 0x7FFFFFFF;
                     for (int i = start + tid; i < end; i += WG1) {
                         float v = lb[i];
                         int32_t gi = base_off + i;
@@ -5681,14 +5672,14 @@ inline void launch_argmax_val_batched(
                     it.barrier(sycl::access::fence_space::local_space);
 
                     if (sg_id == 0) {
-                        float sv = (lane < NSG2) ? smax[lane] : -1e38f;
+                        float sv = (lane < NSG2) ? smax[lane] : -std::numeric_limits<float>::infinity();
                         int32_t si = (lane < NSG2) ? sidx[lane] : 0x7FFFFFFF;
                         float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>());
                         int32_t gc = (sv == g_max) ? si : 0x7FFFFFFF;
                         int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
                         if (lane == 0) {
                             if (id_map) {
-                                int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                                const int32_t li = (g_i >= 0 && g_i < local_vocab) ? g_i : 0;
                                 out_ids[b] = id_map[li];
                             } else {
                                 out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
@@ -5716,8 +5707,8 @@ inline void launch_argmax_val_batched(
                 int lane  = static_cast<int>(sg.get_local_linear_id());
                 int tid   = sg_id * SG + lane;
                 const float* lb = logits + static_cast<size_t>(b) * local_vocab;
-                float best_v = -1e38f;
-                int32_t best_i = base_off + local_vocab;
+                float best_v = -std::numeric_limits<float>::infinity();
+                int32_t best_i = 0x7FFFFFFF;
                 for (int i = tid; i < local_vocab; i += WG) {
                     float v = lb[i];
                     int32_t gi = base_off + i;
@@ -5736,7 +5727,7 @@ inline void launch_argmax_val_batched(
                     int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
                     if (lane == 0) {
                         if (id_map) {
-                            int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                            const int32_t li = (g_i >= 0 && g_i < local_vocab) ? g_i : 0;
                             out_ids[b] = id_map[li];
                         } else {
                             out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
@@ -5749,6 +5740,12 @@ inline void launch_argmax_val_batched(
     }));
 }
 
+// Rescale a partial softmax sum. Equal infinite maxima also have unit weight.
+inline float argmax_rescale_sum(float sum, float from_max, float to_max) {
+    if (sum == 0.0f || from_max == to_max) return sum;
+    return sum * sycl::exp(from_max - to_max);
+}
+
 // Exact deterministic 2-stage 128-WG online Milakov-Gimelshein (argmax_id, max_logit, sum_exp) kernel!
 // Computes sum_i exp(logit_i - max_logit) in a single pass (~2-3 us on 80K shortlist, 0 B spill)
 // so exact softmax confidence p_max = 1 / sum_exp (or TP-combined global p_max) costs ~0.000 ms!
@@ -5759,6 +5756,7 @@ inline void launch_argmax_prob_batched(
     const int32_t* id_map = nullptr
 ) {
     constexpr int SG = 16;
+    if (local_vocab <= 0) throw std::invalid_argument("argmax requires a nonempty vocabulary shard");
     const int base_off = id_map ? 0 : vocab_offset;
     if (tmp_vals != nullptr && tmp_ids != nullptr && tmp_sums != nullptr && local_vocab >= 4096) {
         constexpr int PARTS = B70_ARGMAX_PARTS;
@@ -5787,11 +5785,12 @@ inline void launch_argmax_prob_batched(
                     if (end > local_vocab) end = local_vocab;
 
                     const float* lb = logits + static_cast<size_t>(b) * local_vocab;
-                    float best_v = -3.4e38f;
-                    int32_t best_i = base_off + local_vocab;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    int32_t best_i = 0x7FFFFFFF;
                     float sum_e = 0.0f;
                     for (int i = start + tid; i < end; i += WG1) {
                         const float v = lb[i];
+                        if (sycl::isnan(v)) continue;
                         const int32_t gi = base_off + i;
                         if (sum_e == 0.0f) {
                             best_v = v;
@@ -5803,14 +5802,14 @@ inline void launch_argmax_prob_batched(
                             best_i = gi;
                         } else {
                             if (v == best_v && gi < best_i) best_i = gi;
-                            sum_e += sycl::exp(v - best_v);
+                            sum_e += (v == best_v) ? 1.0f : sycl::exp(v - best_v);
                         }
                     }
 
                     const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
                     const int32_t cand = (sum_e > 0.0f && best_v == sg_max) ? best_i : 0x7FFFFFFF;
                     const int32_t sg_i = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
-                    const float lane_se = (sum_e > 0.0f) ? (sum_e * sycl::exp(best_v - sg_max)) : 0.0f;
+                    const float lane_se = argmax_rescale_sum(sum_e, best_v, sg_max);
                     const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
                     if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
                     it.barrier(sycl::access::fence_space::local_space);
@@ -5822,7 +5821,7 @@ inline void launch_argmax_prob_batched(
                         const float wg_max = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
                         const int32_t wc   = (se > 0.0f && v == wg_max) ? idx : 0x7FFFFFFF;
                         const int32_t wg_i = sycl::reduce_over_group(sg, wc, sycl::minimum<int32_t>());
-                        const float wse    = (se > 0.0f) ? (se * sycl::exp(v - wg_max)) : 0.0f;
+                        const float wse    = argmax_rescale_sum(se, v, wg_max);
                         const float wg_se  = sycl::reduce_over_group(sg, wse, sycl::plus<float>());
                         if (lane == 0) {
                             tmp_vals[static_cast<size_t>(b) * PARTS + part] = wg_max;
@@ -5855,23 +5854,23 @@ inline void launch_argmax_prob_batched(
                     const float sg_max  = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
                     const int32_t cand  = (se > 0.0f && v == sg_max) ? idx : 0x7FFFFFFF;
                     const int32_t sg_i  = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
-                    const float lane_se = (se > 0.0f) ? (se * sycl::exp(v - sg_max)) : 0.0f;
+                    const float lane_se = argmax_rescale_sum(se, v, sg_max);
                     const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
                     if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
                     it.barrier(sycl::access::fence_space::local_space);
 
                     if (sg_id == 0) {
-                        const float sv    = (lane < NSG2) ? smax[lane] : -3.4e38f;
+                        const float sv    = (lane < NSG2) ? smax[lane] : -std::numeric_limits<float>::infinity();
                         const int32_t si  = (lane < NSG2) ? sidx[lane] : 0x7FFFFFFF;
                         const float sse   = (lane < NSG2) ? ssum[lane] : 0.0f;
                         const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>());
                         const int32_t gc  = (sse > 0.0f && sv == g_max) ? si : 0x7FFFFFFF;
                         const int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
-                        const float gse   = (sse > 0.0f) ? (sse * sycl::exp(sv - g_max)) : 0.0f;
+                        const float gse   = argmax_rescale_sum(sse, sv, g_max);
                         const float g_se  = sycl::reduce_over_group(sg, gse, sycl::plus<float>());
                         if (lane == 0) {
                             if (id_map) {
-                                int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                                const int32_t li = (g_i >= 0 && g_i < local_vocab) ? g_i : 0;
                                 out_ids[b] = id_map[li];
                             } else {
                                 out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;
@@ -5901,11 +5900,12 @@ inline void launch_argmax_prob_batched(
                 int lane  = static_cast<int>(sg.get_local_linear_id());
                 int tid   = sg_id * SG + lane;
                 const float* lb = logits + static_cast<size_t>(b) * local_vocab;
-                float best_v = -3.4e38f;
-                int32_t best_i = base_off + local_vocab;
+                float best_v = -std::numeric_limits<float>::infinity();
+                int32_t best_i = 0x7FFFFFFF;
                 float sum_e = 0.0f;
                 for (int i = tid; i < local_vocab; i += WG) {
                     const float v = lb[i];
+                    if (sycl::isnan(v)) continue;
                     const int32_t gi = base_off + i;
                     if (sum_e == 0.0f) {
                         best_v = v;
@@ -5917,13 +5917,13 @@ inline void launch_argmax_prob_batched(
                         best_i = gi;
                     } else {
                         if (v == best_v && gi < best_i) best_i = gi;
-                        sum_e += sycl::exp(v - best_v);
+                        sum_e += (v == best_v) ? 1.0f : sycl::exp(v - best_v);
                     }
                 }
                 const float sg_max  = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
                 const int32_t cand  = (sum_e > 0.0f && best_v == sg_max) ? best_i : 0x7FFFFFFF;
                 const int32_t sg_i  = sycl::reduce_over_group(sg, cand, sycl::minimum<int32_t>());
-                const float lane_se = (sum_e > 0.0f) ? (sum_e * sycl::exp(best_v - sg_max)) : 0.0f;
+                const float lane_se = argmax_rescale_sum(sum_e, best_v, sg_max);
                 const float sg_se   = sycl::reduce_over_group(sg, lane_se, sycl::plus<float>());
                 if (lane == 0) { smax[sg_id] = sg_max; sidx[sg_id] = sg_i; ssum[sg_id] = sg_se; }
                 it.barrier(sycl::access::fence_space::local_space);
@@ -5934,11 +5934,11 @@ inline void launch_argmax_prob_batched(
                     const float g_max = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
                     const int32_t gc  = (se > 0.0f && v == g_max) ? idx : 0x7FFFFFFF;
                     const int32_t g_i = sycl::reduce_over_group(sg, gc, sycl::minimum<int32_t>());
-                    const float gse   = (se > 0.0f) ? (se * sycl::exp(v - g_max)) : 0.0f;
+                    const float gse   = argmax_rescale_sum(se, v, g_max);
                     const float g_se  = sycl::reduce_over_group(sg, gse, sycl::plus<float>());
                     if (lane == 0) {
                         if (id_map) {
-                            int32_t li = (g_i == 0x7FFFFFFF) ? 0 : g_i;
+                            const int32_t li = (g_i >= 0 && g_i < local_vocab) ? g_i : 0;
                             out_ids[b] = id_map[li];
                         } else {
                             out_ids[b] = (g_i == 0x7FFFFFFF) ? vocab_offset : g_i;

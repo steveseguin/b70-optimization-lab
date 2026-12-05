@@ -7,8 +7,10 @@
 
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -184,7 +187,7 @@ struct JsonCursor {
                 skip_ws();
                 if (p >= end || *p != ':') throw std::runtime_error("JSON expected ':'");
                 ++p;
-                v.obj.emplace(std::move(k), parse_value());
+                if (!v.obj.emplace(k, parse_value()).second) throw std::runtime_error("Duplicate JSON key: " + k);
                 skip_ws();
                 if (p >= end) throw std::runtime_error("JSON unterminated object");
                 if (*p == '}') { ++p; return v; }
@@ -242,7 +245,8 @@ struct JsonCursor {
                 v.d = std::strtod(num_s.c_str(), nullptr);
             } else {
                 v.kind = JsonVal::Int;
-                v.i = std::strtoll(num_s.c_str(), nullptr, 10);
+                const auto res = std::from_chars(start, p, v.i);
+                if (res.ec != std::errc{} || res.ptr != p) throw std::runtime_error("Invalid JSON integer");
                 v.d = static_cast<double>(v.i);
             }
             return v;
@@ -255,7 +259,10 @@ struct JsonCursor {
 
 inline JsonVal parse_json(std::string_view text) {
     detail::JsonCursor cur{text.data(), text.data() + text.size()};
-    return cur.parse_value();
+    JsonVal value = cur.parse_value();
+    cur.skip_ws();
+    if (cur.p != cur.end) throw std::runtime_error("Trailing data after JSON value");
+    return value;
 }
 
 inline JsonVal parse_json_file(const std::string& path) {
@@ -456,18 +463,23 @@ inline PleNgramBinHeader parse_ple_ngram_bin_header(const uint8_t* data, size_t 
                                  " dim=" + std::to_string(h.row_dim) +
                                  " stride=" + std::to_string(h.row_stride));
     }
-    const uint64_t expected_bytes = 4096ull + h.num_rows * static_cast<uint64_t>(h.row_stride);
-    if (file_size < expected_bytes) {
-        throw std::runtime_error("PLE ngram bin truncated: size=" + std::to_string(file_size) +
-                                 " expected>=" + std::to_string(expected_bytes));
+    if (h.num_rows == 0 || h.num_rows > (file_size - 4096u) / h.row_stride ||
+        h.bos_token_id > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("XE4NGR1 invalid table extent or BOS token ID");
     }
     h.multipliers.resize(3);
     for (int i = 0; i < 3; ++i) h.multipliers[static_cast<size_t>(i)] = rd_u64_le(40u + static_cast<size_t>(i) * 8u);
     h.vocab_sizes.resize(16);
     h.head_offsets.resize(16);
     for (int i = 0; i < 16; ++i) {
-        h.vocab_sizes[static_cast<size_t>(i)]  = static_cast<uint32_t>(rd_u64_le(64u + static_cast<size_t>(i) * 8u));
-        h.head_offsets[static_cast<size_t>(i)] = static_cast<uint32_t>(rd_u64_le(192u + static_cast<size_t>(i) * 8u));
+        const uint64_t vocab = rd_u64_le(64u + static_cast<size_t>(i) * 8u);
+        const uint64_t offset = rd_u64_le(192u + static_cast<size_t>(i) * 8u);
+        if (vocab == 0 || offset >= h.num_rows || vocab > h.num_rows - offset ||
+            offset + vocab - 1 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::runtime_error("XE4NGR1 invalid head extent");
+        }
+        h.vocab_sizes[static_cast<size_t>(i)] = static_cast<uint32_t>(vocab);
+        h.head_offsets[static_cast<size_t>(i)] = static_cast<uint32_t>(offset);
     }
     h.data_offset = 4096u;
     return h;
@@ -538,6 +550,21 @@ struct SFTensorInfo {
     size_t nbytes = 0;
     uint64_t file_offset = 0; // absolute byte offset inside file_ptr->path
     const MappedFile* file_ptr = nullptr;
+
+    void expect(const char* type, std::initializer_list<int64_t> dims) const {
+        if (dtype != type || !std::equal(shape.begin(), shape.end(), dims.begin(), dims.end()))
+            throw std::runtime_error("Unexpected tensor shape or dtype: " + name);
+    }
+
+    void check_span(size_t offset, size_t count) const {
+        if (offset > nbytes || count > nbytes - offset)
+            throw std::out_of_range("Invalid tensor byte range for " + name);
+    }
+
+    void release_pages(size_t offset, size_t count) const {
+        check_span(offset, count);
+        if (file_ptr) file_ptr->release_pages(file_ptr->data + file_offset + offset, count);
+    }
 };
 
 class SafetensorsSet {
@@ -569,6 +596,7 @@ public:
         bool is_xebit4 = false;
         int had_blk = 128;
         int had_sd = 101;
+        const JsonVal* sha_map = nullptr;
         if (const JsonVal* qc = root_cfg.find("quantization_config"); qc && qc->is_obj()) {
             const std::string fmt_ver = qc->find("format_version") ? qc->find("format_version")->as_str() : "";
             if (fmt_ver != "xebit_qwen4/1") {
@@ -585,12 +613,15 @@ public:
                 throw std::runtime_error("SafetensorsSet: unsupported had_block=" + std::to_string(had_blk));
             }
             // Fail-closed verify EVERY hadamard_sign_sha256 entry!
-            const JsonVal* sha_map = qc->find("hadamard_sign_sha256");
+            sha_map = qc->find("hadamard_sign_sha256");
             if (!sha_map || !sha_map->is_obj() || sha_map->obj.empty()) {
                 throw std::runtime_error("SafetensorsSet: missing hadamard_sign_sha256 in quantization_config");
             }
             for (const auto& [k_str, exp_v] : sha_map->obj) {
-                const int k_dim = std::stoi(k_str);
+                int k_dim = 0;
+                const auto res = std::from_chars(k_str.data(), k_str.data() + k_str.size(), k_dim);
+                if (res.ec != std::errc{} || res.ptr != k_str.data() + k_str.size())
+                    throw std::runtime_error("Invalid hadamard_sign_sha256 dimension: " + k_str);
                 const std::string got = xebit4_sign_sha256(k_dim, had_sd);
                 if (got != exp_v.as_str()) {
                     throw std::runtime_error("SafetensorsSet: hadamard_sign_sha256 MISMATCH for K=" + k_str +
@@ -602,18 +633,19 @@ public:
 
         // 2. Discover and mmap safetensors shards (mark PLE-containing shards MADV_RANDOM to avoid 41GB page-cache thrash)
         std::vector<std::string> shard_names;
-        std::unordered_map<std::string, bool> shard_has_ple;
+        std::unordered_map<std::string, std::string> weight_map;
         const fs::path idx_path = root / "model.safetensors.index.json";
         if (fs::is_regular_file(idx_path)) {
             const JsonVal idx = parse_json_file(idx_path.string());
             const JsonVal& wm = idx.require("weight_map");
+            if (!wm.is_obj() || wm.obj.empty()) throw std::runtime_error("Safetensors invalid weight_map");
             std::map<std::string, bool> seen;
             for (const auto& [tname, sfv] : wm.obj) {
                 const std::string& sfn = sfv.as_str();
+                if (sfn.empty())
+                    throw std::runtime_error("Safetensors invalid shard path for " + tname);
                 seen[sfn] = true;
-                if (tname.find("ngram_embedding.shard_") != std::string::npos) {
-                    shard_has_ple[sfn] = true;
-                }
+                weight_map.emplace(tname, sfn);
             }
             for (const auto& [sfn, _] : seen) shard_names.push_back(sfn);
         } else {
@@ -624,8 +656,34 @@ public:
         for (const auto& sfn : shard_names) {
             // Keep sequential read-ahead during weight load; runtime PLE reader opens its own MADV_RANDOM mmap!
             auto mf = std::make_unique<MappedFile>((root / sfn).string(), /*random_access=*/false);
-            parse_safetensors_shard(*mf);
+            parse_safetensors_shard(*mf, sfn, weight_map);
             shards.push_back(std::move(mf));
+        }
+
+        if (!weight_map.empty() && tensors.size() != weight_map.size())
+            throw std::runtime_error("Safetensors index references missing tensors");
+        if (is_xebit4) {
+            for (const auto& [name, q] : tensors) {
+                if (!name.ends_with(".q_pack")) continue;
+                const std::string prefix = name.substr(0, name.size() - 7);
+                const auto& u = require(prefix + ".u_pack");
+                const auto& d = require(prefix + ".d_row");
+                const size_t rank = q.shape.size();
+                if ((rank != 2 && rank != 3) || q.dtype != "I32" ||
+                    u.dtype != "U16" || d.dtype != "F32")
+                    throw std::runtime_error("Invalid XeBit4 component rank or dtype: " + prefix);
+                const int64_t packed_k = q.shape[rank - 2];
+                if (packed_k <= 0 || packed_k > std::numeric_limits<int>::max() / 8 || packed_k % 8 != 0 ||
+                    q.shape.back() <= 0 || (rank == 3 && q.shape.front() <= 0))
+                    throw std::runtime_error("Invalid XeBit4 dimensions: " + prefix);
+                auto expected = q.shape;
+                expected[rank - 2] /= 8;
+                if (u.shape != expected) throw std::runtime_error("XeBit4 U shape mismatch: " + prefix);
+                expected.erase(expected.end() - 2);
+                if (d.shape != expected) throw std::runtime_error("XeBit4 D shape mismatch: " + prefix);
+                if (!sha_map->find(std::to_string(packed_k * 8)))
+                    throw std::runtime_error("Missing hadamard_sign_sha256 for " + prefix);
+            }
         }
 
         // 3. Populate ModelConfig
@@ -793,8 +851,13 @@ public:
                 cfg.ple_layer_multipliers.assign(mults.begin(), mults.end());
                 cfg.ple_head_offsets.resize(offs.size());
                 cfg.ple_head_vocab_sizes.resize(vszs.size());
-                for (size_t i = 0; i < offs.size(); ++i) cfg.ple_head_offsets[i] = static_cast<uint32_t>(offs[i]);
-                for (size_t i = 0; i < vszs.size(); ++i) cfg.ple_head_vocab_sizes[i] = static_cast<uint32_t>(vszs[i]);
+                auto ple_u32 = [](int64_t v) {
+                    if (v < 0 || v > std::numeric_limits<uint32_t>::max())
+                        throw std::runtime_error("Invalid sharded PLE head metadata");
+                    return static_cast<uint32_t>(v);
+                };
+                std::transform(offs.begin(), offs.end(), cfg.ple_head_offsets.begin(), ple_u32);
+                std::transform(vszs.begin(), vszs.end(), cfg.ple_head_vocab_sizes.begin(), ple_u32);
 
                 std::unordered_map<std::string, int> path_to_idx;
                 ple_sharded.shards.reserve(static_cast<size_t>(split_parts));
@@ -808,7 +871,9 @@ public:
                         throw std::runtime_error("SafetensorsSet: expected 2D BF16 PLE shard for " + sname);
                     }
                     const int64_t nr = st.shape[0];
-                    const int dim    = static_cast<int>(st.shape[1]);
+                    if (nr <= 0 || st.shape[1] <= 0 || nr > std::numeric_limits<int64_t>::max() - running_row)
+                        throw std::runtime_error("Invalid PLE shard extent: " + sname);
+                    const int dim = static_cast<int>(st.shape[1]);
                     if (s == 0) {
                         ple_sharded.row_dim = dim;
                         ple_sharded.row_bytes = static_cast<size_t>(dim) * 2u;
@@ -869,7 +934,8 @@ private:
         throw std::runtime_error("Unsupported safetensors dtype: " + dt);
     }
 
-    void parse_safetensors_shard(const MappedFile& mf) {
+    void parse_safetensors_shard(const MappedFile& mf, const std::string& shard,
+                                const std::unordered_map<std::string, std::string>& weight_map) {
         if (mf.size < 8u) throw std::runtime_error("Safetensors file too small: " + mf.path);
         uint64_t hlen = 0;
         std::memcpy(&hlen, mf.data, 8);
@@ -881,27 +947,43 @@ private:
         if (!hdr.is_obj()) throw std::runtime_error("Safetensors header is not a JSON object");
         for (const auto& [name, val] : hdr.obj) {
             if (name == "__metadata__") continue;
+            if (!weight_map.empty()) {
+                auto it = weight_map.find(name);
+                if (it == weight_map.end() || it->second != shard)
+                    throw std::runtime_error("Safetensors incorrect index assignment: " + name + " in " + shard);
+            }
             SFTensorInfo ti;
             ti.name = name;
             ti.dtype = val.require("dtype").as_str();
             ti.ggml_type = sf_dtype_to_ggml(ti.dtype);
             const JsonVal& sh = val.require("shape");
-            ti.shape.reserve(sh.arr.size());
-            for (const auto& d : sh.arr) ti.shape.push_back(d.as_int());
+            if (!sh.is_arr()) throw std::runtime_error("Invalid safetensors shape: " + name);
+            size_t bytes = (ti.ggml_type == GGML_I64) ? 8u : (ti.ggml_type == GGML_I8) ? 1u :
+                           (ti.ggml_type == GGML_I16) ? 2u : ggml_block_bytes(ti.ggml_type);
+            for (const auto& d : sh.arr) {
+                if (!d.is_int() || d.i < 0 || d.i > std::numeric_limits<int>::max())
+                    throw std::runtime_error("Unsupported safetensors dimension: " + name);
+                const size_t dim = static_cast<size_t>(d.i);
+                if (dim && bytes > std::numeric_limits<size_t>::max() / dim)
+                    throw std::runtime_error("Safetensors byte count overflow: " + name);
+                bytes *= dim;
+                ti.shape.push_back(d.i);
+            }
             const JsonVal& offs = val.require("data_offsets");
-            if (!offs.is_arr() || offs.arr.size() != 2) {
+            if (!offs.is_arr() || offs.arr.size() != 2 || !offs.arr[0].is_int() || offs.arr[0].i < 0 ||
+                !offs.arr[1].is_int() || offs.arr[1].i < 0) {
                 throw std::runtime_error("Safetensors invalid data_offsets for: " + name);
             }
             const uint64_t s0 = static_cast<uint64_t>(offs.arr[0].as_int());
             const uint64_t s1 = static_cast<uint64_t>(offs.arr[1].as_int());
-            if (s1 < s0 || data_base + s1 > mf.size) {
+            if (s1 < s0 || s1 > mf.size - data_base || bytes != s1 - s0) {
                 throw std::runtime_error("Safetensors data_offsets out of bounds for: " + name);
             }
             ti.file_offset = static_cast<uint64_t>(data_base) + s0;
             ti.host_ptr = mf.data + data_base + static_cast<size_t>(s0);
             ti.nbytes   = static_cast<size_t>(s1 - s0);
             ti.file_ptr = &mf;
-            tensors.emplace(name, std::move(ti));
+            if (!tensors.emplace(name, std::move(ti)).second) throw std::runtime_error("Duplicate tensor: " + name);
         }
     }
 };

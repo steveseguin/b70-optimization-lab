@@ -341,9 +341,10 @@ struct XeBit4MetaRegistry {
         return reg;
     }
 
-    void set(const uint8_t* ptr, const XeBit4PtrMeta& m) {
+    void set(const uint8_t* ptr, const XeBit4PtrMeta& m, int local_k) {
         if (!ptr) return;
-        const bool nondef = (m.had_seed != 101 || m.had_k_off != 0 || m.had_block != 128);
+        const bool nondef = (m.had_seed != 101 || m.had_k_off != 0 || m.had_k_global != local_k ||
+                             m.had_block != ((local_k % 128 == 0) ? 128 : 64));
         std::lock_guard<std::mutex> lk(mu);
         map[ptr] = m;
         if (nondef) has_nondefault.store(true, std::memory_order_release);
@@ -519,7 +520,8 @@ struct DeviceContext {
 
     void upload_bytes_staged(uint8_t* dst, const uint8_t* src, size_t nbytes,
                              std::vector<uint8_t>& stage, const MappedFile* mf = nullptr) {
-        const size_t chunk_max = stage.empty() ? (16u * 1024u * 1024u) : stage.size();
+        if (stage.empty()) stage.resize(std::min(nbytes, size_t{16} << 20));
+        const size_t chunk_max = stage.size();
         size_t off = 0;
         while (off < nbytes) {
             size_t n = std::min(chunk_max, nbytes - off);
@@ -914,6 +916,13 @@ struct DeviceContext {
         int n_rows = 0;
     };
 
+    // Keep transfers batched, growing only when a single row or expert exceeds the usual stage.
+    static size_t sf_stage_capacity(std::vector<uint8_t>& stage, size_t unit_bytes) {
+        if (!unit_bytes) throw std::runtime_error("Cannot stage an empty row or expert");
+        if (stage.size() < unit_bytes) stage.resize(unit_bytes);
+        return stage.size() / unit_bytes;
+    }
+
     float* upload_sf_f32(const SFTensorInfo& ti, float add_offset = 0.0f, bool neg_exp = false,
                          size_t elem_off = 0, size_t elem_cnt = 0) {
         const size_t esz = (ti.ggml_type == GGML_F32) ? 4u : 2u;
@@ -923,7 +932,7 @@ struct DeviceContext {
         const size_t total = ti.nbytes / esz;
         if (elem_off > total) throw std::out_of_range("upload_sf_f32: elem_off out of range for " + ti.name);
         const size_t count = (elem_cnt == 0) ? (total - elem_off) : elem_cnt;
-        if (elem_off + count > total) throw std::out_of_range("upload_sf_f32: slice out of range for " + ti.name);
+        if (count > total - elem_off) throw std::out_of_range("upload_sf_f32: slice out of range for " + ti.name);
 
         std::vector<float> tmp(count);
         for (size_t i = 0; i < count; ++i) {
@@ -957,11 +966,12 @@ struct DeviceContext {
         }
         const int N_full = static_cast<int>(ti.shape[0]);
         const int K_full = static_cast<int>(ti.shape[1]);
+        if (row0 < 0 || row0 >= N_full || col0 < 0 || col0 >= K_full)
+            throw std::out_of_range("Invalid BF16 slice origin: " + ti.name);
         if (n_rows <= 0) n_rows = N_full - row0;
         if (n_cols <= 0) n_cols = K_full - col0;
-        if (row0 < 0 || row0 + n_rows > N_full || col0 < 0 || col0 + n_cols > K_full) {
-            throw std::out_of_range("upload_sf_bf16_2d: slice out of bounds for " + ti.name);
-        }
+        if (n_rows > N_full - row0 || n_cols > K_full - col0)
+            throw std::out_of_range("Invalid BF16 slice extent: " + ti.name);
 
         DevWeight w;
         w.type = GGML_BF16;
@@ -975,7 +985,7 @@ struct DeviceContext {
 
         const size_t src_rb = static_cast<size_t>(K_full) * 2u;
         const size_t col_off_b = static_cast<size_t>(col0) * 2u;
-        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        const size_t max_rows = sf_stage_capacity(stage, w.row_bytes);
         for (int r = 0; r < n_rows; ) {
             const int cnt = static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(n_rows - r)));
             if (col0 == 0 && n_cols == K_full) {
@@ -1010,7 +1020,8 @@ struct DeviceContext {
         const std::vector<SfBF16NSegment>& segs,
         std::vector<uint8_t>& stage
     ) {
-        if (segs.empty()) throw std::runtime_error("upload_sf_bf16_2d_concat_n: empty segments");
+        if (segs.empty() || !segs[0].ti || segs[0].ti->shape.size() != 2)
+            throw std::runtime_error("upload_sf_bf16_2d_concat_n: invalid segments");
         const int K_full = static_cast<int>(segs[0].ti->shape[1]);
         int N_total = 0;
         for (const auto& s : segs) {
@@ -1018,7 +1029,8 @@ struct DeviceContext {
                 static_cast<int>(s.ti->shape[1]) != K_full) {
                 throw std::runtime_error("upload_sf_bf16_2d_concat_n: shape/dtype mismatch");
             }
-            if (s.row0 < 0 || s.n_rows <= 0 || s.row0 + s.n_rows > static_cast<int>(s.ti->shape[0])) {
+            if (s.row0 < 0 || s.n_rows <= 0 || s.n_rows > s.ti->shape[0] - s.row0 ||
+                s.n_rows > std::numeric_limits<int>::max() - N_total) {
                 throw std::out_of_range("upload_sf_bf16_2d_concat_n: row slice out of bounds");
             }
             N_total += s.n_rows;
@@ -1034,7 +1046,7 @@ struct DeviceContext {
         w.nbytes = w.expert_bytes;
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
 
-        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        const size_t max_rows = sf_stage_capacity(stage, w.row_bytes);
         int dst_row = 0;
         for (const auto& s : segs) {
             for (int r = 0; r < s.n_rows; ) {
@@ -1072,7 +1084,7 @@ struct DeviceContext {
         w.nbytes = w.expert_bytes;
         w.ptr = alloc_dev<uint8_t>(w.nbytes);
 
-        const size_t max_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        const size_t max_rows = sf_stage_capacity(stage, w.row_bytes);
         for (int r = 0; r < n_rows; ) {
             const int cnt = static_cast<int>(std::min<size_t>(max_rows, static_cast<size_t>(n_rows - r)));
             for (int i = 0; i < cnt; ++i) {
@@ -1106,15 +1118,15 @@ struct DeviceContext {
         const int E_full = static_cast<int>(ti.shape[0]);
         const int N_full = static_cast<int>(ti.shape[1]);
         const int K_full = static_cast<int>(ti.shape[2]);
+        if (exp0 < 0 || exp0 >= E_full || k0 < 0 || k0 >= K_full)
+            throw std::out_of_range("Invalid BF16 expert slice origin: " + ti.name);
         if (exp_cnt <= 0) exp_cnt = E_full - exp0;
         if (k_cnt <= 0) k_cnt = K_full - k0;
+        if (exp_cnt > E_full - exp0 || k_cnt > K_full - k0 ||
+            (is_gate_up_split && (ff_full <= 0 || 2LL * ff_full != N_full ||
+                                  ff0 < 0 || ff_loc <= 0 || ff_loc > ff_full - ff0)))
+            throw std::out_of_range("Invalid BF16 expert slice: " + ti.name);
         const int N_out = is_gate_up_split ? (2 * ff_loc) : N_full;
-        if (exp0 < 0 || exp0 + exp_cnt > E_full || k0 < 0 || k0 + k_cnt > K_full) {
-            throw std::out_of_range("upload_sf_bf16_3d_moe: bounds error for " + ti.name);
-        }
-        if (is_gate_up_split && (2 * ff_full != N_full || ff0 < 0 || ff0 + ff_loc > ff_full)) {
-            throw std::out_of_range("upload_sf_bf16_3d_moe: gate_up split bounds error for " + ti.name);
-        }
 
         DevWeight w;
         w.type = GGML_BF16;
@@ -1129,7 +1141,7 @@ struct DeviceContext {
         const size_t src_rb = static_cast<size_t>(K_full) * 2u;
         const size_t src_exp_b = src_rb * static_cast<size_t>(N_full);
         const size_t col_off_b = static_cast<size_t>(k0) * 2u;
-        const size_t max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.expert_bytes, 1u));
+        const size_t max_e = sf_stage_capacity(stage, w.expert_bytes);
 
         for (int e = 0; e < exp_cnt; ) {
             const int cnt = static_cast<int>(std::min<size_t>(max_e, static_cast<size_t>(exp_cnt - e)));
@@ -1230,10 +1242,9 @@ struct DeviceContext {
         }
         const int N_tot = static_cast<int>(ti.shape[0]);
         const int K     = static_cast<int>(ti.shape[1]);
+        if (row0 < 0 || row0 >= N_tot) throw std::out_of_range("Invalid BF16 row origin: " + ti.name);
         if (n_rows <= 0) n_rows = N_tot - row0;
-        if (row0 < 0 || row0 + n_rows > N_tot) {
-            throw std::out_of_range("upload_sf_2d_bf16_or_q8p: slice out of range for " + ti.name);
-        }
+        if (n_rows > N_tot - row0) throw std::out_of_range("Invalid BF16 row count: " + ti.name);
         DevWeight w;
         w.N = n_rows;
         w.K = K;
@@ -1258,7 +1269,7 @@ struct DeviceContext {
         uint8_t* d_qs = w.ptr;
         uint8_t* d_sc = w.ptr + qs_total_bytes;
 
-        const size_t max_chunk_rows = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+        const size_t max_chunk_rows = sf_stage_capacity(stage, w.row_bytes);
         int done = 0;
         while (done < n_rows) {
             const int cnt = static_cast<int>(std::min<size_t>(max_chunk_rows, static_cast<size_t>(n_rows - done)));
@@ -1284,10 +1295,13 @@ struct DeviceContext {
         bool to_q8p, std::vector<uint8_t>& stage,
         const MappedFile* mfa = nullptr, const MappedFile* mfb = nullptr
     ) {
-        const int K = static_cast<int>(ta.shape[1]);
-        if (static_cast<int>(tb.shape[1]) != K || ta.ggml_type != GGML_BF16 || tb.ggml_type != GGML_BF16) {
+        if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[1] != tb.shape[1] ||
+            ta.ggml_type != GGML_BF16 || tb.ggml_type != GGML_BF16)
             throw std::runtime_error("upload_sf_2d_concat_bf16_or_q8p: shape/dtype mismatch");
-        }
+        if (a0 < 0 || b0 < 0 || na <= 0 || nb_rows <= 0 || na > ta.shape[0] - a0 ||
+            nb_rows > tb.shape[0] - b0 || na > std::numeric_limits<int>::max() - nb_rows)
+            throw std::out_of_range("Invalid BF16 concatenation extent");
+        const int K = static_cast<int>(ta.shape[1]);
         const int N_tot = na + nb_rows;
         DevWeight w;
         w.N = N_tot;
@@ -1315,7 +1329,7 @@ struct DeviceContext {
         uint8_t* d_sc = w.ptr + static_cast<size_t>(N_tot) * static_cast<size_t>(K);
 
         auto upload_part = [&](const SFTensorInfo& ti, int r0, int cnt, int dst_row0, const MappedFile* mf) {
-            const size_t max_r = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.row_bytes, 1u));
+            const size_t max_r = sf_stage_capacity(stage, w.row_bytes);
             int done = 0;
             while (done < cnt) {
                 const int c = static_cast<int>(std::min<size_t>(max_r, static_cast<size_t>(cnt - done)));
@@ -1345,16 +1359,18 @@ struct DeviceContext {
         int n0 = 0, int n_cnt = -1,
         int k0 = 0, int k_cnt = -1,
         std::vector<uint8_t>* stage_opt = nullptr,
-        const MappedFile* mf_release = nullptr
+        bool release = false
     ) {
         if (q_ti.shape.size() != 2 || u_ti.shape.size() != 2 || d_ti.shape.size() != 1) {
             throw std::runtime_error("upload_sf_xebit4_2d: rank mismatch for " + q_ti.name);
         }
         const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
         const int N_full = static_cast<int>(q_ti.shape[1]);
+        if (n0 < 0 || n0 >= N_full || k0 < 0 || k0 >= K_full)
+            throw std::out_of_range("Invalid XeBit4 slice origin: " + q_ti.name);
         if (n_cnt < 0) n_cnt = N_full - n0;
         if (k_cnt < 0) k_cnt = K_full - k0;
-        if (n0 < 0 || n0 + n_cnt > N_full || k0 < 0 || k0 + k_cnt > K_full ||
+        if (n_cnt <= 0 || n_cnt > N_full - n0 || k_cnt <= 0 || k_cnt > K_full - k0 ||
             (k0 % 64) != 0 || (k_cnt % 64) != 0) {
             throw std::runtime_error("upload_sf_xebit4_2d: invalid slice on " + q_ti.name);
         }
@@ -1377,18 +1393,23 @@ struct DeviceContext {
 
         const int qr0 = k0 / 8, qr_cnt = k_cnt / 8;
         const int ur0 = k0 / 64, ur_cnt = k_cnt / 64;
+        auto upload_component = [&](uint8_t* dst, const SFTensorInfo& ti, size_t offset, size_t count) {
+            ti.check_span(offset, count);
+            const MappedFile* owner = release ? ti.file_ptr : nullptr;
+            const uint8_t* src = owner ? owner->data + ti.file_offset : ti.host_ptr;
+            upload_bytes_staged(dst, src + offset, count, st, owner);
+        };
         if (n0 == 0 && n_cnt == N_full) {
-            const size_t qb = static_cast<size_t>(qr_cnt) * static_cast<size_t>(N_full) * 4u;
-            const size_t ub = static_cast<size_t>(ur_cnt) * static_cast<size_t>(N_full) * 2u;
-            const size_t db = static_cast<size_t>(N_full) * 4u;
-            upload_bytes_staged(w.ptr,         q_ti.host_ptr + static_cast<size_t>(qr0) * static_cast<size_t>(N_full) * 4u, qb, st, mf_release);
-            upload_bytes_staged(w.ptr + u_off, u_ti.host_ptr + static_cast<size_t>(ur0) * static_cast<size_t>(N_full) * 2u, ub, st, mf_release);
-            upload_bytes_staged(w.ptr + d_off, d_ti.host_ptr, db, st, mf_release);
+            const size_t q_row = static_cast<size_t>(N_full) * 4u;
+            const size_t u_row = static_cast<size_t>(N_full) * 2u;
+            upload_component(w.ptr, q_ti, qr0 * q_row, qr_cnt * q_row);
+            upload_component(w.ptr + u_off, u_ti, ur0 * u_row, ur_cnt * u_row);
+            upload_component(w.ptr + d_off, d_ti, 0, q_row);
         } else {
             // Row-sliced [n0..n0+n_cnt) across K/8 q_pack rows and K/64 u_pack rows
             const size_t q_row_dst_b = static_cast<size_t>(n_cnt) * 4u;
             const size_t q_row_src_b = static_cast<size_t>(N_full) * 4u;
-            const size_t max_qr = std::max<size_t>(1u, st.size() / std::max<size_t>(q_row_dst_b, 1u));
+            const size_t max_qr = sf_stage_capacity(st, q_row_dst_b);
             for (int r = 0; r < qr_cnt; ) {
                 const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
                 for (int i = 0; i < c; ++i) {
@@ -1402,7 +1423,7 @@ struct DeviceContext {
             }
             const size_t u_row_dst_b = static_cast<size_t>(n_cnt) * 2u;
             const size_t u_row_src_b = static_cast<size_t>(N_full) * 2u;
-            const size_t max_ur = std::max<size_t>(1u, st.size() / std::max<size_t>(u_row_dst_b, 1u));
+            const size_t max_ur = sf_stage_capacity(st, u_row_dst_b);
             for (int r = 0; r < ur_cnt; ) {
                 const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
                 for (int i = 0; i < c; ++i) {
@@ -1414,10 +1435,14 @@ struct DeviceContext {
                 q.wait();
                 r += c;
             }
-            upload_bytes_staged(w.ptr + d_off, d_ti.host_ptr + static_cast<size_t>(n0) * 4u, static_cast<size_t>(n_cnt) * 4u, st, mf_release);
+            if (release) {
+                q_ti.release_pages(qr0 * q_row_src_b, qr_cnt * q_row_src_b);
+                u_ti.release_pages(ur0 * u_row_src_b, ur_cnt * u_row_src_b);
+            }
+            upload_component(w.ptr + d_off, d_ti, static_cast<size_t>(n0) * 4u, static_cast<size_t>(n_cnt) * 4u);
         }
 
-        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block});
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block}, w.K);
         return w;
     }
 
@@ -1427,8 +1452,13 @@ struct DeviceContext {
         const int32_t* row_ids, int n_rows,
         int had_seed, int had_block, std::vector<uint8_t>& stage
     ) {
+        if (q_ti.shape.size() != 2) throw std::runtime_error("Expected 2D XeBit4 shortlist: " + q_ti.name);
         const int K_full = static_cast<int>(q_ti.shape[0]) * 8;
         const int N_full = static_cast<int>(q_ti.shape[1]);
+        if (n_rows <= 0 || !row_ids) throw std::out_of_range("Invalid XeBit4 row list");
+        for (int i = 0; i < n_rows; ++i) {
+            if (row_ids[i] < 0 || row_ids[i] >= N_full) throw std::out_of_range("XeBit4 row ID out of range");
+        }
         const int qr_cnt = K_full / 8;
         const int ur_cnt = K_full / 64;
         DevWeight w;
@@ -1448,7 +1478,7 @@ struct DeviceContext {
         const float*    d_src = reinterpret_cast<const float*>(d_ti.host_ptr);
 
         const size_t q_row_b = static_cast<size_t>(n_rows) * 4u;
-        const size_t max_qr = std::max<size_t>(1u, stage.size() / std::max<size_t>(q_row_b, 1u));
+        const size_t max_qr = sf_stage_capacity(stage, q_row_b);
         for (int r = 0; r < qr_cnt; ) {
             const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
             for (int i = 0; i < c; ++i) {
@@ -1461,7 +1491,7 @@ struct DeviceContext {
             r += c;
         }
         const size_t u_row_b = static_cast<size_t>(n_rows) * 2u;
-        const size_t max_ur = std::max<size_t>(1u, stage.size() / std::max<size_t>(u_row_b, 1u));
+        const size_t max_ur = sf_stage_capacity(stage, u_row_b);
         for (int r = 0; r < ur_cnt; ) {
             const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
             for (int i = 0; i < c; ++i) {
@@ -1478,7 +1508,7 @@ struct DeviceContext {
         q.memcpy(w.ptr + d_off, h_d.data(), static_cast<size_t>(n_rows) * 4u);
         q.wait();
 
-        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block});
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block}, w.K);
         return w;
     }
 
@@ -1495,10 +1525,17 @@ struct DeviceContext {
         const std::vector<XeBit4NSegment>& segs,
         int had_seed, int had_block, std::vector<uint8_t>& stage
     ) {
-        if (segs.empty()) throw std::runtime_error("upload_sf_xebit4_2d_concat_n: empty segments");
+        if (segs.empty() || !segs[0].q_ti || segs[0].q_ti->shape.size() != 2)
+            throw std::runtime_error("upload_sf_xebit4_2d_concat_n: invalid segments");
         const int K_full = static_cast<int>(segs[0].q_ti->shape[0]) * 8;
         int N_tot = 0;
-        for (const auto& s : segs) N_tot += s.n_cnt;
+        for (const auto& s : segs) {
+            if (!s.q_ti || !s.u_ti || !s.d_ti || s.q_ti->shape.size() != 2 || s.q_ti->shape[0] != K_full / 8 || s.n0 < 0 ||
+                s.n_cnt <= 0 || s.n_cnt > s.q_ti->shape[1] - s.n0 ||
+                s.n_cnt > std::numeric_limits<int>::max() - N_tot)
+                throw std::out_of_range("Invalid XeBit4 concatenation slice");
+            N_tot += s.n_cnt;
+        }
         const int qr_cnt = K_full / 8;
         const int ur_cnt = K_full / 64;
 
@@ -1516,7 +1553,7 @@ struct DeviceContext {
         const size_t d_off = xebit4_d_offset(N_tot, K_full);
 
         const size_t q_row_b = static_cast<size_t>(N_tot) * 4u;
-        const size_t max_qr = std::max<size_t>(1u, stage.size() / std::max<size_t>(q_row_b, 1u));
+        const size_t max_qr = sf_stage_capacity(stage, q_row_b);
         for (int r = 0; r < qr_cnt; ) {
             const int c = static_cast<int>(std::min<size_t>(max_qr, static_cast<size_t>(qr_cnt - r)));
             for (int i = 0; i < c; ++i) {
@@ -1537,7 +1574,7 @@ struct DeviceContext {
         }
 
         const size_t u_row_b = static_cast<size_t>(N_tot) * 2u;
-        const size_t max_ur = std::max<size_t>(1u, stage.size() / std::max<size_t>(u_row_b, 1u));
+        const size_t max_ur = sf_stage_capacity(stage, u_row_b);
         for (int r = 0; r < ur_cnt; ) {
             const int c = static_cast<int>(std::min<size_t>(max_ur, static_cast<size_t>(ur_cnt - r)));
             for (int i = 0; i < c; ++i) {
@@ -1566,7 +1603,7 @@ struct DeviceContext {
         }
         q.memcpy(w.ptr + d_off, h_d.data(), h_d.size());
         q.wait();
-        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block});
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, 0, had_block}, w.K);
         return w;
     }
 
@@ -1581,7 +1618,7 @@ struct DeviceContext {
         bool is_gate_up_split, int ff_full, int ff0, int ff_loc,
         int k0, int k_cnt,
         std::vector<uint8_t>& stage,
-        const MappedFile* mf_release = nullptr
+        bool release = false
     ) {
         if (q_ti.shape.size() != 3 || u_ti.shape.size() != 3 || d_ti.shape.size() != 2) {
             throw std::runtime_error("upload_sf_xebit4_3d_moe: rank mismatch for " + q_ti.name);
@@ -1589,8 +1626,14 @@ struct DeviceContext {
         const int E_full = static_cast<int>(q_ti.shape[0]);
         const int K_full = static_cast<int>(q_ti.shape[1]) * 8;
         const int N_full = static_cast<int>(q_ti.shape[2]);
+        if (exp0 < 0 || exp0 >= E_full || k0 < 0 || k0 >= K_full)
+            throw std::out_of_range("Invalid XeBit4 expert slice origin: " + q_ti.name);
         if (exp_cnt <= 0) exp_cnt = E_full - exp0;
         if (k_cnt <= 0) k_cnt = K_full - k0;
+        if (exp_cnt > E_full - exp0 || k_cnt > K_full - k0 || k0 % 64 || k_cnt % 64 ||
+            (is_gate_up_split && (ff_full <= 0 || 2LL * ff_full != N_full ||
+                                  ff0 < 0 || ff_loc <= 0 || ff_loc > ff_full - ff0)))
+            throw std::out_of_range("Invalid XeBit4 expert slice: " + q_ti.name);
         const int N_out = is_gate_up_split ? (2 * ff_loc) : N_full;
 
         DevWeight w;
@@ -1611,7 +1654,7 @@ struct DeviceContext {
 
         const int qr0 = k0 / 8, qr_cnt = k_cnt / 8;
         const int ur0 = k0 / 64, ur_cnt = k_cnt / 64;
-        const size_t max_e = std::max<size_t>(1u, stage.size() / std::max<size_t>(w.expert_bytes, 1u));
+        const size_t max_e = sf_stage_capacity(stage, w.expert_bytes);
         for (int e = 0; e < exp_cnt; ) {
             const int cnt = static_cast<int>(std::min<size_t>(max_e, static_cast<size_t>(exp_cnt - e)));
             for (int i = 0; i < cnt; ++i) {
@@ -1649,15 +1692,15 @@ struct DeviceContext {
             q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
                      static_cast<size_t>(cnt) * w.expert_bytes);
             q.wait();
-            if (mf_release) {
-                mf_release->release_pages(q_ti.host_ptr + static_cast<size_t>(exp0 + e) * q_exp_src_b,
-                                          static_cast<size_t>(cnt) * q_exp_src_b);
-                mf_release->release_pages(u_ti.host_ptr + static_cast<size_t>(exp0 + e) * u_exp_src_b,
-                                          static_cast<size_t>(cnt) * u_exp_src_b);
+            if (release) {
+                const size_t first = static_cast<size_t>(exp0 + e);
+                q_ti.release_pages(first * q_exp_src_b, cnt * q_exp_src_b);
+                u_ti.release_pages(first * u_exp_src_b, cnt * u_exp_src_b);
+                d_ti.release_pages(first * d_exp_src_b, cnt * d_exp_src_b);
             }
             e += cnt;
         }
-        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block});
+        XeBit4MetaRegistry::instance().set(w.ptr, XeBit4PtrMeta{had_seed, K_full, k0, had_block}, w.K);
         return w;
     }
 };
@@ -1818,14 +1861,25 @@ struct L0FastApi {
         return api;
     }
 
-    inline void spin_event(ze_event_handle_t ev, int poll_us = 300) const noexcept {
+    static void check(ze_result_t rc, const char* op) {
+        if (rc != ZE_RESULT_SUCCESS)
+            throw std::runtime_error(std::string(op) + " failed (Level Zero " + std::to_string(rc) + ")");
+    }
+
+    template <class CheckAbort>
+    void spin_event(ze_event_handle_t ev, int poll_us, CheckAbort check_abort) const {
         if (poll_us > 0) {
-            if (ev_query(ev) == ZE_RESULT_SUCCESS) return;
+            auto rc = ev_query(ev);
+            if (rc != ZE_RESULT_NOT_READY) return check(rc, "zeEventQueryStatus");
             const auto dl = std::chrono::steady_clock::now() + std::chrono::microseconds(poll_us);
             uint32_t it = 0;
             while (true) {
-                if (ev_query(ev) == ZE_RESULT_SUCCESS) return;
-                if ((++it & 15u) == 0u && std::chrono::steady_clock::now() >= dl) break;
+                rc = ev_query(ev);
+                if (rc != ZE_RESULT_NOT_READY) return check(rc, "zeEventQueryStatus");
+                if ((++it & 15u) == 0u) {
+                    check_abort();
+                    if (std::chrono::steady_clock::now() >= dl) break;
+                }
 #if defined(__x86_64__) || defined(_M_X64)
                 __builtin_ia32_pause();
 #else
@@ -1833,7 +1887,11 @@ struct L0FastApi {
 #endif
             }
         }
-        (void)ev_sync(ev, UINT64_MAX);
+        for (;;) {
+            check_abort();
+            const auto rc = ev_sync(ev, 1'000'000); // ns; recheck peers on timeout
+            if (rc != ZE_RESULT_NOT_READY) return check(rc, "zeEventHostSynchronize");
+        }
     }
 };
 

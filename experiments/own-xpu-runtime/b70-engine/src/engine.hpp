@@ -160,7 +160,11 @@ public:
 
     void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                      const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next) {
-        int B = static_cast<int>(tokens.size());
+        if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() ||
+            tokens.size() > MAX_WIDE_BATCH) {
+            throw std::invalid_argument("decode_wide: invalid token, slot or position vector length");
+        }
+        const int B = static_cast<int>(tokens.size());
         out_next.resize(B);
         graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), B, out_next.data());
     }

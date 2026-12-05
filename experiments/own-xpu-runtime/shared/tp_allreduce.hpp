@@ -1,5 +1,5 @@
 #pragma once
-// shared/tp_allreduce.hpp — 0-ULP Bit-Exact Multi-Card TP=2/TP=4 Collective & Persistent Worker Pool
+// shared/tp_allreduce.hpp — FP32 and block-quantized multi-card collectives and persistent worker pool
 // Aligned with inkling2/src/tp_sync_opt.hpp (Win #53C):
 //   - ZERO GPU P2P / ZERO pinned USM-host / ZERO mlock (4096-byte page-aligned ordinary pageable RAM ONLY)
 //   - Exact 0-ULP IEEE-754 pairwise reduction tree (bit-identical across scalar, AVX2, and AVX-512F):
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -24,6 +25,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -254,8 +256,8 @@ inline void tp_partition_range_64(size_t total, int rank, int world, size_t& lo,
 // Contiguous layout for `count` floats (multiple of 64):
 //   [0, 2 * count)                           : int16_t q[count]
 //   [2 * count, 2 * count + (count / 64) * 4): float   scales[count / 64]  (where x ~= q * scale)
-// Preserves full FP32 exponent range (zero overflow/underflow) and 15-bit mantissa (~1.5e-5 rel error),
-// cutting PCIe D2H + H2D traffic nearly in half on large prefill micro-batches (M_mb >= 128).
+// Quantization rounds partials to a shared block scale. Returning their sum in FP32
+// avoids a second quantization but cannot recover precision lost during D2H.
 inline constexpr size_t TP_Q16_BLK = 64u;
 
 inline constexpr size_t tp_q16_bytes(size_t count) noexcept {
@@ -288,7 +290,10 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
                 const float v = static_cast<float>(q0[k]) * s0 + static_cast<float>(q1[k]) * s1;
                 if (out_f32) dst_f[base + k] = v;
-                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+                else {
+                    tmp[k] = std::isfinite(v) ? v : 0.0f;
+                    max_abs = std::max(max_abs, std::fabs(tmp[k]));
+                }
             }
         } else if (tp == 4) {
             const float s0 = ss[0][b], s1 = ss[1][b], s2 = ss[2][b], s3 = ss[3][b];
@@ -301,14 +306,20 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
                 const float v23 = static_cast<float>(q2[k]) * s2 + static_cast<float>(q3[k]) * s3;
                 const float v = v01 + v23;
                 if (out_f32) dst_f[base + k] = v;
-                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+                else {
+                    tmp[k] = std::isfinite(v) ? v : 0.0f;
+                    max_abs = std::max(max_abs, std::fabs(tmp[k]));
+                }
             }
         } else {
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
                 float v = 0.0f;
                 for (int r = 0; r < tp; ++r) v += static_cast<float>(sq[r][base + k]) * ss[r][b];
                 if (out_f32) dst_f[base + k] = v;
-                else { tmp[k] = v; const float a = std::fabs(v); if (a > max_abs) max_abs = a; }
+                else {
+                    tmp[k] = std::isfinite(v) ? v : 0.0f;
+                    max_abs = std::max(max_abs, std::fabs(tmp[k]));
+                }
             }
         }
         if (!out_f32) {
@@ -316,10 +327,8 @@ inline void reduce_q16_blocks_scalar(uint8_t* __restrict__ dst_buf,
             const float inv = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
             int16_t* oq = dst_q + base;
             for (size_t k = 0; k < TP_Q16_BLK; ++k) {
-                long qv = std::lrintf(tmp[k] * inv);
-                if (qv < -32767l) qv = -32767l;
-                if (qv >  32767l) qv =  32767l;
-                oq[k] = static_cast<int16_t>(qv);
+                const float scaled = std::isfinite(inv) ? tmp[k] * inv : (tmp[k] / max_abs) * 32767.0f;
+                oq[k] = static_cast<int16_t>(std::lrintf(std::clamp(scaled, -32767.0f, 32767.0f)));
             }
         }
     }
@@ -337,15 +346,15 @@ inline void reduce_q16_blocks_avx512(uint8_t* __restrict__ dst_buf,
     float* dst_s   = out_f32 ? nullptr : reinterpret_cast<float*>(dst_buf + q_bytes);
     float* dst_f   = out_f32 ? reinterpret_cast<float*>(dst_buf) : nullptr;
     const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
-    const __m512i v_lo = _mm512_set1_epi32(-32767);
-    const __m512i v_hi = _mm512_set1_epi32(32767);
+    const __m512 v_lo = _mm512_set1_ps(-32767.0f);
+    const __m512 v_hi = _mm512_set1_ps(32767.0f);
 
     #define B70_Q16_LOAD16(ptr, vs) \
         _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32( \
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)))), (vs))
     #define B70_Q16_PACK16(rv, vinv, outp) do { \
-        __m512i _qi = _mm512_cvtps_epi32(_mm512_mul_ps((rv), (vinv))); \
-        _qi = _mm512_max_epi32(v_lo, _mm512_min_epi32(v_hi, _qi)); \
+        const __m512 _scaled = _mm512_mul_ps((rv), (vinv)); \
+        const __m512i _qi = _mm512_cvtps_epi32(_mm512_max_ps(v_lo, _mm512_min_ps(v_hi, _scaled))); \
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(outp), _mm512_cvtsepi32_epi16(_qi)); \
     } while (0)
 
@@ -368,13 +377,20 @@ inline void reduce_q16_blocks_avx512(uint8_t* __restrict__ dst_buf,
                 _mm512_storeu_ps(dst_f + base + 32, r2);
                 _mm512_storeu_ps(dst_f + base + 48, r3);
             } else {
-                const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r0), abs_mask));
-                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r1), abs_mask));
-                const __m512 a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r2), abs_mask));
-                const __m512 a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r3), abs_mask));
-                const float max_abs = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3)));
+                const __m512i a0 = _mm512_and_si512(_mm512_castps_si512(r0), abs_mask);
+                const __m512i a1 = _mm512_and_si512(_mm512_castps_si512(r1), abs_mask);
+                const __m512i a2 = _mm512_and_si512(_mm512_castps_si512(r2), abs_mask);
+                const __m512i a3 = _mm512_and_si512(_mm512_castps_si512(r3), abs_mask);
+                // Magnitude bits sort NaNs and infinities above every finite float.
+                const float max_abs = std::bit_cast<float>(_mm512_reduce_max_epi32(
+                    _mm512_max_epi32(_mm512_max_epi32(a0, a1), _mm512_max_epi32(a2, a3))));
+                const float inv = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
+                if (!std::isfinite(max_abs) || !std::isfinite(inv)) {
+                    reduce_q16_blocks_scalar(dst_buf, src_bufs, tp, total_count, b, b + 1u, false);
+                    continue;
+                }
                 dst_s[b] = max_abs * (1.0f / 32767.0f);
-                const __m512 vinv = _mm512_set1_ps((max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f);
+                const __m512 vinv = _mm512_set1_ps(inv);
                 B70_Q16_PACK16(r0, vinv, dst_q + base);
                 B70_Q16_PACK16(r1, vinv, dst_q + base + 16);
                 B70_Q16_PACK16(r2, vinv, dst_q + base + 32);
@@ -414,13 +430,20 @@ inline void reduce_q16_blocks_avx512(uint8_t* __restrict__ dst_buf,
                 _mm512_storeu_ps(dst_f + base + 32, r2);
                 _mm512_storeu_ps(dst_f + base + 48, r3);
             } else {
-                const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r0), abs_mask));
-                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r1), abs_mask));
-                const __m512 a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r2), abs_mask));
-                const __m512 a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r3), abs_mask));
-                const float max_abs = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3)));
+                const __m512i a0 = _mm512_and_si512(_mm512_castps_si512(r0), abs_mask);
+                const __m512i a1 = _mm512_and_si512(_mm512_castps_si512(r1), abs_mask);
+                const __m512i a2 = _mm512_and_si512(_mm512_castps_si512(r2), abs_mask);
+                const __m512i a3 = _mm512_and_si512(_mm512_castps_si512(r3), abs_mask);
+                // Magnitude bits sort NaNs and infinities above every finite float.
+                const float max_abs = std::bit_cast<float>(_mm512_reduce_max_epi32(
+                    _mm512_max_epi32(_mm512_max_epi32(a0, a1), _mm512_max_epi32(a2, a3))));
+                const float inv = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
+                if (!std::isfinite(max_abs) || !std::isfinite(inv)) {
+                    reduce_q16_blocks_scalar(dst_buf, src_bufs, tp, total_count, b, b + 1u, false);
+                    continue;
+                }
                 dst_s[b] = max_abs * (1.0f / 32767.0f);
-                const __m512 vinv = _mm512_set1_ps((max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f);
+                const __m512 vinv = _mm512_set1_ps(inv);
                 B70_Q16_PACK16(r0, vinv, dst_q + base);
                 B70_Q16_PACK16(r1, vinv, dst_q + base + 16);
                 B70_Q16_PACK16(r2, vinv, dst_q + base + 32);
@@ -456,8 +479,7 @@ inline void tp_reduce_q16_slice(uint8_t* dst_buf,
 //   [0, count)                                 : uint8_t lo[count]        (low 8 bits of q + 2048)
 //   [count, count + count / 2)                 : uint8_t hi[count / 2]    (per 64-blk: lo nib = k=0..31, hi nib = k=32..63)
 //   [count + count / 2, ... + (count / 64) * 4): float   scales[count/64] (x ~= (u - 2048) * scale)
-// Preserves full FP32 exponent range and 11-bit mantissa (~2.4e-4 rel err, 4x finer than FP16), cutting
-// D2H bytes another 24.2% below Q16_64 on PCIe D2H-bound multi-card prefill (M_mb >= 256).
+// Q12 rounds partials more coarsely than Q16 and reduces D2H bytes by another 24.2%.
 inline constexpr size_t TP_Q12_BLK = 64u;
 
 inline constexpr size_t tp_q12_bytes(size_t count) noexcept {
@@ -786,6 +808,11 @@ struct TPSyncBarrier {
 
     void abort() noexcept { aborted.store(true, std::memory_order_release); }
 
+    void check_abort() const {
+        if (aborted.load(std::memory_order_acquire))
+            throw TPPeerAbortedError("TP: peer aborted during device wait");
+    }
+
     bool wait() noexcept {
         if (n_ranks <= 1) return !aborted.load(std::memory_order_acquire);
         const uint64_t cur = phase.load(std::memory_order_acquire);
@@ -1072,7 +1099,14 @@ struct TPAllReduce {
     struct alignas(64) RankDiag {
         // [0..2]: small (<= 8192 elems) other/attn/moe; [3..5]: large (> 8192 elems)
         DiagBucket b[6]{};
-        int64_t last_t3_ns = 0;
+        uint32_t next_t3 = 0;
+        int64_t last_t3_ns[2]{};
+
+        uint32_t publish_t3(int64_t value) noexcept {
+            const uint32_t phase = next_t3++ & 1u;
+            last_t3_ns[phase] = value;
+            return phase;
+        }
     };
 
     int tp = 1;
@@ -1166,22 +1200,35 @@ struct TPAllReduce {
 
     bool has_raw_l0() const noexcept { return raw_l0_ready && raw_l0_enabled; }
 
-    inline bool raw_l0_d2h_sync(int r, void* host_dst, const void* dev_src, size_t bytes) const noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    void wait_event(const L0FastApi& api, ze_event_handle_t ev, int spin_us) const {
+        api.spin_event(ev, spin_us, [this] { barrier.check_abort(); });
+    }
+
+    // A copy has already been submitted. A completion/reset failure must abort the
+    // rank group instead of letting the caller resubmit against the same storage.
+    void finish_d2h(const L0FastApi& api, int r, ze_event_handle_t ev) const {
+        if (ev) {
+            wait_event(api, ev, poll_us);
+            api.check(api.ev_reset(ev), "D2H event reset");
+        } else {
+            for (;;) {
+                const auto rc = api.cl_sync(cl_ccs[r], 1'000'000);
+                if (rc != ZE_RESULT_NOT_READY) return api.check(rc, "D2H command list synchronize");
+                barrier.check_abort();
+            }
+        }
+    }
+#endif
+
+    inline bool raw_l0_d2h_sync(int r, void* host_dst, const void* dev_src, size_t bytes) const {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!raw_l0_ready || !raw_l0_enabled || r < 0 || r >= tp || !cl_ccs[r]) return false;
         const auto& api = L0FastApi::get();
-        if (raw_l0_clsync && api.cl_sync) {
-            if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-                return false;
-            }
-            return api.cl_sync(cl_ccs[r], UINT64_MAX) == ZE_RESULT_SUCCESS;
-        }
-        if (!l0_ev_aux[r]) return false;
-        if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, l0_ev_aux[r], 0, nullptr) != ZE_RESULT_SUCCESS) {
+        auto ev = (raw_l0_clsync && api.cl_sync) ? nullptr : l0_ev_aux[r];
+        if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, ev, 0, nullptr) != ZE_RESULT_SUCCESS)
             return false;
-        }
-        api.spin_event(l0_ev_aux[r], poll_us);
-        (void)api.ev_reset(l0_ev_aux[r]);
+        finish_d2h(api, r, ev);
         return true;
 #else
         (void)r; (void)host_dst; (void)dev_src; (void)bytes;
@@ -1198,6 +1245,17 @@ struct TPAllReduce {
         (void)r; (void)dev_dst; (void)host_src; (void)bytes;
         return false;
 #endif
+    }
+
+    int64_t t3_skew_ns(uint32_t phase) const noexcept {
+        int64_t lo = diag_ranks[0].last_t3_ns[phase];
+        int64_t hi = lo;
+        for (int k = 1; k < tp; ++k) {
+            const auto t = diag_ranks[k].last_t3_ns[phase];
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+        }
+        return hi - lo;
     }
 
     void reset_diag() noexcept {
@@ -1351,34 +1409,19 @@ struct TPAllReduce {
             // Uses zeCommandListHostSynchronize (skips event writeback + reset, -1.1 to -1.8 us/AR)
             // when available, falling back to reusable host-visible ze_event_handle_t spin.
             const auto& api = L0FastApi::get();
-            const bool use_clsync = raw_l0_clsync && (api.cl_sync != nullptr);
+            auto ev = (raw_l0_clsync && api.cl_sync) ? nullptr : l0_ev_d2h[r];
             const int64_t t0 = diag ? clk_ns() : 0;
             const ze_result_t rc_d2h = api.append_copy(
                 cl_ccs[r], hp[r].data(), buf_dev, bytes,
-                use_clsync ? nullptr : l0_ev_d2h[r], 0, nullptr);
+                ev, 0, nullptr);
             if (rc_d2h == ZE_RESULT_SUCCESS) {
                 const int64_t t1 = diag ? clk_ns() : 0;
-                if (use_clsync) {
-                    (void)api.cl_sync(cl_ccs[r], UINT64_MAX);
-                } else {
-                    api.spin_event(l0_ev_d2h[r], poll_us);
-                    (void)api.ev_reset(l0_ev_d2h[r]);
-                }
+                finish_d2h(api, r, ev);
                 const int64_t t3 = diag ? clk_ns() : 0;
-                if (diag) diag_ranks[r].last_t3_ns = t3;
+                const uint32_t stamp = diag ? diag_ranks[r].publish_t3(t3) : 0u;
                 barrier.arrive("TPAllReduce: peer aborted before host reduce");
                 const int64_t t4 = diag ? clk_ns() : 0;
-                int64_t skew_ns_sample = 0;
-                if (diag && r == 0) {
-                    int64_t lo_t3 = diag_ranks[0].last_t3_ns;
-                    int64_t hi_t3 = lo_t3;
-                    for (int k = 1; k < tp; ++k) {
-                        const int64_t tk = diag_ranks[k].last_t3_ns;
-                        if (tk < lo_t3) lo_t3 = tk;
-                        if (tk > hi_t3) hi_t3 = tk;
-                    }
-                    skew_ns_sample = hi_t3 - lo_t3;
-                }
+                const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
                 const float* src_sum = nullptr;
                 if (count <= local_reduce_max && count <= host_sum_local[r].count) {
                     float* dst = host_sum_local[r].data();
@@ -1414,54 +1457,35 @@ struct TPAllReduce {
             }
         }
 #endif
-        if (!diag && !out_d2h && eventless_memcpy) {
-            // Eventless fast path: skips D2H (and when !out_h2d, H2D) SYCL event alloc/free cycles (~160+/step)
-            sycl::ext::oneapi::experimental::memcpy(q, hp[r].data(), buf_dev, bytes);
-            q.wait();
-            barrier.arrive("TPAllReduce: peer aborted before host reduce");
-            const float* src_sum = nullptr;
-            if (count <= local_reduce_max && count <= host_sum_local[r].count) {
-                float* dst = host_sum_local[r].data();
-                reduce_slice_exact(dst, 0u, count, ar_phase);
-                src_sum = dst;
-            } else {
-                size_t lo = 0, hi = 0;
-                tp_partition_range_64(count, r, tp, lo, hi);
-                if (hi > lo) reduce_slice_exact(host_sum.data(), lo, hi - lo, ar_phase);
-                barrier.arrive("TPAllReduce: peer aborted during partitioned host reduce");
-                src_sum = host_sum.data();
-            }
-            if (out_h2d) {
-                *out_h2d = q.memcpy(buf_dev, src_sum, bytes);
-            } else {
-                sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
-            }
-            return;
-        }
-
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        const bool discard = q.has_property<sycl::ext::oneapi::property::queue::discard_events>();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+        if (discard && (out_d2h || out_h2d))
+            throw std::invalid_argument("TPAllReduce: requested events on a discard_events queue");
+        const bool eventless = discard || (!diag && !out_d2h && eventless_memcpy);
         const int64_t t0 = diag ? clk_ns() : 0;
-        sycl::event ev_d2h = q.memcpy(hp[r].data(), buf_dev, bytes);
-        if (out_d2h) *out_d2h = ev_d2h;
+        std::optional<sycl::event> ev_d2h;
+        if (eventless) {
+            sycl::ext::oneapi::experimental::memcpy(q, hp[r].data(), buf_dev, bytes);
+        } else {
+            ev_d2h.emplace(q.memcpy(hp[r].data(), buf_dev, bytes));
+            if (out_d2h) *out_d2h = *ev_d2h;
+        }
         const int64_t t1 = diag ? clk_ns() : 0;
-        const int64_t t2 = t1;
-        sync_event_bounded(ev_d2h, poll_us);
+        if (eventless) q.wait_and_throw();
+        else sync_event_bounded(*ev_d2h, poll_us);
         const int64_t t3 = diag ? clk_ns() : 0;
-        if (diag) diag_ranks[r].last_t3_ns = t3;
+        const uint32_t stamp = diag ? diag_ranks[r].publish_t3(t3) : 0u;
 
         barrier.arrive("TPAllReduce: peer aborted before host reduce");
         const int64_t t4 = diag ? clk_ns() : 0;
 
-        int64_t skew_ns_sample = 0;
-        if (diag && r == 0) {
-            int64_t lo_t3 = diag_ranks[0].last_t3_ns;
-            int64_t hi_t3 = lo_t3;
-            for (int k = 1; k < tp; ++k) {
-                const int64_t tk = diag_ranks[k].last_t3_ns;
-                if (tk < lo_t3) lo_t3 = tk;
-                if (tk > hi_t3) hi_t3 = tk;
-            }
-            skew_ns_sample = hi_t3 - lo_t3;
-        }
+        const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
 
         const float* src_sum = nullptr;
         if (count <= local_reduce_max && count <= host_sum_local[r].count) {
@@ -1477,8 +1501,12 @@ struct TPAllReduce {
         }
         const int64_t t5 = diag ? clk_ns() : 0;
 
-        sycl::event ev_h2d = q.memcpy(buf_dev, src_sum, bytes);
-        if (out_h2d) *out_h2d = ev_h2d;
+        if (eventless && !out_h2d) {
+            sycl::ext::oneapi::experimental::memcpy(q, buf_dev, src_sum, bytes);
+        } else {
+            sycl::event ev_h2d = q.memcpy(buf_dev, src_sum, bytes);
+            if (out_h2d) *out_h2d = ev_h2d;
+        }
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
@@ -1487,7 +1515,7 @@ struct TPAllReduce {
             bk.calls++;
             bk.total_bytes += bytes;
             bk.d2h_enq_ns  += static_cast<double>(t1 - t0);
-            bk.d2h_wait_ns += static_cast<double>(t3 - t2);
+            bk.d2h_wait_ns += static_cast<double>(t3 - t1);
             bk.bar1_wait_ns += static_cast<double>(t4 - t3);
             if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
             bk.reduce_ns   += static_cast<double>(t5 - t4);
@@ -1632,15 +1660,15 @@ struct TPBcsPipe {
         return true;
     }
 
-    inline void ccs_signal_comp(int r, int slot) const noexcept {
+    inline void ccs_signal_comp(int r, int slot) const {
         const auto& api = L0FastApi::get();
-        (void)api.ev_reset(ev_comp[r][slot]);
-        (void)api.append_bar(cl_ccs[r], ev_comp[r][slot], 0, nullptr);
+        api.check(api.ev_reset(ev_comp[r][slot]), "TP BCS event reset");
+        api.check(api.append_bar(cl_ccs[r], ev_comp[r][slot], 0, nullptr), "TP BCS barrier append");
     }
 
-    inline void ccs_wait_ar(int r, int slot) const noexcept {
+    inline void ccs_wait_ar(int r, int slot) const {
         const auto& api = L0FastApi::get();
-        (void)api.append_bar(cl_ccs[r], nullptr, 1, const_cast<ze_event_handle_t*>(&ev_ar[r][slot]));
+        api.check(api.append_bar(cl_ccs[r], nullptr, 1, const_cast<ze_event_handle_t*>(&ev_ar[r][slot])), "TP BCS barrier append");
     }
 
     // Execute one hardware BCS AllReduce for `slot`:
@@ -1657,29 +1685,19 @@ struct TPBcsPipe {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        ar.wait_event(api, ev_comp[r][slot], ar.poll_us);
         const int64_t t0 = diag ? clk_ns() : 0;
-        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), buf_dev, bytes, ev_d2h[r], 0, nullptr);
+        api.check(api.append_copy(cl_bcs[r], ar.host_partials[r].data(), buf_dev, bytes, ev_d2h[r], 0, nullptr), "TP BCS copy append");
         const int64_t t1 = diag ? clk_ns() : 0;
-        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
-        (void)api.ev_reset(ev_d2h[r]);
+        ar.wait_event(api, ev_d2h[r], std::max(ar.poll_us, 2000));
+        api.check(api.ev_reset(ev_d2h[r]), "TP BCS event reset");
         const int64_t t3 = diag ? clk_ns() : 0;
-        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+        const uint32_t stamp = diag ? ar.diag_ranks[r].publish_t3(t3) : 0u;
 
         ar.barrier.arrive("TPBcsPipe: peer aborted before host reduce");
         const int64_t t4 = diag ? clk_ns() : 0;
 
-        int64_t skew_ns_sample = 0;
-        if (diag && r == 0) {
-            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
-            int64_t hi_t3 = lo_t3;
-            for (int k = 1; k < tp; ++k) {
-                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
-                if (tk < lo_t3) lo_t3 = tk;
-                if (tk > hi_t3) hi_t3 = tk;
-            }
-            skew_ns_sample = hi_t3 - lo_t3;
-        }
+        const int64_t skew_ns_sample = (diag && r == 0) ? ar.t3_skew_ns(stamp) : 0;
 
         size_t lo = 0, hi = 0;
         tp_partition_range_64(count, r, tp, lo, hi);
@@ -1687,8 +1705,8 @@ struct TPBcsPipe {
         ar.barrier.arrive("TPBcsPipe: peer aborted after host reduce");
         const int64_t t5 = diag ? clk_ns() : 0;
 
-        (void)api.ev_reset(ev_ar[r][slot]);
-        (void)api.append_copy(cl_bcs[r], buf_dev, ar.host_sum.data(), bytes, ev_ar[r][slot], 0, nullptr);
+        api.check(api.ev_reset(ev_ar[r][slot]), "TP BCS event reset");
+        api.check(api.append_copy(cl_bcs[r], buf_dev, ar.host_sum.data(), bytes, ev_ar[r][slot], 0, nullptr), "TP BCS copy append");
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
@@ -1721,29 +1739,19 @@ struct TPBcsPipe {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        ar.wait_event(api, ev_comp[r][slot], ar.poll_us);
         const int64_t t0 = diag ? clk_ns() : 0;
-        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q16_dev, q16_bytes, ev_d2h[r], 0, nullptr);
+        api.check(api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q16_dev, q16_bytes, ev_d2h[r], 0, nullptr), "TP BCS copy append");
         const int64_t t1 = diag ? clk_ns() : 0;
-        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
-        (void)api.ev_reset(ev_d2h[r]);
+        ar.wait_event(api, ev_d2h[r], std::max(ar.poll_us, 2000));
+        api.check(api.ev_reset(ev_d2h[r]), "TP BCS event reset");
         const int64_t t3 = diag ? clk_ns() : 0;
-        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+        const uint32_t stamp = diag ? ar.diag_ranks[r].publish_t3(t3) : 0u;
 
         ar.barrier.arrive("TPBcsPipe: peer aborted before Q16 host reduce");
         const int64_t t4 = diag ? clk_ns() : 0;
 
-        int64_t skew_ns_sample = 0;
-        if (diag && r == 0) {
-            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
-            int64_t hi_t3 = lo_t3;
-            for (int k = 1; k < tp; ++k) {
-                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
-                if (tk < lo_t3) lo_t3 = tk;
-                if (tk > hi_t3) hi_t3 = tk;
-            }
-            skew_ns_sample = hi_t3 - lo_t3;
-        }
+        const int64_t skew_ns_sample = (diag && r == 0) ? ar.t3_skew_ns(stamp) : 0;
 
         const size_t n_blks = count / TP_Q16_BLK;
         size_t b_lo = 0, b_hi = 0;
@@ -1757,9 +1765,9 @@ struct TPBcsPipe {
         ar.barrier.arrive("TPBcsPipe: peer aborted after Q16 host reduce");
         const int64_t t5 = diag ? clk_ns() : 0;
 
-        (void)api.ev_reset(ev_ar[r][slot]);
+        api.check(api.ev_reset(ev_ar[r][slot]), "TP BCS event reset");
         void* h2d_dst = out_f32 ? static_cast<void*>(f32_dev) : static_cast<void*>(q16_dev);
-        (void)api.append_copy(cl_bcs[r], h2d_dst, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr);
+        api.check(api.append_copy(cl_bcs[r], h2d_dst, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr), "TP BCS copy append");
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
@@ -1777,7 +1785,7 @@ struct TPBcsPipe {
         }
     }
 
-    // Q12_64 block-scaled 12-bit D2H (39.1% of FP32 bytes!) + AVX-512 FP32 reduce + exact FP32 H2D!
+    // Q12_64 D2H (39.1% of FP32 bytes) followed by FP32 reduction and H2D.
     inline void run_bcs_ar_q12(int r, int slot, TPAllReduce& ar,
                                uint8_t* q12_dev, float* f32_dev,
                                size_t count, int diag_tag) const {
@@ -1790,29 +1798,19 @@ struct TPBcsPipe {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        ar.wait_event(api, ev_comp[r][slot], ar.poll_us);
         const int64_t t0 = diag ? clk_ns() : 0;
-        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q12_dev, q12_bytes, ev_d2h[r], 0, nullptr);
+        api.check(api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q12_dev, q12_bytes, ev_d2h[r], 0, nullptr), "TP BCS copy append");
         const int64_t t1 = diag ? clk_ns() : 0;
-        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
-        (void)api.ev_reset(ev_d2h[r]);
+        ar.wait_event(api, ev_d2h[r], std::max(ar.poll_us, 2000));
+        api.check(api.ev_reset(ev_d2h[r]), "TP BCS event reset");
         const int64_t t3 = diag ? clk_ns() : 0;
-        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+        const uint32_t stamp = diag ? ar.diag_ranks[r].publish_t3(t3) : 0u;
 
         ar.barrier.arrive("TPBcsPipe: peer aborted before Q12 host reduce");
         const int64_t t4 = diag ? clk_ns() : 0;
 
-        int64_t skew_ns_sample = 0;
-        if (diag && r == 0) {
-            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
-            int64_t hi_t3 = lo_t3;
-            for (int k = 1; k < tp; ++k) {
-                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
-                if (tk < lo_t3) lo_t3 = tk;
-                if (tk > hi_t3) hi_t3 = tk;
-            }
-            skew_ns_sample = hi_t3 - lo_t3;
-        }
+        const int64_t skew_ns_sample = (diag && r == 0) ? ar.t3_skew_ns(stamp) : 0;
 
         const size_t n_blks = count / TP_Q12_BLK;
         size_t b_lo = 0, b_hi = 0;
@@ -1825,8 +1823,8 @@ struct TPBcsPipe {
         ar.barrier.arrive("TPBcsPipe: peer aborted after Q12 host reduce");
         const int64_t t5 = diag ? clk_ns() : 0;
 
-        (void)api.ev_reset(ev_ar[r][slot]);
-        (void)api.append_copy(cl_bcs[r], f32_dev, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr);
+        api.check(api.ev_reset(ev_ar[r][slot]), "TP BCS event reset");
+        api.check(api.append_copy(cl_bcs[r], f32_dev, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr), "TP BCS copy append");
         if (diag) {
             const int64_t t6 = clk_ns();
             const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
@@ -1850,6 +1848,21 @@ struct tp_pack_q16_64;
 struct tp_unpack_q16_64;
 struct tp_pack_q12_64;
 
+// Map nonfinite inputs to zero before measuring the block. Tiny finite blocks can
+// overflow the reciprocal, so normalize before multiplying in that case.
+template <int Limit>
+inline sycl::int4 tp_quantize_block(sycl::sub_group sg, sycl::float4 raw, float& scale) {
+    const auto v = sycl::select(sycl::float4(0.0f), raw, sycl::isfinite(raw));
+    const float m = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                               sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
+    const float max_abs = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+    constexpr float limit = static_cast<float>(Limit);
+    scale = max_abs * (1.0f / limit);
+    const float inv = max_abs > 0.0f ? limit / max_abs : 0.0f;
+    const auto scaled = sycl::isfinite(inv) ? v * inv : (v / max_abs) * limit;
+    return sycl::rint(sycl::clamp(scaled, -limit, limit)).template convert<int>();
+}
+
 inline void launch_tp_pack_q16(sycl::queue& q, const float* src, uint8_t* dst_buf, size_t count) {
     const size_t n_blks = count / TP_Q16_BLK;
     if (n_blks == 0u) return;
@@ -1868,18 +1881,8 @@ inline void launch_tp_pack_q16(sycl::queue& q, const float* src, uint8_t* dst_bu
                 const uint32_t lane = sg.get_local_linear_id();
                 const size_t idx4 = blk * 16u + static_cast<size_t>(lane);
                 const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[idx4];
-                const float m = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
-                                           sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
-                const float max_abs = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
-                const float scale = max_abs * (1.0f / 32767.0f);
-                const float inv   = (max_abs > 0.0f) ? (32767.0f / max_abs) : 0.0f;
-                auto q16 = [](float x) noexcept -> int16_t {
-                    int qi = static_cast<int>(sycl::rint(x));
-                    if (qi < -32767) qi = -32767;
-                    if (qi >  32767) qi =  32767;
-                    return static_cast<int16_t>(qi);
-                };
-                const sycl::short4 qs{q16(v.x() * inv), q16(v.y() * inv), q16(v.z() * inv), q16(v.w() * inv)};
+                float scale;
+                const auto qs = tp_quantize_block<32767>(sg, v, scale).convert<int16_t>();
                 reinterpret_cast<sycl::short4*>(dst_q)[idx4] = qs;
                 if (lane == 0u) dst_s[blk] = scale;
             });
@@ -1934,21 +1937,9 @@ inline void launch_tp_pack_q12(sycl::queue& q, const float* src, uint8_t* dst_bu
                 const uint32_t lane = sg.get_local_linear_id();
                 const size_t idx4 = blk * 16u + static_cast<size_t>(lane);
                 const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[idx4];
-                const float m = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
-                                           sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
-                const float max_abs = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
-                const float scale = max_abs * (1.0f / 2047.0f);
-                const float inv   = (max_abs > 0.0f) ? (2047.0f / max_abs) : 0.0f;
-                auto q12u = [](float x) noexcept -> uint32_t {
-                    int qi = static_cast<int>(sycl::rint(x));
-                    if (qi < -2047) qi = -2047;
-                    if (qi >  2047) qi =  2047;
-                    return static_cast<uint32_t>(qi + 2048);
-                };
-                const uint32_t u0 = q12u(v.x() * inv);
-                const uint32_t u1 = q12u(v.y() * inv);
-                const uint32_t u2 = q12u(v.z() * inv);
-                const uint32_t u3 = q12u(v.w() * inv);
+                float scale;
+                const auto u = (tp_quantize_block<2047>(sg, v, scale) + 2048).convert<uint32_t>();
+                const uint32_t u0 = u.x(), u1 = u.y(), u2 = u.z(), u3 = u.w();
                 reinterpret_cast<sycl::uchar4*>(dst_lo)[idx4] = sycl::uchar4{
                     static_cast<uint8_t>(u0 & 0xFFu), static_cast<uint8_t>(u1 & 0xFFu),
                     static_cast<uint8_t>(u2 & 0xFFu), static_cast<uint8_t>(u3 & 0xFFu)};

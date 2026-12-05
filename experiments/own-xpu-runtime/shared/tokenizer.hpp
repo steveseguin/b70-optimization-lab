@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -599,7 +600,7 @@ private:
         // Combining Diacritical Marks for Symbols
         if (cp >= 0x20D0u && cp <= 0x20FFu) return true;
         // CJK Hiragana, Katakana, Bopomofo, Hangul Compatibility Jamo
-        if ((cp >= 0x3041u && cp <= 0x309Fu) || (cp >= 0x30A1u && cp <= 0x30FFu) ||
+        if ((cp >= 0x3041u && cp <= 0x309Fu) || (cp >= 0x30A1u && cp <= 0x30FFu && cp != 0x30FBu) ||
             (cp >= 0x3105u && cp <= 0x318Eu) || (cp >= 0x31F0u && cp <= 0x31FFu)) return true;
         // CJK Unified Ideographs Extension A, CJK Unified Ideographs, Yi, Hangul Syllables
         if ((cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
@@ -1497,10 +1498,14 @@ private:
         out.reserve((b64.size() * 3u) / 4u);
         uint32_t val = 0;
         int valb = -8;
-        for (unsigned char c : b64) {
-            int8_t d = kDec[c];
-            if (d == -2) break; // '=' padding
-            if (d < 0) continue;
+        const size_t digits = b64.find_last_not_of('=') + 1;
+        if (!digits || digits % 4 == 1 || b64.size() - digits > 2 ||
+            (digits != b64.size() && b64.size() % 4 != 0)) {
+            throw std::runtime_error("load_tiktoken_model: invalid base64 length");
+        }
+        for (unsigned char c : b64.substr(0, digits)) {
+            const int8_t d = kDec[c];
+            if (d < 0) throw std::runtime_error("load_tiktoken_model: invalid base64 digit");
             val = (val << 6) + static_cast<uint32_t>(d);
             valb += 6;
             if (valb >= 0) {
@@ -1532,25 +1537,48 @@ private:
             chat_template.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
         }
 
+        // IDs address dense string tables. Bound allocation even when config.json is missing or corrupt.
+        constexpr int32_t max_vocab_size = 1 << 20;
         int32_t target_vocab_size = 0;
+        auto checked_id = [&](int64_t id) -> int32_t {
+            const int32_t limit = target_vocab_size ? target_vocab_size : max_vocab_size;
+            if (id < 0 || id >= limit) throw std::runtime_error("load_tiktoken_model: ID outside vocabulary");
+            return static_cast<int32_t>(id);
+        };
+        auto parse_id = [&](std::string_view field) {
+            int32_t id;
+            const char* end = field.data() + field.size();
+            const auto parsed = std::from_chars(field.data(), end, id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                throw std::runtime_error("load_tiktoken_model: invalid token ID");
+            }
+            return checked_id(id);
+        };
         if (fs::is_regular_file(root / "config.json", ec)) {
             const JsonVal cfg_j = parse_json_file((root / "config.json").string());
             const JsonVal& tc = cfg_j.find("text_config") ? *cfg_j.find("text_config") : cfg_j;
-            if (const JsonVal* v = tc.find("vocab_size"); v && v->is_int()) {
+            if (const JsonVal* v = tc.find("vocab_size"); v) {
+                if (!v->is_int() || v->as_int() <= 0 || v->as_int() > max_vocab_size) {
+                    throw std::runtime_error("load_tiktoken_model: unsupported vocabulary size");
+                }
                 target_vocab_size = static_cast<int32_t>(v->as_int());
             }
-            if (const JsonVal* v = tc.find("bos_token_id"); v && v->is_int()) bos_id = static_cast<int32_t>(v->as_int());
-            if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = static_cast<int32_t>(v->as_int());
-            if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = static_cast<int32_t>(v->as_int());
+            if (const JsonVal* v = tc.find("bos_token_id"); v && v->is_int()) bos_id = (v->as_int() == -1) ? -1 : checked_id(v->as_int());
+            if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = (v->as_int() == -1) ? -1 : checked_id(v->as_int());
+            if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = (v->as_int() == -1) ? -1 : checked_id(v->as_int());
         }
         if (fs::is_regular_file(root / "generation_config.json", ec)) {
             const JsonVal gc = parse_json_file((root / "generation_config.json").string());
             if (const JsonVal* ev = gc.find("eos_token_id")) {
                 if (ev->is_arr() && !ev->arr.empty()) {
-                    eos_id = static_cast<int32_t>(ev->arr[0].as_int(eos_id));
-                    if (ev->arr.size() >= 2) eot_id = static_cast<int32_t>(ev->arr[1].as_int(eot_id));
+                    auto generation_id = [&](const JsonVal& v) {
+                        if (!v.is_int()) throw std::runtime_error("load_tiktoken_model: invalid generation token ID");
+                        return checked_id(v.i);
+                    };
+                    eos_id = generation_id(ev->arr[0]);
+                    if (ev->arr.size() >= 2) eot_id = generation_id(ev->arr[1]);
                 } else if (ev->is_int()) {
-                    eos_id = static_cast<int32_t>(ev->as_int(eos_id));
+                    eos_id = checked_id(ev->as_int());
                 }
             }
         }
@@ -1569,20 +1597,12 @@ private:
             if (trim_end > p) {
                 const char* sp = p;
                 while (sp < trim_end && *sp != ' ' && *sp != '\t') ++sp;
-                if (sp > p && sp < trim_end) {
-                    std::string_view b64(p, static_cast<size_t>(sp - p));
-                    while (sp < trim_end && (*sp == ' ' || *sp == '\t')) ++sp;
-                    int32_t rank = 0;
-                    for (const char* q = sp; q < trim_end; ++q) {
-                        if (*q < '0' || *q > '9') {
-                            throw std::runtime_error("load_tiktoken_model: non-digit rank in " + tk_path.string());
-                        }
-                        rank = rank * 10 + (*q - '0');
-                    }
-                    std::string raw = base64_decode_sv(b64);
-                    if (rank > max_rank) max_rank = rank;
-                    entries.emplace_back(rank, std::move(raw));
-                }
+                if (sp == p || sp == trim_end) throw std::runtime_error("load_tiktoken_model: malformed entry");
+                const std::string_view b64(p, static_cast<size_t>(sp - p));
+                while (sp < trim_end && (*sp == ' ' || *sp == '\t')) ++sp;
+                const int32_t rank = parse_id({sp, static_cast<size_t>(trim_end - sp)});
+                max_rank = std::max(max_rank, rank);
+                entries.emplace_back(rank, base64_decode_sv(b64));
             }
             p = (line_end < end) ? (line_end + 1) : end;
         }
@@ -1599,11 +1619,13 @@ private:
             const JsonVal tcj = parse_json_file((root / "tokenizer_config.json").string());
             if (const JsonVal* atd = tcj.find("added_tokens_decoder"); atd && atd->is_obj()) {
                 for (const auto& [id_str, info] : atd->obj) {
-                    const int32_t tid = static_cast<int32_t>(std::stoi(id_str));
+                    const int32_t tid = parse_id(id_str);
                     if (tid + 1 > final_vocab) final_vocab = tid + 1;
                     if (info.is_obj()) {
                         if (const JsonVal* c = info.find("content"); c && c->is_str()) {
-                            added_specials[tid] = c->as_str();
+                            if (!added_specials.emplace(tid, c->as_str()).second) {
+                                throw std::runtime_error("load_tiktoken_model: duplicate special ID");
+                            }
                             if (c->as_str() == "<|im_end|>") eos_id = tid;
                             if (c->as_str() == "<|endoftext|>") {
                                 eot_id = tid;
@@ -1624,6 +1646,9 @@ private:
         // Populate base BPE tokens (0..num_base-1)
         for (auto& [rank, raw] : entries) {
             const size_t idx = static_cast<size_t>(rank);
+            if (token_types[idx] != TOK_TYPE_UNUSED || added_specials.count(rank)) {
+                throw std::runtime_error("load_tiktoken_model: conflicting token rank");
+            }
             // GPT-2 surface form for tokens[rank] compatibility
             std::string surf;
             surf.reserve(raw.size() * 2u);
@@ -1635,12 +1660,22 @@ private:
             if (raw.size() == 1u) {
                 byte_to_id_[static_cast<uint8_t>(raw[0])] = rank;
             }
-            tiktoken_bytes_to_id_.emplace(std::move(raw), rank);
+            if (!tiktoken_bytes_to_id_.emplace(std::move(raw), rank).second) {
+                throw std::runtime_error("load_tiktoken_model: duplicate token bytes");
+            }
         }
 
-        // Populate special & reserved tokens (num_base..final_vocab-1)
-        for (int32_t tid = num_base; tid < final_vocab; ++tid) {
+        if (std::find(byte_to_id_.begin(), byte_to_id_.end(), -1) != byte_to_id_.end()) {
+            throw std::runtime_error("load_tiktoken_model: incomplete single-byte vocabulary");
+        }
+        if (bos_id >= final_vocab || eos_id >= final_vocab || eot_id >= final_vocab || pad_id >= final_vocab) {
+            throw std::runtime_error("load_tiktoken_model: special token ID outside vocabulary");
+        }
+
+        // Fill special and reserved slots, including holes in the base ranks.
+        for (int32_t tid = 0; tid < final_vocab; ++tid) {
             const size_t idx = static_cast<size_t>(tid);
+            if (token_types[idx] == TOK_TYPE_NORMAL) continue;
             auto it = added_specials.find(tid);
             if (it != added_specials.end()) {
                 tokens[idx] = it->second;

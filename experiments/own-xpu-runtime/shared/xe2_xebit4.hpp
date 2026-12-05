@@ -403,19 +403,31 @@ struct GemvXeBit4EsimdKernel {
         const int lt  = (KS == 1) ? lid : (lid / KS);
         const int ks  = (KS == 1) ? 0   : (lid % KS);
         const int n0  = (static_cast<int>(it.get_group(0)) * TPW + lt) * NT;
-        if (n0 >= N) return;
+        // An inactive tile still participates in both K-split SLM barriers.
+        const int active_urows = (TPW > 1 && n0 >= N) ? 0 : n_urows;
+        auto load_columns = [&]<class T>(const T* row) SYCL_ESIMD_FUNCTION {
+            // NT=32 is dispatched only for exact multiples. A ragged NT=16
+            // row can also start at a 2-byte offset for uint16_t u_pack.
+            if constexpr (NT == 16) {
+                if (N % NT != 0) {
+                    es::simd<uint32_t, NT> offsets(0, sizeof(T));
+                    es::simd_mask<NT> mask = es::simd<int, NT>(n0, 1) < N;
+                    return es::gather<T, NT>(row + n0, offsets, mask, es::simd<T, NT>(0));
+                }
+            }
+            return es::block_load<T, NT>(row + n0);
+        };
 
         es::simd<float, NT> acc[M_CONST];
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
 
         const size_t N_sz = static_cast<size_t>(N);
-        for (int ur = ks; ur < n_urows; ur += KS) {
-            const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(
-                u_pack + static_cast<size_t>(ur) * N_sz + n0);
+        for (int ur = ks; ur < active_urows; ur += KS) {
+            const es::simd<uint16_t, NT> uw = load_columns(u_pack + static_cast<size_t>(ur) * N_sz);
             const int r_ur = ur * 8;
-            es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(r_ur + 0) * N_sz + n0);
-            es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(r_ur + 1) * N_sz + n0);
+            es::simd<uint32_t, NT> qw0 = load_columns(q_pack + static_cast<size_t>(r_ur + 0) * N_sz);
+            es::simd<uint32_t, NT> qw1 = load_columns(q_pack + static_cast<size_t>(r_ur + 1) * N_sz);
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -435,8 +447,8 @@ struct GemvXeBit4EsimdKernel {
                 es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
                 if (g < 3) {
                     const int rn = r_ur + (g + 1) * 2;
-                    qw0_n = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(rn + 0) * N_sz + n0);
-                    qw1_n = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(rn + 1) * N_sz + n0);
+                    qw0_n = load_columns(q_pack + static_cast<size_t>(rn + 0) * N_sz);
+                    qw1_n = load_columns(q_pack + static_cast<size_t>(rn + 1) * N_sz);
                 }
 
                 es::simd<float, NT> gacc[M_CONST];
@@ -525,16 +537,26 @@ struct GemvXeBit4EsimdKernel {
             }
         }
 
-        const es::simd<float, NT> dr = es::block_load<float, NT>(d_row + n0);
+        if (TPW > 1 && n0 >= N) return;
+        const es::simd<float, NT> dr = load_columns(d_row);
         es::simd<float, NT> bv = 0.0f;
-        if (bias) bv = es::block_load<float, NT>(bias + n0);
+        if (bias) bv = load_columns(bias);
 
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             es::simd<float, NT> outv = acc[m] * dr + bv;
-            float* dst = Y + static_cast<size_t>(m) * static_cast<size_t>(N) + n0;
-            if (add_to_y) outv += es::block_load<float, NT>(dst);
-            es::block_store<float, NT>(dst, outv);
+            float* dst = Y + static_cast<size_t>(m) * static_cast<size_t>(N);
+            if (add_to_y) outv += load_columns(dst);
+            if constexpr (NT == 16) {
+                // A full tile on a ragged row can also have an unaligned base.
+                if (N % NT != 0) {
+                    es::simd<uint32_t, NT> offsets(0, sizeof(float));
+                    es::simd_mask<NT> mask = es::simd<int, NT>(n0, 1) < N;
+                    es::scatter<float, NT>(dst + n0, offsets, outv, mask);
+                    continue;
+                }
+            }
+            es::block_store<float, NT>(dst + n0, outv);
         }
     }
 };
@@ -544,7 +566,7 @@ inline void dispatch_gemv_xebit4_cfg(
     sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
     const float* X_rot, float* Y, const float* bias, int N, int K, int n_urows, bool add_to_y
 ) {
-    const int n_tiles = N / NT;
+    const int n_tiles = N / NT + (N % NT != 0);
     const int n_wgs   = (n_tiles + TPW - 1) / TPW;
     const size_t wg   = static_cast<size_t>(TPW * KS);
     const size_t glob = static_cast<size_t>(n_wgs) * wg;
@@ -2299,40 +2321,57 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
                     const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
                     es::simd<uint32_t, 32> q0 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
                     es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
-                    es::simd<float, 32> a0[M_CONST];
-                    es::simd<float, 32> a1[M_CONST];
-                    {
-                        auto cb0 = q0.bit_cast_view<int8_t>();
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const es::simd<float, 32> wfd = es::simd<float, 32>(cb0.template select<32, 1>(j * 32)) * float(df[j]);
-                            const int k_off = j * 32;
+                    // Six rows at once spill the dot accumulators. Keep the packed
+                    // weights live across triplets and keep sum[] indices static.
+                    constexpr int ROWS = (M_CONST == 6) ? 3 : M_CONST;
+                    auto accumulate_rows = [&](int first) SYCL_ESIMD_FUNCTION {
+                        es::simd<float, 32> a0[ROWS];
+                        es::simd<float, 32> a1[ROWS];
+                        {
+                            auto cb0 = q0.bit_cast_view<int8_t>();
                             #pragma unroll
-                            for (int m = 0; m < M_CONST; ++m) {
-                                const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
-                                if (j == 0) a0[m] = wfd * lv;
-                                else        a0[m] += wfd * lv;
+                            for (int j = 0; j < 4; ++j) {
+                                const es::simd<float, 32> wfd = es::simd<float, 32>(cb0.template select<32, 1>(j * 32)) * float(df[j]);
+                                const int k_off = j * 32;
+                                #pragma unroll
+                                for (int m = 0; m < ROWS; ++m) {
+                                    const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(first + m) * 256u + k_off, al);
+                                    if (j == 0) a0[m] = wfd * lv;
+                                    else        a0[m] += wfd * lv;
+                                }
                             }
                         }
-                    }
-                    {
-                        auto cb1 = q1.bit_cast_view<int8_t>();
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const es::simd<float, 32> wfd = es::simd<float, 32>(cb1.template select<32, 1>(j * 32)) * float(df[4 + j]);
-                            const int k_off = (4 + j) * 32;
+                        {
+                            auto cb1 = q1.bit_cast_view<int8_t>();
                             #pragma unroll
-                            for (int m = 0; m < M_CONST; ++m) {
-                                const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(m) * 256u + k_off, al);
-                                if (j == 0) a1[m] = wfd * lv;
-                                else        a1[m] += wfd * lv;
+                            for (int j = 0; j < 4; ++j) {
+                                const es::simd<float, 32> wfd = es::simd<float, 32>(cb1.template select<32, 1>(j * 32)) * float(df[4 + j]);
+                                const int k_off = (4 + j) * 32;
+                                #pragma unroll
+                                for (int m = 0; m < ROWS; ++m) {
+                                    const es::simd<float, 32> lv = es::block_load<float, 32>(lo + static_cast<size_t>(first + m) * 256u + k_off, al);
+                                    if (j == 0) a1[m] = wfd * lv;
+                                    else        a1[m] += wfd * lv;
+                                }
                             }
                         }
-                    }
-                    #pragma unroll
-                    for (int m = 0; m < M_CONST; ++m) {
-                        const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
-                        sum[m] += xn[static_cast<size_t>(m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                        #pragma unroll
+                        for (int m = 0; m < ROWS; ++m) {
+                            const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
+                            const float weighted = xn[static_cast<size_t>(first + m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                            if constexpr (M_CONST == 6) {
+                                if (first == 0) sum[m] += weighted;
+                                else sum[ROWS + m] += weighted;
+                            } else {
+                                sum[m] += weighted;
+                            }
+                        }
+                    };
+                    if constexpr (M_CONST == 6) {
+                        #pragma nounroll
+                        for (int first = 0; first < M_CONST; first += ROWS) accumulate_rows(first);
+                    } else {
+                        accumulate_rows(0);
                     }
                 }
                 #pragma unroll
