@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace b70 {
@@ -27,6 +28,7 @@ public:
     // Speculative-decode kind ("mtp", "dflash2", "none") and per-request acceptance stats on stderr (Wave-8B).
     virtual const char* spec_kind() const { return supports_mtp() ? "mtp" : "none"; }
     virtual void set_spec_stats(bool /*on*/) {}
+    virtual bool set_runtime_option(const std::string& /*key*/, int /*val*/) { return false; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

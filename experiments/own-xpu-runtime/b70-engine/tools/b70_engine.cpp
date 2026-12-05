@@ -135,6 +135,15 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 std::printf("@@HEX %s\n", hx.c_str());
             }
             std::fflush(stdout);
+        } else if (cmd == "O") {
+            std::string key;
+            int val = 0;
+            if ((iss >> key >> val) && eng.set_runtime_option(key, val)) {
+                std::printf("@@OK\n");
+            } else {
+                std::printf("@@ERR bad_option\n");
+            }
+            std::fflush(stdout);
         } else if (cmd == "R") {
             eng.reset();
             pending_tok = -1;

@@ -138,6 +138,13 @@ public:
     bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
     const char* spec_kind() const { return graph ? graph->spec_kind() : "none"; }
     void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
+    bool set_runtime_option(const std::string& key, int val) {
+        if (key == "verify_chunk") {
+            ::b70::set_verify_chunk_width(val);
+            return true;
+        }
+        return graph ? graph->set_runtime_option(key, val) : false;
+    }
 
     void reset() {
         graph->reset();

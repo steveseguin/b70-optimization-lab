@@ -516,6 +516,12 @@ public:
     std::array<std::array<int32_t, qdf2::MAX_DRAFT>, 2> df2_host_draft{};
     std::array<int, 2> df2_host_nd{};
     unsigned df2_phase = 0;
+    // Wave-8C adaptive draft depth (B70_DF2_ADAPTIVE=1 default, 0 = fixed spec_max). An EWMA of accepted
+    // drafts per step picks the depth on the host before the rank threads start, so every rank drafts the
+    // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
+    bool df2_adaptive = true;
+    float df2_acc_ewma = 4.0f;
+    int spec_max_attached = 0;
     bool use_mtp_shortlist = false;
     int mtp_shortlist_size = 0;
     bool tp_local_mtp = false;
@@ -3079,12 +3085,15 @@ private:
             df2_pmin = (std::isfinite(v) && v > 0.0f) ? std::min(v, 1.0f) : 0.0f;
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
+        df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        spec_max_attached = spec_max;
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
-                     "verify_chunk=%d p_min=%.3f\n",
+                     "verify_chunk=%d p_min=%.3f adaptive=%d\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0) ? "shortlist" : "full",
-                     df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin));
+                     df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
+                     df2_adaptive ? 1 : 0);
         reset();
     }
 
@@ -3278,6 +3287,7 @@ public:
         const size_t slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(state_slabs) : 1u;
         const size_t ssm_slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(std::max(wide_slots, n_ssm_slabs)) : 1u;
         df2_finish_request_stats();
+        df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
@@ -3310,6 +3320,26 @@ public:
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if (key == "df2_adaptive") {
+            df2_adaptive = (val != 0);
+            return true;
+        }
+        if (key == "dflash") {
+            if (!df2 || spec_max_attached <= 0) return (val == 0);
+            if (val <= 0) spec_max = 0;
+            else if (val == 1) spec_max = spec_max_attached;
+            else spec_max = std::min(val, spec_max_attached);
+            return true;
+        }
+        if (key == "mtp") {
+            if (val <= 0) { mtp_draft = 0; return true; }
+            if (!has_mtp) return false;
+            mtp_draft = std::min(val, 6);
+            return true;
+        }
+        return false;
+    }
     const char* spec_kind() const override { return (spec_max > 0) ? "dflash2" : ((mtp_draft > 0) ? "mtp" : "none"); }
     bool mtp_is_adaptive() const override { return mtp_adaptive.enabled; }
     float mtp_tau_step() const override { return mtp_adaptive.tau_step; }
@@ -6412,6 +6442,16 @@ private:
                 static_cast<size_t>(r)) * qdf2::TOPK;
     }
 
+    // Wave-8C adaptive depth from the accepted-drafts EWMA (thresholds sit between integer means).
+    int df2_adapt_depth() const noexcept {
+        const float e = df2_acc_ewma;
+        if (e < 0.85f) return 2;
+        if (e < 1.55f) return 3;
+        if (e < 2.35f) return 4;
+        if (e < 3.15f) return 5;
+        return spec_max;
+    }
+
     void df2_count_step(int drafted, int emitted) noexcept {
         ++df2_steps;
         df2_drafted += drafted;
@@ -6442,10 +6482,11 @@ private:
             }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
-                         "accept=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f\n",
+                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
+                         static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
                          slots, df2_tot_steps,
                          static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps));
             std::fflush(stderr);
@@ -6470,6 +6511,8 @@ private:
                 n_req = std::min(n_req, first_sparse_pos - 1 - cur_pos);
             }
         }
+        // Wave-8C adaptive depth: decided here on the host, before the rank threads start.
+        if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth());
         if (n_req <= 0 || cur_pos <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
@@ -6500,6 +6543,20 @@ private:
 
         if (has_ple) {
             for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+        }
+
+        // Wave-8C TP=1 PLE overlap (B70_DF2_PLE_URING=1 default): the anchor's PLE rows (cur_tok at pos0)
+        // do not depend on the draft, so their io_uring reads are submitted here and run during the draft.
+        // Rows 1..nd follow as soon as the walk returns; everything is finished and uploaded right after
+        // layer 0 is queued (layer 0 takes no PLE input), as forward_chunk's M <= 8 io_uring path does.
+        // The rows and their dequantisation are those of the synchronous path, so the bits are unchanged.
+        static const bool df2_ple_uring_on = env_flag("B70_DF2_PLE_URING", true);
+        const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
+        const bool use_uring_df2 = df2_ple_uring_on && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled;
+        if (use_uring_df2) {
+            const int32_t anchor_tok = cur_tok;
+            compute_ple_rows_window(pos0, &anchor_tok, 1, ple_rows_buf.data());
+            ple_uring.submit_range(this, ple_rows_buf.data(), 0, cfg.ple_n_heads);
         }
 
         int32_t final_ver[MV_MAX]{};
@@ -6553,7 +6610,7 @@ private:
             int32_t local_ple_stack[MAX_LOGIT_BATCH * 64];
             std::vector<int32_t> local_ple_vec;
             int32_t* ple_ptr = nullptr;
-            if (has_ple) {
+            if (has_ple && !use_uring_df2) {
                 const int n_ple = M * cfg.ple_n_heads;
                 if (n_ple <= static_cast<int>(sizeof(local_ple_stack) / sizeof(local_ple_stack[0]))) {
                     ple_ptr = local_ple_stack;
@@ -6562,12 +6619,37 @@ private:
                     ple_ptr = local_ple_vec.data();
                 }
                 compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
+            } else if (use_uring_df2 && nd > 0) {
+                // Drafted rows 1..nd: the anchor rows recomputed here are identical to the ones in flight.
+                compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
+                ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
             }
             int32_t pred[MV_MAX]{};
             {
                 ::b70::VerifyScope vs;
-                run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
-                                      /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
+                if (use_uring_df2) {
+                    const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
+                    auto finish_ple_uring_l0 = [&]() {
+                        const double pt0 = pr ? now_s() : 0.0;
+                        ple_uring.finish_pending(this);
+                        if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events) && n_trunk > 1) {
+                            // The argmax read-back below synchronises the queue before ple_host_buf is reused.
+                            sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
+                        } else {
+                            enqueue_upload_slot(r, ple_upload_evs[r], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[r]);
+                            if (pr) {
+                                pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
+                                pr->add_event("ple_host_gather", ple_upload_evs[r], static_cast<double>(ple_bytes));
+                            }
+                        }
+                    };
+                    run_trunk_layers_rank_impl(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0),
+                                               nullptr, /*ple_already_prefetched=*/true,
+                                               /*async_ple_inflight=*/false, finish_ple_uring_l0);
+                } else {
+                    run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
+                                          /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
+                }
                 run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
             }
             if (has_ple && tp == 1) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
@@ -6599,6 +6681,7 @@ private:
         if (out_drafted) *out_drafted = final_nd;
         if (out_accepted) *out_accepted = final_k - 1;
         df2_count_step(final_nd, final_k);
+        df2_acc_ewma = 0.70f * df2_acc_ewma + 0.30f * static_cast<float>(final_k - 1);  // Wave-8C adaptive depth
 
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;

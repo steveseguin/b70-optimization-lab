@@ -12,7 +12,9 @@ OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/obj}"
 mkdir -p "$(dirname "$OUT")" "$OBJ_DIR"
 
 set +u
-source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
+if [ "${SETVARS_COMPLETED:-0}" != "1" ]; then
+  source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
+fi
 set -u
 
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
@@ -31,14 +33,33 @@ COMMON_FLAGS=(
   -Wno-overriding-option
   -fsycl-targets=intel_gpu_bmg_g31
 )
+NO_INKLING="${B70_NO_INKLING:-0}"
+if [ "$NO_INKLING" = "1" ]; then
+  COMMON_FLAGS+=(-DB70_NO_INKLING)
+fi
 LINK_JOBS="${B70_LINK_JOBS:-2}"
+
+obj_is_fresh() {
+  local obj="$1"
+  local src="$2"
+  local hdr_roots="$3"
+  [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
+  [ -f "$obj" ] && [ "$obj" -nt "$src" ] || return 1
+  if [ -n "$hdr_roots" ]; then
+    local newer
+    newer=$(find $hdr_roots -maxdepth 4 -type f \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' \) -newer "$obj" 2>/dev/null | head -n 1 || true)
+    [ -z "$newer" ] || return 1
+  fi
+  return 0
+}
 
 compile_tu() {
   local step="$1"
   local label="$2"
   local src="$3"
   local obj="$4"
-  if [ "${B70_REUSE_OBJ:-0}" = "1" ] && [ -f "$obj" ] && [ "$obj" -nt "$src" ]; then
+  local hdr_roots="${5:-}"
+  if obj_is_fresh "$obj" "$src" "$hdr_roots"; then
     echo "==> [$step/3] Reusing cached $(basename "$obj")..."
     return 0
   fi
@@ -54,17 +75,24 @@ compile_tu() {
 OBJ_MAIN="$OBJ_DIR/b70_engine_main.o"
 OBJ_INK_SINGLE="$OBJ_DIR/inkling2_single_tu.o"
 OBJ_INK_WIDE="$OBJ_DIR/inkling2_wide_tu.o"
+if [ "$NO_INKLING" = "1" ]; then
+  OBJ_MAIN="$OBJ_DIR/b70_engine_main_noink.o"
+fi
 
-compile_tu 1 "b70_engine.cpp (Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN"
-compile_tu 2 "inkling2_single_tu.cpp (Inkling-2-Mini Mega-Win #62 single/TP/DFlash2)" "$HERE/src/inkling2_single_tu.cpp" "$OBJ_INK_SINGLE"
-compile_tu 3 "inkling2_wide_tu.cpp (Inkling-2-Mini Mega-Win #62 wide B<=32/Split+Pipe)" "$HERE/src/inkling2_wide_tu.cpp" "$OBJ_INK_WIDE"
+compile_tu 1 "b70_engine.cpp (Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN" "$HERE/src $HERE/tools $HERE/../shared"
+LINK_OBJS=("$OBJ_MAIN")
+if [ "$NO_INKLING" != "1" ]; then
+  compile_tu 2 "inkling2_single_tu.cpp (Inkling-2-Mini Mega-Win #62 single/TP/DFlash2)" "$HERE/src/inkling2_single_tu.cpp" "$OBJ_INK_SINGLE" "$HERE/../inkling2"
+  compile_tu 3 "inkling2_wide_tu.cpp (Inkling-2-Mini Mega-Win #62 wide B<=32/Split+Pipe)" "$HERE/src/inkling2_wide_tu.cpp" "$OBJ_INK_WIDE" "$HERE/../inkling2"
+  LINK_OBJS+=("$OBJ_INK_SINGLE" "$OBJ_INK_WIDE")
+fi
 
-echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS)..."
+echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS, no_inkling=$NO_INKLING)..."
 set +e
 icpx "${COMMON_FLAGS[@]}" \
   -fsycl-device-code-split=per_source \
   -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
-  "$OBJ_MAIN" "$OBJ_INK_SINGLE" "$OBJ_INK_WIDE" -o "$OUT" 2>&1 \
+  "${LINK_OBJS[@]}" -o "$OUT" 2>&1 \
   | grep -vE "Compilation from IR|Build succeeded|^$"
 rc=${PIPESTATUS[0]}
 set -e

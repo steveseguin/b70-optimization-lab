@@ -392,9 +392,10 @@ struct GemvXeBit4EsimdKernel {
     int N, K, n_urows;
     bool add_to_y;
 
+    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
         };
     }
 
@@ -587,7 +588,10 @@ inline void launch_gemv_xebit4_m_prerotated(
 
     const bool low_wg = xebit4_is_multi_gpu();
     if ((N % 32) == 0) {
-        if constexpr (M_CONST <= 2) {
+        // Per-column bits depend on (NT, KS, TPW) only, never on M_CONST, so a
+        // verify block must use the config M=1 uses: Wave-8C extends the M <= 2
+        // KS=1 config for N >= 32768 to every verify chunk width.
+        if (M_CONST <= 2 || ::b70::verify_mode_on()) {
             if (N >= 32768) {
                 // TPW=8, KS=1 -> WG=8 (320 WGs for 80K shortlist = 10 exact 32-core waves, minimal NEO IOH skew!)
                 dispatch_gemv_xebit4_cfg<M_CONST, 32, 1, 8>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
@@ -634,15 +638,20 @@ inline void launch_gemv_xebit4_prerotated(
     sycl::queue& q, const uint8_t* W, const float* X_rot, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
 ) {
-    // Wave-8B VerifyScope: in verify mode chunks are capped (default 1 row = the M=1 kernel).
-    const int max_ch = ::b70::verify_chunk_cap(6);
+    // Outside verify mode: chunks of <= 6 rows (unchanged). Wave-8C verify mode:
+    // one chunk of up to min(B70_VERIFY_CHUNK, 8) rows; the config follows M=1
+    // (see launch_gemv_xebit4_m_prerotated), so per-row bits match M=1.
+    const bool vmode = ::b70::verify_mode_on();
+    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
     int off = 0;
     while (off < M) {
         int rem = M - off;
         if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* ym       = Y     + static_cast<size_t>(off) * static_cast<size_t>(N);
-        if (rem >= 6)      { launch_gemv_xebit4_m_prerotated<6>(q, W, xm, ym, N, K, bias, add_to_y); off += 6; }
+        if (rem >= 8)      { launch_gemv_xebit4_m_prerotated<8>(q, W, xm, ym, N, K, bias, add_to_y); off += 8; }
+        else if (rem == 7) { launch_gemv_xebit4_m_prerotated<7>(q, W, xm, ym, N, K, bias, add_to_y); off += 7; }
+        else if (rem == 6) { launch_gemv_xebit4_m_prerotated<6>(q, W, xm, ym, N, K, bias, add_to_y); off += 6; }
         else if (rem == 5) { launch_gemv_xebit4_m_prerotated<5>(q, W, xm, ym, N, K, bias, add_to_y); off += 5; }
         else if (rem == 4) { launch_gemv_xebit4_m_prerotated<4>(q, W, xm, ym, N, K, bias, add_to_y); off += 4; }
         else if (rem == 3) { launch_gemv_xebit4_m_prerotated<3>(q, W, xm, ym, N, K, bias, add_to_y); off += 3; }
@@ -1451,9 +1460,10 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
     float* act_out;         // [M_CONST, sff]
     int sff, K, n_urows;
 
+    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
         };
     }
 
@@ -1623,14 +1633,19 @@ inline void launch_xebit4_shexp_gate_up_swiglu(
     if (!reuse_rot) {
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
-    const int max_ch = ::b70::verify_chunk_cap(6);  // Wave-8B VerifyScope (default 1 row in verify)
+    // Wave-8C: the (NT, KS) config does not depend on M, so verify mode runs the
+    // whole block (up to 8 rows) in one launch; outside verify, chunks of <= 6.
+    const bool vmode = ::b70::verify_mode_on();
+    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
     int off = 0;
     while (off < M) {
         int rem = M - off;
         if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot   + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* am       = act_out + static_cast<size_t>(off) * static_cast<size_t>(sff);
-        if (rem >= 6)      { launch_xebit4_shexp_gu_m_prerotated<6>(q, W_gu, xm, am, sff, K); off += 6; }
+        if (rem >= 8)      { launch_xebit4_shexp_gu_m_prerotated<8>(q, W_gu, xm, am, sff, K); off += 8; }
+        else if (rem == 7) { launch_xebit4_shexp_gu_m_prerotated<7>(q, W_gu, xm, am, sff, K); off += 7; }
+        else if (rem == 6) { launch_xebit4_shexp_gu_m_prerotated<6>(q, W_gu, xm, am, sff, K); off += 6; }
         else if (rem == 5) { launch_xebit4_shexp_gu_m_prerotated<5>(q, W_gu, xm, am, sff, K); off += 5; }
         else if (rem == 4) { launch_xebit4_shexp_gu_m_prerotated<4>(q, W_gu, xm, am, sff, K); off += 4; }
         else if (rem == 3) { launch_xebit4_shexp_gu_m_prerotated<3>(q, W_gu, xm, am, sff, K); off += 3; }
@@ -2227,8 +2242,14 @@ inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
 // 7c. Fused Decode HC Up (Q8_0_P, hc=4, hc_lr=256) + Pre-Gated Mean + Block-128 Signed FWHT (M=1..6)
 //     1 WG = 1 (m, blk) Hadamard block of 128 cols -> 16*M WGs x WG_TH threads (WG_TH=16 on 1x, WG_TH=8 on TP>1
 //     to eliminate NEO IOH rwlock skew!), dual-stores cur_f32 + cur_rot!
+// Wave-8C: M_CONST = 7..8 (verify only) accumulate in two static row groups
+// (4 + M_CONST-4) with the same per-row arithmetic, compile in the wide GRF and
+// run with WG_TH <= 32 (the 256-GRF work-group limit). Each e is computed by
+// one thread, so WG_TH does not change any row's bits.
 template <int M_CONST, int WG_TH>
 struct HcUpPreMeanFwhtQ8PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8 && M_CONST <= WG_TH, "HcUpPreMeanFwhtQ8PEsimdKernel: 1 <= M_CONST <= min(8, WG_TH)");
+    static_assert(M_CONST <= 6 || WG_TH <= 32, "HcUpPreMeanFwhtQ8PEsimdKernel: wide-GRF instantiations need WG_TH <= 32");
     const uint8_t* W_up;
     const float* lo;
     const float* xn;
@@ -2239,7 +2260,7 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
         };
     }
 
@@ -2303,10 +2324,10 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
                 const float g1 = es::reduce<float>(dot128(q10, df1, 0, lo0, lo1) + dot128(q11, df1, 4, lo2, lo3), std::plus<>{});
                 const float g2 = es::reduce<float>(dot128(q20, df2, 0, lo0, lo1) + dot128(q21, df2, 4, lo2, lo3), std::plus<>{});
                 const float g3 = es::reduce<float>(dot128(q30, df3, 0, lo0, lo1) + dot128(q31, df3, 4, lo2, lo3), std::plus<>{});
-                const float outv = (xn[r0] * (1.0f / (1.0f + es::exp(-g0)))
-                                  + xn[r1] * (1.0f / (1.0f + es::exp(-g1)))
-                                  + xn[r2] * (1.0f / (1.0f + es::exp(-g2)))
-                                  + xn[r3] * (1.0f / (1.0f + es::exp(-g3)))) * 0.25f;
+                const float s0 = xn[r0] * (1.0f / (1.0f + es::exp(-g0)));
+                const float s1 = __builtin_fmaf(xn[r1], 1.0f / (1.0f + es::exp(-g1)), s0);
+                const float s2 = __builtin_fmaf(xn[r2], 1.0f / (1.0f + es::exp(-g2)), s1);
+                const float outv = __builtin_fmaf(xn[r3], 1.0f / (1.0f + es::exp(-g3)), s2) * 0.25f;
                 cur_out[e] = outv;
                 es::slm_scalar_store<float>(static_cast<uint32_t>(local_e * sizeof(float)), outv);
             }
@@ -2316,10 +2337,51 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
             for (int iter = 0; iter < N_ITERS; ++iter) {
                 const int local_e = iter * WG_TH + lid;
                 const int e = e_base + local_e;
+
+                if constexpr (M_CONST >= 7) {
+                    // Wave-8C verify widths: ESIMD stays at 128 GRFs. Keep packed weights (q0,q1,df = 5 GRFs)
+                    // live for 1x DRAM weight read, iterate m with #pragma nounroll using the ALREADY-allocated
+                    // FWHT SLM slot (m*128 + local_e) to hold running sum[m] -> PROVEN 0 B spill, 0 extra SLM!
+                    #pragma nounroll
+                    for (int s = 0; s < 4; ++s) {
+                        const size_t row = static_cast<size_t>(s * E + e);
+                        es::simd<uint16_t, 8> d_u16 = es::block_load<uint16_t, 8>(ds_base + row * 8u, al);
+                        const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
+                        es::simd<uint32_t, 32> q0 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
+                        es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
+                        auto cb0 = q0.bit_cast_view<int8_t>();
+                        auto cb1 = q1.bit_cast_view<int8_t>();
+                        #pragma nounroll
+                        for (int m = 0; m < M_CONST; ++m) {
+                            const float* lom = lo + static_cast<size_t>(m) * 256u;
+                            es::simd<float, 32> a0 = es::simd<float, 32>(cb0.template select<32, 1>(0)) * float(df[0]) * es::block_load<float, 32>(lom + 0, al);
+                            a0 += es::simd<float, 32>(cb0.template select<32, 1>(32)) * float(df[1]) * es::block_load<float, 32>(lom + 32, al);
+                            a0 += es::simd<float, 32>(cb0.template select<32, 1>(64)) * float(df[2]) * es::block_load<float, 32>(lom + 64, al);
+                            a0 += es::simd<float, 32>(cb0.template select<32, 1>(96)) * float(df[3]) * es::block_load<float, 32>(lom + 96, al);
+                            es::simd<float, 32> a1 = es::simd<float, 32>(cb1.template select<32, 1>(0)) * float(df[4]) * es::block_load<float, 32>(lom + 128, al);
+                            a1 += es::simd<float, 32>(cb1.template select<32, 1>(32)) * float(df[5]) * es::block_load<float, 32>(lom + 160, al);
+                            a1 += es::simd<float, 32>(cb1.template select<32, 1>(64)) * float(df[6]) * es::block_load<float, 32>(lom + 192, al);
+                            a1 += es::simd<float, 32>(cb1.template select<32, 1>(96)) * float(df[7]) * es::block_load<float, 32>(lom + 224, al);
+                            const float gv = es::reduce<float>(a0 + a1, std::plus<>{});
+                            const float xv = xn[static_cast<size_t>(m) * total_n + row];
+                            const float sg = 1.0f / (1.0f + es::exp(-gv));
+                            const uint32_t slm_off = static_cast<uint32_t>((m * 128 + local_e) * sizeof(float));
+                            float acc_s;
+                            if (s == 0) acc_s = xv * sg;
+                            else        acc_s = __builtin_fmaf(xv, sg, es::slm_scalar_load<float>(slm_off));
+                            if (s == 3) {
+                                const float outv = acc_s * 0.25f;
+                                cur_out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(e)] = outv;
+                                es::slm_scalar_store<float>(slm_off, outv);
+                            } else {
+                                es::slm_scalar_store<float>(slm_off, acc_s);
+                            }
+                        }
+                    }
+                } else {
                 float sum[M_CONST];
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) sum[m] = 0.0f;
-
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     const size_t row = static_cast<size_t>(s * E + e);
@@ -2364,12 +2426,19 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
                         #pragma unroll
                         for (int m = 0; m < ROWS; ++m) {
                             const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
-                            const float weighted = xn[static_cast<size_t>(first + m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                            const float xv = xn[static_cast<size_t>(first + m) * total_n + row];
+                            const float sg = 1.0f / (1.0f + es::exp(-gv));
                             if constexpr (M_CONST == 6) {
-                                if (first == 0) sum[m] += weighted;
-                                else sum[ROWS + m] += weighted;
+                                if (first == 0) {
+                                    if (s == 0) sum[m] = xv * sg;
+                                    else        sum[m] = __builtin_fmaf(xv, sg, sum[m]);
+                                } else {
+                                    if (s == 0) sum[ROWS + m] = xv * sg;
+                                    else        sum[ROWS + m] = __builtin_fmaf(xv, sg, sum[ROWS + m]);
+                                }
                             } else {
-                                sum[m] += weighted;
+                                if (s == 0) sum[m] = xv * sg;
+                                else        sum[m] = __builtin_fmaf(xv, sg, sum[m]);
                             }
                         }
                     };
@@ -2386,10 +2455,11 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
                     cur_out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(e)] = outv;
                     es::slm_scalar_store<float>(static_cast<uint32_t>((m * 128 + local_e) * sizeof(float)), outv);
                 }
+                }  // M_CONST <= 6
             }
         }
         es::barrier();
-        // Parallel FWHT_128 across all M_CONST tokens simultaneously (M_CONST <= 6 <= WG_TH)!
+        // Parallel FWHT_128 across all M_CONST tokens simultaneously (M_CONST <= 8 <= WG_TH)!
         if (lid < M_CONST) {
             const int m = lid;
             es::simd<float, 128> v = es::slm_block_load<float, 128>(static_cast<uint32_t>(m * 128 * sizeof(float)));
@@ -2409,9 +2479,9 @@ inline bool launch_xebit4_hc_up_pre_mean_fwht_q8p(
     static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
     const bool mgpu = xebit4_is_multi_gpu();
     const int eff_fuse = (fuse_hc >= 0) ? fuse_hc : (mgpu ? 0 : 2);
-    // Wave-8B VerifyScope: in verify mode the decision follows M=1 (dispatch_m) and rows run in
-    // chunks of verify_chunk_cap(6) (default 1 = the M=1 kernel), so M_ver = 7..8 no longer falls
-    // back to a different family than serial decode.
+    // Wave-8B VerifyScope: in verify mode the decision follows M=1 (dispatch_m), so M_ver = 7..8
+    // never falls back to a different family than serial decode. Wave-8C: the verify block runs
+    // as one chunk of up to 8 rows (B70_VERIFY_CHUNK caps it).
     const bool vmode = ::b70::verify_mode_on();
     if (eff_fuse <= 0 || M <= 0 || (M > 6 && !vmode) || (E % 128) != 0) return false;
     if (::b70::dispatch_m(M) == 1 && eff_fuse < 2) return false;
@@ -2420,29 +2490,44 @@ inline bool launch_xebit4_hc_up_pre_mean_fwht_q8p(
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
     const size_t n_blks = static_cast<size_t>(E / 128);
     const size_t E_sz = static_cast<size_t>(E);
-    const int max_ch = ::b70::verify_chunk_cap(6);
+    // Outside verify mode: chunks of <= 6 rows (unchanged). Wave-8C verify mode:
+    // one chunk of up to min(B70_VERIFY_CHUNK, 8) rows (per-e bits are M- and
+    // WG_TH-independent, see the kernel).
+    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
     for (int off = 0; off < M;) {
         const int ch = (M - off > max_ch) ? max_ch : (M - off);
         const float* lo_c  = lo + static_cast<size_t>(off) * 256u;
         const float* xn_c  = xn + static_cast<size_t>(off) * 4u * E_sz;
         float* out_c       = cur_out + static_cast<size_t>(off) * E_sz;
         float* rot_c       = X_rot + static_cast<size_t>(off) * E_sz;
-        auto dispatch_wg = [&](auto wg_tag) {
+        auto go = [&](auto m_tag, auto wg_tag) {
+            constexpr int MC = decltype(m_tag)::value;
             constexpr int WG = decltype(wg_tag)::value;
-            auto go_m = [&](auto m_tag) {
-                constexpr int MC = decltype(m_tag)::value;
-                prof_emit(q.parallel_for(sycl::nd_range<1>(n_blks * static_cast<size_t>(WG), static_cast<size_t>(WG)),
-                    HcUpPreMeanFwhtQ8PEsimdKernel<MC, WG>{W_up, lo_c, xn_c, d_signs, out_c, rot_c, E}));
-            };
-            if (ch == 1)      go_m(std::integral_constant<int, 1>{});
-            else if (ch == 2) go_m(std::integral_constant<int, 2>{});
-            else if (ch == 3) go_m(std::integral_constant<int, 3>{});
-            else if (ch == 4) go_m(std::integral_constant<int, 4>{});
-            else if (ch == 5) go_m(std::integral_constant<int, 5>{});
-            else              go_m(std::integral_constant<int, 6>{});
+            prof_emit(q.parallel_for(sycl::nd_range<1>(n_blks * static_cast<size_t>(WG), static_cast<size_t>(WG)),
+                HcUpPreMeanFwhtQ8PEsimdKernel<MC, WG>{W_up, lo_c, xn_c, d_signs, out_c, rot_c, E}));
         };
-        if (mgpu) dispatch_wg(std::integral_constant<int, 8>{});
-        else      dispatch_wg(std::integral_constant<int, 64>{});
+        auto dispatch_wg = [&](auto wg_tag) {
+            if (ch == 1)      go(std::integral_constant<int, 1>{}, wg_tag);
+            else if (ch == 2) go(std::integral_constant<int, 2>{}, wg_tag);
+            else if (ch == 3) go(std::integral_constant<int, 3>{}, wg_tag);
+            else if (ch == 4) go(std::integral_constant<int, 4>{}, wg_tag);
+            else if (ch == 5) go(std::integral_constant<int, 5>{}, wg_tag);
+            else              go(std::integral_constant<int, 6>{}, wg_tag);
+        };
+        if (ch >= 7) {
+            // Wide-GRF instantiations: WG_TH 8 on TP>1, 32 on TP=1 (64 exceeds the 256-GRF limit).
+            if (mgpu) {
+                if (ch == 7) go(std::integral_constant<int, 7>{}, std::integral_constant<int, 8>{});
+                else         go(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
+            } else {
+                if (ch == 7) go(std::integral_constant<int, 7>{}, std::integral_constant<int, 32>{});
+                else         go(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{});
+            }
+        } else if (mgpu) {
+            dispatch_wg(std::integral_constant<int, 8>{});
+        } else {
+            dispatch_wg(std::integral_constant<int, 64>{});
+        }
         off += ch;
     }
     return true;
@@ -2535,9 +2620,10 @@ struct GemvXeBit4QkvEsimdKernel {
     const float* X_rot;
     int K, n_urows, t_q, t_qk, t_tot;
 
+    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
         };
     }
 
@@ -2731,7 +2817,11 @@ inline void launch_xebit4_qkv_gemv_esimd(
     if (!reuse_rot) {
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
-    const int max_ch = ::b70::verify_chunk_cap(6);  // Wave-8B VerifyScope (default 1 row in verify)
+    // Wave-8C: KS depends on the host topology only (16 on TP=1, 8 on TP>1), so
+    // verify mode runs the whole block (up to 8 rows) in one launch; outside
+    // verify, chunks of <= 6 rows (unchanged).
+    const bool vmode = ::b70::verify_mode_on();
+    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
     int off = 0;
     while (off < M) {
         const int rem = (M - off > max_ch) ? max_ch : (M - off);
@@ -2739,7 +2829,9 @@ inline void launch_xebit4_qkv_gemv_esimd(
         float* yqm = Yq + static_cast<size_t>(off) * static_cast<size_t>(Nq);
         float* ykm = Yk + static_cast<size_t>(off) * static_cast<size_t>(Nk);
         float* yvm = Yv + static_cast<size_t>(off) * static_cast<size_t>(Nv);
-        if (rem >= 6)      { launch_xebit4_qkv_gemv_m<6>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 6; }
+        if (rem >= 8)      { launch_xebit4_qkv_gemv_m<8>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 8; }
+        else if (rem == 7) { launch_xebit4_qkv_gemv_m<7>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 7; }
+        else if (rem == 6) { launch_xebit4_qkv_gemv_m<6>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 6; }
         else if (rem == 5) { launch_xebit4_qkv_gemv_m<5>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 5; }
         else if (rem == 4) { launch_xebit4_qkv_gemv_m<4>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 4; }
         else if (rem == 3) { launch_xebit4_qkv_gemv_m<3>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 3; }
@@ -2978,9 +3070,11 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
     float* dst;             // [M_CONST, E] (added in-place!)
     int E, k_sign_off;
 
+    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there
+    // (WG = 8 threads). SLM at M_CONST = 8, SFF = 512: 0.5 + 16 + 4 KiB.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
         };
     }
 
@@ -3145,8 +3239,8 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const float* x_cur, const float* w_gate, float* dst,
     int E, int sff, int M
 ) {
-    // Wave-8B VerifyScope: verify mode chunks rows (verify_chunk_cap, default 1) instead of
-    // refusing M_ver = 7..8, so verify uses the same family as serial M=1 decode.
+    // Wave-8B VerifyScope: verify mode never refuses M_ver = 7..8, so verify uses the same
+    // family as serial M=1 decode. Wave-8C: one chunk of up to 8 rows (see max_ch below).
     const bool vmode = ::b70::verify_mode_on();
     if (M <= 0 || (M > 6 && !vmode) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, sff);
@@ -3156,7 +3250,9 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_down + xebit4_u_offset(E, sff));
     const float*    dr = reinterpret_cast<const float*>(W_down + xebit4_d_offset(E, sff));
     constexpr size_t wg = 8u;
-    const int max_ch = ::b70::verify_chunk_cap(6);
+    // Wave-8C: the K-split (KS = sff/64) does not depend on M, so verify mode runs
+    // the whole block (up to 8 rows) in one launch; outside verify, <= 6 rows.
+    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
     for (int off = 0; off < M;) {
         const int ch = (M - off > max_ch) ? max_ch : (M - off);
         const float* act_c = act_in + static_cast<size_t>(off) * static_cast<size_t>(sff);
@@ -3176,7 +3272,9 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
             else if (ch == 3) launch_m(std::integral_constant<int, 3>{});
             else if (ch == 4) launch_m(std::integral_constant<int, 4>{});
             else if (ch == 5) launch_m(std::integral_constant<int, 5>{});
-            else              launch_m(std::integral_constant<int, 6>{});
+            else if (ch == 6) launch_m(std::integral_constant<int, 6>{});
+            else if (ch == 7) launch_m(std::integral_constant<int, 7>{});
+            else              launch_m(std::integral_constant<int, 8>{});
         };
         if (sff == 512)      launch_sff(std::integral_constant<int, 512>{});
         else if (sff == 256) launch_sff(std::integral_constant<int, 256>{});

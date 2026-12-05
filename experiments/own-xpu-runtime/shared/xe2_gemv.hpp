@@ -645,9 +645,13 @@ struct GemvMRKernel {
     int N, K, n_blocks;
     bool add_to_y;
 
+    // Wave-8C: M_BATCH = 5..8 with R > 1 is only reached by verify mode (Q6_K_P
+    // keeps M=1's R so its lane-to-K mapping matches); give it the wide GRF.
+    static constexpr int GRF = (M_BATCH > 4 && R > 1) ? B70_VERIFY_WIDE_GRF : 128;
+
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::intel::experimental::grf_size<GRF>,
             sycl::ext::oneapi::experimental::sub_group_size<16>
         };
     }
@@ -1200,6 +1204,9 @@ constexpr bool gemv_mr_supported() {
 }
 
 // High-BW ESIMD Planar Q8_0_P Decode GEMV (1 thread/row, grf_size<128>, 0 B spill, 128B LSC bursts!)
+// Per-row arithmetic is independent of M_CONST and identical to the R=2 kernel
+// below, so verify mode may run M = 1..8 rows in one weight pass (Wave-8C);
+// M_CONST > 4 compiles in the wide GRF (verify-only instantiations).
 template <int M_CONST>
 struct GemvQ8PEsimdKernel {
     const uint8_t* W;
@@ -1211,7 +1218,7 @@ struct GemvQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -1275,7 +1282,7 @@ struct GemvQ8PR2EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -1351,9 +1358,9 @@ inline void launch_gemv_q8p_esimd(
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
-    constexpr int WG = 16;
+    constexpr int WG = 16;  // <= 32 threads: also valid for the 256-GRF M_CONST > 4 instantiations
     const int n_blocks = K / 32;
-    if constexpr (M_CONST <= 2) {
+    if constexpr (M_CONST <= 2 || M_CONST >= 5) {
         if (N >= 4096 && K >= 2048) {
             const int n_pairs = (N + 1) / 2;
             const size_t glob = static_cast<size_t>((n_pairs + WG - 1) / WG) * WG;
@@ -1372,7 +1379,11 @@ inline void launch_gemv_q8p_esimd(
 }
 
 // High-BW ESIMD Lossless BF16 Decode GEMV (1 thread/row, grf_size<128>, 0 B spill, 128B LSC bursts!)
-template <int M_CONST>
+// PAIR (Wave-8C, verify only): every row uses the M=1 per-128-K pair form
+// acc += w0*x0 + w1*x1 when K % 128 == 0, so M = 2..8 verify rows get the bits
+// serial M=1 decode gets from this kernel. PAIR=false keeps the original
+// one-product-per-64-K form for M > 1 (identical to the R=2 kernel below).
+template <int M_CONST, bool PAIR = false>
 struct GemvBf16EsimdKernel {
     const uint16_t* W;
     const float* X;
@@ -1383,7 +1394,7 @@ struct GemvBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -1415,6 +1426,34 @@ struct GemvBf16EsimdKernel {
                     es::simd<float, 64> x0 = es::block_load<float, 64>(X + k, al);
                     es::simd<uint32_t, 64> u0 = es::simd<uint32_t, 64>(b0) << 16u;
                     acc[0] += u0.bit_cast_view<float>() * x0;
+                }
+            }
+        } else if constexpr (PAIR) {
+            if ((K & 127) == 0) {
+                for (int k = 0; k < K; k += 128) {
+                    es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr + k,      al);
+                    es::simd<uint16_t, 64> b1 = es::block_load<uint16_t, 64>(wr + k + 64, al);
+                    es::simd<uint32_t, 64> u0 = es::simd<uint32_t, 64>(b0) << 16u;
+                    es::simd<uint32_t, 64> u1 = es::simd<uint32_t, 64>(b1) << 16u;
+                    const es::simd<float, 64> w0 = u0.bit_cast_view<float>();
+                    const es::simd<float, 64> w1 = u1.bit_cast_view<float>();
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K + k;
+                        es::simd<float, 64> x0 = es::block_load<float, 64>(xm,      al);
+                        es::simd<float, 64> x1 = es::block_load<float, 64>(xm + 64, al);
+                        acc[m] += w0 * x0 + w1 * x1;
+                    }
+                }
+            } else {
+                for (int k = 0; k < K; k += 64) {
+                    es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr + k, al);
+                    es::simd<uint32_t, 64> u0 = es::simd<uint32_t, 64>(b0) << 16u;
+                    const es::simd<float, 64> wv = u0.bit_cast_view<float>();
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        acc[m] += wv * es::block_load<float, 64>(X + static_cast<size_t>(m) * K + k, al);
+                    }
                 }
             }
         } else {
@@ -1452,7 +1491,7 @@ struct GemvBf16R2EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -1508,6 +1547,23 @@ inline int bf16_decode_workgroup(int width = 16) {
     return width == 16 && xebit4_is_multi_gpu() ? 8 : width;
 }
 
+// Wave-8C: calls f(std::integral_constant<int, rows>{}) for a runtime row
+// chunk of 1..8 (values above 8 are a caller bug and map to 8). Used by the
+// launchers whose verify chunks may now reach 8 rows.
+template <class F>
+inline void with_rows_1to8(int rows, F&& f) {
+    switch (rows) {
+        case 1:  f(std::integral_constant<int, 1>{}); break;
+        case 2:  f(std::integral_constant<int, 2>{}); break;
+        case 3:  f(std::integral_constant<int, 3>{}); break;
+        case 4:  f(std::integral_constant<int, 4>{}); break;
+        case 5:  f(std::integral_constant<int, 5>{}); break;
+        case 6:  f(std::integral_constant<int, 6>{}); break;
+        case 7:  f(std::integral_constant<int, 7>{}); break;
+        default: f(std::integral_constant<int, 8>{}); break;
+    }
+}
+
 template <int M_CONST>
 inline void launch_gemv_bf16_esimd(
     sycl::queue& q,
@@ -1517,8 +1573,13 @@ inline void launch_gemv_bf16_esimd(
     bool add_to_y = false
 ) {
     const int WG = bf16_decode_workgroup();
-    if constexpr (M_CONST <= 2) {
-        if (N >= 4096 && K >= 1024) {
+    // M=1 runs R2 (one product per 64 K) on this shape and the R1 pair form
+    // otherwise. Wave-8C verify rows follow that: R2 or the PAIR=false R1
+    // kernel (same per-row arithmetic as R2) on the R2 shape, PAIR=true R1
+    // elsewhere. M_CONST >= 5 is reached from verify mode only.
+    const bool r2_shape = (N >= 4096 && K >= 1024);
+    if constexpr (M_CONST <= 2 || M_CONST >= 5) {
+        if (r2_shape) {
             const int n_pairs = (N + 1) / 2;
             const size_t glob = static_cast<size_t>((n_pairs + WG - 1) / WG) * WG;
             prof_emit(q.parallel_for(
@@ -1529,14 +1590,32 @@ inline void launch_gemv_bf16_esimd(
         }
     }
     const size_t glob = static_cast<size_t>((N + WG - 1) / WG) * WG;
-    prof_emit(q.parallel_for(
-        sycl::nd_range<1>(glob, WG),
-        GemvBf16EsimdKernel<M_CONST>{W, X, Y, bias, N, K, add_to_y}
-    ));
+    if constexpr (M_CONST >= 5) {
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(glob, WG),
+            GemvBf16EsimdKernel<M_CONST, true>{W, X, Y, bias, N, K, add_to_y}
+        ));
+        return;
+    } else {
+        if constexpr (M_CONST > 1) {
+            if (!r2_shape && ::b70::verify_mode_on()) {
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<1>(glob, WG),
+                    GemvBf16EsimdKernel<M_CONST, true>{W, X, Y, bias, N, K, add_to_y}
+                ));
+                return;
+            }
+        }
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(glob, WG),
+            GemvBf16EsimdKernel<M_CONST>{W, X, Y, bias, N, K, add_to_y}
+        ));
+    }
 }
 
 // Fused Q+K+V Lossless BF16 ESIMD Decode GEMV (1 launch instead of 3, eliminates 20 launches/tok on Qwen4 QSA!, grf_size<128>, 0 B spill!)
-template <int M_CONST>
+// PAIR: as GemvBf16EsimdKernel, every row uses the M=1 pair form (Wave-8C verify).
+template <int M_CONST, bool PAIR = false>
 struct QkvBf16EsimdKernel {
     const uint16_t* Wq;
     const uint16_t* Wk;
@@ -1549,7 +1628,7 @@ struct QkvBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -1604,6 +1683,34 @@ struct QkvBf16EsimdKernel {
                     acc[0] += u0.bit_cast_view<float>() * x0;
                 }
             }
+        } else if constexpr (PAIR) {
+            if ((K & 127) == 0) {
+                for (int k = 0; k < K; k += 128) {
+                    es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr + k,      al);
+                    es::simd<uint16_t, 64> b1 = es::block_load<uint16_t, 64>(wr + k + 64, al);
+                    es::simd<uint32_t, 64> u0 = es::simd<uint32_t, 64>(b0) << 16u;
+                    es::simd<uint32_t, 64> u1 = es::simd<uint32_t, 64>(b1) << 16u;
+                    const es::simd<float, 64> w0 = u0.bit_cast_view<float>();
+                    const es::simd<float, 64> w1 = u1.bit_cast_view<float>();
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K + k;
+                        es::simd<float, 64> x0 = es::block_load<float, 64>(xm,      al);
+                        es::simd<float, 64> x1 = es::block_load<float, 64>(xm + 64, al);
+                        acc[m] += w0 * x0 + w1 * x1;
+                    }
+                }
+            } else {
+                for (int k = 0; k < K; k += 64) {
+                    es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr + k, al);
+                    es::simd<uint32_t, 64> u0 = es::simd<uint32_t, 64>(b0) << 16u;
+                    const es::simd<float, 64> wv = u0.bit_cast_view<float>();
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        acc[m] += wv * es::block_load<float, 64>(X + static_cast<size_t>(m) * K + k, al);
+                    }
+                }
+            }
         } else {
             for (int k = 0; k < K; k += 64) {
                 es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr + k, al);
@@ -1636,17 +1743,24 @@ inline void launch_qkv_bf16_esimd(
     const uint16_t* wq16 = reinterpret_cast<const uint16_t*>(Wq);
     const uint16_t* wk16 = reinterpret_cast<const uint16_t*>(Wk);
     const uint16_t* wv16 = reinterpret_cast<const uint16_t*>(Wv);
-    auto go = [&](auto m_tag) {
+    auto go = [&](auto m_tag, auto pair_tag) {
         constexpr int MC = decltype(m_tag)::value;
+        constexpr bool PR = decltype(pair_tag)::value;
         prof_emit(q.parallel_for(
             sycl::nd_range<1>(glob, WG),
-            QkvBf16EsimdKernel<MC>{wq16, wk16, wv16, X, Yq, Yk, Yv, Nq, Nkv, K}
+            QkvBf16EsimdKernel<MC, PR>{wq16, wk16, wv16, X, Yq, Yk, Yv, Nq, Nkv, K}
         ));
     };
-    // Rows are processed in chunks of <= 4 (the kernel's widest variant); in
-    // verify mode the chunk follows verify_chunk_cap() so one-row chunks run
-    // the exact M=1 kernel. Previously M > 4 silently computed only 4 rows.
-    const int max_ch = ::b70::verify_chunk_cap(4);
+    using IC1 = std::integral_constant<int, 1>;
+    using IC2 = std::integral_constant<int, 2>;
+    using IC3 = std::integral_constant<int, 3>;
+    using IC4 = std::integral_constant<int, 4>;
+    // Outside verify mode rows run in chunks of <= 4 (the original variants).
+    // Wave-8C verify mode: chunks of up to min(B70_VERIFY_CHUNK, 8) rows of the
+    // PAIR kernel, whose per-row arithmetic is the M=1 kernel's (vmax = 8), so
+    // the whole verify block reads Wq/Wk/Wv once.
+    const bool vmode = ::b70::verify_mode_on();
+    const int max_ch = vmode ? ::b70::verify_chunk_cap(::b70::kVerifyChunkMax, ::b70::kVerifyChunkMax) : 4;
     const float* X0 = X;
     float* Yq0 = Yq;
     float* Yk0 = Yk;
@@ -1658,10 +1772,23 @@ inline void launch_qkv_bf16_esimd(
         Yq = Yq0 + static_cast<size_t>(off) * static_cast<size_t>(Nq);
         Yk = Yk0 + static_cast<size_t>(off) * static_cast<size_t>(Nkv);
         Yv = Yv0 + static_cast<size_t>(off) * static_cast<size_t>(Nkv);
-        if (chunk == 1)      go(std::integral_constant<int, 1>{});
-        else if (chunk == 2) go(std::integral_constant<int, 2>{});
-        else if (chunk == 3) go(std::integral_constant<int, 3>{});
-        else                 go(std::integral_constant<int, 4>{});
+        if (chunk == 1) {
+            go(IC1{}, std::false_type{});
+        } else if (!vmode) {
+            if (chunk == 2)      go(IC2{}, std::false_type{});
+            else if (chunk == 3) go(IC3{}, std::false_type{});
+            else                 go(IC4{}, std::false_type{});
+        } else {
+            switch (chunk) {
+                case 2:  go(IC2{}, std::true_type{}); break;
+                case 3:  go(IC3{}, std::true_type{}); break;
+                case 4:  go(IC4{}, std::true_type{}); break;
+                case 5:  go(std::integral_constant<int, 5>{}, std::true_type{}); break;
+                case 6:  go(std::integral_constant<int, 6>{}, std::true_type{}); break;
+                case 7:  go(std::integral_constant<int, 7>{}, std::true_type{}); break;
+                default: go(std::integral_constant<int, 8>{}, std::true_type{}); break;
+            }
+        }
         off += chunk;
     }
 }
@@ -1674,22 +1801,38 @@ inline void dispatch_gemv_mr(
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
-    if constexpr (WType == GGML_Q8_0_P && M_BATCH >= 1 && M_BATCH <= 4) {
+    // Wave-8C verify mode (M_BATCH = 1..8 rows of one DFlash-2 verify block):
+    // the ESIMD and SIMT families differ in reduction order, so the family
+    // follows the M=1 rule; inside a family the per-row arithmetic does not
+    // depend on M_BATCH (ESIMD R1/R2, SIMT GemvMRKernel for every R except the
+    // Q6_K_P lane map, which keeps M=1's R below). M_BATCH >= 5 reaches the
+    // ESIMD kernels only in verify mode, so non-verify codegen is unchanged.
+    const bool vmode = ::b70::verify_mode_on();
+    (void)vmode;  // unused for weight types without a verify-specific rule
+    if constexpr (WType == GGML_Q8_0_P && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-        const bool m1_shape_ok = (M_BATCH > 1) || (N >= 4096) || (K <= 1024);
-        if (use_esimd && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
+        const bool m1_shape_ok = (M_BATCH > 1 && !vmode) || (N >= 4096) || (K <= 1024);
+        if (use_esimd && (M_BATCH <= 4 || vmode) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_q8p_esimd<M_BATCH>(q, W, X, Y, N, K, bias, add_to_y);
             return;
         }
     }
-    if constexpr (WType == GGML_BF16 && M_BATCH >= 1 && M_BATCH <= 4) {
+    if constexpr (WType == GGML_BF16 && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-        if (use_esimd && N >= 1024 && (K % 64) == 0 &&
+        if (use_esimd && (M_BATCH <= 4 || vmode) && N >= 1024 && (K % 64) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_bf16_esimd<M_BATCH>(q, reinterpret_cast<const uint16_t*>(W), X, Y, N, K, bias, add_to_y);
+            return;
+        }
+    }
+    if constexpr (WType == GGML_Q6_K_P && M_BATCH >= 5 && M_BATCH <= ::b70::kVerifyChunkMax) {
+        // dot_q6kp_rows_multi maps lanes to K differently for R = 1 and R >= 2.
+        // (Bounded to verify widths: no R = 2 instantiation for the 16/32-row prefill chunks.)
+        if (vmode && N >= 4096) {
+            launch_gemv_mr<WType, M_BATCH, 2>(q, W, X, Y, N, K, bias, add_to_y);
             return;
         }
     }
@@ -2509,7 +2652,7 @@ struct XmxExactGemmKernel {
                         dpas_step(b * 32 + 16, get_c, cz, false);
 
                         for_const<0, MT>([&](auto m_c) {
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d0, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d0, y, x); });
                         });
                     }
                     {
@@ -2531,7 +2674,7 @@ struct XmxExactGemmKernel {
                         dpas_step((b + 1) * 32 + 16, get_c, cz, false);
 
                         for_const<0, MT>([&](auto m_c) {
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d1, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d1, y, x); });
                         });
                     }
                 }
@@ -2649,7 +2792,7 @@ struct XmxExactGemmKernel {
                         dpas_step(b * 32 + 16, get_c, cz, false);
 
                         for_const<0, MT>([&](auto m_c) {
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d0, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d0, y, x); });
                         });
 
                         const float d1 = f16_bits_to_f32(static_cast<uint16_t>(w8 >> 16));
@@ -2670,7 +2813,7 @@ struct XmxExactGemmKernel {
                         dpas_step((b + 1) * 32 + 16, get_c, cz, false);
 
                         for_const<0, MT>([&](auto m_c) {
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d1, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d1, y, x); });
                         });
                     }
                 } else {
@@ -2692,7 +2835,7 @@ struct XmxExactGemmKernel {
                             dpas_step(b * 32 + step * 16, get_c, cz, step == 0);
                         }
                         for_const<0, MT>([&](auto m_c) {
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d_lane, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d_lane, y, x); });
                         });
                     }
                 }
@@ -2791,7 +2934,7 @@ struct XmxExactGemmKernel {
                             const float* sp = sx_p + mt * 8;
                             int e = 0;
                             jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [&](float& x, float& y) {
-                                x = sycl::fma(d_sub, y, sycl::fma(-dm_sub, sp[e++], x));
+                                x = __builtin_fmaf(d_sub, y, __builtin_fmaf(-dm_sub, sp[e++], x));
                             });
                         });
                     }
@@ -2852,7 +2995,7 @@ struct XmxExactGemmKernel {
                                 jm::joint_matrix_apply(sg, mb, [&](ElemT& x) { x = bv[ei++]; });
                                 dpas_step(b * 256 + half_i * 128 + qpart * 32 + is * 16, get_c, cz, true);
                                 for_const<0, MT>([&](auto m_c) {
-                                    jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d_step, y, x); });
+                                    jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d_step, y, x); });
                                 });
                             }
                         };
@@ -5356,8 +5499,14 @@ inline void launch_gemv_kpar_f32_bf16_rx(
 }
 
 // High-BW ESIMD K-Parallel Planar Q8_0_P Decode GEMV (grf_size<128>, 0 B spill, 128B LSC bursts!)
+// The K-split depends on WG_TH only and each row's partials are summed in
+// thread order, so the per-row bits do not depend on M_CONST. Wave-8C adds
+// verify-only M_CONST = 5..8: PW = 8 partial lanes per thread (32 B SLM slot,
+// byte offsets) and the wide GRF; M_CONST <= 4 keeps the 16 B slot.
 template <int WG_TH, int M_CONST>
 struct GemvKParQ8PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "GemvKParQ8PEsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
     const uint8_t* W;
     const float* X;
     float* Y;
@@ -5367,14 +5516,14 @@ struct GemvKParQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * 16>();
+        es::slm_init<WG_TH * PW * 4>();
 
         const int row = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_id(0));
@@ -5413,17 +5562,17 @@ struct GemvKParQ8PEsimdKernel {
             }
         }
 
-        es::simd<float, 4> part = 0.0f;
+        es::simd<float, PW> part = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) part[m] = es::reduce<float>(acc[m], std::plus<>{});
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 16), part);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * PW * 4), part);
         es::barrier();
 
         if (tid == 0) {
-            es::simd<float, 4> tot = es::slm_block_load<float, 4>(0u);
+            es::simd<float, PW> tot = es::slm_block_load<float, PW>(0u);
             #pragma unroll
             for (int t = 1; t < WG_TH; ++t) {
-                tot += es::slm_block_load<float, 4>(static_cast<uint32_t>(t * 16));
+                tot += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * PW * 4));
             }
             const float bv = bias ? bias[row] : 0.0f;
             #pragma unroll
@@ -5452,6 +5601,8 @@ inline void launch_gemv_kpar_q8p_esimd(
 // High-BW ESIMD K-Parallel F32 Decode GEMV (grf_size<128>, 0 B spill, R=1/2, 256B LSC bursts for MoE router!)
 template <int WG_TH, int M_CONST, int R = 1>
 struct GemvKParF32EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "GemvKParF32EsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;  // partial lanes per (thread,row) SLM slot
     const float* W;
     const float* X;
     float* Y;
@@ -5461,14 +5612,14 @@ struct GemvKParF32EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * R * 16>();
+        es::slm_init<WG_TH * R * PW * 4>();
 
         const int row0 = static_cast<int>(it.get_group(0)) * R;
         const int tid  = static_cast<int>(it.get_local_id(0));
@@ -5503,20 +5654,20 @@ struct GemvKParF32EsimdKernel {
 
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            es::simd<float, 4> part = 0.0f;
+            es::simd<float, PW> part = 0.0f;
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) part[m] = es::reduce<float>(acc[r][m], std::plus<>{});
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((tid * R + r) * 16), part);
+            es::slm_block_store<float, PW>(static_cast<uint32_t>((tid * R + r) * PW * 4), part);
         }
         es::barrier();
 
         if (tid < R) {
             const int row = row0 + tid;
             if (row < N) {
-                es::simd<float, 4> tot = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 16));
+                es::simd<float, PW> tot = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * PW * 4));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    tot += es::slm_block_load<float, 4>(static_cast<uint32_t>((t * R + tid) * 16));
+                    tot += es::slm_block_load<float, PW>(static_cast<uint32_t>((t * R + tid) * PW * 4));
                 }
                 const float bv = bias ? bias[row] : 0.0f;
                 #pragma unroll
@@ -5546,6 +5697,8 @@ inline void launch_gemv_kpar_f32_esimd(
 // High-BW ESIMD K-Parallel BF16 Decode GEMV (grf_size<128>, 0 B spill, 128B LSC bursts -> ~400 GB/s on MoE router!)
 template <int WG_TH, int M_CONST>
 struct GemvKParBf16EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "GemvKParBf16EsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;  // partial lanes per thread SLM slot
     const uint16_t* W;
     const float* X;
     float* Y;
@@ -5555,14 +5708,14 @@ struct GemvKParBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * 16>();
+        es::slm_init<WG_TH * PW * 4>();
 
         const int row = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_id(0));
@@ -5586,17 +5739,17 @@ struct GemvKParBf16EsimdKernel {
             }
         }
 
-        es::simd<float, 4> part = 0.0f;
+        es::simd<float, PW> part = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) part[m] = es::reduce<float>(acc[m], std::plus<>{});
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 16), part);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * PW * 4), part);
         es::barrier();
 
         if (tid == 0) {
-            es::simd<float, 4> tot = es::slm_block_load<float, 4>(0u);
+            es::simd<float, PW> tot = es::slm_block_load<float, PW>(0u);
             #pragma unroll
             for (int t = 1; t < WG_TH; ++t) {
-                tot += es::slm_block_load<float, 4>(static_cast<uint32_t>(t * 16));
+                tot += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * PW * 4));
             }
             const float bv = bias ? bias[row] : 0.0f;
             #pragma unroll
@@ -5803,49 +5956,49 @@ inline void launch_gemv_kpar(
     const bool bf16_vec4 = (WType == GGML_BF16) && ((K & 3) == 0) &&
                            ((reinterpret_cast<uintptr_t>(W) & 7u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
+    // Wave-8C: the ESIMD K-parallel kernels take 5..8 rows in verify mode only
+    // (non-verify chunks of 5..8 keep the typed kernels they always used).
+    const bool vmode = ::b70::verify_mode_on();
+    auto esimd_rows_ok = [vmode](int chunk) { return chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax); };
     auto run_chunk = [&](int off, int chunk) {
         const float* xc = X + static_cast<size_t>(off) * K;
         float* yc = Y + static_cast<size_t>(off) * N;
         if constexpr (WType == GGML_Q8_0_P) {
-            if (use_esimd && chunk <= 4 &&
+            if (use_esimd && esimd_rows_ok(chunk) &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 if (N > 256 && (K % 1024) == 0) {
-                    if (chunk == 1)      launch_gemv_kpar_q8p_esimd<4, 1>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else if (chunk == 2) launch_gemv_kpar_q8p_esimd<4, 2>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else if (chunk == 3) launch_gemv_kpar_q8p_esimd<4, 3>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else                 launch_gemv_kpar_q8p_esimd<4, 4>(q, W, xc, yc, N, K, bias, add_to_y);
+                    with_rows_1to8(chunk, [&](auto mt) {
+                        launch_gemv_kpar_q8p_esimd<4, decltype(mt)::value>(q, W, xc, yc, N, K, bias, add_to_y);
+                    });
                     return;
                 }
                 if (N <= 256 && (K % 2048) == 0) {
-                    if (chunk == 1)      launch_gemv_kpar_q8p_esimd<8, 1>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else if (chunk == 2) launch_gemv_kpar_q8p_esimd<8, 2>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else if (chunk == 3) launch_gemv_kpar_q8p_esimd<8, 3>(q, W, xc, yc, N, K, bias, add_to_y);
-                    else                 launch_gemv_kpar_q8p_esimd<8, 4>(q, W, xc, yc, N, K, bias, add_to_y);
+                    with_rows_1to8(chunk, [&](auto mt) {
+                        launch_gemv_kpar_q8p_esimd<8, decltype(mt)::value>(q, W, xc, yc, N, K, bias, add_to_y);
+                    });
                     return;
                 }
             }
         }
         if constexpr (WType == GGML_F32) {
-            if (use_esimd && chunk <= 4 && f32_vec4 && N <= 256 && K >= 1024 && (K % 1024) == 0 &&
+            if (use_esimd && esimd_rows_ok(chunk) && f32_vec4 && N <= 256 && K >= 1024 && (K % 1024) == 0 &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 const float* wf = reinterpret_cast<const float*>(W);
-                if (chunk == 1)      launch_gemv_kpar_f32_esimd<16, 1, 2>(q, wf, xc, yc, N, K, bias, add_to_y);
-                else if (chunk == 2) launch_gemv_kpar_f32_esimd<16, 2, 2>(q, wf, xc, yc, N, K, bias, add_to_y);
-                else if (chunk == 3) launch_gemv_kpar_f32_esimd<16, 3, 2>(q, wf, xc, yc, N, K, bias, add_to_y);
-                else                 launch_gemv_kpar_f32_esimd<16, 4, 2>(q, wf, xc, yc, N, K, bias, add_to_y);
+                with_rows_1to8(chunk, [&](auto mt) {
+                    launch_gemv_kpar_f32_esimd<16, decltype(mt)::value, 2>(q, wf, xc, yc, N, K, bias, add_to_y);
+                });
                 return;
             }
         }
         if constexpr (WType == GGML_BF16) {
-            if (use_esimd && chunk <= 4 && N <= 256 && K >= 1024 && (K % 512) == 0 &&
+            if (use_esimd && esimd_rows_ok(chunk) && N <= 256 && K >= 1024 && (K % 512) == 0 &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 const uint16_t* wb = reinterpret_cast<const uint16_t*>(W);
-                if (chunk == 1)      launch_gemv_kpar_bf16_esimd<8, 1>(q, wb, xc, yc, N, K, bias, add_to_y);
-                else if (chunk == 2) launch_gemv_kpar_bf16_esimd<8, 2>(q, wb, xc, yc, N, K, bias, add_to_y);
-                else if (chunk == 3) launch_gemv_kpar_bf16_esimd<8, 3>(q, wb, xc, yc, N, K, bias, add_to_y);
-                else                 launch_gemv_kpar_bf16_esimd<8, 4>(q, wb, xc, yc, N, K, bias, add_to_y);
+                with_rows_1to8(chunk, [&](auto mt) {
+                    launch_gemv_kpar_bf16_esimd<8, decltype(mt)::value>(q, wb, xc, yc, N, K, bias, add_to_y);
+                });
                 return;
             }
         }
@@ -5894,10 +6047,29 @@ inline void launch_gemv_kpar(
             else                  launch_gemv_kpar_typed<WType, 8, 4>(q, W, xc, yc, N, K, bias, add_to_y);
         }
     };
+    // Wave-8C verify width: the family M=1 runs for this shape decides vmax.
+    //   ESIMD K-parallel (Q8_0_P / F32 / BF16): per-row bits independent of M_CONST -> 8.
+    //   Typed K-parallel Q8_0_P / Q8_0 / Q5_K: per-row accumulation independent of M_CONST -> 8.
+    //   rx kernels (R follows the chunk) and the other typed paths: not shown -> 1.
+    int vmax = 1;
+    if (vmode) {
+        const bool w16 = (reinterpret_cast<uintptr_t>(W) & 15u) == 0u;
+        const bool x16 = (reinterpret_cast<uintptr_t>(X) & 15u) == 0u;
+        if constexpr (WType == GGML_Q8_0_P || WType == GGML_Q8_0 || WType == GGML_Q5_K) {
+            vmax = ::b70::kVerifyChunkMax;
+        } else if constexpr (WType == GGML_F32) {
+            if (use_esimd && f32_vec4 && N <= 256 && K >= 1024 && (K % 1024) == 0) vmax = ::b70::kVerifyChunkMax;
+        } else if constexpr (WType == GGML_BF16) {
+            if (use_esimd && N <= 256 && K >= 1024 && (K % 512) == 0 && w16 && x16) vmax = ::b70::kVerifyChunkMax;
+        }
+        (void)w16;
+        (void)x16;
+    }
+    (void)esimd_rows_ok;
     int off = 0;
     while (off < M) {
         const int rem = M - off;
-        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
+        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)), vmax);
         run_chunk(off, chunk);
         off += chunk;
     }
@@ -6298,8 +6470,15 @@ inline void launch_hc_down_inject_q8p_u4(
 
 // High-BW ESIMD Q8_0_P HC down(+inject) + 1/hc scale + SiLU + split (grf_size<128>, 0 B spill!)
 // M=1..2: R=2, WG_TH=8 with 256B LSC bursts; M=3..4: R=4, WG_TH=16 (1040 threads, 2x less X loads, 4x weight MLP!)
+// Wave-8C: verify-only M_CONST = 5..8 use PW = 8 partial lanes per row
+// (64 B per-thread SLM slot: p0 at +0, p1 at +32, byte offsets) and the
+// wide GRF; the K-split and the thread-order sum are unchanged, so each
+// row's bits match the M=1 instantiation. M_CONST <= 4 keeps the 32 B slot.
 template <int WG_TH, int M_CONST, int R = 2>
 struct HcDownInjectQ8PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "HcDownInjectQ8PEsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
+    static constexpr int SLOT = 2 * PW * 4;  // bytes per thread: p0 then p1
     const uint8_t* W;
     const float* X;
     float* lo_out;
@@ -6309,14 +6488,14 @@ struct HcDownInjectQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * 32>();
+        es::slm_init<WG_TH * SLOT>();
 
         const int row0 = static_cast<int>(it.get_group(0)) * 2;
         const int row1 = (row0 + 1 < N) ? (row0 + 1) : row0;
@@ -6364,23 +6543,23 @@ struct HcDownInjectQ8PEsimdKernel {
             }
         }
 
-        es::simd<float, 4> p0 = 0.0f, p1 = 0.0f;
+        es::simd<float, PW> p0 = 0.0f, p1 = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             p0[m] = es::reduce<float>(acc0[m], std::plus<>{});
             p1[m] = es::reduce<float>(acc1[m], std::plus<>{});
         }
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 32 +  0), p0);
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 32 + 16), p1);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT),          p0);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT + PW * 4), p1);
         es::barrier();
 
         if (tid < 2) {
             const int row = row0 + tid;
             if (row < N) {
-                es::simd<float, 4> tv = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 16));
+                es::simd<float, PW> tv = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * PW * 4));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    tv += es::slm_block_load<float, 4>(static_cast<uint32_t>(t * 32 + tid * 16));
+                    tv += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * SLOT + tid * PW * 4));
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
@@ -6414,8 +6593,12 @@ inline void launch_hc_down_inject_q8p_esimd(
 
 // High-BW ESIMD Lossless BF16 HC down(+inject) + 1/hc scale + SiLU + split (grf_size<128>, 0 B spill!)
 // R=2 rows/WG, WG_TH=8 -> 130 WGs x 8 = 1040 threads (1 single wave on 32-core BMG), 128B LSC weight bursts!
+// Wave-8C: same PW / SLOT layout as HcDownInjectQ8PEsimdKernel for M_CONST 5..8.
 template <int WG_TH, int M_CONST>
 struct HcDownInjectBf16EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "HcDownInjectBf16EsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
+    static constexpr int SLOT = 2 * PW * 4;  // bytes per thread: p0 then p1
     const uint16_t* W;
     const float* X;
     float* lo_out;
@@ -6425,14 +6608,14 @@ struct HcDownInjectBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * 32>();
+        es::slm_init<WG_TH * SLOT>();
 
         const int row0 = static_cast<int>(it.get_group(0)) * 2;
         const int row1 = (row0 + 1 < N) ? (row0 + 1) : row0;
@@ -6463,23 +6646,23 @@ struct HcDownInjectBf16EsimdKernel {
             }
         }
 
-        es::simd<float, 4> p0 = 0.0f, p1 = 0.0f;
+        es::simd<float, PW> p0 = 0.0f, p1 = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             p0[m] = es::reduce<float>(acc0[m], std::plus<>{});
             p1[m] = es::reduce<float>(acc1[m], std::plus<>{});
         }
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 32 +  0), p0);
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 32 + 16), p1);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT),          p0);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT + PW * 4), p1);
         es::barrier();
 
         if (tid < 2) {
             const int row = row0 + tid;
             if (row < N) {
-                es::simd<float, 4> tv = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 16));
+                es::simd<float, PW> tv = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * PW * 4));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    tv += es::slm_block_load<float, 4>(static_cast<uint32_t>(t * 32 + tid * 16));
+                    tv += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * SLOT + tid * PW * 4));
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
@@ -6517,6 +6700,10 @@ inline void launch_hc_down_inject_silu(
     int hc_lr, int hc, int K, int M
 ) {
     static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
+    const bool vmode = ::b70::verify_mode_on();
+    const bool q8p_esimd_shape = use_esimd && (K % 2048 == 0) &&
+                                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
     // 1-pass 128-bit uint4 R=2, WG_SG=8: 130 WGs x 8 SGs (0 B spill, weight-once across M=1..4)
     auto run_chunk = [&](int off, int chunk) {
         const float* xc = X + static_cast<size_t>(off) * K;
@@ -6524,21 +6711,19 @@ inline void launch_hc_down_inject_silu(
         float* injc = inject_out ? (inject_out + static_cast<size_t>(off) * hc) : nullptr;
         if (wtype == GGML_BF16) {
             const uint16_t* wb = reinterpret_cast<const uint16_t*>(W);
-            if (chunk == 1)      launch_hc_down_inject_bf16_esimd<8, 1>(q, wb, xc, loc, injc, hc_lr, hc, K);
-            else if (chunk == 2) launch_hc_down_inject_bf16_esimd<8, 2>(q, wb, xc, loc, injc, hc_lr, hc, K);
-            else if (chunk == 3) launch_hc_down_inject_bf16_esimd<8, 3>(q, wb, xc, loc, injc, hc_lr, hc, K);
-            else                 launch_hc_down_inject_bf16_esimd<8, 4>(q, wb, xc, loc, injc, hc_lr, hc, K);
+            with_rows_1to8(chunk, [&](auto mt) {
+                launch_hc_down_inject_bf16_esimd<8, decltype(mt)::value>(q, wb, xc, loc, injc, hc_lr, hc, K);
+            });
             return;
         }
         if (wtype == GGML_Q8_0_P) {
-            if (use_esimd && chunk <= 4 && (K % 2048 == 0) &&
+            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && (K % 2048 == 0) &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 // WG_TH=8, R=2 -> 130 WGs x 8 = 1040 threads (1 single wave, zero 2080->2-wave overflow -> 564-673 GB/s!)
-                if (chunk == 1)      launch_hc_down_inject_q8p_esimd<8, 1>(q, W, xc, loc, injc, hc_lr, hc, K);
-                else if (chunk == 2) launch_hc_down_inject_q8p_esimd<8, 2>(q, W, xc, loc, injc, hc_lr, hc, K);
-                else if (chunk == 3) launch_hc_down_inject_q8p_esimd<8, 3>(q, W, xc, loc, injc, hc_lr, hc, K);
-                else                 launch_hc_down_inject_q8p_esimd<8, 4>(q, W, xc, loc, injc, hc_lr, hc, K);
+                with_rows_1to8(chunk, [&](auto mt) {
+                    launch_hc_down_inject_q8p_esimd<8, decltype(mt)::value>(q, W, xc, loc, injc, hc_lr, hc, K);
+                });
                 return;
             }
             if (chunk <= 4 && (K % 256 == 0)) {
@@ -6581,7 +6766,13 @@ inline void launch_hc_down_inject_silu(
             else                  launch_hc_down_inject_silu_rx<GGML_Q5_K, 1, 8, 4>(q, W, xc, loc, injc, hc_lr, hc, K);
         }
     };
-    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q5_K) ? 16 : 32));
+    // Wave-8C verify width: the BF16 ESIMD kernel (always M=1's path) and the
+    // Q8_0_P ESIMD kernel (when M=1 takes it for this shape) have per-row bits
+    // independent of M_CONST -> up to 8 rows; u4 / rx paths stay one row.
+    // Outside verify mode BF16 keeps its 4-row chunks.
+    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax : 1;
+    const int base_ch = (wtype == GGML_BF16) ? (vmode ? ::b70::kVerifyChunkMax : 4) : ((wtype == GGML_Q5_K) ? 16 : 32);
+    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -6973,8 +7164,11 @@ inline void launch_hc_up_pre_mean_wide_q8p(
 
 // High-BW ESIMD Q8_0_P HC Up + Pre-Gated Mean (hc=4, hc_lr=256, M=1..4, ZERO SLM, ZERO barriers, grf_size<128>!)
 // 1 HW thread per e (2048 threads = 100% 32-core BMG fill!), 8 x 128B LSC weight bursts + 4 x 16B scale loads!
+// Wave-8C: the M_CONST > 1 branch reproduces the M=1 dot128 order per row, so
+// verify mode runs M = 2..8 here too; M_CONST > 4 compiles in the wide GRF.
 template <int M_CONST>
 struct HcUpPreMeanQ8PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "HcUpPreMeanQ8PEsimdKernel: M_CONST 1..8");
     const uint8_t* W_up;
     const float* lo;
     const float* xn;
@@ -6983,13 +7177,17 @@ struct HcUpPreMeanQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
+        if constexpr (M_CONST >= 6) {
+            constexpr int WG = 8;
+            es::slm_init(static_cast<uint32_t>(WG * M_CONST * sizeof(float)));
+        }
         const int e = static_cast<int>(it.get_global_id(0));
         if (e >= E) return;
 
@@ -7045,13 +7243,53 @@ struct HcUpPreMeanQ8PEsimdKernel {
             const float g1 = es::reduce<float>(a1, std::plus<>{});
             const float g2 = es::reduce<float>(a2, std::plus<>{});
             const float g3 = es::reduce<float>(a3, std::plus<>{});
-            const float sum = xn[r0] * (1.0f / (1.0f + es::exp(-g0)))
-                            + xn[r1] * (1.0f / (1.0f + es::exp(-g1)))
-                            + xn[r2] * (1.0f / (1.0f + es::exp(-g2)))
-                            + xn[r3] * (1.0f / (1.0f + es::exp(-g3)));
+            const float s0 = xn[r0] * (1.0f / (1.0f + es::exp(-g0)));
+            const float s1 = __builtin_fmaf(xn[r1], 1.0f / (1.0f + es::exp(-g1)), s0);
+            const float s2 = __builtin_fmaf(xn[r2], 1.0f / (1.0f + es::exp(-g2)), s1);
+            const float sum = __builtin_fmaf(xn[r3], 1.0f / (1.0f + es::exp(-g3)), s2);
             cur_out[e] = sum * 0.25f;
+        } else if constexpr (M_CONST >= 6) {
+            // M=6..8: ESIMD stays at 128 GRFs. Keep the packed weight row (q0,q1,df = 5 GRFs) live
+            // for 1x DRAM weight read, iterate m with #pragma nounroll using 256 B WG-local SLM for
+            // per-thread sum[m] -> PROVEN 0 B spill, 0 B private, 0-ULP identical to M=1!
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const uint32_t sum_base = static_cast<uint32_t>(lid * M_CONST * sizeof(float));
+
+            #pragma nounroll
+            for (int s = 0; s < 4; ++s) {
+                const size_t row = static_cast<size_t>(s * E + e);
+                es::simd<uint16_t, 8> d_u16 = es::block_load<uint16_t, 8>(ds_base + row * 8u, al);
+                const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
+                es::simd<uint32_t, 32> q0 = es::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
+                es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
+                auto cb0 = q0.bit_cast_view<int8_t>();
+                auto cb1 = q1.bit_cast_view<int8_t>();
+                #pragma nounroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float* lom = lo + static_cast<size_t>(m) * 256u;
+                    es::simd<float, 32> a0 = es::simd<float, 32>(cb0.template select<32, 1>(0)) * float(df[0]) * es::block_load<float, 32>(lom + 0, al);
+                    a0 += es::simd<float, 32>(cb0.template select<32, 1>(32)) * float(df[1]) * es::block_load<float, 32>(lom + 32, al);
+                    a0 += es::simd<float, 32>(cb0.template select<32, 1>(64)) * float(df[2]) * es::block_load<float, 32>(lom + 64, al);
+                    a0 += es::simd<float, 32>(cb0.template select<32, 1>(96)) * float(df[3]) * es::block_load<float, 32>(lom + 96, al);
+                    es::simd<float, 32> a1 = es::simd<float, 32>(cb1.template select<32, 1>(0)) * float(df[4]) * es::block_load<float, 32>(lom + 128, al);
+                    a1 += es::simd<float, 32>(cb1.template select<32, 1>(32)) * float(df[5]) * es::block_load<float, 32>(lom + 160, al);
+                    a1 += es::simd<float, 32>(cb1.template select<32, 1>(64)) * float(df[6]) * es::block_load<float, 32>(lom + 192, al);
+                    a1 += es::simd<float, 32>(cb1.template select<32, 1>(96)) * float(df[7]) * es::block_load<float, 32>(lom + 224, al);
+                    const float gv = es::reduce<float>(a0 + a1, std::plus<>{});
+                    const float xv = xn[static_cast<size_t>(m) * total_n + row];
+                    const float sg = 1.0f / (1.0f + es::exp(-gv));
+                    const uint32_t soff = sum_base + static_cast<uint32_t>(m * sizeof(float));
+                    float acc_s;
+                    if (s == 0) acc_s = xv * sg;
+                    else        acc_s = __builtin_fmaf(xv, sg, es::slm_scalar_load<float>(soff));
+                    if (s == 3) cur_out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(e)] = acc_s * 0.25f;
+                    else        es::slm_scalar_store<float>(soff, acc_s);
+                }
+            }
         } else {
-            // M=2..4: fuse all 4 streams into ONE K-loop -> 4x less lo L1 traffic + 4x weight MLP, ZERO SLM/barriers!
+            // M=2..5: fuse all 4 streams into ONE K-loop -> 4x less lo L1 traffic + 4x weight MLP, ZERO SLM/barriers!
             float sum[M_CONST];
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) sum[m] = 0.0f;
@@ -7065,7 +7303,7 @@ struct HcUpPreMeanQ8PEsimdKernel {
                     reinterpret_cast<const uint32_t*>(qs_base + row * 256u), al);
                 es::simd<uint32_t, 32> q1 = es::block_load<uint32_t, 32>(
                     reinterpret_cast<const uint32_t*>(qs_base + row * 256u + 128u), al);
-                // Match M_CONST==1 dot128(q00) + dot128(q01) reduction order for 0-ULP M=1..4 parity!
+                // Match M_CONST==1 dot128(q00) + dot128(q01) reduction order for 0-ULP M=1..5 parity!
                 es::simd<float, 32> a0[M_CONST];
                 es::simd<float, 32> a1[M_CONST];
                 {
@@ -7099,7 +7337,10 @@ struct HcUpPreMeanQ8PEsimdKernel {
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
                     const float gv = es::reduce<float>(a0[m] + a1[m], std::plus<>{});
-                    sum[m] += xn[static_cast<size_t>(m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                    const float xv = xn[static_cast<size_t>(m) * total_n + row];
+                    const float sg = 1.0f / (1.0f + es::exp(-gv));
+                    if (s == 0) sum[m] = xv * sg;
+                    else        sum[m] = __builtin_fmaf(xv, sg, sum[m]);
                 }
             }
             #pragma unroll
@@ -7125,8 +7366,11 @@ inline void launch_hc_up_pre_mean_q8p_esimd(
 
 // High-BW ESIMD Lossless BF16 HC Up + Pre-Gated Mean (hc=4, hc_lr=256, M=1..4, ZERO SLM, ZERO barriers, grf_size<128>!)
 // 1 HW thread per e (2048 threads = 100% 32-core BMG fill!), 4x 128B LSC weight bursts back-to-back per 64-elem chunk!
+// Wave-8C: per-row order (k = 0, 64, 128, 192, then streams 0..3) matches M=1,
+// so verify mode runs M = 2..8 here; M_CONST > 4 compiles in the wide GRF.
 template <int M_CONST>
 struct HcUpPreMeanBf16EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "HcUpPreMeanBf16EsimdKernel: M_CONST 1..8");
     const uint16_t* W_up;
     const float* lo;
     const float* xn;
@@ -7135,13 +7379,17 @@ struct HcUpPreMeanBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
+        if constexpr (M_CONST >= 6) {
+            constexpr int WG = 8;
+            es::slm_init(static_cast<uint32_t>(WG * M_CONST * sizeof(float)));
+        }
         const int e = static_cast<int>(it.get_global_id(0));
         if (e >= E) return;
 
@@ -7185,11 +7433,56 @@ struct HcUpPreMeanBf16EsimdKernel {
             const float g1 = es::reduce<float>(a1, std::plus<>{});
             const float g2 = es::reduce<float>(a2, std::plus<>{});
             const float g3 = es::reduce<float>(a3, std::plus<>{});
-            const float sum = xn[r0] * (1.0f / (1.0f + es::exp(-g0)))
-                            + xn[r1] * (1.0f / (1.0f + es::exp(-g1)))
-                            + xn[r2] * (1.0f / (1.0f + es::exp(-g2)))
-                            + xn[r3] * (1.0f / (1.0f + es::exp(-g3)));
+            const float s0 = xn[r0] * (1.0f / (1.0f + es::exp(-g0)));
+            const float s1 = __builtin_fmaf(xn[r1], 1.0f / (1.0f + es::exp(-g1)), s0);
+            const float s2 = __builtin_fmaf(xn[r2], 1.0f / (1.0f + es::exp(-g2)), s1);
+            const float sum = __builtin_fmaf(xn[r3], 1.0f / (1.0f + es::exp(-g3)), s2);
             cur_out[e] = sum * 0.25f;
+        } else if constexpr (M_CONST >= 6) {
+            // M=6..8: keep the 256-BF16 weight row in 8 GRFs (1x DRAM read!) and iterate m with
+            // #pragma nounroll using 256 B WG-local SLM for per-thread sum[m] -> PROVEN 0 B spill at 128-GRF!
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const uint32_t sum_base = static_cast<uint32_t>(lid * M_CONST * sizeof(float));
+
+            #pragma nounroll
+            for (int s = 0; s < 4; ++s) {
+                const size_t row = static_cast<size_t>(s * E + e);
+                const uint16_t* wr = W_up + row * 256u;
+                es::simd<uint16_t, 64> b0 = es::block_load<uint16_t, 64>(wr +   0, al);
+                es::simd<uint16_t, 64> b1 = es::block_load<uint16_t, 64>(wr +  64, al);
+                es::simd<uint16_t, 64> b2 = es::block_load<uint16_t, 64>(wr + 128, al);
+                es::simd<uint16_t, 64> b3 = es::block_load<uint16_t, 64>(wr + 192, al);
+                #pragma nounroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float* lom = lo + static_cast<size_t>(m) * 256u;
+                    es::simd<float, 64> acc = 0.0f;
+                    {
+                        es::simd<uint32_t, 64> u = es::simd<uint32_t, 64>(b0) << 16u;
+                        acc += u.bit_cast_view<float>() * es::block_load<float, 64>(lom +   0, al);
+                    }
+                    {
+                        es::simd<uint32_t, 64> u = es::simd<uint32_t, 64>(b1) << 16u;
+                        acc += u.bit_cast_view<float>() * es::block_load<float, 64>(lom +  64, al);
+                    }
+                    {
+                        es::simd<uint32_t, 64> u = es::simd<uint32_t, 64>(b2) << 16u;
+                        acc += u.bit_cast_view<float>() * es::block_load<float, 64>(lom + 128, al);
+                    }
+                    {
+                        es::simd<uint32_t, 64> u = es::simd<uint32_t, 64>(b3) << 16u;
+                        acc += u.bit_cast_view<float>() * es::block_load<float, 64>(lom + 192, al);
+                    }
+                    const float gv = es::reduce<float>(acc, std::plus<>{});
+                    const float xv = xn[static_cast<size_t>(m) * total_n + row];
+                    const float sg = 1.0f / (1.0f + es::exp(-gv));
+                    const uint32_t soff = sum_base + static_cast<uint32_t>(m * sizeof(float));
+                    float acc_s;
+                    if (s == 0) acc_s = xv * sg;
+                    else        acc_s = __builtin_fmaf(xv, sg, es::slm_scalar_load<float>(soff));
+                    if (s == 3) cur_out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(e)] = acc_s * 0.25f;
+                    else        es::slm_scalar_store<float>(soff, acc_s);
+                }
+            }
         } else {
             float sum[M_CONST];
             #pragma unroll
@@ -7215,7 +7508,10 @@ struct HcUpPreMeanBf16EsimdKernel {
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
                     const float gv = es::reduce<float>(acc[m], std::plus<>{});
-                    sum[m] += xn[static_cast<size_t>(m) * total_n + row] * (1.0f / (1.0f + es::exp(-gv)));
+                    const float xv = xn[static_cast<size_t>(m) * total_n + row];
+                    const float sg = 1.0f / (1.0f + es::exp(-gv));
+                    if (s == 0) sum[m] = xv * sg;
+                    else        sum[m] = __builtin_fmaf(xv, sg, sum[m]);
                 }
             }
             #pragma unroll
@@ -7245,23 +7541,25 @@ inline void launch_hc_up_pre_mean(
     int E, int hc_lr, int M
 ) {
     static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
+    const bool vmode = ::b70::verify_mode_on();
+    const bool q8p_esimd_shape = use_esimd && hc_lr == 256 &&
+                                 ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(lo) & 15u) == 0u);
     auto dispatch_t = [&](auto tag, const float* loc, const float* xnc, float* outc, int chunk) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (T == GGML_BF16) {
             const uint16_t* wb = reinterpret_cast<const uint16_t*>(W_up);
-            if (chunk == 1)      launch_hc_up_pre_mean_bf16_esimd<1>(q, wb, loc, xnc, outc, E);
-            else if (chunk == 2) launch_hc_up_pre_mean_bf16_esimd<2>(q, wb, loc, xnc, outc, E);
-            else if (chunk == 3) launch_hc_up_pre_mean_bf16_esimd<3>(q, wb, loc, xnc, outc, E);
-            else                 launch_hc_up_pre_mean_bf16_esimd<4>(q, wb, loc, xnc, outc, E);
+            with_rows_1to8(chunk, [&](auto mt) {
+                launch_hc_up_pre_mean_bf16_esimd<decltype(mt)::value>(q, wb, loc, xnc, outc, E);
+            });
         } else {
             if constexpr (T == GGML_Q8_0_P) {
-                if (use_esimd && chunk <= 4 && hc_lr == 256 &&
+                if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && hc_lr == 256 &&
                     ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u) &&
                     ((reinterpret_cast<uintptr_t>(loc) & 15u) == 0u)) {
-                    if (chunk == 1)      launch_hc_up_pre_mean_q8p_esimd<1>(q, W_up, loc, xnc, outc, E);
-                    else if (chunk == 2) launch_hc_up_pre_mean_q8p_esimd<2>(q, W_up, loc, xnc, outc, E);
-                    else if (chunk == 3) launch_hc_up_pre_mean_q8p_esimd<3>(q, W_up, loc, xnc, outc, E);
-                    else                 launch_hc_up_pre_mean_q8p_esimd<4>(q, W_up, loc, xnc, outc, E);
+                    with_rows_1to8(chunk, [&](auto mt) {
+                        launch_hc_up_pre_mean_q8p_esimd<decltype(mt)::value>(q, W_up, loc, xnc, outc, E);
+                    });
                     return;
                 }
                 if (chunk == 32)      { launch_hc_up_pre_mean_wide_q8p<32>(q, W_up, loc, xnc, outc, E, hc_lr); return; }
@@ -7277,7 +7575,13 @@ inline void launch_hc_up_pre_mean(
             else                 launch_hc_up_pre_mean_typed<T, 4>(q, W_up, loc, xnc, outc, E, hc_lr);
         }
     };
-    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_Q8_0_P) ? 32 : 4);
+    // Wave-8C verify width: BF16 ESIMD and (on its shape) Q8_0_P ESIMD keep the
+    // M=1 per-row order -> 8 rows; Q8_0 / Q5_K typed -> 4 (their chunk cap);
+    // Q8_0_P typed / wide kernels change WG_SG with M -> 1 row.
+    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax
+                   : ((wtype == GGML_Q8_0_P) ? 1 : 4);
+    const int base_ch = (wtype == GGML_Q8_0_P) ? 32 : ((wtype == GGML_BF16 && vmode) ? ::b70::kVerifyChunkMax : 4);
+    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -7450,8 +7754,14 @@ inline void launch_shexp_gate_up_swiglu_typed(
 }
 
 // High-BW ESIMD Fused Shared-Expert Gate+Up+SwiGLU K-parallel Q8_0_P GEMV (grf_size<128>, R=1/2, 0 B spill!)
+// Per-row bits depend on WG_TH (the K-split) only, not on R or M_CONST. Wave-8C
+// verify-only M_CONST = 5..8 (launched with R = 1): PW = 8 partial lanes, 64 B
+// per-(thread,row) SLM slot (pg at +0, pu at +32, byte offsets), wide GRF.
 template <int WG_TH, int M_CONST, int R = 1>
 struct ShexpGateUpQ8PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "ShexpGateUpQ8PEsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
+    static constexpr int SLOT = 2 * PW * 4;  // bytes per (thread,row): pg then pu
     const uint8_t* W_gate;
     const uint8_t* W_up;
     const float* X;
@@ -7460,14 +7770,14 @@ struct ShexpGateUpQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * R * 32>();
+        es::slm_init<WG_TH * R * SLOT>();
 
         const int row0 = static_cast<int>(it.get_group(0)) * R;
         const int tid  = static_cast<int>(it.get_local_id(0));
@@ -7544,26 +7854,26 @@ struct ShexpGateUpQ8PEsimdKernel {
 
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            es::simd<float, 4> pg = 0.0f, pu = 0.0f;
+            es::simd<float, PW> pg = 0.0f, pu = 0.0f;
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) {
                 pg[m] = es::reduce<float>(ag[r][m], std::plus<>{});
                 pu[m] = es::reduce<float>(au[r][m], std::plus<>{});
             }
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((tid * R + r) * 32 + 0), pg);
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((tid * R + r) * 32 + 16), pu);
+            es::slm_block_store<float, PW>(static_cast<uint32_t>((tid * R + r) * SLOT + 0), pg);
+            es::slm_block_store<float, PW>(static_cast<uint32_t>((tid * R + r) * SLOT + PW * 4), pu);
         }
         es::barrier();
 
         if (tid < R) {
             const int row = row0 + tid;
             if (row < N) {
-                es::simd<float, 4> tg = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 32 + 0));
-                es::simd<float, 4> tu = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 32 + 16));
+                es::simd<float, PW> tg = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * SLOT + 0));
+                es::simd<float, PW> tu = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * SLOT + PW * 4));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    tg += es::slm_block_load<float, 4>(static_cast<uint32_t>((t * R + tid) * 32 + 0));
-                    tu += es::slm_block_load<float, 4>(static_cast<uint32_t>((t * R + tid) * 32 + 16));
+                    tg += es::slm_block_load<float, PW>(static_cast<uint32_t>((t * R + tid) * SLOT + 0));
+                    tu += es::slm_block_load<float, PW>(static_cast<uint32_t>((t * R + tid) * SLOT + PW * 4));
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
@@ -7591,8 +7901,12 @@ inline void launch_shexp_gate_up_q8p_esimd(
 }
 
 // High-BW ESIMD Fused Shared-Expert Gate+Up+SwiGLU K-parallel Lossless BF16 GEMV (grf_size<128>, 0 B spill!)
+// Wave-8C: same PW / SLOT layout as ShexpGateUpQ8PEsimdKernel for M_CONST 5..8 (R = 1).
 template <int WG_TH, int M_CONST, int R = 1>
 struct ShexpGateUpBf16EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "ShexpGateUpBf16EsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
+    static constexpr int SLOT = 2 * PW * 4;  // bytes per (split,row): pg then pu
     const uint16_t* W_gate;
     const uint16_t* W_up;
     const float* X;
@@ -7601,7 +7915,7 @@ struct ShexpGateUpBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -7653,20 +7967,20 @@ struct ShexpGateUpBf16EsimdKernel {
 
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            es::simd<float, 4> pg = 0.0f, pu = 0.0f;
+            es::simd<float, PW> pg = 0.0f, pu = 0.0f;
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) {
                 pg[m] = es::reduce<float>(ag[r][m], std::plus<>{});
                 pu[m] = es::reduce<float>(au[r][m], std::plus<>{});
             }
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((split * R + r) * 32 +  0), pg);
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((split * R + r) * 32 + 16), pu);
+            es::slm_block_store<float, PW>(static_cast<uint32_t>((split * R + r) * SLOT),          pg);
+            es::slm_block_store<float, PW>(static_cast<uint32_t>((split * R + r) * SLOT + PW * 4), pu);
         }
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
-        es::slm_init<WG_TH * R * 32>();
+        es::slm_init<WG_TH * R * SLOT>();
         const int row0 = static_cast<int>(it.get_group(0)) * R;
         const int tid = static_cast<int>(it.get_local_id(0));
         write_partial(row0, tid);
@@ -7678,12 +7992,12 @@ struct ShexpGateUpBf16EsimdKernel {
         if (tid < R) {
             const int row = row0 + tid;
             if (row < N) {
-                es::simd<float, 4> tg = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 32 +  0));
-                es::simd<float, 4> tu = es::slm_block_load<float, 4>(static_cast<uint32_t>(tid * 32 + 16));
+                es::simd<float, PW> tg = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * SLOT));
+                es::simd<float, PW> tu = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * SLOT + PW * 4));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    tg += es::slm_block_load<float, 4>(static_cast<uint32_t>((t * R + tid) * 32 +  0));
-                    tu += es::slm_block_load<float, 4>(static_cast<uint32_t>((t * R + tid) * 32 + 16));
+                    tg += es::slm_block_load<float, PW>(static_cast<uint32_t>((t * R + tid) * SLOT));
+                    tu += es::slm_block_load<float, PW>(static_cast<uint32_t>((t * R + tid) * SLOT + PW * 4));
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
@@ -7717,6 +8031,9 @@ inline void launch_shexp_gate_up_swiglu(
     int N, int K, int M
 ) {
     static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
+    const bool vmode = ::b70::verify_mode_on();
+    // Wave-8C: verify chunks of 5..8 rows run the ESIMD kernels with R = 1 and
+    // the same WG_TH (= the K-split) M=1 uses, so per-row bits match M=1.
     auto dispatch_sg = [&](auto tag, auto sg_tag, const float* xc, float* outc, int chunk) {
         constexpr uint32_t T = decltype(tag)::value;
         constexpr int WG_SG  = decltype(sg_tag)::value;
@@ -7724,35 +8041,33 @@ inline void launch_shexp_gate_up_swiglu(
             const uint16_t* wgb = reinterpret_cast<const uint16_t*>(W_gate);
             const uint16_t* wub = reinterpret_cast<const uint16_t*>(W_up);
             if (N >= 512 && (K % 512) == 0) {
-                if (chunk == 1)      launch_shexp_gate_up_bf16_esimd<8, 1, 2>(q, wgb, wub, xc, outc, N, K);
-                else if (chunk == 2) launch_shexp_gate_up_bf16_esimd<8, 2, 2>(q, wgb, wub, xc, outc, N, K);
-                else if (chunk == 3) launch_shexp_gate_up_bf16_esimd<8, 3, 2>(q, wgb, wub, xc, outc, N, K);
-                else                 launch_shexp_gate_up_bf16_esimd<8, 4, 2>(q, wgb, wub, xc, outc, N, K);
+                with_rows_1to8(chunk, [&](auto mt) {
+                    constexpr int MC = decltype(mt)::value;
+                    launch_shexp_gate_up_bf16_esimd<8, MC, (MC <= 4 ? 2 : 1)>(q, wgb, wub, xc, outc, N, K);
+                });
             } else {
-                if (chunk == 1)      launch_shexp_gate_up_bf16_esimd<WG_SG, 1, 1>(q, wgb, wub, xc, outc, N, K);
-                else if (chunk == 2) launch_shexp_gate_up_bf16_esimd<WG_SG, 2, 1>(q, wgb, wub, xc, outc, N, K);
-                else if (chunk == 3) launch_shexp_gate_up_bf16_esimd<WG_SG, 3, 1>(q, wgb, wub, xc, outc, N, K);
-                else                 launch_shexp_gate_up_bf16_esimd<WG_SG, 4, 1>(q, wgb, wub, xc, outc, N, K);
+                with_rows_1to8(chunk, [&](auto mt) {
+                    launch_shexp_gate_up_bf16_esimd<WG_SG, decltype(mt)::value, 1>(q, wgb, wub, xc, outc, N, K);
+                });
             }
             return;
         } else {
         if constexpr (T == GGML_Q8_0_P) {
-            if (use_esimd && chunk <= 4 &&
+            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) &&
                 ((reinterpret_cast<uintptr_t>(W_gate) & 15u) == 0u) &&
                 (!W_up || ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u)) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 if (N >= 512 && (K % 2048) == 0) {
-                    if (chunk == 1)      launch_shexp_gate_up_q8p_esimd<8, 1, 2>(q, W_gate, W_up, xc, outc, N, K);
-                    else if (chunk == 2) launch_shexp_gate_up_q8p_esimd<8, 2, 2>(q, W_gate, W_up, xc, outc, N, K);
-                    else if (chunk == 3) launch_shexp_gate_up_q8p_esimd<8, 3, 2>(q, W_gate, W_up, xc, outc, N, K);
-                    else                 launch_shexp_gate_up_q8p_esimd<8, 4, 2>(q, W_gate, W_up, xc, outc, N, K);
+                    with_rows_1to8(chunk, [&](auto mt) {
+                        constexpr int MC = decltype(mt)::value;
+                        launch_shexp_gate_up_q8p_esimd<8, MC, (MC <= 4 ? 2 : 1)>(q, W_gate, W_up, xc, outc, N, K);
+                    });
                     return;
                 }
                 if (K % (WG_SG * 256) == 0) {
-                    if (chunk == 1)      launch_shexp_gate_up_q8p_esimd<WG_SG, 1, 1>(q, W_gate, W_up, xc, outc, N, K);
-                    else if (chunk == 2) launch_shexp_gate_up_q8p_esimd<WG_SG, 2, 1>(q, W_gate, W_up, xc, outc, N, K);
-                    else if (chunk == 3) launch_shexp_gate_up_q8p_esimd<WG_SG, 3, 1>(q, W_gate, W_up, xc, outc, N, K);
-                    else                 launch_shexp_gate_up_q8p_esimd<WG_SG, 4, 1>(q, W_gate, W_up, xc, outc, N, K);
+                    with_rows_1to8(chunk, [&](auto mt) {
+                        launch_shexp_gate_up_q8p_esimd<WG_SG, decltype(mt)::value, 1>(q, W_gate, W_up, xc, outc, N, K);
+                    });
                     return;
                 }
             }
@@ -7775,7 +8090,22 @@ inline void launch_shexp_gate_up_swiglu(
         else                 launch_shexp_gate_up_swiglu_typed<T, WG_SG, 4>(q, W_gate, W_up, xc, outc, N, K);
         }
     };
-    const int max_ch = ::b70::verify_chunk_cap((wtype == GGML_BF16) ? 4 : ((wtype == GGML_Q8_0_P) ? 32 : 16));
+    // Wave-8C verify width: BF16 always takes the ESIMD kernels (M=1's family)
+    // -> 8 rows; Q8_0_P -> 8 rows when M=1 takes an ESIMD kernel on this shape,
+    // else 1; the typed kernels (other types) stay one row.
+    int vmax = 1;
+    if (wtype == GGML_BF16) {
+        vmax = ::b70::kVerifyChunkMax;
+    } else if (wtype == GGML_Q8_0_P) {
+        const int q8p_sg = (N <= 128) ? 16 : ((N <= 256) ? 8 : 4);
+        const bool aligned = ((reinterpret_cast<uintptr_t>(W_gate) & 15u) == 0u) &&
+                             (!W_up || ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u)) &&
+                             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
+        if (use_esimd && aligned && ((N >= 512 && (K % 2048) == 0) || (K % (q8p_sg * 256)) == 0))
+            vmax = ::b70::kVerifyChunkMax;
+    }
+    const int base_ch = (wtype == GGML_BF16) ? (vmode ? ::b70::kVerifyChunkMax : 4) : ((wtype == GGML_Q8_0_P) ? 32 : 16);
+    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -7925,8 +8255,12 @@ inline void launch_gdn_beta_alpha_fused_typed(
 }
 
 // High-BW ESIMD Fused GDN beta_alpha K-parallel Lossless BF16 GEMV + sigmoid(beta) + softplus(alpha+dt)*ssm_a (grf_size<128>, 0 B spill!)
+// Wave-8C: verify-only M_CONST = 5..8 use PW = 8 partial lanes (32 B per-split
+// SLM slot, byte offsets) and the wide GRF; the K-split depends on WG_TH only.
 template <int WG_TH, int M_CONST>
 struct GdnBetaAlphaBf16EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "GdnBetaAlphaBf16EsimdKernel: M_CONST 1..8");
+    static constexpr int PW = (M_CONST <= 4) ? 4 : 8;
     const uint16_t* W_ba;
     const float* X;
     const float* dt_bias;
@@ -7937,7 +8271,7 @@ struct GdnBetaAlphaBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>
+            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
         };
     }
 
@@ -7963,15 +8297,15 @@ struct GdnBetaAlphaBf16EsimdKernel {
             }
         }
 
-        es::simd<float, 4> part = 0.0f;
+        es::simd<float, PW> part = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) part[m] = es::reduce<float>(acc[m], std::plus<>{});
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(split * 16), part);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(split * PW * 4), part);
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
-        es::slm_init<WG_TH * 16>();
+        es::slm_init<WG_TH * PW * 4>();
         const int row = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_id(0));
         write_partial(row, tid);
@@ -7981,10 +8315,10 @@ struct GdnBetaAlphaBf16EsimdKernel {
         es::barrier();
 
         if (tid == 0) {
-            es::simd<float, 4> tot = es::slm_block_load<float, 4>(0u);
+            es::simd<float, PW> tot = es::slm_block_load<float, PW>(0u);
             #pragma unroll
             for (int t = 1; t < WG_TH; ++t) {
-                tot += es::slm_block_load<float, 4>(static_cast<uint32_t>(t * 16));
+                tot += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * PW * 4));
             }
             if (row < hv_local) {
                 #pragma unroll
@@ -8035,17 +8369,20 @@ inline void launch_gdn_beta_alpha_fused(
 ) {
     if (wtype == GGML_BF16) {
         const uint16_t* wb = reinterpret_cast<const uint16_t*>(W_ba);
+        // Outside verify mode: 4-row chunks (unchanged). Wave-8C verify mode:
+        // up to 8 rows per launch; per-row bits are independent of M_CONST.
+        const int base_ch = ::b70::verify_mode_on() ? ::b70::kVerifyChunkMax : 4;
+        const int max_ch = ::b70::verify_chunk_cap(base_ch, ::b70::kVerifyChunkMax);
         int off = 0;
         while (off < M) {
             const int rem = M - off;
-            const int chunk = ::b70::verify_chunk_cap((rem >= 4) ? 4 : rem);
+            const int chunk = (rem >= max_ch) ? max_ch : rem;
             const float* xc = X + static_cast<size_t>(off) * K;
             float* bc = beta_out + static_cast<size_t>(off) * hv_local;
             float* gc = g_out    + static_cast<size_t>(off) * hv_local;
-            if (chunk == 1)      launch_gdn_beta_alpha_bf16_esimd<16, 1>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
-            else if (chunk == 2) launch_gdn_beta_alpha_bf16_esimd<16, 2>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
-            else if (chunk == 3) launch_gdn_beta_alpha_bf16_esimd<16, 3>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
-            else                 launch_gdn_beta_alpha_bf16_esimd<16, 4>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
+            with_rows_1to8(chunk, [&](auto mt) {
+                launch_gdn_beta_alpha_bf16_esimd<16, decltype(mt)::value>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
+            });
             off += chunk;
         }
         return;
@@ -8066,7 +8403,10 @@ inline void launch_gdn_beta_alpha_fused(
     int off = 0;
     while (off < M) {
         const int rem = M - off;
-        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
+        // Wave-8C: GdnBetaAlphaFusedKernel keeps WG_SG = 16 and an M-independent
+        // per-row accumulation for every M_CONST -> vmax 8.
+        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
+                                                  ::b70::kVerifyChunkMax);
         const float* xc = X + static_cast<size_t>(off) * K;
         float* bc = beta_out + static_cast<size_t>(off) * hv_local;
         float* gc = g_out    + static_cast<size_t>(off) * hv_local;
@@ -8249,9 +8589,11 @@ inline void launch_gemm(
                 const bool x_ok = ((reinterpret_cast<uintptr_t>(x_p) & 15u) == 0u);
                 if (w_ok && x_ok) {
                     const int max_mr = (T == GGML_Q4_K || T == GGML_Q5_K) ? 16 : 32;
+                    // Wave-8C: dispatch_gemv_mr keeps every row on M=1's family with
+                    // M-independent per-row arithmetic for all gemv_mr types -> vmax 8.
                     const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 :
                                       ((rem >= 16) ? 16 :
-                                      ((rem >= 8)  ? 8  : rem)));
+                                      ((rem >= 8)  ? 8  : rem)), ::b70::kVerifyChunkMax);
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (T != GGML_Q4_K && T != GGML_Q5_K) {
                         if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 32; continue; }
@@ -8294,7 +8636,9 @@ inline void launch_gemm(
                 int off = 0;
                 while (off < M) {
                     const int rem = M - off;
-                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)));
+                    // Wave-8C: planar types are gemv_mr types too -> vmax 8 (see dispatch_gemv_mr).
+                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
+                                                              ::b70::kVerifyChunkMax);
                     const float* x_p = X + static_cast<size_t>(off) * K;
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (T != GGML_Q4_K_P && T != GGML_Q5_K_P) {
@@ -9986,7 +10330,7 @@ struct MoeGroupedXmxGemmKernel {
                     for_const<0, MT>([&](auto m_c) {
                         constexpr int I = decltype(m_c)::value;
                         if (I < active_mt)
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d0, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d0, y, x); });
                     });
 
                     const float d1 = f16_bits_to_f32(static_cast<uint16_t>(w8 >> 16));
@@ -10009,7 +10353,7 @@ struct MoeGroupedXmxGemmKernel {
                     for_const<0, MT>([&](auto m_c) {
                         constexpr int I = decltype(m_c)::value;
                         if (I < active_mt)
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d1, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d1, y, x); });
                     });
                 }
             } else {
@@ -10033,7 +10377,7 @@ struct MoeGroupedXmxGemmKernel {
                     for_const<0, MT>([&](auto m_c) {
                         constexpr int I = decltype(m_c)::value;
                         if (I < active_mt)
-                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d_lane, y, x); });
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d_lane, y, x); });
                     });
                 }
             }
@@ -10125,7 +10469,7 @@ struct MoeGroupedXmxGemmKernel {
                                 const float* sp = sx_p + mt * 8;
                                 int e = 0;
                                 jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [&](float& x, float& y) {
-                                    x = sycl::fma(d_sub, y, sycl::fma(-dm_sub, sp[e++], x));
+                                    x = __builtin_fmaf(d_sub, y, __builtin_fmaf(-dm_sub, sp[e++], x));
                                 });
                             }
                         });
@@ -10198,7 +10542,7 @@ struct MoeGroupedXmxGemmKernel {
                                 for_const<0, MT>([&](auto m_c) {
                                     constexpr int I = decltype(m_c)::value;
                                     if (I < active_mt)
-                                        jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = sycl::fma(d_step, y, x); });
+                                        jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) { x = __builtin_fmaf(d_step, y, x); });
                                 });
                             }
                         }
@@ -10815,7 +11159,7 @@ struct MoeGroupedXmxGateUpActKernel {
                                 const float* sp = sx_p + mt * 8;
                                 int e = 0;
                                 jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [&](float& x, float& y) {
-                                    x = sycl::fma(d_sub, y, sycl::fma(-dm_sub, sp[e++], x));
+                                    x = __builtin_fmaf(d_sub, y, __builtin_fmaf(-dm_sub, sp[e++], x));
                                 });
                             }
                         });

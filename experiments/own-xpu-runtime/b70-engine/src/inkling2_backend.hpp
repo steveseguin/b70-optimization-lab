@@ -6,6 +6,19 @@
 // preserving 100% of Mega-Win #62's hand-tuned ESIMD/SYCL/XMX kernels and 0-ULP numerics with zero
 // cross-TU device module contamination for Qwen4 / Gemma4 / Qwen3.5 / Dense graphs.
 
+#ifdef B70_NO_INKLING
+#include <cstdio>
+namespace b70 {
+inline int inkling2_single_main(int, char**) {
+    std::fprintf(stderr, "[arcane] built with B70_NO_INKLING=1 (Inkling-2-Mini backend omitted)\n");
+    return 2;
+}
+inline int inkling2_wide_main(int, char**) {
+    std::fprintf(stderr, "[arcane] built with B70_NO_INKLING=1 (Inkling-2-Mini wide backend omitted)\n");
+    return 2;
+}
+} // namespace b70
+#else
 namespace b70 {
 
 // Exact Mega-Win #62 Inkling-2-Mini backend:
@@ -17,3 +30,4 @@ int inkling2_single_main(int argc, char** argv);
 int inkling2_wide_main(int argc, char** argv);
 
 } // namespace b70
+#endif

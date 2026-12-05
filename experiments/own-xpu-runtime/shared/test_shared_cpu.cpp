@@ -1681,12 +1681,18 @@ static void test_dflash2_and_verify_scope() {
         assert(!b70::verify_mode_on());
         assert(b70::dispatch_m(5) == 5 && b70::dispatch_m(1) == 1 && b70::verify_chunk_cap(4) == 4);
         const int w = b70::verify_chunk_width();
-        assert(w >= 1 && w <= 4);
+        assert(w >= 1 && w <= b70::kVerifyChunkMax);
+        assert(b70::verify_chunk_cap(32, 1) == 32 && b70::verify_chunk_cap(3, 8) == 3);  // inert outside verify
+        static_assert(b70::verify_wide_grf(4, 4) == 128 && b70::verify_wide_grf(8, 4) == B70_VERIFY_WIDE_GRF,
+                      "verify_wide_grf: M <= narrow_max keeps 128-GRF codegen");
         {
             b70::VerifyScope vs;
             assert(b70::verify_mode_on());
             assert(b70::dispatch_m(8) == 1 && b70::dispatch_m(2) == 1 && b70::dispatch_m(1) == 1);
             assert(b70::verify_chunk_cap(6) == std::min(6, w) && b70::verify_chunk_cap(1) == 1);
+            // Wave-8C: the launcher's proven-exact width (vmax) bounds the chunk on top of B70_VERIFY_CHUNK.
+            assert(b70::verify_chunk_cap(32, 1) == 1 && b70::verify_chunk_cap(32, 8) == std::min(8, w));
+            assert(b70::verify_chunk_cap(5, 4) == std::min(4, w) && b70::verify_chunk_cap(2, 0) == 1);
             {
                 b70::VerifyScope inner(false);  // a disabled nested scope never switches verify mode off
                 assert(b70::verify_mode_on());
