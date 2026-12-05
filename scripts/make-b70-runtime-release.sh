@@ -12,20 +12,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v0.9-universal"
-TAG="b70-runtime-v0.9-universal"
+BRAND="arcane"
+VERSION="v1.0-universal"
+TAG="arcane-v1.0-universal"
 INK_VER="win62"
 INK_COMMIT="d2d1c7db82"
-UNIV_VER="v0.9"
+UNIV_VER="v1.0"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN=""
-OUT_DIR="/tmp/b70-runtime-dist"
+OUT_DIR="/tmp/arcane-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --brand) BRAND="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
     --ink-ver) INK_VER="$2"; shift 2 ;;
@@ -38,7 +40,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/b70_engine> required" >&2; exit 1; }
+[[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/arcane-or-b70_engine> required" >&2; exit 1; }
 
 UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
 [[ -f "$UNIV_SERVER" ]] || { echo "ERROR: missing $UNIV_SERVER" >&2; exit 1; }
@@ -48,21 +50,22 @@ if [[ -n "$INK_SRC_DIR" ]]; then
   [[ -d "$INK_SRC_DIR" ]] || { echo "ERROR: --ink-dir $INK_SRC_DIR not found" >&2; exit 1; }
 fi
 
-STAGE_BASE="$(mktemp -d /tmp/b70-runtime-stage-XXXXXX)"
+STAGE_BASE="$(mktemp -d /tmp/arcane-stage-XXXXXX)"
 VDIR=""
 cleanup() { rm -rf "$STAGE_BASE" ${VDIR:+"$VDIR"}; }
 trap cleanup EXIT
 
-PKG="b70-runtime-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
+PKG="${BRAND}-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
 STAGE="$STAGE_BASE/$PKG"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/configs" "$OUT_DIR"
 
-# 1) Copy the SINGLE unified b70_engine binary + zero-overhead compatibility symlinks
-cp -p "$UNIV_BIN" "$STAGE/bin/b70_engine"
-chmod 0755 "$STAGE/bin/b70_engine"
-ln -sf b70_engine "$STAGE/bin/ink_run"
-ln -sf b70_engine "$STAGE/bin/ink_run_multi"
-ln -sf b70_engine "$STAGE/bin/inkling2"
+# 1) Copy the SINGLE unified Arcane binary + zero-overhead compatibility symlinks
+cp -p "$UNIV_BIN" "$STAGE/bin/arcane"
+chmod 0755 "$STAGE/bin/arcane"
+ln -sf arcane "$STAGE/bin/b70_engine"
+ln -sf arcane "$STAGE/bin/ink_run"
+ln -sf arcane "$STAGE/bin/ink_run_multi"
+ln -sf arcane "$STAGE/bin/inkling2"
 if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
   cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"
@@ -211,7 +214,7 @@ case "${2:-}" in
   --inkling2-single|--inkling2-wide|-multi-bench|*.gguf) ink_mode=1 ;;
 esac
 
-if [ "$cmd_base" = "b70_engine" ] && [ "$ink_mode" -eq 0 ]; then
+if { [ "$cmd_base" = "arcane" ] || [ "$cmd_base" = "b70_engine" ]; } && [ "$ink_mode" -eq 0 ]; then
   sel=""
   for c in "${card_list[@]}"; do
     sel="${sel:+$sel;}level_zero:$c"
@@ -248,11 +251,13 @@ def finfo(rel):
             h.update(chunk)
     return {"path": rel, "bytes": p.stat().st_size, "sha256": h.hexdigest()}
 
-engine_info = finfo("bin/b70_engine")
+engine_info = finfo("bin/arcane")
 
 manifest = {
     "format": "b70-runtime-release-v1",
-    "engine": "b70-runtime",
+    "engine": "arcane",
+    "brand": "Arcane",
+    "former_name": "b70_engine",
     "unified_single_binary": True,
     "version": version,
     "tag": tag,
@@ -267,9 +272,9 @@ manifest = {
             "version": ink_ver,
             "source_commit": ink_commit,
             "architectures": ["inkling2", "inkling2_loop"],
-            "binary": "bin/b70_engine",
-            "wide_binary": "bin/b70_engine",
-            "compat_symlinks": ["bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
+            "binary": "bin/arcane",
+            "wide_binary": "bin/arcane",
+            "compat_symlinks": ["bin/b70_engine", "bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
             "server": "server.py",
             "qualities": {
                 "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
@@ -277,19 +282,20 @@ manifest = {
                 "speed": {"supported": False, "fallback": "lossless"},
             },
         },
-        "b70-universal": {
+        "arcane-universal": {
             "version": univ_ver,
             "architectures": ["inkling2", "inkling2_loop", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
             "tensor_parallel": [1, 2, 4],
-            "wide_batch_max_slots": 32,
+            "wide_batch_max_slots": 64,
             "continuous_wide_batching": True,
             "multi_replica_dp": True,
             "mtp_max_depth": 7,
             "mtp_adaptive": True,
             "native_tokenizer": True,
             "xmx_dpas_prefill": True,
-            "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
-            "binary": "bin/b70_engine",
+            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
+            "binary": "bin/arcane",
+            "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",
             "python_deps": "none (Python 3 stdlib only)",
             "qualities": {
@@ -306,6 +312,7 @@ manifest = {
     },
     "binaries": {
         "engine": engine_info,
+        "arcane": engine_info,
         "universal": engine_info,
         "single": engine_info,
         "wide": engine_info,
@@ -327,18 +334,18 @@ tar -C "$STAGE_BASE" -czf "$TARBALL" "$PKG"
 cp -p "$STAGE/manifest.json" "$OUT_DIR/manifest.json"
 (cd "$OUT_DIR" && sha256sum "${PKG}.tar.gz" manifest.json > SHA256SUMS.txt)
 
-# Strict zero-oneAPI verification across the unified b70_engine binary + symlinks
-VDIR="$(mktemp -d /tmp/b70-runtime-verify-XXXXXX)"
+# Strict zero-oneAPI verification across the unified Arcane binary + symlinks
+VDIR="$(mktemp -d /tmp/arcane-verify-XXXXXX)"
 tar -C "$VDIR" -xzf "$TARBALL"
 UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py"
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
-for link in ink_run ink_run_multi inkling2; do
+for link in b70_engine ink_run ink_run_multi inkling2; do
   [[ -L "$UNP/bin/$link" && -x "$UNP/bin/$link" ]] || { echo "ERROR: missing symlink bin/$link" >&2; exit 1; }
 done
-check_bins=("$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0")
+check_bins=("$UNP/bin/arcane" "$UNP/lib/libur_adapter_level_zero.so.0")
 [[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
 for b in "${check_bins[@]}"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
@@ -346,6 +353,8 @@ for b in "${check_bins[@]}"; do
     exit 1
   fi
 done
+env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$UNP/lib" "$UNP/bin/arcane" --help >/dev/null
+env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$UNP/lib" "$UNP/bin/b70_engine" --help >/dev/null
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
 cat "$OUT_DIR/SHA256SUMS.txt"
-echo "==> Unified single-binary zero-oneAPI b70-runtime verification PASSED cleanly!"
+echo "==> Unified single-binary zero-oneAPI Arcane verification PASSED cleanly!"

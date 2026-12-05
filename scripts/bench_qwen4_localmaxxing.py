@@ -474,8 +474,8 @@ def build_localmaxxing_submission_item(
     )
 
     eng_ver = engine_version.strip() or (
-        f"own-xpu-runtime b70_engine v0.9-universal ({commit}); "
-        f"pure native Xe2 SYCL/ESIMD/XMX + native GGUF BPE tokenizer; "
+        f"Arcane v1.0-universal ({commit}); "
+        f"pure native Xe2 SYCL/ESIMD/XMX + native tokenizer (GGUF/HF/tiktoken); "
         f"TP={tp}, kv={kv_api}, mtp={mtp}{' (adaptive)' if mtp_adaptive else ''}, slots={slots}"
     )
     eng_ver = eng_ver[: API_STRING_LIMITS["engineVersion"]]

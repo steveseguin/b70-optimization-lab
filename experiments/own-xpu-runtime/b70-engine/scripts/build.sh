@@ -71,5 +71,10 @@ set -e
 [ "$rc" -eq 0 ] || { echo "ERROR: link failed (exit $rc)" >&2; exit "$rc"; }
 
 [ -x "$OUT" ] || { echo "ERROR: compilation failed ($OUT missing)" >&2; exit 1; }
+if [ "$(basename "$OUT")" = "b70_engine" ]; then
+  ln -sf b70_engine "$(dirname "$OUT")/arcane"
+elif [ "$(basename "$OUT")" = "arcane" ]; then
+  ln -sf arcane "$(dirname "$OUT")/b70_engine"
+fi
 ls -lh "$OUT"
-echo "Built unified $OUT successfully."
+echo "Built unified Arcane ($OUT) successfully."
