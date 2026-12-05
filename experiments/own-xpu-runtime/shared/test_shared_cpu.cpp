@@ -1468,6 +1468,56 @@ static void test_ple_sharded_bf16_mapping() {
     std::printf("[PASS] Sharded BF16 PLE row mapping (uniform O(1) + non-uniform binary search + dequant)\n");
 }
 
+// Exercise the BF16 directory tokenizer route even on hosts without model files.
+static void test_tiktoken_model_fixture() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() /
+        ("b70-tiktoken-test-" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(dir)) throw std::runtime_error("tiktoken test directory already exists");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    {
+        std::ofstream out(dir / "tiktoken.model", std::ios::binary);
+        // Every byte has a fallback rank. Include two known BPE merges.
+        constexpr char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int b = 0; b < 256; ++b) {
+            out << base64[b >> 2] << base64[(b & 3) << 4] << "== " << b << "\r\n";
+        }
+        out << "YWI= 256\r\nYWJj 257";
+    }
+    std::ofstream(dir / "config.json") << R"({"text_config":{"vocab_size":268}})";
+    std::ofstream(dir / "generation_config.json") << R"({"eos_token_id":[261,262]})";
+    std::ofstream(dir / "tokenizer_config.json")
+        << R"({"added_tokens_decoder":{"259":{"content":"<|endoftext|>"},"260":{"content":"<|im_start|>"},"261":{"content":"<|im_end|>"},"264":{"content":"<think>"},"265":{"content":"</think>"}}})";
+
+    const auto tok = b70::GGUFTokenizer::from_gguf(dir.string());
+    assert(tok.arch == "qwen4exp" && tok.vocab_size() == 268);
+    assert(tok.token_id("<|im_end|>") == 261 && tok.token_id("<|endoftext|>") == 259);
+    assert(tok.piece_bytes(267).empty());
+    assert((tok.encode("abc") == std::vector<int32_t>{257}));
+    assert((tok.encode("ab") == std::vector<int32_t>{256}));
+    const std::string sample = "abc aé 😀 中文\n123";
+    assert(tok.decode(tok.encode(sample)) == sample);
+
+    const auto structural = tok.encode("abc<|im_end|>", false, true);
+    assert((structural == std::vector<int32_t>{257, 261}));
+    assert(tok.decode(structural, true) == "abc");
+    const std::vector<b70::ChatMessage> messages = {{"user", "abc"}};
+    for (bool thinking : {false, true}) {
+        assert(tok.decode(tok.encode_chat(messages, thinking)) == tok.format_chat(messages, thinking));
+    }
+    const auto stops = tok.default_stop_ids();
+    assert(std::find(stops.begin(), stops.end(), 261) != stops.end());
+    assert(std::find(stops.begin(), stops.end(), 259) != stops.end());
+    std::printf("[PASS] Offline tiktoken directory fixture (BPE, UTF-8, chat, and stop IDs)\n");
+}
+
 static void test_tiktoken_model_loader() {
     namespace fs = std::filesystem;
     const std::string bf16_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-OBLITERATED";
@@ -1654,6 +1704,7 @@ int main() {
     test_xebit4_format_and_safetensors();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
+    test_tiktoken_model_fixture();
     test_tiktoken_model_loader();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
