@@ -574,11 +574,19 @@ int main(int argc, char** argv) {
     int mtp_draft = -1;
     b70::AdaptiveMtpConfig mtp_adaptive{};
     mtp_adaptive.enabled = b70::env_flag("B70_MTP_ADAPTIVE", false);
-    if (const char* s = std::getenv("B70_MTP_TAU"))         mtp_adaptive.tau_step    = std::strtof(s, nullptr);
-    if (const char* s = std::getenv("B70_MTP_TAU_CUM"))     mtp_adaptive.tau_cum     = std::strtof(s, nullptr);
+    bool mtp_tau_explicit = false;
+    bool mtp_tau_cum_explicit = false;
+    bool mtp_decay_explicit = false;
+    bool mtp_drop_tail_explicit = false;
+    int mtp_min_nd_cli = -1;
+    if (const char* s = std::getenv("B70_MTP_TAU"))         { mtp_adaptive.tau_step    = std::strtof(s, nullptr); mtp_tau_explicit = true; }
+    if (const char* s = std::getenv("B70_MTP_TAU_CUM"))     { mtp_adaptive.tau_cum     = std::strtof(s, nullptr); mtp_tau_cum_explicit = true; }
     if (const char* s = std::getenv("B70_MTP_TAU_SKIP"))    mtp_adaptive.tau_skip    = std::strtof(s, nullptr);
-    if (const char* s = std::getenv("B70_MTP_DEPTH_DECAY")) mtp_adaptive.depth_decay = std::strtof(s, nullptr);
-    mtp_adaptive.drop_tail = b70::env_flag("B70_MTP_DROP_TAIL", mtp_adaptive.drop_tail);
+    if (const char* s = std::getenv("B70_MTP_DEPTH_DECAY")) { mtp_adaptive.depth_decay = std::strtof(s, nullptr); mtp_decay_explicit = true; }
+    if (const char* s = std::getenv("B70_MTP_DROP_TAIL"); s && s[0] != '\0') {
+        mtp_adaptive.drop_tail = b70::env_flag("B70_MTP_DROP_TAIL", mtp_adaptive.drop_tail);
+        mtp_drop_tail_explicit = true;
+    }
     int wide_bench = 0;
     bool q8_kv = false;
     bool serve = false;
@@ -605,9 +613,13 @@ int main(int argc, char** argv) {
         else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
-        else if (a == "--mtp-tau" && i + 1 < argc) mtp_adaptive.tau_step = std::strtof(argv[++i], nullptr);
-        else if (a == "--mtp-tau-cum" && i + 1 < argc) mtp_adaptive.tau_cum = std::strtof(argv[++i], nullptr);
+        else if (a == "--mtp-tau" && i + 1 < argc) { mtp_adaptive.tau_step = std::strtof(argv[++i], nullptr); mtp_tau_explicit = true; }
+        else if (a == "--mtp-tau-cum" && i + 1 < argc) { mtp_adaptive.tau_cum = std::strtof(argv[++i], nullptr); mtp_tau_cum_explicit = true; }
         else if (a == "--mtp-tau-skip" && i + 1 < argc) mtp_adaptive.tau_skip = std::strtof(argv[++i], nullptr);
+        else if (a == "--mtp-depth-decay" && i + 1 < argc) { mtp_adaptive.depth_decay = std::strtof(argv[++i], nullptr); mtp_decay_explicit = true; }
+        else if (a == "--mtp-drop-tail") { mtp_adaptive.drop_tail = true; mtp_drop_tail_explicit = true; }
+        else if (a == "--no-mtp-drop-tail") { mtp_adaptive.drop_tail = false; mtp_drop_tail_explicit = true; }
+        else if (a == "--mtp-min-nd" && i + 1 < argc) mtp_min_nd_cli = std::atoi(argv[++i]);
         else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
         else if (a == "--cards" && i + 1 < argc) cards_csv = argv[++i];
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
@@ -633,7 +645,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8]\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
@@ -806,6 +818,9 @@ int main(int argc, char** argv) {
     }
 
 #if defined(__linux__)
+    if (mtp_min_nd_cli > 0) {
+        setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
+    }
     // On multi-card TP>1, disable UR L0 v2 cross-engine copy offload by default on primary compute
     // queues (pure CCS -> lowest decode TPAllReduce latency); q_copy binds directly to hardware BCS
     // via Level Zero immediate-command-list interop for 100% hardware BCS||CCS prefill overlap!
@@ -813,6 +828,22 @@ int main(int argc, char** argv) {
         setenv("UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD", "1", 0);
     }
 #endif
+    // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
+    // On TP=2/4, per-step TP AllReduce is fixed overhead while marginal verify cost per extra draft
+    // drops 2x-4x; we keep 100% lossless greedy parity while avoiding early nd=1 stops and ESIMD M>4 cliffs.
+    if (mtp_adaptive.enabled && cards.size() > 1) {
+        if (cards.size() >= 4) {
+            if (!mtp_tau_explicit)       mtp_adaptive.tau_step    = 0.65f;
+            if (!mtp_tau_cum_explicit)   mtp_adaptive.tau_cum     = 0.30f;
+            if (!mtp_decay_explicit)     mtp_adaptive.depth_decay = 0.75f;
+            if (!mtp_drop_tail_explicit) mtp_adaptive.drop_tail   = true;
+        } else {
+            if (!mtp_tau_explicit)       mtp_adaptive.tau_step    = 0.68f;
+            if (!mtp_tau_cum_explicit)   mtp_adaptive.tau_cum     = 0.35f;
+            if (!mtp_decay_explicit)     mtp_adaptive.depth_decay = 0.75f;
+            if (!mtp_drop_tail_explicit) mtp_adaptive.drop_tail   = true;
+        }
+    }
 
     try {
         std::unique_ptr<b70::GGUFTokenizer> tok;

@@ -322,32 +322,47 @@ struct DevWeight {
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
+    bool discard_events = false;
     sycl::device dev;
     sycl::context ctx;
     sycl::queue q;
     size_t total_vram_bytes = 0;
     std::vector<void*> allocs;
 
-    static sycl::property_list make_queue_props(bool prof) {
+    static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
         if (prof) {
             return sycl::property_list{
                 sycl::property::queue::in_order{},
                 sycl::property::queue::enable_profiling{}
             };
         }
+        if (discard_ev) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+            return sycl::property_list{
+                sycl::property::queue::in_order{},
+                sycl::ext::oneapi::property::queue::discard_events{}
+            };
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+        }
         return sycl::property_list{sycl::property::queue::in_order{}};
     }
 
     DeviceContext() = default;
-    explicit DeviceContext(const sycl::device& d, int idx)
-        : card_idx(idx), prof_enabled(b70_prof_enabled()), dev(d), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled)) {}
+    explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
+        : card_idx(idx), prof_enabled(b70_prof_enabled()),
+          discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
     DeviceContext(DeviceContext&& o) noexcept
-        : card_idx(o.card_idx), prof_enabled(o.prof_enabled), dev(std::move(o.dev)),
-          ctx(std::move(o.ctx)), q(std::move(o.q)),
+        : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
+          dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)),
           total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
@@ -360,6 +375,7 @@ struct DeviceContext {
             }
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
+            discard_events = o.discard_events;
             dev = std::move(o.dev);
             ctx = std::move(o.ctx);
             q = std::move(o.q);
@@ -420,7 +436,8 @@ struct DeviceContext {
         while (off < nbytes) {
             size_t n = std::min(chunk_max, nbytes - off);
             std::memcpy(stage.data(), src + off, n);
-            q.memcpy(dst + off, stage.data(), n).wait();
+            q.memcpy(dst + off, stage.data(), n);
+            q.wait();
             if (mf) mf->release_pages(src + off, n);
             off += n;
         }
@@ -489,7 +506,8 @@ struct DeviceContext {
             }
             q.memcpy(w.ptr + static_cast<size_t>(off) * w.row_bytes,
                      stage.data(),
-                     static_cast<size_t>(cnt) * w.row_bytes).wait();
+                     static_cast<size_t>(cnt) * w.row_bytes);
+            q.wait();
             off += cnt;
         }
         return w;
@@ -524,7 +542,8 @@ struct DeviceContext {
             pack_f32_to_bf16_exact(ti.host_ptr + off * 4u,
                                    reinterpret_cast<uint16_t*>(stage.data()),
                                    cnt);
-            q.memcpy(w.ptr + off * 2u, stage.data(), cnt * 2u).wait();
+            q.memcpy(w.ptr + off * 2u, stage.data(), cnt * 2u);
+            q.wait();
             if (mf) mf->release_pages(ti.host_ptr + off * 4u, cnt * 4u);
             off += cnt;
         }
@@ -560,7 +579,8 @@ struct DeviceContext {
                 const uint8_t* srow = ti.host_ptr + static_cast<size_t>(r + i) * full_rb + col_byte_off;
                 std::memcpy(stage.data() + static_cast<size_t>(i) * sub_rb, srow, sub_rb);
             }
-            q.memcpy(w.ptr + static_cast<size_t>(r) * sub_rb, stage.data(), static_cast<size_t>(cnt) * sub_rb).wait();
+            q.memcpy(w.ptr + static_cast<size_t>(r) * sub_rb, stage.data(), static_cast<size_t>(cnt) * sub_rb);
+            q.wait();
             if (mf) mf->release_pages(ti.host_ptr + static_cast<size_t>(r) * full_rb, static_cast<size_t>(cnt) * full_rb);
             r += cnt;
         }
@@ -609,7 +629,8 @@ struct DeviceContext {
                     std::memcpy(drow + sg.dst_off, srow + sg.src_off, sg.bytes);
                 }
             }
-            q.memcpy(w.ptr + static_cast<size_t>(r) * sub_rb, stage.data(), static_cast<size_t>(cnt) * sub_rb).wait();
+            q.memcpy(w.ptr + static_cast<size_t>(r) * sub_rb, stage.data(), static_cast<size_t>(cnt) * sub_rb);
+            q.wait();
             if (mf) mf->release_pages(ti.host_ptr + static_cast<size_t>(r) * full_rb, static_cast<size_t>(cnt) * full_rb);
             r += cnt;
         }
@@ -663,7 +684,8 @@ struct DeviceContext {
                 std::memcpy(stage.data() + static_cast<size_t>(i) * w.expert_bytes, src, w.expert_bytes);
             }
             q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
-                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+                     static_cast<size_t>(cnt) * w.expert_bytes);
+            q.wait();
             if (mf) {
                 mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
                                   static_cast<size_t>(cnt) * full_exp_bytes);
@@ -707,7 +729,8 @@ struct DeviceContext {
                 std::memcpy(edst + half_bytes, esrc + up_off,   half_bytes);
             }
             q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
-                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+                     static_cast<size_t>(cnt) * w.expert_bytes);
+            q.wait();
             if (mf) {
                 mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
                                   static_cast<size_t>(cnt) * full_exp_bytes);
@@ -755,7 +778,8 @@ struct DeviceContext {
                 }
             }
             q.memcpy(w.ptr + static_cast<size_t>(e) * w.expert_bytes, stage.data(),
-                     static_cast<size_t>(cnt) * w.expert_bytes).wait();
+                     static_cast<size_t>(cnt) * w.expert_bytes);
+            q.wait();
             if (mf) {
                 mf->release_pages(ti.host_ptr + static_cast<size_t>(exp0 + e) * full_exp_bytes,
                                   static_cast<size_t>(cnt) * full_exp_bytes);
@@ -771,19 +795,22 @@ struct DeviceContext {
         size_t count = (elem_cnt < 0) ? (total - off) : static_cast<size_t>(elem_cnt);
         float* p = alloc_dev<float>(count);
         if (ti.type == GGML_F32) {
-            q.memcpy(p, ti.host_ptr + off * sizeof(float), count * sizeof(float)).wait();
+            q.memcpy(p, ti.host_ptr + off * sizeof(float), count * sizeof(float));
+            q.wait();
         } else if (ti.type == GGML_F16) {
             std::vector<float> tmp(count);
             for (size_t i = 0; i < count; ++i) {
                 tmp[i] = f16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off + i)));
             }
-            q.memcpy(p, tmp.data(), count * sizeof(float)).wait();
+            q.memcpy(p, tmp.data(), count * sizeof(float));
+            q.wait();
         } else if (ti.type == GGML_BF16) {
             std::vector<float> tmp(count);
             for (size_t i = 0; i < count; ++i) {
                 tmp[i] = bf16_bits_to_f32(rd_u16(ti.host_ptr + 2 * (off + i)));
             }
-            q.memcpy(p, tmp.data(), count * sizeof(float)).wait();
+            q.memcpy(p, tmp.data(), count * sizeof(float));
+            q.wait();
         } else {
             throw std::runtime_error("Expected F32/F16/BF16 vector tensor: " + ti.name);
         }

@@ -451,6 +451,158 @@ inline void tp_reduce_q16_slice(uint8_t* dst_buf,
     reduce_q16_blocks_scalar(dst_buf, src_bufs, tp, total_count, blk_lo, blk_hi, out_f32);
 }
 
+// ---- Q12_64 Block-Scaled 12-Bit Prefill D2H Transport (11-bit mantissa, 39.1% of FP32 bytes!) ----
+// Contiguous layout for `count` floats (multiple of 64):
+//   [0, count)                                 : uint8_t lo[count]        (low 8 bits of q + 2048)
+//   [count, count + count / 2)                 : uint8_t hi[count / 2]    (per 64-blk: lo nib = k=0..31, hi nib = k=32..63)
+//   [count + count / 2, ... + (count / 64) * 4): float   scales[count/64] (x ~= (u - 2048) * scale)
+// Preserves full FP32 exponent range and 11-bit mantissa (~2.4e-4 rel err, 4x finer than FP16), cutting
+// D2H bytes another 24.2% below Q16_64 on PCIe D2H-bound multi-card prefill (M_mb >= 256).
+inline constexpr size_t TP_Q12_BLK = 64u;
+
+inline constexpr size_t tp_q12_bytes(size_t count) noexcept {
+    return count + (count / 2u) + (count / TP_Q12_BLK) * sizeof(float);
+}
+
+inline void reduce_q12_to_f32_scalar(float* __restrict__ dst_f,
+                                     const uint8_t* const* __restrict__ src_bufs,
+                                     int tp, size_t total_count,
+                                     size_t blk_lo, size_t blk_hi) noexcept {
+    const size_t hi_off = total_count;
+    const size_t sc_off = total_count + (total_count / 2u);
+    const uint8_t* slo[TP_MAX_RANKS]{};
+    const uint8_t* shi[TP_MAX_RANKS]{};
+    const float*   ssc[TP_MAX_RANKS]{};
+    for (int r = 0; r < tp; ++r) {
+        slo[r] = src_bufs[r];
+        shi[r] = src_bufs[r] + hi_off;
+        ssc[r] = reinterpret_cast<const float*>(src_bufs[r] + sc_off);
+    }
+    auto dec = [](uint8_t lo_b, uint8_t nib, float sc) noexcept -> float {
+        const int q = (static_cast<int>(lo_b) | (static_cast<int>(nib) << 8)) - 2048;
+        return static_cast<float>(q) * sc;
+    };
+    for (size_t b = blk_lo; b < blk_hi; ++b) {
+        const size_t base = b * TP_Q12_BLK;
+        const size_t bhi  = b * 32u;
+        if (tp == 2) {
+            const float s0 = ssc[0][b], s1 = ssc[1][b];
+            for (size_t k = 0; k < 32u; ++k) {
+                const uint8_t h0 = shi[0][bhi + k], h1 = shi[1][bhi + k];
+                dst_f[base + k]      = dec(slo[0][base + k],      h0 & 0xFu, s0) + dec(slo[1][base + k],      h1 & 0xFu, s1);
+                dst_f[base + 32 + k] = dec(slo[0][base + 32 + k], h0 >> 4,   s0) + dec(slo[1][base + 32 + k], h1 >> 4,   s1);
+            }
+        } else if (tp == 4) {
+            const float s0 = ssc[0][b], s1 = ssc[1][b], s2 = ssc[2][b], s3 = ssc[3][b];
+            for (size_t k = 0; k < 32u; ++k) {
+                const uint8_t h0 = shi[0][bhi + k], h1 = shi[1][bhi + k];
+                const uint8_t h2 = shi[2][bhi + k], h3 = shi[3][bhi + k];
+                const float a01 = dec(slo[0][base + k], h0 & 0xFu, s0) + dec(slo[1][base + k], h1 & 0xFu, s1);
+                const float a23 = dec(slo[2][base + k], h2 & 0xFu, s2) + dec(slo[3][base + k], h3 & 0xFu, s3);
+                dst_f[base + k] = a01 + a23;
+                const float b01 = dec(slo[0][base + 32 + k], h0 >> 4, s0) + dec(slo[1][base + 32 + k], h1 >> 4, s1);
+                const float b23 = dec(slo[2][base + 32 + k], h2 >> 4, s2) + dec(slo[3][base + 32 + k], h3 >> 4, s3);
+                dst_f[base + 32 + k] = b01 + b23;
+            }
+        } else {
+            for (size_t k = 0; k < 32u; ++k) {
+                float va = 0.0f, vb = 0.0f;
+                for (int r = 0; r < tp; ++r) {
+                    const uint8_t hr = shi[r][bhi + k];
+                    va += dec(slo[r][base + k],      hr & 0xFu, ssc[r][b]);
+                    vb += dec(slo[r][base + 32 + k], hr >> 4,   ssc[r][b]);
+                }
+                dst_f[base + k]      = va;
+                dst_f[base + 32 + k] = vb;
+            }
+        }
+    }
+}
+
+#ifdef B70_TP_X86_SIMD
+__attribute__((target("avx512f")))
+inline void reduce_q12_to_f32_avx512(float* __restrict__ dst_f,
+                                     const uint8_t* const* __restrict__ src_bufs,
+                                     int tp, size_t total_count,
+                                     size_t blk_lo, size_t blk_hi) noexcept {
+    const size_t hi_off = total_count;
+    const size_t sc_off = total_count + (total_count / 2u);
+    const __m512i v_0f   = _mm512_set1_epi32(0x0F);
+    const __m512i v_2048 = _mm512_set1_epi32(2048);
+
+    #define B70_Q12_DEC64(lo_p, hi_p, vs, o0, o1, o2, o3) do { \
+        const __m512i _hx0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((hi_p) + 0))); \
+        const __m512i _hx1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((hi_p) + 16))); \
+        const __m512i _l0  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 0))); \
+        const __m512i _l1  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 16))); \
+        const __m512i _l2  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 32))); \
+        const __m512i _l3  = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>((lo_p) + 48))); \
+        o0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l0, _mm512_slli_epi32(_mm512_and_si512(_hx0, v_0f), 8)), v_2048)), (vs)); \
+        o1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l1, _mm512_slli_epi32(_mm512_and_si512(_hx1, v_0f), 8)), v_2048)), (vs)); \
+        o2 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l2, _mm512_slli_epi32(_mm512_srli_epi32(_hx0, 4),    8)), v_2048)), (vs)); \
+        o3 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(_l3, _mm512_slli_epi32(_mm512_srli_epi32(_hx1, 4),    8)), v_2048)), (vs)); \
+    } while (0)
+
+    if (tp == 2) {
+        const uint8_t* lo0 = src_bufs[0];          const uint8_t* lo1 = src_bufs[1];
+        const uint8_t* hi0 = src_bufs[0] + hi_off; const uint8_t* hi1 = src_bufs[1] + hi_off;
+        const float*   sc0 = reinterpret_cast<const float*>(src_bufs[0] + sc_off);
+        const float*   sc1 = reinterpret_cast<const float*>(src_bufs[1] + sc_off);
+        for (size_t b = blk_lo; b < blk_hi; ++b) {
+            const size_t base = b * TP_Q12_BLK;
+            const size_t bhi  = b * 32u;
+            __m512 a0, a1, a2, a3, b0, b1, b2, b3;
+            B70_Q12_DEC64(lo0 + base, hi0 + bhi, _mm512_set1_ps(sc0[b]), a0, a1, a2, a3);
+            B70_Q12_DEC64(lo1 + base, hi1 + bhi, _mm512_set1_ps(sc1[b]), b0, b1, b2, b3);
+            _mm512_storeu_ps(dst_f + base,      _mm512_add_ps(a0, b0));
+            _mm512_storeu_ps(dst_f + base + 16, _mm512_add_ps(a1, b1));
+            _mm512_storeu_ps(dst_f + base + 32, _mm512_add_ps(a2, b2));
+            _mm512_storeu_ps(dst_f + base + 48, _mm512_add_ps(a3, b3));
+        }
+    } else if (tp == 4) {
+        const uint8_t* lo0 = src_bufs[0];          const uint8_t* lo1 = src_bufs[1];
+        const uint8_t* lo2 = src_bufs[2];          const uint8_t* lo3 = src_bufs[3];
+        const uint8_t* hi0 = src_bufs[0] + hi_off; const uint8_t* hi1 = src_bufs[1] + hi_off;
+        const uint8_t* hi2 = src_bufs[2] + hi_off; const uint8_t* hi3 = src_bufs[3] + hi_off;
+        const float*   sc0 = reinterpret_cast<const float*>(src_bufs[0] + sc_off);
+        const float*   sc1 = reinterpret_cast<const float*>(src_bufs[1] + sc_off);
+        const float*   sc2 = reinterpret_cast<const float*>(src_bufs[2] + sc_off);
+        const float*   sc3 = reinterpret_cast<const float*>(src_bufs[3] + sc_off);
+        for (size_t b = blk_lo; b < blk_hi; ++b) {
+            const size_t base = b * TP_Q12_BLK;
+            const size_t bhi  = b * 32u;
+            __m512 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+            B70_Q12_DEC64(lo0 + base, hi0 + bhi, _mm512_set1_ps(sc0[b]), a0, a1, a2, a3);
+            B70_Q12_DEC64(lo1 + base, hi1 + bhi, _mm512_set1_ps(sc1[b]), b0, b1, b2, b3);
+            B70_Q12_DEC64(lo2 + base, hi2 + bhi, _mm512_set1_ps(sc2[b]), c0, c1, c2, c3);
+            B70_Q12_DEC64(lo3 + base, hi3 + bhi, _mm512_set1_ps(sc3[b]), d0, d1, d2, d3);
+            _mm512_storeu_ps(dst_f + base,      _mm512_add_ps(_mm512_add_ps(a0, b0), _mm512_add_ps(c0, d0)));
+            _mm512_storeu_ps(dst_f + base + 16, _mm512_add_ps(_mm512_add_ps(a1, b1), _mm512_add_ps(c1, d1)));
+            _mm512_storeu_ps(dst_f + base + 32, _mm512_add_ps(_mm512_add_ps(a2, b2), _mm512_add_ps(c2, d2)));
+            _mm512_storeu_ps(dst_f + base + 48, _mm512_add_ps(_mm512_add_ps(a3, b3), _mm512_add_ps(c3, d3)));
+        }
+    } else {
+        reduce_q12_to_f32_scalar(dst_f, src_bufs, tp, total_count, blk_lo, blk_hi);
+    }
+
+    #undef B70_Q12_DEC64
+}
+#endif
+
+inline void tp_reduce_q12_to_f32_slice(float* dst_f,
+                                       const uint8_t* const* src_bufs,
+                                       int tp, size_t total_count,
+                                       size_t blk_lo, size_t blk_hi) noexcept {
+    if (blk_hi <= blk_lo) return;
+#ifdef B70_TP_X86_SIMD
+    if (tp_simd_tier() >= 2 && (tp == 2 || tp == 4)) {
+        reduce_q12_to_f32_avx512(dst_f, src_bufs, tp, total_count, blk_lo, blk_hi);
+        return;
+    }
+#endif
+    reduce_q12_to_f32_scalar(dst_f, src_bufs, tp, total_count, blk_lo, blk_hi);
+}
+
 // ---- Graceful Linux CPU Affinity Pinning ----
 
 inline std::vector<int> tp_query_allowed_cpus() {
@@ -1608,11 +1760,79 @@ struct TPBcsPipe {
             bk.total_ns     += static_cast<double>(t6 - t0);
         }
     }
+
+    // Q12_64 block-scaled 12-bit D2H (39.1% of FP32 bytes!) + AVX-512 FP32 reduce + exact FP32 H2D!
+    inline void run_bcs_ar_q12(int r, int slot, TPAllReduce& ar,
+                               uint8_t* q12_dev, float* f32_dev,
+                               size_t count, int diag_tag) const {
+        const auto& api = L0FastApi::get();
+        const size_t q12_bytes = tp_q12_bytes(count);
+        const size_t h2d_bytes = count * sizeof(float);
+        const bool diag = ar.diag_on;
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        api.spin_event(ev_comp[r][slot], ar.poll_us);
+        const int64_t t0 = diag ? clk_ns() : 0;
+        (void)api.append_copy(cl_bcs[r], ar.host_partials[r].data(), q12_dev, q12_bytes, ev_d2h[r], 0, nullptr);
+        const int64_t t1 = diag ? clk_ns() : 0;
+        api.spin_event(ev_d2h[r], std::max(ar.poll_us, 2000));
+        (void)api.ev_reset(ev_d2h[r]);
+        const int64_t t3 = diag ? clk_ns() : 0;
+        if (diag) ar.diag_ranks[r].last_t3_ns = t3;
+
+        ar.barrier.arrive("TPBcsPipe: peer aborted before Q12 host reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+
+        int64_t skew_ns_sample = 0;
+        if (diag && r == 0) {
+            int64_t lo_t3 = ar.diag_ranks[0].last_t3_ns;
+            int64_t hi_t3 = lo_t3;
+            for (int k = 1; k < tp; ++k) {
+                const int64_t tk = ar.diag_ranks[k].last_t3_ns;
+                if (tk < lo_t3) lo_t3 = tk;
+                if (tk > hi_t3) hi_t3 = tk;
+            }
+            skew_ns_sample = hi_t3 - lo_t3;
+        }
+
+        const size_t n_blks = count / TP_Q12_BLK;
+        size_t b_lo = 0, b_hi = 0;
+        tp_partition_range_64(n_blks, r, tp, b_lo, b_hi);
+        const uint8_t* src_ptrs[TP_MAX_RANKS]{};
+        for (int k = 0; k < tp; ++k) {
+            src_ptrs[k] = reinterpret_cast<const uint8_t*>(ar.host_partials[k].data());
+        }
+        tp_reduce_q12_to_f32_slice(ar.host_sum.data(), src_ptrs, tp, count, b_lo, b_hi);
+        ar.barrier.arrive("TPBcsPipe: peer aborted after Q12 host reduce");
+        const int64_t t5 = diag ? clk_ns() : 0;
+
+        (void)api.ev_reset(ev_ar[r][slot]);
+        (void)api.append_copy(cl_bcs[r], f32_dev, ar.host_sum.data(), h2d_bytes, ev_ar[r][slot], 0, nullptr);
+        if (diag) {
+            const int64_t t6 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = ar.diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += q12_bytes;
+            bk.d2h_enq_ns   += static_cast<double>(t1 - t0);
+            bk.d2h_wait_ns  += static_cast<double>(t3 - t1);
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns    += static_cast<double>(t5 - t4);
+            bk.h2d_enq_ns   += static_cast<double>(t6 - t5);
+            bk.total_ns     += static_cast<double>(t6 - t0);
+        }
+    }
 };
 #endif // B70_HAS_L0_BCS_INTEROP
 
 struct tp_pack_q16_64;
 struct tp_unpack_q16_64;
+struct tp_pack_q12_64;
 
 inline void launch_tp_pack_q16(sycl::queue& q, const float* src, uint8_t* dst_buf, size_t count) {
     const size_t n_blks = count / TP_Q16_BLK;
@@ -1675,6 +1895,57 @@ inline void launch_tp_unpack_q16(sycl::queue& q, const uint8_t* src_buf, float* 
                     static_cast<float>(qs.z()) * scale,
                     static_cast<float>(qs.w()) * scale};
                 reinterpret_cast<sycl::float4*>(dst)[idx4] = v;
+            });
+    });
+}
+
+inline void launch_tp_pack_q12(sycl::queue& q, const float* src, uint8_t* dst_buf, size_t count) {
+    const size_t n_blks = count / TP_Q12_BLK;
+    if (n_blks == 0u) return;
+    uint8_t* dst_lo = dst_buf;
+    uint8_t* dst_hi = dst_buf + count;
+    float*   dst_s  = reinterpret_cast<float*>(dst_buf + count + (count / 2u));
+    constexpr size_t WG = 256u; // 16 subgroups x 16 lanes = 16 blocks of 64 floats per WG
+    const size_t n_wgs = (n_blks + 15u) / 16u;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<tp_pack_q12_64>(
+            sycl::nd_range<1>(n_wgs * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = it.get_sub_group();
+                const size_t blk = static_cast<size_t>(it.get_group_linear_id()) * 16u
+                                 + static_cast<size_t>(sg.get_group_linear_id());
+                if (blk >= n_blks) return;
+                const uint32_t lane = sg.get_local_linear_id();
+                const size_t idx4 = blk * 16u + static_cast<size_t>(lane);
+                const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[idx4];
+                const float m = sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                                           sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
+                const float max_abs = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                const float scale = max_abs * (1.0f / 2047.0f);
+                const float inv   = (max_abs > 0.0f) ? (2047.0f / max_abs) : 0.0f;
+                auto q12u = [](float x) noexcept -> uint32_t {
+                    int qi = static_cast<int>(sycl::rint(x));
+                    if (qi < -2047) qi = -2047;
+                    if (qi >  2047) qi =  2047;
+                    return static_cast<uint32_t>(qi + 2048);
+                };
+                const uint32_t u0 = q12u(v.x() * inv);
+                const uint32_t u1 = q12u(v.y() * inv);
+                const uint32_t u2 = q12u(v.z() * inv);
+                const uint32_t u3 = q12u(v.w() * inv);
+                reinterpret_cast<sycl::uchar4*>(dst_lo)[idx4] = sycl::uchar4{
+                    static_cast<uint8_t>(u0 & 0xFFu), static_cast<uint8_t>(u1 & 0xFFu),
+                    static_cast<uint8_t>(u2 & 0xFFu), static_cast<uint8_t>(u3 & 0xFFu)};
+                const uint32_t my_hi4 = ((u0 >> 8) & 0xFu)
+                                      | (((u1 >> 8) & 0xFu) << 8)
+                                      | (((u2 >> 8) & 0xFu) << 16)
+                                      | (((u3 >> 8) & 0xFu) << 24);
+                const uint32_t peer_hi4 = sycl::select_from_group(sg, my_hi4, (lane + 8u) & 15u);
+                if (lane < 8u) {
+                    reinterpret_cast<uint32_t*>(dst_hi)[blk * 8u + static_cast<size_t>(lane)] =
+                        my_hi4 | (peer_hi4 << 4);
+                }
+                if (lane == 0u) dst_s[blk] = scale;
             });
     });
 }

@@ -1344,11 +1344,78 @@ static void test_w4a_argmax_prob_and_adaptive_mtp() {
     std::printf("[PASS] W4-A Milakov-Gimelshein global TP=1/2/4 p_max + Adaptive MTP stopping policy\n");
 }
 
+static void test_tp_q12_64_pack_and_reduce() {
+    // Verify Q12_64 planar SoA layout, packing/unpacking accuracy, and 0-ULP scalar vs AVX-512F parity (tp=2 & tp=4)
+    const size_t n_blocks = 37;
+    const size_t N = n_blocks * b70::TP_Q12_BLK;
+    assert(b70::tp_q12_bytes(N) == N + N / 2u + n_blocks * sizeof(float));
+
+    std::mt19937 rng(20261204);
+    std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
+
+    std::vector<float> src[4];
+    std::vector<uint8_t> pkt[4];
+    for (int r = 0; r < 4; ++r) {
+        src[r].resize(N);
+        pkt[r].assign(b70::tp_q12_bytes(N), 0u);
+        uint8_t* lo = pkt[r].data();
+        uint8_t* hi = pkt[r].data() + N;
+        float*   sc = reinterpret_cast<float*>(pkt[r].data() + N + N / 2u);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float amax = 0.0f;
+            const float block_scale = (b == 0) ? 0.0f : (b == 1 ? 1e-4f : (b == 2 ? 4000.0f : 1.0f));
+            for (size_t k = 0; k < 64; ++k) {
+                float v = (b == 0) ? 0.0f : (dist(rng) * block_scale);
+                src[r][b * 64 + k] = v;
+                amax = std::max(amax, std::fabs(v));
+            }
+            const float scale = (amax > 0.0f) ? (amax * (1.0f / 2047.0f)) : 0.0f;
+            const float inv = (scale > 0.0f) ? (2047.0f / amax) : 0.0f;
+            sc[b] = scale;
+            const size_t base = b * 64u;
+            const size_t bhi  = b * 32u;
+            for (size_t k = 0; k < 32u; ++k) {
+                int32_t qa = std::max(-2047, std::min(2047, static_cast<int32_t>(std::lrintf(src[r][base + k] * inv)))) + 2048;
+                int32_t qb = std::max(-2047, std::min(2047, static_cast<int32_t>(std::lrintf(src[r][base + 32 + k] * inv)))) + 2048;
+                lo[base + k]      = static_cast<uint8_t>(qa & 0xFF);
+                lo[base + 32 + k] = static_cast<uint8_t>(qb & 0xFF);
+                hi[bhi + k]       = static_cast<uint8_t>(((qa >> 8) & 0xF) | (((qb >> 8) & 0xF) << 4));
+            }
+        }
+    }
+
+    const uint8_t* ptrs[4] = { pkt[0].data(), pkt[1].data(), pkt[2].data(), pkt[3].data() };
+    for (int tp : {2, 4}) {
+        std::vector<float> ref(N, 0.0f), simd(N, 0.0f);
+        b70::reduce_q12_to_f32_scalar(ref.data(), ptrs, tp, N, 0, n_blocks);
+        b70::tp_reduce_q12_to_f32_slice(simd.data(), ptrs, tp, N, 0, n_blocks);
+
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float max_ref_abs = 0.0f;
+            for (int r = 0; r < tp; ++r) {
+                const float* sc = reinterpret_cast<const float*>(ptrs[r] + N + N / 2u);
+                max_ref_abs += sc[b] * 2047.0f;
+            }
+            for (size_t k = 0; k < 64; ++k) {
+                size_t idx = b * 64 + k;
+                // Bit-exact AVX-512F vs scalar parity
+                assert(std::bit_cast<uint32_t>(ref[idx]) == std::bit_cast<uint32_t>(simd[idx]));
+                float exact = 0.0f;
+                for (int r = 0; r < tp; ++r) exact += src[r][idx];
+                float tol = (max_ref_abs > 0.0f) ? (max_ref_abs * 0.0006f + 1e-6f) : 0.0f;
+                assert(std::fabs(ref[idx] - exact) <= tol);
+            }
+        }
+    }
+    std::printf("[PASS] W6-C Q12_64 block-scaled prefill D2H pack/reduce (0-ULP scalar vs AVX-512F, TP=2 & TP=4)\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
+    test_tp_q12_64_pack_and_reduce();
     test_tp_worker_pool_and_simd_bit_exact();
     test_moe_router_determinism();
     test_moe_grouping_tile_bounds();
