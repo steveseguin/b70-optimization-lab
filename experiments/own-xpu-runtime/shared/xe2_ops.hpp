@@ -2464,6 +2464,8 @@ struct HcPostCombineAndNorm2048Kernel {
     const float* next_w_norm;
     float* next_xn;
     sycl::half* next_xn_fp16;
+    sycl::ext::oneapi::bfloat16* next_xn_bf16;
+    size_t next_xn_bf16_plane;
     int hc;
     float eps;
     sycl::local_accessor<float, 1> ssum;
@@ -2524,6 +2526,30 @@ struct HcPostCombineAndNorm2048Kernel {
                                         static_cast<sycl::half>(y0.z()), static_cast<sycl::half>(y0.w()));
             h4[tid + 256] = sycl::half4(static_cast<sycl::half>(y1.x()), static_cast<sycl::half>(y1.y()),
                                         static_cast<sycl::half>(y1.z()), static_cast<sycl::half>(y1.w()));
+        } else if (next_xn_bf16) {
+            auto pack_bf4 = [](sycl::float4 v, sycl::uint2& p0, sycl::uint2& p1) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                uint16_t a0, b0, a1, b1, a2, b2, a3, b3;
+                bf16_split2(v.x(), a0, b0);
+                bf16_split2(v.y(), a1, b1);
+                bf16_split2(v.z(), a2, b2);
+                bf16_split2(v.w(), a3, b3);
+                p0 = sycl::uint2(static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16u),
+                                 static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16u));
+                p1 = sycl::uint2(static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+                                 static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
+            };
+            sycl::uint2 p0a, p1a, p0b, p1b;
+            pack_bf4(y0, p0a, p1a);
+            pack_bf4(y1, p0b, p1b);
+            sycl::uint2* q0 = reinterpret_cast<sycl::uint2*>(next_xn_bf16 + static_cast<size_t>(ms) * 2048);
+            sycl::uint2* q1 = reinterpret_cast<sycl::uint2*>(next_xn_bf16 + next_xn_bf16_plane + static_cast<size_t>(ms) * 2048);
+            q0[tid]       = p0a;
+            q0[tid + 256] = p0b;
+            q1[tid]       = p1a;
+            q1[tid + 256] = p1b;
         }
     }
 };
@@ -2533,14 +2559,17 @@ inline void launch_hc_post_combine_and_norm(
     float* res_hc, const float* block_out, const float* inject,
     const float* next_w_norm, float* next_xn,
     int M, int hc, int E, float eps,
-    sycl::half* next_xn_fp16 = nullptr
+    sycl::half* next_xn_fp16 = nullptr,
+    sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
+    size_t next_xn_bf16_plane = 0
 ) {
     const bool vec4_2048 = (E == 2048) &&
                            ((reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(block_out) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(next_w_norm) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(next_xn) & 15u) == 0u) &&
-                           (!next_xn_fp16 || ((reinterpret_cast<uintptr_t>(next_xn_fp16) & 7u) == 0u));
+                           (!next_xn_fp16 || ((reinterpret_cast<uintptr_t>(next_xn_fp16) & 7u) == 0u)) &&
+                           (!next_xn_bf16 || ((reinterpret_cast<uintptr_t>(next_xn_bf16) & 7u) == 0u && ((next_xn_bf16_plane & 3u) == 0u)));
     if (vec4_2048) {
         const int n_groups = M * hc;
         constexpr int WG = HcPostCombineAndNorm2048Kernel::WG;
@@ -2549,7 +2578,7 @@ inline void launch_hc_post_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(NSG, h);
             h.parallel_for(
                 sycl::nd_range<1>(static_cast<size_t>(n_groups) * WG, WG),
-                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, hc, eps, ssum}
+                HcPostCombineAndNorm2048Kernel{res_hc, block_out, inject, next_w_norm, next_xn, next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, hc, eps, ssum}
             );
         }));
         return;
