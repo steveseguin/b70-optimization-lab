@@ -494,6 +494,7 @@ public:
     bool has_ple = false;
     bool has_mtp = false;
     int mtp_draft = 0;
+    int mtp_loaded_draft_cap = 0;
     AdaptiveMtpConfig mtp_adaptive{};
     int mtp_min_nd = 1;
     int mtp_drop_tail_min_d = 1;
@@ -3043,6 +3044,7 @@ private:
     // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash
     // (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
     void configure_state_slabs() {
+        mtp_loaded_draft_cap = mtp_draft;
         const int nd = (mtp_draft > 0) ? mtp_draft : spec_max;
         n_state_slabs = (nd > 0) ? (1 + nd) : 1;
         state_slabs = std::max(wide_slots, n_state_slabs);
@@ -3303,7 +3305,7 @@ public:
                     devs[r].q.memset(lw.ple_conv_state, 0, slabs_to_zero * hc_dim * 9 * sizeof(float));
                 }
             }
-            if (mtp_draft > 0 && ranks[r].d_last_h) {
+            if (ranks[r].d_last_h) {
                 // Position-0 MTP starts with zero pending hidden state (matches llama.cpp speculative.cpp:2036)
                 devs[r].q.memset(ranks[r].d_last_h, 0, static_cast<size_t>(hc_dim) * sizeof(float));
             }
@@ -3334,8 +3336,10 @@ public:
         }
         if (key == "mtp") {
             if (val <= 0) { mtp_draft = 0; return true; }
-            if (!has_mtp) return false;
-            mtp_draft = std::min(val, 6);
+            // Only startup loads the MTP head and sizes its buffers and state ring.
+            // A reset is required if plain decoding has advanced past the MTP cache.
+            if (val > mtp_loaded_draft_cap || mtp_pos != cur_pos) return false;
+            mtp_draft = val;
             return true;
         }
         return false;
