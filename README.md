@@ -15,7 +15,7 @@ b70 run inkling-2-mini
 b70 serve qwen3.8-27b-q4km --gpus 2      # 2x B70 TP=2 (23.6 tok/s)
 b70 serve /path/to/any-model.gguf        # Gemma 4 (dense & MoE), Qwen 3.5/3.6/3.8, Qwen 2/3, Llama, Mistral, Phi-3/4
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
-# b70 serve may use llama-server for MoE; see the native MoE example below.
+# For native Gemma 4 MoE or Qwen3/3.5 MoE, see the direct server example below.
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
@@ -25,7 +25,7 @@ Or download the single self-contained Linux `x86_64` tarball directly from [GitH
 
 ### Serve a native MoE model directly
 
-The Win #62 bundle (`v0.8`) supports Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE in `b70_engine`. In CLI 0.7.0, `b70 serve` still selects `llama-server` for these models, including the built-in `gemma4` alias for Gemma 4 26B-A4B. The native Gemma 4 MoE prefill figure above does not apply to that fallback. To use the native engine, run the bundled server from the extracted release directory. For example, with the already-downloaded Gemma 4 GGUF and an idle card 0:
+With CLI 0.8.0, `b70 serve` still selects `llama-server` for Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE GGUFs, including the `gemma4` catalog alias for Gemma 4 26B-A4B. The native Gemma 4 prefill result below does not apply to that fallback. Qwen4-35B-A3B is a separate case: the CLI selects the native engine for it. To serve Gemma 4 26B-A4B natively, run this example from the extracted `v0.9-universal` release directory with the GGUF already downloaded and card 0 available:
 
 ```bash
 python3 serve/universal_server.py \
@@ -34,7 +34,7 @@ python3 serve/universal_server.py \
   --card 0 --host 127.0.0.1 --port 8001
 ```
 
-The direct server exposes the OpenAI-compatible API on localhost without going through the `b70` dashboard.
+Send OpenAI-compatible requests directly to `http://127.0.0.1:8001/v1`, without the `b70` daemon.
 
 | Model | B70s | What we measured |
 | --- | ---: | --- |
