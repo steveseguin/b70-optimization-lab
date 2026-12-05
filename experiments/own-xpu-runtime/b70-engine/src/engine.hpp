@@ -39,20 +39,29 @@ public:
 
     std::unique_ptr<ModelGraph> graph;
 
+    // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
+    // Only qwen4exp supports it; any other architecture throws.
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
                     int ctx_limit, bool use_q8_kv, int num_slots = 1,
                     const std::string& ple_path = "", int mtp_draft = -1,
-                    const AdaptiveMtpConfig& mtp_adaptive = {})
+                    const AdaptiveMtpConfig& mtp_adaptive = {},
+                    const std::string& dflash_dir = "", int spec_k = -1)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
+        const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
+        auto reject_dflash = [&](const std::string& arch) {
+            if (!dflash_dir.empty())
+                throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
+        };
         if (is_safetensors_dir(gguf_path)) {
             SafetensorsSet sf(gguf_path, ple_path);
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
+                graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                                                     dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
@@ -63,6 +72,7 @@ public:
             // The other graphs share the BF16 decode launchers as well.
             if (cfg.arch != "qwen4exp") xebit4_set_multi_gpu(cards.size() > 1);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+            if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
@@ -75,7 +85,8 @@ public:
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive);
+                graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                                                     dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
@@ -97,7 +108,9 @@ public:
             card_s += std::to_string(cards[i]);
         }
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
-        if (graph->mtp_is_adaptive()) {
+        if (std::string(graph->spec_kind()) == "dflash2") {
+            mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";
+        } else if (graph->mtp_is_adaptive()) {
             char mbuf[96];
             std::snprintf(mbuf, sizeof(mbuf), "%d(adapt tau=%.2f,cum=%.2f)",
                           graph->mtp_draft_count(), graph->mtp_tau_step(), graph->mtp_tau_cum());
@@ -123,6 +136,8 @@ public:
 
     int mtp_draft_count() const { return graph ? graph->mtp_draft_count() : 0; }
     bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
+    const char* spec_kind() const { return graph ? graph->spec_kind() : "none"; }
+    void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
 
     void reset() {
         graph->reset();

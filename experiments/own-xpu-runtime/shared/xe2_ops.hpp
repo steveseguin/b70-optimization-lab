@@ -3899,6 +3899,7 @@ struct Conv1dSiluL2NormSplitKernel {
                 it.barrier(sycl::access::fence_space::local_space);
                 const float v = (lane < NSG) ? ssum[lane] : 0.0f;
                 const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                if (M > 1) it.barrier(sycl::access::fence_space::local_space);
                 act *= sycl::rsqrt(tot + eps);
                 if (is_q) q_out[static_cast<size_t>(m) * qk_dim + dst_col] = act;
                 else      k_out[static_cast<size_t>(m) * qk_dim + dst_col] = act;

@@ -76,10 +76,11 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 }
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d\n",
+    // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.q8_kv ? "q8" : "f16",
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
-                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0);
+                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind());
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -564,6 +565,7 @@ int main(int argc, char** argv) {
     std::string ple_path;
     std::string draft_path;
     std::string vision_path;
+    std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
     int spec_k = -1;
     bool force_wide = false;
     bool print_dispatch = false;
@@ -607,6 +609,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
@@ -645,6 +648,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8]\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
@@ -661,6 +665,26 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
+    }
+    if (!dflash_dir.empty()) {
+        // Wave-8B DFlash-2 is single-sequence greedy speculative decoding replacing blk.40 MTP.
+        if (mtp_draft > 0) {
+            std::fprintf(stderr, "ERROR: --dflash and --mtp %d are mutually exclusive (DFlash-2 replaces blk.40 MTP)\n", mtp_draft);
+            return 2;
+        }
+        if (slots > 1) {
+            std::fprintf(stderr, "ERROR: --dflash requires --slots 1 (got %d)\n", slots);
+            return 2;
+        }
+        if (wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: --dflash cannot be combined with --wide-bench\n");
+            return 2;
+        }
+        if (spec_k == 0 || spec_k < -1 || spec_k > 7) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..7 with --dflash (got %d)\n", spec_k);
+            return 2;
+        }
+        if (spec_k < 0) spec_k = 7;
     }
 
     if (tokenize_only) {
@@ -707,6 +731,10 @@ int main(int argc, char** argv) {
     // 3) Auto-dispatch Inkling-2-Mini GGUFs to the compiled-in Mega-Win #62 backend
     const std::string detected_arch = peek_gguf_architecture(model_path);
     if (is_inkling2_arch(detected_arch)) {
+        if (!dflash_dir.empty()) {
+            std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
+            return 2;
+        }
         const bool use_wide = force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide();
         const int eff_seqs = std::max(slots, wide_bench);
         if (print_dispatch) {
@@ -810,10 +838,11 @@ int main(int argc, char** argv) {
     }
 
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
-                    max_ctx, slots, q8_kv ? "q8" : "f16", serve ? 1 : 0);
+                    max_ctx, slots, q8_kv ? "q8" : "f16", serve ? 1 : 0,
+                    dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k);
         return 0;
     }
 
@@ -856,8 +885,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive);
+        b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
+                                 dflash_dir, dflash_dir.empty() ? -1 : spec_k);
         if (serve) {
+            eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
             return 0;
         }
@@ -947,10 +978,12 @@ int main(int argc, char** argv) {
                             100.0 * total_accepted / std::max(total_drafted, 1));
             } else {
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
-                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
+                // spec label: "mtp" (blk.40) or "dflash2" (Wave-8B native drafter; the value is --spec)
+                const bool is_df2 = std::string(eng.spec_kind()) == "dflash2";
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
                             gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
                             q8_kv ? "q8_0" : "f16", cards.size(), slots,
-                            eng.mtp_draft_count(), mtp_steps, tok_per_step,
+                            is_df2 ? "dflash2" : "mtp", eng.mtp_draft_count(), mtp_steps, tok_per_step,
                             total_accepted, total_drafted,
                             100.0 * total_accepted / std::max(total_drafted, 1));
             }

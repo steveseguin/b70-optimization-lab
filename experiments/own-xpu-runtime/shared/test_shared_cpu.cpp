@@ -10,17 +10,27 @@
 #define B70_SHARED_HOST_ONLY 1
 #include "platform.hpp"
 #include "gguf.hpp"
+#include "safetensors.hpp"
 #include "tokenizer.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_ops.hpp"
+#include "dispatch_m.hpp"
+#include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 
+#include <unistd.h>
+
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <iterator>
+#include <limits>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <vector>
 
 static void test_bf16_split3() {
@@ -1631,6 +1641,298 @@ static void test_xebit4_format_and_safetensors() {
     std::printf("[PASS] XeBit4 format (5/5 hadamard_sign_sha256, FWHT_128, split-half dequant, PLE INT8+BF16, safetensors/tokenizer.json)\n");
 }
 
+// Wave-8B: VerifyScope / dispatch_m, the host half of the native DFlash-2 drafter (b70::qdf2) and the
+// fail-closed DFlash-2 directory validator (synthetic negatives always; live checks when the drafter exists).
+template <class Fn>
+static bool throws_runtime(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+static void write_text_file(const std::filesystem::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(s.data(), static_cast<std::streamsize>(s.size()));
+    assert(f.good());
+}
+
+static std::string read_text_file(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return s;
+}
+
+static std::string replace_once(std::string s, const std::string& from, const std::string& to) {
+    const size_t at = s.find(from);
+    assert(at != std::string::npos);
+    s.replace(at, from.size(), to);
+    return s;
+}
+
+static void test_dflash2_and_verify_scope() {
+    namespace fs = std::filesystem;
+    namespace q = b70::qdf2;
+
+    // 1. VerifyScope: thread-local, nestable, restores on exit; dispatch_m only collapses M>1 in verify mode.
+    {
+        assert(!b70::verify_mode_on());
+        assert(b70::dispatch_m(5) == 5 && b70::dispatch_m(1) == 1 && b70::verify_chunk_cap(4) == 4);
+        const int w = b70::verify_chunk_width();
+        assert(w >= 1 && w <= 4);
+        {
+            b70::VerifyScope vs;
+            assert(b70::verify_mode_on());
+            assert(b70::dispatch_m(8) == 1 && b70::dispatch_m(2) == 1 && b70::dispatch_m(1) == 1);
+            assert(b70::verify_chunk_cap(6) == std::min(6, w) && b70::verify_chunk_cap(1) == 1);
+            {
+                b70::VerifyScope inner(false);  // a disabled nested scope never switches verify mode off
+                assert(b70::verify_mode_on());
+            }
+            assert(b70::verify_mode_on());
+            bool other_thread_on = true;
+            std::thread t([&] { other_thread_on = b70::verify_mode_on() || b70::dispatch_m(8) != 8; });
+            t.join();
+            assert(!other_thread_on);
+        }
+        assert(!b70::verify_mode_on() && b70::dispatch_m(8) == 8);
+        bool rank_thread_on = false;
+        std::thread t([&] { b70::VerifyScope vs; rank_thread_on = b70::verify_mode_on() && b70::dispatch_m(4) == 1; });
+        t.join();
+        assert(rank_thread_on && !b70::verify_mode_on());
+        {
+            b70::VerifyScope off(false);
+            assert(!b70::verify_mode_on() && b70::verify_chunk_cap(4) == 4);
+        }
+    }
+
+    // 2. Exact fp16 conversion: every finite/inf half round-trips; RNE ties and overflow/underflow edges.
+    {
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            const uint16_t hb = static_cast<uint16_t>(h);
+            if ((hb & 0x7C00u) == 0x7C00u && (hb & 0x03FFu) != 0u) continue;  // NaN payloads
+            assert(q::f32_to_f16_bits(q::f16_to_f32(hb)) == hb);
+        }
+        assert(q::f32_to_f16_bits(1.0f) == 0x3C00u && q::f32_to_f16_bits(-2.0f) == 0xC000u);
+        assert(q::f32_to_f16_bits(65504.0f) == 0x7BFFu && q::f32_to_f16_bits(65520.0f) == 0x7C00u);
+        assert(q::f32_to_f16_bits(1.0f + 0x1p-11f) == 0x3C00u);                  // tie -> even
+        assert(q::f32_to_f16_bits(1.0f + 3.0f * 0x1p-11f) == 0x3C02u);           // tie -> even (up)
+        assert(q::f32_to_f16_bits(0x1p-25f) == 0x0000u && q::f32_to_f16_bits(0x1p-24f) == 0x0001u);
+        assert(q::f16_to_f32(0x0001u) == 0x1p-24f && q::f16_to_f32(0x3555u) == 0x1.554p-2f);
+    }
+
+    // 3. Candidate order + exact TP top-16 merge (4 slices) against a single global top-16, with ties.
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        assert(q::cand_better(q::make_cand(-5.0f, 9), q::make_cand(std::nanf(""), 1)));
+        assert(q::cand_better(q::make_cand(1.0f, 3), q::make_cand(1.0f, 4)));
+        assert(!q::cand_better(q::make_cand(1.0f, 4), q::make_cand(1.0f, 3)));
+        assert(q::cand_better(q::make_cand(inf, 2), q::make_cand(-inf, 1)) == false);  // both non-finite: id order
+        assert(q::cand_better(q::make_cand(0.0f, 7), q::make_sentinel_cand()));
+        std::mt19937 rng(4242);
+        std::uniform_int_distribution<int> bucket(0, 40);
+        constexpr int V = 4000, NS = 4;
+        std::vector<q::Cand> all(V);
+        for (int i = 0; i < V; ++i) all[i] = q::make_cand(static_cast<float>(bucket(rng)) * 0.25f, i);
+        all[17] = q::make_cand(std::nanf(""), 17);
+        std::vector<q::Cand> ref = all;
+        std::partial_sort(ref.begin(), ref.begin() + q::TOPK, ref.end(), q::cand_better);
+        std::vector<q::Cand> lists(static_cast<size_t>(NS) * q::TOPK);
+        for (int s = 0; s < NS; ++s) {
+            std::vector<q::Cand> sl(all.begin() + s * (V / NS), all.begin() + (s + 1) * (V / NS));
+            std::partial_sort(sl.begin(), sl.begin() + q::TOPK, sl.end(), q::cand_better);
+            std::reverse(sl.begin(), sl.begin() + q::TOPK);  // merge must not rely on per-rank order
+            std::copy(sl.begin(), sl.begin() + q::TOPK, lists.begin() + s * q::TOPK);
+        }
+        q::Cand merged[q::TOPK];
+        q::merge_topk16(lists.data(), NS, merged);
+        for (int k = 0; k < q::TOPK; ++k) assert(merged[k].id == ref[k].id && merged[k].val == ref[k].val);
+        assert(throws_runtime([&] { q::merge_topk16(lists.data(), 0, merged); }));
+    }
+
+    // 4. GGUF Q8_0 codebook quantizer (34-byte blocks) + element reader; zero blocks stay zero.
+    {
+        constexpr int NR = 3, K = 256;
+        assert(q::q8_0_row_bytes(K) == 272u && throws_runtime([] { (void)q::q8_0_row_bytes(48); }));
+        std::mt19937 rng(99);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        std::vector<uint16_t> src(static_cast<size_t>(NR) * K);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = b70::bf_rn(nd(rng));
+        for (int i = 0; i < 32; ++i) src[static_cast<size_t>(K) + 64 + i] = 0;  // row 1, block 2: all zero
+        std::vector<uint8_t> dst(static_cast<size_t>(NR) * q::q8_0_row_bytes(K), 0xEEu);
+        q::quantize_bf16_rows_to_q8_0_gguf(reinterpret_cast<const uint8_t*>(src.data()), NR, K, dst.data());
+        for (int r = 0; r < NR; ++r) {
+            for (int b = 0; b < K / 32; ++b) {
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i)
+                    amax = std::max(amax, std::fabs(q::bf16_to_f32(src[static_cast<size_t>(r) * K + b * 32 + i])));
+                const uint8_t* blk = dst.data() + static_cast<size_t>(r) * q::q8_0_row_bytes(K) + static_cast<size_t>(b) * 34u;
+                const uint16_t dh = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+                assert(dh == q::f32_to_f16_bits(amax / 127.0f));
+                const float d = q::f16_to_f32(dh);
+                for (int i = 0; i < 32; ++i) {
+                    const int c = b * 32 + i;
+                    const float x = q::bf16_to_f32(src[static_cast<size_t>(r) * K + c]);
+                    const float y = q::read_q8_0_elem(dst.data(), r, c, K);
+                    assert(std::fabs(x - y) <= 0.5f * d + 1e-3f * amax + 1e-12f);
+                    if (amax == 0.0f) assert(y == 0.0f);
+                }
+            }
+        }
+    }
+
+    // 5. Greedy lattice walk: chain follows the chosen predecessor; p_min/n_min/vocab/sentinel handling.
+    {
+        std::vector<int32_t> ids(static_cast<size_t>(q::MAX_DRAFT) * q::TOPK);
+        std::vector<float> sc(static_cast<size_t>(q::MAX_DRAFT) * q::TOPK * q::TOPK, -10.0f);
+        for (int s = 0; s < q::MAX_DRAFT; ++s)
+            for (int k = 0; k < q::TOPK; ++k) ids[static_cast<size_t>(s) * q::TOPK + k] = 1000 * (s + 1) + k;
+        // pred 0 at s=0 picks k=3; s=1 from pred 3 picks k=5; s=2 from pred 5 picks k=0; rest from pred 0 pick k=1.
+        auto S = [&](int s, int p, int k) -> float& {
+            return sc[(static_cast<size_t>(s) * q::TOPK + static_cast<size_t>(p)) * q::TOPK + static_cast<size_t>(k)];
+        };
+        S(0, 0, 3) = 5.0f;
+        S(1, 3, 5) = 4.0f;
+        S(1, 0, 7) = 9.0f;  // a decoy on the wrong predecessor row
+        S(2, 5, 0) = 3.0f;
+        for (int s = 3; s < q::MAX_DRAFT; ++s) S(s, 0, 1) = 2.0f;
+        q::WalkParams wp;
+        wp.n_draft = q::MAX_DRAFT;
+        q::WalkResult wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.n_out == q::MAX_DRAFT);
+        assert(wr.draft[0] == 1003 && wr.draft[1] == 2005 && wr.draft[2] == 3000 && wr.draft[3] == 4001);
+        assert(wr.chosen_k[1] == 5 && wr.probs[0] > 0.99f && wr.probs[0] <= 1.0f);
+        wp.n_draft = 3;
+        wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.n_out == 3 && wr.draft[2] == 3000);
+        // Sentinel / out-of-vocab ids are skipped; the next best legal candidate wins.
+        ids[3] = std::numeric_limits<int32_t>::max();
+        S(0, 0, 4) = 1.0f;
+        wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.draft[0] == 1004);
+        ids[3] = 1003;
+        wp.vocab_limit = 1004;
+        wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.n_out == 1 && wr.draft[0] == 1003);  // every s=1 candidate id >= 2000 is out of vocab
+        wp.vocab_limit = 0;
+        // p_min: flatten step 1 so its argmax probability is 1/16 < 0.5 -> stop after one token; n_min=2 -> none.
+        for (int k = 0; k < q::TOPK; ++k) S(1, 3, k) = 4.0f;
+        wp.p_min = 0.5f;
+        wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.n_out == 1);
+        wp.n_min = 2;
+        wr = q::walk_lattice(ids.data(), sc.data(), wp);
+        assert(wr.n_out == 0);
+        wp.n_draft = 0;
+        assert(throws_runtime([&] { (void)q::walk_lattice(ids.data(), sc.data(), wp); }));
+        wp.n_draft = 3;
+        wp.temp = 0.0f;
+        assert(throws_runtime([&] { (void)q::walk_lattice(ids.data(), sc.data(), wp); }));
+    }
+
+    // 6. Attention span plan: window lower bound and span count limits.
+    {
+        q::SpanPlan sp = q::plan_spans(0);
+        assert(sp.lo == 0 && sp.nctx == 0 && sp.nk == 8 && sp.span == 128 && sp.nch == 1);
+        sp = q::plan_spans(100);
+        assert(sp.lo == 0 && sp.nctx == 100 && sp.nk == 108 && sp.nch == 1);
+        sp = q::plan_spans(5000);
+        assert(sp.lo == 2953 && sp.nctx == 2047 && sp.nk == 2055 && sp.span == 256 && sp.nch == 9);
+        sp = q::plan_spans(1 << 20);
+        assert(sp.nctx == q::WIN - 1 && sp.nch <= q::ATTN_NCH);
+        assert(throws_runtime([] { (void)q::plan_spans(-1); }));
+    }
+
+    // 7. Synthetic fail-closed checks (always run): a tiny raw safetensors + DFlash2 config must be rejected.
+    const fs::path tmp_root = fs::temp_directory_path() / ("b70_df2_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_root);
+    fs::create_directories(tmp_root / "tiny");
+    {
+        const fs::path d = tmp_root / "tiny";
+        write_text_file(d / "config.json", "{\"architectures\": [\"DFlash2DraftModel\"], \"hidden_size\": 2048}");
+        const std::string hdr = "{\"fc.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+        std::string blob(8, '\0');
+        const uint64_t hl = hdr.size();
+        std::memcpy(blob.data(), &hl, 8);
+        blob += hdr;
+        blob.append(8, '\0');
+        write_text_file(d / "model.safetensors", blob);
+        assert(b70::is_dflash2_dir(d.string()));
+        b70::SafetensorsSet raw(d.string(), b70::RawTensorsOnly{});
+        assert(raw.tensors.size() == 1u && raw.find("fc.weight") && raw.find("fc.weight")->shape.size() == 2u);
+        assert(throws_runtime([&] { (void)b70::validate_dflash2_set(raw); }));
+        write_text_file(d / "config.json", "{\"architectures\": [\"Qwen3ForCausalLM\"]}");
+        assert(!b70::is_dflash2_dir(d.string()));
+        write_text_file(d / "config.json", "{not json");
+        assert(!b70::is_dflash2_dir(d.string()));
+        assert(!b70::is_dflash2_dir((tmp_root / "missing").string()));
+    }
+
+    // 8. Live drafter directory (read-only): exact validation, then mutated configs over the real tensors.
+    const std::string df2_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-Dflash2";
+    const std::string xb4_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-XeBit4";
+    bool live = false;
+    if (b70::is_dflash2_dir(df2_dir) && fs::is_regular_file(fs::path(df2_dir) / "model.safetensors")) {
+        live = true;
+        b70::SafetensorsSet sf(df2_dir, b70::RawTensorsOnly{});
+        const b70::DFlash2Config cfg = b70::validate_dflash2_set(sf);
+        assert(cfg.n_tensors == 81u && cfg.n_params == 395158784ull);
+        assert((cfg.target_layer_ids == std::vector<int>{19, 23, 27, 31, 35}));
+        assert(cfg.hidden == q::E && cfg.intermediate == q::F && cfg.n_layers == q::NL && cfg.n_heads == q::HQ);
+        assert(cfg.n_kv_heads == q::HKV && cfg.head_dim == q::HD && cfg.vocab == q::VOCAB && cfg.block_size == q::B);
+        assert(cfg.mask_token_id == q::MASK_ID && cfg.sliding_window == q::WIN && cfg.conv_k == q::CONV_K);
+        assert(cfg.conv_g == q::CONV_G && cfg.sel_rank == q::R && cfg.sel_topk == q::TOPK);
+        assert(std::fabs(cfg.rms_eps - 1e-6f) < 1e-12f && cfg.rope_theta == 1e7);
+        assert(sf.require("layers.0.attention_conv.kernel_projection.weight").shape[0] == q::CPROJ);
+        b70::DFlash2Expect wrong;
+        wrong.n_params += 1;
+        assert(throws_runtime([&] { (void)b70::validate_dflash2_set(sf, wrong); }));
+        wrong = b70::DFlash2Expect{};
+        wrong.n_layers = 4;
+        assert(throws_runtime([&] { (void)b70::validate_dflash2_set(sf, wrong); }));
+
+        const std::string good = read_text_file(fs::path(df2_dir) / "config.json");
+        const fs::path mut = tmp_root / "mut";
+        fs::create_directories(mut);
+        fs::create_symlink(fs::path(df2_dir) / "model.safetensors", mut / "model.safetensors");
+        write_text_file(mut / "config.json", good);
+        {
+            b70::SafetensorsSet ok(mut.string(), b70::RawTensorsOnly{});
+            (void)b70::validate_dflash2_set(ok);  // unmodified copy passes
+        }
+        const std::pair<const char*, const char*> mutations[] = {
+            {"\"is_causal\": true", "\"is_causal\": false"},
+            {"\"mask_token_id\": 248077", "\"mask_token_id\": 248076"},
+            {"\"conv_group_size\": 16", "\"conv_group_size\": 8"},
+            {"\"attention_mode\": \"gqa\"", "\"attention_mode\": \"mha\""},
+            {"\"sliding_window\": 2048", "\"sliding_window\": 4096"},
+            {"\"use_gemma_norm\": false", "\"use_gemma_norm\": true"},
+            {"\"use_fope\": false", "\"use_fope\": true"},
+            {"\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": 1e-05"},
+            {"\"final_logit_softcapping\": null", "\"final_logit_softcapping\": 30.0"},
+            {"\"rope_theta\": 10000000,", "\"rope_theta\": 1000000,"},
+            {"\"sliding_attention\",", "\"full_attention\","},
+            {"      19,", "      29,"},
+        };
+        for (const auto& [from, to] : mutations) {
+            write_text_file(mut / "config.json", replace_once(good, from, to));
+            b70::SafetensorsSet bad(mut.string(), b70::RawTensorsOnly{});
+            if (!throws_runtime([&] { (void)b70::validate_dflash2_set(bad); })) {
+                std::fprintf(stderr, "DFlash-2 validator accepted mutation: %s -> %s\n", from, to);
+                assert(false);
+            }
+        }
+        if (fs::is_directory(xb4_dir)) assert(!b70::is_dflash2_dir(xb4_dir));
+    }
+    fs::remove_all(tmp_root);
+
+    std::printf("[PASS] Wave-8B VerifyScope/dispatch_m (thread-local, nested), qdf2 fp16 round-trip, exact TP top-16 merge, "
+                "Q8_0 codebooks, lattice walk, span plan, DFlash-2 validator (%s)\n",
+                live ? "live drafter + 12 config mutations" : "SKIPPED live drafter: directory absent");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -1653,6 +1955,7 @@ int main() {
     test_qwen4_native_tokenizer();
     test_w4a_argmax_prob_and_adaptive_mtp();
     test_xebit4_format_and_safetensors();
+    test_dflash2_and_verify_scope();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();
