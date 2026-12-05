@@ -13,6 +13,7 @@
 #include "dispatch_m.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
@@ -1101,6 +1102,243 @@ inline int xebit4_xmx_mpad(int M) {
     return (M >= 64) ? (((M + 63) / 64) * 64) : (((M + 31) / 32) * 32);
 }
 
+// -----------------------------------------------------------------------------
+// 4b. Wave-8D native ESIMD XMX dense XeBit4 prefill GEMM (Kimi; Card-4 proven as
+//     EsimdXeBit4XmxKernel<TM=4, WG_N=4, WG_M=2, GRF=128, PREFETCH=true>):
+//       0 B spill / 0 B private / 0 B scratch, slm_size 0, ~76 TFLOP/s on gdn_qkv_gate,
+//       gdn_out and qsa_qkv (1.34-1.70x vs GemmXeBit4XmxNt2Kernel<8>), max_abs = 0.
+//     - One ESIMD thread owns a 32x32 output tile: TM(4) x TN(2) DPAS 8x16 FP32 accumulators.
+//     - MatA (P_rot FP16) = one 2D LSC send per 8x16 tile. P_rot is [Mpad, K] with rows
+//       [M, Mpad) zero-filled by the FWHT, so every 2D read is inside the allocation.
+//     - MatB is unpacked straight into dpas VNNI order [K/2=8][N=16][2] with the 0x6400
+//       half2 trick: (q - 8) * ug is an exact integer in [-128, 112] -> the same FP16 MatB
+//       as every joint_matrix XeBit4 path.
+//     - Per output element: zero init, one DPAS per K=16 step in ascending K, one final
+//       d_row multiply -> 0-ULP identical to the NT2 / MT4 / MT8 (k_splits=1) kernels.
+//     - WG = 8 threads (TP>1 NEO IOH law: ESIMD WG <= 8), no SLM, no barriers.
+// -----------------------------------------------------------------------------
+template <int TM, int WG_N, int WG_M, bool PREFETCH_2X>
+struct EsimdXeBit4XmxKernel {
+    static_assert(TM == 4, "TM=4 keeps the accumulators at 64 of 128 GRFs (0 B spill)");
+    static_assert(WG_N * WG_M <= 8, "ESIMD WG must stay <= 8 threads (TP>1 IOH rwlock law)");
+    static constexpr int TN     = 2;
+    static constexpr int M_TILE = TM * 8;          // 32 rows per thread
+    static constexpr int N_TILE = TN * 16;         // 32 columns per thread
+    static constexpr int BM_WG  = M_TILE * WG_M;   // rows per work-group
+    static constexpr int BN_WG  = N_TILE * WG_N;   // columns per work-group
+
+    const uint32_t* q_pack;   // [K/8, N]
+    const uint16_t* u_pack;   // [K/64, N]
+    const float* d_row;       // [N]
+    const sycl::half* P_rot;  // [Mpad, K] FP16 rotated activations, rows [M, Mpad) zero
+    float* Y;                 // [M, N]
+    int N, K, M, Mpad;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es  = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+
+        const int ln = static_cast<int>(it.get_local_id(0));
+        const int lm = static_cast<int>(it.get_local_id(1));
+        const int n0 = (static_cast<int>(it.get_group(0)) * WG_N + ln) * N_TILE;
+        const int m0 = (static_cast<int>(it.get_group(1)) * WG_M + lm) * M_TILE;
+        // No SLM and no barriers: a thread whose 32 rows are all padding can leave early.
+        if (n0 >= N || m0 >= M) return;
+
+        const size_t N_sz = static_cast<size_t>(N);
+        // 2D LSC surface descriptors are "minus one" encoded (bytes for width/pitch, rows for height).
+        const unsigned p_surf_w = static_cast<unsigned>(K * 2) - 1u;
+        const unsigned p_surf_h = static_cast<unsigned>(Mpad) - 1u;
+        const unsigned y_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned y_surf_h = static_cast<unsigned>(M) - 1u;
+
+        es::simd<float, 128> acc[TM][TN];
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) acc[mi][ni] = 0.0f;
+        }
+
+        // 16 columns x 16 K of XeBit4 -> dpas VNNI MatB [8][16][2] (pair p = K rows 2p, 2p+1).
+        auto unpack = [](es::simd<uint32_t, 16> w0, es::simd<uint32_t, 16> w1,
+                         es::simd<uint16_t, 16> uw, int g)
+            SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            const es::simd<hf, 16> ug =
+                es::simd<hf, 16>((uw >> static_cast<uint16_t>(4 * g)) &
+                                 static_cast<uint16_t>(0xFu)) + sycl::half(1.0f);
+            es::simd<hf, 32> ug2;
+            ug2.template select<16, 2>(0) = ug;
+            ug2.template select<16, 2>(1) = ug;
+
+            const es::simd<uint32_t, 16> w0_lo = w0 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w0_hi = (w0 >> 4u) & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_lo = w1 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_hi = (w1 >> 4u) & 0x0F0F0F0Fu;
+            es::simd<hf, 256> b;
+            auto emit = [&](int pair, es::simd<uint32_t, 16> bits) SYCL_ESIMD_FUNCTION {
+                bits |= 0x64006400u;
+                auto h2 = bits.template bit_cast_view<hf>();
+                b.template select<32, 1>(pair * 32) = (h2 - sycl::half(1032.0f)) * ug2;
+            };
+            emit(0, (w0_lo & 0x00FFu) | ((w0_lo & 0xFF00u) << 8u));
+            emit(1, ((w0_lo & 0x00FF0000u) >> 16u) | ((w0_lo & 0xFF000000u) >> 8u));
+            emit(2, (w0_hi & 0x00FFu) | ((w0_hi & 0xFF00u) << 8u));
+            emit(3, ((w0_hi & 0x00FF0000u) >> 16u) | ((w0_hi & 0xFF000000u) >> 8u));
+            emit(4, (w1_lo & 0x00FFu) | ((w1_lo & 0xFF00u) << 8u));
+            emit(5, ((w1_lo & 0x00FF0000u) >> 16u) | ((w1_lo & 0xFF000000u) >> 8u));
+            emit(6, (w1_hi & 0x00FFu) | ((w1_hi & 0xFF00u) << 8u));
+            emit(7, ((w1_hi & 0x00FF0000u) >> 16u) | ((w1_hi & 0xFF000000u) >> 8u));
+            return b;
+        };
+
+        // One K=16 step: TM MatA 2D loads, then TM DPAS for column half 0 and TM for half 1.
+        auto step = [&](es::simd<uint32_t, 16> w00, es::simd<uint32_t, 16> w01,
+                        es::simd<uint32_t, 16> w10, es::simd<uint32_t, 16> w11,
+                        es::simd<uint16_t, 16> uw0, es::simd<uint16_t, 16> uw1,
+                        int g, int k_off) SYCL_ESIMD_FUNCTION {
+            es::simd<hf, 128> a[TM];
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                a[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
+                    P_rot, p_surf_w, p_surf_h, p_surf_w, k_off, m0 + mi * 8);
+            }
+            es::simd<hf, 256> b = unpack(w00, w01, uw0, g);
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                acc[mi][0] = xmx::dpas<8, 8, float>(acc[mi][0], b, a[mi]);
+            }
+            b = unpack(w10, w11, uw1, g);
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                acc[mi][1] = xmx::dpas<8, 8, float>(acc[mi][1], b, a[mi]);
+            }
+        };
+
+        for (int ur = 0; ur < K / 64; ++ur) {
+            const size_t urow = static_cast<size_t>(ur) * N_sz;
+            const es::simd<uint16_t, 16> uw0 = es::block_load<uint16_t, 16>(u_pack + urow + n0);
+            const es::simd<uint16_t, 16> uw1 = es::block_load<uint16_t, 16>(u_pack + urow + n0 + 16);
+            const int r_ur = ur * 8;
+            if constexpr (!PREFETCH_2X) {
+                #pragma unroll 1
+                for (int g = 0; g < 4; ++g) {
+                    const int r0 = r_ur + g * 2;
+                    const size_t q0 = static_cast<size_t>(r0) * N_sz + n0;
+                    const size_t q1 = static_cast<size_t>(r0 + 1) * N_sz + n0;
+                    step(es::block_load<uint32_t, 16>(q_pack + q0),
+                         es::block_load<uint32_t, 16>(q_pack + q1),
+                         es::block_load<uint32_t, 16>(q_pack + q0 + 16),
+                         es::block_load<uint32_t, 16>(q_pack + q1 + 16),
+                         uw0, uw1, g, r0 * 8);
+                }
+            } else {
+                // Prefetch two complete K=16 steps of packed W; MatA stays scoped to one
+                // step so register pressure stays inside 128 GRFs.
+                #pragma unroll 1
+                for (int g = 0; g < 4; g += 2) {
+                    const int ra = r_ur + g * 2;
+                    const int rb = ra + 2;
+                    const size_t qa0 = static_cast<size_t>(ra) * N_sz + n0;
+                    const size_t qa1 = static_cast<size_t>(ra + 1) * N_sz + n0;
+                    const size_t qb0 = static_cast<size_t>(rb) * N_sz + n0;
+                    const size_t qb1 = static_cast<size_t>(rb + 1) * N_sz + n0;
+                    const auto wa00 = es::block_load<uint32_t, 16>(q_pack + qa0);
+                    const auto wa01 = es::block_load<uint32_t, 16>(q_pack + qa1);
+                    const auto wa10 = es::block_load<uint32_t, 16>(q_pack + qa0 + 16);
+                    const auto wa11 = es::block_load<uint32_t, 16>(q_pack + qa1 + 16);
+                    const auto wb00 = es::block_load<uint32_t, 16>(q_pack + qb0);
+                    const auto wb01 = es::block_load<uint32_t, 16>(q_pack + qb1);
+                    const auto wb10 = es::block_load<uint32_t, 16>(q_pack + qb0 + 16);
+                    const auto wb11 = es::block_load<uint32_t, 16>(q_pack + qb1 + 16);
+                    step(wa00, wa01, wa10, wa11, uw0, uw1, g, ra * 8);
+                    step(wb00, wb01, wb10, wb11, uw0, uw1, g + 1, rb * 8);
+                }
+            }
+        }
+
+        const es::simd<float, 16> dr0 = es::block_load<float, 16>(d_row + n0);
+        const es::simd<float, 16> dr1 = es::block_load<float, 16>(d_row + n0 + 16);
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                acc[mi][0].template select<16, 1>(r * 16) *= dr0;
+                acc[mi][1].template select<16, 1>(r * 16) *= dr1;
+            }
+            const int mt = m0 + mi * 8;
+            if (mt + 8 <= M) {
+                esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0,      mt, acc[mi][0]);
+                esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0 + 16, mt, acc[mi][1]);
+            } else {
+                // M tail: only rows < M are written; padded rows are dropped.
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int m_row = mt + r;
+                    if (m_row < M) {
+                        float* yrow = Y + static_cast<size_t>(m_row) * N_sz + n0;
+                        const es::simd<float, 16> v0 = acc[mi][0].template select<16, 1>(r * 16);
+                        const es::simd<float, 16> v1 = acc[mi][1].template select<16, 1>(r * 16);
+                        es::block_store<float, 16>(yrow, v0);
+                        es::block_store<float, 16>(yrow + 16, v1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+// Launches EsimdXeBit4XmxKernel<4, 4, 2, true> when every precondition holds, else returns
+// false and the caller falls back to the joint_matrix XMX paths (bit-identical output).
+// B70_XEBIT4_ESIMD_XMX=0 disables it for A/B runs.
+inline bool try_launch_xebit4_esimd_xmx(
+    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    int N, int K, int M, int Mpad, const float* bias, bool add_to_y
+) {
+    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
+    constexpr int WG_N  = 4;
+    constexpr int WG_M  = 2;
+    using Kern = EsimdXeBit4XmxKernel<4, WG_N, WG_M, true>;
+    constexpr int BM_WG = Kern::BM_WG;   // 64
+    constexpr int BN_WG = Kern::BN_WG;   // 128
+    constexpr long long SURF_MAX = 1LL << 24;  // Xe2 2D LSC limit: width/pitch bytes and height rows
+
+    if (!use_esimd_xmx) return false;
+    // Plain-store epilogue only: bias / accumulate go through the joint_matrix kernels.
+    if (bias != nullptr || add_to_y) return false;
+    if (M < BM_WG || N < BN_WG || (N % BN_WG) != 0 || K < 64 || (K % 64) != 0) return false;
+
+    const int gn = N / BN_WG;
+    const int gm = (M + BM_WG - 1) / BM_WG;
+    // Every MatA 2D read (rows up to gm * 64 - 1) must be inside the zero-padded P_rot.
+    if (Mpad < gm * BM_WG) return false;
+    // Too few WGs to fill the 32 Xe-cores (e.g. M=64..128 with N=256..512): keep the old paths.
+    if (static_cast<long long>(gn) * static_cast<long long>(gm) < 32) return false;
+    // P_rot surface: width = pitch = K*2 bytes (K % 64 == 0 -> 128 B multiple), height = Mpad rows.
+    // Y surface: width = pitch = N*4 bytes (N % 128 == 0 -> 512 B multiple), height = M rows.
+    if (2LL * K > SURF_MAX || 4LL * N > SURF_MAX || static_cast<long long>(Mpad) > SURF_MAX) return false;
+
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
+    const uint16_t* up = reinterpret_cast<const uint16_t*>(W + xebit4_u_offset(N, K));
+    const float*    dr = reinterpret_cast<const float*>(W + xebit4_d_offset(N, K));
+    // 2D LSC surface bases must be 64 B aligned; keep the W streams 64 B aligned as well.
+    auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
+    if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
+
+    prof_emit(q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm) * WG_M),
+                          sycl::range<2>(WG_N, WG_M)),
+        Kern{qp, up, dr, P_rot, Y, N, K, M, Mpad}));
+    return true;
+}
+
 inline void launch_xebit4_gemm(
     sycl::queue& q, const uint8_t* W, const float* X, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
@@ -1135,6 +1373,9 @@ inline void launch_xebit4_gemm(
                 else              launch_gemm_xebit4_xmx_impl<1, 2>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
             }
         } else {
+            // Wave-8D: ESIMD XMX dense kernel first (bit-exact to NT2/MT4/MT8; it never takes a
+            // shape the K-split path would). Returns false -> the joint_matrix paths below.
+            if (try_launch_xebit4_esimd_xmx(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
             static const bool use_nt2 = env_flag("B70_XEBIT4_XMX_NT2", true);
             if (use_nt2 && M >= 128 && (N % 128) == 0 && ((N / 128) * ((M + 31) / 32) >= 64)) {
                 if ((N % 256) == 0 && ((N / 256) * ((M + 31) / 32) >= 128)) {
