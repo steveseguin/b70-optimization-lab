@@ -1178,6 +1178,34 @@ class TestLocalMaxxingQwen4Harness(unittest.TestCase):
 
 
 class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
+    def test_discovers_arcane_bundle_before_legacy_and_keeps_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            engines = home / "engines"
+            arcane = engines / "arcane-v1.0-universal-bmg_g31-ubuntu2404-x86_64"
+            legacy = engines / "b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64"
+            for engine in (arcane, legacy):
+                for path in ("bin", "lib", "serve"):
+                    (engine / path).mkdir(parents=True)
+                (engine / "server.py").touch()
+                (engine / "serve" / "universal_server.py").touch()
+            (arcane / "bin" / "b70_engine").symlink_to("arcane")
+            (legacy / "bin" / "b70_engine").touch()
+            (legacy / "lib" / "libsycl.so.9").touch()
+            with mock.patch.dict(os.environ, {"B70_HOME": td}, clear=True):
+                # An incomplete Arcane install must not hide a working legacy bundle.
+                self.assertEqual(downloader.find_installed_universal_engine(), legacy)
+                self.assertEqual(downloader.find_installed_inkling2_engine(), legacy)
+                self.assertEqual(hardware.find_sycl_runtime(), str(legacy / "lib/libsycl.so.9"))
+                (arcane / "bin" / "arcane").touch()
+                (arcane / "lib" / "libsycl.so.9").touch()
+                self.assertEqual(downloader.find_installed_universal_engine(), arcane)
+                self.assertEqual(downloader.find_installed_inkling2_engine(), arcane)
+                self.assertEqual(hardware.find_sycl_runtime(), str(arcane / "lib/libsycl.so.9"))
+                with mock.patch.dict(os.environ, {"B70_ENGINE_DIR": str(legacy)}):
+                    self.assertEqual(downloader.find_installed_universal_engine(), legacy)
+                    self.assertEqual(downloader.find_installed_inkling2_engine(), legacy)
+
     def test_inkling2_routes_through_single_unified_b70_engine(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
