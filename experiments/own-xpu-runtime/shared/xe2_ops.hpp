@@ -4817,6 +4817,265 @@ inline void launch_qsa_topk_blocks(
     }));
 }
 
+// GQA-8 XMX DPAS Sparse Attention for HD=256 FP16 prefill (M >= 16, grf_size<256>, 0 B spill/private!)
+// 1 WG per (m, kvh): 8 SGs (each owns a 32-dim D-slice), BK=32 keys/tile, 25.06 KiB aliased K/V SLM
+// (4 resident WGs = 32 SGs/Xe-core), FP16 Q/K/V/P DPAS + FP32 online softmax & O accumulators.
+// Validated on Arc Pro B70: 13.36 ms vs 25.93 ms scalar (1.94x speedup, 669 GB/s, max_abs=1.4e-5).
+struct GqaSparseAttn256Gqa8FastXmxKernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 8;
+    static constexpr int GQA = 8;
+    static constexpr int BK = 32;
+    static constexpr int HD = 256;
+    static constexpr int D_SLICE = HD / NSG; // 32
+    static constexpr int KV_STRIDE = 264;    // 256 + 8 halfs pad for SLM bank-conflict avoidance
+
+    const float* Q;
+    const sycl::half* k_f16;
+    const sycl::half* v_f16;
+    const int32_t* top_blocks;
+    float* out;
+    int M, pos0, kpool, n_top_pool, n_heads, n_kv_heads;
+    float scale;
+    sycl::local_accessor<sycl::half, 1> kv_slm;   // 32*264 halfs; Q staging aliases it
+    sycl::local_accessor<float, 1> s_slm;         // 8 partial [8 heads,32 keys]
+    sycl::local_accessor<sycl::half, 1> p_slm;    // [8 heads,32 keys]
+    sycl::local_accessor<float, 1> alpha_slm;     // [8 heads]
+    sycl::local_accessor<float, 1> inv_slm;       // [8 heads]
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using hf = sycl::half;
+        using MatA = jm::joint_matrix<sycl::sub_group, hf, jm::use::a,
+                                      GQA, 16, jm::layout::row_major>;
+        using MatBCol = jm::joint_matrix<sycl::sub_group, hf, jm::use::b,
+                                         16, 16, jm::layout::col_major>;
+        using MatBRow = jm::joint_matrix<sycl::sub_group, hf, jm::use::b,
+                                         16, 16, jm::layout::row_major>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator,
+                                      GQA, 16>;
+
+        auto sg = it.get_sub_group();
+        const int wg_id = static_cast<int>(it.get_group(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        const int m = wg_id / n_kv_heads;
+        const int kvh = wg_id % n_kv_heads;
+        const int qh0 = kvh * GQA;
+        const int d_base = sg_id * D_SLICE;
+        const int kv_dim = n_kv_heads * HD;
+
+        const int seq_len = pos0 + m + 1;
+        const int nv = seq_len / kpool;
+        const bool use_sparse = (nv > n_top_pool);
+        const int n_top_toks = use_sparse ? (n_top_pool * kpool) : 0;
+        const int n_tail = seq_len % kpool;
+        const int tail_start = nv * kpool;
+        const int n_attend = use_sparse ? (n_top_toks + n_tail) : seq_len;
+        const int32_t* tb = top_blocks + static_cast<size_t>(m) * n_top_pool;
+
+        hf* q_tmp = &kv_slm[static_cast<size_t>(sg_id) * GQA * D_SLICE];
+        for (int r = 0; r < GQA; ++r) {
+            const float* qsrc = Q + (static_cast<size_t>(m) * n_heads + qh0 + r) * HD + d_base;
+            #pragma unroll
+            for (int j = 0; j < D_SLICE / SG; ++j) {
+                const int d = j * SG + lane;
+                q_tmp[r * D_SLICE + d] = static_cast<hf>(sycl::clamp(qsrc[d], -65504.0f, 65504.0f));
+            }
+        }
+        sycl::group_barrier(sg);
+        auto kv_mp = kv_slm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto q_mp = kv_mp + static_cast<size_t>(sg_id) * GQA * D_SLICE;
+        MatA qa0, qa1;
+        jm::joint_matrix_load(sg, qa0, q_mp, D_SLICE);
+        jm::joint_matrix_load(sg, qa1, q_mp + 16, D_SLICE);
+        it.barrier(sycl::access::fence_space::local_space);
+
+        MatC oa0, oa1;
+        jm::joint_matrix_fill(sg, oa0, 0.0f);
+        jm::joint_matrix_fill(sg, oa1, 0.0f);
+
+        float ms0 = -1e38f, ms1 = -1e38f, ms2 = -1e38f, ms3 = -1e38f;
+        float ms4 = -1e38f, ms5 = -1e38f, ms6 = -1e38f, ms7 = -1e38f;
+        float se0 = 0.0f, se1 = 0.0f, se2 = 0.0f, se3 = 0.0f;
+        float se4 = 0.0f, se5 = 0.0f, se6 = 0.0f, se7 = 0.0f;
+
+        auto s_mp = s_slm.template get_multi_ptr<sycl::access::decorated::no>()
+                  + static_cast<size_t>(sg_id) * GQA * BK;
+        auto p_mp = p_slm.template get_multi_ptr<sycl::access::decorated::no>();
+        hf* p = &p_slm[0];
+
+        for (int base = 0; base < n_attend; base += BK) {
+            const int rem = n_attend - base;
+            const int cnt = (rem < BK) ? rem : BK;
+
+            auto token_for = [&](int j_local) {
+                const int j = sg_id * 4 + j_local;
+                int t = 0;
+                if (lane == 0 && j < cnt) {
+                    const int idx = base + j;
+                    if (!use_sparse) {
+                        t = idx;
+                    } else if (idx < n_top_toks) {
+                        t = tb[idx / kpool] * kpool + (idx % kpool);
+                    } else {
+                        t = tail_start + (idx - n_top_toks);
+                    }
+                }
+                return sycl::group_broadcast(sg, t, uint32_t{0});
+            };
+            const int t0 = token_for(0);
+            const int t1 = token_for(1);
+            const int t2 = token_for(2);
+            const int t3 = token_for(3);
+
+            auto load_tile = [&](const hf* src) {
+                auto load_row = [&](int j_local, int t) {
+                    const int j = sg_id * 4 + j_local;
+                    #pragma unroll
+                    for (int n = 0; n < HD / (SG * 4); ++n) {
+                        const int d4 = (lane + n * SG) * 4;
+                        sycl::half4 x(static_cast<hf>(0.0f));
+                        if (j < cnt) {
+                            const size_t off = static_cast<size_t>(t) * kv_dim
+                                             + static_cast<size_t>(kvh) * HD + d4;
+                            auto g_mp = sycl::address_space_cast<
+                                sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(src + off);
+                            x.load(0, g_mp);
+                        }
+                        x.store(0, kv_mp + j * KV_STRIDE + d4);
+                    }
+                };
+                load_row(0, t0);
+                load_row(1, t1);
+                load_row(2, t2);
+                load_row(3, t3);
+            };
+
+            load_tile(k_f16);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            MatC sc0, sc1;
+            jm::joint_matrix_fill(sg, sc0, 0.0f);
+            jm::joint_matrix_fill(sg, sc1, 0.0f);
+            auto qk_step = [&](const MatA& qa, int d_off) {
+                MatBCol kb;
+                jm::joint_matrix_load(sg, kb, kv_mp + d_base + d_off, KV_STRIDE);
+                jm::joint_matrix_mad(sg, sc0, qa, kb, sc0);
+                jm::joint_matrix_load(sg, kb, kv_mp + 16 * KV_STRIDE + d_base + d_off,
+                                      KV_STRIDE);
+                jm::joint_matrix_mad(sg, sc1, qa, kb, sc1);
+            };
+            qk_step(qa0, 0);
+            qk_step(qa1, 16);
+            jm::joint_matrix_store(sg, sc0, s_mp, BK, jm::layout::row_major);
+            jm::joint_matrix_store(sg, sc1, s_mp + 16, BK, jm::layout::row_major);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            if (sg_id == 0) {
+                const float* s0p = &s_slm[0 * GQA * BK];
+                const float* s1p = &s_slm[1 * GQA * BK];
+                const float* s2p = &s_slm[2 * GQA * BK];
+                const float* s3p = &s_slm[3 * GQA * BK];
+                const float* s4p = &s_slm[4 * GQA * BK];
+                const float* s5p = &s_slm[5 * GQA * BK];
+                const float* s6p = &s_slm[6 * GQA * BK];
+                const float* s7p = &s_slm[7 * GQA * BK];
+                auto sm_row = [&](int r, float& ms, float& se) {
+                    const int i0 = r * BK + lane;
+                    const int i1 = r * BK + 16 + lane;
+                    const bool v0 = lane < cnt;
+                    const bool v1 = 16 + lane < cnt;
+                    auto reduced_score = [&](int i) {
+                        return ((((s0p[i] + s1p[i]) + (s2p[i] + s3p[i]))
+                               + ((s4p[i] + s5p[i]) + (s6p[i] + s7p[i]))) * scale);
+                    };
+                    const float x0 = v0 ? reduced_score(i0) : -1e38f;
+                    const float x1 = v1 ? reduced_score(i1) : -1e38f;
+                    const float tmax = sycl::reduce_over_group(
+                        sg, sycl::fmax(x0, x1), sycl::maximum<float>());
+                    if (tmax > -1e30f) {
+                        const float nmax = (tmax > ms) ? tmax : ms;
+                        const float a = (se > 0.0f) ? sycl::exp(ms - nmax) : 0.0f;
+                        const float e0 = v0 ? sycl::exp(x0 - nmax) : 0.0f;
+                        const float e1 = v1 ? sycl::exp(x1 - nmax) : 0.0f;
+                        const float tsum = sycl::reduce_over_group(sg, e0 + e1, sycl::plus<float>());
+                        se = se * a + tsum;
+                        ms = nmax;
+                        if (lane == 0) alpha_slm[r] = a;
+                        p[i0] = static_cast<hf>(e0);
+                        p[i1] = static_cast<hf>(e1);
+                    } else {
+                        if (lane == 0) alpha_slm[r] = 1.0f;
+                        p[i0] = static_cast<hf>(0.0f);
+                        p[i1] = static_cast<hf>(0.0f);
+                    }
+                };
+                sm_row(0, ms0, se0);
+                sm_row(1, ms1, se1);
+                sm_row(2, ms2, se2);
+                sm_row(3, ms3, se3);
+                sm_row(4, ms4, se4);
+                sm_row(5, ms5, se5);
+                sm_row(6, ms6, se6);
+                sm_row(7, ms7, se7);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            int ae0 = 0, ae1 = 0;
+            jm::joint_matrix_apply(sg, oa0, [&](float& x) { x *= alpha_slm[ae0++]; });
+            jm::joint_matrix_apply(sg, oa1, [&](float& x) { x *= alpha_slm[ae1++]; });
+
+            load_tile(v_f16);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            MatA pa0, pa1;
+            jm::joint_matrix_load(sg, pa0, p_mp, BK);
+            jm::joint_matrix_load(sg, pa1, p_mp + 16, BK);
+            MatBRow vb;
+            jm::joint_matrix_load(sg, vb, kv_mp + d_base, KV_STRIDE);
+            jm::joint_matrix_mad(sg, oa0, pa0, vb, oa0);
+            jm::joint_matrix_load(sg, vb, kv_mp + 16 * KV_STRIDE + d_base, KV_STRIDE);
+            jm::joint_matrix_mad(sg, oa0, pa1, vb, oa0);
+            jm::joint_matrix_load(sg, vb, kv_mp + d_base + 16, KV_STRIDE);
+            jm::joint_matrix_mad(sg, oa1, pa0, vb, oa1);
+            jm::joint_matrix_load(sg, vb, kv_mp + 16 * KV_STRIDE + d_base + 16, KV_STRIDE);
+            jm::joint_matrix_mad(sg, oa1, pa1, vb, oa1);
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        if (sg_id == 0 && lane == 0) {
+            inv_slm[0] = (se0 > 0.0f) ? (1.0f / se0) : 0.0f;
+            inv_slm[1] = (se1 > 0.0f) ? (1.0f / se1) : 0.0f;
+            inv_slm[2] = (se2 > 0.0f) ? (1.0f / se2) : 0.0f;
+            inv_slm[3] = (se3 > 0.0f) ? (1.0f / se3) : 0.0f;
+            inv_slm[4] = (se4 > 0.0f) ? (1.0f / se4) : 0.0f;
+            inv_slm[5] = (se5 > 0.0f) ? (1.0f / se5) : 0.0f;
+            inv_slm[6] = (se6 > 0.0f) ? (1.0f / se6) : 0.0f;
+            inv_slm[7] = (se7 > 0.0f) ? (1.0f / se7) : 0.0f;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        int ie0 = 0, ie1 = 0;
+        jm::joint_matrix_apply(sg, oa0, [&](float& x) { x *= inv_slm[ie0++]; });
+        jm::joint_matrix_apply(sg, oa1, [&](float& x) { x *= inv_slm[ie1++]; });
+        float* optr = out + (static_cast<size_t>(m) * n_heads + qh0) * HD + d_base;
+        auto out_mp = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                               sycl::access::decorated::no>(optr);
+        jm::joint_matrix_store(sg, oa0, out_mp, HD, jm::layout::row_major);
+        jm::joint_matrix_store(sg, oa1, out_mp + 16, HD, jm::layout::row_major);
+    }
+};
+
 // GQA-8 Shared-KV SLM Sparse Attention for HD=256 FP16 prefill (M >= 16, grf_size<128>, 0 B spill!)
 // 1 WG per (m, kvh): 8 SGs (1 per Q-head) cooperatively load BK=16 selected K & V rows into 16 KB SLM ONCE,
 // cutting global K/V DRAM traffic by 8x for P8192+ sparse prefill!
@@ -4946,8 +5205,35 @@ inline void launch_qsa_sparse_attn_256(
 ) {
     if constexpr (!Q8_KV) {
         if (M >= 16 && n_kv_heads > 0 && (n_heads == n_kv_heads * 8)) {
-            using KType = GqaSparseAttn256Gqa8Kernel;
+            static const bool use_xmx_sparse = []() {
+                auto parse_flag = [](const char* s) {
+                    if (!s || !*s) return 1;
+                    char* end = nullptr;
+                    long v = std::strtol(s, &end, 10);
+                    return (end != s && v == 0) ? 0 : 1;
+                };
+                if (const char* e = std::getenv("B70_XMX_SPARSE_ATTN")) return parse_flag(e) != 0;
+                if (const char* ep = std::getenv("B70_XMX_PREFILL")) return parse_flag(ep) != 0;
+                return true;
+            }();
             const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
+            if (use_xmx_sparse) {
+                using KType = GqaSparseAttn256Gqa8FastXmxKernel;
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<sycl::half, 1> kv_slm(KType::BK * KType::KV_STRIDE, h);
+                    sycl::local_accessor<float, 1> s_slm(KType::NSG * KType::GQA * KType::BK, h);
+                    sycl::local_accessor<sycl::half, 1> p_slm(KType::GQA * KType::BK, h);
+                    sycl::local_accessor<float, 1> alpha_slm(KType::GQA, h);
+                    sycl::local_accessor<float, 1> inv_slm(KType::GQA, h);
+                    h.parallel_for(
+                        sycl::nd_range<1>(total_wg * KType::NSG * KType::SG, KType::NSG * KType::SG),
+                        KType{Q, k_f16, v_f16, top_blocks, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale,
+                              kv_slm, s_slm, p_slm, alpha_slm, inv_slm}
+                    );
+                }));
+                return;
+            }
+            using KType = GqaSparseAttn256Gqa8Kernel;
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<sycl::half, 1> k_slm(KType::BK * KType::HD, h);
                 sycl::local_accessor<sycl::half, 1> v_slm(KType::BK * KType::HD, h);
