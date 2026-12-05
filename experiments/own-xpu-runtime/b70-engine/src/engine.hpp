@@ -59,6 +59,9 @@ public:
         } else {
             GGUFFile gguf(gguf_path, ple_path);
             cfg = gguf.cfg;
+            // Qwen4 configures its own TP kernels in both standalone loaders.
+            // The other graphs share the BF16 decode launchers as well.
+            if (cfg.arch != "qwen4exp") xebit4_set_multi_gpu(cards.size() > 1);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||

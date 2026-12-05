@@ -1502,6 +1502,12 @@ struct GemvBf16R2EsimdKernel {
     }
 };
 
+// NEO serializes multi-card ESIMD launches at 16 work-items. Kernels that
+// split K keep their logical partition count when using a smaller workgroup.
+inline int bf16_decode_workgroup(int width = 16) {
+    return width == 16 && xebit4_is_multi_gpu() ? 8 : width;
+}
+
 template <int M_CONST>
 inline void launch_gemv_bf16_esimd(
     sycl::queue& q,
@@ -1510,7 +1516,7 @@ inline void launch_gemv_bf16_esimd(
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
-    constexpr int WG = 16;
+    const int WG = bf16_decode_workgroup();
     if constexpr (M_CONST <= 2) {
         if (N >= 4096 && K >= 1024) {
             const int n_pairs = (N + 1) / 2;
@@ -1624,7 +1630,7 @@ inline void launch_qkv_bf16_esimd(
     const float* X, float* Yq, float* Yk, float* Yv,
     int Nq, int Nkv, int K, int M
 ) {
-    constexpr int WG = 16;
+    const int WG = bf16_decode_workgroup();
     const int total_n = Nq + 2 * Nkv;
     const size_t glob = static_cast<size_t>((total_n + WG - 1) / WG) * WG;
     const uint16_t* wq16 = reinterpret_cast<const uint16_t*>(Wq);
@@ -7582,15 +7588,11 @@ struct ShexpGateUpBf16EsimdKernel {
         };
     }
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void write_partial(int row0, int split) const SYCL_ESIMD_FUNCTION {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * R * 32>();
-
-        const int row0 = static_cast<int>(it.get_group(0)) * R;
-        const int tid  = static_cast<int>(it.get_local_id(0));
         const int k_per_th = K / WG_TH;
-        const int k_start  = tid * k_per_th;
+        const int k_start  = split * k_per_th;
         const int k_end    = k_start + k_per_th;
 
         const uint16_t* wg[R];
@@ -7640,8 +7642,19 @@ struct ShexpGateUpBf16EsimdKernel {
                 pg[m] = es::reduce<float>(ag[r][m], std::plus<>{});
                 pu[m] = es::reduce<float>(au[r][m], std::plus<>{});
             }
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((tid * R + r) * 32 +  0), pg);
-            es::slm_block_store<float, 4>(static_cast<uint32_t>((tid * R + r) * 32 + 16), pu);
+            es::slm_block_store<float, 4>(static_cast<uint32_t>((split * R + r) * 32 +  0), pg);
+            es::slm_block_store<float, 4>(static_cast<uint32_t>((split * R + r) * 32 + 16), pu);
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        es::slm_init<WG_TH * R * 32>();
+        const int row0 = static_cast<int>(it.get_group(0)) * R;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        write_partial(row0, tid);
+        if constexpr (WG_TH == 16) {
+            if (it.get_local_range(0) == 8) write_partial(row0, tid + 8);
         }
         es::barrier();
 
@@ -7673,8 +7686,9 @@ inline void launch_shexp_gate_up_bf16_esimd(
     const float* X, float* act_out, int N, int K
 ) {
     const int num_wgs = (N + R - 1) / R;
+    const int wg = bf16_decode_workgroup(WG_TH);
     prof_emit(q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_TH, WG_TH),
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * wg, wg),
         ShexpGateUpBf16EsimdKernel<WG_TH, M_CONST, R>{W_gate, W_up, X, act_out, N, K}
     ));
 }
@@ -7910,15 +7924,11 @@ struct GdnBetaAlphaBf16EsimdKernel {
         };
     }
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void write_partial(int row, int split) const SYCL_ESIMD_FUNCTION {
         namespace es = sycl::ext::intel::esimd;
         constexpr auto al = es::properties{es::alignment<16>};
-        es::slm_init<WG_TH * 16>();
-
-        const int row = static_cast<int>(it.get_group(0));
-        const int tid = static_cast<int>(it.get_local_id(0));
         const int k_per_th = K / WG_TH;
-        const int k_start  = tid * k_per_th;
+        const int k_start  = split * k_per_th;
         const int k_end    = k_start + k_per_th;
         const uint16_t* wr = W_ba + static_cast<size_t>(row) * static_cast<size_t>(K);
 
@@ -7939,7 +7949,18 @@ struct GdnBetaAlphaBf16EsimdKernel {
         es::simd<float, 4> part = 0.0f;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) part[m] = es::reduce<float>(acc[m], std::plus<>{});
-        es::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 16), part);
+        es::slm_block_store<float, 4>(static_cast<uint32_t>(split * 16), part);
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        es::slm_init<WG_TH * 16>();
+        const int row = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        write_partial(row, tid);
+        if constexpr (WG_TH == 16) {
+            if (it.get_local_range(0) == 8) write_partial(row, tid + 8);
+        }
         es::barrier();
 
         if (tid == 0) {
@@ -7980,8 +8001,9 @@ inline void launch_gdn_beta_alpha_bf16_esimd(
     float* beta_out, float* g_out, int hv_local, int K
 ) {
     const int N = 2 * hv_local;
+    const int wg = bf16_decode_workgroup(WG_TH);
     prof_emit(q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(N) * WG_TH, WG_TH),
+        sycl::nd_range<1>(static_cast<size_t>(N) * wg, wg),
         GdnBetaAlphaBf16EsimdKernel<WG_TH, M_CONST>{W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K}
     ));
 }
