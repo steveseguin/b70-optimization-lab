@@ -10,6 +10,18 @@ Reusable, lane-agnostic utilities extracted from the DeepSeek V4.1 and Inkling-2
 | [`check-journal-faults.sh`](check-journal-faults.sh) | Scans `journalctl -k` since a given timestamp for exact `xe` / GPU fault signatures (`Fault response`, `CAT error`, `engine reset`, `coredump`, `GuC.*crash`, `device inaccessible`). Exits non-zero on any hit. |
 | [`lint-do-not-repeat.py`](lint-do-not-repeat.py) | Validates any lane's `DO-NOT-REPEAT.md` table (exact 4 columns `Idea \| Result \| Evidence \| Re-open when`, zero empty cells, contiguous GFM table). |
 
+## Measuring idle power
+
+`hwmon-power.sh` reports the configured power cap and accumulated energy, not
+instantaneous watts. Read-only does not mean passive:
+[the Xe driver's hwmon read path](https://github.com/torvalds/linux/blob/e1055cbfd6eb578417f3ce983cf44462e8465267/drivers/gpu/drm/xe/xe_hwmon.c)
+takes a runtime power-management reference. Polling can wake a suspended GPU or
+delay its return to idle.
+
+For an idle baseline, stop GPU telemetry pollers, allow the system to settle,
+and use an external meter. Label that result as whole-system wall power, not
+per-card power. Keep it separate from energy measurements taken during a workload.
+
 ## Mandatory B70 / Xe2 Rules for New Lanes
 
 1. **One `sycl::context(dev)` per card, always:** DPC++'s default platform context mirrors device USM 1:1 into host RAM and OOMs 15 GiB hosts.
