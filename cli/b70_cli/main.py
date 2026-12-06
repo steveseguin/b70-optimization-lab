@@ -268,7 +268,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
-    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'bundled in engine releases (zero oneAPI required)'}")
+    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'not found (included in the B70 runtime download)'}")
     ink_dir = find_installed_inkling2_engine()
     univ_dir = find_installed_universal_engine()
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
