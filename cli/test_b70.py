@@ -536,6 +536,45 @@ class TestConfigAndTop(unittest.TestCase):
                 cfg2 = config.remove_model_dir(mdir)
                 self.assertNotIn(str(mdir.resolve()), cfg2["model_dirs"])
 
+    def test_serve_port_precedence(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}):
+            with mock.patch.object(main, "run_daemon", return_value=0) as run:
+                self.assertEqual(main.main(["serve"]), 0)
+                self.assertEqual(run.call_args.kwargs["port"], 8001)
+
+                with mock.patch("sys.stdout"):
+                    self.assertEqual(main.main(["config", "set", "default_port", "8017"]), 0)
+                self.assertEqual(main.main(["serve"]), 0)
+                self.assertEqual(run.call_args.kwargs["port"], 8017)
+                self.assertEqual(main.main(["serve", "--port", "8001"]), 0)
+                self.assertEqual(run.call_args.kwargs["port"], 8001)
+
+    def test_detached_serve_uses_saved_port_for_child_and_probe(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}):
+            with mock.patch("sys.stdout"):
+                self.assertEqual(main.main(["config", "set", "default_port", "8017"]), 0)
+                with (
+                    mock.patch.object(main.subprocess, "Popen") as popen,
+                    mock.patch.object(main, "_http_json", return_value={}) as http,
+                ):
+                    popen.return_value.poll.return_value = None
+                    self.assertEqual(main.main(["serve", "-d"]), 0)
+
+            child = popen.call_args.args[0]
+            self.assertEqual(child[child.index("--port") + 1], "8017")
+            http.assert_called_once_with("http://127.0.0.1:8017/admin/status", timeout=2.0)
+
+    def test_serve_rejects_invalid_saved_port_without_launching(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}):
+            with mock.patch("sys.stdout"):
+                self.assertEqual(main.main(["config", "set", "default_port", "65536"]), 0)
+            with mock.patch.object(main, "run_daemon", return_value=0) as run, mock.patch("sys.stderr") as err:
+                self.assertEqual(main.main(["serve"]), 1)
+                run.assert_not_called()
+                self.assertIn("default_port", "".join(c.args[0] for c in err.write.call_args_list))
+                self.assertEqual(main.main(["serve", "--port", "8020"]), 0)
+                self.assertEqual(run.call_args.kwargs["port"], 8020)
+
     def test_render_top_frame_without_daemon(self):
         frame = main._render_top_frame(
             None,

@@ -405,6 +405,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    if args.port is None:
+        port = load_config()["default_port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
+        args.port = port
+
     initial_load = None
     if args.model:
         entry = _ensure_model_present(args.model, yes=args.yes)
@@ -940,13 +946,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_run.set_defaults(func=cmd_run)
 
-    p_srv = sub.add_parser("serve", help="Start the local OpenAI + /admin control daemon.")
+    p_srv = sub.add_parser(
+        "serve",
+        help="Start the local OpenAI + /admin control daemon.",
+        epilog="Without --port, use the saved default_port (8001 if not configured).",
+    )
     p_srv.add_argument("model", nargs="?", default=None, help="Optional initial model to load at startup.")
     _add_launch_args(p_srv)
     p_srv.add_argument("--auto-switch", action="store_true", help="Auto-swap models on OpenAI /v1/* requests.")
     p_srv.add_argument("-d", "--daemon", action="store_true", help="Run detached in the background.")
     p_srv.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
-    p_srv.set_defaults(func=cmd_serve)
+    p_srv.set_defaults(func=cmd_serve, port=None)
 
     p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
     p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
