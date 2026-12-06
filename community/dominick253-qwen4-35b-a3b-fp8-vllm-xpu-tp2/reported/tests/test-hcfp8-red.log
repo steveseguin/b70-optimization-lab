@@ -1,0 +1,51 @@
+/opt/venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:299: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the "fixture" caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+Running 12 items in this shard
+FFFFFFFFFFFF                                                             [100%]
+=================================== FAILURES ===================================
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+/src/tests/models/qwen4_exp/test_hc_quant.py:120: TypeError: GatedResidual.__init__() got an unexpected keyword argument 'quant_config'
+E   AssertionError: model.py:287 GatedResidual lacks quant_config
+    assert 'quant_config' in {'prefix'}
+/src/tests/models/qwen4_exp/test_hc_quant.py:267: AssertionError: model.py:287 GatedResidual lacks quant_config
+E   AssertionError: mtp.py:284 GatedResidual lacks quant_config
+    assert 'quant_config' in {'prefix', 'use_combine'}
+/src/tests/models/qwen4_exp/test_hc_quant.py:267: AssertionError: mtp.py:284 GatedResidual lacks quant_config
+E   assert 'quant_config' in mappingproxy(OrderedDict({'self': <Parameter "self">, 'config': <Parameter "config: vllm.models.qwen4_exp.common.hyper...rConnectionConfig">, 'use_combine': <Parameter "use_combine: bool = True">, 'prefix': <Parameter "prefix: str = ''">}))
+     +  where mappingproxy(OrderedDict({'self': <Parameter "self">, 'config': <Parameter "config: vllm.models.qwen4_exp.common.hyper...rConnectionConfig">, 'use_combine': <Parameter "use_combine: bool = True">, 'prefix': <Parameter "prefix: str = ''">})) = <Signature (self, config: vllm.models.qwen4_exp.common.hyperconnection.HyperConnectionConfig, use_combine: bool = True, prefix: str = '') -> None>.parameters
+     +    where <Signature (self, config: vllm.models.qwen4_exp.common.hyperconnection.HyperConnectionConfig, use_combine: bool = True, prefix: str = '') -> None> = <function signature at 0x7f60684f3270>(<function GatedResidual.__init__ at 0x7f5d2f78d380>)
+     +      where <function signature at 0x7f60684f3270> = inspect.signature
+     +      and   <function GatedResidual.__init__ at 0x7f5d2f78d380> = GatedResidual.__init__
+/src/tests/models/qwen4_exp/test_hc_quant.py:273: assert 'quant_config' in mappingproxy(OrderedDict({'self': <Parameter "self">, 'config': <Parameter "config: vllm.models.qwen4_exp.common.hyper...rConnectionConfig">, 'use_combine': <Parameter "use_combine: bool = True">, 'prefix': <Parameter "prefix: str = ''">}))
+=========================== short test summary info ============================
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_targets_resolve_online_fp8_for_per_layer_hc
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_targets_resolve_online_fp8_for_final_mixer
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_only_targeted_hc_layers_are_quantized
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_without_hc_targets_everything_stays_unquantized[none]
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_without_hc_targets_everything_stays_unquantized[checkpoint_only]
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_without_hc_targets_everything_stays_unquantized[other_targets]
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_triton_up_gate_mix_is_disabled_when_up_is_quantized
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_triton_up_gate_mix_enabled_when_only_down_is_quantized
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_padded_down_inject_rows_get_a_finite_positive_scale
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_every_gated_residual_site_threads_the_quant_config[model.py]
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_every_gated_residual_site_threads_the_quant_config[mtp.py]
+FAILED tests/models/qwen4_exp/test_hc_quant.py::test_gated_residual_accepts_quant_config
+12 failed, 8 warnings in 1.27s

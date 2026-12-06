@@ -1,0 +1,15 @@
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+vllm/distributed/engram_pool/verbs.py:257
+  /src/vllm/distributed/engram_pool/verbs.py:257: DeprecationWarning: Due to '_pack_', the 'mlx5_wqe_ctrl_seg' Structure will use memory layout compatible with MSVC (Windows). If this is intended, set _layout_ to 'ms'. The implicit default is deprecated and slated to become an error in Python 3.19.
+    class mlx5_wqe_ctrl_seg(Structure):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/models/qwen4_exp/test_ple_xpu.py::test_ngram_embedding_disk_offload_returns_checkpoint_rows[bf16]
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 4 passed, 14 deselected, 5 warnings in 9.40s

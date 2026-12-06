@@ -1,0 +1,30 @@
+{
+ "tag": "QUAL-FP8C",
+ "base": "http://127.0.0.1:18001",
+ "date": "2026-12-06T04:07:07Z",
+ "gsm8k": {
+  "n": 200,
+  "correct": 198,
+  "acc": 0.99,
+  "finish": {
+   "stop": 200
+  },
+  "completion_tokens": 29781,
+  "wall_s": 69.9
+ },
+ "needle": {
+  "prompt_tokens": 171587,
+  "found": 5,
+  "of": 5,
+  "latency_s": 52.2,
+  "finish": "stop",
+  "content": "passkey 1: 67767\npasskey 2: 25315\npasskey 3: 10981\npasskey 4: 21880\npasskey 5: 86313"
+ },
+ "tool": {
+  "ok": true,
+  "args": {
+   "city": "Paris"
+  },
+  "finish": "tool_calls"
+ }
+}

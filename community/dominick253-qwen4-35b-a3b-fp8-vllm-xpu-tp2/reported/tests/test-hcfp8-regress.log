@@ -1,0 +1,49 @@
+/opt/venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:299: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the "fixture" caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+Running 502 items in this shard
+..................ssssssssssssssssssssssssssssssssssssssssssssssssssssss [ 14%]
+ssssssssssssssssssssFsFsFsFsFsFs..............ss........................ [ 28%]
+ssss..ssssssssss...........sssssssssssssssssssssssssssssssssssssssssssss [ 43%]
+ssssssssssssssssss.sssssssssssssssssssssssssssssssssssssssssssssssssssss [ 57%]
+.ssssssssssssss..........EEEEEEE.sssssssssssssssssssssssssssssssssssssss [ 71%]
+ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss [ 86%]
+sssssssssssssssssssssssssssssssssssssssssssssssssss...................   [100%]
+==================================== ERRORS ====================================
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[4-0-4] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[4-1-8] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[4-3-8] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[4-4-8] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[4-5-16] _
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[2-3-8] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+_ ERROR at setup of test_qsa_ring_capacity_covers_one_speculative_step[3-2-8] __
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+=================================== FAILURES ===================================
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+E   RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+/src/vllm/config/device.py:46: RuntimeError: Failed to infer device type, please set the environment variable `VLLM_LOGGING_LEVEL=DEBUG` to turn on verbose logging to help debug the issue.
+=========================== short test summary info ============================
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[spec-padding-False-cpu]
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[spec-padding-True-cpu]
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[mixed-padding-False-cpu]
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[mixed-padding-True-cpu]
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[non-spec-False-cpu]
+FAILED tests/models/qwen4_exp/test_ple.py::test_ple_metadata_preserves_request_and_token_order[non-spec-True-cpu]
+6 failed, 101 passed, 390 skipped, 20 warnings, 7 errors in 106.67s (0:01:46)
+<sys>:0: DeprecationWarning: builtin type swigvarlink has no __module__ attribute

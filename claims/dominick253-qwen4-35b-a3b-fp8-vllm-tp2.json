@@ -1,0 +1,28 @@
+{
+  "id": "dominick253-qwen4-35b-a3b-fp8-vllm-tp2",
+  "model": "Qwen4-35B-A3B",
+  "recipe": {
+    "engine": "vllm-xpu",
+    "quant": "FP8",
+    "speedup": "MTP2",
+    "cards": 2,
+    "tp": 2
+  },
+  "claimed": {
+    "tok_s": 125.5,
+    "metric": "contributor report: single-stream decode tok/s, (completion-1)/(t_last-t_first), 768 output tokens, ignore_eos, thinking on, rounds 120.8/128.5/125.5 (median shown); c4 sum-of-streams 327.8/326.6, c4 wall 314.8/310.2; online FP8 W8A16 dense + fp8 KV, 262144 context",
+    "date": "2026-12-06",
+    "by": "dominick253",
+    "evidence": "community/dominick253-qwen4-35b-a3b-fp8-vllm-xpu-tp2/STATUS.md"
+  },
+  "status": "submitted",
+  "history": [
+    {
+      "date": "2026-12-06",
+      "event": "submitted"
+    }
+  ],
+  "submitter": {
+    "url": "https://github.com/dominick253"
+  }
+}
