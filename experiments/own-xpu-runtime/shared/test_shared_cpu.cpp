@@ -3399,6 +3399,153 @@ static void test_wave8i_ddtree() {
                 "on every tree, PLE tree rows == serial rows, MTP shortlist widening, env parsing\n");
 }
 
+// Wave-8J: speed-mode MoE top-k contract. Qwen4Graph's TU needs SYCL, so this is a 1:1 reference model of its
+// quality controls (qwen4_graph.hpp: speed_topk_for, set_quality_mode, set_runtime_option "speed_topk" /
+// "dflash", reset) pinning the truth table; change both together. The CLI passes topk -1 when --speed-topk
+// is absent (b70_engine.cpp), `O mode N` passes -1 too.
+namespace wave8j {
+using b70::QualityMode;
+struct SpeedTopkModel {
+    int E = 8;                       // cfg.expert_used_count
+    bool has_moe = true;
+    int spec_max_attached = 0, spec_max = 0;
+    int cur_pos = 0;
+    QualityMode quality_mode = QualityMode::Lossless;
+    int speed_topk = 0, speed_topk_cfg = b70::kSpeedTopKDefault;
+    bool speed_topk_explicit = false;
+    bool speed_topk_pending = false;
+
+    int speed_topk_for(QualityMode m) const {
+        if (!has_moe || m != QualityMode::Speed) return 0;
+        if (!speed_topk_explicit && spec_max > 0) return 0;
+        return (speed_topk_cfg > 0 && speed_topk_cfg < E) ? speed_topk_cfg : 0;
+    }
+    bool set_quality_mode(int mode, int topk_cfg) {
+        if (mode < 0 || mode > 2 || cur_pos > 0) return false;
+        if (topk_cfg == 0) { speed_topk_cfg = has_moe ? E : 0; speed_topk_explicit = true; }
+        else if (topk_cfg > 0) { speed_topk_cfg = has_moe ? std::max(1, std::min(topk_cfg, E)) : topk_cfg; speed_topk_explicit = true; }
+        const QualityMode qm = static_cast<QualityMode>(mode);
+        speed_topk = speed_topk_for(qm);
+        speed_topk_pending = false;
+        quality_mode = qm;
+        return true;
+    }
+    bool opt_speed_topk(int val) {
+        if (cur_pos > 0) return false;
+        if (!has_moe) return val <= 0;
+        if (val > E) return false;
+        if (val < 0) { speed_topk_cfg = b70::kSpeedTopKDefault; speed_topk_explicit = false; }
+        else {
+            speed_topk_cfg = val;
+            speed_topk_explicit = true;
+            if (val > 0 && val < E) quality_mode = QualityMode::Speed;
+        }
+        speed_topk = speed_topk_for(quality_mode);
+        speed_topk_pending = false;
+        return true;
+    }
+    bool opt_speed_delta_milli(int val) {
+        if (cur_pos > 0 || val < 0) return false;
+        if (val > 0) quality_mode = QualityMode::Speed;
+        return true;
+    }
+    bool opt_dflash(int val) {
+        if (spec_max_attached <= 0) return val == 0;
+        spec_max = (val <= 0) ? 0 : ((val == 1) ? spec_max_attached : std::min(val, spec_max_attached));
+        if (cur_pos == 0) { speed_topk = speed_topk_for(quality_mode); speed_topk_pending = false; }
+        else speed_topk_pending = true;
+        return true;
+    }
+    void reset() {
+        cur_pos = 0;
+        if (speed_topk_pending) { speed_topk = speed_topk_for(quality_mode); speed_topk_pending = false; }
+    }
+    int moe_top_k() const { return (speed_topk > 0 && speed_topk < E) ? speed_topk : E; }
+};
+
+static SpeedTopkModel make(bool dflash) {
+    SpeedTopkModel g;
+    if (dflash) g.spec_max_attached = g.spec_max = 7;   // attach_dflash runs before apply_quality_mode
+    return g;
+}
+
+static void test_speed_topk_contract() {
+    static_assert(b70::kSpeedTopKDefault == 6, "speed default top-k");
+    // 1. CLI default (no --speed-topk): DFlash-2 keeps every expert; serial / MTP decode prunes to 6.
+    { auto g = make(true);  assert(g.set_quality_mode(2, -1) && g.moe_top_k() == 8 && g.speed_topk == 0); }
+    { auto g = make(false); assert(g.set_quality_mode(2, -1) && g.moe_top_k() == 6); }
+    // 2. Explicit --speed-topk is always honoured, DFlash-2 or not (0 and E = every expert).
+    for (bool df : {true, false}) {
+        for (int k : {1, 4, 6, 7}) { auto g = make(df); assert(g.set_quality_mode(2, k) && g.moe_top_k() == k); }
+        { auto g = make(df); assert(g.set_quality_mode(2, 8) && g.moe_top_k() == 8); }
+        { auto g = make(df); assert(g.set_quality_mode(2, 0) && g.moe_top_k() == 8 && g.speed_topk_explicit); }
+        { auto g = make(df); assert(g.set_quality_mode(2, 99) && g.moe_top_k() == 8); }   // clamped to E
+    }
+    // 3. Lossless / balanced never prune; the stored explicit setting comes back with `O mode 2`.
+    {
+        auto g = make(true);
+        assert(g.set_quality_mode(0, 4) && g.moe_top_k() == 8);
+        assert(g.set_quality_mode(1, -1) && g.moe_top_k() == 8);
+        assert(g.set_quality_mode(2, -1) && g.moe_top_k() == 4);
+        assert(g.set_quality_mode(0, -1) && g.moe_top_k() == 8 && g.speed_topk == 0);
+    }
+    // 4. `O speed_topk N`: explicit wins under DFlash-2 and labels Speed; 0 = every expert (explicit);
+    //    -1 restores the automatic default; > E is refused and changes nothing.
+    {
+        auto g = make(true);
+        assert(g.opt_speed_topk(6) && g.quality_mode == QualityMode::Speed && g.moe_top_k() == 6);
+        assert(!g.opt_speed_topk(9) && g.moe_top_k() == 6 && g.speed_topk_cfg == 6);
+        assert(g.opt_speed_topk(0) && g.moe_top_k() == 8 && g.speed_topk_explicit);
+        assert(g.opt_dflash(0) && g.moe_top_k() == 8);   // explicit 0 stays every expert without the drafter
+        assert(g.opt_speed_topk(-1) && !g.speed_topk_explicit && g.moe_top_k() == 6);
+        assert(g.opt_dflash(1) && g.moe_top_k() == 8);
+    }
+    // 5. Fail closed on a non-empty sequence: nothing changes.
+    {
+        auto g = make(true);
+        assert(g.set_quality_mode(2, -1));
+        g.cur_pos = 5;
+        assert(!g.set_quality_mode(0, -1) && !g.set_quality_mode(2, 4) && !g.opt_speed_topk(4) && !g.opt_speed_topk(-1));
+        assert(g.quality_mode == QualityMode::Speed && g.moe_top_k() == 8 && !g.speed_topk_explicit);
+    }
+    // 6. `O dflash N` re-resolves the automatic top-k on an empty sequence only; mid-sequence the routing a
+    //    sequence started with stays until reset(). An explicit setting ignores the drafter state.
+    {
+        auto g = make(true);
+        assert(g.set_quality_mode(2, -1) && g.moe_top_k() == 8);
+        assert(g.opt_dflash(0) && g.moe_top_k() == 6);
+        assert(g.opt_dflash(3) && g.moe_top_k() == 8 && g.spec_max == 3);
+        g.cur_pos = 40;
+        assert(g.opt_dflash(0) && g.moe_top_k() == 8);   // mid-sequence: unchanged
+        g.reset();
+        assert(g.moe_top_k() == 6);
+        assert(g.opt_dflash(1) && g.spec_max == 7 && g.moe_top_k() == 8);
+        assert(g.opt_speed_topk(6) && g.opt_dflash(0) && g.moe_top_k() == 6 && g.opt_dflash(1) && g.moe_top_k() == 6);
+    }
+    // 7. No drafter attached: `O dflash N > 0` is refused, the default stays 6; non-MoE models never prune.
+    //    `O speed_delta_milli` alone in lossless does not silently activate pruning after `R`.
+    {
+        auto g = make(false);
+        assert(g.set_quality_mode(2, -1) && !g.opt_dflash(1) && g.opt_dflash(0) && g.moe_top_k() == 6);
+        auto d2 = make(false);
+        assert(d2.opt_speed_delta_milli(100) && d2.moe_top_k() == 8);
+        d2.cur_pos = 5;
+        d2.reset();
+        assert(d2.moe_top_k() == 8);
+        SpeedTopkModel d;
+        d.has_moe = false;
+        assert(d.set_quality_mode(2, 4) && d.speed_topk == 0 && d.opt_speed_topk(0) && !d.opt_speed_topk(3));
+    }
+}
+} // namespace wave8j
+
+static void test_wave8j_speed_topk() {
+    wave8j::test_speed_topk_contract();
+    std::printf("[PASS] Wave-8J speed-mode MoE top-k: default 6 without DFlash-2 / every expert with it, explicit "
+                "--speed-topk / O speed_topk always honoured, O speed_topk -1 = automatic, lossless/balanced never "
+                "prune, O dflash re-resolves only on an empty sequence, fail-closed on a non-empty one\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -3428,6 +3575,7 @@ int main() {
     test_wave8g_bf16_decode_wire();
     test_wave8h_df2_shortlist();
     test_wave8i_ddtree();
+    test_wave8j_speed_topk();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();

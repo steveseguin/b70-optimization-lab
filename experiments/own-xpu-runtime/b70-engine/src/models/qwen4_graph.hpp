@@ -438,59 +438,37 @@ public:
         const int32_t* rows = nullptr;
         int row_start = 0;
         int row_end = 0;
-        bool do_prefetch = true;
+        bool do_prefetch = true;   // per-row advice on cache misses (also the fallback of a part with no pages)
         bool use_pread = false;
-        const uint64_t* dedup_pages = nullptr;
-        int n_dedup_pages = 0;
-        std::atomic<int> prefetch_done{0};
+        bool part_pages = false;   // Wave-8J: each part first advises the deduplicated pages of its own rows
 
-        void set(Qwen4Graph* s, const int32_t* r, int rs, int re, bool pf,
-                 const uint64_t* dp = nullptr, int ndp = 0, bool pread_mode = false) noexcept {
+        void set(Qwen4Graph* s, const int32_t* r, int rs, int re, bool pf, bool pread_mode = false,
+                 bool part_pages_mode = false) noexcept {
             self = s;
             rows = r;
             row_start = rs;
             row_end = re;
             do_prefetch = pf;
             use_pread = pread_mode;
-            dedup_pages = dp;
-            n_dedup_pages = ndp;
-            prefetch_done.store(0, std::memory_order_relaxed);
+            part_pages = part_pages_mode;
         }
     };
 
+    // Wave-8J: the page advice of a prefill gather runs per part, inside the PLE workers. It was one global
+    // dedup + sort on the calling thread BEFORE Layer 0 was enqueued (1.5 ms of idle GPU at P2048 = 32,768 rows)
+    // plus a spin barrier across parts. A part preads only its own rows, so advising its own pages first keeps
+    // the deep async NVMe queue the advice exists for (cold 32K rows on this host: advice + pread 39-47 ms vs
+    // pread alone 310 ms at 7 threads), with no barrier.
     static void ple_task_thunk(void* raw, int part_idx, int part_cnt) {
         auto* tc = static_cast<PLETaskCtx*>(raw);
-        if (tc->do_prefetch && tc->dedup_pages && tc->n_dedup_pages > 0) {
-            const int p0 = (tc->n_dedup_pages * part_idx) / part_cnt;
-            const int p1 = (tc->n_dedup_pages * (part_idx + 1)) / part_cnt;
-            if (p1 > p0 && tc->self->ple_madvise && tc->self->ple_owned_file) {
-                if (tc->use_pread) {
-                    const uint64_t foff_base = tc->self->ple_file_off;
-                    for (int p = p0; p < p1; ++p) {
-                        tc->self->ple_owned_file->advise_fd_willneed(
-                            foff_base + tc->dedup_pages[p], 4096u);
-                    }
-                } else {
-                    for (int p = p0; p < p1; ++p) {
-                        tc->self->ple_owned_file->advise_willneed(
-                            tc->self->ple_table_ptr + tc->dedup_pages[p], 4096u);
-                    }
-                }
-            }
-            if (part_cnt > 1) {
-                tc->prefetch_done.fetch_add(1, std::memory_order_release);
-                while (tc->prefetch_done.load(std::memory_order_acquire) < part_cnt) {
-                    tp_cpu_pause();
-                }
-            }
-        }
         const int n_total = tc->row_end - tc->row_start;
         if (n_total <= 0) return;
         const int lo = tc->row_start + (n_total * part_idx) / part_cnt;
         const int hi = tc->row_start + (n_total * (part_idx + 1)) / part_cnt;
         if (hi <= lo) return;
-        const bool need_row_pf = tc->do_prefetch && !(tc->dedup_pages && tc->n_dedup_pages > 0);
-        tc->self->dequant_ple_range(tc->rows, lo, hi, need_row_pf, tc->use_pread);
+        bool row_pf = tc->do_prefetch;
+        if (tc->part_pages && tc->self->advise_ple_row_pages(tc->rows + lo, hi - lo, tc->use_pread)) row_pf = false;
+        tc->self->dequant_ple_range(tc->rows, lo, hi, row_pf, tc->use_pread);
     }
 
     ModelConfig cfg;
@@ -579,6 +557,10 @@ public:
     float speed_delta = 0.0f;
     int speed_topk_cfg = kSpeedTopKDefault;
     float speed_delta_cfg = kSpeedDeltaDefault;
+    // Wave-8J: speed_topk_cfg came from the user (--speed-topk, `O speed_topk N`, a set_quality_mode topk >= 0)
+    // rather than the default. Only the default yields to an active DFlash-2 drafter; see speed_topk_for().
+    bool speed_topk_explicit = false;
+    bool speed_topk_pending = false;  // set by mid-sequence `O dflash N`; applied on next reset()
     long long spec_relaxed_tot = 0;  // session drafts accepted by the relaxed rule (speed mode diagnostics)
     long long df2_relaxed = 0;       // per-request DFlash-2 drafts accepted by the relaxed rule
     bool use_mtp_shortlist = false;
@@ -1047,7 +1029,6 @@ public:
     // so they always outlive every device queue (and ple_host_buf/ple_cache/ple_owned_file outlive ple_pool)!
     std::vector<std::vector<int32_t>> slot_token_history;
     std::vector<int32_t> ple_rows_buf;
-    std::vector<uint64_t> ple_dedup_pages;
     PageAlignedBuffer<float> ple_host_buf;
     PLERowCache ple_cache;
     std::vector<PageAlignedBuffer<int32_t>> h_tok_stage;
@@ -1312,7 +1293,6 @@ public:
             ple_table_ptr = ple_owned_file->data + ple_byte_off;
             ple_owned_file->advise_random(ple_table_ptr, ple_ti->nbytes);
             ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
-            ple_dedup_pages.reserve(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
             ple_host_buf.resize(static_cast<size_t>(prefill_chunk_cap) * ple_emb_dim);
             const int req_cache_rows = env_int("B70_PLE_CACHE_ROWS", 262144);
             if (req_cache_rows > 0) {
@@ -2290,7 +2270,6 @@ public:
                 }
             }
             ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
-            ple_dedup_pages.reserve(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
             ple_host_buf.resize(static_cast<size_t>(prefill_chunk_cap) * ple_emb_dim);
             const int req_cache_rows = env_int("B70_PLE_CACHE_ROWS", 262144);
             if (req_cache_rows > 0) {
@@ -3459,6 +3438,11 @@ public:
         const size_t ssm_slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(std::max(wide_slots, n_ssm_slabs)) : 1u;
         df2_finish_request_stats();
         wide_state_dirty = false;
+        // Wave-8J: a mid-sequence `O dflash N` takes effect on the automatic speed top-k from here on.
+        if (speed_topk_pending) {
+            speed_topk = speed_topk_for(quality_mode);
+            speed_topk_pending = false;
+        }
         df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         lk_shadow.reset();
@@ -3533,6 +3517,14 @@ public:
             if (val <= 0) spec_max = 0;
             else if (val == 1) spec_max = spec_max_attached;
             else spec_max = std::min(val, spec_max_attached);
+            // Wave-8J: the default speed top-k follows the drafter, but a sequence keeps the MoE routing it
+            // started with: re-resolve now only on an empty sequence (reset() re-resolves otherwise).
+            if (cur_pos == 0 && !wide_state_dirty) {
+                speed_topk = speed_topk_for(quality_mode);
+                speed_topk_pending = false;
+            } else {
+                speed_topk_pending = true;
+            }
             return true;
         }
         if (key == "mtp") {
@@ -3544,14 +3536,22 @@ public:
         // Wave-8E direct speed tuning (active immediately, and remembered for `O mode 2`). Quality
         // controls change only on an empty sequence (`R` first); an active lossy value labels the
         // graph Speed; 0 clears both the active value and the stored `O mode 2` setting.
+        // Wave-8J: any N >= 0 is explicit and always honoured (DFlash-2 or not); N < 0 restores the
+        // automatic default (kSpeedTopKDefault without DFlash-2, every expert with it).
         if (key == "speed_topk") {
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (!has_moe) return val <= 0;
-            if (val <= 0) { speed_topk = 0; speed_topk_cfg = 0; return true; }  // every expert
             if (val > cfg.expert_used_count) return false;
-            speed_topk_cfg = val;
-            speed_topk = (val < cfg.expert_used_count) ? val : 0;
-            if (speed_topk > 0) quality_mode = QualityMode::Speed;
+            if (val < 0) {
+                speed_topk_cfg = kSpeedTopKDefault;
+                speed_topk_explicit = false;
+            } else {
+                speed_topk_cfg = val;  // 0 = every expert
+                speed_topk_explicit = true;
+                if (val > 0 && val < cfg.expert_used_count) quality_mode = QualityMode::Speed;
+            }
+            speed_topk = speed_topk_for(quality_mode);
+            speed_topk_pending = false;
             return true;
         }
         if (key == "speed_delta_milli") {
@@ -3571,21 +3571,32 @@ public:
         if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
         if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
         if (cur_pos > 0 || wide_state_dirty) return false;
+        // topk_cfg < 0 keeps the stored setting AND whether it was explicit (the CLI passes -1 when
+        // --speed-topk is absent; `O mode N` always does).
         if (topk_cfg == 0) {
             speed_topk_cfg = has_moe ? cfg.expert_used_count : 0;  // every expert
+            speed_topk_explicit = true;
         } else if (topk_cfg > 0) {
             speed_topk_cfg = has_moe ? std::max(1, std::min(topk_cfg, cfg.expert_used_count)) : topk_cfg;
+            speed_topk_explicit = true;
         }
         if (delta_cfg >= 0.0f) speed_delta_cfg = delta_cfg;  // NaN fails the test and keeps the old value
-        if (mode == static_cast<int>(QualityMode::Speed)) {
-            speed_topk = (has_moe && speed_topk_cfg < cfg.expert_used_count) ? speed_topk_cfg : 0;
-            speed_delta = speed_delta_cfg;
-        } else {
-            speed_topk = 0;
-            speed_delta = 0.0f;
-        }
-        quality_mode = static_cast<QualityMode>(mode);
+        const QualityMode qm = static_cast<QualityMode>(mode);
+        speed_topk = speed_topk_for(qm);
+        speed_topk_pending = false;
+        speed_delta = (qm == QualityMode::Speed) ? speed_delta_cfg : 0.0f;
+        quality_mode = qm;
         return true;
+    }
+    // Wave-8J: active MoE top-k for mode m (0 = every expert). Lossless / balanced never prune. Speed prunes to
+    // speed_topk_cfg, except that the DEFAULT keeps every expert while a DFlash-2 drafter is active: the drafter
+    // was trained against the unpruned target, and pruning 8 -> 6 under it cut code AL 5.20 -> 3.49 (1x XeBit4
+    // 324.4 -> 282.0 tok/s, below lossless). Speed + DFlash-2 then relies on Q8_0 KV, the BF16 wire and relaxed
+    // acceptance. Serial decode and MTP keep kSpeedTopKDefault; an explicit setting always wins.
+    int speed_topk_for(QualityMode m) const noexcept {
+        if (!has_moe || m != QualityMode::Speed) return 0;
+        if (!speed_topk_explicit && spec_max > 0) return 0;
+        return (speed_topk_cfg > 0 && speed_topk_cfg < cfg.expert_used_count) ? speed_topk_cfg : 0;
     }
     int active_moe_top_k() const override { return has_moe ? moe_top_k() : 0; }
     const char* decode_wire_active() const override {
@@ -3607,7 +3618,7 @@ public:
 private:
     bool prefill_pipeline_available() const {
         // DFlash-2 taps rk.d_cur per micro-batch inside the flat trunk loop; the pipelined path is not tapped.
-        if (spec_max > 0) return false;
+        if (df2 || spec_max > 0) return false;
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
@@ -3750,8 +3761,13 @@ private:
         const bool up_q8_ok = (hw.up.type == GGML_Q8_0_P && (hc_lr % 64 == 0)) ||
                               (hw.up.type == GGML_Q8_0   && (hc_lr % 32 == 0));
         const bool up_bf16_ok = (hw.up.type == GGML_BF16 && (hc_lr % 32 == 0));
-        const bool want_up_p1 = (!wide) && xmx_prefill_on &&
-                                ((Md >= 64 && up_q8_ok) || (Md >= 33 && up_bf16_ok));
+        // Wave-8J: Q8 joins BF16 at M >= 33 (was 64). hc_down_inject_silu_xmx emits P1 from M >= 33 (MT=2 FP16
+        // path), launch_gemm_normed_xmx takes its FP16 reuse path from M >= 33, and both ESIMD pre-mean kernels
+        // tile M in 32-row tiles with per-row m < M guards. M = 33..63 prompts / chunk tails now run the same
+        // hc_up family as M >= 64 (one launch on reused P1 instead of split_x + exact-split GEMM).
+        const uint32_t lo_src_type = (want_inject && hw.fused_down_inject) ? hw.down_inject.type : hw.down.type;
+        const bool up_p1_type_match = (lo_src_type == GGML_BF16) == (hw.up.type == GGML_BF16);
+        const bool want_up_p1 = (!wide) && xmx_prefill_on && (Md >= 33) && (up_q8_ok || up_bf16_ok) && up_p1_type_match;
         bool up_p1_ready = false;
 
         if (!skip_norm) {
@@ -3856,13 +3872,11 @@ private:
                                                                  cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok)) {
                         return cur_p_ok ? CurPack::xmx_bf16 : CurPack::none;
                     }
-                } else if (Md >= 64 && want_xe_rot) {
+                } else if (Md >= 33 && want_xe_rot) {
                     // Wave-8F: XeBit4 consumers need the rotated P_rot, so the non-rotating ESIMD hc_up kernel
                     // below is never used here (it cost a separate FWHT pass). If the fused kernel is off or
                     // does not fit, fall through to hc_up GEMM + launch_xebit4_hc_pre_gated_mean_fwht_f16.
                     // P_lo is FP16 only when the down weight that emitted it is not BF16 (BF16 emits 2-part BF16).
-                    const uint32_t lo_src_type = (want_inject && hw.fused_down_inject) ? hw.down_inject.type
-                                                                                       : hw.down.type;
                     if (hw.up.type == GGML_Q8_0_P && lo_src_type != GGML_BF16) {
                         ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                    static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0 +
@@ -3872,7 +3886,7 @@ private:
                             return CurPack::xebit_rotated;
                         }
                     }
-                } else if (Md >= 64) {
+                } else if (Md >= 33) {
                     bool cur_p16_ok = false;
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
@@ -3884,7 +3898,7 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-                if (!wide && Md >= 64) {
+                if (!wide && Md >= 33) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
                     launch_gemm_normed_xmx(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
                 } else {
@@ -5209,6 +5223,20 @@ private:
         out_pages.erase(std::unique(out_pages.begin(), out_pages.end()), out_pages.end());
     }
 
+    // Wave-8J: advise (WILLNEED) the deduplicated, sorted 4 KiB pages of rows[0, n_rows) the row cache will likely
+    // miss; called by each PLE worker part for its own rows. Returns false when nothing was advised (no owned table,
+    // B70_PLE_MADVISE=0, or every row a likely hit), so the caller falls back to per-row advice.
+    bool advise_ple_row_pages(const int32_t* rows, int n_rows, bool use_pread) const {
+        thread_local std::vector<uint64_t> pages;   // pageable scratch, kept per worker thread
+        build_dedup_ple_pages(rows, n_rows, pages);
+        if (pages.empty()) return false;
+        for (const uint64_t pg : pages) {
+            if (use_pread) ple_owned_file->advise_fd_willneed(ple_file_off + pg, 4096u);
+            else           ple_owned_file->advise_willneed(ple_table_ptr + pg, 4096u);
+        }
+        return true;
+    }
+
     void prefetch_ple_rows(const int32_t* rows, int n_rows) const {
         if (!ple_madvise || !has_ple || n_rows <= 0) return;
         if (ple_is_sharded) {
@@ -5977,7 +6005,7 @@ private:
             double pt0 = pr ? now_s() : 0.0;
             if (tp == 1 && ple_n_threads > 1) {
                 PLETaskCtx tc;
-                tc.set(this, ple_rows, ple_row_start, n_ple_rows, !ple_already_prefetched, nullptr, 0, ple_use_pread);
+                tc.set(this, ple_rows, ple_row_start, n_ple_rows, !ple_already_prefetched, ple_use_pread);
                 ple_pool.run_sync_parallel(&ple_task_thunk, &tc, ple_n_threads);
             } else {
                 dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched, ple_row_start);
@@ -6306,15 +6334,10 @@ public:
                     sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
                 }
                 const bool use_pread_now = ple_use_pread;
-                const uint64_t* dp = nullptr;
-                int ndp = 0;
-                if (ple_madvise && n_ple_rows > 16) {
-                    build_dedup_ple_pages(ple_rows_buf.data(), n_ple_rows, ple_dedup_pages);
-                    dp = ple_dedup_pages.data();
-                    ndp = static_cast<int>(ple_dedup_pages.size());
-                }
-                const bool pf_flag = (ndp > 0) ? ple_madvise : (use_pread_now ? ple_fadvise : ple_madvise);
-                ple_async_ctx.set(this, ple_rows_buf.data(), 0, n_ple_rows, pf_flag, dp, ndp, use_pread_now);
+                // Wave-8J: page dedup + advice run per part in the workers (advise_ple_row_pages), not here.
+                const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;
+                const bool pf_flag = use_pread_now ? ple_fadvise : ple_madvise;   // per-row fallback
+                ple_async_ctx.set(this, ple_rows_buf.data(), 0, n_ple_rows, pf_flag, use_pread_now, part_pages);
                 ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
                 async_ple_started = true;
             } else {
@@ -6480,15 +6503,10 @@ public:
                     sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
                 }
                 const bool use_pread_now = ple_use_pread;
-                const uint64_t* dp = nullptr;
-                int ndp = 0;
-                if (ple_madvise && n_ple_rows > 16) {
-                    build_dedup_ple_pages(ple_rows_buf.data(), n_ple_rows, ple_dedup_pages);
-                    dp = ple_dedup_pages.data();
-                    ndp = static_cast<int>(ple_dedup_pages.size());
-                }
-                const bool pf_flag = (ndp > 0) ? ple_madvise : (use_pread_now ? ple_fadvise : ple_madvise);
-                ple_async_ctx.set(this, ple_rows_buf.data(), 0, n_ple_rows, pf_flag, dp, ndp, use_pread_now);
+                // Wave-8J: page dedup + advice run per part in the workers (advise_ple_row_pages), not here.
+                const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;
+                const bool pf_flag = use_pread_now ? ple_fadvise : ple_madvise;   // per-row fallback
+                ple_async_ctx.set(this, ple_rows_buf.data(), 0, n_ple_rows, pf_flag, use_pread_now, part_pages);
                 ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
                 async_ple_started = true;
             } else {
@@ -6608,7 +6626,7 @@ public:
             } else if (has_ple && defer_ple_to_l0 && ple_pool.n_bg > 0) {
                 sync_upload_slot(0, ple_upload_evs[0], ple_ev_valid[0]);
                 compute_ple_rows_window(pos0, ver_toks, 1, ple_rows_buf.data());
-                ple_async_ctx.set(this, ple_rows_buf.data(), 0, cfg.ple_n_heads, /*do_prefetch=*/ple_pf_flag, nullptr, 0, ple_use_pread);
+                ple_async_ctx.set(this, ple_rows_buf.data(), 0, cfg.ple_n_heads, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
                 ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
                 ple_done_tok = 0;
                 ple_inflight = true;
@@ -6639,7 +6657,7 @@ public:
                     compute_ple_rows_window(pos0, ver_toks, j + 1, ple_rows_buf.data());
                     const int row_lo = j * cfg.ple_n_heads;
                     const int row_hi = (j + 1) * cfg.ple_n_heads;
-                    ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, nullptr, 0, ple_use_pread);
+                    ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
                     ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
                     ple_done_tok = j;
                     ple_inflight = true;
@@ -6717,7 +6735,7 @@ public:
                         compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data());
                         const int row_lo = (ple_done_tok + 1) * cfg.ple_n_heads;
                         const int row_hi = M_ver_cur * cfg.ple_n_heads;
-                        ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, nullptr, 0, ple_use_pread);
+                        ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
                         ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
                         ple_inflight = true;
                     }
@@ -6739,7 +6757,7 @@ public:
                     const int row_lo = (ple_done_tok + 1) * cfg.ple_n_heads;
                     const int row_hi = M_ver_cur * cfg.ple_n_heads;
                     PLETaskCtx tc;
-                    tc.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, nullptr, 0, ple_use_pread);
+                    tc.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
                     ple_pool.run_sync_parallel(&ple_task_thunk, &tc, ple_n_threads);
                 }
                 enqueue_upload_slot(0, ple_upload_evs[0], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[0]);
@@ -6755,7 +6773,7 @@ public:
                 sync_upload_slot(0, ple_upload_evs[0], ple_ev_valid[0]);
                 compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data());
                 PLETaskCtx tc;
-                tc.set(this, ple_rows_buf.data(), 0, M_ver_cur * cfg.ple_n_heads, /*do_prefetch=*/ple_pf_flag, nullptr, 0, ple_use_pread);
+                tc.set(this, ple_rows_buf.data(), 0, M_ver_cur * cfg.ple_n_heads, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
                 ple_pool.run_sync_parallel(&ple_task_thunk, &tc, ple_n_threads);
                 enqueue_upload_slot(0, ple_upload_evs[0], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[0]);
                 if (pr) {

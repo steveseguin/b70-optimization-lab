@@ -725,8 +725,9 @@ int main(int argc, char** argv) {
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
-                "                    speed   : balanced + MoE top-k pruning (--speed-topk, default 6) + relaxed speculative\n"
-                "                              acceptance within --speed-delta nats of the target argmax (default 1.50); lossy\n"
+                "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
+                "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
+                "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
                 "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
                 "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
@@ -761,7 +762,9 @@ int main(int argc, char** argv) {
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
-    const int speed_topk_cfg = (speed_topk_cli >= 0) ? speed_topk_cli : b70::kSpeedTopKDefault;
+    // Wave-8J: -1 (no --speed-topk) leaves the graph's automatic default: kSpeedTopKDefault for serial / MTP
+    // decode, every expert while a DFlash-2 drafter is active. Any --speed-topk N >= 0 is explicit and always wins.
+    const int speed_topk_cfg = speed_topk_cli;
     const float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
     if (quality != b70::QualityMode::Speed && (speed_topk_cli >= 0 || speed_delta_set)) {
         std::fprintf(stderr, "[b70_engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "

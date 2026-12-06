@@ -50,7 +50,7 @@ public:
                     const AdaptiveMtpConfig& mtp_adaptive = {},
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
-                    int speed_topk_cfg = kSpeedTopKDefault, float speed_delta_cfg = kSpeedDeltaDefault,
+                    int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
                     DecodeWire decode_wire = DecodeWire::Auto)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),

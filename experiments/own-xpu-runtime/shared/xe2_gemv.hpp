@@ -3986,7 +3986,7 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     // `O esimd_hc_up 1` switch it on). B70_ESIMD_XMX=0 still disables it for the whole process.
     static const bool esimd_xmx_on = env_flag("B70_ESIMD_XMX", true);
     const bool use_esimd_xmx = esimd_xmx_on && ::b70::esimd_hc_up_enabled();
-    if (!use_esimd_xmx || wtype != GGML_Q8_0_P || M < 64 || (E % 16) != 0 || (hc_lr % 256) != 0 || hc_lr < 256) {
+    if (!use_esimd_xmx || wtype != GGML_Q8_0_P || M < 33 || (E % 16) != 0 || (hc_lr % 256) != 0 || hc_lr < 256) {
         return false;
     }
     const size_t N = static_cast<size_t>(4) * static_cast<size_t>(E);

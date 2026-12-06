@@ -14,6 +14,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
@@ -2578,14 +2579,192 @@ struct EsimdXeBit4XmxKernel {
     }
 };
 
-// Launches EsimdXeBit4XmxKernel<4, 4, 2, true> when every precondition holds, else returns
-// false and the caller falls back to the joint_matrix XMX paths (bit-identical output).
-// B70_XEBIT4_ESIMD_XMX=0 disables it for A/B runs.
+// Wave-8J cooperative ESIMD XMX: 128x64 per WG, eight threads, and four-times
+// less packed-W traffic / unpack work per thread than the incumbent. Each thread
+// loads four packed rows for one 16-column tile and produces two adjacent K=16
+// tiles. SLM then shares every tile across the four M rows in the WG.
+// DOUBLE_BUFFER selects 16 KiB SLM + one barrier per K=64; otherwise 8 KiB +
+// two barriers. No thread returns before a barrier, including ragged-M tiles.
+template <bool DOUBLE_BUFFER>
+struct EsimdXeBit4XmxV2Kernel {
+    static constexpr int TM = 4;
+    static constexpr int TN = 2;
+    static constexpr int WG_N = 2;
+    static constexpr int WG_M = 4;
+    static constexpr int BM_WG = TM * 8 * WG_M;   // 128
+    static constexpr int BN_WG = TN * 16 * WG_N;  // 64
+    static constexpr uint32_t BUF_BYTES = 4 * WG_N * TN * 256 * sizeof(sycl::half);
+    static constexpr uint32_t SLM_BYTES = DOUBLE_BUFFER ? 2 * BUF_BYTES : BUF_BYTES;
+
+    const uint32_t* q_pack;
+    const uint16_t* u_pack;
+    const float* d_row;
+    const sycl::half* P_rot;
+    float* Y;
+    int N, K, M, Mpad;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es  = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+
+        es::slm_init<SLM_BYTES>();
+        const int ln = static_cast<int>(it.get_local_id(0));
+        const int lm = static_cast<int>(it.get_local_id(1));
+        const int gn = static_cast<int>(it.get_group(0));
+        const int n0 = (gn * WG_N + ln) * (TN * 16);
+        const int m0 = (static_cast<int>(it.get_group(1)) * WG_M + lm) * (TM * 8);
+        const size_t N_sz = static_cast<size_t>(N);
+        const unsigned q_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned q_surf_h = static_cast<unsigned>(K / 8) - 1u;
+        const unsigned p_surf_w = static_cast<unsigned>(K * 2) - 1u;
+        const unsigned p_surf_h = static_cast<unsigned>(Mpad) - 1u;
+        const unsigned y_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned y_surf_h = static_cast<unsigned>(M) - 1u;
+
+        es::simd<float, 128> acc[TM][TN];
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) acc[mi][ni] = 0.0f;
+        }
+
+        // (1024 + q) * ug - 1032 * ug == (q - 8) * ug. The final integer is
+        // in [-128,112], so explicit FP16 FMA is bit-identical to the incumbent.
+        auto unpack = [](es::simd<uint32_t, 16> w0, es::simd<uint32_t, 16> w1,
+                         es::simd<uint16_t, 16> uw, int g)
+            SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            const es::simd<hf, 16> ug =
+                es::simd<hf, 16>((uw >> static_cast<uint16_t>(4 * g)) &
+                                 static_cast<uint16_t>(0xFu)) + hf(1.0f);
+            es::simd<hf, 32> ug2;
+            ug2.template select<16, 2>(0) = ug;
+            ug2.template select<16, 2>(1) = ug;
+            const es::simd<hf, 32> bias = ug2 * hf(-1032.0f);
+            const es::simd<uint32_t, 16> w0_lo = w0 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w0_hi = (w0 >> 4u) & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_lo = w1 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_hi = (w1 >> 4u) & 0x0F0F0F0Fu;
+            es::simd<hf, 256> b;
+            auto emit = [&](int pair, es::simd<uint32_t, 16> bits) SYCL_ESIMD_FUNCTION {
+                bits |= 0x64006400u;
+                const es::simd<hf, 32> h2 = bits.template bit_cast_view<hf>();
+                b.template select<32, 1>(pair * 32) = esx::fma(h2, ug2, bias);
+            };
+            emit(0, (w0_lo & 0x00FFu) | ((w0_lo & 0xFF00u) << 8u));
+            emit(1, ((w0_lo & 0x00FF0000u) >> 16u) | ((w0_lo & 0xFF000000u) >> 8u));
+            emit(2, (w0_hi & 0x00FFu) | ((w0_hi & 0xFF00u) << 8u));
+            emit(3, ((w0_hi & 0x00FF0000u) >> 16u) | ((w0_hi & 0xFF000000u) >> 8u));
+            emit(4, (w1_lo & 0x00FFu) | ((w1_lo & 0xFF00u) << 8u));
+            emit(5, ((w1_lo & 0x00FF0000u) >> 16u) | ((w1_lo & 0xFF000000u) >> 8u));
+            emit(6, (w1_hi & 0x00FFu) | ((w1_hi & 0xFF00u) << 8u));
+            emit(7, ((w1_hi & 0x00FF0000u) >> 16u) | ((w1_hi & 0xFF000000u) >> 8u));
+            return b;
+        };
+        auto store_b = [](uint32_t off, es::simd<hf, 256> b) SYCL_ESIMD_FUNCTION {
+            es::slm_block_store<hf, 128>(off, b.template select<128, 1>(0));
+            es::slm_block_store<hf, 128>(off + 256u, b.template select<128, 1>(128));
+        };
+        auto load_b = [](uint32_t off) SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            es::simd<hf, 256> b;
+            b.template select<128, 1>(0) = es::slm_block_load<hf, 128>(off);
+            b.template select<128, 1>(128) = es::slm_block_load<hf, 128>(off + 256u);
+            return b;
+        };
+
+        for (int ur = 0; ur < K / 64; ++ur) {
+            const uint32_t buf = DOUBLE_BUFFER ? static_cast<uint32_t>(ur & 1) * BUF_BYTES : 0u;
+            const int tid = lm * WG_N + ln;
+            const int nt = tid & 3;
+            const int g0 = (tid >> 2) * 2;
+            const int pn = gn * BN_WG + nt * 16;
+            const int pr = ur * 8 + (tid >> 2) * 4;
+            const auto uw = es::block_load<uint16_t, 16>(
+                u_pack + static_cast<size_t>(ur) * N_sz + pn);
+            auto w = esx::lsc_load_2d<uint32_t, 16, 4, 1, false, false>(
+                q_pack, q_surf_w, q_surf_h, q_surf_w, pn, pr);
+            const uint32_t dst = buf + static_cast<uint32_t>(g0 * 4 + nt) * 512u;
+            store_b(dst, unpack(w.template select<16, 1>(0),
+                                w.template select<16, 1>(16), uw, g0));
+            store_b(dst + 4u * 512u, unpack(w.template select<16, 1>(32),
+                                            w.template select<16, 1>(48), uw, g0 + 1));
+            es::barrier();
+
+            #pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                // All threads remain in the K loop. A reads stay inside Mpad:
+                // m0 is 32-row aligned and every active m0 < M has m0+32 <= Mpad.
+                if (m0 < M) {
+                    const int k_off = (ur * 8 + g * 2) * 8;
+                    es::simd<hf, 128> a[TM];
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        a[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
+                            P_rot, p_surf_w, p_surf_h, p_surf_w, k_off, m0 + mi * 8);
+                    }
+                    const uint32_t src = buf + static_cast<uint32_t>((g * WG_N + ln) * TN) * 512u;
+                    es::simd<hf, 256> b = load_b(src);
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        acc[mi][0] = xmx::dpas<8, 8, float>(acc[mi][0], b, a[mi]);
+                    }
+                    b = load_b(src + 512u);
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        acc[mi][1] = xmx::dpas<8, 8, float>(acc[mi][1], b, a[mi]);
+                    }
+                }
+            }
+            if constexpr (!DOUBLE_BUFFER) es::barrier();
+        }
+
+        if (m0 < M) {
+            const auto dr0 = es::block_load<float, 16>(d_row + n0);
+            const auto dr1 = es::block_load<float, 16>(d_row + n0 + 16);
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    acc[mi][0].template select<16, 1>(r * 16) *= dr0;
+                    acc[mi][1].template select<16, 1>(r * 16) *= dr1;
+                }
+                const int mt = m0 + mi * 8;
+                if (mt + 8 <= M) {
+                    esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0, mt, acc[mi][0]);
+                    esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0 + 16, mt, acc[mi][1]);
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int m_row = mt + r;
+                        if (m_row < M) {
+                            float* yrow = Y + static_cast<size_t>(m_row) * N_sz + n0;
+                            es::block_store<float, 16>(yrow, acc[mi][0].template select<16, 1>(r * 16));
+                            es::block_store<float, 16>(yrow + 16, acc[mi][1].template select<16, 1>(r * 16));
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+// Wave-8J V2 runs when its predecessor's preconditions hold. V2=0 selects the
+// unchanged incumbent. A disabled ESIMD master switch or a shape unfit for both
+// continues to the existing joint_matrix fallbacks (all bit-identical).
+// B70_XEBIT4_ESIMD_XMX=0 and B70_XEBIT4_ESIMD_XMX_V2=0 enable A/B runs.
 inline bool try_launch_xebit4_esimd_xmx(
     sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
     int N, int K, int M, int Mpad, const float* bias, bool add_to_y
 ) {
     static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
+    static const bool use_v2 = env_flag("B70_XEBIT4_ESIMD_XMX_V2", true);
     constexpr int WG_N  = 4;
     constexpr int WG_M  = 2;
     using Kern = EsimdXeBit4XmxKernel<4, WG_N, WG_M, true>;
@@ -2614,6 +2793,27 @@ inline bool try_launch_xebit4_esimd_xmx(
     // 2D LSC surface bases must be 64 B aligned; keep the W streams 64 B aligned as well.
     auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
     if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
+
+    if (use_v2) {
+        using V2 = EsimdXeBit4XmxV2Kernel<false>;
+        const int v2_gn = N / V2::BN_WG;
+        const int v2_gm = (M + V2::BM_WG - 1) / V2::BM_WG;
+        const sycl::range<2> global(static_cast<size_t>(v2_gn * V2::WG_N),
+                                    static_cast<size_t>(v2_gm * V2::WG_M));
+        const sycl::range<2> local(V2::WG_N, V2::WG_M);
+        // Card-4 tuning: double buffers win short-M (except the TP2 mid-grid)
+        // and long-K/large-M cases; single buffering wins the remaining shapes.
+        const bool double_buffer = (K >= 4096 && M >= 1024) ||
+                                   (K == 2048 && M <= 512 && N != 6144);
+        if (double_buffer) {
+            prof_emit(q.parallel_for(sycl::nd_range<2>(global, local),
+                EsimdXeBit4XmxV2Kernel<true>{qp, up, dr, P_rot, Y, N, K, M, Mpad}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<2>(global, local),
+                EsimdXeBit4XmxV2Kernel<false>{qp, up, dr, P_rot, Y, N, K, M, Mpad}));
+        }
+        return true;
+    }
 
     prof_emit(q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(gn) * WG_N, static_cast<size_t>(gm) * WG_M),
@@ -3976,7 +4176,7 @@ inline bool xebit4_hc_up_fwht_prefill_enabled() noexcept {
 }
 
 inline bool xebit4_hc_up_fwht_prefill_shape_ok(int E, int hc_lr, int M) noexcept {
-    return M >= 64 && E >= 128 && (E % 128) == 0 && hc_lr >= 256 && (hc_lr % 256) == 0;
+    return M >= 33 && E >= 128 && (E % 128) == 0 && hc_lr >= 256 && (hc_lr % 256) == 0;
 }
 
 // P_lo: FP16 SiLU(lo) [M, hc_lr], read in place (no copy). Writes cur_f32 [M, E] and the rotated FP16 P_rot
