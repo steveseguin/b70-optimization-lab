@@ -266,6 +266,33 @@ class TestPlannerTwoAxisPresets(unittest.TestCase):
                             free_cards=[4],
                         )
 
+            # qwen4exp supports all three first-class Arcane modes: lossless, balanced, speed!
+            p_q4 = _make_synthetic_gguf(td_p / "qwen4.gguf", "qwen4exp", "Test Qwen4")
+            entry_q4 = catalog.resolve_model(str(p_q4))
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=eng):
+                pl_q4_spd = planner.build_launch_plan(
+                    entry_q4,
+                    planner.LaunchOptions(quality="speed", strict_quality=True),
+                    free_cards=[4],
+                )
+                self.assertEqual(pl_q4_spd.effective_quality, "speed")
+                self.assertEqual(pl_q4_spd.command[pl_q4_spd.command.index("--mode") + 1], "speed")
+                self.assertEqual(pl_q4_spd.command[pl_q4_spd.command.index("--kv") + 1], "q8")
+                self.assertIn("SPEED", pl_q4_spd.fidelity_badge)
+                self.assertIsNone(pl_q4_spd.quality_warning)
+
+                # Legacy v0.9 server with --model/--model-name but without --mode must NOT receive --mode
+                (eng / "serve" / "universal_server.py").write_text(
+                    'ap.add_argument("--model", required=True)\nap.add_argument("--model-name")\n',
+                    encoding="utf-8",
+                )
+                pl_legacy = planner.build_launch_plan(
+                    entry_q4,
+                    planner.LaunchOptions(quality="lossless"),
+                    free_cards=[4],
+                )
+                self.assertNotIn("--mode", pl_legacy.command)
+
 
 class TestDownloaderAndReleaseInstall(unittest.TestCase):
     def test_resumable_download_and_sha256(self):

@@ -1806,13 +1806,15 @@ inline void dispatch_gemv_mr(
     // follows the M=1 rule; inside a family the per-row arithmetic does not
     // depend on M_BATCH (ESIMD R1/R2, SIMT GemvMRKernel for every R except the
     // Q6_K_P lane map, which keeps M=1's R below). M_BATCH >= 5 reaches the
-    // ESIMD kernels only in verify mode, so non-verify codegen is unchanged.
+    // ESIMD kernels only in verify mode or (B70_DF2_ESIMD_M8) inside a
+    // DrafterScope, so target short prefills and MTP keep their codegen.
     const bool vmode = ::b70::verify_mode_on();
     (void)vmode;  // unused for weight types without a verify-specific rule
     if constexpr (WType == GGML_Q8_0_P && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
+        static const bool df_esimd  = env_flag("B70_DF2_ESIMD_M8", true);
         const bool m1_shape_ok = (M_BATCH > 1 && !vmode) || (N >= 4096) || (K <= 1024);
-        if (use_esimd && (M_BATCH <= 4 || vmode) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
+        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && ::b70::drafter_mode_on())) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_q8p_esimd<M_BATCH>(q, W, X, Y, N, K, bias, add_to_y);
@@ -1821,7 +1823,8 @@ inline void dispatch_gemv_mr(
     }
     if constexpr (WType == GGML_BF16 && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
         static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-        if (use_esimd && (M_BATCH <= 4 || vmode) && N >= 1024 && (K % 64) == 0 &&
+        static const bool df_esimd  = env_flag("B70_DF2_ESIMD_M8", true);
+        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && ::b70::drafter_mode_on())) && N >= 1024 && (K % 64) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_bf16_esimd<M_BATCH>(q, reinterpret_cast<const uint16_t*>(W), X, Y, N, K, bias, add_to_y);
@@ -3785,7 +3788,10 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     bool emit_cur_fp16, bool* cur_p16_out
 ) {
     if (cur_p16_out) *cur_p16_out = false;
-    static const bool use_esimd_xmx = env_flag("B70_ESIMD_XMX", true) && env_flag("B70_ESIMD_HC_UP", false);
+    // Wave-8E: B70_ESIMD_HC_UP is a runtime toggle (env default off; --mode balanced|speed or
+    // `O esimd_hc_up 1` switch it on). B70_ESIMD_XMX=0 still disables it for the whole process.
+    static const bool esimd_xmx_on = env_flag("B70_ESIMD_XMX", true);
+    const bool use_esimd_xmx = esimd_xmx_on && ::b70::esimd_hc_up_enabled();
     if (!use_esimd_xmx || wtype != GGML_Q8_0_P || M < 64 || (E % 16) != 0 || (hc_lr % 256) != 0 || hc_lr < 256) {
         return false;
     }
@@ -13118,6 +13124,36 @@ struct InlineTokens8 {
     int32_t ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 using InlineTokens4 = InlineTokens8;
+
+// Wave-8E relaxed speculative acceptance: target logit of each drafted token on this vocab shard.
+// Row j (0 <= j < n_draft <= 8) of logits[local_vocab] holds the scores of verify row j; the draft
+// checked against row j is toks.ids[j]. Writes out_vals[j] = logits[j][toks.ids[j] - vocab_offset]
+// when the token lives on this shard, else -1e38f, so a max over TP ranks is the exact logit.
+// One 16-lane work-group, no SLM, constant-index token select (0 B private): it runs on the same
+// in-order queue right after the argmax, so the argmax's packed D2H copy carries its output.
+inline void launch_gather_draft_logits(
+    sycl::queue& q, const float* logits, int local_vocab, int vocab_offset,
+    InlineTokens8 toks, int n_draft, float* out_vals
+) {
+    if (n_draft <= 0) return;
+    if (n_draft > 8) throw std::invalid_argument("launch_gather_draft_logits: n_draft must be <= 8");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(16, 16), [=](sycl::nd_item<1> it) {
+        const int j = static_cast<int>(it.get_global_id(0));
+        if (j >= n_draft) return;
+        const int32_t tok = (j == 0 ? toks.ids[0]
+                           : j == 1 ? toks.ids[1]
+                           : j == 2 ? toks.ids[2]
+                           : j == 3 ? toks.ids[3]
+                           : j == 4 ? toks.ids[4]
+                           : j == 5 ? toks.ids[5]
+                           : j == 6 ? toks.ids[6]
+                                    : toks.ids[7]);
+        const int64_t li = static_cast<int64_t>(tok) - static_cast<int64_t>(vocab_offset);
+        out_vals[j] = (li >= 0 && li < static_cast<int64_t>(local_vocab))
+            ? logits[static_cast<size_t>(j) * static_cast<size_t>(local_vocab) + static_cast<size_t>(li)]
+            : -1e38f;
+    }));
+}
 
 inline void launch_embed_lookup(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const int32_t* token_ids,

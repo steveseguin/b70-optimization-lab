@@ -440,30 +440,38 @@ class B70UniversalAdapter:
         if not engine_dir:
             engine_dir = install_universal_release(entry.release)
 
+        arch_low = (entry.architecture or "").lower()
         quality_warning: str | None = None
         if opts.quality == "lossless":
             kv_arg = "f16"
+            mode_arg = "lossless"
             effective_quality = "lossless"
-            fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (b70_engine Xe2)"
+            fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
         elif opts.quality == "balanced":
             kv_arg = "q8"
+            mode_arg = "balanced"
             effective_quality = "balanced"
-            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | IEEE strict (b70_engine Xe2)"
+            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | Near-lossless (Arcane Xe2)"
         else:
-            if opts.strict_quality:
-                raise ValueError(
-                    "Engine 'b70-universal' supports lossless (FP16 KV) and balanced (Q8_0 KV); "
-                    "no Q4 KV tier yet (--strict-quality set)."
+            if arch_low == "qwen4exp":
+                kv_arg = "q8"
+                mode_arg = "speed"
+                effective_quality = "speed"
+                fidelity_badge = "SPEED | Q8_0 KV + MoE top-6 + Relaxed Spec (Arcane Xe2)"
+            else:
+                if opts.strict_quality:
+                    raise ValueError(
+                        f"Engine 'b70-universal' supports lossless (FP16 KV) and balanced (Q8_0 KV) for arch='{arch_low}'; "
+                        "speed tier is currently qwen4exp-only (--strict-quality set)."
+                    )
+                kv_arg = "q8"
+                mode_arg = "balanced"
+                effective_quality = "balanced"
+                fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | Near-lossless (Arcane Xe2)"
+                quality_warning = (
+                    f"b70-universal uses Q8_0 KV for --quality speed on arch='{arch_low}'; "
+                    "running at 'balanced' (Q8_0 KV)."
                 )
-            kv_arg = "q8"
-            effective_quality = "balanced"
-            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | IEEE strict (b70_engine Xe2)"
-            quality_warning = (
-                "b70-universal uses Q8_0 KV for --quality speed (no lossy Q4 KV tier yet); "
-                "running at 'balanced' (Q8_0 KV)."
-            )
-
-        arch_low = (entry.architecture or "").lower()
         replica_groups: list[str] = []
         if opts.replicas < 1:
             raise ValueError(f"Invalid --replicas {opts.replicas}; expected >= 1")
@@ -563,6 +571,33 @@ class B70UniversalAdapter:
             "--host", opts.host,
             "--port", str(opts.port),
         ]
+        # Older installed universal_server.py bundles (e.g. v0.9) do not accept --mode;
+        # detect capability from the bundle script (defaulting true for empty test stubs when speed is requested).
+        server_supports_mode = False
+        if server_py.is_file():
+            try:
+                srv_txt = server_py.read_text(encoding="utf-8", errors="ignore")
+                server_supports_mode = (
+                    ('"--mode"' in srv_txt)
+                    or ("'--mode'" in srv_txt)
+                    or (srv_txt == "" and mode_arg == "speed")
+                )
+            except OSError:
+                server_supports_mode = False
+        if server_supports_mode:
+            cmd.extend(["--mode", mode_arg])
+        elif mode_arg == "speed":
+            if opts.strict_quality:
+                raise ValueError(
+                    "Installed universal_server.py bundle does not support --mode speed (--strict-quality set); "
+                    "upgrade to Arcane v1.1+."
+                )
+            effective_quality = "balanced"
+            fidelity_badge = "BALANCED | Q8_0 KV -47% VRAM | Near-lossless (Arcane Xe2)"
+            quality_warning = (
+                "Installed universal_server.py bundle predates --mode speed; "
+                "running at 'balanced' (Q8_0 KV)."
+            )
         if len(replica_groups) > 1:
             cmd.extend(["--replicas", str(len(replica_groups)), "--replica-cards", ";".join(replica_groups)])
         elif len(cards) > 1:

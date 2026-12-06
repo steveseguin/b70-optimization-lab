@@ -34,6 +34,9 @@ public:
     int max_ctx = 8192;
     int wide_slots = 1;
     bool q8_kv = false;
+    // Wave-8E quality/speed mode (shared/dispatch_m.hpp). The KV format (q8_kv) is fixed at load; the
+    // ESIMD hc_up toggle, MoE pruning and relaxed speculative acceptance switch at runtime (`O mode`).
+    QualityMode mode = QualityMode::Lossless;
     int cur_pos = 0;
     size_t total_vram_bytes = 0;
 
@@ -45,7 +48,9 @@ public:
                     int ctx_limit, bool use_q8_kv, int num_slots = 1,
                     const std::string& ple_path = "", int mtp_draft = -1,
                     const AdaptiveMtpConfig& mtp_adaptive = {},
-                    const std::string& dflash_dir = "", int spec_k = -1)
+                    const std::string& dflash_dir = "", int spec_k = -1,
+                    QualityMode quality = QualityMode::Lossless,
+                    int speed_topk_cfg = kSpeedTopKDefault, float speed_delta_cfg = kSpeedDeltaDefault)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -98,6 +103,16 @@ public:
             max_ctx = graph->slot_ctx_limit();
         }
 
+        // Wave-8E: lossless leaves every lever at its default (identical to the pre-mode engine).
+        // Q8_0 KV can never be labelled lossless (the CLI already maps it to balanced).
+        if (q8_kv && quality == QualityMode::Lossless) quality = QualityMode::Balanced;
+        if (!apply_quality_mode(quality, speed_topk_cfg, speed_delta_cfg)) {
+            std::fprintf(stderr,
+                         "[b70_engine] WARN: --mode %s: arch=%s has no MoE pruning / relaxed speculative decoding; "
+                         "running as balanced\n", quality_mode_name(quality), cfg.arch.c_str());
+            apply_quality_mode(QualityMode::Balanced, speed_topk_cfg, speed_delta_cfg);
+        }
+
         total_vram_bytes = graph->total_vram_bytes();
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
@@ -119,13 +134,13 @@ public:
         std::fprintf(
             stderr,
             "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d slots=%d kv=%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
+            "ctx=%d slots=%d kv=%s %s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             card_s.c_str(), cards.size(),
-            max_ctx, wide_slots, q8_kv ? "q8_0 (balanced)" : "f16 (lossless)",
+            max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(),
             mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
@@ -143,7 +158,61 @@ public:
             ::b70::set_verify_chunk_width(val);
             return true;
         }
-        return graph ? graph->set_runtime_option(key, val) : false;
+        // Wave-8E: `O mode 0|1|2` (lossless|balanced|speed; KV format stays as allocated),
+        // `O esimd_hc_up 0|1`; `O speed_topk` / `O speed_delta_milli` go to the graph.
+        // Quality controls change only on an empty sequence (`R` first), and the mode label always
+        // follows the lossiest active lever: lossless is refused with Q8_0 KV, active pruning /
+        // relaxed acceptance label the engine speed, ESIMD hc_up lifts lossless to balanced.
+        const bool quality_key = (key == "mode" || key == "speed_topk" || key == "speed_delta_milli" ||
+                                  key == "esimd_hc_up");
+        if (quality_key && (!graph || graph->current_pos() > 0 || cur_pos > 0)) return false;
+        if (key == "mode") {
+            if (val < 0 || val > 2) return false;
+            if (val == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+            return apply_quality_mode(static_cast<QualityMode>(val), -1, -1.0f);
+        }
+        if (key == "esimd_hc_up") {
+            const bool on = (val != 0);
+            if (on && mode == QualityMode::Lossless) {
+                if (!graph->set_quality_mode(static_cast<int>(QualityMode::Balanced), -1, -1.0f)) return false;
+                mode = QualityMode::Balanced;
+            }
+            ::b70::set_esimd_hc_up_enabled(on);
+            return true;
+        }
+        if (!graph || !graph->set_runtime_option(key, val)) return false;
+        if ((key == "speed_topk" && val >= 1 && val < cfg.expert_used_count) ||
+            (key == "speed_delta_milli" && val > 0)) {
+            mode = QualityMode::Speed;
+        }
+        return true;
+    }
+
+    // Switch the runtime levers of a mode (speed_topk_cfg / speed_delta_cfg < 0 keep the stored speed
+    // settings; speed_topk_cfg 0 = every expert). Returns false, changing nothing, when the graph cannot
+    // run the mode.
+    bool apply_quality_mode(QualityMode m, int speed_topk_cfg, float speed_delta_cfg) {
+        if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
+        ::b70::set_esimd_hc_up_enabled(esimd_hc_up_for_mode(m));
+        mode = m;
+        return true;
+    }
+
+    const char* kv_name() const { return q8_kv ? "q8_0" : "f16"; }
+    int active_moe_top_k() const { return graph ? graph->active_moe_top_k() : 0; }
+    float active_speed_delta() const { return graph ? graph->active_speed_delta() : 0.0f; }
+
+    // "mode=lossless" | "mode=balanced" | "mode=speed<sep>topk=6<sep>delta=1.50" (topk/delta only in speed).
+    std::string quality_desc(const char* sep) const {
+        std::string d = std::string("mode=") + quality_mode_name(mode);
+        if (mode == QualityMode::Speed) {
+            char buf[96];
+            const int tk = active_moe_top_k();
+            std::snprintf(buf, sizeof(buf), "%stopk=%d%sdelta=%.2f", sep, tk > 0 ? tk : cfg.expert_used_count,
+                          sep, static_cast<double>(active_speed_delta()));
+            d += buf;
+        }
+        return d;
     }
 
     void reset() {

@@ -70,9 +70,9 @@ DASHBOARD_HTML = r"""<!doctype html>
         </label>
         <label>Quality
           <select id="f-quality">
-            <option value="lossless" selected>lossless (FP16 KV)</option>
-            <option value="balanced">balanced (Q8 KV)</option>
-            <option value="speed">speed (Q4 KV)</option>
+            <option value="lossless" selected>lossless (FP16 KV, bit-exact)</option>
+            <option value="balanced">balanced (Q8_0 KV, near-lossless)</option>
+            <option value="speed">speed (max throughput, opt-in)</option>
           </select>
         </label>
         <label>Profile

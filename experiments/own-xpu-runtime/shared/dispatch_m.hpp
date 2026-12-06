@@ -38,7 +38,9 @@
 // launcher that reaches a wide instantiation keeps WG_TH <= 32.
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #ifndef B70_VERIFY_WIDE_GRF
 #define B70_VERIFY_WIDE_GRF 256
@@ -52,12 +54,20 @@ inline bool& verify_mode_flag() noexcept {
     static thread_local bool flag = false;
     return flag;
 }
+inline bool& drafter_mode_flag() noexcept {
+    static thread_local bool flag = false;
+    return flag;
+}
 } // namespace detail
 
 // Widest verify block (1 anchor + up to 7 DFlash-2 drafts).
 inline constexpr int kVerifyChunkMax = 8;
 
 inline bool verify_mode_on() noexcept { return detail::verify_mode_flag(); }
+
+// True only inside a DrafterScope (DFlash-2 drafter forward). Gates the
+// B70_DF2_ESIMD_M8 M=5..8 ESIMD GEMV path so target prefills / MTP never take it.
+inline bool drafter_mode_on() noexcept { return detail::drafter_mode_flag(); }
 
 // Row count used for kernel-family selection only.
 inline int dispatch_m(int M) noexcept {
@@ -119,4 +129,130 @@ public:
 private:
     bool prev_;
 };
+
+// RAII guard for the DFlash-2 drafter forward only (same pattern as VerifyScope).
+// Thread-local: target trunk / MTP work on this or other ranks never sees it.
+class DrafterScope {
+public:
+    explicit DrafterScope(bool enable = true) noexcept : prev_(detail::drafter_mode_flag()) {
+        detail::drafter_mode_flag() = prev_ || enable;
+    }
+    ~DrafterScope() { detail::drafter_mode_flag() = prev_; }
+    DrafterScope(const DrafterScope&) = delete;
+    DrafterScope& operator=(const DrafterScope&) = delete;
+    DrafterScope(DrafterScope&&) = delete;
+    DrafterScope& operator=(DrafterScope&&) = delete;
+
+private:
+    bool prev_;
+};
+
+// -----------------------------------------------------------------------------
+// Wave-8E quality/speed mode (b70_engine --mode lossless|balanced|speed).
+//
+//   lossless (default): FP16 KV, every expert, exact greedy speculative acceptance. Output is the
+//                       unchanged model's greedy output (MTP=0 == MTP == DFlash-2), bit for bit.
+//   balanced          : Q8_0 KV (block-32) + ESIMD XMX hc_up prefill. Near-lossless, not bit-exact.
+//   speed             : balanced + MoE expert pruning (top-k < expert_used_count) + relaxed
+//                       speculative acceptance (accept a draft whose target logit is within
+//                       `delta` nats of the target argmax). Lossy by design; never a default.
+//
+// The KV format is fixed when the cache is allocated; the other levers switch at runtime
+// (`--serve` commands `O mode`, `O speed_topk`, `O speed_delta_milli`, `O esimd_hc_up`).
+// -----------------------------------------------------------------------------
+enum class QualityMode : int { Lossless = 0, Balanced = 1, Speed = 2 };
+
+inline constexpr int   kSpeedTopKDefault  = 6;      // active MoE experts in speed mode
+inline constexpr float kSpeedDeltaDefault = 1.50f;  // relaxed-acceptance logit margin (nats) in speed mode
+inline constexpr int   kSpeedDeltaMilliMax = 3000;  // `O speed_delta_milli` upper bound (3.0 nats)
+
+inline const char* quality_mode_name(QualityMode m) noexcept {
+    switch (m) {
+        case QualityMode::Balanced: return "balanced";
+        case QualityMode::Speed:    return "speed";
+        default:                    return "lossless";
+    }
+}
+
+// Accepts "lossless|balanced|speed" or "0|1|2". Returns false (out untouched) otherwise.
+inline bool parse_quality_mode(const char* s, QualityMode& out) noexcept {
+    if (!s) return false;
+    if (std::strcmp(s, "lossless") == 0 || std::strcmp(s, "0") == 0) { out = QualityMode::Lossless; return true; }
+    if (std::strcmp(s, "balanced") == 0 || std::strcmp(s, "1") == 0) { out = QualityMode::Balanced; return true; }
+    if (std::strcmp(s, "speed") == 0    || std::strcmp(s, "2") == 0) { out = QualityMode::Speed;    return true; }
+    return false;
+}
+
+// B70_ESIMD_HC_UP: ESIMD XMX hc_up pre-mean prefill kernel (M >= 64, Q8_0_P). The env var sets the
+// process default (off); balanced/speed switch it on at runtime. Lossless keeps the env default.
+inline bool esimd_hc_up_env_default() noexcept {
+    static const bool v = [] {
+        const char* s = std::getenv("B70_ESIMD_HC_UP");
+        return (s && *s) ? (std::atoi(s) != 0) : false;
+    }();
+    return v;
+}
+
+inline bool esimd_hc_up_env_explicit() noexcept {
+    static const bool v = [] {
+        const char* s = std::getenv("B70_ESIMD_HC_UP");
+        return s && *s;
+    }();
+    return v;
+}
+
+namespace detail {
+inline std::atomic<bool>& esimd_hc_up_storage() noexcept {
+    static std::atomic<bool> v{esimd_hc_up_env_default()};
+    return v;
+}
+} // namespace detail
+
+inline bool esimd_hc_up_enabled() noexcept {
+    return detail::esimd_hc_up_storage().load(std::memory_order_relaxed);
+}
+
+inline void set_esimd_hc_up_enabled(bool on) noexcept {
+    detail::esimd_hc_up_storage().store(on, std::memory_order_relaxed);
+}
+
+// hc_up setting implied by a mode: lossless -> env default; balanced/speed -> on, unless the
+// environment pins B70_ESIMD_HC_UP explicitly (an explicit env setting always wins).
+inline bool esimd_hc_up_for_mode(QualityMode m) noexcept {
+    if (m == QualityMode::Lossless || esimd_hc_up_env_explicit()) return esimd_hc_up_env_default();
+    return true;
+}
+
+// Speculative acceptance shared by MTP and DFlash-2 verify (identical inputs on every TP rank give
+// an identical result on every rank).
+//   ver_toks[0..nd]  : anchor + nd drafted tokens fed to the verify pass
+//   pred[0..nd]      : exact target argmax of each verify row
+//   best_vals/draft_vals (nullable): target logit of pred[j] / of ver_toks[j + 1] on row j
+// Row j accepts the draft exactly (pred[j] == ver_toks[j + 1]) or, when delta > 0, relaxed
+// (draft logit >= best logit - delta; never a stop token, never past a target stop token).
+// emit[0..k-1] receives the k emitted tokens: the accepted drafts (whose KV / recurrent state the
+// verify pass committed) followed by the exact target argmax of row k - 1 (bonus / correction).
+// With delta == 0 (or null value arrays) this is the exact greedy rule: emit[j] == pred[j].
+template <class StopFn>
+inline int spec_accept(const int32_t* ver_toks, const int32_t* pred, int nd, int max_new,
+                       float delta, const float* best_vals, const float* draft_vals,
+                       StopFn&& is_stop, int32_t* emit, int* n_relaxed = nullptr) noexcept {
+    const bool relax = (delta > 0.0f) && (best_vals != nullptr) && (draft_vals != nullptr);
+    int k = 1;
+    int relaxed = 0;
+    for (int j = 0; j < nd; ++j) {
+        if (is_stop(pred[j]) || k >= max_new) break;
+        const int32_t d = ver_toks[j + 1];
+        const bool exact_hit = (pred[j] == d);
+        const bool relaxed_hit = !exact_hit && relax && !is_stop(d) &&
+                                 (draft_vals[j] >= best_vals[j] - delta);
+        if (!exact_hit && !relaxed_hit) break;
+        emit[j] = exact_hit ? pred[j] : d;
+        relaxed += relaxed_hit ? 1 : 0;
+        ++k;
+    }
+    emit[k - 1] = pred[k - 1];
+    if (n_relaxed) *n_relaxed = relaxed;
+    return k;
+}
 } // namespace b70

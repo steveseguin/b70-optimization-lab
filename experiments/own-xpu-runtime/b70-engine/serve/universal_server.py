@@ -459,11 +459,16 @@ class EngineWorker:
         mtp_tau_cum: float | None = None,
         dflash: str = "",
         dflash_spec: int = 7,
+        mode: str = "lossless",
+        speed_topk: int | None = None,
+        speed_delta: float | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
         if slots < 1 or slots > 64:
             raise ValueError(f"Invalid --slots {slots}; expected 1..64")
+        if mode not in ("lossless", "balanced", "speed"):
+            raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
         validate_dflash_args(dflash, dflash_spec, mtp, slots)
 
         card_spec = cards.strip() if cards.strip() else str(card)
@@ -472,6 +477,11 @@ class EngineWorker:
         extra: list[str] = []
         if ple:
             extra.extend(["--ple", ple])
+        extra.extend(["--mode", mode])
+        if speed_topk is not None:
+            extra.extend(["--speed-topk", str(speed_topk)])
+        if speed_delta is not None:
+            extra.extend(["--speed-delta", str(speed_delta)])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
         if mtp_adaptive:
@@ -527,6 +537,7 @@ class EngineWorker:
         self.arch = "llama"
         self.ctx = ctx
         self.kv = kv
+        self.mode = mode
         self.eos_id = -1
         self.mtp = max(0, mtp)
         self.mtp_adaptive = bool(mtp_adaptive)
@@ -554,6 +565,8 @@ class EngineWorker:
                             self.ctx = int(v)
                         elif k == "kv":
                             self.kv = v
+                        elif k == "mode":
+                            self.mode = v
                         elif k == "eos":
                             self.eos_id = int(v)
                         elif k == "mtp":
@@ -1093,6 +1106,9 @@ def _spawn_replicas(
     mtp_tau_cum: float | None,
     dflash: str = "",
     dflash_spec: int = 7,
+    mode: str = "lossless",
+    speed_topk: int | None = None,
+    speed_delta: float | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -1112,6 +1128,9 @@ def _spawn_replicas(
             mtp_tau_cum=mtp_tau_cum,
             dflash=dflash,
             dflash_spec=dflash_spec,
+            mode=mode,
+            speed_topk=speed_topk,
+            speed_delta=speed_delta,
         )
         sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
@@ -1151,7 +1170,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5')",
     )
     ap.add_argument("--ctx", type=int, default=8192)
-    ap.add_argument("--kv", choices=("f16", "q8"), default="f16")
+    ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed)")
+    ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
+                    help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
+    ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
+    ap.add_argument("--speed-delta", type=float, default=None, help="Relaxed speculative logit margin in speed mode (e.g. 0.35)")
     ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..7 (-1 = auto)")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
@@ -1201,6 +1224,7 @@ def make_http_handler(
                     "status": "ready" if all(r.engine.ready for r in pool.replicas) else "loading",
                     "model": model_name,
                     "arch": primary_eng.arch,
+                    "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
                     "max_context": primary_eng.ctx,
                     "card": default_card,
@@ -1464,13 +1488,22 @@ def main(argv: list[str] | None = None) -> int:
         replica_cards=args.replica_cards,
     )
 
+    eff_mode = args.mode
+    eff_kv = args.kv
+    if eff_kv == "q8_0":
+        eff_kv = "q8"
+    if eff_mode is None:
+        eff_mode = "balanced" if eff_kv == "q8" else "lossless"
+    if eff_kv is None:
+        eff_kv = "f16" if eff_mode == "lossless" else "q8"
+
     pool = _spawn_replicas(
         engine_bin=args.engine_bin,
         on_card=args.on_card or None,
         card_groups=card_groups,
         gguf=args.model,
         ctx=args.ctx,
-        kv=args.kv,
+        kv=eff_kv,
         mtp=args.mtp,
         slots=args.slots,
         ple=args.ple,
@@ -1479,6 +1512,9 @@ def main(argv: list[str] | None = None) -> int:
         mtp_tau_cum=args.mtp_tau_cum,
         dflash=args.dflash,
         dflash_spec=args.dflash_spec,
+        mode=eff_mode,
+        speed_topk=args.speed_topk,
+        speed_delta=args.speed_delta,
     )
 
     eng = pool.primary.engine
@@ -1526,7 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
         mtp_lbl = f"dflash2(k={eng.dflash_spec})"
     print(
         f"[universal_server] Ready: {args.model_name} "
-        f"({eng.arch}, kv={eng.kv}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+        f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
         f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
         f"on http://{args.host}:{args.port}",
         file=sys.stderr,

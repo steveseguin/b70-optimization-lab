@@ -29,6 +29,15 @@ public:
     virtual const char* spec_kind() const { return supports_mtp() ? "mtp" : "none"; }
     virtual void set_spec_stats(bool /*on*/) {}
     virtual bool set_runtime_option(const std::string& /*key*/, int /*val*/) { return false; }
+    // Wave-8E quality/speed mode (0 lossless, 1 balanced, 2 speed; see shared/dispatch_m.hpp).
+    // speed_topk / speed_delta are the speed-mode settings (< 0 keeps the stored value; speed_topk 0 =
+    // every expert); they become active only in mode 2. The KV format is fixed at allocation, so graphs
+    // without MoE pruning or speculative decoding accept lossless and balanced and refuse speed.
+    virtual bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) {
+        return mode == 0 || mode == 1;
+    }
+    virtual int active_moe_top_k() const { return 0; }        // 0 = the model's own expert count
+    virtual float active_speed_delta() const { return 0.0f; } // 0 = exact greedy acceptance
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

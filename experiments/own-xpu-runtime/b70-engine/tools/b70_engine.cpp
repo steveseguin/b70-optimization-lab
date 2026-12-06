@@ -77,10 +77,12 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s\n",
-                eng.cfg.arch.c_str(), eng.max_ctx, eng.q8_kv ? "q8" : "f16",
+    // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s\n",
+                eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
-                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind());
+                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
+                eng.quality_desc(" ").c_str());
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -600,6 +602,20 @@ int main(int argc, char** argv) {
     }
     int wide_bench = 0;
     bool q8_kv = false;
+    bool kv_explicit = false;
+    // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
+    b70::QualityMode quality = b70::QualityMode::Lossless;
+    bool mode_explicit = false;
+    if (const char* s = std::getenv("B70_MODE"); s && s[0] != '\0') {
+        if (!b70::parse_quality_mode(s, quality)) {
+            std::fprintf(stderr, "ERROR: B70_MODE=%s: expected lossless, balanced or speed\n", s);
+            return 2;
+        }
+        mode_explicit = true;
+    }
+    int speed_topk_cli = -1;       // -1 = unset (speed default 6), 0 = every expert
+    bool speed_delta_set = false;
+    float speed_delta_cli = 0.0f;
     bool serve = false;
     bool tokenize_only = false;
     bool chat_think = false;
@@ -640,6 +656,27 @@ int main(int argc, char** argv) {
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
             q8_kv = (kv == "q8" || kv == "q8_0" || kv == "balanced");
+            kv_explicit = true;
+        }
+        else if ((a == "--mode" || a == "--quality") && i + 1 < argc) {
+            const char* mv = argv[++i];
+            if (!b70::parse_quality_mode(mv, quality)) {
+                std::fprintf(stderr, "ERROR: %s %s: expected lossless, balanced or speed\n", a.c_str(), mv);
+                return 2;
+            }
+            mode_explicit = true;
+        }
+        else if (a == "--speed-topk" && i + 1 < argc) {
+            speed_topk_cli = std::atoi(argv[++i]);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
+            if (speed_topk_cli < 0) {
+                std::fprintf(stderr, "ERROR: --speed-topk must be >= 0 (got %d)\n", speed_topk_cli);
+                return 2;
+            }
+        }
+        else if (a == "--speed-delta" && i + 1 < argc) {
+            speed_delta_cli = std::strtof(argv[++i], nullptr);
+            if (!(speed_delta_cli >= 0.0f)) speed_delta_cli = 0.0f;  // clamp >= 0 (NaN -> 0)
+            speed_delta_set = true;
         }
         else if (a == "--serve") serve = true;
         else if (a == "--tokenize-only") tokenize_only = true;
@@ -659,7 +696,13 @@ int main(int argc, char** argv) {
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
+                "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
+                "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
+                "                    speed   : balanced + MoE top-k pruning (--speed-topk, default 6) + relaxed speculative\n"
+                "                              acceptance within --speed-delta nats of the target argmax (default 1.50); lossy\n"
+                "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
@@ -674,6 +717,25 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
+    }
+    // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
+    // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
+    // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
+    if (kv_explicit) {
+        if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
+        if (q8_kv && quality == b70::QualityMode::Lossless) {
+            std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
+                                 "running --mode balanced\n");
+            quality = b70::QualityMode::Balanced;
+        }
+    } else {
+        q8_kv = (quality != b70::QualityMode::Lossless);
+    }
+    const int speed_topk_cfg = (speed_topk_cli >= 0) ? speed_topk_cli : b70::kSpeedTopKDefault;
+    const float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
+    if (quality != b70::QualityMode::Speed && (speed_topk_cli >= 0 || speed_delta_set)) {
+        std::fprintf(stderr, "[b70_engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "
+                             "(stored for `O mode 2`)\n");
     }
     if (!dflash_dir.empty()) {
         // Wave-8B DFlash-2 is single-sequence greedy speculative decoding replacing blk.40 MTP.
@@ -847,11 +909,12 @@ int main(int argc, char** argv) {
     }
 
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
-                    max_ctx, slots, q8_kv ? "q8" : "f16", serve ? 1 : 0,
-                    dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k);
+                    max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
+                    dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
+                    b70::quality_mode_name(quality));
         return 0;
     }
 
@@ -895,7 +958,8 @@ int main(int argc, char** argv) {
         }
 
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
-                                 dflash_dir, dflash_dir.empty() ? -1 : spec_k);
+                                 dflash_dir, dflash_dir.empty() ? -1 : spec_k,
+                                 quality, speed_topk_cfg, speed_delta_cfg);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
@@ -975,31 +1039,32 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
+        const std::string mode_s = eng.quality_desc(", ");  // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed)
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
             if (eng.mtp_is_adaptive()) {
                 const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
-                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
                             gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                            q8_kv ? "q8_0" : "f16", cards.size(), slots,
+                            eng.kv_name(), cards.size(), slots,
                             eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
                             total_accepted, total_drafted,
-                            100.0 * total_accepted / std::max(total_drafted, 1));
+                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
             } else {
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 // spec label: "mtp" (blk.40) or "dflash2" (Wave-8B native drafter; the value is --spec)
                 const bool is_df2 = std::string(eng.spec_kind()) == "dflash2";
-                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%)]\n",
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
                             gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                            q8_kv ? "q8_0" : "f16", cards.size(), slots,
+                            eng.kv_name(), cards.size(), slots,
                             is_df2 ? "dflash2" : "mtp", eng.mtp_draft_count(), mtp_steps, tok_per_step,
                             total_accepted, total_drafted,
-                            100.0 * total_accepted / std::max(total_drafted, 1));
+                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
             }
         } else {
-            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d]\n",
+            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
                         gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                        q8_kv ? "q8_0" : "f16", cards.size(), slots, eng.mtp_draft_count());
+                        eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
         }
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);

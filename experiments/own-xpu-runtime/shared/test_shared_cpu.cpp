@@ -1939,6 +1939,160 @@ static void test_dflash2_and_verify_scope() {
                 live ? "live drafter + 12 config mutations" : "SKIPPED live drafter: directory absent");
 }
 
+// Wave-8E: quality/speed mode plumbing (parse, hc_up toggle), the shared speculative acceptance rule
+// (exact greedy == pre-8E loop when delta == 0; relaxed rule emits the committed drafts), and the Q8_0
+// index math shared by launch_kv_write_q8, the fused QSA Q8 prep (lane layout) and the Q8 FA tile stager.
+static void test_wave8e_quality_mode_and_spec_accept() {
+    // 1. Mode parsing and names.
+    {
+        b70::QualityMode m = b70::QualityMode::Speed;
+        assert(b70::parse_quality_mode("lossless", m) && m == b70::QualityMode::Lossless);
+        assert(b70::parse_quality_mode("balanced", m) && m == b70::QualityMode::Balanced);
+        assert(b70::parse_quality_mode("speed", m) && m == b70::QualityMode::Speed);
+        assert(b70::parse_quality_mode("0", m) && m == b70::QualityMode::Lossless);
+        assert(b70::parse_quality_mode("2", m) && m == b70::QualityMode::Speed);
+        m = b70::QualityMode::Balanced;
+        assert(!b70::parse_quality_mode("fast", m) && m == b70::QualityMode::Balanced);
+        assert(!b70::parse_quality_mode(nullptr, m) && !b70::parse_quality_mode("", m));
+        assert(std::strcmp(b70::quality_mode_name(b70::QualityMode::Lossless), "lossless") == 0);
+        assert(std::strcmp(b70::quality_mode_name(b70::QualityMode::Balanced), "balanced") == 0);
+        assert(std::strcmp(b70::quality_mode_name(b70::QualityMode::Speed), "speed") == 0);
+    }
+    // 2. Runtime B70_ESIMD_HC_UP toggle: lossless keeps the env default, balanced/speed switch it on
+    //    unless the environment pins it.
+    {
+        const bool env_def = b70::esimd_hc_up_env_default();
+        assert(b70::esimd_hc_up_enabled() == env_def);
+        assert(b70::esimd_hc_up_for_mode(b70::QualityMode::Lossless) == env_def);
+        if (!b70::esimd_hc_up_env_explicit()) {
+            assert(b70::esimd_hc_up_for_mode(b70::QualityMode::Balanced));
+            assert(b70::esimd_hc_up_for_mode(b70::QualityMode::Speed));
+        }
+        b70::set_esimd_hc_up_enabled(!env_def);
+        assert(b70::esimd_hc_up_enabled() == !env_def);
+        b70::set_esimd_hc_up_enabled(env_def);
+        assert(b70::esimd_hc_up_enabled() == env_def);
+    }
+    // 3. spec_accept with delta == 0 equals the pre-Wave-8E greedy loop on random cases (emit == pred).
+    {
+        auto legacy = [](const int32_t* ver, const int32_t* pred, int nd, int max_new, auto&& is_stop) {
+            int k = 1;
+            for (int j = 0; j < nd; ++j) {
+                if (is_stop(pred[j]) || k >= max_new) break;
+                if (pred[j] != ver[j + 1]) break;
+                ++k;
+            }
+            return k;
+        };
+        std::mt19937 rng(8);
+        std::uniform_int_distribution<int> tok(0, 5);
+        auto is_stop = [](int32_t t) { return t == 5; };
+        for (int it = 0; it < 20000; ++it) {
+            const int nd = static_cast<int>(rng() % 8);
+            const int max_new = 1 + static_cast<int>(rng() % 9);
+            int32_t ver[8]{}, pred[8]{}, emit[8]{};
+            float bv[8]{}, dv[8]{};
+            for (int j = 0; j <= nd; ++j) { ver[j] = tok(rng); pred[j] = tok(rng); bv[j] = 1.0f; dv[j] = 1.0f; }
+            const int k_ref = legacy(ver, pred, nd, max_new, is_stop);
+            int relaxed = -1;
+            // delta == 0 (with or without value arrays) and null arrays with delta > 0 are all exact greedy.
+            assert(b70::spec_accept(ver, pred, nd, max_new, 0.0f, bv, dv, is_stop, emit, &relaxed) == k_ref);
+            assert(relaxed == 0);
+            for (int j = 0; j < k_ref; ++j) assert(emit[j] == pred[j]);
+            assert(b70::spec_accept(ver, pred, nd, max_new, 0.5f, nullptr, nullptr, is_stop, emit) == k_ref);
+            for (int j = 0; j < k_ref; ++j) assert(emit[j] == pred[j]);
+        }
+    }
+    // 4. Relaxed rule: accepts a draft within delta, emits the DRAFT (committed state) then the exact argmax
+    //    bonus; never relaxes a stop draft, never passes a target stop, honours max_new.
+    {
+        auto is_stop = [](int32_t t) { return t == 99; };
+        const int32_t ver[5]  = {7, 10, 11, 12, 13};
+        const int32_t pred[5] = {10, 21, 22, 23, 24};    // row 0 exact, rows 1.. disagree
+        const float best[5]   = {5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
+        const float drf[5]    = {5.0f, 3.8f, 2.5f, 0.0f, 0.0f};  // row 1 within 0.35, row 2 1.0 below
+        int32_t emit[5]{};
+        int relaxed = 0;
+        int k = b70::spec_accept(ver, pred, 4, 16, 0.35f, best, drf, is_stop, emit, &relaxed);
+        assert(k == 3 && relaxed == 1);
+        assert(emit[0] == 10 && emit[1] == 11 && emit[2] == 22);  // exact, relaxed draft, bonus = pred[2]
+        k = b70::spec_accept(ver, pred, 4, 16, 1.0f, best, drf, is_stop, emit, &relaxed);
+        assert(k == 4 && relaxed == 2 && emit[2] == 12 && emit[3] == 23);
+        k = b70::spec_accept(ver, pred, 4, 3, 1.0f, best, drf, is_stop, emit, &relaxed);  // max_new caps k
+        assert(k == 3 && emit[2] == 22);
+        const int32_t ver_stop[3]  = {7, 99, 11};
+        const int32_t pred_stop[3] = {98, 1, 2};
+        const float b3[3] = {1.0f, 1.0f, 1.0f}, d3[3] = {1.0f, 1.0f, 1.0f};
+        k = b70::spec_accept(ver_stop, pred_stop, 2, 16, 3.0f, b3, d3, is_stop, emit, &relaxed);
+        assert(k == 1 && emit[0] == 98 && relaxed == 0);           // a stop draft is never relaxed in
+        const int32_t pred_tstop[3] = {99, 1, 2};
+        k = b70::spec_accept(ver_stop, pred_tstop, 2, 16, 3.0f, b3, d3, is_stop, emit, &relaxed);
+        assert(k == 1 && emit[0] == 99);                           // target stop ends the step exactly
+        const float nan_d[3] = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+        const int32_t ver_n[3] = {7, 3, 4}, pred_n[3] = {8, 1, 2};
+        k = b70::spec_accept(ver_n, pred_n, 2, 16, 3.0f, b3, nan_d, is_stop, emit, &relaxed);
+        assert(k == 1 && emit[0] == 8);                            // NaN draft logit never accepts
+    }
+    // 5. Q8_0 index math: launch_kv_write_q8 (flat block b of a row) == fused QSA Q8 prep (kv head, block in
+    //    head; lane l holds element l + 16p, block b = v[2b], v[2b+1]) == Q8 FA stager (t * kv_blks + kvh * 8 + d / 32).
+    {
+        for (int n_kv = 1; n_kv <= 4; ++n_kv) {
+            const int kv_dim = n_kv * 256, n_blks = kv_dim / 32;
+            for (int t = 0; t < 5; ++t) {
+                for (int c = 0; c < kv_dim; c += 7) {
+                    const int kvh = c / 256, d = c % 256;
+                    const size_t ref_q = static_cast<size_t>(t) * kv_dim + c;
+                    const size_t ref_s = static_cast<size_t>(t) * n_blks + c / 32;
+                    const size_t fused_head = static_cast<size_t>(t) * n_kv + kvh;
+                    const int lane = d % 16, p = d / 16, b = p / 2;
+                    const size_t fused_q = fused_head * 256 + 32 * b + ((p & 1) ? 16 + lane : lane);
+                    const size_t fused_s = fused_head * 8 + b;
+                    const size_t fa_s = static_cast<size_t>(t) * (kv_dim >> 5) + static_cast<size_t>(kvh) * 8 + (d >> 5);
+                    assert(fused_q == ref_q && fused_s == ref_s && fa_s == ref_s);
+                }
+            }
+        }
+        // Lane-layout quantisation equals the flat quant32 of launch_kv_write_q8 on random heads.
+        std::mt19937 rng(80);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (int it = 0; it < 200; ++it) {
+            float x[256];
+            for (float& v : x) v = nd(rng);
+            if (it == 0) for (int i = 32; i < 64; ++i) x[i] = 0.0f;   // all-zero block -> scale 0, q 0
+            int8_t ref[256], fused[256];
+            float ref_d[8], fused_d[8];
+            for (int b = 0; b < 8; ++b) {                              // launch_kv_write_q8's quant32
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) { const float a = std::fabs(x[32 * b + i]); if (a > amax) amax = a; }
+                const float dd = amax / 127.0f, inv = (dd > 0.0f) ? (1.0f / dd) : 0.0f;
+                ref_d[b] = dd;
+                for (int i = 0; i < 32; ++i) {
+                    int qv = static_cast<int>(std::round(x[32 * b + i] * inv));
+                    qv = std::min(127, std::max(-127, qv));
+                    ref[32 * b + i] = static_cast<int8_t>(qv);
+                }
+            }
+            for (int b = 0; b < 8; ++b) {                              // QsaPrepQkvQ8Kernel::quant_block32 per lane
+                float amax = 0.0f;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const float a0 = std::fabs(x[lane + 16 * (2 * b)]), a1 = std::fabs(x[lane + 16 * (2 * b + 1)]);
+                    amax = std::max(amax, (a1 > a0) ? a1 : a0);
+                }
+                const float dd = amax / 127.0f, inv = (dd > 0.0f) ? (1.0f / dd) : 0.0f;
+                fused_d[b] = dd;
+                for (int lane = 0; lane < 16; ++lane) {
+                    int q0 = static_cast<int>(std::round(x[lane + 16 * (2 * b)] * inv));
+                    int q1 = static_cast<int>(std::round(x[lane + 16 * (2 * b + 1)] * inv));
+                    fused[32 * b + lane]      = static_cast<int8_t>(std::min(127, std::max(-127, q0)));
+                    fused[32 * b + 16 + lane] = static_cast<int8_t>(std::min(127, std::max(-127, q1)));
+                }
+            }
+            assert(std::memcmp(ref, fused, sizeof(ref)) == 0 && std::memcmp(ref_d, fused_d, sizeof(ref_d)) == 0);
+        }
+    }
+    std::printf("[PASS] Wave-8E quality modes (parse, hc_up toggle), spec_accept exact == greedy (20000 cases) + relaxed rules, Q8_0 index/lane-layout math\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -1962,6 +2116,7 @@ int main() {
     test_w4a_argmax_prob_and_adaptive_mtp();
     test_xebit4_format_and_safetensors();
     test_dflash2_and_verify_scope();
+    test_wave8e_quality_mode_and_spec_accept();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();

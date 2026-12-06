@@ -522,6 +522,18 @@ public:
     bool df2_adaptive = true;
     float df2_acc_ewma = 4.0f;
     int spec_max_attached = 0;
+    // Wave-8E speed mode. speed_topk / speed_delta are the ACTIVE values read by the rank threads
+    // (0 / 0.0f in lossless and balanced = every expert, exact greedy acceptance); they change only
+    // between decode calls. speed_topk_cfg / speed_delta_cfg are what `O mode 2` switches to
+    // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
+    // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
+    QualityMode quality_mode = QualityMode::Lossless;
+    int speed_topk = 0;
+    float speed_delta = 0.0f;
+    int speed_topk_cfg = kSpeedTopKDefault;
+    float speed_delta_cfg = kSpeedDeltaDefault;
+    long long spec_relaxed_tot = 0;  // session drafts accepted by the relaxed rule (speed mode diagnostics)
+    long long df2_relaxed = 0;       // per-request DFlash-2 drafts accepted by the relaxed rule
     bool use_mtp_shortlist = false;
     int mtp_shortlist_size = 0;
     bool tp_local_mtp = false;
@@ -623,7 +635,11 @@ public:
         mf->read_at(dst, ple_row_bytes, foff);
     }
 
-    static constexpr int ARGMAX_STRIDE = 128; // 512-byte cache-line-aligned stride >= 2 * MAX_WIDE_SLOTS (zero false sharing)
+    // Per-rank host record [ids[cap], vals[cap], draft_vals[MV_MAX]] (Wave-8E: + MV_MAX relaxed-acceptance draft
+    // logits); 576-byte (9 x 64 B cache-line) stride >= 2 * MAX_WIDE_SLOTS + MV_MAX (zero false sharing).
+    static constexpr int ARGMAX_STRIDE = 2 * MAX_WIDE_SLOTS + 16;
+    static_assert(ARGMAX_STRIDE >= 2 * MAX_WIDE_SLOTS + MV_MAX && (ARGMAX_STRIDE % 16) == 0,
+                  "argmax host record must hold ids, vals and the draft logits on whole cache lines");
     static constexpr int DRAFT_PROB_STRIDE = 16; // 64-byte cache-line-aligned stride per rank for (id, max, sum_exp)
 
     // Thread-safe lock-free direct-mapped ordinary-pageable RAM cache for raw quantized PLE rows
@@ -3139,7 +3155,8 @@ private:
             rk.d_tokens          = devs[r].alloc_dev<int32_t>(prefill_chunk_cap);
             rk.d_slots           = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
             rk.d_pos             = devs[r].alloc_dev<int32_t>(MAX_WIDE_SLOTS);
-            rk.d_argmax_buf      = devs[r].alloc_dev<uint32_t>(2 * logit_batch_cap);
+            // [ids[cap], vals[cap], draft_vals[MV_MAX]]: the draft logits ride the argmax D2H (Wave-8E speed mode).
+            rk.d_argmax_buf      = devs[r].alloc_dev<uint32_t>(2 * logit_batch_cap + MV_MAX);
             rk.d_argmax_ids      = reinterpret_cast<int32_t*>(rk.d_argmax_buf);
             rk.d_argmax_vals     = reinterpret_cast<float*>(rk.d_argmax_buf + logit_batch_cap);
             rk.d_argmax_tmp_ids  = devs[r].alloc_dev<int32_t>(static_cast<size_t>(logit_batch_cap) * B70_ARGMAX_PARTS);
@@ -3338,7 +3355,55 @@ public:
             mtp_draft = std::min(val, 6);
             return true;
         }
+        // Wave-8E direct speed tuning (active immediately, and remembered for `O mode 2`). Quality
+        // controls change only on an empty sequence (`R` first); an active lossy value labels the
+        // graph Speed; 0 clears both the active value and the stored `O mode 2` setting.
+        if (key == "speed_topk") {
+            if (cur_pos > 0) return false;
+            if (!has_moe) return val <= 0;
+            if (val <= 0) { speed_topk = 0; speed_topk_cfg = 0; return true; }  // every expert
+            if (val > cfg.expert_used_count) return false;
+            speed_topk_cfg = val;
+            speed_topk = (val < cfg.expert_used_count) ? val : 0;
+            if (speed_topk > 0) quality_mode = QualityMode::Speed;
+            return true;
+        }
+        if (key == "speed_delta_milli") {
+            if (cur_pos > 0) return false;
+            if (val < 0 || val > kSpeedDeltaMilliMax) return false;
+            speed_delta = static_cast<float>(val) / 1000.0f;
+            speed_delta_cfg = speed_delta;
+            if (val > 0) quality_mode = QualityMode::Speed;
+            return true;
+        }
         return false;
+    }
+    bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
+        if (mode < 0 || mode > 2) return false;
+        // Lossless needs FP16 KV; a mode change needs an empty sequence (no KV / GDN state yet).
+        if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+        if (cur_pos > 0) return false;
+        if (topk_cfg == 0) {
+            speed_topk_cfg = has_moe ? cfg.expert_used_count : 0;  // every expert
+        } else if (topk_cfg > 0) {
+            speed_topk_cfg = has_moe ? std::max(1, std::min(topk_cfg, cfg.expert_used_count)) : topk_cfg;
+        }
+        if (delta_cfg >= 0.0f) speed_delta_cfg = delta_cfg;  // NaN fails the test and keeps the old value
+        if (mode == static_cast<int>(QualityMode::Speed)) {
+            speed_topk = (has_moe && speed_topk_cfg < cfg.expert_used_count) ? speed_topk_cfg : 0;
+            speed_delta = speed_delta_cfg;
+        } else {
+            speed_topk = 0;
+            speed_delta = 0.0f;
+        }
+        quality_mode = static_cast<QualityMode>(mode);
+        return true;
+    }
+    int active_moe_top_k() const override { return has_moe ? moe_top_k() : 0; }
+    float active_speed_delta() const override { return speed_delta; }
+    // Active MoE experts per token: cfg.expert_used_count unless speed mode prunes it.
+    int moe_top_k() const noexcept {
+        return (speed_topk > 0 && speed_topk < cfg.expert_used_count) ? speed_topk : cfg.expert_used_count;
     }
     const char* spec_kind() const override { return (spec_max > 0) ? "dflash2" : ((mtp_draft > 0) ? "mtp" : "none"); }
     bool mtp_is_adaptive() const override { return mtp_adaptive.enabled; }
@@ -3720,6 +3785,9 @@ private:
         }
 
         const bool fuse_qsa_pre = (!wide) && (cfg.head_dim == 256 && cfg.rope_dim == 64);
+        // Wave-8E: Q8_0 KV gets the same single-launch fused prep as FP16 (B70_QSA_Q8_FUSE=0 -> 4-launch path).
+        static const bool qsa_q8_fuse_on = env_flag("B70_QSA_Q8_FUSE", true);
+        const bool fuse_qsa_pre_q8 = fuse_qsa_pre && q8_kv && qsa_q8_fuse_on;
         if (kv_only) {
             if (!q8_kv) {
                 if (fuse_qsa_pre) {
@@ -3740,6 +3808,10 @@ private:
                         launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, pos0, kv_loc, cfg.head_dim);
                     }
                 }
+            } else if (fuse_qsa_pre_q8) {
+                ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
+                launch_qsa_norm_rope_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                 M, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
             } else {
                 if (lw.k_norm) {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
@@ -3762,6 +3834,11 @@ private:
             launch_qsa_prep_qkv_f16(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
                                     rk.d_k, rk.d_v, lw.k_norm, lw.k_f16, lw.v_f16,
                                     M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+        } else if (fuse_qsa_pre_q8) {
+            ScopedProfSink _(pr, l_rope, static_cast<double>(M) * (4.0 * q_dim_loc * 4.0 + kv_dim_loc * 10.0));
+            launch_qsa_prep_qkv_q8(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
+                                   rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                   M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
         } else if (fuse_qsa_pre) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * 4.0 * q_dim_loc * 4.0);
             launch_qsa_split_norm_rope_q(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
@@ -3861,17 +3938,19 @@ private:
                 }
             }
         } else {
-            if (lw.k_norm) {
-                ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_loc, cfg.head_dim, cfg.rms_eps);
-            }
-            {
-                ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
-            }
-            {
-                ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
-                launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+            if (!fuse_qsa_pre_q8) {
+                if (lw.k_norm) {
+                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
+                    launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_loc, cfg.head_dim, cfg.rms_eps);
+                }
+                {
+                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
+                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                }
+                {
+                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
+                    launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, pos0, kv_loc, cfg.head_dim);
+                }
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
@@ -4267,10 +4346,14 @@ private:
                 }
                 shexp_gu_done = true;
             }
+            // Wave-8E speed mode: active experts per token (cfg.expert_used_count unless pruned). Every
+            // router/gate-up/down call of this layer uses the same value, so d_exp_ids / d_exp_wts rows
+            // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
+            const int eff_top_k = moe_top_k();
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
             if (use_fused_rtr && !wide && M >= 1 && (M <= 4 || vmode) &&
                 lw.w_router.type == GGML_BF16 &&
-                cfg.expert_count == 256 && cfg.expert_used_count <= 16 &&
+                cfg.expert_count == 256 && eff_top_k <= 16 &&
                 (cfg.n_embd % 512) == 0 &&
                 ((reinterpret_cast<uintptr_t>(lw.w_router.ptr) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(rk.d_cur) & 15u) == 0u) &&
@@ -4279,7 +4362,7 @@ private:
                                             static_cast<double>(M) * cfg.expert_count * 4.0);
                 if (vmode) {
                     // Verify: one M=1 fused-router launch per row, exactly as serial decode runs it.
-                    const size_t ek = static_cast<size_t>(cfg.expert_used_count);
+                    const size_t ek = static_cast<size_t>(eff_top_k);
                     for (int m = 0; m < M; ++m) {
                         launch_fused_moe_router_topk_bf16_256(
                             q, reinterpret_cast<const uint16_t*>(lw.w_router.ptr),
@@ -4287,7 +4370,7 @@ private:
                             rk.d_router_logits + static_cast<size_t>(m) * cfg.expert_count,
                             reinterpret_cast<int32_t*>(rk.d_draft_prob + 3),
                             rk.d_exp_ids + static_cast<size_t>(m) * ek, rk.d_exp_wts + static_cast<size_t>(m) * ek,
-                            cfg.n_embd, 1, cfg.expert_used_count);
+                            cfg.n_embd, 1, eff_top_k);
                     }
                 } else {
                     launch_fused_moe_router_topk_bf16_256(
@@ -4295,7 +4378,7 @@ private:
                         rk.d_cur, rk.d_router_logits,
                         reinterpret_cast<int32_t*>(rk.d_draft_prob + 3),
                         rk.d_exp_ids, rk.d_exp_wts,
-                        cfg.n_embd, M, cfg.expert_used_count);
+                        cfg.n_embd, M, eff_top_k);
                 }
             } else {
                 {
@@ -4309,14 +4392,14 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rtr, static_cast<double>(M) * cfg.expert_count * 4.0);
-                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
+                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, eff_top_k,
                                      false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
                 }
             }
 
             const double exp_active_est = std::min<double>(
                 static_cast<double>(l_exp),
-                static_cast<double>(M) * static_cast<double>(cfg.expert_used_count) / static_cast<double>(l_ep_w)
+                static_cast<double>(M) * static_cast<double>(eff_top_k) / static_cast<double>(l_ep_w)
             );
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
@@ -4327,18 +4410,18 @@ private:
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
                         q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                        M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                        M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     if (!moe_act_rot) {
                         launch_xebit4_moe_gate_up_act_esimd(
                             q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                            M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
                                            lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
                                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                                           M, cfg.expert_used_count, l_ff, cfg.n_embd, e_lo, e_hi);
+                                           M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                 }
                 // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
                 if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
@@ -4354,11 +4437,11 @@ private:
                     if (lw.w_down_exps.type == GGML_XEBIT4) {
                         launch_xebit4_moe_down_reduce_esimd(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                            M, cfg.expert_used_count, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
+                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
                     } else {
                         launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
                                                rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                               M, cfg.expert_used_count, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                                               M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                     }
                 }
             } else {
@@ -4366,7 +4449,7 @@ private:
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
-                               M, cfg.expert_used_count, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
+                               M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
                                /*exact_fp32=*/wide, /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
             }
             if (cfg.expert_weights_scale != 1.0f) {
@@ -4464,9 +4547,16 @@ private:
     // When use_mtp_res && use_mtp_shortlist, scores the compact lossless MTP draft shortlist (80K Q6_K_P rows)
     // and maps winner index -> global vocab ID via rk.d_shortlist_map (target trunk always verifies full vocab!).
     // Must be called concurrently by all `tp` ranks inside allreduce.run_parallel()!
+    // Wave-8E relaxed acceptance (speed mode only): with draft_toks (n_draft <= MV_MAX - 1 tokens, the draft
+    // checked against row j is draft_toks[j]) a 16-lane gather writes each draft's logit next to the argmax
+    // records, so the single packed D2H carries it (no extra transfer); the TP merge is a max over ranks
+    // (only the owning shard has a finite value). out_best_vals[b] / out_draft_vals[j] receive the exact
+    // target logits. draft_toks == nullptr (lossless/balanced) leaves this path exactly as before.
     template <class PreD2HFn>
     void run_lm_head_argmax_rank_overlap(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids,
-                                         PreD2HFn&& while_gpu_runs, bool wide = false) {
+                                         PreD2HFn&& while_gpu_runs, bool wide = false,
+                                         const int32_t* draft_toks = nullptr, int n_draft = 0,
+                                         float* out_best_vals = nullptr, float* out_draft_vals = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -4499,6 +4589,15 @@ private:
                                       rk.d_argmax_ids, rk.d_argmax_vals,
                                       rk.d_argmax_tmp_vals, rk.d_argmax_tmp_ids, id_map);
         }
+        // Full-vocab rows only (the MTP shortlist maps indices, so it never gathers draft logits).
+        const int n_gather = (draft_toks != nullptr && id_map == nullptr && !wide)
+            ? std::min(std::min(n_draft, B_out), MV_MAX) : 0;
+        if (n_gather > 0) {
+            InlineTokens8 dt{};
+            for (int j = 0; j < n_gather; ++j) dt.ids[j] = draft_toks[j];
+            launch_gather_draft_logits(q, rk.d_logits, v_cnt, v_off, dt, n_gather,
+                                       reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
+        }
 
         // Execute overlapped CPU work while blk.40 + mtp_lm_head + argmax are running on GPU!
         while_gpu_runs();
@@ -4507,7 +4606,7 @@ private:
         rk.reducer_phase ^= 1u;
         uint32_t* records = argmax_pair_host.data() + phase * tp * ARGMAX_STRIDE;
         uint32_t* dst_pair = records + static_cast<size_t>(r) * ARGMAX_STRIDE;
-        const size_t pair_bytes = sizeof(uint32_t) * static_cast<size_t>(2 * logit_batch_cap);
+        const size_t pair_bytes = sizeof(uint32_t) * static_cast<size_t>(2 * logit_batch_cap + (n_gather > 0 ? MV_MAX : 0));
         if (!pr && allreduce.raw_l0_d2h_sync(r, dst_pair, rk.d_argmax_buf, pair_bytes)) {
             if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
         } else if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events)) {
@@ -4542,11 +4641,29 @@ private:
                 }
             }
             out_ids[b] = best_i;
+            if (out_best_vals) out_best_vals[b] = best_v;
+        }
+        if (out_draft_vals) {
+            for (int j = 0; j < n_draft; ++j) {
+                float dv = -1e38f;
+                if (j < n_gather) {
+                    for (int k = 0; k < tp; ++k) {
+                        const uint32_t* kp = records + static_cast<size_t>(k) * ARGMAX_STRIDE;
+                        float v = 0.0f;
+                        std::memcpy(&v, kp + 2 * logit_batch_cap + j, sizeof(float));
+                        if (v > dv) dv = v;
+                    }
+                }
+                out_draft_vals[j] = dv;
+            }
         }
     }
 
-    void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false) {
-        run_lm_head_argmax_rank_overlap(r, use_mtp_res, row_offset, B_out, out_ids, []() noexcept {}, wide);
+    void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
+                                 const int32_t* draft_toks = nullptr, int n_draft = 0,
+                                 float* out_best_vals = nullptr, float* out_draft_vals = nullptr) {
+        run_lm_head_argmax_rank_overlap(r, use_mtp_res, row_offset, B_out, out_ids, []() noexcept {}, wide,
+                                        draft_toks, n_draft, out_best_vals, out_draft_vals);
     }
 
     // Exact global softmax p_max + argmax over B=1 row (for Adaptive MTP draft on TP=1, TP=2, OR TP=4!).
@@ -6018,6 +6135,9 @@ public:
 
         int32_t final_ver_toks[MAX_MTP_DRAFT + 1]{};
         int final_k_accept = 1;
+        // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
+        const float delta = speed_delta;
+        int final_relaxed = 0;
 
         if (tp == 1) {
             // === Fast 1x Zero-Stall Overlapped-PLE + Adaptive/Fixed MTP Pipeline ===
@@ -6228,25 +6348,24 @@ public:
             }
 
             int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-            run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+            float best_vals[MAX_MTP_DRAFT + 1]{};
+            float draft_vals[MAX_MTP_DRAFT + 1]{};
+            const bool relax = (delta > 0.0f) && (cur_nd > 0);
+            if (relax) {
+                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                        ver_toks + 1, cur_nd, best_vals, draft_vals);
+            } else {
+                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+            }
             ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
-            // 3. Deterministic greedy target verification (100% lossless bit-exact vs MTP=0!)
-            int k_accept = 1;
-            int out_len = 1;
-            for (int j = 0; j < cur_nd; ++j) {
-                if (is_stop_tok(pred_toks[j]) || out_len >= max_new) break;
-                if (pred_toks[j] == ver_toks[j + 1]) {
-                    ++k_accept;
-                    ++out_len;
-                } else {
-                    break;
-                }
-            }
-            out_tokens.clear();
-            out_tokens.push_back(pred_toks[0]);
-            for (int j = 0; j < k_accept - 1; ++j) out_tokens.push_back(pred_toks[j + 1]);
+            // 3. Deterministic target verification (delta == 0: exact greedy, 100% lossless bit-exact vs MTP=0!)
+            int32_t emit[MAX_MTP_DRAFT + 1]{};
+            const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
+                                             relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
+                                             is_stop_tok, emit, &final_relaxed);
+            out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
             for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
@@ -6372,29 +6491,31 @@ public:
                                       /*ple_row_start=*/ple_start_row);
 
                 int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
-                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                float best_vals[MAX_MTP_DRAFT + 1]{};
+                float draft_vals[MAX_MTP_DRAFT + 1]{};
+                const bool relax = (delta > 0.0f) && (cur_nd > 0);
+                if (relax) {
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                            ver_toks + 1, cur_nd, best_vals, draft_vals);
+                } else {
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 
-                // 3. Deterministic greedy target verification on every rank (identical pred_toks & ver_toks, 0 extra barrier!)
-                int k_accept = 1;
-                int out_len = 1;
-                for (int j = 0; j < cur_nd; ++j) {
-                    if (is_stop_tok(pred_toks[j]) || out_len >= max_new) break;
-                    if (pred_toks[j] == ver_toks[j + 1]) {
-                        ++k_accept;
-                        ++out_len;
-                    } else {
-                        break;
-                    }
-                }
+                // 3. Deterministic target verification on every rank (identical pred_toks, ver_toks & logits ->
+                // identical k, 0 extra barrier!). delta == 0: exact greedy, emit == pred_toks.
+                int32_t emit[MAX_MTP_DRAFT + 1]{};
+                int n_relaxed = 0;
+                const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
+                                                 relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
+                                                 is_stop_tok, emit, &n_relaxed);
                 if (r == 0) {
-                    out_tokens.clear();
-                    out_tokens.push_back(pred_toks[0]);
-                    for (int j = 0; j < k_accept - 1; ++j) out_tokens.push_back(pred_toks[j + 1]);
+                    out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
                     if (out_accepted) *out_accepted = k_accept - 1;
                     for (int j = 0; j < M_ver_cur; ++j) final_ver_toks[j] = ver_toks[j];
                     final_k_accept = k_accept;
+                    final_relaxed = n_relaxed;
                 }
 
                 // 4. Zero-copy commit or rollback recurrent states & KV-only Layer-40 MTP sync (0 TP AllReduces!)
@@ -6421,6 +6542,7 @@ public:
             });
         }
 
+        spec_relaxed_tot += final_relaxed;
         cur_pos = pos0 + final_k_accept;
         mtp_pos = cur_pos;
         slot_token_history[0].resize(static_cast<size_t>(cur_pos));
@@ -6480,17 +6602,24 @@ private:
                 if (w < 0) break;
                 off += w;
             }
+            // Wave-8E: speed-mode suffix only when a lossy lever is active (the lossless line is unchanged).
+            char speed_sfx[96] = "";
+            if (speed_topk > 0 || speed_delta > 0.0f || df2_relaxed > 0) {
+                std::snprintf(speed_sfx, sizeof(speed_sfx), " | speed topk=%d delta=%.3f relaxed=%lld",
+                              moe_top_k(), static_cast<double>(speed_delta), df2_relaxed);
+            }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
-                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f\n",
+                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
                          static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
                          slots, df2_tot_steps,
-                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps));
+                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx);
             std::fflush(stderr);
         }
+        df2_relaxed = 0;
         df2_steps = df2_drafted = df2_accepted = df2_emitted = 0;
         df2_slot_drafted.fill(0);
         df2_slot_accepted.fill(0);
@@ -6500,7 +6629,8 @@ private:
     //   1. draft: drafter block at P0 = cur_pos (anchor cur_tok + n mask slots) -> per-rank top-16 of the target LM
     //      head -> host merge (TP > 1) -> rank-0 selector score + lattice walk -> nd <= n drafts, broadcast via host;
     //   2. verify M = 1 + nd rows under VerifyScope (kernel families of M = 1, DC-GDN keeps S_0 untouched);
-    //   3. greedy acceptance (identical on every rank);
+    //   3. acceptance (identical on every rank): exact greedy; Wave-8E speed mode (speed_delta > 0) also accepts a
+    //      draft whose target logit is within speed_delta of the target argmax (spec_accept, dispatch_m.hpp);
     //   4. commit/rollback recurrent state, then the deferred drafter-context inject of the k committed rows.
     void decode_step_dflash(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                             int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
@@ -6560,18 +6690,25 @@ private:
         }
 
         int32_t final_ver[MV_MAX]{};
-        int32_t final_pred[MV_MAX]{};
+        int32_t final_emit[MV_MAX]{};
         int final_k = 1;
         int final_nd = 0;
+        int final_relaxed = 0;
+        // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
+        const float delta = speed_delta;
 
         allreduce.run_parallel([&](int r) {
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             ProfAccum* pr = prof_for_rank(r);
 
-            // 1. Draft (never under VerifyScope).
+            // 1. Draft (never under VerifyScope). DrafterScope: only the drafter may take the
+            //    B70_DF2_ESIMD_M8 M=5..8 ESIMD GEMV path.
             const double draft_t0 = pr ? now_s() : 0.0;
-            df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
+            {
+                ::b70::DrafterScope ds;
+                df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
+            }
             int32_t ver_toks[MV_MAX]{};
             ver_toks[0] = cur_tok;
             int nd = 0;
@@ -6625,6 +6762,8 @@ private:
                 ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
             }
             int32_t pred[MV_MAX]{};
+            float best_vals[MV_MAX]{};
+            float draft_vals[MV_MAX]{};
             {
                 ::b70::VerifyScope vs;
                 if (use_uring_df2) {
@@ -6650,34 +6789,42 @@ private:
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
                                           /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
                 }
-                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
+                if (delta > 0.0f && nd > 0) {
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
+                                            ver_toks + 1, nd, best_vals, draft_vals);
+                } else {
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
+                }
             }
             if (has_ple && tp == 1) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
             if (pr) pr->add_host("df2_verify", (now_s() - ver_t0) * 1e3);
 
-            // 3. Greedy acceptance (identical inputs on every rank -> identical k).
-            int k = 1;
-            for (int j = 0; j < nd; ++j) {
-                if (is_stop_tok(pred[j]) || k >= max_new) break;
-                if (pred[j] != ver_toks[j + 1]) break;
-                ++k;
-            }
+            // 3. Acceptance (identical inputs on every rank -> identical k). delta == 0: exact greedy, emit == pred.
+            int32_t emit[MV_MAX]{};
+            int n_relaxed = 0;
+            const int k = spec_accept(ver_toks, pred, nd, max_new, delta,
+                                      (delta > 0.0f && nd > 0) ? best_vals : nullptr,
+                                      (delta > 0.0f && nd > 0) ? draft_vals : nullptr,
+                                      is_stop_tok, emit, &n_relaxed);
 
             // 4. Commit / roll back, then inject the k committed rows into the drafter context.
             if (nd > 0) commit_or_rollback_recurrent_states_rank(r, M, k);
             df2->inject_rows_rank(r, q, pos0, 0, k);
 
             if (r == 0) {
-                for (int j = 0; j < M; ++j) {
-                    final_ver[j] = ver_toks[j];
-                    final_pred[j] = pred[j];
-                }
+                for (int j = 0; j < M; ++j) final_ver[j] = ver_toks[j];
+                for (int j = 0; j < k; ++j) final_emit[j] = emit[j];
                 final_k = k;
                 final_nd = nd;
+                final_relaxed = n_relaxed;
             }
         });
 
-        out_tokens.assign(final_pred, final_pred + final_k);
+        // Emitted tokens: accepted drafts (their state is committed) + the exact target argmax of row k - 1.
+        // ver_toks[0..k-1] = [cur_tok, emit[0], ..., emit[k-2]] is what the history records below.
+        out_tokens.assign(final_emit, final_emit + final_k);
+        spec_relaxed_tot += final_relaxed;
+        df2_relaxed += final_relaxed;
         if (out_drafted) *out_drafted = final_nd;
         if (out_accepted) *out_accepted = final_k - 1;
         df2_count_step(final_nd, final_k);
