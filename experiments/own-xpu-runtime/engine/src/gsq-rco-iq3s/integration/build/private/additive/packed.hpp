@@ -6,7 +6,9 @@
 #endif
 #include "device_formats.hpp"
 #include "stage2/packet194-expert-diet-engine/experts_v2.hpp"
+#ifndef OWN_RT_HOST_ONLY
 #include "dense_decode_v2.hpp"
+#endif
 #include <array>
 #include <utility>
 namespace gsqn {
