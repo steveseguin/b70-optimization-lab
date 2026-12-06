@@ -82,7 +82,7 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
         raise RuntimeError(f"HTTP {exc.code}: {detail}") from None
 
 
-def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> None:
+def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001) -> None:
     p.add_argument(
         "--quality",
         choices=VALID_QUALITIES,
@@ -129,7 +129,11 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int = 8001) -> No
     p.add_argument("--ctxkeeper-budget", type=int, default=24576, help="Live token budget for ctxkeeper (default: 24576).")
     p.add_argument("--ctxkeeper-recipe", choices=("agent", "qwen"), default="agent", help="ctxkeeper recipe.")
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
-    p.add_argument("--port", type=int, default=default_port, help=f"Bind port (default: {default_port}).")
+    port_help = (
+        "Daemon port override (default: read the running daemon's port, or use 8001 if unknown)."
+        if default_port is None else f"Bind port (default: {default_port})."
+    )
+    p.add_argument("--port", type=int, default=default_port, help=port_help)
 
 
 def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> LaunchOptions:
@@ -947,13 +951,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
     p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
     p_sw.add_argument("--alias", default=None, help="Optional slot/alias name.")
-    _add_launch_args(p_sw)
+    _add_launch_args(p_sw, default_port=None)
     p_sw.set_defaults(func=cmd_switch, keep_existing=False)
 
     p_load = sub.add_parser("load", help="Load an additional model slot onto free B70 card(s) alongside running models.")
     p_load.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
     p_load.add_argument("--alias", default=None, help="Slot/router alias name (e.g. 'fast', 'code').")
-    _add_launch_args(p_load)
+    _add_launch_args(p_load, default_port=None)
     p_load.set_defaults(func=cmd_switch, keep_existing=True)
 
     p_un = sub.add_parser("unload", help="Unload one model slot (or 'all') without stopping b70d.")
