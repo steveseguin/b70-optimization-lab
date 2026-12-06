@@ -257,6 +257,137 @@ inline SpanPlan plan_spans(int P0) {
     return sp;
 }
 
+// ---- Wave-8H draft LM-head shortlist (host only; B70_DF2_SHORTLIST) ----
+// The drafter scores its 7 mask rows against the target LM head only to pick per-row top-16 candidates; the target
+// verify always runs the full-vocab head, so under exact greedy acceptance (lossless / balanced, speed_delta == 0)
+// restricting the DRAFT head to rows [0, prefix_n) U [tail_start, vocab) can only change which tokens get proposed
+// (acceptance), never the committed output. (Under relaxed speed_delta > 0, draft proposals can affect output.) On Qwen4 (vocab 248,320)
+// the default 98,304 + 320 rows are 39.7 % of the head; ids 98,304 .. 247,999 are mostly CJK / multilingual /
+// rare pieces, and the tail keeps every added / control token (248,044 .. 248,077, incl. <|MASK|>).
+// No extra VRAM: the slices are read in place from the target head and written into the drafter's own logits
+// buffer. A request that has seen a token outside the shortlist (prompt or output) widens to the full vocab.
+inline constexpr int kDf2ShortlistPrefix    = 98304;   // auto prefix rows [0, 98304)
+inline constexpr int kDf2ShortlistTailStart = 248000;  // tail rows [248000, vocab) (320 rows on 248,320)
+inline constexpr int kDf2ShortlistMinPrefix = 1024;
+inline constexpr int kDf2ShortlistPrefixAlign = 64;    // explicit prefixes are rounded down to a multiple of 64
+inline constexpr int kDf2ShortlistTailAlign = 32;      // tail start rounded down to a multiple of 32
+
+struct Df2Shortlist {
+    int prefix_n = 0;      // rows [0, prefix_n)
+    int tail_start = 0;    // rows [tail_start, tail_start + tail_n)
+    int tail_n = 0;
+    bool on() const noexcept { return prefix_n > 0; }
+    int rows() const noexcept { return on() ? prefix_n + tail_n : 0; }
+    // Shortlist column c in [0, rows()) -> global token id.
+    int32_t id_of(int c) const noexcept { return (c < prefix_n) ? c : (tail_start + (c - prefix_n)); }
+};
+
+// A token the shortlist cannot propose (off shortlist: prefix_n = tail_start = 0 -> always false).
+inline bool df2_token_outside_shortlist(int32_t tok, int prefix_n, int tail_start) noexcept {
+    return tok >= prefix_n && tok < tail_start;
+}
+
+inline bool df2_shortlist_any_outside(const Df2Shortlist& sl, const int32_t* toks, size_t n) noexcept {
+    if (!sl.on() || toks == nullptr) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (df2_token_outside_shortlist(toks[i], sl.prefix_n, sl.tail_start)) return true;
+    return false;
+}
+
+// Incremental widening check of one draft step: history rows hist[scanned, len) not seen yet (prompt / prefill
+// rows and committed rows) plus the anchor (the token at position len, not yet in the history). Advances
+// `scanned` to len (a shorter history clamps it). Returns true when any of them is outside the shortlist.
+inline bool df2_shortlist_scan_step(const Df2Shortlist& sl, const int32_t* hist, size_t len, int32_t anchor,
+                                    size_t& scanned) noexcept {
+    if (scanned > len) scanned = len;
+    const bool out = df2_shortlist_any_outside(sl, hist ? hist + scanned : nullptr, len - scanned) ||
+                     df2_shortlist_any_outside(sl, &anchor, 1);
+    scanned = len;
+    return out;
+}
+
+// B70_DF2_SHORTLIST: unset / "" / "auto" / "-1" -> -1 (auto); "0" / "off" -> 0; a positive integer -> explicit
+// prefix. Anything else is a configuration error (fail closed, like B70_DF2_WTYPE).
+inline int parse_df2_shortlist_env(const char* s) {
+    if (s == nullptr || *s == '\0') return -1;
+    const std::string v(s);
+    if (v == "auto" || v == "AUTO" || v == "-1") return -1;
+    if (v == "off" || v == "OFF" || v == "0") return 0;
+    if (v.size() > 9 || v.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("qdf2: B70_DF2_SHORTLIST must be auto, off/0 or a prefix row count (got '" + v + "')");
+    return std::stoi(v);
+}
+
+// Plan for a full-vocab head of `vocab` rows: req -1 -> auto prefix kDf2ShortlistPrefix, 0 -> off, N -> explicit
+// prefix (>= kDf2ShortlistMinPrefix, rounded down to a multiple of 64, must stay below the tail start). The tail
+// start is min(kDf2ShortlistTailStart, vocab) rounded down to a multiple of 32; tail_n = vocab - tail_start.
+// Auto turns itself off when the prefix would not save rows; an explicit out-of-range prefix throws.
+inline Df2Shortlist plan_df2_shortlist(int req, int vocab) {
+    Df2Shortlist sl;
+    if (req == 0 || vocab <= 0) return sl;
+    if (req < -1) throw std::invalid_argument("qdf2: B70_DF2_SHORTLIST request out of range");
+    const int ts = (std::min(kDf2ShortlistTailStart, vocab) / kDf2ShortlistTailAlign) * kDf2ShortlistTailAlign;
+    int pre = kDf2ShortlistPrefix;
+    if (req > 0) {
+        if (req < kDf2ShortlistMinPrefix)
+            throw std::invalid_argument("qdf2: B70_DF2_SHORTLIST=" + std::to_string(req) + " is below the " +
+                                        std::to_string(kDf2ShortlistMinPrefix) + "-row minimum");
+        pre = (req / kDf2ShortlistPrefixAlign) * kDf2ShortlistPrefixAlign;
+        if (pre >= ts)
+            throw std::invalid_argument("qdf2: B70_DF2_SHORTLIST=" + std::to_string(req) + " must be below the tail start " +
+                                        std::to_string(ts));
+    } else if (pre >= ts) {
+        return sl;   // auto: nothing to save on this vocab
+    }
+    sl.prefix_n = pre;
+    sl.tail_start = ts;
+    sl.tail_n = vocab - ts;
+    return sl;
+}
+
+// Planar Q8_0_P [N][K] (all int8 rows, then all fp16 block scales) as seen by the stock planar kernels:
+// qs(row) = W + row * K and scales(row) = W + N * K + row * (K / 32) * 2. Rows [r0, ...) are addressed exactly by
+// the view (W + r0 * K, N_view) with N_view = N - r0 + r0 / 16 (needs r0 % 16 == 0, K % 32 == 0); the kernel then
+// writes row r0 + i of input m to Y[m * N_view + i]. Returns N_view, or -1 when no exact view exists.
+inline int q8p_row_view_n(int N, int K, int r0) noexcept {
+    if (N <= 0 || K <= 0 || (K % 32) != 0 || r0 < 0 || r0 >= N || (r0 % 16) != 0) return -1;
+    return N - r0 + r0 / 16;
+}
+
+// Where the shortlist logits live inside the drafter's [MAX_DRAFT][lm_cap] float buffer (offsets in floats).
+//   row-major head: prefix rows [n][prefix_n] at 0 (ld prefix_n), tail rows [n][tail_n] right after (ld tail_n);
+//   planar Q8_0_P : the prefix view keeps the full row stride (ld N); the tail view (ld q8p_row_view_n(N, K, ts))
+//                   sits in row 0's unused gap [align16(prefix_n), N) and must fit there for n = MAX_DRAFT rows.
+struct Df2ShortlistLayout {
+    size_t pre_off = 0;
+    int pre_ld = 0;
+    size_t tail_off = 0;
+    int tail_ld = 0;
+};
+
+inline bool df2_shortlist_layout(const Df2Shortlist& sl, int N, int K, bool planar_q8p, int n_rows, Df2ShortlistLayout& out) {
+    if (!sl.on() || n_rows < 1 || n_rows > MAX_DRAFT || N <= 0 || sl.tail_n < 0 || sl.tail_start + sl.tail_n != N ||
+        sl.prefix_n >= sl.tail_start)
+        return false;
+    out = Df2ShortlistLayout{};
+    if (!planar_q8p) {
+        out.pre_ld = sl.prefix_n;
+        out.tail_off = static_cast<size_t>(n_rows) * static_cast<size_t>(sl.prefix_n);
+        out.tail_ld = std::max(1, sl.tail_n);
+        return true;   // n * (prefix_n + tail_n) < n * N <= MAX_DRAFT * N always fits
+    }
+    // Stock planar ESIMD grids are exact only for whole 16-row (R1) / 32-row (R2) groups.
+    if ((sl.prefix_n % 32) != 0 || (sl.tail_n % 32) != 0) return false;
+    out.pre_ld = N;
+    if (sl.tail_n == 0) return true;
+    const int tv = q8p_row_view_n(N, K, sl.tail_start);
+    if (tv < sl.tail_n) return false;
+    out.tail_ld = tv;
+    out.tail_off = (static_cast<size_t>(sl.prefix_n) + 15u) & ~static_cast<size_t>(15u);
+    const size_t need = out.tail_off + static_cast<size_t>(MAX_DRAFT - 1) * static_cast<size_t>(tv) + static_cast<size_t>(sl.tail_n);
+    return need <= static_cast<size_t>(N);
+}
+
 // ---- Wave-8G prompt-lookup n-gram drafter (host only; B70_LOOKUP_N, `O lookup_n`) ----
 // Lossless by construction: it only proposes tokens. The target verifies them under VerifyScope exactly like
 // DFlash-2 drafts, so the committed tokens are those of plain greedy decode whatever the proposal.

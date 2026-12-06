@@ -2521,6 +2521,233 @@ static void test_wave8e_quality_mode_and_spec_accept() {
     std::printf("[PASS] Wave-8E quality modes (parse, hc_up toggle), spec_accept exact == greedy (20000 cases) + relaxed rules, Q8_0 index/lane-layout math\n");
 }
 
+// Wave-8H: B70_DF2_SHORTLIST (env parsing, plan, tail alignment), prefix+tail id mapping, the out-of-shortlist
+// widening state machine, the planar Q8_0_P row view that reads the target head in place, and the zero-VRAM logits
+// layout + two-segment top-16 read of TopKStage1K for both head layouts.
+static void test_wave8h_df2_shortlist() {
+    namespace q = b70::qdf2;
+    auto throws = [](auto&& fn) {
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+
+    // 1. Env parsing (fail closed on garbage).
+    assert(q::parse_df2_shortlist_env(nullptr) == -1 && q::parse_df2_shortlist_env("") == -1);
+    assert(q::parse_df2_shortlist_env("auto") == -1 && q::parse_df2_shortlist_env("-1") == -1);
+    assert(q::parse_df2_shortlist_env("0") == 0 && q::parse_df2_shortlist_env("off") == 0);
+    assert(q::parse_df2_shortlist_env("65536") == 65536 && q::parse_df2_shortlist_env("98304") == 98304);
+    for (const char* bad : {"abc", "12a", "-5", " 4096", "4096 ", "1e5", "9999999999"})
+        assert(throws([&] { (void)q::parse_df2_shortlist_env(bad); }));
+
+    // 2. Plans. Default on the Qwen4 vocab: [0, 98304) U [248000, 248320) = 98,624 rows (39.7 %).
+    const int V = q::VOCAB;
+    const q::Df2Shortlist d = q::plan_df2_shortlist(-1, V);
+    assert(d.on() && d.prefix_n == 98304 && d.tail_start == 248000 && d.tail_n == 320 && d.rows() == 98624);
+    assert(d.prefix_n % 64 == 0 && d.tail_start % 32 == 0 && d.tail_n % 64 == 0);
+    assert(d.tail_start <= 248044 && q::MASK_ID < d.tail_start + d.tail_n);   // every added token + <|MASK|>
+    assert(std::fabs(static_cast<double>(d.rows()) / V - 0.397) < 0.001);
+    assert(!q::plan_df2_shortlist(0, V).on() && q::plan_df2_shortlist(0, V).rows() == 0);
+    assert(!q::plan_df2_shortlist(-1, 0).on());
+    assert(q::plan_df2_shortlist(65536, V).prefix_n == 65536 && q::plan_df2_shortlist(1024, V).prefix_n == 1024);
+    assert(q::plan_df2_shortlist(100000, V).prefix_n == 99968);              // rounded down to 64
+    assert(q::plan_df2_shortlist(247999, V).prefix_n == 247936);
+    assert(throws([&] { (void)q::plan_df2_shortlist(1023, V); }));
+    assert(throws([&] { (void)q::plan_df2_shortlist(248000, V); }));
+    assert(throws([&] { (void)q::plan_df2_shortlist(-2, V); }));
+    assert(!q::plan_df2_shortlist(-1, 98304).on());                          // auto: nothing to save
+    {
+        const q::Df2Shortlist s = q::plan_df2_shortlist(-1, 151936);
+        assert(s.on() && s.tail_start == 151936 && s.tail_n == 0 && s.rows() == 98304);
+        const q::Df2Shortlist o = q::plan_df2_shortlist(-1, 248100);
+        assert(o.tail_start == 248000 && o.tail_n == 100);
+        const q::Df2Shortlist m = q::plan_df2_shortlist(-1, q::MASK_ID + 1);   // smallest vocab the drafter accepts
+        assert(m.tail_start == 248000 && m.tail_n == 78);
+    }
+
+    // 3. Out-of-shortlist test and the column -> id map (a bijection onto the in-shortlist ids).
+    for (int t : {0, 1, 98303, 248000, 248044, 248077, 248319}) assert(!q::df2_token_outside_shortlist(t, d.prefix_n, d.tail_start));
+    for (int t : {98304, 120000, 151643, 247999}) assert(q::df2_token_outside_shortlist(t, d.prefix_n, d.tail_start));
+    for (int t : {0, 98304, 200000, 248319}) assert(!q::df2_token_outside_shortlist(t, 0, 0));   // off
+    {
+        int inside = 0;
+        for (int t = 0; t < V; ++t) inside += q::df2_token_outside_shortlist(t, d.prefix_n, d.tail_start) ? 0 : 1;
+        assert(inside == d.rows());
+        int32_t prev = -1;
+        for (int c = 0; c < d.rows(); ++c) {
+            const int32_t id = d.id_of(c);
+            assert(id > prev && id < V && !q::df2_token_outside_shortlist(id, d.prefix_n, d.tail_start));
+            prev = id;
+        }
+        assert(d.id_of(0) == 0 && d.id_of(d.prefix_n - 1) == 98303 && d.id_of(d.prefix_n) == 248000 &&
+               d.id_of(d.rows() - 1) == V - 1);
+    }
+
+    // 4. Widening (Qwen4Graph::df2_shortlist_scan / df2_shortlist_note): sticky per request until reset().
+    {
+        struct Req {
+            bool widened = false;
+            size_t scanned = 0;
+        } rq;
+        std::vector<int32_t> hist = {1, 2, 3, 248044, 500};        // prompt incl. a control token
+        auto step = [&](int32_t anchor) {
+            if (!rq.widened) rq.widened = q::df2_shortlist_scan_step(d, hist.data(), hist.size(), anchor, rq.scanned);
+            return rq.widened;
+        };
+        assert(!step(77) && rq.scanned == hist.size());
+        hist.insert(hist.end(), {77, 88});                          // a verify step commits anchor + 1 draft
+        assert(!step(99) && rq.scanned == 7);
+        const int32_t emit_ok[] = {99, 248046};
+        assert(!q::df2_shortlist_any_outside(d, emit_ok, 2));
+        const int32_t emit_cjk[] = {101, 151000};                    // an emitted CJK token widens
+        rq.widened = rq.widened || q::df2_shortlist_any_outside(d, emit_cjk, 2);
+        assert(rq.widened && step(5));                               // stays wide
+        rq = Req{};                                                  // reset(): next request narrows again
+        hist.assign({7, 8});
+        assert(!step(9));
+        // A CJK token in the prompt (prefill) widens on the first draft step.
+        std::vector<int32_t> cjk_prompt = {1, 2, 3, 120000, 5};
+        size_t sc = 0;
+        assert(q::df2_shortlist_scan_step(d, cjk_prompt.data(), cjk_prompt.size(), 7, sc) && sc == cjk_prompt.size());
+        sc = 0;                                                      // the anchor alone (not yet in the history)
+        assert(q::df2_shortlist_scan_step(d, hist.data(), hist.size(), 200000, sc));
+        sc = 4;                                                      // rows already checked are not re-read
+        assert(!q::df2_shortlist_scan_step(d, cjk_prompt.data(), cjk_prompt.size(), 7, sc));
+        sc = 100;                                                    // a shorter history clamps the cursor
+        assert(!q::df2_shortlist_scan_step(d, hist.data(), 1, 7, sc) && sc == 1);
+        sc = 0;                                                      // shortlist off never widens
+        assert(!q::df2_shortlist_scan_step(q::Df2Shortlist{}, cjk_prompt.data(), cjk_prompt.size(), 200000, sc));
+        sc = 0;
+        assert(!q::df2_shortlist_scan_step(d, nullptr, 0, 5, sc) && sc == 0);
+    }
+
+    // 5. Planar Q8_0_P row view: the stock GemvQ8P*EsimdKernel addressing (qs = Wb + row*K, scales = Wb + Nk*K +
+    //    row*(K/32)*2, Y[m*Nk + row]) through the view reproduces every row of the full matrix bit for bit and
+    //    never reads outside the buffer.
+    assert(q::q8p_row_view_n(V, q::E, 0) == V && q::q8p_row_view_n(V, q::E, 248000) == 15820);
+    assert(q::q8p_row_view_n(V, q::E, 248008) == -1 && q::q8p_row_view_n(V, 48, 0) == -1 && q::q8p_row_view_n(V, q::E, V) == -1);
+    {
+        const int N = 4160, K = 256, nb = K / 32;
+        std::vector<uint8_t> W(static_cast<size_t>(N) * K + static_cast<size_t>(N) * nb * 2);
+        std::mt19937 rng(8);
+        for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) W[i] = static_cast<uint8_t>(rng());
+        for (size_t i = 0; i < static_cast<size_t>(N) * nb; ++i) {
+            const uint16_t h = q::f32_to_f16_bits(0.001f * static_cast<float>(1 + (rng() % 1000)));
+            std::memcpy(W.data() + static_cast<size_t>(N) * K + i * 2, &h, 2);
+        }
+        std::vector<float> x(K);
+        for (auto& v : x) v = static_cast<float>(static_cast<int>(rng() % 2001) - 1000) / 1000.0f;
+        auto kernel_row = [&](const uint8_t* Wb, int Nk, int row) {
+            const uint8_t* qr = Wb + static_cast<size_t>(row) * K;
+            const uint8_t* dr = Wb + static_cast<size_t>(Nk) * K + static_cast<size_t>(row) * nb * 2;
+            assert(qr >= W.data() && qr + K <= W.data() + W.size() && dr >= W.data() && dr + nb * 2 <= W.data() + W.size());
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                uint16_t hb = 0;
+                std::memcpy(&hb, dr + b * 2, 2);
+                const float dsc = q::f16_to_f32(hb);
+                for (int i = 0; i < 32; ++i) acc += static_cast<float>(static_cast<int8_t>(qr[b * 32 + i])) * dsc * x[static_cast<size_t>(b * 32 + i)];
+            }
+            return acc;
+        };
+        for (const int r0 : {0, 16, 1024, 4000}) {
+            const int cnt = (r0 == 0) ? 2048 : 160;
+            const int nv = q::q8p_row_view_n(N, K, r0);
+            assert(nv == N - r0 + r0 / 16 && nv >= cnt && r0 + cnt <= N);
+            for (int i = 0; i < cnt; ++i) {
+                const float via_view = kernel_row(W.data() + static_cast<size_t>(r0) * K, nv, i);
+                const float full = kernel_row(W.data(), N, r0 + i);
+                assert(std::bit_cast<uint32_t>(via_view) == std::bit_cast<uint32_t>(full));
+            }
+        }
+    }
+
+    // 6. Zero-VRAM logits layout in the drafter's [MAX_DRAFT][vocab] buffer + the TopKStage1K two-segment read.
+    //    Only what the GEMVs write is filled (NaN elsewhere; a cell written twice = overlap); every shortlist column
+    //    read through the kernel's mapping must hit a written cell and the per-row top-16 must equal a reference
+    //    top-16 over the in-shortlist ids of the full logits row.
+    {
+        const int N = V, K = q::E;
+        auto logit = [](int m, int id) {
+            if (m == 0 && id == 150000) return 1000.0f;      // best of the full row, but outside the shortlist
+            if (m == 1 && id == 248046) return 999.0f;       // tail row must reach the top-16
+            uint32_t h = static_cast<uint32_t>(id) * 2654435761u ^ static_cast<uint32_t>(m + 1) * 40503u;
+            h ^= h >> 13;
+            h *= 0x5bd1e995u;
+            h ^= h >> 15;
+            return static_cast<float>(h % 50000u) * 1e-2f;   // plenty of exact ties -> id order decides
+        };
+        auto top16 = [](std::vector<q::Cand>& v) {
+            std::partial_sort(v.begin(), v.begin() + q::TOPK, v.end(), q::cand_better);
+            v.resize(q::TOPK);
+        };
+        std::vector<float> buf(static_cast<size_t>(q::MAX_DRAFT) * static_cast<size_t>(N));
+        std::vector<q::Cand> got, ref;
+        for (const bool planar : {false, true}) {
+            for (int n = 1; n <= q::MAX_DRAFT; ++n) {
+                q::Df2ShortlistLayout lay{};
+                assert(q::df2_shortlist_layout(d, N, K, planar, n, lay));
+                assert(planar ? (lay.pre_ld == N && lay.tail_ld == 15820 && lay.tail_off == 98304)
+                              : (lay.pre_ld == d.prefix_n && lay.tail_ld == d.tail_n &&
+                                 lay.tail_off == static_cast<size_t>(n) * d.prefix_n));
+                std::fill(buf.begin(), buf.end(), std::numeric_limits<float>::quiet_NaN());
+                for (int m = 0; m < n; ++m) {
+                    for (int c = 0; c < d.prefix_n; ++c) {
+                        const size_t o = lay.pre_off + static_cast<size_t>(m) * lay.pre_ld + static_cast<size_t>(c);
+                        assert(o < buf.size() && std::isnan(buf[o]));
+                        buf[o] = logit(m, c);
+                    }
+                    for (int i = 0; i < d.tail_n; ++i) {
+                        const size_t o = lay.tail_off + static_cast<size_t>(m) * lay.tail_ld + static_cast<size_t>(i);
+                        assert(o < buf.size() && std::isnan(buf[o]));
+                        buf[o] = logit(m, d.tail_start + i);
+                    }
+                }
+                for (int m = 0; m < n; ++m) {
+                    const float* row = buf.data() + lay.pre_off + static_cast<size_t>(m) * lay.pre_ld;
+                    const float* row2 = buf.data() + lay.tail_off + static_cast<size_t>(m) * lay.tail_ld;
+                    got.clear();
+                    for (int c = 0; c < d.rows(); ++c) {   // TopKStage1K: n1 = prefix_n, id2 = tail_start
+                        const float v = (c < d.prefix_n) ? row[c] : row2[c - d.prefix_n];
+                        const int32_t id = (c < d.prefix_n) ? c : (d.tail_start + (c - d.prefix_n));
+                        assert(!std::isnan(v) && id == d.id_of(c));
+                        got.push_back(q::make_cand(v, id));
+                    }
+                    ref.clear();
+                    for (int t = 0; t < V; ++t)
+                        if (!q::df2_token_outside_shortlist(t, d.prefix_n, d.tail_start)) ref.push_back(q::make_cand(logit(m, t), t));
+                    top16(got);
+                    top16(ref);
+                    for (int k = 0; k < q::TOPK; ++k)
+                        assert(got[static_cast<size_t>(k)].id == ref[static_cast<size_t>(k)].id &&
+                               std::bit_cast<uint32_t>(got[static_cast<size_t>(k)].val) ==
+                                   std::bit_cast<uint32_t>(ref[static_cast<size_t>(k)].val));
+                    for (const auto& cnd : got) assert(!q::df2_token_outside_shortlist(cnd.id, d.prefix_n, d.tail_start));
+                    if (m == 1) assert(got[0].id == 248046);
+                    if (m == 0) assert(got[0].id != 150000 && q::df2_token_outside_shortlist(150000, d.prefix_n, d.tail_start));
+                }
+            }
+        }
+        q::Df2ShortlistLayout lay{};
+        assert(!q::df2_shortlist_layout(d, N, K, true, 0, lay) && !q::df2_shortlist_layout(d, N, K, true, 8, lay));
+        assert(!q::df2_shortlist_layout(q::Df2Shortlist{}, N, K, false, 1, lay));
+        assert(!q::df2_shortlist_layout(d, N - 1, K, false, 7, lay));                 // plan made for another vocab
+        const q::Df2Shortlist big = q::plan_df2_shortlist(200000, V);
+        assert(q::df2_shortlist_layout(big, N, K, false, 7, lay) && !q::df2_shortlist_layout(big, N, K, true, 7, lay));
+        const q::Df2Shortlist odd = q::plan_df2_shortlist(-1, 248100);               // tail 100: no whole 32-row groups
+        assert(q::df2_shortlist_layout(odd, 248100, K, false, 7, lay) && !q::df2_shortlist_layout(odd, 248100, K, true, 7, lay));
+        // Largest planar prefix on Qwen4: align16(prefix) + 6 * 15820 + 320 <= 248320 -> prefix <= 153080.
+        assert(q::df2_shortlist_layout(q::plan_df2_shortlist(153024, V), N, K, true, 7, lay));
+        assert(!q::df2_shortlist_layout(q::plan_df2_shortlist(153088, V), N, K, true, 7, lay));
+    }
+    std::printf("[PASS] Wave-8H DFlash-2 draft shortlist: B70_DF2_SHORTLIST parse/plan (98304+320 = 39.7 %%), tail alignment, "
+                "id bijection, sticky widening, planar Q8_0_P row view bit-exact, zero-VRAM layouts (row-major + planar, "
+                "n = 1..7) + two-segment top-16 == reference\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -2548,6 +2775,7 @@ int main() {
     test_wave8e_quality_mode_and_spec_accept();
     test_wave8g_prompt_lookup();
     test_wave8g_bf16_decode_wire();
+    test_wave8h_df2_shortlist();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();

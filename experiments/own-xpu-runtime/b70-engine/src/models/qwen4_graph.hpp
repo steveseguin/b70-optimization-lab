@@ -534,6 +534,15 @@ public:
     float df2_yield = qdf2::kDf2YieldInit;
     long long lk_steps = 0, lk_drafted = 0, lk_accepted = 0;              // per request
     long long lk_tot_steps = 0, lk_tot_drafted = 0, lk_tot_accepted = 0;  // session
+    // Wave-8H draft LM-head shortlist (B70_DF2_SHORTLIST, default auto = rows [0, 98304) U [248000, vocab) at TP = 1
+    // on a full head with an exact in-place row slice; qdf2::plan_df2_shortlist). Draft-only: the verify head is
+    // always the full vocab. A request widens to the full draft head for good once its prompt or output holds a
+    // token outside the shortlist (scanned incrementally from slot_token_history[0] + the anchor, and on every
+    // emitted token); reset() narrows it again.
+    qdf2::Df2Shortlist df2_sl{};             // fixed at attach; off when unsupported
+    bool df2_shortlist_widened = false;
+    size_t df2_sl_scanned = 0;               // slot_token_history[0] entries already checked
+    long long df2_sl_steps = 0, df2_sl_wide_steps = 0;   // per request: drafter passes on the shortlist / widened
     // Wave-8E speed mode. speed_topk / speed_delta are the ACTIVE values read by the rank threads
     // (0 / 0.0f in lossless and balanced = every expert, exact greedy acceptance); they change only
     // between decode calls. speed_topk_cfg / speed_delta_cfg are what `O mode 2` switches to
@@ -3090,7 +3099,26 @@ private:
         s.v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
         s.id_map = use_short ? rk.d_shortlist_map : nullptr;
         s.v_off = s.id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
+        // Wave-8H: df2_sl is only ever on for TP = 1 on the full head (attach_dflash checked it).
+        if (!use_short && df2_sl.on() && !df2_shortlist_widened) {
+            s.prefix_n = df2_sl.prefix_n;
+            s.tail_start = df2_sl.tail_start;
+            s.tail_n = df2_sl.tail_n;
+        }
         return s;
+    }
+
+    // Wave-8H: widen the draft shortlist for the rest of the request on any token it cannot propose.
+    void df2_shortlist_note(const int32_t* toks, int n) noexcept {
+        if (df2_shortlist_widened || n <= 0) return;
+        df2_shortlist_widened = qdf2::df2_shortlist_any_outside(df2_sl, toks, static_cast<size_t>(n));
+    }
+
+    // Wave-8H: check the history rows not seen yet (prompt / prefill rows and committed rows) plus the anchor.
+    void df2_shortlist_scan(int32_t anchor) noexcept {
+        if (!df2_sl.on() || df2_shortlist_widened) return;
+        const auto& h = slot_token_history[0];
+        df2_shortlist_widened = qdf2::df2_shortlist_scan_step(df2_sl, h.data(), h.size(), anchor, df2_sl_scanned);
     }
 
     void attach_dflash() {
@@ -3120,13 +3148,32 @@ private:
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
         lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
+        // Wave-8H draft LM-head shortlist: TP = 1, the drafter scores the full target head (not the MTP shortlist
+        // copy), and the head type has an exact in-place row slice (Qwen4DFlash2::shortlist_supported). An invalid
+        // explicit B70_DF2_SHORTLIST value is a configuration error (throws); an unsupported setup stays full vocab.
+        char sl_desc[64];
+        {
+            const qdf2::Df2Shortlist plan =
+                qdf2::plan_df2_shortlist(qdf2::parse_df2_shortlist_env(std::getenv("B70_DF2_SHORTLIST")), cfg.vocab_size);
+            df2_sl = qdf2::Df2Shortlist{};
+            const qdf2::Qwen4DFlash2::LmSlice base = df2_lm_slice(0);   // full slice: df2_sl is still off here
+            const char* why = nullptr;
+            if (!plan.on()) why = "off";
+            else if (tp != 1) why = "tp>1";
+            else if (base.id_map != nullptr || base.w != &ranks[0].lm_head) why = "mtp-shortlist";
+            else if (base.v_off != 0 || base.v_cnt != cfg.vocab_size) why = "head-slice";
+            else if (qdf2::Qwen4DFlash2::shortlist_supported(*base.w, base.v_cnt, plan, &why)) df2_sl = plan;
+            if (df2_sl.on()) std::snprintf(sl_desc, sizeof(sl_desc), "%d+%d", df2_sl.prefix_n, df2_sl.tail_n);
+            else if (why && std::strcmp(why, "off") != 0) std::snprintf(sl_desc, sizeof(sl_desc), "off(%s)", why);
+            else std::snprintf(sl_desc, sizeof(sl_desc), "off");
+        }
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
-                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d\n",
+                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d shortlist=%s\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0) ? "shortlist" : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
-                     df2_adaptive ? 1 : 0, lookup.n());
+                     df2_adaptive ? 1 : 0, lookup.n(), sl_desc);
         reset();
     }
 
@@ -3332,6 +3379,8 @@ public:
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
         df2_yield = qdf2::kDf2YieldInit;
+        df2_shortlist_widened = false;   // Wave-8H: every request starts on the draft shortlist
+        df2_sl_scanned = 0;
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
@@ -6106,7 +6155,7 @@ public:
                 if (r == 0) next_tok = tok_r;
             }
             // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
-            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M);
+            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
@@ -6763,15 +6812,22 @@ private:
                               (ses_d > 0) ? static_cast<double>(lk_tot_accepted + lk_accepted) / static_cast<double>(ses_d)
                                           : 0.0);
             }
+            // Wave-8H: drafter passes on the draft shortlist vs. widened to the full head (shortlist on only).
+            char sl_sfx[96] = "";
+            if (df2_sl.on()) {
+                std::snprintf(sl_sfx, sizeof(sl_sfx), " | shortlist=%d+%d passes=%lld widened_passes=%lld",
+                              df2_sl.prefix_n, df2_sl.tail_n, df2_sl_steps, df2_sl_wide_steps);
+            }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
-                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s\n",
+                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s%s\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
                          static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
                          slots, df2_tot_steps,
-                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx, lk_sfx);
+                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx, lk_sfx,
+                         sl_sfx);
             std::fflush(stderr);
         }
         lk_tot_steps += lk_steps;
@@ -6780,6 +6836,7 @@ private:
         lk_steps = lk_drafted = lk_accepted = 0;
         df2_relaxed = 0;
         df2_steps = df2_drafted = df2_accepted = df2_emitted = 0;
+        df2_sl_steps = df2_sl_wide_steps = 0;
         df2_slot_drafted.fill(0);
         df2_slot_accepted.fill(0);
     }
@@ -6815,6 +6872,7 @@ private:
             // Wave-8G: keep a pending shadow proposal aligned with the committed stream.
             const int shadow_score = lk_shadow.feed(out_tokens.data(), 1);
             if (shadow_score >= 0) lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(shadow_score));
+            df2_shortlist_note(out_tokens.data(), 1);   // Wave-8H
             return;
         }
 
@@ -6864,6 +6922,13 @@ private:
         }
         const bool use_lookup = qdf2::lookup_wins(lk_nd, lk_yield, df2_yield);
         if (!use_lookup && lk_nd >= qdf2::kLookupMinLen && !lk_shadow.active()) lk_shadow.start(lk_toks + 1, lk_nd);
+        // Wave-8H: decide the draft head on the host before the rank threads start (the prompt rows reach
+        // slot_token_history[0] through forward_chunk, so the first scan covers the whole prefill).
+        if (!use_lookup && df2_sl.on()) {
+            df2_shortlist_scan(cur_tok);
+            if (df2_shortlist_widened) ++df2_sl_wide_steps;
+            else ++df2_sl_steps;
+        }
 
         if (use_uring_df2) {
             if (use_lookup) {
@@ -6903,15 +6968,15 @@ private:
             } else {
                 {
                     ::b70::DrafterScope ds;
-                    df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
+                    df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r), pr);
                 }
                 if (tp == 1) {
-                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp);
+                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp, pr);
                     nd = wr.n_out;
                     for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
                 } else {
                     std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
-                    df2->read_topk_rank(r, q, n_req, mine.data());
+                    df2->read_topk_rank(r, q, n_req, mine.data(), pr);
                     for (int s = 0; s < n_req; ++s) {
                         std::copy_n(mine.data() + static_cast<size_t>(s) * qdf2::TOPK, qdf2::TOPK,
                                     df2_host_cands.data() + df2_cand_index(ph, s, r));
@@ -6923,7 +6988,7 @@ private:
                             qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(ph, s, 0), tp,
                                                merged.data() + static_cast<size_t>(s) * qdf2::TOPK);
                         }
-                        const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp);
+                        const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp, pr);
                         df2_host_nd[ph] = wr.n_out;
                         for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
                     }
@@ -7008,7 +7073,7 @@ private:
 
             // 4. Commit / roll back, then inject the k committed rows into the drafter context.
             if (nd > 0) commit_or_rollback_recurrent_states_rank(r, M, k);
-            df2->inject_rows_rank(r, q, pos0, 0, k);
+            df2->inject_rows_rank(r, q, pos0, 0, k, pr);
 
             if (r == 0) {
                 for (int j = 0; j < M; ++j) final_ver[j] = ver_toks[j];
@@ -7027,6 +7092,7 @@ private:
         if (out_drafted) *out_drafted = final_nd;
         if (out_accepted) *out_accepted = final_k - 1;
         df2_count_step(final_nd, final_k);
+        df2_shortlist_note(final_emit, final_k);   // Wave-8H: widen on any emitted token outside the shortlist
         // Wave-8G yields: a pending shadow proposal is scored on the committed tokens of every step; a verified
         // lookup step scores itself; only DFlash-2 steps move the DFlash-2 yield and the adaptive depth EWMA.
         const int shadow_score = lk_shadow.feed(final_emit, final_k);

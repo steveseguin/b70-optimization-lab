@@ -884,8 +884,8 @@ inline void launch_shexp_down_w8g(
 }
 
 // ---------------------------------------------------------------------------
-// Cliff 3: dense paired row halves (default caching only). The launcher uses
-// exact NT=32 multiples and whole TPW tile groups only.
+// Cliff 3 / Wave-8H: dense paired row halves plus measured single-pass tiles
+// (default caching only). Launchers use exact NT multiples and whole TPW tile groups.
 // ---------------------------------------------------------------------------
 
 template <int ROWS, int NT, int KS, int TPW>
@@ -1048,6 +1048,35 @@ struct DenseW8GKernel {
     }
 };
 
+// Wave-8H: one WG owns all rows, so each weight tile is loaded once per WG.
+// dense_rows_w8g preserves the M=1 K loop and the incumbent KS reduction tree.
+template <int M_CONST, int NT, int KS, int TPW>
+struct DenseSingleW8HKernel {
+    static_assert(M_CONST >= 6 && M_CONST <= 8);
+    const uint32_t* qp;
+    const uint16_t* up;
+    const float* dr;
+    const float* X_rot;
+    float* Y;
+    const float* bias;
+    int N, K, n_urows;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init(TPW * KS * M_CONST * NT * sizeof(float));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int lt = (KS == 1) ? lid : lid / KS;
+        const int ks = (KS == 1) ? 0 : lid % KS;
+        const int n0 = (static_cast<int>(it.get_group(0)) * TPW + lt) * NT;
+        dense_rows_w8g<M_CONST, NT, KS, TPW>(
+            qp, up, dr, X_rot, Y, bias, 0, n0, lt, ks, N, K, n_urows, add_to_y);
+    }
+};
+
 template <int MC, int NT, int KS, int TPW>
 inline void dispatch_dense_w8g(
     sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
@@ -1058,11 +1087,23 @@ inline void dispatch_dense_w8g(
         DenseW8GKernel<MC, NT, KS, TPW>{qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y}));
 }
 
-// Launches only the (NT, KS, TPW) that launch_gemv_xebit4_m_prerotated<1> uses for this shape, so per-row bits
-// equal M = 1; returns false (caller keeps its own kernel) for every other shape. The caller guarantees
-// 1024 <= N < 32768 and N % 32 == 0. DenseW8GKernel has no partial-tile guard, hence (N / 32) % TPW == 0.
-//   TP = 1 (Kimi measured):     N >= 4096, n_urows >= 4  -> <32, 4, 4>;  N >= 1024, n_urows >= 16 -> <32, 16, 1>
-//   TP > 1 (M = 1 low_wg, WG 8): N >= 4096, n_urows >= 4  -> <32, 4, 2>;  N >= 1024, n_urows >= 8  -> <32, 8, 1>
+template <int MC, int NT, int KS, int TPW>
+inline void dispatch_dense_single_w8h(
+    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* X_rot, float* Y, const float* bias, int N, int K, int n_urows, bool add_to_y
+) {
+    const int nw = N / NT / TPW;  // callers require exact NT*TPW tiles
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * TPW * KS, TPW * KS),
+        DenseSingleW8HKernel<MC, NT, KS, TPW>{qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y}));
+}
+
+// Wave-8H Card-4 cold-bank dispatch. KS and TPW always match the M=1 launcher; NT changes only the
+// independent output-column tile width. Single-pass NT=32 wins large-N tiles; NT=16 wins the remaining
+// measured cases below. Keep paired halves where M=8 single-pass loses (TP=1 N<4096) and where
+// low-WG M=6..7 single-pass loses (N<4096). All selected single-pass kernels are 128-GRF, 0-ULP vs M=1,
+// and 0 B spill/private/scratch in bench_w8h_singlepass.cpp.
+//   M=1 mapping: TP=1: N>=4096 -> KS=4,TPW=4; N>=1024 -> KS=16,TPW=1 (requires n_urows >= 16)
+//                TP>1: N>=4096 -> KS=4,TPW=2; N>=1024 -> KS=8,TPW=1 (requires n_urows >= 8)
 template <int MC>
 inline bool try_launch_dense_w8g(
     sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
@@ -1072,22 +1113,36 @@ inline bool try_launch_dense_w8g(
     if (!low_wg) {
         if (N >= 4096 && n_urows >= 4) {
             if (((N / 32) % 4) != 0) return false;
-            dispatch_dense_w8g<MC, 32, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            if (N >= 8192)
+                dispatch_dense_single_w8h<MC, 32, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            else
+                dispatch_dense_single_w8h<MC, 16, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
             return true;
         }
         if (N >= 1024 && n_urows >= 16) {
-            dispatch_dense_w8g<MC, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            if constexpr (MC == 6)
+                dispatch_dense_single_w8h<MC, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            else if constexpr (MC == 7)
+                dispatch_dense_single_w8h<MC, 16, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            else
+                dispatch_dense_w8g<MC, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
             return true;
         }
         return false;  // M = 1 uses <32, 8, 2> (or a 16-wide tile) here: no paired twin
     }
     if (N >= 4096 && n_urows >= 4) {
         if (((N / 32) % 2) != 0) return false;
-        dispatch_dense_w8g<MC, 32, 4, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        if (N >= 8192 || MC < 8)
+            dispatch_dense_single_w8h<MC, 32, 4, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        else
+            dispatch_dense_single_w8h<MC, 16, 4, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
         return true;
     }
     if (N >= 1024 && n_urows >= 8) {
-        dispatch_dense_w8g<MC, 32, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        if constexpr (MC == 8)
+            dispatch_dense_single_w8h<MC, 16, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        else
+            dispatch_dense_w8g<MC, 32, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
         return true;
     }
     return false;

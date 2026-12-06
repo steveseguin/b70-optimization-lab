@@ -472,7 +472,8 @@ struct AttnCombK {
 };
 
 // Top-16 stage 1: each work-group reduces one of TOPK_AG chunks of a logits row to a sorted top-16.
-// Global token id = id_map ? id_map[c] : v_off + c.
+// Columns [0, n1): logits[r * ld + c], global id = id_map ? id_map[c] : v_off + c. Columns [n1, Vs) (Wave-8H
+// prefix+tail draft shortlist): logits2[r * ld2 + (c - n1)], global id = id2 + (c - n1). Full head: n1 = Vs.
 struct TopKStage1K {
     static constexpr int WG = TOPK_WG;
     static constexpr int NSG = WG / QSG;
@@ -484,6 +485,10 @@ struct TopKStage1K {
     int Vs;
     int ld;
     int span;
+    const float* logits2;
+    int n1;
+    int ld2;
+    int id2;
     sycl::local_accessor<float, 1> sm_v;
     sycl::local_accessor<int32_t, 1> sm_i;
     QDF2_KERNEL_PROPS
@@ -495,6 +500,7 @@ struct TopKStage1K {
         const int sgi = static_cast<int>(sg.get_group_linear_id());
         const int ln = static_cast<int>(sg.get_local_linear_id());
         const float* row = logits + static_cast<size_t>(r) * static_cast<size_t>(ld);
+        const float* row2 = logits2 + static_cast<size_t>(r) * static_cast<size_t>(ld2);
         const int c_lo = a * span;
         const int c_hi = sycl::min(Vs, c_lo + span);
 
@@ -502,7 +508,10 @@ struct TopKStage1K {
         for (int base_c = c_lo + sgi * QSG; base_c < c_hi; base_c += WG) {
             const int c = base_c + ln;
             Cand inc = make_sentinel_cand();
-            if (c < c_hi) inc = make_cand(row[c], id_map ? id_map[c] : (v_off + c));
+            if (c < c_hi) {
+                inc = (c < n1) ? make_cand(row[c], id_map ? id_map[c] : (v_off + c))
+                               : make_cand(row2[c - n1], id2 + (c - n1));
+            }
             const Cand thresh = sg_select_cand(sg, acc, static_cast<uint32_t>(TOPK - 1));
             if (sycl::any_of_group(sg, cand_better(inc, thresh))) {
                 acc = sg_bitonic_merge_top16(sg, acc, inc, ln, /*inc_already_desc=*/false);
@@ -632,11 +641,16 @@ struct SelectorScoreK {
 class Qwen4DFlash2 {
 public:
     // Target LM-head slice owned by the graph (vocab-sharded per rank; id_map = shortlist local -> global id).
+    // Wave-8H: prefix_n > 0 -> score only rows [0, prefix_n) U [tail_start, tail_start + tail_n) of this full head
+    // (in place, zero extra VRAM; the graph sets it only after shortlist_supported() accepted the head).
     struct LmSlice {
         const ::b70::DevWeight* w = nullptr;
         int v_cnt = 0;
         int v_off = 0;
         const int32_t* id_map = nullptr;
+        int prefix_n = 0;
+        int tail_start = 0;
+        int tail_n = 0;
     };
 
     struct LayerW {
@@ -851,9 +865,11 @@ public:
 
     // Context injection for tap rows [row0, row0 + n) at positions pos0 .. pos0 + n - 1:
     // h = RMSNorm(W_fc f; hidden_norm), then per layer k/v = W_kv h, k_norm + RoPE, FP16 ring store.
-    void inject_rows_rank(int r, sycl::queue& q, int pos0, int row0, int n) {
+    // pr (B70_PROF=1, rank 0 only): every launch lands in the "df2_inject" bucket; nullptr = no profiling.
+    void inject_rows_rank(int r, sycl::queue& q, int pos0, int row0, int n, ::b70::ProfAccum* pr = nullptr) {
         if (n <= 0) return;
         if (pos0 < 0 || row0 < 0 || row0 + n > fcat_rows) throw std::out_of_range("qdf2: invalid inject range");
+        ::b70::ScopedProfSink prof_sink(pr, "df2_inject");
         auto& b = rb[static_cast<size_t>(r)];
         const int c0 = (n > RING) ? (n - RING) : 0;   // only the newest RING positions can still be attended
         const int nc = n - c0;
@@ -878,10 +894,52 @@ public:
         }
     }
 
+    // Wave-8H: can this rank's full LM head serve the prefix+tail draft shortlist in place (zero extra VRAM)?
+    // Row-major GGUF types slice by whole rows through launch_gemm. Planar Q8_0_P (the XeBit4 lane's default head)
+    // has no row-major slice, but the stock planar ESIMD GEMV kernels address any 16-row-aligned row range exactly
+    // through a row view (q8p_row_view_n), so it is accepted while those kernels serve the drafter
+    // (B70_ESIMD_DECODE, B70_DF2_ESIMD_M8). Planar K-quants (*_K_P) and XeBit4 have no exact view: full vocab.
+    // why: short reason for the attach line when the answer is no.
+    static bool shortlist_supported(const ::b70::DevWeight& w, int v_cnt, const Df2Shortlist& sl, const char** why) {
+        const char* dummy = nullptr;
+        const char*& reason = why ? *why : dummy;
+        reason = nullptr;
+        if (!sl.on()) { reason = "off"; return false; }
+        if (w.ptr == nullptr || w.K != E || w.N != v_cnt || w.n_experts != 1 || sl.tail_start + sl.tail_n != v_cnt) {
+            reason = "head-shape";
+            return false;
+        }
+        bool planar = false;
+        switch (w.type) {
+            case ::b70::GGML_Q8_0_P:
+                planar = true;
+                break;
+            case ::b70::GGML_Q6_K: case ::b70::GGML_Q8_0: case ::b70::GGML_Q4_K: case ::b70::GGML_Q5_K:
+            case ::b70::GGML_Q4_0: case ::b70::GGML_BF16: case ::b70::GGML_F16: case ::b70::GGML_F32:
+                break;
+            default:
+                reason = "head-type";
+                return false;
+        }
+        if (planar) {
+            static const bool esimd_on = ::b70::env_flag("B70_ESIMD_DECODE", true) && ::b70::env_flag("B70_DF2_ESIMD_M8", true);
+            if (!esimd_on) { reason = "esimd-off"; return false; }
+            if ((E % 256) != 0 || (reinterpret_cast<uintptr_t>(w.ptr) & 15u) != 0u) { reason = "q8p-align"; return false; }
+        } else if (::b70::ggml_row_bytes(w.type, static_cast<uint64_t>(E)) * static_cast<size_t>(v_cnt) > w.nbytes && w.nbytes > 0) {
+            reason = "head-bytes";
+            return false;
+        }
+        Df2ShortlistLayout lay{};
+        if (!df2_shortlist_layout(sl, v_cnt, E, planar, MAX_DRAFT, lay)) { reason = "layout"; return false; }
+        return true;
+    }
+
     // Enqueue the block forward (rows 0..n: anchor + n mask slots; causal, so rows > n never matter), the target
-    // LM head over rows 1..n and this rank's per-row top-16.
+    // LM head over rows 1..n (full slice, or the Wave-8H prefix+tail shortlist when lm.prefix_n > 0) and this
+    // rank's per-row top-16. pr (B70_PROF=1, rank 0 only) splits the GPU work into df2_trunk / df2_lm_head /
+    // df2_topk buckets; nullptr = no profiling, no overhead.
     void forward_topk_rank(int r, sycl::queue& q, int P0, int32_t anchor, int n, const ::b70::DevWeight& tok_embd,
-                           const LmSlice& lm) {
+                           const LmSlice& lm, ::b70::ProfAccum* pr = nullptr) {
         if (n < 1 || n > MAX_DRAFT) throw std::out_of_range("qdf2: draft length must be 1..7");
         if (P0 < 0 || anchor < 0 || anchor >= VOCAB) throw std::out_of_range("qdf2: invalid anchor / position");
         if (!lm.w || lm.v_cnt <= 0) throw std::invalid_argument("qdf2: missing LM-head slice");
@@ -890,6 +948,9 @@ public:
         const int Mb = n + 1;
         const float eps = cfg.rms_eps;
 
+        // Everything up to the final norm is df2_trunk; the LM-head and top-16 blocks below nest their own buckets
+        // (ScopedProfSink restores the outer label on scope exit).
+        ::b70::ScopedProfSink trunk_sink(pr, "df2_trunk");
         ::b70::InlineTokens8 it8;
         it8.ids[0] = anchor;
         for (int s = 1; s < B; ++s) it8.ids[s] = MASK_ID;
@@ -962,16 +1023,50 @@ public:
             conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
         }
 
-        // Final norm on the mask rows, target LM head (this rank's slice) and per-row top-16.
+        // Final norm on the mask rows, target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of
+        // it) and per-row top-16.
         float* y1 = b.y + E;
         ::b70::launch_rmsnorm(q, b.x + E, b.final_norm, y1, n, E, eps);
-        ::b70::launch_gemm(q, lm.w->type, lm.w->ptr, y1, b.logits, lm.v_cnt, E, n);
+
+        // Shortlist: prefix rows land at b.logits + lay.pre_off (ld lay.pre_ld), tail rows at b.logits + lay.tail_off
+        // (ld lay.tail_ld), all inside the [MAX_DRAFT][lm_cap] buffer. Anything that does not fit (never expected:
+        // the graph checked shortlist_supported at attach) falls back to the full head, which is always valid.
+        const Df2Shortlist sl{lm.prefix_n, lm.tail_start, lm.tail_n};
+        const bool planar = (lm.w->type == ::b70::GGML_Q8_0_P);
+        Df2ShortlistLayout lay{};
+        const bool use_sl = sl.on() && lm.id_map == nullptr && lm.v_off == 0 &&
+                            df2_shortlist_layout(sl, lm.v_cnt, E, planar, n, lay);
+        const int rows = use_sl ? sl.rows() : lm.v_cnt;
         {
-            const int span_v = 1 + (lm.v_cnt - 1) / TOPK_AG;
-            const float* lg = b.logits;
+            const double lm_bytes = (lm.w->nbytes > 0)
+                ? static_cast<double>(lm.w->nbytes) * static_cast<double>(rows) / static_cast<double>(lm.v_cnt) : 0.0;
+            ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
+            if (!use_sl) {
+                ::b70::launch_gemm(q, lm.w->type, lm.w->ptr, y1, b.logits, lm.v_cnt, E, n);
+            } else if (planar) {
+                launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, 0, sl.prefix_n, y1, b.logits + lay.pre_off, n);
+                if (sl.tail_n > 0)
+                    launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, sl.tail_start, sl.tail_n, y1, b.logits + lay.tail_off, n);
+            } else {
+                const size_t rbytes = ::b70::ggml_row_bytes(lm.w->type, static_cast<uint64_t>(E));
+                ::b70::launch_gemm(q, lm.w->type, lm.w->ptr, y1, b.logits + lay.pre_off, sl.prefix_n, E, n);
+                if (sl.tail_n > 0)
+                    ::b70::launch_gemm(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes, y1,
+                                       b.logits + lay.tail_off, sl.tail_n, E, n);
+            }
+        }
+        {
+            ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
+            const int span_v = 1 + (rows - 1) / TOPK_AG;
+            const float* lg = b.logits + (use_sl ? lay.pre_off : size_t{0});
             const int32_t* idm = lm.id_map;
             const int voff = lm.v_off;
-            const int vs = lm.v_cnt;
+            const int vs = rows;
+            const int ld1 = use_sl ? lay.pre_ld : lm.v_cnt;
+            const int n1 = use_sl ? sl.prefix_n : rows;
+            const float* lg2 = use_sl ? (b.logits + lay.tail_off) : lg;   // never read when n1 == vs
+            const int ld2 = use_sl ? lay.tail_ld : 0;
+            const int id2 = use_sl ? sl.tail_start : 0;
             float* sv = b.tk_sv;
             int32_t* si = b.tk_si;
             int32_t* cid = b.cand_ids;
@@ -980,7 +1075,7 @@ public:
                 sycl::local_accessor<float, 1> sm_v(TopKStage1K::NSG * TOPK, h);
                 sycl::local_accessor<int32_t, 1> sm_i(TopKStage1K::NSG * TOPK, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_AG * TopKStage1K::WG, TopKStage1K::WG),
-                               TopKStage1K{lg, idm, voff, sv, si, vs, vs, span_v, sm_v, sm_i});
+                               TopKStage1K{lg, idm, voff, sv, si, vs, ld1, span_v, lg2, n1, ld2, id2, sm_v, sm_i});
             }));
             ::b70::prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> sm_v(TopKStage2K::NSG * TOPK, h);
@@ -992,26 +1087,30 @@ public:
     }
 
     // D2H of this rank's top-16 rows (blocking; ordinary pageable host memory owned by RankBufs).
-    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out) {
+    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr) {
         auto& b = rb[static_cast<size_t>(r)];
         const size_t cnt = static_cast<size_t>(n) * TOPK;
-        q.memcpy(b.h_top_ids.data(), b.cand_ids, cnt * sizeof(int32_t));
-        q.memcpy(b.h_top_vals.data(), b.unary, cnt * sizeof(float));
+        ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
+        ::b70::prof_emit(q.memcpy(b.h_top_ids.data(), b.cand_ids, cnt * sizeof(int32_t)));
+        ::b70::prof_emit(q.memcpy(b.h_top_vals.data(), b.unary, cnt * sizeof(float)));
         q.wait_and_throw();
         for (size_t i = 0; i < cnt; ++i) out[i] = Cand{b.h_top_vals[i], b.h_top_ids[i]};
     }
 
     // Rank 0: selector gate + bilinear score over the (merged) top-16 lattice, D2H, greedy walk.
     // merged == nullptr: rank 0's own device top-16 is already global (TP=1).
-    WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp) {
+    // pr (B70_PROF=1): the selector GEMM, score kernel and copies land in the "df2_select" bucket.
+    WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp,
+                            ::b70::ProfAccum* pr = nullptr) {
         auto& b = rb[0];
+        ::b70::ScopedProfSink sel_sink(pr, "df2_select");
         if (merged) {
             for (int i = 0; i < n * TOPK; ++i) {
                 h_ids_[static_cast<size_t>(i)] = merged[i].id;
                 h_vals_[static_cast<size_t>(i)] = merged[i].val;
             }
-            q.memcpy(b.cand_ids, h_ids_.data(), static_cast<size_t>(n) * TOPK * sizeof(int32_t));
-            q.memcpy(b.unary, h_vals_.data(), static_cast<size_t>(n) * TOPK * sizeof(float));
+            ::b70::prof_emit(q.memcpy(b.cand_ids, h_ids_.data(), static_cast<size_t>(n) * TOPK * sizeof(int32_t)));
+            ::b70::prof_emit(q.memcpy(b.unary, h_vals_.data(), static_cast<size_t>(n) * TOPK * sizeof(float)));
         }
         ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, b.y + E, b.gate, R, E, n);
         {
@@ -1028,8 +1127,8 @@ public:
                                SelectorScoreK{gt, cid, un, cp, cn, sc, anchor, pred_s, succ_s});
             }));
         }
-        q.memcpy(h_ids_.data(), b.cand_ids, static_cast<size_t>(n) * TOPK * sizeof(int32_t));
-        q.memcpy(h_scores_.data(), b.scores, static_cast<size_t>(n) * TOPK * TOPK * sizeof(float));
+        ::b70::prof_emit(q.memcpy(h_ids_.data(), b.cand_ids, static_cast<size_t>(n) * TOPK * sizeof(int32_t)));
+        ::b70::prof_emit(q.memcpy(h_scores_.data(), b.scores, static_cast<size_t>(n) * TOPK * TOPK * sizeof(float)));
         q.wait_and_throw();
         return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
     }
@@ -1038,6 +1137,46 @@ private:
     std::array<int32_t, MAX_DRAFT * TOPK> h_ids_{};
     std::array<float, MAX_DRAFT * TOPK> h_vals_{};
     std::array<float, MAX_DRAFT * TOPK * TOPK> h_scores_{};
+
+    // Wave-8H: rows [r0, r0 + cnt) of a planar Q8_0_P [N][K] head for M = 1..7 input rows through the stock planar
+    // ESIMD GEMV kernels of shared/xe2_gemv.hpp, picked exactly as launch_gemv_q8p_esimd picks them (R2 for
+    // M in {1, 2, 5, 6, 7} and >= 4096 rows, else R1), so these are instantiations the drafter's full-head path
+    // already runs: no new device code. The row view (W + r0 * K, N_view = q8p_row_view_n) reproduces both the
+    // int8 and the scale addresses; the grid covers exactly cnt rows, which land at Y[m * N_view + i].
+    // Preconditions (shortlist_supported + df2_shortlist_layout): r0 % 16 == 0, cnt % 32 == 0, K % 256 == 0,
+    // 16-byte aligned W, X and Y.
+    template <int MC>
+    static void q8p_rows_m(sycl::queue& q, const uint8_t* Wv, const float* X, float* Y, int nv, int K, int cnt) {
+        constexpr int WG = 16;   // launch_gemv_q8p_esimd's work-group
+        const int n_blocks = K / 32;
+        if constexpr (MC <= 2 || MC >= 5) {
+            if (cnt >= 4096 && K >= 2048) {
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(cnt / 2), WG),
+                                                ::b70::GemvQ8PR2EsimdKernel<MC>{Wv, X, Y, nullptr, nv, K, n_blocks, false}));
+                return;
+            }
+        }
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(cnt), WG),
+                                        ::b70::GemvQ8PEsimdKernel<MC>{Wv, X, Y, nullptr, nv, K, n_blocks, false}));
+    }
+
+    static void launch_q8p_rows(sycl::queue& q, const uint8_t* W, int N, int K, int r0, int cnt, const float* X, float* Y,
+                                int M) {
+        const int nv = q8p_row_view_n(N, K, r0);
+        if (nv < cnt || r0 < 0 || cnt <= 0 || cnt > N - r0 || (cnt % 32) != 0 || (K % 256) != 0)
+            throw std::logic_error("qdf2: invalid planar Q8_0_P row view");
+        const uint8_t* Wv = W + static_cast<size_t>(r0) * static_cast<size_t>(K);
+        switch (M) {
+            case 1: q8p_rows_m<1>(q, Wv, X, Y, nv, K, cnt); break;
+            case 2: q8p_rows_m<2>(q, Wv, X, Y, nv, K, cnt); break;
+            case 3: q8p_rows_m<3>(q, Wv, X, Y, nv, K, cnt); break;
+            case 4: q8p_rows_m<4>(q, Wv, X, Y, nv, K, cnt); break;
+            case 5: q8p_rows_m<5>(q, Wv, X, Y, nv, K, cnt); break;
+            case 6: q8p_rows_m<6>(q, Wv, X, Y, nv, K, cnt); break;
+            case 7: q8p_rows_m<7>(q, Wv, X, Y, nv, K, cnt); break;
+            default: throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
+        }
+    }
 
     static void conv(sycl::queue& q, const float* hidden, const float* dyn, const float* base, float* out, int rows, int side,
                      bool add) {

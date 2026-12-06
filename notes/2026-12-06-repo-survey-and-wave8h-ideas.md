@@ -67,17 +67,19 @@ All repos below had active commits between **2026-11-29 and 2026-12-06**:
 
 ## 4. Architectural Assessment: Should Arcane Replace SYCL with Direct Level Zero?
 
-### A. Live Wave-8G Hardware Evidence (`B70_PROF=1`, Card 4, `1×` XeBit4 DFlash-2 `M=8`, `lossless`)
-Measured 2026-12-06 on `build/arcane` (`a1b4d822e3`, 256-tok C++ LRU prompt, `284.3 tok/s`, `4.18 tok/step`):
+### A. Live Wave-8G & Wave-8H AOT Hardware Evidence (`B70_PROF=1`, `1×` XeBit4 DFlash-2 `M=8`, `lossless`)
+Measured 2026-12-06 on `build/arcane` (full AOT `intel_gpu_bmg_g31`, 256-tok C++ LRU prompt, `adapt=0`, `4.64 tok/step`):
 
-| Component | Wave-8G Live Measurement | Share of Step | What It Actually Means |
+| Component | Wave-8H AOT Measurement (`B70_PROF=1` incl. `df2_*` GPU buckets) | Share of Step | What It Actually Means |
 |---|---:|---:|---|
-| **Total wall step time** | **`14.209 ms/step`** | `100.0%` | Target verify (`12.498 ms`) + DFlash-2 draft (`1.478 ms`) + host glue (`0.233 ms`). |
-| **Target verify `gpu_busy`** | **`12.242 ms/step`** | `86.2%` | **`98.0%` GPU utilization** across **`949.9` SYCL launches/step**! |
-| **Target inter-kernel `idle_gaps`** | **`0.254 ms/step`** | **`1.8%`** | Only **`0.27 µs/launch`** average bubble on SYCL immediate command lists! |
-| **Non-GPU host glue (`wall - gpu_span - df2_draft`)** | **`0.233 ms/step`** | **`1.6%`** | Includes `argmax_wait` (`0.037 ms`) + NVMe `ple_host_gather` (`0.012 ms`) + host orchestration (`0.184 ms`). |
-| **`df2_draft` (unprofiled GPU + host)** | **`1.478 ms/step`** | **`10.4%`** | 5 BF16 DFlash-2 layers + 7-row draft LM head — huge lossless optimization target! |
-| **Prefill surprise (`hc_up -> hc_up` gap!)** | **`7.125 ms`** dead gap in `47.5 ms` prefill | **`15.0%` of prefill!** | `80 × 89.07 µs` idle gap between `hc_up` launches — an engine bug, NOT a SYCL limitation! |
+| **Total wall step time** | **`15.031 ms/step`** | `100.0%` | Includes full target verify + full DFlash-2 draft + context injection (`1,172` launches). |
+| **Total `gpu_span` / `gpu_busy`** | **`14.973 ms` / `14.527 ms`** | **`96.6%` (`97.0%` of span)** | B70 stays **97.0% GPU-busy** across **`1,172` SYCL launches/step**! |
+| **Inter-kernel `idle_gaps`** | **`0.444 ms/step`** | **`3.0%`** | Only **`0.38 µs/launch`** average bubble on SYCL immediate command lists! |
+| **Non-GPU `host_outside_gpu`** | **`0.058 ms/step` (`58 µs`!)** | **`0.4%`** | **Lower than `urakozz`'s `97 µs/step` on pure Level Zero!** |
+| **`df2_trunk` (5 Q8_0_P draft layers)** | **`1.070 ms/step`** (`149` launches) | **`7.1%`** | **#1 Wave-8I draft target** (4-bit `Q4_0_P` ESIMD draft trunk -> cuts `~0.4–0.5 ms` across 1×/2×/4×!). |
+| **`df2_lm_head` + `df2_inject` + `df2_topk` + `df2_select`** | **`0.358 + 0.143 + 0.065 + 0.026 = 0.592 ms/step`** | **`3.9%`** | `lm_head_draft` (81,920-row 4-bit) is already fast, but needs CJK auto-widening (full vocab tripled CJK accept `14.5% -> 45.6%`!). |
+| **Wave-8H `DenseSingleW8HKernel` live gain** | `gdn_qkv_gate`: **`1.340 -> 1.112–1.293 ms`** (`-0.23` to `-0.51 ms` cold-L2) | `8.6%` | `15` new `128-GRF` / `0 B` spill single-pass `M=6..8` dense kernels (`630/630` `0-ULP` `memcmp` PASS). |
+| **Prefill surprise (`hc_up -> hc_up` gap)** | **`3.68–7.13 ms`** gap in short `M=56` prefill | `~8–15%` | `M=56 < 64` misses fused ESIMD `hc_up` (`Md >= 64` threshold); lowering threshold fixes short prefill. |
 
 ### B. Verdict: **Do NOT Full-Rewrite Away from SYCL — Use a Targeted Hybrid Strategy**
 1. **What SYCL is *NOT* costing us in decode:**
