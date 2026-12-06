@@ -48,7 +48,7 @@
     ],
     "published_at": "2026-12-04",
     "featured_metric": null,
-    "benchmark_status": "Mega-Win #62 finale (8 fresh servers, lossless FP16 KV, 0 faults): 195.2 tok/s 1×B70 (FIRST 195+ 1× RECORD, 160.3 FIRST 160+ full, 191.1 c1 FIRST 191+), 245.9 tok/s 2×B70 TP=2 (FIRST 245+ TP=2 RECORD +5.1, 1M ctx), 259.0 tok/s 4×B70 TP=4 (Win #60 262.2 peak, 2M ctx, 0.0% idle CPU, 125.4 M=1 +3.4% WORLD RECORD!), 806.6 tok/s Split+Pipe W=32 NEW 2× WIDE RECORD / 692.9 1× W=32; 128/128 LocalMaxxing verified (222.1/219.8 FIRST 220+ 1×B70 / 278.5 code [276.0 W62] & 259.8 reasoning 2×B70 / 295.4 code & 286.5 reasoning 4×B70 1024t / 326.3 256t). Prebuilt Linux binary b70-runtime-v0.8-win62 available; clean-host replay pending."
+    "benchmark_status": "Mega-Win #62 finale (8 fresh servers, lossless FP16 KV, 0 faults): 195.2 tok/s 1×B70, 245.9 tok/s 2×B70 TP=2 (1M ctx), 259.0 tok/s 4×B70 TP=4 (2M ctx, 0.0% idle CPU), 806.6 tok/s 2×B70 W=32 wide; 128/128 LocalMaxxing verified (up to 295.4 tok/s 1024t / 326.3 256t). Prebuilt Linux binary b70-runtime-v0.8-win62 available; clean-host replay pending."
   },
   "hardware": {
     "accelerator": "Intel Arc Pro B70 32 GiB",
