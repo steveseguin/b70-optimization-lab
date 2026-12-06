@@ -1,0 +1,12 @@
+# Overlay: vllm Python sources at PR #71939 head (7c8aa4c51, on main d865a269a)
+# on top of the XPU nightly 9bf392079 (same requirements/xpu.txt; csrc diffs are CUDA-only).
+# The image has vllm twice: installed copy in site-packages (used by `vllm serve`) and the
+# /vllm-workspace source tree; overlay both.
+FROM vllm/vllm-openai-xpu:nightly-9bf3920799299413edbed2e23ad1f216dc5e0e91
+COPY overlay/vllm/ /tmp/vllm-overlay/
+RUN set -e; for SP in /opt/venv/lib/python3.14/site-packages/vllm /vllm-workspace/vllm; do \
+      cp -a /tmp/vllm-overlay/. "$SP"/; find "$SP" -name __pycache__ -prune -exec rm -rf {} + ; done; \
+    rm -rf /tmp/vllm-overlay; cd / && python3 -c "import vllm; print(vllm.__file__)" && \
+    grep -q "\"qwen4\"" /opt/venv/lib/python3.14/site-packages/vllm/tool_parsers/__init__.py && \
+    python3 -c "import vllm.models.qwen4_exp.xpu.model"
+LABEL vllm.overlay.commit=d02f765ce72824df53fd522d0c1bde185875bc55 vllm.overlay.pr=71939

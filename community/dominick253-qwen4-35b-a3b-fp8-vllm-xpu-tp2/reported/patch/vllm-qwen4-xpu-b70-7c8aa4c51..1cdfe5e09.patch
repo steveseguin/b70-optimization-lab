@@ -1,0 +1,1359 @@
+diff --git a/tests/entrypoints/openai/responses/test_responses_utils.py b/tests/entrypoints/openai/responses/test_responses_utils.py
+index 08c79d44a..d1c617eaa 100644
+--- a/tests/entrypoints/openai/responses/test_responses_utils.py
++++ b/tests/entrypoints/openai/responses/test_responses_utils.py
+@@ -240,9 +240,10 @@ class TestResponsesUtils:
+             encrypted_content="TOP_SECRET_MESSAGE",
+             status=None,
+         )
+-        with pytest.raises(VLLMValidationError) as exc_info:
+-            construct_chat_messages_with_tool_call([item])
+-        assert exc_info.value.parameter == "input"
++        # Opaque reasoning from another server (e.g. a client resuming a thread
++        # after a backend switch) is dropped, not rejected.
++        messages = construct_chat_messages_with_tool_call([item])
++        assert messages == [{"role": "assistant", "reasoning": ""}]
+ 
+         output_item = ResponseOutputMessage(
+             id="msg_bf585bbbe3d500e0",
+@@ -479,8 +480,9 @@ class TestReasoningItemContentPriority:
+         formatted = _single_chat_message(item)
+         assert formatted["reasoning"] == ""
+ 
+-    def test_encrypted_content_raises(self):
+-        """Encrypted content should raise VLLMValidationError."""
++    def test_encrypted_content_ignored_keeps_plain_reasoning(self):
++        """vLLM never emits encrypted_content, so a blob in the input came from
++        another server; ignore it and keep the readable reasoning text."""
+         item = ResponseReasoningItem(
+             id="reasoning_6",
+             summary=[
+@@ -499,9 +501,8 @@ class TestReasoningItemContentPriority:
+             encrypted_content="ENCRYPTED",
+             status=None,
+         )
+-        with pytest.raises(VLLMValidationError) as exc_info:
+-            construct_chat_messages_with_tool_call([item])
+-        assert exc_info.value.parameter == "input"
++        messages = construct_chat_messages_with_tool_call([item])
++        assert messages == [{"role": "assistant", "reasoning": "Some content"}]
+ 
+     @patch("vllm.entrypoints.openai.responses.utils.logger")
+     def test_summary_with_multiple_entries_uses_first(self, mock_logger):
+diff --git a/tests/models/qwen4_exp/test_hc_quant.py b/tests/models/qwen4_exp/test_hc_quant.py
+new file mode 100644
+index 000000000..15684aa2e
+--- /dev/null
++++ b/tests/models/qwen4_exp/test_hc_quant.py
+@@ -0,0 +1,273 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Online FP8 quantization of the Qwen4Exp XPU hyper-connection mixers.
++
++CPU-only: builds the HC projections with a `quantization_config.targets`
++online config on top of a partially quantized FP8 checkpoint config and checks
++which quantization method each projection resolves to.
++"""
++
++import ast
++import inspect
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++import vllm.models.qwen4_exp.xpu.hyperconnection as hc_module
++from tests.single_rank_group import SingleRankGroup, override_parallel_groups
++from vllm.config.quantization import QuantizationConfigArgs
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.fp8 import Fp8Config
++from vllm.model_executor.layers.quantization.online.base import (
++    OnlineQuantizationConfig,
++)
++from vllm.model_executor.layers.quantization.online.fp8 import (
++    Fp8PtpcOnlineLinearMethod,
++)
++from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
++from vllm.models.qwen4_exp.xpu.hyperconnection import GatedResidual
++
++XPU_DIR = Path(hc_module.__file__).parent
++
++# W8A16: per-output-channel FP8 weights, activations stay BF16.
++W8A16 = {"weight": "fp8_per_channel_static", "activation": None}
++PER_LAYER_PREFIX = "model.layers.3.attn_hyper_connection"
++MIXER_PREFIX = "model.hyper_connection_mixer"
++# rank 32 / width 256 satisfy hc_up_gate_mix_triton_supported.
++HC_CFG = HyperConnectionConfig(hc_count=4, hidden_size=64, hc_lowrank=32)
++
++# Packed mapping of Qwen4ExpForCausalLM (fused HC shard names).
++PACKED = {
++    "input_mix_weight_down_block_inject": [
++        "input_mix_weight_down",
++        "block_inject_weight",
++        "_input_mix_padding",
++    ],
++}
++
++ALL_HC_TARGETS = {
++    "*hyper_connection.input_mix_weight_down_block_inject": W8A16,
++    "*hyper_connection.input_mix_weight_up": W8A16,
++    "*hyper_connection_mixer.input_mix_weight_down": W8A16,
++    "*hyper_connection_mixer.input_mix_weight_up": W8A16,
++}
++
++
++class _DummyKernel:
++    """Stands in for the XPU W8A16 kernel, which needs an XPU device."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        pass
++
++    def process_weights_after_loading(self, layer) -> None:
++        pass
++
++    def input_quant_key(self):
++        return None
++
++
++@pytest.fixture
++def hc_env(monkeypatch):
++    # No device is visible, so a full VllmConfig cannot be built: the online
++    # method only reads `model_config.dtype` from the current config.
++    vllm_config = SimpleNamespace(
++        model_config=SimpleNamespace(quantization_config=None, dtype=torch.bfloat16)
++    )
++    monkeypatch.setattr(
++        "vllm.model_executor.layers.quantization.online.fp8."
++        "get_current_vllm_config",
++        lambda: vllm_config,
++    )
++    monkeypatch.setattr(
++        "vllm.model_executor.layers.quantization.online.fp8."
++        "init_wfp8_a16_linear_kernel",
++        lambda *args, **kwargs: _DummyKernel(),
++    )
++    monkeypatch.setattr(
++        "vllm.platforms.current_platform.verify_quantization",
++        lambda *args, **kwargs: None,
++        raising=False,
++    )
++    return vllm_config
++
++
++def _checkpoint_config(targets: dict | None) -> Fp8Config:
++    """FP8 checkpoint config whose ignore list splits the fused HC shards."""
++    config = Fp8Config(
++        is_checkpoint_fp8_serialized=True,
++        activation_scheme="dynamic",
++        # Only one shard of the fused linear is ignored: passing this config to
++        # the fused layer directly would raise in is_layer_skipped.
++        ignored_layers=[
++            f"{PER_LAYER_PREFIX}.input_mix_weight_down",
++            f"{PER_LAYER_PREFIX}.input_mix_weight_up",
++            f"{MIXER_PREFIX}.input_mix_weight_down",
++            f"{MIXER_PREFIX}.input_mix_weight_up",
++        ],
++        weight_block_size=[128, 128],
++    )
++    config.packed_modules_mapping = PACKED
++    if targets is not None:
++        config.online_quantization_config = OnlineQuantizationConfig(
++            QuantizationConfigArgs(targets=targets)
++        )
++    return config
++
++
++def _build(quant_config, *, use_combine: bool, prefix: str) -> GatedResidual:
++    return GatedResidual(
++        HC_CFG, use_combine=use_combine, prefix=prefix, quant_config=quant_config
++    )
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_targets_resolve_online_fp8_for_per_layer_hc(hc_env) -> None:
++    hc = _build(
++        _checkpoint_config(ALL_HC_TARGETS), use_combine=True, prefix=PER_LAYER_PREFIX
++    )
++    down = hc.input_mix_weight_down_block_inject
++    assert isinstance(down.quant_method, Fp8PtpcOnlineLinearMethod)
++    assert isinstance(hc.input_mix_weight_up.quant_method, Fp8PtpcOnlineLinearMethod)
++    # W8A16: activations are not quantized.
++    assert down.quant_method.activation_quant_key is None
++    # The padded merge keeps its 16-row padding in the online weight shape.
++    assert tuple(down.weight.shape) == (
++        HC_CFG.hc_lowrank + HC_CFG.hc_count + hc.pad_size,
++        hc.hyper_hidden_size,
++    )
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_targets_resolve_online_fp8_for_final_mixer(hc_env) -> None:
++    hc = _build(
++        _checkpoint_config(ALL_HC_TARGETS), use_combine=False, prefix=MIXER_PREFIX
++    )
++    assert isinstance(hc.input_mix_weight_down.quant_method, Fp8PtpcOnlineLinearMethod)
++    assert isinstance(hc.input_mix_weight_up.quant_method, Fp8PtpcOnlineLinearMethod)
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_only_targeted_hc_layers_are_quantized(hc_env) -> None:
++    targets = {"*hyper_connection.input_mix_weight_up": W8A16}
++    hc = _build(_checkpoint_config(targets), use_combine=True, prefix=PER_LAYER_PREFIX)
++    assert isinstance(hc.input_mix_weight_up.quant_method, Fp8PtpcOnlineLinearMethod)
++    assert isinstance(
++        hc.input_mix_weight_down_block_inject.quant_method, UnquantizedLinearMethod
++    )
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++@pytest.mark.parametrize("config_kind", ["none", "checkpoint_only", "other_targets"])
++def test_without_hc_targets_everything_stays_unquantized(hc_env, config_kind) -> None:
++    quant_config = {
++        "none": None,
++        "checkpoint_only": _checkpoint_config(None),
++        "other_targets": _checkpoint_config({"*self_attn.o_proj": W8A16}),
++    }[config_kind]
++    for use_combine, prefix in ((True, PER_LAYER_PREFIX), (False, MIXER_PREFIX)):
++        hc = _build(quant_config, use_combine=use_combine, prefix=prefix)
++        for layer in (
++            hc.input_mix_weight_up,
++            hc.input_mix_weight_down_block_inject
++            if use_combine
++            else hc.input_mix_weight_down,
++        ):
++            assert type(layer.quant_method) is UnquantizedLinearMethod
++            assert layer.weight.dtype == torch.bfloat16
++        assert hc._use_hc_up_gate_mix_triton is True
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_triton_up_gate_mix_is_disabled_when_up_is_quantized(
++    hc_env, monkeypatch
++) -> None:
++    """FP8 bytes of the up weight must never reach the BF16 Triton kernel."""
++    targets = {"*hyper_connection.input_mix_weight_up": W8A16}
++    hc = _build(_checkpoint_config(targets), use_combine=True, prefix=PER_LAYER_PREFIX)
++    assert hc._use_hc_up_gate_mix_triton is False
++
++    calls: list[str] = []
++    monkeypatch.setattr(
++        hc_module,
++        "hc_up_gate_mix_triton",
++        lambda *a, **k: pytest.fail("Triton path read the quantized up weight"),
++    )
++    monkeypatch.setattr(
++        hc_module,
++        "hc_gate_mix",
++        lambda xn, gate, count: calls.append("gate_mix") or xn[:, : xn.shape[1] // 4],
++    )
++    hc.input_mix_weight_up.forward = lambda x: (
++        calls.append("up_forward") or x.new_zeros(x.shape[0], hc.hyper_hidden_size)
++    )
++    rows = 512  # at the Triton cutover
++    hc._up_gate_mix(
++        torch.zeros(rows, HC_CFG.hc_lowrank, dtype=torch.bfloat16),
++        torch.zeros(rows, hc.hyper_hidden_size, dtype=torch.bfloat16),
++    )
++    assert calls == ["up_forward", "gate_mix"]
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_triton_up_gate_mix_enabled_when_only_down_is_quantized(hc_env) -> None:
++    """Quantizing only the down/inject merge leaves the BF16 up weight alone."""
++    targets = {"*hyper_connection.input_mix_weight_down_block_inject": W8A16}
++    hc = _build(_checkpoint_config(targets), use_combine=True, prefix=PER_LAYER_PREFIX)
++    assert hc._use_hc_up_gate_mix_triton is True
++
++
++@pytest.mark.skip_global_cleanup
++@override_parallel_groups(SingleRankGroup())
++def test_padded_down_inject_rows_get_a_finite_positive_scale(hc_env) -> None:
++    """The zero padding rows must not produce a 0/NaN per-channel scale."""
++    targets = {"*hyper_connection.input_mix_weight_down_block_inject": W8A16}
++    hc = _build(_checkpoint_config(targets), use_combine=True, prefix=PER_LAYER_PREFIX)
++    linear = hc.input_mix_weight_down_block_inject
++    rows = HC_CFG.hc_lowrank + HC_CFG.hc_count
++    weight = torch.zeros(rows + hc.pad_size, hc.hyper_hidden_size, dtype=torch.bfloat16)
++    weight[:rows] = torch.randn(rows, hc.hyper_hidden_size).to(torch.bfloat16)
++    linear.weight = torch.nn.Parameter(weight, requires_grad=False)
++    method = linear.quant_method
++    method.get_weight_for_quantization = lambda layer: layer.weight
++    method.process_weights_after_loading(linear)
++
++    scale = linear.weight_scale
++    assert torch.isfinite(scale).all()
++    assert (scale > 0).all()
++    qweight = linear.weight  # transposed [K, N]
++    assert not torch.isnan(qweight.to(torch.float32)).any()
++    assert not qweight.t()[rows:].to(torch.float32).any()
++
++
++def _gated_residual_calls(path: Path) -> list[ast.Call]:
++    tree = ast.parse(path.read_text())
++    return [
++        node
++        for node in ast.walk(tree)
++        if isinstance(node, ast.Call)
++        and isinstance(node.func, ast.Name)
++        and node.func.id == "GatedResidual"
++    ]
++
++
++@pytest.mark.parametrize("filename", ["model.py", "mtp.py"])
++def test_every_gated_residual_site_threads_the_quant_config(filename: str) -> None:
++    """Per-layer HCs, the final mixer and the MTP mixer all receive the config."""
++    calls = _gated_residual_calls(XPU_DIR / filename)
++    assert calls, f"no GatedResidual construction in {filename}"
++    for call in calls:
++        assert "quant_config" in {kw.arg for kw in call.keywords}, (
++            f"{filename}:{call.lineno} GatedResidual lacks quant_config"
++        )
++
++
++def test_gated_residual_accepts_quant_config() -> None:
++    assert "quant_config" in inspect.signature(GatedResidual.__init__).parameters
+diff --git a/tests/models/qwen4_exp/test_ple_xpu.py b/tests/models/qwen4_exp/test_ple_xpu.py
+index b0ad459ca..fe01c229a 100644
+--- a/tests/models/qwen4_exp/test_ple_xpu.py
++++ b/tests/models/qwen4_exp/test_ple_xpu.py
+@@ -119,9 +119,12 @@ def _build_ngram_embedding(
+     cpu_offload: bool,
+     ple_embedding_dtype: str | None = None,
+     device: str = DEVICE,
++    disk_offload: bool = False,
+ ) -> Qwen4ExpNGramEmbedding:
+     vllm_config = VllmConfig()
+-    vllm_config.engram_config = EngramConfig(cpu_offload=cpu_offload)
++    vllm_config.engram_config = EngramConfig(
++        cpu_offload=cpu_offload, disk_offload=disk_offload
++    )
+     config = Qwen4ExpTextConfig(
+         ngram_size=3,
+         heads_per_ngram=1,
+@@ -205,6 +208,70 @@ def test_ngram_embedding_returns_loaded_rows(
+     assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
+ 
+ 
++@pytest.mark.parametrize(
++    "ple_embedding_dtype", [None, "float8_e4m3fn"], ids=["bf16", "fp8"]
++)
++def test_ngram_embedding_disk_offload_returns_checkpoint_rows(
++    dist_init: None, tmp_path, ple_embedding_dtype: str | None
++) -> None:
++    """Engram disk_offload allocates no table: rows are read on the host from
++    the checkpoint files, staged before the forward, and match the checkpoint."""
++    from safetensors import safe_open
++    from safetensors.torch import save_file
++
++    from vllm.models.qwen4_exp.xpu.ngram_embedding import (
++        Qwen4ExpPLEDiskOffloadEmbedding,
++        stage_host_rows,
++    )
++
++    module = _build_ngram_embedding(
++        cpu_offload=True, disk_offload=True, ple_embedding_dtype=ple_embedding_dtype
++    )
++    embedding = module.ngram_embedding
++    assert isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
++    assert embedding.weight.numel() == 0
++
++    torch.manual_seed(0)
++    rows = embedding.org_vocab_size
++    table = torch.randn(rows, module.head_dim).to(embedding.weight.dtype)
++    shard_rows = -(-rows // module.split_ngram_parts)
++    names = {
++        f"ngram_embedding.shard_{i}.weight": shard.contiguous()
++        for i, shard in enumerate(table.split(shard_rows))
++    }
++    path = tmp_path / "ple.safetensors"
++    save_file(names, str(path))
++    with safe_open(str(path), framework="pt") as checkpoint:
++        module.load_weights((name, checkpoint.get_tensor(name)) for name in names)
++        embedding.bind_file_shards()
++
++    query_start_loc = torch.tensor([0, 3, 4], dtype=torch.int32, device=DEVICE)
++    input_ids = torch.tensor([9, 0, 11, 12], dtype=torch.int32, device=DEVICE)
++    ngram_context = torch.tensor([[5, 6], [0, 7]], dtype=torch.int32, device=DEVICE)
++    hidden_states = torch.zeros(4, module.embedding_dim, device=DEVICE)
++
++    stage_host_rows([(module, embedding)], input_ids, query_start_loc, ngram_context)
++    output = module(hidden_states, input_ids, query_start_loc, ngram_context)
++
++    ngram_ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++    expected = table[ngram_ids.cpu()].flatten(-2)
++    assert output.device.type == "xpu"
++    assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
++
++
++def test_engram_disk_offload_config_accepted_on_xpu() -> None:
++    """EngramConfig(disk_offload=True) validates for Qwen4Exp on XPU."""
++    from types import SimpleNamespace
++
++    from vllm.config.engram import _NGRAM_LAYER_FIELDS
++
++    arch = next(a for a, f in _NGRAM_LAYER_FIELDS.items() if f == "ple_layer_ids")
++    model_config = SimpleNamespace(
++        architecture=arch, hf_text_config=SimpleNamespace(ple_layer_ids=[2])
++    )
++    EngramConfig(disk_offload=True).verify_model_config(model_config)
++
++
+ @spawn_new_process_for_each_test
+ def _build_pinned_table_and_read_allocator_settings(expected: str) -> None:
+     init_test_distributed_environment(1, 1, 0, str(get_open_port()), local_rank=0)
+diff --git a/tests/renderers/test_qwen4.py b/tests/renderers/test_qwen4.py
+index a3247139c..6c2152921 100644
+--- a/tests/renderers/test_qwen4.py
++++ b/tests/renderers/test_qwen4.py
+@@ -128,6 +128,31 @@ def test_apply_chat_template_maps_standard_reasoning_none():
+     assert "documents" not in kwargs
+ 
+ 
++@pytest.mark.parametrize(
++    ("requested", "rendered"),
++    [
++        ("none", "off"),
++        ("minimal", "low"),
++        ("low", "low"),
++        ("medium", "high"),
++        # Owner rule (2026-12-04, same as Strata): Codex "high" = Qwen "xhigh".
++        ("high", "xhigh"),
++        ("xhigh", "xhigh"),
++        ("off", "off"),
++    ],
++)
++def test_apply_chat_template_maps_openai_efforts_to_qwen4_levels(requested, rendered):
++    """OpenAI clients (Codex defaults to medium) send efforts Qwen4 lacks;
++    map them onto its xhigh/high/low/off levels instead of failing."""
++    tokenizer = StubTokenizer()
++    renderer = _make_renderer(tokenizer)
++    params = ChatParams(chat_template_kwargs={"reasoning_effort": requested})
++
++    renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
++
++    assert tokenizer.calls[-1]["reasoning_effort"] == rendered
++
++
+ def test_apply_chat_template_accepts_thinking_alias_and_filters_unknown_kwargs():
+     tokenizer = StubTokenizer()
+     renderer = _make_renderer(tokenizer)
+diff --git a/tests/v1/executor/test_xpu_rank_isolation.py b/tests/v1/executor/test_xpu_rank_isolation.py
+new file mode 100644
+index 000000000..ae77fedd4
+--- /dev/null
++++ b/tests/v1/executor/test_xpu_rank_isolation.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: Apache-2.0
++"""One device per XPU TP worker: each spawned rank sees only its own card.
++
++With every card visible in one Level Zero context, each device allocation on
++one card gets an equal-size GTT (host RAM) mirror on the other card, so a TP2
++engine needs host RAM equal to its whole VRAM footprint. Pinning the child's
++ZE_AFFINITY_MASK to its own card avoids that.
++"""
++
++import pytest
++
++from vllm.v1.executor.xpu_rank_isolation import rank_isolation
++
++
++def test_disabled_returns_none():
++    assert rank_isolation({"ZE_AFFINITY_MASK": "0,1"}, local_rank=1) is None
++
++
++def test_maps_rank_to_its_own_card():
++    env = {"VLLM_XPU_ISOLATE_RANK_DEVICES": "1", "ZE_AFFINITY_MASK": "0,1"}
++    assert rank_isolation(env, local_rank=0) == ("0", [0, 1])
++    assert rank_isolation(env, local_rank=1) == ("1", [0, 1])
++
++
++def test_respects_reordered_mask():
++    env = {"VLLM_XPU_ISOLATE_RANK_DEVICES": "1", "ZE_AFFINITY_MASK": "3,2"}
++    assert rank_isolation(env, local_rank=0) == ("3", [3, 2])
++
++
++def test_requires_mask():
++    with pytest.raises(ValueError):
++        rank_isolation({"VLLM_XPU_ISOLATE_RANK_DEVICES": "1"}, local_rank=0)
++
++
++def test_rank_out_of_range():
++    env = {"VLLM_XPU_ISOLATE_RANK_DEVICES": "1", "ZE_AFFINITY_MASK": "0"}
++    with pytest.raises(ValueError):
++        rank_isolation(env, local_rank=1)
+diff --git a/vllm/config/engram.py b/vllm/config/engram.py
+index ee37cdb02..80f56ba85 100644
+--- a/vllm/config/engram.py
++++ b/vllm/config/engram.py
+@@ -166,8 +166,12 @@ class EngramConfig:
+         if self.disk_offload:
+             from vllm.platforms import current_platform
+ 
+-            if field != "ple_layer_ids" or not current_platform.is_cuda():
+-                raise ValueError("disk_offload requires a Qwen4Exp model on CUDA")
++            if field != "ple_layer_ids" or not (
++                current_platform.is_cuda() or current_platform.is_xpu()
++            ):
++                raise ValueError(
++                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
++                )
+         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
+             raise ValueError(
+                 "peer_group_size requires a model with Engram pool support"
+diff --git a/vllm/entrypoints/openai/responses/utils.py b/vllm/entrypoints/openai/responses/utils.py
+index 40062017e..c50f75e8c 100644
+--- a/vllm/entrypoints/openai/responses/utils.py
++++ b/vllm/entrypoints/openai/responses/utils.py
+@@ -567,12 +567,10 @@ def _construct_message_from_response_item(
+         )
+     if isinstance(item, ResponseReasoningItem):
+         reasoning = ""
+-        if item.encrypted_content:
+-            raise VLLMValidationError(
+-                "Encrypted content is not supported.",
+-                parameter="input",
+-            )
+-        elif item.content and len(item.content) >= 1:
++        # vLLM never emits encrypted_content, so a blob here was issued by
++        # another server (a client resuming a thread after a backend switch).
++        # It is opaque to us: drop it and keep any readable reasoning text.
++        if item.content and len(item.content) >= 1:
+             reasoning = item.content[0].text
+         elif len(item.summary) >= 1:
+             reasoning = item.summary[0].text
+diff --git a/vllm/models/qwen4_exp/xpu/host_staged_embedding.py b/vllm/models/qwen4_exp/xpu/host_staged_embedding.py
+new file mode 100644
+index 000000000..ead9dd667
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/host_staged_embedding.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-side PLE row staging for XPU Qwen4Exp (copy of the NVIDIA module).
++
++When unified virtual addressing (UVA) is unavailable, CPU offload gathers the
++requested rows from host RAM and copies them to the device before each forward.
++Disk offload uses the same staging buffers for rows read from checkpoint files.
++"""
++
++from abc import abstractmethod
++
++import torch
++
++from vllm.platforms import current_platform
++from vllm.utils.gpu_sync_debug import gpu_sync_allowed
++
++from ..common.ngram_embedding import (
++    Qwen4ExpPLEEmbedding,
++    Qwen4ExpPLEEmbeddingMethod,
++    Qwen4ExpPLENvFp4EmbeddingMethod,
++)
++
++
++class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
++    """Stage host rows outside the forward into fixed graph inputs."""
++
++    def __init__(
++        self,
++        num_embeddings: int,
++        embedding_dim: int,
++        *,
++        params_dtype: torch.dtype,
++        padding_size: int,
++        prefix: str,
++        embedding_method: Qwen4ExpPLEEmbeddingMethod,
++        num_ngram_heads: int = 1,
++        max_total_tokens: int = 0,
++        data_parallel_rank: int = 0,
++        reduce_results: bool = True,
++    ) -> None:
++        super().__init__(
++            num_embeddings,
++            embedding_dim,
++            params_dtype=params_dtype,
++            padding_size=padding_size,
++            prefix=prefix,
++            embedding_method=embedding_method,
++            data_parallel_rank=data_parallel_rank,
++            reduce_results=reduce_results,
++        )
++        # NVFP4 rows are packed E2M1 bytes plus a separate plane of block scales.
++        self._nvfp4 = isinstance(embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
++        device = torch.get_default_device()
++        self._pin_memory = (
++            device.type in ("cuda", "xpu") and current_platform.is_pin_memory_available()
++        )
++        rows = (max_total_tokens, num_ngram_heads)
++        self._host_ids = torch.empty(
++            rows, dtype=torch.long, device="cpu", pin_memory=self._pin_memory
++        )
++        # The step sync completes the previous H2D before we reuse these buffers.
++        self._planes: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++        for name in ("weight", "weight_scale") if self._nvfp4 else ("weight",):
++            plane = getattr(self, name)
++            shape, dtype = (*rows, plane.shape[1]), plane.dtype
++            host = torch.empty(
++                shape, dtype=dtype, device="cpu", pin_memory=self._pin_memory
++            )
++            self._planes[name] = (
++                torch.zeros(shape, dtype=dtype, device=device),
++                host,
++            )
++        if self._nvfp4:
++            self._output = torch.zeros(
++                (*rows, embedding_dim), dtype=params_dtype, device=device
++            )
++            self._row_ids = torch.arange(rows[0] * rows[1], device=device)
++
++    def _copy(self, dst: torch.Tensor, src: torch.Tensor) -> None:
++        if self._pin_memory:
++            dst.copy_(src, non_blocking=True)
++        else:
++            # Pageable host buffers require a synchronous transfer.
++            with gpu_sync_allowed():
++                dst.copy_(src)
++
++    def copy_ids_to_host(self, ids: torch.Tensor) -> None:
++        self._copy(self._host_ids[: ids.shape[0]], ids)
++
++    def stage_rows(self, num_tokens: int) -> None:
++        self._gather_host_rows(self._host_ids[:num_tokens])
++        for staging, host in self._planes.values():
++            self._copy(staging[:num_tokens], host[:num_tokens])
++
++    @abstractmethod
++    def _gather_host_rows(self, ids: torch.Tensor) -> None:
++        """Fill the host buffers in the token and head order of `ids`."""
++        raise NotImplementedError
++
++    def staged_rows(self, num_tokens: int) -> torch.Tensor:
++        """Return this step's staged rows, decoded if they are NVFP4."""
++        weight, *scale = (staging[:num_tokens] for staging, _ in self._planes.values())
++        if not self._nvfp4:
++            return weight.flatten(-2)
++        num_rows = weight.shape[0] * weight.shape[1]
++        output = self._output[:num_tokens]
++        # Staged rows are compact, so the i-th staged row has id i.
++        Qwen4ExpPLENvFp4EmbeddingMethod.decode_rows(
++            weight,
++            scale[0],
++            self.weight_scale_2,
++            self._row_ids[:num_rows],
++            output,
++            0,
++            num_rows,
++        )
++        return output.flatten(-2)
++
++    def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
++        return None
++
++    def finalize_prefetch(self, total_tokens: int) -> torch.Tensor:
++        raise RuntimeError("Host-staged PLE embedding does not support prefetch")
++
++
++class Qwen4ExpPLEHostMemoryEmbedding(Qwen4ExpPLEHostStagedEmbedding):
++    """Gather this rank's CPU-resident PLE rows when UVA is unavailable."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        if self.etp_data_parallel_size != 1:
++            raise NotImplementedError(
++                "Host-memory PLE embedding does not support ETP spanning DP ranks"
++            )
++
++    def allocate_embedding_weight(
++        self,
++        num_embeddings: int,
++        embedding_dim: int,
++        dtype: torch.dtype,
++    ) -> torch.Tensor:
++        """Allocate the local ETP rows in ordinary CPU memory."""
++        return torch.empty(num_embeddings, embedding_dim, dtype=dtype, device="cpu")
++
++    def _gather_host_rows(self, ids: torch.Tensor) -> None:
++        num_tokens = ids.shape[0]
++        ids = ids.flatten()
++        unowned = None
++        if self.tp_size > 1:
++            if ((ids < 0) | (ids >= self.org_vocab_size)).any():
++                raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
++            start = self.shard_indices.org_vocab_start_index
++            end = self.shard_indices.org_vocab_end_index
++            unowned = (ids < start) | (ids >= end)
++            ids = (ids - start).masked_fill_(unowned, 0)
++
++        for name, (_, host) in self._planes.items():
++            table = getattr(self, name).view(torch.uint8)
++            out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
++            torch.index_select(table, 0, ids, out=out)
++            if unowned is not None:
++                out[unowned] = 0
++
++    def staged_rows(self, num_tokens: int) -> torch.Tensor:
++        """Return the staged rows combined across ETP ranks."""
++        embeddings = super().staged_rows(num_tokens)
++        if self.reduce_results:
++            return self._reduce_etp_embeddings(embeddings)
++        return embeddings
+diff --git a/vllm/models/qwen4_exp/xpu/hyperconnection.py b/vllm/models/qwen4_exp/xpu/hyperconnection.py
+index 5d642b424..01255bee1 100644
+--- a/vllm/models/qwen4_exp/xpu/hyperconnection.py
++++ b/vllm/models/qwen4_exp/xpu/hyperconnection.py
+@@ -22,13 +22,21 @@ Typical usage inside a transformer decoder layer::
+     )
+ """
+ 
++from typing import Any
++
+ import torch
+ from torch import nn
+ 
+ import vllm.envs as envs
+ from vllm.model_executor.layers.linear import (
++    LinearBase,
+     MergedColumnParallelLinear,
+     ReplicatedLinear,
++    UnquantizedLinearMethod,
++)
++from vllm.model_executor.layers.quantization.base_config import (
++    QuantizationConfig,
++    QuantizeMethodBase,
+ )
+ from vllm.model_executor.models.utils import maybe_prefix
+ 
+@@ -47,6 +55,71 @@ from .ops.hc import (
+ )
+ 
+ 
++# ---------------------------------------------------------------------------
++# Online quantization of the HC projections
++# ---------------------------------------------------------------------------
++class _HCTargetsQuantConfig(QuantizationConfig):
++    """Routes only `quantization_config.targets` to the HC projections.
++
++    The HC projections are never quantized by the checkpoint: its ignore list
++    may name only some shards of the fused down+block-inject merge, which makes
++    the checkpoint method raise on the fused layer. This view therefore keeps
++    every HC projection unquantized (`UnquantizedLinearMethod`) except the ones
++    a `targets` pattern selects, which resolve to the online method. It shares
++    the online config (and its `quantized_layers` summary) and the model's
++    packed-modules mapping with the checkpoint config it wraps.
++    """
++
++    def __init__(self, checkpoint_config: QuantizationConfig) -> None:
++        # No super().__init__(): the packed mapping is shared, not copied.
++        self._checkpoint_config = checkpoint_config
++        self.online_quantization_config = checkpoint_config.online_quantization_config
++
++    @property
++    def packed_modules_mapping(self) -> dict[str, list[str]]:  # type: ignore[override]
++        return self._checkpoint_config.packed_modules_mapping
++
++    def get_name(self) -> Any:
++        return "online"
++
++    def get_supported_act_dtypes(self) -> list[torch.dtype]:
++        return [torch.bfloat16, torch.half]
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return 75
++
++    @staticmethod
++    def get_config_filenames() -> list[str]:
++        return []
++
++    @classmethod
++    def from_config(cls, config: dict[str, Any]) -> "QuantizationConfig":
++        raise NotImplementedError("Derived from a checkpoint quantization config.")
++
++    def get_quant_method(
++        self, layer: torch.nn.Module, prefix: str
++    ) -> QuantizeMethodBase | None:
++        return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
++
++
++def hc_quant_config(
++    quant_config: QuantizationConfig | None,
++) -> QuantizationConfig | None:
++    """Quantization config for the HC projections, or None to keep them BF16.
++
++    Only an online config with `targets` can select HC projections; every other
++    configuration (none, checkpoint-only, `linear`/`moe` online) leaves them
++    exactly as without quantization.
++    """
++    if quant_config is None:
++        return None
++    online = quant_config.online_quantization_config
++    if online is None or online.args.targets is None:
++        return None
++    return _HCTargetsQuantConfig(quant_config)
++
++
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
+@@ -63,7 +136,10 @@ class GatedResidual(nn.Module):
+     Weights: the norm owns the grouped GemmaRMSNorm affine; the projections
+     are vLLM Linear modules (merged replicated linear for down+inject).
+     Projections use their Linear module's GEMM dispatch; long prefills use
+-    the fused Triton up+gate-mix kernel.
++    the fused Triton up+gate-mix kernel. `quantization_config.targets` patterns
++    (for example `*hyper_connection.input_mix_weight_up`) may quantize them
++    online; a quantized up projection disables the Triton kernel, which reads
++    the BF16 weight directly.
+     """
+ 
+     def __init__(
+@@ -71,8 +147,10 @@ class GatedResidual(nn.Module):
+         config: HyperConnectionConfig,
+         use_combine: bool = True,
+         prefix: str = "",
++        quant_config: QuantizationConfig | None = None,
+     ) -> None:
+         super().__init__()
++        quant_config = hc_quant_config(quant_config)
+         self.config = config
+         self.hc_lowrank = config.hc_lowrank
+         self.hc_count = config.hc_count
+@@ -103,7 +181,7 @@ class GatedResidual(nn.Module):
+                 padding_size=self.pad_size,
+                 bias=False,
+                 params_dtype=config.params_dtype,
+-                quant_config=None,
++                quant_config=quant_config,
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                 return_bias=False,
+                 disable_tp=True,
+@@ -114,7 +192,7 @@ class GatedResidual(nn.Module):
+                 self.hc_lowrank,
+                 bias=False,
+                 params_dtype=config.params_dtype,
+-                quant_config=None,
++                quant_config=quant_config,
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                 return_bias=False,
+             )
+@@ -123,12 +201,17 @@ class GatedResidual(nn.Module):
+             self.hyper_hidden_size,
+             bias=False,
+             params_dtype=config.params_dtype,
+-            quant_config=None,
++            quant_config=quant_config,
+             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+             return_bias=False,
+         )
++        # The Triton kernel reads the up weight as BF16: not once it is FP8.
++        up_is_unquantized = isinstance(
++            self.input_mix_weight_up.quant_method, UnquantizedLinearMethod
++        )
+         self._use_hc_up_gate_mix_triton = (
+             not envs.VLLM_BATCH_INVARIANT
++            and up_is_unquantized
+             and hc_up_gate_mix_triton_supported(
+                 self.input_mix_weight_up.weight, self.hc_count
+             )
+diff --git a/vllm/models/qwen4_exp/xpu/model.py b/vllm/models/qwen4_exp/xpu/model.py
+index 95cdb2a5a..2aebdacbf 100644
+--- a/vllm/models/qwen4_exp/xpu/model.py
++++ b/vllm/models/qwen4_exp/xpu/model.py
+@@ -287,10 +287,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         self.attn_hyper_connection = GatedResidual(
+             hc_config,
+             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
++            quant_config=quant_config,
+         )
+         self.mlp_hyper_connection = GatedResidual(
+             hc_config,
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
++            quant_config=quant_config,
+         )
+ 
+     def forward(
+@@ -496,6 +498,7 @@ class Qwen4ExpModel(nn.Module):
+                 hc_config,
+                 use_combine=False,
+                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
++                quant_config=vllm_config.quant_config,
+             )
+         else:
+             self.hyper_connection_mixer = None
+diff --git a/vllm/models/qwen4_exp/xpu/model_state.py b/vllm/models/qwen4_exp/xpu/model_state.py
+index deef40204..aa447c812 100644
+--- a/vllm/models/qwen4_exp/xpu/model_state.py
++++ b/vllm/models/qwen4_exp/xpu/model_state.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Model-runner state for Qwen4Exp PLE inputs (XPU, no host staging)."""
++"""Model-runner state for Qwen4Exp PLE inputs (XPU; host staging for disk offload)."""
+ 
+ from typing import Any
+ 
+@@ -13,6 +13,12 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+ from vllm.v1.worker.gpu.states import RequestState
+ 
++from .ngram_embedding import (
++    Qwen4ExpNGramEmbedding,
++    Qwen4ExpPLEHostStagedEmbedding,
++    stage_host_rows,
++)
++
+ 
+ class Qwen4ExpModelState(MambaHybridModelState):
+     """Add rollback-safe PLE n-gram context to the model inputs."""
+@@ -55,6 +61,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
+             dtype=torch.int32,
+             device=self.device,
+         )
++        self.host_staged_modules = [
++            (module, module.ngram_embedding)
++            for module in model.modules()
++            if isinstance(module, Qwen4ExpNGramEmbedding)
++            and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
++        ]
+ 
+     def _prepare_ngram_context(
+         self,
+@@ -98,9 +110,17 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         query_start_loc[: num_reqs_padded + 1].copy_(input_batch.query_start_loc)
+         # Represent unused capacity as trailing zero-length requests.
+         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
++        ngram_context = self._prepare_ngram_context(input_batch, req_states)
++        if self.host_staged_modules:
++            stage_host_rows(
++                self.host_staged_modules,
++                input_batch.input_ids,
++                query_start_loc,
++                ngram_context,
++            )
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
++            ngram_context=ngram_context,
+         )
+         return model_inputs
+ 
+diff --git a/vllm/models/qwen4_exp/xpu/mtp.py b/vllm/models/qwen4_exp/xpu/mtp.py
+index a8b843a4a..9f7d9a696 100644
+--- a/vllm/models/qwen4_exp/xpu/mtp.py
++++ b/vllm/models/qwen4_exp/xpu/mtp.py
+@@ -285,6 +285,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+             hc_config,
+             use_combine=False,
+             prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
++            quant_config=draft_vllm_config.quant_config,
+         )
+         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+             ["hidden_states"], self.hidden_size * self.hc_count
+diff --git a/vllm/models/qwen4_exp/xpu/ngram_embedding.py b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+index 9fc18839b..dc91bae8a 100644
+--- a/vllm/models/qwen4_exp/xpu/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+@@ -7,6 +7,8 @@ cpu_offload are rejected at init.
+ """
+ 
+ from collections.abc import Iterable
++import mmap
++import os
+ from typing import ClassVar
+ 
+ import torch
+@@ -23,6 +25,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
+ from vllm.model_executor.models.utils import AutoWeightsLoader
+ from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
+ from vllm.utils.math_utils import round_up
++from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ from vllm.utils.platform_utils import is_uva_available
+ 
+ from ..common.ngram_embedding import (
+@@ -46,11 +49,154 @@ __all__ = [
+     "Qwen4ExpPLENvFp4EmbeddingMethod",
+     "Qwen4ExpPLEPinnedHostEmbedding",
+     "Qwen4ExpPLEXpuPinnedHostEmbedding",
++    "Qwen4ExpPLEDiskOffloadEmbedding",
++    "Qwen4ExpPLEHostStagedEmbedding",
++    "stage_host_rows",
+     "Qwen4ExpPLEUnquantizedEmbeddingMethod",
+     "Qwen4ExpNGramEmbedding",
+ ]
+ 
+ 
++from .host_staged_embedding import Qwen4ExpPLEHostStagedEmbedding  # noqa: E402
++
++
++def _maps_entry(ptr: int) -> tuple[str, int]:
++    """Return the path and file offset of `ptr` from `/proc/self/maps`."""
++    with open("/proc/self/maps") as maps:
++        for line in maps:
++            fields = line.split(maxsplit=5)
++            low, high = (int(bound, 16) for bound in fields[0].split("-"))
++            if low <= ptr < high:
++                path = fields[5].rstrip("\n") if len(fields) > 5 else ""
++                return path, ptr - low + int(fields[2], 16)
++    return "", 0
++
++
++class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
++    """PLE rows read on the host from the checkpoint shard files.
++
++    No table is allocated; the rows stay in the safetensors files.
++    Every ETP rank stages full rows, so no ETP reduction is needed.
++    """
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self._distinct_rows = {
++            name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
++            for name, (_, host) in self._planes.items()
++        }
++        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
++        self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
++        self._shard_size = 0
++        self._bound = False
++        self._fds: dict[str, int] = {}
++        self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++
++    def allocate_embedding_weight(
++        self,
++        num_embeddings: int,
++        embedding_dim: int,
++        dtype: torch.dtype,
++    ) -> torch.Tensor:
++        """Allocate no rows; they stay in the checkpoint files."""
++        return torch.empty(0, embedding_dim, dtype=dtype)
++
++    def accept_checkpoint_shard(
++        self,
++        shard_index: int,
++        loaded_weight: torch.Tensor,
++        shard_size: int,
++        name: str,
++    ) -> None:
++        """Keep a checkpoint shard as a zero-copy byte view of its storage."""
++        if self._bound:
++            raise RuntimeError("PLE disk offload does not support weight reload")
++        dtype = getattr(self, name).dtype
++        if loaded_weight.dtype != dtype:
++            raise ValueError(
++                f"PLE shard {name} dtype {loaded_weight.dtype} must match the "
++                f"embedding dtype {dtype}; disk offload serves rows as stored"
++            )
++        if shard_index in self._shards[name]:
++            raise ValueError(f"Duplicate PLE embedding shard {shard_index} {name}")
++        self._shards[name][shard_index] = loaded_weight.view(torch.uint8)
++        self._shard_size = shard_size
++
++    def bind_file_shards(self) -> None:
++        """Record each shard's file and offset and release the loader's views."""
++        if self._bound or self._dummy:
++            self._bound = True
++            return
++        for name, shards in self._shards.items():
++            rows = sum(shard.shape[0] for shard in shards.values())
++            if rows != self.org_vocab_size:
++                raise ValueError(
++                    f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
++                )
++            fds, bases = torch.zeros(2, len(shards)).long()
++            for index, shard in shards.items():
++                # The loader hands over mmap views, so find their files here.
++                path, offset = _maps_entry(shard.data_ptr())
++                if not path or not os.path.isfile(path):
++                    raise ValueError(
++                        f"PLE embedding shard {index} {name} is not a "
++                        f"file-backed view ({path or 'anonymous'})"
++                    )
++                if path not in self._fds:
++                    self._fds[path] = os.open(path, os.O_RDONLY)
++                fds[index], bases[index] = self._fds[path], offset
++            self._sources[name] = (fds, bases)
++        self._shards.clear()
++        self._bound = True
++
++    def _gather_host_rows(self, ids: torch.Tensor) -> None:
++        num_tokens = ids.shape[0]
++        if not self._fds:
++            for _, host in self._planes.values():
++                host[:num_tokens].view(torch.uint8).zero_()
++            return
++        ids, inverse = ids.flatten().unique(return_inverse=True)
++        if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
++            raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
++        shard = ids // self._shard_size
++        local = ids - shard * self._shard_size
++        for name, (_, host) in self._planes.items():
++            rows = self._distinct_rows[name][: ids.numel()]
++            self._read_rows(name, shard, local, rows)
++            out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
++            torch.index_select(rows, 0, inverse, out=out)
++
++    def _read_rows(
++        self,
++        name: str,
++        shard: torch.Tensor,
++        local: torch.Tensor,
++        rows: torch.Tensor,
++    ) -> None:
++        """Read one plane's rows for sorted distinct ids into `rows`."""
++        fds, bases = self._sources[name]
++        page, row_bytes = mmap.PAGESIZE, rows.shape[1]
++        start = bases[shard] + local * row_bytes
++        first, last = start // page, (start + row_bytes - 1) // page
++        run = torch.ones_like(first, dtype=torch.bool)
++        run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
++        # Queue every page run before the serial reads.
++        for fd, lo, hi in zip(
++            fds[shard[run]].tolist(),
++            first[run].tolist(),
++            last[run.roll(-1)].tolist(),
++        ):
++            os.posix_fadvise(
++                fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
++            )
++        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
++            if os.preadv(fd, [row], offset) != row_bytes:
++                raise ValueError(
++                    f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
++                    f"truncated at offset {offset}"
++                )
++
++
+ class Qwen4ExpPLEXpuPinnedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
+     """Pinned-host PLE table read through UVA by a synchronous lookup."""
+ 
+@@ -270,11 +416,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             params_dtype = torch.get_default_dtype()
+         engram_config = get_current_vllm_config().engram_config
+         if engram_config is not None and (
+-            engram_config.peer_group_size or engram_config.disk_offload
++            engram_config.peer_group_size
+         ):
+             raise ValueError(
+-                "Qwen4Exp on XPU supports Engram cpu_offload only; peer_group_size "
+-                "and disk_offload are CUDA-only"
++                "Qwen4Exp on XPU supports Engram cpu_offload and disk_offload; "
++                "peer_group_size is CUDA-only"
+             )
+         if engram_config is not None and engram_config.dp_shared_memory:
+             # EngramConfig enables this by default when data_parallel_size > 1.
+@@ -284,7 +430,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                 "'{\"dp_shared_memory\": false}'"
+             )
+         embedding_cls: type[Qwen4ExpPLEEmbedding] = Qwen4ExpPLEDeviceEmbedding
+-        if engram_config is not None and engram_config.cpu_offload:
++        if engram_config is not None and engram_config.disk_offload:
++            # Rows stay in the checkpoint files; the page cache holds hot rows.
++            embedding_cls = Qwen4ExpPLEDiskOffloadEmbedding
++            embedding_quant_method.supports_pre_processed_weights = False
++        elif engram_config is not None and engram_config.cpu_offload:
+             if not is_uva_available():
+                 raise RuntimeError("Engram CPU offload on XPU requires UVA support")
+             embedding_cls = Qwen4ExpPLEXpuPinnedHostEmbedding
+@@ -292,6 +442,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         self.use_reduce_scatter = (
+             self.use_sequence_parallel
+             and get_etp_group().world_size == get_tp_group().world_size
++            # Disk-offload ranks hold full rows, so they only shard tokens.
++            and embedding_cls is not Qwen4ExpPLEDiskOffloadEmbedding
+         )
+         self.ngram_embedding = embedding_cls(
+             padded_vocab_size,
+@@ -463,6 +615,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         if embedding.supports_prefetch:
+             # Prefetch contains full tokens even when hidden states are sharded.
+             embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
++        elif isinstance(embedding, Qwen4ExpPLEHostStagedEmbedding):
++            embeddings = embedding.staged_rows(input_ids.shape[0])
+         else:
+             ngram_ids = self.compute_ngram_ids(
+                 input_ids, query_start_loc, ngram_context
+@@ -555,11 +709,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                         f"NVFP4 PLE shard {shard_index} {suffix} requires "
+                         f"{parameter.dtype}, got {loaded_weight.dtype}"
+                     )
+-                parameter.weight_loader(
+-                    parameter,
+-                    loaded_weight,
+-                    checkpoint_start=checkpoint_start,
+-                )
++                if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
++                    embedding.accept_checkpoint_shard(
++                        shard_index, loaded_weight, shard_size, suffix
++                    )
++                else:
++                    parameter.weight_loader(
++                        parameter,
++                        loaded_weight,
++                        checkpoint_start=checkpoint_start,
++                    )
+                 loaded.add(f"ngram_embedding.{suffix}")
+                 continue
+             if nvfp4_method is not None and name in (
+@@ -575,3 +734,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         if regular_weights:
+             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
+         return loaded
++
++
++def stage_host_rows(
++    modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
++    input_ids: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    ngram_context: torch.Tensor,
++) -> None:
++    """Stage host-side PLE rows for one step behind one stream sync.
++
++    The ids hash this step's tokens, which the previous step samples on the
++    GPU, so the host read has to wait for them.
++    """
++    num_tokens = input_ids.shape[0]
++    for module, embedding in modules:
++        ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++        embedding.copy_ids_to_host(ids)
++    if input_ids.device.type != "cpu":
++        with gpu_sync_allowed():
++            torch.accelerator.current_stream().synchronize()
++    for _, embedding in modules:
++        embedding.stage_rows(num_tokens)
+diff --git a/vllm/renderers/qwen4.py b/vllm/renderers/qwen4.py
+index 082d226a1..513135140 100644
+--- a/vllm/renderers/qwen4.py
++++ b/vllm/renderers/qwen4.py
+@@ -63,6 +63,17 @@ def _reorder_tool_results(
+     return normalized
+ 
+ 
++# Qwen4's native levels are xhigh/high/low/off; OpenAI clients also send
++# none/minimal/medium (Codex defaults to medium). Map those to the nearest level.
++# Owner rule (2026-12-04, matches the prior Strata route): Codex "high" means
++# Qwen "xhigh"; "medium" (absent in Qwen4) means "high".
++_OPENAI_EFFORT_TO_QWEN4 = {
++    "none": "off",
++    "minimal": "low",
++    "medium": "high",
++    "high": "xhigh",
++}
++
+ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
+ 
+@@ -108,8 +119,9 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+             )
+         if "thinking" in kwargs:
+             kwargs["enable_thinking"] = kwargs.pop("thinking")
+-        if kwargs.get("reasoning_effort") == "none":
+-            kwargs["reasoning_effort"] = "off"
++        effort = kwargs.get("reasoning_effort")
++        if effort in _OPENAI_EFFORT_TO_QWEN4:
++            kwargs["reasoning_effort"] = _OPENAI_EFFORT_TO_QWEN4[effort]
+         tools = kwargs.pop("tools", None)
+         kwargs = {
+             key: value
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index 2f7621f30..09aa91883 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -70,6 +70,9 @@ from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
+ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+ from vllm.v1.executor.abstract import Executor, FailureCallback
+ from vllm.v1.executor.vllm_net_devices import set_worker_net_device
++from vllm.v1.executor.xpu_rank_isolation import ENV_FLAG as XPU_ISOLATION_FLAG
++from vllm.v1.executor.xpu_rank_isolation import MASK_ENV as XPU_MASK_ENV
++from vllm.v1.executor.xpu_rank_isolation import rank_isolation as xpu_rank_isolation
+ from vllm.v1.metrics.stats import SchedulerIterationDetails
+ from vllm.v1.outputs import (
+     AsyncModelRunnerOutput,
+@@ -363,6 +366,8 @@ class MultiprocExecutor(Executor):
+             and not current_platform.is_cpu()
+             # Already resolved by _init_executor (never None here).
+             and not self.parallel_config.numa_bind
++            # XPU rank isolation patches ZE_AFFINITY_MASK around each start.
++            and os.environ.get(XPU_ISOLATION_FLAG, "0") != "1"
+         )
+ 
+     def _start_workers_concurrently(
+@@ -891,10 +896,29 @@ class WorkerProc:
+         )
+ 
+         # Apply NUMA binding if configured
+-        with numa_utils.configure_subprocess(
+-            vllm_config, local_rank, process_kind="worker"
+-        ):
+-            proc.start()
++        isolation = (
++            xpu_rank_isolation(os.environ, local_rank)
++            if current_platform.is_xpu()
++            else None
++        )
++        saved_mask = os.environ.get(XPU_MASK_ENV)
++        if isolation is not None:
++            child_mask, physical_ids = isolation
++            if vllm_config.parallel_config.assigned_physical_gpu_ids is None:
++                vllm_config.parallel_config.assigned_physical_gpu_ids = physical_ids
++            # A spawned child copies os.environ at start(), so it only sees its card.
++            os.environ[XPU_MASK_ENV] = child_mask
++        try:
++            with numa_utils.configure_subprocess(
++                vllm_config, local_rank, process_kind="worker"
++            ):
++                proc.start()
++        finally:
++            if isolation is not None:
++                if saved_mask is None:
++                    os.environ.pop(XPU_MASK_ENV, None)
++                else:
++                    os.environ[XPU_MASK_ENV] = saved_mask
+ 
+         # Close child ends of pipes here in the parent
+         ready_writer.close()
+diff --git a/vllm/v1/executor/xpu_rank_isolation.py b/vllm/v1/executor/xpu_rank_isolation.py
+new file mode 100644
+index 000000000..1500c9dcd
+--- /dev/null
++++ b/vllm/v1/executor/xpu_rank_isolation.py
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Give each XPU worker process only its own card.
++
++When one Level Zero context holds several cards, every device allocation on
++one card gets an equal-size GTT (host RAM) mirror on the other cards
++(measured on dual Arc Pro B70, xe, kernel 7.0: a 6 GiB `xpu:0` tensor showed
++6 GiB `drm-resident-gtt` on the second card and -6 GiB MemAvailable). A TP
++engine then needs host RAM equal to its whole VRAM footprint. Starting each
++worker with ZE_AFFINITY_MASK set to its own card keeps allocations in VRAM.
++
++Opt in with VLLM_XPU_ISOLATE_RANK_DEVICES=1; ZE_AFFINITY_MASK must list the
++cards, local rank i getting the i-th entry.
++"""
++
++from collections.abc import Mapping
++
++ENV_FLAG = "VLLM_XPU_ISOLATE_RANK_DEVICES"
++MASK_ENV = "ZE_AFFINITY_MASK"
++
++
++def rank_isolation(
++    env: Mapping[str, str], local_rank: int
++) -> tuple[str, list[int]] | None:
++    """Return (child mask, physical ids of all ranks), or None when disabled."""
++    if env.get(ENV_FLAG, "0") != "1":
++        return None
++    mask = env.get(MASK_ENV, "")
++    if not mask:
++        raise ValueError(f"{ENV_FLAG}=1 requires {MASK_ENV} to list the cards")
++    entries = [entry.strip() for entry in mask.split(",")]
++    if local_rank >= len(entries):
++        raise ValueError(
++            f"local rank {local_rank} has no card in {MASK_ENV}={mask}"
++        )
++    return entries[local_rank], [int(entry) for entry in entries]

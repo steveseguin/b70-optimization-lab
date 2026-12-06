@@ -577,11 +577,19 @@ def _validate_text_measurements(repo: Path, label: str, measurements: object) ->
             if name in labels:
                 errors.append(f"{item}: duplicate label {name!r}")
             labels.add(name)
-        for field in ("decode_tok_s", "prefill_tok_s", "ttft_ms"):
+        # The reading probe (prefill rate, its input length, first-token wait) is one optional group:
+        # build-model-pages renders a decode-only row's reading cells as "—" instead of inventing them.
+        reading = ("prefill_tok_s", "prefill_input_tokens", "ttft_ms")
+        present = [field for field in reading if row.get(field) is not None]
+        if present and len(present) != len(reading):
+            errors.append(f"{item}: reading fields {list(reading)} must be all present or all absent")
+        floats = ["decode_tok_s"] + [f for f in ("prefill_tok_s", "ttft_ms") if f in present]
+        ints = [f for f in ("prefill_input_tokens",) if f in present] + ["response_cap", "samples"]
+        for field in floats:
             value = row.get(field)
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 errors.append(f"{item}.{field} must be a positive finite number")
-        for field in ("prefill_input_tokens", "response_cap", "samples"):
+        for field in ints:
             if type(row.get(field)) is not int or row[field] <= 0:
                 errors.append(f"{item}.{field} must be a positive integer")
         errors.extend(_validate_internal_dependency(repo, item, row.get("evidence")))

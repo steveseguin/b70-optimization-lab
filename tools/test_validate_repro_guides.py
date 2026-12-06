@@ -46,6 +46,23 @@ class ReproGuideValidationTest(unittest.TestCase):
                     row[field] = bad
                     self.assertTrue(MODULE._validate_text_measurements(repo, 'example', obs))
                 row[field] = value
+            # A decode-only observation (no reading probe was recorded) renders its reading cells as "—"
+            # in tools/build-model-pages.py, so the validator must accept the reading group when it is
+            # absent as a whole, never a partial group.
+            reading = ('prefill_tok_s', 'prefill_input_tokens', 'ttft_ms')
+            saved = {field: row.pop(field) for field in reading}
+            self.assertEqual(MODULE._validate_text_measurements(repo, 'example', obs), [])
+            row.update({field: None for field in reading})
+            self.assertEqual(MODULE._validate_text_measurements(repo, 'example', obs), [])
+            for present in reading:
+                row.update({field: None for field in reading})
+                row[present] = saved[present]
+                self.assertTrue(any('reading' in e for e in MODULE._validate_text_measurements(repo, 'example', obs)))
+            row.update(saved)
+            for field in ('decode_tok_s', 'response_cap', 'samples'):
+                value = row.pop(field)
+                self.assertTrue(MODULE._validate_text_measurements(repo, 'example', obs))
+                row[field] = value
             obs['rows'].append(dict(row))
             self.assertTrue(any('duplicate label' in e for e in MODULE._validate_text_measurements(repo, 'example', obs)))
             obs['rows'].pop()

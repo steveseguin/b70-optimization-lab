@@ -1,0 +1,15 @@
+  /src/vllm/__init__.py:7: RuntimeWarning: Failed to read commit hash:
+  No module named 'vllm._version'
+    from .version import __version__, __version_tuple__  # isort:skip
+
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/renderers/test_qwen4.py::test_apply_chat_template_maps_openai_efforts_to_qwen4_levels[minimal-low]
+FAILED tests/renderers/test_qwen4.py::test_apply_chat_template_maps_openai_efforts_to_qwen4_levels[medium-high]
+2 failed, 5 passed, 12 deselected, 4 warnings in 2.03s
