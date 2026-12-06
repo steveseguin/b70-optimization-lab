@@ -78,11 +78,11 @@ static std::vector<int> parse_csv_cards(const std::string& s) {
 static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
-                eng.quality_desc(" ").c_str());
+                eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
     int32_t pending_tok = -1;
@@ -613,12 +613,20 @@ int main(int argc, char** argv) {
         }
         mode_explicit = true;
     }
+    // Wave-8G TP decode wire: --decode-wire auto|f32|bf16 (or B70_TP_DECODE_WIRE), default auto.
+    b70::DecodeWire decode_wire = b70::DecodeWire::Auto;
+    if (const char* s = std::getenv("B70_TP_DECODE_WIRE"); s && s[0] != '\0') {
+        if (!b70::parse_decode_wire(s, decode_wire)) {
+            std::fprintf(stderr, "ERROR: B70_TP_DECODE_WIRE=%s: expected auto, f32 or bf16\n", s);
+            return 2;
+        }
+    }
     int speed_topk_cli = -1;       // -1 = unset (speed default 6), 0 = every expert
     bool speed_delta_set = false;
     float speed_delta_cli = 0.0f;
     bool serve = false;
     bool tokenize_only = false;
-    bool chat_think = false;
+    std::string chat_effort = "off";  // Wave-8G: qwen4exp official effort off|low|high|xhigh (--think = high)
     bool has_prompt = false;
     bool has_chat = false;
     std::string prompt_text;
@@ -666,6 +674,13 @@ int main(int argc, char** argv) {
             }
             mode_explicit = true;
         }
+        else if (a == "--decode-wire" && i + 1 < argc) {
+            const char* wv = argv[++i];
+            if (!b70::parse_decode_wire(wv, decode_wire)) {
+                std::fprintf(stderr, "ERROR: --decode-wire %s: expected auto, f32 or bf16\n", wv);
+                return 2;
+            }
+        }
         else if (a == "--speed-topk" && i + 1 < argc) {
             speed_topk_cli = std::atoi(argv[++i]);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
             if (speed_topk_cli < 0) {
@@ -683,8 +698,18 @@ int main(int argc, char** argv) {
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
         else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
         else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
-        else if (a == "--think") chat_think = true;
-        else if (a == "--no-think") chat_think = false;
+        else if (a == "--think") chat_effort = "high";
+        else if (a == "--no-think") chat_effort = "off";
+        else if ((a == "--reasoning-effort" || a == "--effort") && i + 1 < argc) {
+            const char* ev = argv[++i];
+            const char* eff = b70::normalize_reasoning_effort(ev);
+            if (!eff) {
+                std::fprintf(stderr, "ERROR: %s %s: expected off, low, high or xhigh "
+                                     "(aliases none/disabled, minimal, medium, max/ultra)\n", a.c_str(), ev);
+                return 2;
+            }
+            chat_effort = eff;
+        }
         else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
@@ -703,8 +728,13 @@ int main(int argc, char** argv) {
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk, default 6) + relaxed speculative\n"
                 "                              acceptance within --speed-delta nats of the target argmax (default 1.50); lossy\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
+                "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
+                "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
+                "                    but rounds the partial sums, so it is refused with lossless\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
-                "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think] |\n"
+                "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
+                "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
+                "                     effort system turn; --think = high, default off) |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
@@ -772,7 +802,7 @@ int main(int argc, char** argv) {
                 std::vector<b70::ChatMessage> msgs;
                 if (!system_text.empty()) msgs.push_back({"system", system_text});
                 msgs.push_back({"user", chat_text});
-                ids = tok.encode_chat(msgs, chat_think);
+                ids = tok.encode_chat_effort(msgs, chat_effort);
             } else {
                 ids = tok.encode(prompt_text, false, true);
             }
@@ -856,7 +886,7 @@ int main(int argc, char** argv) {
                         std::vector<b70::ChatMessage> msgs;
                         if (!system_text.empty()) msgs.push_back({"system", system_text});
                         msgs.push_back({"user", chat_text});
-                        prompt_ids = tok.encode_chat(msgs, chat_think);
+                        prompt_ids = tok.encode_chat_effort(msgs, chat_effort);
                     } else {
                         prompt_ids = tok.encode(prompt_text, false, true);
                     }
@@ -908,16 +938,23 @@ int main(int argc, char** argv) {
             : b70::inkling2_single_main(static_cast<int>(ink_argv.size()), ink_argv.data());
     }
 
+    // Wave-8G: the BF16 decode wire rounds the TP partial sums; it never runs lossless (fail closed, no relabel).
+    // Checked before --print-dispatch too so invalid combinations never report a launchable dispatch plan.
+    if (!b70::decode_wire_allowed(decode_wire, quality)) {
+        std::fprintf(stderr, "ERROR: --decode-wire bf16 (or B70_TP_DECODE_WIRE=bf16) is lossy and cannot run --mode lossless; "
+                             "use --mode balanced or speed, or --decode-wire auto|f32\n");
+        return 2;
+    }
+
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
-                    b70::quality_mode_name(quality));
+                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire));
         return 0;
     }
-
 #if defined(__linux__)
     if (mtp_min_nd_cli > 0) {
         setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
@@ -959,7 +996,7 @@ int main(int argc, char** argv) {
 
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire);
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok.get());
@@ -972,7 +1009,7 @@ int main(int argc, char** argv) {
             std::vector<b70::ChatMessage> msgs;
             if (!system_text.empty()) msgs.push_back({"system", system_text});
             msgs.push_back({"user", chat_text});
-            prompt = tok->encode_chat(msgs, chat_think, &chat_stops);
+            prompt = tok->encode_chat_effort(msgs, chat_effort, &chat_stops);
         } else if (has_prompt && tok) {
             prompt = tok->encode(prompt_text, false, true);
             chat_stops = tok->default_stop_ids();
@@ -1039,7 +1076,8 @@ int main(int argc, char** argv) {
 
         std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                     prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        const std::string mode_s = eng.quality_desc(", ");  // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed)
+        // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
+        const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
             if (eng.mtp_is_adaptive()) {
                 const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);

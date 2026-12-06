@@ -46,6 +46,7 @@
 #ifndef B70_SHARED_HOST_ONLY
   #include "device.hpp"
   #include <sycl/sycl.hpp>
+  #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
 namespace b70 {
@@ -625,6 +626,84 @@ inline void tp_reduce_q12_to_f32_slice(float* dst_f,
     reduce_q12_to_f32_scalar(dst_f, src_bufs, tp, total_count, blk_lo, blk_hi);
 }
 
+// ---- Wave-8G BF16 TP Decode Wire (balanced / speed only: lossy, never used in lossless) ----
+// Each rank rounds its FP32 partial to BF16 on the GPU (RNE), D2H/H2D move count * 2 bytes (half of FP32), the host
+// sums the BF16 partials in FP32 in the fixed rank order of the FP32 path (TP=2: p0 + p1, TP=4: (p0 + p1) + (p2 + p3),
+// otherwise left to right) and rounds the sum back to BF16 (RNE). Every rank receives identical bits. Rounding:
+// exact round-to-nearest-even on the FP32 bits (Inf, -0 and subnormals follow the bits; overflow rounds to Inf);
+// every NaN becomes the canonical quiet NaN 0x7FC0 so scalar, AVX-512 and the device pack agree bit for bit.
+inline constexpr size_t TP_BF16_WIRE_MAX_ELEMS = 65536u;   // decode rows x hidden (8 x 8192) per collective
+inline constexpr size_t TP_BF16_WIRE_MIN_ELEMS = 2048u;
+inline constexpr uint16_t TP_BF16_QNAN = 0x7FC0u;
+
+inline constexpr uint16_t tp_f32_bits_to_bf16_rne(uint32_t u) noexcept {
+    return ((u & 0x7FFFFFFFu) > 0x7F800000u)
+        ? TP_BF16_QNAN
+        : static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+inline uint16_t tp_f32_to_bf16_rne(float x) noexcept { return tp_f32_bits_to_bf16_rne(std::bit_cast<uint32_t>(x)); }
+inline float tp_bf16_to_f32(uint16_t b) noexcept { return std::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
+
+inline void tp_reduce_bf16_scalar(uint16_t* __restrict__ dst, const uint16_t* const* __restrict__ srcs,
+                                  int tp, size_t lo, size_t hi) noexcept {
+    for (size_t i = lo; i < hi; ++i) {
+        float s;
+        if (tp == 4) {
+            s = (tp_bf16_to_f32(srcs[0][i]) + tp_bf16_to_f32(srcs[1][i])) +
+                (tp_bf16_to_f32(srcs[2][i]) + tp_bf16_to_f32(srcs[3][i]));
+        } else {
+            s = tp_bf16_to_f32(srcs[0][i]);
+            for (int r = 1; r < tp; ++r) s += tp_bf16_to_f32(srcs[r][i]);
+        }
+        dst[i] = tp_f32_to_bf16_rne(s);
+    }
+}
+
+#ifdef B70_TP_X86_SIMD
+// 16 lanes per step: zero-extend 16 x u16 -> u32, << 16 = exact BF16 -> FP32; FP32 adds in the scalar order;
+// RNE on the integer bits; NaN lanes -> 0x7FC0; VPMOVDW narrows (values < 2^16 after >> 16). Tail: scalar.
+__attribute__((target("avx512f")))
+inline void tp_reduce_bf16_avx512(uint16_t* __restrict__ dst, const uint16_t* const* __restrict__ srcs,
+                                  int tp, size_t lo, size_t hi) noexcept {
+    #define B70_BF16X16_LD(p) _mm512_castsi512_ps(_mm512_slli_epi32( \
+        _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16))
+    const __m512i v_7fff = _mm512_set1_epi32(0x7FFF);
+    const __m512i v_one  = _mm512_set1_epi32(1);
+    const __m512i v_qnan = _mm512_set1_epi32(TP_BF16_QNAN);
+    size_t i = lo;
+    for (; i + 16u <= hi; i += 16u) {
+        __m512 s;
+        if (tp == 4) {
+            s = _mm512_add_ps(_mm512_add_ps(B70_BF16X16_LD(srcs[0] + i), B70_BF16X16_LD(srcs[1] + i)),
+                              _mm512_add_ps(B70_BF16X16_LD(srcs[2] + i), B70_BF16X16_LD(srcs[3] + i)));
+        } else {
+            s = B70_BF16X16_LD(srcs[0] + i);
+            for (int r = 1; r < tp; ++r) s = _mm512_add_ps(s, B70_BF16X16_LD(srcs[r] + i));
+        }
+        const __m512i u   = _mm512_castps_si512(s);
+        const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), v_one);
+        __m512i rb = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, v_7fff), lsb), 16);
+        rb = _mm512_mask_mov_epi32(rb, _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q), v_qnan);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi32_epi16(rb));
+    }
+    #undef B70_BF16X16_LD
+    tp_reduce_bf16_scalar(dst, srcs, tp, i, hi);
+}
+#endif
+
+// dst[lo, hi) = BF16(sum_r BF16 srcs[r][lo, hi)), bit-identical on every path.
+inline void tp_reduce_bf16_slice(uint16_t* dst, const uint16_t* const* srcs, int tp, size_t lo, size_t hi) noexcept {
+    if (hi <= lo || tp <= 0) return;
+#ifdef B70_TP_X86_SIMD
+    if (tp_simd_tier() >= 2 && hi - lo >= 16u) {
+        tp_reduce_bf16_avx512(dst, srcs, tp, lo, hi);
+        return;
+    }
+#endif
+    tp_reduce_bf16_scalar(dst, srcs, tp, lo, hi);
+}
+
 // ---- Graceful Linux CPU Affinity Pinning ----
 
 inline std::vector<int> tp_query_allowed_cpus() {
@@ -1121,6 +1200,13 @@ struct TPAllReduce {
     std::vector<PageAlignedBuffer<float>> host_partials_alt;
     std::vector<PageAlignedBuffer<float>> host_sum_local;
     PageAlignedBuffer<float> host_sum;
+    // Wave-8G BF16 decode wire: the same pageable page-aligned layout at 2 bytes per element (ping-pong partials
+    // on the shared rank_ar_epoch, per-rank local sums, one partitioned sum), capped at TP_BF16_WIRE_MAX_ELEMS.
+    std::vector<PageAlignedBuffer<uint16_t>> host_partials_bf16;
+    std::vector<PageAlignedBuffer<uint16_t>> host_partials_bf16_alt;
+    std::vector<PageAlignedBuffer<uint16_t>> host_sum_local_bf16;
+    PageAlignedBuffer<uint16_t> host_sum_bf16;
+    size_t bf16_cap = 0;
     std::array<uint32_t, TP_MAX_RANKS> rank_ar_epoch{};
     TPSyncBarrier barrier;
     TPWorkerPool pool;
@@ -1326,6 +1412,16 @@ struct TPAllReduce {
             host_sum_local[r].resize(local_cap);
         }
         host_sum.resize(max_elems);
+        bf16_cap = std::min(max_elems, TP_BF16_WIRE_MAX_ELEMS);
+        host_partials_bf16.resize(tp);
+        host_partials_bf16_alt.resize(tp);
+        host_sum_local_bf16.resize(tp);
+        for (int r = 0; r < tp; ++r) {
+            host_partials_bf16[r].resize(bf16_cap);
+            host_partials_bf16_alt[r].resize(bf16_cap);
+            host_sum_local_bf16[r].resize(std::min(bf16_cap, local_cap));
+        }
+        host_sum_bf16.resize(bf16_cap);
         barrier.init(tp);
         if (tp > 1) {
             const bool pin_cpus = env_flag("B70_TP_PIN", true);
@@ -1521,6 +1617,139 @@ struct TPAllReduce {
             bk.reduce_ns   += static_cast<double>(t5 - t4);
             bk.h2d_enq_ns  += static_cast<double>(t6 - t5);
             bk.total_ns    += static_cast<double>(t6 - t0);
+        }
+    }
+
+    // Wave-8G BF16 decode wire (lossy: balanced / speed only, the caller never selects it in lossless). The protocol
+    // of sum_overwrite_rank_overlap on BF16 bits: `while_d2h_inflight()` first, D2H of count * 2 bytes through the
+    // raw Level Zero immediate list cl_ccs[r] (or SYCL), barrier, tp_reduce_bf16_slice (1-barrier local reduce up to
+    // local_reduce_max, else partitioned + 2nd barrier), H2D of count * 2 bytes. ZERO sycl::malloc_host / mlock /
+    // P2P: ordinary pageable page-aligned buffers. dev_bf16 is overwritten in place with the BF16 sum.
+    template <class PreWaitFn>
+    void allreduce_sum_bf16_rank(
+        int r,
+        sycl::queue& q,
+        uint16_t* dev_bf16,
+        size_t count,
+        PreWaitFn&& while_d2h_inflight,
+        sycl::event* out_d2h = nullptr,
+        sycl::event* out_h2d = nullptr,
+        int diag_tag = DIAG_OTHER
+    ) {
+        if (tp <= 1) {
+            while_d2h_inflight();
+            return;
+        }
+        if (count > bf16_cap || count > host_partials_bf16[r].count)
+            throw std::length_error("TPAllReduce: BF16 wire count exceeds its host buffers");
+        while_d2h_inflight();
+
+        const uint32_t ar_phase = rank_ar_epoch[r]++;
+        auto& hp = (ar_phase & 1u) ? host_partials_bf16_alt : host_partials_bf16;
+        const bool diag = diag_on;
+        const size_t bytes = count * sizeof(uint16_t);
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+        const int64_t t0 = diag ? clk_ns() : 0;
+
+        // 1. D2H of this rank's BF16 partial.
+        bool raw = false;
+        int64_t t1 = 0;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const L0FastApi* api = nullptr;
+        if (!out_d2h && !out_h2d && raw_l0_ready && raw_l0_enabled &&
+            &q == ccs_q_ptrs[r] && cl_ccs[r] && l0_ev_d2h[r]) {
+            api = &L0FastApi::get();
+            auto ev = (raw_l0_clsync && api->cl_sync) ? nullptr : l0_ev_d2h[r];
+            if (api->append_copy(cl_ccs[r], hp[r].data(), dev_bf16, bytes, ev, 0, nullptr) == ZE_RESULT_SUCCESS) {
+                t1 = diag ? clk_ns() : 0;
+                finish_d2h(*api, r, ev);
+                raw = true;
+            }
+        }
+#endif
+        bool eventless = true;
+        if (!raw) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+            const bool discard = q.has_property<sycl::ext::oneapi::property::queue::discard_events>();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+            if (discard && (out_d2h || out_h2d))
+                throw std::invalid_argument("TPAllReduce: requested events on a discard_events queue");
+            eventless = discard || (!diag && !out_d2h && eventless_memcpy);
+            if (eventless) {
+                sycl::ext::oneapi::experimental::memcpy(q, hp[r].data(), dev_bf16, bytes);
+                t1 = diag ? clk_ns() : 0;
+                q.wait_and_throw();
+            } else {
+                sycl::event ev_d2h = q.memcpy(hp[r].data(), dev_bf16, bytes);
+                if (out_d2h) *out_d2h = ev_d2h;
+                t1 = diag ? clk_ns() : 0;
+                sync_event_bounded(ev_d2h, poll_us);
+            }
+        }
+        const int64_t t3 = diag ? clk_ns() : 0;
+        const uint32_t stamp = diag ? diag_ranks[r].publish_t3(t3) : 0u;
+
+        // 2. Host reduce: FP32 sums of the BF16 partials in the fixed rank order, RNE back to BF16.
+        barrier.arrive("TPAllReduce(bf16): peer aborted before host reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+        const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
+        const uint16_t* srcs[TP_MAX_RANKS]{};
+        for (int k = 0; k < tp; ++k) srcs[k] = hp[k].data();
+        const uint16_t* src_sum = nullptr;
+        if (count <= local_reduce_max && count <= host_sum_local_bf16[r].count) {
+            uint16_t* dst = host_sum_local_bf16[r].data();
+            tp_reduce_bf16_slice(dst, srcs, tp, 0u, count);
+            src_sum = dst;
+        } else {
+            size_t lo = 0, hi = 0;
+            tp_partition_range_64(count, r, tp, lo, hi);
+            if (hi > lo) tp_reduce_bf16_slice(host_sum_bf16.data(), srcs, tp, lo, hi);
+            barrier.arrive("TPAllReduce(bf16): peer aborted during partitioned host reduce");
+            src_sum = host_sum_bf16.data();
+        }
+        const int64_t t5 = diag ? clk_ns() : 0;
+
+        // 3. H2D of the BF16 sum (same queue / immediate list, so it is ordered before the caller's unpack).
+        bool h2d_done = false;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (raw) {
+            if (api->append_copy(cl_ccs[r], dev_bf16, src_sum, bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                sycl::ext::oneapi::experimental::memcpy(q, dev_bf16, src_sum, bytes);
+            }
+            h2d_done = true;
+        }
+#endif
+        if (!h2d_done) {
+            if (eventless && !out_h2d) {
+                sycl::ext::oneapi::experimental::memcpy(q, dev_bf16, src_sum, bytes);
+            } else {
+                sycl::event ev_h2d = q.memcpy(dev_bf16, src_sum, bytes);
+                if (out_h2d) *out_h2d = ev_h2d;
+            }
+        }
+        if (diag) {
+            const int64_t t6 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += bytes;
+            bk.d2h_enq_ns   += static_cast<double>(t1 - t0);
+            bk.d2h_wait_ns  += static_cast<double>(t3 - t1);
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns    += static_cast<double>(t5 - t4);
+            bk.h2d_enq_ns   += static_cast<double>(t6 - t5);
+            bk.total_ns     += static_cast<double>(t6 - t0);
         }
     }
 
@@ -1955,6 +2184,69 @@ inline void launch_tp_pack_q12(sycl::queue& q, const float* src, uint8_t* dst_bu
                 if (lane == 0u) dst_s[blk] = scale;
             });
     });
+}
+
+// ---- Wave-8G BF16 decode wire: FP32 <-> BF16 pack / unpack (grf_size<128>, 4 elements per work item) ----
+// Pack rounds with tp_f32_bits_to_bf16_rne (the host reducer's rule, NaN -> 0x7FC0); unpack is exact (bits << 16).
+// src / dst must be 16-byte (FP32) and 8-byte (BF16) aligned and count a multiple of 4 (callers check).
+struct TpPackBf16Kernel {
+    const float* src;
+    uint16_t* dst;
+    size_t n4;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n4) return;
+        const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[i];
+        reinterpret_cast<sycl::ushort4*>(dst)[i] = sycl::ushort4{
+            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.x())),
+            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.y())),
+            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.z())),
+            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.w()))};
+    }
+};
+
+struct TpUnpackBf16Kernel {
+    const uint16_t* src;
+    float* dst;
+    size_t n4;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n4) return;
+        const sycl::ushort4 b = reinterpret_cast<const sycl::ushort4*>(src)[i];
+        reinterpret_cast<sycl::float4*>(dst)[i] = sycl::float4{
+            sycl::bit_cast<float>(static_cast<uint32_t>(b.x()) << 16),
+            sycl::bit_cast<float>(static_cast<uint32_t>(b.y()) << 16),
+            sycl::bit_cast<float>(static_cast<uint32_t>(b.z()) << 16),
+            sycl::bit_cast<float>(static_cast<uint32_t>(b.w()) << 16)};
+    }
+};
+
+inline constexpr size_t TP_BF16_WIRE_WG = 128u;
+
+inline void launch_tp_pack_bf16(sycl::queue& q, const float* src, uint16_t* dst, size_t count) {
+    if (count == 0u) return;
+    if ((count & 3u) != 0u) throw std::invalid_argument("launch_tp_pack_bf16: count must be a multiple of 4");
+    const size_t n4 = count / 4u;
+    const size_t glob = ((n4 + TP_BF16_WIRE_WG - 1u) / TP_BF16_WIRE_WG) * TP_BF16_WIRE_WG;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(glob, TP_BF16_WIRE_WG), TpPackBf16Kernel{src, dst, n4});
+    }));
+}
+
+inline void launch_tp_unpack_bf16(sycl::queue& q, const uint16_t* src, float* dst, size_t count) {
+    if (count == 0u) return;
+    if ((count & 3u) != 0u) throw std::invalid_argument("launch_tp_unpack_bf16: count must be a multiple of 4");
+    const size_t n4 = count / 4u;
+    const size_t glob = ((n4 + TP_BF16_WIRE_WG - 1u) / TP_BF16_WIRE_WG) * TP_BF16_WIRE_WG;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(glob, TP_BF16_WIRE_WG), TpUnpackBf16Kernel{src, dst, n4});
+    }));
 }
 
 #endif // B70_SHARED_HOST_ONLY

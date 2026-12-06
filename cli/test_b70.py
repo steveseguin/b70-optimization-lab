@@ -624,12 +624,15 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
             sys.path.insert(0, str(srv_dir))
         import universal_server  # type: ignore
 
+        # Wave-8G: qwen4exp follows the official Qwen4 chat_template.jinja (effort system turn, no newlines
+        # around <think>/</think>); qwen35/qwen35moe keep the Qwen3.5 template unchanged.
         prompt_nothink, stops = universal_server.format_chat_prompt(
             "qwen4exp", [{"role": "user", "content": "Hello"}], enable_thinking=False
         )
         self.assertEqual(
             prompt_nothink,
-            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
         )
         self.assertIn("<|im_end|>", stops)
         self.assertIn("<|endoftext|>", stops)
@@ -637,7 +640,58 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
         prompt_think, _ = universal_server.format_chat_prompt(
             "qwen4exp", [{"role": "user", "content": "Hello"}], enable_thinking=True
         )
-        self.assertTrue(prompt_think.endswith("<|im_start|>assistant\n<think>\n"))
+        self.assertTrue(prompt_think.startswith("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"))
+        self.assertTrue(prompt_think.endswith("<|im_start|>assistant\n<think>"))
+
+        for arch in ("qwen35", "qwen35moe"):
+            p35, _ = universal_server.format_chat_prompt(arch, [{"role": "user", "content": "Hello"}], enable_thinking=False)
+            self.assertEqual(p35, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            p35t, _ = universal_server.format_chat_prompt(arch, [{"role": "user", "content": "Hello"}], enable_thinking=True)
+            self.assertEqual(p35t, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n")
+
+        # Multi-turn: system/developer turns after the effort turn; history as <think>{reasoning}</think>{content}.
+        msgs = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": " Hello! ", "reasoning_content": "\ngreet\n"},
+            {"role": "user", "content": "Bye"},
+        ]
+        segs, _, in_think = universal_server.format_chat_segments("qwen4exp", msgs, reasoning_effort="low")
+        self.assertTrue(in_think)
+        self.assertEqual(
+            "".join(t for t, _ in segs),
+            "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+            "<|im_start|>assistant\n<think>greet</think>Hello!<|im_end|>\n"
+            "<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>",
+        )
+        # Structural markers are special; bodies (user text) are never special (anti-injection).
+        self.assertIn(("<think>", True), segs)
+        self.assertIn(("user\nHi", False), segs)
+        no_keep, _ = universal_server.format_chat_prompt("qwen4exp", msgs, reasoning_effort="high", preserve_thinking=False)
+        self.assertIn("<|im_start|>assistant\n<think></think>Hello!<|im_end|>", no_keep)
+
+        # Effort resolution: default off (never silently raised), aliases, enable_thinking precedence, HTTP 400.
+        res = universal_server._resolve_reasoning_effort
+        self.assertEqual(res({}), "off")
+        self.assertEqual(res({"model": "qwen4-chat"}), "off")
+        for raw, eff in (("none", "off"), ("disabled", "off"), ("false", "off"), ("0", "off"),
+                         ("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"),
+                         ("xhigh", "xhigh"), ("max", "xhigh"), ("ultra", "xhigh"), (" HIGH ", "high")):
+            self.assertEqual(res({"reasoning_effort": raw}), eff, raw)
+        self.assertEqual(res({"reasoning": {"effort": "minimal"}}), "low")
+        self.assertEqual(res({"chat_template_kwargs": {"reasoning_effort": "xhigh"}, "reasoning_effort": "low"}), "xhigh")
+        self.assertEqual(res({"enable_thinking": True}), "high")
+        self.assertEqual(res({"enable_thinking": True, "reasoning_effort": "low"}), "low")
+        self.assertEqual(res({"enable_thinking": True, "reasoning_effort": "off"}), "high")
+        self.assertEqual(res({"enable_thinking": False, "reasoning_effort": "xhigh"}), "off")
+        self.assertEqual(res({"chat_template_kwargs": {"enable_thinking": False}, "enable_thinking": True}), "off")
+        with self.assertRaises(universal_server.ChatRequestError):
+            res({"reasoning_effort": "turbo"})
+        with self.assertRaises(universal_server.ChatRequestError):
+            universal_server.format_chat_segments("qwen4exp", [{"role": "narrator", "content": "x"}])
+        self.assertFalse(universal_server._resolve_preserve_thinking({"chat_template_kwargs": {"preserve_thinking": False}}))
+        self.assertTrue(universal_server._resolve_preserve_thinking({}))
 
         # ThinkStreamSplitter handles </think> split across tokens cleanly
         sp = universal_server.ThinkStreamSplitter(in_think=True)
@@ -651,6 +705,96 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
         txt_acc.append(t)
         self.assertEqual("".join(rc_acc), "Step 1 done")
         self.assertEqual("".join(txt_acc), "Answer!")
+
+    def test_universal_server_decode_wire_validation(self):
+        # Wave-8G: --decode-wire bf16 is lossy, so it is refused with lossless before any engine is spawned.
+        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        if str(srv_dir) not in sys.path:
+            sys.path.insert(0, str(srv_dir))
+        import contextlib
+        import io
+
+        import universal_server  # type: ignore
+
+        v = universal_server.validate_decode_wire
+        for wire, mode in ((None, "lossless"), ("auto", "lossless"), ("f32", "lossless"),
+                           ("bf16", "balanced"), ("bf16", "speed"), ("auto", "speed")):
+            v(wire, mode)
+        with self.assertRaises(ValueError):
+            v("bf16", "lossless")
+        with self.assertRaises(ValueError):
+            v("fp8", "balanced")
+        for argv in (["--decode-wire", "bf16"], ["--decode-wire", "bf16", "--mode", "lossless"]):
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
+                universal_server.main(["--engine-bin", "/nonexistent/b70_engine", "--model", "/nonexistent.gguf", *argv])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("cannot run --mode lossless", err.getvalue())
+
+    def test_qwen4_chat_matches_official_jinja_template(self):
+        # Wave-8G: render the official Qwen4 chat_template.jinja the way HF apply_chat_template does
+        # (sandboxed, trim/lstrip blocks, pass-through {% generation %}) and compare byte for byte.
+        tpl_path = Path("/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4/chat_template.jinja")
+        if not tpl_path.is_file():
+            self.skipTest(f"Qwen4 chat_template.jinja not present at {tpl_path}")
+        try:
+            import jinja2  # type: ignore
+            from jinja2 import nodes  # type: ignore
+            from jinja2.ext import Extension  # type: ignore
+            from jinja2.sandbox import ImmutableSandboxedEnvironment  # type: ignore
+        except ImportError:
+            self.skipTest("jinja2 not installed")
+
+        class _Generation(Extension):
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+                return nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+            def _render(self, caller):
+                return caller()
+
+        def _raise(msg):
+            raise jinja2.exceptions.TemplateError(msg)
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=[_Generation, jinja2.ext.loopcontrols])
+        env.filters["tojson"] = lambda x, **_kw: json.dumps(x, ensure_ascii=False)
+        env.globals["raise_exception"] = _raise
+        tpl = env.from_string(tpl_path.read_text(encoding="utf-8"))
+
+        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        if str(srv_dir) not in sys.path:
+            sys.path.insert(0, str(srv_dir))
+        import universal_server  # type: ignore
+
+        convs = [
+            [{"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "You are helpful."}, {"role": "developer", "content": "Be terse."},
+             {"role": "user", "content": "2+2=?"}],
+            [{"role": "user", "content": "Hi"},
+             {"role": "assistant", "content": "  Hello!\n", "reasoning_content": "\n  greet back \n"},
+             {"role": "user", "content": [{"type": "text", "text": "and "}, {"type": "text", "text": "now?"}]},
+             {"role": "assistant", "content": "Sure.", "reasoning": "short"},
+             {"role": "assistant", "content": "no reasoning"},
+             {"role": "tool", "content": "{\"ok\": true}"},
+             {"role": "user", "content": "last"}],
+        ]
+        for msgs in convs:
+            for effort in universal_server.QWEN4_EFFORTS:
+                for preserve in (True, False):
+                    ref = tpl.render(messages=msgs, add_generation_prompt=True, reasoning_effort=effort,
+                                     preserve_thinking=preserve)
+                    got, _ = universal_server.format_chat_prompt(
+                        "qwen4exp", msgs, reasoning_effort=effort, preserve_thinking=preserve
+                    )
+                    self.assertEqual(got, ref, f"effort={effort} preserve={preserve} msgs={msgs}")
+            for thinking in (False, True):
+                ref = tpl.render(messages=msgs, add_generation_prompt=True, enable_thinking=thinking)
+                got, _ = universal_server.format_chat_prompt("qwen4exp", msgs, enable_thinking=thinking)
+                self.assertEqual(got, ref)
 
     def test_live_qwen4_gguf_tokenizer_exact(self):
         if not self.QWEN4_GGUF.is_file():

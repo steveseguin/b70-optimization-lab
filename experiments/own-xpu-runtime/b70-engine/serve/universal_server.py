@@ -271,16 +271,204 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
     return False
 
 
+class ChatRequestError(ValueError):
+    """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
+
+
+# Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
+QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
+_QWEN4_EFFORT_ALIASES = {
+    "none": "off", "off": "off", "disabled": "off", "false": "off", "0": "off", "no": "off",
+    "minimal": "low", "low": "low",
+    "medium": "high", "high": "high", "on": "high", "true": "high", "1": "high", "yes": "high", "enabled": "high",
+    "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh",
+}
+
+
+def normalize_reasoning_effort(value: Any) -> str | None:
+    """Map an OpenAI/HF reasoning_effort value onto off|low|high|xhigh (None = unset, ValueError = unknown)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "high" if value else "off"
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    eff = _QWEN4_EFFORT_ALIASES.get(s)
+    if eff is None:
+        raise ChatRequestError(
+            f"Unsupported reasoning_effort {value!r}; expected one of off, low, high, xhigh "
+            "(aliases: none/disabled, minimal, medium, max/ultra)"
+        )
+    return eff
+
+
+def _parse_strict_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "on", "yes"):
+            return True
+        if low in ("false", "0", "off", "no"):
+            return False
+    raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
+
+
+def _resolve_reasoning_effort(req: dict[str, Any]) -> str:
+    """Wave-8G Qwen4 (qwen4exp) effort: off | low | high | xhigh, rendered as the official system turn.
+
+    enable_thinking=False -> off; enable_thinking=True -> the explicit effort if it is not off, else high;
+    reasoning_effort (chat_template_kwargs, top level, or OpenAI `reasoning.effort`) otherwise.
+    Unspecified -> off, the same default as _resolve_thinking (never silently raised).
+    """
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    raw_effort: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and str(src).strip():
+            raw_effort = src
+            break
+    if raw_effort is None:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            raw_effort = reasoning.get("effort")
+    effort = normalize_reasoning_effort(raw_effort)
+
+    thinking: Any = None
+    if "enable_thinking" in ctk:
+        thinking = ctk["enable_thinking"]
+    elif "enable_thinking" in req:
+        thinking = req["enable_thinking"]
+    if thinking is not None:
+        # An explicit enable_thinking wins on conflict (as _resolve_thinking always let it).
+        if not _parse_strict_bool(thinking, "enable_thinking"):
+            return "off"
+        return effort if effort not in (None, "off") else "high"
+    if effort is not None:
+        return effort
+    return "off"
+
+
+def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("preserve_thinking") is not None:
+        return _parse_strict_bool(ctk["preserve_thinking"], "preserve_thinking")
+    return True
+
+
+def _render_reasoning(value: Any) -> str:
+    """chat_template.jinja render_reasoning: string, list of strings/{type: text} parts, else JSON."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text"):
+                parts.append(str(item.get("text") or ""))
+            else:
+                parts.append(json.dumps(item, ensure_ascii=False))
+        return "".join(parts)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _format_qwen4_segments(
+    messages: list[dict[str, Any]],
+    effort: str,
+    preserve_thinking: bool,
+    msg_text: Any,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Official Qwen4 chat_template.jinja (text-only subset) as (segment_text, allow_special) pairs.
+
+    <|im_start|>system\\nReasoning effort is set to {effort}.<|im_end|>\\n, then system/developer/user turns
+    verbatim, assistant turns as <think>{reasoning}</think>{content} (both trimmed), tool turns with the
+    template's trailing newline, and the generation prompt <|im_start|>assistant\\n<think> (+ </think> when
+    effort is off). Role header + body share one allow_special=False segment so the ids equal the
+    tokenization of the flat template string.
+    """
+    if effort not in QWEN4_EFFORTS:
+        raise ChatRequestError(f"Unsupported Qwen4 reasoning effort {effort!r}")
+    segs: list[tuple[str, bool]] = []
+
+    def turn(body: str) -> None:
+        segs.append(("<|im_start|>", True))
+        segs.append((body, False))
+        segs.append(("<|im_end|>", True))
+        segs.append(("\n", False))
+
+    turn(f"system\nReasoning effort is set to {effort}.")
+    for m in messages:
+        if not isinstance(m, dict):
+            raise ChatRequestError("Each message must be a JSON object")
+        raw_role = m.get("role")
+        if not isinstance(raw_role, str) or not raw_role.strip():
+            raise ChatRequestError(f"Unsupported or missing message role {raw_role!r}")
+    last_user = -1
+    if not preserve_thinking:
+        for i, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user = i
+    for i, m in enumerate(messages):
+        role = m["role"]
+        if role == "developer":
+            role = "system"
+        if role in ("system", "user"):
+            turn(f"{role}\n{msg_text(m)}")
+        elif role == "assistant":
+            if not preserve_thinking and i < last_user:
+                reasoning = ""
+            elif "reasoning_content" in m:
+                reasoning = _render_reasoning(m.get("reasoning_content")).strip()
+            elif "reasoning" in m:
+                reasoning = _render_reasoning(m.get("reasoning")).strip()
+            else:
+                reasoning = ""
+            content = msg_text(m).strip()
+            segs.append(("<|im_start|>", True))
+            segs.append(("assistant\n", False))
+            segs.append(("<think>", True))
+            if reasoning:
+                segs.append((reasoning, False))
+            segs.append(("</think>", True))
+            if content:
+                segs.append((content, False))
+            segs.append(("<|im_end|>", True))
+            segs.append(("\n", False))
+        elif role == "tool":
+            turn(f"tool\n{msg_text(m)}\n")
+        else:
+            raise ChatRequestError(
+                f"Unexpected message role {role!r}; supported roles are system, developer, user, assistant and tool"
+            )
+    segs.append(("<|im_start|>", True))
+    segs.append(("assistant\n", False))
+    segs.append(("<think>", True))
+    started_in_think = effort != "off"
+    if not started_in_think:
+        segs.append(("</think>", True))
+    return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
     model_name: str = "",
     enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool = True,
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
     """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
 
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
+    qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
+    enable_thinking (True -> high, False -> off) there. The other architectures ignore both new arguments.
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -296,6 +484,12 @@ def format_chat_segments(
                     parts.append(str(item.get("text") or ""))
             return "".join(parts)
         return str(c or "")
+
+    if arch == "qwen4exp" and "deepseek" not in low:
+        effort = normalize_reasoning_effort(reasoning_effort)
+        if effort is None:
+            effort = "high" if enable_thinking else "off"
+        return _format_qwen4_segments(messages, effort, preserve_thinking, _msg_text)
 
     if arch == "phi3":
         for m in messages:
@@ -329,7 +523,7 @@ def format_chat_segments(
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
 
-    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe") and "deepseek" not in low:
         for m in messages:
             role = str(m.get("role") or "user")
             if role == "developer":
@@ -343,7 +537,7 @@ def format_chat_segments(
         segs.append(("<|im_start|>", True))
         segs.append(("assistant\n", False))
         started_in_think = False
-        if arch in ("qwen4exp", "qwen35", "qwen35moe"):
+        if arch in ("qwen35", "qwen35moe"):
             if enable_thinking:
                 segs.append(("<think>", True))
                 segs.append(("\n", False))
@@ -412,9 +606,12 @@ def format_chat_prompt(
     messages: list[dict[str, Any]],
     model_name: str = "",
     enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool = True,
 ) -> tuple[str, list[str]]:
     """Clean, architecture-accurate flat chat prompt formatter (zero jinja2 dependency)."""
-    segs, stops, _ = format_chat_segments(arch, messages, model_name, enable_thinking=enable_thinking)
+    segs, stops, _ = format_chat_segments(arch, messages, model_name, enable_thinking=enable_thinking,
+                                          reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
     return "".join(t for t, _ in segs), stops
 
 
@@ -427,6 +624,16 @@ def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = N
             else:
                 ids.extend(tok.encode(text, parse_special=allow_special))
     return ids
+
+
+def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
+    """Wave-8G TP decode wire: auto|f32|bf16; bf16 rounds the TP partial sums, so it never runs lossless."""
+    if decode_wire is None:
+        return
+    if decode_wire not in ("auto", "f32", "bf16"):
+        raise ValueError(f"Invalid --decode-wire {decode_wire!r}; expected auto, f32, or bf16")
+    if decode_wire == "bf16" and mode == "lossless":
+        raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
 
 
 def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) -> None:
@@ -462,6 +669,7 @@ class EngineWorker:
         mode: str = "lossless",
         speed_topk: int | None = None,
         speed_delta: float | None = None,
+        decode_wire: str | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -469,6 +677,7 @@ class EngineWorker:
             raise ValueError(f"Invalid --slots {slots}; expected 1..64")
         if mode not in ("lossless", "balanced", "speed"):
             raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
+        validate_decode_wire(decode_wire, mode)
         validate_dflash_args(dflash, dflash_spec, mtp, slots)
 
         card_spec = cards.strip() if cards.strip() else str(card)
@@ -482,6 +691,8 @@ class EngineWorker:
             extra.extend(["--speed-topk", str(speed_topk)])
         if speed_delta is not None:
             extra.extend(["--speed-delta", str(speed_delta)])
+        if decode_wire is not None:
+            extra.extend(["--decode-wire", decode_wire])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
         if mtp_adaptive:
@@ -538,6 +749,7 @@ class EngineWorker:
         self.ctx = ctx
         self.kv = kv
         self.mode = mode
+        self.wire = "f32"
         self.eos_id = -1
         self.mtp = max(0, mtp)
         self.mtp_adaptive = bool(mtp_adaptive)
@@ -567,6 +779,8 @@ class EngineWorker:
                             self.kv = v
                         elif k == "mode":
                             self.mode = v
+                        elif k == "wire":
+                            self.wire = v
                         elif k == "eos":
                             self.eos_id = int(v)
                         elif k == "mtp":
@@ -1109,6 +1323,7 @@ def _spawn_replicas(
     mode: str = "lossless",
     speed_topk: int | None = None,
     speed_delta: float | None = None,
+    decode_wire: str | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -1131,6 +1346,7 @@ def _spawn_replicas(
             mode=mode,
             speed_topk=speed_topk,
             speed_delta=speed_delta,
+            decode_wire=decode_wire,
         )
         sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
@@ -1175,6 +1391,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
     ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
     ap.add_argument("--speed-delta", type=float, default=None, help="Relaxed speculative logit margin in speed mode (e.g. 0.35)")
+    ap.add_argument("--decode-wire", choices=("auto", "f32", "bf16"), default=None,
+                    help="TP>1 decode allreduce wire (default auto: f32 in lossless, bf16 in balanced/speed; bf16 is lossy)")
     ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..7 (-1 = auto)")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
@@ -1275,10 +1493,17 @@ def make_http_handler(
                 started_in_think = False
                 if is_chat:
                     messages = req.get("messages") or []
-                    enable_thinking = _resolve_thinking(eng.arch, req, model_name)
-                    segs, stop_strs, started_in_think = format_chat_segments(
-                        eng.arch, messages, model_name, enable_thinking=enable_thinking
-                    )
+                    if eng.arch == "qwen4exp":
+                        effort = _resolve_reasoning_effort(req)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=(effort != "off"),
+                            reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
+                        )
+                    else:
+                        enable_thinking = _resolve_thinking(eng.arch, req, model_name)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=enable_thinking
+                        )
                     prompt_ids = encode_chat_segments(tok, segs, worker=eng)
                 else:
                     prompt_str = str(req.get("prompt") or "")
@@ -1457,6 +1682,11 @@ def make_http_handler(
                             }],
                             "usage": usage_obj,
                         }, extra_headers=extra_hdrs)
+            except ChatRequestError as exc:
+                try:
+                    self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception:
+                    pass
             except Exception as exc:
                 try:
                     self._json(500, {"error": {"message": str(exc)}})
@@ -1496,6 +1726,10 @@ def main(argv: list[str] | None = None) -> int:
         eff_mode = "balanced" if eff_kv == "q8" else "lossless"
     if eff_kv is None:
         eff_kv = "f16" if eff_mode == "lossless" else "q8"
+    try:
+        validate_decode_wire(args.decode_wire, eff_mode)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     pool = _spawn_replicas(
         engine_bin=args.engine_bin,
@@ -1515,6 +1749,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=eff_mode,
         speed_topk=args.speed_topk,
         speed_delta=args.speed_delta,
+        decode_wire=args.decode_wire,
     )
 
     eng = pool.primary.engine
@@ -1562,7 +1797,7 @@ def main(argv: list[str] | None = None) -> int:
         mtp_lbl = f"dflash2(k={eng.dflash_spec})"
     print(
         f"[universal_server] Ready: {args.model_name} "
-        f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+        f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
         f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
         f"on http://{args.host}:{args.port}",
         file=sys.stderr,

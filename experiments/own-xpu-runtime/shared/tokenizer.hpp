@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -113,6 +114,32 @@ struct ChatMessage {
     std::string role;
     std::string content;
 };
+
+// Wave-8G: Qwen4 (qwen4exp) official reasoning efforts (chat_template.jinja: off | low | high | xhigh).
+// Accepts the universal_server.py aliases (case-insensitive, surrounding blanks ignored):
+//   none/off/disabled/false/0/no -> off, minimal/low -> low, medium/high/on/true/1/yes/enabled -> high,
+//   xhigh/max/ultra -> xhigh. Returns nullptr for anything else.
+inline const char* normalize_reasoning_effort(std::string_view v) noexcept {
+    auto is_blank = [](char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    while (!v.empty() && is_blank(v.front())) v.remove_prefix(1);
+    while (!v.empty() && is_blank(v.back())) v.remove_suffix(1);
+    if (v.empty() || v.size() > 16) return nullptr;
+    char low[17] = {};
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char c = v[i];
+        low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    const std::string_view s(low, v.size());
+    static constexpr std::string_view kOff[]   = {"none", "off", "disabled", "false", "0", "no"};
+    static constexpr std::string_view kLow[]   = {"minimal", "low"};
+    static constexpr std::string_view kHigh[]  = {"medium", "high", "on", "true", "1", "yes", "enabled"};
+    static constexpr std::string_view kXhigh[] = {"xhigh", "max", "ultra"};
+    for (auto a : kOff)   if (s == a) return "off";
+    for (auto a : kLow)   if (s == a) return "low";
+    for (auto a : kHigh)  if (s == a) return "high";
+    for (auto a : kXhigh) if (s == a) return "xhigh";
+    return nullptr;
+}
 
 // -----------------------------------------------------------------------------
 // Native Zero-Dependency GGUF Tokenizer (GPT-2 Byte-BPE + SentencePiece/Gemma4)
@@ -300,10 +327,40 @@ public:
         return stops;
     }
 
+    // Wave-8G: chat prompt at an explicit reasoning effort (off | low | high | xhigh or an alias, see
+    // normalize_reasoning_effort). qwen4exp renders the official Qwen4 chat_template.jinja; every other
+    // architecture maps effort != off to enable_thinking = true. Throws std::invalid_argument on an
+    // unknown effort or (qwen4exp) an unknown message role.
+    std::string format_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
+                                   std::vector<int32_t>* out_stop_ids = nullptr) const {
+        const char* eff = require_effort(effort);
+        if (arch != "qwen4exp") return format_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::string s;
+        for (const auto& seg : qwen4_chat_segments(msgs, eff)) s += seg.first;
+        return s;
+    }
+
+    std::vector<int32_t> encode_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
+                                            std::vector<int32_t>* out_stop_ids = nullptr) const {
+        const char* eff = require_effort(effort);
+        if (arch != "qwen4exp") return encode_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::vector<int32_t> out;
+        for (const auto& seg : qwen4_chat_segments(msgs, eff)) {
+            if (seg.first.empty()) continue;
+            auto ids = encode(seg.first, false, seg.second);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        return out;
+    }
+
     // Format messages into a flat chat prompt string (plus optional stop token IDs).
+    // qwen4exp: enable_thinking false/true = effort off/high of the official Qwen4 template.
     std::string format_chat(const std::vector<ChatMessage>& msgs,
                             bool enable_thinking = false,
                             std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (arch == "qwen4exp") return format_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
         if (is_qwen_chat_arch()) {
@@ -361,6 +418,7 @@ public:
     std::vector<int32_t> encode_chat(const std::vector<ChatMessage>& msgs,
                                      bool enable_thinking = false,
                                      std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (arch == "qwen4exp") return encode_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::vector<int32_t> out;
         auto append = [&](std::string_view piece, bool allow_special) {
@@ -483,6 +541,62 @@ private:
 
     bool is_thinking_qwen_arch() const {
         return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe";
+    }
+
+    static const char* require_effort(std::string_view effort) {
+        const char* eff = normalize_reasoning_effort(effort);
+        if (!eff) {
+            throw std::invalid_argument("unsupported reasoning effort '" + std::string(effort) +
+                                        "' (expected off, low, high or xhigh)");
+        }
+        return eff;
+    }
+
+    // Official Qwen4 chat_template.jinja (text-only subset, matching universal_server.py _format_qwen4_segments)
+    // as (text, allow_special) segments. Role header + body share one non-special segment so the ids equal the
+    // tokenization of the flat template string. Assistant history renders <think></think>{content} with the
+    // content trimmed of ASCII whitespace (ChatMessage carries no reasoning).
+    static std::vector<std::pair<std::string, bool>> qwen4_chat_segments(const std::vector<ChatMessage>& msgs,
+                                                                         const char* eff) {
+        std::vector<std::pair<std::string, bool>> segs;
+        segs.reserve(4 * msgs.size() + 8);
+        auto turn = [&](std::string body) {
+            segs.emplace_back("<|im_start|>", true);
+            segs.emplace_back(std::move(body), false);
+            segs.emplace_back("<|im_end|>", true);
+            segs.emplace_back("\n", false);
+        };
+        auto trim = [](std::string_view v) {
+            auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+            while (!v.empty() && ws(v.front())) v.remove_prefix(1);
+            while (!v.empty() && ws(v.back())) v.remove_suffix(1);
+            return std::string(v);
+        };
+        turn(std::string("system\nReasoning effort is set to ") + eff + ".");
+        for (const auto& m : msgs) {
+            const std::string role = (m.role == "developer") ? std::string("system") : m.role;
+            if (role == "system" || role == "user") {
+                turn(role + "\n" + m.content);
+            } else if (role == "assistant") {
+                segs.emplace_back("<|im_start|>", true);
+                segs.emplace_back("assistant\n", false);
+                segs.emplace_back("<think>", true);
+                segs.emplace_back("</think>", true);
+                segs.emplace_back(trim(m.content), false);
+                segs.emplace_back("<|im_end|>", true);
+                segs.emplace_back("\n", false);
+            } else if (role == "tool") {
+                turn("tool\n" + m.content + "\n");
+            } else {
+                throw std::invalid_argument("unexpected chat role '" + m.role +
+                                            "' (expected system, developer, user, assistant or tool)");
+            }
+        }
+        segs.emplace_back("<|im_start|>", true);
+        segs.emplace_back("assistant\n", false);
+        segs.emplace_back("<think>", true);
+        if (std::string_view(eff) == "off") segs.emplace_back("</think>", true);
+        return segs;
     }
 
     int pre_max_digits() const {

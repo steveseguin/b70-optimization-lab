@@ -183,6 +183,40 @@ inline bool parse_quality_mode(const char* s, QualityMode& out) noexcept {
     return false;
 }
 
+// Wave-8G TP decode allreduce wire (--decode-wire, B70_TP_DECODE_WIRE, `O decode_wire 0|1|2`).
+//   f32 : FP32 partials (the exact, lossless wire).
+//   bf16: BF16 partials, FP32 host sum, BF16 result (half the PCIe bytes; lossy, so never in lossless:
+//         requesting it with lossless fails closed, and lossless is refused while it is requested).
+//   auto: f32 in lossless, bf16 in balanced / speed (decode only: tp > 1, M <= 8, M * E >= 2048, M * E % 16 == 0).
+enum class DecodeWire : int { F32 = 0, BF16 = 1, Auto = 2 };
+
+inline const char* decode_wire_name(DecodeWire w) noexcept {
+    switch (w) {
+        case DecodeWire::F32:  return "f32";
+        case DecodeWire::BF16: return "bf16";
+        default:               return "auto";
+    }
+}
+
+// Accepts "auto|f32|fp32|bf16" or "0|1|2" (the `O decode_wire` numbering). Returns false (out untouched) otherwise.
+inline bool parse_decode_wire(const char* s, DecodeWire& out) noexcept {
+    if (!s) return false;
+    if (std::strcmp(s, "f32") == 0 || std::strcmp(s, "fp32") == 0 || std::strcmp(s, "0") == 0) { out = DecodeWire::F32;  return true; }
+    if (std::strcmp(s, "bf16") == 0 || std::strcmp(s, "1") == 0)                              { out = DecodeWire::BF16; return true; }
+    if (std::strcmp(s, "auto") == 0 || std::strcmp(s, "2") == 0)                              { out = DecodeWire::Auto; return true; }
+    return false;
+}
+
+// The wire a request resolves to under a mode (before the per-collective shape checks).
+inline constexpr bool decode_wire_is_bf16(DecodeWire req, QualityMode mode) noexcept {
+    return mode != QualityMode::Lossless && (req == DecodeWire::BF16 || req == DecodeWire::Auto);
+}
+
+// Can `req` run under `mode`? Only an explicit bf16 request conflicts (with lossless).
+inline constexpr bool decode_wire_allowed(DecodeWire req, QualityMode mode) noexcept {
+    return !(req == DecodeWire::BF16 && mode == QualityMode::Lossless);
+}
+
 // B70_ESIMD_HC_UP: ESIMD XMX hc_up pre-mean prefill kernel (M >= 64, Q8_0_P). The env var sets the
 // process default (off); balanced/speed switch it on at runtime. Lossless keeps the env default.
 inline bool esimd_hc_up_env_default() noexcept {

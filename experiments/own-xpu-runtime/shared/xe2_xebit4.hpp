@@ -29,6 +29,17 @@
 
 namespace b70 {
 
+namespace w8g_xebit4 {
+// Wave-8G (Kimi K3.1 Pro, bench_w8g_xebit4.cpp): device-only unique-expert plan for the grouped
+// M = 6..8 MoE kernels, built by MoeGroupW8GKernel and read by MoeGUW8GKernel / MoeDownW8GKernel.
+struct MoePlanW8G {
+    int32_t n_unique;
+    int32_t eid[64];
+    int32_t count[64];
+    int32_t pair_idx[64 * 8];
+};
+} // namespace w8g_xebit4
+
 // -----------------------------------------------------------------------------
 // 1. Per-Device Cached Hadamard Sign Vectors & Reusable Rotation Scratch Pool
 // -----------------------------------------------------------------------------
@@ -38,6 +49,13 @@ struct XeBit4ScratchPool {
         int seed = 0;
         int K = 0;
         const int8_t* ptr = nullptr;
+    };
+    // Wave-8G: a lazily allocated, grow-only device buffer (same fast-path / locked-path protocol as x_rot_f32).
+    struct LazyDevBuf {
+        void* ptr = nullptr;
+        size_t cap = 0; // bytes
+        std::atomic<void*> ptr_fast{nullptr};
+        std::atomic<size_t> cap_fast{0};
     };
     struct DevEntry {
         sycl::device dev;
@@ -58,7 +76,19 @@ struct XeBit4ScratchPool {
         size_t ks_cap = 0;
         std::atomic<float*> ks_buf_fast{nullptr};
         std::atomic<size_t> ks_cap_fast{0};
+        // Wave-8G M = 6..8 scratch (one in-order queue per device; reused only after the consumer launch).
+        LazyDevBuf w8g_moe_plan;       // MoePlanW8G (2,564 B)
+        LazyDevBuf w8g_moe_partial;    // [64 pairs, E] FP32 weighted down partials (512 KiB at E = 2048)
+        LazyDevBuf w8g_shexp_act_rot;  // [8, 512] FP32 FWHT-rotated shared-expert activation
+        LazyDevBuf w8g_shexp_gate;     // [8] FP32 shared-expert sigmoid gate
         DevEntry(sycl::device d, sycl::context c, sycl::queue qq) : dev(std::move(d)), ctx(std::move(c)), q(std::move(qq)) {}
+        template <class Fn>
+        void for_each_w8g(Fn&& fn) {
+            fn(w8g_moe_plan);
+            fn(w8g_moe_partial);
+            fn(w8g_shexp_act_rot);
+            fn(w8g_shexp_gate);
+        }
     };
 
     std::mutex mu;
@@ -75,6 +105,9 @@ struct XeBit4ScratchPool {
             if (e.x_rot_f32) { try { sycl::free(e.x_rot_f32, e.ctx); } catch (...) {} }
             if (e.x_rot_f16) { try { sycl::free(e.x_rot_f16, e.ctx); } catch (...) {} }
             if (e.ks_buf)    { try { sycl::free(e.ks_buf,    e.ctx); } catch (...) {} }
+            e.for_each_w8g([&](LazyDevBuf& b) {
+                if (b.ptr) { try { sycl::free(b.ptr, e.ctx); } catch (...) {} }
+            });
         }
     }
 
@@ -89,6 +122,7 @@ struct XeBit4ScratchPool {
                     e.x_rot_f32_cap_fast.store(0, std::memory_order_release);
                     e.x_rot_f16_cap_fast.store(0, std::memory_order_release);
                     e.ks_cap_fast.store(0, std::memory_order_release);
+                    e.for_each_w8g([](LazyDevBuf& b) { b.cap_fast.store(0, std::memory_order_release); });
                     pool_gen.fetch_add(1u, std::memory_order_release);
                     try { e.q.wait(); } catch (...) {}
                     for (auto& kv : e.signs) if (kv.second) sycl::free(kv.second, e.ctx);
@@ -96,6 +130,9 @@ struct XeBit4ScratchPool {
                     if (e.x_rot_f32) { sycl::free(e.x_rot_f32, e.ctx); e.x_rot_f32 = nullptr; e.x_rot_f32_cap = 0; }
                     if (e.x_rot_f16) { sycl::free(e.x_rot_f16, e.ctx); e.x_rot_f16 = nullptr; e.x_rot_f16_cap = 0; }
                     if (e.ks_buf)    { sycl::free(e.ks_buf,    e.ctx); e.ks_buf    = nullptr; e.ks_cap        = 0; }
+                    e.for_each_w8g([&](LazyDevBuf& b) {
+                        if (b.ptr) { sycl::free(b.ptr, e.ctx); b.ptr = nullptr; b.cap = 0; }
+                    });
                     e.ctx = ctx;
                     e.q = q;
                 }
@@ -206,6 +243,53 @@ struct XeBit4ScratchPool {
             e.ks_cap_fast.store(need_elems, std::memory_order_release);
         }
         return e.ks_buf;
+    }
+
+    // Wave-8G scratch: lock-free when the cached capacity suffices; otherwise allocate (or grow, after
+    // q.wait()) under the pool mutex, exactly like acquire_rot_f32. need_bytes must be > 0.
+    void* acquire_lazy_bytes(sycl::queue& q, LazyDevBuf DevEntry::* which, size_t need_bytes, const char* fail_msg) {
+        DevEntry* fe = fast_entry(q);
+        LazyDevBuf& fb = fe->*which;
+        if (need_bytes <= fb.cap_fast.load(std::memory_order_acquire)) {
+            return fb.ptr_fast.load(std::memory_order_relaxed);
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        DevEntry& e = get_entry_locked(q);
+        LazyDevBuf& b = e.*which;
+        if (need_bytes > b.cap) {
+            b.cap_fast.store(0, std::memory_order_release);
+            if (b.ptr) { q.wait(); sycl::free(b.ptr, e.ctx); b.ptr = nullptr; b.cap = 0; }
+            b.ptr = sycl::malloc_device(need_bytes, e.dev, e.ctx);
+            if (!b.ptr) throw std::runtime_error(fail_msg);
+            b.cap = need_bytes;
+            b.ptr_fast.store(b.ptr, std::memory_order_relaxed);
+            b.cap_fast.store(need_bytes, std::memory_order_release);
+        }
+        return b.ptr;
+    }
+
+    w8g_xebit4::MoePlanW8G* acquire_w8g_moe_plan(sycl::queue& q) {
+        return static_cast<w8g_xebit4::MoePlanW8G*>(acquire_lazy_bytes(
+            q, &DevEntry::w8g_moe_plan, sizeof(w8g_xebit4::MoePlanW8G),
+            "XeBit4ScratchPool: failed to allocate w8g_moe_plan"));
+    }
+
+    float* acquire_w8g_moe_down_partial(sycl::queue& q, size_t floats) {
+        return static_cast<float*>(acquire_lazy_bytes(
+            q, &DevEntry::w8g_moe_partial, floats * sizeof(float),
+            "XeBit4ScratchPool: failed to allocate w8g_moe_down_partial"));
+    }
+
+    float* acquire_w8g_shexp_act_rot(sycl::queue& q, size_t floats) {
+        return static_cast<float*>(acquire_lazy_bytes(
+            q, &DevEntry::w8g_shexp_act_rot, floats * sizeof(float),
+            "XeBit4ScratchPool: failed to allocate w8g_shexp_act_rot"));
+    }
+
+    float* acquire_w8g_shexp_gate(sycl::queue& q, size_t floats) {
+        return static_cast<float*>(acquire_lazy_bytes(
+            q, &DevEntry::w8g_shexp_gate, floats * sizeof(float),
+            "XeBit4ScratchPool: failed to allocate w8g_shexp_gate"));
     }
 };
 
@@ -373,6 +457,1143 @@ inline void launch_xebit4_fwht_f16(
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             FwhtSignEsimdKernel<64, true>{X, d_signs, nullptr, out_f16, M, Mpad, K, n_blks_k, meta.had_k_off}));
     }
+}
+
+// -----------------------------------------------------------------------------
+// 2b. Wave-8G XeBit4 M = 6..8 paired-row decode kernels (Kimi K3.1 Pro, ported verbatim from
+//     /mnt/fast-ai/qwen4-work/ai/bench_w8g_xebit4.cpp; report kimi_w8g_xebit4.md: Card 4, 128-GRF,
+//     0 B spill / private / scratch, 0-ULP memcmp against the live M = 1 kernels).
+//     Each kernel splits the rows into two independent 128-GRF halves (3+3 at M = 6, 4+(M-4) at 7..8) that keep
+//     the M = 1 kernel's ur -> g -> sub -> b -> row arithmetic, (NT, KS) K-split and ascending / two-stage SLM
+//     reduction, so every row's bits equal M = 1.
+//     Port changes (arithmetic untouched): `namespace w8g` -> `b70::w8g_xebit4`; launchers drop the sycl::event
+//     dependency chain (Arcane queues are in-order, often discard_events; every caller checks q.is_in_order());
+//     dense keeps only the default-cache loads (CACHE = 0; Kimi's streaming / uncached controls regressed);
+//     grouped MoE gate-up takes its K-split as a template parameter: KS = 16 is Kimi's measured kernel (twin of
+//     MoeGateUpSwigluXeBit4EsimdKernel<32, 16>), KS = 8 is the twin of the fused M = 1 kernel
+//     MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8> that TP = 1 decode runs whenever its guard holds.
+//     Switches (default on): B70_XEBIT4_W8G (master), B70_XEBIT4_W8G_DENSE, B70_XEBIT4_W8G_SHEXP, B70_XEBIT4_W8G_MOE.
+// -----------------------------------------------------------------------------
+namespace w8g_xebit4 {
+namespace es = sycl::ext::intel::esimd;
+
+inline bool enabled() {
+    static const bool v = env_flag("B70_XEBIT4_W8G", true);
+    return v;
+}
+inline bool dense_enabled() {
+    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_DENSE", true);
+    return v;
+}
+inline bool shexp_enabled() {
+    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_SHEXP", true);
+    return v;
+}
+inline bool moe_enabled() {
+    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_MOE", true);
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Cliff 2: one exact shared-expert prep + two independent 128-GRF row halves.
+// Each physical WG handles rows [0,4) or [4,M). Its per-row K loop, unpack,
+// accumulation, and ascending KS reduction are source-equivalent to M=1.
+// ---------------------------------------------------------------------------
+
+template <int M_CONST>
+struct ShexpPrepW8GKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8);
+    static constexpr int SFF = 512;
+    static constexpr int E = 2048;
+    const float* act_in;
+    const int8_t* signs;
+    const float* x_cur;
+    const float* w_gate;
+    float* act_rot;
+    float* gate;
+    int k_sign_off;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<16>};
+        constexpr uint32_t DOT_BYTES = M_CONST * 16 * sizeof(float);
+        es::slm_init(DOT_BYTES);
+        const int lid = static_cast<int>(it.get_local_id(0)); // 0..7
+
+        if (w_gate != nullptr) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int p_idx = lid * 2 + c;
+                const int e_off = p_idx * 128;
+                const es::simd<float, 64> w0 = es::block_load<float, 64>(w_gate + e_off + 0, al);
+                const es::simd<float, 64> w1 = es::block_load<float, 64>(w_gate + e_off + 64, al);
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float* xm = x_cur + static_cast<size_t>(m) * E + e_off;
+                    es::simd<float, 64> p = es::block_load<float, 64>(xm + 0, al) * w0
+                                          + es::block_load<float, 64>(xm + 64, al) * w1;
+                    const float s = es::reduce<float>(p, std::plus<>{});
+                    es::slm_scalar_store<float>(static_cast<uint32_t>((m * 16 + p_idx) * sizeof(float)), s);
+                }
+            }
+        }
+
+        // Exactly the production FWHT function and sign order. No redundant copy in E/NT WGs.
+        for (int idx = lid; idx < 4 * M_CONST; idx += 8) {
+            const int m = idx / 4;
+            const int blk = idx % 4;
+            const int k0 = blk * 128;
+            const es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + k_sign_off + k0);
+            es::simd<float, 128> v = es::block_load<float, 128>(act_in + static_cast<size_t>(m) * SFF + k0, al);
+            b70::detail::fwht_inplace_esimd<128>(v, s8);
+            es::block_store<float, 128>(act_rot + static_cast<size_t>(m) * SFF + k0, v, al);
+        }
+        es::barrier();
+        if (lid == 0) {
+            #pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                float g = 1.0f;
+                if (w_gate != nullptr) {
+                    const es::simd<float, 16> dp = es::slm_block_load<float, 16>(m * 16 * sizeof(float));
+                    const float tot = es::reduce<float>(dp, std::plus<>{});
+                    g = 1.0f / (1.0f + es::exp(-tot));
+                }
+                gate[m] = g;
+            }
+        }
+    }
+};
+
+template <int ROWS>
+SYCL_ESIMD_FUNCTION inline void shexp_down_rows_w8g(
+    const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* act_rot, const float* gate, float* dst,
+    int first, int n0, int ks, int E
+) {
+    constexpr int NT = 16;
+    constexpr int KS = 8;
+    constexpr int SFF = 512;
+    es::simd<float, NT> acc[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+
+    // KS == n_urows: exactly one ur per thread, as in the M=1 SFF=512 baseline.
+    const int ur = ks;
+    const size_t E_sz = static_cast<size_t>(E);
+    const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(up + static_cast<size_t>(ur) * E_sz + n0);
+    const int r_ur = ur * 8;
+    es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * E_sz + n0);
+    es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * E_sz + n0);
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const es::simd<float, NT> ug = es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+        const int k_g = ur * 64 + g * 16;
+        es::simd<float, 16> xv[ROWS];
+        float sx[ROWS];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            xv[r] = es::block_load<float, 16>(act_rot + static_cast<size_t>(first + r) * SFF + k_g);
+            sx[r] = es::reduce<float>(xv[r], std::plus<>{});
+        }
+        es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
+        if (g < 3) {
+            const int rn = r_ur + (g + 1) * 2;
+            qw0_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn + 0) * E_sz + n0);
+            qw1_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn + 1) * E_sz + n0);
+        }
+        es::simd<float, NT> gacc[ROWS];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) gacc[r] = 0.0f;
+        {
+            es::simd<uint32_t, NT> lo4 = qw0 & 0x0F0F0F0Fu;
+            es::simd<uint32_t, NT> hi4 = (qw0 >> 4u) & 0x0F0F0F0Fu;
+            auto lb = lo4.template bit_cast_view<uint8_t>();
+            auto hb = hi4.template bit_cast_view<uint8_t>();
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    gacc[r] += q_lo * static_cast<float>(xv[r][b]);
+                    gacc[r] += q_hi * static_cast<float>(xv[r][4 + b]);
+                }
+            }
+        }
+        {
+            es::simd<uint32_t, NT> lo4 = qw1 & 0x0F0F0F0Fu;
+            es::simd<uint32_t, NT> hi4 = (qw1 >> 4u) & 0x0F0F0F0Fu;
+            auto lb = lo4.template bit_cast_view<uint8_t>();
+            auto hb = hi4.template bit_cast_view<uint8_t>();
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    gacc[r] += q_lo * static_cast<float>(xv[r][8 + b]);
+                    gacc[r] += q_hi * static_cast<float>(xv[r][12 + b]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) acc[r] += (gacc[r] - 8.0f * sx[r]) * ug;
+        if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
+    }
+
+    const uint32_t base = static_cast<uint32_t>(ks * ROWS * NT * sizeof(float));
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        es::slm_block_store<float, NT>(base + r * NT * sizeof(float), acc[r]);
+    es::barrier();
+    if (ks != 0) return;
+    for (int t = 1; t < KS; ++t) {
+        const uint32_t to = static_cast<uint32_t>(t * ROWS * NT * sizeof(float));
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+            acc[r] += es::slm_block_load<float, NT>(to + r * NT * sizeof(float));
+    }
+    const es::simd<float, NT> dv = es::block_load<float, NT>(dr + n0);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int m = first + r;
+        float* outp = dst + static_cast<size_t>(m) * E_sz + n0;
+        const es::simd<float, NT> prev = es::block_load<float, NT>(outp);
+        es::block_store<float, NT>(outp, prev + (acc[r] * dv) * gate[m]);
+    }
+}
+
+template <int M_CONST>
+struct ShexpDownW8GKernel {
+    static_assert(M_CONST >= 6 && M_CONST <= 8);
+    const uint32_t* qp;
+    const uint16_t* up;
+    const float* dr;
+    const float* act_rot;
+    const float* gate;
+    float* dst;
+    int E;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int NT = 16, KS = 8;
+        es::slm_init(KS * 4 * NT * sizeof(float));
+        const int wg = static_cast<int>(it.get_group(0));
+        const int n0 = (wg >> 1) * NT;
+        const int half = wg & 1;
+        const int ks = static_cast<int>(it.get_local_id(0));
+        if constexpr (M_CONST == 6) {
+            if (half == 0)
+                shexp_down_rows_w8g<3>(qp, up, dr, act_rot, gate, dst, 0, n0, ks, E);
+            else
+                shexp_down_rows_w8g<3>(qp, up, dr, act_rot, gate, dst, 3, n0, ks, E);
+        } else {
+            if (half == 0)
+                shexp_down_rows_w8g<4>(qp, up, dr, act_rot, gate, dst, 0, n0, ks, E);
+            else
+                shexp_down_rows_w8g<M_CONST - 4>(qp, up, dr, act_rot, gate, dst, 4, n0, ks, E);
+        }
+    }
+};
+
+template <int ROWS>
+SYCL_ESIMD_FUNCTION inline void shexp_gu_rows_w8g(
+    const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* X_rot, float* act_out, int first, int n0, int tid,
+    int sff, int K, int n_urows
+) {
+    constexpr int NT = 16;
+    constexpr int KS = 16;
+    const int N_gu = 2 * sff;
+    es::simd<float, NT> acc_g[ROWS], acc_u[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
+    for (int ur = tid; ur < n_urows; ur += KS) {
+        const size_t urow = static_cast<size_t>(ur) * static_cast<size_t>(N_gu) + n0;
+        const es::simd<uint16_t, NT> uw_g = es::block_load<uint16_t, NT>(up + urow);
+        const es::simd<uint16_t, NT> uw_u = es::block_load<uint16_t, NT>(up + urow + sff);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const es::simd<float, NT> ug_g = es::simd<float, NT>((uw_g >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+            const es::simd<float, NT> ug_u = es::simd<float, NT>((uw_u >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+            const int k_g = ur * 64 + g * 16;
+            es::simd<float, 16> xv[ROWS];
+            float sx[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                xv[r] = es::block_load<float, 16>(X_rot + static_cast<size_t>(first + r) * K + k_g);
+                sx[r] = es::reduce<float>(xv[r], std::plus<>{});
+            }
+            const int rb = ur * 8 + g * 2;
+            const size_t qb0 = static_cast<size_t>(rb + 0) * static_cast<size_t>(N_gu) + n0;
+            const size_t qb1 = static_cast<size_t>(rb + 1) * static_cast<size_t>(N_gu) + n0;
+            const es::simd<uint32_t, NT> qwg[2] = {
+                es::block_load<uint32_t, NT>(qp + qb0), es::block_load<uint32_t, NT>(qp + qb1)};
+            const es::simd<uint32_t, NT> qwu[2] = {
+                es::block_load<uint32_t, NT>(qp + qb0 + sff), es::block_load<uint32_t, NT>(qp + qb1 + sff)};
+            es::simd<float, NT> gg[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) gg[r] = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                es::simd<uint32_t, NT> lo4 = qwg[sub] & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qwg[sub] >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gg[r] += q_lo * static_cast<float>(xv[r][sub * 8 + b]);
+                        gg[r] += q_hi * static_cast<float>(xv[r][sub * 8 + 4 + b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc_g[r] += (gg[r] - 8.0f * sx[r]) * ug_g;
+
+            es::simd<float, NT> gu[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) gu[r] = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                es::simd<uint32_t, NT> lo4 = qwu[sub] & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qwu[sub] >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gu[r] += q_lo * static_cast<float>(xv[r][sub * 8 + b]);
+                        gu[r] += q_hi * static_cast<float>(xv[r][sub * 8 + 4 + b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc_u[r] += (gu[r] - 8.0f * sx[r]) * ug_u;
+        }
+    }
+
+    const uint32_t off = static_cast<uint32_t>(tid * ROWS * 2 * NT * sizeof(float));
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        es::slm_block_store<float, NT>(off + (2 * r + 0) * NT * sizeof(float), acc_g[r]);
+        es::slm_block_store<float, NT>(off + (2 * r + 1) * NT * sizeof(float), acc_u[r]);
+    }
+    es::barrier();
+    if (tid != 0) return;
+    for (int t = 1; t < KS; ++t) {
+        const uint32_t to = static_cast<uint32_t>(t * ROWS * 2 * NT * sizeof(float));
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            acc_g[r] += es::slm_block_load<float, NT>(to + (2 * r + 0) * NT * sizeof(float));
+            acc_u[r] += es::slm_block_load<float, NT>(to + (2 * r + 1) * NT * sizeof(float));
+        }
+    }
+    const es::simd<float, NT> dg = es::block_load<float, NT>(dr + n0);
+    const es::simd<float, NT> du = es::block_load<float, NT>(dr + sff + n0);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const es::simd<float, NT> gv = acc_g[r] * dg;
+        const es::simd<float, NT> uv = acc_u[r] * du;
+        const es::simd<float, NT> sig = 1.0f / (1.0f + es::exp(-gv));
+        es::block_store<float, NT>(act_out + static_cast<size_t>(first + r) * sff + n0, gv * sig * uv);
+    }
+}
+
+template <int M_CONST>
+struct ShexpGUW8GKernel {
+    static_assert(M_CONST >= 6 && M_CONST <= 8);
+    const uint32_t* qp;
+    const uint16_t* up;
+    const float* dr;
+    const float* X_rot;
+    float* act_out;
+    int sff, K, n_urows;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int NT = 16, KS = 16;
+        es::slm_init(KS * 4 * 2 * NT * sizeof(float));
+        const int wg = static_cast<int>(it.get_group(0));
+        const int n0 = (wg >> 1) * NT;
+        const int half = wg & 1;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        if constexpr (M_CONST == 6) {
+            if (half == 0)
+                shexp_gu_rows_w8g<3>(qp, up, dr, X_rot, act_out, 0, n0, tid, sff, K, n_urows);
+            else
+                shexp_gu_rows_w8g<3>(qp, up, dr, X_rot, act_out, 3, n0, tid, sff, K, n_urows);
+        } else {
+            if (half == 0)
+                shexp_gu_rows_w8g<4>(qp, up, dr, X_rot, act_out, 0, n0, tid, sff, K, n_urows);
+            else
+                shexp_gu_rows_w8g<M_CONST - 4>(qp, up, dr, X_rot, act_out, 4, n0, tid, sff, K, n_urows);
+        }
+    }
+};
+
+// Twin of ShexpGateUpSwigluXeBit4EsimdKernel<M, 16, 16> (TP = 1, n_urows >= 16); needs sff % 16 == 0.
+template <int MC>
+inline void launch_shexp_gu_w8g(
+    sycl::queue& q, const uint8_t* W, const float* X_rot, float* act_out, int sff, int K
+) {
+    const int N = 2 * sff;
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
+    const uint16_t* up = reinterpret_cast<const uint16_t*>(W + b70::xebit4_u_offset(N, K));
+    const float* dr = reinterpret_cast<const float*>(W + b70::xebit4_d_offset(N, K));
+    const int nw = 2 * (sff / 16);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 16, 16),
+        ShexpGUW8GKernel<MC>{qp, up, dr, X_rot, act_out, sff, K, K / 64}));
+}
+
+// Twin of ShexpDownGateAddXeBit4EsimdKernel<M, 512> at E = 2048. Two launches on an in-order queue: the
+// prep writes act_rot / gate, the down kernel reads them (the caller checks q.is_in_order()).
+template <int MC>
+inline void launch_shexp_down_w8g(
+    sycl::queue& q, const uint8_t* W, const float* act_in,
+    const float* x_cur, const float* w_gate, float* dst,
+    const int8_t* signs, float* act_rot, float* gate,
+    int E, int k_sign_off
+) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(8, 8),
+        ShexpPrepW8GKernel<MC>{act_in, signs, x_cur, w_gate, act_rot, gate, k_sign_off}));
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
+    const uint16_t* up = reinterpret_cast<const uint16_t*>(W + b70::xebit4_u_offset(E, 512));
+    const float* dr = reinterpret_cast<const float*>(W + b70::xebit4_d_offset(E, 512));
+    const int nw = 2 * (E / 16);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 8, 8),
+        ShexpDownW8GKernel<MC>{qp, up, dr, act_rot, gate, dst, E}));
+}
+
+// ---------------------------------------------------------------------------
+// Cliff 3: dense paired row halves (default caching only). The launcher uses
+// exact NT=32 multiples and whole TPW tile groups only.
+// ---------------------------------------------------------------------------
+
+template <int ROWS, int NT, int KS, int TPW>
+SYCL_ESIMD_FUNCTION inline void dense_rows_w8g(
+    const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* X_rot, float* Y, const float* bias,
+    int first, int n0, int lt, int ks, int N, int K, int n_urows, bool add_to_y
+) {
+    auto load_columns = [&]<class T>(const T* row) SYCL_ESIMD_FUNCTION {
+        return es::block_load<T, NT>(row + n0);
+    };
+
+    es::simd<float, NT> acc[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+    const size_t N_sz = static_cast<size_t>(N);
+    for (int ur = ks; ur < n_urows; ur += KS) {
+        const es::simd<uint16_t, NT> uw = load_columns(up + static_cast<size_t>(ur) * N_sz);
+        const int r_ur = ur * 8;
+        es::simd<uint32_t, NT> qw0 = load_columns(qp + static_cast<size_t>(r_ur + 0) * N_sz);
+        es::simd<uint32_t, NT> qw1 = load_columns(qp + static_cast<size_t>(r_ur + 1) * N_sz);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const es::simd<float, NT> ug = es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+            const int k_g = ur * 64 + g * 16;
+            es::simd<float, 16> xv[ROWS];
+            float sx[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                xv[r] = es::block_load<float, 16>(X_rot + static_cast<size_t>(first + r) * K + k_g);
+                sx[r] = es::reduce<float>(xv[r], std::plus<>{});
+            }
+            es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
+            if (g < 3) {
+                const int rn = r_ur + (g + 1) * 2;
+                qw0_n = load_columns(qp + static_cast<size_t>(rn + 0) * N_sz);
+                qw1_n = load_columns(qp + static_cast<size_t>(rn + 1) * N_sz);
+            }
+            es::simd<float, NT> gacc[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) gacc[r] = 0.0f;
+            {
+                es::simd<uint32_t, NT> lo4 = qw0 & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qw0 >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gacc[r] += q_lo * static_cast<float>(xv[r][b]);
+                        gacc[r] += q_hi * static_cast<float>(xv[r][4 + b]);
+                    }
+                }
+            }
+            {
+                es::simd<uint32_t, NT> lo4 = qw1 & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qw1 >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gacc[r] += q_lo * static_cast<float>(xv[r][8 + b]);
+                        gacc[r] += q_hi * static_cast<float>(xv[r][12 + b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc[r] += (gacc[r] - 8.0f * sx[r]) * ug;
+            if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
+        }
+    }
+
+    const uint32_t base = static_cast<uint32_t>((lt * KS + ks) * ROWS * NT * sizeof(float));
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        es::slm_block_store<float, NT>(base + r * NT * sizeof(float), acc[r]);
+    es::barrier();
+    if constexpr (KS == 16) {
+        // Preserve GemvXeBit4EsimdKernel's exact KS=16 tree.
+        if (ks < 8) {
+            const uint32_t po = static_cast<uint32_t>((lt * KS + ks + 8) * ROWS * NT * sizeof(float));
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                acc[r] += es::slm_block_load<float, NT>(po + r * NT * sizeof(float));
+                es::slm_block_store<float, NT>(base + r * NT * sizeof(float), acc[r]);
+            }
+        }
+        es::barrier();
+        if (ks != 0) return;
+        for (int t = 1; t < 8; ++t) {
+            const uint32_t to = static_cast<uint32_t>((lt * KS + t) * ROWS * NT * sizeof(float));
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                acc[r] += es::slm_block_load<float, NT>(to + r * NT * sizeof(float));
+        }
+    } else {
+        if (ks != 0) return;
+        for (int t = 1; t < KS; ++t) {
+            const uint32_t to = static_cast<uint32_t>((lt * KS + t) * ROWS * NT * sizeof(float));
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                acc[r] += es::slm_block_load<float, NT>(to + r * NT * sizeof(float));
+        }
+    }
+
+    const es::simd<float, NT> dv = load_columns(dr);
+    es::simd<float, NT> bv = 0.0f;
+    if (bias) bv = load_columns(bias);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        es::simd<float, NT> outv = acc[r] * dv + bv;
+        float* out = Y + static_cast<size_t>(first + r) * N_sz;
+        if (add_to_y) outv += load_columns(out);
+        es::block_store<float, NT>(out + n0, outv);
+    }
+}
+
+template <int M_CONST, int NT, int KS, int TPW>
+struct DenseW8GKernel {
+    static_assert(M_CONST >= 6 && M_CONST <= 8);
+    const uint32_t* qp;
+    const uint16_t* up;
+    const float* dr;
+    const float* X_rot;
+    float* Y;
+    const float* bias;
+    int N, K, n_urows;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init(TPW * KS * 4 * NT * sizeof(float));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int lt = (KS == 1) ? lid : lid / KS;
+        const int ks = (KS == 1) ? 0 : lid % KS;
+        const int wg = static_cast<int>(it.get_group(0));
+        const int n0 = ((wg >> 1) * TPW + lt) * NT;
+        const int half = wg & 1;
+        if constexpr (M_CONST == 6) {
+            if (half == 0)
+                dense_rows_w8g<3, NT, KS, TPW>(qp, up, dr, X_rot, Y, bias, 0, n0, lt, ks, N, K, n_urows, add_to_y);
+            else
+                dense_rows_w8g<3, NT, KS, TPW>(qp, up, dr, X_rot, Y, bias, 3, n0, lt, ks, N, K, n_urows, add_to_y);
+        } else {
+            if (half == 0)
+                dense_rows_w8g<4, NT, KS, TPW>(qp, up, dr, X_rot, Y, bias, 0, n0, lt, ks, N, K, n_urows, add_to_y);
+            else
+                dense_rows_w8g<M_CONST - 4, NT, KS, TPW>(qp, up, dr, X_rot, Y, bias, 4, n0, lt, ks, N, K, n_urows, add_to_y);
+        }
+    }
+};
+
+template <int MC, int NT, int KS, int TPW>
+inline void dispatch_dense_w8g(
+    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* X_rot, float* Y, const float* bias, int N, int K, int n_urows, bool add_to_y
+) {
+    const int nw = 2 * ((N / NT + TPW - 1) / TPW);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * TPW * KS, TPW * KS),
+        DenseW8GKernel<MC, NT, KS, TPW>{qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y}));
+}
+
+// Launches only the (NT, KS, TPW) that launch_gemv_xebit4_m_prerotated<1> uses for this shape, so per-row bits
+// equal M = 1; returns false (caller keeps its own kernel) for every other shape. The caller guarantees
+// 1024 <= N < 32768 and N % 32 == 0. DenseW8GKernel has no partial-tile guard, hence (N / 32) % TPW == 0.
+//   TP = 1 (Kimi measured):     N >= 4096, n_urows >= 4  -> <32, 4, 4>;  N >= 1024, n_urows >= 16 -> <32, 16, 1>
+//   TP > 1 (M = 1 low_wg, WG 8): N >= 4096, n_urows >= 4  -> <32, 4, 2>;  N >= 1024, n_urows >= 8  -> <32, 8, 1>
+template <int MC>
+inline bool try_launch_dense_w8g(
+    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    const float* X_rot, float* Y, const float* bias, int N, int K, int n_urows, bool add_to_y, bool low_wg
+) {
+    static_assert(MC >= 6 && MC <= 8, "try_launch_dense_w8g: MC 6..8");
+    if (!low_wg) {
+        if (N >= 4096 && n_urows >= 4) {
+            if (((N / 32) % 4) != 0) return false;
+            dispatch_dense_w8g<MC, 32, 4, 4>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            return true;
+        }
+        if (N >= 1024 && n_urows >= 16) {
+            dispatch_dense_w8g<MC, 32, 16, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+            return true;
+        }
+        return false;  // M = 1 uses <32, 8, 2> (or a 16-wide tile) here: no paired twin
+    }
+    if (N >= 4096 && n_urows >= 4) {
+        if (((N / 32) % 2) != 0) return false;
+        dispatch_dense_w8g<MC, 32, 4, 2>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        return true;
+    }
+    if (N >= 1024 && n_urows >= 8) {
+        dispatch_dense_w8g<MC, 32, 8, 1>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Cliff 1: device-only unique-expert plan and grouped pair arithmetic.
+// Up to four original pairs share each weight pass. Experts with >4 pairs run
+// a second 1..4-row pass in the same WG. No host readback or host-sized launch.
+// The plan layout (MoePlanW8G) is defined above XeBit4ScratchPool. Router
+// invariant: no duplicate expert within one token, so at M <= 8 every unique
+// expert has count <= 8 and pair_idx[u * 8 + 0..7] suffices.
+// ---------------------------------------------------------------------------
+
+struct MoeGroupW8GKernel {
+    const int32_t* exp_ids;
+    MoePlanW8G* plan;
+    int pairs;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if (it.get_global_id(0) != 0) return;
+        const es::simd<int32_t, 64> lane(0, 1);
+        const es::simd<uint32_t, 64> offsets(0, sizeof(int32_t));
+        const es::simd_mask<64> valid = lane < pairs;
+        const es::simd<int32_t, 64> ids = es::gather<int32_t, 64>(
+            exp_ids, offsets, valid, es::simd<int32_t, 64>(0));
+        es::simd<int32_t, 64> owner = -1;
+        int nu = 0;
+        for (int p = 0; p < pairs; ++p) {
+            const es::simd_mask<64> previous = (lane < p) & (ids == ids[p]);
+            es::simd<int32_t, 64> o = -1;
+            o.merge(owner, previous);
+            int u = es::hmax<int32_t>(o);
+            int slot = 0;
+            if (u >= 0) {
+                es::simd<int32_t, 64> d = 0;
+                d.merge(1, (lane < p) & (owner == u));
+                slot = es::reduce<int32_t>(d, std::plus<>{});
+            }
+            if (u < 0 || slot >= 8) {
+                u = nu++;
+                plan->eid[u] = ids[p];
+                slot = 0;
+            }
+            owner.merge(u, lane == p);
+            plan->pair_idx[u * 8 + slot] = p;
+            plan->count[u] = slot + 1; // last occurrence leaves the total count
+        }
+        plan->n_unique = nu;
+    }
+};
+
+template <int ROWS, int KS>
+SYCL_ESIMD_FUNCTION inline void moe_gu_rows_w8g(
+    const uint8_t* ew, size_t u_off, size_t d_off,
+    const float* X_rot, const int32_t* pair_ids, float* act_out,
+    int first, int n0, int tid, int top_k, int FF, int K, int n_urows,
+    bool valid
+) {
+    constexpr int NT = 32;
+    if (!valid) {
+        if (tid == 0) {
+            const es::simd<float, NT> z = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                es::block_store<float, NT>(act_out + static_cast<size_t>(pair_ids[first + r]) * FF + n0, z);
+        }
+        return;
+    }
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(ew);
+    const uint16_t* up = reinterpret_cast<const uint16_t*>(ew + u_off);
+    const float* dr = reinterpret_cast<const float*>(ew + d_off);
+    const int N_gu = 2 * FF;
+    es::simd<float, NT> acc_g[ROWS], acc_u[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
+    for (int ur = tid; ur < n_urows; ur += KS) {
+        const size_t urow = static_cast<size_t>(ur) * N_gu + n0;
+        const es::simd<uint16_t, NT> uw_g = es::block_load<uint16_t, NT>(up + urow);
+        const es::simd<uint16_t, NT> uw_u = es::block_load<uint16_t, NT>(up + urow + FF);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const es::simd<float, NT> ug_g = es::simd<float, NT>((uw_g >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+            const es::simd<float, NT> ug_u = es::simd<float, NT>((uw_u >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+            const int k_g = ur * 64 + g * 16;
+            es::simd<float, 16> xv[ROWS];
+            float sx[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const int pair = pair_ids[first + r];
+                const int m = pair / top_k;
+                xv[r] = es::block_load<float, 16>(X_rot + static_cast<size_t>(m) * K + k_g);
+                sx[r] = es::reduce<float>(xv[r], std::plus<>{});
+            }
+            const int rb = ur * 8 + g * 2;
+            const size_t qb0 = static_cast<size_t>(rb + 0) * N_gu + n0;
+            const size_t qb1 = static_cast<size_t>(rb + 1) * N_gu + n0;
+            const es::simd<uint32_t, NT> qwg[2] = {
+                es::block_load<uint32_t, NT>(qp + qb0), es::block_load<uint32_t, NT>(qp + qb1)};
+            const es::simd<uint32_t, NT> qwu[2] = {
+                es::block_load<uint32_t, NT>(qp + qb0 + FF), es::block_load<uint32_t, NT>(qp + qb1 + FF)};
+            es::simd<float, NT> gg[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) gg[r] = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                es::simd<uint32_t, NT> lo4 = qwg[sub] & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qwg[sub] >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gg[r] += q_lo * static_cast<float>(xv[r][sub * 8 + b]);
+                        gg[r] += q_hi * static_cast<float>(xv[r][sub * 8 + 4 + b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc_g[r] += (gg[r] - 8.0f * sx[r]) * ug_g;
+            es::simd<float, NT> gu[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) gu[r] = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                es::simd<uint32_t, NT> lo4 = qwu[sub] & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qwu[sub] >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        gu[r] += q_lo * static_cast<float>(xv[r][sub * 8 + b]);
+                        gu[r] += q_hi * static_cast<float>(xv[r][sub * 8 + 4 + b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc_u[r] += (gu[r] - 8.0f * sx[r]) * ug_u;
+        }
+    }
+
+    const uint32_t off = static_cast<uint32_t>(tid * ROWS * 2 * NT * sizeof(float));
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        es::slm_block_store<float, NT>(off + (2 * r + 0) * NT * sizeof(float), acc_g[r]);
+        es::slm_block_store<float, NT>(off + (2 * r + 1) * NT * sizeof(float), acc_u[r]);
+    }
+    es::barrier();
+    if (tid != 0) return;
+    for (int t = 1; t < KS; ++t) {
+        const uint32_t to = static_cast<uint32_t>(t * ROWS * 2 * NT * sizeof(float));
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            acc_g[r] += es::slm_block_load<float, NT>(to + (2 * r + 0) * NT * sizeof(float));
+            acc_u[r] += es::slm_block_load<float, NT>(to + (2 * r + 1) * NT * sizeof(float));
+        }
+    }
+    const es::simd<float, NT> dg = es::block_load<float, NT>(dr + n0);
+    const es::simd<float, NT> du = es::block_load<float, NT>(dr + FF + n0);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const es::simd<float, NT> gv = acc_g[r] * dg;
+        const es::simd<float, NT> uv = acc_u[r] * du;
+        const es::simd<float, NT> sig = 1.0f / (1.0f + es::exp(-gv));
+        es::block_store<float, NT>(act_out + static_cast<size_t>(pair_ids[first + r]) * FF + n0, gv * sig * uv);
+    }
+}
+
+template <int KS>
+SYCL_ESIMD_FUNCTION inline void moe_gu_dispatch_w8g(
+    int rows, const uint8_t* ew, size_t u_off, size_t d_off,
+    const float* X_rot, const int32_t* pair_ids, float* act_out,
+    int first, int n0, int tid, int top_k, int FF, int K, int n_urows, bool valid
+) {
+    switch (rows) {
+        case 1: moe_gu_rows_w8g<1, KS>(ew,u_off,d_off,X_rot,pair_ids,act_out,first,n0,tid,top_k,FF,K,n_urows,valid); break;
+        case 2: moe_gu_rows_w8g<2, KS>(ew,u_off,d_off,X_rot,pair_ids,act_out,first,n0,tid,top_k,FF,K,n_urows,valid); break;
+        case 3: moe_gu_rows_w8g<3, KS>(ew,u_off,d_off,X_rot,pair_ids,act_out,first,n0,tid,top_k,FF,K,n_urows,valid); break;
+        default: moe_gu_rows_w8g<4, KS>(ew,u_off,d_off,X_rot,pair_ids,act_out,first,n0,tid,top_k,FF,K,n_urows,valid); break;
+    }
+}
+
+template <int KS>
+struct MoeGUW8GKernel {
+    static_assert(KS == 8 || KS == 16, "MoeGUW8GKernel: KS 8 (fused M=1 twin) or 16 (Kimi measured)");
+    const uint8_t* W;
+    const float* X_rot;
+    const MoePlanW8G* plan;
+    float* act_out;
+    size_t exp_bytes, u_off, d_off;
+    int top_k, FF, K, n_urows, exp_lo, exp_hi;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int NT = 32;
+        es::slm_init(KS * 4 * 2 * NT * sizeof(float));
+        const int tiles = FF / NT;
+        const int wg = static_cast<int>(it.get_group(0));
+        const int ug = wg / tiles;
+        if (ug >= plan->n_unique) return;
+        const int n0 = (wg % tiles) * NT;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int eid = plan->eid[ug];
+        const bool valid = eid >= exp_lo && eid < exp_hi;
+        const uint8_t* ew = valid ? W + static_cast<size_t>(eid - exp_lo) * exp_bytes : W;
+        const int32_t* pairs = plan->pair_idx + ug * 8;
+        const int count = plan->count[ug];
+        const int r0 = (count < 4) ? count : 4;
+        moe_gu_dispatch_w8g<KS>(r0, ew,u_off,d_off,X_rot,pairs,act_out,0,n0,tid,top_k,FF,K,n_urows,valid);
+        if (count > 4) {
+            es::barrier(); // tid0 must finish pass 0 before SLM is reused.
+            moe_gu_dispatch_w8g<KS>(count - 4, ew,u_off,d_off,X_rot,pairs,act_out,4,n0,tid,top_k,FF,K,n_urows,valid);
+        }
+    }
+};
+
+template <int ROWS>
+SYCL_ESIMD_FUNCTION inline void moe_down_rows_w8g(
+    const uint8_t* ew, size_t u_off, size_t d_off,
+    const float* act_rot, const int32_t* pair_ids, const float* exp_wts,
+    float* partial, int first, int n0, int ks, int E, int FF, int n_urows,
+    bool valid
+) {
+    constexpr int NT = 32, KS = 4;
+    es::simd<float, NT> acc[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+    if (valid) {
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(ew);
+        const uint16_t* up = reinterpret_cast<const uint16_t*>(ew + u_off);
+        const size_t E_sz = static_cast<size_t>(E);
+        for (int ur = ks; ur < n_urows; ur += KS) {
+            const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(up + static_cast<size_t>(ur) * E_sz + n0);
+            const int r_ur = ur * 8;
+            es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 0) * E_sz + n0);
+            es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * E_sz + n0);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const es::simd<float, NT> ug = es::simd<float, NT>((uw >> static_cast<uint16_t>(4 * g)) & static_cast<uint16_t>(0xFu)) + 1.0f;
+                es::simd<float, 16> xv[ROWS];
+                float sx[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    const int pair = pair_ids[first + r];
+                    xv[r] = es::block_load<float, 16>(act_rot + static_cast<size_t>(pair) * FF + ur * 64 + g * 16);
+                    sx[r] = es::reduce<float>(xv[r], std::plus<>{});
+                }
+                es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
+                if (g < 3) {
+                    const int rn = r_ur + (g + 1) * 2;
+                    qw0_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn + 0) * E_sz + n0);
+                    qw1_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn + 1) * E_sz + n0);
+                }
+                es::simd<float, NT> gacc[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) gacc[r] = 0.0f;
+                {
+                    es::simd<uint32_t, NT> lo4 = qw0 & 0x0F0F0F0Fu;
+                    es::simd<uint32_t, NT> hi4 = (qw0 >> 4u) & 0x0F0F0F0Fu;
+                    auto lb = lo4.template bit_cast_view<uint8_t>();
+                    auto hb = hi4.template bit_cast_view<uint8_t>();
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                        const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; ++r) {
+                            gacc[r] += q_lo * static_cast<float>(xv[r][b]);
+                            gacc[r] += q_hi * static_cast<float>(xv[r][4 + b]);
+                        }
+                    }
+                }
+                {
+                    es::simd<uint32_t, NT> lo4 = qw1 & 0x0F0F0F0Fu;
+                    es::simd<uint32_t, NT> hi4 = (qw1 >> 4u) & 0x0F0F0F0Fu;
+                    auto lb = lo4.template bit_cast_view<uint8_t>();
+                    auto hb = hi4.template bit_cast_view<uint8_t>();
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const es::simd<float, NT> q_lo = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                        const es::simd<float, NT> q_hi = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; ++r) {
+                            gacc[r] += q_lo * static_cast<float>(xv[r][8 + b]);
+                            gacc[r] += q_hi * static_cast<float>(xv[r][12 + b]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) acc[r] += (gacc[r] - 8.0f * sx[r]) * ug;
+                if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
+            }
+        }
+    }
+    const uint32_t off = static_cast<uint32_t>(ks * ROWS * NT * sizeof(float));
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        es::slm_block_store<float, NT>(off + r * NT * sizeof(float), acc[r]);
+    es::barrier();
+    if (ks != 0) return;
+    for (int t = 1; t < KS; ++t) {
+        const uint32_t to = static_cast<uint32_t>(t * ROWS * NT * sizeof(float));
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+            acc[r] += es::slm_block_load<float, NT>(to + r * NT * sizeof(float));
+    }
+    if (valid) {
+        const float* dr = reinterpret_cast<const float*>(ew + d_off);
+        const es::simd<float, NT> dv = es::block_load<float, NT>(dr + n0);
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int pair = pair_ids[first + r];
+            acc[r] = acc[r] * dv * exp_wts[pair];
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int pair = pair_ids[first + r];
+        es::block_store<float, NT>(partial + static_cast<size_t>(pair) * E + n0, acc[r]);
+    }
+}
+
+SYCL_ESIMD_FUNCTION inline void moe_down_dispatch_w8g(
+    int rows, const uint8_t* ew, size_t u_off, size_t d_off,
+    const float* act_rot, const int32_t* pair_ids, const float* exp_wts,
+    float* partial, int first, int n0, int ks, int E, int FF, int n_urows, bool valid
+) {
+    switch (rows) {
+        case 1: moe_down_rows_w8g<1>(ew,u_off,d_off,act_rot,pair_ids,exp_wts,partial,first,n0,ks,E,FF,n_urows,valid); break;
+        case 2: moe_down_rows_w8g<2>(ew,u_off,d_off,act_rot,pair_ids,exp_wts,partial,first,n0,ks,E,FF,n_urows,valid); break;
+        case 3: moe_down_rows_w8g<3>(ew,u_off,d_off,act_rot,pair_ids,exp_wts,partial,first,n0,ks,E,FF,n_urows,valid); break;
+        default: moe_down_rows_w8g<4>(ew,u_off,d_off,act_rot,pair_ids,exp_wts,partial,first,n0,ks,E,FF,n_urows,valid); break;
+    }
+}
+
+struct MoeDownW8GKernel {
+    const uint8_t* W;
+    const float* act_rot;
+    const MoePlanW8G* plan;
+    const float* exp_wts;
+    float* partial;
+    size_t exp_bytes, u_off, d_off;
+    int E, FF, n_urows, exp_lo, exp_hi;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int NT = 32, KS = 4;
+        es::slm_init(KS * 4 * NT * sizeof(float));
+        const int tiles = E / NT;
+        const int wg = static_cast<int>(it.get_group(0));
+        const int ug = wg / tiles;
+        if (ug >= plan->n_unique) return;
+        const int n0 = (wg % tiles) * NT;
+        const int ks = static_cast<int>(it.get_local_id(0));
+        const int eid = plan->eid[ug];
+        const bool valid = eid >= exp_lo && eid < exp_hi;
+        const uint8_t* ew = valid ? W + static_cast<size_t>(eid - exp_lo) * exp_bytes : W;
+        const int32_t* pairs = plan->pair_idx + ug * 8;
+        const int count = plan->count[ug];
+        const int r0 = (count < 4) ? count : 4;
+        moe_down_dispatch_w8g(r0, ew,u_off,d_off,act_rot,pairs,exp_wts,partial,0,n0,ks,E,FF,n_urows,valid);
+        if (count > 4) {
+            es::barrier();
+            moe_down_dispatch_w8g(count - 4, ew,u_off,d_off,act_rot,pairs,exp_wts,partial,4,n0,ks,E,FF,n_urows,valid);
+        }
+    }
+};
+
+struct MoeSlotReduceW8GKernel {
+    const float* partial;
+    float* out;
+    int M, top_k, E;
+    bool add_to_out;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int NT = 32;
+        const int gid = static_cast<int>(it.get_global_id(0));
+        const int tiles = E / NT;
+        const int m = gid / tiles;
+        if (m >= M) return;
+        const int n0 = (gid % tiles) * NT;
+        es::simd<float, NT> acc = es::block_load<float, NT>(partial + static_cast<size_t>(m * top_k) * E + n0);
+        for (int s = 1; s < top_k; ++s)
+            acc += es::block_load<float, NT>(partial + static_cast<size_t>(m * top_k + s) * E + n0);
+        float* dst = out + static_cast<size_t>(m) * E + n0;
+        if (add_to_out) acc += es::block_load<float, NT>(dst);
+        es::block_store<float, NT>(dst, acc);
+    }
+};
+
+inline void launch_moe_group_w8g(sycl::queue& q, const int32_t* ids, MoePlanW8G* plan, int pairs) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(1, 1), MoeGroupW8GKernel{ids, plan, pairs}));
+}
+
+// One WG per (unique expert, 32-column tile); n_unique <= pairs, and WGs past n_unique exit at once.
+template <int KS>
+inline void launch_moe_gu_w8g(
+    sycl::queue& q, const uint8_t* W, const float* X_rot, const MoePlanW8G* plan,
+    float* act_out, int pairs, int top_k, int FF, int K, int exp_lo, int exp_hi
+) {
+    const int N = 2 * FF;
+    const size_t eb = b70::xebit4_expert_bytes(N, K);
+    const size_t uo = b70::xebit4_u_offset(N, K), off = b70::xebit4_d_offset(N, K);
+    const int nw = pairs * (FF / 32);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * KS, KS),
+        MoeGUW8GKernel<KS>{W, X_rot, plan, act_out, eb, uo, off, top_k, FF, K, K / 64, exp_lo, exp_hi}));
+}
+
+// Grouped down -> weighted FP32 partials [pair][E], then the strict ascending slot reduction into out.
+// Two launches on an in-order queue (the caller checks q.is_in_order()).
+inline void launch_moe_down_w8g(
+    sycl::queue& q, const uint8_t* W, const float* act_rot, const MoePlanW8G* plan,
+    const float* exp_wts, float* partial, float* out, int M, bool add_to_out,
+    int top_k, int E, int FF, int exp_lo, int exp_hi
+) {
+    const size_t eb = b70::xebit4_expert_bytes(E, FF);
+    const size_t uo = b70::xebit4_u_offset(E, FF), off = b70::xebit4_d_offset(E, FF);
+    const int nw = M * top_k * (E / 32);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 4, 4),
+        MoeDownW8GKernel{W, act_rot, plan, exp_wts, partial, eb, uo, off, E, FF, FF / 64, exp_lo, exp_hi}));
+    const int threads = M * (E / 32);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>((threads + 7) & ~7), 8),
+        MoeSlotReduceW8GKernel{partial, out, M, top_k, E, add_to_out}));
+}
+
+} // namespace w8g_xebit4
+
+// M = 1 MoE gate-up family selector, shared by launch_xebit4_moe_gate_up_act_fwht_esimd and the Wave-8G grouped
+// path: true exactly when decode runs the fused MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8> (gate-up K-split 8).
+inline bool xebit4_moe_gu_fused_fwht_ok(int FF_exp, int K, const XeBit4PtrMeta& meta_dn) noexcept {
+    return !xebit4_is_multi_gpu() && FF_exp >= 256 && (FF_exp % 128) == 0 && meta_dn.had_block == 128 && (K / 64) >= 8;
+}
+
+// Wave-8G grouped MoE gate-up for M = 6..8 rows (TP = 1). Rotates X into the pool's X_rot (unless reuse_rot),
+// builds the device plan, and writes the UNROTATED SwiGLU activation act_out[M * top_k, FF_exp]; X_rot stays
+// intact for launch_xebit4_shexp_gate_up_swiglu(..., reuse_rot = true). Per pair, the arithmetic equals the M = 1
+// gate-up kernel this shape runs: the fused <32, 8> kernel (KS = 8 twin; its FWHT epilogue becomes the FWHT that
+// launch_xebit4_moe_grouped_down_w8g applies with the same signs) or <32, 16> (KS = 16, Kimi's kernel). The
+// down-side checks mirror MoeDownReduceXeBit4EsimdKernel<32, 4>. Returns false (nothing launched) when any guard
+// fails; when it returns true the caller MUST finish the layer with launch_xebit4_moe_grouped_down_w8g.
+inline bool try_launch_xebit4_moe_grouped_gu_w8g(
+    sycl::queue& q, const uint8_t* W_gu, const uint8_t* W_down, const float* X, const int32_t* exp_ids,
+    float* act_out, int M, int top_k, int FF_exp, int K, int E, int exp_lo, int exp_hi, bool reuse_rot
+) {
+    if (!w8g_xebit4::moe_enabled() || xebit4_is_multi_gpu() || !q.is_in_order()) return false;
+    if (::b70::verify_mode_on() && ::b70::verify_chunk_cap(M, ::b70::kVerifyChunkMax) < M) return false;
+    if (M < 6 || M > 8 || top_k < 1 || top_k > 8 || M * top_k > 64) return false;
+    if ((FF_exp % 32) != 0 || (K % 64) != 0 || (K / 64) < 16) return false;
+    if ((E % 32) != 0 || (FF_exp % 64) != 0 || (FF_exp / 64) < 4) return false;
+    const XeBit4PtrMeta meta_dn = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
+    const bool m1_fused = xebit4_moe_gu_fused_fwht_ok(FF_exp, K, meta_dn);
+    const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, K);
+    auto& pool = xebit4_scratch_pool();
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    if (!reuse_rot) {
+        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta_gu);
+    }
+    w8g_xebit4::MoePlanW8G* plan = pool.acquire_w8g_moe_plan(q);
+    const int pairs = M * top_k;
+    w8g_xebit4::launch_moe_group_w8g(q, exp_ids, plan, pairs);
+    if (m1_fused) {
+        w8g_xebit4::launch_moe_gu_w8g<8>(q, W_gu, X_rot, plan, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
+    } else {
+        w8g_xebit4::launch_moe_gu_w8g<16>(q, W_gu, X_rot, plan, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
+    }
+    return true;
+}
+
+// Wave-8G grouped MoE down for the same layer, right after try_launch_xebit4_moe_grouped_gu_w8g returned true on
+// q (it reuses that call's plan) and after every reader of X_rot (the shared-expert gate-up) was queued: the FWHT
+// of act_in [M * top_k, FF_exp] goes into the pool's rotation buffer, exactly as
+// launch_xebit4_moe_down_reduce_esimd(..., act_already_rot = false) does. Out-of-guard shapes throw (fail closed).
+inline void launch_xebit4_moe_grouped_down_w8g(
+    sycl::queue& q, const uint8_t* W_down, const float* act_in, const float* exp_wts, float* out,
+    int M, int top_k, int E, int FF_exp, bool add_to_out, int exp_lo, int exp_hi
+) {
+    if (M < 6 || M > 8 || top_k < 1 || top_k > 8 || (E % 32) != 0 || (FF_exp % 64) != 0 || (FF_exp / 64) < 4) {
+        throw std::runtime_error("launch_xebit4_moe_grouped_down_w8g: shape outside the grouped gate-up guard");
+    }
+    const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
+    const int pairs = M * top_k;
+    auto& pool = xebit4_scratch_pool();
+    float* act_rot = pool.acquire_rot_f32(q, static_cast<size_t>(pairs) * static_cast<size_t>(FF_exp));
+    launch_xebit4_fwht_f32(q, act_in, act_rot, pairs, FF_exp, meta);
+    w8g_xebit4::MoePlanW8G* plan = pool.acquire_w8g_moe_plan(q);
+    float* partial = pool.acquire_w8g_moe_down_partial(q, static_cast<size_t>(64) * static_cast<size_t>(E));
+    w8g_xebit4::launch_moe_down_w8g(q, W_down, act_rot, plan, exp_wts, partial, out, M, add_to_out,
+                                    top_k, E, FF_exp, exp_lo, exp_hi);
 }
 
 // -----------------------------------------------------------------------------
@@ -588,6 +1809,13 @@ inline void launch_gemv_xebit4_m_prerotated(
     const int n_urows = K / 64;
 
     const bool low_wg = xebit4_is_multi_gpu();
+    if constexpr (M_CONST >= 6 && M_CONST <= 8) {
+        // Wave-8G: paired 128-GRF row halves with this shape's M = 1 (NT, KS, TPW); never the N >= 32768 lm_head.
+        if (w8g_xebit4::dense_enabled() && N >= 1024 && N < 32768 && (N % 32) == 0 && q.is_in_order() &&
+            w8g_xebit4::try_launch_dense_w8g<M_CONST>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y, low_wg)) {
+            return;
+        }
+    }
     if ((N % 32) == 0) {
         // Per-column bits depend on (NT, KS, TPW) only, never on M_CONST, so a
         // verify block must use the config M=1 uses: Wave-8C extends the M <= 2
@@ -1842,6 +3070,14 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_gu + xebit4_u_offset(N_gu, K));
     const float*    dr = reinterpret_cast<const float*>(W_gu + xebit4_d_offset(N_gu, K));
     const int n_urows = K / 64;
+    if constexpr (M_CONST >= 6 && M_CONST <= 8) {
+        // Wave-8G: paired 128-GRF row halves of the TP = 1 <16, 16> kernel below (same per-row bits as M = 1).
+        if (w8g_xebit4::shexp_enabled() && !xebit4_is_multi_gpu() && (sff % 16) == 0 && n_urows >= 16 &&
+            q.is_in_order()) {
+            w8g_xebit4::launch_shexp_gu_w8g<M_CONST>(q, W_gu, X_rot, act_out, sff, K);
+            return;
+        }
+    }
     if (xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 8) {
         // On TP=2/4 (sff=256/128), NT=8 doubles WG count (16..32 WGs) to fill Xe2 cores while keeping WG=8!
         const int n_tiles8 = sff / 8;
@@ -3679,7 +4915,8 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     // On TP>1, fused 128-col WG has WG=32 (or underfills 32 Xe-cores at FF_exp=128);
     // fall back to MoeGateUpSwigluXeBit4EsimdKernel<32,8> (WG=8, 32*M..64*M WGs -> 100% 32-core fill + minimal NEO skew!).
     // On TP=1 (zero multi-GPU skew), fused <32,8> (WG=32, 32*M WGs) hits peak 568 GB/s in 1 launch!
-    if (xebit4_is_multi_gpu() || FF_exp < 256 || (FF_exp % 128) != 0 || meta_dn.had_block != 128 || (K / 64) < 8) return false;
+    // (Wave-8G: the guard lives in xebit4_moe_gu_fused_fwht_ok so the grouped M = 6..8 path picks the same K-split.)
+    if (!xebit4_moe_gu_fused_fwht_ok(FF_exp, K, meta_dn)) return false;
 
     const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, K);
     float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
@@ -3908,11 +5145,31 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     // Wave-8C: the K-split (KS = sff/64) does not depend on M, so verify mode runs
     // the whole block (up to 8 rows) in one launch; outside verify, <= 6 rows.
     const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
+    // Wave-8G: 6..8-row chunks at sff = 512 run one 8-thread prep (16 gate dot partials + sigmoid + FWHT once per
+    // row) and paired 128-GRF down halves; same per-row arithmetic as this kernel. Two in-order launches.
+    const bool w8g_ok = w8g_xebit4::shexp_enabled() && sff == 512 && E == 2048 && q.is_in_order();
     for (int off = 0; off < M;) {
         const int ch = (M - off > max_ch) ? max_ch : (M - off);
         const float* act_c = act_in + static_cast<size_t>(off) * static_cast<size_t>(sff);
         const float* xc_c  = x_cur  + static_cast<size_t>(off) * static_cast<size_t>(E);
         float* dst_c       = dst    + static_cast<size_t>(off) * static_cast<size_t>(E);
+        if (w8g_ok && ch >= 6 && ch <= 8) {
+            auto& pool = xebit4_scratch_pool();
+            float* act_rot = pool.acquire_w8g_shexp_act_rot(q, static_cast<size_t>(8 * 512));
+            float* gate    = pool.acquire_w8g_shexp_gate(q, static_cast<size_t>(8));
+            if (ch == 6) {
+                w8g_xebit4::launch_shexp_down_w8g<6>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
+                                                     E, meta.had_k_off);
+            } else if (ch == 7) {
+                w8g_xebit4::launch_shexp_down_w8g<7>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
+                                                     E, meta.had_k_off);
+            } else {
+                w8g_xebit4::launch_shexp_down_w8g<8>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
+                                                     E, meta.had_k_off);
+            }
+            off += ch;
+            continue;
+        }
         auto launch_sff = [&](auto sff_tag) {
             constexpr int SFFC = decltype(sff_tag)::value;
             constexpr int TPWC = 8 / (SFFC / 64);

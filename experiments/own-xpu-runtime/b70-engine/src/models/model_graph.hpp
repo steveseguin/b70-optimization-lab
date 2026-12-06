@@ -38,6 +38,8 @@ public:
     }
     virtual int active_moe_top_k() const { return 0; }        // 0 = the model's own expert count
     virtual float active_speed_delta() const { return 0.0f; } // 0 = exact greedy acceptance
+    // Wave-8G: TP decode allreduce wire currently in force ("f32" everywhere except Qwen4's BF16 wire).
+    virtual const char* decode_wire_active() const { return "f32"; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

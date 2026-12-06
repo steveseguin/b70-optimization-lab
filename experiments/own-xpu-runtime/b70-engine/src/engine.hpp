@@ -50,7 +50,8 @@ public:
                     const AdaptiveMtpConfig& mtp_adaptive = {},
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
-                    int speed_topk_cfg = kSpeedTopKDefault, float speed_delta_cfg = kSpeedDeltaDefault)
+                    int speed_topk_cfg = kSpeedTopKDefault, float speed_delta_cfg = kSpeedDeltaDefault,
+                    DecodeWire decode_wire = DecodeWire::Auto)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -112,6 +113,18 @@ public:
                          "running as balanced\n", quality_mode_name(quality), cfg.arch.c_str());
             apply_quality_mode(QualityMode::Balanced, speed_topk_cfg, speed_delta_cfg);
         }
+        // Wave-8G TP decode wire (Qwen4Graph implements BF16; auto is every graph's default). An explicit bf16
+        // never runs lossless: fail closed instead of relabelling the mode.
+        if (decode_wire != DecodeWire::Auto && !graph->set_runtime_option("decode_wire", static_cast<int>(decode_wire))) {
+            if (decode_wire == DecodeWire::BF16 && !decode_wire_allowed(decode_wire, mode)) {
+                throw std::runtime_error("--decode-wire bf16 rounds the TP partial sums, so it cannot run --mode lossless "
+                                         "(use --mode balanced or speed)");
+            }
+            if (decode_wire == DecodeWire::BF16 && cards.size() > 1) {
+                std::fprintf(stderr, "[b70_engine] WARN: --decode-wire bf16: arch=%s has no BF16 decode wire; using f32\n",
+                             cfg.arch.c_str());
+            }
+        }
 
         total_vram_bytes = graph->total_vram_bytes();
         auto t1 = std::chrono::steady_clock::now();
@@ -134,13 +147,13 @@ public:
         std::fprintf(
             stderr,
             "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d slots=%d kv=%s %s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
+            "ctx=%d slots=%d kv=%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             card_s.c_str(), cards.size(),
-            max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(),
+            max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(), wire_desc(" ").c_str(),
             mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
@@ -163,8 +176,10 @@ public:
         // Quality controls change only on an empty sequence (`R` first), and the mode label always
         // follows the lossiest active lever: lossless is refused with Q8_0 KV, active pruning /
         // relaxed acceptance label the engine speed, ESIMD hc_up lifts lossless to balanced.
+        // Wave-8G: `O decode_wire 0|1|2` (f32|bf16|auto) is a quality control too; bf16 is refused in lossless
+        // and lossless is refused while bf16 is requested (both enforced by the graph).
         const bool quality_key = (key == "mode" || key == "speed_topk" || key == "speed_delta_milli" ||
-                                  key == "esimd_hc_up");
+                                  key == "esimd_hc_up" || key == "decode_wire");
         if (quality_key && (!graph || graph->current_pos() > 0 || cur_pos > 0)) return false;
         if (key == "mode") {
             if (val < 0 || val > 2) return false;
@@ -199,6 +214,11 @@ public:
     }
 
     const char* kv_name() const { return q8_kv ? "q8_0" : "f16"; }
+    // Wave-8G: "<sep>wire=f32|bf16" (the TP decode allreduce wire in force) on TP > 1, "" on one card.
+    const char* decode_wire_active() const { return graph ? graph->decode_wire_active() : "f32"; }
+    std::string wire_desc(const char* sep) const {
+        return (cards.size() > 1) ? std::string(sep) + "wire=" + decode_wire_active() : std::string();
+    }
     int active_moe_top_k() const { return graph ? graph->active_moe_top_k() : 0; }
     float active_speed_delta() const { return graph ? graph->active_speed_delta() : 0.0f; }
 

@@ -50,6 +50,7 @@ public:
     static constexpr int MAX_MTP_DRAFT = 7;
     static constexpr int MAX_LOGIT_BATCH = MAX_MTP_DRAFT + 1;
     static constexpr int MV_MAX = MAX_MTP_DRAFT + 1;  // max verify rows (anchor + 7 drafts) = DC-GDN replay slice rows
+    static constexpr int kDecodeWireMaxRows = MV_MAX;  // Wave-8G BF16 decode wire: collectives of M <= 8 rows
     static_assert(MV_MAX == qdf2::B, "DFlash-2 block size must equal the verify row cap");
     static constexpr int MAX_WIDE_SLOTS = 64;
     static constexpr int RAW_RING = 1024; // minimum raw ring; dynamically sized to raw_ring_cap >= prefill_chunk_cap + kpool + MAX_MTP_DRAFT
@@ -183,6 +184,7 @@ public:
         float* d_cur = nullptr;           // [MAX_PREFILL_CHUNK, E]
         float* d_partial = nullptr;       // [MAX_PREFILL_CHUNK, E]
         uint8_t* d_partial_q16 = nullptr; // [tp_q16_bytes(prefill_chunk_cap * E) + padding]
+        uint16_t* d_wire_bf16 = nullptr;  // Wave-8G BF16 decode wire [kDecodeWireMaxRows * E] (tp > 1 only)
 
         // PLE scratch
         float* d_ple_emb = nullptr;       // [MAX_PREFILL_CHUNK, ple_emb_dim]
@@ -523,12 +525,25 @@ public:
     bool df2_adaptive = true;
     float df2_acc_ewma = 4.0f;
     int spec_max_attached = 0;
+    // Wave-8G prompt-lookup n-gram drafter (B70_LOOKUP_N, default 4; `O lookup_n <n>`, 0 = off). Lossless: its
+    // drafts are verified exactly like DFlash-2 drafts. When a >= 2-token proposal exists and the lookup yield
+    // EWMA is within kLookupYieldRatio of the DFlash-2 one, the step skips the drafter pass entirely.
+    qdf2::PromptLookup lookup;
+    qdf2::LookupShadow lk_shadow;
+    float lk_yield = qdf2::kLookupYieldInit;
+    float df2_yield = qdf2::kDf2YieldInit;
+    long long lk_steps = 0, lk_drafted = 0, lk_accepted = 0;              // per request
+    long long lk_tot_steps = 0, lk_tot_drafted = 0, lk_tot_accepted = 0;  // session
     // Wave-8E speed mode. speed_topk / speed_delta are the ACTIVE values read by the rank threads
     // (0 / 0.0f in lossless and balanced = every expert, exact greedy acceptance); they change only
     // between decode calls. speed_topk_cfg / speed_delta_cfg are what `O mode 2` switches to
     // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
+    // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
+    DecodeWire decode_wire_req = DecodeWire::Auto;
+    bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
+    bool wide_state_dirty = false;   // Wave-8G: wide decode dirties slot KV/GDN state without advancing cur_pos
     int speed_topk = 0;
     float speed_delta = 0.0f;
     int speed_topk_cfg = kSpeedTopKDefault;
@@ -3103,14 +3118,15 @@ private:
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
-                     "verify_chunk=%d p_min=%.3f adaptive=%d\n",
+                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0) ? "shortlist" : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
-                     df2_adaptive ? 1 : 0);
+                     df2_adaptive ? 1 : 0, lookup.n());
         reset();
     }
 
@@ -3177,6 +3193,11 @@ private:
             if (pipelined_prefill_enabled && (cfg.n_embd % static_cast<int>(TP_Q16_BLK)) == 0) {
                 const size_t q16_bytes = tp_q16_bytes(static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd) + 8u * 64u;
                 rk.d_partial_q16 = devs[r].alloc_dev<uint8_t>(q16_bytes);
+            }
+            // Wave-8G: a dedicated 32 KiB (E = 2048) wire buffer. d_partial_q16 exists only with pipelined prefill,
+            // and a private buffer can never alias a prefill-pipeline slot.
+            if (tp > 1) {
+                rk.d_wire_bf16 = devs[r].alloc_dev<uint16_t>(static_cast<size_t>(kDecodeWireMaxRows) * cfg.n_embd);
             }
 
             if (has_ple) {
@@ -3305,7 +3326,12 @@ public:
         const size_t slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(state_slabs) : 1u;
         const size_t ssm_slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(std::max(wide_slots, n_ssm_slabs)) : 1u;
         df2_finish_request_stats();
+        wide_state_dirty = false;
         df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
+        lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
+        lk_shadow.reset();
+        lk_yield = qdf2::kLookupYieldInit;
+        df2_yield = qdf2::kDf2YieldInit;
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
@@ -3343,8 +3369,26 @@ public:
             df2_adaptive = (val != 0);
             return true;
         }
+        // Wave-8G TP decode wire: 0 = f32, 1 = bf16, 2 = auto. A quality control (empty sequence only); an
+        // explicit bf16 is refused in lossless (fail closed), like Q8_0 KV.
+        if (key == "decode_wire") {
+            if (cur_pos > 0 || wide_state_dirty || val < 0 || val > 2) return false;
+            const DecodeWire w = static_cast<DecodeWire>(val);
+            if (!decode_wire_allowed(w, quality_mode)) return false;
+            decode_wire_req = w;
+            return true;
+        }
+        // Wave-8G prompt lookup: lossless, so it may change at any time (the index rebuilds on the next step).
+        if (key == "lookup_n") {
+            if (val < 0 || val > qdf2::PromptLookup::MAX_N) return false;
+            if (!df2) return (val == 0);
+            lookup.configure(val);
+            lk_shadow.reset();
+            return true;
+        }
         if (key == "dflash") {
             if (!df2 || spec_max_attached <= 0) return (val == 0);
+            lk_shadow.reset();  // Wave-8G: plain decode steps would bypass the shadow scorer
             if (val <= 0) spec_max = 0;
             else if (val == 1) spec_max = spec_max_attached;
             else spec_max = std::min(val, spec_max_attached);
@@ -3360,7 +3404,7 @@ public:
         // controls change only on an empty sequence (`R` first); an active lossy value labels the
         // graph Speed; 0 clears both the active value and the stored `O mode 2` setting.
         if (key == "speed_topk") {
-            if (cur_pos > 0) return false;
+            if (cur_pos > 0 || wide_state_dirty) return false;
             if (!has_moe) return val <= 0;
             if (val <= 0) { speed_topk = 0; speed_topk_cfg = 0; return true; }  // every expert
             if (val > cfg.expert_used_count) return false;
@@ -3370,7 +3414,7 @@ public:
             return true;
         }
         if (key == "speed_delta_milli") {
-            if (cur_pos > 0) return false;
+            if (cur_pos > 0 || wide_state_dirty) return false;
             if (val < 0 || val > kSpeedDeltaMilliMax) return false;
             speed_delta = static_cast<float>(val) / 1000.0f;
             speed_delta_cfg = speed_delta;
@@ -3381,9 +3425,11 @@ public:
     }
     bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
         if (mode < 0 || mode > 2) return false;
-        // Lossless needs FP16 KV; a mode change needs an empty sequence (no KV / GDN state yet).
+        // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
+        // sequence (no KV / GDN state yet, single or wide).
         if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
-        if (cur_pos > 0) return false;
+        if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
+        if (cur_pos > 0 || wide_state_dirty) return false;
         if (topk_cfg == 0) {
             speed_topk_cfg = has_moe ? cfg.expert_used_count : 0;  // every expert
         } else if (topk_cfg > 0) {
@@ -3401,6 +3447,9 @@ public:
         return true;
     }
     int active_moe_top_k() const override { return has_moe ? moe_top_k() : 0; }
+    const char* decode_wire_active() const override {
+        return (tp > 1 && decode_wire_is_bf16(decode_wire_req, quality_mode)) ? "bf16" : "f32";
+    }
     float active_speed_delta() const override { return speed_delta; }
     // Active MoE experts per token: cfg.expert_used_count unless speed mode prunes it.
     int moe_top_k() const noexcept {
@@ -3460,6 +3509,10 @@ private:
                        : (lbl && std::strstr(lbl, "attn")) ? TPAllReduce::DIAG_ATTN
                                                            : TPAllReduce::DIAG_OTHER;
         ProfAccum* pr = prof_for_rank(r);
+        if (use_bf16_wire(r, partial_ptr, x_elems)) {
+            allreduce_rank_bf16_wire(r, lbl, partial_ptr, x_elems, dtag, pr, std::forward<PreWaitFn>(while_d2h_inflight));
+            return;
+        }
         if (!pr) {
             allreduce.sum_overwrite_rank_overlap(r, devs[r].q, partial_ptr, x_elems,
                                                  std::forward<PreWaitFn>(while_d2h_inflight),
@@ -3475,6 +3528,49 @@ private:
         pr->add_sync_pair(lbl, std::move(ev_d2h0), std::move(ev_h2d0),
                           static_cast<double>(x_elems) * sizeof(float) * 2.0,
                           /*count_in_busy=*/false);
+    }
+
+    // Wave-8G: does this collective go over the BF16 wire? Only when the mode resolves the request to bf16
+    // (never in lossless) and the collective is a decode-sized, aligned one: M <= kDecodeWireMaxRows rows,
+    // x_elems >= 2048 and a multiple of 16 (the reducer's AVX-512 width), within the host wire buffers.
+    bool use_bf16_wire(int r, const float* p, size_t x_elems) const noexcept {
+        if (tp <= 1 || in_prefill_chunk || !decode_wire_is_bf16(decode_wire_req, quality_mode)) return false;
+        const uint16_t* w = ranks[r].d_wire_bf16;
+        return w != nullptr && x_elems >= TP_BF16_WIRE_MIN_ELEMS && (x_elems % 16u) == 0u &&
+               x_elems <= static_cast<size_t>(kDecodeWireMaxRows) * static_cast<size_t>(cfg.n_embd) &&
+               x_elems <= allreduce.bf16_cap &&
+               (reinterpret_cast<uintptr_t>(p) & 15u) == 0u && (reinterpret_cast<uintptr_t>(w) & 7u) == 0u;
+    }
+
+    // Pack the FP32 partial to BF16 (RNE) -> BF16 allreduce (half the D2H / H2D bytes) -> exact unpack back into
+    // partial_ptr, all on the rank's in-order queue, so every consumer of partial_ptr is unchanged. The pack is
+    // queued before the overlap work runs, keeping Layer 0's PLE gather overlap identical to the FP32 wire.
+    template <class PreWaitFn>
+    inline void allreduce_rank_bf16_wire(int r, const char* lbl, float* partial_ptr, size_t x_elems, int dtag,
+                                         ProfAccum* pr, PreWaitFn&& while_d2h_inflight) {
+        auto& q = devs[r].q;
+        uint16_t* wire = ranks[r].d_wire_bf16;
+        {
+            ScopedProfSink _(pr, "tp_wire_pack", static_cast<double>(x_elems) * 6.0);
+            launch_tp_pack_bf16(q, partial_ptr, wire, x_elems);
+        }
+        if (!pr) {
+            allreduce.allreduce_sum_bf16_rank(r, q, wire, x_elems, std::forward<PreWaitFn>(while_d2h_inflight),
+                                              nullptr, nullptr, dtag);
+        } else {
+            sycl::event ev_d2h0, ev_h2d0;
+            const double t0 = now_s();
+            allreduce.allreduce_sum_bf16_rank(r, q, wire, x_elems, std::forward<PreWaitFn>(while_d2h_inflight),
+                                              &ev_d2h0, &ev_h2d0, dtag);
+            pr->add_host(lbl, (now_s() - t0) * 1e3);
+            pr->add_sync_pair(lbl, std::move(ev_d2h0), std::move(ev_h2d0),
+                              static_cast<double>(x_elems) * sizeof(uint16_t) * 2.0,
+                              /*count_in_busy=*/false);
+        }
+        {
+            ScopedProfSink _(pr, "tp_wire_unpack", static_cast<double>(x_elems) * 6.0);
+            launch_tp_unpack_bf16(q, wire, partial_ptr, x_elems);
+        }
     }
 
     inline void prof_allreduce_rank(int r, const char* lbl, float* partial_ptr, size_t x_elems) {
@@ -4423,12 +4519,23 @@ private:
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
             if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 bool moe_act_rot = false;
+                bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
-                        q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                        M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
-                    if (!moe_act_rot) {
+                    // Wave-8G: unique-expert grouped gate-up (writes the unrotated activation; X_rot stays FWHT(d_cur)
+                    // for the shared-expert gate-up below). Per-row bits equal the M = 1 kernels.
+                    if ((cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
+                        moe_w8g_grouped = try_launch_xebit4_moe_grouped_gu_w8g(
+                            q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi,
+                            /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                    }
+                    if (!moe_w8g_grouped) {
+                        moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
+                            q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
+                    }
+                    if (!moe_w8g_grouped && !moe_act_rot) {
                         launch_xebit4_moe_gate_up_act_esimd(
                             q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
@@ -4451,7 +4558,11 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                    if (lw.w_down_exps.type == GGML_XEBIT4) {
+                    if (moe_w8g_grouped) {
+                        launch_xebit4_moe_grouped_down_w8g(
+                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_wts, p_out,
+                            M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                    } else if (lw.w_down_exps.type == GGML_XEBIT4) {
                         launch_xebit4_moe_down_reduce_esimd(
                             q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
                             M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
@@ -5857,6 +5968,14 @@ public:
             active_prof = (M > 1) ? &prof_prefill : &prof_decode;
             step_t0 = now_s();
         }
+        // Wave-8G: keep prompt prefill (M > 1, or any non-logit chunk, or pos0 == 0) on exact FP32 allreduce so
+        // short prompts and tail prefill chunks never get BF16-rounded by the decode wire.
+        struct PrefillWireGuard {
+            bool& flag;
+            bool prev;
+            PrefillWireGuard(bool& f, bool set_val) noexcept : flag(f), prev(f) { flag = set_val; }
+            ~PrefillWireGuard() noexcept { flag = prev; }
+        } prefill_wire_guard(in_prefill_chunk, in_prefill_chunk || (M > 1) || !compute_logits || (cur_pos == 0));
 
         // Split at the graph boundary so each subchunk advances PLE, KV, MTP and history together.
         if (M > prefill_mb_cap && !prefill_pipeline_available()) {
@@ -6091,6 +6210,7 @@ public:
             }
         });
 
+        wide_state_dirty = true;
         for (int b = 0; b < B; ++b) {
             auto& hist = slot_token_history[static_cast<size_t>(slots[b])];
             const int p = pos_arr[b];
@@ -6629,17 +6749,35 @@ private:
                 std::snprintf(speed_sfx, sizeof(speed_sfx), " | speed topk=%d delta=%.3f relaxed=%lld",
                               moe_top_k(), static_cast<double>(speed_delta), df2_relaxed);
             }
+            // Wave-8G: the counters above cover every step (DFlash-2 and lookup drafted); this suffix is the
+            // lookup-drafted subset (DFlash-2 alone = totals minus lookup).
+            char lk_sfx[192] = "";
+            if (lookup.enabled() || lk_steps > 0) {
+                const long long ses_d = lk_tot_drafted + lk_drafted;
+                std::snprintf(lk_sfx, sizeof(lk_sfx),
+                              " | lookup n=%d steps=%lld drafted=%lld accepted=%lld accept=%.3f yield=%.2f/df2 %.2f "
+                              "session steps=%lld accept=%.3f",
+                              lookup.n(), lk_steps, lk_drafted, lk_accepted,
+                              (lk_drafted > 0) ? static_cast<double>(lk_accepted) / static_cast<double>(lk_drafted) : 0.0,
+                              static_cast<double>(lk_yield), static_cast<double>(df2_yield), lk_tot_steps + lk_steps,
+                              (ses_d > 0) ? static_cast<double>(lk_tot_accepted + lk_accepted) / static_cast<double>(ses_d)
+                                          : 0.0);
+            }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
-                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s\n",
+                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
                          static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
                          slots, df2_tot_steps,
-                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx);
+                         static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx, lk_sfx);
             std::fflush(stderr);
         }
+        lk_tot_steps += lk_steps;
+        lk_tot_drafted += lk_drafted;
+        lk_tot_accepted += lk_accepted;
+        lk_steps = lk_drafted = lk_accepted = 0;
         df2_relaxed = 0;
         df2_steps = df2_drafted = df2_accepted = df2_emitted = 0;
         df2_slot_drafted.fill(0);
@@ -6653,6 +6791,9 @@ private:
     //   3. acceptance (identical on every rank): exact greedy; Wave-8E speed mode (speed_delta > 0) also accepts a
     //      draft whose target logit is within speed_delta of the target argmax (spec_accept, dispatch_m.hpp);
     //   4. commit/rollback recurrent state, then the deferred drafter-context inject of the k committed rows.
+    // Wave-8G: when the prompt-lookup index proposes >= 2 drafts and its yield keeps up (qdf2::lookup_wins), step 1
+    // is replaced by those host tokens (no drafter pass, no top-16 merge, no walk); steps 2-4 are unchanged, and
+    // the inject still runs so the drafter's K/V ring stays continuous for the next DFlash-2 step.
     void decode_step_dflash(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                             int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
         int n_req = std::min(spec_max, std::min(max_new - 1, max_ctx - cur_pos - 1));
@@ -6662,6 +6803,8 @@ private:
                 n_req = std::min(n_req, first_sparse_pos - 1 - cur_pos);
             }
         }
+        // Wave-8G: lookup drafts cost no drafter pass, so they keep the full (bounded) depth.
+        const int n_req_full = std::min(n_req, qdf2::MAX_DRAFT);
         // Wave-8C adaptive depth: decided here on the host, before the rank threads start.
         if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth());
         if (n_req <= 0 || cur_pos <= 0) {
@@ -6669,6 +6812,9 @@ private:
             if (out_accepted) *out_accepted = 0;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             df2_count_step(0, 1);
+            // Wave-8G: keep a pending shadow proposal aligned with the committed stream.
+            const int shadow_score = lk_shadow.feed(out_tokens.data(), 1);
+            if (shadow_score >= 0) lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(shadow_score));
             return;
         }
 
@@ -6704,10 +6850,31 @@ private:
         static const bool df2_ple_uring_on = env_flag("B70_DF2_PLE_URING", true);
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
         const bool use_uring_df2 = df2_ple_uring_on && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled;
+        // Wave-8G prompt lookup, on the host before any GPU work. slot_token_history[0] holds positions
+        // 0 .. pos0 - 1 here and cur_tok sits at pos0, so the query n-gram is hist[pos0 - (n - 1) .. pos0 - 1] +
+        // cur_tok and the proposal is the history that followed its latest earlier occurrence.
+        int32_t lk_toks[MV_MAX]{};   // [cur_tok, lookup drafts...]
+        lk_toks[0] = cur_tok;
+        int lk_nd = 0;
+        double lk_ms = 0.0;
+        if (lookup.enabled() && slot_token_history[0].size() == static_cast<size_t>(pos0)) {
+            const double lt0 = prof_on ? now_s() : 0.0;
+            lk_nd = lookup.propose(slot_token_history[0].data(), pos0, cur_tok, n_req_full, lk_toks + 1);
+            if (prof_on) lk_ms = (now_s() - lt0) * 1e3;
+        }
+        const bool use_lookup = qdf2::lookup_wins(lk_nd, lk_yield, df2_yield);
+        if (!use_lookup && lk_nd >= qdf2::kLookupMinLen && !lk_shadow.active()) lk_shadow.start(lk_toks + 1, lk_nd);
+
         if (use_uring_df2) {
-            const int32_t anchor_tok = cur_tok;
-            compute_ple_rows_window(pos0, &anchor_tok, 1, ple_rows_buf.data());
-            ple_uring.submit_range(this, ple_rows_buf.data(), 0, cfg.ple_n_heads);
+            if (use_lookup) {
+                // The whole verify block is known now: submit all 1 + lk_nd rows once (anchor included).
+                compute_ple_rows_window(pos0, lk_toks, 1 + lk_nd, ple_rows_buf.data());
+                ple_uring.submit_range(this, ple_rows_buf.data(), 0, (1 + lk_nd) * cfg.ple_n_heads);
+            } else {
+                const int32_t anchor_tok = cur_tok;
+                compute_ple_rows_window(pos0, &anchor_tok, 1, ple_rows_buf.data());
+                ple_uring.submit_range(this, ple_rows_buf.data(), 0, cfg.ple_n_heads);
+            }
         }
 
         int32_t final_ver[MV_MAX]{};
@@ -6726,41 +6893,51 @@ private:
             // 1. Draft (never under VerifyScope). DrafterScope: only the drafter may take the
             //    B70_DF2_ESIMD_M8 M=5..8 ESIMD GEMV path.
             const double draft_t0 = pr ? now_s() : 0.0;
-            {
-                ::b70::DrafterScope ds;
-                df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
-            }
             int32_t ver_toks[MV_MAX]{};
             ver_toks[0] = cur_tok;
             int nd = 0;
-            if (tp == 1) {
-                const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp);
-                nd = wr.n_out;
-                for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
+            if (use_lookup) {
+                // Wave-8G: host lookup tokens, identical on every rank (no drafter pass, no merge barriers).
+                nd = lk_nd;
+                for (int s = 0; s < nd; ++s) ver_toks[s + 1] = lk_toks[s + 1];
             } else {
-                std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
-                df2->read_topk_rank(r, q, n_req, mine.data());
-                for (int s = 0; s < n_req; ++s) {
-                    std::copy_n(mine.data() + static_cast<size_t>(s) * qdf2::TOPK, qdf2::TOPK,
-                                df2_host_cands.data() + df2_cand_index(ph, s, r));
+                {
+                    ::b70::DrafterScope ds;
+                    df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r));
                 }
-                allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
-                if (r == 0) {
-                    std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> merged{};
+                if (tp == 1) {
+                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp);
+                    nd = wr.n_out;
+                    for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
+                } else {
+                    std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
+                    df2->read_topk_rank(r, q, n_req, mine.data());
                     for (int s = 0; s < n_req; ++s) {
-                        qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(ph, s, 0), tp,
-                                           merged.data() + static_cast<size_t>(s) * qdf2::TOPK);
+                        std::copy_n(mine.data() + static_cast<size_t>(s) * qdf2::TOPK, qdf2::TOPK,
+                                    df2_host_cands.data() + df2_cand_index(ph, s, r));
                     }
-                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp);
-                    df2_host_nd[ph] = wr.n_out;
-                    for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
+                    allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
+                    if (r == 0) {
+                        std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> merged{};
+                        for (int s = 0; s < n_req; ++s) {
+                            qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(ph, s, 0), tp,
+                                               merged.data() + static_cast<size_t>(s) * qdf2::TOPK);
+                        }
+                        const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp);
+                        df2_host_nd[ph] = wr.n_out;
+                        for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
+                    }
+                    allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
+                    nd = df2_host_nd[ph];
+                    for (int s = 0; s < nd; ++s) ver_toks[s + 1] = df2_host_draft[ph][static_cast<size_t>(s)];
                 }
-                allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
-                nd = df2_host_nd[ph];
-                for (int s = 0; s < nd; ++s) ver_toks[s + 1] = df2_host_draft[ph][static_cast<size_t>(s)];
             }
-            if (nd < 0 || nd > n_req) throw std::logic_error("Qwen4 DFlash-2: walk returned an invalid draft count");
-            if (pr) pr->add_host("df2_draft", (now_s() - draft_t0) * 1e3);
+            if (nd < 0 || nd > (use_lookup ? n_req_full : n_req))
+                throw std::logic_error("Qwen4 DFlash-2: invalid draft count");
+            if (pr) {
+                if (use_lookup) pr->add_host("lk_draft", (now_s() - draft_t0) * 1e3 + (r == 0 ? lk_ms : 0.0));
+                else pr->add_host("df2_draft", (now_s() - draft_t0) * 1e3);
+            }
 
             // 2. Verify M = 1 + nd rows in one trunk pass under the batch-invariance guard.
             const int M = 1 + nd;
@@ -6777,8 +6954,9 @@ private:
                     ple_ptr = local_ple_vec.data();
                 }
                 compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
-            } else if (use_uring_df2 && nd > 0) {
+            } else if (use_uring_df2 && nd > 0 && !use_lookup) {
                 // Drafted rows 1..nd: the anchor rows recomputed here are identical to the ones in flight.
+                // (A lookup step submitted all of its rows before the rank threads started.)
                 compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
                 ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
             }
@@ -6849,7 +7027,19 @@ private:
         if (out_drafted) *out_drafted = final_nd;
         if (out_accepted) *out_accepted = final_k - 1;
         df2_count_step(final_nd, final_k);
-        df2_acc_ewma = 0.70f * df2_acc_ewma + 0.30f * static_cast<float>(final_k - 1);  // Wave-8C adaptive depth
+        // Wave-8G yields: a pending shadow proposal is scored on the committed tokens of every step; a verified
+        // lookup step scores itself; only DFlash-2 steps move the DFlash-2 yield and the adaptive depth EWMA.
+        const int shadow_score = lk_shadow.feed(final_emit, final_k);
+        if (shadow_score >= 0) lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(shadow_score));
+        if (use_lookup) {
+            ++lk_steps;
+            lk_drafted += final_nd;
+            lk_accepted += final_k - 1;
+            lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(final_k - 1));
+        } else {
+            df2_yield = qdf2::lookup_ewma(df2_yield, static_cast<float>(final_k - 1));
+            df2_acc_ewma = 0.70f * df2_acc_ewma + 0.30f * static_cast<float>(final_k - 1);  // Wave-8C adaptive depth
+        }
 
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;

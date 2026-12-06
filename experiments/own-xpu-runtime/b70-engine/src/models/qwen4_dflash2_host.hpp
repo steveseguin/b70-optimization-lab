@@ -10,6 +10,7 @@
 // engine never includes Inkling headers (no ODR / device-symbol overlap).
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace b70::qdf2 {
@@ -254,5 +256,130 @@ inline SpanPlan plan_spans(int P0) {
     if (sp.nch < 1 || sp.nch > ATTN_NCH) throw std::runtime_error("qdf2::plan_spans: span count out of range");
     return sp;
 }
+
+// ---- Wave-8G prompt-lookup n-gram drafter (host only; B70_LOOKUP_N, `O lookup_n`) ----
+// Lossless by construction: it only proposes tokens. The target verifies them under VerifyScope exactly like
+// DFlash-2 drafts, so the committed tokens are those of plain greedy decode whatever the proposal.
+//
+// Index: hash(hist[e - n + 1 .. e]) -> e + 1 (the position of the token that followed that n-gram) for every e
+// whose follower is already in the history (e + 1 < indexed length); newer occurrences overwrite older ones.
+// A lookup re-checks all n tokens against the history, so a 64-bit hash collision or a stale entry can only
+// lose a proposal, never change one. A history shorter than what was indexed (reset / rewind) rebuilds.
+inline constexpr int   kLookupMinLen     = 2;      // a proposal must carry >= 2 drafts to replace DFlash-2
+inline constexpr float kLookupYieldRatio = 0.85f;  // lookup skips the whole drafter pass, so it may yield less
+inline constexpr float kLookupEwmaAlpha  = 0.2f;
+inline constexpr float kLookupYieldInit  = 3.5f;   // accepted drafts per proposal (EWMA start)
+inline constexpr float kDf2YieldInit     = 3.0f;   // accepted DFlash-2 drafts per step (EWMA start)
+
+inline float lookup_ewma(float prev, float x) noexcept { return prev + kLookupEwmaAlpha * (x - prev); }
+
+// Use the lookup proposal (and skip the DFlash-2 draft pass) on this step?
+inline bool lookup_wins(int lk_nd, float lk_yield, float df2_yield) noexcept {
+    return lk_nd >= kLookupMinLen && lk_yield >= df2_yield * kLookupYieldRatio;
+}
+
+class PromptLookup {
+public:
+    static constexpr int MAX_N = 16;
+
+    // n = 0 disables; values are clamped to [0, MAX_N]. Always clears the index.
+    void configure(int n) {
+        n_ = std::max(0, std::min(n, MAX_N));
+        clear();
+        if (n_ > 0 && map_.bucket_count() < 4096u) map_.reserve(4096u);
+    }
+    int n() const noexcept { return n_; }
+    bool enabled() const noexcept { return n_ > 0; }
+    void clear() noexcept {
+        map_.clear();
+        indexed_ = 0;
+    }
+    size_t entries() const noexcept { return map_.size(); }
+    int indexed() const noexcept { return indexed_; }
+
+    static uint64_t hash_ngram(const int32_t* t, int n) noexcept {
+        uint64_t h = 0xCBF29CE484222325ull ^ static_cast<uint64_t>(n);
+        for (int i = 0; i < n; ++i) {
+            uint64_t z = (h ^ static_cast<uint64_t>(static_cast<uint32_t>(t[i]))) + 0x9E3779B97F4A7C15ull;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            h = z ^ (z >> 31);
+        }
+        return h;
+    }
+
+    // Index every n-gram of hist[0 .. len) whose follower exists (incremental: only the new tail).
+    void sync(const int32_t* hist, int len) {
+        if (n_ <= 0 || len < 0) return;
+        if (len < indexed_) clear();
+        for (int e = std::max(n_ - 1, indexed_ - 1); e + 1 < len; ++e) {
+            map_[hash_ngram(hist + (e - n_ + 1), n_)] = e + 1;
+        }
+        indexed_ = std::max(indexed_, len);
+    }
+
+    // History hist[0 .. len) holds positions 0 .. len - 1 and cur_tok sits at position len (not yet in hist).
+    // Query = hist[len - (n - 1) .. len - 1] + cur_tok. On a verified earlier match ending at j - 1, copies
+    // hist[j .. min(j + max_out, len)) into out and returns the count (0 = no proposal).
+    int propose(const int32_t* hist, int len, int32_t cur_tok, int max_out, int32_t* out) {
+        if (n_ <= 0 || max_out <= 0 || len < n_ - 1) return 0;
+        sync(hist, len);
+        int32_t q[MAX_N];
+        for (int i = 0; i < n_ - 1; ++i) q[i] = hist[len - (n_ - 1) + i];
+        q[n_ - 1] = cur_tok;
+        const auto it = map_.find(hash_ngram(q, n_));
+        if (it == map_.end()) return 0;
+        const int j = it->second;
+        if (j < n_ || j >= len) return 0;
+        for (int i = 0; i < n_; ++i) {
+            if (hist[j - n_ + i] != q[i]) return 0;   // hash collision or stale entry: no proposal
+        }
+        const int cnt = std::min(max_out, len - j);
+        std::copy_n(hist + j, cnt, out);
+        return cnt;
+    }
+
+    // Test hook: plant an arbitrary (hash -> follower) entry, e.g. a forged collision.
+    void insert_raw(uint64_t h, int32_t next_pos) { map_[h] = next_pos; }
+
+private:
+    int n_ = 0;
+    int indexed_ = 0;
+    std::unordered_map<uint64_t, int32_t> map_;
+};
+
+// A lookup proposal that was NOT verified (DFlash-2 drafted instead) is scored against the tokens the target
+// committed after it, across as many steps as it takes, so the lookup yield EWMA stays calibrated.
+struct LookupShadow {
+    std::array<int32_t, MAX_DRAFT> toks{};
+    int n = 0;        // 0 = idle
+    int matched = 0;
+
+    bool active() const noexcept { return n > 0; }
+    void reset() noexcept { n = matched = 0; }
+    void start(const int32_t* d, int cnt) noexcept {
+        n = std::max(0, std::min(cnt, MAX_DRAFT));
+        std::copy_n(d, n, toks.begin());
+        matched = 0;
+    }
+    // emitted[0 .. k): the committed continuation (the first entry follows the token the proposal was made
+    // after). Returns the accepted-prefix length once resolved (mismatch or fully matched), else -1.
+    int feed(const int32_t* emitted, int k) noexcept {
+        if (n <= 0) return -1;
+        for (int t = 0; t < k; ++t) {
+            if (toks[static_cast<size_t>(matched)] != emitted[t]) {
+                const int s = matched;
+                reset();
+                return s;
+            }
+            if (++matched == n) {
+                const int s = matched;
+                reset();
+                return s;
+            }
+        }
+        return -1;
+    }
+};
 
 } // namespace b70::qdf2
