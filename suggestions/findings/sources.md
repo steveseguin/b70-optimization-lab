@@ -7,7 +7,7 @@ lead is later rejected, but mark the status and reason.
 
 ## B70, Arc and XPU repository directory
 
-Last checked 2026-11-28. Start with the table for the problem you are working on. Each entry links to the people who publish the code, patches, recipes or measurements. Hardware and precision vary across projects. For results reproduced by this lab, see the evidence level in the [community contribution index](../../community/README.md). The [November project survey](../../notes/2026-11-25-ideas-from-recent-b70-repos.md) records individual ideas and which ones the lab subsequently tried.
+Last checked 2026-12-06. Start with the table for the problem you are working on. Each entry links to the people who publish the code, patches, recipes or measurements. Hardware and precision vary across projects. For results reproduced by this lab, see the evidence level in the [community contribution index](../../community/README.md). The [November project survey](../../notes/2026-11-25-ideas-from-recent-b70-repos.md) and [December project & HF survey](../../notes/2026-12-06-repo-survey-and-wave8h-ideas.md) record individual ideas and which ones the lab subsequently tried.
 
 [vLLM on Intel](#vllm-on-intel-gpus) · [llama.cpp and native engines](#llamacpp-speculative-decoding-and-model-specific-engines) · [Quantization, offload and video](#quantization-expert-offload-and-video) · [Benchmarks and recipes](#benchmarks-recipes-and-build-notes) · [Upstream kernels and runtimes](#upstream-kernels-runtimes-and-tools)
 
@@ -32,7 +32,7 @@ Additional vLLM builds cover Nix packaging, a two-card text and image stack, and
 | B70 patch series and kernels. Look for expert caching and attention masks in arcint, prompt snapshots in otaliptus’s patch series, and documented cherry-picks in Hal9000AIML’s collection. | [marfrit/arcint](https://github.com/marfrit/arcint) · [otaliptus/b70-llm-notes](https://github.com/otaliptus/b70-llm-notes) · [Hal9000AIML’s GPU fixes](https://github.com/Hal9000AIML/arc-pro-b70-ubuntu-gpu-speedup-bugfixes) |
 | Inkling and DSpark. Compare native SYCL attention and expert offload, an ArcAngel variant, and a suffix-lookup drafter. | [itstxl/arcangel](https://github.com/itstxl/arcangel) · [Furthen64/arcangel_fayt](https://github.com/Furthen64/arcangel_fayt) · [arcitech-psp/inkling-arc](https://github.com/arcitech-psp/inkling-arc) |
 | Inkling in vLLM. Compare B70 serving, native SYCL/EXL3, and dndnglmw’s two-B65 port with TP2 and native NVFP4/MXFP8 experts. | [mgaruccio/vllm-inkling2-xpu](https://github.com/mgaruccio/vllm-inkling2-xpu) · [Danmoreng’s Inkling port](https://github.com/Danmoreng/intel-b70-inkling2-mini-vllm) · [dndnglmw/inkling2-xpu](https://github.com/dndnglmw/inkling2-xpu) |
-| Native engines. MachX has model-specific SYCL/XMX and multi-card paths. c0ven uses Level Zero directly. GRIMOIRE targets B70, LarcXe targets hybrid MoE on Arc, and inferzero targets Intel laptop iGPUs. | [Red-Weasel/machx-inference-engine](https://github.com/Red-Weasel/machx-inference-engine) · [avra-m3/c0ven](https://github.com/avra-m3/c0ven) · [doopeworld/GRIMOIRE](https://github.com/doopeworld/GRIMOIRE) · [lact-lab/LarcXe](https://github.com/lact-lab/LarcXe) · [rizagp/inferzero](https://github.com/rizagp/inferzero) |
+| Native engines. MachX has model-specific SYCL/XMX and multi-card paths. c0ven and inferzero use Level Zero directly (no SYCL). Xenithium and its Qwen4/B70 fork b-line use SYCL + recorded command-buffer graphs + DFlash-2/DDTree. GRIMOIRE targets B70 and LarcXe targets hybrid MoE on Arc. | [Niluthon/Xenithium](https://github.com/Niluthon/Xenithium) · [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) · [Red-Weasel/machx-inference-engine](https://github.com/Red-Weasel/machx-inference-engine) · [avra-m3/c0ven](https://github.com/avra-m3/c0ven) · [doopeworld/GRIMOIRE](https://github.com/doopeworld/GRIMOIRE) · [lact-lab/LarcXe](https://github.com/lact-lab/LarcXe) · [rizagp/inferzero](https://github.com/rizagp/inferzero) |
 | Strata family and alternate serving stacks. Check the backend for each kernel or measurement. The upstream engine includes multiple backends, XeStrata has separate ports, and the Windows port documents B70 operation. | [Niko1221/Strata](https://github.com/Niko1221/Strata) · [MistVVK/XeStrata](https://github.com/MistVVK/XeStrata) · [rakutuki/XeStrata-win-Arc](https://github.com/rakutuki/XeStrata-win-Arc) · [urakozz/intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server) · [labscommunity/cascadia](https://github.com/labscommunity/cascadia) |
 | Other model-specific examples. DeepSeek with host RAM on B70, sparse MoE reorder in llama.cpp, and ternary SYCL/XMX on B580. | [dingyiyuan/poorseek](https://github.com/dingyiyuan/poorseek) · [newjordan/NexN2-B70-Turbo](https://github.com/newjordan/NexN2-B70-Turbo) · [Torchit1/llama.cpp](https://github.com/Torchit1/llama.cpp) |
 
@@ -1048,6 +1048,31 @@ To add a source, link the upstream repository or the fork and branch carrying th
 ## B70 community source added 2026-11-28
 
 - **ljedrz/llama.cpp** maintains B70 kernels on `sycl-improvements` and Inkling graph and server changes on `inkling-2-mini-sycl-b70`. The two leads for lab testing are splitting long prompt attention across key blocks and handling the last 32 blocks of eligible Q8_0 matrix rows in one pass. Status is `community-reported` following a source review and local GGUF shape checks. [Generic SYCL branch](https://github.com/ljedrz/llama.cpp/tree/sycl-improvements) · [Inkling branch](https://github.com/ljedrz/llama.cpp/tree/inkling-2-mini-sycl-b70) · [Pinned revisions, prior trials and proposed tests](../../community/ljedrz-inkling2-sycl/STATUS.md)
+
+## B70 community & Hugging Face sources added 2026-12-06
+
+- **nxtlvlyt/b-line** (Apache-2.0 fork of **Niluthon/Xenithium** `8cabdb1e`, read-only audit 2026-12-06 — never cloned/executed):
+  - URLs: https://github.com/nxtlvlyt/b-line · https://github.com/Niluthon/Xenithium
+  - Status: mined (read-only); Wave-8G adopted clean-room Arcane equivalents for official Qwen4 chat template, 4-gram lookup drafting, and opt-in BF16 decode wire (`--decode-wire bf16`, refused in `lossless`).
+  - Hardware / claims: 1×–2× Arc Pro B70/B65 running `Qwen4-35B-A3B` RTN int4 repack (`KL=0.0445` vs BF16, `int8-v4` KV cache, `21.1 GB` int8 PLE pinned in host RAM via `XEN_PLE_RESIDENT=1`, `RadixArk/Qwen4-35B-A3B-Dflash2`, recorded SYCL command-buffer graphs, `XEN_LOOKUP=4`, `DDTree` 7-node draft tree). Reports ~370–443 tok/s on 2× B70 TP=2 (cannot run on 4× B70; `21.1 GB` RAM PLE does not fit 15 GiB host RAM without NVMe streaming; `install-deps.sh` pins oneAPI 2026.2 + NEO 26.35 system-wide — do not run blindly).
+  - Remaining high-ROI ideas queued for Arcane Wave-8H+: (1) recorded command-list / graph replay for `1×` decode, (2) 7-node best-first `DDTree` draft-tree verification (100% lossless), (3) int8/bf16 drafter weight option (`dflash_plan.cpp`).
+
+- **urakozz/intel-arc-inference-server** (updated 2026-12-06, read-only survey):
+  - URL: https://github.com/urakozz/intel-arc-inference-server
+  - Status: mined (read-only); key reference for **pure Level Zero + offline `ocloc` OpenCL C** (zero SYCL / zero `icpx`).
+  - Hardware / claims: 1×–2× Arc Pro B70 running Qwen4-35B-A3B + DFlash-2 (`289 t/s` 1× code, `303 t/s` 2× TP code, `876 t/s` 2× replica 8-req code; **`7,889–8,050 t/s` 1× prefill** and **`9,898 t/s` 2× TP prefill** at 32k; `524,288` context with int8 KV; host spends `97 µs/step` inside recorded L0 command lists; optional Hadamard-rotated W8A8 int8 XMX prefill `--prefill-backend l0-int8` giving `1.40–1.47×` prefill speedup).
+
+- **avra-m3/c0ven** & **rizagp/inferzero** (updated 2026-12-05/06, read-only survey):
+  - URLs: https://github.com/avra-m3/c0ven · https://github.com/rizagp/inferzero
+  - Status: mined (read-only) as direct-Level-Zero architectural references (both use raw Level Zero + OpenCL C `ocloc`, zero SYCL).
+  - Key details: `c0ven` compiles OpenCL C AOT per chip IP (`20.2.0` for `bmg-g31`) via `ocloc` and merged a 7-PR target-bound MTP/DFlash-2 drafter stack on 2026-12-05. `inferzero` documents Qwen4 GGUF layout (`docs/design-qwen4.md`), explicit GRF spill budgets (`spill_budget.txt`), and Level Zero argument-cache & TDR lessons (`docs/device-lost-recording.md`).
+
+- **itstxl/arcangel**, **MistVVK/XeStrata**, **doopeworld/GRIMOIRE**, **Red-Weasel/machx-inference-engine**, **otaliptus/b70-llm-notes** (updated 2026-11-30 to 2026-12-05, read-only survey):
+  - Status: mined (read-only) for Wave-8H+ ideas; see [2026-12-06 repo survey & Wave-8H ideas](../../notes/2026-12-06-repo-survey-and-wave8h-ideas.md) for the full ranked table (repacked K-quant Q4 decode, XMX ESIMD FP16 DPAS chunked DeltaNet scan, zero-host-sync grouped MoE prefill, learned speculative check policy, multi-user batched DFlash-2, ring-shared drafter KV).
+
+- **Official Hugging Face Qwen4-35B-A3B & Drafter Ecosystem** (checked 2026-12-06):
+  - URLs: https://huggingface.co/Qwen/Qwen4-35B-A3B · https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 · https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2 · https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B
+  - Status: mined. Verified local `RadixArk/Qwen4-35B-A3B-Dflash2/model.safetensors` SHA-256 (`50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`) matches latest upstream (`AL=4.664` greedy pooled, only published high-AL Qwen4-35B-A3B drafter as of 2026-12-06; `dymoo/Qwen4-35B-A3B-DFlash2` Apache-2.0 tapping `[1,10,19,28,38]` is in training, watchlist). Confirmed official Qwen4 sampling defaults (`thinking`: `T=1.0, top_p=0.95, top_k=20, presence_penalty=0.0`; `non-thinking`: `T=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`), span-by-span control-token encoding (`encoding_qwen4.py`), and Qwen4 NVFP4 QAT KV cache recommendation (`--kv-cache-dtype nvfp4`, keep draft KV `bf16`).
 
 ## Source Hygiene Rules
 
