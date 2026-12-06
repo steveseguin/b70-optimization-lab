@@ -25,6 +25,15 @@ engine: vllm | engineVersion: 0.31.0+xpu.llmscaler | quantization: GPTQ-Int4
   ctx \ conc     1       24              48              64              96
   0              16.1    391.0 (23/24)   718.8 (46/48)   932.5 (62/64)   1217.4
 
+  Legend: the (x/y) marks are lmx's completed/requested stream counts for that
+  concurrency cell — e.g. (23/24) = 23 of the 24 streams finished within the
+  measurement window and contributed to the aggregate; the odd stream did not
+  produce >=2 measured output tokens by the boundary and is excluded from the
+  per-cell aggregate. conc 1 and conc 96 printed no fraction (all streams
+  counted). Per-request breakdown is in the matrix JSON under request_samples.
+  NOTE: lmx c1 = 16.1 is the WARM single-stream rate; the 10.6 in section A's
+  c1 row was a cold first request (wall-clock included TTFT + first-call warmup).
+
   Client request latency p50/p90 (ms), ctx 0:
   conc 1  : 15.9k / 15.9k
   conc 24 : 15.8k / 15.9k
