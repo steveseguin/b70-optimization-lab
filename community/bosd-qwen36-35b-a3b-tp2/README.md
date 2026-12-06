@@ -32,14 +32,15 @@ host. Peak measured aggregate throughput **~1268 tok/s at concurrency 96** on th
 For dual-B70 vLLM-XPU TP2 serving of Qwen3.6-35B-A3B GPTQ-Int4, image
 `0.31.0-b1-experimental` serves where `1.5` hangs post-init; measured aggregate
 throughput scales near-linearly to concurrency 64 and peaks at ~1268 tok/s at
-concurrency 96. Single-stream is ~10.6 tok/s (TP2 communication overhead; TP2's
-value here is aggregate throughput and fitting a >24 GB model, not latency).
+concurrency 96. Warm single-stream is ~16 tok/s (lmx c1 = 16.1; the 10.6 in the
+ThreadPool table below was a cold first request — see Results). TP2's value here
+is aggregate throughput and fitting a >24 GB model, not single-stream latency.
 
 ## Environment
 
 | Field | Value |
 | --- | --- |
-| GPU model / count / VRAM | 2× Intel Arc Pro B70, 32 GB each (host also has 1× B60, not used for this run); `ZE_AFFINITY_MASK=1,2` |
+| GPU model / count / VRAM | 2× Intel Arc Pro B70, 32 GB each (host also has 1× B60, not used for this run); `ZE_AFFINITY_MASK=1,2` — host-specific (a B60 sits at index 0; a 2×B70-only host uses `0,1`, overridable in the recipe script) |
 | Interconnect | ASRock TRX50 / Threadripper 9960X; both B70s on CPU-attached PCIe (TP2 is not link-bound on this class per prior lab A/B) |
 | Host RAM | 62 GB (see "Host-RAM gating" — all other GPU services must be stopped first) |
 | OS / kernel | Fedora 44 / kernel 7.3.4 |
@@ -47,6 +48,7 @@ value here is aggregate throughput and fitting a >24 GB model, not latency).
 | compute-runtime / level-zero | 26.35.39758.21 |
 | Engine / image | `docker.io/intel/llm-scaler-vllm:0.31.0-b1-experimental` (Docker Hub 2026-10-12, 19.7 GB on disk) |
 | vLLM version | `0.31.0+xpu.llmscaler` (from the server banner; the `1.5` image that hangs reports `0.26.1.dev0+g568afb3a1`) |
+| Image digests | `1.5` = `sha256:52218ad85513ab6686d4c090c83c2bd8c5b02423c63aa4dabd41837fe641fe3b`; `0.31.0-b1-experimental` = `sha256:a397e04d66494637862b1927ee92ab4dd8b2f03f0dc9d359ec9536959a88e704` (current Docker Hub manifests; the experimental tag is mutable, so it may have moved since the run) |
 | Model repo / revision | `Qwen3.6-35B-A3B`, GPTQ-Int4 (local GPTQ export; `qwen3_5_moe` / GatedDeltaNet hybrid MoE, 256 experts, ~A3B active) |
 | Quantization | weights GPTQ-Int4 (`XPUwNa16LinearKernel` / auto_gptq); KV auto (fp16); dtype float16 |
 | Prompt / output / context | ~45-token prompt, 256 output tokens (`ignore_eos` for a fixed decode length), `--max-model-len 8192` |
@@ -93,17 +95,20 @@ Aggregate decode throughput, 256 tokens/request, `ignore_eos`, warm engine:
 
 | concurrency | aggregate tok/s | per-stream tok/s |
 | --- | --- | --- |
-| 1 | 10.6 | 10.6 |
+| 1 | 10.6† | 10.6† |
 | 24 | 399 | 16.6 |
 | 48 | 765 | 15.9 |
 | 64 | 985 | 15.4 |
 | 96 | **1268** | 13.2 |
 
-Near-linear to concurrency 64 (per-stream barely drops); the knee is ~64–96.
-Single-stream is below a single-card Int4 decode of the same family, as
-expected for TP2 cross-card communication overhead — the win is aggregate
-throughput at concurrency and the ability to serve a model too large to prefer
-on one card, not single-request latency.
+†The concurrency-1 ThreadPool row (10.6) was a **cold first request** — its
+wall-clock includes TTFT and first-call warmup, which is why per-stream at
+concurrency 24 (16.6) comes out *higher* than at 1. The trustworthy **warm**
+single-stream rate is **~16 tok/s** (lmx c1 = 16.1, matching its 15.9 s p50 for
+256 tokens, below). Near-linear to concurrency 64 (per-stream barely drops); the
+knee is ~64–96. TP2's value here is aggregate throughput at concurrency and the
+ability to serve a model too large to prefer on one card, not single-request
+latency.
 
 Independently re-measured with `lmx speed-test matrix run` (the LocalMaxxing CLI's
 own sustained-decode method, `benchVersion 0.7.7`, 256 max-tokens, ctx 0) —
