@@ -76,7 +76,24 @@ public:
             cfg = gguf.cfg;
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
-            if (cfg.arch != "qwen4exp") xebit4_set_multi_gpu(cards.size() > 1);
+            if (cfg.arch != "qwen4exp") {
+                bool all_neo_2644 = false;
+                if (cards.size() > 1) {
+                    try {
+                        auto gpus = enumerate_intel_gpus();
+                        all_neo_2644 = !cards.empty();
+                        for (int c : cards) {
+                            if (c < 0 || c >= static_cast<int>(gpus.size()) || !l0_driver_at_least_neo_26_44(gpus[c])) {
+                                all_neo_2644 = false;
+                                break;
+                            }
+                        }
+                    } catch (...) {
+                        all_neo_2644 = false;
+                    }
+                }
+                xebit4_set_multi_gpu(cards.size() > 1, all_neo_2644);
+            }
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
 

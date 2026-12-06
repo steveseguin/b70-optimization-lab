@@ -374,17 +374,23 @@ inline bool xebit4_int8_prefill_for_mode(QualityMode m) noexcept {
     return true;
 }
 
-// Multi-GPU TP>1 flag: on TP>1, Intel Level Zero NEO's per-thread Indirect Object Heap (IOH)
-// takes a driver-global pthread_rwlock_wrlock on ESIMD (simd_size=1) launches with WG>=16..64.
-// Keeping ESIMD WG<=8 on TP>1 cuts 4-GPU barrier skew by 8-10x (75us -> 9us), while TP=1
-// keeps peak-BW WG=16/32 configurations with zero multi-GPU contention.
+// Multi-GPU TP>1 flag: on legacy NEO 26.22 (build 38646), Intel Level Zero's per-thread Indirect
+// Object Heap (IOH) takes a driver-global pthread_rwlock_wrlock on ESIMD (simd_size=1) launches
+// with WG>=16..64. Keeping ESIMD WG<=8 on TP>1 cuts 4-GPU barrier skew by 8-10x on NEO 26.22.
+// On NEO >= 26.44.40734.8 (all selected TP devices passing l0_driver_at_least_neo_26_44), this cap
+// is lifted automatically (running the same fast TP=1 kernel families; MTP=0 == MTP == DFlash-2 ==
+// P2P == Host remains 100% bit-exact). Set B70_MULTI_GPU_WG_CAP=1 to force legacy 26.22 reduction order.
 inline std::atomic<bool>& xebit4_multi_gpu_flag() {
     static std::atomic<bool> flag{false};
     return flag;
 }
-inline void xebit4_set_multi_gpu(bool multi_gpu) noexcept {
-    // Allow opting out of the legacy NEO 26.22 IOH WG<=8 cap on newer drivers (e.g. NEO 26.44+).
-    if (!env_flag("B70_MULTI_GPU_WG_CAP", true)) multi_gpu = false;
+inline void xebit4_set_multi_gpu(bool multi_gpu, bool driver_wg_cap_fixed = false) noexcept {
+    const char* env_cap = std::getenv("B70_MULTI_GPU_WG_CAP");
+    if (env_cap && env_cap[0] != '\0') {
+        if (!env_flag("B70_MULTI_GPU_WG_CAP", true)) multi_gpu = false;
+    } else if (driver_wg_cap_fixed) {
+        multi_gpu = false;
+    }
     xebit4_multi_gpu_flag().store(multi_gpu, std::memory_order_relaxed);
 }
 inline bool xebit4_is_multi_gpu() noexcept {

@@ -2077,7 +2077,10 @@ public:
         // Skip MoE experts with K < 512 (nb == 1 under TP=2/4 n_ff-split): 1-block planar scatters a single 210B block
         // across 4 non-contiguous streams, whereas K >= 512 (1x MoE nb=2, lm_head/mtp_lm_head nb=8) is a solid win!
         if (env_flag("B70_KQUANT_PLANAR", true)) {
-            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", true);
+            // Wave-8M: keep raw Q6_K by default when B70_GGUF_FAST_ESIMD=1 so Q6_K MoE down layers
+            // hit XMX prefill (+24.5% P2048) and MoeDownQ6KEsimdKernel (1 launch/layer), and Q6_K
+            // lm_head / df2_lm_head hit Q6KSmallMEsimdKernel (2.31x faster df2_lm_head).
+            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", !env_flag("B70_GGUF_FAST_ESIMD", true));
             const bool allow_q5k = env_flag("B70_Q5K_PLANAR", false);
             const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
             const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
@@ -2125,7 +2128,6 @@ public:
             throw std::runtime_error(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
                                      ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
-        if (is_xe) xebit4_set_multi_gpu(tp > 1);
         if (num_slots > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
                                      " wide slots (got " + std::to_string(num_slots) + ")");
@@ -2343,6 +2345,13 @@ public:
                 }
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
+        }
+        if (is_xe) {
+            bool all_neo_2644 = !devs.empty();
+            for (const auto& dc : devs) {
+                if (!l0_driver_at_least_neo_26_44(dc.dev)) { all_neo_2644 = false; break; }
+            }
+            xebit4_set_multi_gpu(tp > 1, all_neo_2644);
         }
         if (tp > 1) {
             q_copy.reserve(tp);

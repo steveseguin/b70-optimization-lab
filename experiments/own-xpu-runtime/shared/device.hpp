@@ -1834,6 +1834,7 @@ struct L0FastApi {
                                           ze_ipc_memory_flags_t, void**);
     using FnCloseIpc    = ze_result_t (*)(ze_context_handle_t, const void*);
     using FnPutIpc      = ze_result_t (*)(ze_context_handle_t, ze_ipc_mem_handle_t);
+    using FnDriverProps = ze_result_t (*)(ze_driver_handle_t, ze_driver_properties_t*);
 
     FnAppendCopy  append_copy  = nullptr;
     FnAppendBar   append_bar   = nullptr;
@@ -1856,6 +1857,7 @@ struct L0FastApi {
     FnOpenIpc     open_ipc     = nullptr;
     FnCloseIpc    close_ipc    = nullptr;
     FnPutIpc      put_ipc      = nullptr;
+    FnDriverProps driver_props = nullptr;
     bool ok = false;
     bool ipc_ok = false; // the peer-import set above resolved (independent of `ok`)
 
@@ -1886,6 +1888,7 @@ struct L0FastApi {
             a.open_ipc     = reinterpret_cast<FnOpenIpc>(dlsym(h, "zeMemOpenIpcHandle"));
             a.close_ipc    = reinterpret_cast<FnCloseIpc>(dlsym(h, "zeMemCloseIpcHandle"));
             a.put_ipc      = reinterpret_cast<FnPutIpc>(dlsym(h, "zeMemPutIpcHandle"));
+            a.driver_props = reinterpret_cast<FnDriverProps>(dlsym(h, "zeDriverGetProperties"));
             a.ok = a.append_copy && a.append_bar && a.append_wait &&
                    a.ev_query && a.ev_reset && a.ev_sync && a.ev_host_sig &&
                    a.pool_create && a.pool_destroy && a.ev_create && a.ev_destroy &&
@@ -1978,5 +1981,39 @@ inline ze_command_list_handle_t create_l0_bcs_imm_cl(const DeviceContext& dc) no
     return nullptr;
 }
 #endif
+
+// Check whether an Intel Level Zero NEO compute-runtime device is at least NEO 26.44.40734.8
+// (the first verified release where the legacy NEO 26.22 ESIMD IOH WG<=8 lock contention is fixed).
+// Fails closed (returns false) on unrecognized driver version formats.
+inline bool l0_driver_at_least_neo_26_44(const sycl::device& dev) noexcept {
+    constexpr uint32_t kNeo2644Build = 40734u;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    try {
+        const auto& api = L0FastApi::get();
+        if (api.driver_props && dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+            auto ze_drv = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev.get_platform());
+            ze_driver_properties_t props{};
+            props.stype = ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES;
+            if (api.driver_props(ze_drv, &props) == ZE_RESULT_SUCCESS && props.driverVersion != 0) {
+                const uint32_t maj = (props.driverVersion >> 24) & 0xFFu;
+                const uint32_t min = (props.driverVersion >> 16) & 0xFFu;
+                const uint32_t bld = props.driverVersion & 0xFFFFu;
+                // Intel NEO Level Zero packed version: (1, 3, build) — e.g. 26.22 = (1,3,38646), 26.44 = (1,3,40734).
+                if (maj == 1u) return (min > 3u) || (min == 3u && bld >= kNeo2644Build);
+                return (maj >= 2u && maj <= 10u);
+            }
+        }
+    } catch (...) {}
+#endif
+    try {
+        const std::string dv = dev.get_info<sycl::info::device::driver_version>();
+        unsigned int a = 0, b = 0, c = 0;
+        if (std::sscanf(dv.c_str(), "%u.%u.%u", &a, &b, &c) == 3) {
+            if (a == 1u) return c >= kNeo2644Build;                      // L0-style "1.18.40734+8" vs "1.15.38646+7"
+            if (a >= 24u && a <= 99u) return (a > 26u) || (a == 26u && b >= 44u); // Calendar-style "26.44.40734"
+        }
+    } catch (...) {}
+    return false;
+}
 
 } // namespace b70

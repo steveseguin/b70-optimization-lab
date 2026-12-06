@@ -92,4 +92,32 @@ Status: Living master backlog (follow-up to [2026-12-06-repo-survey-and-wave8h-i
 1. **Quick Probes (1 session):** `R1` (standalone Level Zero P2P micro-probe on `TP=2`/`4`) + `R2` (userspace `NEO 26.44` A/B benchmark).
 2. **Wave-8K (Prefill + GGUF Rocket):** `K1` (`XeBit4` exact-weight `INT8 × INT8` XMX prefill) + `K2` (chunkwise WY XMX DPAS GDN prefill) + `K3` (planar-repacked GGUF K-quant MoE experts).
 3. **Wave-8L (Long Context + Multi-Turn Agent Power):** `Q1` (official Qwen4 NVFP4 QAT KV) + `R3` (opt-in `--ple-vram`) + `S2` (live prefix continuation + post-EOS rollback) + `S3` (official Qwen4 sampling defaults, thinking budget, loop guard, timings).
-4. **Wave-8M (Concurrency & Remaining Decode Floor):** `S1` (multi-request batched DFlash-2 + shared prompt prefill) + `K5` (`Q8_K4` / single-launch FlashDecoding) + `K6` (opt-in 16-bit GDN state) + `K9` (command-list replay if still worthwhile).
+4. **Wave-8M (In Flight — GGUF Decode Rocket, DFlash-2 Trunk Fusion & NEO 26.44 Auto-Lift):** `K3` (`shared/xe2_gguf_moe_fast.hpp` grouped `Q5_K`/`Q6_K` MoE down + fast `Q6_K` `lm_head`/shortlist), `qwen4_dflash2.hpp` fused trunk (`87 -> 62-67` launches, 100% bit-exact), and `l0_driver_at_least_neo_26_44()` + `scripts/run_neo2644.sh`.
+5. **Wave-8N+ (Next):** Fused `TpP2pReduce + hc_post_combine_and_norm` (-79 launches/step across all TP=2/4 lanes), DFlash-2 `AttnSpanK` kernel optimization (24-43% of `df2_trunk`), `Q5` I-quant GPU kernels (`GSQ-RCO-IQ3_S`), `Q1` NVFP4 QAT KV, `R3` `--ple-vram`, `S1`/`S2`/`S3`.
+
+---
+
+## 7. Low-Priority Background Track — Small-Model Framework Hardening & Ecosystem Bench (<= 16 GB Intel GPUs)
+
+**Goal (Strategic, Non-Blocking):** Use popular, tiny-footprint (`1–13 GB`) trending Hugging Face models targeting `<= 16 GB` Intel Arc GPUs (B580 12 GB, A770/B50 16 GB, Lunar/Panther Lake iGPUs) as **rapid shared-framework stress tests, CI canaries, and cross-pollination sources** — NOT to overfit model-specific hacks, but to harden Arcane's shared primitives (`dense_graph`, `gemma4_graph`, `qwen35_graph`, FA2, MoE router, quant formats) and harvest third-party Intel Xe/SYCL optimization ideas from ecosystems around these models.
+
+**Placement & Priority Policy:**
+- Strictly **low priority** — never preempts Qwen4 North Star waves or touches `/mnt/fast-ai` NVMe.
+- Download/stage opportunistically on spare CPU/network cycles into `/media/steve/extended-ssd/llm-models/canary-bench/` (160 GiB free).
+- Any third-party Intel repo optimizations discovered around these models follow the same strict **read-only inspection + clean-room implementation** policy.
+
+| Priority | Model (HF) | Disk / VRAM | Arch / Quant | Shared-Framework Benefit & Ecosystem Pull |
+|---|---|---|---|---|
+| **B1 (Tier 1 Canary)** | `openbmb/MiniCPM5-2B-GGUF` (`Q4_K_M`, 1.45 GB) | 1.5–2.5 GB | `llama` (`L=42, H=2048, 16/2, HD=128, θ=5M`) | Ultra-fast CI canary for `dense_graph.hpp`; stresses deep `L=42` launch overhead, `gqa=8`, and `5M` RoPE theta at `400+ tok/s`. |
+| **B2 (Tier 1 Canary)** | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB` / `google/gemma-4-E4B-it` / `google/cellgemma-e4b` (`Q4_K_M`, 5.76 GB) | 4–6 GB | Dense `gemma4_text` (`L=42, H=2560, 8/2, HD=256, SWA=512`, PLE + KV sharing) | Unlocks **three** trending models at once by generalizing `gemma4_graph.hpp` from 26B MoE to dense E2B/E4B; stresses `SWA=512` + `HD=256` + KV sharing. |
+| **B3 (Tier 1 Canary)** | `Qwen/Qwen3.5-4B` (`Q4_K_M`, ~2.5 GB) | ~2.5 GB | `qwen3_5` (GDN + Attn hybrid) | Instant ~1 s load regression canary for `qwen35_graph.hpp`, GDN, and FA2 kernels without loading 27B/35B checkpoints. |
+| **B4 (Tier 2 Quant/Graph)** | `openai/gpt-oss-20b` (~11–13 GB MXFP4/Q4) | 11–13 GB | `gpt_oss` (`L=24, H=2880, 64/8, HD=64, 32×4 MoE, SWA=128`, attn bias+sinks, native `MXFP4`) | Highest 12–16 GB user magnet; forces non-power-of-2 `H=2880` alignment, `HD=64` FA2, attention sinks, and native Xe2 `MXFP4` (`E2M1 + E8M0`) kernels. |
+| **B5 (Tier 2 Quant)** | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (`PTQ1_0-mtp`, 5.8 GB) | < 6 GB | `qwen3_5` (`Qwen3.8-27B + MTP`) in 1.58-bit ternary (`PTQ1_0`) | Graph + MTP already exist in Arcane — only needs a shared Xe2 ESIMD `PTQ1_0` ternary GEMV kernel to run 27B+MTP on 8–12 GB Intel GPUs. |
+| **B6 (Tier 2 MoE)** | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (`Q4_K_M` 8.5 GB / `Q8_0` 14.9 GB) | 8.5–15 GB | `minicpm5_moe` (`L=28, H=2048, 32/2, HD=128, top_k=16`) | Hardens shared MoE router & kernels at `top_k=16` and `gqa=16` (2× current Qwen4/Gemma4 `top_k=8, gqa=8`). |
+| **B7 (Tier 2 Hybrid/NVFP4)** | `LiquidAI/LFM3-1.7B-GGUF` (`Q4_K_M` 1.0 GB / `NVFP4` 1.2 GB) | 1.0–1.2 GB | `lfm3` (`L=24`: conv + full + SWA, `HD=128`) | Tiny 1.2 GB testbed for shared `NVFP4` (`UE4M3`) GPU weight kernels and short-conv + SWA hybrids. |
+| **B8 (Shared I-Quants)** | `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` & `Qwen4-35B-A3B-GSQ-RCO-GGUF` | 5–16 GB | `inkling2` / `qwen4exp` (`IQ1_M..IQ4_XS`) | Overlaps directly with `Q5` — adding the 7 shared I-quant GPU kernels unlocks both trending GSQ-RCO lines and fits Qwen4-35B-A3B core weights on 16 GB cards. |
+
+**Recommended First Opportunistic Prep (when spare CPU/network is free):**
+1. Download `B1` (`MiniCPM5-2B-GGUF Q4_K_M`, 1.45 GB) + `B2` (`NVIDIA-Nemotron-3.5-Bolt-E4B-4GB Q4_K_M`, 5.76 GB) + `B3` (`Qwen3.5-4B Q4_K_M`, 2.5 GB) to `/media/steve/extended-ssd/llm-models/canary-bench/` (~9.7 GB total) as an ultra-fast shared-framework regression & micro-launch testbed.
+2. Survey read-only Intel Arc / SYCL / OpenVINO / llama.cpp-SYCL / community optimizations for `MXFP4`, `PTQ1_0`, `SWA`, and `top_k=16` MoE to extract framework-wide Xe2 techniques that also feed back into Qwen4 (`XeBit4` / `GGUF` / `BF16`).
+

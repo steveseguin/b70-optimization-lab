@@ -472,6 +472,430 @@ struct AttnCombK {
     }
 };
 
+// ---- Wave-8M fused trunk kernels (B70_DF2_FUSED=1, default) ------------------------------------------------------
+// Each one reproduces the bits of the unfused kernel chain it replaces (same expressions, same reduction trees, same
+// sub-group widths, -ffp-contract=off). The A/B harness compares B70_DF2_FUSED=0 and =1 bit for bit.
+
+// launch_rmsnorm's SLM tree (WG = 256: ssum[tid] += ssum[tid + st] for st = 128 .. 1) in 2 barriers: the 256 per-thread
+// partials go to SLM once, then sub-group 0 lane L holds virtual threads L + 16m (m = 0..15) and runs the levels
+// st >= 16 in registers (same pairs) and st = 8 .. 1 with xor shuffles (lane L < st adds lane L + st; IEEE addition is
+// commutative, so each pair gives the stored tree's bits). Returns ssum[0] of the stock tree to every lane.
+inline float rms_tree256(sycl::nd_item<1> it, float s, float* ssum) {
+    const auto sg = it.get_sub_group();
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int sgi = static_cast<int>(sg.get_group_linear_id());
+    const int ln = static_cast<int>(sg.get_local_linear_id());
+    ssum[tid] = s;
+    sycl::group_barrier(it.get_group());
+    if (sgi == 0) {
+        float p[16];
+#pragma unroll
+        for (int m = 0; m < 16; ++m) p[m] = ssum[ln + 16 * m];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) p[m] = p[m] + p[m + 8];   // st = 128
+#pragma unroll
+        for (int m = 0; m < 4; ++m) p[m] = p[m] + p[m + 4];   // st = 64
+#pragma unroll
+        for (int m = 0; m < 2; ++m) p[m] = p[m] + p[m + 2];   // st = 32
+        float v = p[0] + p[1];                                 // st = 16
+#pragma unroll
+        for (int st = 8; st > 0; st >>= 1) v = v + sycl::permute_group_by_xor(sg, v, static_cast<uint32_t>(st));
+        if (ln == 0) ssum[256] = v;
+    }
+    sycl::group_barrier(it.get_group());
+    return ssum[256];
+}
+
+// [conv(side 1) + residual], then RMSNorm of the row (replaces ConvK(side 1, add) + launch_rmsnorm, or with
+// do_conv = 0 launch_rmsnorm alone). One 256-lane work-group per block row t: x[t][c] += sum_tap w * ao[t - tap][c]
+// exactly as ConvK, then out[t - out_row0] = x[t] * (rsqrt(mean(x[t]^2) + eps) * post_scale) * nw with
+// launch_rmsnorm's per-thread order (i = tid, tid + 256, ...) and tree (rms_tree256). Rows t < out_row0 update x only.
+struct ConvResNormK {
+    static constexpr int WG = 256;   // launch_rmsnorm's work-group: same per-thread sums, same tree
+    static constexpr int NPER = E / WG;
+    static_assert(E % WG == 0, "ConvResNormK: geometry");
+    const float* ao;          // [rows][E] conv input
+    const float* dyn;         // [rows][CPROJ]
+    const float* base;        // [2][CONV_K][E]
+    float* x;                 // [rows][E] residual, updated in place (row t by work-group t only)
+    const float* nw;          // [E] norm weight
+    float* out;               // norm output, row t at out + (t - out_row0) * E
+    int out_row0;
+    int do_conv;
+    float eps;
+    float post_scale;         // 1.0f at run time, as launch_rmsnorm's default argument
+    sycl::local_accessor<float, 1> ssum;   // [WG + 1]
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const float* bs = do_conv ? (base + static_cast<size_t>(1) * CONV_K * E) : nullptr;
+        const float* dr = do_conv ? (dyn + static_cast<size_t>(t) * CPROJ + static_cast<size_t>(1) * CONV_K * NGROUPS) : nullptr;
+        float* xr = x + static_cast<size_t>(t) * E;
+        float xv[NPER];
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) {
+            const int c = tid + k * WG;
+            float v = xr[c];
+            if (do_conv) {
+                const int g = c / CONV_G;
+                float acc = 0.0f;
+#pragma unroll
+                for (int tap = 0; tap < CONV_K; ++tap) {
+                    const float w = bs[static_cast<size_t>(tap) * E + static_cast<size_t>(c)] + dr[tap * NGROUPS + g];
+                    const float hv = (t >= tap) ? ao[static_cast<size_t>(t - tap) * E + static_cast<size_t>(c)] : 0.0f;
+                    const float term = w * hv;
+                    acc = (tap == 0) ? term : (acc + term);
+                }
+                v = v + acc;
+                xr[c] = v;
+            }
+            xv[k] = v;
+            s += v * v;
+        }
+        float wv[NPER];   // norm weights loaded before the reduction (one dependent round trip fewer)
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) wv[k] = nw[tid + k * WG];
+        const float tot = rms_tree256(it, s, &ssum[0]);
+        if (t < out_row0) return;
+        const float inv = sycl::rsqrt(tot / static_cast<float>(E) + eps) * post_scale;
+        float* om = out + static_cast<size_t>(t - out_row0) * E;
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) om[tid + k * WG] = xv[k] * inv * wv[k];
+    }
+};
+
+// Dynamic-conv kernel projection (Q8_0_P [CPROJ][E]) + conv(side 0) (replaces launch_gemm(cproj) + ConvK(side 0)).
+// Work-group g (one per conv group, 8 SG16s) computes the 4 cproj rows (side, tap) of group g for all MC block rows.
+// Sub-group s owns GemvKParQ8PKernel<8, MC>'s K slice s for all 4 rows at once (the activation float4s are loaded once
+// and shared); every row keeps the stock per-lane mac order, the same sub-group reduction and the same 8-partial
+// reduction (+ bias-or-0). Then dyn is written and conv(side 0) runs for the group's 16 channels x MC rows.
+// Bit-identical to the stock call only where launch_gemm itself picks GemvKParQ8PKernel<8, M> (cproj_fused_exact).
+template <int MC>
+struct CprojConvK {
+    static constexpr int WG_SG = 8;                  // the stock kernel's WG_SG (K split)
+    static constexpr int NJ = 2 * CONV_K;            // (side, tap) rows per conv group
+    static constexpr int WG = WG_SG * QSG;           // 128
+    static_assert(MC >= 1 && MC <= B && B * CONV_G == WG && NJ <= WG_SG, "CprojConvK: geometry");
+    const uint8_t* W;         // planar Q8_0_P: int8 [CPROJ][E], then FP16 scales [CPROJ][E/32]
+    const float* hh;          // [MC][E]
+    float* dyn;               // [MC][CPROJ]
+    const float* base;        // [2][CONV_K][E] (side 0 used)
+    float* xc;                // [MC][E]
+    const float* bias;        // nullptr at run time (launch_gemm's default), kept as a runtime load like the stock kernel
+    sycl::local_accessor<float, 1> s_acc;   // [NJ][MC][WG_SG]
+    sycl::local_accessor<float, 1> s_dyn;   // [CONV_K][MC] side-0 taps
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int N = CPROJ;
+        constexpr int K = E;
+        constexpr int n_blocks = K / 32;
+        const auto sg = it.get_sub_group();
+        const int g = static_cast<int>(it.get_group(0));
+        const int li = static_cast<int>(it.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int blk_half = lane >> 3;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(W + static_cast<size_t>(N) * static_cast<size_t>(K));
+
+        float acc[NJ][MC];
+#pragma unroll
+        for (int jr = 0; jr < NJ; ++jr) {
+#pragma unroll
+            for (int m = 0; m < MC; ++m) acc[jr][m] = 0.0f;
+        }
+        const int total_pairs = n_blocks >> 1;
+        const int p_per_sg = (total_pairs + WG_SG - 1) / WG_SG;
+        const int b_start = (sg_id * p_per_sg) * 2;
+        int b_end = b_start + p_per_sg * 2;
+        if (b_end > n_blocks) b_end = n_blocks;
+        for (int b0 = b_start; b0 < b_end; b0 += 16) {
+            const int rem_b = b_end - b0;
+            const int lim_b = (rem_b < 16) ? rem_b : 16;
+            float d_vec[NJ];
+#pragma unroll
+            for (int jr = 0; jr < NJ; ++jr) {
+                const int row = jr * NGROUPS + g;   // = side * CONV_K * NGROUPS + tap * NGROUPS + g
+                d_vec[jr] = (lane < lim_b)
+                    ? ::b70::f16_bits_to_f32(sc[static_cast<size_t>(row) * static_cast<size_t>(n_blocks) + static_cast<size_t>(b0 + lane)])
+                    : 0.0f;
+            }
+            for (int bi = 0; bi < lim_b; bi += 2) {
+                const int k_off = (b0 + bi) * 32 + lane * 4;
+                sycl::float4 xv[MC];
+#pragma unroll
+                for (int m = 0; m < MC; ++m) {
+                    const float* hp = hh + static_cast<size_t>(m) * K + k_off;
+                    xv[m] = sycl::float4(hp[0], hp[1], hp[2], hp[3]);
+                }
+#pragma unroll
+                for (int jr = 0; jr < NJ; ++jr) {
+                    const int row = jr * NGROUPS + g;
+                    const uint8_t* wp = W + static_cast<size_t>(row) * static_cast<size_t>(K) + k_off;
+                    const uint32_t q4 = static_cast<uint32_t>(wp[0]) |
+                                        (static_cast<uint32_t>(wp[1]) << 8) |
+                                        (static_cast<uint32_t>(wp[2]) << 16) |
+                                        (static_cast<uint32_t>(wp[3]) << 24);
+                    const float d = sycl::select_from_group(sg, d_vec[jr], static_cast<uint32_t>(bi + blk_half));
+                    const float w0 = static_cast<float>(static_cast<int8_t>( q4        & 0xFFu));
+                    const float w1 = static_cast<float>(static_cast<int8_t>((q4 >>  8) & 0xFFu));
+                    const float w2 = static_cast<float>(static_cast<int8_t>((q4 >> 16) & 0xFFu));
+                    const float w3 = static_cast<float>(static_cast<int8_t>((q4 >> 24) & 0xFFu));
+#pragma unroll
+                    for (int m = 0; m < MC; ++m) {
+                        const float dot4 = ::b70::mac(::b70::mac(::b70::mac(w0 * xv[m].x(), w1, xv[m].y()), w2, xv[m].z()), w3, xv[m].w());
+                        acc[jr][m] = ::b70::mac(acc[jr][m], d, dot4);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int jr = 0; jr < NJ; ++jr) {
+#pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                const float sg_sum = sycl::reduce_over_group(sg, acc[jr][m], sycl::plus<float>());
+                if (lane == 0) s_acc[(jr * MC + m) * WG_SG + sg_id] = sg_sum;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+
+        if (sg_id < NJ) {   // sub-group jr finishes row jr exactly as the stock kernel's sub-group 0 does
+            const int jr = sg_id;
+            const int row = jr * NGROUPS + g;
+            const float bv = bias ? bias[row] : 0.0f;
+#pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                const float v = (lane < WG_SG) ? s_acc[(jr * MC + m) * WG_SG + lane] : 0.0f;
+                const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                if (lane == 0) {
+                    const float val = tot + bv;
+                    dyn[static_cast<size_t>(m) * N + static_cast<size_t>(row)] = val;
+                    if (jr < CONV_K) s_dyn[jr * MC + m] = val;
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+
+        // conv(side 0) on channels [g * CONV_G, (g + 1) * CONV_G) of rows 0..MC-1 (ConvK's expressions).
+        const int t = li / CONV_G;
+        if (t < MC) {
+            const int c = g * CONV_G + (li % CONV_G);
+            float cacc = 0.0f;
+#pragma unroll
+            for (int tap = 0; tap < CONV_K; ++tap) {
+                const float w = base[static_cast<size_t>(tap) * E + static_cast<size_t>(c)] + s_dyn[tap * MC + t];
+                const float hv = (t >= tap) ? hh[static_cast<size_t>(t - tap) * E + static_cast<size_t>(c)] : 0.0f;
+                const float term = w * hv;
+                cacc = (tap == 0) ? term : (cacc + term);
+            }
+            xc[static_cast<size_t>(t) * E + static_cast<size_t>(c)] = cacc;
+        }
+    }
+};
+
+// AttnSpanK on RH_ query rows per work-group, with AttnCombK folded in when the block needs a single span.
+// Each output's arithmetic is RH-independent (a row's scores are fma chains over d, its softmax is one sub-group's
+// sweep, its P.V is an fma chain over keys; spans and 128-key chunks are unchanged), so RH_ = 8 doubles the
+// work-groups at short context with AttnSpanK's bits. nch == 1: the span is combined in registers with AttnCombK's
+// expressions (max from -inf, f = exp(m - mx), su / ov seeded with 0.0f) and written to out; nch > 1: pO / pM / pL
+// are written as AttnSpanK does and the host launches AttnCombK over the same rows.
+template <int RH_>
+struct AttnFusedK {
+    static constexpr int G = GQ;
+    static constexpr int NR = ATTN_NR;
+    static constexpr int RH = RH_;
+    static constexpr int CH = ATTN_CH;
+    static constexpr int WG = HD;
+    static constexpr int NSG = WG / QSG;
+    static_assert(CH == NSG * QSG && RH % 8 == 0 && NR % RH == 0 && RH <= WG, "AttnFusedK: chunk geometry");
+
+    const float* q;               // [B][QD] (normed + roped by QkNormRopeK; pre-scaled here)
+    const float* kvb;             // [B][KVS] block k | v (k already normed + roped)
+    const sycl::half* K;          // ring [RING][KVD]
+    const sycl::half* V;
+    int P0;
+    int lo;
+    int nctx;
+    int nk;
+    int span;
+    int nch;
+    int nrh;
+    float scale;
+    float* pO;                    // [HKV][NR][ATTN_NCH][HD]
+    float* pM;                    // [HKV][NR][ATTN_NCH]
+    float* pL;
+    float* out;                   // [B][QD] (nch == 1)
+    sycl::local_accessor<float, 1> qs;   // [RH * HD]
+    sycl::local_accessor<float, 1> ps;   // [RH * CH]
+    sycl::local_accessor<float, 1> rs;   // [3 * RH]
+    QDF2_KERNEL_PROPS
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int rh = gi % nrh;
+        const int tmp = gi / nrh;
+        const int kvh = tmp / nch;
+        const int c = tmp % nch;
+        const int r_base = rh * RH;
+        const int li = static_cast<int>(it.get_local_id(0));
+        const auto sg = it.get_sub_group();
+        const int sgi = static_cast<int>(sg.get_group_linear_id());
+        const int ln = static_cast<int>(sg.get_local_linear_id());
+
+        for (int i = li; i < RH * HD; i += WG) {
+            const int r = i / HD;
+            const int dd = i % HD;
+            const int rg = r_base + r;
+            qs[i] = q[static_cast<size_t>(rg / G) * QD + static_cast<size_t>(kvh * G + (rg % G)) * HD + static_cast<size_t>(dd)] * scale;
+        }
+        if (li < RH) {
+            rs[li] = -INFINITY;
+            rs[RH + li] = 0.0f;
+            rs[2 * RH + li] = 0.0f;
+        }
+
+        float acc[RH];
+#pragma unroll
+        for (int r = 0; r < RH; ++r) acc[r] = 0.0f;
+
+        const int j0 = c * span;
+        const int j1 = sycl::min(nk, j0 + span);
+
+        for (int sb = j0; sb < j1; sb += CH) {
+            const int nkc = sycl::min(CH, j1 - sb);
+            sycl::group_barrier(it.get_group());
+
+            {   // Scores: lane ln of sub-group sgi scores key sb + QSG*sgi + ln against the RH rows.
+                const int kk = QSG * sgi + ln;
+                const int j = sb + sycl::min(kk, nkc - 1);
+                const bool cache = j < nctx;
+                const sycl::half* kp = K + static_cast<size_t>((lo + j) & (RING - 1)) * KVD + static_cast<size_t>(kvh * HD);
+                const float* kf = kvb + static_cast<size_t>(cache ? 0 : (j - nctx)) * KVS + static_cast<size_t>(kvh * HD);
+
+                float sv[RH];
+#pragma unroll
+                for (int r = 0; r < RH; ++r) sv[r] = 0.0f;
+
+                for (int d0 = 0; d0 < HD; d0 += QSG) {
+                    float kv[QSG];
+                    if (cache) {
+#pragma unroll
+                        for (int w = 0; w < QSG; ++w) kv[w] = static_cast<float>(kp[d0 + w]);
+                    } else {
+#pragma unroll
+                        for (int w = 0; w < QSG; ++w) kv[w] = kf[d0 + w];
+                    }
+#pragma unroll
+                    for (int rb = 0; rb < RH; rb += 8) {
+                        float qv[8];
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) qv[r] = qs[(rb + r) * HD + d0 + ln];
+#pragma unroll
+                        for (int u = 0; u < QSG; ++u) {
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                const float q_val = sycl::select_from_group(sg, qv[r], static_cast<uint32_t>(u));
+                                sv[rb + r] = sycl::fma(q_val, kv[u], sv[rb + r]);
+                            }
+                        }
+                    }
+                }
+                const bool valid_key = (kk < nkc);
+                const int64_t j_raw = static_cast<int64_t>(sb) + static_cast<int64_t>(kk);
+                const bool is_cached = valid_key && (j_raw < static_cast<int64_t>(nctx));
+                const int64_t kp_pos = is_cached ? (static_cast<int64_t>(lo) + j_raw) : 0;
+                const int64_t t_blk = (valid_key && !is_cached) ? (j_raw - static_cast<int64_t>(nctx)) : 0;
+#pragma unroll
+                for (int r = 0; r < RH; ++r) {
+                    const int slot = (r_base + r) / G;
+                    const bool swa_masked =
+                        is_cached && ((static_cast<int64_t>(P0) + static_cast<int64_t>(slot) - kp_pos) >= static_cast<int64_t>(WIN));
+                    const bool causal_masked = valid_key && !is_cached && (t_blk > static_cast<int64_t>(slot));
+                    ps[r * CH + kk] = (valid_key && !swa_masked && !causal_masked) ? sv[r] : -INFINITY;
+                }
+            }
+
+            sycl::group_barrier(it.get_group());
+
+            for (int r = sgi; r < RH; r += NSG) {
+                float m = -INFINITY;
+                for (int i = ln; i < CH; i += QSG) m = sycl::max(m, ps[r * CH + i]);
+                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                const float mo = rs[r];
+                const float mn = sycl::max(mo, m);
+                float su = 0.0f;
+                for (int i = ln; i < CH; i += QSG) {
+                    const float pv = (mn > -INFINITY) ? sycl::exp(ps[r * CH + i] - mn) : 0.0f;
+                    ps[r * CH + i] = pv;
+                    su += pv;
+                }
+                su = sycl::reduce_over_group(sg, su, sycl::plus<float>());
+                if (ln == 0) {
+                    const float f = (mo > -INFINITY && mn > -INFINITY) ? sycl::exp(mo - mn) : 0.0f;
+                    rs[r] = mn;
+                    rs[RH + r] = rs[RH + r] * f + su;
+                    rs[2 * RH + r] = f;
+                }
+            }
+
+            sycl::group_barrier(it.get_group());
+
+#pragma unroll
+            for (int r = 0; r < RH; ++r) acc[r] *= rs[2 * RH + r];
+
+            for (int k0 = 0; k0 < nkc; k0 += QSG) {
+                float pv[RH];
+#pragma unroll
+                for (int r = 0; r < RH; ++r) pv[r] = ps[r * CH + k0 + ln];
+#pragma unroll
+                for (int u = 0; u < QSG; ++u) {
+                    const int ku = sycl::min(k0 + u, nkc - 1);
+                    const int j = sb + ku;
+                    const float vv = (j < nctx)
+                        ? static_cast<float>(V[static_cast<size_t>((lo + j) & (RING - 1)) * KVD + static_cast<size_t>(kvh * HD + li)])
+                        : kvb[static_cast<size_t>(j - nctx) * KVS + static_cast<size_t>(KVD + kvh * HD + li)];
+#pragma unroll
+                    for (int r = 0; r < RH; ++r) {
+                        const float p_val = sycl::select_from_group(sg, pv[r], static_cast<uint32_t>(u));
+                        acc[r] = sycl::fma(p_val, vv, acc[r]);
+                    }
+                }
+            }
+        }
+
+        if (nch == 1) {   // AttnCombK over one span, from registers
+#pragma unroll
+            for (int r = 0; r < RH; ++r) {
+                const int rg = r_base + r;
+                const float m = rs[r];
+                float mx = -INFINITY;
+                mx = sycl::max(mx, m);
+                float su = 0.0f;
+                float ov = 0.0f;
+                const float f = (m > -INFINITY && mx > -INFINITY) ? sycl::exp(m - mx) : 0.0f;
+                su += rs[RH + r] * f;
+                ov += acc[r] * f;
+                out[static_cast<size_t>(rg / G) * QD + static_cast<size_t>(kvh * G + (rg % G)) * HD + static_cast<size_t>(li)] =
+                    (su > 0.0f) ? (ov / su) : 0.0f;
+            }
+            return;
+        }
+#pragma unroll
+        for (int r = 0; r < RH; ++r) {
+            const int rg = r_base + r;
+            pO[((static_cast<size_t>(kvh) * NR + static_cast<size_t>(rg)) * ATTN_NCH + static_cast<size_t>(c)) * HD +
+               static_cast<size_t>(li)] = acc[r];
+        }
+        if (li < RH) {
+            const int rg = r_base + li;
+            const size_t o = (static_cast<size_t>(kvh) * NR + static_cast<size_t>(rg)) * ATTN_NCH + static_cast<size_t>(c);
+            pM[o] = rs[li];
+            pL[o] = rs[RH + li];
+        }
+    }
+};
+
 // Top-16 stage 1: each work-group reduces one of TOPK_AG chunks of a logits row to a sorted top-16.
 // Columns [0, n1): logits[r * ld + c], global id = id_map ? id_map[c] : v_off + c. Columns [n1, Vs) (Wave-8H
 // prefix+tail draft shortlist): logits2[r * ld2 + (c - n1)], global id = id2 + (c - n1). Full head: n1 = Vs.
@@ -836,6 +1260,11 @@ public:
     std::string dir;
     WeightMode weight_mode = WeightMode::Q4;
     int fcat_rows = 0;
+    // Wave-8M: fused trunk (ConvResNormK, CprojConvK, AttnFusedK). Bit-identical to the unfused chain;
+    // B70_DF2_FUSED=0 restores the 17-launch-per-layer path for A/B parity checks. B70_DF2_ATTN_RH (8 | 16): query
+    // rows per fused attention work-group (bits do not depend on it).
+    bool fused = ::b70::env_flag("B70_DF2_FUSED", true);
+    int attn_rh_ = (::b70::env_int("B70_DF2_ATTN_RH", 8) == 16) ? 16 : 8;   // fused-path query rows per attention group
     std::vector<RankBufs> rb;
     size_t vram_bytes = 0;
 
@@ -1102,68 +1531,110 @@ public:
         const int nrh = (Mb * GQ + ATTN_RH - 1) / ATTN_RH;
         const int rows_cov = nrh * ATTN_RH;
         const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        float* y1 = b.y + E;
 
-        for (int l = 0; l < NL; ++l) {
-            auto& L = b.L[static_cast<size_t>(l)];
-            // Attention half: norm -> dynamic conv kernel -> conv(side 0) -> Q, K|V -> norm/RoPE -> attention -> O ->
-            // conv(side 1) + residual.
-            ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
-            ::b70::launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
-            conv(q, b.hh, b.dyn, L.attn_base, b.xc, Mb, 0, false);
-            ::b70::launch_gemm(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
-            ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
-            {
-                float* qb = b.qb;
-                float* kvb = b.kvb;
-                const float* qn = L.q_norm;
-                const float* kn = L.k_norm;
-                const float* invf = b.inv_freq;
-                ::b70::prof_emit(q.submit([&](sycl::handler& h) {
-                    sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
-                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Mb) * (HQ + HKV) * HD, HD),
-                                   QkNormRopeK{qb, kvb, qn, kn, invf, P0, eps, slm});
-                }));
-            }
-            {
-                const float* qb = b.qb;
-                const float* kvb = b.kvb;
-                const sycl::half* rk = L.ring_k;
-                const sycl::half* rv = L.ring_v;
-                float* pO = b.pO;
-                float* pM = b.pM;
-                float* pL = b.pL;
-                const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(nrh);
-                ::b70::prof_emit(q.submit([&](sycl::handler& h) {
-                    sycl::local_accessor<float, 1> qs(ATTN_RH * HD, h);
-                    sycl::local_accessor<float, 1> ps(ATTN_RH * ATTN_CH, h);
-                    sycl::local_accessor<float, 1> rs(3 * ATTN_RH, h);
-                    h.parallel_for(sycl::nd_range<1>(ngroups * AttnSpanK::WG, AttnSpanK::WG),
-                                   AttnSpanK{qb, kvb, rk, rv, P0, lo, nctx, nk, span, nch, nrh, scale, pO, pM, pL, qs, ps, rs});
-                }));
-                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
-                                                AttnCombK{pO, pM, pL, b.ah, nch, rows_cov}));
-            }
-            ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
-            conv(q, b.ao, b.dyn, L.attn_base, b.x, Mb, 1, true);
+        if (fused) {
+            // Wave-8M fused trunk, bit-identical to the branch below: first norm (ConvResNormK, no conv), then per
+            // layer cproj+conv0 (CprojConvK), Q, K|V, q/k norm + RoPE, AttnFusedK (+ AttnCombK only when the block
+            // needs several spans), O, conv1+residual+next norm (ConvResNormK), cproj+conv0, gate|up, SiLU*up, down,
+            // conv1+residual+next norm (the last one applies the final norm into y1).
+            conv_res_norm(q, nullptr, nullptr, nullptr, b.x, b.L[0].attn_norm, b.hh, Mb, 0, eps, false);
+            for (int l = 0; l < NL; ++l) {
+                auto& L = b.L[static_cast<size_t>(l)];
+                cproj_conv0(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, Mb);
+                ::b70::launch_gemm(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
+                ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
+                {
+                    float* qb = b.qb;
+                    float* kvb = b.kvb;
+                    const float* qn = L.q_norm;
+                    const float* kn = L.k_norm;
+                    const float* invf = b.inv_freq;
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+                        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Mb) * (HQ + HKV) * HD, HD),
+                                       QkNormRopeK{qb, kvb, qn, kn, invf, P0, eps, slm});
+                    }));
+                }
+                if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
+                else               attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
+                ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                conv_res_norm(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh, Mb, 0, eps);
 
-            // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
-            ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
-            ::b70::launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
-            conv(q, b.hh, b.dyn, L.mlp_base, b.xc, Mb, 0, false);
-            ::b70::launch_gemm(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
-            {
-                const size_t total = static_cast<size_t>(Mb) * F;
-                const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
-                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
+                cproj_conv0(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, Mb);
+                ::b70::launch_gemm(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                {
+                    const size_t total = static_cast<size_t>(Mb) * F;
+                    const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
+                }
+                ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                if (l + 1 < NL) conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm, b.hh, Mb, 0, eps);
+                else            conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.final_norm, y1, Mb, 1, eps);
             }
-            ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
-            conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
+        } else {
+            for (int l = 0; l < NL; ++l) {
+                auto& L = b.L[static_cast<size_t>(l)];
+                // Attention half: norm -> dynamic conv kernel -> conv(side 0) -> Q, K|V -> norm/RoPE -> attention -> O ->
+                // conv(side 1) + residual.
+                ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
+                ::b70::launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
+                conv(q, b.hh, b.dyn, L.attn_base, b.xc, Mb, 0, false);
+                ::b70::launch_gemm(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
+                ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
+                {
+                    float* qb = b.qb;
+                    float* kvb = b.kvb;
+                    const float* qn = L.q_norm;
+                    const float* kn = L.k_norm;
+                    const float* invf = b.inv_freq;
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+                        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Mb) * (HQ + HKV) * HD, HD),
+                                       QkNormRopeK{qb, kvb, qn, kn, invf, P0, eps, slm});
+                    }));
+                }
+                {
+                    const float* qb = b.qb;
+                    const float* kvb = b.kvb;
+                    const sycl::half* rk = L.ring_k;
+                    const sycl::half* rv = L.ring_v;
+                    float* pO = b.pO;
+                    float* pM = b.pM;
+                    float* pL = b.pL;
+                    const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(nrh);
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> qs(ATTN_RH * HD, h);
+                        sycl::local_accessor<float, 1> ps(ATTN_RH * ATTN_CH, h);
+                        sycl::local_accessor<float, 1> rs(3 * ATTN_RH, h);
+                        h.parallel_for(sycl::nd_range<1>(ngroups * AttnSpanK::WG, AttnSpanK::WG),
+                                       AttnSpanK{qb, kvb, rk, rv, P0, lo, nctx, nk, span, nch, nrh, scale, pO, pM, pL, qs, ps, rs});
+                    }));
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
+                                                    AttnCombK{pO, pM, pL, b.ah, nch, rows_cov}));
+                }
+                ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                conv(q, b.ao, b.dyn, L.attn_base, b.x, Mb, 1, true);
+
+                // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
+                ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
+                ::b70::launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
+                conv(q, b.hh, b.dyn, L.mlp_base, b.xc, Mb, 0, false);
+                ::b70::launch_gemm(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                {
+                    const size_t total = static_cast<size_t>(Mb) * F;
+                    const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
+                }
+                ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
+            }
+
+            // Final norm on the mask rows.
+            ::b70::launch_rmsnorm(q, b.x + E, b.final_norm, y1, n, E, eps);
         }
 
-        // Final norm on the mask rows, target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of
-        // it) and per-row top-16.
-        float* y1 = b.y + E;
-        ::b70::launch_rmsnorm(q, b.x + E, b.final_norm, y1, n, E, eps);
+        // Target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of it) and per-row top-16.
 
         // Shortlist: prefix rows land at b.logits + lay.pre_off (ld lay.pre_ld), tail rows at b.logits + lay.tail_off
         // (ld lay.tail_ld), all inside the [MAX_DRAFT][lm_cap] buffer. Anything that does not fit (never expected:
@@ -1313,6 +1784,92 @@ private:
             case 7: q8p_rows_m<7>(q, Wv, X, Y, nv, K, cnt); break;
             default: throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
         }
+    }
+
+    // Fused-path attention: AttnFusedK<RH> (+ AttnCombK over the same rows when the block needs several spans).
+    template <int RHT>
+    static void attn_fused(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int span, int nch,
+                           int Mb, float scale) {
+        const int nrh = (Mb * GQ + RHT - 1) / RHT;
+        const int rows_cov = nrh * RHT;
+        const float* qb = b.qb;
+        const float* kvb = b.kvb;
+        const sycl::half* rk = L.ring_k;
+        const sycl::half* rv = L.ring_v;
+        float* pO = b.pO;
+        float* pM = b.pM;
+        float* pL = b.pL;
+        float* ah = b.ah;
+        const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(nrh);
+        ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> qs(RHT * HD, h);
+            sycl::local_accessor<float, 1> ps(RHT * ATTN_CH, h);
+            sycl::local_accessor<float, 1> rs(3 * RHT, h);
+            h.parallel_for(sycl::nd_range<1>(ngroups * AttnFusedK<RHT>::WG, AttnFusedK<RHT>::WG),
+                           AttnFusedK<RHT>{qb, kvb, rk, rv, P0, lo, nctx, nk, span, nch, nrh, scale, pO, pM, pL, ah, qs, ps, rs});
+        }));
+        if (nch > 1)
+            ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
+                                            AttnCombK{pO, pM, pL, ah, nch, rows_cov}));
+    }
+
+    // True when launch_gemm(cproj, M = Mb) would run GemvKParQ8PKernel<8, Mb> (the family CprojConvK reproduces):
+    // planar Q8_0_P [CPROJ][E] outside VerifyScope, not on launch_gemm's XMX path, inside launch_gemv_kpar, and not
+    // on its ESIMD rows (B70_ESIMD_DECODE takes M <= 4 there). Everything else keeps the stock two launches.
+    static bool cproj_fused_exact(const ::b70::DevWeight& w, int Mb) {
+        if (w.type != ::b70::GGML_Q8_0_P || w.N != CPROJ || w.K != E || w.n_experts != 1 || w.ptr == nullptr) return false;
+        if (Mb < 1 || Mb > B || ::b70::verify_mode_on()) return false;
+        static const bool use_xmx = ::b70::env_flag("B70_XMX_PREFILL", true);
+        static const bool esimd_dec = ::b70::env_flag("B70_ESIMD_DECODE", true);
+        static const bool df_m8 = ::b70::env_flag("B70_DF2_ESIMD_M8", true);
+        static const int simd_wide_max = ::b70::env_int("B70_SIMD_WIDE_MAX", 32);
+        const bool df2_esimd_m8 = df_m8 && esimd_dec && ::b70::drafter_mode_on();
+        if (use_xmx && !df2_esimd_m8 && Mb >= 8) return false;
+        if (Mb > std::max(7, simd_wide_max)) return false;
+        if (esimd_dec && Mb <= 4) return false;
+        return true;
+    }
+
+    template <int MC>
+    static void cproj_conv_m(sycl::queue& q, const uint8_t* W, const float* hh, float* dyn, const float* base, float* xc) {
+        ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> s_acc(CprojConvK<MC>::NJ * MC * CprojConvK<MC>::WG_SG, h);
+            sycl::local_accessor<float, 1> s_dyn(CONV_K * MC, h);
+            const float* no_bias = nullptr;
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(NGROUPS) * CprojConvK<MC>::WG, CprojConvK<MC>::WG),
+                           CprojConvK<MC>{W, hh, dyn, base, xc, no_bias, s_acc, s_dyn});
+        }));
+    }
+
+    // dyn = cproj(hh), xc = conv(side 0)(hh, dyn): one CprojConvK launch where it is exact, else the stock pair.
+    static void cproj_conv0(sycl::queue& q, const ::b70::DevWeight& w, const float* hh, float* dyn, const float* base, float* xc,
+                            int Mb) {
+        if (cproj_fused_exact(w, Mb)) {
+            switch (Mb) {
+                case 1: cproj_conv_m<1>(q, w.ptr, hh, dyn, base, xc); return;
+                case 2: cproj_conv_m<2>(q, w.ptr, hh, dyn, base, xc); return;
+                case 3: cproj_conv_m<3>(q, w.ptr, hh, dyn, base, xc); return;
+                case 4: cproj_conv_m<4>(q, w.ptr, hh, dyn, base, xc); return;
+                case 5: cproj_conv_m<5>(q, w.ptr, hh, dyn, base, xc); return;
+                case 6: cproj_conv_m<6>(q, w.ptr, hh, dyn, base, xc); return;
+                case 7: cproj_conv_m<7>(q, w.ptr, hh, dyn, base, xc); return;
+                default: cproj_conv_m<8>(q, w.ptr, hh, dyn, base, xc); return;
+            }
+        }
+        ::b70::launch_gemm(q, w.type, w.ptr, hh, dyn, CPROJ, E, Mb);
+        conv(q, hh, dyn, base, xc, Mb, 0, false);
+    }
+
+    // x += conv(side 1)(ao, dyn) (residual), then out = RMSNorm(x; nw) for rows >= out_row0 (one launch).
+    // do_conv = false: plain launch_rmsnorm(x -> out) bits (x read only).
+    static void conv_res_norm(sycl::queue& q, const float* ao, const float* dyn, const float* base, float* x, const float* nw,
+                              float* out, int Mb, int out_row0, float eps, bool do_conv = true) {
+        ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(ConvResNormK::WG + 1, h);
+            const float post_scale = 1.0f;
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Mb) * ConvResNormK::WG, ConvResNormK::WG),
+                           ConvResNormK{ao, dyn, base, x, nw, out, out_row0, do_conv ? 1 : 0, eps, post_scale, ssum});
+        }));
     }
 
     static void conv(sycl::queue& q, const float* hidden, const float* dyn, const float* base, float* out, int rows, int side,

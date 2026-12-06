@@ -13,6 +13,7 @@
 #include "device.hpp"
 #include "gguf.hpp"
 #include "xe2_xebit4.hpp"
+#include "xe2_gguf_moe_fast.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -8933,7 +8934,30 @@ inline void launch_gemm(
         case GGML_Q5_0:   dispatch_m(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;
         case GGML_Q4_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
-        case GGML_Q6_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
+        case GGML_Q6_K: {
+            if (M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8) {
+                const int max_ch = ::b70::verify_chunk_cap(M, ::b70::kVerifyChunkMax);
+                if (max_ch == M) {
+                    if (try_launch_q6k_esimd_small_m(q, W, X, Y, N, K, M, bias, add_to_y)) break;
+                } else {
+                    int off = 0;
+                    bool ok = true;
+                    while (off < M) {
+                        const int ch = std::min(M - off, max_ch);
+                        const float* x_p = X + static_cast<size_t>(off) * static_cast<size_t>(K);
+                        float* y_p = Y + static_cast<size_t>(off) * static_cast<size_t>(N);
+                        if (!try_launch_q6k_esimd_small_m(q, W, x_p, y_p, N, K, ch, bias, add_to_y)) {
+                            ok = false;
+                            break;
+                        }
+                        off += ch;
+                    }
+                    if (ok) break;
+                }
+            }
+            dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});
+            break;
+        }
         case GGML_IQ4_NL: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
         case GGML_NVFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_NVFP4>{});  break;
@@ -13315,6 +13339,10 @@ inline void launch_moe_down_reduce(
 ) {
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_moe_down_reduce_esimd(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        return;
+    }
+    if ((wtype == GGML_Q5_K || wtype == GGML_Q6_K) && M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8 &&
+        try_launch_gguf_moe_down_esimd(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi)) {
         return;
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
