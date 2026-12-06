@@ -1,8 +1,9 @@
 # Qwen3.6-35B-A3B GPTQ-Int4 — dual-B70 vLLM TP2 serving: the `0.31.0-b1-experimental` image clears the post-init APIServer hang
 
-> **Maintainer note (2026-11-22).** Community submission, not reproduced in the reference lab. The model is a
-> local GPTQ export with no published source, so it could not be re-run here. Read [`STATUS.md`](STATUS.md) first.
-> Its maintainer review lists what was checked and one inconsistency in the single-stream number.
+> **Maintainer note (2026-11-22, updated 2026-12-06).** Community submission, not reproduced in the reference lab.
+> The model is a local GPTQ export with no published source, so it could not be re-run here. Read
+> [`STATUS.md`](STATUS.md) first; its maintainer review records what was checked and the items resolved by
+> [PR #126](https://github.com/steveseguin/b70-optimization-lab/pull/126).
 
 ---
 

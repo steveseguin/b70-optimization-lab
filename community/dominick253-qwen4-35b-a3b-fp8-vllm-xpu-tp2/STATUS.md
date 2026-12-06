@@ -10,6 +10,36 @@
 | Safe to merge as documentation | yes (no binaries, weights, credentials, or LAN addresses; one LAN IP in three server logs replaced with `<lan-ip-redacted>`) |
 | Eligible for `repro/` or `results/` | no until `B70-tested` |
 
+## Maintainer Review (2026-12-06)
+
+Maintainer section, added after merging [PR #125](https://github.com/steveseguin/b70-optimization-lab/pull/125) (`3a45a720414461661a5e98eab1b32380f9c848c5`). The contributor's text below is unchanged.
+
+| Field | Value |
+| --- | --- |
+| Evidence level | `community-reported` (unchanged) |
+| Patch review status | static audit only, no execution in reference lab yet |
+| Tested in reference lab | no |
+| Claims entry | [`claims/dominick253-qwen4-35b-a3b-fp8-vllm-tp2.json`](../../claims/dominick253-qwen4-35b-a3b-fp8-vllm-tp2.json) (`status: submitted`) |
+
+**Checked here:**
+- All 62 packet files under `community/dominick253-qwen4-35b-a3b-fp8-vllm-xpu-tp2/` plus the claim JSON were audited: no binaries, credentials, or unredacted LAN addresses; `eval "xa=($extra)"` in `reported/scripts/hsweep3.sh` and `serve_arm.sh` was inspected and confirmed to be benign local CLI-arg splitting.
+- `sha256sum -c reported/SHA256SUMS` passed for every file (`EXIT=0`), and the aggregate patch digest matches `3663080e24611f1d428bf64c9812cd5c3bdbdf2d4b22425f4fd2cfa611718b0d`.
+- Cross-checked reported numbers against `reported/sweep/BASE.{c1,c4}.jsonl`, `reported/sweep/FP8C-HC.{c1,c4}.jsonl`, and `reported/quality/QUAL-FP8C-qual.json`: all c1/c4 rates and quality counts (`198/200` gsm8k, `5/5` needles at `171,587` tokens, tool call OK) match `README.md`, `STATUS.md`, and the claim file.
+- `tools/validate-claims.py`, `tools/check-repository-hygiene.py`, and `tools/validate-repro-guides.py` all pass (PR #125 also fixed the pre-existing decode-only `text_measurements` validation failure on `main`).
+
+**Notes for a future reference-lab replay (`B70-tested`):**
+- Omit the two client-policy commits (`d02f765ce`, `e4d9901b6`) for a neutral replay.
+- Run a matched same-window BF16-dense vs online-FP8-dense A/B with the lab's 12-prompt server suite and a logit/KL quality gate to isolate the online-FP8 effect from MTP2 and pinned-RAM Engram.
+
+```text
+Contribution: Qwen4-35B-A3B-FP8 vLLM XPU TP2 fork & serving recipe (rank isolation, XPU Engram offload, online FP8 dense + hyper-connection quantization, MTP2)
+Contributor: dominick253 (https://github.com/dominick253)
+Status: acknowledged
+Validated effect: not measured
+Evidence: community/dominick253-qwen4-35b-a3b-fp8-vllm-xpu-tp2/
+Included in: none
+```
+
 ## Provenance
 
 - Contributor: [dominick253](https://github.com/dominick253)

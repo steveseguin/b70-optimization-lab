@@ -65,6 +65,16 @@ The contributor's text below is unchanged.
 - the `1.5` server log around the hang;
 - an explanation of the concurrency-1 row and the `(n/m)` marks.
 
+### Maintainer Review Follow-up (2026-12-06, post-PR #126)
+
+[PR #126](https://github.com/steveseguin/b70-optimization-lab/pull/126) resolved four of the 2026-11-22 review items in `README.md`, `reported/bench.txt`, and `vllm-qwen36-35b-a3b-tp2.sh` (the contributor's original `STATUS.md` sections below are preserved unchanged):
+- **Resolved — item 1 (c1 discrepancy):** Clarified that the ThreadPool `10.6 tok/s` c1 row was a cold first request (including TTFT and first-call warmup) and that the warm single-stream rate is `~16 tok/s` (`lmx` c1 = `16.1`).
+- **Resolved — item 2 (`(x/y)` marks):** Documented `(x/y)` as `lmx`'s completed/requested stream count within the measurement window (streams with `< 2` measured tokens by the window boundary are excluded from the cell aggregate).
+- **Resolved — item 4 (`ZE_AFFINITY_MASK`):** `vllm-qwen36-35b-a3b-tp2.sh` now defaults `ZE_AFFINITY_MASK="${ZE_AFFINITY_MASK:-1,2}"` with an override note for 2×B70-only hosts (`0,1`).
+- **Partially resolved — image digests:** Added Docker Hub manifest digests for both `1.5` and `0.31.0-b1-experimental`, explicitly noting that `0.31.0-b1-experimental` is mutable and may have moved since the original run.
+
+**Still needed to raise the evidence level:** model source/revision or quantization recipe + file hashes, raw client script/JSON output (item 3), and the `1.5` post-init hang server log. Evidence level remains `community-reported`.
+
 ```text
 Contribution: llm-scaler-vllm 0.31.0-b1-experimental serves dual-B70 TP2 Qwen3.6-35B-A3B GPTQ-Int4 where 1.5
               hangs after engine init; aggregate throughput sweep to concurrency 96
