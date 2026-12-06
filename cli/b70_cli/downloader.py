@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
+from .gguf import split_shard_total_bytes
 from .hardware import get_b70_home
 
 
@@ -112,7 +113,8 @@ def download_file(
 
 
 def hf_download_url(spec: ModelFileSpec) -> str:
-    return f"https://huggingface.co/{spec.hf_repo}/resolve/{spec.revision}/{spec.filename}?download=true"
+    path = f"{spec.hf_subdir}/{spec.filename}" if spec.hf_subdir else spec.filename
+    return f"https://huggingface.co/{spec.hf_repo}/resolve/{spec.revision}/{path}?download=true"
 
 
 def find_installed_inkling2_engine() -> Path | None:
@@ -290,7 +292,6 @@ def pull_model(
             download_file(url, dest, expected_sha256=spec.sha256, headers=headers)
             if spec.role == "main":
                 entry.local_path = str(dest)
-                entry.size_bytes = dest.stat().st_size
             elif spec.role == "drafter":
                 entry.drafter_path = str(dest)
             elif spec.role == "vision":
@@ -309,4 +310,6 @@ def pull_model(
             else:
                 raise
 
+    if entry.local_path:
+        entry.size_bytes = split_shard_total_bytes(entry.local_path)
     return entry
