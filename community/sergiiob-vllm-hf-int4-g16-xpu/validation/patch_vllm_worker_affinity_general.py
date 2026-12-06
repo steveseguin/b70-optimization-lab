@@ -2,34 +2,70 @@
 """Generalized B70 spawn-time ZE_AFFINITY_MASK isolation for TP>=2 / PP>=2 (up to 6x/8x B70).
 Adapted from SergiioB/intel-arc-pro-b70-inference-cookbook/patches/patch_vllm_worker_affinity.py:
 - Resolves site-packages dynamically via sysconfig (works bare-metal or Docker)
-- Supports any TP*PP >= 2 (not hardcoded == 2), honoring parent ZE_AFFINITY_MASK card list
-- Restores parent ZE_AFFINITY_MASK after worker spawn loop
+- Uses B70_WORKER_GPUS, then parent ZE_AFFINITY_MASK, then default rank order
+- Restores parent ZE_AFFINITY_MASK after each worker spawn
 """
 import sys, sysconfig
 from pathlib import Path
+from textwrap import indent
 
 SP = Path(sysconfig.get_paths()["purelib"])
 EXECUTOR = SP / "vllm/v1/executor/multiproc_executor.py"
 WORKER = SP / "vllm/v1/worker/xpu_worker.py"
 MAMBA = SP / "vllm/v1/worker/mamba_utils.py"
 
-EXECUTOR_ANCHOR = (
+EXECUTOR_LOOP = (
     "            for local_rank in range(self.local_world_size):\n"
     "                global_rank = global_start_rank + local_rank\n"
+    "                is_driver_worker = self._is_driver_worker(global_rank)\n"
 )
+EXECUTOR_SPAWN = (
+    "                with cpu_omp_manager.configure_omp_envs(\n"
+    "                    rank=global_rank, local_rank=local_rank\n"
+    "                ):\n"
+    "                    unready_worker_handle = WorkerProc.make_worker_process(\n"
+    "                        vllm_config=self.vllm_config,\n"
+    "                        local_rank=local_rank,\n"
+    "                        rank=global_rank,\n"
+    "                        distributed_init_method=distributed_init_method,\n"
+    "                        input_shm_handle=scheduler_output_handle,\n"
+    "                        shared_worker_lock=shared_worker_lock,\n"
+    "                        is_driver_worker=is_driver_worker,\n"
+    "                        inherited_fds=inherited_fds,\n"
+    "                    )\n"
+)
+EXECUTOR_ANCHOR = EXECUTOR_LOOP + EXECUTOR_SPAWN
 
 EXECUTOR_INJECT = (
     "            _b70_orig_mask = os.environ.get('ZE_AFFINITY_MASK')\n"
-    "            _b70_cards = [c.strip() for c in _b70_orig_mask.split(',') if c.strip()] if _b70_orig_mask else []\n"
-    "            for local_rank in range(self.local_world_size):\n"
-    "                global_rank = global_start_rank + local_rank\n"
-    "                if os.environ.get('B70_WORKER_AFFINITY', '1') == '1' and (\n"
-    "                    int(self.vllm_config.parallel_config.pipeline_parallel_size)\n"
-    "                    * int(self.vllm_config.parallel_config.tensor_parallel_size) >= 2\n"
-    "                ):\n"
-    "                    _card = _b70_cards[global_rank] if global_rank < len(_b70_cards) else str(global_rank)\n"
+    "            _b70_mask = os.environ.get('B70_WORKER_GPUS') or _b70_orig_mask\n"
+    "            _b70_cards = [c.strip() for c in _b70_mask.split(',') if c.strip()] if _b70_mask else []\n"
+    "            _b70_enabled = os.environ.get('B70_WORKER_AFFINITY', '1') == '1' and (\n"
+    "                int(self.vllm_config.parallel_config.pipeline_parallel_size)\n"
+    "                * int(self.vllm_config.parallel_config.tensor_parallel_size) >= 2\n"
+    "            )\n"
+    "            if _b70_enabled and _b70_mask and (\n"
+    "                len(_b70_cards) < global_start_rank + self.local_world_size\n"
+    "            ):\n"
+    "                raise ValueError('B70 affinity needs a GPU entry for every worker rank')\n"
+    + EXECUTOR_LOOP
+    + (
+    "                if _b70_enabled:\n"
+    "                    _card = _b70_cards[global_rank] if _b70_cards else str(global_rank)\n"
     "                    os.environ['ZE_AFFINITY_MASK'] = _card\n"
-    "                    print(f'[B70_WORKER_AFFINITY_SPAWN] rank={global_rank} mask={_card}', flush=True)\n"
+    "                try:\n"
+    "                    if _b70_enabled:\n"
+    "                        print(f'[B70_WORKER_AFFINITY_SPAWN] rank={global_rank} mask={_card}', flush=True)\n"
+    )
+    + indent(EXECUTOR_SPAWN, "    ")
+    + (
+    "                finally:\n"
+    "                    if _b70_enabled:\n"
+    "                        if _b70_orig_mask is None:\n"
+    "                            os.environ.pop('ZE_AFFINITY_MASK', None)\n"
+    "                        else:\n"
+    "                            os.environ['ZE_AFFINITY_MASK'] = _b70_orig_mask\n"
+    )
 )
 
 WORKER_ANCHOR = (
