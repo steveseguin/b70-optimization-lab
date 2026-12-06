@@ -1,4 +1,6 @@
 // test_df2_q4_xmx.cpp: Round 22-A Host ASan+UBSan verification suite for df2_q4_reg.hpp & df2_attn_xmx.hpp.
+// Run with --synthetic-only for parts 1, 2, and 4 without model files.
+// Full mode uses the lab defaults or accepts <dflash2.gguf> <target.gguf>.
 // Covers:
 //   1. Fail-closed plan validation for df2q4::GemmPlan, df2q4::GateUpSiluPlan, df2ax::AttnXmxPlan, repacking helpers.
 //   2. Bit-exact host model verification of df2q4 (Q8->Q4, raw Q6_K->Q4, planar Q6_KP->Q4, Gemm KS=2/8, out_f16,
@@ -599,10 +601,8 @@ void rms_norm_rows(const float *x, const float *w, int E, int M, float eps, floa
     }
 }
 
-void test_real_weights_quality() {
+void test_real_weights_quality(const std::string &df2_path, const std::string &tgt_path) {
     std::printf("=== Part 3: Real-Weight Q4_0 Quality Evaluation ===\n");
-    const std::string df2_path = "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf";
-    const std::string tgt_path = "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf";
 
     ink::GGUF gdf(df2_path);
     ink::GGUF gtgt(tgt_path);
@@ -1085,11 +1085,32 @@ void test_df2ax_attention() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    const auto usage = [argv](FILE *stream) {
+        std::fprintf(stream, "Usage: %s [--synthetic-only | <dflash2.gguf> <target.gguf>]\n", argv[0]);
+    };
+    const bool synthetic_only = argc == 2 && std::strcmp(argv[1], "--synthetic-only") == 0;
+    if (argc == 2 && std::strcmp(argv[1], "--help") == 0) {
+        usage(stdout);
+        return 0;
+    }
+    if (argc != 1 && !synthetic_only &&
+        !(argc == 3 && argv[1][0] != '-' && argv[2][0] != '-')) {
+        usage(stderr);
+        return 2;
+    }
+    const char *df2_path = argc == 3 ? argv[1] :
+        "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf";
+    const char *tgt_path = argc == 3 ? argv[2] :
+        "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf";
     try {
         test_plan_validation();
         test_df2q4_exactness();
-        test_real_weights_quality();
+        if (synthetic_only) {
+            std::puts("=== Part 3 skipped: --synthetic-only (no real-weight quality evaluation) ===");
+        } else {
+            test_real_weights_quality(df2_path, tgt_path);
+        }
         test_df2ax_attention();
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", ex.what());
@@ -1099,6 +1120,7 @@ int main() {
         std::fprintf(stderr, "FAILED: %d check(s) failed.\n", g_fails);
         return 1;
     }
-    std::printf("\nALL ROUND 22-A HOST TESTS PASSED (0 failures)!\n");
+    std::printf(synthetic_only ? "\nROUND 22-A SYNTHETIC HOST TESTS PASSED (0 failures)!\n" :
+                                 "\nALL ROUND 22-A HOST TESTS PASSED (0 failures)!\n");
     return 0;
 }
