@@ -1,0 +1,15 @@
+  No module named 'vllm._version'
+    from .version import __version__, __version_tuple__  # isort:skip
+
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:491
+  <frozen importlib._bootstrap>:491: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+vllm/distributed/engram_pool/verbs.py:257
+  /src/vllm/distributed/engram_pool/verbs.py:257: DeprecationWarning: Due to '_pack_', the 'mlx5_wqe_ctrl_seg' Structure will use memory layout compatible with MSVC (Windows). If this is intended, set _layout_ to 'ms'. The implicit default is deprecated and slated to become an error in Python 3.19.
+    class mlx5_wqe_ctrl_seg(Structure):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+21 passed, 5 warnings in 27.09s

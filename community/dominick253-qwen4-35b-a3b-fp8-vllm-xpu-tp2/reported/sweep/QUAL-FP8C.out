@@ -1,0 +1,606 @@
+With `vllm serve`, you should provide the model as a positional argument or in a config file instead of via the `--model` option. The `--model` option will be removed in a future version.
+Found duplicate keys --engram-config
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38] 
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38]        █     █     █▄   ▄█
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.35.0rc1.dev208+g9bf392079
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38]   █▄█▀ █     █     █     █  model   /model
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:38] 
+(APIServer pid=1) INFO 12-06 04:05:03 [startup.py:96] non-default args: {'model_tag': '/model', 'trust_request_mm_kwargs': True, 'enable_auto_tool_choice': True, 'tool_call_parser': 'qwen4', 'host': '0.0.0.0', 'port': 18001, 'model': '/model', 'trust_remote_code': True, 'max_model_len': 262144, 'quantization_config': QuantizationConfigArgs(linear=None, moe=None, ignore=[], targets={'*linear_attn.in_proj_qkvz': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*linear_attn.out_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*self_attn.qkv_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*indexer.index_qk_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*self_attn.o_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*mlp.shared_expert.gate_up_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*mlp.shared_expert.down_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection.input_mix_weight_down_block_inject': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection.input_mix_weight_up': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection_mixer.input_mix_weight_down': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection_mixer.input_mix_weight_up': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), 're:.*lm_head$': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None)}), 'served_model_name': ['Intel'], 'reasoning_parser': 'qwen4', 'tensor_parallel_size': 2, 'gpu_memory_utilization': 0.98, 'kv_cache_dtype': 'fp8', 'enable_prefix_caching': True, 'media_io_kwargs': {'video': {'num_frames': -1}}, 'mm_processor_kwargs': {'images_kwargs': {'size': {'longest_edge': 4194304, 'shortest_edge': 65536}}, 'videos_kwargs': {'size': {'longest_edge': 8388608, 'shortest_edge': 4096}}}, 'max_num_batched_tokens': 4096, 'max_num_seqs': 5, 'enable_chunked_prefill': True, 'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 2}, 'kv_transfer_config': KVTransferConfig(kv_connector='OffloadingConnector', engine_id='9202d798-3fe6-45c7-aba2-475a3d414cba', kv_buffer_device='xpu', kv_role='kv_both', kv_port=14579, kv_connector_extra_config={'cpu_bytes_to_use': 17179869184, 'blocks_per_chunk': 1}, kv_connector_module_path=None, enable_permute_local_kv=False, kv_load_failure_policy='fail'), 'attention_config': AttentionConfig(backend=None, minimax_m3_msa_decode_backend='cutlass', backend_per_kind={}, flash_attn_version=None, flash_attn_max_num_splits_for_cuda_graph=32, tokenspeed_mla_min_split_kv=1, tq_max_kv_splits_for_cuda_graph=32, use_trtllm_attention=None, disable_flashinfer_q_quantization=False, mla_prefill_backend=None, use_prefill_query_quantization=False, flashinfer_paged_backend='trtllm-gen', trtllm_ragged_backend='trtllm-gen', indexer_kv_dtype='fp8', indexer_decode_cp=False, indexer_sparse_logits=None, indexer_logits_dtype='auto', sparse_mla_shard_q=True, sparse_mla_shard_q_mode='default', sparse_mla_shard_q_min_tokens=1024, minimax_m3_indexer_cp=False, hisparse_config=None, use_non_causal=False, sparse_mla_force_mqa=False, sparse_mla_prefill_workspace_factor=None, flex_attn_block_m=None, flex_attn_block_n=None, flex_attn_q_block_size=None, flex_attn_kv_block_size=None), 'engram_config': EngramConfig(cpu_offload=True, disk_offload=False, embedding_across_dp=False, dp_shared_memory=None, use_thp=False, peer_group_size=0, peer_group_transport='nvlink', peer_group_fetch='sync', peer_group_rdma_inflight=8, peer_group_thp_dir=None, peer_group_store=None)}
+(APIServer pid=1) WARNING 12-06 04:05:03 [interface.py:1712] Unknown vLLM environment variable detected: VLLM_XPU_ISOLATE_RANK_DEVICES
+(APIServer pid=1) INFO 12-06 04:05:03 [model.py:792] Resolved architecture: Qwen4MoeForConditionalGeneration
+(APIServer pid=1) INFO 12-06 04:05:03 [model.py:851] Defaulting to tokenizer_mode='qwen4' for Qwen4MoeForConditionalGeneration
+(APIServer pid=1) INFO 12-06 04:05:03 [model.py:2442] Using max model len 262144
+(APIServer pid=1) WARNING 12-06 04:05:07 [registry.py:296] Using a slow tokenizer. This might cause a significant slowdown. Consider using a fast tokenizer instead.
+(APIServer pid=1) INFO 12-06 04:05:07 [cache.py:517] Using fp8 data type to store kv cache. It reduces the GPU memory footprint and boosts the performance. Meanwhile, it may cause accuracy drop without a proper scaling factor
+(APIServer pid=1) INFO 12-06 04:05:07 [model.py:792] Resolved architecture: Qwen4ExpMTP
+(APIServer pid=1) INFO 12-06 04:05:07 [model.py:2442] Using max model len 1048576
+(APIServer pid=1) WARNING 12-06 04:05:07 [config.py:89] Enabling num_speculative_tokens > 1 will run multiple times of forward on same MTP layer,which may result in lower acceptance rate
+(APIServer pid=1) INFO 12-06 04:05:07 [speculative.py:1628] Overriding draft model max model len from 1048576 to 262144
+(APIServer pid=1) INFO 12-06 04:05:07 [scheduler.py:394] Chunked prefill is enabled with max_num_batched_tokens=4096.
+(APIServer pid=1) INFO 12-06 04:05:07 [vllm.py:1623] Resolved Engram configuration: EngramConfig(cpu_offload=True, disk_offload=False, embedding_across_dp=False, dp_shared_memory=False, use_thp=False, peer_group_size=0, peer_group_transport='nvlink', peer_group_fetch='sync', peer_group_rdma_inflight=8, peer_group_thp_dir=None, peer_group_store=None)
+(APIServer pid=1) INFO 12-06 04:05:07 [vllm.py:938] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+(APIServer pid=1) INFO 12-06 04:05:07 [kernel.py:604] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(APIServer pid=1) WARNING 12-06 04:05:07 [vllm.py:2515] max_num_scheduled_tokens is set to 4096 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(APIServer pid=1) INFO 12-06 04:05:07 [xpu.py:537] XPU platform: set server shutdown_timeout=5.
+(APIServer pid=1) INFO 12-06 04:05:07 [vllm.py:3196] EC/KV consumer: accepting pre-computed-embedding inputs, which this role is sent by definition.
+(APIServer pid=1) INFO 12-06 04:05:07 [vllm.py:3200] EC/KV consumer: pre-computed-embedding inputs may omit the embedding tensor.
+(APIServer pid=1) INFO 12-06 04:05:07 [compilation.py:446] Enabled custom fusions: norm_quant, act_quant
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+(APIServer pid=1) INFO 12-06 04:05:08 [numa_utils.py:576] Automatic NUMA binding unavailable on this host; starting unbound. Enable debug logging for the skip reason.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] Qwen3VL video processing does not apply the per-frame pixel cap the reference implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they would there. In v5.22 the capped behavior will become the default and `cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the reference behavior now, or `False` to keep the current behavior and silence this warning.
+(APIServer pid=1) INFO 12-06 04:05:09 [base.py:333] Multi-modal warmup completed in 1.004s
+(EngineCore pid=130) INFO 12-06 04:05:12 [core.py:158] Initializing a V1 LLM engine (v0.35.0rc1.dev208+g9bf392079) with config: model='/model', speculative_config=SpeculativeConfig(method='mtp', model='/model', num_spec_tokens=2), tokenizer='/model', skip_tokenizer_init=False, tokenizer_mode=qwen4, revision=None, tokenizer_revision=None, trust_remote_code=True, dtype=torch.bfloat16, max_seq_len=262144, download_dir=None, load_format=auto, tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=True, quantization=fp8, quantization_config=QuantizationConfigArgs(linear=None, moe=None, ignore=[], targets={'*linear_attn.in_proj_qkvz': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*linear_attn.out_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*self_attn.qkv_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*indexer.index_qk_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*self_attn.o_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*mlp.shared_expert.gate_up_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*mlp.shared_expert.down_proj': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection.input_mix_weight_down_block_inject': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection.input_mix_weight_up': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection_mixer.input_mix_weight_down': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), '*hyper_connection_mixer.input_mix_weight_up': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None), 're:.*lm_head$': QuantSpec(weight=QuantKey(dtype=torch.float8_e4m3fn, scale=ScaleDesc(dtype=torch.float32, static=True, group_shape=GroupShape(row=-1, col=1)), scale2=None, symmetric=True), activation=None, hadamard_size=None)}), enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None, object_key_prefix=None, object_store='mooncake', object_store_extra_config={}), kv_cache_dtype=fp8, device_config=xpu, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='qwen4', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=Intel, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['+quant_fp8', 'all'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [4096], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': True, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 3, 4, 5, 6, 8, 9, 12, 15, 16, 24], 'prefill_cudagraph_capture_token_sizes': [1, 2, 3, 4, 6, 8, 12, 15, 16, 24], 'max_prefill_cudagraph_capture_tokens': 24, 'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5], 'max_decode_cudagraph_capture_requests': 5, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 24, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native']), enable_flashinfer_autotune=True, enable_flashinfer_mm_encoder_autotune=False, enable_rocm_segmented_attn_autotune=False, enable_rocm_aiter_gemm_warmup=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', step5_attention_backend='native', sparse_indexer_topk_backend='auto', flashinfer_sparse_mla_kernel='auto', linear_backend='auto', linear_backend_per_quant=None, rdna_hybrid_w4a16_prefill_dequant='disable', b12x_moe_uncompressed_scales=False)
+(EngineCore pid=130) INFO 12-06 04:05:12 [multiproc_executor.py:195] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=127.0.0.1, mq_connect_ip=<lan-ip-redacted> (local), world_size=2, local_world_size=2
+(Worker pid=249) INFO 12-06 04:05:16 [parallel_state.py:1981] world_size=2 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_8a61902eb82c43cb8781df698ca9115f backend=xccl
+(Worker pid=250) INFO 12-06 04:05:16 [parallel_state.py:1981] world_size=2 rank=1 local_rank=1 distributed_init_method=file:///tmp/vllm_dist_8a61902eb82c43cb8781df698ca9115f backend=xccl
+(Worker pid=249) INFO 12-06 04:05:16 [parallel_state.py:2465] rank 0 in world size 2 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A
+2026:12:06-04:05:16:  249 |CCL_WARN| value of CCL_ATL_TRANSPORT changed to be ofi (default:mpi)
+2026:12:06-04:05:16:  249 |CCL_WARN| value of CCL_RECV changed to be direct (default:)
+2026:12:06-04:05:16:  249 |CCL_WARN| value of CCL_SEND changed to be direct (default:)
+2026:12:06-04:05:16:  249 |CCL_WARN| value of CCL_TOPO_P2P_ACCESS changed to be 0 (default:-1)
+2026:12:06-04:05:16:  249 |CCL_WARN| could not get local_idx/count from environment variables, trying to get them from ATL
+2026:12:06-04:05:16:  250 |CCL_WARN| value of CCL_ATL_TRANSPORT changed to be ofi (default:mpi)
+2026:12:06-04:05:16:  250 |CCL_WARN| value of CCL_RECV changed to be direct (default:)
+2026:12:06-04:05:16:  250 |CCL_WARN| value of CCL_SEND changed to be direct (default:)
+2026:12:06-04:05:16:  250 |CCL_WARN| value of CCL_TOPO_P2P_ACCESS changed to be 0 (default:-1)
+2026:12:06-04:05:16:  250 |CCL_WARN| could not get local_idx/count from environment variables, trying to get them from ATL
+2026:12:06-04:05:17:  249:[0] |CCL_WARN| comm_dev_uuids is not sub-vector of node_dev_uuids, comm_dev_uuids size 2, node_dev_uuids size 1, this may happen due to narrow device affinity mask (0)
+2026:12:06-04:05:17:  250:[1] |CCL_WARN| comm_dev_uuids is not sub-vector of node_dev_uuids, comm_dev_uuids size 2, node_dev_uuids size 1, this may happen due to narrow device affinity mask (1)
+2026:12:06-04:05:17:  249:[0] |CCL_WARN| number of result device uuids does not match number of ranks per host, result size 1, host_rank_info_vec size 2, this may happen due to narrow device affinity mask (0)
+2026:12:06-04:05:17:  250:[1] |CCL_WARN| number of result device uuids does not match number of ranks per host, result size 1, host_rank_info_vec size 2, this may happen due to narrow device affinity mask (1)
+(Worker_TP0 pid=249) INFO 12-06 04:05:18 [model_runner.py:424] Loading model from scratch...
+(Worker_TP1 pid=250) WARNING 12-06 04:05:18 [registry.py:296] Using a slow tokenizer. This might cause a significant slowdown. Consider using a fast tokenizer instead.
+(Worker_TP0 pid=249) WARNING 12-06 04:05:18 [registry.py:296] Using a slow tokenizer. This might cause a significant slowdown. Consider using a fast tokenizer instead.
+(Worker_TP0 pid=249) INFO 12-06 04:05:18 [qwen_gdn_linear_attn.py:1067] GDN spec decode kernel: XPU
+(Worker_TP0 pid=249) INFO 12-06 04:05:18 [ngram_embedding.py:239] Set pinned_max_round_threshold_mb:1024 for the PLE pinned host table
+(Worker_TP1 pid=250) INFO 12-06 04:05:19 [ngram_embedding.py:467] Initialized PLE embedding language_model.model.layers.1.ple.ple_embedding.ngram_embedding: quantization_config=Fp8Config, quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True
+(Worker_TP0 pid=249) INFO 12-06 04:05:19 [ngram_embedding.py:467] Initialized PLE embedding language_model.model.layers.1.ple.ple_embedding.ngram_embedding: quantization_config=Fp8Config, quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True
+(Worker_TP1 pid=250) INFO 12-06 04:05:19 [base_loader.py:248] Quantizing 333 layers of types: attn_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); attn_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); language_model.lm_head: 1 (from targets: re:.*lm_head$, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_down: 1 (from targets: *hyper_connection_mixer.input_mix_weight_down, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_up: 1 (from targets: *hyper_connection_mixer.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.in_proj_qkvz: 30 (from targets: *linear_attn.in_proj_qkvz, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.out_proj: 30 (from targets: *linear_attn.out_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.down_proj: 40 (from targets: *mlp.shared_expert.down_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.gate_up_proj: 40 (from targets: *mlp.shared_expert.gate_up_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); self_attn.indexer.index_qk_proj: 10 (from targets: *indexer.index_qk_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.o_proj: 10 (from targets: *self_attn.o_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.qkv_proj: 10 (from targets: *self_attn.qkv_proj, {"weight":"fp8_per_channel_static","activation":null})
+(Worker_TP0 pid=249) WARNING 12-06 04:05:19 [compilation.py:1528] Op 'quant_fp8' not present in model, enabling with '+quant_fp8' has no effect
+(Worker_TP0 pid=249) INFO 12-06 04:05:19 [base_loader.py:248] Quantizing 333 layers of types: attn_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); attn_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); language_model.lm_head: 1 (from targets: re:.*lm_head$, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_down: 1 (from targets: *hyper_connection_mixer.input_mix_weight_down, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_up: 1 (from targets: *hyper_connection_mixer.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.in_proj_qkvz: 30 (from targets: *linear_attn.in_proj_qkvz, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.out_proj: 30 (from targets: *linear_attn.out_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.down_proj: 40 (from targets: *mlp.shared_expert.down_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.gate_up_proj: 40 (from targets: *mlp.shared_expert.gate_up_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); self_attn.indexer.index_qk_proj: 10 (from targets: *indexer.index_qk_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.o_proj: 10 (from targets: *self_attn.o_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.qkv_proj: 10 (from targets: *self_attn.qkv_proj, {"weight":"fp8_per_channel_static","activation":null})
+(Worker_TP0 pid=249) INFO 12-06 04:05:19 [base_loader.py:149] Initializing model took 1.535990 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:05:19 [weight_utils.py:1091] Filesystem type for checkpoints: EXT4. Checkpoint size: 56.03 GiB. Available RAM: 28.05 GiB.
+(Worker_TP0 pid=249) INFO 12-06 04:05:19 [weight_utils.py:1121] Auto-prefetch is disabled because the filesystem (EXT4) is not a recognized network FS (NFS/Lustre) and the checkpoint size (56.03 GiB) exceeds 90% of available RAM (28.05 GiB).
+Loading safetensors checkpoint shards:   0% Completed | 0/33 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:   3% Completed | 1/33 [00:00<00:19,  1.60it/s]
+Loading safetensors checkpoint shards:   6% Completed | 2/33 [00:01<00:19,  1.62it/s]
+Loading safetensors checkpoint shards:   9% Completed | 3/33 [00:01<00:18,  1.60it/s]
+Loading safetensors checkpoint shards:  12% Completed | 4/33 [00:02<00:18,  1.59it/s]
+Loading safetensors checkpoint shards:  15% Completed | 5/33 [00:03<00:17,  1.62it/s]
+Loading safetensors checkpoint shards:  18% Completed | 6/33 [00:03<00:12,  2.21it/s]
+Loading safetensors checkpoint shards:  33% Completed | 11/33 [00:03<00:03,  5.91it/s]
+Loading safetensors checkpoint shards:  36% Completed | 12/33 [00:05<00:11,  1.85it/s]
+Loading safetensors checkpoint shards:  39% Completed | 13/33 [00:07<00:16,  1.25it/s]
+Loading safetensors checkpoint shards:  42% Completed | 14/33 [00:10<00:21,  1.13s/it]
+Loading safetensors checkpoint shards:  45% Completed | 15/33 [00:12<00:24,  1.36s/it]
+Loading safetensors checkpoint shards:  48% Completed | 16/33 [00:14<00:26,  1.56s/it]
+Loading safetensors checkpoint shards:  52% Completed | 17/33 [00:16<00:26,  1.66s/it]
+Loading safetensors checkpoint shards:  55% Completed | 18/33 [00:18<00:26,  1.75s/it]
+Loading safetensors checkpoint shards:  58% Completed | 19/33 [00:20<00:25,  1.85s/it]
+2026:12:06-04:05:42:  250:[1] |CCL_WARN| comm_dev_uuids is not sub-vector of node_dev_uuids, comm_dev_uuids size 2, node_dev_uuids size 1, this may happen due to narrow device affinity mask (1)
+2026:12:06-04:05:42:  249:[0] |CCL_WARN| comm_dev_uuids is not sub-vector of node_dev_uuids, comm_dev_uuids size 2, node_dev_uuids size 1, this may happen due to narrow device affinity mask (0)
+2026:12:06-04:05:42:  250:[1] |CCL_WARN| number of result device uuids does not match number of ranks per host, result size 1, host_rank_info_vec size 2, this may happen due to narrow device affinity mask (1)
+2026:12:06-04:05:42:  249:[0] |CCL_WARN| number of result device uuids does not match number of ranks per host, result size 1, host_rank_info_vec size 2, this may happen due to narrow device affinity mask (0)
+Loading safetensors checkpoint shards:  61% Completed | 20/33 [00:23<00:27,  2.10s/it]
+Loading safetensors checkpoint shards:  64% Completed | 21/33 [00:24<00:24,  2.05s/it]
+Loading safetensors checkpoint shards:  67% Completed | 22/33 [00:27<00:22,  2.06s/it]
+Loading safetensors checkpoint shards:  70% Completed | 23/33 [00:29<00:20,  2.06s/it]
+Loading safetensors checkpoint shards:  73% Completed | 24/33 [00:31<00:18,  2.06s/it]
+Loading safetensors checkpoint shards:  76% Completed | 25/33 [00:33<00:16,  2.06s/it]
+Loading safetensors checkpoint shards:  79% Completed | 26/33 [00:35<00:14,  2.04s/it]
+Loading safetensors checkpoint shards:  82% Completed | 27/33 [00:37<00:12,  2.11s/it]
+Loading safetensors checkpoint shards:  85% Completed | 28/33 [00:39<00:10,  2.08s/it]
+Loading safetensors checkpoint shards:  88% Completed | 29/33 [00:41<00:08,  2.08s/it]
+Loading safetensors checkpoint shards:  91% Completed | 30/33 [00:44<00:06,  2.19s/it]
+Loading safetensors checkpoint shards:  94% Completed | 31/33 [00:46<00:04,  2.27s/it]
+Loading safetensors checkpoint shards:  97% Completed | 32/33 [00:50<00:02,  2.72s/it]
+Loading safetensors checkpoint shards: 100% Completed | 33/33 [00:52<00:00,  2.42s/it]
+Loading safetensors checkpoint shards: 100% Completed | 33/33 [00:52<00:00,  1.58s/it]
+
+(Worker_TP0 pid=249) INFO 12-06 04:06:11 [default_loader.py:578] Loading weights took 52.05 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [base.py:396] Using MoEPrepareAndFinalizeNoDPEPModular
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [base_loader.py:261] Online quantization as part of model loading took 0.97 seconds
+(Worker_TP1 pid=250) INFO 12-06 04:06:12 [base_loader.py:261] Online quantization as part of model loading took 0.97 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415] Backends selected for Qwen4ExpForConditionalGeneration (/model):
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   layer     | count | backend                                               | modules
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   attention |    27 | FLASH_ATTN                                            | visual.blocks.[0-26].attn.attn
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   attention |    30 | GDN_ATTN                                              | language_model.model.layers.[0-38 (30)].linear_attn
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   attention |     1 | PLE_SHORT_CONV_ATTN                                   | language_model.model.layers.[1].ple
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   attention |    10 | QWEN4_EXP_QSA_TRITON [kv_cache=fp8]                   | language_model.model.layers.[3-39 (10)].self_attn
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   attention |    20 | QWEN4_EXP_QSA_INDEXER                                 | language_model.model.layers.[3-39 (10)].self_attn.indexer.{raw_key_cache,compressed_key_cache}
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   linear    |   252 | unquantized [w=bfloat16]                              | visual.merger.{linear_fc1,linear_fc2}, visual.blocks.[0-26].attn.{qkv,proj}, visual.blocks.[0-26].mlp.{linear_fc1,linear_fc2}, language_model.model.embed_tokens, language_model.model.layers.[0-38 (30)].linear_attn.{conv1d,in_proj_ba}, language_model.model.layers.[0-39].mlp.{gate,shared_expert_gate}, language_model.model.layers.[1].ple.kv_proj
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   linear    |   323 | XPUW8A16FP8LinearKernel                               | language_model.model.layers.[0-38 (30)].linear_attn.{in_proj_qkvz,out_proj}, language_model.model.layers.[0-39].mlp.shared_expert.{gate_up_proj,down_proj}, language_model.model.layers.[0-39].attn_hyper_connection.{input_mix_weight_down_block_inject,input_mix_weight_up}, language_model.model.layers.[0-39].mlp_hyper_connection.{input_mix_weight_down_block_inject,input_mix_weight_up}, language_model.model.layers.[3-39 (10)].self_attn.{qkv_proj,o_proj}, language_model.model.hyper_connection_mixer.{input_mix_weight_down,input_mix_weight_up}, language_model.lm_head
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   linear    |     1 | Qwen4ExpPLEFp8EmbeddingMethod                         | language_model.model.layers.[1].ple.ple_embedding.ngram_embedding
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [utils.py:415]   moe       |    40 | XPUExpertsBlockFp8 [w=float8_e4m3fn, a=float8_e4m3fn] | language_model.model.layers.[0-39].mlp.experts.routed_experts
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [vllm.py:1623] Resolved Engram configuration: EngramConfig(cpu_offload=True, disk_offload=False, embedding_across_dp=False, dp_shared_memory=False, use_thp=False, peer_group_size=0, peer_group_transport='nvlink', peer_group_fetch='sync', peer_group_rdma_inflight=8, peer_group_thp_dir=None, peer_group_store=None)
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [vllm.py:938] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+(Worker_TP1 pid=250) INFO 12-06 04:06:12 [kernel.py:604] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [kernel.py:604] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(Worker_TP0 pid=249) WARNING 12-06 04:06:12 [vllm.py:2515] max_num_scheduled_tokens is set to 4096 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [compilation.py:446] Enabled custom fusions: norm_quant, act_quant
+(Worker_TP1 pid=250) INFO 12-06 04:06:12 [base_loader.py:248] Quantizing 333 layers of types: attn_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); attn_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); language_model.lm_head: 1 (from targets: re:.*lm_head$, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_down: 1 (from targets: *hyper_connection_mixer.input_mix_weight_down, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_up: 1 (from targets: *hyper_connection_mixer.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.in_proj_qkvz: 30 (from targets: *linear_attn.in_proj_qkvz, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.out_proj: 30 (from targets: *linear_attn.out_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.down_proj: 40 (from targets: *mlp.shared_expert.down_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.gate_up_proj: 40 (from targets: *mlp.shared_expert.gate_up_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); self_attn.indexer.index_qk_proj: 10 (from targets: *indexer.index_qk_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.o_proj: 10 (from targets: *self_attn.o_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.qkv_proj: 10 (from targets: *self_attn.qkv_proj, {"weight":"fp8_per_channel_static","activation":null})
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [base_loader.py:248] Quantizing 333 layers of types: attn_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); attn_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); language_model.lm_head: 1 (from targets: re:.*lm_head$, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_down: 1 (from targets: *hyper_connection_mixer.input_mix_weight_down, {"weight":"fp8_per_channel_static","activation":null}); language_model.model.hyper_connection_mixer.input_mix_weight_up: 1 (from targets: *hyper_connection_mixer.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.in_proj_qkvz: 30 (from targets: *linear_attn.in_proj_qkvz, {"weight":"fp8_per_channel_static","activation":null}); linear_attn.out_proj: 30 (from targets: *linear_attn.out_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.down_proj: 40 (from targets: *mlp.shared_expert.down_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp.shared_expert.gate_up_proj: 40 (from targets: *mlp.shared_expert.gate_up_proj, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_down_block_inject: 40 (from targets: *hyper_connection.input_mix_weight_down_block_inject, {"weight":"fp8_per_channel_static","activation":null}); mlp_hyper_connection.input_mix_weight_up: 40 (from targets: *hyper_connection.input_mix_weight_up, {"weight":"fp8_per_channel_static","activation":null}); self_attn.indexer.index_qk_proj: 10 (from targets: *indexer.index_qk_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.o_proj: 10 (from targets: *self_attn.o_proj, {"weight":"fp8_per_channel_static","activation":null}); self_attn.qkv_proj: 10 (from targets: *self_attn.qkv_proj, {"weight":"fp8_per_channel_static","activation":null})
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [base_loader.py:149] Initializing model took 0.187298 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [weight_utils.py:1091] Filesystem type for checkpoints: EXT4. Checkpoint size: 56.03 GiB. Available RAM: 30.63 GiB.
+(Worker_TP0 pid=249) INFO 12-06 04:06:12 [weight_utils.py:1121] Auto-prefetch is disabled because the filesystem (EXT4) is not a recognized network FS (NFS/Lustre) and the checkpoint size (56.03 GiB) exceeds 90% of available RAM (30.63 GiB).
+Loading safetensors checkpoint shards:   0% Completed | 0/33 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:  36% Completed | 12/33 [00:00<00:00, 34.62it/s]
+Loading safetensors checkpoint shards:  48% Completed | 16/33 [00:01<00:02,  6.75it/s]
+Loading safetensors checkpoint shards:  55% Completed | 18/33 [00:02<00:02,  5.88it/s]
+Loading safetensors checkpoint shards:  73% Completed | 24/33 [00:02<00:00,  9.75it/s]
+Loading safetensors checkpoint shards:  91% Completed | 30/33 [00:02<00:00, 14.32it/s]
+Loading safetensors checkpoint shards: 100% Completed | 33/33 [00:04<00:00,  7.67it/s]
+
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [default_loader.py:578] Loading weights took 4.31 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [base_loader.py:261] Online quantization as part of model loading took 0.97 seconds
+(Worker_TP1 pid=250) INFO 12-06 04:06:17 [base_loader.py:261] Online quantization as part of model loading took 0.97 seconds
+(Worker_TP0 pid=249) WARNING 12-06 04:06:17 [speculator.py:325] Draft model Qwen4ExpMTP does not support external multimodal embeddings. Embeddings from the target model will not be passed to the drafter; using text-only draft inputs instead.
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415] Backends selected for Qwen4ExpMTP (/model):
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   layer     | count | backend                                               | modules
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   attention |     1 | QWEN4_EXP_QSA_TRITON [kv_cache=fp8]                   | model.layers.[0].self_attn
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   attention |     2 | QWEN4_EXP_QSA_INDEXER                                 | model.layers.[0].self_attn.indexer.{raw_key_cache,compressed_key_cache}
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   linear    |    15 | unquantized [w=bfloat16]                              | model.{fc_embedding,fc_hidden,embed_tokens}, model.layers.[0].self_attn.{qkv_proj,o_proj}, model.layers.[0].mlp.{gate,shared_expert_gate}, model.layers.[0].mlp.shared_expert.{gate_up_proj,down_proj}, model.layers.[0].attn_hyper_connection.{input_mix_weight_down_block_inject,input_mix_weight_up}, model.layers.[0].mlp_hyper_connection.{input_mix_weight_down_block_inject,input_mix_weight_up}, model.hyper_connection_mixer.{input_mix_weight_down,input_mix_weight_up}
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   linear    |     1 | XPUW8A16FP8LinearKernel                               | lm_head
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [utils.py:415]   moe       |     1 | XPUExpertsBlockFp8 [w=float8_e4m3fn, a=float8_e4m3fn] | model.layers.[0].mlp.experts.routed_experts
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [model_runner.py:464] Model loading took 17.87 GiB memory and 59.251072 seconds
+(Worker_TP1 pid=250) INFO 12-06 04:06:17 [model_runner.py:464] Model loading took 17.87 GiB memory and 59.246594 seconds
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [topk_topp_sampler.py:165] Using the fused XPU kernel for top-p & top-k sampling.
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [torch_utils.py:302] Reducing Torch threads from 16 to 1 for serving. Set OMP_NUM_THREADS in the external environment to override.
+(Worker_TP1 pid=250) INFO 12-06 04:06:17 [interface.py:1211] Setting attention block size to 2176 tokens to ensure that attention page size is >= mamba page size.
+(Worker_TP1 pid=250) INFO 12-06 04:06:17 [interface.py:1238] Padding mamba page size by 2.26% to ensure that mamba page size and attention page size are exactly equal.
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [interface.py:1211] Setting attention block size to 2176 tokens to ensure that attention page size is >= mamba page size.
+(Worker_TP0 pid=249) INFO 12-06 04:06:17 [interface.py:1238] Padding mamba page size by 2.26% to ensure that mamba page size and attention page size are exactly equal.
+(EngineCore pid=130) INFO 12-06 04:06:17 [torch_utils.py:302] Reducing Torch threads from 16 to 1 for serving. Set OMP_NUM_THREADS in the external environment to override.
+(EngineCore pid=130) WARNING 12-06 04:06:20 [utils.py:487] KV connector cache layout LBHNC does not satisfy every supported set; valid layouts: ['BLNHC', 'BLHNC']. Using BLNHC instead.
+(EngineCore pid=130) INFO 12-06 04:06:20 [utils.py:496] Using BLNHC KV cache layout.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] Qwen3VL video processing does not apply the per-frame pixel cap the reference implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they would there. In v5.22 the capped behavior will become the default and `cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the reference behavior now, or `False` to keep the current behavior and silence this warning.
+[transformers] Qwen3VL video processing does not apply the per-frame pixel cap the reference implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they would there. In v5.22 the capped behavior will become the default and `cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the reference behavior now, or `False` to keep the current behavior and silence this warning.
+(Worker_TP0 pid=249) INFO 12-06 04:06:22 [encoder_runner.py:133] Encoder cache will be initialized with a budget of 4096 tokens, and profiled with 1 video items of the maximum feature size.
+(Worker_TP0 pid=249) INFO 12-06 04:06:24 [encoder_runner.py:176] Encoder cache can hold 4096 tokens of video embeddings across requests (0.02 GiB, taken from the KV cache).
+(Worker_TP0 pid=249) INFO 12-06 04:06:29 [breakable_cudagraph.py:302] Breakable CUDA graph enabled
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/10 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):  10%|█         | 1/10 [00:03<00:28,  3.16s/it]Capturing CUDA graphs (PIECEWISE):  20%|██        | 2/10 [00:06<00:26,  3.35s/it]Capturing CUDA graphs (PIECEWISE):  30%|███       | 3/10 [00:06<00:13,  1.96s/it]Capturing CUDA graphs (PIECEWISE):  40%|████      | 4/10 [00:07<00:08,  1.48s/it]Capturing CUDA graphs (PIECEWISE):  50%|█████     | 5/10 [00:09<00:07,  1.53s/it]Capturing CUDA graphs (PIECEWISE):  60%|██████    | 6/10 [00:09<00:04,  1.04s/it]Capturing CUDA graphs (PIECEWISE):  70%|███████   | 7/10 [00:09<00:02,  1.33it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 8/10 [00:09<00:01,  1.84it/s]Capturing CUDA graphs (PIECEWISE):  90%|█████████ | 9/10 [00:10<00:00,  1.36it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:12<00:00,  1.10s/it]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:12<00:00,  1.27s/it]
+Capturing CUDA graphs (FULL):   0%|          | 0/2 [00:00<?, ?it/s](Worker_TP1 pid=250) INFO 12-06 04:06:42 [speculator.py:119] Capturing autoregressive speculator...
+Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 12.71it/s]Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 12.70it/s]
+(Worker_TP0 pid=249) INFO 12-06 04:06:42 [speculator.py:119] Capturing autoregressive speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/10 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  10%|█         | 1/10 [00:00<00:02,  3.12it/s]Capturing prefill CUDA graphs (PIECEWISE):  20%|██        | 2/10 [00:00<00:01,  4.60it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:01<00:00,  8.46it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:01<00:00,  7.73it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/5 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 31.90it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 31.88it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/5 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  20%|██        | 1/5 [00:00<00:00,  9.18it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 37.41it/s]
+(Worker_TP1 pid=250) INFO 12-06 04:06:46 [model_runner.py:1247] Graph capturing finished in 17 secs, took -0.54 GiB
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [model_runner.py:1247] Graph capturing finished in 17 secs, took -0.54 GiB
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [gpu_worker.py:883] Available KV cache memory: 8.72 GiB
+(EngineCore pid=130) INFO 12-06 04:06:46 [kv_cache_utils.py:1218] XPU KV cache size: 1,325,488 tokens, Maximum concurrency for 262,144 tokens per request: 5.06x
+(EngineCore pid=130) INFO 12-06 04:06:46 [kv_cache_utils.py:908] kv cache group sizes (2176, 2176, 2176, 2176, 8, 2176)
+(EngineCore pid=130) INFO 12-06 04:06:46 [kv_cache_utils.py:909] kv lcm block sizes 2176
+(Worker_TP1 pid=250) INFO 12-06 04:06:46 [factory.py:71] Creating v1 connector with name: OffloadingConnector and engine_id: 9202d798-3fe6-45c7-aba2-475a3d414cba
+(Worker_TP1 pid=250) WARNING 12-06 04:06:46 [base.py:277] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [factory.py:71] Creating v1 connector with name: OffloadingConnector and engine_id: 9202d798-3fe6-45c7-aba2-475a3d414cba
+(Worker_TP0 pid=249) WARNING 12-06 04:06:46 [base.py:277] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [kv_cache_utils.py:908] kv cache group sizes (2176, 2176, 2176, 2176, 8, 2176)
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [kv_cache_utils.py:909] kv lcm block sizes 2176
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [factory.py:57] Creating offloading spec with name: CPUOffloadingSpec
+(Worker_TP1 pid=250) INFO 12-06 04:06:46 [factory.py:57] Creating offloading spec with name: CPUOffloadingSpec
+(Worker_TP0 pid=249) INFO 12-06 04:06:46 [shared_offload_region.py:263] Created mmap file /dev/shm/vllm_offload_9202d798-3fe6-45c7-aba2-475a3d414cba_0.mmap (8.58 GB)
+(Worker_TP1 pid=250) INFO 12-06 04:06:46 [shared_offload_region.py:263] Created mmap file /dev/shm/vllm_offload_9202d798-3fe6-45c7-aba2-475a3d414cba_1.mmap (8.58 GB)
+(Worker_TP0 pid=249) INFO 12-06 04:06:49 [worker.py:783] Allocating 1 CPU tensors...
+(Worker_TP0 pid=249) INFO 12-06 04:06:49 [worker.py:222] Registering full CPU offload region rank=0 (row=13021184, slot=13021184 bytes): less than 3145728 bytes saved per row
+(Worker_TP1 pid=250) INFO 12-06 04:06:49 [worker.py:783] Allocating 1 CPU tensors...
+(Worker_TP1 pid=250) INFO 12-06 04:06:49 [worker.py:222] Registering full CPU offload region rank=0 (row=13021184, slot=13021184 bytes): less than 3145728 bytes saved per row
+(Worker_TP1 pid=250) INFO 12-06 04:06:49 [kernel_warmup.py:298] JIT kernel warmup starting.
+(Worker_TP1 pid=250) INFO 12-06 04:06:49 [kernel_warmup.py:308] JIT kernel warmup finished in 0.00s.
+(Worker_TP0 pid=249) INFO 12-06 04:06:49 [kernel_warmup.py:298] JIT kernel warmup starting.
+(Worker_TP1 pid=250) INFO 12-06 04:06:49 [qwen_triton_warmup.py:416] Warming up Qwen GDN Triton kernels for model_type=qwen4_exp_text.
+(Worker_TP0 pid=249) INFO 12-06 04:06:49 [kernel_warmup.py:308] JIT kernel warmup finished in 0.00s.
+(Worker_TP0 pid=249) INFO 12-06 04:06:49 [qwen_triton_warmup.py:416] Warming up Qwen GDN Triton kernels for model_type=qwen4_exp_text.
+(Worker_TP0 pid=249) INFO 12-06 04:06:51 [qwen_vl_triton_warmup.py:57] Warmed position embedding and vision rotary kernels on grids=[(1, 16, 16), (1, 16, 2), (1, 2, 16), (1, 2, 2)].
+(Worker_TP0 pid=249) INFO 12-06 04:06:51 [qwen_vl_triton_warmup.py:102] Warmed M-RoPE Triton kernels.
+(Worker_TP1 pid=250) INFO 12-06 04:06:51 [qwen_vl_triton_warmup.py:57] Warmed position embedding and vision rotary kernels on grids=[(1, 16, 16), (1, 16, 2), (1, 2, 16), (1, 2, 2)].
+(Worker_TP1 pid=250) INFO 12-06 04:06:51 [qwen_vl_triton_warmup.py:102] Warmed M-RoPE Triton kernels.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/10 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):  10%|█         | 1/10 [00:00<00:00,  9.80it/s]Capturing CUDA graphs (PIECEWISE):  30%|███       | 3/10 [00:00<00:00, 10.44it/s]Capturing CUDA graphs (PIECEWISE):  50%|█████     | 5/10 [00:00<00:00, 10.37it/s]Capturing CUDA graphs (PIECEWISE):  70%|███████   | 7/10 [00:00<00:00, 10.73it/s]Capturing CUDA graphs (PIECEWISE):  90%|█████████ | 9/10 [00:00<00:00, 11.09it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:00<00:00, 10.92it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/5 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):  40%|████      | 2/5 [00:00<00:00, 11.92it/s]Capturing CUDA graphs (FULL):  80%|████████  | 4/5 [00:00<00:00, 11.89it/s](Worker_TP1 pid=250) INFO 12-06 04:06:56 [speculator.py:119] Capturing autoregressive speculator...
+Capturing CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 12.01it/s]
+(Worker_TP0 pid=249) INFO 12-06 04:06:56 [speculator.py:119] Capturing autoregressive speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/10 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 10/10 [00:00<00:00, 130.05it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/5 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 142.23it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/5 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 5/5 [00:00<00:00, 153.05it/s]
+(Worker_TP0 pid=249) INFO 12-06 04:06:57 [model_runner.py:1247] Graph capturing finished in 2 secs, took 0.04 GiB
+(Worker_TP0 pid=249) INFO 12-06 04:06:57 [gpu_worker.py:1254] Free memory on device (29.74/30.3 GiB) on startup. Desired GPU memory utilization is (0.98, 29.69 GiB). Actual usage is 20.19 GiB for consumed memory (weights + non-torch), 0.78 GiB for peak activation, and 0.04 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=9162605446` (8.53 GiB) to fit into requested memory, or `--kv-cache-memory=9216737280` (8.58 GiB) to fully utilize gpu memory. Current kv cache memory in use is 8.72 GiB.
+(Worker_TP1 pid=250) INFO 12-06 04:06:57 [model_runner.py:1247] Graph capturing finished in 2 secs, took 0.04 GiB
+(Worker_TP1 pid=250) INFO 12-06 04:06:57 [gpu_worker.py:1254] Free memory on device (29.91/30.3 GiB) on startup. Desired GPU memory utilization is (0.98, 29.69 GiB). Actual usage is 20.19 GiB for consumed memory (weights + non-torch), 0.78 GiB for peak activation, and 0.04 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=9162843014` (8.53 GiB) to fit into requested memory, or `--kv-cache-memory=9395765248` (8.75 GiB) to fully utilize gpu memory. Current kv cache memory in use is 8.72 GiB.
+(Worker_TP0 pid=249) INFO 12-06 04:06:57 [jit_monitor.py:87] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP1 pid=250) INFO 12-06 04:06:57 [jit_monitor.py:87] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(EngineCore pid=130) INFO 12-06 04:06:57 [core.py:454] init engine (profile, create kv cache, warmup model) took 39.81 s
+(EngineCore pid=130) WARNING 12-06 04:06:57 [registry.py:296] Using a slow tokenizer. This might cause a significant slowdown. Consider using a fast tokenizer instead.
+(EngineCore pid=130) INFO 12-06 04:06:58 [factory.py:71] Creating v1 connector with name: OffloadingConnector and engine_id: 9202d798-3fe6-45c7-aba2-475a3d414cba
+(EngineCore pid=130) WARNING 12-06 04:06:58 [base.py:277] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(EngineCore pid=130) INFO 12-06 04:06:58 [factory.py:57] Creating offloading spec with name: CPUOffloadingSpec
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+(EngineCore pid=130) INFO 12-06 04:07:00 [vllm.py:1623] Resolved Engram configuration: EngramConfig(cpu_offload=True, disk_offload=False, embedding_across_dp=False, dp_shared_memory=False, use_thp=False, peer_group_size=0, peer_group_transport='nvlink', peer_group_fetch='sync', peer_group_rdma_inflight=8, peer_group_thp_dir=None, peer_group_store=None)
+(EngineCore pid=130) INFO 12-06 04:07:00 [vllm.py:938] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+(EngineCore pid=130) INFO 12-06 04:07:00 [kernel.py:604] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(EngineCore pid=130) WARNING 12-06 04:07:00 [vllm.py:2515] max_num_scheduled_tokens is set to 4096 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(EngineCore pid=130) INFO 12-06 04:07:00 [vllm.py:3200] EC/KV consumer: pre-computed-embedding inputs may omit the embedding tensor.
+(EngineCore pid=130) INFO 12-06 04:07:00 [compilation.py:446] Enabled custom fusions: norm_quant, act_quant
+(APIServer pid=1) INFO 12-06 04:07:01 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=1) INFO 12-06 04:07:02 [factories.py:109] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=1) INFO 12-06 04:07:03 [parser_manager.py:36] "auto" tool choice has been enabled.
+(APIServer pid=1) WARNING 12-06 04:07:03 [model.py:2164] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+(APIServer pid=1) INFO 12-06 04:07:03 [entry.py:139] Starting vLLM server on http://0.0.0.0:18001
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:189] Available routes are:
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /openapi.json, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /docs, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /docs/oauth2-redirect, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /redoc, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /load, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /version, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /kv_event_sources, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /health, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /health_generate, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /metrics, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /tokenize, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /detokenize, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/models, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/systemone, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/decisions, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /ping, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /ping, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /invocations, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/responses, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/completions, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/messages, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /generative_scoring, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/chat/completions/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/messages/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/completions/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/responses/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/chat/completions/derender, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /v1/completions/derender, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /inference/v1/generate, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-06 04:07:03 [launcher.py:199] Route: /inference/v1/abort_requests, Methods: POST (disabled)
+INFO:     Started server process [1]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     127.0.0.1:42558 - "GET /health HTTP/1.1" 200 OK
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+(Worker_TP0 pid=249) WARNING 12-06 04:07:08 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _qsa_sparse_paged_gqa_splitk_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (128, 8, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.08s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+(Worker_TP0 pid=249) WARNING 12-06 04:07:09 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _qsa_merge_splitk_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+(Worker_TP0 pid=249) WARNING 12-06 04:07:09 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _ple_conv_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+(Worker_TP0 pid=249) WARNING 12-06 04:07:09 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _ple_conv_writeback_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+INFO:     127.0.0.1:42596 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42564 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42576 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42590 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42618 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42604 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42600 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42634 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42584 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42666 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42708 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42684 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:07:16 [loggers.py:347] Engine 000: Avg prompt throughput: 120.4 tokens/s, Avg generation throughput: 133.6 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 14 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:07:16 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.61, Accepted throughput: 82.29 tokens/s, Drafted throughput: 102.07 tokens/s, Accepted: 1248 tokens, Drafted: 1548 tokens, Verified: 1548 tokens, Per-position acceptance rate: 0.941, 0.672, Avg Draft acceptance rate: 80.6%
+(APIServer pid=1) INFO 12-06 04:07:16 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=19, vllm:kv_offload_lookup_sync_delay_seconds_sum=7.177132647484541e-05
+INFO:     127.0.0.1:42650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42700 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42732 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42716 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42764 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42748 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42730 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42786 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42790 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42800 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42778 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42816 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42832 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42838 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42862 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42852 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38464 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42864 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38474 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38472 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38490 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38494 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:42836 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38502 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38528 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38466 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38512 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38542 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38540 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38556 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:07:26 [loggers.py:347] Engine 000: Avg prompt throughput: 315.1 tokens/s, Avg generation throughput: 471.0 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 31 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:07:26 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.57, Accepted throughput: 287.10 tokens/s, Drafted throughput: 366.60 tokens/s, Accepted: 2871 tokens, Drafted: 3666 tokens, Verified: 3666 tokens, Per-position acceptance rate: 0.917, 0.650, Avg Draft acceptance rate: 78.3%
+(APIServer pid=1) INFO 12-06 04:07:26 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=31, vllm:kv_offload_lookup_sync_delay_seconds_sum=0.00011078349780291319
+INFO:     127.0.0.1:38582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38588 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38604 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38534 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38620 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38614 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38630 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38640 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38560 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38656 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38670 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44358 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44382 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44374 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44356 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44384 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44400 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44432 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44406 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44412 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44446 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44420 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44456 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44458 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44452 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44474 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44478 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44464 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44482 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44496 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44484 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44524 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44512 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44530 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:07:36 [loggers.py:347] Engine 000: Avg prompt throughput: 331.4 tokens/s, Avg generation throughput: 453.1 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 35 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:07:36 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.60, Accepted throughput: 278.31 tokens/s, Drafted throughput: 348.21 tokens/s, Accepted: 2783 tokens, Drafted: 3482 tokens, Verified: 3482 tokens, Per-position acceptance rate: 0.932, 0.666, Avg Draft acceptance rate: 79.9%
+(APIServer pid=1) INFO 12-06 04:07:36 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=35, vllm:kv_offload_lookup_sync_delay_seconds_sum=0.00013005093205720186
+INFO:     127.0.0.1:44588 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44550 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44566 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44630 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44614 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44604 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44632 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34856 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34844 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34886 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34872 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44620 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34862 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34898 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44596 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34908 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34904 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34916 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34936 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34948 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34960 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34932 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34938 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34964 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34982 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34974 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34972 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:07:46 [loggers.py:347] Engine 000: Avg prompt throughput: 322.5 tokens/s, Avg generation throughput: 423.6 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 30 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:07:46 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.56, Accepted throughput: 257.49 tokens/s, Drafted throughput: 330.79 tokens/s, Accepted: 2575 tokens, Drafted: 3308 tokens, Verified: 3308 tokens, Per-position acceptance rate: 0.915, 0.642, Avg Draft acceptance rate: 77.8%
+(APIServer pid=1) INFO 12-06 04:07:46 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=30, vllm:kv_offload_lookup_sync_delay_seconds_sum=0.00010843109339475632
+INFO:     127.0.0.1:34996 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35038 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35022 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35046 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35070 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35008 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35076 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35054 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35052 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33252 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33260 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33276 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33298 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33288 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33304 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33320 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33364 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33352 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33390 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33326 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33380 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33402 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33406 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33428 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33444 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33446 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:07:56 [loggers.py:347] Engine 000: Avg prompt throughput: 304.9 tokens/s, Avg generation throughput: 472.7 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 31 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:07:56 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.58, Accepted throughput: 289.28 tokens/s, Drafted throughput: 365.58 tokens/s, Accepted: 2893 tokens, Drafted: 3656 tokens, Verified: 3656 tokens, Per-position acceptance rate: 0.923, 0.659, Avg Draft acceptance rate: 79.1%
+(APIServer pid=1) INFO 12-06 04:07:56 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=31, vllm:kv_offload_lookup_sync_delay_seconds_sum=0.00011026242282241583
+INFO:     127.0.0.1:33410 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33454 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33478 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33504 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33494 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33464 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37578 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33530 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33506 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37592 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37630 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37604 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37614 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37648 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37602 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37660 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37658 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37686 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37674 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37646 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37700 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37720 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37688 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:08:06 [loggers.py:347] Engine 000: Avg prompt throughput: 252.1 tokens/s, Avg generation throughput: 469.3 tokens/s, Running: 5 reqs, Waiting: 27 reqs, Finished: 24 reqs, XPU KV cache usage: 9.8%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:08:06 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.55, Accepted throughput: 285.29 tokens/s, Drafted throughput: 367.59 tokens/s, Accepted: 2853 tokens, Drafted: 3676 tokens, Verified: 3676 tokens, Per-position acceptance rate: 0.908, 0.645, Avg Draft acceptance rate: 77.6%
+(APIServer pid=1) INFO 12-06 04:08:06 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=24, vllm:kv_offload_lookup_sync_delay_seconds_sum=8.381332736462355e-05
+INFO:     127.0.0.1:35084 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37744 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37704 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37748 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37754 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37736 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37794 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37766 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37774 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37778 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37810 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37808 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37834 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37832 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37822 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37812 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37844 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44406 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37860 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37862 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44422 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44418 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44414 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44448 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44446 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44398 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44480 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44474 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44456 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44460 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44492 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44496 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:08:16 [loggers.py:347] Engine 000: Avg prompt throughput: 316.7 tokens/s, Avg generation throughput: 458.7 tokens/s, Running: 2 reqs, Waiting: 0 reqs, Finished: 33 reqs, XPU KV cache usage: 3.9%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:08:16 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.58, Accepted throughput: 280.70 tokens/s, Drafted throughput: 354.59 tokens/s, Accepted: 2807 tokens, Drafted: 3546 tokens, Verified: 3546 tokens, Per-position acceptance rate: 0.933, 0.650, Avg Draft acceptance rate: 79.2%
+(APIServer pid=1) INFO 12-06 04:08:16 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.0, vllm:kv_offload_lookup_sync_delay_seconds_count=30, vllm:kv_offload_lookup_sync_delay_seconds_sum=0.00011237221769988537
+INFO:     127.0.0.1:44526 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44512 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (512, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.04s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (256, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.05s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (64, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.05s,
+best config selected: num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+(Worker_TP0 pid=249) WARNING 12-06 04:08:17 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _compress_qsa_groups_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+(APIServer pid=1) INFO 12-06 04:08:26 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 27.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 2 reqs, XPU KV cache usage: 4.7%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:08:26 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.58, Accepted throughput: 16.60 tokens/s, Drafted throughput: 21.00 tokens/s, Accepted: 166 tokens, Drafted: 210 tokens, Verified: 210 tokens, Per-position acceptance rate: 0.914, 0.667, Avg Draft acceptance rate: 79.0%
+(APIServer pid=1) INFO 12-06 04:08:26 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_cpu_cache_usage_perc=0.0030349013657056147, vllm:kv_offload_cpu_cache_write_usage_perc=0.0030349013657056147, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.018209408194233688, vllm:kv_offload_lookup_sync_delay_seconds_count=1, vllm:kv_offload_lookup_sync_delay_seconds_sum=1.6449950635433197e-05, vllm:kv_offload_cpu_allocation_size_count=12, vllm:kv_offload_cpu_allocation_size_sum=12, vllm:kv_offload_store_bytes=260423680, vllm:kv_offload_store_time=1.0372651550000003, vllm:kv_offload_store_size_count=20, vllm:kv_offload_store_size_sum=260423680
+(APIServer pid=1) INFO 12-06 04:08:36 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, XPU KV cache usage: 7.0%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:08:36 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_store_bytes=416677888, vllm:kv_offload_store_time=0.04220291999999999, vllm:kv_offload_store_size_count=32, vllm:kv_offload_store_size_sum=416677888, vllm:kv_offload_cpu_cache_usage_perc=0.0030349013657056147, vllm:kv_offload_cpu_allocation_size_count=16, vllm:kv_offload_cpu_allocation_size_sum=16, vllm:kv_offload_cpu_cache_write_usage_perc=0.0030349013657056147, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.042488619119878605
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (4096, 2, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.21s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+(Worker_TP0 pid=249) WARNING 12-06 04:09:08 [jit_monitor.py:143] Triton kernel JIT compilation during inference: store_cache_checkpoints_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+INFO:     127.0.0.1:47692 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58496 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=1) INFO 12-06 04:09:16 [loggers.py:347] Engine 000: Avg prompt throughput: 17175.1 tokens/s, Avg generation throughput: 9.8 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 2 reqs, XPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=1) INFO 12-06 04:09:16 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.51, Accepted throughput: 5.90 tokens/s, Drafted throughput: 7.80 tokens/s, Accepted: 59 tokens, Drafted: 78 tokens, Verified: 78 tokens, Per-position acceptance rate: 0.923, 0.590, Avg Draft acceptance rate: 75.6%
+(APIServer pid=1) INFO 12-06 04:09:16 [metrics.py:108] KV Transfer metrics: vllm:kv_offload_store_bytes=234381312, vllm:kv_offload_store_time=0.021231406, vllm:kv_offload_store_size_count=18, vllm:kv_offload_store_size_sum=234381312, vllm:kv_offload_cpu_cache_usage_perc=0.0, vllm:kv_offload_cpu_allocation_size_count=7, vllm:kv_offload_cpu_allocation_size_sum=7, vllm:kv_offload_cpu_cache_write_usage_perc=0.0, vllm:kv_offload_cpu_cache_read_usage_perc=0.0, vllm:kv_offload_cpu_cache_retained_perc=0.0, vllm:kv_offload_cpu_cache_resident_perc=0.1244309559939302, vllm:kv_offload_lookup_sync_delay_seconds_count=1, vllm:kv_offload_lookup_sync_delay_seconds_sum=5.040084943175316e-06
+(APIServer pid=1) INFO 12-06 04:09:25 [launcher.py:264] [shutdown] API server: shutdown triggered
+(APIServer pid=1) INFO 12-06 04:09:25 [launcher.py:278] [shutdown] API server: stopping engine client mode=drain timeout=5s
+(APIServer pid=1) INFO 12-06 04:09:25 [core_client.py:832] [shutdown] MPClient: start timeout=5s
+(APIServer pid=1) INFO 12-06 04:09:25 [core_client.py:834] [shutdown] MPClient: stopping engine manager
+(APIServer pid=1) INFO 12-06 04:09:25 [utils.py:741] [shutdown] Process manager: send sigterm to process EngineCore
+(EngineCore pid=130) INFO 12-06 04:09:25 [core.py:1768] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=130) INFO 12-06 04:09:25 [core.py:1981] [shutdown] EngineCore: start mode=drain timeout=5s
+(EngineCore pid=130) INFO 12-06 04:09:25 [core.py:2012] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=130) INFO 12-06 04:09:25 [core.py:1816] [shutdown] EngineCore: exiting busy loop
+(EngineCore pid=130) INFO 12-06 04:09:25 [multiproc_executor.py:626] [shutdown] Executor: waiting for worker exit count=2
+(Worker_TP0 pid=249) INFO 12-06 04:09:25 [multiproc_executor.py:1009] Parent process exited, terminating worker queues
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (128, 8, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.08s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (512, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.04s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (256, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.04s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (64, 16, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.03s,
+best config selected: num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Autotuning kernel _qsa_sparse_paged_gqa_splitk_kernel with config num_warps: 4, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None
+Triton autotuning for function _qsa_sparse_paged_gqa_splitk_kernel,
+with key as (4096, 2, 8, 16, True, False, 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.float8_e4m3fn', 'torch.int32', 'torch.int64', 'torch.int32', 'torch.int32', 'torch.float32', 'torch.float32', 'torch.bfloat16', 'torch.bfloat16'),
+finished after 1.21s,
+best config selected: num_warps: 2, num_ctas: 1, num_stages: 2, maxnreg: None, ir_override: None;
+(Worker_TP1 pid=250) INFO 12-06 04:09:25 [xpu_worker.py:231] XPUWorker shutdown: cleaning up (rank=1, local_rank=1)
+(Worker_TP0 pid=249) INFO 12-06 04:09:25 [xpu_worker.py:231] XPUWorker shutdown: cleaning up (rank=0, local_rank=0)
+(Worker_TP1 pid=250) INFO 12-06 04:09:26 [xpu_worker.py:241] XPUWorker shutdown: done (rank=1, local_rank=1)
+(Worker_TP0 pid=249) INFO 12-06 04:09:26 [xpu_worker.py:241] XPUWorker shutdown: done (rank=0, local_rank=0)
+(APIServer pid=1) INFO 12-06 04:09:26 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, XPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%, External prefix cache hit rate: 0.0%
+(EngineCore pid=130) WARNING 12-06 04:09:30 [multiproc_executor.py:638] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=2
+(APIServer pid=1) WARNING 12-06 04:09:30 [utils.py:761] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=1) WARNING 12-06 04:09:30 [utils.py:766] [shutdown] Process manager: force killing remaining process EngineCore pid 130
+(APIServer pid=1) WARNING 12-06 04:09:30 [system_utils.py:259] [shutdown] force killing sub process VLLM::Worker_TP pid 249
+(APIServer pid=1) WARNING 12-06 04:09:30 [system_utils.py:259] [shutdown] force killing sub process VLLM::Worker_TP pid 250
+(APIServer pid=1) INFO 12-06 04:09:30 [core_client.py:836] [shutdown] MPClient: engine manager stopped
+(APIServer pid=1) INFO 12-06 04:09:30 [core_client.py:837] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=1) INFO 12-06 04:09:30 [core_client.py:839] [shutdown] MPClient: complete
+(APIServer pid=1) INFO 12-06 04:09:30 [launcher.py:287] [shutdown] API server: engine client stopped
+(APIServer pid=1) INFO 12-06 04:09:30 [launcher.py:290] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=1) INFO 12-06 04:09:30 [launcher.py:313] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+/usr/lib/python3.14/multiprocessing/resource_tracker.py:475: UserWarning: resource_tracker: There appear to be 1 leaked shared_memory objects to clean up at shutdown: {'/psm_9da5b7ec'}
+  warnings.warn(

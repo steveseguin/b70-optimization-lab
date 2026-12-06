@@ -1,0 +1,128 @@
+d10fa565637b570a971866d917794d3e4e22d3f2
+[XPU][Qwen4] Engram disk offload + one device per TP worker (dual B70)
+
+1. Engram disk_offload on XPU: the PLE n-gram table (19.1 GiB FP8) stays in
+   the checkpoint files on the SSD; rows are read on the host each step
+   (page cache keeps hot rows) and staged into pinned buffers before the
+   forward, as on NVIDIA. Ports Qwen4ExpPLEDiskOffloadEmbedding,
+   host_staged_embedding and stage_host_rows into qwen4_exp/xpu.
+2. VLLM_XPU_ISOLATE_RANK_DEVICES=1: each spawned TP worker starts with
+   ZE_AFFINITY_MASK = its own card. Measured on dual Arc Pro B70 (xe,
+   kernel 7.0.0-44): with both cards in one Level Zero context, a 6 GiB
+   xpu:0 tensor also shows 6 GiB drm-resident-gtt on the other card and
+   -6.14 GiB MemAvailable; with one card visible, 0. TP2 Qwen4-35B-A3B
+   OOM-killed the 59 GiB host before this.
+
+RED  test_xpu_rank_isolation.py: ModuleNotFoundError vllm.v1.executor.xpu_rank_isolation
+GREEN test_xpu_rank_isolation.py: 5 passed
+RED  test_ple_xpu.py -k disk_offload: ImportError Qwen4ExpPLEDiskOffloadEmbedding
+GREEN test_ple_xpu.py: 20 passed (2 new disk-offload, 18 existing)
+
+
+
+ tests/models/qwen4_exp/test_ple_xpu.py             |  56 +++++-
+ tests/v1/executor/test_xpu_rank_isolation.py       |  38 ++++
+ vllm/models/qwen4_exp/xpu/host_staged_embedding.py | 169 +++++++++++++++++
+ vllm/models/qwen4_exp/xpu/model_state.py           |  24 ++-
+ vllm/models/qwen4_exp/xpu/ngram_embedding.py       | 199 ++++++++++++++++++++-
+ vllm/v1/executor/multiproc_executor.py             |  32 +++-
+ vllm/v1/executor/xpu_rank_isolation.py             |  35 ++++
+ 7 files changed, 537 insertions(+), 16 deletions(-)
+----
+aed3063bd2ea594783cead3103f2c70f8c4c6617
+[XPU][Qwen4] Allow Engram disk_offload on XPU in EngramConfig
+
+RED  test_engram_disk_offload_config_accepted_on_xpu: 1 failed (ValueError disk_offload requires a Qwen4Exp model on CUDA)
+GREEN test_ple_xpu.py: 21 passed
+
+
+
+ tests/models/qwen4_exp/test_ple_xpu.py | 13 +++++++++++++
+ vllm/config/engram.py                  |  8 ++++++--
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+----
+d02f765ce72824df53fd522d0c1bde185875bc55
+[Qwen4] Map OpenAI reasoning efforts (medium, minimal) to Qwen4 levels
+
+Codex sends reasoning.effort=medium by default; Qwen4 encoding only accepts
+xhigh/high/low/off and /v1/responses returned HTTP 400. Map none->off,
+minimal->low, medium->high (same mapping Strata used on these routes).
+
+RED  test_apply_chat_template_maps_openai_efforts_to_qwen4_levels: 2 failed (minimal-low, medium-high), 5 passed
+GREEN tests/renderers/test_qwen4.py: 19 passed; test_ple_xpu + test_xpu_rank_isolation: 26 passed
+
+
+
+ tests/renderers/test_qwen4.py | 24 ++++++++++++++++++++++++
+ vllm/renderers/qwen4.py       |  9 +++++++--
+ 2 files changed, 31 insertions(+), 2 deletions(-)
+----
+35a1dcefbfff767d5741dbb059296cffe22cc3dd
+[Responses] Ignore foreign reasoning encrypted_content instead of 400
+
+Codex threads started against another backend replay reasoning items whose
+encrypted_content was issued by that server. vLLM never emits encrypted_content,
+so the blob is opaque here; rejecting it made every resumed thread fail with
+HTTP 400 "Encrypted content is not supported" after switching :8001 to vLLM.
+Drop the blob and keep readable content/summary text.
+
+RED  (logs/test-encrypted-red.log):   2 failed, 54 passed
+GREEN (logs/test-encrypted-green.log): 56 passed
+
+
+
+ .../openai/responses/test_responses_utils.py            | 17 +++++++++--------
+ vllm/entrypoints/openai/responses/utils.py              | 10 ++++------
+ 2 files changed, 13 insertions(+), 14 deletions(-)
+----
+e4d9901b65364c321be6fd34f1fd0157a328a5ac
+[Qwen4] Map OpenAI effort "high" to Qwen4 "xhigh" (owner rule, as on Strata)
+
+Owner rule 2026-12-04: "high in codex = xhigh for qwen models". The prior Strata route
+mapped none->off, low->low, medium->high, high->xhigh, xhigh->xhigh; this fork passed
+"high" through unchanged, so Codex high reached the model as Qwen "high".
+
+RED  (logs/test-effort-xhigh-red.log):   1 failed (high-xhigh), 18 passed
+GREEN (logs/test-effort-xhigh-green.log): 19 passed
+
+
+
+ tests/renderers/test_qwen4.py | 3 ++-
+ vllm/renderers/qwen4.py       | 9 ++++++++-
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+----
+1cdfe5e09a903a1703cc9ee80917a8cbc03514b3
+[Qwen4][XPU] Let --quantization-config targets quantize the HC mixers online
+
+GatedResidual built its ReplicatedLinear/MergedColumnParallelLinear layers with
+quant_config=None, so quantization_config.targets could never reach them. It now
+takes a quant_config (threaded from the per-layer attn/mlp HCs, the final mixer
+and the MTP final mixer) and wraps it in a view that resolves every HC
+projection to UnquantizedLinearMethod except those a targets pattern selects
+(online method). The checkpoint Fp8Config is not passed through: its ignore list
+may split the fused down+block_inject shards, which raises in is_layer_skipped.
+Without targets the HC layers are exactly as before (BF16).
+
+The Triton up+gate-mix path reads input_mix_weight_up.weight as BF16; it is now
+disabled when that layer is quantized (falls back to the layer forward + gate mix).
+Padded down+inject rows are zero-materialised by the online loader and the
+Fp8Ptpc per-channel scale is clamped (>0), so padding quantizes to 0 with a finite scale.
+
+Targets: *hyper_connection.input_mix_weight_down_block_inject,
+*hyper_connection.input_mix_weight_up, *hyper_connection_mixer.input_mix_weight_down,
+*hyper_connection_mixer.input_mix_weight_up (covers model.* and mtp.*).
+
+RED  (logs/test-hcfp8-red.log):   12 failed (GatedResidual rejects quant_config; model.py/mtp.py sites lack it)
+GREEN (logs/test-hcfp8-green.log): 12 passed
+Mutation: removing the up_is_unquantized guard -> test_triton_up_gate_mix_is_disabled_when_up_is_quantized fails (11 passed, 1 failed).
+Regression: 11 qwen4 test files CPU/no-GPU run 101 passed / 6 failed / 7 errors / 390 skipped, identical to base e4d9901b
+(logs/test-hcfp8-regress.log vs test-hcfp8-regress-baseline.log; failures are pre-existing no-GPU env).
+
+
+
+ tests/models/qwen4_exp/test_hc_quant.py      | 273 +++++++++++++++++++++++++++
+ vllm/models/qwen4_exp/xpu/hyperconnection.py |  91 ++++++++-
+ vllm/models/qwen4_exp/xpu/model.py           |   3 +
+ vllm/models/qwen4_exp/xpu/mtp.py             |   1 +
+ 4 files changed, 364 insertions(+), 4 deletions(-)
+----
