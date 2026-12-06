@@ -14,7 +14,7 @@ from typing import Callable
 
 from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
 from .gguf import split_shard_total_bytes
-from .hardware import get_b70_home
+from .hardware import UNIFIED_ENGINE_DIR_PATTERNS, get_b70_home
 
 
 def sha256_file(path: Path) -> str:
@@ -118,14 +118,14 @@ def hf_download_url(spec: ModelFileSpec) -> str:
 
 
 def find_installed_inkling2_engine() -> Path | None:
-    """Return directory containing bin/b70_engine (or legacy bin/ink_run) + server.py (preferring unified b70-runtime-*)."""
+    """Return directory containing bin/b70_engine (or legacy bin/ink_run) + server.py (preferring unified Arcane and b70-runtime bundles)."""
     cands: list[Path] = []
     if os.environ.get("B70_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_ENGINE_DIR"]))
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
-        for d in sorted(engines_root.glob("b70-runtime-*"), reverse=True):
-            cands.append(d)
+        for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
+            cands.extend(sorted(engines_root.glob(pattern), reverse=True))
         for d in sorted(engines_root.glob("inkling2-*"), reverse=True):
             cands.append(d)
     lab_serve = Path("/home/steve/inkling-serve")
@@ -139,7 +139,7 @@ def find_installed_inkling2_engine() -> Path | None:
 
 
 def find_installed_universal_engine() -> Path | None:
-    """Return directory containing bin/b70_engine + serve/universal_server.py (preferring unified b70-runtime-*)."""
+    """Return directory containing bin/b70_engine + serve/universal_server.py (preferring unified Arcane and b70-runtime bundles)."""
     cands: list[Path] = []
     if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
@@ -147,8 +147,8 @@ def find_installed_universal_engine() -> Path | None:
         cands.append(Path(os.environ["B70_ENGINE_DIR"]))
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
-        for d in sorted(engines_root.glob("b70-runtime-*"), reverse=True):
-            cands.append(d)
+        for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
+            cands.extend(sorted(engines_root.glob(pattern), reverse=True))
         for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
             cands.append(d)
     for d in cands:

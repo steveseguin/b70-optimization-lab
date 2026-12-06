@@ -14,6 +14,8 @@ from typing import Any
 B70_PCI_VENDOR = "0x8086"
 B70_PCI_DEVICE = "0xe223"  # Intel Arc Pro B70 32 GiB (Battlemage BMG-G31)
 
+UNIFIED_ENGINE_DIR_PATTERNS = ("arcane-v*-universal-*", "b70-runtime-*")
+
 ONEAPI_LIB_CANDIDATES = (
     "/opt/intel/oneapi/compiler/latest/lib",
     "/opt/intel/oneapi/compiler/2026.1/lib",
@@ -104,11 +106,11 @@ def find_sycl_lib_dirs() -> list[str]:
 
 
 def find_sycl_runtime() -> str | None:
-    # Check bundled self-contained runtime first (unified b70-runtime-* then legacy dirs)
+    # Check self-contained Arcane and b70-runtime bundles first, then legacy dirs.
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
-        for pat in ("b70-runtime-*/lib/libsycl.so.9", "inkling2-*/lib/libsycl.so.9", "b70-universal-*/lib/libsycl.so.9"):
-            for cand in sorted(engines_root.glob(pat), reverse=True):
+        for pat in (*UNIFIED_ENGINE_DIR_PATTERNS, "inkling2-*", "b70-universal-*"):
+            for cand in sorted(engines_root.glob(f"{pat}/lib/libsycl.so.9"), reverse=True):
                 if cand.exists():
                     return str(cand)
     for d in ONEAPI_LIB_CANDIDATES:
@@ -393,7 +395,11 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     if not b70s:
         warnings.append("No Intel Arc Pro B70 (PCI 8086:e223) detected")
         fixes.append("Ensure Intel Xe/i915 + Level Zero GPU drivers are installed and user is in 'render'/'video' groups.")
-    if sycl is None and any(p.is_dir() for p in (disk_path / "engines").glob("b70-runtime-*")):
+    if sycl is None and any(
+        p.is_dir()
+        for pat in UNIFIED_ENGINE_DIR_PATTERNS
+        for p in (disk_path / "engines").glob(pat)
+    ):
         warnings.append("A B70 runtime directory exists, but libsycl.so.9 was not found")
         fixes.append("Reinstall the bundled runtime: b70 pull --engine-only --force")
     if not srv_py:
