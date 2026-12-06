@@ -3848,6 +3848,29 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     return true;
 }
 
+// Wave-8F: XeBit4 prefill twin of try_launch_esimd_xmx_hc_up_pre_mean. Runs EsimdXmxHcUpPreMeanFwhtKernel
+// (xe2_xebit4.hpp) on P_lo where hc_down_inject (emit_up_p1) left it, at dP offset 0: no relocation memcpy, and
+// P_rot goes to the separate XeBit4 rotation scratch, so nothing aliases. Kept in this header because
+// xmx_scratch_pool() and GGML_Q8_0_P are declared after xe2_xebit4.hpp is included.
+inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
+    sycl::queue& q,
+    uint32_t wtype, const uint8_t* W, const float* Xn,
+    float* CurOut, int E, int hc_lr, int M, int had_seed
+) {
+    if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled() ||
+        !xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) {
+        return false;
+    }
+    // lo_plane never exceeds the up_plane hc_down_inject acquired, so this acquire cannot reallocate P_lo away.
+    const size_t mpad32 = static_cast<size_t>(((M + 31) / 32) * 32);
+    const size_t lo_plane = mpad32 * static_cast<size_t>(hc_lr);
+    sycl::ext::oneapi::bfloat16* dP_raw = nullptr;
+    float* dSX = nullptr;
+    xmx_scratch_pool().acquire(q, lo_plane, 0, dP_raw, dSX);
+    return launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
+        q, W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
+}
+
 // Fused Xe2 ESIMD XMX HC-Up (Lossless BF16, K=256) + Sigmoid + Xn*Gate + Mean/4 + optional 2-part BF16 CurP (grf_size<128>, 0 B spill!)
 // Eliminates 100% of d_hc_gate [M, 4*E] write+read DRAM traffic (5.12 GB on P1024!), 160 hc_pre_mean launches, AND 160 downstream split_x<2>!
 template <int MT, int WG_N, int WG_M = 1>
@@ -4439,10 +4462,12 @@ inline void launch_hc_down_inject_silu_xmx(
         constexpr uint32_t T = decltype(tag)::value;
         if (allow_fp16 && M >= 128) {
             // RMSNormed HC input at M >= 128: native 1-part FP16 (Q8) or 2-part ESIMD BF16 XMX + fused SiLU/scale/split
-            // For Q8 at M >= 512, gn*gm >= 80 WGs already saturates Xe2 -> ks=1 avoids 8x dKS write/read traffic!
+            // Wave-8F: N = hc_lr + hc (260) is only a few WG columns wide, so ks=1 at M=512 left 40 WGs on 40 Xe-cores
+            // (Card-4: M=512 K=8192 ks=1 480.75 us/call vs ks=4 43.90 us/call, 11.0x). Only M >= 1024 drops the K-split.
             const int ks = (T == GGML_BF16)
                 ? ((K >= 8192) ? 8 : 4)
-                : ((M >= 512) ? 1 : ((M >= 256) ? ((K >= 8192) ? 4 : 2) : ((K >= 8192) ? 8 : 4)));
+                : ((M >= 1024) ? ((K >= 8192) ? 2 : 1)
+                               : ((M >= 256) ? ((K >= 8192) ? 4 : 2) : ((K >= 8192) ? 8 : 4)));
             launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1);
         } else if (allow_fp16 && M >= 33) {
             // Short/medium prefill M=33..127: MT=2 doubles gm WG occupancy + reuse_p!
@@ -7361,6 +7386,15 @@ template <int M_CONST>
 inline void launch_hc_up_pre_mean_q8p_esimd(
     sycl::queue& q, const uint8_t* W_up, const float* lo, const float* xn, float* cur_out, int E
 ) {
+    // Wave-8F: M = 6..8 at E = 2048 -> paired-row kernel (xe2_xebit4.hpp, 0-ULP vs M=1, 1.18-1.28x cold).
+    if constexpr (M_CONST >= 6) {
+        if (E == hcup_w8f::E) {
+            prof_emit(q.parallel_for(
+                sycl::nd_range<1>(2 * hcup_w8f::E, hcup_w8f::WG),
+                HcUpPreMeanQ8PPairedEsimdKernel<M_CONST>{W_up, lo, xn, cur_out}));
+            return;
+        }
+    }
     // WG=8 (256 WGs = 2048 HW threads, 0 SLM, 0 barriers): identical 1x BW, half NEO IOH rwlock skew on TP=2/4!
     constexpr int WG = 8;
     const size_t glob = static_cast<size_t>((E + WG - 1) / WG) * WG;

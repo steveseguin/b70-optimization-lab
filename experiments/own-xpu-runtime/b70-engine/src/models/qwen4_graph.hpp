@@ -43,7 +43,8 @@ namespace b70 {
 class Qwen4Graph final : public ModelGraph {
 public:
     static constexpr int MAX_PREFILL_CHUNK = 256;
-    static constexpr int MAX_PREFILL_CHUNK_MB_TP = 512;
+    static constexpr int MAX_PREFILL_CHUNK_MB_TP = 512;       // default TP micro-batch (B70_TP_PIPE_MB_CAP)
+    static constexpr int MAX_PREFILL_CHUNK_MB_TP_CAP = 1024;  // clamp ceiling; every mb scratch scales with prefill_mb_cap
     static constexpr int MAX_PREFILL_CHUNK_TP = 2048;
     static constexpr int MAX_PREFILL_CHUNK_1X = 2048;
     static constexpr int MAX_MTP_DRAFT = 7;
@@ -1113,7 +1114,7 @@ public:
             const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
             prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP, prefill_chunk_cap)));
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
         } else if (tp == 1 && wide_slots == 1) {
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
@@ -2135,7 +2136,7 @@ public:
             const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
             prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP, prefill_chunk_cap)));
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
         } else if (tp == 1 && wide_slots == 1) {
             const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
             const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
@@ -3617,6 +3618,22 @@ private:
                     if (try_launch_esimd_xmx_hc_up_pre_mean_bf16(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
                                                                  cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok)) {
                         return cur_p_ok ? CurPack::xmx_bf16 : CurPack::none;
+                    }
+                } else if (Md >= 64 && want_xe_rot) {
+                    // Wave-8F: XeBit4 consumers need the rotated P_rot, so the non-rotating ESIMD hc_up kernel
+                    // below is never used here (it cost a separate FWHT pass). If the fused kernel is off or
+                    // does not fit, fall through to hc_up GEMM + launch_xebit4_hc_pre_gated_mean_fwht_f16.
+                    // P_lo is FP16 only when the down weight that emitted it is not BF16 (BF16 emits 2-part BF16).
+                    const uint32_t lo_src_type = (want_inject && hw.fused_down_inject) ? hw.down_inject.type
+                                                                                       : hw.down.type;
+                    if (hw.up.type == GGML_Q8_0_P && lo_src_type != GGML_BF16) {
+                        ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
+                                                   static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0 +
+                                                   static_cast<double>(M) * cfg.n_embd * 2.0);
+                        if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
+                                                                     cfg.n_embd, hc_lr, M, cfg.had_seed)) {
+                            return CurPack::xebit_rotated;
+                        }
                     }
                 } else if (Md >= 64) {
                     bool cur_p16_ok = false;
@@ -5336,10 +5353,14 @@ private:
             // Keeps S micro-batches queued ahead on CCS (zero CPU oversubscription, zero SYCL event alloc,
             // Mode-0 BCS H2D -> ev_ar signaled before CCS waits).
             // Optional block-scaled prefill AllReduce D2H transport:
-            //   B70_TP_PREFILL_Q16: -1=auto (Q16_64 D2H + FP32 H2D; the D2H quantization rounds partials),
-            //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=opt-in Q12_64 D2H+FP32 H2D (39.1% D2H)
+            //   B70_TP_PREFILL_Q16: -1=auto (by quality mode, below; the D2H quantization rounds partials),
+            //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=Q12_64 D2H+FP32 H2D (39.1% D2H)
+            //   Wave-8F auto (4x P2048): lossless 2 (7,345 tok/s), balanced 1 (7,969), speed 3 (8,142).
             static const int req_q16_mode = env_int("B70_TP_PREFILL_Q16", -1);
-            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode : 2;
+            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode
+                               : (quality_mode == QualityMode::Speed)    ? 3
+                               : (quality_mode == QualityMode::Balanced) ? 1
+                                                                         : 2;
             const bool use_q12 = (q16_mode == 3) && (rk.d_partial_q16 != nullptr)
                               && ((cfg.n_embd % static_cast<int>(TP_Q12_BLK)) == 0);
             const bool use_q16 = (q16_mode == 1 || q16_mode == 2) && (rk.d_partial_q16 != nullptr)
