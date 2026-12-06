@@ -35,10 +35,12 @@ service yet: start it by hand (below) or install `systemd/inkling-server.service
   `ink_run_multi` beside `"engine_bin"` (resolved relative to the server directory). More than 32 sequences, a
   non-integer width/context/ubatch, a missing or non-executable wide binary, or an effective `INK_UBATCH < seqs_per_card`
   (or `> 896` when tight SWA ring9 is active) stops startup with a configuration error; split-wide applies the 896 limit
-  in every Ring9 mode. Widths through 8 always use the original `"engine_bin"`. With `seq_ctx` / `seq_ubatch` unset, wide
-  mode defaults to 8,192 context and 512 ubatch. On one B70 (without vision), 16 slots at 8K use 23.99 GiB and 32 slots
-  use 28.76 GiB with the wide engine's default `INK_RING9=auto`. All ready decoding requests on a card join each shared
-  step, up to the configured slot count.
+  in every Ring9 mode. Widths through 8 always use the original `"engine_bin"`. Wide context defaults to 8,192.
+  With no explicit `INK_UBATCH` or `seq_ubatch`, the server's admission check tries 896 tokens per prompt step
+  and falls back to 512; at context sizes of 512 or less it starts with 512. In automatic mode the server leaves
+  `INK_UBATCH` unset for the worker, which repeats admission using live free memory. An explicit batch is passed
+  through and must pass startup admission. All ready decoding requests on a card join each shared step, up to
+  the configured slot count.
   Auto Ring9 compares complete allocation ledgers (resident weights, full KV, SWA, retained convolution banks, staging,
   requested-T workspace and the transient repack allowance) using the effective standard ring and full-context SWA K/V
   when `INK_RING=0`, `INK_VT=0` or the ring does not fit the context. Tight Ring9 is a candidate only with valid active
@@ -152,7 +154,12 @@ follows. A 22K-token document: read 23 s, loaded 0.3-0.4 s. A 515K-token prompt:
   server's Python environment: aiohttp + jinja2). The model loads in ~4 s.
 - As a service: `sudo cp systemd/inkling-server.service /etc/systemd/system/ && sudo systemctl daemon-reload &&
   sudo systemctl enable --now inkling-server`.
-- `GET /health` shows each card's state, context size and held conversation length.
+- `GET /health` shows each card's state, context size and held conversation length. It does not report the
+  worker's final batch or ring. For a wide-serving benchmark, record the worker binary's SHA-256 and the startup
+  log lines `[ink] context … steps of … tokens` and `[multi] slots … ring …`. Compare old and new binaries
+  first with the same explicit batch (for example, 512), ring policy, and workload; then measure explicit 896
+  and automatic batch separately. For the high-concurrency 3K prompt replay, allow a longer warmup for diagnosis
+  and record separately whether the original warmup deadline would have passed.
 - The server runs on the cards in `config.json` (`cards`, default 1-5; fewer leaves cards free for other work),
   each through the lab's `on-card.sh`, which holds that card's lock: research jobs cannot use the card meanwhile,
   and the server does not start while the DeepSeek server holds the cards. The engines load one after another
