@@ -2748,6 +2748,657 @@ static void test_wave8h_df2_shortlist() {
                 "n = 1..7) + two-segment top-16 == reference\n");
 }
 
+// Wave-8I DDTree: tree builder, GDN save/restore slots, packed plans, path compaction, tree acceptance (vs
+// spec_accept and vs a serial MTP = 0 oracle), PLE tree rows, MTP-shortlist membership widening, env parsing.
+namespace wave8i {
+namespace q = b70::qdf2;
+
+// Every DFS pre-order tree of n nodes (parent[i] is an ancestor-or-self of node i - 1): Catalan(n - 1) trees.
+static void enum_trees(int n, std::vector<std::vector<int8_t>>& out) {
+    std::vector<int8_t> par(static_cast<size_t>(n), -1);
+    std::vector<uint32_t> anc(static_cast<size_t>(n), 0u);
+    anc[0] = 1u;
+    auto rec = [&](auto&& self, int i) -> void {
+        if (i == n) {
+            out.push_back(par);
+            return;
+        }
+        for (int p = 0; p < i; ++p) {
+            if (((anc[static_cast<size_t>(i - 1)] >> p) & 1u) == 0u) continue;
+            par[static_cast<size_t>(i)] = static_cast<int8_t>(p);
+            anc[static_cast<size_t>(i)] = anc[static_cast<size_t>(p)] | (1u << i);
+            self(self, i + 1);
+        }
+    };
+    if (n == 1) {
+        out.push_back(par);
+        return;
+    }
+    rec(rec, 1);
+}
+
+static q::DdTreeMeta meta_of(const std::vector<int8_t>& par) {
+    q::DdTreeMeta m{};
+    for (size_t i = 0; i < par.size(); ++i) m.parent[i] = par[i];
+    q::finalize_ddtree_meta(m, static_cast<int>(par.size()));
+    return m;
+}
+
+static int depth_walk(const q::DdTreeMeta& m, int i) {
+    int d = 0;
+    while (m.parent[i] >= 0) {
+        i = m.parent[i];
+        ++d;
+    }
+    return d;
+}
+
+static int ancestor_at_depth_walk(const q::DdTreeMeta& m, int i, int j) {
+    const int d = depth_walk(m, i);
+    if (j > d) return -1;
+    for (int s = d; s > j; --s) i = m.parent[i];
+    return i;
+}
+
+// Non-commutative stand-in for one GDN step (the state after node i is f(state(parent(i)), i)).
+static uint64_t gdn_f(uint64_t s, int node) {
+    return (s * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(node + 1) * 0xC2B2AE3D27D4EB4Full) ^ (s >> 29);
+}
+
+static void test_meta_slots_plans_paths() {
+    auto throws_logic = [](auto&& fn) {
+        try { fn(); } catch (const std::logic_error&) { return true; }
+        return false;
+    };
+    // 1. Chain meta.
+    {
+        q::DdTreeMeta m{};
+        q::set_chain_meta(m, 8);
+        assert(!m.is_tree && q::ddtree_first_leaf(m, 8) == 7);
+        for (int i = 0; i < 8; ++i) {
+            assert(m.depth[i] == i && m.anc_mask[i] == ((1u << (i + 1)) - 1u));
+            assert(m.gdn_save_slot[i] == -1 && m.gdn_restore_slot[i] == -1);
+        }
+        q::set_chain_meta(m, 3);
+        assert(m.parent[3] == -1 && m.anc_mask[7] == 0u && q::ddtree_first_leaf(m, 3) == 2);
+    }
+    // 2. A worked tree: 0 -> {1 -> {2, 3}, 4 -> {5, 6}, 7}.
+    {
+        const q::DdTreeMeta m = meta_of({-1, 0, 1, 1, 0, 4, 4, 0});
+        const int8_t depth[8] = {0, 1, 2, 2, 1, 2, 2, 1};
+        const int8_t save[8] = {0, 1, -1, -1, 1, -1, -1, -1};
+        const int8_t rest[8] = {-1, -1, -1, 1, 0, -1, 1, 0};
+        assert(m.is_tree && q::ddtree_first_leaf(m, 8) == 2);
+        for (int i = 0; i < 8; ++i)
+            assert(m.depth[i] == depth[i] && m.gdn_save_slot[i] == save[i] && m.gdn_restore_slot[i] == rest[i]);
+        assert(m.anc_mask[6] == ((1u << 0) | (1u << 4) | (1u << 6)) && m.anc_mask[3] == 0b1011u);
+    }
+    // 3. Broken trees fail closed.
+    assert(throws_logic([] { (void)meta_of({0, 0}); }));
+    assert(throws_logic([] { (void)meta_of({-1, 1}); }));
+    assert(throws_logic([] { (void)meta_of({-1, 0, 0, 1}); }));         // node 3 under 1 after leaving 1's subtree
+    assert(throws_logic([] { (void)meta_of({-1, 0, 1, 2, 0, 4, 5, 2}); }));
+    {
+        bool threw = false;
+        try { q::DdTreeMeta m{}; q::finalize_ddtree_meta(m, 9); } catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    }
+
+    // 4. All 626 trees of 1..8 nodes: invariants, GDN slot simulation along every root-to-node path, packed plan,
+    //    key-slot map, accepted-path packing and in-place compaction.
+    int n_trees = 0;
+    int max_live = 0;
+    for (int n = 1; n <= 8; ++n) {
+        std::vector<std::vector<int8_t>> trees;
+        enum_trees(n, trees);
+        static const int catalan[8] = {1, 1, 2, 5, 14, 42, 132, 429};
+        assert(static_cast<int>(trees.size()) == catalan[n - 1]);
+        for (const auto& par : trees) {
+            ++n_trees;
+            const q::DdTreeMeta m = meta_of(par);
+            bool branching = false;
+            for (int i = 1; i < n; ++i) branching |= (par[static_cast<size_t>(i)] != i - 1);
+            assert(m.is_tree == branching);
+            for (int i = 0; i < n; ++i) {
+                assert(m.depth[i] == depth_walk(m, i));
+                uint32_t a = 0u;
+                for (int j = i; j >= 0; j = m.parent[j]) a |= 1u << j;
+                assert(m.anc_mask[i] == a);
+            }
+            // GDN: kernel-order simulation (registers + 4 slots) vs. the direct per-node recurrence.
+            const uint64_t S0 = 0x1234567ull + static_cast<uint64_t>(n_trees);
+            uint64_t direct[8];
+            for (int i = 0; i < n; ++i) direct[i] = gdn_f(i == 0 ? S0 : direct[m.parent[i]], i);
+            uint64_t regs = S0;
+            uint64_t slots[q::kDdTreeGdnSlots];
+            bool slot_valid[q::kDdTreeGdnSlots] = {};
+            int live = 0;
+            for (int i = 0; i < n; ++i) {
+                if (m.gdn_restore_slot[i] >= 0) {
+                    assert(m.parent[i] != i - 1 && slot_valid[m.gdn_restore_slot[i]]);
+                    regs = slots[m.gdn_restore_slot[i]];
+                    // The last child of p frees p's slot (it may be reused by this node's own save below).
+                    bool later = false;
+                    for (int c = i + 1; c < n; ++c) later |= (m.parent[c] == m.parent[i]);
+                    if (!later) {
+                        slot_valid[m.gdn_restore_slot[i]] = false;
+                        --live;
+                    }
+                } else {
+                    assert(i == 0 || m.parent[i] == i - 1);
+                }
+                regs = gdn_f(regs, i);
+                assert(regs == direct[i]);
+                if (m.gdn_save_slot[i] >= 0) {
+                    assert(!slot_valid[m.gdn_save_slot[i]]);   // never overwrites a live slot
+                    slots[m.gdn_save_slot[i]] = regs;
+                    slot_valid[m.gdn_save_slot[i]] = true;
+                    ++live;
+                    max_live = std::max(max_live, live);
+                }
+            }
+            assert(live == 0);
+            // DC-GDN flip rule: the first leaf's state is the chain 0 .. L.
+            const int L = q::ddtree_first_leaf(m, n);
+            for (int i = 1; i <= L; ++i) assert(m.parent[i] == i - 1);
+            assert(L == n - 1 || m.parent[L + 1] != L);
+            // Packed plan round trip + key slots.
+            const b70::DdTreePlan t = b70::ddtree_pack(m.parent, m.depth, m.anc_mask, m.gdn_save_slot,
+                                                       m.gdn_restore_slot, n, L);
+            assert(t.n == n && t.final_row == L);
+            const int pos0 = 37;
+            for (int r = 0; r < n; ++r) {
+                assert(b70::ddt_parent(t, r) == m.parent[r] && b70::ddt_depth(t, r) == m.depth[r]);
+                assert(b70::ddt_save(t, r) == m.gdn_save_slot[r] && b70::ddt_restore(t, r) == m.gdn_restore_slot[r]);
+                assert(b70::ddt_anc(t, r) == m.anc_mask[r]);
+                for (int j = 0; j <= m.depth[r]; ++j)
+                    assert(b70::ddt_anc_at_depth(m.anc_mask[r], j) == ancestor_at_depth_walk(m, r, j));
+                assert(b70::ddt_anc_at_depth(m.anc_mask[r], m.depth[r] + 1) == -1);
+                for (int lt = 0; lt <= pos0 + m.depth[r]; ++lt) {
+                    const int want = (lt < pos0) ? lt : pos0 + ancestor_at_depth_walk(m, r, lt - pos0);
+                    assert(b70::ddt_key_slot(t, r, pos0, lt) == want);
+                }
+            }
+            // Every root-to-node path: packing, identity, compaction (linear and ring) == reference gather.
+            for (int leaf = 0; leaf < n; ++leaf) {
+                int32_t path[8];
+                const int k = m.depth[leaf] + 1;
+                for (int j = 0; j < k; ++j) path[j] = ancestor_at_depth_walk(m, leaf, j);
+                const uint32_t p4 = b70::ddtree_pack_path(path, k);
+                bool ident = true;
+                for (int j = 0; j < k; ++j) ident &= (path[j] == j);
+                assert(b70::ddtree_path_identity(p4, k) == ident);
+                for (int ring : {0, 11}) {
+                    const size_t slot0 = (ring > 0) ? 7u : 3u;
+                    const size_t row = 3;
+                    const size_t n_slots = (ring > 0) ? static_cast<size_t>(ring) : slot0 + 8u;
+                    std::vector<int> buf(n_slots * row), ref;
+                    for (size_t e = 0; e < buf.size(); ++e) buf[e] = static_cast<int>(e * 7 + 1);
+                    ref = buf;
+                    auto at = [&](size_t s) { return (ring > 0) ? s % static_cast<size_t>(ring) : s; };
+                    for (int j = 0; j < k; ++j)
+                        for (size_t e = 0; e < row; ++e)
+                            ref[at(slot0 + static_cast<size_t>(j)) * row + e] =
+                                buf[at(slot0 + static_cast<size_t>(path[j])) * row + e];
+                    b70::ddtree_compact_rows_ref(buf.data(), row, slot0, ring, p4, k);
+                    assert(buf == ref);
+                }
+            }
+        }
+    }
+    assert(n_trees == 626 && max_live <= 3);
+    // Bad plans / paths.
+    {
+        auto throws_inv = [](auto&& fn) {
+            try { fn(); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        q::DdTreeMeta m = meta_of({-1, 0, 0});
+        assert(throws_inv([&] { (void)b70::ddtree_pack(m.parent, m.depth, m.anc_mask, m.gdn_save_slot, m.gdn_restore_slot, 3, 3); }));
+        assert(throws_inv([&] { (void)b70::ddtree_pack(m.parent, m.depth, m.anc_mask, m.gdn_save_slot, m.gdn_restore_slot, 9, 1); }));
+        m.anc_mask[2] = 1u;   // self bit missing
+        assert(throws_inv([&] { (void)b70::ddtree_pack(m.parent, m.depth, m.anc_mask, m.gdn_save_slot, m.gdn_restore_slot, 3, 1); }));
+        const int32_t p_bad0[2] = {1, 2}, p_dec[3] = {0, 2, 2}, p_low[2] = {0, 0}, p_ok[3] = {0, 2, 5};
+        assert(throws_inv([&] { (void)b70::ddtree_pack_path(p_bad0, 2); }));
+        assert(throws_inv([&] { (void)b70::ddtree_pack_path(p_dec, 3); }));
+        assert(throws_inv([&] { (void)b70::ddtree_pack_path(p_low, 2); }));
+        assert(b70::ddtree_pack_path(p_ok, 3) == 0x520u && !b70::ddtree_path_identity(0x520u, 3));
+        assert(b70::ddtree_path_identity(0x210u, 3) && b70::ddtree_path_identity(0u, 1));
+    }
+}
+
+// Lattice helpers: cand_ids[s][k], scores[s][pred_k][succ_k].
+struct Lattice {
+    std::vector<int32_t> ids = std::vector<int32_t>(static_cast<size_t>(q::MAX_DRAFT) * q::TOPK, 0);
+    std::vector<float> sc = std::vector<float>(static_cast<size_t>(q::MAX_DRAFT) * q::TOPK * q::TOPK, 0.0f);
+    float& at(int s, int pk, int k) {
+        return sc[(static_cast<size_t>(s) * q::TOPK + static_cast<size_t>(pk)) * q::TOPK + static_cast<size_t>(k)];
+    }
+    float get(int s, int pk, int k) const {
+        return sc[(static_cast<size_t>(s) * q::TOPK + static_cast<size_t>(pk)) * q::TOPK + static_cast<size_t>(k)];
+    }
+};
+
+static void check_tree_result(const q::WalkResult& w, const Lattice& L, const q::WalkParams& p) {
+    const int n = 1 + w.n_out;
+    const int budget = (p.tree_nodes > 0) ? p.tree_nodes : p.n_draft;
+    assert(w.n_out >= 0 && w.n_out <= std::min(budget, q::MAX_DRAFT));
+    q::DdTreeMeta re{};
+    for (int i = 0; i < n; ++i) re.parent[i] = w.parent[i];
+    q::finalize_ddtree_meta(re, n);   // a valid DFS pre-order tree
+    assert(re.is_tree == w.is_tree);
+    for (int i = 0; i < n; ++i) {
+        assert(re.depth[i] == w.depth[i] && re.anc_mask[i] == w.anc_mask[i]);
+        assert(re.gdn_save_slot[i] == w.gdn_save_slot[i] && re.gdn_restore_slot[i] == w.gdn_restore_slot[i]);
+        assert(w.depth[i] <= p.n_draft);
+    }
+    for (int i = 1; i < n; ++i) {
+        const int par = w.parent[i];
+        const int d = w.depth[par];
+        const int pk = (par == 0) ? 0 : w.chosen_k[par - 1];
+        const int k = w.chosen_k[i - 1];
+        assert(k >= 0 && k < q::TOPK);
+        assert(w.draft[i - 1] == L.ids[static_cast<size_t>(d) * q::TOPK + static_cast<size_t>(k)]);
+        assert(w.draft[i - 1] >= 0 && (p.vocab_limit <= 0 || w.draft[i - 1] < p.vocab_limit));
+        assert(w.probs[i - 1] > 0.0f && w.probs[i - 1] <= 1.0f);
+        // Siblings: distinct tokens, best first (score non-increasing, equal scores -> smaller slot first).
+        for (int j = i + 1; j < n; ++j) {
+            if (w.parent[j] != par) continue;
+            assert(w.draft[j - 1] != w.draft[i - 1]);
+            const float si = L.get(d, pk, k);
+            const float sj = L.get(d, pk, w.chosen_k[j - 1]);
+            assert(si > sj || (si == sj && k < w.chosen_k[j - 1]));
+        }
+    }
+    // The first child of every expanded node is its best candidate (ties -> smaller slot).
+    for (int u = 0; u + 1 < n; ++u) {
+        if (w.parent[u + 1] != u) continue;
+        const int d = w.depth[u];
+        const int pk = (u == 0) ? 0 : w.chosen_k[u - 1];
+        int best = -1;
+        for (int k = 0; k < q::TOPK; ++k) {
+            const int32_t id = L.ids[static_cast<size_t>(d) * q::TOPK + static_cast<size_t>(k)];
+            if (id < 0 || (p.vocab_limit > 0 && id >= p.vocab_limit)) continue;
+            if (best < 0 || L.get(d, pk, k) > L.get(d, pk, best)) best = k;
+        }
+        assert(w.chosen_k[u] == best);
+    }
+}
+
+static void test_build_ddtree() {
+    // 1. Peaked lattice: one dominant candidate per (row, predecessor) -> the best-first tree is the greedy chain.
+    Lattice L;
+    for (int s = 0; s < q::MAX_DRAFT; ++s)
+        for (int k = 0; k < q::TOPK; ++k) {
+            L.ids[static_cast<size_t>(s) * q::TOPK + static_cast<size_t>(k)] = 1000 + 100 * s + k;
+            for (int pk = 0; pk < q::TOPK; ++pk) L.at(s, pk, k) = (k == (pk * 5 + s + 3) % q::TOPK) ? 40.0f : -float(k) * 0.01f;
+        }
+    q::WalkParams chain{7, 0, 0.0f, 1.0f, 0};
+    const q::WalkResult g = q::walk_lattice(L.ids.data(), L.sc.data(), chain);
+    assert(g.n_out == 7 && !g.is_tree);
+    q::WalkParams tp = chain;
+    tp.use_tree = true;
+    tp.tree_nodes = 7;
+    const q::WalkResult t = q::walk_lattice(L.ids.data(), L.sc.data(), tp);
+    check_tree_result(t, L, tp);
+    assert(t.n_out == 7 && !t.is_tree);
+    for (int i = 0; i < 7; ++i) assert(t.draft[i] == g.draft[i] && t.chosen_k[i] == g.chosen_k[i] && t.parent[i + 1] == i);
+    // Depth 3 with a 7-node budget: the greedy chain of depth 3 first, then the best siblings -> a branching tree.
+    tp.n_draft = 3;
+    chain.n_draft = 3;
+    const q::WalkResult g3 = q::walk_lattice(L.ids.data(), L.sc.data(), chain);
+    const q::WalkResult t3 = q::walk_lattice(L.ids.data(), L.sc.data(), tp);
+    check_tree_result(t3, L, tp);
+    assert(t3.n_out == 7 && t3.is_tree && q::ddtree_first_leaf(t3, 8) == 3);
+    for (int i = 0; i < 3; ++i) assert(t3.draft[i] == g3.draft[i]);
+
+    // 2. Flat lattice: every root candidate outranks any grandchild -> a star of 7 root children in slot order.
+    Lattice F;
+    for (int s = 0; s < q::MAX_DRAFT; ++s)
+        for (int k = 0; k < q::TOPK; ++k) F.ids[static_cast<size_t>(s) * q::TOPK + static_cast<size_t>(k)] = 500 + 16 * s + k;
+    q::WalkParams fp{7, 0, 0.0f, 1.0f, 0};
+    fp.use_tree = true;
+    const q::WalkResult star = q::walk_lattice(F.ids.data(), F.sc.data(), fp);
+    check_tree_result(star, F, fp);
+    assert(star.n_out == 7 && star.is_tree && q::ddtree_first_leaf(star, 8) == 1);
+    for (int i = 1; i <= 7; ++i) {
+        assert(star.parent[i] == 0 && star.depth[i] == 1 && star.draft[i - 1] == 500 + (i - 1));
+        assert(star.gdn_restore_slot[i] == (i == 1 ? -1 : 0));
+        assert(std::fabs(star.probs[i - 1] - 1.0f / 16.0f) < 1e-6f);
+    }
+    assert(star.gdn_save_slot[0] == 0);
+    // Node budget, tree_cut and p_min.
+    fp.tree_nodes = 3;
+    assert(q::walk_lattice(F.ids.data(), F.sc.data(), fp).n_out == 3);
+    fp.tree_nodes = 0;   // -> n_draft
+    fp.n_draft = 2;
+    assert(q::walk_lattice(F.ids.data(), F.sc.data(), fp).n_out == 2);
+    fp.n_draft = 7;
+    fp.tree_cut = 0.1f;   // exp(-log 16) = 0.0625 < 0.1
+    {
+        const q::WalkResult none = q::walk_lattice(F.ids.data(), F.sc.data(), fp);
+        assert(none.n_out == 0 && !none.is_tree && none.parent[0] == -1);
+    }
+    fp.tree_cut = 0.05f;
+    assert(q::walk_lattice(F.ids.data(), F.sc.data(), fp).n_out == 7);
+    fp.tree_cut = 0.0f;
+    fp.p_min = 0.5f;
+    assert(q::walk_lattice(F.ids.data(), F.sc.data(), fp).n_out == 0);
+    fp.p_min = 0.0f;
+    fp.n_min = 7;
+    fp.tree_nodes = 3;
+    assert(q::walk_lattice(F.ids.data(), F.sc.data(), fp).n_out == 0);   // fewer than n_min nodes -> none
+    fp.n_min = 0;
+    fp.tree_nodes = 7;
+    // Duplicate ids keep the better copy; invalid ids never appear.
+    Lattice D = F;
+    D.ids[0] = 777; D.ids[1] = 777; D.ids[2] = -1; D.ids[3] = 99999;
+    D.at(0, 0, 1) = 2.0f;
+    fp.vocab_limit = 90000;
+    {
+        const q::WalkResult w = q::walk_lattice(D.ids.data(), D.sc.data(), fp);
+        check_tree_result(w, D, fp);
+        assert(w.draft[0] == 777 && w.chosen_k[0] == 1);
+        for (int i = 0; i < w.n_out; ++i) assert(w.draft[i] != -1 && w.draft[i] != 99999);
+        int n777 = 0;
+        for (int i = 1; i <= w.n_out; ++i) n777 += (w.parent[i] == 0 && w.draft[i - 1] == 777);
+        assert(n777 == 1);
+    }
+    fp.vocab_limit = 0;
+    // Parameter checks.
+    auto throws_inv = [&](q::WalkParams p) {
+        try { (void)q::walk_lattice(F.ids.data(), F.sc.data(), p); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    q::WalkParams bad = fp;
+    bad.tree_temp = 0.0f; assert(throws_inv(bad));
+    bad = fp; bad.tree_cut = 1.5f; assert(throws_inv(bad));
+    bad = fp; bad.tree_nodes = 8; assert(throws_inv(bad));
+    bad = fp; bad.tree_temp = std::numeric_limits<float>::quiet_NaN(); assert(throws_inv(bad));
+
+    // 3. Random lattices: every invariant holds; temperatures and cuts only change the shape.
+    std::mt19937 rng(8181);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    std::uniform_int_distribution<int> tokd(0, 40);
+    int n_branching = 0;
+    for (int it = 0; it < 3000; ++it) {
+        Lattice R;
+        for (auto& id : R.ids) id = tokd(rng) == 0 ? -1 : 200 + tokd(rng);
+        for (auto& v : R.sc) v = nd(rng) * (1.0f + static_cast<float>(it % 5));
+        q::WalkParams rp{1 + it % 7, 0, (it % 9 == 0) ? 0.2f : 0.0f, 1.0f, (it % 4 == 0) ? 230 : 0};
+        rp.use_tree = true;
+        rp.tree_nodes = it % 8;
+        rp.tree_temp = (it % 3 == 0) ? 0.5f : (it % 3 == 1 ? 1.0f : 2.0f);
+        rp.tree_cut = (it % 11 == 0) ? 0.02f : 0.0f;
+        const q::WalkResult w = q::walk_lattice(R.ids.data(), R.sc.data(), rp);
+        check_tree_result(w, R, rp);
+        n_branching += w.is_tree ? 1 : 0;
+    }
+    assert(n_branching > 1000);
+}
+
+static void test_tree_accept() {
+    auto no_stop = [](int32_t) { return false; };
+    // 1. Chains: tree_accept == spec_accept (exact and relaxed), path = identity.
+    std::mt19937 rng(77);
+    std::uniform_int_distribution<int> small(0, 3);
+    std::uniform_real_distribution<float> uv(0.0f, 2.0f);
+    for (int it = 0; it < 20000; ++it) {
+        const int nd = it % 8;
+        const int M = 1 + nd;
+        q::DdTreeMeta m{};
+        q::set_chain_meta(m, M);
+        int32_t ver[8], pred[8];
+        float bv[8], dv[8];
+        for (int i = 0; i < 8; ++i) {
+            ver[i] = 10 + small(rng);
+            pred[i] = 10 + small(rng);
+            bv[i] = 3.0f + uv(rng);
+            dv[i] = 2.0f + uv(rng);
+        }
+        const int max_new = 1 + (it % 9);
+        const float delta = (it % 3 == 0) ? 0.0f : 0.25f * static_cast<float>(it % 5);
+        const bool use_vals = (it % 2 == 0);
+        auto stop = [&](int32_t id) { return (it % 7 == 0) && id == 12; };
+        int32_t e1[8] = {}, e2[8] = {}, path[8] = {};
+        int r1 = -1, r2 = -2;
+        const int k1 = b70::spec_accept(ver, pred, nd, max_new, delta, use_vals ? bv : nullptr, use_vals ? dv : nullptr,
+                                        stop, e1, &r1);
+        const int k2 = q::tree_accept(ver, pred, m, M, max_new, delta, use_vals ? bv : nullptr, use_vals ? dv : nullptr,
+                                      stop, e2, path, &r2);
+        assert(k1 == k2 && r1 == r2);
+        for (int j = 0; j < k1; ++j) assert(e1[j] == e2[j] && path[j] == j);
+    }
+    // 2. Worked tree 0 -> {1 -> {2, 3}, 4 -> {5, 6}, 7}: the exact walk follows 0 -> 4 -> 6.
+    {
+        const q::DdTreeMeta m = meta_of({-1, 0, 1, 1, 0, 4, 4, 0});
+        const int32_t ver[8] = {50, 61, 62, 63, 64, 65, 66, 67};
+        int32_t pred[8] = {64, 70, 71, 72, 66, 73, 99, 74};
+        int32_t emit[8] = {}, path[8] = {};
+        int rel = -1;
+        int k = q::tree_accept(ver, pred, m, 8, 100, 0.0f, nullptr, nullptr, no_stop, emit, path, &rel);
+        assert(k == 3 && rel == 0 && path[0] == 0 && path[1] == 4 && path[2] == 6);
+        assert(emit[0] == 64 && emit[1] == 66 && emit[2] == 99);
+        // max_new caps the walk; a stop argmax ends it.
+        k = q::tree_accept(ver, pred, m, 8, 2, 0.0f, nullptr, nullptr, no_stop, emit, path);
+        assert(k == 2 && emit[0] == 64 && emit[1] == 66);
+        auto stop66 = [](int32_t id) { return id == 66; };
+        k = q::tree_accept(ver, pred, m, 8, 100, 0.0f, nullptr, nullptr, stop66, emit, path);
+        assert(k == 2 && emit[1] == 66 && path[1] == 4);
+        // No exact child -> relaxed child with the best draft logit >= best - delta (never a stop token).
+        pred[0] = 40;
+        float bv[8] = {10.0f, 0, 0, 0, 0, 0, 0, 0};
+        float dv[7] = {9.5f, 0, 0, 9.8f, 0, 0, 8.0f};    // nodes 1, 4, 7 are the root's children
+        k = q::tree_accept(ver, pred, m, 8, 100, 1.0f, bv, dv, no_stop, emit, path, &rel);
+        assert(path[1] == 4 && emit[0] == 64 && rel >= 1);
+        auto stop64 = [](int32_t id) { return id == 64; };
+        k = q::tree_accept(ver, pred, m, 8, 100, 1.0f, bv, dv, stop64, emit, path, &rel);
+        assert(path[1] == 1 && emit[0] == 61);
+        dv[3] = 9.5f;   // tie -> the smaller node index
+        k = q::tree_accept(ver, pred, m, 8, 100, 1.0f, bv, dv, no_stop, emit, path, &rel);
+        assert(path[1] == 1);
+        k = q::tree_accept(ver, pred, m, 8, 100, 0.0f, bv, dv, no_stop, emit, path, &rel);
+        assert(k == 1 && emit[0] == 40 && rel == 0);
+    }
+    // 3. Lossless oracle: on every tree shape with random tokens, the exact walk emits exactly what serial MTP = 0
+    //    greedy decoding emits (pred[i] = target argmax after the anchor history + node i's ancestor path).
+    auto target = [](const std::vector<int32_t>& ctx) -> int32_t {
+        uint64_t h = 1469598103934665603ull;
+        const size_t lo = ctx.size() > 4 ? ctx.size() - 4 : 0;
+        for (size_t i = lo; i < ctx.size(); ++i) h = (h ^ static_cast<uint64_t>(ctx[i])) * 1099511628211ull;
+        h ^= ctx.size();
+        return 100 + static_cast<int32_t>((h >> 17) % 3);
+    };
+    std::mt19937 rng2(4242);
+    std::uniform_int_distribution<int> tk(0, 1 << 20);
+    long long n_checked = 0, n_branch_wins = 0;
+    for (int n = 2; n <= 8; ++n) {
+        std::vector<std::vector<int8_t>> trees;
+        enum_trees(n, trees);
+        for (const auto& par : trees) {
+            const q::DdTreeMeta m = meta_of(par);
+            for (int rep = 0; rep < 6; ++rep) {
+                std::vector<int32_t> hist = {7, 8, 9, static_cast<int32_t>(rep)};
+                int32_t ver[8];
+                ver[0] = 5;
+                for (int i = 1; i < n; ++i) {
+                    // Distinct sibling tokens (the builder dedups per parent): a random free token of 100..102.
+                    int32_t free_t[3];
+                    int nf = 0;
+                    for (int32_t c = 100; c <= 102; ++c) {
+                        bool used = false;
+                        for (int j = 1; j < i; ++j) used |= (par[static_cast<size_t>(j)] == par[static_cast<size_t>(i)] && ver[j] == c);
+                        if (!used) free_t[nf++] = c;
+                    }
+                    ver[i] = (nf > 0) ? free_t[tk(rng2) % nf] : 900 + i;
+                }
+                int32_t pred[8];
+                for (int i = 0; i < n; ++i) {
+                    std::vector<int32_t> ctx = hist;
+                    std::vector<int32_t> anc;
+                    for (int j = i; j >= 0; j = m.parent[j]) anc.push_back(ver[j]);
+                    ctx.insert(ctx.end(), anc.rbegin(), anc.rend());
+                    pred[i] = target(ctx);
+                }
+                int32_t emit[8], path[8];
+                const int k = q::tree_accept(ver, pred, m, n, 100, 0.0f, nullptr, nullptr, no_stop, emit, path);
+                std::vector<int32_t> ctx = hist;
+                ctx.push_back(ver[0]);
+                for (int j = 0; j < k; ++j) {
+                    const int32_t want = target(ctx);
+                    assert(emit[j] == want);
+                    if (j + 1 < k) assert(ver[path[j + 1]] == want && m.parent[path[j + 1]] == path[j]);
+                    ctx.push_back(want);
+                }
+                // Maximal: the last accepted node has no child carrying the target's next token.
+                for (int c = 1; c < n; ++c) assert(!(m.parent[c] == path[k - 1] && ver[c] == emit[k - 1]));
+                ++n_checked;
+                for (int j = 0; j < k; ++j) if (path[j] != j) { ++n_branch_wins; break; }
+            }
+        }
+    }
+    assert(n_checked == 6 * (626 - 1) && n_branch_wins > 100);
+}
+
+static void test_ple_tree_rows() {
+    const int ngram = 3, per_gram = 8, n_heads = (ngram - 1) * per_gram;
+    const int eos = 248044;
+    const uint64_t mult[3] = {1000003ULL, 2000003ULL, 3000017ULL};
+    uint32_t offsets[16], vocabs[16];
+    for (int h = 0; h < 16; ++h) {
+        vocabs[h] = 10000000u + static_cast<uint32_t>(h * 17);
+        offsets[h] = static_cast<uint32_t>(h) * 10000000u;
+    }
+    std::mt19937 rng(9);
+    std::uniform_int_distribution<int> tok(0, 50);
+    auto draw = [&]() { return tok(rng) == 0 ? eos : 1000 + tok(rng); };
+    // 1. Chains: tree rows == the windowed chain rows (compute_ple_rows_window), every pos0 / M incl. EOS cuts.
+    for (int it = 0; it < 2000; ++it) {
+        const int pos0 = it % 9;
+        const int M = 1 + (it / 9) % 8;
+        std::vector<int32_t> hist(static_cast<size_t>(pos0));
+        for (auto& v : hist) v = draw();
+        int32_t toks[8];
+        for (int i = 0; i < M; ++i) toks[i] = draw();
+        q::DdTreeMeta m{};
+        q::set_chain_meta(m, M);
+        std::vector<int32_t> got(static_cast<size_t>(M) * n_heads, -1), ref(static_cast<size_t>(M) * n_heads, -2);
+        b70::ple_compute_ngram_rows_tree(hist.data(), pos0, toks, m.parent, m.depth, M, ngram, per_gram, eos, mult,
+                                         offsets, vocabs, got.data());
+        const int pre = std::min(pos0, ngram - 1);
+        int32_t win[16];
+        for (int i = 0; i < pre; ++i) win[i] = hist[static_cast<size_t>(pos0 - pre + i)];
+        std::memcpy(win + pre, toks, sizeof(int32_t) * static_cast<size_t>(M));
+        b70::ple_compute_ngram_rows(win, pre, M, ngram, per_gram, eos, mult, offsets, vocabs, ref.data());
+        assert(got == ref);
+    }
+    // 2. Every tree shape: row r == the serial rows of the explicit sequence history + r's ancestor path.
+    for (int n = 2; n <= 8; ++n) {
+        std::vector<std::vector<int8_t>> trees;
+        enum_trees(n, trees);
+        for (const auto& par : trees) {
+            const q::DdTreeMeta m = meta_of(par);
+            for (int pos0 : {0, 1, 2, 5}) {
+                std::vector<int32_t> hist(static_cast<size_t>(pos0));
+                for (auto& v : hist) v = draw();
+                int32_t toks[8];
+                for (int i = 0; i < n; ++i) toks[i] = draw();
+                std::vector<int32_t> got(static_cast<size_t>(n) * n_heads, -1);
+                b70::ple_compute_ngram_rows_tree(hist.data(), pos0, toks, m.parent, m.depth, n, ngram, per_gram, eos,
+                                                 mult, offsets, vocabs, got.data());
+                for (int r = 0; r < n; ++r) {
+                    std::vector<int32_t> seq = hist, anc;
+                    for (int j = r; j >= 0; j = m.parent[j]) anc.push_back(toks[j]);
+                    seq.insert(seq.end(), anc.rbegin(), anc.rend());
+                    int32_t one[16];
+                    b70::ple_compute_ngram_rows(seq.data(), static_cast<int>(seq.size()) - 1, 1, ngram, per_gram, eos,
+                                                mult, offsets, vocabs, one);
+                    for (int h = 0; h < n_heads; ++h) assert(got[static_cast<size_t>(r) * n_heads + h] == one[h]);
+                }
+            }
+        }
+    }
+}
+
+static void test_membership_and_env() {
+    // MTP shortlist membership widening.
+    const int32_t ids[4] = {5, 7, 100, 7};
+    const std::vector<uint8_t> tab = q::build_shortlist_membership(ids, 4, 200);
+    assert(tab.size() == 200 && tab[5] == 1 && tab[7] == 1 && tab[100] == 1 && tab[6] == 0);
+    const int32_t in_[3] = {5, 7, 100}, out1[2] = {5, 8}, neg[1] = {-1}, big[1] = {200};
+    assert(!q::df2_membership_any_outside(tab, in_, 3) && q::df2_membership_any_outside(tab, out1, 2));
+    assert(q::df2_membership_any_outside(tab, neg, 1) && q::df2_membership_any_outside(tab, big, 1));
+    assert(!q::df2_membership_any_outside({}, out1, 2) && !q::df2_membership_any_outside(tab, nullptr, 3));
+    std::vector<int32_t> h = {5, 7, 100, 5};
+    size_t scanned = 0;
+    assert(!q::df2_membership_scan_step(tab, h.data(), h.size(), 7, scanned) && scanned == 4);
+    h.push_back(9);   // a committed CJK-like token outside the shortlist
+    assert(q::df2_membership_scan_step(tab, h.data(), h.size(), 5, scanned) && scanned == 5);
+    assert(!q::df2_membership_scan_step(tab, h.data(), h.size(), 5, scanned));   // only new rows are scanned
+    assert(q::df2_membership_scan_step(tab, h.data(), h.size(), 150, scanned));  // an outside anchor widens
+    scanned = 99;   // a shorter history clamps
+    assert(!q::df2_membership_scan_step(tab, h.data(), 3, 5, scanned) && scanned == 3);
+    bool threw = false;
+    try { (void)q::build_shortlist_membership(big, 1, 200); } catch (const std::out_of_range&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { (void)q::build_shortlist_membership(ids, 4, 0); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    // B70_DDTREE_TEMP / B70_DDTREE_CUT.
+    assert(q::parse_ddtree_temp(nullptr) == 1.0f && q::parse_ddtree_temp("") == 1.0f && q::parse_ddtree_temp("x") == 1.0f);
+    assert(q::parse_ddtree_temp("0.5") == 0.5f && q::parse_ddtree_temp("0") == 1.0f && q::parse_ddtree_temp("-2") == 1.0f);
+    assert(q::parse_ddtree_temp("100") == 20.0f && q::parse_ddtree_temp("0.001") == 0.05f);
+    assert(q::parse_ddtree_temp("nan") == 1.0f && q::parse_ddtree_temp("inf") == 1.0f);
+    assert(q::parse_ddtree_cut(nullptr) == 0.0f && q::parse_ddtree_cut("") == 0.0f && q::parse_ddtree_cut("0.2") == 0.2f);
+    assert(q::parse_ddtree_cut("2") == 1.0f && q::parse_ddtree_cut("-0.1") == 0.0f && q::parse_ddtree_cut("nan") == 0.0f);
+    // Wave-8I widening hysteresis (Df2WidenTracker): rare English tokens stay narrow; short CJK prompts & mid-stream CJK widen.
+    {
+        q::Df2WidenTracker tr;
+        size_t sc = 0;
+        // English prose-like stream: 3 rare tokens out of 40 -> never widens.
+        std::vector<int32_t> eng(40, 5);
+        eng[10] = 9; eng[25] = 11; eng[33] = 12;
+        assert(!tr.scan_membership(tab, eng.data(), eng.size(), 150, sc) && sc == 40);
+        // Peeking the outside anchor 150 does NOT double-count when 150 is later pushed or repeated.
+        assert(!tr.scan_membership(tab, eng.data(), eng.size(), 150, sc));
+        assert(!tr.scan_membership(tab, eng.data(), eng.size(), 150, sc));
+        // Mid-stream switch to CJK: 3 more outside tokens puts 5 in the last 32 (index 10 slid out) -> still narrow;
+        // a 4th outside token hits 6/32 -> widens.
+        for (int i = 0; i < 3; ++i) eng.push_back(150);
+        assert(!tr.scan_membership(tab, eng.data(), eng.size(), 5, sc) && !tr.widened);
+        eng.push_back(150);
+        assert(tr.scan_membership(tab, eng.data(), eng.size(), 5, sc) && tr.widened);
+        // Rewind resets tracker cleanly.
+        assert(!tr.scan_membership(tab, eng.data(), 5, 5, sc) && !tr.widened && sc == 5);
+        // Short CJK prompt (4/5 outside) widens immediately on Step 0.
+        tr.reset(); sc = 0;
+        const std::vector<int32_t> cjk = {150, 151, 5, 152};
+        assert(tr.scan_membership(tab, cjk.data(), cjk.size(), 153, sc) && tr.widened && sc == 4);
+        // Df2Shortlist path matches membership path.
+        const q::Df2Shortlist sl = q::plan_df2_shortlist(1024, 4096);
+        tr.reset(); sc = 0;
+        std::vector<int32_t> s_eng(32, 10);
+        s_eng[5] = 2000; s_eng[18] = 2001;
+        assert(!tr.scan_shortlist(sl, s_eng.data(), s_eng.size(), 2002, sc));
+        const std::vector<int32_t> s_cjk = {2000, 2001, 2002, 10};
+        tr.reset(); sc = 0;
+        assert(tr.scan_shortlist(sl, s_cjk.data(), s_cjk.size(), 2003, sc) && tr.widened);
+    }
+}
+} // namespace wave8i
+
+static void test_wave8i_ddtree() {
+    wave8i::test_meta_slots_plans_paths();
+    wave8i::test_build_ddtree();
+    wave8i::test_tree_accept();
+    wave8i::test_ple_tree_rows();
+    wave8i::test_membership_and_env();
+    std::printf("[PASS] Wave-8I DDTree: 626 tree shapes (DFS meta, GDN save/restore slots <= 3 live, packed plans, key "
+                "slots, path compaction), best-first builder (greedy chain on peaked lattices, star on flat, budgets, "
+                "cut, p_min, dedup, 3000 random lattices), tree_accept == spec_accept on chains + == serial MTP=0 oracle "
+                "on every tree, PLE tree rows == serial rows, MTP shortlist widening, env parsing\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -2776,6 +3427,7 @@ int main() {
     test_wave8g_prompt_lookup();
     test_wave8g_bf16_decode_wire();
     test_wave8h_df2_shortlist();
+    test_wave8i_ddtree();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();

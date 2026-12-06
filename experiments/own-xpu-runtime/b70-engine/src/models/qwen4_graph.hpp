@@ -243,6 +243,12 @@ public:
         int active_ssm_slab  = 0;
         int active_ple_slab  = 0;
         bool dc_used = false;               // last save_snaps verify took the DC-GDN (or legacy lazy-M2) path
+        // Wave-8I DDTree verify (DFlash-2 + DC-GDN only). tree_active is set by decode_step_dflash on this rank's
+        // thread for the duration of one branching verify pass (DdTreeVerifyGuard) and read by the layer code.
+        float* d_gdn_tree_S = nullptr;          // [kDdTreeSlots][hv_local * S * S] GDN state save slots
+        sycl::half* d_idx_tree_pooled = nullptr; // [kDdTreeRows][idx_dim] per-row pooled indexer blocks
+        bool tree_active = false;
+        DdTreePlan tree{};
     };
 
     // Lightweight persistent CPU helper pool for async overlapped PLE gather/dequant (0.0% idle CPU).
@@ -540,9 +546,25 @@ public:
     // token outside the shortlist (scanned incrementally from slot_token_history[0] + the anchor, and on every
     // emitted token); reset() narrows it again.
     qdf2::Df2Shortlist df2_sl{};             // fixed at attach; off when unsupported
+    // Wave-8I: one byte per vocab row of the MTP draft shortlist (B70_MTP_SHORTLIST ids; empty = no compact shortlist
+    // head). When the drafter scores that compact head, a request that has seen any other token widens to the
+    // full target head (df2_shortlist_widened), so CJK / rare-token prompts keep full-vocab proposals.
+    std::vector<uint8_t> mtp_shortlist_in_vocab;
     bool df2_shortlist_widened = false;
+    qdf2::Df2WidenTracker df2_widen{};       // Wave-8I: 32-token rate hysteresis so rare English tokens stay narrow
     size_t df2_sl_scanned = 0;               // slot_token_history[0] entries already checked
     long long df2_sl_steps = 0, df2_sl_wide_steps = 0;   // per request: drafter passes on the shortlist / widened
+    // Wave-8I DDTree (B70_DDTREE, default 1 with DC-GDN; B70_DDTREE_TEMP / B70_DDTREE_CUT; `O ddtree 0|1`): the
+    // walk builds a best-first draft tree of up to n_req nodes; a step whose tree branches is verified as a tree
+    // (per-row ancestor attention / conv taps / GDN state slots) and committed along the accepted path. A step
+    // whose tree is a chain runs the unchanged chain verify. Lossless: the committed tokens are serial greedy's.
+    bool ddtree_supported = false;           // geometry / kernel families allow an exact tree verify (attach)
+    bool ddtree_on = false;
+    float ddtree_temp = 1.0f;
+    float ddtree_cut = 0.0f;
+    std::array<qdf2::DdTreeMeta, 2> df2_host_tree{};   // TP > 1: rank 0's tree, broadcast with df2_host_draft
+    long long df2_tree_steps = 0, df2_tree_branch_wins = 0, df2_tree_nodes = 0;   // per request
+    long long df2_tot_tree_steps = 0, df2_tot_tree_branch_wins = 0;               // session
     // Wave-8E speed mode. speed_topk / speed_delta are the ACTIVE values read by the rank threads
     // (0 / 0.0f in lossless and balanced = every expert, exact greedy acceptance); they change only
     // between decode calls. speed_topk_cfg / speed_delta_cfg are what `O mode 2` switches to
@@ -1462,6 +1484,10 @@ public:
                 mtp_shortlist_size = static_cast<int>(shortlist_ids.size());
             }
         }
+        // Wave-8I: DFlash-2 drafts on this compact head -> keep its membership table for auto-widening.
+        mtp_shortlist_in_vocab.clear();
+        if (spec_max > 0 && use_mtp_shortlist && !shortlist_ids.empty())
+            mtp_shortlist_in_vocab = qdf2::build_shortlist_membership(shortlist_ids.data(), shortlist_ids.size(), cfg.vocab_size);
 
         for (int r = 0; r < tp; ++r) {
             ranks[r].tok_embd = devs[r].upload_weight(emb_ti, stage, release_if_last(emb_ti, r));
@@ -2488,6 +2514,10 @@ public:
             }
             mtp_shortlist_size = static_cast<int>(shortlist_ids.size());
         }
+        // Wave-8I: DFlash-2 drafts on this compact head -> keep its membership table for auto-widening.
+        mtp_shortlist_in_vocab.clear();
+        if (spec_max > 0 && use_mtp_shortlist && !shortlist_ids.empty() && (!is_xe || has_draft_lmh))
+            mtp_shortlist_in_vocab = qdf2::build_shortlist_membership(shortlist_ids.data(), shortlist_ids.size(), cfg.vocab_size);
 
         for (int r = 0; r < tp; ++r) {
             ranks[r].v_start  = (cfg.vocab_size * r) / tp;
@@ -3091,10 +3121,15 @@ private:
         n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
     }
 
+    // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
+    bool df2_mtp_widenable() const noexcept { return !mtp_shortlist_in_vocab.empty(); }
+
     qdf2::Qwen4DFlash2::LmSlice df2_lm_slice(int r) const {
         const auto& rk = ranks[r];
         qdf2::Qwen4DFlash2::LmSlice s;
-        const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0);
+        // Wave-8I: a widened request drafts on the full target head (rk.lm_head, this rank's vocab slice).
+        const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0) &&
+                               !(df2_mtp_widenable() && df2_shortlist_widened);
         s.w = use_short ? &rk.mtp_lm_head_short : &rk.lm_head;
         s.v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
         s.id_map = use_short ? rk.d_shortlist_map : nullptr;
@@ -3108,24 +3143,52 @@ private:
         return s;
     }
 
-    // Wave-8H: widen the draft shortlist for the rest of the request on any token it cannot propose.
-    void df2_shortlist_note(const int32_t* toks, int n) noexcept {
-        if (df2_shortlist_widened || n <= 0) return;
-        df2_shortlist_widened = qdf2::df2_shortlist_any_outside(df2_sl, toks, static_cast<size_t>(n));
+    // Wave-8H/8I: check the history rows not seen yet (prompt / prefill rows and committed rows) plus the anchor
+    // using rate hysteresis (Df2WidenTracker) so occasional rare English tokens stay on the compact shortlist while
+    // CJK / multilingual prompts widen immediately. Host only, before the rank threads.
+    void df2_shortlist_scan(int32_t anchor) noexcept {
+        if ((!df2_sl.on() && !df2_mtp_widenable()) || df2_shortlist_widened) return;
+        const auto& h = slot_token_history[0];
+        df2_shortlist_widened = df2_sl.on()
+            ? df2_widen.scan_shortlist(df2_sl, h.data(), h.size(), anchor, df2_sl_scanned)
+            : df2_widen.scan_membership(mtp_shortlist_in_vocab, h.data(), h.size(), anchor, df2_sl_scanned);
     }
 
-    // Wave-8H: check the history rows not seen yet (prompt / prefill rows and committed rows) plus the anchor.
-    void df2_shortlist_scan(int32_t anchor) noexcept {
-        if (!df2_sl.on() || df2_shortlist_widened) return;
-        const auto& h = slot_token_history[0];
-        df2_shortlist_widened = qdf2::df2_shortlist_scan_step(df2_sl, h.data(), h.size(), anchor, df2_sl_scanned);
+    // Wave-8I: nullptr when an exact DDTree verify is available on this geometry, else a short reason.
+    const char* ddtree_geometry_problem() const {
+        if (!dcgdn_on || n_ssm_slabs != 2) return "dcgdn";
+        if (wide_slots != 1 || n_state_slabs < 1 + spec_max || spec_max + 1 > kDdTreeRows) return "slabs";
+        if (cfg.head_dim != 256 || cfg.rope_dim != 64) return "qsa-geometry";
+        if (S != 128 && S != 64) return "gdn-geometry";
+        if (qsa_can_trigger && (idx_dim != 128 || kpool <= 0)) return "indexer";
+        for (int r = 0; r < tp; ++r) {
+            const auto& rk = ranks[r];
+            if (n_rec_layers > 0 && rk.d_gdn_replay_buf == nullptr) return "replay";
+            for (int l = 0; l < n_trunk; ++l) {
+                const auto& lw = rk.layers[static_cast<size_t>(l)];
+                if (lw.is_recurrent) continue;
+                const int h_loc = (lw.h_heads > 0) ? lw.h_heads : h_local;
+                const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
+                if (!gqa_flash_decode_256_tree_usable(h_loc, kv_loc, cfg.head_dim, rk.d_qfull != nullptr)) return "attn-family";
+                // A full 8-row block must keep its split grid (up to 32 splits x (256 + 2) floats per row-head);
+                // a smaller scratch would fall back to one split and stop matching serial decode.
+                if (rk.qfull_scratch_floats < static_cast<size_t>(kDdTreeRows) * static_cast<size_t>(h_loc) * 32u * 258u)
+                    return "attn-scratch";
+            }
+        }
+        return nullptr;
     }
 
     void attach_dflash() {
         if (spec_max <= 0) return;
         if (n_trunk <= 0) throw std::runtime_error("Qwen4Graph: DFlash-2 needs trunk layers");
         std::vector<int> lm_rows(static_cast<size_t>(tp));
-        for (int r = 0; r < tp; ++r) lm_rows[static_cast<size_t>(r)] = df2_lm_slice(r).v_cnt;
+        // Wave-8I: a request may widen from the compact MTP shortlist head to the full target head, so the drafter's
+        // [MAX_DRAFT][lm_cap] logits buffer must hold the wider of the two slices on every rank.
+        for (int r = 0; r < tp; ++r) {
+            const int v = df2_lm_slice(r).v_cnt;
+            lm_rows[static_cast<size_t>(r)] = df2_mtp_widenable() ? std::max(v, ranks[r].v_count) : v;
+        }
         const int rows = std::max(prefill_mb_cap, MV_MAX);
         df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd);
         if (df2->max_tap_layer() >= n_trunk)
@@ -3148,6 +3211,23 @@ private:
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
         lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
+        // Wave-8I DDTree: needs DC-GDN (deferred SSM commit + replay), the conv / PLE state rings (1 + spec slabs),
+        // the fused head_dim 256 / rope 64 QSA prep and the flash-decode family serial decode runs. Scratch: 4 GDN
+        // state slots per rank (<= 8 MiB at hv_local 32, S 128) + 8 pooled indexer rows.
+        const char* tree_why = ddtree_geometry_problem();
+        ddtree_supported = (tree_why == nullptr);
+        ddtree_temp = qdf2::parse_ddtree_temp(std::getenv("B70_DDTREE_TEMP"));
+        ddtree_cut = qdf2::parse_ddtree_cut(std::getenv("B70_DDTREE_CUT"));
+        ddtree_on = ddtree_supported && env_flag("B70_DDTREE", true);
+        if (ddtree_supported) {
+            for (int r = 0; r < tp; ++r) {
+                auto& rk = ranks[r];
+                if (n_rec_layers > 0 && !rk.d_gdn_tree_S)
+                    rk.d_gdn_tree_S = devs[r].alloc_dev<float>(static_cast<size_t>(kDdTreeSlots) * hv_local * S * S);
+                if (qsa_can_trigger && !rk.d_idx_tree_pooled)
+                    rk.d_idx_tree_pooled = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(kDdTreeRows) * idx_dim);
+            }
+        }
         // Wave-8H draft LM-head shortlist: TP = 1, the drafter scores the full target head (not the MTP shortlist
         // copy), and the head type has an exact in-place row slice (Qwen4DFlash2::shortlist_supported). An invalid
         // explicit B70_DF2_SHORTLIST value is a configuration error (throws); an unsupported setup stays full vocab.
@@ -3167,13 +3247,18 @@ private:
             else if (why && std::strcmp(why, "off") != 0) std::snprintf(sl_desc, sizeof(sl_desc), "off(%s)", why);
             else std::snprintf(sl_desc, sizeof(sl_desc), "off");
         }
+        char tree_desc[96];
+        if (ddtree_on) std::snprintf(tree_desc, sizeof(tree_desc), "on(temp=%.2f cut=%.3f)", static_cast<double>(ddtree_temp),
+                                     static_cast<double>(ddtree_cut));
+        else std::snprintf(tree_desc, sizeof(tree_desc), "off(%s)", tree_why ? tree_why : "env");
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
-                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d shortlist=%s\n",
+                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d shortlist=%s ddtree=%s\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
-                     (use_mtp_shortlist && ranks[0].mtp_v_count > 0) ? "shortlist" : "full",
+                     (use_mtp_shortlist && ranks[0].mtp_v_count > 0)
+                         ? (df2_mtp_widenable() ? "shortlist+widen" : "shortlist") : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
-                     df2_adaptive ? 1 : 0, lookup.n(), sl_desc);
+                     df2_adaptive ? 1 : 0, lookup.n(), sl_desc, tree_desc);
         reset();
     }
 
@@ -3380,6 +3465,7 @@ public:
         lk_yield = qdf2::kLookupYieldInit;
         df2_yield = qdf2::kDf2YieldInit;
         df2_shortlist_widened = false;   // Wave-8H: every request starts on the draft shortlist
+        df2_widen.reset();
         df2_sl_scanned = 0;
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
@@ -3416,6 +3502,12 @@ public:
     bool set_runtime_option(const std::string& key, int val) override {
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
+            return true;
+        }
+        // Wave-8I DDTree: lossless either way, so it may change between any two steps.
+        if (key == "ddtree") {
+            if (val != 0 && !ddtree_supported) return false;
+            ddtree_on = (val != 0);
             return true;
         }
         // Wave-8G TP decode wire: 0 = f32, 1 = bf16, 2 = auto. A quality control (empty sequence only); an
@@ -3840,6 +3932,11 @@ private:
         const char* l_out  = prof_override ? prof_override : "qsa_gate_out";
 
         const bool run_indexer = !wide && lw.has_qsa && qsa_can_trigger;
+        // Wave-8I DDTree verify: RoPE at pos0 + depth(row), K/V at slot pos0 + row, per-row ancestor attention; the
+        // committed indexer pool is left alone (commit_qsa_tree_rank pools the accepted path).
+        const bool tree = rk.tree_active && !wide;
+        if (tree && kv_only) throw std::logic_error("Qwen4: DDTree verify never runs kv_only QSA layers");
+        const uint32_t rope_map = tree ? rk.tree.depth4 : 0u;
         bool do_sparse = false;
         if (run_indexer) {
             {
@@ -3852,13 +3949,19 @@ private:
             }
             QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, M, kpool, top_k);
             int n_new = pl.b_last_excl - pl.b_first;
-            if (n_new > 0) {
+            if (n_new > 0 && !tree) {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
                 launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
                                            pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
             }
             if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks) {
                 do_sparse = true;
+                if (tree) {
+                    if (!rk.d_idx_tree_pooled) throw std::logic_error("Qwen4: DDTree verify needs the pooled-row scratch");
+                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
+                    launch_qsa_pool_blocks_128_tree(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, rk.d_idx_tree_pooled,
+                                                    pos0, kpool, cfg.rms_eps, cfg.rope_theta, rk.tree);
+                }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_q_proj.nbytes));
                     launch_gemm(q, lw.idx_q_proj.type, lw.idx_q_proj.ptr, rk.d_cur, rk.d_idx_q, idx_n_head * idx_dim, cfg.n_embd, M);
@@ -3869,18 +3972,28 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
-                    launch_rope(q, rk.d_idx_q, M, idx_n_head, idx_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                    launch_rope(q, rk.d_idx_q, M, idx_n_head, idx_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
                 int n_pool_stride = pl.nv_blocks;
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * idx_dim * 2.0);
-                    launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                         M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head);
+                    if (tree) {
+                        launch_qsa_score_128_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
+                                                  pos0, kpool, n_top_pool, n_pool_stride, idx_n_head, rk.tree);
+                    } else {
+                        launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                             M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head);
+                    }
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * 4.0);
-                    launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
-                                           M, pos0, kpool, n_top_pool, n_pool_stride);
+                    if (tree) {
+                        launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
+                                                    pos0, kpool, n_top_pool, n_pool_stride, rk.tree);
+                    } else {
+                        launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
+                                               M, pos0, kpool, n_top_pool, n_pool_stride);
+                    }
                 }
             }
         }
@@ -3995,16 +4108,16 @@ private:
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * (4.0 * q_dim_loc * 4.0 + kv_dim_loc * 12.0));
             launch_qsa_prep_qkv_f16(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
                                     rk.d_k, rk.d_v, lw.k_norm, lw.k_f16, lw.v_f16,
-                                    M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+                                    M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
         } else if (fuse_qsa_pre_q8) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * (4.0 * q_dim_loc * 4.0 + kv_dim_loc * 10.0));
             launch_qsa_prep_qkv_q8(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
                                    rk.d_k, rk.d_v, lw.k_norm, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                   M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+                                   M, h_loc, kv_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
         } else if (fuse_qsa_pre) {
             ScopedProfSink _(pr, l_rope, static_cast<double>(M) * 4.0 * q_dim_loc * 4.0);
             launch_qsa_split_norm_rope_q(q, rk.d_qfull, lw.q_norm, rk.d_q, rk.d_qgate,
-                                         M, h_loc, pos0, cfg.rms_eps, cfg.rope_theta);
+                                         M, h_loc, pos0, cfg.rms_eps, cfg.rope_theta, rope_map);
         } else {
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(M) * 4.0 * q_dim_loc * 4.0);
@@ -4030,7 +4143,7 @@ private:
             } else {
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * q_dim_loc * 8.0);
-                    launch_rope(q, rk.d_q, M, h_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                    launch_rope(q, rk.d_q, M, h_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
             }
         }
@@ -4080,7 +4193,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
@@ -4089,7 +4202,15 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (do_sparse) {
+                if (tree && do_sparse) {
+                    launch_qsa_sparse_attn_256<false, true>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                            rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
+                                                            h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (tree) {
+                    launch_gqa_flash_decode_256_tree<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                            rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                                                            pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                       h_loc, kv_loc, attn_scale);
@@ -4107,7 +4228,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
@@ -4116,7 +4237,15 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (do_sparse) {
+                if (tree && do_sparse) {
+                    launch_qsa_sparse_attn_256<true, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                           rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
+                                                           h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (tree) {
+                    launch_gqa_flash_decode_256_tree<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                           rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                                                           pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                      h_loc, kv_loc, attn_scale);
@@ -4299,7 +4428,21 @@ private:
                 float* conv_ptr = conv_ring
                     ? lw.conv_state
                     : (lw.conv_state + static_cast<size_t>(rk.active_conv_slab) * conv_snap_stride);
-                if (S == 128) {
+                if (rk.tree_active) {
+                    // Wave-8I: per-row ancestor taps; row m's post-state -> ring slab active + m.
+                    if (!conv_ring) throw std::logic_error("Qwen4: DDTree verify needs the conv state ring");
+                    if (S == 128) {
+                        launch_conv1d_silu_l2norm_split_tree<128>(
+                            q, rk.d_qkvz, in_stride, lw.ssm_conv1d, lw.conv_state,
+                            q_buf, k_buf, v_buf, M, hk_local, hv_local, cfg.rms_eps,
+                            conv_snap_stride, n_state_slabs, rk.active_conv_slab, rk.tree);
+                    } else {
+                        launch_conv1d_silu_l2norm_split_tree<64>(
+                            q, rk.d_qkvz, in_stride, lw.ssm_conv1d, lw.conv_state,
+                            q_buf, k_buf, v_buf, M, hk_local, hv_local, cfg.rms_eps,
+                            conv_snap_stride, n_state_slabs, rk.active_conv_slab, rk.tree);
+                    }
+                } else if (S == 128) {
                     launch_conv1d_silu_l2norm_split_strided<128>(
                         q, rk.d_qkvz, in_stride, lw.ssm_conv1d, conv_ptr,
                         q_buf, k_buf, v_buf, M, hk_local, hv_local, cfg.rms_eps,
@@ -4341,7 +4484,25 @@ private:
                         xe_sign_off = meta_out.had_k_off;
                     }
                     ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
-                    if (S == 128) {
+                    if (rk.tree_active) {
+                        // Wave-8I: DC-GDN tree verify (S_0 untouched; state slots for later children; the first
+                        // leaf's post-state -> the spare slab).
+                        if (!use_dc || !rk.d_gdn_tree_S)
+                            throw std::logic_error("Qwen4: DDTree verify needs DC-GDN and the GDN tree scratch");
+                        if (S == 128) {
+                            launch_gdn_step_norm_sig_qwen4_tree<128>(
+                                q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                z_ptr, z_stride, z_off, lw.ssm_norm,
+                                ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
+                                final_dst, hf_v_per_k, xe_signs, xe_sign_off, rk.d_gdn_tree_S, rk.tree);
+                        } else {
+                            launch_gdn_step_norm_sig_qwen4_tree<64>(
+                                q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                z_ptr, z_stride, z_off, lw.ssm_norm,
+                                ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
+                                final_dst, hf_v_per_k, nullptr, 0, rk.d_gdn_tree_S, rk.tree);
+                        }
+                    } else if (S == 128) {
                         launch_gdn_step_norm_sig_qwen4_impl<128>(
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                             z_ptr, z_stride, z_off, lw.ssm_norm,
@@ -4358,6 +4519,7 @@ private:
                             ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                     }
                 } else {
+                    if (rk.tree_active) throw std::logic_error("Qwen4: DDTree verify reached the prefill GDN path");
                     {
                         ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                         if (S == 128) {
@@ -4414,7 +4576,8 @@ private:
     // verify rows (q/k/v/g/beta, MV_MAX-strided slices) through the same per-token register recurrence
     // in place, which yields exactly the S_k the verify computed. k <= MV_MAX < 16, so the chunked
     // prefill GDN kernel is never selected.
-    void replay_gdn_rank(int r, int k) {
+    // Wave-8I: row_map4 != 0 replays the verify rows of a DDTree path (step j reads stored row nibble j).
+    void replay_gdn_rank(int r, int k, uint32_t row_map4 = 0u) {
         if (k <= 0) return;
         auto& q = devs[r].q;
         auto& rk = ranks[r];
@@ -4436,13 +4599,73 @@ private:
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                 ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
-                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k);
+                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
             } else {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
-                                               nullptr, 0, 0, 0, nullptr, hf_v_per_k);
+                                               nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
             }
         }
+    }
+
+    // Wave-8I DDTree commit of the QSA layers after a branching verify that accepted path[0 .. k) (path4): move the
+    // accepted rows' K/V and raw indexer keys from slots pos0 + path[j] to pos0 + j (pure byte copies, in place), then
+    // pool the indexer blocks the committed rows complete with the chain kernel (the tree verify pooled nothing into
+    // idx_k_pooled). Rejected rows' slots past pos0 + k are overwritten before any later step reads them.
+    void commit_qsa_tree_rank(int r, int pos0, int k, uint32_t path4) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
+        const bool moved = !ddtree_path_identity(path4, k);
+        ScopedProfSink _(pr, "ddtree_commit", 0.0);
+        for (int l = 0; l < n_trunk; ++l) {
+            const auto& lw = rk.layers[static_cast<size_t>(l)];
+            if (lw.is_recurrent) continue;
+            const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
+            const size_t kv_dim = static_cast<size_t>(kv_loc) * static_cast<size_t>(cfg.head_dim);
+            if (moved) {
+                if (!q8_kv) {
+                    launch_ddtree_compact_rows<sycl::half>(q, lw.k_f16, lw.v_f16, kv_dim, static_cast<size_t>(pos0), 0, path4, k);
+                } else {
+                    launch_ddtree_compact_rows<int8_t>(q, lw.k_q8, lw.v_q8, kv_dim, static_cast<size_t>(pos0), 0, path4, k);
+                    launch_ddtree_compact_rows<sycl::half>(q, lw.k_sc, lw.v_sc, kv_dim / 32u, static_cast<size_t>(pos0), 0, path4, k);
+                }
+            }
+            if (lw.has_qsa && qsa_can_trigger) {
+                if (moved) {
+                    launch_ddtree_compact_rows<float>(q, lw.idx_k_raw_ring, nullptr, static_cast<size_t>(idx_dim),
+                                                      static_cast<size_t>(pos0), raw_ring_cap, path4, k);
+                }
+                const QsaKpoolPlan pl = qsa_kpool_plan_chunk(pos0, k, kpool, top_k);
+                const int n_new = pl.b_last_excl - pl.b_first;
+                if (n_new > 0) {
+                    launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
+                                               pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+                }
+            }
+        }
+    }
+
+    // Wave-8I DDTree commit on rank r after a branching verify of M_ver rows that accepted path[0 .. k_accept).
+    //   conv / PLE rings: row path[k - 1]'s post-state sits in slab active + path[k - 1] -> rotate the index;
+    //   DC-GDN: the spare slab holds the first leaf's post-state -> flip when the path is exactly 0 .. first leaf,
+    //           else replay the path's stored rows from S_0 (still untouched in the active slab);
+    //   QSA: commit_qsa_tree_rank.
+    void commit_tree_rank(int r, int M_ver, int k_accept, uint32_t path4, int pos0, int final_row) {
+        if (k_accept < 1 || k_accept > M_ver || M_ver > MV_MAX || n_state_slabs < M_ver)
+            throw std::logic_error("Qwen4Graph: DDTree commit with k_accept outside 1..M_ver");
+        auto& rk = ranks[r];
+        const int last = ddt_nib(path4, k_accept - 1);
+        if (last >= M_ver) throw std::logic_error("Qwen4Graph: DDTree commit path leaves the verify block");
+        rk.active_conv_slab = (rk.active_conv_slab + last) % n_state_slabs;
+        rk.active_ple_slab  = (rk.active_ple_slab  + last) % n_state_slabs;
+        if (n_rec_layers > 0) {
+            if (!rk.dc_used || !dcgdn_on) throw std::logic_error("Qwen4Graph: DDTree verify did not take DC-GDN");
+            rk.dc_used = false;
+            if (last == final_row) rk.active_ssm_slab ^= 1;
+            else replay_gdn_rank(r, k_accept, path4);
+        }
+        commit_qsa_tree_rank(r, pos0, k_accept, path4);
     }
 
     // Rare M=1 DeltaNet replay on MTP=1 draft rejection (~1.6% of steps): computes exact S_1 in-place on active_ssm_slab
@@ -4733,7 +4956,8 @@ private:
     void run_lm_head_argmax_rank_overlap(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids,
                                          PreD2HFn&& while_gpu_runs, bool wide = false,
                                          const int32_t* draft_toks = nullptr, int n_draft = 0,
-                                         float* out_best_vals = nullptr, float* out_draft_vals = nullptr) {
+                                         float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
+                                         const DdTreePlan* draft_tree = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -4769,7 +4993,17 @@ private:
         // Full-vocab rows only (the MTP shortlist maps indices, so it never gathers draft logits).
         const int n_gather = (draft_toks != nullptr && id_map == nullptr && !wide)
             ? std::min(std::min(n_draft, B_out), MV_MAX) : 0;
-        if (n_gather > 0) {
+        if (n_gather > 0 && draft_tree != nullptr) {
+            // Wave-8I: draft j is tree node j + 1, scored on its parent's row.
+            DdTreeToks8 dt{};
+            uint32_t rows4 = 0u;
+            for (int j = 0; j < n_gather; ++j) {
+                dt.ids[j] = draft_toks[j];
+                rows4 |= static_cast<uint32_t>(ddt_parent(*draft_tree, j + 1)) << (4 * j);
+            }
+            launch_gather_draft_logits_tree(q, rk.d_logits, v_cnt, v_off, dt, rows4, n_gather,
+                                            reinterpret_cast<float*>(rk.d_argmax_buf + 2 * logit_batch_cap));
+        } else if (n_gather > 0) {
             InlineTokens8 dt{};
             for (int j = 0; j < n_gather; ++j) dt.ids[j] = draft_toks[j];
             launch_gather_draft_logits(q, rk.d_logits, v_cnt, v_off, dt, n_gather,
@@ -4838,9 +5072,10 @@ private:
 
     void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
                                  const int32_t* draft_toks = nullptr, int n_draft = 0,
-                                 float* out_best_vals = nullptr, float* out_draft_vals = nullptr) {
+                                 float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
+                                 const DdTreePlan* draft_tree = nullptr) {
         run_lm_head_argmax_rank_overlap(r, use_mtp_res, row_offset, B_out, out_ids, []() noexcept {}, wide,
-                                        draft_toks, n_draft, out_best_vals, out_draft_vals);
+                                        draft_toks, n_draft, out_best_vals, out_draft_vals, draft_tree);
     }
 
     // Exact global softmax p_max + argmax over B=1 row (for Adaptive MTP draft on TP=1, TP=2, OR TP=4!).
@@ -4940,6 +5175,16 @@ private:
             cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(), cfg.ple_head_vocab_sizes.data(),
             out_rows
         );
+    }
+
+    // Wave-8I: PLE n-gram rows of a DDTree verify block (row r hashes its own ancestor path + the committed history).
+    void compute_ple_rows_tree(int pos0, const int32_t* tokens, const qdf2::DdTreeMeta& tm, int M, int32_t* out_rows) const {
+        const auto& hist0 = slot_token_history[0];
+        if (hist0.size() < static_cast<size_t>(pos0)) throw std::logic_error("Qwen4: DDTree PLE rows need the full history");
+        ple_compute_ngram_rows_tree(hist0.data(), pos0, tokens, tm.parent, tm.depth, M,
+                                    cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
+                                    cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(),
+                                    cfg.ple_head_vocab_sizes.data(), out_rows);
     }
 
     // Deduplicate and LBA-sort 4 KiB page offsets for cache-missed PLE rows so madvise(MADV_WILLNEED)
@@ -5840,6 +6085,12 @@ private:
                         launch_ple_dilated_conv1d_add_wide(q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
                                                            lw.ple_conv_state, rk.d_res_hc, M, hc_dim,
                                                            rk.d_slots, rk.d_pos);
+                    } else if (rk.tree_active) {
+                        // Wave-8I: per-row ancestor taps; row m's post-state -> ring slab active + m.
+                        if (!ple_ring) throw std::logic_error("Qwen4: DDTree verify needs the PLE state ring");
+                        launch_ple_dilated_conv1d_add_tree(q, rk.d_ple_norm, rk.d_ple_gated, lw.ple_conv1d,
+                                                           lw.ple_conv_state, rk.d_res_hc, M, hc_dim,
+                                                           n_state_slabs, rk.active_ple_slab, rk.tree);
                     } else {
                         float* ple_st_ptr = ple_ring
                             ? lw.ple_conv_state
@@ -6764,12 +7015,14 @@ private:
         return spec_max;
     }
 
-    void df2_count_step(int drafted, int emitted) noexcept {
+    // Wave-8I: slot_depth >= 0 (a DDTree step) counts the per-depth slot stats over the tree's depth, not its node count.
+    void df2_count_step(int drafted, int emitted, int slot_depth = -1) noexcept {
         ++df2_steps;
         df2_drafted += drafted;
         df2_accepted += std::max(0, emitted - 1);
         df2_emitted += emitted;
-        for (int s = 0; s < drafted && s < qdf2::MAX_DRAFT; ++s) {
+        const int slots_n = (slot_depth >= 0) ? slot_depth : drafted;
+        for (int s = 0; s < slots_n && s < qdf2::MAX_DRAFT; ++s) {
             ++df2_slot_drafted[static_cast<size_t>(s)];
             if (s < emitted - 1) ++df2_slot_accepted[static_cast<size_t>(s)];
         }
@@ -6817,19 +7070,36 @@ private:
             if (df2_sl.on()) {
                 std::snprintf(sl_sfx, sizeof(sl_sfx), " | shortlist=%d+%d passes=%lld widened_passes=%lld",
                               df2_sl.prefix_n, df2_sl.tail_n, df2_sl_steps, df2_sl_wide_steps);
+            } else if (df2_mtp_widenable()) {
+                std::snprintf(sl_sfx, sizeof(sl_sfx), " | mtp_shortlist passes=%lld widened_passes=%lld",
+                              df2_sl_steps, df2_sl_wide_steps);
+            }
+            // Wave-8I: DDTree steps (branching trees verified), steps won off the first-child chain, avg tree nodes.
+            char tree_sfx[160] = "";
+            if (ddtree_on || df2_tree_steps > 0) {
+                std::snprintf(tree_sfx, sizeof(tree_sfx),
+                              " | ddtree tree_steps=%lld tree_branch_wins=%lld avg_nodes=%.2f session tree_steps=%lld "
+                              "tree_branch_wins=%lld",
+                              df2_tree_steps, df2_tree_branch_wins,
+                              (df2_tree_steps > 0) ? static_cast<double>(df2_tree_nodes) / static_cast<double>(df2_tree_steps)
+                                                   : 0.0,
+                              df2_tot_tree_steps + df2_tree_steps, df2_tot_tree_branch_wins + df2_tree_branch_wins);
             }
             std::fprintf(stderr,
                          "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
-                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s%s\n",
+                         "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s%s%s\n",
                          df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
                          static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
                          slots, df2_tot_steps,
                          static_cast<double>(df2_tot_emitted) / static_cast<double>(df2_tot_steps), speed_sfx, lk_sfx,
-                         sl_sfx);
+                         sl_sfx, tree_sfx);
             std::fflush(stderr);
         }
+        df2_tot_tree_steps += df2_tree_steps;
+        df2_tot_tree_branch_wins += df2_tree_branch_wins;
+        df2_tree_steps = df2_tree_branch_wins = df2_tree_nodes = 0;
         lk_tot_steps += lk_steps;
         lk_tot_drafted += lk_drafted;
         lk_tot_accepted += lk_accepted;
@@ -6855,7 +7125,8 @@ private:
                             int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) {
         int n_req = std::min(spec_max, std::min(max_new - 1, max_ctx - cur_pos - 1));
         if (kpool > 0 && top_k > 0) {
-            const int first_sparse_pos = top_k + kpool - 1;
+            const int n_top_pool = (top_k + kpool - 1) / kpool;
+            const int first_sparse_pos = (n_top_pool + 1) * kpool - 1;
             if (cur_pos < first_sparse_pos && cur_pos + n_req >= first_sparse_pos) {
                 n_req = std::min(n_req, first_sparse_pos - 1 - cur_pos);
             }
@@ -6872,7 +7143,6 @@ private:
             // Wave-8G: keep a pending shadow proposal aligned with the committed stream.
             const int shadow_score = lk_shadow.feed(out_tokens.data(), 1);
             if (shadow_score >= 0) lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(shadow_score));
-            df2_shortlist_note(out_tokens.data(), 1);   // Wave-8H
             return;
         }
 
@@ -6886,7 +7156,7 @@ private:
         const int pos0 = cur_pos;
         const unsigned ph = df2_phase & 1u;
         df2_phase ^= 1u;
-        const qdf2::WalkParams wp{n_req, 0, df2_pmin, 1.0f, cfg.vocab_size};
+        qdf2::WalkParams wp{n_req, 0, df2_pmin, 1.0f, cfg.vocab_size};
 
         auto is_stop_tok = [&](int32_t id) -> bool {
             if (stop_ids) {
@@ -6924,10 +7194,22 @@ private:
         if (!use_lookup && lk_nd >= qdf2::kLookupMinLen && !lk_shadow.active()) lk_shadow.start(lk_toks + 1, lk_nd);
         // Wave-8H: decide the draft head on the host before the rank threads start (the prompt rows reach
         // slot_token_history[0] through forward_chunk, so the first scan covers the whole prefill).
-        if (!use_lookup && df2_sl.on()) {
+        // Wave-8I: the MTP draft shortlist widens the same way (membership table).
+        if (!use_lookup && (df2_sl.on() || df2_mtp_widenable())) {
             df2_shortlist_scan(cur_tok);
             if (df2_shortlist_widened) ++df2_sl_wide_steps;
             else ++df2_sl_steps;
+        }
+        // Wave-8I DDTree: the walk builds a best-first draft tree within the adaptive n_req budget (up to n_req
+        // drafted nodes, depth <= n_req) so low-acceptance prose keeps its lean M = 1 + n_req verify cost while
+        // high-acceptance code/maths/CJK scale up to full 7-node trees. Needs the full committed history for PLE.
+        const bool tree_walk = ddtree_on && !use_lookup &&
+                               slot_token_history[0].size() >= static_cast<size_t>(pos0);
+        if (tree_walk) {
+            wp.use_tree = true;
+            wp.tree_temp = ddtree_temp;
+            wp.tree_cut = ddtree_cut;
+            wp.tree_nodes = n_req;
         }
 
         if (use_uring_df2) {
@@ -6944,9 +7226,12 @@ private:
 
         int32_t final_ver[MV_MAX]{};
         int32_t final_emit[MV_MAX]{};
+        int32_t final_path[MV_MAX]{};
         int final_k = 1;
         int final_nd = 0;
         int final_relaxed = 0;
+        int final_depth = 0;
+        bool final_tree = false;
         // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
         const float delta = speed_delta;
 
@@ -6961,6 +7246,7 @@ private:
             int32_t ver_toks[MV_MAX]{};
             ver_toks[0] = cur_tok;
             int nd = 0;
+            qdf2::DdTreeMeta tmeta{};   // is_tree == false: the chain path (unchanged)
             if (use_lookup) {
                 // Wave-8G: host lookup tokens, identical on every rank (no drafter pass, no merge barriers).
                 nd = lk_nd;
@@ -6974,6 +7260,7 @@ private:
                     const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp, pr);
                     nd = wr.n_out;
                     for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
+                    tmeta = static_cast<const qdf2::DdTreeMeta&>(wr);
                 } else {
                     std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
                     df2->read_topk_rank(r, q, n_req, mine.data(), pr);
@@ -6991,14 +7278,28 @@ private:
                         const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp, pr);
                         df2_host_nd[ph] = wr.n_out;
                         for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
+                        df2_host_tree[ph] = static_cast<const qdf2::DdTreeMeta&>(wr);   // Wave-8I tree broadcast
                     }
                     allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
                     nd = df2_host_nd[ph];
                     for (int s = 0; s < nd; ++s) ver_toks[s + 1] = df2_host_draft[ph][static_cast<size_t>(s)];
+                    tmeta = df2_host_tree[ph];
                 }
             }
+            // Wave-8I: a branching tree verifies its nodes in DFS pre-order (row i = node i); a chain-shaped walk
+            // result (is_tree == false) takes the unchanged chain path.
+            const bool is_tree = tree_walk && tmeta.is_tree && nd > 0;
             if (nd < 0 || nd > (use_lookup ? n_req_full : n_req))
                 throw std::logic_error("Qwen4 DFlash-2: invalid draft count");
+            DdTreePlan tplan{};
+            int tdepth = nd;
+            if (is_tree) {
+                tplan = ddtree_pack(tmeta.parent, tmeta.depth, tmeta.anc_mask, tmeta.gdn_save_slot,
+                                    tmeta.gdn_restore_slot, 1 + nd, qdf2::ddtree_first_leaf(tmeta, 1 + nd));
+                tdepth = 0;
+                for (int i = 1; i <= nd; ++i) tdepth = std::max(tdepth, static_cast<int>(tmeta.depth[i]));
+                if (tdepth > n_req) throw std::logic_error("Qwen4 DFlash-2: DDTree deeper than the drafter lattice");
+            }
             if (pr) {
                 if (use_lookup) pr->add_host("lk_draft", (now_s() - draft_t0) * 1e3 + (r == 0 ? lk_ms : 0.0));
                 else pr->add_host("df2_draft", (now_s() - draft_t0) * 1e3);
@@ -7018,11 +7319,13 @@ private:
                     local_ple_vec.resize(static_cast<size_t>(n_ple));
                     ple_ptr = local_ple_vec.data();
                 }
-                compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
+                if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_ptr);
+                else compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
             } else if (use_uring_df2 && nd > 0 && !use_lookup) {
                 // Drafted rows 1..nd: the anchor rows recomputed here are identical to the ones in flight.
                 // (A lookup step submitted all of its rows before the rank threads started.)
-                compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
+                if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_rows_buf.data());
+                else compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
                 ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
             }
             int32_t pred[MV_MAX]{};
@@ -7030,6 +7333,20 @@ private:
             float draft_vals[MV_MAX]{};
             {
                 ::b70::VerifyScope vs;
+                // Wave-8I: the trunk's tree kernels read rk.tree while tree_active is set (cleared on every exit).
+                struct TreeVerifyGuard {
+                    RankState& rs;
+                    TreeVerifyGuard(RankState& x, bool on, const DdTreePlan& t) noexcept : rs(x) {
+                        rs.tree_active = on;
+                        rs.tree = on ? t : DdTreePlan{};
+                    }
+                    ~TreeVerifyGuard() noexcept {
+                        rs.tree_active = false;
+                        rs.tree = DdTreePlan{};
+                    }
+                    TreeVerifyGuard(const TreeVerifyGuard&) = delete;
+                    TreeVerifyGuard& operator=(const TreeVerifyGuard&) = delete;
+                } tree_guard(rk, is_tree, tplan);
                 if (use_uring_df2) {
                     const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
                     auto finish_ple_uring_l0 = [&]() {
@@ -7055,7 +7372,7 @@ private:
                 }
                 if (delta > 0.0f && nd > 0) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
-                                            ver_toks + 1, nd, best_vals, draft_vals);
+                                            ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
                 } else {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
                 }
@@ -7065,22 +7382,47 @@ private:
 
             // 3. Acceptance (identical inputs on every rank -> identical k). delta == 0: exact greedy, emit == pred.
             int32_t emit[MV_MAX]{};
+            int32_t path[MV_MAX]{};
             int n_relaxed = 0;
-            const int k = spec_accept(ver_toks, pred, nd, max_new, delta,
-                                      (delta > 0.0f && nd > 0) ? best_vals : nullptr,
-                                      (delta > 0.0f && nd > 0) ? draft_vals : nullptr,
-                                      is_stop_tok, emit, &n_relaxed);
+            int k = 1;
+            if (is_tree) {
+                // Wave-8I tree walk: from the root, follow the child whose token is the target argmax of its parent
+                // (speed mode: the relaxed child with the best draft logit); path = the accepted nodes.
+                k = qdf2::tree_accept(ver_toks, pred, tmeta, M, max_new, delta,
+                                      (delta > 0.0f) ? best_vals : nullptr, (delta > 0.0f) ? draft_vals : nullptr,
+                                      is_stop_tok, emit, path, &n_relaxed);
+            } else {
+                k = spec_accept(ver_toks, pred, nd, max_new, delta,
+                                (delta > 0.0f && nd > 0) ? best_vals : nullptr,
+                                (delta > 0.0f && nd > 0) ? draft_vals : nullptr,
+                                is_stop_tok, emit, &n_relaxed);
+                for (int j = 0; j < k; ++j) path[j] = j;
+            }
 
             // 4. Commit / roll back, then inject the k committed rows into the drafter context.
-            if (nd > 0) commit_or_rollback_recurrent_states_rank(r, M, k);
+            if (is_tree) {
+                const uint32_t path4 = ddtree_pack_path(path, k);
+                commit_tree_rank(r, M, k, path4, pos0, tplan.final_row);
+                if (!ddtree_path_identity(path4, k)) {
+                    // Drafter taps of the accepted nodes -> rows 0 .. k - 1 (the inject reads rows in position order).
+                    ScopedProfSink _(pr, "ddtree_commit", 0.0);
+                    launch_ddtree_compact_rows<float>(q, df2->rb[r].fcat, nullptr, static_cast<size_t>(qdf2::FCAT),
+                                                      0, 0, path4, k);
+                }
+            } else if (nd > 0) {
+                commit_or_rollback_recurrent_states_rank(r, M, k);
+            }
             df2->inject_rows_rank(r, q, pos0, 0, k, pr);
 
             if (r == 0) {
                 for (int j = 0; j < M; ++j) final_ver[j] = ver_toks[j];
                 for (int j = 0; j < k; ++j) final_emit[j] = emit[j];
+                for (int j = 0; j < k; ++j) final_path[j] = path[j];
                 final_k = k;
                 final_nd = nd;
                 final_relaxed = n_relaxed;
+                final_tree = is_tree;
+                final_depth = tdepth;
             }
         });
 
@@ -7091,8 +7433,17 @@ private:
         df2_relaxed += final_relaxed;
         if (out_drafted) *out_drafted = final_nd;
         if (out_accepted) *out_accepted = final_k - 1;
-        df2_count_step(final_nd, final_k);
-        df2_shortlist_note(final_emit, final_k);   // Wave-8H: widen on any emitted token outside the shortlist
+        df2_count_step(final_nd, final_k, final_tree ? final_depth : -1);
+        if (final_tree) {
+            ++df2_tree_steps;
+            df2_tree_nodes += final_nd;
+            for (int j = 0; j < final_k; ++j) {
+                if (final_path[j] != j) {
+                    ++df2_tree_branch_wins;
+                    break;
+                }
+            }
+        }
         // Wave-8G yields: a pending shadow proposal is scored on the committed tokens of every step; a verified
         // lookup step scores itself; only DFlash-2 steps move the DFlash-2 yield and the adaptive depth EWMA.
         const int shadow_score = lk_shadow.feed(final_emit, final_k);
@@ -7110,7 +7461,9 @@ private:
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;
         slot_token_history[0].resize(static_cast<size_t>(cur_pos));
-        for (int i = 0; i < final_k; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = final_ver[i];
+        // Committed position pos0 + i holds the token of accepted node path[i] (path[i] == i on a chain).
+        for (int i = 0; i < final_k; ++i)
+            slot_token_history[0][static_cast<size_t>(pos0 + i)] = final_ver[final_path[i]];
 
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();

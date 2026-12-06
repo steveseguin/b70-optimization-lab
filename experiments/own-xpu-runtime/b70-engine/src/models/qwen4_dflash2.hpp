@@ -6,8 +6,8 @@
 // sliding-window (2048) GQA layers (HQ=16, HKV=2, HD=128, NeoX RoPE theta 1e7, plain RMSNorm eps 1e-6) with pre/post
 // dynamic grouped conv (k=2, g=16); block B=8 = anchor + 7 <|MASK|> slots; selector rank 256 / top-16 lattice walk.
 //
-// Exactness boundary: nothing here feeds the target's verify arithmetic. Drafter numerics (Q8_0_P or BF16 weights,
-// FP16 KV ring, Q8_0 codebooks) only move the acceptance length; output identity comes from the target verify under
+// Exactness boundary: nothing here feeds the target's verify arithmetic. Drafter numerics (Q4_0_P, Q8_0_P or BF16
+// weights, FP16 KV ring, Q8_0 codebooks) only move the acceptance length; output identity comes from the target verify under
 // VerifyScope (shared/dispatch_m.hpp) and the bit-exact DC-GDN commit in qwen4_graph.hpp.
 //
 // Multi-card: the drafter trunk is replicated on every rank (no drafter all-reduce, no P2P); only the target LM head
@@ -40,6 +40,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace b70::qdf2 {
@@ -636,6 +637,127 @@ struct SelectorScoreK {
 
 #undef QDF2_KERNEL_PROPS
 
+// ---- Q4_0_P load-time conversion (pageable host staging only) ---------------------------------------------------
+
+inline void quantize_bf16_rows_to_q40p(
+    const uint8_t* src_bf16, int n_rows, int K, int N, int dst_row0, uint8_t* dst_qs, uint16_t* dst_sc
+) {
+    const int nb = K / 32;
+    auto worker = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const int gr = dst_row0 + r;
+            const uint8_t* row_p = src_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K) * 2u;
+            for (int b = 0; b < nb; ++b) {
+                float vals[32];
+                float amax = 0.0f;
+                const uint8_t* bp = row_p + static_cast<size_t>(b) * 64u;
+                for (int i = 0; i < 32; ++i) {
+                    const float v = ::b70::bf16_bits_to_f32(::b70::rd_u16(bp + 2 * i));
+                    vals[i] = v;
+                    amax = std::max(amax, std::fabs(v));
+                }
+                const float d = amax / 7.0f;
+                const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                dst_sc[static_cast<size_t>(b) * N + gr] = ::b70::DeviceContext::f32_to_f16_bits_host(d);
+                int qv[32];
+                for (int i = 0; i < 32; ++i)
+                    qv[i] = std::clamp(static_cast<int>(std::lround(vals[i] * id)), -8, 7) + 8;
+                for (int h = 0; h < 2; ++h) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        for (int j = 0; j < 4; ++j) {
+                            const int base = h * 16 + sub * 8 + j;
+                            const size_t qi = (static_cast<size_t>((b * 2 + h) * 2 + sub) * N + gr) * 4u + static_cast<size_t>(j);
+                            dst_qs[qi] = static_cast<uint8_t>(qv[base] | (qv[base + 4] << 4));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    const int n_thr = n_rows >= 512
+        ? std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency()))) : 1;
+    if (n_thr <= 1) {
+        worker(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(n_thr - 1));
+    struct JoinGuard {
+        std::vector<std::thread>& v;
+        ~JoinGuard() noexcept {
+            for (auto& th : v) if (th.joinable()) th.join();
+        }
+    } join_guard{ths};
+    const int chunk = (n_rows + n_thr - 1) / n_thr;
+    for (int t = 1; t < n_thr; ++t) {
+        const int r0 = t * chunk;
+        const int r1 = std::min(n_rows, r0 + chunk);
+        if (r0 < r1) ths.emplace_back(worker, r0, r1);
+    }
+    worker(0, std::min(n_rows, chunk));
+}
+
+inline ::b70::DevWeight alloc_q40p_weight(::b70::DeviceContext& d, int N, int K) {
+    if (N < 32 || (N % 32) != 0 || K < 256 || (K % 256) != 0)
+        throw std::runtime_error("qdf2: Q4_0_P requires N%32=0 and K%256=0");
+    ::b70::DevWeight w;
+    w.type = ::b70::GGML_Q4_0_P;
+    w.N = N;
+    w.K = K;
+    w.n_experts = 1;
+    w.row_bytes = ::b70::ggml_row_bytes(w.type, static_cast<uint64_t>(K));
+    w.expert_bytes = w.row_bytes * static_cast<size_t>(N);
+    w.nbytes = w.expert_bytes;
+    w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+    return w;
+}
+
+inline void upload_q40p_part(
+    const ::b70::DevWeight& w, const ::b70::SFTensorInfo& ti,
+    int src_row0, int dst_row0, int n_rows, std::vector<uint8_t>& stage, const ::b70::MappedFile* mf
+) {
+    if (ti.shape.size() != 2 || ti.ggml_type != ::b70::GGML_BF16 || ti.shape[1] != w.K ||
+        src_row0 < 0 || n_rows <= 0 || src_row0 + n_rows > ti.shape[0] ||
+        dst_row0 < 0 || dst_row0 + n_rows > w.N) {
+        throw std::runtime_error("qdf2: invalid BF16 Q4_0_P upload extent for " + ti.name);
+    }
+    if (stage.size() < w.nbytes) stage.resize(w.nbytes);
+    const int K = w.K;
+    const size_t qplane = static_cast<size_t>(w.N) * static_cast<size_t>(K / 2);
+    uint16_t* h_s = reinterpret_cast<uint16_t*>(stage.data() + qplane);
+    const uint8_t* src = ti.host_ptr + static_cast<size_t>(src_row0) * static_cast<size_t>(K) * 2u;
+    quantize_bf16_rows_to_q40p(src, n_rows, K, w.N, dst_row0, stage.data(), h_s);
+    if (mf) mf->release_pages(src, static_cast<size_t>(n_rows) * static_cast<size_t>(K) * 2u);
+}
+
+inline ::b70::DevWeight upload_sf_2d_q40p(
+    ::b70::DeviceContext& d, const ::b70::SFTensorInfo& ti,
+    std::vector<uint8_t>& stage, const ::b70::MappedFile* mf
+) {
+    if (ti.shape.size() != 2 || ti.ggml_type != ::b70::GGML_BF16)
+        throw std::runtime_error("qdf2: expected 2D BF16 tensor for Q4_0_P: " + ti.name);
+    auto w = alloc_q40p_weight(d, static_cast<int>(ti.shape[0]), static_cast<int>(ti.shape[1]));
+    upload_q40p_part(w, ti, 0, 0, w.N, stage, mf);
+    d.q.memcpy(w.ptr, stage.data(), w.nbytes).wait();
+    return w;
+}
+
+inline ::b70::DevWeight upload_sf_2d_concat_q40p(
+    ::b70::DeviceContext& d, const ::b70::SFTensorInfo& ta, const ::b70::SFTensorInfo& tb,
+    std::vector<uint8_t>& stage, const ::b70::MappedFile* mfa, const ::b70::MappedFile* mfb
+) {
+    if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.ggml_type != ::b70::GGML_BF16 ||
+        tb.ggml_type != ::b70::GGML_BF16 || ta.shape[1] != tb.shape[1])
+        throw std::runtime_error("qdf2: invalid BF16 Q4_0_P concatenation");
+    const int na = static_cast<int>(ta.shape[0]);
+    const int nb = static_cast<int>(tb.shape[0]);
+    auto w = alloc_q40p_weight(d, na + nb, static_cast<int>(ta.shape[1]));
+    upload_q40p_part(w, ta, 0, 0, na, stage, mfa);
+    upload_q40p_part(w, tb, 0, na, nb, stage, mfb);
+    d.q.memcpy(w.ptr, stage.data(), w.nbytes).wait();
+    return w;
+}
+
 // ---- drafter ---------------------------------------------------------------------------------------------------
 
 class Qwen4DFlash2 {
@@ -709,9 +831,10 @@ public:
         std::array<float, MAX_DRAFT * TOPK> h_top_vals{};
     };
 
+    enum class WeightMode { Q4, Q8, BF16 };
     DFlash2Config cfg;
     std::string dir;
-    bool weights_q8 = true;
+    WeightMode weight_mode = WeightMode::Q4;
     int fcat_rows = 0;
     std::vector<RankBufs> rb;
     size_t vram_bytes = 0;
@@ -731,11 +854,13 @@ public:
         if (!::b70::is_dflash2_dir(model_dir))
             throw std::runtime_error("qdf2: not a DFlash-2 drafter directory (architectures != DFlash2DraftModel): " + model_dir);
 
-        const char* wt = std::getenv("B70_DF2_WTYPE");
-        const std::string wts = (wt && *wt) ? std::string(wt) : std::string("q8");
-        if (wts == "q8" || wts == "Q8" || wts == "q8_0") weights_q8 = true;
-        else if (wts == "bf16" || wts == "BF16") weights_q8 = false;
-        else throw std::runtime_error("qdf2: B70_DF2_WTYPE must be q8 or bf16 (got '" + wts + "')");
+        const char* wt = std::getenv("B70_DF2_WEIGHTS");
+        if (!wt || !*wt) wt = std::getenv("B70_DF2_WTYPE");  // legacy q8/bf16 control
+        const std::string wts = (wt && *wt) ? std::string(wt) : std::string("q4");
+        if (wts == "q4" || wts == "Q4") weight_mode = WeightMode::Q4;
+        else if (wts == "q8" || wts == "Q8" || wts == "q8_0") weight_mode = WeightMode::Q8;
+        else if (wts == "bf16" || wts == "BF16") weight_mode = WeightMode::BF16;
+        else throw std::runtime_error("qdf2: B70_DF2_WEIGHTS must be q4, q8 or bf16 (got '" + wts + "')");
 
         ::b70::SafetensorsSet st(model_dir, ::b70::RawTensorsOnly{});
         cfg = ::b70::validate_dflash2_set(st);
@@ -756,13 +881,25 @@ public:
             auto mf = [&](const ::b70::SFTensorInfo& ti) -> const ::b70::MappedFile* { return release ? ti.file_ptr : nullptr; };
             auto up2d = [&](const std::string& name) {
                 const auto& ti = st.require(name);
-                return d.upload_sf_2d_bf16_or_q8p(ti, weights_q8, 0, 0, stage, mf(ti));
+                return d.upload_sf_2d_bf16_or_q8p(ti, weight_mode != WeightMode::BF16, 0, 0, stage, mf(ti));
+            };
+            auto up2d_big = [&](const std::string& name) {
+                const auto& ti = st.require(name);
+                if (weight_mode == WeightMode::Q4) return upload_sf_2d_q40p(d, ti, stage, mf(ti));
+                return d.upload_sf_2d_bf16_or_q8p(ti, weight_mode == WeightMode::Q8, 0, 0, stage, mf(ti));
             };
             auto up2cat = [&](const std::string& a, const std::string& bname) {
                 const auto& ta = st.require(a);
                 const auto& tb = st.require(bname);
                 return d.upload_sf_2d_concat_bf16_or_q8p(ta, 0, static_cast<int>(ta.shape[0]), tb, 0, static_cast<int>(tb.shape[0]),
-                                                         weights_q8, stage, mf(ta), mf(tb));
+                                                         weight_mode != WeightMode::BF16, stage, mf(ta), mf(tb));
+            };
+            auto up2cat_big = [&](const std::string& a, const std::string& bname) {
+                const auto& ta = st.require(a);
+                const auto& tb = st.require(bname);
+                if (weight_mode == WeightMode::Q4) return upload_sf_2d_concat_q40p(d, ta, tb, stage, mf(ta), mf(tb));
+                return d.upload_sf_2d_concat_bf16_or_q8p(ta, 0, static_cast<int>(ta.shape[0]), tb, 0, static_cast<int>(tb.shape[0]),
+                                                         weight_mode == WeightMode::Q8, stage, mf(ta), mf(tb));
             };
             auto upf = [&](const std::string& name) { return d.upload_sf_f32(st.require(name)); };
 
@@ -780,11 +917,11 @@ public:
                 L.mlp_base = upf(p + "mlp_conv.base_kernel");
                 L.attn_cproj = up2d(p + "attention_conv.kernel_projection.weight");
                 L.mlp_cproj = up2d(p + "mlp_conv.kernel_projection.weight");
-                L.wq = up2d(p + "self_attn.q_proj.weight");
+                L.wq = up2d_big(p + "self_attn.q_proj.weight");
                 L.wkv = up2cat(p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight");
-                L.wo = up2d(p + "self_attn.o_proj.weight");
-                L.wgu = up2cat(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight");
-                L.wdown = up2d(p + "mlp.down_proj.weight");
+                L.wo = up2d_big(p + "self_attn.o_proj.weight");
+                L.wgu = up2cat_big(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight");
+                L.wdown = up2d_big(p + "mlp.down_proj.weight");
                 L.ring_k = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
                 L.ring_v = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
                 d.q.memset(L.ring_k, 0, sizeof(sycl::half) * static_cast<size_t>(RING) * KVD);
@@ -836,7 +973,7 @@ public:
                      "[b70_engine] DFlash-2 drafter %s: %zu tensors, %llu params, weights=%s, codebooks=q8_0 (rank 0), "
                      "taps=[%d,%d,%d,%d,%d]+1, tap rows=%d, VRAM=%.2f GiB over %d rank(s)\n",
                      model_dir.c_str(), cfg.n_tensors, static_cast<unsigned long long>(cfg.n_params),
-                     weights_q8 ? "q8_0_p" : "bf16",
+                     weight_mode == WeightMode::Q4 ? "q4_0_p" : (weight_mode == WeightMode::Q8 ? "q8_0_p" : "bf16"),
                      cfg.target_layer_ids[0], cfg.target_layer_ids[1], cfg.target_layer_ids[2],
                      cfg.target_layer_ids[3], cfg.target_layer_ids[4], fcat_rows,
                      static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0), tp);

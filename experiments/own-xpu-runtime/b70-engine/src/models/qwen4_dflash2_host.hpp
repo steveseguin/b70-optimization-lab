@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -178,21 +179,257 @@ inline float read_q8_0_elem(const uint8_t* base, int row, int col, int cols) noe
     return static_cast<float>(static_cast<int8_t>(blk[2 + (col % GGUF_Q8_BLK)])) * f16_to_f32(d_bits);
 }
 
+// ---- Wave-8I DDTree: best-first draft tree over the same lattice (B70_DDTREE) ----
+// A verify block holds the anchor (node 0) plus up to MAX_DRAFT drafted nodes. In DFS pre-order every node's
+// parent has a smaller index and the parent of node i is an ancestor-or-self of node i - 1, so:
+//   * a node is the FIRST child of its parent  <=>  parent[i] == i - 1 (a chain is parent[i] == i - 1 for all i);
+//   * a sequential per-row recurrence (GDN state) keeps node i - 1's state in registers for a first child and
+//     reloads the parent's saved state for any later child. A node with >= 2 children saves its state once
+//     after its own row; its last child frees the slot. With 8 nodes at most 3 slots are ever live (k live slots
+//     need k branching ancestors, k pending later children and the current node: 2k + 1 <= 8), so 4 suffice.
+inline constexpr int kDdTreeMaxNodes = MAX_DRAFT + 1;   // root (anchor) + 7 drafts = one verify block
+inline constexpr int kDdTreeGdnSlots = 4;
+
+struct DdTreeMeta {
+    bool is_tree = false;                       // true only when some node is NOT the first child (branching)
+    int8_t parent[MAX_DRAFT + 1]{};             // parent[0] = -1, 0 <= parent[i] < i (DFS pre-order)
+    int8_t depth[MAX_DRAFT + 1]{};              // depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint8_t anc_mask[MAX_DRAFT + 1]{};          // bit a set iff a is an ancestor of i (i itself and 0 included)
+    int8_t gdn_save_slot[MAX_DRAFT + 1]{};      // -1, or the slot (0..3) node i saves its state to (>= 2 children)
+    int8_t gdn_restore_slot[MAX_DRAFT + 1]{};   // -1 (i == 0 or first child), else gdn_save_slot[parent[i]]
+};
+
+// Completes and checks the meta of an n_nodes tree whose parent[0 .. n_nodes) is filled in: depth, ancestor
+// masks, GDN save / restore slots and is_tree. Throws std::logic_error on any broken invariant (not a DFS
+// pre-order tree, depth > MAX_DRAFT, more than kDdTreeGdnSlots live slots). Entries >= n_nodes are cleared.
+inline void finalize_ddtree_meta(DdTreeMeta& m, int n_nodes) {
+    if (n_nodes < 1 || n_nodes > kDdTreeMaxNodes) throw std::invalid_argument("qdf2::finalize_ddtree_meta: node count");
+    if (m.parent[0] != -1) throw std::logic_error("qdf2::ddtree: root parent must be -1");
+    m.depth[0] = 0;
+    m.anc_mask[0] = 1u;
+    int nchild[kDdTreeMaxNodes] = {};
+    int last_child[kDdTreeMaxNodes];
+    for (int i = 0; i < kDdTreeMaxNodes; ++i) last_child[i] = -1;
+    for (int i = 1; i < n_nodes; ++i) {
+        const int p = m.parent[i];
+        if (p < 0 || p >= i) throw std::logic_error("qdf2::ddtree: parent must precede its child");
+        if (((m.anc_mask[i - 1] >> p) & 1u) == 0u)
+            throw std::logic_error("qdf2::ddtree: nodes are not in DFS pre-order");
+        m.depth[i] = static_cast<int8_t>(m.depth[p] + 1);
+        if (m.depth[i] > MAX_DRAFT) throw std::logic_error("qdf2::ddtree: depth exceeds MAX_DRAFT");
+        m.anc_mask[i] = static_cast<uint8_t>(m.anc_mask[p] | (1u << i));
+        ++nchild[p];
+        last_child[p] = i;
+    }
+    unsigned live = 0u;
+    m.is_tree = false;
+    for (int i = 0; i < n_nodes; ++i) {
+        m.gdn_restore_slot[i] = -1;
+        if (i > 0 && m.parent[i] != i - 1) {
+            m.is_tree = true;
+            const int p = m.parent[i];
+            const int s = m.gdn_save_slot[p];
+            if (s < 0 || s >= kDdTreeGdnSlots || ((live >> s) & 1u) == 0u)
+                throw std::logic_error("qdf2::ddtree: restore of a slot that is not live");
+            m.gdn_restore_slot[i] = static_cast<int8_t>(s);
+            if (last_child[p] == i) live &= ~(1u << s);
+        }
+        m.gdn_save_slot[i] = -1;
+        if (nchild[i] >= 2) {
+            int s = 0;
+            while (s < kDdTreeGdnSlots && ((live >> s) & 1u) != 0u) ++s;
+            if (s >= kDdTreeGdnSlots) throw std::logic_error("qdf2::ddtree: more than 4 live GDN slots");
+            live |= 1u << s;
+            m.gdn_save_slot[i] = static_cast<int8_t>(s);
+        }
+    }
+    if (live != 0u) throw std::logic_error("qdf2::ddtree: GDN slot left live");
+    for (int i = n_nodes; i < kDdTreeMaxNodes; ++i) {
+        m.parent[i] = -1;
+        m.depth[i] = 0;
+        m.anc_mask[i] = 0u;
+        m.gdn_save_slot[i] = -1;
+        m.gdn_restore_slot[i] = -1;
+    }
+}
+
+// Chain meta (parent[i] = i - 1) for n_nodes nodes.
+inline void set_chain_meta(DdTreeMeta& m, int n_nodes) {
+    if (n_nodes < 1 || n_nodes > B) throw std::out_of_range("qdf2::set_chain_meta: n_nodes");
+    m.parent[0] = -1;
+    for (int i = 1; i < n_nodes; ++i) m.parent[i] = static_cast<int8_t>(i - 1);
+    finalize_ddtree_meta(m, n_nodes);
+}
+
+// First leaf in DFS order: nodes 0 .. L are the first-child chain (the highest-probability path in a best-first
+// tree). DC-GDN writes the state after row L to the spare slab, so a step that accepts exactly 0 .. L flips.
+inline int ddtree_first_leaf(const DdTreeMeta& m, int n_nodes) noexcept {
+    for (int i = 0; i < n_nodes; ++i)
+        if (!(i + 1 < n_nodes && m.parent[i + 1] == i)) return i;
+    return n_nodes - 1;
+}
+
 // Greedy lattice walk over the selector scores (scores[s][pred_k][succ_k], pred 0 = anchor at s = 0).
+// Wave-8I: use_tree builds the best-first DDTree instead (see walk_lattice).
 struct WalkParams {
-    int n_draft = 0;        // 1..MAX_DRAFT
+    int n_draft = 0;        // 1..MAX_DRAFT (lattice rows available; the tree's depth limit)
     int n_min = 0;          // fewer than n_min accepted -> 0 drafts
     float p_min = 0.0f;     // per-step softmax(argmax) cutoff in [0, 1]; 0 disables
     float temp = 1.0f;      // > 0
     int vocab_limit = 0;    // > 0: reject ids >= vocab_limit
+    bool use_tree = false;  // Wave-8I: best-first DDTree (false: the greedy chain, unchanged)
+    float tree_temp = 1.0f; // > 0: softmax temperature of the tree's per-edge log-probabilities
+    float tree_cut = 0.0f;  // [0, 1]: stop expanding once exp(cum_logp) of the best frontier node falls below it
+    int tree_nodes = 0;     // drafted-node budget (0 -> n_draft); <= MAX_DRAFT
 };
 
-struct WalkResult {
+struct WalkResult : DdTreeMeta {
     int n_out = 0;
-    int32_t draft[MAX_DRAFT] = {};
-    float probs[MAX_DRAFT] = {};
-    int32_t chosen_k[MAX_DRAFT] = {};
+    int32_t draft[MAX_DRAFT] = {};    // tokens of nodes 1 .. n_out (DFS pre-order)
+    float probs[MAX_DRAFT] = {};      // per-edge softmax probability of each node
+    int32_t chosen_k[MAX_DRAFT] = {}; // candidate slot of each node in its lattice row
 };
+
+// Best-first DDTree over the lattice (Wave-8I). Root = node 0 (the anchor, cum_logp 0, lattice slot 0). A node u at
+// depth d < n_draft with lattice slot ku has the candidate children cand_ids[d][k] scored scores[d][ku][k]; their
+// log-probabilities are a temperature-tree_temp log-softmax over the valid candidates (duplicate ids under one parent
+// keep the better score). The frontier node with the highest cum_logp = cum_logp[u] + logp(k) is added next (ties:
+// smaller u, then the better-ranked k) until the budget is filled or exp(best cum_logp) < tree_cut. Nodes are then
+// renumbered in DFS pre-order with siblings by descending cum_logp, so the first-child chain is the best path.
+inline WalkResult build_ddtree(const int32_t* cand_ids, const float* scores, const WalkParams& p) {
+    auto id_ok = [&](int32_t tok) noexcept {
+        if (tok < 0 || tok == std::numeric_limits<int32_t>::max()) return false;
+        return !(p.vocab_limit > 0 && tok >= p.vocab_limit);
+    };
+    struct Kids {
+        int n = 0;
+        int next = 0;
+        int k[TOPK] = {};
+        float lp[TOPK] = {};
+        float pr[TOPK] = {};
+    };
+    struct Node {
+        int parent = -1;
+        int depth = 0;
+        int k = 0;
+        int32_t tok = -1;
+        float cum = 0.0f;
+        float prob = 1.0f;
+    };
+    Node nodes[kDdTreeMaxNodes];
+    Kids kids[kDdTreeMaxNodes];
+    const float T = p.tree_temp;
+    auto build_kids = [&](int u) {
+        Kids& kd = kids[u];
+        kd = Kids{};
+        const int d = nodes[u].depth;
+        if (d >= p.n_draft) return;
+        const int32_t* rc = cand_ids + static_cast<size_t>(d) * TOPK;
+        const float* rs = scores + (static_cast<size_t>(d) * TOPK + static_cast<size_t>(nodes[u].k)) * TOPK;
+        bool use[TOPK] = {};
+        float best_v = -std::numeric_limits<float>::infinity();
+        bool any = false;
+        for (int k = 0; k < TOPK; ++k) {
+            if (!id_ok(rc[k]) || !is_finite_f32(rs[k])) continue;
+            int dup = -1;
+            for (int j = 0; j < k; ++j)
+                if (use[j] && rc[j] == rc[k]) { dup = j; break; }
+            if (dup >= 0) {
+                if (rs[k] > rs[dup]) { use[dup] = false; use[k] = true; }
+            } else {
+                use[k] = true;
+            }
+            if (!any || rs[k] > best_v) best_v = rs[k];
+            any = true;
+        }
+        if (!any) return;
+        float sum = 0.0f;
+        for (int k = 0; k < TOPK; ++k)
+            if (use[k]) sum += std::exp((rs[k] - best_v) / T);
+        if (!(sum > 0.0f) || !is_finite_f32(sum)) return;
+        if (p.p_min > 0.0f && (1.0f / sum) < p.p_min) return;   // same cut as the greedy walk's argmax prob
+        const float log_sum = std::log(sum);
+        for (int k = 0; k < TOPK; ++k) {
+            if (!use[k]) continue;
+            const float z = (rs[k] - best_v) / T;
+            int at = kd.n;
+            // Insertion sort: larger log-probability first, ties -> smaller k (k ascends, so keep stable).
+            while (at > 0 && kd.lp[at - 1] < z - log_sum) {
+                kd.k[at] = kd.k[at - 1];
+                kd.lp[at] = kd.lp[at - 1];
+                kd.pr[at] = kd.pr[at - 1];
+                --at;
+            }
+            kd.k[at] = k;
+            kd.lp[at] = z - log_sum;
+            kd.pr[at] = std::exp(z) / sum;
+            ++kd.n;
+        }
+    };
+    const int budget_req = (p.tree_nodes > 0) ? p.tree_nodes : p.n_draft;
+    const int budget = 1 + std::min(budget_req, MAX_DRAFT);
+    int nn = 1;
+    build_kids(0);
+    while (nn < budget) {
+        int bu = -1;
+        float bc = 0.0f;
+        for (int u = 0; u < nn; ++u) {
+            const Kids& kd = kids[u];
+            if (kd.next >= kd.n) continue;
+            const float c = nodes[u].cum + kd.lp[kd.next];
+            if (bu < 0 || c > bc) {
+                bu = u;
+                bc = c;
+            }
+        }
+        if (bu < 0) break;
+        if (p.tree_cut > 0.0f && std::exp(bc) < p.tree_cut) break;
+        Kids& kb = kids[bu];
+        const int k = kb.k[kb.next];
+        Node& nd = nodes[nn];
+        nd.parent = bu;
+        nd.depth = nodes[bu].depth + 1;
+        nd.k = k;
+        nd.tok = cand_ids[static_cast<size_t>(nodes[bu].depth) * TOPK + static_cast<size_t>(k)];
+        nd.cum = bc;
+        nd.prob = kb.pr[kb.next];
+        ++kb.next;
+        build_kids(nn);
+        ++nn;
+    }
+    // DFS pre-order; siblings were created best-first, so creation order is the sibling order.
+    int order[kDdTreeMaxNodes];
+    int new_of[kDdTreeMaxNodes];
+    int stack[kDdTreeMaxNodes];
+    int sp = 0;
+    int no = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        const int u = stack[--sp];
+        new_of[u] = no;
+        order[no++] = u;
+        for (int c = nn - 1; c > u; --c)   // push children in reverse creation order -> popped best first
+            if (nodes[c].parent == u) stack[sp++] = c;
+    }
+    if (no != nn) throw std::logic_error("qdf2::build_ddtree: DFS lost nodes");
+    WalkResult res{};
+    res.parent[0] = -1;
+    for (int i = 1; i < nn; ++i) {
+        const Node& nd = nodes[order[i]];
+        res.parent[i] = static_cast<int8_t>(new_of[nd.parent]);
+        res.draft[i - 1] = nd.tok;
+        res.probs[i - 1] = nd.prob;
+        res.chosen_k[i - 1] = nd.k;
+    }
+    res.n_out = nn - 1;
+    if (res.n_out < p.n_min) {
+        WalkResult none{};
+        set_chain_meta(none, 1);
+        return none;
+    }
+    finalize_ddtree_meta(res, nn);
+    return res;
+}
 
 inline WalkResult walk_lattice(const int32_t* cand_ids, const float* scores, const WalkParams& p) {
     if (p.n_draft < 1 || p.n_draft > MAX_DRAFT) throw std::invalid_argument("qdf2::walk_lattice: n_draft out of range");
@@ -200,6 +437,13 @@ inline WalkResult walk_lattice(const int32_t* cand_ids, const float* scores, con
     if (!is_finite_f32(p.p_min) || p.p_min < 0.0f || p.p_min > 1.0f) throw std::invalid_argument("qdf2::walk_lattice: p_min");
     if (!is_finite_f32(p.temp) || p.temp <= 0.0f) throw std::invalid_argument("qdf2::walk_lattice: temp");
     if (!cand_ids || !scores) throw std::invalid_argument("qdf2::walk_lattice: null input");
+    if (p.use_tree) {
+        if (!is_finite_f32(p.tree_temp) || p.tree_temp <= 0.0f) throw std::invalid_argument("qdf2::walk_lattice: tree_temp");
+        if (!is_finite_f32(p.tree_cut) || p.tree_cut < 0.0f || p.tree_cut > 1.0f)
+            throw std::invalid_argument("qdf2::walk_lattice: tree_cut");
+        if (p.tree_nodes < 0 || p.tree_nodes > MAX_DRAFT) throw std::invalid_argument("qdf2::walk_lattice: tree_nodes");
+        return build_ddtree(cand_ids, scores, p);
+    }
     auto id_ok = [&](int32_t tok) noexcept {
         if (tok < 0 || tok == std::numeric_limits<int32_t>::max()) return false;
         return !(p.vocab_limit > 0 && tok >= p.vocab_limit);
@@ -233,7 +477,76 @@ inline WalkResult walk_lattice(const int32_t* cand_ids, const float* scores, con
         predecessor = best_k;
     }
     if (res.n_out < p.n_min) res.n_out = 0;
+    set_chain_meta(res, 1 + res.n_out);
     return res;
+}
+
+// Wave-8I tree acceptance (identical inputs on every TP rank -> identical result). Generalises spec_accept
+// (shared/dispatch_m.hpp) from a chain to a DDTree of n_nodes rows (row i verifies node i):
+//   ver_toks[i]  : token of node i (ver_toks[0] = anchor); pred[i]: exact target argmax of row i;
+//   best_vals[i] : target logit of pred[i] on row i; draft_vals[i - 1]: target logit of ver_toks[i] on row parent[i].
+// From the root, a child c of the current node is accepted exactly when ver_toks[c] == pred[cur]; with delta > 0
+// (speed mode) and no exact child, the relaxed child with the highest draft logit (>= best - delta, never a stop
+// token; ties -> smaller c) is accepted. path[0 .. k) receives the accepted nodes (path[0] = 0), emit[0 .. k) the
+// emitted tokens (the accepted nodes' tokens, then the target argmax of the last accepted node).
+// On a chain this is spec_accept exactly.
+template <class StopFn>
+inline int tree_accept(const int32_t* ver_toks, const int32_t* pred, const DdTreeMeta& tm, int n_nodes, int max_new,
+                       float delta, const float* best_vals, const float* draft_vals, StopFn&& is_stop,
+                       int32_t* emit, int32_t* path, int* n_relaxed = nullptr) noexcept {
+    const bool relax = (delta > 0.0f) && (best_vals != nullptr) && (draft_vals != nullptr);
+    int cur = 0;
+    int k = 1;
+    int relaxed = 0;
+    path[0] = 0;
+    for (;;) {
+        if (is_stop(pred[cur]) || k >= max_new) break;
+        int exact = -1;
+        for (int c = cur + 1; c < n_nodes; ++c) {
+            if (tm.parent[c] == cur && ver_toks[c] == pred[cur]) { exact = c; break; }
+        }
+        int pick = exact;
+        bool was_relaxed = false;
+        if (pick < 0 && relax) {
+            float best_dv = 0.0f;
+            for (int c = cur + 1; c < n_nodes; ++c) {
+                if (tm.parent[c] != cur || is_stop(ver_toks[c])) continue;
+                const float dv = draft_vals[c - 1];
+                if (!(dv >= best_vals[cur] - delta)) continue;
+                if (pick < 0 || dv > best_dv) {
+                    pick = c;
+                    best_dv = dv;
+                }
+            }
+            was_relaxed = (pick >= 0);
+        }
+        if (pick < 0) break;
+        emit[k - 1] = was_relaxed ? ver_toks[pick] : pred[cur];
+        relaxed += was_relaxed ? 1 : 0;
+        cur = pick;
+        path[k] = pick;
+        ++k;
+    }
+    emit[k - 1] = pred[cur];
+    if (n_relaxed) *n_relaxed = relaxed;
+    return k;
+}
+
+// Wave-8I B70_DDTREE_TEMP / B70_DDTREE_CUT parsing: non-finite or out-of-range values fall back to the default.
+inline float parse_ddtree_temp(const char* s) noexcept {
+    if (s == nullptr || *s == '\0') return 1.0f;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !is_finite_f32(v) || v <= 0.0f) return 1.0f;
+    return std::min(std::max(v, 0.05f), 20.0f);
+}
+
+inline float parse_ddtree_cut(const char* s) noexcept {
+    if (s == nullptr || *s == '\0') return 0.0f;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !is_finite_f32(v) || v < 0.0f) return 0.0f;
+    return std::min(v, 1.0f);
 }
 
 // Attention span split shared by host planning and the device launcher.
@@ -305,6 +618,119 @@ inline bool df2_shortlist_scan_step(const Df2Shortlist& sl, const int32_t* hist,
     scanned = len;
     return out;
 }
+
+// ---- Wave-8I: widening of the MTP draft shortlist (B70_MTP_SHORTLIST, default 81,920 ids) ----
+// When the drafter scores the compact MTP shortlist head, CJK / rare prompts lose most proposals (Wave-8H live run:
+// 14.5 % vs 45.6 % acceptance on 1x XeBit4). in_vocab[id] = 1 for every shortlist id (one byte per vocab row); a
+// request that has seen any other token (prompt or output) drafts on the full target head for the rest of the request.
+inline std::vector<uint8_t> build_shortlist_membership(const int32_t* ids, size_t n, int vocab) {
+    if (vocab <= 0) throw std::invalid_argument("qdf2: shortlist membership needs a positive vocab");
+    std::vector<uint8_t> in_vocab(static_cast<size_t>(vocab), 0u);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t id = ids[i];
+        if (id < 0 || id >= vocab) throw std::out_of_range("qdf2: shortlist id outside the vocab");
+        in_vocab[static_cast<size_t>(id)] = 1u;
+    }
+    return in_vocab;
+}
+
+// Any token the membership table does not hold (ids outside the table count as outside). Empty table -> false.
+inline bool df2_membership_any_outside(const std::vector<uint8_t>& in_vocab, const int32_t* toks, size_t n) noexcept {
+    if (in_vocab.empty() || toks == nullptr) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t t = toks[i];
+        if (t < 0 || static_cast<size_t>(t) >= in_vocab.size() || in_vocab[static_cast<size_t>(t)] == 0u) return true;
+    }
+    return false;
+}
+
+// Incremental twin of df2_shortlist_scan_step for the membership table.
+inline bool df2_membership_scan_step(const std::vector<uint8_t>& in_vocab, const int32_t* hist, size_t len,
+                                     int32_t anchor, size_t& scanned) noexcept {
+    if (scanned > len) scanned = len;
+    const bool out = df2_membership_any_outside(in_vocab, hist ? hist + scanned : nullptr, len - scanned) ||
+                     df2_membership_any_outside(in_vocab, &anchor, 1);
+    scanned = len;
+    return out;
+}
+
+// Wave-8I widening hysteresis: a single rare English token ("cstdint", "**.") must not permanently switch the
+// drafter from the fast compact shortlist (~0.26 ms) to the full 248K head (~0.88 ms). Widen only when outside
+// tokens are sustained: >= 6 outside tokens in the last 32 (>= 18.75%), or >= 4 outside and >= 50% of a short
+// prefix (4..11 tokens, so short CJK prompts widen on Step 0). History rows are pushed once; anchor is peeked
+// without mutating the window so it is never double-counted on the next step.
+inline constexpr int kDf2WidenWindow     = 32;
+inline constexpr int kDf2WidenWindowHits = 6;
+inline constexpr int kDf2WidenShortMin   = 4;
+
+struct Df2WidenTracker {
+    uint32_t mask = 0;
+    int len = 0;
+    bool widened = false;
+
+    void reset() noexcept {
+        mask = 0;
+        len = 0;
+        widened = false;
+    }
+
+    static bool should_widen(uint32_t m, int n) noexcept {
+        const int hits = std::popcount(m);
+        return (hits >= kDf2WidenWindowHits) || (n >= kDf2WidenShortMin && hits >= kDf2WidenShortMin && hits * 2 >= n);
+    }
+
+    void push(bool outside) noexcept {
+        mask = (mask << 1) | (outside ? 1u : 0u);
+        if (len < kDf2WidenWindow) ++len;
+        if (should_widen(mask, len)) widened = true;
+    }
+
+    bool would_widen_with(bool outside) const noexcept {
+        if (widened) return true;
+        const uint32_t nm = (mask << 1) | (outside ? 1u : 0u);
+        const int nl = (len < kDf2WidenWindow) ? (len + 1) : kDf2WidenWindow;
+        return should_widen(nm, nl);
+    }
+
+    bool scan_shortlist(const Df2Shortlist& sl, const int32_t* hist, size_t hlen, int32_t anchor,
+                        size_t& scanned) noexcept {
+        if (!sl.on()) return false;
+        if (scanned > hlen) {
+            reset();
+            scanned = 0;
+        }
+        if (!widened) {
+            if (hist != nullptr) {
+                for (size_t i = scanned; i < hlen && !widened; ++i)
+                    push(df2_token_outside_shortlist(hist[i], sl.prefix_n, sl.tail_start));
+            }
+            if (!widened && would_widen_with(df2_token_outside_shortlist(anchor, sl.prefix_n, sl.tail_start)))
+                widened = true;
+        }
+        scanned = hlen;
+        return widened;
+    }
+
+    bool scan_membership(const std::vector<uint8_t>& in_vocab, const int32_t* hist, size_t hlen, int32_t anchor,
+                         size_t& scanned) noexcept {
+        if (in_vocab.empty()) return false;
+        auto is_out = [&](int32_t t) noexcept {
+            return t < 0 || static_cast<size_t>(t) >= in_vocab.size() || in_vocab[static_cast<size_t>(t)] == 0u;
+        };
+        if (scanned > hlen) {
+            reset();
+            scanned = 0;
+        }
+        if (!widened) {
+            if (hist != nullptr) {
+                for (size_t i = scanned; i < hlen && !widened; ++i) push(is_out(hist[i]));
+            }
+            if (!widened && would_widen_with(is_out(anchor))) widened = true;
+        }
+        scanned = hlen;
+        return widened;
+    }
+};
 
 // B70_DF2_SHORTLIST: unset / "" / "auto" / "-1" -> -1 (auto); "0" / "off" -> 0; a positive integer -> explicit
 // prefix. Anything else is a configuration error (fail closed, like B70_DF2_WTYPE).

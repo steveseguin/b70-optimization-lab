@@ -428,6 +428,155 @@ inline AdaptiveMtpStepDecision adaptive_mtp_step_decision(
     return dec;
 }
 
+// -----------------------------------------------------------------------------
+// Wave-8I DDTree verify plan (host + device). A DFlash-2 verify block of n <= 8 rows may be a draft TREE in DFS
+// pre-order (row i = node i, row 0 = the anchor). Everything a kernel needs is packed into scalars so no kernel
+// ever indexes a private array at run time (grf_size<128>, 0 B spill):
+//   parent4 / depth4 / save4 / restore4 : 4 bits per row (0xF = none); anc8: 8 bits per row (ancestor mask, row
+//   itself and the root included). Logical position of row r = pos0 + depth(r); its K/V, raw indexer key and tap
+//   rows live at the PHYSICAL slot pos0 + r. The key at logical position t >= pos0 seen by row r is the ancestor
+//   of r at depth t - pos0, i.e. physical slot pos0 + ddt_anc_at_depth(anc(r), t - pos0).
+// A chain (parent(r) == r - 1 for all r) maps every logical position to itself, so the tree kernels reduce to the
+// chain ones; the engine nevertheless keeps the unchanged chain path whenever a step's tree does not branch.
+// -----------------------------------------------------------------------------
+inline constexpr int kDdTreeRows  = 8;   // anchor + 7 drafts = one verify block
+inline constexpr int kDdTreeSlots = 4;   // DC-GDN state save slots (at most 3 live in an 8-node tree)
+
+struct DdTreePlan {
+    int n = 0;                       // rows (2..8 for a branching tree)
+    int final_row = -1;              // DC-GDN: row whose post-state goes to the spare slab (first leaf)
+    uint32_t parent4  = 0xFFFFFFFFu;
+    uint32_t depth4   = 0u;
+    uint32_t save4    = 0xFFFFFFFFu;
+    uint32_t restore4 = 0xFFFFFFFFu;
+    uint64_t anc8     = 0u;
+};
+
+inline int ddt_nib(uint32_t v, int r) noexcept { return static_cast<int>((v >> (4 * r)) & 0xFu); }
+inline int ddt_depth(const DdTreePlan& t, int r) noexcept { return ddt_nib(t.depth4, r); }
+inline int ddt_parent(const DdTreePlan& t, int r) noexcept {
+    const int p = ddt_nib(t.parent4, r);
+    return (p == 0xF) ? -1 : p;
+}
+inline int ddt_save(const DdTreePlan& t, int r) noexcept {
+    const int s = ddt_nib(t.save4, r);
+    return (s == 0xF) ? -1 : s;
+}
+inline int ddt_restore(const DdTreePlan& t, int r) noexcept {
+    const int s = ddt_nib(t.restore4, r);
+    return (s == 0xF) ? -1 : s;
+}
+inline uint32_t ddt_anc(const DdTreePlan& t, int r) noexcept {
+    return static_cast<uint32_t>((t.anc8 >> (8 * r)) & 0xFFu);
+}
+// Index of the j-th (0-based) set bit of an 8-bit ancestor mask = the ancestor at depth j (ancestors are numbered
+// in depth order in a DFS pre-order tree). -1 when the mask has <= j bits.
+inline int ddt_anc_at_depth(uint32_t anc, int j) noexcept {
+    int seen = 0;
+    for (int b = 0; b < kDdTreeRows; ++b) {
+        if (((anc >> b) & 1u) != 0u) {
+            if (seen == j) return b;
+            ++seen;
+        }
+    }
+    return -1;
+}
+// Physical cache slot of logical key position lt (< pos0: committed history; else the row's ancestor at depth lt - pos0).
+inline int ddt_key_slot(const DdTreePlan& t, int r, int pos0, int lt) noexcept {
+    return (lt < pos0) ? lt : (pos0 + ddt_anc_at_depth(ddt_anc(t, r), lt - pos0));
+}
+
+// Packs a validated tree meta (int8 arrays as produced by qdf2::finalize_ddtree_meta). Host only.
+inline DdTreePlan ddtree_pack(const int8_t* parent, const int8_t* depth, const uint8_t* anc,
+                              const int8_t* save, const int8_t* restore, int n, int final_row) {
+    if (n < 1 || n > kDdTreeRows) throw std::invalid_argument("ddtree_pack: row count out of range");
+    if (final_row < 0 || final_row >= n) throw std::invalid_argument("ddtree_pack: final row out of range");
+    DdTreePlan t;
+    t.n = n;
+    t.final_row = final_row;
+    t.parent4 = 0xFFFFFFFFu;
+    t.depth4 = 0u;
+    t.save4 = 0xFFFFFFFFu;
+    t.restore4 = 0xFFFFFFFFu;
+    t.anc8 = 0u;
+    for (int r = 0; r < n; ++r) {
+        const int p = parent[r];
+        if ((r == 0) != (p < 0) || p >= r || depth[r] < 0 || depth[r] > r ||
+            save[r] >= kDdTreeSlots || restore[r] >= kDdTreeSlots || (anc[r] & (1u << r)) == 0u || (anc[r] & 1u) == 0u)
+            throw std::invalid_argument("ddtree_pack: invalid tree meta");
+        const uint32_t sh = 4u * static_cast<uint32_t>(r);
+        t.parent4 = (t.parent4 & ~(0xFu << sh)) | (static_cast<uint32_t>(p < 0 ? 0xF : p) << sh);
+        t.depth4 |= static_cast<uint32_t>(depth[r]) << sh;
+        t.save4 = (t.save4 & ~(0xFu << sh)) | (static_cast<uint32_t>(save[r] < 0 ? 0xF : save[r]) << sh);
+        t.restore4 = (t.restore4 & ~(0xFu << sh)) | (static_cast<uint32_t>(restore[r] < 0 ? 0xF : restore[r]) << sh);
+        t.anc8 |= static_cast<uint64_t>(anc[r]) << (8u * static_cast<uint32_t>(r));
+    }
+    return t;
+}
+
+// Accepted path (path[0] = 0, strictly increasing node indices) packed 4 bits per entry; k = 1..8.
+inline uint32_t ddtree_pack_path(const int32_t* path, int k) {
+    if (k < 1 || k > kDdTreeRows || path[0] != 0) throw std::invalid_argument("ddtree_pack_path: invalid path");
+    uint32_t v = 0u;
+    for (int j = 0; j < k; ++j) {
+        if (path[j] < j || path[j] >= kDdTreeRows || (j > 0 && path[j] <= path[j - 1]))
+            throw std::invalid_argument("ddtree_pack_path: path must be increasing node indices");
+        v |= static_cast<uint32_t>(path[j]) << (4 * j);
+    }
+    return v;
+}
+inline bool ddtree_path_identity(uint32_t path4, int k) noexcept {
+    for (int j = 0; j < k; ++j)
+        if (ddt_nib(path4, j) != j) return false;
+    return true;
+}
+
+// Host reference of the in-place row compaction the commit runs on device (launch_ddtree_compact_rows):
+// for j = 0 .. k - 1 ascending, slot(j) <- slot(path[j]). Safe in place because path[j] >= j and the path is
+// strictly increasing, so a source slot is never overwritten before it is read.
+template <class T>
+inline void ddtree_compact_rows_ref(T* base, size_t row_elems, size_t slot0, int ring, uint32_t path4, int k) {
+    for (size_t e = 0; e < row_elems; ++e) {
+        for (int j = 0; j < k; ++j) {
+            const int src = ddt_nib(path4, j);
+            if (src == j) continue;
+            const size_t ds = ring > 0 ? (slot0 + static_cast<size_t>(j)) % static_cast<size_t>(ring) : slot0 + static_cast<size_t>(j);
+            const size_t ss = ring > 0 ? (slot0 + static_cast<size_t>(src)) % static_cast<size_t>(ring) : slot0 + static_cast<size_t>(src);
+            base[ds * row_elems + e] = base[ss * row_elems + e];
+        }
+    }
+}
+
+// PLE n-gram rows of a DDTree verify block: row r's window is its own ancestor path (tokens of parent, grandparent,
+// ...) continued by the committed history hist[0 .. pos0) once the walk leaves the root. Each row is hashed by
+// ple_compute_ngram_rows over exactly the tokens a serial decode at logical position pos0 + depth[r] sees, so a chain
+// gives the rows of the windowed chain computation bit for bit.
+inline void ple_compute_ngram_rows_tree(
+    const int32_t* hist, int pos0, const int32_t* toks, const int8_t* parent, const int8_t* depth, int M,
+    int ngram_size, int heads_per_ngram, int eos_token_id,
+    const uint64_t* layer_multipliers, const uint32_t* head_offsets, const uint32_t* head_vocab_sizes,
+    int32_t* out_rows
+) {
+    constexpr int kMaxNgram = 16;
+    if (ngram_size < 2 || ngram_size > kMaxNgram) throw std::invalid_argument("ple_compute_ngram_rows_tree: ngram size");
+    if (M < 1 || M > kDdTreeRows || pos0 < 0) throw std::invalid_argument("ple_compute_ngram_rows_tree: rows");
+    const int n_heads = (ngram_size - 1) * heads_per_ngram;
+    int32_t win[kMaxNgram];
+    for (int r = 0; r < M; ++r) {
+        const int p = pos0 + depth[r];
+        const int pre = (p < ngram_size - 1) ? p : (ngram_size - 1);
+        int node = r;
+        for (int j = 1; j <= pre; ++j) {
+            node = (node >= 0) ? parent[node] : -1;
+            win[pre - j] = (node >= 0) ? toks[node] : hist[p - j];
+        }
+        win[pre] = toks[r];
+        ple_compute_ngram_rows(win, pre, 1, ngram_size, heads_per_ngram, eos_token_id,
+                               layer_multipliers, head_offsets, head_vocab_sizes,
+                               out_rows + static_cast<size_t>(r) * n_heads);
+    }
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // -----------------------------------------------------------------------------
@@ -514,8 +663,10 @@ inline void launch_rope(
     float* buf,
     int M, int n_heads, int head_dim, int rope_dim,
     int pos0, float theta, bool neox,
-    const float* rope_factors = nullptr
+    const float* rope_factors = nullptr,
+    uint32_t pos_map4 = 0u   // Wave-8I: != 0 => row m rotates at pos0 + nibble m (DDTree depth map, M <= 8)
 ) {
+    if (pos_map4 != 0u && M > 8) throw std::invalid_argument("launch_rope: position map needs M <= 8");
     const int half = rope_dim / 2;
     const int total = M * n_heads * half;
     const int wg = 256;
@@ -529,7 +680,7 @@ inline void launch_rope(
             int tmp = g / half;
             int h = tmp % n_heads;
             int m = tmp / n_heads;
-            int pos = pos0 + m;
+            int pos = pos0 + ((pos_map4 != 0u) ? ddt_nib(pos_map4, m) : m);
 
             float freq = sycl::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
             if (rope_factors) {
@@ -2043,7 +2194,10 @@ inline int fd256_block_size(int seq_len) noexcept {
     return (seq_len + 31) / 32;      // <= 32 splits for any ctx > 4096 (100% M-invariant!)
 }
 
-template <bool Q8_KV, int NSG>
+// Wave-8I TREE = true (DDTree verify): row m sits at logical position pos0 + depth(m) (its split grid is the one a
+// serial decode at that position uses) and a key at logical position t >= pos0 is read from the physical slot of
+// m's ancestor at depth t - pos0. Same per-key arithmetic, same split boundaries -> 0 ULP vs serial decode.
+template <bool Q8_KV, int NSG, bool TREE = false>
 struct GqaFlashDecode256SplitKernel {
     static constexpr int SG = 16;
     static constexpr int HD = 256;
@@ -2060,6 +2214,7 @@ struct GqaFlashDecode256SplitKernel {
     float* out;         // [M * n_heads * HD]            used directly when n_splits == 1
     int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits;
     float scale;
+    DdTreePlan tree{};
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -2088,7 +2243,13 @@ struct GqaFlashDecode256SplitKernel {
         const int kv_dim  = n_kv_heads * HD;
         const int kv_blks = kv_dim >> 5;
         const int hd_blks = HD >> 5;
-        const int seq_len = pos0 + m + 1;
+        int row_off = m;
+        [[maybe_unused]] uint32_t anc_m = 0u;
+        if constexpr (TREE) {
+            row_off = ddt_depth(tree, m);
+            anc_m = ddt_anc(tree, m);
+        }
+        const int seq_len = pos0 + row_off + 1;
 
         const int blk  = (n_splits == 1) ? seq_len : fd256_block_size(seq_len);
         const int t_lo = sp * blk;
@@ -2120,7 +2281,10 @@ struct GqaFlashDecode256SplitKernel {
         const int blk1 = 4 + (lane >> 2);
 
         for (int t = t_lo; t < t_hi; ++t) {
-            const size_t tg = static_cast<size_t>(t);
+            size_t tg = static_cast<size_t>(t);
+            if constexpr (TREE) {
+                if (t >= pos0) tg = static_cast<size_t>(pos0 + ddt_anc_at_depth(anc_m, t - pos0));
+            }
             const size_t kv_off = tg * static_cast<size_t>(kv_dim) + static_cast<size_t>(kvh) * HD;
             if constexpr (!Q8_KV) {
                 const sycl::half* kp = k_f16 + kv_off;
@@ -2356,16 +2520,17 @@ struct GqaFlashDecode256ReduceKernel {
     }
 };
 
-template <bool Q8_KV, int NSG>
+template <bool Q8_KV, int NSG, bool TREE = false>
 inline void launch_gqa_flash_decode_256_nsg(
     sycl::queue& q, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
-    int M, int pos0, int n_heads, int n_kv_heads, float scale
+    int M, int pos0, int n_heads, int n_kv_heads, float scale,
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
 ) {
-    using SplitK = GqaFlashDecode256SplitKernel<Q8_KV, NSG>;
+    using SplitK = GqaFlashDecode256SplitKernel<Q8_KV, NSG, TREE>;
 
     const int gqa_ratio  = n_heads / n_kv_heads;
     const int n_h_groups = n_heads / NSG;
@@ -2374,7 +2539,9 @@ inline void launch_gqa_flash_decode_256_nsg(
     // Compute exact M-invariant grid n_splits = max_m ceil(seq_len(m) / fd256_block_size(seq_len(m)))
     int n_splits = 1;
     for (int m = 0; m < M; ++m) {
-        const int sl = pos0 + m + 1;
+        int row_off = m;
+        if constexpr (TREE) row_off = ddt_depth(tree, m);
+        const int sl = pos0 + row_off + 1;
         const int b  = fd256_block_size(sl);
         const int sp = (sl + b - 1) / b;
         if (sp > n_splits) n_splits = sp;
@@ -2397,7 +2564,7 @@ inline void launch_gqa_flash_decode_256_nsg(
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(total_wgs * WG_SZ, WG_SZ),
         SplitK{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, part_o, part_ms, out,
-               M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale}
+               M, pos0, n_heads, n_kv_heads, gqa_ratio, n_h_groups, n_splits, scale, tree}
     ));
     if (n_splits > 1) {
         const size_t red_wgs = static_cast<size_t>(M) * static_cast<size_t>(n_heads);
@@ -2434,6 +2601,40 @@ inline void launch_gqa_flash_decode_256(
         launch_gqa_flash_decode_256_nsg<Q8_KV, 4>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+    }
+}
+
+// Wave-8I DDTree verify twin of launch_gqa_flash_decode_256 (same GQA-8 / GQA-4 family choice as serial decode).
+// usable() tells the engine whether serial M=1 decode takes the flash-decode family for this geometry (otherwise
+// the tree would not reproduce its bits and the step stays a chain).
+inline bool gqa_flash_decode_256_tree_usable(int n_heads, int n_kv_heads, int head_dim, bool have_split_scratch) {
+    static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
+    return use_flash_dec && head_dim == 256 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 &&
+           ((n_heads / n_kv_heads) % 4) == 0 && have_split_scratch;
+}
+
+template <bool Q8_KV>
+inline void launch_gqa_flash_decode_256_tree(
+    sycl::queue& q, const float* Q,
+    const sycl::half* k_f16, const sycl::half* v_f16,
+    const int8_t* k_q8, const sycl::half* k_sc,
+    const int8_t* v_q8, const sycl::half* v_sc,
+    float* out, float* split_scratch, size_t split_scratch_floats,
+    int pos0, int n_heads, int n_kv_heads, float scale, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows || split_scratch == nullptr ||
+        !gqa_flash_decode_256_tree_usable(n_heads, n_kv_heads, 256, true))
+        throw std::invalid_argument("launch_gqa_flash_decode_256_tree: invalid tree launch");
+    static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
+    const int gqa_ratio = n_heads / n_kv_heads;
+    if (use_gqa8 && (gqa_ratio % 8) == 0) {
+        launch_gqa_flash_decode_256_nsg<Q8_KV, 8, true>(
+            q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
+    } else {
+        launch_gqa_flash_decode_256_nsg<Q8_KV, 4, true>(
+            q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+            split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
     }
 }
 
@@ -3566,17 +3767,16 @@ inline void launch_ple_gate_norm(
 // Fused PLE Dilated Causal Conv1d (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out
 // All 9 history slots held in pure scalar SSA registers (0 B spill / 0 B private memory!).
 // Exact match to qwen4exp.cpp:1482-1513.
-inline void launch_ple_dilated_conv1d_add(
+// Wave-8I TREE = true (DDTree verify, ring mode only): row m (depth d) reads its taps at lags 3/6/9 from its own
+// ancestors' rows (norm_conv_in[anc]) or, past the root, from the committed state held in registers; it writes its
+// own post-row 9-tap state (its ancestor path) to ring slab (ring_active + m), so the commit only rotates the slab
+// index to the accepted leaf. The tap arithmetic is the chain's own expression on the same values (0 ULP).
+template <bool TREE>
+inline void launch_ple_dilated_conv1d_add_impl(
     sycl::queue& q,
-    const float* norm_conv_in, // [M, hc_dim]
-    const float* gated_in,     // [M, hc_dim]
-    const float* conv_w,       // [hc_dim, 4]
-    float* conv_state,         // [hc_dim, 9] (or ring base [ring_n_slabs, hc_dim, 9] when ring_n_slabs > 1)
-    float* res_hc,             // [M, hc_dim] updated in-place
-    int M, int hc_dim,
-    float* state_snaps = nullptr, // optional [(M-1), hc_dim, 9] legacy snapshot mode
-    int ring_n_slabs = 0,         // >1 => zero-copy ring-slab mode: write step m state to (ring_active + m) % ring_n_slabs
-    int ring_active = 0
+    const float* norm_conv_in, const float* gated_in, const float* conv_w,
+    float* conv_state, float* res_hc, int M, int hc_dim,
+    float* state_snaps, int ring_n_slabs, int ring_active, DdTreePlan tree
 ) {
     constexpr int WG = 256;
     const size_t glob = ((static_cast<size_t>(hc_dim) + WG - 1) / WG) * WG;
@@ -3595,27 +3795,80 @@ inline void launch_ple_dilated_conv1d_add(
         for (int m = 0; m < M; ++m) {
             size_t idx = static_cast<size_t>(m) * hc_dim + c;
             float cur = norm_conv_in[idx];
-            float y = s0 * w0 + s3 * w1 + s6 * w2 + cur * w3;
-            s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5;
-            s5 = s6; s6 = s7; s7 = s8; s8 = cur;
-            float act = y / (1.0f + sycl::exp(-y));
-            res_hc[idx] += gated_in[idx] + act;
-            if (ring_mode) {
-                int dst_slot = (ring_active + m) % ring_n_slabs;
+            if constexpr (TREE) {
+                // Value at logical offset x (relative to pos0) on row m's ancestor path; x < 0 -> committed state
+                // slot 9 + x (s8 = pos0 - 1 ... s0 = pos0 - 9), selected without any private-array indexing.
+                const uint32_t anc = ddt_anc(tree, m);
+                auto tap = [&](int x) -> float {
+                    if (x >= 0) {
+                        const int a = ddt_anc_at_depth(anc, x);
+                        return norm_conv_in[static_cast<size_t>(a) * hc_dim + c];
+                    }
+                    const int i = 9 + x;
+                    return i == 0 ? s0 : i == 1 ? s1 : i == 2 ? s2 : i == 3 ? s3 : i == 4 ? s4
+                         : i == 5 ? s5 : i == 6 ? s6 : i == 7 ? s7 : s8;
+                };
+                const int d = ddt_depth(tree, m);
+                const float t9 = tap(d - 9), t6 = tap(d - 6), t3 = tap(d - 3);
+                float y = t9 * w0 + t6 * w1 + t3 * w2 + cur * w3;
+                float act = y / (1.0f + sycl::exp(-y));
+                res_hc[idx] += gated_in[idx] + act;
+                const int dst_slot = (ring_active + m) % ring_n_slabs;
                 float* sp = conv_state + static_cast<size_t>(dst_slot) * snap_stride + static_cast<size_t>(c) * 9;
-                sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
-                sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8;
-            } else if (state_snaps && m < M - 1) {
-                float* sp = state_snaps + static_cast<size_t>(m) * snap_stride + static_cast<size_t>(c) * 9;
-                sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
-                sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8;
+                sp[0] = tap(d - 8); sp[1] = tap(d - 7); sp[2] = tap(d - 6); sp[3] = tap(d - 5); sp[4] = tap(d - 4);
+                sp[5] = tap(d - 3); sp[6] = tap(d - 2); sp[7] = tap(d - 1); sp[8] = cur;
+            } else {
+                float y = s0 * w0 + s3 * w1 + s6 * w2 + cur * w3;
+                s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5;
+                s5 = s6; s6 = s7; s7 = s8; s8 = cur;
+                float act = y / (1.0f + sycl::exp(-y));
+                res_hc[idx] += gated_in[idx] + act;
+                if (ring_mode) {
+                    int dst_slot = (ring_active + m) % ring_n_slabs;
+                    float* sp = conv_state + static_cast<size_t>(dst_slot) * snap_stride + static_cast<size_t>(c) * 9;
+                    sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
+                    sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8;
+                } else if (state_snaps && m < M - 1) {
+                    float* sp = state_snaps + static_cast<size_t>(m) * snap_stride + static_cast<size_t>(c) * 9;
+                    sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
+                    sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8;
+                }
             }
         }
-        if (!ring_mode) {
-            st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3; st[4] = s4;
-            st[5] = s5; st[6] = s6; st[7] = s7; st[8] = s8;
+        if constexpr (!TREE) {
+            if (!ring_mode) {
+                st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3; st[4] = s4;
+                st[5] = s5; st[6] = s6; st[7] = s7; st[8] = s8;
+            }
         }
     }));
+}
+
+inline void launch_ple_dilated_conv1d_add(
+    sycl::queue& q,
+    const float* norm_conv_in, // [M, hc_dim]
+    const float* gated_in,     // [M, hc_dim]
+    const float* conv_w,       // [hc_dim, 4]
+    float* conv_state,         // [hc_dim, 9] (or ring base [ring_n_slabs, hc_dim, 9] when ring_n_slabs > 1)
+    float* res_hc,             // [M, hc_dim] updated in-place
+    int M, int hc_dim,
+    float* state_snaps = nullptr, // optional [(M-1), hc_dim, 9] legacy snapshot mode
+    int ring_n_slabs = 0,         // >1 => zero-copy ring-slab mode: write step m state to (ring_active + m) % ring_n_slabs
+    int ring_active = 0
+) {
+    launch_ple_dilated_conv1d_add_impl<false>(q, norm_conv_in, gated_in, conv_w, conv_state, res_hc, M, hc_dim,
+                                              state_snaps, ring_n_slabs, ring_active, DdTreePlan{});
+}
+
+// Wave-8I DDTree verify twin (ring mode required: ring_n_slabs >= M; row m's post-state -> slab ring_active + m).
+inline void launch_ple_dilated_conv1d_add_tree(
+    sycl::queue& q, const float* norm_conv_in, const float* gated_in, const float* conv_w,
+    float* conv_state_ring, float* res_hc, int M, int hc_dim, int ring_n_slabs, int ring_active, const DdTreePlan& tree
+) {
+    if (M != tree.n || M < 2 || M > kDdTreeRows || ring_n_slabs < M)
+        throw std::invalid_argument("launch_ple_dilated_conv1d_add_tree: needs a ring of >= M slabs and M == tree rows");
+    launch_ple_dilated_conv1d_add_impl<true>(q, norm_conv_in, gated_in, conv_w, conv_state_ring, res_hc, M, hc_dim,
+                                             nullptr, ring_n_slabs, ring_active, tree);
 }
 
 // Wide-batch PLE Dilated Causal Conv1d (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out
@@ -4096,8 +4349,10 @@ inline void launch_gdn_step_qwen4_impl(
     int ring_n_slabs = 0,               // >1 => zero-copy ring-slab mode on ssm_state[0..ring_n_slabs-1]
     int ring_active = 0,
     float* final_only_dst = nullptr,    // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
-    int hf_v_per_k = 0
+    int hf_v_per_k = 0,
+    uint32_t row_map4 = 0u              // Wave-8I: != 0 => step m reads input row nibble m (DDTree path replay, M <= 8)
 ) {
+    if (row_map4 != 0u && M > 8) throw std::invalid_argument("launch_gdn_step_qwen4_impl: row map needs M <= 8");
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
         if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
@@ -4133,11 +4388,12 @@ inline void launch_gdn_step_qwen4_impl(
             for (int p = 0; p < N_P; ++p) m_reg[p] = mptr[lane + p * SG];
 
             for (int m = 0; m < M; ++m) {
-                float decay = sycl::exp(g[static_cast<size_t>(m) * H_v + h_v]);
-                float bv    = beta[static_cast<size_t>(m) * H_v + h_v];
-                float vv    = V[(static_cast<size_t>(m) * H_v + h_v) * S_CONST + j];
-                const float* kp = K + (static_cast<size_t>(m) * H_k + h_k) * S_CONST;
-                const float* qp = Q + (static_cast<size_t>(m) * H_k + h_k) * S_CONST;
+                const int mi = (row_map4 != 0u) ? ddt_nib(row_map4, m) : m;   // input row (DDTree path replay)
+                float decay = sycl::exp(g[static_cast<size_t>(mi) * H_v + h_v]);
+                float bv    = beta[static_cast<size_t>(mi) * H_v + h_v];
+                float vv    = V[(static_cast<size_t>(mi) * H_v + h_v) * S_CONST + j];
+                const float* kp = K + (static_cast<size_t>(mi) * H_k + h_k) * S_CONST;
+                const float* qp = Q + (static_cast<size_t>(mi) * H_k + h_k) * S_CONST;
 
                 float k_reg[N_P];
                 float dot_mk = 0.0f;
@@ -4414,7 +4670,10 @@ inline void launch_gated_rmsnorm_sigmoid_strided(
 
 // Fused Strided GDN Conv1d + SiLU + Per-Head L2-Norm(Q, K) + Q/K/V Split (0 B spill, grf_size<128>!)
 // Eliminates 2 head_l2_norm launches/layer (60 launches/step) and 60x16KB Q/K global round-trips!
-template <int S_CONST>
+// Wave-8I TREE = true (DDTree verify, ring mode): row m (depth d) takes its three taps from its own ancestors'
+// inputs (qkvz_in rows) or, past the root, from the committed state held in registers, and writes its post-row
+// state (its ancestor path's last three inputs) to ring slab ring_active + m. Same arithmetic as the chain.
+template <int S_CONST, bool TREE = false>
 struct Conv1dSiluL2NormSplitKernel {
     static constexpr int SG = 16;
     static constexpr int NSG = S_CONST / SG; // 8 for S=128, 4 for S=64
@@ -4433,6 +4692,7 @@ struct Conv1dSiluL2NormSplitKernel {
     int ring_n_slabs;
     int ring_active;
     sycl::local_accessor<float, 1> ssum;
+    DdTreePlan tree{};
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -4461,8 +4721,18 @@ struct Conv1dSiluL2NormSplitKernel {
         const bool do_l2 = is_q || is_k; // uniform across WG!
         const int dst_col = is_q ? c : (is_k ? (c - qk_dim) : (c - 2 * qk_dim));
 
+        [[maybe_unused]] const float i0 = s0, i1 = s1, i2 = s2;   // committed taps (pos0 - 3, pos0 - 2, pos0 - 1) for TREE rows
         for (int m = 0; m < M; ++m) {
             const float cur = qkvz_in[static_cast<size_t>(m) * in_row_stride + c];
+            if constexpr (TREE) {
+                const uint32_t anc = ddt_anc(tree, m);
+                const int d = ddt_depth(tree, m);
+                auto tap = [&](int x) -> float {   // input at logical offset x on row m's ancestor path
+                    if (x >= 0) return qkvz_in[static_cast<size_t>(ddt_anc_at_depth(anc, x)) * in_row_stride + c];
+                    return x == -3 ? i0 : (x == -2 ? i1 : i2);
+                };
+                s0 = tap(d - 3); s1 = tap(d - 2); s2 = tap(d - 1);
+            }
             const float y = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
             s0 = s1; s1 = s2; s2 = cur;
             float act = y / (1.0f + sycl::exp(-y));
@@ -4634,10 +4904,42 @@ inline void launch_conv1d_silu_l2norm_split_strided(
     }));
 }
 
+// Wave-8I DDTree verify twin of launch_conv1d_silu_l2norm_split_strided (M <= 8, ring mode: ring_n_slabs >= M).
+template <int S_CONST>
+inline void launch_conv1d_silu_l2norm_split_tree(
+    sycl::queue& q,
+    const float* qkvz_in, int in_row_stride,
+    const float* conv_w, float* conv_state_ring,
+    float* q_out, float* k_out, float* v_out,
+    int M, int H_k, int H_v, float eps,
+    size_t snap_stride_elems, int ring_n_slabs, int ring_active, const DdTreePlan& tree
+) {
+    if (M != tree.n || M < 2 || M > kDdTreeRows || ring_n_slabs < M)
+        throw std::invalid_argument("launch_conv1d_silu_l2norm_split_tree: needs a ring of >= M slabs and M == tree rows");
+    const int qk_dim = H_k * S_CONST;
+    const int v_dim  = H_v * S_CONST;
+    const int n_heads_tot = 2 * H_k + H_v;
+    const size_t snap_stride = snap_stride_elems ? snap_stride_elems : (static_cast<size_t>(2 * qk_dim + v_dim) * 3);
+    using KT = Conv1dSiluL2NormSplitKernel<S_CONST, true>;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ssum(KT::NSG, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_heads_tot) * KT::WG, KT::WG),
+            KT{qkvz_in, in_row_stride, conv_w, conv_state_ring,
+               q_out, k_out, v_out, M, H_k, H_v, qk_dim, v_dim, eps,
+               nullptr, snap_stride, ring_n_slabs, ring_active, ssum, tree}
+        );
+    }));
+}
+
 // Fused Qwen4 GDN Recurrence + Gated RMSNorm + Sigmoid Gate for decode M<=4 (grf_size<128>, 0 B spill!)
 // 1 WG per V-head (64 SGs x 2 rows/SG for S=128): ZERO barriers inside the token loop (Q/K hit L1 directly!),
 // ONE single WG barrier after all M tokens, then M SGs normalize all M tokens in parallel (0-ULP bit-exact!).
-template <int S_CONST>
+// Wave-8I TREE = true (DDTree verify, DC-GDN final_only_dst required): before row m the state registers are reloaded
+// from tree_S[restore(m)] when row m is a later child; after row m they are stored to tree_S[save(m)] when row m has
+// >= 2 children, and to final_only_dst when m == tree.final_row. tree_S = [kDdTreeSlots][H_v][S][S] floats (one
+// scratch per rank shared by all layers). The recurrence and the norm are the chain's own code (0 ULP).
+template <int S_CONST, bool TREE = false>
 struct GdnStepNormSigQwen4Kernel {
     static constexpr int SG = 16;
     static constexpr int WG_SG = S_CONST / 2; // 64 SGs (1024 threads) for S=128, 32 SGs (512 threads) for S=64
@@ -4664,6 +4966,8 @@ struct GdnStepNormSigQwen4Kernel {
     const int8_t* xebit4_signs; // optional: when non-null & S_CONST==128, fuses Block-128 Signed FWHT into norm_out!
     int xebit4_sign_off;
     sycl::local_accessor<float, 1> s_o; // [M * S_CONST]
+    float* tree_S = nullptr;            // TREE only: [kDdTreeSlots][H_v * S_CONST * S_CONST]
+    DdTreePlan tree{};
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -4695,8 +4999,21 @@ struct GdnStepNormSigQwen4Kernel {
             m1[p] = mptr1[lane + p * SG];
         }
 
+        [[maybe_unused]] const size_t tree_slot_stride = static_cast<size_t>(H_v) * S_CONST * S_CONST;
         // Completely barrier-free token recurrence loop (Q/K are 512B and broadcast from L1 in 1 cycle!)
         for (int m = 0; m < M; ++m) {
+            if constexpr (TREE) {
+                const int rs = ddt_restore(tree, m);
+                if (rs >= 0) {
+                    const float* rp0 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
+                    const float* rp1 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        m0[p] = rp0[lane + p * SG];
+                        m1[p] = rp1[lane + p * SG];
+                    }
+                }
+            }
             const float decay = sycl::exp(g[static_cast<size_t>(m) * H_v + h_v]);
             const float bv    = beta[static_cast<size_t>(m) * H_v + h_v];
             const size_t v_base = (static_cast<size_t>(m) * H_v + h_v) * S_CONST;
@@ -4739,7 +5056,27 @@ struct GdnStepNormSigQwen4Kernel {
                 s_o[m * S_CONST + j1] = o1;
             }
 
-            if (ring_mode) {
+            if constexpr (TREE) {
+                const int ss = ddt_save(tree, m);
+                if (ss >= 0) {
+                    float* wp0 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
+                    float* wp1 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        wp0[lane + p * SG] = m0[p];
+                        wp1[lane + p * SG] = m1[p];
+                    }
+                }
+                if (m == tree.final_row) {
+                    float* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
+                    float* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
+                    #pragma unroll
+                    for (int p = 0; p < N_P; ++p) {
+                        wp0[lane + p * SG] = m0[p];
+                        wp1[lane + p * SG] = m1[p];
+                    }
+                }
+            } else if (ring_mode) {
                 const int dst_slot = (ring_active + m) % ring_n_slabs;
                 const size_t dst_off = static_cast<size_t>(dst_slot) * snap_stride;
                 float* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
@@ -4761,7 +5098,7 @@ struct GdnStepNormSigQwen4Kernel {
         }
 
         // Write updated state back to global memory BEFORE the single barrier to overlap latency!
-        if (!ring_mode) {
+        if (!TREE && !ring_mode) {
             float* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
             float* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
             #pragma unroll
@@ -4851,6 +5188,39 @@ inline void launch_gdn_step_norm_sig_qwen4_impl(
     }));
 }
 
+// Wave-8I DDTree verify twin of launch_gdn_step_norm_sig_qwen4_impl (DC-GDN: ssm_state = S_0 slab, untouched;
+// the post-state of tree.final_row goes to final_only_dst). tree_S: [kDdTreeSlots][H_v * S * S] scratch.
+template <int S_CONST>
+inline void launch_gdn_step_norm_sig_qwen4_tree(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* V,
+    const float* g, const float* beta,
+    const float* z_base, int z_row_stride, int z_col_offset,
+    const float* ssm_norm,
+    float* ssm_state, float* norm_out,
+    int M, int H_k, int H_v, int hv_offset, float eps,
+    float* final_only_dst, int hf_v_per_k,
+    const int8_t* xebit4_signs, int xebit4_sign_off,
+    float* tree_S, const DdTreePlan& tree
+) {
+    if (M != tree.n || M < 2 || M > kDdTreeRows || final_only_dst == nullptr || tree_S == nullptr ||
+        tree.final_row < 0 || tree.final_row >= M)
+        throw std::invalid_argument("launch_gdn_step_norm_sig_qwen4_tree: invalid tree verify launch");
+    using KT = GdnStepNormSigQwen4Kernel<S_CONST, true>;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
+    const size_t snap_stride = static_cast<size_t>(H_v) * S_CONST * S_CONST;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_o(static_cast<size_t>(M) * S_CONST, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(H_v) * KT::WG_SG * KT::SG, KT::WG_SG * KT::SG),
+            KT{Q, K, V, g, beta, z_base, z_row_stride, z_col_offset, ssm_norm,
+               ssm_state, norm_out, M, H_k, H_v, hv_offset, hf_v_per_k, eps, q_scale,
+               nullptr, snap_stride, 0, 0, final_only_dst,
+               xebit4_signs, xebit4_sign_off, s_o, tree_S, tree}
+        );
+    }));
+}
+
 // Fused QSA Split(Q, Gate) + Head RMSNorm(Q) + NeoX RoPE(Q) for head_dim=256, rope_dim=64 (grf_size<128>, 0 B spill!)
 // 1 SG (16 lanes) per (m, h) head: holds all 256 floats in 16 regs/lane -> 0-ULP bit-exact, eliminates 2 launches/layer!
 struct QsaSplitNormRopeQ256Kernel {
@@ -4862,6 +5232,7 @@ struct QsaSplitNormRopeQ256Kernel {
     float* gate_out;
     int total_heads, n_heads, pos0;
     float eps, theta;
+    uint32_t rope_map4 = 0u;   // Wave-8I: != 0 => row m rotates at pos0 + nibble m (DDTree depth)
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -4878,7 +5249,7 @@ struct QsaSplitNormRopeQ256Kernel {
         if (idx >= total_heads) return;
 
         const int m = idx / n_heads;
-        const int pos = pos0 + m;
+        const int pos = pos0 + ((rope_map4 != 0u) ? ddt_nib(rope_map4, m) : m);
         const float* src_q = q_full + static_cast<size_t>(idx) * 512;
         const float* src_g = src_q + 256;
         float* dst_q = Q_out + static_cast<size_t>(idx) * 256;
@@ -4929,15 +5300,16 @@ struct QsaSplitNormRopeQ256Kernel {
 inline void launch_qsa_split_norm_rope_q(
     sycl::queue& q,
     const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
-    int M, int n_heads, int pos0, float eps, float theta
+    int M, int n_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
 ) {
+    if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_split_norm_rope_q: position map needs M <= 8");
     const int total_heads = M * n_heads;
     constexpr int SG = QsaSplitNormRopeQ256Kernel::SG;
     constexpr int WG_SG = QsaSplitNormRopeQ256Kernel::WG_SG;
     const int num_wgs = (total_heads + WG_SG - 1) / WG_SG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
-        QsaSplitNormRopeQ256Kernel{q_full, q_norm, Q_out, gate_out, total_heads, n_heads, pos0, eps, theta}
+        QsaSplitNormRopeQ256Kernel{q_full, q_norm, Q_out, gate_out, total_heads, n_heads, pos0, eps, theta, rope_map4}
     ));
 }
 
@@ -5050,6 +5422,7 @@ struct QsaPrepQkvF16Kernel {
     sycl::half* v_cache;
     int total_q_heads, total_all_heads, n_heads, n_kv_heads, pos0;
     float eps, theta;
+    uint32_t rope_map4 = 0u;   // Wave-8I: != 0 => row m rotates at pos0 + nibble m; its K/V slot stays pos0 + m
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -5068,7 +5441,8 @@ struct QsaPrepQkvF16Kernel {
         const bool is_q = (idx < total_q_heads);
         const int h_idx = is_q ? idx : (idx - total_q_heads);
         const int m     = is_q ? (h_idx / n_heads) : (h_idx / n_kv_heads);
-        const int pos   = pos0 + m;
+        const int pos   = pos0 + m;                                                   // K/V cache slot
+        const int rpos  = (rope_map4 != 0u) ? (pos0 + ddt_nib(rope_map4, m)) : pos;   // RoPE position
 
         const float* src_main = is_q ? (q_full + static_cast<size_t>(h_idx) * 512)
                                      : (K_in   + static_cast<size_t>(h_idx) * 256);
@@ -5110,7 +5484,7 @@ struct QsaPrepQkvF16Kernel {
         }
         {
             const float freq0 = sycl::pow(theta, -2.0f * static_cast<float>(lane) / 64.0f);
-            const float ang0  = static_cast<float>(pos) * freq0;
+            const float ang0  = static_cast<float>(rpos) * freq0;
             const float c0 = sycl::cos(ang0), s0 = sycl::sin(ang0);
             const float x0 = v[0], x1 = v[2];
             v[0] = x0 * c0 - x1 * s0;
@@ -5118,7 +5492,7 @@ struct QsaPrepQkvF16Kernel {
         }
         {
             const float freq1 = sycl::pow(theta, -2.0f * static_cast<float>(lane + 16) / 64.0f);
-            const float ang1  = static_cast<float>(pos) * freq1;
+            const float ang1  = static_cast<float>(rpos) * freq1;
             const float c1 = sycl::cos(ang1), s1 = sycl::sin(ang1);
             const float x0 = v[1], x1 = v[3];
             v[1] = x0 * c1 - x1 * s1;
@@ -5146,8 +5520,9 @@ inline void launch_qsa_prep_qkv_f16(
     const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
     const float* K_in, const float* V_in, const float* k_norm,
     sycl::half* k_cache, sycl::half* v_cache,
-    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta
+    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
 ) {
+    if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_prep_qkv_f16: position map needs M <= 8");
     const int total_q   = M * n_heads;
     const int total_all = M * (n_heads + n_kv_heads);
     constexpr int SG    = QsaPrepQkvF16Kernel::SG;
@@ -5156,7 +5531,7 @@ inline void launch_qsa_prep_qkv_f16(
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
         QsaPrepQkvF16Kernel{q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm, k_cache, v_cache,
-                            total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta}
+                            total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4}
     ));
 }
 
@@ -5185,6 +5560,7 @@ struct QsaPrepQkvQ8Kernel {
     sycl::half* v_sc;
     int total_q_heads, total_all_heads, n_heads, n_kv_heads, pos0;
     float eps, theta;
+    uint32_t rope_map4 = 0u;   // Wave-8I: != 0 => row m rotates at pos0 + nibble m; its K/V slot stays pos0 + m
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -5221,7 +5597,8 @@ struct QsaPrepQkvQ8Kernel {
         const bool is_q = (idx < total_q_heads);
         const int h_idx = is_q ? idx : (idx - total_q_heads);
         const int m     = is_q ? (h_idx / n_heads) : (h_idx / n_kv_heads);
-        const int pos   = pos0 + m;
+        const int pos   = pos0 + m;                                                   // K/V cache slot
+        const int rpos  = (rope_map4 != 0u) ? (pos0 + ddt_nib(rope_map4, m)) : pos;   // RoPE position
 
         const float* src_main = is_q ? (q_full + static_cast<size_t>(h_idx) * 512)
                                      : (K_in   + static_cast<size_t>(h_idx) * 256);
@@ -5269,7 +5646,7 @@ struct QsaPrepQkvQ8Kernel {
         }
         {
             const float freq0 = sycl::pow(theta, -2.0f * static_cast<float>(lane) / 64.0f);
-            const float ang0  = static_cast<float>(pos) * freq0;
+            const float ang0  = static_cast<float>(rpos) * freq0;
             const float c0 = sycl::cos(ang0), s0 = sycl::sin(ang0);
             const float x0 = v[0], x1 = v[2];
             v[0] = x0 * c0 - x1 * s0;
@@ -5277,7 +5654,7 @@ struct QsaPrepQkvQ8Kernel {
         }
         {
             const float freq1 = sycl::pow(theta, -2.0f * static_cast<float>(lane + 16) / 64.0f);
-            const float ang1  = static_cast<float>(pos) * freq1;
+            const float ang1  = static_cast<float>(rpos) * freq1;
             const float c1 = sycl::cos(ang1), s1 = sycl::sin(ang1);
             const float x0 = v[1], x1 = v[3];
             v[1] = x0 * c1 - x1 * s1;
@@ -5310,8 +5687,9 @@ inline void launch_qsa_prep_qkv_q8(
     const float* q_full, const float* q_norm, float* Q_out, float* gate_out,
     const float* K_in, const float* V_in, const float* k_norm,
     int8_t* k_q8, sycl::half* k_sc, int8_t* v_q8, sycl::half* v_sc,
-    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta
+    int M, int n_heads, int n_kv_heads, int pos0, float eps, float theta, uint32_t rope_map4 = 0u
 ) {
+    if (rope_map4 != 0u && M > 8) throw std::invalid_argument("launch_qsa_prep_qkv_q8: position map needs M <= 8");
     const int total_q   = M * n_heads;
     const int total_all = M * (n_heads + n_kv_heads);
     constexpr int SG    = QsaPrepQkvQ8Kernel::SG;
@@ -5320,7 +5698,7 @@ inline void launch_qsa_prep_qkv_q8(
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_SG * SG, WG_SG * SG),
         QsaPrepQkvQ8Kernel{q_full, q_norm, Q_out, gate_out, K_in, V_in, k_norm, k_q8, k_sc, v_q8, v_sc,
-                           total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta}
+                           total_q, total_all, n_heads, n_kv_heads, pos0, eps, theta, rope_map4}
     ));
 }
 
@@ -5360,6 +5738,61 @@ inline void launch_qsa_store_k_raw(
     }));
 }
 
+// QSA Indexer block pooling body, one 16-lane sub-group per block (mean over kpool raw keys -> RMSNorm -> partial
+// NeoX RoPE (rope_dim 64) at pos_first -> F16). slot_of(t) = raw-ring slot of logical position t. Shared by the
+// chain launcher and the Wave-8I DDTree launcher so both run the very same arithmetic.
+template <class SlotFn>
+inline void qsa_pool_block_128_sg(const sycl::sub_group& sg, int lane, const float* k_raw_ring, const float* k_norm_w,
+                                  sycl::half* dst, int pos_first, int kpool, float inv_kp, float eps, float theta,
+                                  SlotFn slot_of) {
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    constexpr int N_P = D / SG; // 8
+    float val[N_P];
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) val[p] = 0.0f;
+
+    for (int j = 0; j < kpool; ++j) {
+        int slot = slot_of(pos_first + j);
+        const float* kr = k_raw_ring + static_cast<size_t>(slot) * D;
+        #pragma unroll
+        for (int p = 0; p < N_P; ++p) val[p] += kr[lane + p * SG];
+    }
+
+    float ss = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) {
+        val[p] *= inv_kp;
+        ss += val[p] * val[p];
+    }
+    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+    float inv_rms = sycl::rsqrt(ss / static_cast<float>(D) + eps);
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) {
+        val[p] = val[p] * inv_rms * k_norm_w[lane + p * SG];
+    }
+
+    // Partial NEOX RoPE (rope_dim = 64, half = 32): pairs (val[0], val[2]) and (val[1], val[3])
+    {
+        float f0 = sycl::pow(theta, -2.0f * static_cast<float>(lane) / 64.0f);
+        float a0 = static_cast<float>(pos_first) * f0;
+        float c0 = sycl::cos(a0), s0 = sycl::sin(a0);
+        float x0 = val[0], x1 = val[2];
+        val[0] = x0 * c0 - x1 * s0;
+        val[2] = x0 * s0 + x1 * c0;
+
+        float f1 = sycl::pow(theta, -2.0f * static_cast<float>(lane + 16) / 64.0f);
+        float a1 = static_cast<float>(pos_first) * f1;
+        float c1 = sycl::cos(a1), s1 = sycl::sin(a1);
+        float y0 = val[1], y1 = val[3];
+        val[1] = y0 * c1 - y1 * s1;
+        val[3] = y0 * s1 + y1 * c1;
+    }
+
+    #pragma unroll
+    for (int p = 0; p < N_P; ++p) dst[lane + p * SG] = static_cast<sycl::half>(val[p]);
+}
+
 // QSA Indexer: pool newly completed blocks [b_first .. b_last_excl - 1]
 // Exact match to qwen4exp.cpp:852-868 (mean over kpool -> RMSNorm -> partial NEOX RoPE=64 at pos=b*kpool -> F16)
 inline void launch_qsa_pool_blocks_128(
@@ -5373,7 +5806,6 @@ inline void launch_qsa_pool_blocks_128(
     if (n_new <= 0) return;
     constexpr int SG = 16;
     constexpr int D = 128;
-    constexpr int N_P = D / SG; // 8
     constexpr int WG_SG = 16;
     const int num_wgs = (n_new + WG_SG - 1) / WG_SG;
     const float inv_kp = 1.0f / static_cast<float>(kpool);
@@ -5388,62 +5820,63 @@ inline void launch_qsa_pool_blocks_128(
             if (bi >= n_new) return;
             int b = b_first + bi;
             int pos_first = b * kpool;
+            qsa_pool_block_128_sg(sg, lane, k_raw_ring, k_norm_w, idx_k_pooled + static_cast<size_t>(b) * D,
+                                  pos_first, kpool, inv_kp, eps, theta,
+                                  [=](int t) { return t % raw_ring; });
+        }
+    ));
+}
 
-            float val[N_P];
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) val[p] = 0.0f;
-
-            for (int j = 0; j < kpool; ++j) {
-                int slot = (pos_first + j) % raw_ring;
-                const float* kr = k_raw_ring + static_cast<size_t>(slot) * D;
-                #pragma unroll
-                for (int p = 0; p < N_P; ++p) val[p] += kr[lane + p * SG];
-            }
-
-            float ss = 0.0f;
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) {
-                val[p] *= inv_kp;
-                ss += val[p] * val[p];
-            }
-            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
-            float inv_rms = sycl::rsqrt(ss / static_cast<float>(D) + eps);
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) {
-                val[p] = val[p] * inv_rms * k_norm_w[lane + p * SG];
-            }
-
-            // Partial NEOX RoPE (rope_dim = 64, half = 32): pairs (val[0], val[2]) and (val[1], val[3])
-            {
-                float f0 = sycl::pow(theta, -2.0f * static_cast<float>(lane) / 64.0f);
-                float a0 = static_cast<float>(pos_first) * f0;
-                float c0 = sycl::cos(a0), s0 = sycl::sin(a0);
-                float x0 = val[0], x1 = val[2];
-                val[0] = x0 * c0 - x1 * s0;
-                val[2] = x0 * s0 + x1 * c0;
-
-                float f1 = sycl::pow(theta, -2.0f * static_cast<float>(lane + 16) / 64.0f);
-                float a1 = static_cast<float>(pos_first) * f1;
-                float c1 = sycl::cos(a1), s1 = sycl::sin(a1);
-                float y0 = val[1], y1 = val[3];
-                val[1] = y0 * c1 - y1 * s1;
-                val[3] = y0 * s1 + y1 * c1;
-            }
-
-            sycl::half* dst = idx_k_pooled + static_cast<size_t>(b) * D;
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) dst[lane + p * SG] = static_cast<sycl::half>(val[p]);
+// Wave-8I DDTree verify: per-row pooled copy of the block each tree row COMPLETES. Row a (logical position
+// pos0 + depth(a)) completes block b = (pos0 + depth(a)) / kpool when (pos0 + depth(a) + 1) % kpool == 0; that block
+// pools the raw keys of row a's own ancestor path (physical ring slots pos0 + ancestor) plus committed positions
+// < pos0, exactly the keys a serial decode would have pooled. Output: tree_pooled[a][128] (rows that complete no
+// block are left untouched and never read). The committed idx_k_pooled is not written during a tree verify.
+inline void launch_qsa_pool_blocks_128_tree(
+    sycl::queue& q,
+    const float* k_raw_ring, int raw_ring,
+    const float* k_norm_w,
+    sycl::half* tree_pooled,   // [kDdTreeRows][128]
+    int pos0, int kpool, float eps, float theta, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows) throw std::invalid_argument("launch_qsa_pool_blocks_128_tree: tree rows");
+    constexpr int SG = 16;
+    constexpr int D = 128;
+    const int n = tree.n;
+    const float inv_kp = 1.0f / static_cast<float>(kpool);
+    const DdTreePlan t = tree;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(kDdTreeRows) * SG, static_cast<size_t>(kDdTreeRows) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int a    = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            if (a >= n) return;
+            const int lp = pos0 + ddt_depth(t, a);   // logical position of row a
+            if (((lp + 1) % kpool) != 0) return;
+            const int b = lp / kpool;
+            const uint32_t anc = ddt_anc(t, a);
+            qsa_pool_block_128_sg(sg, lane, k_raw_ring, k_norm_w, tree_pooled + static_cast<size_t>(a) * D,
+                                  b * kpool, kpool, inv_kp, eps, theta,
+                                  [=](int lt) {
+                                      const int phys = (lt < pos0) ? lt : (pos0 + ddt_anc_at_depth(anc, lt - pos0));
+                                      return phys % raw_ring;
+                                  });
         }
     ));
 }
 
 // QSA Indexer Scoring: score[m, b] = (1/sqrt(128)) * sum_{h=0..idx_n_head-1} max(dot(q_idx[m,h], idx_k_pooled[b]), 0)
-inline void launch_qsa_score_128(
+// Wave-8I TREE: row m sits at logical position pos0 + depth(m); a visible block that contains positions >= pos0 is
+// read from tree_pooled[ancestor of m that completed it] instead of the committed idx_k_pooled.
+template <bool TREE>
+inline void launch_qsa_score_128_impl(
     sycl::queue& q,
     const float* q_idx,         // [M, idx_n_head, 128]
     const sycl::half* k_pooled, // [max_blocks, 128]
     float* scores,              // [M, n_pool_stride]
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
+    [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled
 ) {
     constexpr int SG = 16;
     constexpr int D = 128;
@@ -5463,10 +5896,16 @@ inline void launch_qsa_score_128(
             if (mb >= total) return;
             int m = mb / n_pool_stride;
             int b = mb % n_pool_stride;
-            int nv = (pos0 + m + 1) / kpool;
+            int row_off = m;
+            if constexpr (TREE) row_off = ddt_depth(tree, m);
+            int nv = (pos0 + row_off + 1) / kpool;
             if (nv <= n_top_pool || b >= nv) return;
 
             const sycl::half* kp = k_pooled + static_cast<size_t>(b) * D;
+            if constexpr (TREE) {
+                const int last = b * kpool + kpool - 1;
+                if (last >= pos0) kp = tree_pooled + static_cast<size_t>(ddt_anc_at_depth(ddt_anc(tree, m), last - pos0)) * D;
+            }
             float kv[N_P];
             #pragma unroll
             for (int p = 0; p < N_P; ++p) kv[p] = static_cast<float>(kp[lane + p * SG]);
@@ -5485,13 +5924,36 @@ inline void launch_qsa_score_128(
     ));
 }
 
+inline void launch_qsa_score_128(
+    sycl::queue& q,
+    const float* q_idx,         // [M, idx_n_head, 128]
+    const sycl::half* k_pooled, // [max_blocks, 128]
+    float* scores,              // [M, n_pool_stride]
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head
+) {
+    launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head,
+                                     DdTreePlan{}, nullptr);
+}
+
+inline void launch_qsa_score_128_tree(
+    sycl::queue& q, const float* q_idx, const sycl::half* k_pooled, const sycl::half* tree_pooled, float* scores,
+    int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows || tree_pooled == nullptr)
+        throw std::invalid_argument("launch_qsa_score_128_tree: invalid tree launch");
+    launch_qsa_score_128_impl<true>(q, q_idx, k_pooled, scores, tree.n, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head,
+                                    tree, tree_pooled);
+}
+
 // QSA Top-K Block Selection via 8-pass 4-bit MSB Radix Select in SLM
 // Break ties by lowest block index and emit selected indices in ascending order.
-inline void launch_qsa_topk_blocks(
+// Wave-8I TREE: row m's visible block count follows its logical position pos0 + depth(m).
+template <bool TREE>
+inline void launch_qsa_topk_blocks_impl(
     sycl::queue& q,
     const float* scores,   // [M, n_pool_stride]
     int32_t* top_blocks,   // [M, n_top_pool]
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, [[maybe_unused]] DdTreePlan tree
 ) {
     constexpr int WG = 256;
     prof_emit(q.submit([&](sycl::handler& h) {
@@ -5500,7 +5962,9 @@ inline void launch_qsa_topk_blocks(
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
             int m   = static_cast<int>(it.get_group(0));
             int tid = static_cast<int>(it.get_local_id(0));
-            int nv  = (pos0 + m + 1) / kpool;
+            int row_off = m;
+            if constexpr (TREE) row_off = ddt_depth(tree, m);
+            int nv  = (pos0 + row_off + 1) / kpool;
             if (nv <= n_top_pool) return;
 
             const float* srow = scores + static_cast<size_t>(m) * n_pool_stride;
@@ -5572,6 +6036,23 @@ inline void launch_qsa_topk_blocks(
             }
         });
     }));
+}
+
+inline void launch_qsa_topk_blocks(
+    sycl::queue& q,
+    const float* scores,   // [M, n_pool_stride]
+    int32_t* top_blocks,   // [M, n_top_pool]
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride
+) {
+    launch_qsa_topk_blocks_impl<false>(q, scores, top_blocks, M, pos0, kpool, n_top_pool, n_pool_stride, DdTreePlan{});
+}
+
+inline void launch_qsa_topk_blocks_tree(
+    sycl::queue& q, const float* scores, int32_t* top_blocks,
+    int pos0, int kpool, int n_top_pool, int n_pool_stride, const DdTreePlan& tree
+) {
+    if (tree.n < 2 || tree.n > kDdTreeRows) throw std::invalid_argument("launch_qsa_topk_blocks_tree: tree rows");
+    launch_qsa_topk_blocks_impl<true>(q, scores, top_blocks, tree.n, pos0, kpool, n_top_pool, n_pool_stride, tree);
 }
 
 // GQA-8 XMX DPAS Sparse Attention for HD=256 FP16 prefill (M >= 16, grf_size<256>, 0 B spill/private!)
@@ -5948,7 +6429,9 @@ struct GqaSparseAttn256Gqa8Kernel {
 
 // Direct Sparse QSA GQA Attention (HD=256 compile-time unrolled, 0 B spill / 0 B private!)
 // Attends ONLY over the <= n_top_pool*kpool + n_tail selected positions (no O(n_kv) dense mask!).
-template <bool Q8_KV>
+// Wave-8I TREE = true (DDTree verify, M <= 8 -> generic kernel only): row m sits at logical position pos0 + depth(m);
+// a key at logical position t >= pos0 is read from the physical slot of m's ancestor at depth t - pos0.
+template <bool Q8_KV, bool TREE = false>
 inline void launch_qsa_sparse_attn_256(
     sycl::queue& q,
     const float* Q,
@@ -5958,9 +6441,13 @@ inline void launch_qsa_sparse_attn_256(
     const int32_t* top_blocks, // [M, n_top_pool]
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale,
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
 ) {
-    if constexpr (!Q8_KV) {
+    if constexpr (TREE) {
+        if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
+    }
+    if constexpr (!Q8_KV && !TREE) {
         if (M >= 16 && n_kv_heads > 0 && (n_heads == n_kv_heads * 8)) {
             static const bool use_xmx_sparse = []() {
                 auto parse_flag = [](const char* s) {
@@ -6029,7 +6516,13 @@ inline void launch_qsa_sparse_attn_256(
                 int qh = wg_id % n_heads;
                 int kvh = qh / gqa_ratio;
 
-                int p = pos0 + m;
+                int row_off = m;
+                [[maybe_unused]] uint32_t anc_m = 0u;
+                if constexpr (TREE) {
+                    row_off = ddt_depth(tree, m);
+                    anc_m = ddt_anc(tree, m);
+                }
+                int p = pos0 + row_off;
                 int seq_len = p + 1;
                 int nv = seq_len / kpool;
                 int n_tail = seq_len % kpool;
@@ -6060,6 +6553,9 @@ inline void launch_qsa_sparse_attn_256(
                         t = nv * kpool + (idx - n_top_toks);
                     }
                     size_t tg = static_cast<size_t>(t);
+                    if constexpr (TREE) {
+                        if (t >= pos0) tg = static_cast<size_t>(pos0 + ddt_anc_at_depth(anc_m, t - pos0));
+                    }
                     size_t kv_off = tg * kv_dim + static_cast<size_t>(kvh) * HD;
                     float dot = 0.0f;
                     if constexpr (!Q8_KV) {
@@ -6992,6 +7488,70 @@ inline void launch_argmax_prob_batched(
                 }
             }
         );
+    }));
+}
+
+
+// -----------------------------------------------------------------------------
+// Wave-8I DDTree commit helpers
+// -----------------------------------------------------------------------------
+// In-place row compaction along an accepted tree path (path[j] >= j, strictly increasing): for j = 0 .. k - 1
+// ascending, row slot(j) <- row slot(path[j]) in a (and b when non-null). slot(x) = slot0 + x, or (slot0 + x) % ring
+// when ring > 0 (indexer raw-key ring). One work-item per element walks j in order, so a source row is always read
+// before any later step could overwrite it (see ddtree_compact_rows_ref). Pure copies: the bytes are unchanged.
+template <class T>
+inline void launch_ddtree_compact_rows(sycl::queue& q, T* a, T* b, size_t row_elems, size_t slot0, int ring,
+                                       uint32_t path4, int k) {
+    if (k > kDdTreeRows) throw std::invalid_argument("launch_ddtree_compact_rows: path longer than 8");
+    if (k <= 1 || ddtree_path_identity(path4, k) || row_elems == 0) return;
+    constexpr size_t WG = 256;
+    const size_t glob = ((row_elems + WG - 1) / WG) * WG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
+        const size_t e = it.get_global_id(0);
+        if (e >= row_elems) return;
+        for (int j = 0; j < k; ++j) {
+            const int src = ddt_nib(path4, j);
+            if (src == j) continue;
+            const size_t ds = (ring > 0) ? ((slot0 + static_cast<size_t>(j)) % static_cast<size_t>(ring))
+                                         : (slot0 + static_cast<size_t>(j));
+            const size_t ss = (ring > 0) ? ((slot0 + static_cast<size_t>(src)) % static_cast<size_t>(ring))
+                                         : (slot0 + static_cast<size_t>(src));
+            a[ds * row_elems + e] = a[ss * row_elems + e];
+            if (b != nullptr) b[ds * row_elems + e] = b[ss * row_elems + e];
+        }
+    }));
+}
+
+// Draft tokens of a verify block passed by value (constant-index select only: 0 B private memory).
+struct DdTreeToks8 {
+    int32_t ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+// Wave-8I speed mode on a DDTree: out_vals[j] = logit of toks.ids[j] (node j + 1) on verify row rows4 nibble j
+// (= parent[j + 1]) of this vocab shard, else -1e38f (a max over TP ranks is the exact logit). Tree twin of
+// launch_gather_draft_logits (xe2_gemv.hpp), which reads row j for draft j.
+inline void launch_gather_draft_logits_tree(
+    sycl::queue& q, const float* logits, int local_vocab, int vocab_offset,
+    DdTreeToks8 toks, uint32_t rows4, int n_draft, float* out_vals
+) {
+    if (n_draft <= 0) return;
+    if (n_draft > 8) throw std::invalid_argument("launch_gather_draft_logits_tree: n_draft must be <= 8");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(16, 16), [=](sycl::nd_item<1> it) {
+        const int j = static_cast<int>(it.get_global_id(0));
+        if (j >= n_draft) return;
+        const int32_t tok = (j == 0 ? toks.ids[0]
+                           : j == 1 ? toks.ids[1]
+                           : j == 2 ? toks.ids[2]
+                           : j == 3 ? toks.ids[3]
+                           : j == 4 ? toks.ids[4]
+                           : j == 5 ? toks.ids[5]
+                           : j == 6 ? toks.ids[6]
+                                    : toks.ids[7]);
+        const int row = ddt_nib(rows4, j);
+        const int64_t li = static_cast<int64_t>(tok) - static_cast<int64_t>(vocab_offset);
+        out_vals[j] = (li >= 0 && li < static_cast<int64_t>(local_vocab))
+            ? logits[static_cast<size_t>(row) * static_cast<size_t>(local_vocab) + static_cast<size_t>(li)]
+            : -1e38f;
     }));
 }
 

@@ -1378,6 +1378,200 @@ inline void launch_gemv_q8p_esimd(
     ));
 }
 
+// High-BW ESIMD Planar Q4_0_P Decode GEMV (output-row tiles, 128 GRF for every M).
+// Within each 16-K group, dword 0 packs K+0..3 low / K+4..7 high and dword 1
+// packs K+8..11 low / K+12..15 high; dequantization is (nibble - 8) * fp16_scale.
+// Shared block-major Q4_0_P tile: SIMD lanes are output rows, not K. Quant
+// dwords are [K/16][2][N], scales are [K/32][N]. KS partial sums reduce in SLM.
+template <int M_CONST, int NT, int KS, int TPW>
+SYCL_ESIMD_FUNCTION inline void q40p_tiled_rows(
+    sycl::nd_item<1> it, const uint8_t* W, const float* X, float* Y,
+    const float* bias, int N, int K, int n_blocks, bool add_to_y
+) {
+    namespace es = sycl::ext::intel::esimd;
+    constexpr auto al = es::properties{es::alignment<16>};
+    static_assert(NT == 16 || NT == 32);
+    es::slm_init(TPW * KS * M_CONST * NT * sizeof(float));
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const int lt = lid / KS;
+    const int ks = lid - lt * KS;
+    const int n0 = (static_cast<int>(it.get_group(0)) * TPW + lt) * NT;
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
+    const uint16_t* dp = reinterpret_cast<const uint16_t*>(W + static_cast<size_t>(N) * static_cast<size_t>(K / 2));
+
+    es::simd<float, NT> acc[M_CONST];
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+    for (int ur = ks; ur < n_blocks / 2; ur += KS) {
+        es::simd<uint16_t, NT> du0 = es::block_load<uint16_t, NT>(dp + static_cast<size_t>(ur * 2) * N + n0, al);
+        es::simd<uint16_t, NT> du1 = es::block_load<uint16_t, NT>(dp + static_cast<size_t>(ur * 2 + 1) * N + n0, al);
+        const es::simd<float, NT> df0 = es::simd<sycl::half, NT>(du0.template bit_cast_view<sycl::half>());
+        const es::simd<float, NT> df1 = es::simd<sycl::half, NT>(du1.template bit_cast_view<sycl::half>());
+        const int r_ur = ur * 8;
+        es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur) * N + n0, al);
+        es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(r_ur + 1) * N + n0, al);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const es::simd<float, NT> df = (g < 2) ? df0 : df1;
+            const int kg = ur * 64 + g * 16;
+            es::simd<float, 16> xv[M_CONST];
+            float sx[M_CONST];
+            #pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                xv[m] = es::block_load<float, 16>(X + static_cast<size_t>(m) * K + kg, al);
+                sx[m] = es::reduce<float>(xv[m], std::plus<>{});
+            }
+            es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
+            if (g < 3) {
+                const int rn = r_ur + (g + 1) * 2;
+                qw0_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn) * N + n0, al);
+                qw1_n = es::block_load<uint32_t, NT>(qp + static_cast<size_t>(rn + 1) * N + n0, al);
+            }
+            es::simd<float, NT> gacc[M_CONST];
+            #pragma unroll
+            for (int m = 0; m < M_CONST; ++m) gacc[m] = 0.0f;
+            {
+                es::simd<uint32_t, NT> lo4 = qw0 & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qw0 >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const es::simd<float, NT> ql = es::simd<float, NT>(lb.template select<NT, 4>(j));
+                    const es::simd<float, NT> qh = es::simd<float, NT>(hb.template select<NT, 4>(j));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        gacc[m] += ql * static_cast<float>(xv[m][j]);
+                        gacc[m] += qh * static_cast<float>(xv[m][4 + j]);
+                    }
+                }
+            }
+            {
+                es::simd<uint32_t, NT> lo4 = qw1 & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (qw1 >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const es::simd<float, NT> ql = es::simd<float, NT>(lb.template select<NT, 4>(j));
+                    const es::simd<float, NT> qh = es::simd<float, NT>(hb.template select<NT, 4>(j));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; ++m) {
+                        gacc[m] += ql * static_cast<float>(xv[m][8 + j]);
+                        gacc[m] += qh * static_cast<float>(xv[m][12 + j]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < M_CONST; ++m) acc[m] += (gacc[m] - 8.0f * sx[m]) * df;
+            if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
+        }
+    }
+
+    const uint32_t slm_base = static_cast<uint32_t>((lt * KS + ks) * M_CONST * NT * sizeof(float));
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m)
+        es::slm_block_store<float, NT>(slm_base + static_cast<uint32_t>(m * NT * sizeof(float)), acc[m]);
+    es::barrier();
+    if (ks == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            #pragma unroll
+            for (int t = 1; t < KS; ++t) {
+                const uint32_t off = static_cast<uint32_t>(((lt * KS + t) * M_CONST + m) * NT * sizeof(float));
+                acc[m] += es::slm_block_load<float, NT>(off);
+            }
+            if (bias) acc[m] += es::block_load<float, NT>(bias + n0, al);
+            float* ym = Y + static_cast<size_t>(m) * N + n0;
+            if (add_to_y) acc[m] += es::block_load<float, NT>(ym, al);
+            es::block_store<float, NT>(ym, acc[m], al);
+        }
+    }
+}
+
+template <int M_CONST, int KS = 16, int TPW = 1>
+struct GemvQ40PEsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* bias;
+    int N, K, n_blocks;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        q40p_tiled_rows<M_CONST, 16, KS, TPW>(it, W, X, Y, bias, N, K, n_blocks, add_to_y);
+    }
+};
+
+// Two-row-tile variant: 32 output rows per thread, four tiles per workgroup.
+template <int M_CONST, int KS = 4, int TPW = 4>
+struct GemvQ40PR2EsimdKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* bias;
+    int N, K, n_blocks;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        q40p_tiled_rows<M_CONST, 32, KS, TPW>(it, W, X, Y, bias, N, K, n_blocks, add_to_y);
+    }
+};
+
+template <int M_CONST>
+inline void launch_gemv_q40p_esimd(
+    sycl::queue& q,
+    const uint8_t* W, const float* X, float* Y,
+    int N, int K,
+    const float* bias = nullptr,
+    bool add_to_y = false
+) {
+    static_assert(M_CONST >= 1 && M_CONST <= 8);
+    constexpr int WG = 16;
+    const int n_blocks = K / 32;
+    if (N >= 4096 && (N % 128) == 0) {
+        if constexpr (M_CONST == 8) {
+            const size_t glob = static_cast<size_t>(N / 16) * 8;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<1>(glob, WG),
+                GemvQ40PEsimdKernel<M_CONST, 8, 2>{W, X, Y, bias, N, K, n_blocks, add_to_y}
+            ));
+        } else if constexpr (M_CONST == 7) {
+            const size_t glob = static_cast<size_t>(N / 32) * 8;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<1>(glob, WG),
+                GemvQ40PR2EsimdKernel<M_CONST, 8, 2>{W, X, Y, bias, N, K, n_blocks, add_to_y}
+            ));
+        } else {
+            const size_t glob = static_cast<size_t>(N / 32) * 4;
+            prof_emit(q.parallel_for(
+                sycl::nd_range<1>(glob, WG),
+                GemvQ40PR2EsimdKernel<M_CONST>{W, X, Y, bias, N, K, n_blocks, add_to_y}
+            ));
+        }
+        return;
+    }
+    const size_t glob = static_cast<size_t>(N / 16) * WG;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(glob, WG),
+        GemvQ40PEsimdKernel<M_CONST>{W, X, Y, bias, N, K, n_blocks, add_to_y}
+    ));
+}
+
 // High-BW ESIMD Lossless BF16 Decode GEMV (1 thread/row, grf_size<128>, 0 B spill, 128B LSC bursts!)
 // PAIR (Wave-8C, verify only): every row uses the M=1 per-128-K pair form
 // acc += w0*x0 + w1*x1 when K % 128 == 0, so M = 2..8 verify rows get the bits
@@ -8477,15 +8671,19 @@ inline void launch_gemm(
     //   use pure SIMD16 grf_size<128> (1 launch, 100% FP32-exact, faster than XMX split_x + ksplit_reduce!).
     // - All larger projections at M >= 8 use Xe2 XMX DPAS with NSG >= 2 (NEVER NSG=1!) + K-split for small/mid N.
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
+    static const bool use_esimd_dec = env_flag("B70_ESIMD_DECODE", true);
+    static const bool df_esimd_m8 = env_flag("B70_DF2_ESIMD_M8", true);
     static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
     // Wave-8B VerifyScope: family selection uses Md (1 in verify mode), kernels use the real M.
     const int Md = ::b70::dispatch_m(M);
+    const bool df2_esimd_m8 = M <= 8 && df_esimd_m8 && ::b70::drafter_mode_on() &&
+        (wtype == GGML_Q4_0_P || (use_esimd_dec && (wtype == GGML_Q8_0_P || wtype == GGML_BF16)));
     const int eff_simd_max = wide_fp32 ? ((simd_wide_max > 64) ? simd_wide_max : 64) : simd_wide_max;
     const bool prefer_simd_wide = (Md <= eff_simd_max) && (
         (N <= 256 && K <= 2048) ||
         (K <= 512 && N <= 2048)
     );
-    if (use_xmx && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
+    if (use_xmx && !df2_esimd_m8 && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
         auto dispatch_xmx_wide = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             if (M <= 32) {
@@ -8666,6 +8864,34 @@ inline void launch_gemm(
         }
     };
     switch (wtype) {
+        case GGML_Q4_0_P: {
+            if (N < 32 || (N % 32) != 0 || K < 256 || (K % 256) != 0 ||
+                (reinterpret_cast<uintptr_t>(W) & 15u) != 0u ||
+                (reinterpret_cast<uintptr_t>(X) & 15u) != 0u ||
+                (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u ||
+                (bias != nullptr && (reinterpret_cast<uintptr_t>(bias) & 15u) != 0u)) {
+                throw std::runtime_error("launch_gemm Q4_0_P requires N%32=0, K%256=0 and 16B-aligned W/X/Y/bias");
+            }
+            int off = 0;
+            while (off < M) {
+                const int rem = M - off;
+                const int chunk = ::b70::verify_chunk_cap((rem >= 8) ? 8 : rem, ::b70::kVerifyChunkMax);
+                const float* x_p = X + static_cast<size_t>(off) * K;
+                float* y_p = Y + static_cast<size_t>(off) * N;
+                switch (chunk) {
+                    case 1: launch_gemv_q40p_esimd<1>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 2: launch_gemv_q40p_esimd<2>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 3: launch_gemv_q40p_esimd<3>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 4: launch_gemv_q40p_esimd<4>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 5: launch_gemv_q40p_esimd<5>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 6: launch_gemv_q40p_esimd<6>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    case 7: launch_gemv_q40p_esimd<7>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                    default: launch_gemv_q40p_esimd<8>(q, W, x_p, y_p, N, K, bias, add_to_y); break;
+                }
+                off += chunk;
+            }
+            break;
+        }
         case GGML_Q8_0_P:
         case GGML_Q6_K_P:
         case GGML_Q5_K_P:
