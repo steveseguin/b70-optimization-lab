@@ -6,6 +6,17 @@
 
 ## Quick Start (Zero-oneAPI B70 Runtime & `b70` CLI)
 
+**Choose the entry point by model format.** The `b70` commands below use the CLI's GGUF catalog; its default engine download still points to v0.9. For a Qwen4 XeBit4 or BF16 Safetensors checkpoint directory, use the native `bin/arcane` from [Arcane v1.0-universal](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.0-universal). Pass the checkpoint directory, not an individual shard, to `--model`. The `b70 run` and `b70 serve` commands do not currently accept that directory.
+
+From the extracted Arcane archive, check that the native tokenizer can open the directory without loading model weights or using a GPU:
+
+```bash
+LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
+  --model /path/to/qwen4-checkpoint --tokenize-only --prompt "Hello"
+```
+
+This should print `TOKENS` followed by token IDs. It checks tokenizer discovery, not weight loading, inference speed, or BF16/PLE configuration. The model timings below are tied to the builds in their linked results.
+
 One `89.2 MiB` zero-oneAPI Linux release ([`b70-runtime-v0.9-universal`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.9-universal)) ships **ONE single unified native Xe2 SYCL/ESIMD/XMX binary (`b70_engine`)** — zero `llama.cpp`, zero Intel oneAPI install required — running **Qwen4-35B-A3B** (Wave-4: **#1 overall on LocalMaxxing** at **`221.28 tok/s`** 4× / **`190.06`** 2× / **`161.76`** 1× beating 1× RTX PRO 6000 Blackwell; up to `253.0 tok/s` CLI Adapt5, `4,065 tok/s` P512, `643.9 tok/s` Wide-32), **Inkling-2-Mini** (Mega-Win #62 single/TP2/TP4/DFlash2 & Wide `B<=32` folded directly into `b70_engine`), plus **Gemma 4 (dense & 128-expert MoE), Qwen 3.5 / 3.6 / 3.8 (hybrid Gated DeltaNet & MoE), Llama, Mistral, Qwen2, Qwen3/Qwen3-MoE, DeepSeek-R1-Distill, and Phi-3/4** natively on Intel Arc Pro B70 with native GGUF BPE tokenization, FP16 & Q8_0 KV, continuous wide batching (`--slots 1..32`), multi-replica DP, and a built-in Web Dashboard (`/ui`):
 
 ```bash
