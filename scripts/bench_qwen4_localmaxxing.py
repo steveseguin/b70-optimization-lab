@@ -310,12 +310,10 @@ def post_stream_prompt(
                     finish_reasons.append(fr)
                 if api_mode == "chat":
                     delta = choice.get("delta") or {}
-                    piece = (
-                        delta.get("content")
-                        or delta.get("reasoning_content")
-                        or delta.get("reasoning")
-                        or ""
-                    )
+                    # The closing think marker can leave both fragments in one delta.
+                    # Preserve the full text without counting that delta twice for timing.
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    piece = reasoning + (delta.get("content") or "")
                 else:
                     piece = choice.get("text") or ""
                 if piece:
@@ -331,17 +329,17 @@ def post_stream_prompt(
     ttft_s = None if first_at is None else (first_at - started)
     post_ttft_s = None if first_at is None else max(1e-9, ended - first_at)
 
-    comp_toks = usage.get("completion_tokens")
-    if not isinstance(comp_toks, int):
-        comp_toks = len(chunk_offsets)
-    prompt_toks = usage.get("prompt_tokens")
-    if not isinstance(prompt_toks, int):
-        prompt_toks = max(1, len(prompt.split()))
+    reported_completion = usage.get("completion_tokens")
+    reported_prompt = usage.get("prompt_tokens")
+    has_completion = type(reported_completion) is int and reported_completion >= 0
+    has_prompt = type(reported_prompt) is int and reported_prompt > 0
+    comp_toks = reported_completion if has_completion else len(chunk_offsets)
+    prompt_toks = reported_prompt if has_prompt else max(1, len(prompt.split()))
 
-    cached = 0
     ptd = usage.get("prompt_tokens_details")
-    if isinstance(ptd, dict) and isinstance(ptd.get("cached_tokens"), int):
-        cached = int(ptd["cached_tokens"])
+    cached = ptd.get("cached_tokens") if isinstance(ptd, dict) else None
+    if type(cached) is not int or cached < 0:
+        cached = None
 
     tok_s_wall = (comp_toks / elapsed_s) if comp_toks > 0 else None
     tok_s_after_ttft = (comp_toks / post_ttft_s) if (comp_toks > 0 and post_ttft_s) else None
@@ -355,6 +353,7 @@ def post_stream_prompt(
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "cached_tokens": cached,
+        "usage_reported": has_completion and has_prompt and cached is not None,
         "finish_reasons": finish_reasons,
         "tok_s_wall_full": tok_s_wall,
         "tok_s_after_ttft_full": tok_s_after_ttft,
@@ -384,8 +383,12 @@ def evaluate_promotion_gate(
     if len(set(prompt_hashes)) != len(prompt_hashes):
         failures.append("duplicate_prompts_detected")
 
+    # Older saved results cannot distinguish server usage from diagnostic estimates.
+    if not rows or any(r.get("usage_reported") is not True for r in rows):
+        failures.append("missing_server_reported_usage")
     cached_vals = [r.get("cached_tokens") for r in rows]
-    if not rows or not all(isinstance(v, int) and v == 0 for v in cached_vals):
+    cached_tokens_all_zero = bool(rows) and all(type(v) is int and v == 0 for v in cached_vals)
+    if not cached_tokens_all_zero:
         failures.append("nonzero_or_missing_cached_tokens")
 
     comp_counts = [r.get("completion_tokens") for r in rows]
@@ -410,7 +413,7 @@ def evaluate_promotion_gate(
         "suite_prompt_count": suite_prompt_count,
         "completed_prompt_count": len(rows),
         "prompt_classes": sorted(classes),
-        "cached_tokens_all_zero": bool(rows) and all(isinstance(v, int) and v == 0 for v in cached_vals),
+        "cached_tokens_all_zero": cached_tokens_all_zero,
     }
 
 
@@ -452,7 +455,7 @@ def build_localmaxxing_submission_item(
 
     prompt_counts = [int(r["prompt_tokens"]) for r in rows]
     output_counts = [int(r["completion_tokens"]) for r in rows]
-    cached_counts = [int(r["cached_tokens"]) for r in rows]
+    cached_counts = [r.get("cached_tokens") for r in rows]
     prompt_hashes = [str(r["prompt_sha256"]) for r in rows]
     output_hashes = [str(r["output_sha256"]) for r in rows]
 
@@ -501,6 +504,7 @@ def build_localmaxxing_submission_item(
         f"own-xpu-runtime b70_engine (zero llama.cpp, native GGUF tokenizer). "
         f"Cold 12-prompt/6-class realistic suite, max_tokens=512, cached_tokens=0, "
         f"primary metric {PRIMARY_METRIC}={tok_s_out:.2f} tok/s (99 intervals over tokens 1-100)."
+        if gate["passed"] else "Diagnostic result only: LocalMaxxing promotion requirements were not met."
     )
     final_notes = (notes.strip() or default_notes)[: API_STRING_LIMITS["notes"]]
 
@@ -901,6 +905,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_result:
         loaded = json.loads(args.from_result.read_text(encoding="utf-8"))
         result = loaded.get("benchmark_result", loaded)
+        stored_gate = result.get("realistic_final_gate", {})
+        result["realistic_final_gate"] = evaluate_promotion_gate(
+            rows=result["rows"],
+            suite_prompt_count=stored_gate.get("suite_prompt_count", 0),
+            max_tokens=result.get("max_tokens", 0),
+            metric_tokens=result.get("metric_tokens", 0),
+        )
         model_id = args.model or str(result.get("model") or "qwen4-35b-a3b")
     else:
         health = probe_server_health(args.base_url)
@@ -946,6 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         benchmark_json_rel=bench_rel,
     )
     problems = validate_localmaxxing_payload(submission_item)
+    problems.extend(result["realistic_final_gate"]["promotion_failures"])
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
