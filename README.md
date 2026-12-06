@@ -16,6 +16,7 @@ b70 run inkling-2-mini                     # Embedded Mega-Win #62 (195-255 1x, 
 b70 serve qwen3.8-27b-q4km --gpus 2        # 2x B70 TP=2 (23.6 tok/s, 291.6 tok/s XMX prefill)
 b70 serve /path/to/any-model.gguf          # Gemma 4 (dense & MoE 854 tok/s XMX), Qwen 3.5/3.6/3.8, Qwen 2/3, Llama, Phi-3/4
 b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
+# For native Gemma 4 MoE or Qwen3/3.5 MoE, see the direct server example below.
 b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
 ```
 
@@ -24,6 +25,19 @@ Or download the single self-contained Linux `x86_64` tarball directly from [GitH
 **Upgrading an existing installation?** After updating the CLI, run `b70 pull --engine-only` before trying new models or multi-card options. Updating `b70` alone can leave it using an older runtime. This command updates the runtime without downloading model weights again. Run `b70 doctor` to verify the bundle name matches the linked release.
 
 ## Model highlights
+
+### Serve a native MoE model directly
+
+With CLI 0.8.0, `b70 serve` still selects `llama-server` for Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE GGUFs, including the `gemma4` catalog alias for Gemma 4 26B-A4B. The native Gemma 4 prefill result below does not apply to that fallback. Qwen4-35B-A3B is a separate case: the CLI selects the native engine for it. To serve Gemma 4 26B-A4B natively, run this example from the extracted `v0.9-universal` release directory with the GGUF already downloaded and card 0 available:
+
+```bash
+python3 serve/universal_server.py \
+  --engine-bin bin/b70_engine --tokhelper bin/tokhelper \
+  --model /path/to/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf \
+  --card 0 --host 127.0.0.1 --port 8001
+```
+
+Send OpenAI-compatible requests directly to `http://127.0.0.1:8001/v1`, without the `b70` daemon.
 
 | Model | B70s | What we measured |
 | --- | ---: | --- |
