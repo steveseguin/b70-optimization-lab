@@ -15,11 +15,14 @@ IMG="${IMG:-docker.io/intel/llm-scaler-vllm:0.31.0-b1-experimental}"
 MODEL="${MODEL:?set MODEL to your local Qwen3.6-35B-A3B GPTQ-Int4 weights dir}"
 PORT="${PORT:-8000}"
 NAME="${NAME:-tp2}"
+# The two B70s to bind. Default 1,2 is specific to this host (a B60 sits at
+# index 0). A 2×B70-only host wants 0,1 — override with ZE_AFFINITY_MASK=0,1.
+ZE_AFFINITY_MASK="${ZE_AFFINITY_MASK:-1,2}"
 
 # --ipc host and --shm-size are mutually exclusive; do NOT add --shm-size here.
 exec podman run -d --name "$NAME" \
   --device /dev/dri --security-opt label=disable --privileged --net host --ipc host \
-  -e ZE_AFFINITY_MASK=1,2 -e ZE_FLAT_DEVICE_HIERARCHY=COMPOSITE \
+  -e ZE_AFFINITY_MASK="$ZE_AFFINITY_MASK" -e ZE_FLAT_DEVICE_HIERARCHY=COMPOSITE \
   -e CCL_ENABLE_SYCL_KERNELS=0 \
   -e CCL_ATL_TRANSPORT=ofi \
   -e CCL_ZE_IPC_EXCHANGE=pidfd \
