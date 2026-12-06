@@ -4,6 +4,9 @@
 //
 // Strict hardware safety contract (matches inkling2/src/device.hpp):
 //   - Dedicated per-card sycl::context(d): a shared default context spills card memory into host RAM on Intel xe!
+//     (A multi-card SYCL context costs host RAM 1:1 per card byte: notes/2026-11-09-dsv41-device-load-host-memory.md
+//     §1. Peer reads therefore import a peer's buffer into this card's context via Level Zero IPC handles
+//     (L0FastApi::ipc_ok), the DeepSeek engine's pattern, measured as fast as a shared native context on 2026-11-11.)
 //   - Hard VRAM cap (total_mem - reserve, default 512 MiB) so xe never silently spills past 32 GiB into host RAM.
 //   - 20 ms destructor drain after q.wait() + sycl::free() to prevent copy-engine resets on rapid exit.
 
@@ -50,6 +53,7 @@ struct ProfAccum {
         std::optional<sycl::event> ev_start; // when set: duration = ev.end - ev_start.start (sync pair: D2H..H2D)
         double bytes = 0.0;
         bool count_in_busy = true;
+        bool detail_only = false; // own row only: not in busy / tp_sync / span / gaps (a span row already covers it)
     };
     struct Row {
         double ms = 0.0;
@@ -109,6 +113,13 @@ struct ProfAccum {
         pending.push_back(EvRec{label, std::move(last_ev), std::move(first_ev), bytes, count_in_busy});
     }
 
+    // A kernel already covered by a span row (e.g. the P2P reduce inside its tp_allreduce_* sync pair): its own row
+    // shows its time and GB/s without counting it twice in busy / tp_sync.
+    void add_event_detail(const char* label, sycl::event e, double bytes = 0.0) {
+        if (!on) return;
+        pending.push_back(EvRec{label, std::move(e), std::nullopt, bytes, false, true});
+    }
+
     void add_host(const char* label, double ms) {
         if (!on) return;
         auto& hr = host_rows[label];
@@ -147,6 +158,7 @@ struct ProfAccum {
             r.ms += dms;
             r.bytes += rec.bytes;
             r.launches++;
+            if (rec.detail_only) continue;
             if (rec.count_in_busy) {
                 busy_ms += dms;
             } else {
@@ -1789,7 +1801,8 @@ inline sycl::queue make_bcs_copy_queue(const DeviceContext& dc, bool prof_on) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
 // Documented Level Zero C API fast-dispatch table (resolved via dlopen(RTLD_NOLOAD), zero extra link flags).
 // Enables zero-SYCL-event, zero-UR-lock D2H/H2D memory copies and direct CCS <-> hardware BCS event handoff
-// using strictly ordinary 4096B pageable host RAM (ZERO sycl::malloc_host / ZERO mlock / ZERO GPU P2P).
+// using strictly ordinary 4096B pageable host RAM (ZERO sycl::malloc_host / ZERO mlock). Wave-8K adds the optional
+// peer-import set (ipc_ok) for the direct GPU peer-read allreduce (TPAllReduce::init_p2p).
 struct L0FastApi {
     using FnAppendCopy  = ze_result_t (*)(ze_command_list_handle_t, void*, const void*, size_t,
                                           ze_event_handle_t, uint32_t, ze_event_handle_t*);
@@ -1813,6 +1826,14 @@ struct L0FastApi {
                                           ze_command_list_handle_t*);
     using FnDestroyCl   = ze_result_t (*)(ze_command_list_handle_t);
     using FnClSync      = ze_result_t (*)(ze_command_list_handle_t, uint64_t);
+    // Wave-8K peer access (per-card contexts; a peer's buffer is imported into the reader's context by IPC handle).
+    using FnCanPeer     = ze_result_t (*)(ze_device_handle_t, ze_device_handle_t, ze_bool_t*);
+    using FnAddrRange   = ze_result_t (*)(ze_context_handle_t, const void*, void**, size_t*);
+    using FnGetIpc      = ze_result_t (*)(ze_context_handle_t, const void*, ze_ipc_mem_handle_t*);
+    using FnOpenIpc     = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, ze_ipc_mem_handle_t,
+                                          ze_ipc_memory_flags_t, void**);
+    using FnCloseIpc    = ze_result_t (*)(ze_context_handle_t, const void*);
+    using FnPutIpc      = ze_result_t (*)(ze_context_handle_t, ze_ipc_mem_handle_t);
 
     FnAppendCopy  append_copy  = nullptr;
     FnAppendBar   append_bar   = nullptr;
@@ -1829,7 +1850,14 @@ struct L0FastApi {
     FnCreateImm   create_imm   = nullptr;
     FnDestroyCl   destroy_cl   = nullptr;
     FnClSync      cl_sync      = nullptr;
+    FnCanPeer     can_peer     = nullptr;
+    FnAddrRange   addr_range   = nullptr;
+    FnGetIpc      get_ipc      = nullptr;
+    FnOpenIpc     open_ipc     = nullptr;
+    FnCloseIpc    close_ipc    = nullptr;
+    FnPutIpc      put_ipc      = nullptr;
     bool ok = false;
+    bool ipc_ok = false; // the peer-import set above resolved (independent of `ok`)
 
     static const L0FastApi& get() noexcept {
         static const L0FastApi api = []() noexcept {
@@ -1852,10 +1880,17 @@ struct L0FastApi {
             a.create_imm   = reinterpret_cast<FnCreateImm>(dlsym(h, "zeCommandListCreateImmediate"));
             a.destroy_cl   = reinterpret_cast<FnDestroyCl>(dlsym(h, "zeCommandListDestroy"));
             a.cl_sync      = reinterpret_cast<FnClSync>(dlsym(h, "zeCommandListHostSynchronize"));
+            a.can_peer     = reinterpret_cast<FnCanPeer>(dlsym(h, "zeDeviceCanAccessPeer"));
+            a.addr_range   = reinterpret_cast<FnAddrRange>(dlsym(h, "zeMemGetAddressRange"));
+            a.get_ipc      = reinterpret_cast<FnGetIpc>(dlsym(h, "zeMemGetIpcHandle"));
+            a.open_ipc     = reinterpret_cast<FnOpenIpc>(dlsym(h, "zeMemOpenIpcHandle"));
+            a.close_ipc    = reinterpret_cast<FnCloseIpc>(dlsym(h, "zeMemCloseIpcHandle"));
+            a.put_ipc      = reinterpret_cast<FnPutIpc>(dlsym(h, "zeMemPutIpcHandle"));
             a.ok = a.append_copy && a.append_bar && a.append_wait &&
                    a.ev_query && a.ev_reset && a.ev_sync && a.ev_host_sig &&
                    a.pool_create && a.pool_destroy && a.ev_create && a.ev_destroy &&
                    a.get_props && a.create_imm && a.destroy_cl;
+            a.ipc_ok = a.can_peer && a.addr_range && a.get_ipc && a.open_ipc && a.close_ipc;
             return a;
         }();
         return api;

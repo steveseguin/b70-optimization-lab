@@ -182,7 +182,10 @@ public:
         float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
         float* d_hc_gate = nullptr;       // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_cur = nullptr;           // [MAX_PREFILL_CHUNK, E]
-        float* d_partial = nullptr;       // [MAX_PREFILL_CHUNK, E]
+        float* d_partial = nullptr;       // [MAX_PREFILL_CHUNK, E] (with Wave-8K P2P: always p2p_partial.cur())
+        // Wave-8K direct GPU P2P allreduce: two [prefill_chunk_cap, E] phases in one allocation (tp > 1 and B70_TP_P2P);
+        // every P2P allreduce flips it on all ranks together, so NEVER cache d_partial across an allreduce.
+        TpP2pDoubleBuffer p2p_partial;
         uint8_t* d_partial_q16 = nullptr; // [tp_q16_bytes(prefill_chunk_cap * E) + padding]
         uint16_t* d_wire_bf16 = nullptr;  // Wave-8G BF16 decode wire [kDecodeWireMaxRows * E] (tp > 1 only)
 
@@ -1039,6 +1042,8 @@ public:
     PageAlignedBuffer<uint32_t> h_draft_prob;     // [2][tp][DRAFT_PROB_STRIDE]: per-rank (best_id, max_logit, sum_exp)
     PageAlignedBuffer<uint32_t> argmax_pair_host; // [2][tp][ARGMAX_STRIDE]: per-rank [ids, vals] in 1 contiguous D2H!
     TPAllReduce allreduce;
+    bool tp_p2p_req = false;  // Wave-8K: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
+    bool tp_p2p_on = false;   // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
     PLETaskCtx ple_async_ctx;
@@ -1341,9 +1346,15 @@ public:
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
         devs.reserve(tp);
-        for (int c : cards) {
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const int c = cards[i];
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (cards[j] == c) {
+                    throw std::runtime_error("Duplicate GPU card index " + std::to_string(c) + " in --cards");
+                }
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
@@ -2320,9 +2331,15 @@ public:
         const bool want_discard_ev = !prof_on && env_flag("B70_DISCARD_EVENTS", true) &&
                                      (tp == 1 || (env_flag("B70_TP_RAW_L0", true) && env_flag("B70_TP_RAW_BCS", true)));
         devs.reserve(tp);
-        for (int c : cards) {
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const int c = cards[i];
             if (c < 0 || c >= static_cast<int>(gpus.size())) {
                 throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (cards[j] == c) {
+                    throw std::runtime_error("Duplicate GPU card index " + std::to_string(c) + " in --cards");
+                }
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
@@ -3262,6 +3279,12 @@ private:
 
         // Allocate activation scratch buffers per rank
         const int scratch_ff = std::max(ff_local, shexp_ff);
+        // Wave-8K: the direct GPU P2P allreduce double-buffers d_partial (+prefill_chunk_cap * E * 4 B per card,
+        // 16 MiB at 2048 x 2048), and exporting the 2-phase buffer holds as much host RAM as it has bytes (32 MiB per
+        // card at 2048 x 2048: see TPAllReduce::init_p2p). B70_TP_P2P=0 keeps the single buffer and the host path.
+        const size_t partial_elems = static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd;
+        tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled();
+        tp_p2p_on = false;
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
             if (n_rec_layers > 0) {
@@ -3300,7 +3323,12 @@ private:
             rk.d_hc_inject  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc);
             rk.d_hc_gate    = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_dim);
             rk.d_cur        = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
-            rk.d_partial    = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd);
+            if (tp_p2p_req) {
+                rk.p2p_partial.bind(devs[r].alloc_dev<float>(2u * partial_elems), partial_elems);
+                rk.d_partial = rk.p2p_partial.cur();
+            } else {
+                rk.d_partial = devs[r].alloc_dev<float>(partial_elems);
+            }
             if (pipelined_prefill_enabled && (cfg.n_embd % static_cast<int>(TP_Q16_BLK)) == 0) {
                 const size_t q16_bytes = tp_q16_bytes(static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd) + 8u * 64u;
                 rk.d_partial_q16 = devs[r].alloc_dev<uint8_t>(q16_bytes);
@@ -3373,6 +3401,22 @@ private:
                 rk.d_mtp_res_hc = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hc_dim);
             }
         }
+        if (tp_p2p_req) {
+            std::array<float*, TP_MAX_RANKS> bufs{};
+            for (int r = 0; r < tp; ++r) bufs[static_cast<size_t>(r)] = ranks[r].p2p_partial.buf[0];
+            std::string why;
+            tp_p2p_on = allreduce.init_p2p(devs, bufs, partial_elems, &why);
+            if (tp_p2p_on) {
+                std::fprintf(stderr,
+                             "[b70_engine] TP=%d Direct GPU P2P AllReduce enabled (per-card contexts + Level Zero IPC "
+                             "peer import, 1 barrier, double-buffered, 0-ULP FP32; export holds %zu MiB host RAM per "
+                             "card; B70_TP_P2P=0 = host path)\n",
+                             tp, (2u * partial_elems * sizeof(float)) >> 20);
+            } else {
+                std::fprintf(stderr, "[b70_engine] TP=%d Direct GPU P2P AllReduce unavailable (%s): host AVX-512F path\n",
+                             tp, why.c_str());
+            }
+        }
         reset();
         // Pre-load AOT device modules & pre-allocate XMX/MoE scratch pools across all TP ranks
         // so the very first prompt does not pay serialized multi-card zeModuleCreate startup latency!
@@ -3381,20 +3425,33 @@ private:
             const bool saved_diag = allreduce.diag_on;
             prof_on = false;
             allreduce.diag_on = false;
-            // Prewarm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel,
-            // and full-256 XMX/MoE scratch pools are already resident before the first P256/P512/P1024 prompt!
-            const int wm = (tp > 1 && pipelined_prefill_enabled)
-                ? std::min({512, max_ctx, prefill_chunk_cap})
-                : std::min(MAX_PREFILL_CHUNK, max_ctx);
-            std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
-            (void)forward_chunk(dummy_toks.data(), wm, true);
-            for (int r = 0; r < tp; ++r) {
-                devs[r].q.wait();
-                if (r < static_cast<int>(q_copy.size())) q_copy[r].wait();
+            try {
+                // Prewarm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel,
+                // and full-256 XMX/MoE scratch pools are already resident before the first P256/P512/P1024 prompt!
+                const int wm = (tp > 1 && pipelined_prefill_enabled)
+                    ? std::min({512, max_ctx, prefill_chunk_cap})
+                    : std::min(MAX_PREFILL_CHUNK, max_ctx);
+                std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
+                (void)forward_chunk(dummy_toks.data(), wm, true);
+                for (int r = 0; r < tp; ++r) {
+                    devs[r].q.wait();
+                    if (r < static_cast<int>(q_copy.size())) q_copy[r].wait();
+                }
+                prof_on = saved_prof;
+                allreduce.diag_on = saved_diag;
+                reset();
+            } catch (...) {
+                // If prewarm throws, C++ skips ~Qwen4Graph(); drain all queues and close P2P imports
+                // before member destruction frees devs[] so no peer read outlives its backing allocation.
+                for (auto& qc : q_copy) { try { qc.wait(); } catch (...) {} }
+                for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+                bcs_pipe.release();
+#endif
+                allreduce.release_p2p();
+                allreduce.release_l0();
+                throw;
             }
-            prof_on = saved_prof;
-            allreduce.diag_on = saved_diag;
-            reset();
         }
     }
 
@@ -3412,6 +3469,7 @@ public:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         bcs_pipe.release();
 #endif
+        allreduce.release_p2p();  // every queue is drained: no reduce still reads a peer mapping
         allreduce.release_l0();
         if (prof_on) {
             prof_prefill.report(stderr);
@@ -3451,6 +3509,21 @@ public:
         df2_shortlist_widened = false;   // Wave-8H: every request starts on the draft shortlist
         df2_widen.reset();
         df2_sl_scanned = 0;
+        // Wave-8K: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
+        // apart or an interrupted pipelined copy touched d_partial). Drain compute & copy queues unconditionally when
+        // P2P is active (one wait per request, not per step) before resetting phases.
+        if (tp_p2p_req) {
+            if (tp_p2p_on || std::any_of(ranks.begin(), ranks.end(),
+                                         [](const RankState& rs) { return rs.p2p_partial.phase != 0u; })) {
+                for (auto& qc : q_copy) qc.wait();
+                for (auto& d : devs) d.q.wait();
+            }
+            for (auto& rs : ranks) {
+                if (!rs.p2p_partial.bound()) continue;
+                rs.p2p_partial.reset();
+                rs.d_partial = rs.p2p_partial.cur();
+            }
+        }
         for (int r = 0; r < tp; ++r) {
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
@@ -3600,6 +3673,9 @@ public:
     }
     int active_moe_top_k() const override { return has_moe ? moe_top_k() : 0; }
     const char* decode_wire_active() const override {
+        // Wave-8K: the direct GPU P2P allreduce takes every collective on rk.d_partial before the BF16 wire is
+        // considered (exact FP32 and no pack / unpack kernels), so a bf16 request is idle while P2P is on.
+        if (tp > 1 && tp_p2p_on) return "p2p-f32";
         return (tp > 1 && decode_wire_is_bf16(decode_wire_req, quality_mode)) ? "bf16" : "f32";
     }
     float active_speed_delta() const override { return speed_delta; }
@@ -3661,6 +3737,10 @@ private:
                        : (lbl && std::strstr(lbl, "attn")) ? TPAllReduce::DIAG_ATTN
                                                            : TPAllReduce::DIAG_OTHER;
         ProfAccum* pr = prof_for_rank(r);
+        if (use_p2p_allreduce(r, partial_ptr, x_elems)) {
+            allreduce_rank_p2p(r, lbl, x_elems, dtag, pr, std::forward<PreWaitFn>(while_d2h_inflight));
+            return;
+        }
         if (use_bf16_wire(r, partial_ptr, x_elems)) {
             allreduce_rank_bf16_wire(r, lbl, partial_ptr, x_elems, dtag, pr, std::forward<PreWaitFn>(while_d2h_inflight));
             return;
@@ -3680,6 +3760,45 @@ private:
         pr->add_sync_pair(lbl, std::move(ev_d2h0), std::move(ev_h2d0),
                           static_cast<double>(x_elems) * sizeof(float) * 2.0,
                           /*count_in_busy=*/false);
+    }
+
+    // Wave-8K: does this collective go over the direct GPU P2P path? Only the rank's own current partial (every call
+    // site passes rk.d_partial; anything else, e.g. a pipelined-prefill slice, keeps the host path) within the phase
+    // buffer. The answer is the same on every rank (same call site, same x_elems), so all ranks flip together.
+    bool use_p2p_allreduce(int r, const float* p, size_t x_elems) const noexcept {
+        return tp_p2p_on && x_elems > 0u && x_elems <= allreduce.p2p_cap && p == ranks[r].d_partial;
+    }
+
+    // Wave-8K direct GPU P2P allreduce of rk.d_partial (see TPAllReduce::allreduce_p2p_rank and TpP2pDoubleBuffer):
+    // one barrier, then this rank's reduce kernel reads all ranks' current phase and writes its own other phase; the
+    // flip makes rk.d_partial point at the sum, which the next kernels on the in-order queue read. B70_PROF=1: the
+    // label row spans producer-done -> reduce-end on the GPU timeline (tp_sync, like the host path's D2H..H2D pair) and
+    // tp_p2p_reduce shows the kernel alone (not double counted).
+    template <class PreWaitFn>
+    inline void allreduce_rank_p2p(int r, const char* lbl, size_t x_elems, int dtag, ProfAccum* pr,
+                                   PreWaitFn&& while_inflight) {
+        auto& rk = ranks[r];
+        float* out = nullptr;
+        sycl::event ev_mark, ev_red;
+        const double t0 = pr ? now_s() : 0.0;
+        if (!pr) {
+            out = allreduce.allreduce_p2p_rank(r, devs[r].q, rk.p2p_partial.phase, x_elems,
+                                               std::forward<PreWaitFn>(while_inflight), nullptr, nullptr, dtag);
+        } else {
+            out = allreduce.allreduce_p2p_rank(r, devs[r].q, rk.p2p_partial.phase, x_elems,
+                                               std::forward<PreWaitFn>(while_inflight), &ev_mark, &ev_red, dtag);
+        }
+        // Flip immediately after kernel submission (before any profiling allocation that could throw).
+        rk.p2p_partial.flip();
+        rk.d_partial = rk.p2p_partial.cur();
+        if (pr) {
+            pr->add_host(lbl, (now_s() - t0) * 1e3);
+            const double bytes = static_cast<double>(x_elems) * sizeof(float);
+            pr->add_event_detail("tp_p2p_reduce", ev_red, bytes * static_cast<double>(tp + 1));
+            pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red), bytes * static_cast<double>(tp - 1),
+                              /*count_in_busy=*/false);
+        }
+        if (out != rk.d_partial) throw std::logic_error("Qwen4: P2P allreduce output is not the flipped partial buffer");
     }
 
     // Wave-8G: does this collective go over the BF16 wire? Only when the mode resolves the request to bf16

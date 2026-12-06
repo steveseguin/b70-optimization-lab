@@ -209,6 +209,7 @@ public:
     bool apply_quality_mode(QualityMode m, int speed_topk_cfg, float speed_delta_cfg) {
         if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
         ::b70::set_esimd_hc_up_enabled(esimd_hc_up_for_mode(m));
+        ::b70::set_xebit4_int8_prefill_enabled(::b70::xebit4_int8_prefill_for_mode(m));
         mode = m;
         return true;
     }

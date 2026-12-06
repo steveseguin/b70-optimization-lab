@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,16 @@ struct XeBit4ScratchPool {
         size_t x_rot_f16_cap = 0;
         std::atomic<sycl::half*> x_rot_f16_fast{nullptr};
         std::atomic<size_t> x_rot_f16_cap_fast{0};
+        // Wave-8K: content generation for the shared FP16 rotation and its derived per-row INT8 form.
+        // acquire_rot_f16() is a conservative WRITE acquisition (including external GDN callers);
+        // borrow_rot_f16() is the non-invalidating read path for launch_xebit4_gemm(reuse_rot=true).
+        std::atomic<uint64_t> rot_f16_gen{1};
+        std::atomic<uint64_t> q8_rot_gen{0};
+        std::atomic<const sycl::half*> q8_src_ptr{nullptr};
+        std::atomic<int> q8_mpad{0};
+        std::atomic<int> q8_k{0};
+        LazyDevBuf q8_rot;
+        LazyDevBuf q8_scale;
         float* ks_buf = nullptr;
         size_t ks_cap = 0;
         std::atomic<float*> ks_buf_fast{nullptr};
@@ -89,6 +100,8 @@ struct XeBit4ScratchPool {
             fn(w8g_moe_partial);
             fn(w8g_shexp_act_rot);
             fn(w8g_shexp_gate);
+            fn(q8_rot);
+            fn(q8_scale);
         }
     };
 
@@ -123,6 +136,9 @@ struct XeBit4ScratchPool {
                     e.x_rot_f32_cap_fast.store(0, std::memory_order_release);
                     e.x_rot_f16_cap_fast.store(0, std::memory_order_release);
                     e.ks_cap_fast.store(0, std::memory_order_release);
+                    e.rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel);
+                    e.q8_rot_gen.store(0, std::memory_order_release);
+                    e.q8_src_ptr.store(nullptr, std::memory_order_relaxed);
                     e.for_each_w8g([](LazyDevBuf& b) { b.cap_fast.store(0, std::memory_order_release); });
                     pool_gen.fetch_add(1u, std::memory_order_release);
                     try { e.q.wait(); } catch (...) {}
@@ -209,7 +225,18 @@ struct XeBit4ScratchPool {
     }
 
     sycl::half* acquire_rot_f16(sycl::queue& q, size_t need_elems) {
+        return acquire_rot_f16_impl(q, need_elems, true);
+    }
+
+    // Read-only borrow for an already-produced P_rot. All other callers conservatively use the
+    // write acquisition above, which also covers producers located outside this header.
+    sycl::half* borrow_rot_f16(sycl::queue& q, size_t need_elems) {
+        return acquire_rot_f16_impl(q, need_elems, false);
+    }
+
+    sycl::half* acquire_rot_f16_impl(sycl::queue& q, size_t need_elems, bool write) {
         DevEntry* fe = fast_entry(q);
+        if (write) fe->rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel);
         if (need_elems <= fe->x_rot_f16_cap_fast.load(std::memory_order_acquire)) {
             return fe->x_rot_f16_fast.load(std::memory_order_relaxed);
         }
@@ -218,6 +245,8 @@ struct XeBit4ScratchPool {
         if (need_elems > e.x_rot_f16_cap) {
             e.x_rot_f16_cap_fast.store(0, std::memory_order_release);
             if (e.x_rot_f16) { q.wait(); sycl::free(e.x_rot_f16, e.ctx); e.x_rot_f16 = nullptr; e.x_rot_f16_cap = 0; }
+            e.rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel); // allocation replacement discards contents
+            e.q8_rot_gen.store(0, std::memory_order_release);
             e.x_rot_f16 = sycl::malloc_device<sycl::half>(need_elems, e.dev, e.ctx);
             if (!e.x_rot_f16) throw std::runtime_error("XeBit4ScratchPool: failed to allocate x_rot_f16");
             e.x_rot_f16_cap = need_elems;
@@ -269,6 +298,18 @@ struct XeBit4ScratchPool {
         return b.ptr;
     }
 
+    int8_t* acquire_rot_q8(sycl::queue& q, size_t elems) {
+        return static_cast<int8_t*>(acquire_lazy_bytes(
+            q, &DevEntry::q8_rot, elems,
+            "XeBit4ScratchPool: failed to allocate rotated INT8 activations"));
+    }
+
+    float* acquire_rot_q8_scale(sycl::queue& q, size_t elems) {
+        return static_cast<float*>(acquire_lazy_bytes(
+            q, &DevEntry::q8_scale, elems * sizeof(float),
+            "XeBit4ScratchPool: failed to allocate rotated INT8 scales"));
+    }
+
     w8g_xebit4::MoePlanW8G* acquire_w8g_moe_plan(sycl::queue& q) {
         return static_cast<w8g_xebit4::MoePlanW8G*>(acquire_lazy_bytes(
             q, &DevEntry::w8g_moe_plan, sizeof(w8g_xebit4::MoePlanW8G),
@@ -297,6 +338,40 @@ struct XeBit4ScratchPool {
 inline XeBit4ScratchPool& xebit4_scratch_pool() {
     static XeBit4ScratchPool pool;
     return pool;
+}
+
+// Wave-8K exact-weight INT8 activation prefill is approximate and therefore opt-in. Lossless keeps
+// the FP16 V2 path unless the environment explicitly sets "1" (or "true").
+inline bool xebit4_int8_prefill_env_explicit() noexcept {
+    static const bool v = []() noexcept {
+        const char* s = std::getenv("B70_XEBIT4_INT8_PREFILL");
+        return s != nullptr && *s != '\0';
+    }();
+    return v;
+}
+inline bool xebit4_int8_prefill_env_default() noexcept {
+    static const bool v = []() noexcept {
+        const char* s = std::getenv("B70_XEBIT4_INT8_PREFILL");
+        if (!s || !*s) return false;
+        return std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0;
+    }();
+    return v;
+}
+namespace detail {
+inline std::atomic<bool>& xebit4_int8_prefill_storage() noexcept {
+    static std::atomic<bool> v{xebit4_int8_prefill_env_default()};
+    return v;
+}
+} // namespace detail
+inline bool xebit4_int8_prefill_enabled() noexcept {
+    return detail::xebit4_int8_prefill_storage().load(std::memory_order_relaxed);
+}
+inline void set_xebit4_int8_prefill_enabled(bool on) noexcept {
+    detail::xebit4_int8_prefill_storage().store(on, std::memory_order_relaxed);
+}
+inline bool xebit4_int8_prefill_for_mode(QualityMode m) noexcept {
+    if (m == QualityMode::Lossless || xebit4_int8_prefill_env_explicit()) return xebit4_int8_prefill_env_default();
+    return true;
 }
 
 // Multi-GPU TP>1 flag: on TP>1, Intel Level Zero NEO's per-thread Indirect Object Heap (IOH)
@@ -2755,6 +2830,301 @@ struct EsimdXeBit4XmxV2Kernel {
     }
 };
 
+// Wave-8K exact-weight s8 x s8 -> s32 XMX. Per-row symmetric activation quantization is the
+// only approximation: B = (q - 8) * (u + 1) remains an exact signed byte in [-128,112].
+// One K=32 DPAS replaces two FP16 K=16 DPAS instructions, and the K=64 SLM B footprint halves.
+struct XeBit4RotInt8QuantKernel {
+    static constexpr int BLOCK = 128;
+    const sycl::half* P_rot;
+    int8_t* A_q8;
+    float* a_scale;
+    int Mpad, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        const int m = static_cast<int>(it.get_global_id(0));
+        if (m >= Mpad) return;
+        const size_t off = static_cast<size_t>(m) * static_cast<size_t>(K);
+        float amax = 0.0f;
+        for (int k = 0; k < K; k += BLOCK) {
+            const auto h = es::block_load<sycl::half, BLOCK>(P_rot + off + k);
+            const es::simd<float, BLOCK> x(h);
+            amax = std::max(amax, es::hmax<float>(es::abs(x)));
+        }
+        const float scale = amax / 127.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        a_scale[m] = scale;
+        for (int k = 0; k < K; k += BLOCK) {
+            const auto h = es::block_load<sycl::half, BLOCK>(P_rot + off + k);
+            const es::simd<float, BLOCK> x(h);
+            auto qf = es::rnde<float>(x * inv);
+            qf = es::min(es::max(qf, -127.0f), 127.0f);
+            const es::simd<int8_t, BLOCK> q(qf);
+            es::block_store<int8_t, BLOCK>(A_q8 + off + k, q);
+        }
+    }
+};
+
+inline sycl::event launch_xebit4_quantize_rot_int8(
+    sycl::queue& q, const sycl::half* P_rot, int8_t* A_q8, float* a_scale, int Mpad, int K
+) {
+    constexpr int WG = 8;
+    const int glob = ((Mpad + WG - 1) / WG) * WG;
+    return prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG),
+        XeBit4RotInt8QuantKernel{P_rot, A_q8, a_scale, Mpad, K}));
+}
+
+template <bool DOUBLE_BUFFER, bool RAW_INT32 = false>
+struct EsimdXeBit4Int8XmxKernel {
+    static constexpr int TM = 4;
+    static constexpr int TN = 2;
+    static constexpr int WG_N = 2;
+    static constexpr int WG_M = 4;
+    static_assert(WG_N * WG_M <= 8, "ESIMD WG must stay <= 8 threads");
+    static constexpr int BM_WG = TM * 8 * WG_M;
+    static constexpr int BN_WG = TN * 16 * WG_N;
+    static constexpr uint32_t TILE_BYTES = 32 * 16;
+    static constexpr uint32_t BUF_BYTES = 2 * WG_N * TN * TILE_BYTES;
+    static constexpr uint32_t SLM_BYTES = DOUBLE_BUFFER ? 2 * BUF_BYTES : BUF_BYTES;
+    using Out = std::conditional_t<RAW_INT32, int32_t, float>;
+
+    const uint32_t* q_pack;
+    const uint16_t* u_pack;
+    const float* d_row;
+    const int8_t* A_q8;
+    const float* a_scale;
+    Out* Y;
+    int N, K, M, Mpad;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es  = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        es::slm_init<SLM_BYTES>();
+        const int ln = static_cast<int>(it.get_local_id(0));
+        const int lm = static_cast<int>(it.get_local_id(1));
+        const int gn = static_cast<int>(it.get_group(0));
+        const int n0 = (gn * WG_N + ln) * (TN * 16);
+        const int m0 = (static_cast<int>(it.get_group(1)) * WG_M + lm) * (TM * 8);
+        const size_t N_sz = static_cast<size_t>(N);
+        const unsigned q_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned q_surf_h = static_cast<unsigned>(K / 8) - 1u;
+        const unsigned a_surf_w = static_cast<unsigned>(K) - 1u;
+        const unsigned a_surf_h = static_cast<unsigned>(Mpad) - 1u;
+        const unsigned y_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned y_surf_h = static_cast<unsigned>(M) - 1u;
+
+        es::simd<int32_t, 128> acc[TM][TN];
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) acc[mi][ni] = 0;
+        }
+
+        // q_pack nibble order is logical K [0,4,1,5,2,6,3,7]. Four packed rows plus
+        // two u groups emit [K/4=8][N=16][4] signed-byte VNNI without FP16 math.
+        auto unpack = [](es::simd<uint32_t, 16> w0, es::simd<uint32_t, 16> w1,
+                         es::simd<uint32_t, 16> w2, es::simd<uint32_t, 16> w3,
+                         es::simd<uint16_t, 16> uw, int g)
+            SYCL_ESIMD_FUNCTION -> es::simd<int8_t, 512> {
+            es::simd<int8_t, 512> b;
+            auto emit = [&](int chunk, es::simd<uint32_t, 16> bits, int ug_idx)
+                SYCL_ESIMD_FUNCTION {
+                const es::simd<int16_t, 16> ug =
+                    es::simd<int16_t, 16>((uw >> static_cast<uint16_t>(4 * ug_idx)) &
+                                          static_cast<uint16_t>(0xFu)) + int16_t(1);
+                es::simd<int16_t, 64> ug4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) ug4.template select<16, 4>(j) = ug;
+                const auto bytes = bits.template bit_cast_view<uint8_t>().read();
+                const es::simd<int16_t, 64> qs = es::simd<int16_t, 64>(bytes) - int16_t(8);
+                const es::simd<int16_t, 64> prod = qs * ug4;
+                const es::simd<int8_t, 64> p8(prod);
+                b.template select<64, 1>(chunk * 64) = p8;
+            };
+            const es::simd<uint32_t, 16> w0_lo = w0 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w0_hi = (w0 >> 4u) & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_lo = w1 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w1_hi = (w1 >> 4u) & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w2_lo = w2 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w2_hi = (w2 >> 4u) & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w3_lo = w3 & 0x0F0F0F0Fu;
+            const es::simd<uint32_t, 16> w3_hi = (w3 >> 4u) & 0x0F0F0F0Fu;
+            emit(0, w0_lo, g);
+            emit(1, w0_hi, g);
+            emit(2, w1_lo, g);
+            emit(3, w1_hi, g);
+            emit(4, w2_lo, g + 1);
+            emit(5, w2_hi, g + 1);
+            emit(6, w3_lo, g + 1);
+            emit(7, w3_hi, g + 1);
+            return b;
+        };
+        auto store_b = [](uint32_t off, es::simd<int8_t, 512> b) SYCL_ESIMD_FUNCTION {
+            es::slm_block_store<int8_t, 256>(off, b.template select<256, 1>(0));
+            es::slm_block_store<int8_t, 256>(off + 256u, b.template select<256, 1>(256));
+        };
+        auto load_b = [](uint32_t off) SYCL_ESIMD_FUNCTION -> es::simd<int8_t, 512> {
+            es::simd<int8_t, 512> b;
+            b.template select<256, 1>(0) = es::slm_block_load<int8_t, 256>(off);
+            b.template select<256, 1>(256) = es::slm_block_load<int8_t, 256>(off + 256u);
+            return b;
+        };
+
+        for (int ur = 0; ur < K / 64; ++ur) {
+            const uint32_t buf = DOUBLE_BUFFER ? static_cast<uint32_t>(ur & 1) * BUF_BYTES : 0u;
+            const int tid = lm * WG_N + ln;
+            const int nt = tid & 3;
+            const int g0 = (tid >> 2) * 2;
+            const int pn = gn * BN_WG + nt * 16;
+            const int pr = ur * 8 + (tid >> 2) * 4;
+            const auto uw = es::block_load<uint16_t, 16>(u_pack + static_cast<size_t>(ur) * N_sz + pn);
+            auto w = esx::lsc_load_2d<uint32_t, 16, 4, 1, false, false>(
+                q_pack, q_surf_w, q_surf_h, q_surf_w, pn, pr);
+            const uint32_t dst = buf + static_cast<uint32_t>((g0 / 2) * 4 + nt) * TILE_BYTES;
+            store_b(dst, unpack(w.template select<16, 1>(0), w.template select<16, 1>(16),
+                                w.template select<16, 1>(32), w.template select<16, 1>(48), uw, g0));
+            es::barrier();
+
+            #pragma unroll 1
+            for (int g = 0; g < 2; ++g) {
+                if (m0 < M) {
+                    es::simd<int8_t, 256> a[TM];
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        auto av = esx::lsc_load_2d<uint32_t, 8, 8, 1, false, false>(
+                            reinterpret_cast<const uint32_t*>(A_q8), a_surf_w, a_surf_h,
+                            a_surf_w, ur * 16 + g * 8, m0 + mi * 8);
+                        a[mi] = av.template bit_cast_view<int8_t>().read();
+                    }
+                    const uint32_t src = buf + static_cast<uint32_t>((g * WG_N + ln) * TN) * TILE_BYTES;
+                    es::simd<int8_t, 512> b = load_b(src);
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi)
+                        acc[mi][0] = xmx::dpas<8, 8, int32_t>(acc[mi][0], b, a[mi]);
+                    b = load_b(src + TILE_BYTES);
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi)
+                        acc[mi][1] = xmx::dpas<8, 8, int32_t>(acc[mi][1], b, a[mi]);
+                }
+            }
+            if constexpr (!DOUBLE_BUFFER) es::barrier();
+        }
+
+        if (m0 < M) {
+            const auto dr0 = es::block_load<float, 16>(d_row + n0);
+            const auto dr1 = es::block_load<float, 16>(d_row + n0 + 16);
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                const int mt = m0 + mi * 8;
+                es::simd<float, 128> out0, out1;
+                if constexpr (!RAW_INT32) {
+                    const auto as = es::block_load<float, 8>(a_scale + mt);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        out0.template select<16, 1>(r * 16) =
+                            es::simd<float, 16>(acc[mi][0].template select<16, 1>(r * 16).read()) *
+                            (as[r] * dr0);
+                        out1.template select<16, 1>(r * 16) =
+                            es::simd<float, 16>(acc[mi][1].template select<16, 1>(r * 16).read()) *
+                            (as[r] * dr1);
+                    }
+                }
+                if (mt + 8 <= M) {
+                    if constexpr (RAW_INT32) {
+                        esx::lsc_store_2d<int32_t, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0, mt, acc[mi][0]);
+                        esx::lsc_store_2d<int32_t, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0 + 16, mt, acc[mi][1]);
+                    } else {
+                        esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0, mt, out0);
+                        esx::lsc_store_2d<float, 16, 8>(Y, y_surf_w, y_surf_h, y_surf_w, n0 + 16, mt, out1);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int m_row = mt + r;
+                        if (m_row < M) {
+                            Out* yrow = Y + static_cast<size_t>(m_row) * N_sz + n0;
+                            if constexpr (RAW_INT32) {
+                                es::block_store<int32_t, 16>(yrow, acc[mi][0].template select<16, 1>(r * 16));
+                                es::block_store<int32_t, 16>(yrow + 16, acc[mi][1].template select<16, 1>(r * 16));
+                            } else {
+                                es::block_store<float, 16>(yrow, out0.template select<16, 1>(r * 16));
+                                es::block_store<float, 16>(yrow + 16, out1.template select<16, 1>(r * 16));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <bool DOUBLE_BUFFER, bool RAW_INT32 = false, typename Out>
+inline sycl::event launch_xebit4_int8_xmx_impl(
+    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    const int8_t* A_q8, const float* a_scale, Out* Y, int N, int K, int M, int Mpad
+) {
+    using Kern = EsimdXeBit4Int8XmxKernel<DOUBLE_BUFFER, RAW_INT32>;
+    const int gn = N / Kern::BN_WG;
+    const int gm = (M + Kern::BM_WG - 1) / Kern::BM_WG;
+    return q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(gn * Kern::WG_N),
+                                             static_cast<size_t>(gm * Kern::WG_M)},
+                                            {Kern::WG_N, Kern::WG_M}),
+                          Kern{qp, up, dr, A_q8, a_scale, Y, N, K, M, Mpad});
+}
+
+inline bool try_launch_xebit4_int8_xmx(
+    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    int N, int K, int M, int Mpad, const float* bias, bool add_to_y
+) {
+    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
+    if (!use_esimd_xmx || !xebit4_int8_prefill_enabled()) return false;
+    if (bias != nullptr || add_to_y) return false;
+    using Kern = EsimdXeBit4Int8XmxKernel<false>;
+    constexpr long long SURF_MAX = 1LL << 24;
+    if (M < 64 || N < Kern::BN_WG || (N % Kern::BN_WG) != 0 || K < 128 || K > 65536 || (K % 128) != 0) return false;
+    const int gn = N / Kern::BN_WG;
+    const int gm = (M + Kern::BM_WG - 1) / Kern::BM_WG;
+    if (Mpad < gm * Kern::BM_WG || static_cast<long long>(gn) * gm < 32) return false;
+    if (K > SURF_MAX || 4LL * N > SURF_MAX || static_cast<long long>(Mpad) > SURF_MAX) return false;
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
+    const uint16_t* up = reinterpret_cast<const uint16_t*>(W + xebit4_u_offset(N, K));
+    const float* dr = reinterpret_cast<const float*>(W + xebit4_d_offset(N, K));
+    auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
+    if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
+
+    auto& pool = xebit4_scratch_pool();
+    auto* entry = pool.fast_entry(q);
+    const uint64_t gen = entry->rot_f16_gen.load(std::memory_order_acquire);
+    const bool cached = entry->q8_rot_gen.load(std::memory_order_acquire) == gen &&
+                        entry->q8_src_ptr.load(std::memory_order_relaxed) == P_rot &&
+                        entry->q8_mpad.load(std::memory_order_relaxed) == Mpad &&
+                        entry->q8_k.load(std::memory_order_relaxed) == K;
+    int8_t* A_q8 = pool.acquire_rot_q8(q, static_cast<size_t>(Mpad) * K);
+    float* a_scale = pool.acquire_rot_q8_scale(q, Mpad);
+    if (off64(A_q8)) return false;
+    if (!cached) {
+        launch_xebit4_quantize_rot_int8(q, P_rot, A_q8, a_scale, Mpad, K);
+        entry->q8_src_ptr.store(P_rot, std::memory_order_relaxed);
+        entry->q8_mpad.store(Mpad, std::memory_order_relaxed);
+        entry->q8_k.store(K, std::memory_order_relaxed);
+        entry->q8_rot_gen.store(gen, std::memory_order_release);
+    }
+    // Card-4: double buffering wins every requested shape in the final nine-shape sweep.
+    prof_emit(launch_xebit4_int8_xmx_impl<true>(q, qp, up, dr, A_q8, a_scale, Y, N, K, M, Mpad));
+    return true;
+}
+
 // Wave-8J V2 runs when its predecessor's preconditions hold. V2=0 selects the
 // unchanged incumbent. A disabled ESIMD master switch or a shape unfit for both
 // continues to the existing joint_matrix fallbacks (all bit-identical).
@@ -2832,7 +3202,9 @@ inline void launch_xebit4_gemm(
 
     if (use_xmx && ::b70::dispatch_m(M) >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
         const int Mpad = xebit4_xmx_mpad(M);
-        sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
+        sycl::half* P_rot = reuse_rot
+            ? xebit4_scratch_pool().borrow_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K))
+            : xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         if (!reuse_rot) {
             launch_xebit4_fwht_f16(q, X, P_rot, M, Mpad, K, meta);
         }
@@ -2856,6 +3228,7 @@ inline void launch_xebit4_gemm(
                 else              launch_gemm_xebit4_xmx_impl<1, 2>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
             }
         } else {
+            if (try_launch_xebit4_int8_xmx(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
             // Wave-8D: ESIMD XMX dense kernel first (bit-exact to NT2/MT4/MT8; it never takes a
             // shape the K-split path would). Returns false -> the joint_matrix paths below.
             if (try_launch_xebit4_esimd_xmx(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;

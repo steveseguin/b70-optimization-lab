@@ -3546,6 +3546,213 @@ static void test_wave8j_speed_topk() {
                 "prune, O dflash re-resolves only on an empty sequence, fail-closed on a non-empty one\n");
 }
 
+// ---- Wave-8K direct GPU P2P allreduce: env switch, exact tree, 1-barrier double-buffer protocol ----
+namespace wave8k {
+
+// A 4-lane stand-in for sycl::float4 (lane-wise IEEE add), to check the device kernel's vector form of the tree.
+struct Lane4 {
+    float v[4];
+    friend Lane4 operator+(const Lane4& a, const Lane4& b) {
+        return Lane4{{a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3]}};
+    }
+};
+
+static bool same_bits(float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
+    return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+}
+
+static void test_env_switch() {
+    const char* old = std::getenv("B70_TP_P2P");
+    const std::string saved = old ? old : "";
+    unsetenv("B70_TP_P2P");
+    assert(b70::tp_p2p_env_enabled());              // default on
+    setenv("B70_TP_P2P", "0", 1);
+    assert(!b70::tp_p2p_env_enabled());             // 0 = host path
+    setenv("B70_TP_P2P", "1", 1);
+    assert(b70::tp_p2p_env_enabled());
+    setenv("B70_TP_P2P", "", 1);
+    assert(b70::tp_p2p_env_enabled());              // empty = default
+    if (old) setenv("B70_TP_P2P", saved.c_str(), 1);
+    else unsetenv("B70_TP_P2P");
+}
+
+// tp_p2p_tree_sum<TP> (the kernel's order) == the host reducers (dispatcher, scalar, TP=3 generic loop), bit for bit,
+// on random and special values; and the 4-lane form equals the scalar form lane by lane.
+static void test_exact_tree() {
+    std::mt19937 rng(0x8C);
+    std::uniform_real_distribution<float> big(-3e4f, 3e4f);
+    std::uniform_real_distribution<float> small(-1e-3f, 1e-3f);
+    const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-38f, -1e-38f, 1.4e-45f, -1.4e-45f,
+                              std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                              std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN(), 16777216.0f, 1.0f + 0x1p-23f, 0x1p-24f};
+    const size_t n = 4099;  // odd: AVX-512 body + tails
+    std::vector<float> p[4];
+    for (int k = 0; k < 4; ++k) {
+        p[k].resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t pick = rng() % 8u;
+            p[k][i] = (pick == 0u) ? specials[rng() % (sizeof(specials) / sizeof(specials[0]))]
+                    : (pick < 4u) ? small(rng) : big(rng);
+        }
+    }
+    std::vector<float> d2(n), d2s(n), d4(n), d4s(n);
+    b70::reduce_sum_f32_2(d2.data(), p[0].data(), p[1].data(), n);
+    b70::reduce_sum_f32_2_scalar(d2s.data(), p[0].data(), p[1].data(), n);
+    b70::reduce_sum_f32_4(d4.data(), p[0].data(), p[1].data(), p[2].data(), p[3].data(), n);
+    b70::reduce_sum_f32_4_scalar(d4s.data(), p[0].data(), p[1].data(), p[2].data(), p[3].data(), n);
+    int nonassoc = 0;  // the tree must matter somewhere, or this test would not see a wrong order
+    for (size_t i = 0; i < n; ++i) {
+        const float v2[2] = {p[0][i], p[1][i]};
+        const float v3[3] = {p[0][i], p[1][i], p[2][i]};
+        const float v4[4] = {p[0][i], p[1][i], p[2][i], p[3][i]};
+        const float t2 = b70::tp_p2p_tree_sum<2>(v2);
+        const float t3 = b70::tp_p2p_tree_sum<3>(v3);
+        const float t4 = b70::tp_p2p_tree_sum<4>(v4);
+        assert(same_bits(t2, d2[i]) && same_bits(t2, d2s[i]));
+        assert(same_bits(t4, d4[i]) && same_bits(t4, d4s[i]));
+        float g3 = p[0][i] + p[1][i];   // reduce_slice_exact's generic loop (tp == 3)
+        g3 += p[2][i];
+        assert(same_bits(t3, g3));
+        const float left = ((p[0][i] + p[1][i]) + p[2][i]) + p[3][i];
+        if (!same_bits(left, t4)) ++nonassoc;
+    }
+    assert(nonassoc > 0);
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        Lane4 a4[4];
+        for (int k = 0; k < 4; ++k) a4[k] = Lane4{{p[k][i], p[k][i + 1], p[k][i + 2], p[k][i + 3]}};
+        const Lane4 v2[2] = {a4[0], a4[1]};
+        const Lane4 v3[3] = {a4[0], a4[1], a4[2]};
+        const Lane4 s2 = b70::tp_p2p_tree_sum<2>(v2);
+        const Lane4 s3 = b70::tp_p2p_tree_sum<3>(v3);
+        const Lane4 s4 = b70::tp_p2p_tree_sum<4>(a4);
+        for (int l = 0; l < 4; ++l) {
+            const float w3[3] = {p[0][i + l], p[1][i + l], p[2][i + l]};
+            assert(same_bits(s2.v[l], d2[i + l]));
+            assert(same_bits(s3.v[l], b70::tp_p2p_tree_sum<3>(w3)));
+            assert(same_bits(s4.v[l], d4[i + l]));
+        }
+    }
+}
+
+// The 1-barrier double-buffer protocol, simulated with host buffers for TP = 2, 3, 4. Reads by a rank's reduce stay
+// "in flight" until that rank next reaches a barrier (its queue drains first), and every write is checked against the
+// buffers still being read. Mixed in: host-path allreduces (in place, no flip), a peer abort that leaves the phases
+// apart, and reset().
+static void test_double_buffer_protocol() {
+    for (int tp = 2; tp <= 4; ++tp) {
+        const size_t cap = 96;
+        std::vector<std::vector<float>> mem(static_cast<size_t>(tp), std::vector<float>(2 * cap));
+        std::vector<b70::TpP2pDoubleBuffer> db(static_cast<size_t>(tp));
+        for (int r = 0; r < tp; ++r) {
+            db[static_cast<size_t>(r)].bind(mem[static_cast<size_t>(r)].data(), cap);
+            assert(db[static_cast<size_t>(r)].bound());
+            assert(db[static_cast<size_t>(r)].cur() == mem[static_cast<size_t>(r)].data());
+            assert(db[static_cast<size_t>(r)].next() == mem[static_cast<size_t>(r)].data() + cap);
+        }
+        std::vector<const float*> in_flight;  // buffers some rank's reduce may still be reading
+        auto check_write = [&](const float* dst) {
+            for (const float* q : in_flight) assert(q != dst);
+        };
+        std::mt19937 rng(static_cast<uint32_t>(0x8C00 + tp));
+        std::uniform_real_distribution<float> dist(-50.0f, 50.0f);
+        int p2p_calls = 0, host_calls = 0;
+        for (int step = 0; step < 400; ++step) {
+            const size_t n = 1 + (rng() % cap);
+            // Producers: every rank writes its current buffer (after its earlier work, not after peers' reduces).
+            std::vector<std::vector<float>> want_in(static_cast<size_t>(tp), std::vector<float>(n));
+            for (int r = 0; r < tp; ++r) {
+                float* cur = db[static_cast<size_t>(r)].cur();
+                check_write(cur);
+                for (size_t i = 0; i < n; ++i) cur[i] = want_in[static_cast<size_t>(r)][i] = dist(rng);
+            }
+            std::vector<float> ref(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (tp == 2) {
+                    ref[i] = want_in[0][i] + want_in[1][i];
+                } else if (tp == 3) {
+                    ref[i] = (want_in[0][i] + want_in[1][i]) + want_in[2][i];
+                } else {
+                    ref[i] = (want_in[0][i] + want_in[1][i]) + (want_in[2][i] + want_in[3][i]);
+                }
+            }
+            // The barrier: every rank drained its queue, so every earlier reduce has finished reading.
+            in_flight.clear();
+            const bool p2p = (rng() % 5u) != 0u;
+            const uint32_t ph = db[0].phase;
+            for (int r = 1; r < tp; ++r) assert(db[static_cast<size_t>(r)].phase == ph);  // identical phases
+            if (p2p) {
+                ++p2p_calls;
+                for (int r = 0; r < tp; ++r) in_flight.push_back(db[static_cast<size_t>(r)].cur());
+                for (int r = 0; r < tp; ++r) {
+                    float* dst = db[static_cast<size_t>(r)].next();
+                    check_write(dst);  // never a buffer any reduce of this round reads
+                    for (size_t i = 0; i < n; ++i) {
+                        if (tp == 2) {
+                            const float v[2] = {db[0].cur()[i], db[1].cur()[i]};
+                            dst[i] = b70::tp_p2p_tree_sum<2>(v);
+                        } else if (tp == 3) {
+                            const float v[3] = {db[0].cur()[i], db[1].cur()[i], db[2].cur()[i]};
+                            dst[i] = b70::tp_p2p_tree_sum<3>(v);
+                        } else {
+                            const float v[4] = {db[0].cur()[i], db[1].cur()[i], db[2].cur()[i], db[3].cur()[i]};
+                            dst[i] = b70::tp_p2p_tree_sum<4>(v);
+                        }
+                    }
+                }
+                for (auto& d : db) d.flip();
+            } else {
+                // Host path: D2H, host reduce, H2D in place into cur() on every rank (no flip).
+                ++host_calls;
+                for (int r = 0; r < tp; ++r) {
+                    float* cur = db[static_cast<size_t>(r)].cur();
+                    check_write(cur);
+                    std::copy(ref.begin(), ref.end(), cur);
+                }
+            }
+            // Consumers (hc_combine) read cur(): the sum, identical on every rank, equal to the host reference.
+            for (int r = 0; r < tp; ++r) {
+                const float* cur = db[static_cast<size_t>(r)].cur();
+                for (size_t i = 0; i < n; ++i) assert(same_bits(cur[i], ref[i]));
+            }
+            // MTP-local / scratch writes into cur() between allreduces are allowed: never a buffer still being read.
+            if ((rng() % 4u) == 0u) {
+                for (int r = 0; r < tp; ++r) check_write(db[static_cast<size_t>(r)].cur());
+            }
+        }
+        assert(p2p_calls > 0 && host_calls > 0);
+        // A peer abort mid-collective: rank 0 flipped, the others did not. reset() (after draining) realigns.
+        for (auto& d : db) d.reset();
+        db[0].flip();
+        assert(db[0].phase != db[1].phase);
+        for (auto& d : db) d.reset();
+        for (int r = 0; r < tp; ++r) {
+            assert(db[static_cast<size_t>(r)].phase == 0u);
+            assert(db[static_cast<size_t>(r)].cur() == mem[static_cast<size_t>(r)].data());
+        }
+        // Two flips return to phase 0; cur() and next() never alias.
+        db[0].flip();
+        assert(db[0].cur() == mem[0].data() + cap && db[0].next() == mem[0].data());
+        db[0].flip();
+        assert(db[0].cur() == mem[0].data() && db[0].cur() != db[0].next());
+    }
+    b70::TpP2pDoubleBuffer none;
+    none.bind(nullptr, 64);
+    assert(!none.bound() && none.cur() == nullptr);
+}
+
+} // namespace wave8k
+
+static void test_wave8k_tp_p2p() {
+    wave8k::test_env_switch();
+    wave8k::test_exact_tree();
+    wave8k::test_double_buffer_protocol();
+    std::printf("[PASS] Wave-8K TP P2P allreduce: B70_TP_P2P default on / 0 off, kernel tree (TP=2,3,4; scalar and "
+                "4-lane) bit-identical to the AVX-512F / scalar host reducers incl. Inf/NaN/-0/subnormals, 1-barrier "
+                "double buffer race-free over 400 mixed P2P/host steps per TP, abort + reset realign phases\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -3576,6 +3783,7 @@ int main() {
     test_wave8h_df2_shortlist();
     test_wave8i_ddtree();
     test_wave8j_speed_topk();
+    test_wave8k_tp_p2p();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_loader();

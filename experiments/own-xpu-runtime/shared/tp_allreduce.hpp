@@ -1,7 +1,10 @@
 #pragma once
 // shared/tp_allreduce.hpp — FP32 and block-quantized multi-card collectives and persistent worker pool
 // Aligned with inkling2/src/tp_sync_opt.hpp (Win #53C):
-//   - ZERO GPU P2P / ZERO pinned USM-host / ZERO mlock (4096-byte page-aligned ordinary pageable RAM ONLY)
+//   - ZERO pinned USM-host / ZERO mlock (4096-byte page-aligned ordinary pageable RAM ONLY)
+//   - Wave-8K (B70_TP_P2P, default on): direct GPU peer-read allreduce (TPAllReduce::init_p2p / allreduce_p2p_rank):
+//     per-card contexts, peers' partials imported by Level Zero IPC handle, 1 barrier, double-buffered, same exact
+//     tree on the card. B70_TP_P2P=0 = the host path below, unchanged.
 //   - Exact 0-ULP IEEE-754 pairwise reduction tree (bit-identical across scalar, AVX2, and AVX-512F):
 //       * TP=2: p0[i] + p1[i]
 //       * TP=4: (p0[i] + p1[i]) + (p2[i] + p3[i])
@@ -704,6 +707,54 @@ inline void tp_reduce_bf16_slice(uint16_t* dst, const uint16_t* const* srcs, int
     tp_reduce_bf16_scalar(dst, srcs, tp, lo, hi);
 }
 
+// ---- Wave-8K direct GPU peer-read allreduce: host-safe contract (unit-tested in test_shared_cpu) ----
+// B70_TP_P2P (default 1): on TP > 1 each rank's reduce kernel reads every rank's FP32 partial straight from card
+// memory (peers' buffers imported into the reader's own per-card context by Level Zero IPC handle; never a shared
+// multi-card SYCL context, which costs host RAM 1:1) and sums in the host reducer's exact order. B70_TP_P2P=0 keeps
+// the host-RAM AVX-512F path and the BF16 wire exactly as before. Read once, at graph construction.
+inline bool tp_p2p_env_enabled() { return env_flag("B70_TP_P2P", true); }
+
+// The exact pairwise tree, shared by the device kernel (sycl::float4, lane by lane) and the host tests (float):
+//   TP=2: p0 + p1;  TP=3: (p0 + p1) + p2;  TP=4: (p0 + p1) + (p2 + p3)
+// = reduce_sum_f32_2 / reduce_sum_f32_4 / reduce_slice_exact's generic loop, so 0-ULP against the host path.
+template <int TP, class T>
+inline T tp_p2p_tree_sum(const T (&v)[TP]) noexcept {
+    static_assert(TP >= 2 && TP <= TP_MAX_RANKS, "tp_p2p_tree_sum: TP must be 2..4");
+    if constexpr (TP == 2) {
+        return v[0] + v[1];
+    } else if constexpr (TP == 3) {
+        const T s01 = v[0] + v[1];
+        return s01 + v[2];
+    } else {
+        const T s01 = v[0] + v[1];
+        const T s23 = v[2] + v[3];
+        return s01 + s23;
+    }
+}
+
+// One rank's 1-barrier double buffer. cur() holds the rank's partial: every producer writes it, every consumer reads
+// it. At an allreduce each rank waits for its producer, all ranks cross ONE barrier, then each rank's reduce kernel
+// reads every rank's cur() and writes its OWN next(), and flip() makes next() current. After the flip peers may still
+// be reading this rank's previous buffer, but only until the next barrier; the next writer of that buffer is the next
+// reduce, launched after that barrier (which every rank reaches only after its queue drained its previous reduce).
+// Rules that keep it race-free: never cache the cur() pointer across an allreduce, write only cur(), and every rank
+// flips at every P2P allreduce (identical phases). reset() is safe once no reduce is in flight.
+struct TpP2pDoubleBuffer {
+    float* buf[2] = {nullptr, nullptr};
+    uint32_t phase = 0u;
+
+    void bind(float* base, size_t elems_per_phase) noexcept {
+        buf[0] = base;
+        buf[1] = base ? base + elems_per_phase : nullptr;
+        phase = 0u;
+    }
+    bool bound() const noexcept { return buf[0] != nullptr && buf[1] != nullptr; }
+    float* cur() const noexcept { return buf[phase & 1u]; }
+    float* next() const noexcept { return buf[(phase & 1u) ^ 1u]; }
+    void flip() noexcept { phase ^= 1u; }
+    void reset() noexcept { phase = 0u; }
+};
+
 // ---- Graceful Linux CPU Affinity Pinning ----
 
 inline std::vector<int> tp_query_allowed_cpus() {
@@ -1156,6 +1207,76 @@ inline void sync_event_bounded(sycl::event& ev, int poll_us = 300) {
     ev.wait_and_throw();
 }
 
+// ---- Wave-8K direct GPU peer-read reduce (grf_size<128>, sub-group 16, 4 elements per work item) ----
+// dst[i] = tp_p2p_tree_sum<TP>({s0[i], .., s_{TP-1}[i]}) lane by lane on float4: the host reducer's order, adds only
+// (built with -ffp-contract=off -fp-model=precise), so every rank's sum is bit-identical to reduce_slice_exact.
+// s_k = rank k's partial as seen from this rank (its own buffer, or a peer's imported into this rank's context).
+// One pointer per kernel argument (direct arguments: the driver makes each allocation resident per launch).
+// Work item i < n4 sums float4 i; items n4 .. n4 + (count % 4) - 1 sum the scalar tail. All pointers 16-byte aligned.
+template <int TP>
+struct TpP2pReduceF32Kernel {
+    const float* s0;
+    const float* s1;
+    const float* s2;
+    const float* s3;
+    float* dst;
+    size_t n4;
+    size_t count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    template <class T>
+    T sum_at(const T* p0, const T* p1, const T* p2, const T* p3, size_t i) const {
+        T v[TP];
+        v[0] = p0[i];
+        v[1] = p1[i];
+        if constexpr (TP >= 3) v[2] = p2[i];
+        if constexpr (TP >= 4) v[3] = p3[i];
+        return tp_p2p_tree_sum<TP>(v);
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < n4) {
+            using F4 = sycl::float4;
+            reinterpret_cast<F4*>(dst)[i] = sum_at(reinterpret_cast<const F4*>(s0), reinterpret_cast<const F4*>(s1),
+                                                   reinterpret_cast<const F4*>(s2), reinterpret_cast<const F4*>(s3), i);
+            return;
+        }
+        const size_t e = 4u * n4 + (i - n4);
+        if (e < count) dst[e] = sum_at(s0, s1, s2, s3, e);
+    }
+};
+
+inline constexpr size_t TP_P2P_REDUCE_WG = 256u;
+
+// srcs[k] = rank k's partial as seen from the launching rank (k < tp); dst = the launching rank's own output buffer
+// (never one of srcs). Returns the kernel's event (only meaningful on a queue without discard_events).
+inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float* const* srcs, float* dst, size_t count) {
+    if (tp < 2 || tp > TP_MAX_RANKS) throw std::invalid_argument("launch_tp_p2p_reduce_f32: tp must be 2..4");
+    if (count == 0u) return sycl::event{};
+    const size_t n4 = count / 4u;
+    const size_t items = n4 + (count & 3u);
+    const size_t glob = ((items + TP_P2P_REDUCE_WG - 1u) / TP_P2P_REDUCE_WG) * TP_P2P_REDUCE_WG;
+    const sycl::nd_range<1> nr(glob, TP_P2P_REDUCE_WG);
+    const float* s2 = (tp >= 3) ? srcs[2] : nullptr;
+    const float* s3 = (tp >= 4) ? srcs[3] : nullptr;
+    return q.submit([&](sycl::handler& h) {
+        if (tp == 2) {
+            h.parallel_for(nr, TpP2pReduceF32Kernel<2>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+        } else if (tp == 3) {
+            h.parallel_for(nr, TpP2pReduceF32Kernel<3>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+        } else {
+            h.parallel_for(nr, TpP2pReduceF32Kernel<4>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+        }
+    });
+}
+
 struct TPAllReduce {
     enum DiagTag : int {
         DIAG_OTHER = 0,
@@ -1218,8 +1339,20 @@ struct TPAllReduce {
     std::array<ze_event_handle_t, TP_MAX_RANKS> l0_ev_d2h{};
     std::array<ze_event_handle_t, TP_MAX_RANKS> l0_ev_aux{};
 #endif
+    // Wave-8K direct GPU peer-read allreduce (init_p2p / allreduce_p2p_rank / release_p2p).
+    bool p2p_ready = false;
+    size_t p2p_cap = 0;                                                    // FP32 elements per phase buffer
+    std::array<std::array<float*, 2>, TP_MAX_RANKS> p2p_own{};             // [rank][phase], rank's own context
+    std::array<std::array<std::array<const float*, 2>, TP_MAX_RANKS>, TP_MAX_RANKS> p2p_src{}; // [reader][owner][phase]
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    std::array<std::array<void*, TP_MAX_RANKS>, TP_MAX_RANKS> p2p_import{}; // [reader][owner] opened in reader's context
+    std::array<ze_ipc_mem_handle_t, TP_MAX_RANKS> p2p_export{};             // [owner] kept open until release_p2p() to avoid NEO IPC FD-reuse aliasing
+    std::array<bool, TP_MAX_RANKS> p2p_export_valid{};
+    std::vector<sycl::context> p2p_ctx; // readers' contexts, held (refcounted) until their imports are closed
+#endif
 
     ~TPAllReduce() {
+        release_p2p();
         release_l0();
         if (diag_on && tp > 1) report_diag(stderr);
     }
@@ -1244,6 +1377,12 @@ struct TPAllReduce {
         release_l0();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!raw_l0_enabled || tp <= 1 || static_cast<int>(devs.size()) < tp) return false;
+        // Per-thread immediate command lists (mode 2) give each OS thread a distinct native handle; caching the
+        // constructor thread's handle would synchronize the wrong command list on worker threads.
+        if (env_int("UR_L0_USE_IMMEDIATE_COMMANDLISTS", 1) == 2 ||
+            env_int("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", 1) == 2) {
+            return false;
+        }
         const auto& api = L0FastApi::get();
         if (!api.ok) return false;
         for (int r = 0; r < tp; ++r) {
@@ -1333,6 +1472,261 @@ struct TPAllReduce {
 #endif
     }
 
+    bool has_p2p() const noexcept { return p2p_ready; }
+
+    // Close every imported peer mapping. Call only when no reduce kernel is in flight (the graph waits its queues).
+    // The contexts are held in p2p_ctx, so this is also safe from ~TPAllReduce after the DeviceContexts are gone.
+    void release_p2p() noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const auto& api = L0FastApi::get();
+        for (int r = 0; r < TP_MAX_RANKS; ++r) {
+            for (int k = 0; k < TP_MAX_RANKS; ++k) {
+                void*& p = p2p_import[r][k];
+                if (p && api.close_ipc && r < static_cast<int>(p2p_ctx.size())) {
+                    try {
+                        (void)api.close_ipc(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(p2p_ctx[r]), p);
+                    } catch (...) {}
+                }
+                p = nullptr;
+            }
+        }
+        // Do NOT call zeMemPutIpcHandle here: Intel NEO compute-runtime caches imported IPC mappings by
+        // OS dma-buf FD integer without evicting on zeMemCloseIpcHandle / zeMemPutIpcHandle; closing the
+        // exported FD causes subsequent zeMemGetIpcHandle calls in the same process to recycle the FD
+        // number and silently alias a stale/freed peer BO! Holding <= 4 FDs for process lifetime is safe.
+        for (int k = 0; k < TP_MAX_RANKS; ++k) {
+            p2p_export_valid[k] = false;
+            p2p_export[k] = ze_ipc_mem_handle_t{};
+        }
+        p2p_ctx.clear();
+#endif
+        p2p_ready = false;
+        p2p_cap = 0;
+        for (auto& o : p2p_own) o = {nullptr, nullptr};
+        for (auto& row : p2p_src) for (auto& s : row) s = {nullptr, nullptr};
+    }
+
+    // Map every rank's two-phase partial buffer (bufs[k] = [2 * cap] FP32 in card k's own context, phase 1 at
+    // bufs[k] + cap) into every other rank's context: zeMemGetAddressRange finds the Level Zero allocation that holds
+    // it (the SYCL USM pool may sub-allocate), zeMemGetIpcHandle exports that allocation, zeMemOpenIpcHandle maps it
+    // in the reader's context, and the buffer's offset inside the allocation is re-applied. Needs tp 2..4,
+    // zeDeviceCanAccessPeer for every ordered pair and 16-byte aligned buffers. On any failure nothing stays mapped,
+    // has_p2p() stays false and `why` names the failure; callers keep the host path.
+    // Host RAM (measured 2026-12-06, cards 0-3): the xe dma-buf export holds host pages 1:1 with each EXPORTED
+    // allocation (/proc/meminfo GPUActive +64 MiB at TP=2 and +128 MiB at TP=4 for 32 MiB per card; +16 MiB at TP=2
+    // for 8 MiB per card), independent of the number of importers and held for the process lifetime. The exported
+    // buffer itself stays in VRAM (local passes over it run at the never-exported control's speed). A shared
+    // multi-card SYCL context would instead cost host RAM 1:1 for every card byte (the whole model).
+    bool init_p2p(const std::vector<DeviceContext>& devs, const std::array<float*, TP_MAX_RANKS>& bufs, size_t cap,
+                  std::string* why = nullptr) {
+        release_p2p();
+        auto fail = [&](const std::string& msg) {
+            release_p2p();
+            if (why) *why = msg;
+            return false;
+        };
+        if (tp < 2 || tp > TP_MAX_RANKS) return fail("tp=" + std::to_string(tp) + " (needs 2..4)");
+        if (static_cast<int>(devs.size()) < tp || cap == 0u) return fail("no partial buffers");
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const auto& api = L0FastApi::get();
+        if (!api.ipc_ok) return fail("Level Zero peer/IPC entry points not found");
+        try {
+            std::array<ze_context_handle_t, TP_MAX_RANKS> zc{};
+            std::array<ze_device_handle_t, TP_MAX_RANKS> zd{};
+            for (int r = 0; r < tp; ++r) {
+                if (devs[r].dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return fail("not a Level Zero device");
+                if (!bufs[r]) return fail("rank " + std::to_string(r) + " has no partial buffer");
+                zc[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].ctx);
+                zd[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].dev);
+                p2p_ctx.push_back(devs[r].ctx);
+            }
+            for (int r = 0; r < tp; ++r) {
+                for (int k = 0; k < tp; ++k) {
+                    if (r == k) continue;
+                    ze_bool_t can = 0;
+                    if (api.can_peer(zd[r], zd[k], &can) != ZE_RESULT_SUCCESS || !can)
+                        return fail("card " + std::to_string(devs[r].card_idx) + " cannot access card " +
+                                    std::to_string(devs[k].card_idx));
+                }
+            }
+            const size_t need = 2u * cap * sizeof(float);
+            for (int k = 0; k < tp; ++k) {
+                void* base = nullptr;
+                size_t size = 0;
+                if (api.addr_range(zc[k], bufs[k], &base, &size) != ZE_RESULT_SUCCESS || !base)
+                    return fail("zeMemGetAddressRange failed on card " + std::to_string(devs[k].card_idx));
+                const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+                const uintptr_t p = reinterpret_cast<uintptr_t>(bufs[k]);
+                if (p < b || (p - b) > size || size - (p - b) < need)
+                    return fail("partial buffer outside its allocation on card " + std::to_string(devs[k].card_idx));
+                const size_t off = static_cast<size_t>(p - b);
+                // Keep exported IPC handle alive until release_p2p(): calling zeMemPutIpcHandle inside this loop
+                // closes the dma-buf FD immediately so the next rank's zeMemGetIpcHandle recycles the same FD number,
+                // which triggers a stale FD-keyed cache hit in Intel NEO zeMemOpenIpcHandle (aliasing card 0's buffer!).
+                ze_ipc_mem_handle_t h{};
+                if (api.get_ipc(zc[k], base, &h) != ZE_RESULT_SUCCESS)
+                    return fail("zeMemGetIpcHandle failed on card " + std::to_string(devs[k].card_idx));
+                p2p_export[k] = h;
+                p2p_export_valid[k] = true;
+                p2p_own[k] = {bufs[k], bufs[k] + cap};
+                for (int r = 0; r < tp; ++r) {
+                    if (r == k) {
+                        p2p_src[r][k] = {bufs[k], bufs[k] + cap};
+                        continue;
+                    }
+                    void* mapped = nullptr;
+                    if (api.open_ipc(zc[r], zd[r], h, 0, &mapped) != ZE_RESULT_SUCCESS || !mapped) {
+                        return fail("zeMemOpenIpcHandle failed: card " + std::to_string(devs[r].card_idx) + " <- card " +
+                                    std::to_string(devs[k].card_idx));
+                    }
+                    p2p_import[r][k] = mapped;
+                    const float* peer = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped) + off);
+                    if (peer == bufs[r]) {
+                        return fail("zeMemOpenIpcHandle aliased local buffer on card " + std::to_string(devs[r].card_idx));
+                    }
+                    p2p_src[r][k] = {peer, peer + cap};
+                }
+            }
+            for (int r = 0; r < tp; ++r) {
+                for (int ph = 0; ph < 2; ++ph) {
+                    if ((reinterpret_cast<uintptr_t>(p2p_own[r][ph]) & 15u) != 0u) return fail("unaligned partial buffer");
+                    for (int k = 0; k < tp; ++k) {
+                        if ((reinterpret_cast<uintptr_t>(p2p_src[r][k][ph]) & 15u) != 0u)
+                            return fail("unaligned peer mapping");
+                    }
+                }
+            }
+            // Hardware verification of every peer mapping (<0.1 ms once at init): write unique tag (r+1) into
+            // phase 0 of each card's buffer, run TpP2pReduceF32Kernel on every card into phase 1, and assert every
+            // rank observes the exact pairwise sum. Catches NEO IPC FD-reuse aliasing or broken BAR peer reads
+            // immediately and fails closed to the host AVX-512F path.
+            float want_tag = 0.0f;
+            for (int r = 0; r < tp; ++r) {
+                const float tag = static_cast<float>(1 << r); // unique bitmask per rank: 1, 2, 4, 8
+                want_tag += tag;
+                float init4[4] = {tag, tag, tag, tag};
+                sycl::queue q_copy = devs[r].q;
+                q_copy.memcpy(p2p_own[r][0], init4, sizeof(init4));
+                q_copy.wait_and_throw();
+            }
+            for (int r = 0; r < tp; ++r) {
+                const float* srcs[TP_MAX_RANKS]{};
+                for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][0];
+                sycl::queue q_copy = devs[r].q;
+                (void)launch_tp_p2p_reduce_f32(q_copy, tp, srcs, p2p_own[r][1], 4u);
+            }
+            for (int r = 0; r < tp; ++r) {
+                sycl::queue q_copy = devs[r].q;
+                q_copy.wait_and_throw();
+                float got4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                q_copy.memcpy(got4, p2p_own[r][1], sizeof(got4));
+                q_copy.wait_and_throw();
+                for (int l = 0; l < 4; ++l) {
+                    if (got4[l] != want_tag) {
+                        return fail("P2P hardware self-test mismatch on card " + std::to_string(devs[r].card_idx) +
+                                    " (got=" + std::to_string(got4[l]) + ", want=" + std::to_string(want_tag) + ")");
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            return fail(std::string("exception: ") + e.what());
+        }
+        p2p_cap = cap;
+        p2p_ready = true;
+        return true;
+#else
+        (void)bufs;
+        return fail("built without Level Zero interop");
+#endif
+    }
+
+    // One rank's side of the direct peer-read allreduce; all `tp` ranks call it together inside run_parallel(), each
+    // with the same in_phase (the ranks' TpP2pDoubleBuffer phase). The partial is p2p_own[r][in_phase]; the sum lands
+    // in p2p_own[r][in_phase ^ 1], which is returned (the caller then flips its phase).
+    //   1. while_inflight(): CPU work overlapping the producer kernels (Layer 0's PLE slice; still before the barrier,
+    //      so the barrier keeps guaranteeing every rank finished its slice);
+    //   2. wait for this rank's queue: raw zeCommandListHostSynchronize (or an appended barrier event) on the CCS
+    //      immediate list, or a profiling barrier event when out_mark is requested, else q.wait_and_throw();
+    //   3. ONE barrier: every rank's partial is complete AND every rank's previous reduce (which read the other phase
+    //      on every card) has finished, since each rank drained its in-order queue before arriving;
+    //   4. launch the reduce asynchronously on q. No second barrier, no host wait after it, no copy.
+    template <class PreWaitFn>
+    float* allreduce_p2p_rank(
+        int r,
+        sycl::queue& q,
+        uint32_t in_phase,
+        size_t count,
+        PreWaitFn&& while_inflight,
+        sycl::event* out_mark = nullptr,
+        sycl::event* out_reduce = nullptr,
+        int diag_tag = DIAG_OTHER
+    ) {
+        if (!p2p_ready || r < 0 || r >= tp || count > p2p_cap)
+            throw std::logic_error("TPAllReduce: P2P allreduce called outside its contract");
+        while_inflight();
+        const uint32_t ph = in_phase & 1u;
+        const bool diag = diag_on;
+        auto clk_ns = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+        const int64_t t0 = diag ? clk_ns() : 0;
+        bool waited = false;
+        if (out_mark) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+            const bool discard = q.has_property<sycl::ext::oneapi::property::queue::discard_events>();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+            if (discard) throw std::invalid_argument("TPAllReduce(p2p): requested events on a discard_events queue");
+            *out_mark = q.ext_oneapi_submit_barrier();
+            sync_event_bounded(*out_mark, poll_us);
+            waited = true;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!waited && raw_l0_ready && raw_l0_enabled && &q == ccs_q_ptrs[r] && cl_ccs[r]) {
+            const auto& api = L0FastApi::get();
+            const bool clsync = raw_l0_clsync && api.cl_sync;
+            ze_event_handle_t ev = clsync ? nullptr : l0_ev_d2h[r];
+            if (clsync || (ev && api.append_bar(cl_ccs[r], ev, 0, nullptr) == ZE_RESULT_SUCCESS)) {
+                finish_d2h(api, r, ev);
+                waited = true;
+            }
+        }
+#endif
+        if (!waited) q.wait_and_throw();
+        const int64_t t3 = diag ? clk_ns() : 0;
+        const uint32_t stamp = diag ? diag_ranks[r].publish_t3(t3) : 0u;
+
+        barrier.arrive("TPAllReduce(p2p): peer aborted before the peer-read reduce");
+        const int64_t t4 = diag ? clk_ns() : 0;
+        const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
+
+        const float* srcs[TP_MAX_RANKS]{};
+        for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][ph];
+        float* dst = p2p_own[r][ph ^ 1u];
+        sycl::event ev_red = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, count);
+        if (out_reduce) *out_reduce = std::move(ev_red);
+        if (diag) {
+            const int64_t t5 = clk_ns();
+            const int tag_clamped = (diag_tag >= 0 && diag_tag <= 2) ? diag_tag : 0;
+            const int bi = ((count <= TP_LOCAL_REDUCE_MAX) ? 0 : 3) + tag_clamped;
+            auto& bk = diag_ranks[r].b[bi];
+            bk.calls++;
+            bk.total_bytes += count * sizeof(float);
+            bk.d2h_wait_ns  += static_cast<double>(t3 - t0);  // producer wait
+            bk.bar1_wait_ns += static_cast<double>(t4 - t3);
+            if (r == 0) bk.skew_ns += static_cast<double>(skew_ns_sample);
+            bk.reduce_ns    += static_cast<double>(t5 - t4);  // reduce launch (the kernel itself is asynchronous)
+            bk.total_ns     += static_cast<double>(t5 - t0);
+        }
+        return dst;
+    }
+
     int64_t t3_skew_ns(uint32_t phase) const noexcept {
         int64_t lo = diag_ranks[0].last_t3_ns[phase];
         int64_t hi = lo;
@@ -1391,6 +1785,7 @@ struct TPAllReduce {
     }
 
     void init(int tp_world, size_t max_elems) {
+        release_p2p();
         release_l0();
         tp = tp_world;
         poll_us = env_int("B70_TP_POLL_US", 300);
