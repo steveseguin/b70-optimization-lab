@@ -780,7 +780,8 @@ public:
             }
         }
 
-        // 4. PLE Table Discovery: external INT8+BF16 binary (XeBit4 / --ple) OR direct 128-shard BF16 PLE
+        // 4. PLE Table Discovery: external BF16 GGUF (--ple <file.gguf> or ngram_bf16.gguf),
+        //    external INT8+BF16 binary (--ple <file.bin> or ngram_int8_row128.bin), OR direct 128-shard BF16 PLE.
         if (ple_layer_idx >= 0) {
             cfg.ple_ngram_size = static_cast<int>(tc.find("ngram_size") ? tc.find("ngram_size")->as_int(3) : 3);
             cfg.ple_heads_per_ngram = static_cast<int>(tc.find("heads_per_ngram") ? tc.find("heads_per_ngram")->as_int(8) : 8);
@@ -788,27 +789,8 @@ public:
             cfg.ple_conv_kernel = static_cast<int>(tc.find("ple_conv_kernel_size") ? tc.find("ple_conv_kernel_size")->as_int(4) : 4);
             const int split_parts = static_cast<int>(tc.find("split_ngram_parts") ? tc.find("split_ngram_parts")->as_int(128) : 128);
 
-            std::string ng_path = ple_override;
-            if (ng_path.empty()) {
-                fs::path cand = root / "ngram_int8_row128.bin";
-                if (fs::is_regular_file(cand)) ng_path = cand.string();
-            }
-
-            if (!ng_path.empty() || is_xebit4) {
-                if (ng_path.empty()) {
-                    throw std::runtime_error("SafetensorsSet: missing ngram_int8_row128.bin (place in model dir or pass --ple <path>)");
-                }
-                cfg.n_embd_per_layer = split_parts;
-                ple_bin_path = ng_path;
-                MappedFile ng_hdr_mf(ple_bin_path, /*random_access=*/true);
-                ple_header = parse_ple_ngram_bin_header(ng_hdr_mf.data, ng_hdr_mf.size);
-                has_ple_bin = true;
-                cfg.ple_eos_token_id = static_cast<int>(ple_header.bos_token_id);
-                cfg.ple_layer_multipliers = ple_header.multipliers;
-                cfg.ple_head_offsets = ple_header.head_offsets;
-                cfg.ple_head_vocab_sizes = ple_header.vocab_sizes;
-            } else {
-                const std::string ple_pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) + ".ple.ple_embedding.";
+            const std::string ple_pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) + ".ple.ple_embedding.";
+            auto load_checkpoint_ple_meta = [&]() {
                 auto read_i64_vec = [&](const std::string& tname) -> std::vector<int64_t> {
                     const SFTensorInfo& ti = require(tname);
                     if (ti.ggml_type != GGML_I64 || (ti.nbytes % 8u) != 0u) {
@@ -832,6 +814,88 @@ public:
                 };
                 std::transform(offs.begin(), offs.end(), cfg.ple_head_offsets.begin(), ple_u32);
                 std::transform(vszs.begin(), vszs.end(), cfg.ple_head_vocab_sizes.begin(), ple_u32);
+            };
+
+            std::string ng_path = ple_override;
+            if (ng_path.empty()) {
+                fs::path bf16_cand = root / "ngram_bf16.gguf";
+                fs::path bin_cand  = root / "ngram_int8_row128.bin";
+                if (fs::is_regular_file(bf16_cand)) ng_path = bf16_cand.string();
+                else if (fs::is_regular_file(bin_cand)) ng_path = bin_cand.string();
+            }
+
+            bool ng_is_gguf = false;
+            if (!ng_path.empty()) {
+                const bool has_gguf_ext = ng_path.size() >= 5 &&
+                                          ng_path.compare(ng_path.size() - 5, 5, ".gguf") == 0;
+                std::ifstream peek(ng_path, std::ios::binary);
+                char magic[4] = {};
+                if (peek && peek.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0) {
+                    ng_is_gguf = true;
+                } else if (has_gguf_ext) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF file missing or invalid magic: " + ng_path);
+                }
+            }
+
+            if (ng_is_gguf) {
+                load_checkpoint_ple_meta();
+                GGUFFile ple_gguf(ng_path);
+                const TensorInfo& ti = ple_gguf.require("per_layer_token_embd.weight");
+                if (ti.type != GGML_BF16 || ti.n_dims != 2 || ti.ne[0] == 0 || ti.ne[1] == 0) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF must contain 2D BF16 per_layer_token_embd.weight");
+                }
+                if (ti.ne[0] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    ti.ne[1] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF per_layer_token_embd.weight dimensions overflow");
+                }
+                if (ti.offset > std::numeric_limits<uint64_t>::max() - ple_gguf.data_offset) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF tensor offset overflow");
+                }
+                const uint64_t foff = ple_gguf.data_offset + ti.offset;
+                const int dim = static_cast<int>(ti.ne[0]);
+                const int64_t nr = static_cast<int64_t>(ti.ne[1]);
+                const size_t row_bytes = static_cast<size_t>(dim) * 2u;
+                const size_t file_sz = ti.file_ptr ? ti.file_ptr->size : 0u;
+                if (foff > file_sz ||
+                    static_cast<uint64_t>(nr) > (file_sz - foff) / row_bytes) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF per_layer_token_embd.weight exceeds file size");
+                }
+                if (split_parts > 0 && dim != split_parts) {
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF row_dim=" + std::to_string(dim) +
+                                             " does not match checkpoint split_ngram_parts=" + std::to_string(split_parts));
+                }
+                for (size_t hi = 0; hi < cfg.ple_head_offsets.size() && hi < cfg.ple_head_vocab_sizes.size(); ++hi) {
+                    const uint64_t end_row = static_cast<uint64_t>(cfg.ple_head_offsets[hi]) +
+                                             static_cast<uint64_t>(cfg.ple_head_vocab_sizes[hi]);
+                    if (end_row > static_cast<uint64_t>(nr)) {
+                        throw std::runtime_error("SafetensorsSet: --ple GGUF has too few rows (" + std::to_string(nr) +
+                                                 ") for PLE head " + std::to_string(hi) + " (needs " + std::to_string(end_row) + ")");
+                    }
+                }
+                ple_sharded.file_paths = {ng_path};
+                ple_sharded.row_dim = dim;
+                ple_sharded.row_bytes = row_bytes;
+                ple_sharded.shards = {PleShardSpan{0, foff, 0, nr}};
+                ple_sharded.total_rows = nr;
+                ple_sharded.uniform_rows_per_shard = nr;
+                cfg.n_embd_per_layer = dim;
+                has_ple_sharded = true;
+                has_ple_bin = false;
+            } else if (!ng_path.empty() || is_xebit4) {
+                if (ng_path.empty()) {
+                    throw std::runtime_error("SafetensorsSet: missing ngram_bf16.gguf or ngram_int8_row128.bin (place in model dir or pass --ple <path>)");
+                }
+                cfg.n_embd_per_layer = split_parts;
+                ple_bin_path = ng_path;
+                MappedFile ng_hdr_mf(ple_bin_path, /*random_access=*/true);
+                ple_header = parse_ple_ngram_bin_header(ng_hdr_mf.data, ng_hdr_mf.size);
+                has_ple_bin = true;
+                cfg.ple_eos_token_id = static_cast<int>(ple_header.bos_token_id);
+                cfg.ple_layer_multipliers = ple_header.multipliers;
+                cfg.ple_head_offsets = ple_header.head_offsets;
+                cfg.ple_head_vocab_sizes = ple_header.vocab_sizes;
+            } else {
+                load_checkpoint_ple_meta();
 
                 std::unordered_map<std::string, int> path_to_idx;
                 ple_sharded.shards.reserve(static_cast<size_t>(split_parts));

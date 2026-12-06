@@ -383,6 +383,8 @@ inline std::atomic<bool>& xebit4_multi_gpu_flag() {
     return flag;
 }
 inline void xebit4_set_multi_gpu(bool multi_gpu) noexcept {
+    // Allow opting out of the legacy NEO 26.22 IOH WG<=8 cap on newer drivers (e.g. NEO 26.44+).
+    if (!env_flag("B70_MULTI_GPU_WG_CAP", true)) multi_gpu = false;
     xebit4_multi_gpu_flag().store(multi_gpu, std::memory_order_relaxed);
 }
 inline bool xebit4_is_multi_gpu() noexcept {

@@ -14,6 +14,8 @@
 
 #ifndef B70_SHARED_HOST_ONLY
   #include "device.hpp"
+  #include "xe2_fa2_esimd.hpp"
+  #include "xe2_gdn_xmx.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -2120,6 +2122,14 @@ inline void launch_gqa_flash_attn_256_xmx(
     (void)k_f16; (void)v_f16; (void)k_q8; (void)k_sc; (void)v_q8; (void)v_sc;
     const int gqa_ratio = n_heads / n_kv_heads;
     static const bool use_fa2 = env_flag("B70_FA2_XMX", true);
+    if (use_fa2 && M >= 32) {
+        sycl::event ev_fa2;
+        if (try_launch_esimd_fa2_256<Q8_KV>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                                            out, M, pos0, n_heads, n_kv_heads, scale, &ev_fa2)) {
+            prof_emit(std::move(ev_fa2));
+            return;
+        }
+    }
     if (use_fa2 && M >= 32 && (gqa_ratio == 8) && (n_heads % 8) == 0) {
         using KType = GqaFlashAttn256Fa2Kernel<Q8_KV>;
         const int n_h_groups = n_heads / KType::H_WG;
@@ -4356,6 +4366,9 @@ inline void launch_gdn_step_qwen4_impl(
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
         if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
+            if (try_launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k)) {
+                return;
+            }
             launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k);
             return;
         }

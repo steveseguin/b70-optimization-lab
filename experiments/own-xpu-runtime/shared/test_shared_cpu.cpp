@@ -1693,13 +1693,24 @@ static void test_xebit4_format_and_safetensors() {
         }
     }
 
-    // 4. Optional live read-only check of Qwen4-35B-A3B-XeBit4 directory (safetensors + tokenizer.json + PLE bin)
+    // 4. Optional live read-only check of Qwen4-35B-A3B-XeBit4 directory (safetensors + tokenizer.json + PLE bin/GGUF)
     const std::string live_dir = "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-XeBit4";
     if (b70::is_safetensors_dir(live_dir)) {
         b70::SafetensorsSet sf(live_dir);
         assert(sf.tensors.size() == 1702u);
         assert(sf.cfg.arch == "qwen4exp" && sf.cfg.is_xebit4_hf && sf.cfg.hf_gdn_grouped);
-        assert(sf.has_ple_bin && sf.ple_header.num_rows == 160003584ull);
+        assert((sf.has_ple_sharded && sf.ple_sharded.total_rows == 160003584ll && sf.ple_sharded.row_dim == 128) ||
+               (sf.has_ple_bin && sf.ple_header.num_rows == 160003584ull));
+        const std::string bin_ple = live_dir + "/ngram_int8_row128.bin";
+        if (std::filesystem::is_regular_file(bin_ple)) {
+            b70::SafetensorsSet sf_bin(live_dir, bin_ple);
+            assert(sf_bin.has_ple_bin && sf_bin.ple_header.num_rows == 160003584ull);
+        }
+        const std::string gguf_ple = live_dir + "/ngram_bf16.gguf";
+        if (std::filesystem::is_regular_file(gguf_ple)) {
+            b70::SafetensorsSet sf_gg(live_dir, gguf_ple);
+            assert(sf_gg.has_ple_sharded && !sf_gg.has_ple_bin && sf_gg.ple_sharded.total_rows == 160003584ll);
+        }
         assert(sf.has_xebit4("lm_head_draft"));
         auto tok = b70::GGUFTokenizer::from_gguf(live_dir);
         assert(tok.vocab_size() > 248000 && tok.eos_id == 248046 && tok.eot_id == 248044);
