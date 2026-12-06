@@ -371,6 +371,7 @@ static int run_wide_bench(
     const int default_parity = (B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
     const int req_parity = b70::env_int("B70_WIDE_PARITY_STEPS", default_parity);
     const int parity_steps = (req_parity < 0) ? gen_n : std::min(gen_n, req_parity);
+    bool parity_failed = false;
     if (parity_steps > 0) {
         int matched_toks = 0;
         int total_toks = 0;
@@ -414,7 +415,8 @@ static int run_wide_bench(
         std::printf("WIDE_PARITY  slots=0..%d steps=%d/%d | tokens=%d/%d (%.2f%%) | exact_slots=%d/%d [%s]\n",
                     B - 1, parity_steps, gen_n, matched_toks, total_toks, match_pct,
                     exact_slots, B, (exact_slots == B) ? "EXACT PASS" : "DIFF");
-        if (first_bad_slot >= 0) {
+        parity_failed = (first_bad_slot >= 0);
+        if (parity_failed) {
             std::printf("WIDE_PARITY_FIRST_DIFF slot=%d step=%d wide=%d ref=%d\n",
                         first_bad_slot, first_bad_step, first_bad_wide, first_bad_ref);
         }
@@ -425,7 +427,7 @@ static int run_wide_bench(
         std::printf("%s%d", i ? "," : "", wide_gen[0][i]);
     }
     std::printf("\n");
-    return 0;
+    return parity_failed ? 1 : 0;
 }
 
 static std::string path_basename(const char* p) {
