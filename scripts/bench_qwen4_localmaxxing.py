@@ -936,6 +936,31 @@ def main(argv: list[str] | None = None) -> int:
             cards=cards,
         )
 
+        # Save the allowlisted startup evidence so --from-result cannot lose a known
+        # DFlash-2 mode when no live server is reachable. Legacy health lacks observed fields.
+        startup = {
+            key: health[key]
+            for key in ("spec", "observed_spec_kind")
+            if isinstance(health.get(key), str)
+        }
+        if startup:
+            result["spec_startup"] = startup
+
+    startup = result.get("spec_startup", {})
+    if isinstance(startup, dict) and any(
+        startup.get(key) == "dflash2" for key in ("spec", "observed_spec_kind")
+    ):
+        problem = (
+            "DFlash-2 is diagnostic-only in this harness: its submission builder describes "
+            "MTP, not a separate DFlash-2 drafter."
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic = {"benchmark_result": result, "validation_problems": [problem]}
+            args.out.write_text(json.dumps(diagnostic, indent=2) + "\n", encoding="utf-8")
+        print(problem, file=sys.stderr)
+        return 2
+
     eff_kv = args.kv or str(health.get("kv") or "f16")
     eff_ctx = args.ctx if args.ctx is not None else int(health.get("max_context") or 8192)
     eff_mtp = args.mtp if args.mtp is not None else int(health.get("mtp") or 0)
