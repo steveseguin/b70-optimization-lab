@@ -2,7 +2,9 @@
 """Unit tests for the b70 CLI: GGUF parser, catalog, two-axis presets, downloader, and daemon routing."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import struct
@@ -20,6 +22,52 @@ CLI_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(CLI_ROOT))
 
 from b70_cli import catalog, daemon, downloader, gguf, hardware, main, planner, tokenizer  # noqa: E402
+
+
+class TestPullEngineOptionScope(unittest.TestCase):
+    def test_model_pull_rejects_engine_only_options_before_any_lookup_or_download(self):
+        for option, args in (
+            ("--tarball", ["--tarball", "arcane.tar.gz"]),
+            ("--force", ["--force"]),
+        ):
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr),
+                    mock.patch.object(main, "resolve_model") as resolve,
+                    mock.patch.object(main, "pull_model") as pull,
+                    mock.patch.object(main, "install_inkling2_release") as install,
+                ):
+                    self.assertEqual(main.main(["pull", "qwen4", *args]), 1)
+                self.assertIn(f"Use --engine-only with {option}", stderr.getvalue())
+                resolve.assert_not_called()
+                pull.assert_not_called()
+                install.assert_not_called()
+
+    def test_engine_only_passes_local_tarball_and_force_to_installer(self):
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(main, "pull_model") as pull,
+            mock.patch.object(main, "install_inkling2_release", return_value=Path("engine")) as install,
+        ):
+            self.assertEqual(main.main(["pull", "--engine-only", "--tarball", "arcane.tar.gz", "--force"]), 0)
+        install.assert_called_once_with(force=True, local_tarball=Path("arcane.tar.gz"))
+        pull.assert_not_called()
+
+    def test_model_only_pull_still_supports_no_engine(self):
+        entry = mock.Mock(id="qwen4-35b-a3b", local_path=Path("model.gguf"))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(main, "resolve_model", return_value=entry) as resolve,
+            mock.patch.object(main, "pull_model") as pull,
+            mock.patch.object(main, "install_inkling2_release") as install,
+        ):
+            self.assertEqual(main.main(["pull", "qwen4", "--no-engine"]), 0)
+        resolve.assert_called_once_with("qwen4")
+        pull.assert_called_once_with(
+            entry, models_dir=None, include_drafter=True, include_vision=False, include_engine=False
+        )
+        install.assert_not_called()
 
 
 def _make_synthetic_gguf(

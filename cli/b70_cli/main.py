@@ -326,6 +326,11 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_pull(args: argparse.Namespace) -> int:
+    if not args.engine_only:
+        if args.tarball is not None:
+            raise ValueError("Use --engine-only with --tarball; no files were downloaded.")
+        if args.force:
+            raise ValueError("Use --engine-only with --force; no files were downloaded.")
     if args.engine_only:
         path = install_inkling2_release(
             force=args.force,
@@ -932,9 +937,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
-    p_pull.add_argument("--engine-only", action="store_true", help="Install/update the inkling2 engine binary release only.")
-    p_pull.add_argument("--tarball", default=None, help="Install engine from a local release tarball.")
-    p_pull.add_argument("--force", action="store_true", help="Re-unpack engine release even if already installed.")
+    p_pull.add_argument("--engine-only", action="store_true", help="Install/update the Arcane engine bundle without downloading models.")
+    p_pull.add_argument("--tarball", default=None, help="Install from a local release tarball (requires --engine-only).")
+    p_pull.add_argument("--force", action="store_true", help="Re-unpack an installed engine bundle (requires --engine-only).")
     p_pull.set_defaults(func=cmd_pull)
 
     p_run = sub.add_parser("run", help="Start a model and chat interactively (or run a one-shot --prompt).")
