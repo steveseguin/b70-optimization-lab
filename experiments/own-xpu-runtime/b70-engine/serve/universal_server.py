@@ -1513,6 +1513,14 @@ def make_http_handler(
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
                     stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
 
+                # A wide slot cannot consume even the prompt in this case. Report
+                # the effective limit before committing a success/SSE response.
+                if replica.scheduler is not None and len(prompt_ids) > eng.ctx:
+                    raise ChatRequestError(
+                        f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
+                        f"effective context of {eng.ctx} tokens."
+                    )
+
                 stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
                 for ss in stop_strs:
                     if isinstance(tok, NativeEngineTokenizer):
