@@ -1,0 +1,422 @@
+#pragma once
+// Wave-8N Track A: direct P2P reduce fused with HC post-combine and grouped RMSNorm.
+// One work-group owns one token row and all four HC streams. Each source element is read once,
+// summed with the exact TP tree, and kept in registers across the four stream updates.
+
+#include "tp_allreduce.hpp"
+
+namespace b70 {
+
+inline bool tp_p2p_hc_fused_enabled() noexcept {
+    static const bool on = env_flag("B70_TP_P2P_HC_FUSED", true);
+    return on;
+}
+
+inline bool tp_p2p_hc_per_stream_enabled() noexcept {
+    static const bool on = env_flag("B70_TP_P2P_HC_PER_STREAM", false);
+    return on;
+}
+
+namespace detail {
+
+inline sycl::float4 ld_f4(const float* base, size_t idx4) noexcept {
+    const float* p = base + idx4 * 4u;
+    return sycl::float4(p[0], p[1], p[2], p[3]);
+}
+
+inline void st_f4(float* base, size_t idx4, sycl::float4 v) noexcept {
+    float* p = base + idx4 * 4u;
+    p[0] = v.x(); p[1] = v.y(); p[2] = v.z(); p[3] = v.w();
+}
+
+inline void st_h4(sycl::half* base, size_t idx4, sycl::float4 y) noexcept {
+    sycl::half* p = base + idx4 * 4u;
+    p[0] = static_cast<sycl::half>(y.x());
+    p[1] = static_cast<sycl::half>(y.y());
+    p[2] = static_cast<sycl::half>(y.z());
+    p[3] = static_cast<sycl::half>(y.w());
+}
+
+inline void st_bf4(sycl::ext::oneapi::bfloat16* base, size_t idx4, sycl::uint2 packed) noexcept {
+    uint32_t words[2] = {packed.x(), packed.y()};
+    std::memcpy(base + idx4 * 4u, words, sizeof(words));
+}
+
+template <int TP>
+inline sycl::float4 tp_p2p_hc_sum4(
+    const float* s0, const float* s1, const float* s2, const float* s3, size_t i
+) noexcept {
+    static_assert(TP >= 2 && TP <= 4, "TP must be 2..4");
+    sycl::float4 v[TP];
+    v[0] = ld_f4(s0, i);
+    v[1] = ld_f4(s1, i);
+    if constexpr (TP >= 3) v[2] = ld_f4(s2, i);
+    if constexpr (TP >= 4) v[3] = ld_f4(s3, i);
+    return tp_p2p_tree_sum<TP>(v);
+}
+
+inline void tp_p2p_hc_pack_bf4(sycl::float4 v, sycl::uint2& p0, sycl::uint2& p1) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    uint16_t a0, b0, a1, b1, a2, b2, a3, b3;
+    bf16_split2(v.x(), a0, b0);
+    bf16_split2(v.y(), a1, b1);
+    bf16_split2(v.z(), a2, b2);
+    bf16_split2(v.w(), a3, b3);
+    p0 = sycl::uint2(static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16u),
+                     static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16u));
+    p1 = sycl::uint2(static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+                     static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
+}
+
+inline bool tp_p2p_hc_common_can_launch(
+    int tp, const float* const* srcs, float* res_hc, const float* inject, int M, int hc, int E
+) noexcept {
+    if (!tp_p2p_hc_fused_enabled() || tp < 2 || tp > 4 || !srcs || !res_hc || !inject ||
+        M < 1 || hc != 4 || E != 2048 || (reinterpret_cast<uintptr_t>(res_hc) & 15u) != 0u) {
+        return false;
+    }
+    for (int k = 0; k < tp; ++k) {
+        if (!srcs[k] || (reinterpret_cast<uintptr_t>(srcs[k]) & 15u) != 0u) return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+template <int TP>
+struct TpP2pHcCombineNorm2048Kernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 16;
+    static constexpr int WG = NSG * SG;
+
+    const float* s0;
+    const float* s1;
+    const float* s2;
+    const float* s3;
+    float* res_hc;
+    const float* inject;
+    const float* next_w_norm;
+    float* next_xn;
+    sycl::half* next_xn_fp16;
+    sycl::ext::oneapi::bfloat16* next_xn_bf16;
+    size_t next_xn_bf16_plane;
+    float eps;
+    sycl::local_accessor<float, 1> ssum;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const size_t m = it.get_group(0);
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int tid = sg_id * SG + lane;
+        const size_t row4 = m * 512u;
+
+        const sycl::float4 bv0 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid);
+        const sycl::float4 bv1 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid + 256);
+
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            const size_t ms = m * 4u + static_cast<unsigned>(s);
+            const float w_inj = 2.0f / (1.0f + sycl::exp(-inject[ms]));
+            float* rb = res_hc + ms * 2048u;
+            const float* wb = next_w_norm + static_cast<size_t>(s) * 2048u;
+            float* ob = next_xn + ms * 2048u;
+
+            const sycl::float4 rv0 = detail::ld_f4(rb, tid);
+            const sycl::float4 rv1 = detail::ld_f4(rb, tid + 256);
+            const sycl::float4 v0(rv0.x() + bv0.x() * w_inj, rv0.y() + bv0.y() * w_inj,
+                                  rv0.z() + bv0.z() * w_inj, rv0.w() + bv0.w() * w_inj);
+            const sycl::float4 v1(rv1.x() + bv1.x() * w_inj, rv1.y() + bv1.y() * w_inj,
+                                  rv1.z() + bv1.z() * w_inj, rv1.w() + bv1.w() * w_inj);
+            detail::st_f4(rb, tid, v0);
+            detail::st_f4(rb, tid + 256, v1);
+
+            const float acc = v0.x() * v0.x() + v0.y() * v0.y() + v0.z() * v0.z() + v0.w() * v0.w()
+                            + v1.x() * v1.x() + v1.y() * v1.y() + v1.z() * v1.z() + v1.w() * v1.w();
+            const float sg_s = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (s != 0) it.barrier(sycl::access::fence_space::local_space);
+            if (lane == 0) ssum[sg_id] = sg_s;
+            it.barrier(sycl::access::fence_space::local_space);
+            const float tot = sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
+            const float inv = sycl::rsqrt(tot * (1.0f / 2048.0f) + eps);
+
+            const sycl::float4 wv0 = detail::ld_f4(wb, tid);
+            const sycl::float4 wv1 = detail::ld_f4(wb, tid + 256);
+            const sycl::float4 y0(v0.x() * inv * wv0.x(), v0.y() * inv * wv0.y(),
+                                  v0.z() * inv * wv0.z(), v0.w() * inv * wv0.w());
+            const sycl::float4 y1(v1.x() * inv * wv1.x(), v1.y() * inv * wv1.y(),
+                                  v1.z() * inv * wv1.z(), v1.w() * inv * wv1.w());
+            detail::st_f4(ob, tid, y0);
+            detail::st_f4(ob, tid + 256, y1);
+            if (next_xn_fp16) {
+                sycl::half* hb = next_xn_fp16 + ms * 2048u;
+                detail::st_h4(hb, tid, y0);
+                detail::st_h4(hb, tid + 256, y1);
+            } else if (next_xn_bf16) {
+                sycl::uint2 p0a, p1a, p0b, p1b;
+                detail::tp_p2p_hc_pack_bf4(y0, p0a, p1a);
+                detail::tp_p2p_hc_pack_bf4(y1, p0b, p1b);
+                sycl::ext::oneapi::bfloat16* qb0 = next_xn_bf16 + ms * 2048u;
+                sycl::ext::oneapi::bfloat16* qb1 = next_xn_bf16 + next_xn_bf16_plane + ms * 2048u;
+                detail::st_bf4(qb0, tid, p0a);
+                detail::st_bf4(qb0, tid + 256, p0b);
+                detail::st_bf4(qb1, tid, p1a);
+                detail::st_bf4(qb1, tid + 256, p1b);
+            }
+        }
+    }
+};
+
+template <int TP>
+struct TpP2pHcCombine2048Kernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 16;
+    static constexpr int WG = NSG * SG;
+
+    const float* s0;
+    const float* s1;
+    const float* s2;
+    const float* s3;
+    float* res_hc;
+    const float* inject;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t m = it.get_group(0);
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const size_t row4 = m * 512u;
+        const sycl::float4 bv0 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid);
+        const sycl::float4 bv1 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid + 256);
+
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            const size_t ms = m * 4u + static_cast<unsigned>(s);
+            const float w_inj = 2.0f / (1.0f + sycl::exp(-inject[ms]));
+            float* rb = res_hc + ms * 2048u;
+            const sycl::float4 rv0 = detail::ld_f4(rb, tid);
+            const sycl::float4 rv1 = detail::ld_f4(rb, tid + 256);
+            detail::st_f4(rb, tid, sycl::float4(rv0.x() + bv0.x() * w_inj, rv0.y() + bv0.y() * w_inj,
+                                                rv0.z() + bv0.z() * w_inj, rv0.w() + bv0.w() * w_inj));
+            detail::st_f4(rb, tid + 256, sycl::float4(rv1.x() + bv1.x() * w_inj, rv1.y() + bv1.y() * w_inj,
+                                                      rv1.z() + bv1.z() * w_inj, rv1.w() + bv1.w() * w_inj));
+        }
+    }
+};
+
+template <int TP>
+struct TpP2pHcCombineNormStream2048Kernel {
+    static constexpr int SG = 16;
+    static constexpr int NSG = 16;
+    static constexpr int WG = NSG * SG;
+
+    const float* s0;
+    const float* s1;
+    const float* s2;
+    const float* s3;
+    float* res_hc;
+    const float* inject;
+    const float* next_w_norm;
+    float* next_xn;
+    sycl::half* next_xn_fp16;
+    sycl::ext::oneapi::bfloat16* next_xn_bf16;
+    size_t next_xn_bf16_plane;
+    float eps;
+    sycl::local_accessor<float, 1> ssum;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const size_t ms = it.get_group(0);
+        const size_t m = ms >> 2u;
+        const size_t s = ms & 3u;
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int tid = sg_id * SG + lane;
+        const size_t row4 = m * 512u;
+
+        const float w_inj = 2.0f / (1.0f + sycl::exp(-inject[ms]));
+        const sycl::float4 bv0 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid);
+        const sycl::float4 bv1 = detail::tp_p2p_hc_sum4<TP>(s0, s1, s2, s3, row4 + tid + 256);
+
+        float* rb = res_hc + ms * 2048u;
+        const float* wb = next_w_norm + s * 2048u;
+        float* ob = next_xn + ms * 2048u;
+
+        const sycl::float4 rv0 = detail::ld_f4(rb, tid);
+        const sycl::float4 rv1 = detail::ld_f4(rb, tid + 256);
+        const sycl::float4 v0(rv0.x() + bv0.x() * w_inj, rv0.y() + bv0.y() * w_inj,
+                              rv0.z() + bv0.z() * w_inj, rv0.w() + bv0.w() * w_inj);
+        const sycl::float4 v1(rv1.x() + bv1.x() * w_inj, rv1.y() + bv1.y() * w_inj,
+                              rv1.z() + bv1.z() * w_inj, rv1.w() + bv1.w() * w_inj);
+        detail::st_f4(rb, tid, v0);
+        detail::st_f4(rb, tid + 256, v1);
+
+        const float acc = v0.x() * v0.x() + v0.y() * v0.y() + v0.z() * v0.z() + v0.w() * v0.w()
+                        + v1.x() * v1.x() + v1.y() * v1.y() + v1.z() * v1.z() + v1.w() * v1.w();
+        const float sg_s = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) ssum[sg_id] = sg_s;
+        it.barrier(sycl::access::fence_space::local_space);
+        const float tot = sycl::reduce_over_group(sg, ssum[lane], sycl::plus<float>());
+        const float inv = sycl::rsqrt(tot * (1.0f / 2048.0f) + eps);
+
+        const sycl::float4 wv0 = detail::ld_f4(wb, tid);
+        const sycl::float4 wv1 = detail::ld_f4(wb, tid + 256);
+        const sycl::float4 y0(v0.x() * inv * wv0.x(), v0.y() * inv * wv0.y(),
+                              v0.z() * inv * wv0.z(), v0.w() * inv * wv0.w());
+        const sycl::float4 y1(v1.x() * inv * wv1.x(), v1.y() * inv * wv1.y(),
+                              v1.z() * inv * wv1.z(), v1.w() * inv * wv1.w());
+        detail::st_f4(ob, tid, y0);
+        detail::st_f4(ob, tid + 256, y1);
+        if (next_xn_fp16) {
+            sycl::half* hb = next_xn_fp16 + ms * 2048u;
+            detail::st_h4(hb, tid, y0);
+            detail::st_h4(hb, tid + 256, y1);
+        } else if (next_xn_bf16) {
+            sycl::uint2 p0a, p1a, p0b, p1b;
+            detail::tp_p2p_hc_pack_bf4(y0, p0a, p1a);
+            detail::tp_p2p_hc_pack_bf4(y1, p0b, p1b);
+            sycl::ext::oneapi::bfloat16* qb0 = next_xn_bf16 + ms * 2048u;
+            sycl::ext::oneapi::bfloat16* qb1 = next_xn_bf16 + next_xn_bf16_plane + ms * 2048u;
+            detail::st_bf4(qb0, tid, p0a);
+            detail::st_bf4(qb0, tid + 256, p0b);
+            detail::st_bf4(qb1, tid, p1a);
+            detail::st_bf4(qb1, tid + 256, p1b);
+        }
+    }
+};
+
+// Returns false when disabled or when the fixed HC=4, E=2048/alignment contract is not met.
+// No event dependencies are created; safe on discard-events queues.
+inline bool can_launch_tp_p2p_hc_combine_and_norm(
+    int tp, float* res_hc, const float* inject, const float* next_w_norm, float* next_xn,
+    int M, int hc, int E,
+    sycl::half* next_xn_fp16 = nullptr,
+    sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
+    size_t next_xn_bf16_plane = 0
+) noexcept {
+    return tp_p2p_hc_fused_enabled() && tp >= 2 && tp <= 4 &&
+           res_hc && inject && next_w_norm && next_xn &&
+           M >= 1 && hc == 4 && E == 2048 &&
+           (reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u &&
+           (reinterpret_cast<uintptr_t>(next_w_norm) & 15u) == 0u &&
+           (reinterpret_cast<uintptr_t>(next_xn) & 15u) == 0u &&
+           (!next_xn_fp16 || (reinterpret_cast<uintptr_t>(next_xn_fp16) & 7u) == 0u) &&
+           (!next_xn_bf16 || ((reinterpret_cast<uintptr_t>(next_xn_bf16) & 7u) == 0u &&
+                              (next_xn_bf16_plane & 3u) == 0u &&
+                              next_xn_bf16_plane >= static_cast<size_t>(M) * 4u * 2048u));
+}
+
+inline bool can_launch_tp_p2p_hc_combine(
+    int tp, float* res_hc, const float* inject, int M, int hc, int E
+) noexcept {
+    return tp_p2p_hc_fused_enabled() && tp >= 2 && tp <= 4 &&
+           res_hc && inject && M >= 1 && hc == 4 && E == 2048 &&
+           (reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u;
+}
+
+inline bool launch_tp_p2p_hc_combine_and_norm(
+    sycl::queue& q, int tp, const float* const* srcs,
+    float* res_hc, const float* inject, const float* next_w_norm, float* next_xn,
+    int M, int hc, int E, float eps,
+    sycl::half* next_xn_fp16 = nullptr,
+    sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
+    size_t next_xn_bf16_plane = 0,
+    sycl::event* out_ev = nullptr
+) {
+    if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E) ||
+        !can_launch_tp_p2p_hc_combine_and_norm(tp, res_hc, inject, next_w_norm, next_xn, M, hc, E,
+                                               next_xn_fp16, next_xn_bf16, next_xn_bf16_plane)) {
+        return false;
+    }
+
+    const float* s2 = tp >= 3 ? srcs[2] : nullptr;
+    const float* s3 = tp >= 4 ? srcs[3] : nullptr;
+    sycl::event ev;
+    if (tp_p2p_hc_per_stream_enabled()) {
+        const sycl::nd_range<1> nr(static_cast<size_t>(M) * 4u * TpP2pHcCombineNormStream2048Kernel<2>::WG,
+                                   TpP2pHcCombineNormStream2048Kernel<2>::WG);
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNormStream2048Kernel<2>::NSG, h);
+            if (tp == 2) {
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<2>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            } else if (tp == 3) {
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<3>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            } else {
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<4>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            }
+        });
+    } else {
+        const sycl::nd_range<1> nr(static_cast<size_t>(M) * TpP2pHcCombineNorm2048Kernel<2>::WG,
+                                   TpP2pHcCombineNorm2048Kernel<2>::WG);
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNorm2048Kernel<2>::NSG, h);
+            if (tp == 2) {
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<2>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            } else if (tp == 3) {
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<3>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            } else {
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<4>{
+                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+            }
+        });
+    }
+    if (out_ev) *out_ev = std::move(ev);
+    return true;
+}
+
+inline bool launch_tp_p2p_hc_combine(
+    sycl::queue& q, int tp, const float* const* srcs,
+    float* res_hc, const float* inject, int M, int hc, int E,
+    sycl::event* out_ev = nullptr
+) {
+    if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E)) return false;
+    const float* s2 = tp >= 3 ? srcs[2] : nullptr;
+    const float* s3 = tp >= 4 ? srcs[3] : nullptr;
+    const sycl::nd_range<1> nr(static_cast<size_t>(M) * TpP2pHcCombine2048Kernel<2>::WG,
+                               TpP2pHcCombine2048Kernel<2>::WG);
+    sycl::event ev = q.submit([&](sycl::handler& h) {
+        if (tp == 2) {
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<2>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+        } else if (tp == 3) {
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<3>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+        } else {
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<4>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+        }
+    });
+    if (out_ev) *out_ev = std::move(ev);
+    return true;
+}
+
+} // namespace b70

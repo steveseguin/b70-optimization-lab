@@ -17,6 +17,7 @@
 #include "../../../shared/dispatch_m.hpp"
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
+#include "../../../shared/tp_p2p_hc_fused.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 
@@ -3814,6 +3815,129 @@ private:
         if (out != rk.d_partial) throw std::logic_error("Qwen4: P2P allreduce output is not the flipped partial buffer");
     }
 
+    // Wave-8N: fused direct GPU P2P reduce + HC post-combine (+ grouped RMSNorm) in ONE kernel launch
+    // (0-ULP bit-exact to separate TpP2pReduceF32 + HcPostCombineAndNorm2048; eliminates 80 launches/step
+    // and d_partial DRAM write/re-read across all TP=2/4 lanes).
+    template <class PreWaitFn, class AcquireXnFn>
+    inline bool try_allreduce_p2p_hc_combine_norm_rank(
+        int r, const char* lbl, size_t x_elems, int M,
+        const float* next_w_norm, AcquireXnFn&& acquire_xn_p, bool& out_xn_p_ready,
+        PreWaitFn&& while_inflight
+    ) {
+        auto& rk = ranks[r];
+        if (tp <= 1 || !use_p2p_allreduce(r, rk.d_partial, x_elems) ||
+            x_elems != static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd) ||
+            !can_launch_tp_p2p_hc_combine_and_norm(tp, rk.d_res_hc, rk.d_hc_inject, next_w_norm, rk.d_hc_xn,
+                                                   M, hc, cfg.n_embd)) {
+            return false;
+        }
+        const int dtag = (lbl && std::strstr(lbl, "moe")) ? TPAllReduce::DIAG_MOE
+                       : (lbl && std::strstr(lbl, "attn")) ? TPAllReduce::DIAG_ATTN
+                                                           : TPAllReduce::DIAG_OTHER;
+        ProfAccum* pr = prof_for_rank(r);
+        auto& q = devs[r].q;
+        sycl::event ev_mark, ev_red;
+        const double t0 = pr ? now_s() : 0.0;
+        decltype(acquire_xn_p()) xn_p{};
+        bool used_fused = false;
+        auto do_reduce = [&](const float* const* srcs, float* dst) -> sycl::event {
+            xn_p = acquire_xn_p();
+            out_xn_p_ready = xn_p.ready();
+            sycl::event ev;
+            if (launch_tp_p2p_hc_combine_and_norm(q, tp, srcs, rk.d_res_hc, rk.d_hc_inject,
+                                                  next_w_norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+                                                  xn_p.fp16, xn_p.bf16, xn_p.bf16_plane,
+                                                  pr ? &ev : nullptr)) {
+                used_fused = true;
+                return ev;
+            }
+            sycl::event ev_f = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, x_elems);
+            const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
+                                 : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
+            ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+            launch_hc_post_combine_and_norm(q, rk.d_res_hc, dst, rk.d_hc_inject,
+                                            next_w_norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+                                            xn_p.fp16, xn_p.bf16, xn_p.bf16_plane);
+            return ev_f;
+        };
+        float* out = allreduce.allreduce_p2p_rank_custom(
+            r, q, rk.p2p_partial.phase, x_elems,
+            std::forward<PreWaitFn>(while_inflight), do_reduce,
+            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag);
+        rk.p2p_partial.flip();
+        rk.d_partial = rk.p2p_partial.cur();
+        if (pr) {
+            pr->add_host(lbl, (now_s() - t0) * 1e3);
+            const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            if (used_fused) {
+                const double src_mult = tp_p2p_hc_per_stream_enabled() ? 4.0 : 1.0;
+                const double p2p_b = x_bytes * static_cast<double>(tp) * src_mult;
+                const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
+                                     : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
+                const double hc_b = static_cast<double>(M) * 3.0 * static_cast<double>(hc_dim) * 4.0 + extra_b;
+                pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
+            } else {
+                pr->add_event_detail("tp_p2p_reduce", ev_red, x_bytes * static_cast<double>(tp + 1));
+            }
+            pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red),
+                              x_bytes * static_cast<double>(tp - 1),
+                              /*count_in_busy=*/false);
+        }
+        if (out != rk.d_partial) throw std::logic_error("Qwen4: fused P2P+HC output is not the flipped partial buffer");
+        return true;
+    }
+
+    inline bool try_allreduce_p2p_hc_combine_rank(int r, const char* lbl, size_t x_elems, int M) {
+        auto& rk = ranks[r];
+        if (tp <= 1 || !use_p2p_allreduce(r, rk.d_partial, x_elems) ||
+            x_elems != static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd) ||
+            !can_launch_tp_p2p_hc_combine(tp, rk.d_res_hc, rk.d_hc_inject, M, hc, cfg.n_embd)) {
+            return false;
+        }
+        const int dtag = (lbl && std::strstr(lbl, "moe")) ? TPAllReduce::DIAG_MOE
+                       : (lbl && std::strstr(lbl, "attn")) ? TPAllReduce::DIAG_ATTN
+                                                           : TPAllReduce::DIAG_OTHER;
+        ProfAccum* pr = prof_for_rank(r);
+        auto& q = devs[r].q;
+        sycl::event ev_mark, ev_red;
+        const double t0 = pr ? now_s() : 0.0;
+        bool used_fused = false;
+        auto do_reduce = [&](const float* const* srcs, float* dst) -> sycl::event {
+            sycl::event ev;
+            if (launch_tp_p2p_hc_combine(q, tp, srcs, rk.d_res_hc, rk.d_hc_inject,
+                                         M, hc, cfg.n_embd, pr ? &ev : nullptr)) {
+                used_fused = true;
+                return ev;
+            }
+            sycl::event ev_f = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, x_elems);
+            ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_post_combine(q, rk.d_res_hc, dst, rk.d_hc_inject, M, hc, cfg.n_embd);
+            return ev_f;
+        };
+        float* out = allreduce.allreduce_p2p_rank_custom(
+            r, q, rk.p2p_partial.phase, x_elems,
+            []() noexcept {}, do_reduce,
+            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag);
+        rk.p2p_partial.flip();
+        rk.d_partial = rk.p2p_partial.cur();
+        if (pr) {
+            pr->add_host(lbl, (now_s() - t0) * 1e3);
+            const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            if (used_fused) {
+                const double p2p_b = x_bytes * static_cast<double>(tp);
+                const double hc_b = static_cast<double>(M) * 2.0 * static_cast<double>(hc_dim) * 4.0;
+                pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
+            } else {
+                pr->add_event_detail("tp_p2p_reduce", ev_red, x_bytes * static_cast<double>(tp + 1));
+            }
+            pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red),
+                              x_bytes * static_cast<double>(tp - 1),
+                              /*count_in_busy=*/false);
+        }
+        if (out != rk.d_partial) throw std::logic_error("Qwen4: fused P2P+HC output is not the flipped partial buffer");
+        return true;
+    }
+
     // Wave-8G: does this collective go over the BF16 wire? Only when the mode resolves the request to bf16
     // (never in lossless) and the collective is a decode-sized, aligned one: M <= kDecodeWireMaxRows rows,
     // x_elems >= 2048 and a multiple of 16 (the reducer's AVX-512 width), within the host wire buffers.
@@ -6278,13 +6402,21 @@ private:
                 run_qsa_block_rank(r, lw, M, pos0, nullptr, wide, false, attn_cur_p_ready);
             }
 
+            bool ffn_xn_p_ready = false;
+            bool attn_hc_fused = false;
+            auto get_ffn_p = [&]() { return acquire_hc_xn_p(lw.hc_ffn); };
             if (l == 0 && defer_ple_to_l0 && tp > 1 && !async_ple_inflight) {
                 double ple_host_ms = 0.0;
-                prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems, [&]() {
+                auto ple_overlap = [&]() {
                     double pt0 = pr ? now_s() : 0.0;
                     dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched, ple_row_start);
                     if (pr) ple_host_ms = (now_s() - pt0) * 1e3;
-                });
+                };
+                attn_hc_fused = try_allreduce_p2p_hc_combine_norm_rank(
+                    r, "tp_allreduce_attn", x_elems, M, lw.hc_ffn.norm, get_ffn_p, ffn_xn_p_ready, ple_overlap);
+                if (!attn_hc_fused) {
+                    prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems, ple_overlap);
+                }
                 // For tp > 1, Layer 0 allreduce's barrier already guaranteed every rank finished its PLE slice!
                 // And Layer 0 FFN's allreduce on this same in-order queue guarantees ple_upload finishes on all ranks
                 // before Layer 0 exits (so ple_ev_valid[r] stays 0 — zero redundant barrier on the next step!).
@@ -6301,12 +6433,15 @@ private:
                     }
                 }
             } else if (tp > 1) {
-                prof_allreduce_rank(r, "tp_allreduce_attn", rk.d_partial, x_elems);
+                attn_hc_fused = try_allreduce_p2p_hc_combine_norm_rank(
+                    r, "tp_allreduce_attn", x_elems, M, lw.hc_ffn.norm, get_ffn_p, ffn_xn_p_ready, []() noexcept {});
+                if (!attn_hc_fused) {
+                    prof_allreduce_rank(r, "tp_allreduce_attn", rk.d_partial, x_elems);
+                }
             }
 
-            bool ffn_xn_p_ready = false;
-            {
-                const HcXnScratchFlat ffn_p = acquire_hc_xn_p(lw.hc_ffn);
+            if (!attn_hc_fused) {
+                const HcXnScratchFlat ffn_p = get_ffn_p();
                 ffn_xn_p_ready = ffn_p.ready();
                 const double extra_b = ffn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
                                      : (ffn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
@@ -6318,21 +6453,30 @@ private:
 
             const CurPack ffn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true, nullptr, /*skip_norm=*/true, /*reuse_xn_p=*/ffn_xn_p_ready, /*emit_cur_fp16=*/(!wide && lw.has_shexp), nullptr, nullptr, wide);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
-            if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
 
             if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
-                const HcXnScratchFlat next_p = acquire_hc_xn_p(rk.layers[l + 1].hc_attn);
-                attn_xn_p_ready = next_p.ready();
-                const double extra_b = next_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
-                                     : (next_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
-                launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
-                                                rk.layers[l + 1].hc_attn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
-                                                next_p.fp16, next_p.bf16, next_p.bf16_plane);
+                auto get_next_p = [&]() { return acquire_hc_xn_p(rk.layers[l + 1].hc_attn); };
+                const bool moe_hc_fused = (tp > 1) && try_allreduce_p2p_hc_combine_norm_rank(
+                    r, "tp_allreduce_moe", x_elems, M, rk.layers[l + 1].hc_attn.norm, get_next_p, attn_xn_p_ready, []() noexcept {});
+                if (!moe_hc_fused) {
+                    if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
+                    const HcXnScratchFlat next_p = get_next_p();
+                    attn_xn_p_ready = next_p.ready();
+                    const double extra_b = next_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
+                                         : (next_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
+                    ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                    launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
+                                                    rk.layers[l + 1].hc_attn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+                                                    next_p.fp16, next_p.bf16, next_p.bf16_plane);
+                }
                 attn_norm_done = true;
             } else {
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+                const bool moe_hc_fused = (tp > 1) && try_allreduce_p2p_hc_combine_rank(r, "tp_allreduce_moe", x_elems, M);
+                if (!moe_hc_fused) {
+                    if (tp > 1) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
+                    ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+                    launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+                }
                 attn_xn_p_ready = false;
             }
 

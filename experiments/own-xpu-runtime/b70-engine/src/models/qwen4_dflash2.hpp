@@ -24,6 +24,7 @@
 #include "qwen4_dflash2_host.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/safetensors.hpp"
+#include "../../../shared/xe2_df2_attn.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 
@@ -54,6 +55,8 @@ inline constexpr int SCORE_R_TILE = 128;
 inline constexpr int ATTN_RH = 16;           // query rows per attention work-group
 inline constexpr int ATTN_NR = B * GQ;       // 64 query rows per kv head
 inline constexpr int ATTN_NRH = ATTN_NR / ATTN_RH;
+inline constexpr int ATTN_FAST_NCH = 32;     // Wave-8N: max spans per kv head for b70::df2_attn (pO / pM / pL stride)
+static_assert(ATTN_FAST_NCH >= ATTN_NCH, "qdf2: fast-attention span buffers must also hold the legacy spans");
 static_assert(HD == 128 && ATTN_CH == 8 * QSG && ATTN_NR % ATTN_RH == 0 && R % SCORE_R_TILE == 0, "qdf2: kernel geometry");
 
 #define QDF2_KERNEL_PROPS                                                                     \
@@ -1265,6 +1268,18 @@ public:
     // rows per fused attention work-group (bits do not depend on it).
     bool fused = ::b70::env_flag("B70_DF2_FUSED", true);
     int attn_rh_ = (::b70::env_int("B70_DF2_ATTN_RH", 8) == 16) ? 16 : 8;   // fused-path query rows per attention group
+    // Wave-8N: shared fast DFlash-2 attention (shared/xe2_df2_attn.hpp: Q in registers, no Q / running-state SLM,
+    // vector K loads, one softmax sub-group per row) on the fused path. B70_DF2_ATTN_FAST:
+    //   1 (default) CH = 128 with AttnFusedK's spans: bit-identical to AttnFusedK (0 ULP), 1.7-2.3x per layer.
+    //   2           dimension-split CH = 32 (nk <= 128) / 64: 2.1-3.3x per layer, ~1e-6 relative on the attention
+    //               output (drafter only: moves acceptance, never the emitted tokens).
+    //   0           Wave-8M AttnFusedK<B70_DF2_ATTN_RH> for A/B.
+    // Sweeps (mode 2, or mode 1 made inexact): B70_DF2_ATTN_CH (32 | 64 | 128), B70_DF2_ATTN_NCH (span cap 1 .. 32),
+    // B70_DF2_ATTN_SPAN (keys per span).
+    int attn_fast_ = std::clamp(::b70::env_int("B70_DF2_ATTN_FAST", 1), 0, 2);
+    int attn_ch_ = ::b70::env_int("B70_DF2_ATTN_CH", 0);
+    int attn_nch_cap_ = std::clamp(::b70::env_int("B70_DF2_ATTN_NCH", ATTN_NCH), 1, ATTN_FAST_NCH);
+    int attn_span_ = std::max(0, ::b70::env_int("B70_DF2_ATTN_SPAN", 0));
     std::vector<RankBufs> rb;
     size_t vram_bytes = 0;
 
@@ -1378,9 +1393,9 @@ public:
             b.ah = zalloc(static_cast<size_t>(B) * QD);
             b.gu = zalloc(static_cast<size_t>(B) * GU);
             b.act = zalloc(static_cast<size_t>(B) * F);
-            b.pO = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_NCH * HD);
-            b.pM = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_NCH);
-            b.pL = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_NCH);
+            b.pO = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH * HD);   // legacy kernels use stride ATTN_NCH
+            b.pM = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH);
+            b.pL = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH);
             b.lm_cap = std::max(1, lm_rows[static_cast<size_t>(r)]);
             b.logits = zalloc(static_cast<size_t>(MAX_DRAFT) * static_cast<size_t>(b.lm_cap));
             b.tk_sv = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK_AG * TOPK);
@@ -1556,8 +1571,9 @@ public:
                                        QkNormRopeK{qb, kvb, qn, kn, invf, P0, eps, slm});
                     }));
                 }
-                if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
-                else               attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
+                if (attn_fast_)         attn_fast(q, b, L, P0, lo, nctx, nk, Mb, scale);
+                else if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
+                else                    attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
                 ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
                 conv_res_norm(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh, Mb, 0, eps);
 
@@ -1739,6 +1755,63 @@ public:
         ::b70::prof_emit(q.memcpy(h_scores_.data(), b.scores, static_cast<size_t>(n) * TOPK * TOPK * sizeof(float)));
         q.wait_and_throw();
         return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
+    }
+
+    // Wave-8N fast path: b70::df2_attn::SpanK over the Qwen4 layout (q [B][QD], block k | v in kvb [B][KVS], FP16 ring
+    // [RING][KVD], causal block, window WIN), + CombK when the plan needs several spans. Writes b.ah.
+    // (Mode 1's plan has AttnFusedK's span count, so CombK runs exactly when AttnFusedK would launch AttnCombK.)
+    ::b70::df2_attn::Plan attn_fast_plan(int nk) const {
+        if (attn_fast_ == 1 && attn_ch_ == 0 && attn_span_ == 0 && attn_nch_cap_ == ATTN_NCH)
+            return ::b70::df2_attn::plan_for(nk, ATTN_NCH, ATTN_CH);   // AttnFusedK's spans: bit-identical
+        return ::b70::df2_attn::plan_for(nk, attn_nch_cap_, attn_ch_, attn_span_);
+    }
+    void attn_fast(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int Mb, float scale) const {
+        namespace da = ::b70::df2_attn;
+        static_assert(da::HD == HD && QD == HQ * HD && KVS == 2 * KVD && (RING & (RING - 1)) == 0, "qdf2: df2_attn layout");
+        da::Geom g;
+        g.q = b.qb;
+        g.q_ld = QD;
+        g.kb = b.kvb;
+        g.vb = b.kvb + KVD;
+        g.kv_ld = KVS;
+        g.K = L.ring_k;
+        g.V = L.ring_v;
+        g.kd = KVD;
+        g.km = RING - 1;
+        g.P0 = P0;
+        g.win = WIN;
+        g.lo = lo;
+        g.nctx = nctx;
+        g.nk = nk;
+        g.nr = ATTN_NR;
+        g.nch_ld = ATTN_FAST_NCH;
+        g.scale = scale;
+        g.pO = b.pO;
+        g.pM = b.pM;
+        g.pL = b.pL;
+        g.out = b.ah;
+        g.out_ld = QD;
+        sycl::event es, ec;
+        const int nl = da::launch<GQ, true>(q, g, attn_fast_plan(nk), HKV, Mb * GQ, &es, &ec);
+        ::b70::prof_emit(es);
+        if (nl > 1) ::b70::prof_emit(ec);
+    }
+
+    // Wave-8N A/B hook: layer `layer`'s block attention on rank r's current qb / kvb (as the last forward left them, so
+    // the last layer's inputs) through AttnFusedK<8> (fast = false) or b70::df2_attn with the current plan settings
+    // (fast = true; attn_fast_ picks exact (1) or split (2)), into b.ah.
+    void attn_layer_ab(int r, sycl::queue& q, int layer, int P0, int n, bool fast) {
+        if (n < 1 || n > MAX_DRAFT || layer < 0 || layer >= NL || P0 < 0 || r < 0) throw std::out_of_range("qdf2: attn_layer_ab args");
+        auto& b = rb.at(static_cast<size_t>(r));
+        const auto& L = b.L[static_cast<size_t>(layer)];
+        const int Mb = n + 1;
+        const SpanPlan sp = plan_spans(P0);
+        const int nk = sp.nctx + Mb;
+        const int span = ATTN_CH * std::max(1, (nk + ATTN_CH * ATTN_NCH - 1) / (ATTN_CH * ATTN_NCH));
+        const int nch = (nk + span - 1) / span;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        if (fast) attn_fast(q, b, L, P0, sp.lo, sp.nctx, nk, Mb, scale);
+        else      attn_fused<8>(q, b, L, P0, sp.lo, sp.nctx, nk, span, nch, Mb, scale);
     }
 
 private:

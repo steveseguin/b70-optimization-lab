@@ -39,20 +39,22 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### C. Active Priority Queue (Wave-8N IN PROGRESS & Beyond)
+### C. Completed Wave-8N (Verified, Committed & Pushed — FIRST 500+ TOK/S 100% LOSSLESS!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **N1** | **Fused `TpP2pReduce + hc_post_combine_and_norm`** (`shared/tp_p2p_hc_fused.hpp` -> `TpP2pHcCombineNorm2048Kernel<TP>` + `TpP2pHcCombine2048Kernel<TP>`) | **DONE** | `105/105` `memcmp`-exact (0-ULP), `0 B` spill at `128-GRF`; eliminated all 80 `hc_combine` launches/step + `d_partial` DRAM write & 4× re-read! Live `4× XeBit4 lossless` jumped `366.51 →` **`434.24 tok/s` avg (`+18.5%`, code `502.82`, maths `503.88`, prose `296.02`)**! Live A/B proved `1 WG/m` (`FUSED_ROW`) beats `1 WG/(m,s)` by `+60.5 tok/s` on real PCIe P2P (`434.2` vs `373.8`). |
+| **N2** | **True Unified Framework Phase 1: Shared Fast DFlash-2 Attention (`shared/xe2_df2_attn.hpp`) + `inkling2/` Retirement Blueprint (`notes/2026-12-06-inkling2-unification-plan.md`)** | **DONE** | Parameterized for BOTH Qwen4 (`HQ=16/HKV=2/G=8`) AND Inkling-2-Mini drafter (`HQ=32/HKV=8/G=4`), `0 B` spill at `128-GRF`. Default `ATTN=1` is `100%` bitwise identical and cuts `df2_trunk` `0.771 →` **`0.648 ms/step`** (`-16.0%` vs W8M, `-22.0%` vs W8L); opt-in `ATTN=2` (`DK_SPLIT`) hits **`435.15 tok/s` avg / `505.41` maths**! `4× Full BF16` hits `319.9` lossless code / **`397.6` speed code**; `1× XeBit4 speed` **`318.19` avg**. `2,630/2,630` non-inkling `.ze_info` `0 B` spill, `5/5` lanes `PARITY=EXACT`, `ZERO_NEW_GPU_FAULTS`. |
 
-#### P0 — Wave-8N (IN PROGRESS — Two Parallel Tracks)
-| ID | Task | Status | Why / Impact | Target Track |
-|---|---|---|---|---|
-| **N1** | **Fused `TpP2pReduce + hc_post_combine_and_norm`** (`shared/tp_p2p_hc_fused.hpp` -> `TpP2pHcCombineNorm2048Kernel<TP>`) | **IN PROGRESS** | Cuts **79 kernel launches/step** + eliminates `d_partial` DRAM write & 4× re-read across **ALL TP=2/4 lanes** (`XeBit4`, `GGUF`, `Full BF16`), 100% 0-ULP lossless. Pushes `4× XeBit4` toward **`460–510+ tok/s`** and `4× Full BF16` toward **`330+ tok/s`**! | Parallel Track A (Kimi `max` on Cards 4–5/4) |
-| **N2** | **True Unified Framework Phase 1: Shared Fast DFlash-2 Attention (`shared/xe2_df2_attn.hpp`) + `inkling2/` Retirement Blueprint** | **IN PROGRESS** | Promotes `inkling2`'s `DK_SPLIT` short-ctx DFlash-2 attention (`df2_attn_short1c`, `CH=32/64`) into `shared/` (directly attacking Opus's #1 remaining 24–43% `df2_trunk` bottleneck on Qwen4!) AND establishes the phased `inkling2_graph.hpp` migration plan to delete `inkling2_single_tu.cpp` / `inkling2_wide_tu.cpp` / `B70_NO_INKLING`. | Parallel Track B (Opus `xhigh` on Card 5) |
+---
 
-#### P1 — Wave-8O (High-Impact Performance & Coverage)
-| ID | Task | Why / Impact |
-|---|---|---|
-| **O1** | **Complete `inkling2/` Silo Retirement** (`inkling2_graph.hpp` parity & Mega-Win #62 speed gate, then remove `inkling2_single_tu.cpp`, `inkling2_wide_tu.cpp`, `B70_NO_INKLING`) | Achieves true 100% unified Arcane framework. |
-| **O2** | **7 Shared I-Quant GPU Kernels (`Q5`: `IQ1_M`, `IQ2_S/XS/XXS`, `IQ3_S/XXS`, `IQ4_XS`)** | Unlocks `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.6 GB`, fits 16 GB cards + huge KV on 32 GB B70) AND `Inkling-2-Mini-GSQ-RCO-GGUF`. |
-| **O3** | **Driver / Compiler Follow-Ups (`ocloc 26.44 + IGC 2.43.9` full AOT A/B; optional `oneAPI 2026.2` side-by-side; sysfs `pcie_aspm` / `min_freq` note)** | Quantifies whether compiling AOT with newer IGC `2.43.9` yields extra kernel speed with `0 B` spill. |
+### D. Active Priority Queue (Wave-8O IN PROGRESS & Beyond)
+
+#### P1 — Wave-8O (IN PROGRESS — Two Parallel Tracks)
+| ID | Task | Status | Why / Impact |
+|---|---|---|---|
+| **O1** | **True Unified Framework Phase 2 (`inkling2/` Retirement Milestones `M1` Parity Harness + `M2a` Shared `xe2_nvfp4.hpp`)** | **IN PROGRESS (Opus `xhigh`, Card 5)** | Covers 20/24 physical Inkling-2-Mini layers (most decode bytes) in a clean `128-GRF` `0 B`-spill shared NVFP4 engine (`shared/xe2_nvfp4.hpp`), also unlocking `LFM3` & `Q1` NVFP4! |
+| **O2** | **7 Shared I-Quant GPU Kernels (`Q5`: `shared/xe2_iquant_gguf.hpp` -> `IQ1_M`, `IQ2_S/XS/XXS`, `IQ3_S/XXS`, `IQ4_XS` dense + MoE)** | **IN PROGRESS (Kimi `max`, Card 4)** | Unlocks `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.6 GB`, already on NVMe + canonical lossless BF16 PLE) AND `Inkling-2-Mini-GSQ-RCO-GGUF` (fits Qwen4 core weights on 16 GB cards + huge KV on 32 GB B70). |
+| **O3** | **Driver / Compiler Follow-Ups (`ocloc 26.44 + IGC 2.43.9` full AOT A/B; optional `oneAPI 2026.2` side-by-side; sysfs `pcie_aspm` / `min_freq` note)** | **QUEUED (Neon)** | Quantifies whether compiling AOT with newer IGC `2.43.9` yields extra kernel speed with `0 B` spill. |
 | **O4** | **Opt-in `--ple-vram` on 2×/4×/6× (`R3`) + Official Qwen4 NVFP4 QAT KV (`Q1`)** | Eliminates cold NVMe prefill stalls (`30–100 ms -> <0.02 ms`) and gives 4× context capacity (512K–1M on `1× B70`). |
 | **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | Pushes every remaining decode & long-ctx bottleneck. |
 

@@ -1650,13 +1650,14 @@ struct TPAllReduce {
     //   3. ONE barrier: every rank's partial is complete AND every rank's previous reduce (which read the other phase
     //      on every card) has finished, since each rank drained its in-order queue before arriving;
     //   4. launch the reduce asynchronously on q. No second barrier, no host wait after it, no copy.
-    template <class PreWaitFn>
-    float* allreduce_p2p_rank(
+    template <class PreWaitFn, class ReduceFn>
+    float* allreduce_p2p_rank_custom(
         int r,
         sycl::queue& q,
         uint32_t in_phase,
         size_t count,
         PreWaitFn&& while_inflight,
+        ReduceFn&& reduce_fn,
         sycl::event* out_mark = nullptr,
         sycl::event* out_reduce = nullptr,
         int diag_tag = DIAG_OTHER
@@ -1709,7 +1710,7 @@ struct TPAllReduce {
         const float* srcs[TP_MAX_RANKS]{};
         for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][ph];
         float* dst = p2p_own[r][ph ^ 1u];
-        sycl::event ev_red = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, count);
+        sycl::event ev_red = reduce_fn(srcs, dst);
         if (out_reduce) *out_reduce = std::move(ev_red);
         if (diag) {
             const int64_t t5 = clk_ns();
@@ -1725,6 +1726,25 @@ struct TPAllReduce {
             bk.total_ns     += static_cast<double>(t5 - t0);
         }
         return dst;
+    }
+
+    template <class PreWaitFn>
+    float* allreduce_p2p_rank(
+        int r,
+        sycl::queue& q,
+        uint32_t in_phase,
+        size_t count,
+        PreWaitFn&& while_inflight,
+        sycl::event* out_mark = nullptr,
+        sycl::event* out_reduce = nullptr,
+        int diag_tag = DIAG_OTHER
+    ) {
+        return allreduce_p2p_rank_custom(
+            r, q, in_phase, count, std::forward<PreWaitFn>(while_inflight),
+            [&](const float* const* srcs, float* dst) {
+                return launch_tp_p2p_reduce_f32(q, tp, srcs, dst, count);
+            },
+            out_mark, out_reduce, diag_tag);
     }
 
     int64_t t3_skew_ns(uint32_t phase) const noexcept {
