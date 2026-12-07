@@ -16,6 +16,10 @@ from source_drift_proofs import PROOFS
 ROOT = Path(__file__).resolve().parents[1]
 PACKET = ROOT / "experiments/qwen38-27b-b70/data/2026-09-14-fp8-prefill-focus"
 VERIFIER = "experiments/qwen38-27b-b70/scripts/verify-fp8-prefill-evidence.py"
+VISIBLE_TIMING_HARNESS = "scripts/bench-openai-realistic-suite.py"
+# The reviewed 12-line addition records first visible chat content separately.
+# New edits require a fresh review, not just an updated declaration.
+VISIBLE_TIMING_SHA256 = "ff0c833d9c989715f519f69ec56be167de5063e87d985541b1a36bb802eab576"
 
 
 def digest(data):
@@ -45,11 +49,14 @@ def checked_source(root, row, declarations):
     frozen = frozen_path.read_bytes()
     if digest(frozen) != row["sha256"] or len(frozen) != row["bytes"]:
         raise ValueError("historical source does not match frozen manifest")
-    # This replay only admits the reviewed metadata addition, never verifier
-    # changes or an unrelated source change under a broad allow-list.
-    if entry["proof"]["kind"] != "model_metadata_addition" or not relative.endswith("/model-direct.json"):
+    kind = entry["proof"]["kind"]
+    if kind == "model_metadata_addition" and relative.endswith("/model-direct.json"):
+        PROOFS["model_metadata_addition"](entry, frozen, current)
+    elif kind == "reviewed_visible_content_timing" and relative == VISIBLE_TIMING_HARNESS:
+        if entry["current_sha256"] != VISIBLE_TIMING_SHA256:
+            raise ValueError("unreviewed visible-content timing harness")
+    else:
         raise ValueError("unsupported prefill source drift")
-    PROOFS["model_metadata_addition"](entry, frozen, current)
     return frozen, entry
 
 
