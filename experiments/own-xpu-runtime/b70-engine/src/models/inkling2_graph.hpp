@@ -1126,7 +1126,7 @@ public:
         if (position || batch < verify_max) throw std::logic_error("Attach the Inkling drafter before the first step");
         double parsed_cost[verify_max];
         std::copy_n(cost0, verify_max, parsed_cost);
-        inkling_spec::apply_cost_override(std::getenv("INK_SPEC_COST"), parsed_cost);
+        const bool parsed_adapt = !inkling_spec::apply_checked_cost_override(std::getenv("INK_SPEC_COST"), parsed_cost);
         if (vocab_list.empty())
             if (const char* v = std::getenv("INK_DF2_VOCAB")) vocab_list = v;
         ink_df2::Target t{weights.at("token_embd.weight"), weight_f32("token_embd_norm.weight"),
@@ -1154,6 +1154,7 @@ public:
         taps = new_taps;
         df2 = std::move(new_df2);
         std::copy_n(parsed_cost, verify_max, cost0);
+        adapt_m8 = parsed_adapt;
     }
     bool supports_mtp() const override { return df2 != nullptr; }
     int mtp_draft_count() const override { return df2 ? spec_max : 0; }
@@ -1187,8 +1188,10 @@ public:
         const int room = std::min(max_new - 1, std::max(0, capacity - position - 1));
         const double np = double(std::max(0, position));
         double cost[verify_max];
+        const double m8_cost = adapt_m8 && sp.guessed >= 64 && sp.kept >= 3 * sp.checks ? 15.0 : cost0[verify_max - 1];
         for (int k = 0; k < verify_max; ++k) {
-            const double ck = cost0[k] + np * (kv1 * double((k + 16) / 16) + kvx * k);
+            const double base = k == verify_max - 1 ? m8_cost : cost0[k];
+            const double ck = base + np * (kv1 * double((k + 16) / 16) + kvx * k);
             cost[k] = std::isfinite(ck) && ck > 0.0 ? ck : cost0[k];
         }
         // Lookup guesses: the tokens after the most recent earlier occurrence of the last 4, 3 or 2 tokens.
@@ -1336,10 +1339,11 @@ private:
     static constexpr double kv1 = 6.2e-5, kvx = 3.85e-6, lk_decay = 0.9;
     static constexpr float lk_skip = 0.8f;
     static constexpr float qk_base[10] = {0.12f, 0.16f, 0.25f, 0.35f, 0.41f, 0.48f, 0.58f, 0.64f, 0.74f, 0.935f};
-    // Step cost (ms) of 1..8 rows at a short context on one B70 for the k choice (INK_SPEC_COST overrides): card 5,
-    // 2026-12-07, checks of one repeated token. Real guesses route to more experts (8 rows ~23.9 ms in a run), but this
-    // table chose better on the code and haiku prompts (191.6 / 166.3 tok/s against 188.7 / 163.1 with run costs).
+    // Mixed-policy step cost (ms) for 1..8 rows (INK_SPEC_COST overrides and disables adaptivity). After 64
+    // proposals, cumulative tokens/check >=4.0 (kept >=3*checks) selects the measured 15 ms M=8 arm; shorter chains
+    // keep this mixed arm. Code/Code256 and Haiku/Long measured best on opposite sides of that cutoff.
     double cost0[verify_max] = {9.5, 13.9, 16.2, 17.5, 19.1, 20.3, 21.5, 22.6};
+    bool adapt_m8 = true;
     static int prob_bucket(float p) { return !(p > 0.0f) ? 0 : p >= 0.9f ? 9 : int(p * 10.0f); }
     struct SpecState {
         // Prompt lookup index: for n = 2..4 each n-gram's most recent start among those ending before the newest token.

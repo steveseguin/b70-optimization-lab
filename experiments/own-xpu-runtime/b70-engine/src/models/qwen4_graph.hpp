@@ -23,11 +23,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -40,6 +43,278 @@
 #endif
 
 namespace b70 {
+
+// ---- R3 PLE VRAM (begin) ----
+// Opt-in VRAM-resident PLE row store: --ple-vram / B70_PLE_VRAM=1 (all heads or NVMe fallback) or
+// B70_PLE_VRAM=partial (as many whole heads as fit; the rest stay on NVMe). Default off: 1x behaviour and VRAM use
+// are unchanged. The table's rows are uploaded once, byte for byte (GGUF BF16/IQ4_NL, XeBit4 INT8+BF16 bin or
+// sharded BF16 safetensors), as segments sharded over the TP ranks by whole PLE head (each head is one contiguous
+// row range). A lookup gathers the needed raw rows on the owner card with one small kernel on a side queue, copies
+// them back (D2H, pageable) and runs the SAME host dequant_row() as the NVMe path into ple_host_buf, so the
+// embedding uploaded to every rank is bit-identical to the NVMe path by construction for every table format.
+// The table is never IPC-exported (an exported allocation holds host RAM 1:1); no malloc_host, no mlock.
+enum class PleVramMode : int { Off = 0, Full = 1, Partial = 2 };
+
+inline PleVramMode ple_vram_mode_from_env() {
+    const char* v = std::getenv("B70_PLE_VRAM");
+    if (!v || !*v) return PleVramMode::Off;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "partial" || s == "2") return PleVramMode::Partial;
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "full") return PleVramMode::Full;
+    if (s != "0" && s != "off" && s != "false" && s != "no") {
+        std::fprintf(stderr, "[qwen4] B70_PLE_VRAM=%s not understood (1|full|partial|0); --ple-vram stays off\n", v);
+    }
+    return PleVramMode::Off;
+}
+
+inline constexpr uint32_t PLE_VRAM_LOCAL_BITS = 24;               // row index inside a segment (< 16.7M rows)
+inline constexpr int PLE_VRAM_MAX_SEGS_PER_RANK = 64;             // segment index in the top bits of a 32-bit code
+static_assert((static_cast<uint64_t>(PLE_VRAM_MAX_SEGS_PER_RANK) << PLE_VRAM_LOCAL_BITS) <= (uint64_t(1) << 32));
+
+struct PleVramSeg {
+    int64_t row_lo = 0;     // [row_lo, row_hi): global table rows held by this segment
+    int64_t row_hi = 0;
+    int head = -1;
+    int rank = -1;          // owner card (TP rank)
+    int local = -1;         // index in the owner's segment table
+    uint8_t* dev = nullptr; // (row_hi - row_lo) * row_bytes raw table bytes on the owner card
+};
+
+struct PleVramPlan {
+    std::vector<PleVramSeg> segs;      // resident segments, sorted by row_lo
+    std::vector<size_t> table_bytes;   // per rank: resident table bytes
+    std::vector<size_t> need_bytes;    // per rank: table + gather scratch (0 when the rank holds nothing)
+    size_t full_need_max = 0;          // per-rank need of the balanced all-heads plan (largest rank)
+    int heads_total = 0;
+    int heads_resident = 0;
+    bool full() const noexcept { return heads_total > 0 && heads_resident == heads_total; }
+};
+
+// Gather scratch per owner card: cap_rows codes + cap_rows raw rows + the segment base table.
+inline size_t ple_vram_scratch_bytes(size_t cap_rows, size_t row_bytes) {
+    return cap_rows * (row_bytes + sizeof(uint32_t)) + static_cast<size_t>(PLE_VRAM_MAX_SEGS_PER_RANK) * sizeof(uint64_t);
+}
+
+// Pure host planner (no device calls; unit-tested by bench_w8s_ple_vram). Heads are assigned whole, in head order,
+// each to the rank with the most remaining budget that can hold it (ties: lowest rank), which balances equal-sized
+// heads round-robin. A head is split into segments of at most 2^24 rows and at most max_seg_bytes. avail[r] is the
+// card's usable budget for table + scratch; a rank pays scratch only once it owns a head. full_need_max is computed
+// with unlimited budgets so the fallback message can state what the full table needs per rank.
+inline PleVramPlan ple_vram_plan(const std::vector<uint32_t>& head_offsets, const std::vector<uint32_t>& head_vocab,
+                                 int n_heads, size_t row_bytes, int64_t n_rows, const std::vector<size_t>& avail,
+                                 size_t max_seg_bytes, size_t scratch_bytes) {
+    PleVramPlan plan;
+    const int tp = static_cast<int>(avail.size());
+    plan.heads_total = n_heads;
+    plan.table_bytes.assign(static_cast<size_t>(tp), 0u);
+    plan.need_bytes.assign(static_cast<size_t>(tp), 0u);
+    if (tp <= 0 || n_heads <= 0 || row_bytes == 0 || n_rows <= 0 ||
+        static_cast<int>(head_offsets.size()) < n_heads || static_cast<int>(head_vocab.size()) < n_heads) {
+        plan.heads_total = 0;
+        return plan;
+    }
+    const int64_t rows_cap_bytes = static_cast<int64_t>(std::max<size_t>(max_seg_bytes / row_bytes, 1u));
+    const int64_t seg_rows_max = std::min<int64_t>(int64_t(1) << PLE_VRAM_LOCAL_BITS, rows_cap_bytes);
+    auto segs_of = [&](int h) -> int64_t {
+        const int64_t v = static_cast<int64_t>(head_vocab[static_cast<size_t>(h)]);
+        return (v + seg_rows_max - 1) / seg_rows_max;
+    };
+    auto head_bytes = [&](int h) -> size_t {
+        return static_cast<size_t>(head_vocab[static_cast<size_t>(h)]) * row_bytes;
+    };
+    // Unlimited-budget balanced plan: what each rank would hold with every head resident.
+    {
+        std::vector<size_t> held(static_cast<size_t>(tp), 0u);
+        for (int h = 0; h < n_heads; ++h) {
+            int best = 0;
+            for (int r = 1; r < tp; ++r) if (held[static_cast<size_t>(r)] < held[static_cast<size_t>(best)]) best = r;
+            held[static_cast<size_t>(best)] += head_bytes(h);
+        }
+        for (int r = 0; r < tp; ++r) {
+            const size_t need = held[static_cast<size_t>(r)] ? held[static_cast<size_t>(r)] + scratch_bytes : 0u;
+            plan.full_need_max = std::max(plan.full_need_max, need);
+        }
+    }
+    std::vector<int> segs_used(static_cast<size_t>(tp), 0);
+    for (int h = 0; h < n_heads; ++h) {
+        const uint64_t off = head_offsets[static_cast<size_t>(h)];
+        const uint64_t vs = head_vocab[static_cast<size_t>(h)];
+        if (vs == 0 || off + vs > static_cast<uint64_t>(n_rows)) continue;   // invalid head stays on NVMe
+        const size_t hb = head_bytes(h);
+        const int hs = static_cast<int>(segs_of(h));
+        int best = -1;
+        size_t best_left = 0;
+        for (int r = 0; r < tp; ++r) {
+            const size_t a = avail[static_cast<size_t>(r)];
+            const size_t used = plan.need_bytes[static_cast<size_t>(r)];
+            const size_t add = hb + (plan.table_bytes[static_cast<size_t>(r)] == 0u ? scratch_bytes : 0u);
+            if (used > a || add > a - used) continue;
+            if (segs_used[static_cast<size_t>(r)] + hs > PLE_VRAM_MAX_SEGS_PER_RANK) continue;
+            const size_t left = a - used - add;
+            if (best < 0 || left > best_left) { best = r; best_left = left; }
+        }
+        if (best < 0) continue;
+        const size_t add = hb + (plan.table_bytes[static_cast<size_t>(best)] == 0u ? scratch_bytes : 0u);
+        plan.need_bytes[static_cast<size_t>(best)] += add;
+        plan.table_bytes[static_cast<size_t>(best)] += hb;
+        for (int64_t s = 0; s < hs; ++s) {
+            PleVramSeg sg;
+            sg.row_lo = static_cast<int64_t>(off) + s * seg_rows_max;
+            sg.row_hi = std::min<int64_t>(sg.row_lo + seg_rows_max, static_cast<int64_t>(off + vs));
+            sg.head = h;
+            sg.rank = best;
+            sg.local = segs_used[static_cast<size_t>(best)]++;
+            plan.segs.push_back(sg);
+        }
+        ++plan.heads_resident;
+    }
+    std::sort(plan.segs.begin(), plan.segs.end(),
+              [](const PleVramSeg& a, const PleVramSeg& b) { return a.row_lo < b.row_lo; });
+    return plan;
+}
+
+// Resident segment holding `row`, or nullptr (segs sorted by row_lo, disjoint).
+inline const PleVramSeg* ple_vram_find(const std::vector<PleVramSeg>& segs, int64_t row) noexcept {
+    auto it = std::upper_bound(segs.begin(), segs.end(), row,
+                               [](int64_t v, const PleVramSeg& s) { return v < s.row_lo; });
+    if (it == segs.begin()) return nullptr;
+    --it;
+    return (row < it->row_hi) ? &*it : nullptr;
+}
+
+inline uint32_t ple_vram_code(const PleVramSeg& s, int64_t row) noexcept {
+    return (static_cast<uint32_t>(s.local) << PLE_VRAM_LOCAL_BITS) | static_cast<uint32_t>(row - s.row_lo);
+}
+
+// out[k] = raw row codes[k] in 16-bit units (every PLE row size is even: BF16 256 B, INT8+BF16 130 B, IQ4_NL 72 B).
+// bases: the owner card's segment table in device memory (no dynamically indexed kernel-argument array, so no
+// private memory). Pure copies: the gathered bytes equal the table bytes.
+inline sycl::event launch_ple_vram_gather(sycl::queue& q, const uint64_t* bases, const uint32_t* codes, int n,
+                                          uint32_t units16, uint16_t* out) {
+    const size_t total = static_cast<size_t>(n) * units16;
+    return q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> gid) {
+        const size_t g = gid[0];
+        const size_t k = g / units16;
+        const size_t u = g - k * units16;
+        const uint32_t code = codes[k];
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(bases[code >> PLE_VRAM_LOCAL_BITS]));
+        out[g] = src[static_cast<size_t>(code & ((1u << PLE_VRAM_LOCAL_BITS) - 1u)) * units16 + u];
+    });
+}
+// Per owner card gather state (one per TP rank). The device pointers are allocations of that rank's DeviceContext.
+struct PleVramCard {
+    std::mutex mu;                    // one gather at a time per card (callers lock owners in ascending order)
+    std::mutex err_mu;
+    std::exception_ptr async_err;     // explicit async handler sink (prevents SYCL default-handler terminate)
+    std::optional<sycl::queue> q;     // in-order side queue on the card's context (own events, not behind compute)
+    uint64_t* d_bases = nullptr;      // [PLE_VRAM_MAX_SEGS_PER_RANK] segment base addresses
+    uint32_t* d_codes = nullptr;      // [cap_rows] (segment << 24) | row-in-segment
+    uint16_t* d_raw = nullptr;        // [cap_rows * row_bytes / 2] gathered raw rows
+    size_t cap_rows = 0;
+    std::vector<uint32_t> h_codes;    // pageable host staging (preallocated during activation; no malloc_host / mlock)
+    std::vector<int> h_slot;
+    std::vector<uint8_t> h_raw;
+    bool active = false;              // the card holds at least one segment
+
+    void check_async_err() {
+        std::exception_ptr ep;
+        {
+            std::lock_guard<std::mutex> lk(err_mu);
+            ep = async_err;
+            async_err = nullptr;
+        }
+        if (ep) std::rethrow_exception(ep);
+    }
+};
+
+// Caller holds vc.mu. Enqueue on the card's side queue the gather of every slot i in [i0, i1) whose row is
+// resident on card `owner`: codes H2D, gather kernel, raw rows D2H. Returns the row count (0: nothing enqueued).
+inline int ple_vram_card_submit(PleVramCard& vc, const std::vector<PleVramSeg>& segs, const int32_t* rows,
+                                int i0, int i1, int owner, size_t row_bytes) {
+    vc.h_codes.clear();
+    vc.h_slot.clear();
+    for (int i = i0; i < i1; ++i) {
+        const PleVramSeg* s = ple_vram_find(segs, rows[i]);
+        if (!s || s->rank != owner) continue;
+        vc.h_codes.push_back(ple_vram_code(*s, rows[i]));
+        vc.h_slot.push_back(i);
+    }
+    const int n = static_cast<int>(vc.h_codes.size());
+    if (n == 0) return 0;
+    if (static_cast<size_t>(n) > vc.cap_rows) {
+        throw std::logic_error("--ple-vram: gather of " + std::to_string(n) + " rows exceeds the " +
+                               std::to_string(vc.cap_rows) + "-row scratch");
+    }
+    const size_t raw_bytes = static_cast<size_t>(n) * row_bytes;
+    if (vc.h_raw.size() < raw_bytes) vc.h_raw.resize(raw_bytes);
+    sycl::queue& q = *vc.q;
+    q.memcpy(vc.d_codes, vc.h_codes.data(), static_cast<size_t>(n) * sizeof(uint32_t));
+    launch_ple_vram_gather(q, vc.d_bases, vc.d_codes, n, static_cast<uint32_t>(row_bytes / 2u), vc.d_raw);
+    q.memcpy(vc.h_raw.data(), vc.d_raw, raw_bytes);
+    return n;
+}
+
+// Caller holds vc.mu. Wait for the card's n gathered rows and dequantize them into host_buf (slot i at
+// i * head_dim) with the NVMe path's own dequant_row() and ple_scale, so the floats are bit-identical.
+inline void ple_vram_card_finish(PleVramCard& vc, int n, size_t row_bytes, uint32_t type, int head_dim, float scale,
+                                 float* host_buf) {
+    vc.q->wait_and_throw();   // in-order: codes H2D -> gather -> raw D2H all complete
+    vc.check_async_err();
+    for (int k = 0; k < n; ++k) {
+        float* dst = host_buf + static_cast<size_t>(vc.h_slot[static_cast<size_t>(k)]) * static_cast<size_t>(head_dim);
+        dequant_row(type, vc.h_raw.data() + static_cast<size_t>(k) * row_bytes, dst, head_dim);
+        if (scale != 1.0f) {
+            for (int d = 0; d < head_dim; ++d) dst[d] *= scale;
+        }
+    }
+}
+
+#if defined(__linux__)
+// One contiguous file run of table rows: rows [row, row + rows) live at mf[foff ...).
+struct PleVramRun {
+    const MappedFile* mf = nullptr;
+    uint64_t foff = 0;
+    int64_t rows = 0;
+};
+
+// Upload every segment byte for byte: pread runs of <= 16 MiB (resolve(row, max_rows) never crosses a file) into
+// two pageable stages, H2D on the owner card's side queue (queue_of(rank)) while the next run is read, and drop each
+// run's page cache once read so the host page cache does not grow.
+template <class QueueOf, class Resolve>
+inline void ple_vram_upload(const std::vector<PleVramSeg>& segs, size_t row_bytes, QueueOf&& queue_of, Resolve&& resolve) {
+    const int64_t run_rows_max = static_cast<int64_t>(std::max<size_t>((size_t(16) << 20) / row_bytes, 1u));
+    std::vector<uint8_t> stage[2] = {std::vector<uint8_t>(static_cast<size_t>(run_rows_max) * row_bytes),
+                                     std::vector<uint8_t>(static_cast<size_t>(run_rows_max) * row_bytes)};
+    sycl::event ev[2];
+    bool busy[2] = {false, false};
+    int k = 0;
+    try {
+        for (const PleVramSeg& s : segs) {
+            sycl::queue& q = queue_of(s.rank);
+            int64_t row = s.row_lo;
+            while (row < s.row_hi) {
+                const PleVramRun run = resolve(row, std::min<int64_t>(s.row_hi - row, run_rows_max));
+                if (!run.mf || run.mf->fd < 0 || run.rows <= 0) throw std::runtime_error("PLE table file unavailable for pread");
+                const int b = k & 1;
+                if (busy[b]) { ev[b].wait_and_throw(); busy[b] = false; }
+                const size_t nbytes = static_cast<size_t>(run.rows) * row_bytes;
+                run.mf->read_at(stage[b].data(), nbytes, run.foff);
+                (void)::posix_fadvise(run.mf->fd, static_cast<off_t>(run.foff), static_cast<off_t>(nbytes), POSIX_FADV_DONTNEED);
+                ev[b] = q.memcpy(s.dev + static_cast<size_t>(row - s.row_lo) * row_bytes, stage[b].data(), nbytes);
+                busy[b] = true;
+                row += run.rows;
+                ++k;
+            }
+        }
+        for (int b = 0; b < 2; ++b) if (busy[b]) { ev[b].wait_and_throw(); busy[b] = false; }
+    } catch (...) {
+        for (int b = 0; b < 2; ++b) if (busy[b]) { try { ev[b].wait(); } catch (...) {} }   // stages outlive copies
+        throw;
+    }
+}
+#endif
+// ---- R3 PLE VRAM (end) ----
 
 class Qwen4Graph final : public ModelGraph {
 public:
@@ -467,12 +742,15 @@ public:
         auto* tc = static_cast<PLETaskCtx*>(raw);
         const int n_total = tc->row_end - tc->row_start;
         if (n_total <= 0) return;
+        // R3 --ple-vram: part 0 (always dispatched) gathers every VRAM-resident row of the whole range in one round
+        // trip per owner card; every part still reads its own slice of the non-resident rows from NVMe.
+        if (part_idx == 0 && tc->self->ple_vram_on) tc->self->ple_vram_fetch(tc->rows, tc->row_start, tc->row_end, -1);
         const int lo = tc->row_start + (n_total * part_idx) / part_cnt;
         const int hi = tc->row_start + (n_total * (part_idx + 1)) / part_cnt;
         if (hi <= lo) return;
         bool row_pf = tc->do_prefetch;
         if (tc->part_pages && tc->self->advise_ple_row_pages(tc->rows + lo, hi - lo, tc->use_pread)) row_pf = false;
-        tc->self->dequant_ple_range(tc->rows, lo, hi, row_pf, tc->use_pread);
+        tc->self->dequant_ple_range_nvme(tc->rows, lo, hi, row_pf, tc->use_pread);
     }
 
     ModelConfig cfg;
@@ -1058,6 +1336,13 @@ public:
 
     std::vector<DeviceContext> devs;
     std::vector<sycl::queue> q_copy; // secondary per-rank in-order copy queue (BCS overlap on TP>1 prefill; destroyed before devs!)
+    // R3 --ple-vram: per-owner-card gather state, declared after devs so its side queues are destroyed first. Its
+    // device memory and the table segments are devs[r] allocations (freed by ~DeviceContext or ple_vram_release()).
+    struct PleVramAllocRec { int rank; void* ptr; size_t bytes; };
+    std::vector<std::unique_ptr<PleVramCard>> ple_vram_ranks;
+    std::vector<PleVramSeg> ple_vram_segs;                        // resident segments, sorted by row_lo
+    std::vector<PleVramAllocRec> ple_vram_allocs;                 // single preallocated record per USM alloc
+    bool ple_vram_on = false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
     TPBcsPipe bcs_pipe;              // zero-extra-thread raw Level Zero BCS pipeline (destroyed before devs!)
 #endif
@@ -2117,6 +2402,7 @@ public:
 
         finish_init_runtime_buffers(total_layers_to_load);
         attach_dflash();
+        ple_vram_init();
     }
 
     // Unified HuggingFace Safetensors Constructor:
@@ -3104,6 +3390,7 @@ public:
 
         finish_init_runtime_buffers(total_layers_to_load);
         attach_dflash();
+        ple_vram_init();
     }
 
 private:
@@ -3479,6 +3766,9 @@ public:
         df2_finish_request_stats();
         try { ple_pool.wait_async(); } catch (...) {}
         ple_uring.shutdown();
+        for (auto& vr : ple_vram_ranks) {
+            if (vr && vr->q) { try { vr->q->wait(); } catch (...) {} }
+        }
         for (auto& qc : q_copy) {
             try { qc.wait(); } catch (...) {}
         }
@@ -5482,6 +5772,7 @@ private:
                 throw std::out_of_range("PLE hash row index out of range");
             }
             if (ple_cache.likely_hit(row)) continue;
+            if (ple_vram_on && ple_vram_find(ple_vram_segs, row) != nullptr) continue;   // read from VRAM
             const uint64_t off = static_cast<uint64_t>(row) * static_cast<uint64_t>(ple_row_bytes);
             const uint64_t p_lo = off & ~uint64_t(4095u);
             out_pages.push_back(p_lo);
@@ -5516,6 +5807,7 @@ private:
                     throw std::out_of_range("PLE hash row index out of range");
                 }
                 if (ple_cache.likely_hit(row)) continue;
+                if (ple_vram_on && ple_vram_find(ple_vram_segs, row) != nullptr) continue;   // read from VRAM
                 int fidx = 0;
                 const uint64_t foff = ple_row_file_off(row, fidx);
                 const MappedFile* mf = ple_file_for_idx(fidx);
@@ -5531,6 +5823,7 @@ private:
                     throw std::out_of_range("PLE hash row index out of range");
                 }
                 if (ple_cache.likely_hit(row)) continue;
+                if (ple_vram_on && ple_vram_find(ple_vram_segs, row) != nullptr) continue;   // read from VRAM
                 ple_owned_file->advise_willneed(ple_table_ptr + static_cast<size_t>(row) * ple_row_bytes, ple_row_bytes);
             }
             return;
@@ -5546,7 +5839,16 @@ private:
     // Checks lock-free pageable RAM cache first (0-ULP exact, 0 syscalls on hit).
     // When use_pread is true (POSIX default), LBA-sorts misses, coalesces duplicates, and reads via
     // lockless concurrent pread() (zero mmap_lock / PTE / TLB shootdowns across decode & prefill!).
+    // With --ple-vram, rows held in VRAM come from their owner card (ple_vram_fetch) and only the others from NVMe.
     void dequant_ple_range(const int32_t* rows, int i0, int i1, bool do_prefetch, bool use_pread = false) {
+        if (i1 <= i0) return;
+        if (ple_vram_on) ple_vram_fetch(rows, i0, i1, -1);
+        dequant_ple_range_nvme(rows, i0, i1, do_prefetch, use_pread);
+    }
+
+    // NVMe / page-cache / row-cache path for slots [i0, i1) whose rows are NOT VRAM-resident (all rows when
+    // --ple-vram is off).
+    void dequant_ple_range_nvme(const int32_t* rows, int i0, int i1, bool do_prefetch, bool use_pread = false) {
         if (i1 <= i0) return;
         const int cnt = i1 - i0;
         const bool use_cache = ple_cache.enabled && (ple_row_bytes <= 512u);
@@ -5573,6 +5875,7 @@ private:
             if (row < 0 || static_cast<int64_t>(row) >= ple_n_rows) {
                 throw std::out_of_range("PLE hash row index out of range");
             }
+            if (ple_vram_on && ple_vram_find(ple_vram_segs, row) != nullptr) continue;   // owner card fills it
             if (use_cache && ple_cache.lookup(row, raw_local)) {
                 float* dst = ple_host_buf.data() + static_cast<size_t>(i) * ple_head_dim;
                 dequant_row(ple_table_type, raw_local, dst, ple_head_dim);
@@ -5645,12 +5948,237 @@ private:
     }
 
     // Dequantize rank r's disjoint slice of PLE rows [row_start, n_rows_total) into persistent pageable ple_host_buf
+    // Every caller runs this on all tp ranks for the same rows (the shared buffer is complete only then), so with
+    // --ple-vram each rank gathers the resident rows its own card holds over the whole range (one round trip, no
+    // lock contention) and still reads its index slice of the non-resident rows from NVMe.
     void dequant_ple_slice_rank(int r, const int32_t* rows, int n_rows_total, bool do_prefetch, int row_start = 0) {
         const int span = n_rows_total - row_start;
         if (span <= 0) return;
+        if (ple_vram_on) ple_vram_fetch(rows, row_start, n_rows_total, r);
         const int i0 = row_start + (span * r) / tp;
         const int i1 = row_start + (span * (r + 1)) / tp;
-        dequant_ple_range(rows, i0, i1, do_prefetch, ple_use_pread);
+        dequant_ple_range_nvme(rows, i0, i1, do_prefetch, ple_use_pread);
+    }
+
+    // ---- R3 --ple-vram: gather, activation and release ----
+
+    // Fill ple_host_buf for every slot i in [i0, i1) whose row is VRAM-resident on card `only_rank` (all cards when
+    // only_rank < 0): per card, upload the row codes, gather the raw rows on the card's side queue, copy them back
+    // and dequantize them with the NVMe path's own dequant_row() (+ ple_scale), so the result is bit-identical.
+    // Owners are locked in ascending order (no deadlock between concurrent callers) and their gathers overlap.
+    void ple_vram_fetch(const int32_t* rows, int i0, int i1, int only_rank) {
+        if (!ple_vram_on || i1 <= i0) return;
+        const int r_lo = (only_rank >= 0) ? only_rank : 0;
+        const int r_hi = (only_rank >= 0) ? std::min(only_rank + 1, tp) : tp;
+        std::array<std::unique_lock<std::mutex>, TP_MAX_RANKS> locks;
+        std::array<int, TP_MAX_RANKS> counts{};
+        try {
+            for (int o = r_lo; o < r_hi; ++o) {
+                PleVramCard& vc = *ple_vram_ranks[static_cast<size_t>(o)];
+                if (!vc.active) continue;
+                locks[static_cast<size_t>(o)] = std::unique_lock<std::mutex>(vc.mu);
+                counts[static_cast<size_t>(o)] = -1;   // the catch below drains this card if submit throws midway
+                counts[static_cast<size_t>(o)] = ple_vram_card_submit(vc, ple_vram_segs, rows, i0, i1, o, ple_row_bytes);
+            }
+            for (int o = r_lo; o < r_hi; ++o) {
+                const int n = counts[static_cast<size_t>(o)];
+                if (n > 0) {
+                    ple_vram_card_finish(*ple_vram_ranks[static_cast<size_t>(o)], n, ple_row_bytes, ple_table_type,
+                                         ple_head_dim, ple_scale, ple_host_buf.data());
+                }
+                counts[static_cast<size_t>(o)] = 0;
+                if (locks[static_cast<size_t>(o)].owns_lock()) locks[static_cast<size_t>(o)].unlock();
+            }
+        } catch (...) {
+            // Never release a card's lock with a copy into its pageable staging still in flight.
+            for (int o = r_lo; o < r_hi; ++o) {
+                if (counts[static_cast<size_t>(o)] == 0) continue;
+                try { ple_vram_ranks[static_cast<size_t>(o)]->q->wait(); } catch (...) {}
+            }
+            throw;
+        }
+    }
+
+    // Rows from `row` to the end of its safetensors shard (sharded tables: one pread never crosses a shard).
+    int64_t ple_rows_left_in_shard(int64_t row) const {
+        for (const PleShardSpan& sp : ple_sharded_tbl.shards) {
+            if (row >= sp.row_start && row < sp.row_start + sp.n_rows) return sp.row_start + sp.n_rows - row;
+        }
+        throw std::out_of_range("PLE sharded row outside every shard");
+    }
+
+    // Free every --ple-vram device allocation (failed activation, or a later fallback). No gather is in flight.
+    void ple_vram_release() noexcept {
+        ple_vram_on = false;
+        for (auto& vr : ple_vram_ranks) {
+            if (vr && vr->q) { try { vr->q->wait(); } catch (...) {} }
+        }
+        for (const PleVramAllocRec& rec : ple_vram_allocs) {
+            DeviceContext& d = devs[static_cast<size_t>(rec.rank)];
+            auto it = std::find(d.allocs.begin(), d.allocs.end(), rec.ptr);
+            if (it == d.allocs.end()) continue;
+            bool freed = false;
+            try { sycl::free(rec.ptr, d.ctx); freed = true; } catch (...) {}
+            if (freed) {
+                d.allocs.erase(it);
+                d.total_vram_bytes -= std::min(d.total_vram_bytes, rec.bytes);
+            }
+        }
+        ple_vram_allocs.clear();
+        ple_vram_segs.clear();
+        ple_vram_ranks.clear();
+    }
+
+    template <typename T>
+    T* ple_vram_alloc(int r, size_t count) {
+        ple_vram_allocs.reserve(ple_vram_allocs.size() + 1u);     // cannot throw after USM acquisition
+        T* p = devs[static_cast<size_t>(r)].alloc_dev<T>(count);  // enforces the B70_MEM_RESERVE_MB reserve
+        ple_vram_allocs.push_back(PleVramAllocRec{r, static_cast<void*>(p), count * sizeof(T)});
+        return p;
+    }
+
+    // --ple-vram / B70_PLE_VRAM activation, run at the very end of construction (weights, KV, scratch, P2P, the
+    // prewarm's pools and DFlash are allocated, so the budget sees the final static footprint). Per card the budget
+    // is min(vram_limit() - tracked use, free VRAM - reserve - margin): the B70_MEM_RESERVE_MB reserve (512 MiB)
+    // stays free on both measures and B70_PLE_VRAM_MARGIN_MB (512 MiB) is left for runtime pool growth. Anything that
+    // does not fit, fails to allocate or fails to read falls back to the NVMe path with a message; never an OOM.
+    void ple_vram_init() {
+        const PleVramMode mode = ple_vram_mode_from_env();
+        if (mode == PleVramMode::Off || !has_ple) return;
+#if !defined(__linux__)
+        std::fprintf(stderr, "[qwen4] --ple-vram needs Linux pread/posix_fadvise; falling back to NVMe PLE\n");
+        return;
+#else
+        constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+        const int n_heads = cfg.ple_n_heads;
+        const size_t rb = ple_row_bytes;
+        if (rb == 0 || (rb & 1u) != 0u || n_heads <= 0 || ple_head_dim <= 0 || ple_host_buf.count == 0 ||
+            tp > TP_MAX_RANKS || ple_n_rows <= 0 ||
+            ple_n_rows - 1 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            std::fprintf(stderr, "[qwen4] --ple-vram: unsupported PLE layout (row %zu B, rows %lld, tp %d); falling back to NVMe PLE\n",
+                         rb, static_cast<long long>(ple_n_rows), tp);
+            return;
+        }
+        const size_t cap_rows = ple_host_buf.count / static_cast<size_t>(ple_head_dim);   // prefill_chunk_cap x heads
+        const size_t scratch = ple_vram_scratch_bytes(cap_rows, rb);
+        const size_t reserve = static_cast<size_t>(std::max(0, env_int("B70_MEM_RESERVE_MB", env_int("INK_MEM_RESERVE_MB", 512)))) << 20;
+        const size_t margin = static_cast<size_t>(std::max(0, env_int("B70_PLE_VRAM_MARGIN_MB", 512))) << 20;
+        const double t0 = now_s();
+        PleVramPlan plan;
+        std::vector<size_t> avail(static_cast<size_t>(tp), 0u);
+        try {
+            bool free_known = true;
+            size_t max_seg = size_t(2) << 30;   // <= 2 GiB per segment allocation
+            for (int r = 0; r < tp; ++r) {
+                const DeviceContext& d = devs[static_cast<size_t>(r)];
+                const size_t lim = d.vram_limit();
+                size_t a = (lim > d.total_vram_bytes) ? (lim - d.total_vram_bytes) : 0u;
+                bool have_free = false;
+                size_t fr = 0;
+                try {
+                    if (d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+                        fr = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                        have_free = true;
+                    }
+                } catch (...) {}
+                if (have_free) {
+                    a = std::min(a, (fr > reserve + margin) ? (fr - reserve - margin) : size_t{0});
+                } else {
+                    free_known = false;   // untracked GPU memory unknown: refuse to admit heads on this rank
+                    a = 0u;
+                }
+                avail[static_cast<size_t>(r)] = a;
+                max_seg = std::min<size_t>(max_seg, d.dev.get_info<sycl::info::device::max_mem_alloc_size>());
+            }
+            const size_t min_avail = *std::min_element(avail.begin(), avail.end());
+            plan = ple_vram_plan(cfg.ple_head_offsets, cfg.ple_head_vocab_sizes, n_heads, rb, ple_n_rows,
+                                 avail, max_seg, scratch);
+            if (plan.heads_resident == 0 || (mode == PleVramMode::Full && !plan.full())) {
+                std::fprintf(stderr,
+                             "[qwen4] --ple-vram requested but needs %.2f GiB/rank > available %.2f GiB/rank; "
+                             "falling back to NVMe PLE%s\n",
+                             plan.full_need_max / GiB, min_avail / GiB,
+                             free_known ? "" : " (free VRAM unknown: set ZES_ENABLE_SYSMAN=1)");
+                if (mode == PleVramMode::Full && plan.heads_resident > 0) {
+                    std::fprintf(stderr, "[qwen4]   B70_PLE_VRAM=partial would keep %d of %d PLE heads in VRAM\n",
+                                 plan.heads_resident, plan.heads_total);
+                }
+                return;
+            }
+            for (int r = 0; r < tp; ++r) ple_vram_ranks.push_back(std::make_unique<PleVramCard>());
+            std::vector<PleVramSeg> segs = plan.segs;
+            for (PleVramSeg& s : segs) {
+                s.dev = ple_vram_alloc<uint8_t>(s.rank, static_cast<size_t>(s.row_hi - s.row_lo) * rb);
+            }
+            for (int r = 0; r < tp; ++r) {
+                if (plan.table_bytes[static_cast<size_t>(r)] == 0u) continue;
+                PleVramCard& vr = *ple_vram_ranks[static_cast<size_t>(r)];
+                DeviceContext& d = devs[static_cast<size_t>(r)];
+                PleVramCard* vr_ptr = &vr;
+                sycl::async_handler ah = [vr_ptr](sycl::exception_list el) {
+                    for (std::exception_ptr ep : el) {
+                        std::lock_guard<std::mutex> lk(vr_ptr->err_mu);
+                        if (!vr_ptr->async_err) vr_ptr->async_err = ep;
+                    }
+                };
+                vr.q.emplace(d.ctx, d.dev, ah, sycl::property_list{sycl::property::queue::in_order{}});
+                vr.d_bases = ple_vram_alloc<uint64_t>(r, static_cast<size_t>(PLE_VRAM_MAX_SEGS_PER_RANK));
+                vr.d_codes = ple_vram_alloc<uint32_t>(r, cap_rows);
+                vr.d_raw = ple_vram_alloc<uint16_t>(r, cap_rows * (rb / 2u));
+                vr.cap_rows = cap_rows;
+                vr.h_codes.reserve(cap_rows);
+                vr.h_slot.reserve(cap_rows);
+                vr.h_raw.resize(cap_rows * rb);
+                std::vector<uint64_t> hb(static_cast<size_t>(PLE_VRAM_MAX_SEGS_PER_RANK), 0u);
+                for (const PleVramSeg& s : segs) {
+                    if (s.rank == r) hb[static_cast<size_t>(s.local)] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.dev));
+                }
+                vr.q->memcpy(vr.d_bases, hb.data(), hb.size() * sizeof(uint64_t)).wait_and_throw();
+                vr.check_async_err();
+                vr.active = true;
+            }
+            ple_vram_upload(segs, rb,
+                [&](int r) -> sycl::queue& { return *ple_vram_ranks[static_cast<size_t>(r)]->q; },
+                [&](int64_t row, int64_t max_rows) {
+                    PleVramRun run;
+                    int fidx = 0;
+                    run.foff = ple_row_file_off(static_cast<int32_t>(row), fidx);
+                    run.mf = ple_file_for_idx(fidx);
+                    run.rows = ple_is_sharded ? std::min(max_rows, ple_rows_left_in_shard(row)) : max_rows;
+                    return run;
+                });
+            for (auto& vr : ple_vram_ranks) {
+                if (vr->q) {
+                    vr->q->wait_and_throw();
+                    vr->check_async_err();
+                }
+            }
+            ple_vram_segs = std::move(segs);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[qwen4] --ple-vram: activation failed (%s); falling back to NVMe PLE\n", e.what());
+            ple_vram_release();
+            return;
+        }
+        ple_vram_on = true;
+        // The io_uring reader does not know resident rows; the pool / inline paths below it do.
+        ple_uring.shutdown();
+        if (plan.full()) {
+            // Every row is VRAM-resident: the host row cache is never consulted again, give its pages back.
+            ple_cache.enabled = false;
+            ple_cache.meta.reset();
+            std::vector<uint8_t>().swap(ple_cache.data);
+        }
+        std::fprintf(stderr, "[qwen4] --ple-vram: %d/%d PLE heads VRAM-resident (%s, %zu B rows, %zu segments) in %.1f s:",
+                     plan.heads_resident, plan.heads_total, ggml_type_name(ple_table_type), rb, ple_vram_segs.size(),
+                     now_s() - t0);
+        for (int r = 0; r < tp; ++r) {
+            std::fprintf(stderr, " card%d %.2f GiB (+%.0f MiB scratch, %.2f GiB budget)", devs[static_cast<size_t>(r)].card_idx,
+                         plan.table_bytes[static_cast<size_t>(r)] / GiB,
+                         plan.table_bytes[static_cast<size_t>(r)] ? scratch / (1024.0 * 1024.0) : 0.0,
+                         avail[static_cast<size_t>(r)] / GiB);
+        }
+        std::fprintf(stderr, "%s\n", plan.full() ? "; NVMe PLE reads off" : "; other heads stay on NVMe");
+#endif
     }
 
     // 1x Inline-token Layer-40 MTP block: passes tok in register (InlineTokens8, ZERO H2D memcpy!)

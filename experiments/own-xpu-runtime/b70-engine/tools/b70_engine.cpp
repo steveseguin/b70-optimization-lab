@@ -576,6 +576,7 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string ple_path;
+    std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
     std::string vision_path;
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
@@ -642,6 +643,13 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
+        else if (a == "--ple-vram" || a == "--ple-vram=full" || a == "--ple-vram=1") ple_vram_mode = "1";
+        else if (a == "--ple-vram=partial") ple_vram_mode = "partial";
+        else if (a == "--no-ple-vram" || a == "--ple-vram=off" || a == "--ple-vram=0") ple_vram_mode = "0";
+        else if (a.rfind("--ple-vram=", 0) == 0) {
+            std::fprintf(stderr, "ERROR: invalid %s (use --ple-vram[=full|partial|off] or --no-ple-vram)\n", a.c_str());
+            return 2;
+        }
         else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
@@ -724,6 +732,11 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
+                "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
+                "                    instead of read from NVMe (bit-identical). full: every head or NVMe fallback;\n"
+                "                    partial: the heads that fit. Budget per card keeps B70_MEM_RESERVE_MB (512) free\n"
+                "                    plus B70_PLE_VRAM_MARGIN_MB (512) for runtime pools\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
@@ -751,6 +764,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
     }
+#if defined(__linux__)
+    // R3 --ple-vram: read by Qwen4Graph at the end of construction. The budget check needs the card's real free
+    // memory (Level Zero sysman), so request it before the first SYCL call for both CLI flags and env-only activation.
+    if (!ple_vram_mode.empty()) {
+        setenv("B70_PLE_VRAM", ple_vram_mode.c_str(), 1);
+    }
+    if (b70::ple_vram_mode_from_env() != b70::PleVramMode::Off) {
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);
+    }
+#endif
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
     // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
     // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
