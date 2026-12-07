@@ -2563,28 +2563,28 @@ inline void launch_xmx_split_x(
     float* SX_T,
     int M, int Mpad, int K
 ) {
-    const int n_blk32 = K / 32;
-    const size_t plane = static_cast<size_t>(Mpad) * K;
-    const int total_sg = Mpad * n_blk32;
-    constexpr int WG_SG = 16;
-    const int num_wgs = (total_sg + WG_SG - 1) / WG_SG;
+    const size_t n_blk32 = static_cast<size_t>(K / 32);
+    const size_t plane = static_cast<size_t>(Mpad) * static_cast<size_t>(K);
+    const size_t total_sg = static_cast<size_t>(Mpad) * n_blk32;
+    constexpr size_t WG_SG = 16;
+    const size_t num_wgs = (total_sg + WG_SG - 1) / WG_SG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
-            int sg_id = static_cast<int>(it.get_group(0)) * WG_SG + static_cast<int>(sg.get_group_linear_id());
+            size_t sg_id = it.get_group(0) * WG_SG + static_cast<size_t>(sg.get_group_linear_id());
             if (sg_id >= total_sg) return;
             int lane = static_cast<int>(sg.get_local_linear_id());
-            int m = sg_id / n_blk32;
-            int b = sg_id % n_blk32;
-            int k0 = b * 32;
+            size_t m = sg_id / n_blk32;
+            size_t b = sg_id % n_blk32;
+            size_t k0 = b * 32;
             float v0 = 0.0f, v1 = 0.0f;
-            if (m < M) {
-                const float* xm = X + static_cast<size_t>(m) * K + k0;
+            if (m < static_cast<size_t>(M)) {
+                const float* xm = X + m * static_cast<size_t>(K) + k0;
                 v0 = xm[lane];
                 v1 = xm[16 + lane];
             }
-            size_t off = static_cast<size_t>(m) * K + k0 + lane;
+            size_t off = m * static_cast<size_t>(K) + k0 + static_cast<size_t>(lane);
             using bf = sycl::ext::oneapi::bfloat16;
             if constexpr (PARTS == 1) {
                 sycl::half* Ph = reinterpret_cast<sycl::half*>(P);
@@ -3327,6 +3327,255 @@ struct XmxExactGemmKernel {
         });
     }
 };
+
+// Dense I-quant XMX: one-part FP16 activations, exact integer FP16 weight grids,
+// and FP32 per-32-element scale accumulation. Kept separate from XmxExactGemmKernel
+// so existing quant/BF16/F16 kernel identities and codegen remain unchanged.
+template <uint32_t WType, int MT, int NSG = 8>
+struct IQuantXmxGemmKernel {
+    static_assert(WType == GGML_IQ3_S || WType == GGML_IQ4_XS);
+    static_assert(MT == 1 || MT == 2);
+    static_assert(NSG > 0);
+    static constexpr int SG = 16;
+    static constexpr int M_TILE = MT * 8;
+    static constexpr size_t SLM_PER_SG = 128u;
+
+    const uint8_t* W;
+    const sycl::ext::oneapi::bfloat16* P;
+    float* Y;
+    const float* bias;
+    const iquant_detail::DeviceLut* lut;
+    size_t row_bytes;
+    size_t plane;
+    int N, K, M;
+    bool add_to_y;
+    sycl::local_accessor<float, 1> c_slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    template <int I, int Lim, typename Fn>
+    static inline void for_const(Fn&& fn) {
+        if constexpr (I < Lim) {
+            fn(std::integral_constant<int, I>{});
+            for_const<I + 1, Lim>(fn);
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        using ElemT = sycl::half;
+        using MatA = jm::joint_matrix<sycl::sub_group, ElemT, jm::use::a, 8, 16, jm::layout::row_major>;
+        using MatB = jm::joint_matrix<sycl::sub_group, ElemT, jm::use::b, 16, 16, jm::layout::ext_intel_packed>;
+        using MatC = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
+
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gn_i = static_cast<int>(it.get_group(0));
+        const int gm_i = static_cast<int>(it.get_group(1));
+        const int m0 = gm_i * M_TILE;
+        const int n0 = (gn_i * NSG + sg_id) * 16;
+        if (n0 >= N || m0 >= M) return;
+
+        const bool col_valid = n0 + lane < N;
+        const int row_n = col_valid ? (n0 + lane) : (N - 1);
+        const uint8_t* wrow = W + static_cast<size_t>(row_n) * row_bytes;
+        auto gp = [](const ElemT* p) {
+            return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                            sycl::access::decorated::no>(p);
+        };
+        const ElemT* Pm = reinterpret_cast<const ElemT*>(P) + static_cast<size_t>(m0) * K;
+
+        MatC tot0, tot1;
+        auto get_tot = [&](auto idx) -> MatC& {
+            if constexpr (decltype(idx)::value == 0) return tot0;
+            else return tot1;
+        };
+        for_const<0, MT>([&](auto mt) { jm::joint_matrix_fill(sg, get_tot(mt), 0.0f); });
+        MatC c0, c1, cz;
+        auto get_c = [&](auto idx) -> MatC& {
+            if constexpr (decltype(idx)::value == 0) return c0;
+            else return c1;
+        };
+        jm::joint_matrix_fill(sg, cz, 0.0f);
+        MatB mb;
+        jm::joint_matrix_fill(sg, mb, sycl::bit_cast<ElemT>(uint16_t(0)));
+
+        auto dpas_step = [&](int k_off, bool first) {
+            MatA a0, a1;
+            auto get_a = [&](auto idx) -> MatA& {
+                if constexpr (decltype(idx)::value == 0) return a0;
+                else return a1;
+            };
+            for_const<0, MT>([&](auto mt) {
+                jm::joint_matrix_load(sg, get_a(mt),
+                    gp(Pm + static_cast<size_t>(decltype(mt)::value * 8) * K + k_off), K);
+            });
+            for_const<0, MT>([&](auto mt) {
+                MatC& cm = get_c(mt);
+                if (first) jm::joint_matrix_mad(sg, cm, get_a(mt), mb, cz);
+                else       jm::joint_matrix_mad(sg, cm, get_a(mt), mb, cm);
+            });
+        };
+
+        const int n_blocks = K / 256;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = wrow + static_cast<size_t>(b) * iquant_detail::block_bytes(WType);
+            const float d = f16_bits_to_f32(iquant_detail::load_u16(blk));
+            for (int ib = 0; ib < 8; ++ib) {
+                float db;
+                if constexpr (WType == GGML_IQ3_S) {
+                    const uint8_t sc = blk[106 + ib / 2];
+                    const int sn = (ib & 1) ? (sc >> 4) : (sc & 15);
+                    db = d * static_cast<float>(1 + 2 * sn);
+                } else {
+                    const uint16_t sh = iquant_detail::load_u16(blk + 2);
+                    const uint8_t sl = blk[4 + ib / 2];
+                    const int ls = ((sl >> (4 * (ib & 1))) & 15) |
+                                   (((sh >> (2 * ib)) & 3) << 4);
+                    db = d * static_cast<float>(ls - 32);
+                }
+                #pragma unroll
+                for (int step = 0; step < 2; ++step) {
+                    ElemT bv[16];
+                    if constexpr (WType == GGML_IQ3_S) {
+                        const uint32_t qh = blk[66 + ib];
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const int l = step * 2 + (q >> 1);
+                            const int second = q & 1;
+                            const uint32_t packed = blk[2 + ib * 8 + q + step * 4];
+                            const uint32_t ix = packed | ((qh << (8 - q - step * 4)) & 256u);
+                            const uint32_t grid = lut->iq3s[ix];
+                            const uint32_t signs = blk[74 + ib * 4 + l];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                                if (signs & (1u << (second * 4 + j))) v = -v;
+                                bv[q * 4 + j] = static_cast<ElemT>(v);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int e = 0; e < 16; ++e) {
+                            const uint8_t q = blk[8 + ib * 16 + e];
+                            const int v = lut->iq4nl[(q >> (step * 4)) & 15];
+                            bv[e] = static_cast<ElemT>(v);
+                        }
+                    }
+                    const bool finite_db = sycl::isfinite(db);
+                    if (!finite_db) {
+                        #pragma unroll
+                        for (int e = 0; e < 16; ++e)
+                            bv[e] = static_cast<ElemT>(db * static_cast<float>(bv[e]));
+                    }
+                    int ei = 0;
+                    jm::joint_matrix_apply(sg, mb, [&](ElemT& x) { x = bv[ei++]; });
+                    dpas_step(b * 256 + ib * 32 + step * 16, step == 0);
+                }
+                // Convergent subgroup-uniform scale accumulation: finite lanes apply db;
+                // nonfinite lanes already propagated db into bv[e] and add y via scale_eff = 1.0f.
+                const float scale_eff = sycl::isfinite(db) ? db : 1.0f;
+                for_const<0, MT>([&](auto mt) {
+                    jm::joint_matrix_apply(sg, get_tot(mt), get_c(mt),
+                        [=](float& x, float& y) { x = __builtin_fmaf(scale_eff, y, x); });
+                });
+            }
+        }
+
+        const bool fast_store = !bias && !add_to_y && (n0 + 16 <= N) && ((N & 3) == 0) &&
+                                ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u);
+        auto c_ptr = c_slm.template get_multi_ptr<sycl::access::decorated::no>() +
+                     static_cast<size_t>(sg_id) * SLM_PER_SG;
+        float* c_base = &c_slm[0] + static_cast<size_t>(sg_id) * SLM_PER_SG;
+        const float bv_col = (bias && col_valid) ? bias[n0 + lane] : 0.0f;
+        for_const<0, MT>([&](auto mt_c) {
+            constexpr int mt = decltype(mt_c)::value;
+            const int m_base = m0 + mt * 8;
+            if (fast_store && m_base + 8 <= M) {
+                jm::joint_matrix_store(sg, get_tot(mt_c),
+                    sycl::address_space_cast<sycl::access::address_space::global_space,
+                                             sycl::access::decorated::no>(
+                        Y + static_cast<size_t>(m_base) * N + n0),
+                    N, jm::layout::row_major);
+            } else {
+                jm::joint_matrix_store(sg, get_tot(mt_c), c_ptr, 16, jm::layout::row_major);
+                sycl::group_barrier(sg);
+                if (col_valid) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (m_base + e < M) {
+                            const size_t idx = static_cast<size_t>(m_base + e) * N + (n0 + lane);
+                            const float val = c_base[e * 16 + lane] + bv_col;
+                            if (add_to_y) Y[idx] += val;
+                            else          Y[idx]  = val;
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
+            }
+        });
+    }
+};
+
+template <uint32_t WType, int MT, int NSG = 8>
+inline bool launch_iquant_xmx_dpas(
+    sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+    int N, int K, int M, const float* bias, bool add_to_y
+) {
+    using KType = IQuantXmxGemmKernel<WType, MT, NSG>;
+    constexpr int M_TILE = KType::M_TILE;
+    constexpr int IMAX = std::numeric_limits<int>::max();
+    if (!W || !X || !Y || M <= 0 || N < 16 || K <= 0 || (K % 256) != 0 ||
+        !iquant_detail::aligned4(X) || !iquant_detail::aligned4(Y) ||
+        (bias && !iquant_detail::aligned4(bias)) ||
+        N > IMAX - NSG * 16) return false;
+    const size_t Mpad_sz = ((static_cast<size_t>(M) + static_cast<size_t>(M_TILE - 1)) /
+                            static_cast<size_t>(M_TILE)) * static_cast<size_t>(M_TILE);
+    if (Mpad_sz > static_cast<size_t>(IMAX)) return false;
+    const int Mpad = static_cast<int>(Mpad_sz);
+    const size_t total_sg = Mpad_sz * static_cast<size_t>(K / 32);
+    if (total_sg > static_cast<size_t>(IMAX - 15)) return false;
+    const size_t plane = static_cast<size_t>(Mpad) * static_cast<size_t>(K);
+    const iquant_detail::DeviceLut* lut = iquant_detail::device_lut(q);
+    if (!lut) return false;
+
+    sycl::ext::oneapi::bfloat16* dP = nullptr;
+    float* dSX = nullptr;
+    xmx_scratch_pool().acquire(q, plane, 0, dP, dSX);
+    launch_xmx_split_x<1>(q, X, dP, nullptr, M, Mpad, K);
+
+    const int gm = Mpad / M_TILE;
+    const size_t gn = (static_cast<size_t>(N) + static_cast<size_t>(NSG * 16 - 1)) /
+                      static_cast<size_t>(NSG * 16);
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> c_slm(NSG * KType::SLM_PER_SG, h);
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(gn, static_cast<size_t>(gm) * NSG * KType::SG),
+                              sycl::range<2>(1, NSG * KType::SG)),
+            KType{W, dP, Y, bias, lut, ggml_row_bytes(WType, K), plane,
+                  N, K, M, add_to_y, c_slm}
+        );
+    }));
+    return true;
+}
+
+inline bool try_launch_iquant_xmx_gemm(
+    sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+    int N, int K, int M, const float* bias, bool add_to_y
+) {
+    if (wtype != GGML_IQ3_S && wtype != GGML_IQ4_XS) return false;
+    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
+    if (!use_xmx || ::b70::dispatch_m(M) < 64) return false;
+    if (wtype == GGML_IQ3_S)
+        return launch_iquant_xmx_dpas<GGML_IQ3_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+    return launch_iquant_xmx_dpas<GGML_IQ4_XS, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+}
 
 // Native Xe2 ESIMD xmx::dpas + hardware 2D LSC transpose Q8_0_P FP16 GEMM (grf_size<128>, 0 B spill!)
 // 0-ULP bit-exact to XmxExactGemmKernel<GGML_Q8_0_P, MT, NSG, USE_KSPLIT, true> and 1.26x-1.64x faster
@@ -8662,7 +8911,8 @@ inline void launch_gemm(
     const float* bias = nullptr,
     bool add_to_y = false,
     bool reuse_p = false,
-    bool wide_fp32 = false
+    bool wide_fp32 = false,
+    bool allow_fp16 = true
 ) {
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
@@ -8686,6 +8936,9 @@ inline void launch_gemm(
         (K <= 512 && N <= 2048)
     );
     if (use_xmx && !df2_esimd_m8 && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
+        if (allow_fp16 && (wtype == GGML_IQ3_S || wtype == GGML_IQ4_XS) && Md >= 64) {
+            if (try_launch_iquant_xmx_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y)) return;
+        }
         auto dispatch_xmx_wide = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             if (M <= 32) {
@@ -9029,7 +9282,7 @@ inline void launch_gemm_normed_xmx(
             return;
         }
     }
-    launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y);
+    launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, false, false, allow_fp16);
 }
 
 // -----------------------------------------------------------------------------

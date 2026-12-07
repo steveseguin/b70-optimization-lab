@@ -1470,10 +1470,10 @@ struct CapPart : KernelProperties {
         for (int k = block*128+local; k < stride; k += 64*128) {
             const float v = cap>0 ? sycl::tanh(logits[row*stride+k]*inv)*cap : logits[row*stride+k];
             logits[row*stride+k] = v;
-            if (k < vocab && (index == vocab || v > best)) { best = v; index = k; }
+            if (k < vocab && !sycl::isnan(v) && (index == vocab || v > best)) { best = v; index = k; }
         }
         const float max = sycl::reduce_over_group(it.get_group(),best,sycl::maximum<float>());
-        const int first = sycl::reduce_over_group(it.get_group(),best == max ? index : vocab,sycl::minimum<int>());
+        const int first = sycl::reduce_over_group(it.get_group(),(index < vocab && best == max) ? index : vocab,sycl::minimum<int>());
         if (!local) parts[group] = first;
     }
 };
@@ -1485,9 +1485,11 @@ struct FoldIds : KernelProperties {
     void operator()(sycl::nd_item<1> it) const {
         const int k = parts[it.get_global_linear_id()];
         const size_t row = it.get_group_linear_id();
-        const float v = k < vocab ? logits[row * stride + k] : -std::numeric_limits<float>::infinity();
+        const float raw = (k >= 0 && k < vocab) ? logits[row * stride + k] : -std::numeric_limits<float>::infinity();
+        const bool valid = (k >= 0 && k < vocab) && !sycl::isnan(raw);
+        const float v = valid ? raw : -std::numeric_limits<float>::infinity();
         const float max = sycl::reduce_over_group(it.get_group(),v,sycl::maximum<float>());
-        const int first = sycl::reduce_over_group(it.get_group(),v == max ? k : vocab,sycl::minimum<int>());
+        const int first = sycl::reduce_over_group(it.get_group(),(valid && v == max) ? k : vocab,sycl::minimum<int>());
         if (!it.get_local_linear_id()) ids[row] = first;
     }
 };
@@ -1565,27 +1567,31 @@ struct ExpertRoute {
         }
         float sum = 0.f, my_weight = 0.f;
         int my_id = 0;
+        uint8_t picked = 0;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            float best = scores[0];
-            int id = lane;
+            float best = -std::numeric_limits<float>::infinity();
+            int id = 128;
 #pragma unroll
-            for (int u = 1; u < 8; ++u) {
-                const bool take = scores[u] > best;
+            for (int u = 0; u < 8; ++u) {
+                if ((picked >> u) & 1u) continue;
+                const float s = sycl::isnan(scores[u]) ? -std::numeric_limits<float>::infinity() : scores[u];
+                const bool take = (id == 128) || (s > best);
                 id = take ? lane + 16 * u : id;
-                best = take ? scores[u] : best;
+                best = take ? s : best;
             }
             const float max_score = sycl::reduce_over_group(sg, best, sycl::maximum<float>());
-            const int winner = sycl::reduce_over_group(sg, best == max_score ? id : 128, sycl::minimum<int>());
+            const int winner = sycl::reduce_over_group(sg, (id < 128 && best == max_score) ? id : 128, sycl::minimum<int>());
+            const int safe_winner = (winner >= 0 && winner < 128) ? winner : k;
             float p = probs[0];
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                if ((winner >> 4) == u) p = probs[u];
-                if (lane + u * 16 == winner) scores[u] = -std::numeric_limits<float>::infinity();
+                if ((safe_winner >> 4) == u) p = probs[u];
+                if (lane + u * 16 == safe_winner) picked |= uint8_t(1u << u);
             }
-            const float weight = sycl::select_from_group(sg, p, winner & 15);
+            const float weight = sycl::select_from_group(sg, p, safe_winner & 15);
             sum += weight;
-            if (lane == k) { my_weight = weight; my_id = winner; }
+            if (lane == k) { my_weight = weight; my_id = safe_winner; }
         }
         if (lane < 8) {
             ids[t * 8 + lane] = my_id;
@@ -2419,6 +2425,163 @@ inline void launch(sycl::queue& q,nvfp4::Workspace& ws,const uint8_t* gu,const u
     };
     if (raw_gu && raw_dn) run.template operator()<true>();
     else run.template operator()<false>();
+}
+
+// ---- Exact tensor-parallel split of launch() (TP = 2 or 4 ranks) ----------------------------------------------
+// Rank r of TP computes gate/up features [r*NF, (r+1)*NF) (NF = 72/TP) of all eight selected experts into its own
+// part of the rank-major hidden buffer h[((s*8 + slot)*NF + j)*48] (s: the rank that owns feature s*NF + j; at
+// NF = 72 this is launch()'s layout). Once the caller has gathered h, rank r computes output tiles
+// [r*NT, (r+1)*NT) (NT = 144/TP) of all eight slots and stores their slot-ordered weighted sum, the value launch()
+// passes to Convolution::store, in sums. Once the caller has gathered sums, store_tail applies the convolution
+// tail to every channel. Every value is produced by launch()'s per-lane arithmetic in launch()'s order, and the
+// gathers move bytes only, so all ranks hold launch()'s bits.
+template<int NF, bool Raw>
+inline float split_segment(const uint32_t *expert_w, int block, int seg, int lane, const uint16_t *h, int slot,
+                           const uint32_t *raw) {
+#ifndef __SYCL_DEVICE_ONLY__
+    (void)expert_w; (void)block; (void)seg; (void)lane; (void)h; (void)slot; (void)raw;
+    return 0.0f;
+#else
+    // segment<72, false, Raw> with the hidden step ix read from h's rank-major layout.
+    using namespace nvfp4::detail;
+    constexpr int Steps = 72, ns = (Steps + 15) / 16, blocks = 144;
+    constexpr size_t codes = size_t(blocks) * Steps * 32;
+    const int nk = sycl::min(16, Steps - seg * 16);
+    uint32_t scales[4];
+    if constexpr (!Raw) {
+        const auto *desc = expert_w + codes;
+        const auto *payload = expert_w + ((codes + blocks * ns + 15) & ~size_t(15));
+        const uint32_t d = desc[block * ns + seg];
+        cd_expand_row(cd_load_row(payload + cd_off16(d) * 4u, d, nk, lane), d, nk, scales);
+    }
+    const uint32_t *wp = expert_w + (size_t(block) * Steps + seg * 16) * 32;
+    float hi = 0, lo = 0;
+    for (int pass = 0; pass < nk / 4; ++pass) {
+        const uint32_t sc = Raw ? raw[(size_t(block) * (Steps / 4) + seg * 4 + pass) * 16 + lane] : scales[pass];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int ix = seg * 16 + pass * 4 + k;
+            const uint16_t *a = h + (((ix / NF) * 8 + slot) * NF + ix % NF) * 48 + lane;
+            uint32_t code[2];
+            load_code_step(wp + (pass * 4 + k) * 32, lane, code);
+            auto b = decode_b(code[0], code[1], (sc >> (k * 8)) & 255);
+            hi = dpas<1>(static_cast<short>(a[0]), b, hi);
+            lo = dpas<1>(static_cast<short>(a[16]), b, lo);
+            lo = dpas<1>(static_cast<short>(a[32]), b, lo);
+        }
+    }
+    return hi + lo;
+#endif
+}
+template<bool Raw> struct SplitGate : dense_detail::KernelProperties {
+    const uint32_t *w, *raw;
+    const uint16_t *x;
+    uint16_t *h;
+    const int32_t *ids;
+    const float *scales;
+    int f0, nf, rank;
+    sycl::local_accessor<float,1> partial;
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg = it.get_sub_group();
+        const int sid = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+        const int slot = it.get_group(0), j = it.get_group(1), feature = f0 + j;
+        const int raw_e = ids[slot];
+        const int e = (raw_e >= 0 && raw_e < 128) ? raw_e : 0;
+        const uint32_t *we = w + size_t(e) * 2304 * 2304 / 64 * 9;
+        const int seg = sid % 9;
+        if constexpr (Raw) {
+            const auto *ce = raw + size_t(e) * 2304 * 2304 / 64;
+            partial[sid * 16 + lane] = segment<144, true, true>(we, feature, seg, lane, x, ce);
+            partial[(sid + 9) * 16 + lane] = segment<144, true, true>(we, feature + 72, seg, lane, x, ce);
+        } else {
+            partial[sid * 16 + lane] = segment<144, true, false>(we, feature + (sid / 9) * 72, seg, lane, x, nullptr);
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sid) return;
+        float g = 0, u = 0;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) { g += partial[i * 16 + lane]; u += partial[(9 + i) * 16 + lane]; }
+        float act = nvfp4::detail::act_eval(int(nvfp4::Act::SITU), g, u, scales[e], true, 4.0f, 25.0f);
+        auto dst = h + ((size_t(rank) * 8 + slot) * nf + j) * 48 + lane;
+        nvfp4::detail::split3(act, dst[0], dst[16], dst[32]);
+    }
+};
+template<int NF, bool Raw> struct SplitDown : dense_detail::KernelProperties {
+    const uint32_t *w, *raw;
+    const uint16_t *h;
+    const int32_t *ids;
+    const float *scales, *weights;
+    float *sums;
+    int t0;
+    sycl::local_accessor<float,1> partial;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int slot = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+        const int feature = t0 + int(it.get_group_linear_id());
+        const int raw_e = ids[slot];
+        const int e = (raw_e >= 0 && raw_e < 128) ? raw_e : 0;
+        const auto *we = w + size_t(e) * 2304 * 1152 / 64 * 9;
+        float total = 0;
+        const auto *ce = Raw ? raw + size_t(e) * 2304 * 1152 / 64 : nullptr;
+        for (int s = 0; s < 5; ++s) total += split_segment<NF, Raw>(we, feature, s, lane, h, slot, ce);
+        partial[slot * 16 + lane] = total * scales[e] * weights[slot];
+        it.barrier(sycl::access::fence_space::local_space);
+        if (!slot) {
+            float sum = partial[lane];
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) sum += partial[k * 16 + lane];
+            sums[feature * 16 + lane] = sum;
+        }
+    }
+};
+struct SplitTail : dense_detail::KernelProperties {
+    const float *sums;
+    Convolution conv;
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = int(it.get_global_linear_id());
+        conv.store(c, sums[c]);
+    }
+};
+// Bytes of h and of sums that rank r owns (contiguous ranges [r*bytes, (r+1)*bytes)).
+inline size_t split_hidden_bytes(int tp) { return size_t(8) * (72 / tp) * 48 * sizeof(uint16_t); }
+inline size_t split_sum_bytes(int tp) { return size_t(144 / tp) * 16 * sizeof(float); }
+inline size_t split_hidden_cells() { return size_t(8) * 72 * 48; }
+inline void split_gate(sycl::queue &q, int tp, int rank, const uint8_t *gu, const float *gs, const uint16_t *x,
+                       const int32_t *ids, uint16_t *h, const uint32_t *raw_gu = nullptr) {
+    if ((tp != 2 && tp != 4) || rank < 0 || rank >= tp || !gu || !gs || !x || !ids || !h)
+        throw std::invalid_argument("Inkling split expert gate");
+    const int nf = 72 / tp;
+    auto run = [&]<bool Raw>() {
+        constexpr int wg = Raw ? 144 : 288;
+        prof_emit(q.submit([&](sycl::handler &ch) {
+            sycl::local_accessor<float,1> partial(288, ch);
+            ch.parallel_for(sycl::nd_range<2>({8, size_t(nf) * wg}, {1, wg}),
+                SplitGate<Raw>{{}, reinterpret_cast<const uint32_t*>(gu), raw_gu, x, h, ids, gs, rank * nf, nf, rank,
+                               partial});
+        }));
+    };
+    if (raw_gu) run.template operator()<true>();
+    else run.template operator()<false>();
+}
+inline void split_down(sycl::queue &q, int tp, int rank, const uint8_t *dn, const float *ds, const uint16_t *h,
+                       const int32_t *ids, const float *wt, float *sums, const uint32_t *raw_dn = nullptr) {
+    if ((tp != 2 && tp != 4) || rank < 0 || rank >= tp || !dn || !ds || !h || !ids || !wt || !sums)
+        throw std::invalid_argument("Inkling split expert down");
+    const int nt = 144 / tp;
+    auto run = [&]<int NF, bool Raw>() {
+        prof_emit(q.submit([&](sycl::handler &ch) {
+            sycl::local_accessor<float,1> partial(128, ch);
+            ch.parallel_for(sycl::nd_range<1>(size_t(nt) * 128, 128),
+                SplitDown<NF, Raw>{{}, reinterpret_cast<const uint32_t*>(dn), raw_dn, h, ids, ds, wt, sums, rank * nt,
+                                   partial});
+        }));
+    };
+    if (tp == 2) { if (raw_dn) run.template operator()<36, true>(); else run.template operator()<36, false>(); }
+    else { if (raw_dn) run.template operator()<18, true>(); else run.template operator()<18, false>(); }
+}
+inline void store_tail(sycl::queue &q, const float *sums, Convolution conv) {
+    if (!sums) throw std::invalid_argument("Inkling split expert tail");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(2304, 128), SplitTail{{}, sums, conv}));
 }
 } // namespace compact_decode
 
