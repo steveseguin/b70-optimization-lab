@@ -608,6 +608,45 @@ static void test_qwen4_split_gguf_autodiscovery() {
         assert(std::fabs(row1[0] - 2.0f) < 1e-6f && std::fabs(row1[127] - 2.0f) < 1e-6f);
     }
 
+    const fs::path sidecar = dir / "ngram_bf16.gguf";
+    {
+        std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+        write_pod(buf, uint32_t(3)); // version
+        write_pod(buf, uint64_t(1)); // n_tensors
+        write_pod(buf, uint64_t(0)); // n_kv
+        write_str(buf, "per_layer_token_embd.weight");
+        write_pod(buf, uint32_t(2));
+        write_pod(buf, uint64_t(128));
+        write_pod(buf, uint64_t(2));
+        write_pod(buf, uint32_t(b70::GGML_BF16));
+        write_pod(buf, uint64_t(0));
+        while (buf.size() % 32 != 0) buf.push_back(0);
+        for (int i = 0; i < 256; ++i) write_pod(buf, uint16_t(0x3f80)); // BF16 1.0
+        std::ofstream os(sidecar, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    {
+        b70::GGUFFile gf(s1.string(), sidecar.string());
+        const auto& table = gf.require("per_layer_token_embd.weight");
+        assert(table.type == b70::GGML_BF16 && table.file_ptr->path == sidecar.string());
+        assert(gf.require("output_hc_norm.weight").file_ptr == &gf.file);
+    }
+    {
+        // A normal second shard already discovered by filename is not loaded twice.
+        b70::GGUFFile gf(s1.string(), s2.string());
+        assert(gf.require("per_layer_token_embd.weight").file_ptr->path == s2.string());
+    }
+    const fs::path redundant_model = dir / "model-copy.gguf";
+    fs::copy_file(s1, redundant_model, fs::copy_options::overwrite_existing);
+    bool rejected = false;
+    try {
+        b70::GGUFFile gf(s1.string(), redundant_model.string());
+    } catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()) == "Duplicate GGUF tensor name: output_hc_norm.weight";
+    }
+    assert(rejected && "A PLE sidecar must not override ordinary model weights");
+
     fs::remove_all(dir);
     std::printf("[PASS] Qwen4 split GGUF auto-discovery (-00001-of-00002 -> -00002-of-00002) & lazy mmap PLE\n");
 }
