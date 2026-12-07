@@ -39,10 +39,10 @@ PROMOTION_PROMPT_CLASSES = {
 def native_cached_tokens(event: dict[str, Any]) -> int | None:
     """Return reused prompt tokens, not native ``tokens_cached`` slot length."""
     timings = event.get("timings")
-    if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
+    if isinstance(timings, dict) and type(timings.get("cache_n")) is int:
         return timings["cache_n"]
     value = event.get("prompt_tokens_cached")
-    if isinstance(value, int):
+    if type(value) is int:
         return value
     return None
 
@@ -114,6 +114,15 @@ def post_stream(
     else:
         endpoint = "completion"
     payload.update(request_extra)
+    if native_mode:
+        output_cap = payload.get("n_predict")
+    elif "max_completion_tokens" in payload:
+        # Backends differ in precedence when both aliases are sent. Do not
+        # treat a conflicting request as proof of a specific generation cap.
+        alternate_cap = payload["max_completion_tokens"]
+        output_cap = alternate_cap if type(alternate_cap) is int and alternate_cap == payload.get("max_tokens") else None
+    else:
+        output_cap = payload.get("max_tokens")
 
     headers = {"Content-Type": "application/json"}
     if request_id:
@@ -147,6 +156,9 @@ def post_stream(
     response_x_request_id: str | None = None
     logprob_content: list[dict[str, Any]] = []
     finish_reasons: list[str] = []
+    done_received = False
+    native_stop_received = False
+    stream_error_received = False
 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         response_x_request_id = resp.headers.get("X-Request-Id")
@@ -156,12 +168,15 @@ def post_stream(
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                done_received = raw.endswith(b"\n")
                 break
             event = json.loads(data)
+            if event.get("error") is not None:
+                stream_error_received = True
             event_id = event.get("id")
             if isinstance(event_id, str):
                 response_ids.append(event_id)
-            if event.get("usage"):
+            if not native_mode and isinstance(event.get("usage"), dict):
                 usage = event["usage"]
             if native_mode:
                 choice_token_ids = event.get("tokens")
@@ -182,7 +197,8 @@ def post_stream(
                         first_text_epoch_s = time.time()
                     text_parts.append(token_text)
                     chunk_offsets.append(now - started)
-                if event.get("stop"):
+                if event.get("stop") is True:
+                    native_stop_received = True
                     stop_type = event.get("stop_type")
                     if stop_type == "limit":
                         finish_reasons.append("length")
@@ -302,6 +318,9 @@ def post_stream(
         "token_ids": token_ids,
         "logprob_content": logprob_content,
         "finish_reasons": finish_reasons,
+        "stream_terminal_received": native_stop_received if native_mode else done_received,
+        "stream_error_received": stream_error_received,
+        "request_output_cap_tokens": output_cap,
         "usage": usage,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -387,7 +406,7 @@ def cached_tokens(row: dict[str, Any]) -> int | None:
     if not isinstance(details, dict):
         return None
     value = details.get("cached_tokens")
-    return value if isinstance(value, int) else None
+    return value if type(value) is int else None
 
 
 def event_window_rates(
@@ -723,6 +742,32 @@ def main() -> int:
         ignore_eos=request_extra.get("ignore_eos") is True,
         prompt_classes=[item["prompt_class"] for item in prompts],
     )
+    if any(row["stream_terminal_received"] is not True for row in rows):
+        promotion_failures.append("missing_stream_terminal")
+    if any(row["stream_error_received"] for row in rows):
+        promotion_failures.append("stream_reported_error")
+    if any(row["finish_reasons"] not in (["stop"], ["length"]) for row in rows):
+        promotion_failures.append("missing_or_unexpected_finish_reason")
+    if any(
+        type(row["request_output_cap_tokens"]) is not int
+        or row["request_output_cap_tokens"] != PROMOTION_OUTPUT_TOKENS
+        for row in rows
+    ):
+        promotion_failures.append("effective_request_cap_must_equal_512")
+    if any(
+        type(row["completion_tokens"]) is int
+        and type(row["request_output_cap_tokens"]) is int
+        and (row["completion_tokens"] > row["request_output_cap_tokens"]
+             or (row["finish_reasons"] == ["length"]
+                 and row["completion_tokens"] != row["request_output_cap_tokens"]))
+        for row in rows
+    ):
+        promotion_failures.append("completion_count_conflicts_with_output_cap")
+    stream_evidence_ok = not any(reason in promotion_failures for reason in (
+        "missing_stream_terminal", "stream_reported_error", "missing_or_unexpected_finish_reason",
+        "completion_count_conflicts_with_output_cap",
+    ))
+    screening_passed = screening_passed and stream_evidence_ok
     gate = {
         "passed": not promotion_failures,
         "gate_scope": "performance-workload-only",

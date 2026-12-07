@@ -144,7 +144,19 @@ def prove_reviewed_visible_content_timing(entry, frozen_source, current_source):
         raise ValueError("unreviewed visible-content timing harness")
 
 
+STREAM_COMPLETION_SHA256 = "fc0091c87605d08ef5071f24114f235d2370426ccc9f20423eead265b6d58caf"
+
+
+def prove_reviewed_stream_completion_gate(entry, frozen_source, current_source):
+    """Admit this exact live harness only for replaying the original evidence."""
+    if (entry.get("path") != VISIBLE_TIMING_HARNESS or
+            hashlib.sha256(frozen_source).hexdigest() != VISIBLE_TIMING_FROZEN_SHA256 or
+            hashlib.sha256(current_source).hexdigest() != STREAM_COMPLETION_SHA256):
+        raise ValueError("unreviewed stream-completion harness")
+
+
 PROOFS = {"default_timeout_120": prove_default_timeout_120,
           "model_metadata_addition": prove_model_metadata_addition,
           "allow_cached_default_false": prove_allow_cached_default_false,
-          "reviewed_visible_content_timing": prove_reviewed_visible_content_timing}
+          "reviewed_visible_content_timing": prove_reviewed_visible_content_timing,
+          "reviewed_stream_completion_gate": prove_reviewed_stream_completion_gate}
