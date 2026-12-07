@@ -1355,16 +1355,23 @@ def _spawn_replicas(
         return ReplicaPool([_build_one(0, card_groups[0])])
 
     replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
+    futs: dict[concurrent.futures.Future[ReplicaWorker], int] = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(card_groups)) as ex:
-            futs = {ex.submit(_build_one, idx, grp): idx for idx, grp in enumerate(card_groups)}
+            for idx, group in enumerate(card_groups):
+                futs[ex.submit(_build_one, idx, group)] = idx
             for fut in concurrent.futures.as_completed(futs):
-                idx = futs[fut]
-                replicas[idx] = fut.result()
+                replicas[futs[fut]] = fut.result()
     except Exception:
-        for r in replicas:
-            if r is not None:
-                r.close()
+        # The executor has joined its threads. Some successful workers may
+        # have completed after as_completed() stopped at the first failure.
+        for fut in futs:
+            if fut.cancelled() or fut.exception() is not None:
+                continue
+            try:
+                fut.result().close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
         raise
     return ReplicaPool([r for r in replicas if r is not None])
 
