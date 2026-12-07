@@ -189,6 +189,9 @@ public:
                         lw.fused_moe_gu = false;
                         lw.w_gate_exps = dev.upload_weight(gguf.require(pre + "ffn_gate_exps.weight"), stage, mf);
                         lw.w_up_exps   = dev.upload_weight(gguf.require(pre + "ffn_up_exps.weight"), stage, mf);
+                        if (lw.w_gate_exps.type != lw.w_up_exps.type || lw.w_gate_exps.N != lw.w_up_exps.N || lw.w_gate_exps.K != lw.w_up_exps.K) {
+                            throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape at layer " + std::to_string(l));
+                        }
                     }
                     lw.w_down_exps = dev.upload_weight(gguf.require(pre + "ffn_down_exps.weight"), stage, mf);
                 }

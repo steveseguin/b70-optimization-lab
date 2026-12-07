@@ -66,6 +66,12 @@ static void test_ggml_geometry_and_helpers() {
     assert(b70::ggml_block_elems(b70::GGML_Q4_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q4_K_P) == 144);
     assert(b70::ggml_block_elems(b70::GGML_Q5_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q5_K_P) == 176);
     assert(b70::ggml_block_elems(b70::GGML_Q6_K_P) == 256 && b70::ggml_block_bytes(b70::GGML_Q6_K_P) == 210);
+    assert(b70::ggml_block_elems(b70::GGML_IQ1_M) == 256 && b70::ggml_block_bytes(b70::GGML_IQ1_M) == 56 && std::string(b70::ggml_type_name(b70::GGML_IQ1_M)) == "IQ1_M");
+    assert(b70::ggml_block_elems(b70::GGML_IQ2_XXS) == 256 && b70::ggml_block_bytes(b70::GGML_IQ2_XXS) == 66 && std::string(b70::ggml_type_name(b70::GGML_IQ2_XXS)) == "IQ2_XXS");
+    assert(b70::ggml_block_elems(b70::GGML_IQ2_XS) == 256 && b70::ggml_block_bytes(b70::GGML_IQ2_XS) == 74 && std::string(b70::ggml_type_name(b70::GGML_IQ2_XS)) == "IQ2_XS");
+    assert(b70::ggml_block_elems(b70::GGML_IQ2_S) == 256 && b70::ggml_block_bytes(b70::GGML_IQ2_S) == 82 && std::string(b70::ggml_type_name(b70::GGML_IQ2_S)) == "IQ2_S");
+    assert(b70::ggml_block_elems(b70::GGML_IQ3_XXS) == 256 && b70::ggml_block_bytes(b70::GGML_IQ3_XXS) == 98 && std::string(b70::ggml_type_name(b70::GGML_IQ3_XXS)) == "IQ3_XXS");
+    assert(b70::ggml_block_elems(b70::GGML_IQ3_S) == 256 && b70::ggml_block_bytes(b70::GGML_IQ3_S) == 110 && std::string(b70::ggml_type_name(b70::GGML_IQ3_S)) == "IQ3_S");
     assert(b70::ggml_block_elems(b70::GGML_IQ4_XS) == 256 && b70::ggml_block_bytes(b70::GGML_IQ4_XS) == 136);
     assert(b70::ggml_block_elems(b70::GGML_NVFP4) == 64 && b70::ggml_block_bytes(b70::GGML_NVFP4) == 36);
     assert(b70::ue4m3_to_f32(0) == 0.0f && b70::ue4m3_to_f32(0x7F) == 0.0f);

@@ -1882,6 +1882,11 @@ public:
                 const TensorInfo* gu_ti  = gguf.find(pre + "ffn_gate_up_exps.weight");
                 const TensorInfo* ge_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_gate_exps.weight");
                 const TensorInfo* ue_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_up_exps.weight");
+                if (ge_ti && ue_ti && (ge_ti->type != ue_ti->type || ge_ti->n_dims != ue_ti->n_dims ||
+                                       ge_ti->ne[0] != ue_ti->ne[0] || ge_ti->ne[1] != ue_ti->ne[1] ||
+                                       ge_ti->ne[2] != ue_ti->ne[2])) {
+                    throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape on layer " + std::to_string(l));
+                }
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
                 const TensorInfo* gs_ti  = gguf.find(pre + "ffn_gate_shexp.weight");
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");

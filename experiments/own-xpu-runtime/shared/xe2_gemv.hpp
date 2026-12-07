@@ -14,6 +14,7 @@
 #include "gguf.hpp"
 #include "xe2_xebit4.hpp"
 #include "xe2_gguf_moe_fast.hpp"
+#include "xe2_iquant_gguf.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -8958,6 +8959,16 @@ inline void launch_gemm(
             dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});
             break;
         }
+        case GGML_IQ1_M:
+        case GGML_IQ2_XXS:
+        case GGML_IQ2_XS:
+        case GGML_IQ2_S:
+        case GGML_IQ3_XXS:
+        case GGML_IQ3_S:
+            if (!try_launch_iquant_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y)) {
+                throw std::runtime_error("launch_gemm failed for I-quant type: " + std::to_string(wtype));
+            }
+            break;
         case GGML_IQ4_NL: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
         case GGML_NVFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_NVFP4>{});  break;
@@ -9746,6 +9757,18 @@ inline void launch_moe_gate_up_act_scalar(
         case GGML_Q4_K_P: run(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); break;
         case GGML_Q5_K_P: run(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
+        case GGML_IQ1_M:
+        case GGML_IQ2_XXS:
+        case GGML_IQ2_XS:
+        case GGML_IQ2_S:
+        case GGML_IQ3_XXS:
+        case GGML_IQ3_S:
+            if (!try_launch_iquant_moe_gate_up_act(q, wtype, use_geglu, W_gate, W_up, X,
+                                                   exp_ids, act_out, M, top_k, FF_exp, K,
+                                                   exp_lo, exp_hi)) {
+                throw std::runtime_error("launch_moe_gate_up_act failed for I-quant type: " + std::to_string(wtype));
+            }
+            break;
         case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
         case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
@@ -10090,6 +10113,17 @@ inline void launch_moe_down_reduce_scalar(
         case GGML_Q4_K_P: run(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); break;
         case GGML_Q5_K_P: run(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
+        case GGML_IQ1_M:
+        case GGML_IQ2_XXS:
+        case GGML_IQ2_XS:
+        case GGML_IQ2_S:
+        case GGML_IQ3_XXS:
+        case GGML_IQ3_S:
+            if (!try_launch_iquant_moe_down_reduce(q, wtype, W_down, act_in, exp_ids, exp_wts, out,
+                                                   M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi)) {
+                throw std::runtime_error("launch_moe_down_reduce failed for I-quant type: " + std::to_string(wtype));
+            }
+            break;
         case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
         case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
@@ -13447,6 +13481,13 @@ inline void launch_embed_lookup(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const int32_t* token_ids,
     float* out, int M, int embd, float scale = 1.0f, InlineTokens8 inline_toks = {}
 ) {
+    switch (wtype) {
+        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+            break;
+        default:
+            throw std::runtime_error("launch_embed_lookup unsupported type: " + std::to_string(wtype));
+    }
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
     const int wg = 256;
     const int blocks_per_row = (embd + wg - 1) / wg;

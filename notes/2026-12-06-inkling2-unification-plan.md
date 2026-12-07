@@ -191,8 +191,8 @@ better.
 | # | Milestone | Gate (vs Win #62 `d2d1c7db82`) |
 |---|---|---|
 | M0 | `shared/xe2_df2_attn.hpp` (**done**, Part 1) | Qwen4: 0 ULP mode 1, 16/16 configs |
-| M1 | **Parity harness.** `ink2_parity` runs Win #62 (`--inkling2-single`) and the new graph on one card with the same prompt and writes per-op tensors under `INK_DUMP` names; it reports the first divergence. Nothing after M1 can be measured without it. | the harness itself reproduces check-exact card A |
-| M2a | `xe2_nvfp4.hpp`: dense GEMV + MoE gate_up(SiTU, per-expert scale) / down, XMX, ported from `xmx_nvfp4_scale_pack*` / `xmx_moe` / `xmx_small3*` | per-layer expert outputs bitwise on p0-19 (1-token and 300-token steps); LFM3/Q1 smoke test |
+| M1 | **Parity harness.** `ink2_parity` runs Win #62 (`--inkling2-single`) and the new graph on one card with the same prompt and writes per-op tensors under `INK_DUMP` names; it reports the first divergence. Nothing after M1 can be measured without it. | the harness itself reproduces check-exact card A — **done 2026-12-06** (Part 3: cards A and D 426/426 bit-identical) |
+| M2a | `xe2_nvfp4.hpp`: dense GEMV + MoE gate_up(SiTU, per-expert scale) / down, XMX, ported from `xmx_nvfp4_scale_pack*` / `xmx_moe` / `xmx_small3*` | per-layer expert outputs bitwise on p0-19 (1-token and 300-token steps); LFM3/Q1 smoke test — **parity passed 2026-12-06; decode (M ≤ 8) 12-19 % slower than Win #62, prefill 1.5-2.4× faster; LFM3/Q1 not run** (Part 3) |
 | M2b | `xe2_swa_relpe.hpp`: prep (shortconv, clips, tau, rel table, KV store) + decode / prefill attention (rel bias, sink, gate epilogue, G 3, SWA 1024 + full) | per-layer attention outputs bitwise at ctx 5 / 300 / 3,127 (windowed and full past 1,024 keys) |
 | M2c | `xe2_depth_mix.hpp` (res-query mixes, loop control) + `xe2_ops` extensions (router bias / scale, softcap op order, Q5_0 MoE down) | per-op bitwise; router tie cases |
 | M2d | `xe2_df2_attn` Inkling-bits pass (FP16 out, p ≠ 0 mask, FMA toggle) + `shared/xe2_dflash2.hpp` | bitwise vs `AttnSpanFastK` / `AttnSpanShort1cK` in FMA and `-DINK_NO_FMA` builds |
@@ -215,3 +215,167 @@ better.
 - Inkling is no longer compiled twice; the second copy only exists via the `#define ink ink_wide` trick.
 - One allocator and device layer for all models.
 - Every Inkling kernel improvement then also reaches Qwen4 / LFM / Gemma, and the reverse. This wave's DFlash-2 attention is the first example.
+
+## Part 3 — Wave-8O Track B: M1 and M2a status (2026-12-06, card 5, base `ef3fa79de2`)
+
+Card 5 only (`ZE_AFFINITY_MASK=5`), with the card-5 lock in `/home/steve/inkling-work/locks/card5.lock`. Nothing in
+`inkling2/`, `qwen4_graph.hpp` or `xe2_gemv.hpp` changed, and `scripts/build.sh` was not run. Harness and bench files
+live in `/tmp` and `/mnt/fast-ai/qwen4-work/ai/`. **Copy them into the repo before the next reboot** (list at the end).
+
+### M1 — parity harness: done
+
+`/mnt/fast-ai/qwen4-work/ai/run_ink2_m1_m2a.sh m1` runs the frozen Win #62 binary
+(`b70-engine/build/arcane --inkling2-single`, model `Inkling-2-Mini-UD-IQ4_XS.gguf`) with `INK_DUMP` and diffs every
+dump with `/tmp/ink2_parity` (426 tensors per step). It reports max_abs, ULP, and the first diverging tensor and index.
+
+| check | result |
+|---|---|
+| check-exact card A (`s5`, 5-token prompt) vs gate baseline | 426/426 tensors bit-identical; max_abs 0, ULP 0, first diverging: none |
+| check-exact card D (`p300`, 300-token step) vs gate baseline | 426/426 bit-identical; max_abs 0, ULP 0, none |
+| run-to-run repeat, 1-token step (`t1` vs `t1b`) | 426/426 bit-identical |
+| run-to-run repeat, 8-token step (`t8` vs `t8b`) | 426/426 bit-identical |
+| sanity: planted 1-ULP flip (`ffn_inp-3`, index 777) | detected: 425/426, ULP 1, first diverging `ffn_inp-3` (777,0) |
+
+Extra reference dumps for later milestones: `t1`, `t6`, `t7`, `t8`, `t64` (the first n tokens of p300), in
+`/tmp/ink2_m1/`. All 9 dumps took 45 s.
+
+Notes:
+- `inkling2/scripts/on-card.sh` refuses to start while `/home/steve/dsv41-work/six.active` exists. That claim file is
+  stale (written 2026-12-04 13:20; `dsv41-server.service` has been `failed` since). The harness takes the same per-card
+  flock without that check. Remove the stale claim file, or have the check also test the service.
+- Device link always prints four `Undefined function intel_sub_group_bf16_bf16_matrix_mad_k16 ...` warnings. These are
+  the DPAS builtins, which IGC resolves at AOT time; Win #62's TUs print the same. They are not source warnings.
+
+### M2a — `shared/xe2_nvfp4.hpp` (namespace `b70::nvfp4`): exact everywhere; prefill faster; decode still slower
+
+Clean-room header (about 1,080 lines). It does not include anything from `inkling2/`.
+
+**Arithmetic.** The exact Win #62 expert arithmetic:
+- x is split into 3 bf16 parts.
+- E2M1 × UE4M3 is decoded exactly to a bf16 (0x7F → +0, bit 7 of the scale ignored).
+- c1 / c23 DPAS chains per 16-step segment; segments are folded in ascending order.
+- Per-expert F32 scale is applied before the activation: SiTU (β 4, linear β 25), SwiGLU, or GeGLU.
+- Down: ordered combine, `acc = v0; acc = acc + vk`. Out-of-shard experts are skipped before any of their bytes are read.
+
+**Weight layout "NVT".** 16-row blocks, made of 4-step passes of 576 B:
+- code word of step i, row n at `32i+n` (low) and `32i+16+n` (high); scale word at `128+n`;
+- one pass = two sub-group block reads;
+- `pack_tiles_host()` builds it from ggml NVFP4 rows, with the same size as the ggml tensor.
+
+**API.**
+- `pack_tiles_host`, `tile_words`, `alloc_workspace(q, max_tokens, top_k, n_exp, max_k, max_n)`, `free_workspace`.
+- `launch_nvfp4_gemm(q, ws, Wt, X, Y, N, K, M, bias)`.
+- `launch_nvfp4_moe_gate_up_act(q, ws, Wt, X, ids, escale, H, M, top_k, FF, K, ap, exp_lo, exp_hi, reuse_grouping)`.
+- `launch_nvfp4_moe_down_reduce(q, ws, Wt, H, ids, wts, escale, out, M, top_k, E, FF, add_to_out, exp_lo, exp_hi, from_gate_up)`.
+- TP shards are `[exp_lo, exp_hi)`.
+- `from_gate_up = true` means H is exactly what the preceding gate_up wrote on this workspace. The down then reuses that
+  grouping (prefill) or the gate_up's bf16 parts of H and its leader list (decode). The bench checks it is bit-identical
+  to down from H alone.
+
+**Paths (all produce the same bits).**
+- **M = 1:** "leader" grouping inside the kernel (sub-group ballot over the step's slots); input split on the fly.
+- **M = 2..8:** `SplitRowsK` splits the token rows once and builds the leader list. Then per-expert DPAS tiles with
+  RC = 1/2/4/8 picked per expert. DPAS rows are independent, so a row's bits do not depend on RC.
+- **M > 8:** grouping kernel → gather-split → RC 8 × 2-tile products → ordered combine.
+
+**Kernel laws.** `grf_size<128>`, SG16, no `depends_on`, no type punning, 0 warnings under `-Wall -Wextra` (header and
+bench, engine numerics flags).
+
+| `.ze_info` audit (`/tmp/w8n_zeinfo_audit.py nvfp4`) | result |
+|---|---|
+| real-weight bench build (`/tmp/w8o_bench`, incl. the M = 1 sweep variants) | 34 `b70::nvfp4` kernels: 0 spill / private / scratch, all grf 128 / SIMD16 |
+| microbench build (`/tmp/w8o_mb`, every instantiation incl. no-workspace paths) | 51 kernels: same, 0 failing |
+
+**Real-weight parity vs Win #62** (`/tmp/bench_w8o_nvfp4`).
+- Setup: Win #62's own production kernels from `inkling2/src` vs `b70::nvfp4`, on the real p0..p19 expert weights.
+- Inputs: the M1 dumps' real `ffn_inp` rows, RMS-normed with `ffn_norm`, routed with the real router (bias + weights
+  scale 8).
+- Steps: t1 / t6 / t7 / t8 / t64 / p300.
+
+| compared words | result |
+|---|---|
+| H (gate·up + SiTU per slot), 20 layers × 6 steps | 71,147,520 / 71,147,520 bit-identical |
+| Y (down per slot) | 142,295,040 / 142,295,040 bit-identical |
+| C (ordered combine; paired path and down-from-H-alone path) | 35,573,760 / 35,573,760 bit-identical |
+| cross-M: rows of an M = 1/2/4/5/8/9/64 step vs the same rows in the M = 300 step (L0, L9, L19) | all bit-identical |
+| TP shards [0,64) / [64,128) at M = 8 and 300 | in-shard H identical, out-of-shard untouched, combine = host ordered in-shard sum |
+| dense `launch_nvfp4_gemm` M = 1/3/8/96 vs MoE Y rows (expert 13 down) | all bit-identical |
+| microbench (random weights, M = 1..8, 16, 64, 300, shards, from-H): new layout vs the first version | all bit-identical |
+
+**Card-5 speed vs Win #62** (host wall clock per application including launches, 4 real layers cycled, ABBA, median;
+GB/s = nominal NVFP4 bytes of the distinct experts / time).
+
+| M | Win #62 gate_up + down µs | ours µs | Win #62 time ÷ ours (>1 = ours faster) | Win #62 gate_up / down µs | ours gate_up / down µs | distinct experts | weight GB/s Win #62 / ours |
+|---|---|---|---|---|---|---|---|
+| 1 | 73.7 | 86.0 | 0.86× | 47.1 / 24.5 | 54.6 / 30.5 | 8.0 | 486 / 417 |
+| 6 | 257.9 | 293.1 | 0.88× | 170.5 / 96.9 | 189.3 / 114.6 | 30.0 | 521 / 458 |
+| 7 | 294.0 | 338.7 | 0.87× | 194.5 / 109.0 | 220.7 / 127.6 | 33.8 | 514 / 446 |
+| 8 | 312.7 | 363.8 | 0.86× | 206.3 / 113.7 | 237.8 / 132.6 | 35.8 | 512 / 440 |
+| 64 | 3,051.1 | 1,277.3 | **2.39×** | 1,950.2 / 977.6 | 833.8 / 477.4 | 98.8 | 145 / 346 |
+| 256 | 4,236.9 | 2,636.6 | **1.61×** | 2,736.0 / 1,266.6 | 1,738.5 / 966.3 | 121.5 | 128 / 206 |
+| 300 | 4,387.1 | 2,954.4 | **1.48×** | 2,848.8 / 1,324.0 | 1,954.0 / 1,084.4 | 122.8 | 125 / 186 |
+
+Across six runs during the day, the M = 1 pair spread over 86-92 µs while Win #62 stayed at 73.7-75.1 µs. M ≥ 6 rows
+moved by less than 2 %.
+
+Accounting:
+- Win #62's M = 1 "down" is `down_tail`, which also does the fused `ffn_tail` work.
+- At M ≥ 2 Win #62's down excludes the combine (its `ffn_tail` does it); ours includes `CombineK`.
+- The inputs are RMS-normed `ffn_inp` rows, not the engine's depth-mixed fx. Speed does not depend on the values.
+
+**Verdict.** M2a passes its parity gate. It fails plan rule 2 at decode sizes:
+- M = 1 is about 14-19 % slower than Win #62 (0.81-0.86× over the runs);
+- M = 6..8 is about 12-14 % slower;
+- prefill is 1.5-2.4× faster.
+
+Until decode matches, the M3 graph must not route M ≤ 8 through this header. Either keep Win #62's decode kernels for
+those sizes, or close the gap first.
+
+**Why decode is slower, as far as measured.**
+1. **Bytes.** Win #62's certified `SEP_PACK` format stores each 16-row × 16-step group's scale bytes as a base plus
+   4/5/6/8-bit residuals (`inkling2/src/xmx_nvfp4_scale_pack.hpp`). That is 4.25-4.5 bits per weight depending on each
+   group's width, against our 4.5: up to 5.6 % fewer bytes on the memory-bound path. The real tensors' width mix was
+   not measured here.
+2. **Same decode.** Win #62's B-operand decode (`DecPP`) is the same instruction sequence as ours, so the decode itself
+   is not the difference.
+3. **Launch structure.**
+   - M = 1: Win #62 fuses the down with the combine and FFN tail (`down_tail`). Ours runs gate_up, then down, then
+     `CombineK`.
+   - M = 6..8: Win #62 uses SLM-staged kernels (`slmgu1`, `small3_slm_dn`).
+
+**Levers tried and closed.** Measured on card 5; random-weight microbench unless marked "real".
+
+| lever | outcome |
+|---|---|
+| register prefetch of the next pass | kept at M > 1; off at M = 1 gate_up |
+| L1 prefetch | slower |
+| step-ahead A loads | slower |
+| fewer workers per segment set | M = 1 gate_up: 3 workers taken (best real pair, 88.3 vs 90.3 µs); 2 and 4 workers 30-45 % slower |
+| one-worker down at M = 1 | faster alone (24 vs 28 µs), but 2-4 µs slower right after the gate_up on real weights; not taken |
+| two blocks per sub-group (BS 2) | taken for down at M ≥ 2; gate_up stays at BS 1 |
+| BS 4 | spills (153 B) / slower |
+| compact A pitch | no gain |
+| minimum RC 2 | no gain |
+| block-read weights (v1 → NVT layout) | taken: M = 4..8 1.3-1.8× faster than the first version |
+| prefetch off for the M = 8 list-path down | about 2 % (microbench); not taken without a real-weight check |
+
+The random-weight microbench mis-predicted the M = 1 real-weight pair by about 8 µs, so only real-weight results decide.
+
+**Next levers, in order.**
+1. A scale-residual format of our own (or adopt `SEP_PACK` bytes behind the NVT reader), certified lossless per
+   tensor like Win #62's.
+2. M = 1: fuse the down with the ordered combine (one launch fewer, and no `y` round trip).
+3. M = 6..8: SLM-staged A operands.
+4. If these do not reach parity: rule 2. Port `nvgu_m1::K9_9SG`, `slmgu1` and `small3_slm_dn` into `shared/` as they
+   are, and keep this header for prefill and for other models (LFM3 / Q1).
+
+The LFM3/Q1 smoke test in M2a's gate is not run yet.
+
+**Files to copy into the repo** (all outside the repo now):
+- `/tmp/ink2_parity.cpp` (M1 diff tool, `g++ -std=c++20 -Wall -Wextra`);
+- `/mnt/fast-ai/qwen4-work/ai/run_ink2_m1_m2a.sh` (M1 + M2a driver);
+- `/tmp/bench_w8o_nvfp4.cpp` + `/tmp/w62_ref.hpp` + `/tmp/build_bench_w8o.sh` (real-weight parity and speed vs Win #62;
+  `BENCH_PARITY`, `BENCH_SPEED`, `BENCH_M1SWEEP`);
+- `/tmp/mb_nvfp4.cpp` + `/tmp/xe2_nvfp4_v1.hpp` (random-weight microbench vs the first version);
+- `/tmp/mb_m1.cpp` / `/tmp/mb_m8.cpp` (variant sweeps);
+- `/tmp/w8n_zeinfo_audit.py`.

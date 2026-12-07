@@ -47,27 +47,35 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### D. Active Priority Queue (Wave-8O IN PROGRESS & Beyond)
+### D. Completed Wave-8O (Verified, Committed & Pushed — ALL 4 QWEN4 VARIANTS LIVE + INKLING2 M1/M2a!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **O1** | **True Unified Framework Phase 2 (`inkling2/` Retirement Milestones `M1` Parity Harness + `M2a` Shared `xe2_nvfp4.hpp`)** | **DONE** | `M1` (`b70-engine/tools/ink2_parity.cpp`): `426/426` tensors bit-identical (`0 ULP`, planted 1-ULP flip caught at exact tensor/index). `M2a` (`shared/xe2_nvfp4.hpp`, Codex `xhigh` audited & hardened): `68/68` `.ze_info` `0 B` spill/priv/scratch at `128-GRF`, `0` `-Wall -Wextra` warnings, **`100%` bit-identical (`0 ULP`)** across all 20 real `Inkling-2-Mini` NVFP4 layers (`71.1M` H, `142.3M` Y, `35.6M` C, cross-M & TP halves), **`1.48–2.39×` FASTER prefill** than Win #62 (`M=64`: `3,051 -> 1,277 µs`), `0.86–0.88×` decode (3 clear Wave-8P levers: lossless compressed scales, M=1 fused down-combine, M=6..8 SLM input staging). |
+| **O2** | **7 Shared I-Quant GPU Kernels (`Q5`: `shared/xe2_iquant_gguf.hpp` -> `IQ1_M`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_XS` dense + MoE)** | **DONE** | Kimi `max` + Codex `xhigh` audited & hardened (`discard_events`-safe dedicated LUT upload queue, `size_t` overflow guards, strict-aliasing-free loads, unsupported embed guard, gate/up mismatch guard). `56/56` I-quant `.ze_info` `0 B` spill/priv/scratch (`2,686/2,686` non-inkling `0` register spills). **Live `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.77 GiB` VRAM w/ DFlash-2 + lossless BF16 PLE):** `MTP=0 == MTP=2 == DFlash-2` **100% EXACT parity**, **`152.31 tok/s` lossless avg** (`169.7` code, `167.3` maths, `119.9` prose), **`164.47 tok/s` speed avg** (`188.9` maths), P2048 `427.9 tok/s`. Regressions: `4× XeBit4 P2P lossless` **`434.50 tok/s` avg (`502.2` code, `503.4` maths, `297.9` prose)**, `1× GGUF UD-Q4_K_XL lossless` **`215.08 tok/s` avg**, `ZERO_NEW_GPU_FAULTS`. |
+| **BG1** | **Tier-1 Small Canary Trio Staged on USB SSD (`/media/steve/extended-ssd/llm-models/canary-bench/`, ~10.5 GB) & Smoke-Tested on Card 0** | **STAGED & DIAGNOSED** | `Qwen3.5-4B-Q4_K_M` (`2.92 GiB`) **PASS out of the box** (`17*23=391`); `MiniCPM5-2B-Q4_K_M` (`1.81 GiB`, `146.8 tok/s`) surfaced a quick shared tokenizer/chat-template/`muP` gap; `Nemotron-3.5-Bolt-E4B-Q4_K_M` (`5.8 GB`) confirmed Gemma-4 E4B PLE/shared-KV path (unlocks 3 trending models when added to `gemma4_graph.hpp`). |
 
-#### P1 — Wave-8O (IN PROGRESS — Two Parallel Tracks)
+---
+
+### E. Active Priority Queue (Wave-8P NEXT & Beyond)
+
+#### P1 — Wave-8P (NEXT — Two Parallel Tracks)
 | ID | Task | Status | Why / Impact |
 |---|---|---|---|
-| **O1** | **True Unified Framework Phase 2 (`inkling2/` Retirement Milestones `M1` Parity Harness + `M2a` Shared `xe2_nvfp4.hpp`)** | **IN PROGRESS (Opus `xhigh`, Card 5)** | Covers 20/24 physical Inkling-2-Mini layers (most decode bytes) in a clean `128-GRF` `0 B`-spill shared NVFP4 engine (`shared/xe2_nvfp4.hpp`), also unlocking `LFM3` & `Q1` NVFP4! |
-| **O2** | **7 Shared I-Quant GPU Kernels (`Q5`: `shared/xe2_iquant_gguf.hpp` -> `IQ1_M`, `IQ2_S/XS/XXS`, `IQ3_S/XXS`, `IQ4_XS` dense + MoE)** | **IN PROGRESS (Kimi `max`, Card 4)** | Unlocks `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.6 GB`, already on NVMe + canonical lossless BF16 PLE) AND `Inkling-2-Mini-GSQ-RCO-GGUF` (fits Qwen4 core weights on 16 GB cards + huge KV on 32 GB B70). |
-| **O3** | **Driver / Compiler Follow-Ups (`ocloc 26.44 + IGC 2.43.9` full AOT A/B; optional `oneAPI 2026.2` side-by-side; sysfs `pcie_aspm` / `min_freq` note)** | **QUEUED (Neon)** | Quantifies whether compiling AOT with newer IGC `2.43.9` yields extra kernel speed with `0 B` spill. |
-| **O4** | **Opt-in `--ple-vram` on 2×/4×/6× (`R3`) + Official Qwen4 NVFP4 QAT KV (`Q1`)** | Eliminates cold NVMe prefill stalls (`30–100 ms -> <0.02 ms`) and gives 4× context capacity (512K–1M on `1× B70`). |
-| **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | Pushes every remaining decode & long-ctx bottleneck. |
+| **P1a** | **True Unified Framework Phase 3 (`inkling2/` Retirement Milestones `M2b` `shared/xe2_swa_relpe.hpp` + `M2c` `shared/xe2_depth_mix.hpp` + `M2a` decode parity levers)** | **NEXT** | Completes ALL remaining shared Inkling-2-Mini kernels (shortconv + clips + tau + rel-bias/sink/gate SWA, `attn_res`/`ffn_res`/loop depth-mix, and closing the `12–14%` NVFP4 decode gap) -> directly unblocks **`M3` (`b70-engine/src/models/inkling2_graph.hpp`)**! |
+| **P1b** | **Driver / Compiler & Qwen4 Speed Track (`O3`: `ocloc 26.44 + IGC 2.43.9` full AOT A/B + `IQ3_S` XMX MoE prefill / ESIMD decode optimization OR `R3` opt-in `--ple-vram`)** | **NEXT** | Quantifies whether compiling AOT with IGC `2.43.9` lifts ALL lanes (`XeBit4`, `GGUF`, `Full BF16`, `IQ3_S`) with `0 B` spill, and pushes `GSQ-RCO-IQ3_S` (`51.7%` decode in I-quant MoE, `428 tok/s` P2048) & `4× XeBit4` even higher! |
+| **O4** | **Opt-in `--ple-vram` on 2×/4×/6× (`R3`) + Official Qwen4 NVFP4 QAT KV (`Q1`)** | **QUEUED** | Eliminates cold NVMe prefill stalls (`30–100 ms -> <0.02 ms`) and gives 4× context capacity (512K–1M on `1× B70`). |
+| **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | **QUEUED** | Pushes every remaining decode & long-ctx bottleneck. |
 
-#### P2 — Wave-8P (Serving, Multi-Turn UX & Build Speed)
+#### P2 — Wave-8Q (Serving, Multi-Turn UX & Build Speed)
 | ID | Task | Why / Impact |
 |---|---|---|
-| **P1** | **Multi-Request Batched DFlash-2 + Shared-Prompt Prefill (`S1`)** + medium-batch `M=9..31` ESIMD bucket (`K7`) | Massive multi-user concurrency with DFlash-2 active. |
-| **P2** | **Live Multi-Turn State Continuation + Post-EOS Rollback (`S2`)** + Production Server Polish (`S3`: official Qwen4 sampling defaults, thinking budget, loop guard, SSE `timings`) | Near-zero multi-turn TTFT & best coding-agent UX. |
-| **P3** | **Split `b70_engine_main.cpp` into 3–4 TUs (`Q4`)** | Cuts full AOT link to ~2–3 min across EPYC cores. |
-| **P4** | **Monitor `dymoo/Qwen4-35B-A3B-DFlash2` (`Q2`)** | Apache-2.0 post-PLE Layer-1 drafter once weights upload. |
+| **S1** | **Multi-Request Batched DFlash-2 + Shared-Prompt Prefill** + medium-batch `M=9..31` ESIMD bucket (`K7`) | Massive multi-user concurrency with DFlash-2 active. |
+| **S2** | **Live Multi-Turn State Continuation + Post-EOS Rollback** + Production Server Polish (`S3`: official Qwen4 sampling defaults, thinking budget, loop guard, SSE `timings`) | Near-zero multi-turn TTFT & best coding-agent UX. |
+| **Q4** | **Split `b70_engine_main.cpp` into 3–4 TUs** (accelerated once `inkling2` TUs retire at `M9`!) | Cuts full AOT link to ~2–3 min across EPYC cores. |
+| **Q2** | **Monitor `dymoo/Qwen4-35B-A3B-DFlash2`** | Apache-2.0 post-PLE Layer-1 drafter once weights upload. |
 
 #### P3 — Low-Priority Background Track (Opportunistic on Spare CPU / Network, USB SSD Only)
 | ID | Task | Why / Impact |
 |---|---|---|
-| **BG1** | **Download Tier-1 Small Canary Trio (~9.7 GB) to `/media/steve/extended-ssd/llm-models/canary-bench/`:** `MiniCPM5-2B-GGUF` (1.45 GB), `NVIDIA-Nemotron-3.5-Bolt-E4B-4GB` (5.76 GB), `Qwen3.5-4B` (2.5 GB) | Ultra-fast shared-framework regression & micro-launch stress tests (`dense_graph`, dense `gemma4_graph` SWA=512/HD=256 unlocking 3 trending models, fast GDN/FA2 canary). |
+| **BG1b** | **Fix Tier-1 Canary Findings:** `MiniCPM5-2B` tokenizer/template/`muP` check + `gemma4_graph.hpp` E4B PLE/shared-KV support (`Gemma-4-E4B`, `Nemotron-3.5-Bolt-E4B`, `CellGemma-E4B`) | Fast shared-framework wins unlocking 4 popular `<= 16 GB` models. |
 | **BG2** | **Tier-2 Broad-Support & Cross-Pollination Models (`<= 16 GB` Intel GPUs):** `openai/gpt-oss-20b` (`MXFP4`, `H=2880`, `HD=64`, sinks), `prism-ml/Ternary-Bonsai-2.5-27B` (`PTQ1_0` ternary + MTP on existing `qwen35_graph`), `MiniCPM5-15B-A2.5B` (`top_k=16, gqa=16`), `LFM3-1.7B` (`NVFP4` + conv/SWA) | Hardens shared quant/attention/MoE primitives for 12–16 GB Arc users + harvest read-only third-party Intel Xe optimization ideas that feed back into Qwen4 & all Arcane models. |

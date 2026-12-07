@@ -27,8 +27,14 @@ Bottom-up shared source-of-truth for **both** `b70-engine` (already migrated) an
 | `shared/tp_allreduce.hpp` | `TPAllReduce` extracted from `core/device.hpp` | `tp_sync_opt.hpp` (4096B pageable buffers, pairwise `TP=4` tree, bounded `zeEventQueryStatus` poll) |
 | `shared/xe2_gemv.hpp` | `core/xe2_gemv.hpp` (`Gemv1R` `R=4`, SLM `R=2`, batched GEMM, embed, argmax) | `gemv2.hpp` (`Gemv1R`), `xmx_dense.hpp` (exact-split BF16 XMX `joint_matrix` prefill), `xmx_moe.hpp` (fused 3D MoE expert GEMV/GEMM) |
 | `shared/xe2_ops.hpp` | `core/xe2_ops.hpp` (norms, RoPE, FP16/Q8_0/SWA/HD512 GQA, SwiGLU/GeGLU, GDN) | `moe_route_opt.hpp` (deterministic top-k MoE router), `wide_attn_prep.hpp` (multi-sequence `B<=32` wide RoPE/KV/GQA) |
+| `shared/xe2_xebit4.hpp` | Native Xe2 `XeBit4` (`G16`, HadAutoNoPerm) FWHT + ESIMD decode + FP16/INT8 XMX prefill | Shared `128-GRF` `0 B`-spill ESIMD/XMX patterns |
+| `shared/xe2_fa2_esimd.hpp` | ESIMD XMX FlashAttention-2 (`HD=256`, FP16 & Q8_0 KV, `128-GRF` `0 B` spill) | Shared long-prefill FA2 primitive |
+| `shared/xe2_gdn_xmx.hpp` | Chunkwise WY XMX DPAS Gated DeltaNet prefill (`F16X3`, `2.18–2.78×` speedup) | Shared GDN prefill primitive |
+| `shared/xe2_gguf_moe_fast.hpp` | Single-launch `M=1..8` ESIMD `Q5_K`/`Q6_K` `moe_down_reduce` & small-M `Q6_K` GEMV/GEMM | Shared `Q5_K`/`Q6_K` decode rocket (`128-GRF` `0 B` spill) |
+| `shared/tp_p2p_hc_fused.hpp` | Fused direct GPU P2P reduce + HC post-combine (+ grouped RMSNorm), `0-ULP` | Shared TP=2/3/4 P2P epilogue fusion (`128-GRF` `0 B` spill) |
+| `shared/xe2_df2_attn.hpp` | Parameterized fast DFlash-2 block attention (`G=8` Qwen4 & `G=4` Inkling, `128-GRF` `0 B` spill) | Directly replaces `dflash2_fast.hpp` / `df2_attn_short1c.hpp` in unified `inkling2_graph.hpp` |
+| `shared/xe2_iquant_gguf.hpp` | Canonical GGML I-quant GPU kernels (`IQ1_M`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_XS` dense + MoE, `128-GRF` `0 B` spill) | Unlocks `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.77 GiB`) & `Inkling-2-Mini-GSQ-RCO` |
+| `shared/xe2_nvfp4.hpp` | Clean-room shared NVFP4 dense + MoE (`SiTU`/`SwiGLU`/`GeGLU`, `128-GRF` `0 B` spill, `0-ULP` vs Win #62) | Inkling-2-Mini `M2a` (`1.48–2.39×` faster prefill than Win #62) & future NVFP4 models (`LFM3`, `Q1`) |
 
-## Migration Path for `inkling2` (Zero-Risk, Incremental)
-1. **Phase A (now):** `b70-engine` includes `../../shared/*.hpp` directly; `inkling2/src/*` is 100% untouched.
-2. **Phase B (after Inkling Mega-Win #60 closes):** `inkling2/src/gguf.hpp`, `formats.hpp`, `bfsplit.hpp`, and `tp_sync_opt.hpp` can delegate scalar/type definitions to `../../shared/` via thin `using` aliases in `namespace ink`, gated by Inkling's existing bit-exact `test_formats` and `test_plain_r24` suites.
-3. **Phase C:** Unify `Device` / `DeviceContext` and release both graphs under one shared driver/allocator layer.
+## True Unification Roadmap (`inkling2/` Retirement)
+See `notes/2026-12-06-inkling2-unification-plan.md` (`M0–M9`): promote shared kernels (`xe2_df2_attn.hpp` [M0 DONE], `ink2_parity.cpp` [M1 DONE], `xe2_nvfp4.hpp` [M2a DONE — decode parity levers queued for Wave-8P], `xe2_swa_relpe.hpp` [M2b], `xe2_depth_mix.hpp` [M2c]) into `shared/`, build native `b70-engine/src/models/inkling2_graph.hpp`, pass all Mega-Win #62 bitwise & `<=1%` speed gates, and delete `inkling2_single_tu.cpp`, `inkling2_wide_tu.cpp`, and `B70_NO_INKLING`.
