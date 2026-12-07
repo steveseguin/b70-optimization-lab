@@ -1348,7 +1348,15 @@ def _spawn_replicas(
             speed_delta=speed_delta,
             decode_wire=decode_wire,
         )
-        sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        try:
+            sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        except Exception:
+            # A worker that never returned cannot be recovered from its future.
+            try:
+                eng.close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
 
     if len(card_groups) == 1:

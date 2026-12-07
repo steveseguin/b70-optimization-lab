@@ -4,7 +4,7 @@ import contextlib
 import io
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import universal_server as server
 
@@ -94,6 +94,46 @@ class ReplicaStartupTest(unittest.TestCase):
         self.assertEqual([e.close_count for e in engines.values()], [0, 0, 0])
         pool.close()
         self.assertEqual([e.close_count for e in engines.values()], [1, 1, 1])
+
+    def test_closes_engine_when_scheduler_construction_fails(self):
+        for groups in (["0"], ["0", "1"]):
+            with self.subTest(groups=groups):
+                failed = FakeEngine(slots=2, fail_on_close=True)
+                healthy = FakeEngine(slots=2)
+                failure = RuntimeError("synthetic scheduler startup error")
+
+                def engine(_bin, _on_card, _card, card_spec, *_args, **_kwargs):
+                    return failed if card_spec == "0" else healthy
+
+                def scheduler(eng):
+                    if eng is failed:
+                        raise failure
+                    return healthy_scheduler
+
+                stderr = io.StringIO()
+                with (patch.object(server, "EngineWorker", side_effect=engine),
+                      patch.object(server, "ContinuousBatchScheduler", side_effect=scheduler) as create_scheduler,
+                      contextlib.redirect_stderr(stderr)):
+                    healthy_scheduler = Mock()
+                    with self.assertRaises(RuntimeError) as received:
+                        spawn(groups, slots=2)
+                self.assertIs(received.exception, failure)
+                self.assertEqual(failed.close_count, 1)
+                self.assertIn("synthetic shutdown error", stderr.getvalue())
+                self.assertEqual(create_scheduler.call_count, len(groups))
+                self.assertEqual(healthy.close_count, len(groups) - 1)
+                self.assertEqual(healthy_scheduler.close.call_count, len(groups) - 1)
+
+    def test_closes_engine_when_wide_thread_cannot_start(self):
+        engine = FakeEngine(slots=2)
+        engine.card_spec = "0"
+        failure = RuntimeError("can't start new thread")
+        with (patch.object(server, "EngineWorker", return_value=engine),
+              patch.object(server.threading.Thread, "start", side_effect=failure)):
+            with self.assertRaises(RuntimeError) as received:
+                spawn(["0"], slots=2)
+        self.assertIs(received.exception, failure)
+        self.assertEqual(engine.close_count, 1)
 
     def test_single_replica_remains_synchronous(self):
         engine = FakeEngine()
