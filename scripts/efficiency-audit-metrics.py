@@ -10,6 +10,7 @@ Metrics per window (default: last 7 days):
 - campaigns: prereg-to-result latency, outcome class from the result's
   ``status``/``decision`` text, arms per lane per day
 - published Inkling measurement rows by UTC date (not campaigns or attempts)
+- Arcane source activity after the last published Inkling row (coverage only)
 - infrastructure events mentioned in results/notes (fault, reset, lockup,
   freeze, coredump, reboot)
 - process-rule signals: speed verdicts from a single server, oracle-gated
@@ -192,6 +193,11 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
 
 
 INKLING_SCOREBOARD = "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+ARCANE_SOURCE_PATHS = (
+    "experiments/own-xpu-runtime/b70-engine/src",
+    "experiments/own-xpu-runtime/b70-engine/tools",
+    "experiments/own-xpu-runtime/shared",
+)
 SCOREBOARD_COLUMNS = (
     "date", "commit", "baseline_ver", "cards", "prompt_3k_tps", "prompt_31k_tps",
     "prompt_100k_tps", "prompt_200k_tps", "decode_short_plain_tps",
@@ -208,6 +214,7 @@ def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict
     first_day = today - dt.timedelta(days=days - 1)
     by_day: collections.Counter[str] = collections.Counter()
     malformed = 0
+    latest_day = None
     for line in lines[1:]:
         if not line.strip():
             continue
@@ -228,6 +235,8 @@ def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict
         if not valid:
             malformed += 1
             continue
+        if day <= today and (latest_day is None or day > latest_day):
+            latest_day = day
         if first_day <= day <= today:
             by_day[date] += 1
     return {
@@ -235,6 +244,38 @@ def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict
         "start_utc_date": first_day.isoformat(), "end_utc_date": today.isoformat(),
         "total": sum(by_day.values()), "by_utc_date": dict(sorted(by_day.items())),
         "malformed_rows_in_source": malformed,
+        "latest_valid_utc_date": latest_day.isoformat() if latest_day is not None else None,
+    }
+
+
+def measurement_coverage(repo: Path, scoreboard: dict | None, shallow: bool) -> dict:
+    """Detect later source work without classifying commits as measurements."""
+    latest = scoreboard["latest_valid_utc_date"] if scoreboard is not None else None
+    later = None
+    if scoreboard is None:
+        status = "ledger_unavailable"
+    elif latest is None:
+        status = "ledger_has_no_valid_rows"
+    elif shallow:
+        status = "history_incomplete"
+    else:
+        day = dt.date.fromisoformat(latest)
+        first = max(day + dt.timedelta(days=1), dt.date.fromisoformat(scoreboard["start_utc_date"]))
+        last = dt.date.fromisoformat(scoreboard["end_utc_date"])
+        later = 0
+        if first <= last:
+            since = dt.datetime.combine(first, dt.time.min, tzinfo=dt.timezone.utc)
+            stamps = git(repo, "log", "--format=%cI", "--no-merges", f"--since={since.isoformat()}",
+                         "--", *ARCANE_SOURCE_PATHS)
+            for stamp in stamps.splitlines():
+                date = dt.datetime.fromisoformat(stamp).astimezone(dt.timezone.utc).date()
+                later += first <= date <= last
+        status = "arcane_source_changes_after_latest_row" if later else "no_later_arcane_source_changes"
+    return {
+        "status": status,
+        "latest_inkling_row_utc_date": latest,
+        "later_arcane_source_commits": later,
+        "arcane_source_paths": list(ARCANE_SOURCE_PATHS),
     }
 
 
@@ -311,6 +352,8 @@ def main() -> int:
             warnings.append(message)
             print(f"warning: {message}", file=sys.stderr)
 
+    coverage = measurement_coverage(repo, scoreboard, shallow)
+
     # infra events in notes/results within window
     infra = []
     for p in list(repo.glob("experiments/*/notes/*.md")) + list(repo.glob("experiments/*/data/*result*.json")):
@@ -336,6 +379,7 @@ def main() -> int:
                                            for lane in sorted({Path(p).parts[1] for p in tracked if len(Path(p).parts) >= 3})},
         "longest_commit_gaps_hours": [round(g, 1) for g in long_gaps],
         "inkling_published_measurement_rows": scoreboard,
+        "inkling_measurement_coverage": coverage,
         "campaigns_total": len(campaigns), "campaigns_by_lane_outcome": {k: dict(v) for k, v in lanes.items()},
         "prereg_to_result_latency_hours": {"median": round(sorted(lat)[len(lat) // 2], 2) if lat else None,
                                            "max": round(max(lat), 2) if lat else None, "n": len(lat)},
@@ -359,6 +403,13 @@ def main() -> int:
             lines.insert(3, f"- Inkling published measurement rows: {scoreboard['total']} "
                          f"({scoreboard['start_utc_date']} through {scoreboard['end_utc_date']} UTC dates; "
                          "not campaigns or total attempts)")
+        if coverage["status"] == "arcane_source_changes_after_latest_row":
+            lines.insert(4, f"- Inkling ledger may not cover current Arcane work: "
+                         f"{coverage['later_arcane_source_commits']} source commits in the window after "
+                         f"its last valid row ({coverage['latest_inkling_row_utc_date']} UTC). "
+                         "Source activity is not a measurement count.")
+        elif coverage["status"] in {"ledger_unavailable", "ledger_has_no_valid_rows", "history_incomplete"}:
+            lines.insert(3, f"- Inkling measurement coverage unknown: {coverage['status']}.")
         a.markdown.write_text("\n".join(lines) + "\n")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
