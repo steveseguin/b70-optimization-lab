@@ -92,3 +92,52 @@ class TestQwen4SpecProvenance(unittest.TestCase):
                 flags = json.loads(out.getvalue())["engineFlags"]
                 self.assertEqual(flags["mtpEnabled"], expects_spec)
                 self.assertEqual(flags.get("specMethod"), "MTP" if expects_spec else None)
+
+class TestQwen4ReplicaProvenance(unittest.TestCase):
+    def test_multi_replica_is_diagnostic_live_and_on_replay(self):
+        for health, expected in (
+            ({"replicas": 2, "card": 0, "cards": "0;1,2", "tp": 1,
+              "replica_status": [{"cards": "0", "requests_total": 6}, {"cards": "1,2", "requests_total": 6}]},
+             {"replicas": 2, "reported_groups": 2, "card_groups": ["0", "1,2"]}),
+            ({"replicas": 2}, {"replicas": 2}),
+            ({"cards": "0,1;2,3"}, {"card_groups": ["0,1", "2,3"]}),
+            ({"replica_status": [{"cards": "0"}, {"cards": "1"}]}, {"reported_groups": 2}),
+        ):
+            with (
+                self.subTest(health=health),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(lmx, "probe_server_health", return_value={"model": "fixture", **health}),
+                mock.patch.object(lmx, "run_benchmark_suite", side_effect=lambda **_: result_fixture()),
+                mock.patch.object(lmx, "load_localmaxxing_api_key", return_value="offline-fixture"),
+                mock.patch.object(lmx, "post_to_localmaxxing", return_value=(201, "{}")) as post,
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                file = Path(td) / "diagnostic.json"
+                self.assertEqual(lmx.main(["--submit", "--cards", "0,1,2", "--out", str(file)]), 2)
+                saved = json.loads(file.read_text(encoding="utf-8"))
+                self.assertNotIn("localmaxxing_item", saved)
+                self.assertNotIn("localmaxxing_api_payload", saved)
+                self.assertEqual(saved["benchmark_result"]["rows"], result_fixture()["rows"])
+                self.assertEqual(saved["benchmark_result"]["replica_topology"], expected)
+                self.assertIn("Multi-replica timing is diagnostic-only", saved["validation_problems"][0])
+                self.assertEqual(lmx.main(["--from-result", str(file), "--cards", "0,1", "--server-dry-run"]), 2)
+                post.assert_not_called()
+
+    def test_single_replica_tp2_is_not_a_pool(self):
+        health = {"model": "fixture", "replicas": 1, "cards": "0,1", "tp": 2,
+                  "replica_status": [{"cards": "0,1", "requests_total": 0}]}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(lmx, "probe_server_health", return_value=health),
+            mock.patch.object(lmx, "run_benchmark_suite", side_effect=lambda **_: result_fixture()),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            file = Path(td) / "single.json"
+            self.assertEqual(lmx.main(["--dry-run", "--cards", "0,1", "--out", str(file)]), 0)
+            saved = json.loads(file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["benchmark_result"]["replica_topology"],
+                             {"replicas": 1, "reported_groups": 1, "card_groups": ["0,1"]})
+            self.assertEqual(saved["localmaxxing_api_payload"]["hardware"]["gpuCount"], 2)
+            self.assertEqual(lmx.main(["--from-result", str(file), "--cards", "0,1", "--dry-run"]), 0)
