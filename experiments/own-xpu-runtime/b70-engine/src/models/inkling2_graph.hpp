@@ -5,6 +5,7 @@
 #include "../../../shared/xe2_depth_mix.hpp"
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
+#include "inkling2_dflash2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <unordered_map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -54,6 +57,7 @@ class Inkling2Graph final : public ModelGraph {
     int32_t* head_part_ids = nullptr;
     int32_t *input_ids = nullptr, *route_ids = nullptr, *next_ids = nullptr;
     const float* last_logits = nullptr;
+    int valid_logits_rows = 0;
     bool usable = true;
     std::filesystem::path dump_dir;
     std::vector<std::string> dump_prefixes;
@@ -432,6 +436,33 @@ class Inkling2Graph final : public ModelGraph {
     const float *loop_query = nullptr, *loop_kv_query = nullptr;
     const float *final_query = nullptr, *final_norm = nullptr;
 
+    // Speculative checks of up to verify_max rows. Every row but the last also writes its convolution
+    // states (all applications) to conv_tok, so accepting k < m rows restores the state after row k - 1.
+    // KV rows past the accepted ones are rewritten before any later query reads them (ring >= window +
+    // the largest step), so they need no rollback.
+    static constexpr int verify_max = 8;
+    static constexpr size_t conv_all = size_t(applications) * conv_stride;
+    float *conv_tok = nullptr;              // [verify_max - 1][conv_all]
+    bool keep_states = false;
+    int checked_rows = 0;                   // rows of the last check() still waiting for accept()
+    std::array<int32_t, verify_max> checked_ids{};
+    // Drafter taps [batch][4][width]: the streams entering applications 5, 23 and 41 and the final
+    // normed rows of every step (nullptr: no drafter attached).
+    float *taps = nullptr;
+    float *head_lanes = nullptr;   // multi-row head input in sub-group lane layout (inkling_ops::output_q6)
+    struct TapCopy : inkling_ops::dense_detail::KernelProperties {
+        const float *src;
+        float *dst;
+        int plane;
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_linear_id(), row = i / width, c = i % width;
+            dst[(row * 4 + size_t(plane)) * width + c] = src[i];
+        }
+    };
+    void tap(const float *src, int m, int plane) {
+        prof_emit(queue().parallel_for(sycl::nd_range<1>(size_t(m) * width, 256), TapCopy{{}, src, taps, plane}));
+    }
+
 
     // All twelve weights of a physical layer either use the packed ABI or keep
     // their original F32 layout. Check all low halfwords before replacing any.
@@ -756,10 +787,6 @@ class Inkling2Graph final : public ModelGraph {
             ScopedProfSink projections(profile(m), "dense projection");
             const size_t cells = size_t(m) * block_width;
             const size_t stride = m == 1 ? 3 * cells : inkling_ops::projection_part_cells(m, block_width);
-            if (m >= 8) {
-                for (int j = 0; j < (inputs[0] == inputs[1] ? 1 : 3); ++j)
-                    inkling_ops::split_projection_input(q, inputs[j], bs.proj_parts + j * stride, m, block_width);
-            }
             inkling_ops::ProjectionList jobs{};
             auto add = [&](const char* key, int j, float* dst) {
                 const auto name = w.prefix + key + ".weight";
@@ -774,7 +801,7 @@ class Inkling2Graph final : public ModelGraph {
                 const auto it = expanded.find(addr);
                 jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + plane * stride, dst, t.type,
                                        int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
-                if (m==1) {
+                if (m <= verify_max) {   // one-row steps and checks read the compact operands
                     const auto compact=compact_projections.find(addr);
                     if (compact!=compact_projections.end()) jobs.jobs[jobs.n-1].compact=compact->second;
                 }
@@ -782,7 +809,13 @@ class Inkling2Graph final : public ModelGraph {
             add("attn_q", 0, bs.q); add("attn_k", 1, bs.k); add("attn_v", 2, bs.v);
             add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
             if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
-            inkling_ops::project_attention(q, jobs, m, block_width);
+            // Prompt steps and checks (2..verify_max rows) read split input planes.
+            const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
+            if (split) {
+                if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
+                else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
+            }
+            inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
         }
         auto &h = history[il];
         swa_relpe::PrepArgs prep{};
@@ -792,6 +825,7 @@ class Inkling2Graph final : public ModelGraph {
         prep.k_conv = w.kconv; prep.v_conv = w.vconv; prep.kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         prep.eps = norm_epsilon; prep.st_in = bs.conv[block_parity] + size_t(il) * conv_stride;
         prep.st_out = bs.conv[block_parity^1] + size_t(il) * conv_stride;
+        if (keep_states) { prep.st_tok = conv_tok + size_t(il) * conv_stride; prep.sst = conv_all; }
         prep.Kx = dumping() ? bs.kx : nullptr; prep.Vx = dumping() ? bs.vx : nullptr;
         prep.Kc = h.key; prep.Vc = h.value; prep.vld = h.stride; prep.km = h.mask;
         prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f;
@@ -816,7 +850,6 @@ class Inkling2Graph final : public ModelGraph {
         ScopedProfSink output(profile(m), "attention output projection");
         const auto key = w.prefix + "attn_output.weight";
         const auto& t = gg.require(key);
-        if (m >= 8) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
         inkling_ops::ProjectionList jobs{};
         const auto addr = weights.at(key);
         if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
@@ -827,6 +860,12 @@ class Inkling2Graph final : public ModelGraph {
         jobs.jobs[jobs.n++] = {addr,bs.att,bs.proj_parts,bs.projected,t.type,block_width,
                                it == expanded.end() ? nullptr : it->second};
         inkling_ops::ProjectionTail tail{};
+        if (m > 1 && m <= verify_max) {
+            const auto compact=compact_projections.find(addr);
+            if (compact!=compact_projections.end()) jobs.jobs[0].compact=compact->second;
+        }
+        const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
+        if (split) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
         if (m==1 && t.type==GGML_Q8_0) {
             const auto compact=compact_projections.find(addr);
             if (compact!=compact_projections.end()) {
@@ -838,8 +877,16 @@ class Inkling2Graph final : public ModelGraph {
                 if (!boundary) { tail.residual=residual; tail.out=bs.ffn_in; }
             }
         }
-        inkling_ops::project_attention(q,jobs,m,query_width,tail);
+        inkling_ops::project_attention(q,jobs,m,query_width,tail,split && m <= verify_max);
         return tail.w!=nullptr;
+    }
+
+    // A prompt step (m > verify_max) reads split input planes; so does a check with a job lacking a compact operand.
+    static bool needs_parts(const inkling_ops::ProjectionList &jobs, int m) {
+        if (m > verify_max) return true;
+        for (int i = 0; i < jobs.n; ++i)
+            if (!jobs.jobs[i].compact && jobs.jobs[i].type != GGML_BF16) return true;
+        return false;
     }
 
     void block_convolution(int il, int m, int state_offset, const float *weights, const float *x,
@@ -848,6 +895,7 @@ class Inkling2Graph final : public ModelGraph {
         conv.ntok = m; conv.C = block_width; conv.scale = 1.0f / std::sqrt(5.0f);
         conv.st_in = bs.conv[block_parity] + size_t(il) * conv_stride;
         conv.st_out = bs.conv[block_parity^1] + size_t(il) * conv_stride;
+        if (keep_states) { conv.st_tok = conv_tok + size_t(il) * conv_stride; conv.sst = conv_all; }
         conv.st_off = state_offset; conv.w = weights; conv.x = x; conv.y = convolved; conv.res = residual; conv.out = out;
         ScopedProfSink sink(profile(m), "convolution");
         swa_relpe::launch_conv_residual(queue(), conv);
@@ -878,6 +926,7 @@ class Inkling2Graph final : public ModelGraph {
                 block_mix(bank, bank_last, loop_query + row, 2, m, bs.loop_messages);
                 block_mix(bank, bank_last, loop_kv_query + row, 2, m, bs.loop_messages + 2 * cells);
             }
+            if (taps && (il == 5 || il == 23 || il == 41)) tap(cur, m, il / 18);
             const float *inputs[3]{};
             attention_inputs(saved, w, cur, il % 6 == 5, messages, il, m, inputs);
             const bool boundary = p % 6 == 0;
@@ -935,6 +984,7 @@ class Inkling2Graph final : public ModelGraph {
         mix.norm = true; mix.norm_w[0] = final_norm; mix.y[0] = bs.normalized;
         depth_mix::launch_mix(queue(), mix);
         if (dumping()) dump_tensor("result_norm", bs.normalized, block_width, m);
+        if (taps) tap(bs.normalized, m, 3);
         block_parity ^= 1;
         return bs.normalized;
     }
@@ -966,8 +1016,10 @@ public:
         staged_ids.resize(batch);
         input_ids = alloc<int32_t>(batch);
         embedding = alloc<float>(size_t(batch) * width);
-        const int head_rows = want_dump("result_output") ? batch : 1;
+        const int head_rows = want_dump("result_output") ? batch : std::min(batch, verify_max);
         logits_buf = alloc<float>(size_t(padded_vocab) * head_rows);
+        conv_tok = alloc<float>(size_t(std::max(1, std::min(batch, verify_max) - 1)) * conv_all);
+        head_lanes = alloc<float>(inkling_ops::head_lanes_cells(verify_max, width));
         next_ids = alloc<int32_t>(head_rows);
         head_part_ids = alloc<int32_t>(size_t(head_rows) * 64);
         load_prefill_operands();
@@ -997,17 +1049,359 @@ public:
         dc.q.wait_and_throw();
         position = 0;
         last_logits = nullptr;
+        valid_logits_rows = 0;
+        checked_rows = 0;
+        future_tokens = 0;
+        seen.clear();
+        if (df2) df2->reset();
+        spec = SpecState{};
         usable = true;
     }
 
     int32_t forward_chunk(const int32_t* tokens, int m, bool compute_logits) override {
+        const int rows = want_dump("result_output") ? m : compute_logits ? 1 : 0;
+        step(tokens, m, rows, false);
+        return compute_logits ? checked_ids[0] : -1;
+    }
+    void set_prefill_future_tokens(int n_future_tokens) override { future_tokens = std::max(0, n_future_tokens); }
+
+    // Check rows: tokens[0] is the newest committed token, tokens[1..m) the guesses. ids[i] is the target's
+    // choice after row i, from the same per-row arithmetic as a one-row step. The position advances by m
+    // until accept(k) keeps the first k rows.
+    const int32_t* check(const int32_t* tokens, int m) {
+        if (m < 1 || m > std::min(batch, verify_max)) throw std::invalid_argument("Inkling check rows");
+        if (want_dump("result_output")) throw std::logic_error("Inkling checks do not dump the head");
+        step(tokens, m, m, true);
+        checked_rows = m;
+        return checked_ids.data();
+    }
+    void accept(int k) {
+        if (!usable || checked_rows < 1 || k < 1 || k > checked_rows)
+            throw std::logic_error("Inkling accept without a matching check");
+        const int m = checked_rows;
+        const int pos0 = position - m;
+        usable = false;
+        if (k < m) {
+            dc.q.memcpy(bs.conv[block_parity], conv_tok + size_t(k - 1) * conv_all, conv_all * sizeof(float));
+        }
+        if (df2) {
+            ScopedProfSink sink(profile(1), "drafter context");
+            df2->inject(taps, pos0, k);
+        }
+        dc.q.wait_and_throw();
+        if (k < m) {
+            position -= m - k;
+            seen.resize(size_t(position));
+        }
+        checked_rows = 0;
+        last_logits = logits_buf + size_t(k - 1) * padded_vocab;
+        usable = true;
+    }
+
+    // The parity driver uses this only when recording all greedy logit rows.
+    std::vector<float> read_last_logits() {
+        if (!usable || !last_logits) throw std::logic_error("No completed Inkling head");
+        std::vector<float> row(vocab);
+        dc.q.memcpy(row.data(), last_logits, row.size() * sizeof(float));
+        dc.q.wait_and_throw();
+        return row;
+    }
+    // Row r of the last head (a check's rows, before or after accept).
+    std::vector<float> read_logits_row(int r) {
+        if (!usable || r < 0 || r >= valid_logits_rows) throw std::logic_error("Inkling logits row");
+        std::vector<float> row(vocab);
+        dc.q.memcpy(row.data(), logits_buf + size_t(r) * padded_vocab, row.size() * sizeof(float));
+        dc.q.wait_and_throw();
+        return row;
+    }
+
+    // ---- DFlash-2 speculative decoding ------------------------------------------------------------------------
+    // attach_dflash2 loads the drafter (b70::ink_df2) beside the target. Its context rows come from every step
+    // (prompt chunks, one-row steps, accepted check rows); decode_step_mtp drafts, checks and commits only the
+    // target's own choices, so the emitted tokens and their logits are those of one-row greedy decoding.
+    // vocab_list: the draft head's token frequency list (one id per line; empty = INK_DF2_VOCAB or the whole vocabulary).
+    void attach_dflash2(const std::string& draft_gguf_path, std::string vocab_list = {}) {
+        if (df2) throw std::logic_error("Inkling DFlash-2 drafter already attached");
+        if (position || batch < verify_max) throw std::logic_error("Attach the Inkling drafter before the first step");
+        double parsed_cost[verify_max];
+        std::copy_n(cost0, verify_max, parsed_cost);
+        if (const char* c = std::getenv("INK_SPEC_COST")) {
+            std::istringstream in(c);
+            std::string item;
+            for (int k = 0; k < verify_max && std::getline(in, item, ','); ++k) parsed_cost[k] = std::stod(item);
+        }
+        if (vocab_list.empty())
+            if (const char* v = std::getenv("INK_DF2_VOCAB")) vocab_list = v;
+        ink_df2::Target t{weights.at("token_embd.weight"), weight_f32("token_embd_norm.weight"),
+                          reinterpret_cast<const uint32_t*>(weights.at("output.weight"))};
+        const size_t prev_allocs = dc.allocs.size();
+        const size_t prev_vram = dc.total_vram_bytes;
+        float* new_taps = nullptr;
+        std::unique_ptr<ink_df2::Drafter> new_df2;
+        try {
+            new_taps = alloc<float>(size_t(batch) * ink_df2::FCAT);
+            new_df2 = std::make_unique<ink_df2::Drafter>(
+                draft_gguf_path, dc.q, t, batch,
+                [this](size_t bytes) -> void* { return alloc<uint8_t>(bytes); }, vocab_list);
+            dc.q.wait_and_throw();
+        } catch (...) {
+            dc.q.wait();
+            new_df2.reset();
+            while (dc.allocs.size() > prev_allocs) {
+                sycl::free(dc.allocs.back(), dc.ctx);
+                dc.allocs.pop_back();
+            }
+            dc.total_vram_bytes = prev_vram;
+            throw;
+        }
+        taps = new_taps;
+        df2 = std::move(new_df2);
+        std::copy_n(parsed_cost, verify_max, cost0);
+    }
+    bool supports_mtp() const override { return df2 != nullptr; }
+    int mtp_draft_count() const override { return df2 ? spec_max : 0; }
+    bool mtp_is_adaptive() const override { return df2 != nullptr; }
+    const char* spec_kind() const override { return df2 ? "dflash2" : "none"; }
+    void set_spec_stats(bool on) override { spec_stats = on; }
+    // Optional: every emitted token's chosen logit row (vocab floats) is written here (parity runs only).
+    void set_gen_sink(std::ostream* os) { gen_sink = os; }
+
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.clear();
+        if (max_new <= 0) return;
+        if (cur_tok < 0 || cur_tok >= vocab) throw std::out_of_range("Inkling token ID");
+        if (!df2) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            write_rows(0, 1, true);
+            return;
+        }
+        auto& sp = spec;
+        if (!sp.prepared) {
+            ScopedProfSink sink(profile(1), "drafter shortlist");
+            df2->prepare(seen.data(), seen.size());
+            sp.prepared = true;
+        }
+        auto is_stop = [&](int32_t t) {
+            return stop_ids ? std::find(stop_ids->begin(), stop_ids->end(), t) != stop_ids->end() : false;
+        };
+        const int room = std::min(max_new - 1, std::max(0, capacity - position - 1));
+        const double np = double(std::max(0, position));
+        double cost[verify_max];
+        for (int k = 0; k < verify_max; ++k) {
+            const double ck = cost0[k] + np * (kv1 * double((k + 16) / 16) + kvx * k);
+            cost[k] = std::isfinite(ck) && ck > 0.0 ? ck : cost0[k];
+        }
+        // Lookup guesses: the tokens after the most recent earlier occurrence of the last 4, 3 or 2 tokens.
+        seen.push_back(cur_tok);
+        const int H = int(seen.size());
+        std::vector<int32_t> gl;
+        int lnn = 0;
+        for (int nn = 4; nn >= 2 && gl.empty(); --nn) {
+            const int st = sp.find(seen, H, nn);
+            if (st < 0) continue;
+            lnn = nn;
+            for (int j = st + nn; j < H && int(gl.size()) < std::min(spec_max, room); ++j) gl.push_back(seen[size_t(j)]);
+        }
+        seen.pop_back();
+        const float ql = lnn ? float(sp.lk_k[lnn] / sp.lk_n[lnn]) : 0.0f;
+        bool skipd = lnn == 4 && gl.size() >= 4 && ql >= lk_skip;
+        if (skipd) ++sp.lk_skipped;
+        if (position >= qmin && sp.skip_drafts > 0) { skipd = true; --sp.skip_drafts; ++sp.draft_skipped; }
+        if (capacity - position < ink_df2::B + 1) skipd = true;
+        const bool drafted = room > 0 && !skipd;
+        std::vector<int32_t> g;
+        float probs[ink_df2::MAX_DRAFT]{};
+        if (drafted) {
+            ScopedProfSink sink(profile(1), "drafter");
+            const auto t0 = std::chrono::steady_clock::now();
+            int32_t d[ink_df2::MAX_DRAFT];
+            const int n = df2->draft(position, cur_tok, std::min(spec_max, room), d, probs);
+            g.assign(d, d + n);
+            sp.tdraft += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (int(g.size()) > room) g.resize(size_t(std::max(0, room)));
+        // Keep the count of guesses (the drafter's, lookup's, or the drafter's agreeing prefix continued by lookup's)
+        // with the most expected tokens per ms.
+        auto rate = [&](const std::vector<float>& ch, int& bk) {
+            double best = 1.0 / cost[0], ex = 1.0, pr = 1.0;
+            bk = 0;
+            for (int j = 0; j < int(ch.size()); ++j) {
+                pr *= ch[size_t(j)];
+                ex += pr;
+                if (ex / cost[j + 1] > best) { best = ex / cost[j + 1]; bk = j + 1; }
+            }
+            return best;
+        };
+        std::vector<float> cd(g.size());
+        for (size_t j = 0; j < g.size(); ++j) cd[j] = sp.qk[prob_bucket(probs[j])];
+        int bd = 0, bl = 0, L = 0, lsrc = 0;
+        const double rd = rate(cd, bd);
+        double rl = -1;
+        std::vector<float> cl;
+        if (!gl.empty()) {
+            while (L < int(g.size()) && L < int(gl.size()) && g[size_t(L)] == gl[size_t(L)]) ++L;
+            cl.resize(gl.size());
+            for (int j = 0; j < int(gl.size()); ++j)
+                cl[size_t(j)] = j < L ? std::max(cd[size_t(j)], ql)
+                              : j == L && L < int(g.size()) ? std::min(ql, 1.0f - cd[size_t(j)]) : ql;
+            rl = rate(cl, bl);
+        }
+        if (rl > rd) {
+            g = gl; g.resize(size_t(bl)); lsrc = std::min(L, bl);
+            ++sp.lk_rounds[L > 0 ? 2 : 1];
+        } else {
+            g.resize(size_t(bd)); lsrc = bd;
+            ++sp.lk_rounds[0];
+        }
+        ++sp.kchose[g.size()];
+        if (position >= qmin && plain_skip > 0) {
+            if (!g.empty()) sp.plain_run = 0;
+            else if (drafted && ++sp.plain_run >= 3) { sp.skip_drafts = plain_skip; sp.plain_run = 0; }
+        }
+        auto score_lookup = [&](const int32_t* y, int a) {
+            if (!lnn) return;
+            for (int n = 2; n <= 4; ++n) { sp.lk_n[n] *= lk_decay; sp.lk_k[n] *= lk_decay; }
+            for (int j = 0; j < int(gl.size()) && j <= a; ++j) {
+                sp.lk_n[lnn] += 1;
+                if (gl[size_t(j)] != y[j]) break;
+                sp.lk_k[lnn] += 1;
+            }
+        };
+        using wall = std::chrono::steady_clock;
+        const auto tc0 = wall::now();
+        if (g.empty()) {
+            const int32_t next = forward_chunk(&cur_tok, 1, true);
+            sp.tcheck[1] += std::chrono::duration<double>(wall::now() - tc0).count(); ++sp.ncheck[1];
+            if (lnn && !gl.empty()) {
+                for (int n = 2; n <= 4; ++n) { sp.lk_n[n] *= lk_decay; sp.lk_k[n] *= lk_decay; }
+                sp.lk_n[lnn] += 1;
+                if (gl[0] == next) sp.lk_k[lnn] += 1;
+            }
+            write_rows(0, 1, true);
+            out_tokens.assign(1, next);
+            ++sp.plain;
+            return;
+        }
+        std::vector<int32_t> tk(1, cur_tok);
+        tk.insert(tk.end(), g.begin(), g.end());
+        const int32_t* y = check(tk.data(), int(tk.size()));
+        const auto tc1 = wall::now();
+        sp.tcheck[tk.size()] += std::chrono::duration<double>(tc1 - tc0).count(); ++sp.ncheck[tk.size()];
+        int a = 0;
+        while (a < int(g.size()) && g[size_t(a)] == y[a] && !is_stop(y[a])) ++a;
+        for (int j = 0; j <= a && j < int(g.size()); ++j) {
+            if (j >= lsrc) { ++sp.lk_used; if (j < a) ++sp.lk_kept; continue; }
+            const int b = prob_bucket(probs[j]);
+            ++sp.pb_n[b];
+            if (j < a) ++sp.pb_k[b];
+            if (position >= qmin)   // (Win #62: the context after the check, before the accept)
+                sp.qk[b] = float((double(sp.pb_k[b]) + 4.0 * qk_base[b]) / (double(sp.pb_n[b]) + 4.0));
+        }
+        std::array<int32_t, verify_max> yk{};
+        std::copy_n(y, a + 1, yk.data());
+        accept(a + 1);
+        sp.taccept += std::chrono::duration<double>(wall::now() - tc1).count();
+        score_lookup(yk.data(), a);
+        write_rows(0, a + 1, false);
+        out_tokens.assign(yk.begin(), yk.begin() + a + 1);
+        ++sp.checks; sp.guessed += long(g.size()); sp.kept += a;
+        if (out_drafted) *out_drafted = int(g.size());
+        if (out_accepted) *out_accepted = a;
+    }
+
+    // Win #62-style [spec] summary of the current request.
+    void print_spec_stats(std::FILE* f) const {
+        const auto& sp = spec;
+        std::fprintf(f, "[spec] %ld checks (%ld guesses, %ld kept: %.1f %%), %ld plain steps; %.2f tokens per check; drafting %.3f s\n",
+                     sp.checks, sp.guessed, sp.kept, sp.guessed ? 100.0 * double(sp.kept) / double(sp.guessed) : 0.0, sp.plain,
+                     sp.checks ? 1.0 + double(sp.kept) / double(sp.checks) : 0.0, sp.tdraft);
+        std::fprintf(f, "[spec] lookup: rounds checking the drafter's (or no) / lookup's / merged guesses %ld / %ld / %ld (%ld without drafting); lookup guesses kept %ld of %ld\n",
+                     sp.lk_rounds[0], sp.lk_rounds[1], sp.lk_rounds[2], sp.lk_skipped, sp.lk_kept, sp.lk_used);
+        std::fprintf(f, "[spec] guesses checked per round:");
+        for (int k = 0; k <= spec_max; ++k) std::fprintf(f, " %d x%ld", k, sp.kchose[k]);
+        std::fprintf(f, "\n[spec] plain-streak draft skips: %ld\n[spec] kept by the drafter's probability:", sp.draft_skipped);
+        for (int b = 0; b < 10; ++b) if (sp.pb_n[b]) std::fprintf(f, " 0.%d+ %ld/%ld", b, sp.pb_k[b], sp.pb_n[b]);
+        std::fprintf(f, "\n");
+        if (std::getenv("INK_SPEC_TIMES")) {
+            std::fprintf(f, "[spec] ms per step by rows:");
+            for (int m = 1; m <= verify_max; ++m)
+                if (sp.ncheck[m]) std::fprintf(f, " %d: %.2f x%ld", m, 1e3 * sp.tcheck[m] / double(sp.ncheck[m]), sp.ncheck[m]);
+            std::fprintf(f, "; accept %.3f ms per check\n", sp.checks ? 1e3 * sp.taccept / double(sp.checks) : 0.0);
+        }
+    }
+
+private:
+    // Win #62's speculation policy (inkling2/tools/ink_run.cpp, INK_SPEC=7 with the DFlash-2 calibration), restated.
+    static constexpr int spec_max = 7, qmin = 2048, plain_skip = 8;
+    static constexpr double kv1 = 6.2e-5, kvx = 3.85e-6, lk_decay = 0.9;
+    static constexpr float lk_skip = 0.8f;
+    static constexpr float qk_base[10] = {0.12f, 0.16f, 0.25f, 0.35f, 0.41f, 0.48f, 0.58f, 0.64f, 0.74f, 0.935f};
+    // Step cost (ms) of 1..8 rows at a short context on one B70 for the k choice (INK_SPEC_COST overrides): card 5,
+    // 2026-12-07, checks of one repeated token. Real guesses route to more experts (8 rows ~23.9 ms in a run), but this
+    // table chose better on the code and haiku prompts (191.6 / 166.3 tok/s against 188.7 / 163.1 with run costs).
+    double cost0[verify_max] = {9.5, 13.9, 16.2, 17.5, 19.1, 20.3, 21.5, 22.6};
+    static int prob_bucket(float p) { return !(p > 0.0f) ? 0 : p >= 0.9f ? 9 : int(p * 10.0f); }
+    struct SpecState {
+        // Prompt lookup index: for n = 2..4 each n-gram's most recent start among those ending before the newest token.
+        std::unordered_map<uint64_t, int> ngrams[3];
+        int upto[3] = {0, 0, 0};
+        double lk_n[5] = {4, 4, 4, 4, 4}, lk_k[5] = {1, 1, 1, 1, 1};
+        float qk[10] = {0.12f, 0.16f, 0.25f, 0.35f, 0.41f, 0.48f, 0.58f, 0.64f, 0.74f, 0.935f};
+        long pb_n[10] = {}, pb_k[10] = {};
+        int plain_run = 0, skip_drafts = 0;
+        long checks = 0, plain = 0, guessed = 0, kept = 0, kchose[8] = {}, lk_rounds[3] = {};
+        long lk_skipped = 0, lk_used = 0, lk_kept = 0, draft_skipped = 0;
+        double tdraft = 0;
+        double tcheck[verify_max + 1] = {}, taccept = 0;   // host wall seconds (INK_SPEC_TIMES report)
+        long ncheck[verify_max + 1] = {};
+        bool prepared = false;
+        static uint64_t key(const int32_t* p, int n) {
+            uint64_t h = 1469598103934665603ull ^ uint64_t(n);
+            for (int i = 0; i < n; ++i) { h ^= uint32_t(p[i]); h *= 1099511628211ull; }
+            return h;
+        }
+        int find(const std::vector<int32_t>& hist, int H, int n) {
+            if (n < 2 || n > 4 || H - 1 < n) return -1;
+            for (int m = 2; m <= 4; ++m) {
+                auto& mm = ngrams[m - 2];
+                for (int s = upto[m - 2]; s + m <= H - 1; ++s) mm[key(hist.data() + s, m)] = s;
+                upto[m - 2] = std::max(upto[m - 2], H - m);
+            }
+            const auto it = ngrams[n - 2].find(key(hist.data() + H - n, n));
+            if (it == ngrams[n - 2].end()) return -1;
+            const int st = it->second;
+            return std::equal(hist.begin() + st, hist.begin() + st + n, hist.end() - n) ? st : -1;
+        }
+    } spec;
+    std::unique_ptr<ink_df2::Drafter> df2;
+    std::vector<int32_t> seen;     // every committed token since reset (the prompt, then the emitted ones)
+    int future_tokens = 0;
+    bool spec_stats = false;
+    std::ostream* gen_sink = nullptr;
+
+    void write_rows(int r0, int n, bool last) {
+        if (!gen_sink) return;
+        for (int r = r0; r < r0 + n; ++r) {
+            const auto row = last ? read_last_logits() : read_logits_row(r);
+            gen_sink->write(reinterpret_cast<const char*>(row.data()), std::streamsize(row.size() * sizeof(float)));
+        }
+    }
+
+    void step(const int32_t* tokens, int m, int rows, bool is_check) {
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
+        if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (!tokens || m < 1 || m > batch || m > capacity - position)
             throw std::invalid_argument("Invalid Inkling token count or context overflow");
         for (int i = 0; i < m; ++i)
             if (tokens[i] < 0 || tokens[i] >= vocab) throw std::out_of_range("Inkling token ID");
         usable = false;
         last_logits = nullptr;
+        valid_logits_rows = 0;
+        const bool keep = is_check && m > 1;
+        keep_states = keep;
         auto* prof = profile(m);
         ScopedProfSink sink(prof, "depth mix and controls");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1019,32 +1413,32 @@ public:
         a.j[0] = {embedding, width, weight_f32("token_embd_norm.weight"), embedding, width};
         depth_mix::launch_rmsnorm(dc.q, a);
         float* final = forward_blocks(embedding, m, position);
-        int32_t next = -1;
-        if (compute_logits || want_dump("result_output")) {
+        keep_states = false;
+        if (rows) {
             ScopedProfSink head(prof, "output head");
-            const int rows = want_dump("result_output") ? m : 1;
             inkling_ops::output_q6(dc.q, reinterpret_cast<const uint32_t*>(weights.at("output.weight")), padded_vocab, width,
-                                   final + size_t(m - rows) * width, rows, logits_buf);
+                                   final + size_t(m - rows) * width, rows, logits_buf, head_lanes);
             inkling_ops::softcap_argmax(dc.q, logits_buf, rows, padded_vocab, vocab, 30.0f, next_ids, head_part_ids);
             dump_tensor("result_output", logits_buf, vocab, rows, 1, 1, padded_vocab);
             last_logits = logits_buf + size_t(rows - 1) * padded_vocab;
-            dc.q.memcpy(&next, next_ids + rows - 1, sizeof(next));
+            // A one-row step returns its choice in checked_ids[0]; a check returns every row's.
+            dc.q.memcpy(checked_ids.data(), next_ids + (keep ? 0 : rows - 1), size_t(keep ? rows : 1) * sizeof(int32_t));
         }
+        if (df2 && !is_check) {
+            // Prompt rows more than a window before the end of the prompt are never read by a draft.
+            const int64_t end_est = int64_t(position) + m + future_tokens;
+            const int skip = int(std::clamp(end_est - ink_df2::WIN, int64_t(position), int64_t(position) + m) - position);
+            ScopedProfSink inj(prof, "drafter context");
+            df2->inject(taps, position, m, skip);
+        }
+        future_tokens = 0;
         dc.q.wait_and_throw();
         if (prof->on)
             prof->collect(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), m);
+        seen.insert(seen.end(), tokens, tokens + m);
         position += m;
+        valid_logits_rows = rows;
         usable = true;
-        return compute_logits ? next : -1;
-    }
-
-    // The parity driver uses this only when recording all greedy logit rows.
-    std::vector<float> read_last_logits() {
-        if (!usable || !last_logits) throw std::logic_error("No completed Inkling head");
-        std::vector<float> row(vocab);
-        dc.q.memcpy(row.data(), last_logits, row.size() * sizeof(float));
-        dc.q.wait_and_throw();
-        return row;
     }
 };
 

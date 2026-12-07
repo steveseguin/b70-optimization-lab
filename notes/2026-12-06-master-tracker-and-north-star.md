@@ -73,14 +73,22 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### G. Active Priority Queue (Wave-8R NEXT & Beyond)
+### G. Completed Wave-8R (Verified, Codex `xhigh` Audited, Committed & Pushed — NATIVE INKLING2 `M2d + M4` DFLASH-2 + `IQ3_S` XMX PREFILL `1.85×`!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **R1a** | **True Unified Framework Phase 5 (`M2d` + `M4`: Clean-Room Native `b70-engine/src/models/inkling2_dflash2.hpp` + `inkling2_graph.hpp` + `shared/xe2_inkling_ops.hpp` — DFlash-2 Drafter on `shared/xe2_df2_attn.hpp`!)** | **DONE** | Opus `xhigh` + Codex `xhigh` audited & hardened (`P0` 16-bit `RowsJob`/`CompactJob` row-count overflow on 200,064-row full-vocab shortlist fixed + 4 P1s + 4 P2s; `0`-line diff on `shared/xe2_df2_attn.hpp` & `inkling2/`): **0 ULP across ALL gates** (`s5`/`p300` 426/426, `Haiku 64`, `Code 128`, `Long 3127+32`, teacher-forced `M=2..8` 63/63, post-Codex full 200K vocab `187.9 tok/s` `EXACT_MATCH`, shortlist **`194.0 tok/s` `EXACT_MATCH`**, plain `M=1` **`105.2–105.6 tok/s`** `[+4.5% vs Win #62]`, prefill w/ DFlash-2 context inject `1.41×` faster on 39 tok & `1.017×` faster on 3127 tok), **higher acceptance than Win #62 on ALL 4 workloads** (`Haiku 3.53/3.10`, `Code128 4.56/4.43`, `Code256 4.75/4.60`, `Long 2.76/2.44`; `0.82–0.90×` Win #62 DF2 speed with 3 clear `M4b` levers), `10/10` `ink_df2` + `7/7` `df2_attn` + `118/118` `inkling_ops` + `49/49` `nvfp4` + `74/74` `swa_relpe` `0 B` spill, `0` warnings, `0` Card-5 GPU faults! |
+| **R1b** | **`GSQ-RCO-IQ3_S` XMX DPAS MoE Prefill (`5.50×` kernel / `+84.9%` live P2048!) + Fast `M=1` Down (`shared/xe2_iquant_gguf.hpp` + `shared/xe2_gemv.hpp`)** | **DONE** | Kimi `max` + Codex `xhigh` audited & hardened (`0` P0; P1/P2 fixed: `M >= 64` threshold avoids `M=32` dip, `float4` 16B alignment guard, `size_t` launch bounds, `exp_hi - exp_lo <= 512` span guard, exact scratch sizing, mixed exact fallback, `#129` comment typo): `62/62` `.ze_info` `0 B` spill, `0` non-inkling spills in unified `326 MiB` IGC 2.43.9 `build/b70_engine`, `0` warnings, AVX-512F + scalar `test_shared_cpu -Werror` PASS, `ZERO_NEW_GPU_FAULTS`. Cold-DRAM Card 4: `M=1` down `-12.5%` (`19.12 -> 16.72 µs`), XMX grouped MoE `M=64` `1.16×`, `M=256` `3.91×`, `M=512` **`5.50×` (`6.60 TFLOP/s`)**, `LOSSLESS_0_ULP` `M=1..8`. Live `1× Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (`16.77 GiB`): **P2048 `427.9 -> 791.2 tok/s` (`+84.9%`, `1.85×`)**, lossless 3-prompt avg **`156.01 tok/s`** (`192.3` maths), `MTP=0 == MTP=2 == DFlash-2` **`EXACT_100PCT`**! Zero regression on `2× GGUF` (`285.52 tok/s` avg, `380.9` maths) and `4× XeBit4 P2P` (`537.0` maths). |
 
-#### P1 — Wave-8R (NEXT — Two Parallel Tracks)
+---
+
+### H. Active Priority Queue (Wave-8S NEXT & Beyond)
+
+#### P1 — Wave-8S (NEXT — Two Parallel Tracks)
 | ID | Task | Status | Why / Impact |
 |---|---|---|---|
-| **R1a** | **True Unified Framework Phase 5 (`M2d` + `M4`: Native Inkling-2-Mini DFlash-2 Drafter + Prompt Lookup on `shared/xe2_df2_attn.hpp` + `inkling2_graph.hpp`!)** | **NEXT (Card 5)** | Brings native `inkling2_graph.hpp` from plain `104.36 tok/s` straight to speculative `200–255+ tok/s` on `shared/`, directly setting up `M5` (TP2/TP4) and retiring the 5.6 MB `inkling2/` silo! |
-| **R1b** | **`GSQ-RCO-IQ3_S` XMX DPAS MoE Prefill (`428 -> 2,500–3,500+ tok/s`) + Fast `IQ3_S` Decode (`shared/xe2_iquant_gguf.hpp`)** | **NEXT (Kimi `max`, Card 4)** | `16.77 GiB` `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (best 16–32 GB Intel GPU Qwen4 checkpoint) is bottlenecked by scalar I-quant prefill (`428 tok/s`) and MoE decode (`51.7%` of step); XMX prefill + tuned decode delivers a 6–8× prefill jump & universal speedup across all GGML I-quant models! |
-| **O4** | **Opt-in `--ple-vram` on 2×/4×/6× (`R3`) + Official Qwen4 NVFP4 QAT KV (`Q1`)** | **QUEUED** | Eliminates cold NVMe prefill stalls (`30–100 ms -> <0.02 ms`) and gives 4× context capacity (512K–1M on `1× B70`). |
+| **S1a** | **True Unified Framework Phase 6 (`M4b` Speed Rocket to BEAT Win #62 DFlash-2 + Fix 2 Pre-Existing `depth_mix` Spills + `M5` Native Inkling-2-Mini TP2/TP4!)** | **NEXT (Card 5 / Cards 4–5)** | Closes the remaining `0.82–0.90×` gap on native `Inkling2Graph` DFlash-2 (`M=2..8` NVFP4 gate/up `173 -> <=137 µs`, `Q4_0_P` drafter weights, dense `M=2..8` polish + eliminate the 2 `MixLiveK<16,true,4/5>` spills in `shared/xe2_depth_mix.hpp`), then adds native TP2/TP4 (`M5`) so `inkling2/` retirement sprints straight to `M6–M9`! |
+| **S1b** | **Audit `#135 K1` (Parallel 8-Lane `Q5_K`/`Q6_K` ESIMD MoE-Down Epilogue in `shared/xe2_gguf_moe_fast.hpp`) + `R3` Opt-In `--ple-vram` on `2×/4×/6×` (`qwen4_graph.hpp`)** | **NEXT (Card 4 / Cards 0–3)** | `K1` wakes all 8 idle threads after `es::barrier()` in `MoeDownQ6KEsimdKernel`/`MoeDownQ5KEsimdKernel` (replacing 64 serial SLM reads on lane 0 with 8-way parallel `slm_block_load<float, 8>` at exact `j=0..7` FMA order) for `1×`/`2×` GGUF speedup; `R3` (`--ple-vram`) eliminates cold NVMe PLE prefill stalls (`30–100 ms -> <0.02 ms`) when multi-card VRAM headroom is available! |
+| **O4** | **Official Qwen4 NVFP4 QAT KV (`Q1`) + Dense I-Quant XMX Prefill (`IQ3_S`/`IQ4_XS` QKV/O/shared-expert -> pushes `IQ3_S` P2048 `791 -> 2,500+ tok/s`!)** | **QUEUED** | 4× context capacity (512K–1M on `1× B70`) + finishes lifting `GSQ-RCO-IQ3_S` prefill to full XMX speed. |
 | **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | **QUEUED** | Pushes every remaining decode & long-ctx bottleneck. |
 
 #### P2 — Wave-8Q (Serving, Multi-Turn UX & Build Speed)
@@ -99,24 +107,28 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### F. GitHub PRs & 73-Item Arcane Source Audit Backlog (`#124–#146`, Index `#139`)
+### F. GitHub PRs & 73-Item Arcane Source Audit Backlog (`#124–#156`, Index `#139`)
 
 #### Open PRs (Avoid Stepping On — Keep Clean / Merge Before Conflicting Edits)
 | PR | Files | Summary & Conflict Note |
 |---|---|---|
-| **#144** | `scripts/build.sh` | Replaces 4-level mtime check in `B70_REUSE_OBJ=1` with real dep/flag/object content stamp. Keep `obj_is_fresh` untouched in Wave-8P so #144 merges cleanly! |
+| **#144** | `scripts/build.sh` | Replaces 4-level mtime check in `B70_REUSE_OBJ=1` with real dep/flag/object content stamp. Keep `obj_is_fresh` untouched so #144 merges cleanly! |
 | **#142** | `shared/gguf.hpp`, `shared/test_shared_cpu.cpp` | Restricts `--ple <file.gguf>` override to `per_layer_token_embd.weight` only (prevents accidentally overwriting model weights). |
 | **#146** | `shared/platform.hpp` | Retries `EINTR` in `MappedFile::read_at` (`pread` on NVMe PLE reads) without advancing offset/count. |
-| **#145** | `serve/universal_server.py` | Closes late-starting replicas on parallel startup failure (prevents GPU-process leak). |
-| **#143** | `scripts/bench_qwen4_localmaxxing.py` | Separates first-reasoning vs. first-visible-content latency & SSE gap diagnostics. |
-| **#127 / #141** | CI / repro validators | Fixes replay-digest hash drift (`Inkling d2d1c7db`, `Qwen3.8 FP8` prefill harness). |
+| **#145 / #148–#150 / #155** | `serve/universal_server.py` | Startup replica cleanup (`#145`) + server lifecycle/handshake/HTTP fixes (`#148–#150/#155`). Keep `universal_server.py` untouched until merged! |
+| **#143 / #153** | `scripts/bench_qwen4_localmaxxing.py` | Separates first-reasoning vs. first-visible-content latency & SSE stream completion diagnostics. |
+| **#147** | Host prompt-lookup tools (`#132`) | Standalone offline `capture_prompt_lookup.py` + `replay_prompt_lookup.cpp` comparing 4-occurrence left-context ranking before touching `qwen4_graph.hpp`. |
+| **#156** | `qwen4_graph.hpp` (+2/-2) | Fixes submitted `pair_bytes` accounting in Qwen4 argmax readback profiler event (`#133 B11`). |
+| **#127 / #141** | CI / repro validators (`#140`) | Fixes Guide CI replay-digest hash drift (`Inkling d2d1c7db`, `Qwen3.8 FP8` prefill harness, `bench-openai-realistic-suite.py`). |
 | **#124 / #125** | Merged references | `#124` (`dot/arcane-mtp-startup-cap`, keep intact in `qwen4_graph.hpp`); `#125` (`dominick253` Qwen4-35B-A3B-FP8 vLLM XPU TP2 on 2× B70 — 10-arm benchmark/idea reference). |
 
 #### Bucketed High-Leverage Audit Issues (`#128–#140`, Index `#139`)
 | Priority | Issue | Bucketed Target | Why / Impact |
 |---|---|---|---|
 | **DONE (W8Q)** | **#131** | `shared/xe2_gguf_moe_fast.hpp` | Shipped `NB=1/2` (`FF_exp=256/512`) with `EP>=2` guard: **`+7.2%` to `+13.5%`** live `2× GGUF` (`259–260 tok/s`, `PARITY=EXACT`), `0%` regression on `1×`/`4×`. |
-| **DONE (W8Q)** | **#129** | `shared/xe2_gemv.hpp` (Grouped-MoE XMX) | Tighter `moe_max_tiles_bound` removes up to 32 empty WGs (`+3.6%` at M=256, `0` kernel changes). |
-| **DONE (W8Q)** | **#134 (D1)** | `model_graph.hpp` / `engine.hpp` / `qwen4_graph.hpp` | 0-VRAM `df2_skip_rows` + `df2_valid_from_pos` aborted-prefill guard cuts `P9018` `df2_inject` **`4.13×`** (`4.18 -> 1.01 ms`), `100%` bit-exact. |
-| **P2 (Serving)** | **#130 & #128** | `serve/universal_server.py` (after #145) | Move HTTP prompt tokenization outside the decode worker lock (`#130`); chunked prefill interleaving so long prefills don't stall live decoders (`#128`). |
-| **P2–P3 (Micro-Levers)** | **#135–#138** | `xe2_gguf_moe_fast.hpp`, `device.hpp`, `qwen4_graph.hpp` | `#135 K1` parallelize Q5/Q6 epilogue by output row; `#138 L1` double-buffered 8 MiB H2D weight upload overlap; `#138 L3` coalesce cold PLE reads on shared 4 KiB pages; `#138 L6` pin Inkling DFlash-2 HF revision; `#138 L15` `io_uring` fixed files. |
+| **DONE (W8Q)** | **#129** | `shared/xe2_gemv.hpp` (Grouped-MoE XMX) | Tighter `moe_max_tiles_bound` removes up to 32 empty WGs (`+3.6%` at M=256; exact across 37,248 combos; W8R fixes comment typo `floor((n_i-1)/m)`). |
+| **DONE (W8Q)** | **#134 (D1)** | `model_graph.hpp` / `engine.hpp` / `qwen4_graph.hpp` | 0-VRAM `df2_skip_rows` + `df2_valid_from_pos` aborted-prefill guard cuts `P9018` `df2_inject` **`4.13×`** (`4.18 -> 1.01 ms`), `100%` bit-exact across 216 combos & 249,204 stop points. |
+| **P1 (Next Wave)** | **#135 (K1/K18/K19)** | `shared/xe2_gguf_moe_fast.hpp` & Inkling/shared kernels | `K1`: parallelize Q5_K/Q6_K ESIMD MoE-down epilogue across all 8 lanes by output row (`1×`/`2×` GGUF speedup); `K18`/`K19`: kernel-level micro-wins. |
+| **P1 (CI Unblock)** | **#140** | CI / repro validators | Unblock Guide CI replay digest drift (fixed by PRs `#127` + `#141`). |
+| **P2 (Serving)** | **#130, #128, #136** | `serve/universal_server.py` (after `#145/#148–#155`) | Move HTTP prompt tokenization outside decode worker lock (`#130`); chunked prefill interleaving so long prefills don't stall live decoders (`#128`); serving queue/lifecycle polish (`#136`). |
+| **P2–P3 (Loader / Host)** | **#137 (H10) & #138 (L1/L3/L6/L15/L18/L20)** | `device.hpp`, `qwen4_graph.hpp`, `inkling2_graph.hpp` | `#137 H10` host dispatch polish; `#138 L1` double-buffered 8 MiB H2D weight upload overlap; `#138 L3` coalesce cold PLE reads on shared 4 KiB pages; `#138 L6` pin Inkling DFlash-2 HF revision; `#138 L15` `io_uring` fixed files; `#138 L18/L20` loader/startup optimizations. |

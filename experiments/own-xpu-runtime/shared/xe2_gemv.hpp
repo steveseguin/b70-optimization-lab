@@ -2552,7 +2552,7 @@ inline XmxScratchPool& xmx_scratch_pool() {
 
 constexpr bool xmx_wtype_uses_fp16(uint32_t wt) {
     return wt == GGML_Q8_0_P || wt == GGML_Q8_0 || wt == GGML_Q4_K || wt == GGML_Q5_K || wt == GGML_Q6_K ||
-           wt == GGML_Q4_K_P || wt == GGML_Q5_K_P || wt == GGML_Q6_K_P;
+           wt == GGML_Q4_K_P || wt == GGML_Q5_K_P || wt == GGML_Q6_K_P || wt == GGML_IQ3_S;
 }
 
 template <int PARTS = 2>
@@ -10234,15 +10234,26 @@ inline MoeScratchPool& moe_scratch_pool() {
 }
 
 inline bool moe_xmx_type_supported(uint32_t wtype, int K, int N) {
-    if (N < 16) return false;
+    if (K <= 0 || N < 16) return false;
     if (K % 32 == 0) {
         if (wtype == GGML_Q8_0 || wtype == GGML_BF16 || wtype == GGML_F16) return true;
     }
     if (K % 256 == 0) {
         if (wtype == GGML_Q4_K || wtype == GGML_Q5_K || wtype == GGML_Q6_K ||
-            wtype == GGML_Q4_K_P || wtype == GGML_Q5_K_P || wtype == GGML_Q6_K_P) return true;
+            wtype == GGML_Q4_K_P || wtype == GGML_Q5_K_P || wtype == GGML_Q6_K_P ||
+            wtype == GGML_IQ3_S) return true;
     }
     return false;
+}
+
+inline bool moe_xmx_exp_span_ok(int exp_lo, int exp_hi) {
+    if (exp_hi <= exp_lo) return false;
+    // Default sentinel (exp_hi >= 1<<29) lets launch_moe_group_plan auto-detect active experts up to B70_MOE_MAX_EXP;
+    // explicit spans larger than B70_MOE_MAX_EXP must fall back to scalar so no valid expert ID is dropped.
+    if (exp_hi < (1 << 29) && (static_cast<int64_t>(exp_hi) - static_cast<int64_t>(exp_lo)) > B70_MOE_MAX_EXP) {
+        return false;
+    }
+    return true;
 }
 
 inline int moe_choose_mt(int M, int top_k, int exp_lo, int exp_hi, int n_exp_total = 0) {
@@ -10272,7 +10283,7 @@ inline int moe_max_tiles_bound(int total_pairs, int m_tile, int exp_lo, int exp_
         ? static_cast<int>(exp_span)
         : std::min(total_pairs, B70_MOE_MAX_EXP);
     // For A nonempty experts, sum(ceil(n_i/m)) =
-    // A + sum(floor(n_i/m)) <= A + floor((P-A)/m). This is tightest at
+    // A + sum(floor((n_i - 1)/m)) <= A + floor((P-A)/m). This is tightest at
     // maximal A=min(P,n_exp_bound), without assuming unique expert IDs/token.
     const int active_exp_bound = std::min(total_pairs, n_exp_bound);
     return std::max(1, active_exp_bound + (total_pairs - active_exp_bound) / m_tile);
@@ -10421,31 +10432,31 @@ inline void launch_xmx_split_x_gathered(
     float* SX_T,
     int Mpad, int K
 ) {
-    const int n_blk32 = K / 32;
-    const size_t plane = static_cast<size_t>(Mpad) * K;
-    const int total_sg = Mpad * n_blk32;
-    constexpr int WG_SG = 16;
-    const int num_wgs = (total_sg + WG_SG - 1) / WG_SG;
+    const size_t n_blk32 = static_cast<size_t>(K / 32);
+    const size_t plane = static_cast<size_t>(Mpad) * static_cast<size_t>(K);
+    const size_t total_sg = static_cast<size_t>(Mpad) * n_blk32;
+    constexpr size_t WG_SG = 16;
+    const size_t num_wgs = (total_sg + WG_SG - 1) / WG_SG;
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * WG_SG * B70_SG, WG_SG * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
             auto sg = it.get_sub_group();
-            int sg_id = static_cast<int>(it.get_group(0)) * WG_SG + static_cast<int>(sg.get_group_linear_id());
+            size_t sg_id = it.get_group(0) * WG_SG + static_cast<size_t>(sg.get_group_linear_id());
             if (sg_id >= total_sg) return;
             int lane = static_cast<int>(sg.get_local_linear_id());
-            int pos  = sg_id / n_blk32;
-            int b    = sg_id % n_blk32;
-            int k0   = b * 32;
-            int active_pairs = d_num_tiles[1];
+            size_t pos  = sg_id / n_blk32;
+            size_t b    = sg_id % n_blk32;
+            size_t k0   = b * 32;
+            size_t active_pairs = static_cast<size_t>(d_num_tiles[1]);
             if (pos >= active_pairs + 32) return;
             float v0 = 0.0f, v1 = 0.0f;
             if (pos < active_pairs) {
                 int src_row = d_row_idx[pos];
-                const float* xm = X + static_cast<size_t>(src_row) * K + k0;
+                const float* xm = X + static_cast<size_t>(src_row) * static_cast<size_t>(K) + k0;
                 v0 = xm[lane];
                 v1 = xm[16 + lane];
             }
-            size_t off = static_cast<size_t>(pos) * K + k0 + lane;
+            size_t off = pos * static_cast<size_t>(K) + k0 + static_cast<size_t>(lane);
             if constexpr (PARTS == 1) {
                 sycl::half* Ph = reinterpret_cast<sycl::half*>(P);
                 Ph[off]      = static_cast<sycl::half>(sycl::clamp(v0, -65504.0f, 65504.0f));
@@ -10492,9 +10503,11 @@ struct MoeGroupedXmxGemmKernel {
     size_t plane;
     int N, K, Mpad;
     sycl::local_accessor<float, 1> c_slm;     // NSG * 128 f32 (4 KB/WG, partial-tile epilogue)
+    const iquant_detail::DeviceLut* lut;      // IQ3_S only; null for every existing XMX type
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        if constexpr (MT == 1 || (MT == 2 && (WType == GGML_Q6_K || WType == GGML_Q6_K_P ||
+        if constexpr (MT == 1 || WType == GGML_IQ3_S ||
+                      (MT == 2 && (WType == GGML_Q6_K || WType == GGML_Q6_K_P ||
                                               WType == GGML_Q5_K || WType == GGML_Q5_K_P ||
                                               WType == GGML_Q4_K || WType == GGML_Q4_K_P))) {
             return sycl::ext::oneapi::experimental::properties{
@@ -10879,6 +10892,54 @@ struct MoeGroupedXmxGemmKernel {
                     }
                 }
             }
+        } else if constexpr (WType == GGML_IQ3_S) {
+            MatC c0, c1, c2, c3, cz;
+            jm::joint_matrix_fill(sg, cz, 0.0f);
+            auto get_c = [&](auto idx) -> MatC& {
+                constexpr int I = decltype(idx)::value;
+                if constexpr (I == 0) return c0; else if constexpr (I == 1) return c1;
+                else if constexpr (I == 2) return c2; else return c3;
+            };
+            const int n_blocks = K / 256;
+            for (int b = 0; b < n_blocks; ++b) {
+                const uint8_t* blk = wrow + static_cast<size_t>(b) * 110u;
+                const float d = f16_bits_to_f32(iquant_detail::load_u16(blk));
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t sc = blk[106 + ib / 2];
+                    const int sn = (ib & 1) ? (sc >> 4) : (sc & 15);
+                    const float db = d * static_cast<float>(1 + 2 * sn);
+                    #pragma unroll
+                    for (int step = 0; step < 2; ++step) {
+                        ElemT bv[16];
+                        const uint32_t qh = blk[66 + ib];
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const int l = step * 2 + (q >> 1);
+                            const int second = q & 1;
+                            const uint32_t packed = blk[2 + ib * 8 + q + step * 4];
+                            const uint32_t ix = packed | ((qh << (8 - q - step * 4)) & 256u);
+                            const uint32_t grid = lut->iq3s[ix];
+                            const uint32_t signs = blk[74 + ib * 4 + l];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                                if (signs & (1u << (second * 4 + j))) v = -v;
+                                bv[q * 4 + j] = int_to_elem(v);
+                            }
+                        }
+                        int ei = 0;
+                        jm::joint_matrix_apply(sg, mb, [&](ElemT& x) { x = bv[ei++]; });
+                        dpas_step(b * 256 + ib * 32 + step * 16, get_c, cz, step == 0);
+                    }
+                    for_const<0, MT>([&](auto m_c) {
+                        constexpr int I = decltype(m_c)::value;
+                        if (I < active_mt)
+                            jm::joint_matrix_apply(sg, get_tot(m_c), get_c(m_c), [=](float& x, float& y) {
+                                x = __builtin_fmaf(db, y, x);
+                            });
+                    });
+                }
+            }
         } else {
             const int n_steps = K / 16;
             const sycl::uint4* w4 = reinterpret_cast<const sycl::uint4*>(wrow);
@@ -10952,6 +11013,11 @@ inline void launch_moe_grouped_xmx_gemm(
     const size_t plane = static_cast<size_t>(Mpad) * K;
     const int gm = plan.max_tiles;
     const int gn = (N + NSG * 16 - 1) / (NSG * 16);
+    const iquant_detail::DeviceLut* lut = nullptr;
+    if constexpr (WType == GGML_IQ3_S) {
+        lut = iquant_detail::device_lut(q);
+        if (!lut) throw std::runtime_error("IQ3_S XMX LUT allocation failed");
+    }
 
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
@@ -10960,7 +11026,7 @@ inline void launch_moe_grouped_xmx_gemm(
             KType{
                 W, dP, dSX, Y_grp,
                 plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start, plan.d_tile_len,
-                row_bytes, exp_bytes, plane, N, K, Mpad, c_slm
+                row_bytes, exp_bytes, plane, N, K, Mpad, c_slm, lut
             }
         );
     }));
@@ -10989,9 +11055,14 @@ inline void dispatch_moe_grouped_xmx_gemm(
                 return;
             }
         }
-        if (mt == 4)      launch_moe_grouped_xmx_gemm<T, 4, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
-        else if (mt == 2) launch_moe_grouped_xmx_gemm<T, 2, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
-        else              launch_moe_grouped_xmx_gemm<T, 1, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+        if constexpr (T == GGML_IQ3_S) {
+            if (mt == 2) launch_moe_grouped_xmx_gemm<T, 2, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+            else         launch_moe_grouped_xmx_gemm<T, 1, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+        } else {
+            if (mt == 4)      launch_moe_grouped_xmx_gemm<T, 4, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+            else if (mt == 2) launch_moe_grouped_xmx_gemm<T, 2, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+            else              launch_moe_grouped_xmx_gemm<T, 1, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
+        }
     };
     switch (wtype) {
         case GGML_Q8_0:   run_mt(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
@@ -11001,6 +11072,7 @@ inline void dispatch_moe_grouped_xmx_gemm(
         case GGML_Q4_K_P: run_mt(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); break;
         case GGML_Q5_K_P: run_mt(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run_mt(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
+        case GGML_IQ3_S:  run_mt(std::integral_constant<uint32_t, GGML_IQ3_S>{});  break;
         case GGML_BF16:   run_mt(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         case GGML_F16:    run_mt(std::integral_constant<uint32_t, GGML_F16>{});    break;
         default: throw std::runtime_error("dispatch_moe_grouped_xmx_gemm unsupported type: " + std::to_string(wtype));
@@ -11085,14 +11157,15 @@ inline void launch_moe_act_scatter(
     float* act_out,
     int total_pairs, int FF_exp
 ) {
-    const int total = total_pairs * FF_exp;
-    constexpr int WG = 256;
-    const int glob = ((total + WG - 1) / WG) * WG;
+    const size_t total = static_cast<size_t>(total_pairs) * static_cast<size_t>(FF_exp);
+    constexpr size_t WG = 256;
+    const size_t glob = ((total + WG - 1) / WG) * WG;
+    const size_t ff_u = static_cast<size_t>(FF_exp);
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
-        int idx = static_cast<int>(it.get_global_id(0));
+        size_t idx = it.get_global_id(0);
         if (idx >= total) return;
-        int slot = idx / FF_exp;
-        int col  = idx % FF_exp;
+        size_t slot = idx / ff_u;
+        size_t col  = idx % ff_u;
         int pos  = d_slot_to_pos[slot];
         if (pos < 0) {
             act_out[idx] = 0.0f;
@@ -11122,19 +11195,21 @@ inline void launch_moe_weighted_reduce(
     int M, int top_k, int E,
     bool add_to_out
 ) {
-    constexpr int WG = 256;
-    if ((E & 3) == 0) {
-        const int E4 = E >> 2;
-        const int total4 = M * E4;
-        const int glob = ((total4 + WG - 1) / WG) * WG;
+    constexpr size_t WG = 256;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(d_down_grp) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if ((E & 3) == 0 && aligned16) {
+        const size_t E4 = static_cast<size_t>(E >> 2);
+        const size_t total4 = static_cast<size_t>(M) * E4;
+        const size_t glob = ((total4 + WG - 1) / WG) * WG;
         const sycl::float4* d4 = reinterpret_cast<const sycl::float4*>(d_down_grp);
         sycl::float4* o4 = reinterpret_cast<sycl::float4*>(out);
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
-            int idx = static_cast<int>(it.get_global_id(0));
+            size_t idx = it.get_global_id(0);
             if (idx >= total4) return;
-            int m    = idx / E4;
-            int col4 = idx % E4;
-            const size_t base = static_cast<size_t>(m) * top_k;
+            size_t m    = idx / E4;
+            size_t col4 = idx % E4;
+            const size_t base = m * static_cast<size_t>(top_k);
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (int k_i = 0; k_i < top_k; ++k_i) {
                 int pos = d_slot_to_pos[base + k_i];
@@ -11156,20 +11231,21 @@ inline void launch_moe_weighted_reduce(
         }));
         return;
     }
-    const int total = M * E;
-    const int glob = ((total + WG - 1) / WG) * WG;
+    const size_t E_u = static_cast<size_t>(E);
+    const size_t total = static_cast<size_t>(M) * E_u;
+    const size_t glob = ((total + WG - 1) / WG) * WG;
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), [=](sycl::nd_item<1> it) {
-        int idx = static_cast<int>(it.get_global_id(0));
+        size_t idx = it.get_global_id(0);
         if (idx >= total) return;
-        int m   = idx / E;
-        int col = idx % E;
-        const size_t base = static_cast<size_t>(m) * top_k;
+        size_t m   = idx / E_u;
+        size_t col = idx % E_u;
+        const size_t base = m * static_cast<size_t>(top_k);
         float sum = 0.0f;
         for (int k_i = 0; k_i < top_k; ++k_i) {
             int pos = d_slot_to_pos[base + k_i];
             if (pos >= 0) {
                 float wt = exp_wts[base + k_i];
-                sum = mac(sum, wt, d_down_grp[static_cast<size_t>(pos) * E + col]);
+                sum = mac(sum, wt, d_down_grp[static_cast<size_t>(pos) * E_u + col]);
             }
         }
         if (add_to_out) out[idx] += sum;
@@ -11185,7 +11261,9 @@ inline void launch_moe_gate_up_act_xmx(
     int M, int top_k, int FF_exp, int K,
     int exp_lo = 0, int exp_hi = 1 << 30
 ) {
-    const int mt = moe_choose_mt(M, top_k, exp_lo, exp_hi);
+    const int mt = (wtype == GGML_IQ3_S)
+        ? std::min(2, moe_choose_mt(M, top_k, exp_lo, exp_hi))
+        : moe_choose_mt(M, top_k, exp_lo, exp_hi);
     const int m_tile = mt * 8;
     const int total_pairs = M * top_k;
     const int max_tiles = moe_max_tiles_bound(total_pairs, m_tile, exp_lo, exp_hi);
@@ -11203,8 +11281,9 @@ inline void launch_moe_gate_up_act_xmx(
 
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    const size_t need_p  = 3u * static_cast<size_t>(Mpad) * K;
-    const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * (K / 32)) : 0u;
+    const size_t xmx_planes = xmx_wtype_uses_fp16(wtype) ? 1u : 2u;
+    const size_t need_p  = xmx_planes * static_cast<size_t>(Mpad) * static_cast<size_t>(K);
+    const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * static_cast<size_t>(K / 32)) : 0u;
     xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
 
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
@@ -11241,7 +11320,9 @@ inline void launch_moe_down_reduce_xmx(
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0
 ) {
-    const int mt = moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total);
+    const int mt = (wtype == GGML_IQ3_S)
+        ? std::min(2, moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total))
+        : moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total);
     const int m_tile = mt * 8;
     const int total_pairs = M * top_k;
     const int max_tiles = moe_max_tiles_bound(total_pairs, m_tile, exp_lo, exp_hi);
@@ -11255,8 +11336,9 @@ inline void launch_moe_down_reduce_xmx(
 
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    const size_t need_p  = 2u * static_cast<size_t>(Mpad) * FF_exp;
-    const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * (FF_exp / 32)) : 0u;
+    const size_t xmx_planes = xmx_wtype_uses_fp16(wtype) ? 1u : 2u;
+    const size_t need_p  = xmx_planes * static_cast<size_t>(Mpad) * static_cast<size_t>(FF_exp);
+    const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * static_cast<size_t>(FF_exp / 32)) : 0u;
     xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
 
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
@@ -11646,7 +11728,9 @@ inline void launch_moe_ffn_xmx(
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0
 ) {
-    const int mt = moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total);
+    const int chosen_mt = moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total);
+    const int mt = (w_gu_type == GGML_IQ3_S || w_down_type == GGML_IQ3_S)
+        ? std::min(2, chosen_mt) : chosen_mt;
     const int m_tile = mt * 8;
     const int total_pairs = M * top_k;
     const int max_tiles = moe_max_tiles_bound(total_pairs, m_tile, exp_lo, exp_hi);
@@ -13362,7 +13446,12 @@ inline void launch_moe_gate_up_act(
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
     const int n_out = W_up ? FF_exp : (2 * FF_exp);
-    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, K, n_out)) {
+    if (use_xmx && use_moe_xmx && M > 0 && top_k > 0 && FF_exp > 0 && K > 0 &&
+        W_gate && X && exp_ids && act_out &&
+        moe_xmx_exp_span_ok(exp_lo, exp_hi) &&
+        ::b70::dispatch_m(M) >= 4 &&
+        (wtype != GGML_IQ3_S || ::b70::dispatch_m(M) >= 64) &&
+        moe_xmx_type_supported(wtype, K, n_out)) {
         launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return;
     }
@@ -13387,7 +13476,12 @@ inline void launch_moe_down_reduce(
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
-    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && moe_xmx_type_supported(wtype, FF_exp, E)) {
+    if (use_xmx && use_moe_xmx && M > 0 && top_k > 0 && E > 0 && FF_exp > 0 &&
+        W_down && act_in && exp_ids && exp_wts && out &&
+        moe_xmx_exp_span_ok(exp_lo, exp_hi) &&
+        ::b70::dispatch_m(M) >= 4 &&
+        (wtype != GGML_IQ3_S || ::b70::dispatch_m(M) >= 64) &&
+        moe_xmx_type_supported(wtype, FF_exp, E)) {
         launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
@@ -13432,11 +13526,29 @@ inline void launch_moe_ffn(
         return;
     }
     const int n_gu = W_up ? FF_exp : (2 * FF_exp);
-    if (use_xmx && use_moe_xmx && ::b70::dispatch_m(M) >= 4 && (FF_exp % 32 == 0) &&
+    const bool iquant_xmx = (w_gu_type == GGML_IQ3_S || w_down_type == GGML_IQ3_S);
+    if (use_xmx && use_moe_xmx && M > 0 && top_k > 0 && FF_exp > 0 && E > 0 &&
+        W_gate && W_down && X && exp_ids && exp_wts && out &&
+        moe_xmx_exp_span_ok(exp_lo, exp_hi) &&
+        ::b70::dispatch_m(M) >= 4 && (FF_exp % 32 == 0) &&
+        (!iquant_xmx || (!exact_fp32 && ::b70::dispatch_m(M) >= 64)) &&
         moe_xmx_type_supported(w_gu_type, E, n_gu) &&
         moe_xmx_type_supported(w_down_type, FF_exp, E)) {
         launch_moe_ffn_xmx(q, w_gu_type, w_down_type, use_geglu, W_gate, W_up, W_down,
                            X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total);
+        return;
+    }
+    if (exact_fp32 && iquant_xmx) {
+        if (w_gu_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr)
+            launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
+        else
+            launch_moe_gate_up_act_scalar(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
+                                          M, top_k, FF_exp, E, exp_lo, exp_hi);
+        if (w_down_type == GGML_XEBIT4)
+            launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        else
+            launch_moe_down_reduce_scalar(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
+                                          M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
     launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,

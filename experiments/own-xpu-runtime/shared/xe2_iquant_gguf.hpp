@@ -1125,6 +1125,7 @@ struct DeviceLut {
     uint32_t iq3xxs[256];
     uint32_t iq3s[512];
     alignas(16) float iq3s_float[512 * 16 * 4];
+    alignas(16) float iq3s_positive[512 * 4];
     uint64_t iq1s[2048];
     int8_t iq4nl[16];
 };
@@ -1143,8 +1144,17 @@ inline const DeviceLut& host_lut() {
             for (int g = 0; g < 512; ++g) {
                 for (int j = 0; j < 4; ++j) {
                     const int x = static_cast<int>((iq3s_grid[g] >> (8 * j)) & 255u);
-                    v.iq3s_float[(s * 512 + g) * 4 + j] = static_cast<float>((s & (1 << j)) ? -x : x);
+                    v.iq3s_float[(s * 512 + g) * 4 + j] =
+                        static_cast<float>((s & (1 << j)) ? -x : x);
                 }
+            }
+        }
+        // M=1 benefits from an L1-resident positive table; sign XOR is exact
+        // because every IQ3_S grid magnitude is a nonzero integer in [1,15].
+        for (int g = 0; g < 512; ++g) {
+            for (int j = 0; j < 4; ++j) {
+                const int x = static_cast<int>((iq3s_grid[g] >> (8 * j)) & 255u);
+                v.iq3s_positive[g * 4 + j] = static_cast<float>(x);
             }
         }
         std::copy_n(iq1s_grid, 2048, v.iq1s);
@@ -1409,12 +1419,23 @@ inline IQ3SRawGrid load_iq3s_raw(const uint8_t* blk, const DeviceLut* lut,
             iq3s_scale(blk, ib, d)};
 }
 
+template <bool COMPACT>
 inline IQ3SFloatGrid load_iq3s_float(const uint8_t* blk, const DeviceLut* lut,
                                      int ib, int l, int second, float d) {
     const uint32_t ix = iq3s_index(blk, ib, l, second);
     const uint32_t signs = (blk[74 + ib * 4 + l] >> (second * 4)) & 15u;
-    const float* fp = lut->iq3s_float + (signs * 512 + ix) * 4;
-    return {sycl::float4(fp[0], fp[1], fp[2], fp[3]), iq3s_scale(blk, ib, d)};
+    if constexpr (COMPACT) {
+        const float* fp = lut->iq3s_positive + ix * 4;
+        auto signed_at = [&](int j) {
+            const uint32_t sign = (signs & (1u << j)) ? 0x80000000u : 0u;
+            return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(fp[j]) ^ sign);
+        };
+        return {sycl::float4(signed_at(0), signed_at(1), signed_at(2), signed_at(3)),
+                iq3s_scale(blk, ib, d)};
+    } else {
+        const float* fp = lut->iq3s_float + (signs * 512 + ix) * 4;
+        return {sycl::float4(fp[0], fp[1], fp[2], fp[3]), iq3s_scale(blk, ib, d)};
+    }
 }
 
 template <uint32_t WType>
@@ -1452,6 +1473,7 @@ inline void accumulate_iq3s_pair_raw(const uint8_t* gb, const uint8_t* ub,
     }
 }
 
+template <bool COMPACT>
 inline void accumulate_iq3s_pair_float(const uint8_t* gb, const uint8_t* ub,
                                        const DeviceLut* lut, const float* x, int k0,
                                        int lane, float& ag, float& au) {
@@ -1461,8 +1483,8 @@ inline void accumulate_iq3s_pair_float(const uint8_t* gb, const uint8_t* ub,
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
         const int ib = 2 * p + half;
-        const IQ3SFloatGrid g = load_iq3s_float(gb, lut, ib, l, second, dg);
-        const IQ3SFloatGrid u = load_iq3s_float(ub, lut, ib, l, second, du);
+        const IQ3SFloatGrid g = load_iq3s_float<COMPACT>(gb, lut, ib, l, second, dg);
+        const IQ3SFloatGrid u = load_iq3s_float<COMPACT>(ub, lut, ib, l, second, du);
         const int kb = k0 + ib * 32 + l * 8 + second * 4;
         const float x0 = x[kb], x1 = x[kb + 1], x2 = x[kb + 2], x3 = x[kb + 3];
         float rg = mac(0.0f, g.grid.x(), x0);
@@ -1617,7 +1639,7 @@ struct GateUpKernel {
     }
 };
 
-template <uint32_t WType>
+template <uint32_t WType, bool IQ3S_COMPACT = false>
 struct DownKernel {
     static constexpr int R = (WType == GGML_IQ3_S) ? 2 : 1;
     const uint8_t* W;
@@ -1662,7 +1684,7 @@ struct DownKernel {
                 float a0 = 0.0f, a1 = 0.0f;
                 for (int b = 0; b < FF / 256; ++b) {
                     const size_t off = static_cast<size_t>(b) * block_bytes(WType);
-                    accumulate_iq3s_pair_float(w0 + off, w1 + off, lut, x, b * 256, lane, a0, a1);
+                    accumulate_iq3s_pair_float<IQ3S_COMPACT>(w0 + off, w1 + off, lut, x, b * 256, lane, a0, a1);
                 }
                 const float dot0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
                 const float dot1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
@@ -1747,12 +1769,24 @@ inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
                        int top_k, int E, int FF, bool add, int elo, int ehi,
                        const DeviceLut* lut) {
     const size_t rb = row_bytes(T, FF);
-    constexpr int R = DownKernel<T>::R;
+    constexpr int R = DownKernel<T, false>::R;
     const int jobs_per_m = static_cast<int>(ceil_div_sz(static_cast<size_t>(E), static_cast<size_t>(R)));
     const size_t jobs = static_cast<size_t>(M) * static_cast<size_t>(jobs_per_m);
-    launch_nd(q, jobs, DownKernel<T>{W, act, ids, wts, out, lut, rb,
-                                    rb * static_cast<size_t>(E), jobs, jobs_per_m,
-                                    top_k, E, FF, elo, ehi, add});
+    if constexpr (T == GGML_IQ3_S) {
+        if (M == 1) {
+            launch_nd(q, jobs, DownKernel<T, true>{W, act, ids, wts, out, lut, rb,
+                                                   rb * static_cast<size_t>(E), jobs, jobs_per_m,
+                                                   top_k, E, FF, elo, ehi, add});
+        } else {
+            launch_nd(q, jobs, DownKernel<T, false>{W, act, ids, wts, out, lut, rb,
+                                                    rb * static_cast<size_t>(E), jobs, jobs_per_m,
+                                                    top_k, E, FF, elo, ehi, add});
+        }
+    } else {
+        launch_nd(q, jobs, DownKernel<T, false>{W, act, ids, wts, out, lut, rb,
+                                                rb * static_cast<size_t>(E), jobs, jobs_per_m,
+                                                top_k, E, FF, elo, ehi, add});
+    }
 }
 
 } // namespace iquant_detail
