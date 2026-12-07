@@ -16,6 +16,7 @@ import argparse
 import codecs
 import collections
 import concurrent.futures
+from contextlib import ExitStack
 import json
 import json.encoder
 import os
@@ -1698,6 +1699,18 @@ def make_http_handler(
     return Handler
 
 
+def _register_close(stack: ExitStack, label: str, close: Callable[[], None]) -> None:
+    def cleanup(_exc_type, error, _traceback) -> None:
+        try:
+            close()
+        except Exception as exc:
+            if error is None:
+                raise
+            print(f"[universal_server] {label} cleanup failed: {exc}", file=sys.stderr, flush=True)
+
+    stack.push(cleanup)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
@@ -1752,63 +1765,60 @@ def main(argv: list[str] | None = None) -> int:
         decode_wire=args.decode_wire,
     )
 
-    eng = pool.primary.engine
-    tok_mode = "native"
-    tok: Any = None
-    want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
-    if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp"):
-        tok = NativeEngineTokenizer(eng)
-    elif want_legacy:
-        try:
-            tok = TokHelper(args.tokhelper, args.model)
-            tok_mode = "tokhelper"
-        except Exception as exc:
-            if eng.has_native_tok:
-                print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
-                tok = NativeEngineTokenizer(eng)
-            else:
-                pool.close()
-                raise
-    elif eng.has_native_tok:
-        tok = NativeEngineTokenizer(eng)
-    else:
-        pool.close()
-        raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
+    with ExitStack() as resources:
+        _register_close(resources, "replica pool", pool.close)
+        eng = pool.primary.engine
+        tok_mode = "native"
+        tok: Any = None
+        want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
+        if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp"):
+            tok = NativeEngineTokenizer(eng)
+        elif want_legacy:
+            try:
+                tok = TokHelper(args.tokhelper, args.model)
+                tok_mode = "tokhelper"
+            except Exception as exc:
+                if eng.has_native_tok:
+                    print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
+                    tok = NativeEngineTokenizer(eng)
+                else:
+                    raise
+        elif eng.has_native_tok:
+            tok = NativeEngineTokenizer(eng)
+        else:
+            raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
-    handler_cls = make_http_handler(
-        pool=pool,
-        tok=tok,
-        tok_mode=tok_mode,
-        model_name=args.model_name,
-        card_groups=card_groups,
-        default_card=args.card,
-    )
-    srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
-    srv.daemon_threads = True
+        _register_close(resources, "tokenizer", tok.close)
+        handler_cls = make_http_handler(
+            pool=pool,
+            tok=tok,
+            tok_mode=tok_mode,
+            model_name=args.model_name,
+            card_groups=card_groups,
+            default_card=args.card,
+        )
+        srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        _register_close(resources, "HTTP listener", srv.server_close)
+        srv.daemon_threads = True
 
-    def _sig(*_a):
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        def _sig(*_a):
+            threading.Thread(target=srv.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
-    cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
-    mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
-    if eng.spec_kind == "dflash2":
-        mtp_lbl = f"dflash2(k={eng.dflash_spec})"
-    print(
-        f"[universal_server] Ready: {args.model_name} "
-        f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
-        f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
-        f"on http://{args.host}:{args.port}",
-        file=sys.stderr,
-        flush=True,
-    )
-    try:
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+        cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
+        mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
+        if eng.spec_kind == "dflash2":
+            mtp_lbl = f"dflash2(k={eng.dflash_spec})"
+        print(
+            f"[universal_server] Ready: {args.model_name} "
+            f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+            f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
+            f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
         srv.serve_forever(poll_interval=0.5)
-    finally:
-        srv.server_close()
-        pool.close()
-        tok.close()
     return 0
 
 
