@@ -56,15 +56,24 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### E. Active Priority Queue (Wave-8P NEXT & Beyond)
+### E. Completed Wave-8P (Verified, Committed & Pushed — ALL INKLING2 SHARED KERNELS DONE + IGC 2.43.9 PROMOTED!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **P1a** | **True Unified Framework Phase 3: Inkling2 `M2b` (`shared/xe2_swa_relpe.hpp`) + `M2c` (`shared/xe2_depth_mix.hpp`)** | **DONE** | Opus `xhigh` + Codex `xhigh` audited & hardened: `74/74` `b70::swa_relpe` + `238/238` `b70::depth_mix` = **`312/312` `.ze_info` `0 B` spill/priv/scratch**, `0` warnings, `0 ULP` across **`8.85 billion`** words vs Win #62; **beats Win #62 almost everywhere** (`prep+window attn` `5–7%` faster, `full attn` `8–29%` faster dec / up to `3×` pref, `conv+res` `12–26%` faster, `mix+norm` `12–13%` dec / `2.0–2.4×` pref). Directly unblocks **`M3` (`b70-engine/src/models/inkling2_graph.hpp`)**! |
+| **P1b** | **Inkling2 `M2a` Decode Parity Rocket (`shared/xe2_nvfp4.hpp` `COMPACT` lossless scales + fused `M=1` down)** | **DONE** | Kimi `max` + Codex `xhigh` audited & hardened (`P0` top-8 bounds check + `12-step` tail residual fix + repeated-expert leader + overlap & rollback guards): `100/100` `.ze_info` `0 B` spill, `0 ULP` across all 20 real `p0–19` layers & cross-M `1..64` vs `300`; lifted decode `0.85–0.88× ->` **`0.94–0.96×` Win #62** (`M=1`: `86.5 -> 76.4 µs`, `M=6/7/8`: `274/312/333 µs`), prefill **`1.51–2.49×` faster** than Win #62! |
+| **O3** | **`ocloc 26.44.40734.8 + IGC 2.43.9` Full AOT A/B & Auto-Detection in `scripts/build.sh`** | **DONE** | `-16 MiB` binary (`342 -> 326 MiB`), `2,672/2,672` non-inkling `.ze_info` **`0` spills**, `HOST_NEO2622_COMPAT_OK`, `FAULTS_DELTA=0`, `100%` bit-exact hashes across all 4 lanes: `1× XeBit4` `+1.0%` (`264.64`, code `315.6`), `1× GGUF UD-Q4_K_XL` `+1.9%` (`217.57`, maths `249.5`), `1× GSQ-RCO-IQ3_S` `+3.0%` (`154.65`, code `172.9`), `4× XeBit4 P2P` `431.11` under load. Auto-enabled in `scripts/build.sh` (without touching `obj_is_fresh` so PR `#144` stays conflict-free!). |
 
-#### P1 — Wave-8P (NEXT — Two Parallel Tracks)
+---
+
+### F. Active Priority Queue (Wave-8Q NEXT & Beyond)
+
+#### P1 — Wave-8Q (NEXT — Two Parallel Tracks)
 | ID | Task | Status | Why / Impact |
 |---|---|---|---|
-| **P1a** | **True Unified Framework Phase 3 (`inkling2/` Retirement Milestones `M2b` `shared/xe2_swa_relpe.hpp` + `M2c` `shared/xe2_depth_mix.hpp` + `M2a` decode parity levers)** | **NEXT** | Completes ALL remaining shared Inkling-2-Mini kernels (shortconv + clips + tau + rel-bias/sink/gate SWA, `attn_res`/`ffn_res`/loop depth-mix, and closing the `12–14%` NVFP4 decode gap) -> directly unblocks **`M3` (`b70-engine/src/models/inkling2_graph.hpp`)**! |
-| **P1b** | **Driver / Compiler & Qwen4 Speed Track (`O3`: `ocloc 26.44 + IGC 2.43.9` full AOT A/B + `IQ3_S` XMX MoE prefill / ESIMD decode optimization OR `R3` opt-in `--ple-vram`)** | **NEXT** | Quantifies whether compiling AOT with IGC `2.43.9` lifts ALL lanes (`XeBit4`, `GGUF`, `Full BF16`, `IQ3_S`) with `0 B` spill, and pushes `GSQ-RCO-IQ3_S` (`51.7%` decode in I-quant MoE, `428 tok/s` P2048) & `4× XeBit4` even higher! |
+| **Q1a** | **True Unified Framework Phase 4 (`M3`: Native `b70-engine/src/models/inkling2_graph.hpp` — 1-Card Prefill + `M=1` Decode Greedy on `shared/`!)** | **NEXT (Opus `xhigh`, Card 5)** | First end-to-end native `Inkling-2-Mini` forward pass on `shared/{xe2_nvfp4,xe2_swa_relpe,xe2_depth_mix,xe2_gemv,xe2_ops}.hpp`, verified bitwise against `ink2_parity` check-exact cards A–E! |
+| **Q1b** | **Audit `#131` (`TP=2/4` GGUF `FF_local=256` Fast ESIMD `Q5_K`/`Q6_K` MoE Down) + Audit `#134` (D1: Skip Overwritten Long-Prefill DFlash-2 Context Updates) + Audit `#129` (Active-Tile Grouped-MoE XMX)** | **NEXT (Kimi `max`, Card 4)** | Directly unlocks Wave-8M's fast ESIMD `Q5_K`/`Q6_K` MoE down rocket for `2×/4×` GGUF (`FF_local=256`), cuts long-prompt TTFT losslessly (`#134`), and eliminates empty-tile waste in grouped MoE XMX prefill (`#129`)! |
 | **O4** | **Opt-in `--ple-vram` on 2×/4×/6× (`R3`) + Official Qwen4 NVFP4 QAT KV (`Q1`)** | **QUEUED** | Eliminates cold NVMe prefill stalls (`30–100 ms -> <0.02 ms`) and gives 4× context capacity (512K–1M on `1× B70`). |
-| **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | **QUEUED** | Pushes every remaining decode & long-ctx bottleneck. |
+| **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), `GSQ-RCO-IQ3_S` XMX MoE prefill (`428 -> 3,000+ tok/s`) & ESIMD decode, planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | **QUEUED** | Pushes every remaining decode & long-ctx bottleneck. |
 
 #### P2 — Wave-8Q (Serving, Multi-Turn UX & Build Speed)
 | ID | Task | Why / Impact |
@@ -79,3 +88,27 @@ This is the single authoritative living checklist tracking our **North Star goal
 |---|---|---|
 | **BG1b** | **Fix Tier-1 Canary Findings:** `MiniCPM5-2B` tokenizer/template/`muP` check + `gemma4_graph.hpp` E4B PLE/shared-KV support (`Gemma-4-E4B`, `Nemotron-3.5-Bolt-E4B`, `CellGemma-E4B`) | Fast shared-framework wins unlocking 4 popular `<= 16 GB` models. |
 | **BG2** | **Tier-2 Broad-Support & Cross-Pollination Models (`<= 16 GB` Intel GPUs):** `openai/gpt-oss-20b` (`MXFP4`, `H=2880`, `HD=64`, sinks), `prism-ml/Ternary-Bonsai-2.5-27B` (`PTQ1_0` ternary + MTP on existing `qwen35_graph`), `MiniCPM5-15B-A2.5B` (`top_k=16, gqa=16`), `LFM3-1.7B` (`NVFP4` + conv/SWA) | Hardens shared quant/attention/MoE primitives for 12–16 GB Arc users + harvest read-only third-party Intel Xe optimization ideas that feed back into Qwen4 & all Arcane models. |
+
+---
+
+### F. GitHub PRs & 73-Item Arcane Source Audit Backlog (`#124–#146`, Index `#139`)
+
+#### Open PRs (Avoid Stepping On — Keep Clean / Merge Before Conflicting Edits)
+| PR | Files | Summary & Conflict Note |
+|---|---|---|
+| **#144** | `scripts/build.sh` | Replaces 4-level mtime check in `B70_REUSE_OBJ=1` with real dep/flag/object content stamp. Keep `obj_is_fresh` untouched in Wave-8P so #144 merges cleanly! |
+| **#142** | `shared/gguf.hpp`, `shared/test_shared_cpu.cpp` | Restricts `--ple <file.gguf>` override to `per_layer_token_embd.weight` only (prevents accidentally overwriting model weights). |
+| **#146** | `shared/platform.hpp` | Retries `EINTR` in `MappedFile::read_at` (`pread` on NVMe PLE reads) without advancing offset/count. |
+| **#145** | `serve/universal_server.py` | Closes late-starting replicas on parallel startup failure (prevents GPU-process leak). |
+| **#143** | `scripts/bench_qwen4_localmaxxing.py` | Separates first-reasoning vs. first-visible-content latency & SSE gap diagnostics. |
+| **#127 / #141** | CI / repro validators | Fixes replay-digest hash drift (`Inkling d2d1c7db`, `Qwen3.8 FP8` prefill harness). |
+| **#124 / #125** | Merged references | `#124` (`dot/arcane-mtp-startup-cap`, keep intact in `qwen4_graph.hpp`); `#125` (`dominick253` Qwen4-35B-A3B-FP8 vLLM XPU TP2 on 2× B70 — 10-arm benchmark/idea reference). |
+
+#### Bucketed High-Leverage Audit Issues (`#128–#140`, Index `#139`)
+| Priority | Issue | Bucketed Target | Why / Impact |
+|---|---|---|---|
+| **P1 (Quick Win)** | **#131** | `shared/xe2_gguf_moe_fast.hpp:363-390` | Hard guard requires `FF_exp == 512`, so `TP=2/4` GGUF (`FF_local == 256`) misses Wave-8M fast ESIMD `Q5_K`/`Q6_K` MoE down completely. Supporting `FF_exp == 256` unlocks `2×/4×` GGUF! |
+| **P1 (Prefill/TTFT)** | **#129** | `shared/xe2_gemv.hpp` (Grouped-MoE XMX) | Schedule only active expert tiles instead of empty tiles in grouped MoE XMX prefill. |
+| **P1 (Lossless TTFT)** | **#134 (D1)** | `b70-engine/src/models/qwen4_graph.hpp` / `qwen4_dflash2.hpp` | Skip DFlash-2 draft-context updates during long prefills for tokens overwritten before the first draft step. |
+| **P2 (Serving)** | **#130 & #128** | `serve/universal_server.py` (after #145) | Move HTTP prompt tokenization outside the decode worker lock (`#130`); chunked prefill interleaving so long prefills don't stall live decoders (`#128`). |
+| **P2–P3 (Micro-Levers)** | **#135–#138** | `xe2_gguf_moe_fast.hpp`, `device.hpp`, `qwen4_graph.hpp` | `#135 K1` parallelize Q5/Q6 epilogue by output row; `#138 L1` double-buffered 8 MiB H2D weight upload overlap; `#138 L3` coalesce cold PLE reads on shared 4 KiB pages; `#138 L6` pin Inkling DFlash-2 HF revision; `#138 L15` `io_uring` fixed files. |

@@ -66,3 +66,22 @@ All lossless runs produced **100% bit-exact identical output hashes** (`Host 26.
    - **oneAPI `2026.2.1-990`**: Installable side-by-side via existing `oneAPI.list` APT repo (`/opt/intel/oneapi/2026.2`) without touching `2026.1`.
    - **Runtime sysfs power/clock lock**: Setting `pcie_aspm=performance` / locking GPU `min_freq` during benchmark sessions eliminates cold ramp latency from 400 MHz -> 2800 MHz.
    - **Host NEO `26.44` system upgrade**: Defer until userspace `run_neo2644.sh` has completed multi-hour soak across all lanes; zero urgency since userspace gets 100% of the runtime benefit today.
+
+---
+
+## 5. Wave-8P Follow-Up: `ocloc 26.44.40734.8 + IGC 2.43.9` Full AOT A/B (Verified!)
+
+We built the exact same unified Wave-8O binary (`cc762fcdc8`) with host `ocloc 26.22 / IGC 2.36.5` vs userspace `ocloc 26.44.40734.8 / IGC 2.43.9` (`/mnt/fast-ai/neo-26.44`):
+- **Binary size:** `342 MiB` -> **`326 MiB` (`-16 MiB`)**
+- **`.ze_info` audit:** **`2,672 / 2,672` non-inkling Arcane kernels = `0` register spills**
+- **Backward compatibility:** Verified `HOST_NEO2622_COMPAT_OK` (IGC 2.43.9 AOT binary runs cleanly on both host `NEO 26.22` and userspace `NEO 26.44`, `FAULTS_DELTA=0`).
+- **Live A/B Results (same `NEO 26.44` runtime, identical bit-exact SHA-256 hashes across all 4 lanes):**
+
+| Lane (Lossless DFlash-2, std3 256 tok) | IGC 2.36.5 | **IGC 2.43.9** | Delta | Hashes |
+|---|---:|---:|---:|---|
+| `1× XeBit4` | `261.91` (`311.3` code) | **`264.64`** (`315.6` code) | **`+1.0%`** | `100%` IDENTICAL |
+| `1× GGUF UD-Q4_K_XL` | `213.42` (`245.2` maths) | **`217.57`** (`249.5` maths) | **`+1.9%`** | `100%` IDENTICAL |
+| `1× GSQ-RCO-IQ3_S` | `150.21` (`167.9` code) | **`154.65`** (`172.9` code) | **`+3.0%`** | `100%` IDENTICAL |
+| `4× XeBit4 P2P` (under load) | `392.03` | **`431.11`** (`498.7` code, `497.8` maths) | **Win** | `100%` IDENTICAL |
+
+`scripts/build.sh` now auto-detects `/mnt/fast-ai/neo-26.44/bin/ocloc` (`IGC 2.43.9`) by default (`B70_USE_NEO2644_OCLOC=0` to opt out).

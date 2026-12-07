@@ -124,6 +124,200 @@ inline void pack_tiles_host(const uint8_t *src, int rows, int K, uint32_t *dst) 
     }
 }
 
+// Decode-only compact layout. The allocation and expert stride are unchanged; code steps are contiguous and the scale
+// area holds descriptors plus a lossless base/residual payload. Prefill continues to use NVT.
+enum class WeightFormat : int { NVT = 0, COMPACT = 1 };
+struct CompactStats {
+    size_t payload_bytes = 0, raw_scale_bytes = 0;
+    uint64_t groups[5] = {}; // widths 0, 4, 5, 6, 8
+};
+
+namespace detail {
+constexpr uint32_t cd_base(uint32_t d) { return d & 0xFFu; }
+constexpr uint32_t cd_width(uint32_t d) { return (d >> 8) & 0xFu; }
+constexpr uint32_t cd_off16(uint32_t d) { return d >> 12; }
+constexpr uint32_t cd_make(uint32_t base, uint32_t w, uint32_t off16) { return base | (w << 8) | (off16 << 12); }
+constexpr int cd_low_words(int ns) { return ns > 8 ? 2 : 1; }
+constexpr int cd_hi_steps(int ns) { return ns > 8 ? 16 : ns; }
+constexpr size_t cd_group_bytes(uint32_t w, int ns) {
+    if (!w) return 0;
+    const size_t raw = (size_t)16 * (size_t)cd_low_words(ns) * 4u + (size_t)2 * (size_t)cd_hi_steps(ns) * (w - 4u);
+    return (raw + 15u) & ~(size_t)15u;
+}
+struct CompactRow { uint32_t lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0; };
+constexpr uint32_t cd_spread_nib(uint32_t x) {
+    x &= 0xFFFFu;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+constexpr uint32_t cd_spread_crumb(uint32_t x) {
+    x &= 0xFFu;
+    x = (x | (x << 12)) & 0x000F000Fu;
+    return (x | (x << 6)) & 0x03030303u;
+}
+inline CompactRow cd_encode_row(const uint8_t *res, int ns, uint32_t w) {
+    CompactRow o;
+    for (int k = 0; k < ns; ++k) {
+        const uint32_t r = res[k], p = (uint32_t)k >> 2, i = (uint32_t)k & 3u;
+        const uint32_t lo = r & 0xFu, hi = r >> 4, sh = 8u * i + 4u * (p & 1u);
+        if (ns == 4) o.lo0 |= lo << (4u * i);
+        else if (p >> 1) o.lo1 |= lo << sh;
+        else o.lo0 |= lo << sh;
+        if (w == 8) {
+            if (ns == 4) o.hi0 |= hi << (4u * i);
+            else if (p >> 1) o.hi1 |= hi << sh;
+            else o.hi0 |= hi << sh;
+        } else if (w == 6) {
+            const uint32_t hsh = ns == 4 ? 2u * i : ns == 8 ? 4u * i + 2u * p : 8u * i + 2u * p;
+            o.hi0 |= (hi & 3u) << hsh;
+        } else if (w == 5) {
+            const uint32_t hsh = ns == 8 ? 2u * i + p : 4u * i + p;
+            o.hi0 |= (hi & 1u) << hsh;
+        }
+    }
+    return o;
+}
+inline CompactRow cd_load_row(const uint32_t *pay, uint32_t d, int ns, int ln) {
+    CompactRow r;
+    const uint32_t w = cd_width(d);
+    if (!w) return r;
+    const int lw = cd_low_words(ns);
+    r.lo0 = pay[ln * lw];
+    if (lw == 2) r.lo1 = pay[ln * 2 + 1];
+    const uint32_t *hp = pay + 16 * lw;
+    const uint32_t hbits = (uint32_t)cd_hi_steps(ns) * (w - 4u);
+    if (!hbits) return r;
+    const uint32_t bit = (uint32_t)ln * hbits, sh = bit & 31u, wi = bit >> 5;
+    const uint32_t h0 = hp[wi], h1 = sh + hbits > 32u ? hp[wi + 1] : 0u;
+    const uint64_t hv = ((uint64_t)h0 | ((uint64_t)h1 << 32)) >> sh;
+    r.hi0 = (uint32_t)hv;
+    r.hi1 = (uint32_t)(hv >> 32);
+    return r;
+}
+inline void cd_expand_row(const CompactRow &r, uint32_t d, int ns, uint32_t *x) {
+    const uint32_t w = cd_width(d);
+    if (ns == 4) {
+        x[0] = w ? cd_spread_nib(r.lo0) : 0u;
+        x[1] = x[2] = x[3] = 0u;
+        if (w == 8) x[0] |= (cd_spread_nib(r.hi0) << 4) & 0xF0F0F0F0u;
+        else if (w == 6) x[0] |= (cd_spread_crumb(r.hi0) << 4) & 0x30303030u;
+    } else {
+        x[0] = r.lo0 & 0x0F0F0F0Fu;
+        x[1] = (r.lo0 >> 4) & 0x0F0F0F0Fu;
+        x[2] = r.lo1 & 0x0F0F0F0Fu;
+        x[3] = (r.lo1 >> 4) & 0x0F0F0F0Fu;
+        if (w == 8) {
+            x[0] |= (r.hi0 << 4) & 0xF0F0F0F0u; x[1] |= r.hi0 & 0xF0F0F0F0u;
+            x[2] |= (r.hi1 << 4) & 0xF0F0F0F0u; x[3] |= r.hi1 & 0xF0F0F0F0u;
+        } else if (w == 6) {
+            const uint32_t f = ns >= 12 ? r.hi0 : cd_spread_nib(r.hi0);
+            x[0] |= (f << 4) & 0x30303030u; x[1] |= (f << 2) & 0x30303030u;
+            x[2] |= f & 0x30303030u; x[3] |= (f >> 2) & 0x30303030u;
+        } else if (w == 5) {
+            const uint32_t f = ns >= 12 ? cd_spread_nib(r.hi0) : cd_spread_crumb(r.hi0);
+            x[0] |= (f << 4) & 0x10101010u; x[1] |= (f << 3) & 0x10101010u;
+            x[2] |= (f << 2) & 0x10101010u; x[3] |= (f << 1) & 0x10101010u;
+        }
+    }
+    const uint32_t b4 = cd_base(d) * 0x01010101u;
+    for (int p = 0; p < 4; ++p) x[p] += b4;
+}
+} // namespace detail
+
+// Packs and certifies one matrix. Every reconstructed scale byte is compared with the source before this returns.
+inline void pack_tiles_compact_host(const uint8_t *src, int rows, int K, uint32_t *dst, CompactStats *stats = nullptr) {
+    using namespace detail;
+    if (!shape_ok(rows, K)) throw std::runtime_error("nvfp4::pack_tiles_compact_host: rows % 16 and K % 64 required");
+    const int steps = K / 16, nb = K / 64, nblk = rows / 16, nseg = (steps + SEG - 1) / SEG;
+    const size_t rb = (size_t)nb * 36, words = tile_words(rows, K), code_words = (size_t)nblk * steps * 32u;
+    const size_t desc_words = (size_t)nblk * nseg, pay_off = (code_words + desc_words + 15u) & ~(size_t)15u;
+    if (pay_off > words) throw std::runtime_error("nvfp4 compact: no payload area");
+    {
+        const uintptr_t s0 = reinterpret_cast<uintptr_t>(src), s1 = s0 + (size_t)rows * rb;
+        const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst), d1 = d0 + words * 4u;
+        if (s0 < d1 && d0 < s1) throw std::runtime_error("nvfp4 compact: overlapping src and dst buffers");
+    }
+    CompactStats local_stats{};
+    std::memset(dst, 0, words * 4u);
+    for (int r = 0; r < rows; ++r) {
+        const int b = r / 16, n = r % 16;
+        const uint8_t *row = src + (size_t)r * rb;
+        for (int j = 0; j < nb; ++j) {
+            const uint8_t *blk = row + (size_t)j * 36;
+            for (int i = 0; i < 4; ++i) {
+                uint32_t lo, hi;
+                std::memcpy(&lo, blk + 4 + 8 * i, 4); std::memcpy(&hi, blk + 4 + 8 * i + 4, 4);
+                uint32_t *cw = dst + ((size_t)b * steps + (size_t)j * 4 + i) * 32u + 2 * n;
+                cw[0] = lo; cw[1] = hi;
+            }
+        }
+    }
+    auto source_scale = [&](int b, int n, int k) {
+        return (uint32_t)src[((size_t)(16 * b + n) * nb + k / 4) * 36u + (k & 3)];
+    };
+    size_t run = 0;
+    for (int b = 0; b < nblk; ++b)
+        for (int g = 0; g < nseg; ++g) {
+            const int ns = std::min(SEG, steps - g * SEG);
+            uint32_t mn = 255, mx = 0;
+            for (int n = 0; n < 16; ++n)
+                for (int k = 0; k < ns; ++k) {
+                    const uint32_t s = source_scale(b, n, g * SEG + k); mn = std::min(mn, s); mx = std::max(mx, s);
+                }
+            uint32_t w = mx == mn ? 0u : mx - mn < 16 ? 4u : mx - mn < 32 ? 5u : mx - mn < 64 ? 6u : 8u;
+            if (ns == 4 && w == 5) w = 6;
+            if (run / 16u > 0xFFFFFu || pay_off * 4u + cd_group_bytes(w, ns) + run > words * 4u)
+                throw std::runtime_error("nvfp4 compact: residual payload exceeds the NVT allocation");
+            dst[code_words + (size_t)b * nseg + g] = cd_make(mn, w, (uint32_t)(run / 16u));
+            run += cd_group_bytes(w, ns);
+            ++local_stats.groups[w == 0 ? 0 : w == 4 ? 1 : w == 5 ? 2 : w == 6 ? 3 : 4];
+            local_stats.raw_scale_bytes += (size_t)16 * ns;
+        }
+    for (int b = 0; b < nblk; ++b)
+        for (int g = 0; g < nseg; ++g) {
+            const int ns = std::min(SEG, steps - g * SEG);
+            const uint32_t d = dst[code_words + (size_t)b * nseg + g], w = cd_width(d);
+            if (!w) continue;
+            uint32_t *pg = dst + pay_off + cd_off16(d) * 4u;
+            const int lw = cd_low_words(ns);
+            uint32_t *hp = pg + 16 * lw;
+            for (int n = 0; n < 16; ++n) {
+                uint8_t res[SEG];
+                for (int k = 0; k < ns; ++k) res[k] = (uint8_t)(source_scale(b, n, g * SEG + k) - cd_base(d));
+                const CompactRow cr = cd_encode_row(res, ns, w);
+                pg[n * lw] = cr.lo0;
+                if (lw == 2) pg[n * 2 + 1] = cr.lo1;
+                const uint32_t hbits = (uint32_t)cd_hi_steps(ns) * (w - 4u);
+                if (!hbits) continue;
+                const uint32_t bit = (uint32_t)n * hbits, sh = bit & 31u, wi = bit >> 5;
+                const uint64_t hv = (uint64_t)cr.hi0 | ((uint64_t)cr.hi1 << 32);
+                if (hbits == 64u) { hp[wi] = cr.hi0; hp[wi + 1] = cr.hi1; }
+                else {
+                    hp[wi] |= (uint32_t)(hv << sh);
+                    if (sh + hbits > 32u) hp[wi + 1] |= (uint32_t)(hv >> (32u - sh));
+                }
+            }
+        }
+    for (int b = 0; b < nblk; ++b)
+        for (int g = 0; g < nseg; ++g) {
+            const int ns = std::min(SEG, steps - g * SEG);
+            const uint32_t d = dst[code_words + (size_t)b * nseg + g];
+            const uint32_t *pg = dst + pay_off + cd_off16(d) * 4u;
+            for (int n = 0; n < 16; ++n) {
+                uint32_t x[4];
+                cd_expand_row(cd_load_row(pg, d, ns, n), d, ns, x);
+                for (int k = 0; k < ns; ++k)
+                    if (((x[k / 4] >> (8 * (k & 3))) & 0xFFu) != source_scale(b, n, g * SEG + k))
+                        throw std::runtime_error("nvfp4 compact: internal lossless certificate failed");
+            }
+        }
+    if (stats) {
+        for (int i = 0; i < 5; ++i) stats->groups[i] += local_stats.groups[i];
+        stats->raw_scale_bytes += local_stats.raw_scale_bytes;
+        stats->payload_bytes += run;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Device helpers
 namespace detail {
@@ -241,6 +435,11 @@ inline void load_pass(const uint32_t *wp, int ln, uint32_t (&cw)[8], uint32_t &s
     sc = wp[128 + ln];
 #endif
 }
+inline void load_code_step(const uint32_t *wp, int ln, uint32_t (&cw)[2]) {
+    sycl::vec<uint32_t, 2> v;
+    v.load(0, gptr(wp + 2 * ln));
+    cw[0] = v[0]; cw[1] = v[1];
+}
 inline b70nv_ushort8 block_read8(const uint16_t *p, int ln) {
 #ifdef __SYCL_DEVICE_ONLY__
     (void)ln;
@@ -278,7 +477,7 @@ inline int rc_for(int m) { return m <= 1 ? 1 : m <= 2 ? 2 : m <= 4 ? 4 : 8; }
 // sub-group computes the segment partials (c1 + c23) of its segments for the tile's rows into SLM; after one barrier
 // the sub-groups fold them in segment order and run the epilogue. RC = the tile's DPAS rows (ROWS_LIST: the largest;
 // the expert's own tile size is picked at run time, uniform over the work-group).
-template <int RC, int NT, int KIND, int ROWS, int AIN, int BS = 1, int PF = -1>
+template <int RC, int NT, int KIND, int ROWS, int AIN, int BS = 1, int PF = -1, bool CMP = false>
 struct ProdK {
     static_assert(BS == 1 || BS == 2, "BS: 1 or 2 blocks per sub-group");
     static_assert(KIND == KIND_GATEUP || BS == 1 || NT == 1, "plain BS = 2: one tile");
@@ -334,8 +533,9 @@ struct ProdK {
     // segment partials (c1 + c23) of one segment for this sub-group's BS weight blocks (wb[b] at step 0), RCX rows
     // ro[r] (AIN 0 / 2): row r's offset (fp32 row x ldx / row x 16 in a part block), -1 a zero row
     template <int RCX, int NB>
-    void seg(int ln, const uint32_t *const (&wb)[NB], int sgm, const uint16_t *ptile, const int (&ro)[RCX],
-             typename DV<RCX>::C (&out)[NB][NT]) const {
+    void seg(const uint32_t *we, const int (&bi)[NB], int ln, const uint32_t *const (&wb)[NB], int sgm,
+             const uint16_t *ptile, const int (&ro)[RCX], typename DV<RCX>::C (&out)[NB][NT],
+             const uint32_t *pre = nullptr) const {
         using A = typename DV<RCX>::A;
         using C = typename DV<RCX>::C;
         const int k0 = sgm * SEG, ns = sycl::min(SEG, steps - k0);
@@ -402,27 +602,87 @@ struct ProdK {
                 }
             }
         };
-        uint32_t cw[NB][8], sc[NB];
+        if constexpr (CMP) {
+            const int nblk = KIND == KIND_GATEUP ? 2 * (nout / 16) : nout / 16;
+            const size_t code_words = (size_t)nblk * steps * 32u;
+            const uint32_t *desc = we + code_words;
+            const uint32_t *pay = we + ((code_words + (size_t)nblk * nseg + 15u) & ~(size_t)15u);
+            uint32_t sw[NB][4];
 #pragma unroll
-        for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)k0 * STEP_WORDS, ln, cw[b], sc[b]);
-        for (int p = 0; p < ns; p += 4) {
-            if constexpr (pfe<RCX>() >= 1) {
-                uint32_t ncw[NB][8], nsc[NB];
-                const int kn = (p + 4 < ns) ? k0 + p + 4 : k0 + p; // the next pass of this segment (or this one again)
+            for (int b = 0; b < NB; ++b) {
+                if (pre) {
 #pragma unroll
-                for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)kn * STEP_WORDS, ln, ncw[b], nsc[b]);
-                run_pass(k0 + p, cw, sc);
+                    for (int i = 0; i < 4; ++i) sw[b][i] = pre[4 * b + i];
+                } else {
+                    const uint32_t d = desc[(size_t)bi[b] * nseg + sgm];
+                    cd_expand_row(cd_load_row(pay + cd_off16(d) * 4u, d, ns, ln), d, ns, sw[b]);
+                }
+            }
+            uint32_t cw[NB][2], sq[NB];
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                load_code_step(wb[b] + (size_t)k0 * 32u, ln, cw[b]);
+                sq[b] = sw[b][0];
+            }
+            for (int pb = 0; pb < ns; pb += 4) {
+#pragma unroll
+                for (int b = 0; b < NB; ++b) sq[b] = sw[b][0];
+#pragma nounroll
+                for (int i = 0; i < 4; ++i) {
+                    const int kk = pb + i;
+                    uint32_t ncw[NB][2];
+                    const int kn = kk + 1 < ns ? k0 + kk + 1 : k0 + kk;
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) load_code_step(wb[b] + (size_t)kn * 32u, ln, ncw[b]);
+                    b70nv_int8 bw[NB];
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) bw[b] = decode_b(cw[b][0], cw[b][1], sq[b] & 0xFFu);
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        A a0, a1, a2;
+                        load_a(k0 + kk, j, a0, a1, a2);
+#pragma unroll
+                        for (int b = 0; b < NB; ++b) {
+                            c1[b][j] = dpas<RCX>(a0, bw[b], c1[b][j]);
+                            c23[b][j] = dpas<RCX>(a1, bw[b], c23[b][j]);
+                            c23[b][j] = dpas<RCX>(a2, bw[b], c23[b][j]);
+                        }
+                    }
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) {
+                        cw[b][0] = ncw[b][0]; cw[b][1] = ncw[b][1];
+                        sq[b] >>= 8;
+                    }
+                }
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) cw[b][i] = ncw[b][i];
-                    sc[b] = nsc[b];
+                    sw[b][0] = sw[b][1]; sw[b][1] = sw[b][2]; sw[b][2] = sw[b][3];
                 }
-            } else {
-                run_pass(k0 + p, cw, sc);
-                if (p + 4 < ns) {
+            }
+        } else {
+            (void)we; (void)bi;
+            uint32_t cw[NB][8], sc[NB];
 #pragma unroll
-                    for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)(k0 + p + 4) * STEP_WORDS, ln, cw[b], sc[b]);
+            for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)k0 * STEP_WORDS, ln, cw[b], sc[b]);
+            for (int p = 0; p < ns; p += 4) {
+                if constexpr (pfe<RCX>() >= 1) {
+                    uint32_t ncw[NB][8], nsc[NB];
+                    const int kn = (p + 4 < ns) ? k0 + p + 4 : k0 + p;
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)kn * STEP_WORDS, ln, ncw[b], nsc[b]);
+                    run_pass(k0 + p, cw, sc);
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) cw[b][i] = ncw[b][i];
+                        sc[b] = nsc[b];
+                    }
+                } else {
+                    run_pass(k0 + p, cw, sc);
+                    if (p + 4 < ns) {
+#pragma unroll
+                        for (int b = 0; b < NB; ++b) load_pass(wb[b] + (size_t)(k0 + p + 4) * STEP_WORDS, ln, cw[b], sc[b]);
+                    }
                 }
             }
         }
@@ -480,13 +740,17 @@ struct ProdK {
             nr = rcn;
         }
         const int g = BS >= 2 ? 0 : sgi / nw, w = sgi % nw;
+        const uint32_t *we = W + (size_t)el * estride;
         const uint32_t *wb[NBS];
+        int bi[NBS];
 #pragma unroll
-        for (int b = 0; b < NBS; ++b)
-            wb[b] = W + (size_t)el * estride + (size_t)block_of(fb, BS >= 2 ? b : g) * (size_t)steps * STEP_WORDS;
+        for (int b = 0; b < NBS; ++b) {
+            bi[b] = block_of(fb, BS >= 2 ? b : g);
+            wb[b] = we + (size_t)bi[b] * (size_t)steps * (CMP ? 32u : (unsigned)STEP_WORDS);
+        }
         const uint16_t *ptile = nullptr;
         if constexpr (AIN != 0) {
-            const int tile = (AIN == 2) ? 0 : src;
+            const int tile = (AIN == 2 || (AIN == 1 && ROWS == ROWS_LEADER && KIND == KIND_GATEUP)) ? 0 : src;
             ptile = P + (size_t)tile * (size_t)steps * (3 * R * 16);
         }
         auto run = [&](auto tag) {
@@ -509,7 +773,7 @@ struct ProdK {
             auto one = [&](auto nbt, int sgm, int b0, const uint32_t *const (&wbs)[decltype(nbt)::value]) {
                 constexpr int NB = decltype(nbt)::value;
                 typename DV<RCX>::C o[NB][NT];
-                seg<RCX, NB>(ln, wbs, sgm, ptile, ro, o);
+                seg<RCX, NB>(we, bi, ln, wbs, sgm, ptile, ro, o);
 #pragma unroll
                 for (int b = 0; b < NB; ++b)
 #pragma unroll
@@ -590,7 +854,7 @@ struct SplitRowsK {
     B70_NVFP4_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const int gid = (int)it.get_global_id(0), k = gid / SG, ln = gid % SG;
-        if (gid < SG) { // sub-group 0: the leader list (nslots <= 64 = 4 x 16 slots, lane ln holds slots 16 j + ln)
+        if (gid < SG && M > 1) { // sub-group 0: the leader list (not needed by the staged M=1 gate|up)
             const auto sg = it.get_sub_group();
             constexpr int NJ = SMALL_SLOTS / SG;
             int e[NJ];
@@ -760,14 +1024,258 @@ struct SplitK {
     }
 };
 
+// M=2..8 gate|up with the 4,608 B dual-branch SLM schedule. Tiles of <=4 rows need one barrier; larger tiles retain
+// their up partial in registers while the same SLM is folded for gate, then reused for up (three barriers total).
+template <bool CMP>
+struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
+    using Base = ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP>;
+    static constexpr int R = 4; // launch_prod's SLM allocation; Base::R remains 8 for H-part addressing
+    B70_NVFP4_PROPS
+    void operator()(sycl::nd_item<2> it) const {
+        const int src = (int)it.get_group(0), fb = (int)it.get_group(1);
+        if (src >= (int)this->lead[0]) return;
+        const uint32_t *L = this->lead + 1 + (size_t)LEAD_W * src;
+        const int el = (int)L[0] - this->exp_lo, n = (int)L[1];
+        const uint64_t toks = (uint64_t)L[2] | ((uint64_t)L[3] << 32), ksl = (uint64_t)L[4] | ((uint64_t)L[5] << 32);
+        const int sgi = (int)it.get_sub_group().get_group_linear_id(), ln = (int)it.get_sub_group().get_local_linear_id();
+        const uint32_t *we = this->W + (size_t)el * this->estride;
+        const uint32_t *wb[2];
+        int bi[2];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            bi[b] = this->block_of(fb, b);
+            wb[b] = we + (size_t)bi[b] * this->steps * (CMP ? 32u : (unsigned)STEP_WORDS);
+        }
+        const bool split = n > 4;
+        float up[8] = {};
+        auto compute = [&](auto tag, float (&ub)[8]) {
+            constexpr int RCX = decltype(tag)::value;
+            int ro[RCX];
+#pragma unroll
+            for (int r = 0; r < RCX; ++r) ro[r] = r < n ? (int)((toks >> (8 * r)) & 0xFFu) * 16 : -1;
+            typename DV<RCX>::C o[2][1];
+            this->template seg<RCX, 2>(we, bi, ln, wb, sgi, this->P, ro, o);
+#pragma unroll
+            for (int r = 0; r < RCX; ++r) {
+                if (split) {
+                    this->part[(size_t)sgi * 128 + r * 16 + ln] = c_get<RCX>(o[0][0], r);
+                    ub[r] = c_get<RCX>(o[1][0], r);
+                } else if (r < n) {
+                    this->part[(size_t)sgi * 128 + r * 32 + ln] = c_get<RCX>(o[0][0], r);
+                    this->part[(size_t)sgi * 128 + r * 32 + 16 + ln] = c_get<RCX>(o[1][0], r);
+                }
+            }
+        };
+        if (split) compute(std::integral_constant<int, 8>{}, up);
+        else {
+            const int rc = rc_for(n);
+            if (rc == 1) compute(std::integral_constant<int, 1>{}, up);
+            else if (rc == 2) compute(std::integral_constant<int, 2>{}, up);
+            else compute(std::integral_constant<int, 4>{}, up);
+        }
+        sycl::group_barrier(it.get_group());
+        float tg = 0.0f;
+        if (split && sgi < n)
+            for (int s = 0; s < this->nseg; ++s) tg = tg + this->part[(size_t)s * 128 + sgi * 16 + ln];
+        if (split) {
+            sycl::group_barrier(it.get_group());
+#pragma unroll
+            for (int r = 0; r < 8; ++r) this->part[(size_t)sgi * 128 + r * 16 + ln] = up[r];
+            sycl::group_barrier(it.get_group());
+        }
+        if (sgi >= n) return;
+        float t0 = 0.0f, t1 = 0.0f;
+        if (split) {
+            t0 = tg;
+            for (int s = 0; s < this->nseg; ++s) t1 = t1 + this->part[(size_t)s * 128 + sgi * 16 + ln];
+        } else {
+            for (int s = 0; s < this->nseg; ++s) {
+                t0 = t0 + this->part[(size_t)s * 128 + sgi * 32 + ln];
+                t1 = t1 + this->part[(size_t)s * 128 + sgi * 32 + 16 + ln];
+            }
+        }
+        const bool scd = this->escale != nullptr;
+        const float sv = scd ? this->escale[el] : 1.0f;
+        const float v = act_eval(this->act, t0, t1, sv, scd, this->beta, this->lb);
+        const int t = (int)((toks >> (8 * sgi)) & 0xFFu), k = (int)((ksl >> (8 * sgi)) & 0xFFu);
+        this->Y[(size_t)(t * this->top_k + k) * this->ldy + fb * 16 + ln] = v;
+        if (this->Hp) {
+            uint16_t h0, h1, h2;
+            split3(v, h0, h1, h2);
+            uint16_t *o = this->Hp + ((size_t)src * (this->nout / 16) + fb) * (3 * Base::R * 16) + sgi * 16 + ln;
+            o[0] = h0; o[Base::R * 16] = h1; o[2 * Base::R * 16] = h2;
+        }
+    }
+};
+
+// Exact five-segment list down: live rows only in SLM and a compile-time ascending fold (the M=2..8 Inkling shape).
+template <bool CMP>
+struct DnListK : ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP> {
+    using Base = ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP>;
+    B70_NVFP4_PROPS
+    void operator()(sycl::nd_item<2> it) const {
+        const int src = (int)it.get_group(0), fb = (int)it.get_group(1);
+        if (src >= (int)this->lead[0]) return;
+        const uint32_t *L = this->lead + 1 + (size_t)LEAD_W * src;
+        const int el = (int)L[0] - this->exp_lo, n = (int)L[1];
+        const uint64_t toks = (uint64_t)L[2] | ((uint64_t)L[3] << 32), ksl = (uint64_t)L[4] | ((uint64_t)L[5] << 32);
+        const int sgi = (int)it.get_sub_group().get_group_linear_id(), ln = (int)it.get_sub_group().get_local_linear_id();
+        const uint32_t *we = this->W + (size_t)el * this->estride;
+        const uint32_t *wb[2];
+        int bi[2];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            bi[b] = 2 * fb + b;
+            wb[b] = we + (size_t)bi[b] * this->steps * (CMP ? 32u : (unsigned)STEP_WORDS);
+        }
+        const uint16_t *ptile = this->P + (size_t)src * this->steps * (3 * Base::R * 16);
+        auto compute = [&](auto tag) {
+            constexpr int RCX = decltype(tag)::value;
+            const int ro[RCX] = {};
+            typename DV<RCX>::C o[2][1];
+            this->template seg<RCX, 2>(we, bi, ln, wb, sgi, ptile, ro, o);
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+#pragma unroll
+                for (int r = 0; r < RCX; ++r)
+                    if (r < n) this->part[(size_t)sgi * 256 + r * 32 + b * 16 + ln] = c_get<RCX>(o[b][0], r);
+        };
+        const int rc = rc_for(n);
+        if (rc == 1) compute(std::integral_constant<int, 1>{});
+        else if (rc == 2) compute(std::integral_constant<int, 2>{});
+        else if (rc == 4) compute(std::integral_constant<int, 4>{});
+        else compute(std::integral_constant<int, 8>{});
+        sycl::group_barrier(it.get_group());
+        for (int r = sgi; r < n; r += 5) {
+            float y0 = 0.0f, y1 = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                y0 = y0 + this->part[(size_t)s * 256 + r * 32 + ln];
+                y1 = y1 + this->part[(size_t)s * 256 + r * 32 + 16 + ln];
+            }
+            const int t = (int)((toks >> (8 * r)) & 0xFFu), k = (int)((ksl >> (8 * r)) & 0xFFu);
+            float *yo = this->Y + (size_t)(t * this->top_k + k) * this->ldy + 2 * fb * 16 + ln;
+            yo[0] = y0; yo[16] = y1;
+        }
+    }
+};
+
+// M=1 down and ordered combine in one launch. One sub-group owns a routed slot and all its segments; the SLM copy feeds
+// the ascending-k combine directly. The optional write_y mode stores per-slot products; the fused fast path does no Y I/O.
+template <int AIN, bool CMP>
+struct Down1K {
+    using Base = ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, AIN, 1, 1, CMP>;
+    Base p;
+    const float *wts = nullptr, *escale = nullptr;
+    float *out = nullptr;
+    int E = 0;
+    bool add = false, full = false, store_y = false;
+    B70_NVFP4_PROPS
+    void operator()(sycl::nd_item<2> it) const {
+        const int k = (int)it.get_sub_group().get_group_linear_id(), ln = (int)it.get_sub_group().get_local_linear_id();
+        const int fb = (int)it.get_group(1), col = fb * 16 + ln;
+        const int e = p.ids[k];
+        const bool live = e >= p.exp_lo && e < p.exp_hi;
+        float total = 0.0f;
+        if (live) {
+            const int el = e - p.exp_lo;
+            const uint32_t *we = p.W + (size_t)el * p.estride;
+            const uint32_t *wb[1] = {we + (size_t)fb * p.steps * (CMP ? 32u : (unsigned)STEP_WORDS)};
+            const int bi[1] = {fb};
+            int ld = k;
+            if constexpr (AIN == 1) {
+                for (int j = 0; j < k; ++j) if (p.ids[j] == e) { ld = j; break; }
+            }
+            const uint16_t *ptile = AIN == 1 ? p.P + (size_t)ld * p.steps * (3 * 16) : nullptr;
+            const int ro[1] = {AIN == 0 ? k * (int)p.ldx : 0};
+            if constexpr (CMP) {
+                const size_t code_words = (size_t)(p.nout / 16) * p.steps * 32u;
+                const uint32_t *desc = we + code_words;
+                const uint32_t *pay = we + ((code_words + (size_t)(p.nout / 16) * p.nseg + 15u) & ~(size_t)15u);
+                auto load_sw = [&](int s, uint32_t (&sw)[4]) {
+                    const uint32_t d = desc[(size_t)fb * p.nseg + s];
+                    const int ns = sycl::min(SEG, p.steps - s * SEG);
+                    cd_expand_row(cd_load_row(pay + cd_off16(d) * 4u, d, ns, ln), d, ns, sw);
+                };
+                uint32_t cur[4], nxt[4];
+                load_sw(0, cur);
+                for (int s = 0; s < p.nseg; ++s) {
+                    if (s + 1 < p.nseg) load_sw(s + 1, nxt);
+                    typename DV<1>::C o[1][1];
+                    p.template seg<1, 1>(we, bi, ln, wb, s, ptile, ro, o, cur);
+                    total = total + o[0][0];
+                    if (s + 1 < p.nseg)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) cur[i] = nxt[i];
+                }
+            } else {
+                for (int s = 0; s < p.nseg; ++s) {
+                    typename DV<1>::C o[1][1];
+                    p.template seg<1, 1>(we, bi, ln, wb, s, ptile, ro, o);
+                    total = total + o[0][0];
+                }
+            }
+            if (store_y) p.Y[(size_t)k * p.ldy + col] = total;
+        }
+        p.part[k * 16 + ln] = total;
+        sycl::group_barrier(it.get_group());
+        if (k != 0) return;
+        if (full && p.top_k == 8) {
+            float acc = 0.0f;
+            bool first = true;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int ej = p.ids[j];
+                if (ej < p.exp_lo || ej >= p.exp_hi) continue;
+                float v = p.part[j * 16 + ln];
+                if (escale) v = v * escale[ej - p.exp_lo];
+                v = v * wts[j];
+                acc = first ? v : acc + v;
+                first = false;
+            }
+            out[col] = add ? out[col] + acc : acc;
+            return;
+        }
+        float acc = 0.0f;
+        bool first = true;
+        for (int j = 0; j < p.top_k; ++j) {
+            const int ej = p.ids[j];
+            if (ej < p.exp_lo || ej >= p.exp_hi) continue;
+            float v = p.part[j * 16 + ln];
+            if (escale) v = v * escale[ej - p.exp_lo];
+            v = v * wts[j];
+            acc = first ? v : acc + v;
+            first = false;
+        }
+        out[col] = add ? out[col] + acc : acc;
+    }
+};
+
 // out[t][c] = ordered weighted sum of the in-shard slots' y (down_reduce's combine)
 struct CombineK {
     const float *Y = nullptr; const int32_t *ids = nullptr; const float *wts = nullptr; const float *escale = nullptr;
-    float *out = nullptr; int M = 0, top_k = 0, E = 0, exp_lo = 0, exp_hi = 0; bool add = false;
+    float *out = nullptr; int M = 0, top_k = 0, E = 0, exp_lo = 0, exp_hi = 0; bool add = false, full = false;
     B70_NVFP4_PROPS
     void operator()(sycl::nd_item<2> it) const {
         const int t = (int)it.get_global_id(0), c = (int)it.get_global_id(1);
         if (t >= M || c >= E) return;
+        if (full && top_k == 8) {
+            float acc = 0.0f;
+            bool first = true;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int s = t * 8 + k, e = ids[s];
+                if (e < exp_lo || e >= exp_hi) continue;
+                float v = Y[(size_t)s * E + c];
+                if (escale) v = v * escale[e - exp_lo];
+                v = v * wts[s];
+                acc = first ? v : acc + v;
+                first = false;
+            }
+            const size_t o = (size_t)t * E + c;
+            out[o] = add ? out[o] + acc : acc;
+            return;
+        }
         float acc = 0.0f;
         bool first = true;
         for (int k = 0; k < top_k; ++k) {
@@ -837,9 +1345,15 @@ inline int max_tiles_for(int max_tokens, int top_k, int n_exp) {
 }
 inline void free_workspace(sycl::queue &q, Workspace &w) {
     q.wait();
-    for (void *p : {(void *)w.ntiles, (void *)w.tile_exp, (void *)w.tile_n, (void *)w.tile_slot, (void *)w.parts,
-                    (void *)w.xparts, (void *)w.hparts, (void *)w.lead, (void *)w.y})
-        if (p) sycl::free(p, q);
+    auto release = [&](auto *&p) {
+        if (p) {
+            auto *tmp = p;
+            p = nullptr;
+            sycl::free(tmp, q);
+        }
+    };
+    release(w.ntiles); release(w.tile_exp); release(w.tile_n); release(w.tile_slot);
+    release(w.parts); release(w.xparts); release(w.hparts); release(w.lead); release(w.y);
     w = Workspace{};
 }
 // max_k: the largest K of the products run on it (gate|up K and down FF); max_n: the largest N (down E)
@@ -899,6 +1413,19 @@ inline void launch_prod(sycl::queue &q, const K &k0, int nsrc, int nfb) {
         K k = k0;
         k.part = sycl::local_accessor<float, 1>(sycl::range<1>(slm), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)nsrc, (size_t)nfb * lanes), sycl::range<2>(1, lanes)), k);
+    }));
+}
+
+template <int AIN, bool CMP>
+inline void launch_down1(sycl::queue &q, const typename Down1K<AIN, CMP>::Base &base, const float *wts,
+                         const float *escale, float *out, int E, bool add, bool full, bool write_y) {
+    Down1K<AIN, CMP> k;
+    k.p = base; k.wts = wts; k.escale = escale; k.out = out; k.E = E; k.add = add; k.full = full; k.store_y = write_y;
+    const size_t lanes = (size_t)base.top_k * SG, slm = (size_t)base.top_k * 16u;
+    if (lanes > 1024u) throw std::runtime_error("nvfp4::launch_down1: top_k exceeds the work-group limit");
+    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+        k.p.part = sycl::local_accessor<float, 1>(sycl::range<1>(slm), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(1, (size_t)(E / 16) * lanes), sycl::range<2>(1, lanes)), k);
     }));
 }
 
@@ -1013,10 +1540,11 @@ inline void launch_nvfp4_gemm(sycl::queue &q, Workspace *ws, const uint32_t *Wt,
 inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *X,
                                          const int32_t *exp_ids, const float *escale, float *H, int M, int top_k, int FF,
                                          int K, ActParams ap = {}, int exp_lo = 0, int exp_hi = 1 << 30,
-                                         bool reuse_grouping = false) {
+                                         bool reuse_grouping = false, WeightFormat format = WeightFormat::NVT) {
     using namespace detail;
     check_act(ap);
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
+    if (pre && format != WeightFormat::NVT) throw std::runtime_error("nvfp4 compact: prefill requires the NVT layout");
     const int eff_exp_hi = ws ? std::min(exp_hi, ws->n_exp) : exp_hi;
     check_moe(ws, M, top_k, FF, K, exp_lo, eff_exp_hi, pre);
     const int nslots = M * top_k;
@@ -1037,6 +1565,37 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
             ws->gu_M = M; ws->gu_top_k = top_k; ws->gu_FF = FF;
             ws->gu_exp_lo = exp_lo; ws->gu_exp_hi = eff_exp_hi; ws->gu_ids = exp_ids;
         }
+        if (format == WeightFormat::COMPACT) {
+            if (M == 1) {
+                const int nw_c = std::min(nseg, 32);
+                if (wsok) {
+                    launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
+                    ProdK<1, 1, KIND_GATEUP, ROWS_LEADER, 1, 2, 1, true> k;
+                    fill(k); k.nw = nw_c; k.P = ws->xparts; k.Hp = ws->hparts;
+                    launch_prod(q, k, nslots, FF / 16);
+                    ws->has_small_hparts = true;
+                } else {
+                    ProdK<1, 1, KIND_GATEUP, ROWS_LEADER, 0, 2, 1, true> k;
+                    fill(k); k.nw = nw_c;
+                    launch_prod(q, k, nslots, FF / 16);
+                }
+            } else {
+                if (!wsok) throw std::runtime_error("nvfp4 compact: M=2..8 requires a workspace");
+                launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
+                const int nw_list = seg_workers(nseg, GuListK<true>::GS);
+                if (nw_list == nseg && nw_list >= M) {
+                    GuListK<true> k;
+                    fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                    launch_prod(q, k, nslots, FF / 16);
+                } else {
+                    ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 1, -1, true> k;
+                    fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                    launch_prod(q, k, nslots, FF / 16);
+                }
+                ws->has_small_lead = true; ws->has_small_hparts = true;
+            }
+            return;
+        }
         // gate and up blocks in separate sub-groups (BS 1: measured faster than both in one, 2026-12-06)
         auto gu = [&](auto bs) {
             constexpr int BS = decltype(bs)::value;
@@ -1046,19 +1605,17 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                 ProdK<1, 1, KIND_GATEUP, ROWS_LEADER, 0, BS, 0> k;
                 fill(k);
                 k.nw = seg_workers_m1(nseg);
-                if (wsok) {
-                    k.Hp = ws->hparts;
-                    ws->has_small_hparts = true;
-                }
+                if (wsok) k.Hp = ws->hparts;
                 launch_prod(q, k, nslots, nfb);
+                if (wsok) ws->has_small_hparts = true;
             } else { // the rows split once and the leader list built once (SplitRowsK); per-expert tiles
                 launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
                 ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, BS> k;
                 fill(k);
                 k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                launch_prod(q, k, nslots, nfb);
                 ws->has_small_lead = true;
                 ws->has_small_hparts = true;
-                launch_prod(q, k, nslots, nfb);
             }
         };
         if (M == 1 || wsok) {
@@ -1095,15 +1652,18 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
 
 // MoE down + ordered weighted reduce. Wt: NVT tiles of the shard's experts (E x FF each); H [M * top_k][FF];
 // exp_wts [M][top_k]; escale (nullable) per local expert; out [M][E] (= the combine, or out + combine when add_to_out).
-// Always needs ws (the per-slot y lives there): max_tokens >= M, max_n >= E, max_k >= FF.
+// Always needs ws: max_tokens >= M, max_n >= E, max_k >= FF. M=1 fuses the ordered combine;
+// write_y controls whether that kernel also stores per-slot products in ws->y (the other paths always store them).
 // from_gate_up: H is exactly what the preceding gate_up call on this ws wrote (same exp_ids, M, top_k, shard, with a
 // workspace): its grouping (M > 8) and its bf16 parts of H (M <= 8) are reused instead of recomputed from H.
 inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *H,
                                          const int32_t *exp_ids, const float *exp_wts, const float *escale, float *out,
                                          int M, int top_k, int E, int FF, bool add_to_out = false, int exp_lo = 0,
-                                         int exp_hi = 1 << 30, bool from_gate_up = false) {
+                                         int exp_hi = 1 << 30, bool from_gate_up = false,
+                                         WeightFormat format = WeightFormat::NVT, bool write_y = false) {
     using namespace detail;
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
+    if (pre && format != WeightFormat::NVT) throw std::runtime_error("nvfp4 compact: prefill requires the NVT layout");
     if (!ws || M > ws->max_tokens || top_k != ws->top_k || E > ws->max_n || FF > ws->max_k)
         throw std::runtime_error("nvfp4 down: workspace too small");
     const int eff_exp_hi = std::min(exp_hi, ws->n_exp);
@@ -1122,26 +1682,67 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
     if (!pre) {
         const bool use_m1_hp = gu_match && M == 1 && ws->has_small_hparts;
         const bool use_list_hp = gu_match && M > 1 && ws->has_small_lead && ws->has_small_hparts;
+        const auto h_overlaps_out = [&]() -> bool {
+            const uintptr_t h0 = reinterpret_cast<uintptr_t>(H), h1 = h0 + (size_t)nslots * (size_t)FF * sizeof(float);
+            const uintptr_t o0 = reinterpret_cast<uintptr_t>(out), o1 = o0 + (size_t)M * (size_t)E * sizeof(float);
+            return h0 < o1 && o0 < h1;
+        };
+        if (M == 1 && (use_m1_hp || !h_overlaps_out())) {
+            if (format == WeightFormat::COMPACT) {
+                if (use_m1_hp) {
+                    ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 1, 1, 1, true> k;
+                    fill(k); k.P = ws->hparts;
+                    launch_down1<1, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                } else {
+                    ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 0, 1, 1, true> k;
+                    fill(k);
+                    launch_down1<0, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                }
+            } else {
+                if (use_m1_hp) {
+                    ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 1, 1, 1, false> k;
+                    fill(k); k.P = ws->hparts;
+                    launch_down1<1, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                } else {
+                    ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 0, 1, 1, false> k;
+                    fill(k);
+                    launch_down1<0, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                }
+            }
+            return;
+        }
         auto go = [&](auto bs) {
             constexpr int BS = decltype(bs)::value;
             const int nfb = E / (16 * BS);
-            if (use_m1_hp) { // gate|up's H parts, the leader's tile (one row)
-                ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 1, BS> k;
-                fill(k);
-                k.P = ws->hparts;
-                launch_prod(q, k, nslots, nfb);
-            } else if (use_list_hp) { // gate|up's H parts and leader list, per-expert tiles
-                ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS> k;
-                fill(k);
-                k.P = ws->hparts; k.lead = ws->lead;
-                launch_prod(q, k, nslots, nfb);
+            if (use_list_hp) { // gate|up's H parts and leader list, per-expert tiles
+                if (format == WeightFormat::COMPACT) {
+                    if (nseg == 5 && BS == 2) {
+                        DnListK<true> k;
+                        fill(k); k.P = ws->hparts; k.lead = ws->lead;
+                        launch_prod(q, k, nslots, nfb);
+                    } else {
+                        ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS, -1, true> k;
+                        fill(k); k.P = ws->hparts; k.lead = ws->lead;
+                        launch_prod(q, k, nslots, nfb);
+                    }
+                } else {
+                    ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS> k;
+                    fill(k); k.P = ws->hparts; k.lead = ws->lead;
+                    launch_prod(q, k, nslots, nfb);
+                }
             } else if constexpr (BS <= 2) { // H split on the fly (RC 8: one block per sub-group, no room for two)
                 with_rc(M, [&](auto tag) {
                     constexpr int RC = decltype(tag)::value;
                     constexpr int BSX = RC == 8 ? 1 : BS;
-                    ProdK<RC, 1, KIND_PLAIN, ROWS_LEADER, 0, BSX> k;
-                    fill(k);
-                    launch_prod(q, k, nslots, E / (16 * BSX));
+                    if (format == WeightFormat::COMPACT) {
+                        ProdK<RC, 1, KIND_PLAIN, ROWS_LEADER, 0, BSX, -1, true> k;
+                        fill(k);
+                        launch_prod(q, k, nslots, E / (16 * BSX));
+                    } else {
+                        ProdK<RC, 1, KIND_PLAIN, ROWS_LEADER, 0, BSX> k;
+                        fill(k);
+                        launch_prod(q, k, nslots, E / (16 * BSX));
+                    }
                 });
             }
         };
@@ -1168,7 +1769,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
     }
     CombineK c;
     c.Y = ws->y; c.ids = exp_ids; c.wts = exp_wts; c.escale = escale; c.out = out; c.M = M; c.top_k = top_k; c.E = E;
-    c.exp_lo = exp_lo; c.exp_hi = eff_exp_hi; c.add = add_to_out;
+    c.exp_lo = exp_lo; c.exp_hi = eff_exp_hi; c.add = add_to_out; c.full = exp_lo == 0 && eff_exp_hi == ws->n_exp;
     const size_t wg = 256;
     ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)M, ((size_t)E + wg - 1) / wg * wg), sycl::range<2>(1, wg)), c));
 }

@@ -25,6 +25,15 @@ if [ -z "${TMPDIR:-}" ] && [ -d /mnt/fast-ai/inkling-cache ]; then
   export TMPDIR=/mnt/fast-ai/inkling-cache/tmp
 fi
 
+# Auto-use userspace NEO 26.44 ocloc + IGC 2.43.9 when staged (opt-out: B70_USE_NEO2644_OCLOC=0).
+# Verified Wave-8P: +1.0% to +3.0% across all lanes, -16 MiB binary, 0 spills, compatible with host NEO 26.22+.
+NEO_DIR="${B70_NEO2644_DIR:-/mnt/fast-ai/neo-26.44}"
+if [ "${B70_USE_NEO2644_OCLOC:-1}" = "1" ] && [ -x "$NEO_DIR/bin/ocloc" ] && [ -d "$NEO_DIR/root/usr/local/lib" ]; then
+  export PATH="$NEO_DIR/bin:$PATH"
+  export LD_LIBRARY_PATH="$NEO_DIR/root/usr/local/lib:$NEO_DIR/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+  echo "==> Using userspace ocloc $(ocloc --version 2>/dev/null || echo 26.44) + IGC 2.43.9 ($NEO_DIR)"
+fi
+
 COMMON_FLAGS=(
   -fsycl -O2 -std=c++20
   -Wall -Wextra
