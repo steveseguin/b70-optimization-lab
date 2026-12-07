@@ -5300,7 +5300,7 @@ private:
             q.wait_and_throw();
             if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
         } else {
-            // Single packed D2H memcpy for both ids & vals (32 B when slots=1, <=256 B when slots=32)
+            // Packed readback includes the capacity-sized ID/value spans and optional draft span.
             sycl::event ev_pair = q.memcpy(dst_pair, rk.d_argmax_buf, pair_bytes);
             double sync_t0 = pr ? now_s() : 0.0;
             sync_event_bounded(ev_pair, allreduce.poll_us);
@@ -5308,7 +5308,7 @@ private:
             if (pr) {
                 pr->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
                 pr->add_event(l_d2h, std::move(ev_pair),
-                              static_cast<double>(B_out) * 8.0, /*count_in_busy=*/false);
+                              static_cast<double>(pair_bytes), /*count_in_busy=*/false);
             }
         }
 
