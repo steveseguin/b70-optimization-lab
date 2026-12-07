@@ -189,6 +189,38 @@ SYCL_ESIMD_FUNCTION inline void q5k_block(
     }
 }
 
+// MoE-down epilogue shared by the Q6_K/Q5_K kernels below (#135 K1). Thread k computes expert slot k's dots for
+// the workgroup's 8 output rows and scatters them transposed into SLM (row r, slot k -> float index r * 8 + k),
+// so after the barrier row r's 8 slot dots are contiguous. Every thread then owns one output row (k), loads its
+// 8 dots with one SLM block load and the token's 8 ids/weights with one block load each, and reduces in the same
+// ascending j order with the same fmaf chain (inactive slots skipped) as the former thread-0-only loop, so each
+// output is bit-identical to it. 256 B SLM per workgroup, as before.
+SYCL_ESIMD_FUNCTION inline void moe_down_store_dots_t(int k, const es::simd<float, 8>& dots) {
+    const es::simd<uint32_t, 8> offs =
+        (es::simd<uint32_t, 8>(0u, 8u) + static_cast<uint32_t>(k)) * static_cast<uint32_t>(sizeof(float));
+    es::slm_scatter<float, 8>(offs, dots);
+}
+
+SYCL_ESIMD_FUNCTION inline void moe_down_row_epilogue(
+    int k, int m, int idx0, int total_rows, const int32_t* ids, const float* wts,
+    int exp_lo, int exp_hi, bool add_to_out, float* out
+) {
+    if (idx0 + k >= total_rows) return;
+    const es::simd<float, 8> d = es::slm_block_load<float, 8>(static_cast<uint32_t>(k * 8) * sizeof(float));
+    const es::simd<int32_t, 8> e = es::block_load<int32_t, 8>(ids + m * 8);
+    const es::simd<float, 8> w = es::block_load<float, 8>(wts + m * 8);
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int ej = e[j];
+        if (ej >= exp_lo && ej < exp_hi) {
+            sum = __builtin_fmaf(w[j], d[j], sum);
+        }
+    }
+    if (add_to_out) out[idx0 + k] += sum;
+    else            out[idx0 + k]  = sum;
+}
+
 template <int NB>
 struct MoeDownQ6KEsimdKernel {
     static_assert(NB == 1 || NB == 2);
@@ -230,35 +262,21 @@ struct MoeDownQ6KEsimdKernel {
             for (int i = 0; i < NX; ++i)
                 x[i] = es::block_load<float, 32>(a + i * 32, es::properties{es::alignment<16>});
         }
+        es::simd<float, R> dots = 0.0f;
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            float dot = 0.0f;
             if (active) {
                 es::simd<float, 32> acc[1] = {es::simd<float, 32>(0.0f)};
                 q6k_block_preloaded<0, NX>(wr + static_cast<size_t>(r) * row_bytes, x, acc);
                 if constexpr (NB == 2) {
                     q6k_block_preloaded<1, NX>(wr + static_cast<size_t>(r) * row_bytes + 210, x, acc);
                 }
-                dot = es::reduce<float>(acc[0], std::plus<>{});
+                dots[r] = es::reduce<float>(acc[0], std::plus<>{});
             }
-            es::slm_scalar_store<float>(static_cast<uint32_t>(k * R + r) * sizeof(float), dot);
         }
+        moe_down_store_dots_t(k, dots);
         es::barrier();
-        if (k == 0) {
-            #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int ej = ids[m * 8 + j];
-                    if (ej >= exp_lo && ej < exp_hi) {
-                        sum = __builtin_fmaf(wts[m * 8 + j], es::slm_scalar_load<float>((j * R + r) * sizeof(float)), sum);
-                    }
-                }
-                if (add_to_out) out[idx0 + r] += sum;
-                else            out[idx0 + r]  = sum;
-            }
-        }
+        moe_down_row_epilogue(k, m, idx0, total_rows, ids, wts, exp_lo, exp_hi, add_to_out, out);
     }
 };
 
@@ -296,35 +314,21 @@ struct MoeDownQ5KEsimdKernel {
         const float* a = act + static_cast<size_t>(slot) * static_cast<size_t>(FF);
         const uint8_t* wr = W + static_cast<size_t>(active ? eid - exp_lo : 0) * expert_bytes
                           + static_cast<size_t>(row0) * row_bytes;
+        es::simd<float, R> dots = 0.0f;
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            float dot = 0.0f;
             if (active) {
                 es::simd<float, 32> acc[1] = {es::simd<float, 32>(0.0f)};
                 q5k_block<1>(wr + static_cast<size_t>(r) * row_bytes, a, FF, acc);
                 if constexpr (NB == 2) {
                     q5k_block<1>(wr + static_cast<size_t>(r) * row_bytes + 176, a + 256, FF, acc);
                 }
-                dot = es::reduce<float>(acc[0], std::plus<>{});
+                dots[r] = es::reduce<float>(acc[0], std::plus<>{});
             }
-            es::slm_scalar_store<float>(static_cast<uint32_t>(k * R + r) * sizeof(float), dot);
         }
+        moe_down_store_dots_t(k, dots);
         es::barrier();
-        if (k == 0) {
-            #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int ej = ids[m * 8 + j];
-                    if (ej >= exp_lo && ej < exp_hi) {
-                        sum = __builtin_fmaf(wts[m * 8 + j], es::slm_scalar_load<float>((j * R + r) * sizeof(float)), sum);
-                    }
-                }
-                if (add_to_out) out[idx0 + r] += sum;
-                else            out[idx0 + r]  = sum;
-            }
-        }
+        moe_down_row_epilogue(k, m, idx0, total_rows, ids, wts, exp_lo, exp_hi, add_to_out, out);
     }
 };
 

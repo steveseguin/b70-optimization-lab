@@ -37,6 +37,17 @@
 #include <string>
 #include <vector>
 
+typedef unsigned int b70df_uint4 __attribute__((ext_vector_type(4)));
+typedef unsigned short b70df_ushort2 __attribute__((ext_vector_type(2)));
+#ifdef __SYCL_DEVICE_ONLY__
+SYCL_EXTERNAL b70nv_float8 intel_sub_group_f16_f16_matrix_mad_k16(b70nv_short8 a, b70nv_int8 b, b70nv_float8 acc);
+#endif
+
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#endif
+
 namespace b70::ink_df2 {
 
 inline constexpr int E = 2304, F = 6912, HQ = 32, HKV = 8, HD = 128, G = HQ / HKV, B = 8, NL = 5;
@@ -142,6 +153,120 @@ inline float head_norm_rope(sycl::nd_item<1> it, float xv, const float* wn, cons
     const float c = sycl::cos(fr), sn = sycl::sin(fr);
     const float a = slm[HD / SG + j], b = slm[HD / SG + j + HD / 2];
     return (dd < HD / 2) ? (a * c - b * sn) : (a * sn + b * c);
+}
+
+// ---- packed Q4 draft weights -----------------------------------------------------------------------------------
+// Lossy only inside the proposal model. Each 16-row x 32-input tile is 288 B: four code dwords per lane, then
+// sixteen FP16 scales. Quantization matches the frozen drafter's LS_MSE policy; the target never reads these weights.
+inline uint16_t q4_f16_bits(float f) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(f), sign = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return uint16_t(sign | 0x7e00u | ((a >> 13) & 0x3ffu));
+    if (a >= 0x477ff000u) return uint16_t(sign | 0x7c00u);
+    if (a >= 0x38800000u) {
+        const uint32_t e = a - 0x38000000u;
+        return uint16_t(sign | ((e + 0x0fffu + ((e >> 13) & 1u)) >> 13));
+    }
+    if (a <= 0x33000000u) return uint16_t(sign);
+    const uint32_t e = a >> 23, sh = 126u - e, m = 0x00800000u | (a & 0x007fffffu);
+    uint32_t v = m >> sh;
+    const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+    if (rem > half || (rem == half && (v & 1u))) ++v;
+    return uint16_t(sign | v);
+}
+inline float q4_f16_float(uint16_t h) {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3ffu;
+    if (!e) return sycl::bit_cast<float>(s | sycl::bit_cast<uint32_t>(float(m) * 0x1p-24f));
+    if (e == 31u) return sycl::bit_cast<float>(s | (m ? 0x7fc00000u | (m << 13) : 0x7f800000u));
+    return sycl::bit_cast<float>(s | ((e + 112u) << 23) | (m << 13));
+}
+inline float q4_scale(float x) {
+    if (!std::isfinite(x)) return 0.0f;
+    return std::min(8188.0f, std::max(-8188.0f, x));
+}
+inline void q4_quantize_block(const float w[32], uint8_t q16[16], uint16_t& d_bits) {
+    float amax = 0.0f, max_signed = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float v = std::isfinite(w[i]) ? w[i] : 0.0f, a = std::fabs(v);
+        if (a > amax) { amax = a; max_signed = v; }
+    }
+    if (amax == 0.0f) {
+        d_bits = 0;
+        for (int i = 0; i < 16; ++i) q16[i] = 0x88u;
+        return;
+    }
+    auto encode = [&](float scale, uint8_t q[32]) {
+        const float inv = (std::isfinite(scale) && scale != 0.0f) ? 1.0f / scale : 0.0f;
+        double err = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            const float x = std::isfinite(w[i]) ? w[i] : 0.0f, v = x * inv;
+            int qi = 8;
+            if (!std::isfinite(v)) qi = v < 0.0f ? 0 : 15;
+            else if (v <= -8.0f) qi = 0;
+            else if (v >= 7.0f) qi = 15;
+            else qi = std::min(15, std::max(0, int(std::lrintf(v)) + 8));
+            q[i] = uint8_t(qi);
+            const double diff = double(x) - double(qi - 8) * double(scale);
+            err += diff * diff;
+        }
+        return err;
+    };
+    uint16_t best_db = 0;
+    uint8_t best_q[32];
+    std::fill_n(best_q, 32, uint8_t(8));
+    double best_err = 0.0;
+    for (int i = 0; i < 32; ++i) {
+        const double x = std::isfinite(w[i]) ? double(w[i]) : 0.0;
+        best_err += x * x;
+    }
+    const float seeds[3] = {q4_scale(max_signed / -8.0f), q4_scale(amax / 7.5f), q4_scale(-amax / 7.5f)};
+    for (float seed : seeds) {
+        float sc = q4_f16_float(q4_f16_bits(seed));
+        if (!std::isfinite(sc) || sc == 0.0f) continue;
+        uint8_t qtmp[32];
+        for (int it = 0; it < 2; ++it) {
+            const double err = encode(sc, qtmp);
+            if (std::isfinite(err) && err < best_err) {
+                best_err = err; best_db = q4_f16_bits(sc); std::memcpy(best_q, qtmp, 32);
+            }
+            double num = 0.0, den = 0.0;
+            for (int i = 0; i < 32; ++i) {
+                const double q = int(qtmp[i]) - 8, x = std::isfinite(w[i]) ? double(w[i]) : 0.0;
+                num += x * q; den += q * q;
+            }
+            if (den <= 0.0 || !std::isfinite(num)) break;
+            const uint16_t next_db = q4_f16_bits(q4_scale(float(num / den)));
+            const float next = q4_f16_float(next_db);
+            if (!std::isfinite(next) || next == 0.0f || next == sc) break;
+            sc = next;
+        }
+        const double err = encode(sc, qtmp);
+        if (std::isfinite(err) && err < best_err) {
+            best_err = err; best_db = q4_f16_bits(sc); std::memcpy(best_q, qtmp, 32);
+        }
+    }
+    d_bits = best_db;
+    for (int i = 0; i < 16; ++i) q16[i] = uint8_t((best_q[2 * i] & 15u) | ((best_q[2 * i + 1] & 15u) << 4));
+}
+inline void q4_pack_q8(const uint8_t* raw, int rows, int cols, uint8_t* dst) {
+    const int kb = cols / 32;
+    for (int nt = 0; nt < rows / 16; ++nt)
+        for (int b = 0; b < kb; ++b) {
+            uint8_t* tile = dst + (size_t(nt) * kb + b) * 288;
+            for (int ln = 0; ln < 16; ++ln) {
+                const uint8_t* blk = raw + (size_t(nt * 16 + ln) * kb + b) * 34;
+                uint16_t d8_bits;
+                std::memcpy(&d8_bits, blk, 2);
+                const float d8 = q4_f16_float(d8_bits);
+                float w[32];
+                for (int i = 0; i < 32; ++i) w[i] = float(int8_t(blk[2 + i])) * d8;
+                uint8_t q16[16]; uint16_t d4;
+                q4_quantize_block(w, q16, d4);
+                for (int s = 0; s < 2; ++s)
+                    for (int g = 0; g < 2; ++g)
+                        for (int j = 0; j < 4; ++j) tile[s * 128 + g * 64 + ln * 4 + j] = q16[s * 8 + g * 4 + j];
+                std::memcpy(tile + 256 + 2 * ln, &d4, 2);
+            }
+        }
 }
 
 // ---- kernels ---------------------------------------------------------------------------------------------------
@@ -447,6 +572,105 @@ struct ScoreK {
     }
 };
 
+// Convert one shared FP32 input to an eight-slot FP16 buffer once per projection group.
+struct Q4InputK {
+    const float* x;
+    uint16_t* y;
+    int m, cols;
+    INK_DF2_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        const int r = int(i / size_t(cols));
+        y[i] = r < m ? sycl::bit_cast<uint16_t>(sycl::half(x[i])) : uint16_t(0);
+    }
+};
+
+inline b70df_uint4 q4_load_codes(const uint32_t* p) {
+#ifdef __SYCL_DEVICE_ONLY__
+    const auto mp = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p);
+    return __spirv_SubgroupBlockReadINTEL<b70df_uint4>(mp.get_decorated());
+#else
+    b70df_uint4 r;
+    for (int i = 0; i < 4; ++i) r[i] = p[i * SG];
+    return r;
+#endif
+}
+inline b70nv_int8 q4_decode_step(uint32_t w0, uint32_t w1, float d) {
+    const uint32_t ws[2] = {w0, w1};
+    b70nv_int8 b;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t byte = (ws[i] >> (8 * k)) & 0xffu;
+            const float q0 = float(int(byte & 15u) - 8), q1 = float(int(byte >> 4) - 8);
+            const sycl::vec<sycl::half, 2> p(sycl::half(q0 * d), sycl::half(q1 * d));
+            b[4 * i + k] = int(sycl::bit_cast<uint32_t>(p));
+        }
+    return b;
+}
+inline b70nv_float8 q4_dpas(b70nv_short8 a, b70nv_int8 b, b70nv_float8 c) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return ::intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+// One output tile per 128-item work-group; eight K partitions reduce in ascending order. All canonical draft shapes
+// have K % 256 == 0. Inputs are zero-padded to eight rows, so n = 1..8 uses the same DPAS tile.
+struct Q4GemmK {
+    const uint32_t* W;  // 72 words per 16 x 32 tile
+    const uint16_t* X;  // [8][K]
+    float* Y;
+    int K, KB, kbs, out_slots, rows;
+    sycl::local_accessor<float, 1> red;
+    INK_DF2_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int nt = int(it.get_group(0)), sgi = int(sg.get_group_linear_id()), ln = int(sg.get_local_linear_id());
+        const int li = int(it.get_local_id(0)), b0 = sgi * kbs;
+        const uint32_t* wt = W + (size_t(nt) * KB + b0) * 72;
+        b70df_uint4 cur = q4_load_codes(wt);
+        float d = float(sycl::bit_cast<sycl::half>(uint16_t((wt[64 + (ln >> 1)] >> (16 * (ln & 1))) & 0xffffu)));
+        b70nv_float8 acc(0.0f);
+#pragma unroll 1
+        for (int b = 0; b < kbs; ++b) {
+            const int bb = b + 1 < kbs ? b + 1 : b;
+            const uint32_t* nx = wt + size_t(bb) * 72;
+            const b70df_uint4 next = q4_load_codes(nx);
+            const uint16_t next_db = uint16_t((nx[64 + (ln >> 1)] >> (16 * (ln & 1))) & 0xffffu);
+            b70nv_short8 a0, a1;
+            const int kc = 32 * (b0 + b);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+#ifdef __SYCL_DEVICE_ONLY__
+                const auto mp = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                         sycl::access::decorated::yes>(X + size_t(t) * K + kc);
+                const b70df_ushort2 v = __spirv_SubgroupBlockReadINTEL<b70df_ushort2>(mp.get_decorated());
+                a0[t] = short(v[0]); a1[t] = short(v[1]);
+#else
+                a0[t] = short(X[size_t(t) * K + kc + ln]);
+                a1[t] = short(X[size_t(t) * K + kc + 16 + ln]);
+#endif
+            }
+            acc = q4_dpas(a0, q4_decode_step(cur[0], cur[1], d), acc);
+            acc = q4_dpas(a1, q4_decode_step(cur[2], cur[3], d), acc);
+            cur = next; d = float(sycl::bit_cast<sycl::half>(next_db));
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) red[sgi * 128 + t * 16 + ln] = acc[t];
+        it.barrier(sycl::access::fence_space::local_space);
+        const int t = li / 16, row = nt * 16 + (li & 15);
+        if (t < out_slots) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v = v + red[k * 128 + li];
+            Y[size_t(t) * rows + row] = v;
+        }
+    }
+};
+
 }  // namespace detail
 
 // Greedy lattice walk: step s takes the best finite candidate after the previous choice (predecessor index 0 at step 0;
@@ -523,7 +747,7 @@ public:
         rms(inp, enc_norm, inp, n);
         for (int l = 0; l < NL; ++l) {
             const Layer& L = layers[l];
-            if (n <= 8) mm_jobs({job(L.wk, inp, kc), job(L.wv, inp, vc)}, E, n);
+            if (n <= 8) mm_jobs({job(L.wk, inp, kc), job(L.wv, inp, vc)}, E, n, false);
             else { mm(L.wk, inp, n, kc); mm(L.wv, inp, n, vc); }
             submit_hd(static_cast<size_t>(n) * HKV, [&](sycl::handler& h, sycl::nd_range<1> nr) {
                 sycl::local_accessor<float, 1> slm(HD / SG + HD, h);
@@ -670,6 +894,7 @@ private:
         const uint32_t* compact = nullptr;
         const uint8_t* p = nullptr;
         int rows = 0, cols = 0;
+        const uint32_t* q4 = nullptr;  // draft-only 288 B / 16 x 32 tiles
     };
     struct Layer {
         const float *attn_norm = nullptr, *attn_base = nullptr, *q_norm = nullptr, *k_norm = nullptr;
@@ -682,6 +907,10 @@ private:
     Target tg;
     int cap_rows;
     Alloc dev_alloc;
+    const bool q8_mode = [] {
+        const char* v = std::getenv("INK_DF2_Q8");
+        return v && std::string(v) == "1";
+    }();
     Layer layers[NL];
     QMat fc, sel_hidden;
     const float *enc_norm = nullptr, *out_norm = nullptr, *inv_freq = nullptr;
@@ -704,6 +933,7 @@ private:
     static constexpr int PARTS_COLS = FCAT;
     static_assert(PARTS_COLS >= F && PARTS_COLS >= QD && PARTS_COLS >= E, "ink_df2: parts narrower than an input");
     uint16_t* parts = nullptr;
+    uint16_t* half_x = nullptr;
     std::vector<int32_t> h_cand = std::vector<int32_t>(static_cast<size_t>(MAX_DRAFT) * TOPK);
     std::vector<float> h_scores = std::vector<float>(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
 
@@ -725,15 +955,37 @@ private:
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * E, 256),
                                  detail::ConvK{in, dyn, base, out, side, side}));
     }
-    static inkling_ops::ProjectionJob job(const QMat& w, const float* in, float* out) {
-        inkling_ops::ProjectionJob j{};
-        j.weight = w.p; j.x = in; j.y = out; j.type = GGML_Q8_0; j.rows = w.rows; j.compact = w.compact;
-        return j;
-    }
-    // One launch for up to 8 projections of the same input width and row count m <= 8.
-    void mm_jobs(std::initializer_list<inkling_ops::ProjectionJob> list, int cols, int m) {
+    struct QJob {
+        const QMat* w;
+        const float* in;
+        float* out;
+    };
+    static QJob job(const QMat& w, const float* in, float* out) { return QJob{&w, in, out}; }
+    // One launch for up to 8 Q8 projections of the same input width, or a shared FP16 conversion plus Q4 DPAS tiles.
+    void mm_jobs(std::initializer_list<QJob> list, int cols, int m, bool draft_q4 = true) {
+        bool use_q4 = draft_q4;
+        for (const auto& j : list) use_q4 = use_q4 && j.w->q4 != nullptr;
+        if (use_q4) {
+            if (cols > PARTS_COLS || cols % 256 || m < 1 || m > B) throw std::logic_error("ink_df2: Q4 input shape");
+            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(B) * cols, 256), detail::Q4InputK{list.begin()->in, half_x, m, cols}));
+            for (const auto& j : list) {
+                const int kb = cols / 32;
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> red(8 * 128, h);
+                    h.parallel_for(sycl::nd_range<1>(size_t(j.w->rows / 16) * 128, 128),
+                                   detail::Q4GemmK{j.w->q4, half_x, j.out, cols, kb, kb / 8, m, j.w->rows, red});
+                }));
+            }
+            return;
+        }
         inkling_ops::ProjectionList jobs{};
-        for (const auto& j : list) jobs.jobs[jobs.n++] = j;
+        for (const auto& qj : list) {
+            if (!qj.w->compact) throw std::logic_error("ink_df2: missing Q8 projection operand");
+            inkling_ops::ProjectionJob j{};
+            j.weight = qj.w->p; j.x = qj.in; j.y = qj.out; j.type = GGML_Q8_0;
+            j.rows = qj.w->rows; j.compact = qj.w->compact;
+            jobs.jobs[jobs.n++] = j;
+        }
         const bool split = m == B;   // one split of the shared input, then block reads in the projection
         if (split) {
             if (cols > PARTS_COLS) throw std::logic_error("ink_df2: split input wider than the parts buffer");
@@ -815,15 +1067,23 @@ private:
         }
     }
 
-    // GGUF Q8_0 [rows][cols / 32 blocks] -> the 16 x 16 XMX tiles of inkling_ops::pack_dense (codes of row r at
-    // word (j * 16 + r % 16) of step k / 16, the block scale at word 64 + r % 16), without its K <= 4096 limit.
-    QMat upload_q8(const GGUFFile& gg, const std::string& name, bool prompt = false) {
+    // Build the draft operand (Q4 by default, Q8 with INK_DF2_Q8=1) and, for injection matrices, the Q8 compact
+    // and 16 x 16 prompt operands. Source pages are released only after every requested representation exists.
+    QMat upload_q8(const GGUFFile& gg, const std::string& name, bool prompt = false, bool quantize = true) {
         const auto& t = gg.require(name);
         const int cols = static_cast<int>(t.ne[0]), rows = static_cast<int>(t.ne[1]);
         if (cols % 256 || rows % 16 || !inkling_ops::dense_detail::compact_rows_width(cols))
             throw std::runtime_error("ink_df2: projection shape " + name);
-        QMat out{nullptr, nullptr, rows, cols};
-        {
+        QMat out{nullptr, nullptr, rows, cols, nullptr};
+        const bool make_q4 = quantize && !q8_mode;
+        if (make_q4) {
+            std::vector<uint8_t> packed(size_t(rows / 16) * (cols / 32) * 288);
+            detail::q4_pack_q8(t.host_ptr, rows, cols, packed.data());
+            uint32_t* d = dalloc<uint32_t>(packed.size() / 4);
+            q.memcpy(d, packed.data(), packed.size()).wait_and_throw();
+            out.q4 = d;
+        }
+        if (q8_mode || prompt || !make_q4) {
             std::vector<uint32_t> words(inkling_ops::projection_decode_bytes(GGML_Q8_0, rows, cols) / 4);
             inkling_ops::pack_projection_decode(GGML_Q8_0, rows, cols, t.host_ptr, words.data());
             uint32_t* d = dalloc<uint32_t>(words.size());
@@ -866,8 +1126,8 @@ private:
     }
 
     void load(const GGUFFile& gg) {
-        fc = upload_q8(gg, "fc.weight", true);
-        sel_hidden = upload_q8(gg, "selector_hidden.weight");
+        fc = upload_q8(gg, "fc.weight", true, false);
+        sel_hidden = upload_q8(gg, "selector_hidden.weight", false, false);
         enc_norm = upload_f32(gg, "enc.output_norm.weight");
         out_norm = upload_f32(gg, "output_norm.weight");
         sel_prev = upload_raw(gg, "selector_predecessor.weight");
@@ -947,9 +1207,14 @@ private:
         gate = f(static_cast<size_t>(MAX_DRAFT) * R);
         scores = f(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
         parts = dalloc<uint16_t>(inkling_ops::projection_part_cells(B, PARTS_COLS));
+        if (!q8_mode) half_x = dalloc<uint16_t>(static_cast<size_t>(B) * PARTS_COLS);
     }
 };
 
 #undef INK_DF2_PROPS
 
 }  // namespace b70::ink_df2
+
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic pop
+#endif
