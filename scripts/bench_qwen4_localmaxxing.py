@@ -294,6 +294,8 @@ def post_stream_prompt(
     text_parts: list[str] = []
     finish_reasons: list[str] = []
     usage: dict[str, Any] = {}
+    stream_done_received = False
+    stream_error_received = False
 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw in resp:
@@ -302,8 +304,13 @@ def post_stream_prompt(
                 continue
             body = line[5:].strip()
             if body == "[DONE]":
+                stream_done_received = raw.endswith(b"\n")
                 break
             ev = json.loads(body)
+            if ev.get("error") is not None:
+                # A successful HTTP status may already have been sent. Keep
+                # the partial timings without retaining the server error text.
+                stream_error_received = True
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
             for choice in ev.get("choices") or []:
@@ -357,6 +364,8 @@ def post_stream_prompt(
         "cached_tokens": cached,
         "usage_reported": has_completion and has_prompt and cached is not None,
         "finish_reasons": finish_reasons,
+        "stream_done_received": stream_done_received,
+        "stream_error_received": stream_error_received,
         "tok_s_wall_full": tok_s_wall,
         "tok_s_after_ttft_full": tok_s_after_ttft,
         "output_sha256": hashlib.sha256(full_text.encode("utf-8")).hexdigest(),
@@ -384,6 +393,13 @@ def evaluate_promotion_gate(
     prompt_hashes = [r.get("prompt_sha256") for r in rows]
     if len(set(prompt_hashes)) != len(prompt_hashes):
         failures.append("duplicate_prompts_detected")
+
+    if not rows or any(r.get("stream_done_received") is not True for r in rows):
+        failures.append("missing_stream_done_marker")
+    if not rows or any(r.get("stream_error_received") is not False for r in rows):
+        failures.append("stream_error_or_unrecorded_error_status")
+    if not rows or any(r.get("finish_reasons") not in (["length"], ["stop"]) for r in rows):
+        failures.append("missing_or_unexpected_finish_reason")
 
     # Older saved results cannot distinguish server usage from diagnostic estimates.
     if not rows or any(r.get("usage_reported") is not True for r in rows):
