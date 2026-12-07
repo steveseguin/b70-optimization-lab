@@ -39,18 +39,26 @@ if [ "$NO_INKLING" = "1" ]; then
 fi
 LINK_JOBS="${B70_LINK_JOBS:-2}"
 
-obj_is_fresh() {
-  local obj="$1"
-  local src="$2"
-  local hdr_roots="$3"
-  [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
-  [ -f "$obj" ] && [ "$obj" -nt "$src" ] || return 1
-  if [ -n "$hdr_roots" ]; then
-    local newer
-    newer=$(find $hdr_roots -maxdepth 4 -type f \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' \) -newer "$obj" 2>/dev/null | head -n 1 || true)
-    [ -z "$newer" ] || return 1
+# Keep the existing shell-splitting semantics for B70_CFLAGS.
+EXTRA_FLAGS=(${B70_CFLAGS:-})
+CACHE_COMPILER=""
+CACHE_TOOLCHAIN=""
+if [ "${B70_REUSE_OBJ:-0}" = "1" ]; then
+  # The cache path only supports ordinary define/undef/include overrides.
+  cache_supported=1
+  for flag in "${EXTRA_FLAGS[@]}"; do
+    case "$flag" in -D?*|-U?*|-I?*) ;; *) cache_supported=0 ;; esac
+  done
+  if [ "$cache_supported" = "1" ] && [ "$(type -t icpx || true)" = "file" ]; then
+    CACHE_COMPILER="$(command -v icpx)"
+    CACHE_TOOLCHAIN="$(python3 "$HERE/scripts/aot-cache-key.py" toolchain "$CACHE_COMPILER" 2>/dev/null || true)"
   fi
-  return 0
+fi
+
+obj_key() {
+  [ -n "$CACHE_TOOLCHAIN" ] || return 1
+  python3 "$HERE/scripts/aot-cache-key.py" object "$CACHE_COMPILER" "$CACHE_TOOLCHAIN" "$1" \
+    "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" 2>/dev/null
 }
 
 compile_tu() {
@@ -58,18 +66,33 @@ compile_tu() {
   local label="$2"
   local src="$3"
   local obj="$4"
-  local hdr_roots="${5:-}"
-  if obj_is_fresh "$obj" "$src" "$hdr_roots"; then
-    echo "==> [$step/3] Reusing cached $(basename "$obj")..."
-    return 0
+  local stamp="$obj.arcane-cache" key after object_sha stamp_tmp
+  key="$(obj_key "$src" || true)"
+  if [ -n "$key" ] && [ -s "$obj" ] && [ -f "$stamp" ]; then
+    object_sha="$(sha256sum < "$obj")"
+    if [ "$(cat "$stamp")" = "$key $object_sha" ]; then
+      echo "==> [$step/3] Reusing cached $(basename "$obj")..."
+      return 0
+    fi
   fi
+  # Invalidate any old stamp before a potentially incomplete compile.
+  rm -f -- "$stamp"
   echo "==> [$step/3] Compiling $label -> $(basename "$obj") (-Wall -Wextra, intel_gpu_bmg_g31)..."
   set +e
-  icpx "${COMMON_FLAGS[@]}" ${B70_CFLAGS:-} -c "$src" -o "$obj" 2>&1 \
+  icpx "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -c "$src" -o "$obj" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
   local rc=${PIPESTATUS[0]}
   set -e
   [ "$rc" -eq 0 ] || { echo "ERROR: compilation failed for $label (exit $rc)" >&2; exit "$rc"; }
+  if [ -n "$key" ] && [ -s "$obj" ]; then
+    after="$(obj_key "$src" || true)"
+    if [ "$key" = "$after" ]; then
+      object_sha="$(sha256sum < "$obj")"
+      stamp_tmp="$(mktemp "$stamp.XXXXXX")"
+      printf '%s %s\n' "$key" "$object_sha" > "$stamp_tmp"
+      mv -f -- "$stamp_tmp" "$stamp"
+    fi
+  fi
 }
 
 OBJ_MAIN="$OBJ_DIR/b70_engine_main.o"
@@ -79,11 +102,11 @@ if [ "$NO_INKLING" = "1" ]; then
   OBJ_MAIN="$OBJ_DIR/b70_engine_main_noink.o"
 fi
 
-compile_tu 1 "b70_engine.cpp (Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN" "$HERE/src $HERE/tools $HERE/../shared"
+compile_tu 1 "b70_engine.cpp (Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN"
 LINK_OBJS=("$OBJ_MAIN")
 if [ "$NO_INKLING" != "1" ]; then
-  compile_tu 2 "inkling2_single_tu.cpp (Inkling-2-Mini Mega-Win #62 single/TP/DFlash2)" "$HERE/src/inkling2_single_tu.cpp" "$OBJ_INK_SINGLE" "$HERE/../inkling2"
-  compile_tu 3 "inkling2_wide_tu.cpp (Inkling-2-Mini Mega-Win #62 wide B<=32/Split+Pipe)" "$HERE/src/inkling2_wide_tu.cpp" "$OBJ_INK_WIDE" "$HERE/../inkling2"
+  compile_tu 2 "inkling2_single_tu.cpp (Inkling-2-Mini Mega-Win #62 single/TP/DFlash2)" "$HERE/src/inkling2_single_tu.cpp" "$OBJ_INK_SINGLE"
+  compile_tu 3 "inkling2_wide_tu.cpp (Inkling-2-Mini Mega-Win #62 wide B<=32/Split+Pipe)" "$HERE/src/inkling2_wide_tu.cpp" "$OBJ_INK_WIDE"
   LINK_OBJS+=("$OBJ_INK_SINGLE" "$OBJ_INK_WIDE")
 fi
 
