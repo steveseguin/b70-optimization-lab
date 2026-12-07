@@ -15,22 +15,22 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "b70-runtime-v0.9-universal",
-    "version": "v0.9-universal",
-    "asset_name": "b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v1.1-universal",
+    "version": "v1.1-universal",
+    "asset_name": "arcane-v1.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.9-universal/b70-runtime-v0.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v1.1-universal/arcane-v1.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "40559441e7801a1beacd1ed5f227dfd07267d9c2668dbd779139cad17f510591",
-    "asset_bytes": 93529068,
+    "asset_sha256": "2caca814cf8b11c8b72bb7380905bb2e050445dbb81c2161c1f15481da49bdae",
+    "asset_bytes": 96056988,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.9-universal/manifest.json"
+        "arcane-v1.1-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "b70-runtime-v0.9-universal/SHA256SUMS.txt"
+        "arcane-v1.1-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -164,7 +164,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen4exp",
             aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
-            summary="Single-binary native Xe2 b70_engine v0.9-universal (HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..7 + lossless Adaptive MTP, BCS||CCS pipelined TP=1/2/4, B<=32 wide, #1 LocalMaxxing).",
+            summary="Single-binary native Xe2 Arcane v1.1-universal (direct GPU P2P + fused P2P-HC, DFlash-2 + DDTree, lossless BF16 PLE, 7 shared I-quants IQ1_M..IQ4_XS, IGC 2.43.9 AOT, 305.9 LMX / 432-445 tok/s 4x B70).",
             verified_tps="182.6 CLI / 161.8 LMX #5 (1x) | 213.2 CLI / 190.1 LMX #4 (2x TP=2) | 253.0 CLI / 221.3 LMX #1 (4x TP=4) | 643.9 tok/s (B=32 wide)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
