@@ -6,6 +6,7 @@
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
 #include "inkling2_dflash2.hpp"
+#include "inkling2_spec_cost.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1125,11 +1126,7 @@ public:
         if (position || batch < verify_max) throw std::logic_error("Attach the Inkling drafter before the first step");
         double parsed_cost[verify_max];
         std::copy_n(cost0, verify_max, parsed_cost);
-        if (const char* c = std::getenv("INK_SPEC_COST")) {
-            std::istringstream in(c);
-            std::string item;
-            for (int k = 0; k < verify_max && std::getline(in, item, ','); ++k) parsed_cost[k] = std::stod(item);
-        }
+        inkling_spec::apply_cost_override(std::getenv("INK_SPEC_COST"), parsed_cost);
         if (vocab_list.empty())
             if (const char* v = std::getenv("INK_DF2_VOCAB")) vocab_list = v;
         ink_df2::Target t{weights.at("token_embd.weight"), weight_f32("token_embd_norm.weight"),
