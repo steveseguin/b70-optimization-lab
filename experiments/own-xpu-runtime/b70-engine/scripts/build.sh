@@ -44,6 +44,10 @@ EXTRA_FLAGS=(${B70_CFLAGS:-})
 CACHE_COMPILER=""
 CACHE_TOOLCHAIN=""
 if [ "${B70_REUSE_OBJ:-0}" = "1" ]; then
+  # Reuse requires an explicit B70_AOT_TOOLCHAIN_MANIFEST: newline-separated
+  # absolute paths of the actual delegated compiler tools and loaded backend
+  # libraries (including the IGC libraries used by ocloc). Keep reuse off for
+  # compiler A/B runs; the caller is responsible for manifest completeness.
   # The cache path only supports ordinary define/undef/include overrides.
   cache_supported=1
   for flag in "${EXTRA_FLAGS[@]}"; do
@@ -52,6 +56,9 @@ if [ "${B70_REUSE_OBJ:-0}" = "1" ]; then
   if [ "$cache_supported" = "1" ] && [ "$(type -t icpx || true)" = "file" ]; then
     CACHE_COMPILER="$(command -v icpx)"
     CACHE_TOOLCHAIN="$(python3 "$HERE/scripts/aot-cache-key.py" toolchain "$CACHE_COMPILER" 2>/dev/null || true)"
+  fi
+  if [ -z "$CACHE_TOOLCHAIN" ]; then
+    echo "==> AOT object reuse disabled: need a supported compiler/flags and a readable B70_AOT_TOOLCHAIN_MANIFEST." >&2
   fi
 fi
 

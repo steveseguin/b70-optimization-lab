@@ -61,8 +61,13 @@ class ObjectCacheTest(unittest.TestCase):
             awk.chmod(0o755)
             log = root / "compile.log"
             out = root / "out/arcane"
+            backend = root / "aot backend.so"
+            backend.write_bytes(b"backend 1")
+            manifest = root / "toolchain manifest"
+            manifest.write_text(f"# AOT backend\n{backend}\n")
             env = dict(os.environ, B70_REUSE_OBJ="1", B70_NO_INKLING="1", B70_CFLAGS="",
                        SETVARS_COMPLETED="1", B70_OBJ_DIR=str(out.parent / "obj"),
+                       B70_AOT_TOOLCHAIN_MANIFEST=str(manifest),
                        PATH=str(icpx.parent) + os.pathsep + os.environ["PATH"],
                        COMPILE_LOG=str(log), TEST_GXX=shutil.which("g++"), TMPDIR=str(root))
             env.pop("FAIL_COMPILE", None)
@@ -77,6 +82,24 @@ class ObjectCacheTest(unittest.TestCase):
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual(len(log.read_text().splitlines()), count, result.stdout)
 
+            run(1)
+            run(0)
+            times = backend.stat()
+            backend.write_bytes(b"backend 2")
+            os.utime(backend, ns=(times.st_atime_ns, times.st_mtime_ns))
+            run(1)  # Backend-only change behind an unchanged compiler/depfile.
+            run(0)
+            for invalid in ("", "relative-manifest", str(root / "missing-manifest")):
+                run(1, B70_AOT_TOOLCHAIN_MANIFEST=invalid)
+                self.assertFalse(any(out.parent.glob("obj/*.arcane-cache")))
+            manifest.write_text("# empty\n")
+            run(1)
+            self.assertFalse(any(out.parent.glob("obj/*.arcane-cache")))
+            manifest.write_text(f"{backend}\n")
+            backend.unlink()
+            run(1)
+            self.assertFalse(any(out.parent.glob("obj/*.arcane-cache")))
+            backend.write_bytes(b"backend 2")
             run(1)
             run(0)
             run(1, B70_CFLAGS="-DFOR_CACHE_TEST=1")

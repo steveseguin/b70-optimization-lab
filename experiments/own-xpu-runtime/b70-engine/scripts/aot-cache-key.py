@@ -21,7 +21,33 @@ def fingerprint(record):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
+def declared_backend_files():
+    # ocloc can dlopen IGC, and compiler wrappers can invoke helpers that
+    # neither their --version nor the C++ depfile identifies.
+    manifest_name = os.environ.get("B70_AOT_TOOLCHAIN_MANIFEST")
+    if not manifest_name:
+        raise ValueError("no AOT toolchain manifest")
+    manifest = Path(manifest_name)
+    if not manifest.is_absolute() or not manifest.is_file():
+        raise ValueError("expected absolute path to an AOT toolchain manifest")
+    files = {}
+    for name in manifest.read_text(encoding="utf-8").splitlines():
+        if not name.strip() or name.lstrip().startswith("#"):
+            continue
+        path = Path(name)
+        if not path.is_absolute():
+            raise ValueError("expected absolute backend path")
+        real = path.resolve(strict=True)
+        if not real.is_file():
+            raise ValueError("backend entry is not a regular file")
+        files[name] = [str(real), hash_file(real)]
+    if not files:
+        raise ValueError("empty AOT toolchain manifest")
+    return files
+
+
 def toolchain_key(compiler):
+    backends = declared_backend_files()
     identity = {}
     for name, candidate in (("icpx", compiler), ("ocloc", shutil.which("ocloc"))):
         if candidate:
@@ -32,10 +58,10 @@ def toolchain_key(compiler):
         raise ValueError("empty compiler version")
     env_names = (
         "PATH", "CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "GCC_EXEC_PREFIX",
-        "COMPILER_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "ONEAPI_ROOT",
+        "COMPILER_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "ONEAPI_ROOT",
         "SYCL_ROOT", "SOURCE_DATE_EPOCH", "CXXFLAGS", "CPPFLAGS",
     )
-    return fingerprint([identity, version, {k: os.environ.get(k) for k in env_names}])
+    return fingerprint([identity, backends, version, {k: os.environ.get(k) for k in env_names}])
 
 
 def make_dependencies(raw):
