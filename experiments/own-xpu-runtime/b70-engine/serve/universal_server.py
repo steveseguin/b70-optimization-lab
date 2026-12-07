@@ -1009,6 +1009,8 @@ class ContinuousBatchScheduler:
         # Live telemetry (updated by scheduler thread, read under _cond)
         self.total_wide_steps = 0
         self.total_wide_tokens = 0
+        self.total_wide_prefill_positions = 0
+        self.total_wide_output_tokens = 0
         self.max_batch_seen = 0
         self.active_count = 0
         self.waiting_count = 0
@@ -1150,21 +1152,19 @@ class ContinuousBatchScheduler:
                     self._release_slot(slot)
                 continue
 
-            # 4. Update telemetry and dispatch tokens concurrently to each slot's queue
+            # 4. Dispatch tokens to each slot's queue and count this successful batch.
             b_size = len(batch_entries)
-            with self._cond:
-                self.total_wide_steps += 1
-                self.total_wide_tokens += b_size
-                if b_size > self.max_batch_seen:
-                    self.max_batch_seen = b_size
-
+            prefill_positions = 0
+            output_tokens = 0
             for (slot, _pos, _in_tok, req), next_tok in zip(batch_entries, out_toks):
+                was_prefill = req.phase == "prefill"
+                prefill_positions += was_prefill
                 req.pos += 1
                 if req.cancel_event.is_set():
                     self._release_slot(slot)
                     continue
 
-                if req.phase == "prefill":
+                if was_prefill:
                     req.prompt_idx += 1
                     if req.prompt_idx < len(req.prompt_ids):
                         # Still stepping through prompt tokens
@@ -1182,11 +1182,22 @@ class ContinuousBatchScheduler:
                 else:
                     req.gen_count += 1
                     req.out_queue.put(("tok", next_tok))
+                    output_tokens += 1
                     if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
                         req.out_queue.put(("done", ("length", req.gen_count)))
                         self._release_slot(slot)
                     else:
                         req.cur_tok = next_tok
+
+            # Publish one coherent snapshot after dispatch; cancellations in flight still
+            # cost engine positions but cannot contribute a queued output token.
+            with self._cond:
+                self.total_wide_steps += 1
+                self.total_wide_tokens += b_size
+                self.total_wide_prefill_positions += prefill_positions
+                self.total_wide_output_tokens += output_tokens
+                if b_size > self.max_batch_seen:
+                    self.max_batch_seen = b_size
 
     def stats(self) -> dict[str, int]:
         with self._cond:
@@ -1194,7 +1205,11 @@ class ContinuousBatchScheduler:
                 "active_slots": self.active_count,
                 "waiting_requests": self.waiting_count,
                 "wide_steps": self.total_wide_steps,
+                # Legacy name: successful engine input positions, not completions.
                 "wide_tokens": self.total_wide_tokens,
+                "wide_prefill_positions": self.total_wide_prefill_positions,
+                "wide_decode_positions": self.total_wide_tokens - self.total_wide_prefill_positions,
+                "wide_output_tokens": self.total_wide_output_tokens,
                 "max_batch_seen": self.max_batch_seen,
             }
 
