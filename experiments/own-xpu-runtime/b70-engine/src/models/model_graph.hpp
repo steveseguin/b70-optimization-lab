@@ -18,6 +18,10 @@ public:
     virtual int current_pos() const = 0;
     virtual size_t total_vram_bytes() const = 0;
     virtual int max_prefill_chunk() const { return 256; }
+    // Hint from prefill() that at least `n_future_tokens` more prompt tokens will be fed
+    // immediately before any generation/draft step; graphs with finite drafter KV windows
+    // (e.g. Qwen4 DFlash-2) may skip populating drafter context rows outside that window.
+    virtual void set_prefill_future_tokens(int /*n_future_tokens*/) {}
 
     // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
     virtual bool supports_mtp() const { return false; }

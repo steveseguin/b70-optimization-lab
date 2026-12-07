@@ -10266,10 +10266,16 @@ inline int moe_choose_mt(int M, int top_k, int exp_lo, int exp_hi, int n_exp_tot
 }
 
 inline int moe_max_tiles_bound(int total_pairs, int m_tile, int exp_lo, int exp_hi) {
-    int n_exp_bound = (exp_hi > exp_lo && (exp_hi - exp_lo) <= B70_MOE_MAX_EXP)
-        ? (exp_hi - exp_lo)
+    if (total_pairs <= 0 || m_tile <= 0 || exp_hi <= exp_lo) return 1;
+    const int64_t exp_span = static_cast<int64_t>(exp_hi) - static_cast<int64_t>(exp_lo);
+    const int n_exp_bound = (exp_span <= B70_MOE_MAX_EXP)
+        ? static_cast<int>(exp_span)
         : std::min(total_pairs, B70_MOE_MAX_EXP);
-    return std::max(1, std::min(total_pairs, n_exp_bound + total_pairs / m_tile));
+    // For A nonempty experts, sum(ceil(n_i/m)) =
+    // A + sum(floor(n_i/m)) <= A + floor((P-A)/m). This is tightest at
+    // maximal A=min(P,n_exp_bound), without assuming unique expert IDs/token.
+    const int active_exp_bound = std::min(total_pairs, n_exp_bound);
+    return std::max(1, active_exp_bound + (total_pairs - active_exp_bound) / m_tile);
 }
 
 // 1-WG GPU Token-to-Expert Grouping Kernel (ZERO host-device sync, 0 B spill!)

@@ -26,13 +26,29 @@ class Inkling2Graph final : public ModelGraph {
     static constexpr int width = 2304, expert_width = 1152, experts_per_layer = 128;
     static constexpr int top_k = 8, vocab = 200058, padded_vocab = 201024;
     GGUFFile gg;
+    // The context drains its queue before this upload buffer is destroyed.
+    std::vector<int32_t> staged_ids;
     DeviceContext dc;
+    ProfAccum decode_prof{"inkling-decode"}, prefill_prof{"inkling-prefill"};
+    ProfAccum* profile(int m) { return m == 1 ? &decode_prof : &prefill_prof; }
     int capacity, batch, position = 0;
     static constexpr size_t reserve_bytes = size_t(512) << 20;
     size_t memory_budget = 0;
     std::unordered_map<std::string, const uint8_t*> weights;
     std::vector<const TensorInfo*> model_weights;
+    std::unordered_map<const uint8_t*, const uint32_t*> expanded, compact_projections;
+    std::unordered_map<const uint8_t*, bool> scalar_layout;
     nvfp4::Workspace nv_ws;
+    // NVT is retained as a diagnostic control. The compact path uses a single
+    // weight copy for both decode and prefill.
+    const bool compact_nv = [] {
+        const char *v = std::getenv("B70_INKLING_NV_COMPACT");
+        return !v || std::string_view(v) != "0";
+    }();
+    int32_t* group_offsets = nullptr;
+    uint16_t *grouped_hidden = nullptr;
+    struct RawScales { const uint32_t *gu = nullptr, *dn = nullptr; };
+    std::array<RawScales,20> raw_scales{};
     float *embedding = nullptr, *router_logits = nullptr, *route_weights = nullptr;
     float *expert_hidden = nullptr, *logits_buf = nullptr;
     int32_t* head_part_ids = nullptr;
@@ -90,21 +106,38 @@ class Inkling2Graph final : public ModelGraph {
         return reinterpret_cast<const float*>(weights.at(name));
     }
     void dense(const std::string& key, const float* x, float* y, int m) {
+        ScopedProfSink sink(profile(m), key.ends_with("ffn_gate_inp.weight") ? "router projection" : "dense projection");
         const auto& t = gg.require(key);
-        inkling_ops::dense(dc.q, t.type, weights.at(key), int(t.ne[1]), int(t.ne[0]), x, m, y);
+        const auto* addr = weights.at(key);
+        if (auto it = scalar_layout.find(addr); it != scalar_layout.end())
+            inkling_ops::packed_scalar(dc.q,addr,it->second,int(t.ne[1]),int(t.ne[0]),x,m,y,expert_hidden);
+        else inkling_ops::dense(dc.q,t.type,addr,int(t.ne[1]),int(t.ne[0]),x,m,y);
     }
-    void moe(int physical, const float* x, float* combined, int m) {
+    void moe(int physical, const float* x, float* combined, int m,
+             const inkling_ops::compact_decode::Convolution &tail) {
         const auto prefix = "blk." + std::to_string(physical) + ".";
         const auto gu = prefix + "ffn_gate_up_exps", down = prefix + "ffn_down_exps";
         dense(prefix + "ffn_gate_inp.weight", x, router_logits, m);
+        ScopedProfSink sink(profile(m), physical < 20 ? "nvfp4 experts" : "tail experts");
         inkling_ops::route(dc.q, router_logits, weight_f32(prefix + "exp_probs_b.bias"),
                            8.0f, route_ids, route_weights, m);
-        inkling_ops::experts(dc.q, nv_ws, weights.at(gu + ".weight"), gg.require(gu + ".weight").type,
-                             weights.at(down + ".weight"), gg.require(down + ".weight").type,
-                             weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr,
-                             weights.contains(down + ".scale") ? weight_f32(down + ".scale") : nullptr,
-                             x, route_ids, route_weights, expert_hidden, combined, m,
-                             width, expert_width, 4.0f, 25.0f);
+        const auto *g = weights.at(gu + ".weight"), *d = weights.at(down + ".weight");
+        const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
+        const auto *ds = weights.contains(down + ".scale") ? weight_f32(down + ".scale") : nullptr;
+        if (compact_nv && physical < 20 && m == 1) {
+            inkling_ops::compact_decode::launch(dc.q,nv_ws,g,d,gs,ds,bs.proj_parts,route_ids,route_weights,tail,
+                                                raw_scales[physical].gu,raw_scales[physical].dn);
+            return;
+        }
+        if (compact_nv && physical < 20 && m > 8) {
+            inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gs, ds, x, route_ids, route_weights,
+                                         grouped_hidden, combined, m, raw_scales[physical].gu, raw_scales[physical].dn, group_offsets);
+            return;
+        }
+        const auto fmt = physical < 20 && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
+        inkling_ops::experts(dc.q, nv_ws, g, gg.require(gu + ".weight").type, d, gg.require(down + ".weight").type,
+                             gs, ds, x, route_ids, route_weights, expert_hidden, combined, m,
+                             width, expert_width, 4.0f, 25.0f, fmt, group_offsets);
     }
 
     // Validate before launching kernels with fixed head, loop and expert geometry.
@@ -205,7 +238,9 @@ class Inkling2Graph final : public ModelGraph {
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
             const bool is_head = t->name == "output.weight";
             const bool tail = t->ne[2] == experts_per_layer && t->type != GGML_NVFP4;
-            const size_t bytes = tail ? size_t(experts_per_layer) * inkling_ops::packed_tail_bytes(t->type, n, k) :
+            const bool scalar = t->name.ends_with("ffn_gate_inp.weight") || (t->type == GGML_Q5_K && !tail);
+            const bool high16 = scalar && t->type == GGML_F32 && inkling_ops::exact_high16(t->host_ptr,size_t(n)*k);
+            const size_t bytes = scalar ? size_t(n)*k*(high16 ? 2 : 4) : tail ? size_t(experts_per_layer) * inkling_ops::packed_tail_bytes(t->type, n, k) :
                                  is_head ? inkling_ops::head_bytes(n, k) : packed ? inkling_ops::dense_bytes(t->type, n, k) : t->nbytes;
             uint8_t* dst = alloc<uint8_t>(bytes);
             weights.emplace(t->name, dst);
@@ -216,10 +251,17 @@ class Inkling2Graph final : public ModelGraph {
                 for (int e = 0; e < experts_per_layer; ++e) {
                     const auto* raw = t->host_ptr + size_t(e) * raw_stride;
                     if (tail) inkling_ops::pack_tail_host(t->type, raw, n, k, tile.data());
+                    else if (compact_nv) nvfp4::pack_tiles_compact_host(raw, n, k, tile.data());
                     else nvfp4::pack_tiles_host(raw, n, k, tile.data());
                     dc.q.memcpy(dst + size_t(e) * packed_stride, tile.data(), packed_stride);
                     dc.q.wait_and_throw();
                 }
+            } else if (scalar) {
+                std::vector<uint8_t> tile(bytes);
+                inkling_ops::pack_scalar_rows(t->type,t->host_ptr,n,k,high16,tile.data());
+                dc.q.memcpy(dst,tile.data(),bytes);
+                dc.q.wait_and_throw();
+                scalar_layout.emplace(dst,high16);
             } else if (is_head) {
                 constexpr int stripe = 2048;
                 std::vector<uint32_t> tile(inkling_ops::head_bytes(stripe, k) / sizeof(uint32_t));
@@ -248,6 +290,88 @@ class Inkling2Graph final : public ModelGraph {
         }
     }
 
+    // Allocate optional BF16 weight operands only from memory left after the
+    // complete graph fits. Preserve compact operands for small/decoding steps.
+    void load_prefill_operands() {
+        if (batch < 8) return;
+        for (const auto* t : model_weights) {
+            if (!t->name.starts_with("blk.") || t->ne[2] != 1 ||
+                (t->type != GGML_Q8_0 && t->type != GGML_Q6_K)) continue;
+            const int n = int(t->ne[1]), k = int(t->ne[0]);
+            const size_t bytes = inkling_ops::projection_xmx_bytes(n,k);
+            const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            if (free < reserve_bytes || bytes > free-reserve_bytes || bytes > memory_budget-dc.total_vram_bytes) break;
+            const auto* raw = weights.at(t->name);
+            std::vector<uint8_t> packed(inkling_ops::dense_bytes(t->type,n,k));
+            std::vector<uint32_t> operand(bytes/4);
+            queue().memcpy(packed.data(),raw,packed.size());
+            queue().wait_and_throw();
+            inkling_ops::expand_projection_xmx(t->type,n,k,packed.data(),operand.data());
+            auto* dst = alloc<uint32_t>(operand.size());
+            queue().memcpy(dst,operand.data(),bytes);
+            queue().wait_and_throw();
+            expanded.emplace(raw,dst);
+        }
+    }
+
+    void load_decode_operands() {
+        for (const auto* t : model_weights) {
+            if (!t->name.starts_with("blk.") || t->ne[2] != 1 ||
+                (t->type != GGML_Q8_0 && t->type != GGML_Q6_K)) continue;
+            const int n = int(t->ne[1]), k = int(t->ne[0]);
+            const size_t bytes = inkling_ops::projection_decode_bytes(t->type,n,k);
+            const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            if (free < reserve_bytes || bytes > free-reserve_bytes || bytes > memory_budget-dc.total_vram_bytes) break;
+            std::vector<uint32_t> operand(bytes/4);
+            inkling_ops::pack_projection_decode(t->type,n,k,t->host_ptr,operand.data());
+            t->file_ptr->release_pages(t->host_ptr,t->nbytes);
+            auto *dst=alloc<uint32_t>(operand.size());
+            queue().memcpy(dst,operand.data(),bytes);
+            queue().wait_and_throw();
+            compact_projections.emplace(weights.at(t->name),dst);
+        }
+    }
+
+    // Prompt supertiles share decoded codes across up to 64 token rows. Only
+    // the original scale bytes need a second layout. Admit a complete layer
+    // after mandatory allocations so larger contexts retain the 512 MiB reserve.
+    void load_nv_raw_scales() {
+        if (!compact_nv || batch < 512) return;
+        const char *setting = std::getenv("B70_INKLING_NV_RAW8");
+        if (setting && std::string_view(setting) == "0") return;
+        constexpr std::array<int,20> order{6,7,8,9,10,11,12,13,14,15,16,17,0,1,2,3,4,5,18,19};
+        size_t added = 0;
+        for (int physical : order) {
+            const auto prefix = "blk." + std::to_string(physical) + ".ffn_";
+            const auto &gu = gg.require(prefix + "gate_up_exps.weight");
+            const auto &dn = gg.require(prefix + "down_exps.weight");
+            const size_t bytes = (gu.nbytes + dn.nbytes) / 9;
+            const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            if (free <= reserve_bytes || bytes > free - reserve_bytes ||
+                bytes > memory_budget - dc.total_vram_bytes) break;
+            auto *pair = alloc<uint32_t>(bytes / sizeof(uint32_t));
+            auto pack = [&](const TensorInfo &t, uint32_t *dest) {
+                const size_t blocks = t.ne[0] / 64, rows = t.ne[1];
+                std::vector<uint32_t> tile(blocks * rows);
+                for (int e = 0; e < experts_per_layer; ++e) {
+                    const auto *raw = t.host_ptr + size_t(e) * rows * blocks * 36;
+                    for (size_t row = 0; row < rows; ++row)
+                        for (size_t j = 0; j < blocks; ++j)
+                            std::memcpy(&tile[((row/16)*blocks+j)*16+row%16],
+                                        raw+(row*blocks+j)*36, sizeof(uint32_t));
+                    dc.q.memcpy(dest + size_t(e)*tile.size(), tile.data(), tile.size()*sizeof(uint32_t));
+                    dc.q.wait_and_throw();
+                }
+                t.file_ptr->release_pages(t.host_ptr,t.nbytes);
+            };
+            auto *down = pair + gu.nbytes / 36;
+            pack(gu,pair); pack(dn,down);
+            raw_scales[physical] = {pair,down};
+            added += bytes;
+        }
+        if (b70_prof_enabled()) std::fprintf(stderr, "[inkling2] NVFP4 raw scale bytes %zu\n", added);
+    }
+
     // The shared NVFP4 workspace has no owning destructor. Allocate its fields
     // through this context so constructor failures and the reserve cover it too.
     void init_moe() {
@@ -255,9 +379,12 @@ class Inkling2Graph final : public ModelGraph {
         w.max_tokens = batch; w.top_k = top_k; w.n_exp = experts_per_layer;
         w.max_k = width; w.max_n = width;
         w.max_tiles = nvfp4::max_tiles_for(batch, top_k, experts_per_layer);
+        if (compact_nv && batch >= 256) group_offsets = alloc<int32_t>((size_t(batch)*8+255)/256*128);
         w.ntiles = alloc<int32_t>(1); w.tile_exp = alloc<int32_t>(w.max_tiles);
         w.tile_n = alloc<int32_t>(w.max_tiles); w.tile_slot = alloc<int32_t>(size_t(w.max_tiles) * nvfp4::TS);
         w.parts = alloc<uint16_t>(size_t(w.max_tiles) * width * 3 * nvfp4::TS);
+        if (compact_nv && batch > 8)
+            grouped_hidden = alloc<uint16_t>(size_t(w.max_tiles) * expert_width * 3 * nvfp4::TS);
         constexpr size_t small = size_t(width) * 3 * 8;
         w.xparts = alloc<uint16_t>(small); w.hparts = alloc<uint16_t>(small * nvfp4::SMALL_SLOTS);
         w.lead = alloc<uint32_t>(1 + nvfp4::detail::LEAD_W * nvfp4::SMALL_SLOTS);
@@ -290,6 +417,7 @@ class Inkling2Graph final : public ModelGraph {
     struct BlockScratch {
         std::array<float*, 8> boundary{};
         float *rolling[2]{}, *conv[2]{};
+        uint16_t *proj_parts = nullptr;
         float *decode_messages = nullptr;
         float *loop_messages = nullptr, *mixed = nullptr, *controlled = nullptr, *normalized = nullptr;
         float *q = nullptr, *k = nullptr, *v = nullptr, *r = nullptr, *rc = nullptr;
@@ -361,6 +489,7 @@ class Inkling2Graph final : public ModelGraph {
         bs.mixed = alloc<float>(3 * cells);
         bs.controlled = alloc<float>(3 * cells);
         bs.normalized = alloc<float>(3 * cells);
+        bs.proj_parts = alloc<uint16_t>(3 * inkling_ops::projection_part_cells(max_step, block_width));
         auto matrix = [&](int cols) { return alloc<float>(size_t(max_step) * cols); };
         bs.q = matrix(query_width); bs.k = matrix(kv_width); bs.v = matrix(kv_width);
         bs.r = matrix(query_heads * rel_width); bs.rc = matrix(query_heads * rel_width);
@@ -440,9 +569,39 @@ class Inkling2Graph final : public ModelGraph {
         block_parity = 0;
     }
 
+    // One decode step reuses each six-layer boundary in many later mixes.
+    // Keep the same normalized scores as the live mix kernel, indexed by
+    // the physical query and the boundary's scratch slot in this step.
+    std::unordered_map<const float*, int> mix_query_index;
+    std::array<const float*,9> saved_boundaries{};
+    size_t num_saved = 0;
+    int query_count = 0;
+    const float** decode_queries = nullptr;
+    float *decode_inv = nullptr, *decode_scores = nullptr;
+
+    void init_mix_tables() {
+        std::vector<const float*> queries;
+        auto add = [&](const float* query, int rows) {
+            if (!query) return;
+            mix_query_index.emplace(query, int(queries.size()));
+            for (int i = 0; i < rows; ++i) queries.push_back(query + size_t(i) * width);
+        };
+        for (int p = 0; p < 24; ++p) {
+            add(visit_weights[p].query, p % 6 == 5 ? 3 : 1);
+            add(visit_weights[p].ffn_query, 1);
+        }
+        add(final_query, 1);
+        query_count = int(queries.size());
+        decode_queries = alloc<const float*>(queries.size());
+        decode_inv = alloc<float>(saved_boundaries.size()*batch);
+        decode_scores = alloc<float>(saved_boundaries.size() * queries.size() * batch);
+        queue().memcpy(decode_queries, queries.data(), queries.size() * sizeof(const float*));
+        queue().wait_and_throw();
+    }
+
     using BlockList = std::vector<const float*>;
     depth_mix::MixArgs block_mix_args(const BlockList &saved, const float *current, const float *query,
-                                      int queries, int m) const {
+                                      int queries, int m) {
         if (saved.size() >= depth_mix::MIX_MAX) throw std::logic_error("Inkling residual bank overflow");
         depth_mix::MixArgs mix{};
         mix.n = block_width; mix.ntok = m; mix.nq = queries; mix.ns = static_cast<int>(saved.size()) + 1;
@@ -450,6 +609,24 @@ class Inkling2Graph final : public ModelGraph {
         std::reverse_copy(saved.begin(), saved.end(), mix.st);
         mix.st[saved.size()] = current;
         mix.query = query; mix.eps = norm_epsilon;
+        if (!saved.empty() && mix_query_index.contains(query)) {
+            mix.tinv = decode_inv; mix.tsc = decode_scores; mix.T = batch;
+            mix.NQA = query_count; mix.qi0 = mix_query_index.at(query);
+            for (size_t i = 0; i < saved.size(); ++i) {
+                const auto* ptr = mix.st[i];
+                const auto end = saved_boundaries.begin() + num_saved;
+                auto it = std::find(saved_boundaries.begin(), end, ptr);
+                mix.slot[i] = int(it - saved_boundaries.begin());
+                if (it != end) continue;
+                if (num_saved == saved_boundaries.size()) throw std::logic_error("Inkling boundary table capacity");
+                depth_mix::MixArgs save{};
+                save.ntok = m; save.n = width; save.ns = 1; save.nq = 0; save.st[0] = ptr;
+                save.T = batch; save.tinv = decode_inv; save.tsc = decode_scores; save.NQA = query_count;
+                save.qall = decode_queries; save.save_slot = int(num_saved);
+                depth_mix::launch_mix(queue(), save);
+                saved_boundaries[num_saved++] = ptr;
+            }
+        }
         return mix;
     }
     void block_mix(const BlockList &saved, const float *cur, const float *query, int queries,
@@ -520,11 +697,11 @@ class Inkling2Graph final : public ModelGraph {
     void prepare_decode_messages(const BlockList &bank, const float *last, int m) {
         if (bank.size()!=1) throw std::logic_error("Inkling previous-pass bank geometry");
         auto &q = queue();
-        q.submit([&](sycl::handler &h) {
+        prof_emit(q.submit([&](sycl::handler &h) {
             sycl::local_accessor<float,1> slm(64,h);
             h.parallel_for(sycl::nd_range<1>(size_t(48*m)*depth_mix::WG,depth_mix::WG),
                            PassMessages{bank[0],last,loop_query,loop_kv_query,bs.decode_messages,m,slm});
-        });
+        }));
     }
 
     void attention_inputs(const BlockList &saved, const VisitWeights &w, const float *cur,
@@ -540,6 +717,7 @@ class Inkling2Graph final : public ModelGraph {
             for (int j = 0; j < queries; ++j) {
                 mix.y[j] = bs.normalized + size_t(j) * cells;
                 mix.norm_w[j] = w.norm[j];
+                if (m == 1) { mix.ps = cells; mix.parts[j] = bs.proj_parts + 3 * j * cells; }
             }
             depth_mix::launch_mix(queue(), mix);
             return;
@@ -559,25 +737,52 @@ class Inkling2Graph final : public ModelGraph {
                 ctl.down[j] = w.down[j]; ctl.gain[j] = w.gain[j]; ctl.forget[j] = w.forget[j];
                 ctl.y[j] = bs.controlled + size_t(j) * cells;
             }
-            depth_mix::launch_control(queue(), ctl);
+            { ScopedProfSink control(profile(m), "feedback control"); depth_mix::launch_control(queue(), ctl); }
             if (dumping()) dump_tensor("loop_q_inp-" + std::to_string(il), bs.controlled, block_width, m);
         }
         for (int j = 0; j < norm.nj; ++j) {
             const float *x = feedback ? bs.controlled + size_t(j) * cells : cur;
             norm.j[j] = {x, block_width, w.norm[j], bs.normalized + size_t(j) * cells, block_width};
+            if (m == 1) { norm.j[j].ps = cells; norm.j[j].parts = bs.proj_parts + 3 * j * cells; }
         }
         depth_mix::launch_rmsnorm(queue(), norm);
     }
 
-    void attention_product(int il, int m, int pos, const VisitWeights &w, const float *const (&inputs)[3]) {
+    bool attention_product(int il, int m, int pos, const VisitWeights &w, const float *const (&inputs)[3],
+                           const float *residual, bool boundary) {
         const bool full = il % 6 == 5;
-        auto project = [&](const char *key, const float *x, float *y) { dense(w.prefix + key + ".weight", x, y, m); };
-        project("attn_q", inputs[0], bs.q); project("attn_k", inputs[1], bs.k); project("attn_v", inputs[2], bs.v);
-        project("attn_gate", inputs[0], bs.gate); project("attn_rel", inputs[0], bs.r);
-        project("attn_sink_proj", inputs[0], bs.sink);
-        if (full) {
-            project("attn_k_conv_proj", inputs[1], bs.kdyn);
-            project("attn_v_conv_proj", inputs[2], bs.vdyn);
+        auto &q = queue();
+        {
+            ScopedProfSink projections(profile(m), "dense projection");
+            const size_t cells = size_t(m) * block_width;
+            const size_t stride = m == 1 ? 3 * cells : inkling_ops::projection_part_cells(m, block_width);
+            if (m >= 8) {
+                for (int j = 0; j < (inputs[0] == inputs[1] ? 1 : 3); ++j)
+                    inkling_ops::split_projection_input(q, inputs[j], bs.proj_parts + j * stride, m, block_width);
+            }
+            inkling_ops::ProjectionList jobs{};
+            auto add = [&](const char* key, int j, float* dst) {
+                const auto name = w.prefix + key + ".weight";
+                const auto& t = gg.require(name);
+                const int plane = inputs[j] == inputs[0] ? 0 : j;
+                const auto addr = weights.at(name);
+                if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
+                    ScopedProfSink scalar(profile(m), "scalar attention projection");
+                    inkling_ops::packed_scalar(q,addr,it->second,int(t.ne[1]),block_width,inputs[j],m,dst,expert_hidden);
+                    return;
+                }
+                const auto it = expanded.find(addr);
+                jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + plane * stride, dst, t.type,
+                                       int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
+                if (m==1) {
+                    const auto compact=compact_projections.find(addr);
+                    if (compact!=compact_projections.end()) jobs.jobs[jobs.n-1].compact=compact->second;
+                }
+            };
+            add("attn_q", 0, bs.q); add("attn_k", 1, bs.k); add("attn_v", 2, bs.v);
+            add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
+            if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
+            inkling_ops::project_attention(q, jobs, m, block_width);
         }
         auto &h = history[il];
         swa_relpe::PrepArgs prep{};
@@ -591,6 +796,7 @@ class Inkling2Graph final : public ModelGraph {
         prep.Kc = h.key; prep.Vc = h.value; prep.vld = h.stride; prep.km = h.mask;
         prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f;
         prep.rel_bias = w.bias; prep.tab = m < 16 ? bs.table : nullptr; prep.tab_live = std::min(window,pos+m);
+        ScopedProfSink sink(profile(m), "attention");
         swa_relpe::launch_prep(queue(), prep);
         if (dumping()) {
             const std::string suffix = dumping() ? "-" + std::to_string(il) : std::string{};
@@ -607,7 +813,33 @@ class Inkling2Graph final : public ModelGraph {
         attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att;
         if (full) swa_relpe::launch_attn_full<3>(queue(), attn, attn_workspace);
         else swa_relpe::launch_attn_window<3>(queue(), attn, attn_workspace);
-        project("attn_output", bs.att, bs.projected);
+        ScopedProfSink output(profile(m), "attention output projection");
+        const auto key = w.prefix + "attn_output.weight";
+        const auto& t = gg.require(key);
+        if (m >= 8) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
+        inkling_ops::ProjectionList jobs{};
+        const auto addr = weights.at(key);
+        if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
+            inkling_ops::packed_scalar(q,addr,it->second,block_width,query_width,bs.att,m,bs.projected,expert_hidden);
+            return false;
+        }
+        const auto it = expanded.find(addr);
+        jobs.jobs[jobs.n++] = {addr,bs.att,bs.proj_parts,bs.projected,t.type,block_width,
+                               it == expanded.end() ? nullptr : it->second};
+        inkling_ops::ProjectionTail tail{};
+        if (m==1 && t.type==GGML_Q8_0) {
+            const auto compact=compact_projections.find(addr);
+            if (compact!=compact_projections.end()) {
+                jobs.jobs[0].compact=compact->second;
+                const size_t off=size_t(il)*conv_stride+size_t(2*kv_width)*3;
+                tail.w=w.aconv; tail.in=bs.conv[block_parity]+off; tail.state=bs.conv[block_parity^1]+off;
+                tail.scale=1.0f/std::sqrt(5.0f);
+                tail.y=boundary || dumping() ? bs.attn_out : nullptr;
+                if (!boundary) { tail.residual=residual; tail.out=bs.ffn_in; }
+            }
+        }
+        inkling_ops::project_attention(q,jobs,m,query_width,tail);
+        return tail.w!=nullptr;
     }
 
     void block_convolution(int il, int m, int state_offset, const float *weights, const float *x,
@@ -617,11 +849,13 @@ class Inkling2Graph final : public ModelGraph {
         conv.st_in = bs.conv[block_parity] + size_t(il) * conv_stride;
         conv.st_out = bs.conv[block_parity^1] + size_t(il) * conv_stride;
         conv.st_off = state_offset; conv.w = weights; conv.x = x; conv.y = convolved; conv.res = residual; conv.out = out;
+        ScopedProfSink sink(profile(m), "convolution");
         swa_relpe::launch_conv_residual(queue(), conv);
     }
 
     float *forward_blocks(float *embedding, int m, int pos) {
         const size_t cells = size_t(m) * block_width;
+        num_saved = 0;
         BlockList saved, prelude, bank;
         const float *cur = embedding, *prelude_cur = nullptr, *bank_last = nullptr;
         for (int il = 0; il < applications; ++il) {
@@ -646,9 +880,9 @@ class Inkling2Graph final : public ModelGraph {
             }
             const float *inputs[3]{};
             attention_inputs(saved, w, cur, il % 6 == 5, messages, il, m, inputs);
-            attention_product(il, m, pos, w, inputs);
             const bool boundary = p % 6 == 0;
-            block_convolution(il, m, 2 * kv_width, w.aconv, bs.projected, boundary || dumping() ? bs.attn_out : nullptr,
+            const bool fused = attention_product(il, m, pos, w, inputs, cur, boundary);
+            if (!fused) block_convolution(il, m, 2 * kv_width, w.aconv, bs.projected, boundary || dumping() ? bs.attn_out : nullptr,
                               boundary ? nullptr : cur, boundary ? nullptr : bs.ffn_in);
             const float *ffn_input = boundary ? bs.attn_out : bs.ffn_in;
             if (boundary) saved.push_back(cur);
@@ -665,21 +899,32 @@ class Inkling2Graph final : public ModelGraph {
                 ctl.n = block_width; ctl.ntok = m; ctl.half = w.packed_control; ctl.z = bs.z;
                 ctl.cur[0] = bs.mixed; ctl.msg[0] = messages + cells; ctl.y[0] = bs.controlled;
                 ctl.down[0] = w.down[3]; ctl.gain[0] = w.gain[3]; ctl.forget[0] = w.forget[3];
-                depth_mix::launch_control(queue(), ctl);
+                { ScopedProfSink control(profile(m), "feedback control"); depth_mix::launch_control(queue(), ctl); }
                 if (dumping()) dump_tensor("loop_ffn_inp"+suffix, bs.controlled, block_width, m);
                 depth_mix::NormArgs norm{};
                 norm.n = block_width; norm.nrows = m; norm.nj = 1; norm.eps = norm_epsilon;
                 norm.j[0] = {bs.controlled, block_width, w.ffn_norm, bs.normalized, block_width};
+                if (m == 1 && p < 20 && compact_nv) {
+                    norm.j[0].parts = bs.proj_parts; norm.j[0].ps = block_width;
+                }
                 depth_mix::launch_rmsnorm(queue(), norm);
             } else {
                 mix.norm = true; mix.norm_w[0] = w.ffn_norm; mix.y[0] = bs.normalized;
+                if (m == 1 && p < 20 && compact_nv) {
+                    mix.parts[0] = bs.proj_parts; mix.ps = block_width;
+                }
                 depth_mix::launch_mix(queue(), mix);
             }
-            moe(p, bs.normalized, bs.combined, m);
             // Only the endpoint of each group of six is retained by later groups or passes.
             float *next = il % 6 == 5 ? bs.boundary[il / 6] : bs.rolling[il % 2];
-            block_convolution(il, m, 2 * kv_width + block_width, w.fconv, bs.combined,
-                              dumping() ? bs.ffn_out : nullptr, ffn_input, next);
+            const size_t state = size_t(il)*conv_stride + 3*(2*kv_width+block_width);
+            inkling_ops::compact_decode::Convolution tail{
+                w.fconv,bs.conv[block_parity]+state,ffn_input,bs.conv[block_parity^1]+state,
+                dumping() ? bs.ffn_out : nullptr,next};
+            moe(p, bs.normalized, bs.combined, m, tail);
+            if (m != 1 || p >= 20 || !compact_nv)
+                block_convolution(il, m, 2 * kv_width + block_width, w.fconv, bs.combined,
+                                  dumping() ? bs.ffn_out : nullptr, ffn_input, next);
             if (dumping()) {
                 dump_tensor("ffn_out"+suffix, bs.ffn_out, block_width, m);
                 dump_tensor("l_out"+suffix, next, block_width, m);
@@ -717,13 +962,27 @@ public:
         load_weights();
         init_moe();
         init_blocks(ctx, batch);
+        init_mix_tables();
+        staged_ids.resize(batch);
         input_ids = alloc<int32_t>(batch);
         embedding = alloc<float>(size_t(batch) * width);
         const int head_rows = want_dump("result_output") ? batch : 1;
         logits_buf = alloc<float>(size_t(padded_vocab) * head_rows);
         next_ids = alloc<int32_t>(head_rows);
         head_part_ids = alloc<int32_t>(size_t(head_rows) * 64);
+        load_prefill_operands();
+        load_nv_raw_scales();
+        load_decode_operands();
+        if (b70_prof_enabled())
+            std::fprintf(stderr, "[inkling2] NVFP4 %s, VRAM allocated %zu, free %zu, reserve %zu bytes\n",
+                         compact_nv ? "compact" : "NVT", dc.total_vram_bytes,
+                         size_t(dc.dev.get_info<sycl::ext::intel::info::device::free_memory>()), reserve_bytes);
         dc.q.wait_and_throw();
+    }
+
+    ~Inkling2Graph() override {
+        decode_prof.report(stderr);
+        prefill_prof.report(stderr);
     }
 
     const sycl::context& context() const { return dc.ctx; }
@@ -749,10 +1008,11 @@ public:
             if (tokens[i] < 0 || tokens[i] >= vocab) throw std::out_of_range("Inkling token ID");
         usable = false;
         last_logits = nullptr;
-        dc.q.memcpy(input_ids, tokens, size_t(m) * sizeof(*tokens));
-        // Complete the only upload from the caller before submitting kernels
-        // which could throw while the caller's buffer is still in use.
-        dc.q.wait_and_throw();
+        auto* prof = profile(m);
+        ScopedProfSink sink(prof, "depth mix and controls");
+        const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::copy_n(tokens, m, staged_ids.data());
+        dc.q.memcpy(input_ids, staged_ids.data(), size_t(m) * sizeof(*tokens));
         inkling_ops::embedding_q8(dc.q, weights.at("token_embd.weight"), input_ids, m, width, embedding);
         depth_mix::NormArgs a{};
         a.nj = 1; a.nrows = m; a.n = width; a.eps = norm_epsilon;
@@ -761,6 +1021,7 @@ public:
         float* final = forward_blocks(embedding, m, position);
         int32_t next = -1;
         if (compute_logits || want_dump("result_output")) {
+            ScopedProfSink head(prof, "output head");
             const int rows = want_dump("result_output") ? m : 1;
             inkling_ops::output_q6(dc.q, reinterpret_cast<const uint32_t*>(weights.at("output.weight")), padded_vocab, width,
                                    final + size_t(m - rows) * width, rows, logits_buf);
@@ -770,6 +1031,8 @@ public:
             dc.q.memcpy(&next, next_ids + rows - 1, sizeof(next));
         }
         dc.q.wait_and_throw();
+        if (prof->on)
+            prof->collect(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), m);
         position += m;
         usable = true;
         return compute_logits ? next : -1;

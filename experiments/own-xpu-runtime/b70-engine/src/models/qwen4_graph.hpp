@@ -498,6 +498,8 @@ public:
     std::string dflash_dir;
     std::unique_ptr<qdf2::Qwen4DFlash2> df2;
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
+    int prefill_future_tokens = 0;       // #134: guaranteed remaining prompt tokens after current chunk (0 VRAM skip)
+    int df2_valid_from_pos = 0;          // #134: earliest KV ring pos guaranteed populated (guards aborted prefill)
     bool df2_stats = false;
     float df2_pmin = 0.0f;
     long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
@@ -3494,11 +3496,17 @@ public:
         }
     }
 
+    void set_prefill_future_tokens(int n_future_tokens) override {
+        prefill_future_tokens = std::max(0, n_future_tokens);
+    }
+
     void reset() override {
         ple_pool.wait_async();
         ple_uring.drain_discard();
         cur_pos = 0;
         mtp_pos = 0;
+        prefill_future_tokens = 0;
+        df2_valid_from_pos = 0;
         for (auto& h : slot_token_history) h.clear();
         if (prof_on) {
             prof_prefill.reset_all();
@@ -6251,7 +6259,7 @@ private:
                                     const int32_t* ple_rows, bool ple_already_prefetched,
                                     bool async_ple_inflight, AfterL0Fn&& after_l0_hook,
                                     const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                                    bool wide = false, int ple_row_start = 0) {
+                                    bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -6397,7 +6405,7 @@ private:
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
-            if (df2 && !wide) {
+            if (df2 && !wide && !skip_df2_tap) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
                 if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
             }
@@ -6528,9 +6536,10 @@ private:
                                const int32_t* ple_rows, bool ple_already_prefetched,
                                bool async_ple_inflight = false,
                                const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                               bool wide = false, int ple_row_start = 0) {
+                               bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false) {
         run_trunk_layers_rank_impl(r, tokens, M, pos0, save_snaps, ple_rows, ple_already_prefetched,
-                                   async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start);
+                                   async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start,
+                                   skip_df2_tap);
     }
 
     // Zero-copy commit/rollback of GDN + PLE recurrent states on rank r after MTP verify (M_ver tokens, k_accept kept).
@@ -6588,9 +6597,19 @@ public:
 
         // Split at the graph boundary so each subchunk advances PLE, KV, MTP and history together.
         if (M > prefill_mb_cap && !prefill_pipeline_available()) {
+            const int outer_future = prefill_future_tokens;
+            struct FutureRestore {
+                int& field;
+                int prev;
+                ~FutureRestore() noexcept { field = prev; }
+            } future_restore{prefill_future_tokens, outer_future};
             int32_t last = -1;
             for (int off = 0; off < M; off += prefill_mb_cap) {
                 const int rows = std::min(prefill_mb_cap, M - off);
+                const int64_t rem_sub = static_cast<int64_t>(outer_future) + static_cast<int64_t>(M - (off + rows));
+                prefill_future_tokens = (rem_sub > static_cast<int64_t>(std::numeric_limits<int>::max()))
+                    ? std::numeric_limits<int>::max()
+                    : static_cast<int>(rem_sub);
                 last = forward_chunk(tokens + off, rows, compute_logits && off + rows == M);
             }
             if (own_prof) {
@@ -6600,6 +6619,21 @@ public:
             }
             return last;
         }
+
+        // Wave-8Q (#134): DFlash-2 only attends the newest qdf2::WIN (2048) context positions.
+        // When prefill() / sub-chunking guarantees `prefill_future_tokens` more prompt tokens follow
+        // immediately before decode, skip tap capture (if the whole chunk is outside WIN) and K/V
+        // injection for rows guaranteed to be outside WIN at decode start (0 bytes extra VRAM).
+        static const bool df2_prefill_skip = env_flag("B70_DF2_PREFILL_SKIP", true);
+        int df2_skip_rows = 0;
+        if (df2 && df2_prefill_skip && prefill_future_tokens > 0) {
+            const int64_t keep_start = static_cast<int64_t>(M) + static_cast<int64_t>(prefill_future_tokens)
+                                     - static_cast<int64_t>(qdf2::WIN);
+            if (keep_start > 0) {
+                df2_skip_rows = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(M), keep_start));
+            }
+        }
+        const bool skip_df2_tap = (df2_skip_rows >= M);
 
         const int pos0 = cur_pos;
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
@@ -6657,12 +6691,14 @@ public:
                 };
                 run_trunk_layers_rank_impl(0, tokens, M, pos0, /*save_snaps=*/false,
                                            nullptr, /*ple_already_prefetched=*/true,
-                                           /*async_ple_inflight=*/false, finish_ple_uring_l0);
+                                           /*async_ple_inflight=*/false, finish_ple_uring_l0,
+                                           nullptr, nullptr, false, 0, skip_df2_tap);
             } else {
                 run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr,
                                       /*ple_already_prefetched=*/!async_ple_started,
-                                      /*async_ple_inflight=*/async_ple_started);
+                                      /*async_ple_inflight=*/async_ple_started,
+                                      nullptr, nullptr, false, 0, skip_df2_tap);
             }
 
             // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
@@ -6709,12 +6745,18 @@ public:
                 run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
                 if (r == 0) next_tok = tok_r;
             }
-            // DFlash-2 context: every committed row's taps -> drafter K/V ring at pos0 .. pos0 + M - 1.
-            if (df2) df2->inject_rows_rank(r, devs[r].q, pos0, 0, M, prof_for_rank(r));
+            // DFlash-2 context: committed rows within WIN of prefill end -> drafter K/V ring.
+            if (df2 && df2_skip_rows < M) {
+                df2->inject_rows_rank(r, devs[r].q, pos0 + df2_skip_rows, df2_skip_rows, M - df2_skip_rows,
+                                      prof_for_rank(r));
+            }
         });
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
         for (int i = 0; i < M; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = tokens[i];
+        if (df2 && df2_skip_rows > 0) {
+            df2_valid_from_pos = std::max(df2_valid_from_pos, pos0 + df2_skip_rows);
+        }
         cur_pos = pos0 + M;
         if (mtp_draft > 0) mtp_pos = cur_pos;
 
@@ -7434,7 +7476,8 @@ private:
         const int n_req_full = std::min(n_req, qdf2::MAX_DRAFT);
         // Wave-8C adaptive depth: decided here on the host, before the rank threads start.
         if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth());
-        if (n_req <= 0 || cur_pos <= 0) {
+        const int df2_need_lo = std::max(0, cur_pos - qdf2::WIN + 1);
+        if (n_req <= 0 || cur_pos <= 0 || df2_valid_from_pos > df2_need_lo) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));

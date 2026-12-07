@@ -10,6 +10,57 @@
 #include "xe2_nvfp4.hpp"
 #include <bit>
 
+// The generator's subgroup BF16 operands map directly onto cooperative matrix
+// work-item elements at SG16. Keep the 1/2/4/8-row fragment shape at compile
+// time so each call lowers to a single native DPAS with the same inputs.
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#ifdef __SYCL_DEVICE_ONLY__
+namespace b70::inkling_matrix_detail {
+template<class A, class C>
+__attribute__((always_inline)) inline C multiply(A a, b70nv_int8 b, C c) {
+    namespace m = sycl::ext::oneapi::experimental::matrix;
+    using bf = sycl::ext::oneapi::bfloat16;
+    constexpr int rows = sizeof(C)/sizeof(float);
+    const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    m::joint_matrix<sycl::sub_group,bf,m::use::a,rows,16,m::layout::row_major> ma;
+    m::joint_matrix<sycl::sub_group,bf,m::use::b,16,16,m::layout::ext_intel_packed> mb;
+    m::joint_matrix<sycl::sub_group,float,m::use::accumulator,rows,16> mc;
+    m::joint_matrix_fill(sg,ma,bf(0.f));
+    m::joint_matrix_fill(sg,mb,bf(0.f));
+    m::joint_matrix_fill(sg,mc,0.f);
+    auto av = sycl::ext::oneapi::detail::get_wi_data(sg,ma);
+    auto bv = sycl::ext::oneapi::detail::get_wi_data(sg,mb);
+    auto cv = sycl::ext::oneapi::detail::get_wi_data(sg,mc);
+#pragma unroll
+    for (int i=0; i<rows; ++i) {
+        if constexpr (rows == 1) { av[i] = sycl::bit_cast<bf>(a); cv[i] = c; }
+        else { av[i] = sycl::bit_cast<bf>(a[i]); cv[i] = c[i]; }
+    }
+#pragma unroll
+    for (int i=0; i<16; ++i)
+        bv[i] = sycl::bit_cast<bf>(uint16_t(uint32_t(b[i/2]) >> (16*(i%2))));
+    m::joint_matrix_mad(sg,mc,ma,mb,mc);
+#pragma unroll
+    for (int i=0; i<rows; ++i) {
+        if constexpr (rows == 1) c = float(cv[i]);
+        else c[i] = float(cv[i]);
+    }
+    return c;
+}
+} // namespace b70::inkling_matrix_detail
+
+#define B70_INKLING_MATRIX_OVERLOAD(A,C) \
+    __attribute__((always_inline)) inline C intel_sub_group_bf16_bf16_matrix_mad_k16(A a,b70nv_int8 b,C c) { \
+        return b70::inkling_matrix_detail::multiply(a,b,c); \
+    }
+B70_INKLING_MATRIX_OVERLOAD(short,float)
+B70_INKLING_MATRIX_OVERLOAD(b70nv_short2,b70nv_float2)
+B70_INKLING_MATRIX_OVERLOAD(b70nv_short4,b70nv_float4)
+B70_INKLING_MATRIX_OVERLOAD(b70nv_short8,b70nv_float8)
+#undef B70_INKLING_MATRIX_OVERLOAD
+#endif
+
+
 #if !defined(__SYCL_DEVICE_ONLY__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpsabi"
@@ -102,8 +153,8 @@ template <uint32_t Type> struct ScalarProjection : KernelProperties {
 template<uint32_t Type> inline void scalar(sycl::queue &q, const uint8_t *w, int rows, int cols,
                                             const float *x, int M, float *y) {
     const size_t stride = size_t(cols) / ggml_block_elems(Type) * ggml_block_bytes(Type);
-    q.parallel_for(sycl::nd_range<1>(size_t(M) * rows * 16, 16),
-                   ScalarProjection<Type>{{}, w, x, y, stride, rows, cols});
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(M) * rows * 16, 16),
+                   ScalarProjection<Type>{{}, w, x, y, stride, rows, cols}));
 }
 
 // In a 16x16 tile, lane n reads one output row. Each 32-bit word holds either
@@ -185,11 +236,11 @@ template<uint32_t Type, int RC> inline void attention(sycl::queue &q, const uint
                                                        const float *x, int M, float *y) {
     const size_t wg = size_t(cols / 256) * 16;
     const size_t groups = size_t((rows+15)/16) * ((M+RC-1)/RC);
-    q.submit([&](sycl::handler &h) {
+    prof_emit(q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float,1> partial(wg * RC,h);
         h.parallel_for(sycl::nd_range<1>(groups * wg, wg),
                        AttentionProjection<Type,RC>{{},reinterpret_cast<const uint32_t*>(p),x,y,rows,cols,M,partial});
-    });
+    }));
 }
 
 struct Embed : KernelProperties {
@@ -274,10 +325,741 @@ inline void dense(sycl::queue &q, uint32_t type, const uint8_t *packed, int rows
     }
 }
 
+// The split planes generated
+// by Mix/Norm at decode are [part][col]. At prefill collect eight rows into the
+// contiguous Xe2 A operand layout, amortizing one split over all output tiles.
+struct ProjectionJob {
+    const uint8_t *weight = nullptr;
+    const float *x = nullptr;
+    const uint16_t *parts = nullptr;
+    float *y = nullptr;
+    uint32_t type = 0;
+    int rows = 0;
+    const uint32_t* expanded = nullptr;
+    const uint32_t* compact = nullptr;
+};
+struct ProjectionList {
+    ProjectionJob jobs[8]{};
+    int n = 0;
+};
+
+namespace dense_detail {
+using DenseWords4 = unsigned int __attribute__((ext_vector_type(4)));
+template<class V>
+inline V weight_block(const uint32_t *p, int lane) {
+#ifdef __SYCL_DEVICE_ONLY__
+    (void)lane;
+    const auto g = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                           sycl::access::decorated::yes>(p);
+    return __spirv_SubgroupBlockReadINTEL<V>(g.get_decorated());
+#else
+    V v{};
+    for (size_t i = 0; i < sizeof(V)/sizeof(uint32_t); ++i) v[i] = p[i*16+lane];
+    return v;
+#endif
+}
+
+template<uint32_t Type>
+inline b70nv_int8 weight_operand(const uint32_t *w, int lane) {
+    if constexpr (Type == GGML_BF16) {
+        return sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(w,lane));
+    } else {
+        const DenseWords4 v = weight_block<DenseWords4>(w,lane);
+        b70nv_int8 out;
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            #pragma unroll
+            for (int h=0; h<2; ++h) {
+                const uint32_t pair = v[j] >> (16*h);
+                const float lo = static_cast<int8_t>(pair), hi = static_cast<int8_t>(pair >> 8);
+                out[2*j+h] = static_cast<int>((sycl::bit_cast<uint32_t>(lo)>>16) | sycl::bit_cast<uint32_t>(hi));
+            }
+        }
+        return out;
+    }
+}
+
+struct ProjectionSplit : KernelProperties {
+    const float *x;
+    uint16_t *p;
+    int cols, m;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        const int lane = i%16, token8 = i/16%8, step = i/128%(cols/16);
+        const size_t tile = i/(8*cols);
+        const size_t token = tile*8+token8;
+        uint16_t a=0,b=0,c=0;
+        if (token < size_t(m)) nvfp4::detail::split3(x[token*cols+step*16+lane],a,b,c);
+        uint16_t *out = p + (i/128)*384 + token8*16 + lane;
+        out[0]=a; out[128]=b; out[256]=c;
+    }
+};
+
+template<uint32_t Type, int NB> struct ProjectionPrefill : KernelProperties {
+    const uint32_t *w;
+    const uint16_t *p;
+    float *y;
+    int rows, cols, m;
+    void operator()(sycl::nd_item<1> it) const {
+        namespace nv = nvfp4::detail;
+        constexpr int words = Type == GGML_BF16 ? 128 : 80;
+        const auto sg=it.get_sub_group();
+        const int lane=sg.get_local_linear_id();
+        const int tiles=(rows+NB*16-1)/(NB*16);
+        const int index=it.get_global_linear_id()/16, tile=index%tiles, t=index/tiles*8;
+        if (t>=m) return;
+        const uint16_t *a=p+size_t(t)*cols*3;
+        const uint32_t *base=w+size_t(tile*NB)*(cols/16)*words;
+        b70nv_float8 total[NB]{};
+        for (int segment=0; segment<cols/256; ++segment) {
+            b70nv_float8 sum[NB]{}, chain[NB]{};
+            #pragma unroll 2
+            for (int k=0; k<16; ++k) {
+                const auto a0=sycl::bit_cast<b70nv_short8>(nv::block_read8(a,lane));
+                const auto a1=sycl::bit_cast<b70nv_short8>(nv::block_read8(a+128,lane));
+                const auto a2=sycl::bit_cast<b70nv_short8>(nv::block_read8(a+256,lane));
+                #pragma unroll
+                for (int j=0; j<NB; ++j) {
+                    const uint32_t *wp=base+size_t(j)*(cols/16)*words;
+                    const auto b=weight_operand<Type>(wp,lane);
+                    auto v=nv::dpas<8>(a0,b,chain[j]);
+                    v=nv::dpas<8>(a1,b,v);
+                    v=nv::dpas<8>(a2,b,v);
+                    if (Type == GGML_Q6_K || (k&1)) {
+                        const float scale=Type==GGML_BF16 ? 1.0f : sycl::bit_cast<float>(wp[64+lane]);
+                        #pragma unroll
+                        for (int r=0; r<8; ++r) sum[j][r]=sycl::fma(scale,v[r],sum[j][r]);
+                        chain[j]=nv::c_zero<8>();
+                    } else chain[j]=v;
+                }
+                a+=384; base+=words;
+            }
+            #pragma unroll
+            for (int j=0; j<NB; ++j) total[j]+=sum[j];
+        }
+        #pragma unroll
+        for (int j=0; j<NB; ++j) {
+            const int row=(tile*NB+j)*16+lane;
+            if (row<rows) {
+                #pragma unroll
+                for (int r=0; r<8; ++r) if (t+r<m) y[size_t(t+r)*rows+row]=total[j][r];
+            }
+        }
+    }
+};
+
+template<uint32_t Type, int NB>
+inline void prefill_projection(sycl::queue &q, const ProjectionJob &j, int m, int cols) {
+    const size_t nsg=size_t((m+7)/8)*((j.rows+16*NB-1)/(16*NB));
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>((nsg+7)/8*128,128),
+        ProjectionPrefill<Type,NB>{{},reinterpret_cast<const uint32_t*>(j.weight),j.parts,j.y,j.rows,cols,m}));
+}
+
+template<int Segs, bool List> struct ProjectionDecode : KernelProperties {
+    ProjectionList list;
+    sycl::local_accessor<float,1> partial;
+    template<uint32_t Type>
+    float segment(const ProjectionJob &job, int tile, int seg, int lane) const {
+        constexpr int words=Type==GGML_BF16 ? 128 : 80;
+        const auto *wp=reinterpret_cast<const uint32_t*>(job.weight) + size_t(tile*Segs+seg)*16*words;
+        float sum=0.0f, chain=0.0f;
+        #pragma unroll 2
+        for (int k=0; k<16; ++k) {
+            const int ix=seg*256+k*16+lane;
+            const auto b=weight_operand<Type>(wp,lane);
+            uint16_t a0,a1,a2;
+            if constexpr (List) {
+                a0=job.parts[ix]; a1=job.parts[Segs*256+ix]; a2=job.parts[2*Segs*256+ix];
+            } else nvfp4::detail::split3(job.x[ix],a0,a1,a2);
+            chain=nvfp4::detail::dpas<1>(static_cast<short>(a0),b,chain);
+            chain=nvfp4::detail::dpas<1>(static_cast<short>(a1),b,chain);
+            chain=nvfp4::detail::dpas<1>(static_cast<short>(a2),b,chain);
+            if (Type==GGML_Q6_K || (k&1)) {
+                const float scale=Type==GGML_BF16 ? 1.0f : sycl::bit_cast<float>(wp[64+lane]);
+                sum=sycl::fma(scale,chain,sum);
+                chain=0.0f;
+            }
+            wp+=words;
+        }
+        return sum;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg=it.get_sub_group();
+        const int lane=sg.get_local_linear_id(), worker=sg.get_group_linear_id();
+        int tile=it.get_group_linear_id();
+        ProjectionJob j=list.jobs[0];
+        if constexpr (List) {
+            #pragma unroll
+            for (int i=0; i<7; ++i) {
+                const int tiles=(j.rows+15)/16;
+                if (tile>=tiles) { tile-=tiles; j=list.jobs[i+1]; }
+                else break;
+            }
+        }
+        // One subgroup folds two adjacent K-segments. All segment sums are
+        // still added individually in ascending order by subgroup zero.
+        #pragma unroll
+        for (int h=0; h<2; ++h) {
+            const int seg=2*worker+h;
+            if (seg<Segs) {
+                float s;
+                if constexpr (!List) s=segment<GGML_Q8_0>(j,tile,seg,lane);
+                else if (j.type==GGML_BF16) s=segment<GGML_BF16>(j,tile,seg,lane);
+                else if (j.type==GGML_Q6_K) s=segment<GGML_Q6_K>(j,tile,seg,lane);
+                else s=segment<GGML_Q8_0>(j,tile,seg,lane);
+                partial[seg*16+lane]=s;
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (!worker && tile*16+lane<j.rows) {
+            float total=0;
+            #pragma unroll
+            for (int s=0; s<Segs; ++s) total+=partial[s*16+lane];
+            j.y[tile*16+lane]=total;
+        }
+    }
+};
+
+template<int Segs, bool List>
+inline void decode_projections(sycl::queue &q, const ProjectionList &l, int tiles) {
+    constexpr int wg=((Segs+1)/2)*16;
+    ::b70::prof_emit(q.submit([&](sycl::handler &h){
+        sycl::local_accessor<float,1> p(Segs*16,h);
+        h.parallel_for(sycl::nd_range<1>(size_t(tiles)*wg,wg),ProjectionDecode<Segs,List>{{},l,p});
+    }));
+}
+} // namespace dense_detail
+
+// The sidecar consists of the unscaled integer
+// codes converted exactly to BF16, retaining a separate FP32 scale per step.
+inline size_t projection_xmx_bytes(int rows,int cols) {
+    return size_t((rows+31)/32)*(cols/16)*288*sizeof(uint32_t);
+}
+inline void expand_projection_xmx(uint32_t type,int rows,int cols,const uint8_t *packed,uint32_t *dest) {
+    if (!packed || !dest || (type!=GGML_Q8_0 && type!=GGML_Q6_K) || !rows || cols%256)
+        throw std::invalid_argument("expanded Inkling projection");
+    const int steps=cols/16, tiles=(rows+15)/16;
+    std::fill_n(dest,projection_xmx_bytes(rows,cols)/4,0u);
+    for (int tile=0;tile<tiles;++tile) {
+        for (int k=0;k<steps;++k) {
+            const uint8_t *p=packed+(size_t(tile)*steps+k)*320;
+            uint32_t *d=dest+((size_t(tile/2)*steps+k)*2+tile%2)*144;
+            for (int j=0;j<8;++j) {
+                for (int lane=0;lane<16;++lane) {
+                    const uint8_t *pair=p+(j/2*16+lane)*4+(j%2)*2;
+                    const uint32_t lo=std::bit_cast<uint32_t>(float(static_cast<int8_t>(pair[0])));
+                    const uint32_t hi=std::bit_cast<uint32_t>(float(static_cast<int8_t>(pair[1])));
+                    d[j*16+lane]=(lo>>16)|hi;
+                }
+            }
+            std::memcpy(d+128,p+256,64);
+        }
+    }
+}
+
+namespace dense_detail {
+// Neighboring subgroups reuse one pair of BF16 weight tiles across 32 tokens.
+// Each subgroup maintains two independent 8x16 DPAS chains. Fold each 256-K
+// group before starting the next, with no private arrays indexed at runtime.
+template<bool Q6> struct ProjectionWide : KernelProperties {
+    const uint32_t *w;
+    const uint16_t *p;
+    float *y;
+    int rows, cols, m;
+    void operator()(sycl::nd_item<1> it) const {
+        namespace nv=nvfp4::detail;
+        const auto sg=it.get_sub_group();
+        const int lane=sg.get_local_linear_id(), s=sg.get_group_linear_id();
+        const int gm=(m+31)/32, group=it.get_group_linear_id();
+        const int t=(group%gm*4+s%4)*8, n=(group/gm*2+s/4)*32;
+        if (t>=m || n>=rows) return;
+        const uint16_t *pa=p+size_t(t)*3*cols;
+        const uint32_t *wp=w+size_t(n/32)*(cols/16)*288;
+        b70nv_float8 total0{},total1{};
+        for (int g=0;g<cols/256;++g) {
+            b70nv_float8 sum0{},sum1{},c0{},c1{};
+            #pragma unroll 1
+            for (int pair=0;pair<8;++pair) {
+                #pragma unroll
+                for (int half=0;half<2;++half) {
+                    const auto b0=sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(wp,lane));
+                    const auto b1=sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(wp+144,lane));
+                    #pragma unroll
+                    for(int part=0;part<3;++part) {
+                        const auto a=sycl::bit_cast<b70nv_short8>(nv::block_read8(pa+part*128,lane));
+                        c0=nv::dpas<8>(a,b0,c0);
+                        c1=nv::dpas<8>(a,b1,c1);
+                    }
+                    if (Q6 || half==1) {
+                        const float sc0=sycl::bit_cast<float>(wp[128+lane]);
+                        const float sc1=sycl::bit_cast<float>(wp[272+lane]);
+                        #pragma unroll
+                        for(int r=0;r<8;++r) {
+                            sum0[r]=sycl::fma(sc0,c0[r],sum0[r]);
+                            sum1[r]=sycl::fma(sc1,c1[r],sum1[r]);
+                        }
+                        c0=nv::c_zero<8>(); c1=nv::c_zero<8>();
+                    }
+                    pa+=384; wp+=288;
+                }
+            }
+            total0+=sum0; total1+=sum1;
+        }
+        #pragma unroll
+        for(int r=0;r<8;++r) if(t+r<m) {
+            if(n+lane<rows) y[size_t(t+r)*rows+n+lane]=total0[r];
+            if(n+16+lane<rows) y[size_t(t+r)*rows+n+16+lane]=total1[r];
+        }
+    }
+};
+template<bool Q6>
+inline void expanded_prefill(sycl::queue &q,const uint32_t *expanded,const ProjectionJob &j,int m,int cols) {
+    const size_t groups=size_t((m+31)/32)*((j.rows+63)/64);
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups*128,128),
+        ProjectionWide<Q6>{{},expanded,j.parts,j.y,j.rows,cols,m}));
+}
+// A 64-token by 64-feature workgroup shares four consecutive K steps of
+// unscaled BF16 weights across eight DPAS token tiles. Alternate SLM buffers
+// let the group stage the next weights while consuming the current group.
+template<bool Q6> struct ProjectionTile : KernelProperties {
+    const uint32_t *weights;
+    const uint16_t *parts;
+    float *y;
+    int rows,cols,m;
+    sycl::local_accessor<uint32_t,1> local;
+    void operator()(sycl::nd_item<1> it) const {
+        namespace nv=nvfp4::detail;
+        constexpr int SM=8, SR=2, KC=4, pitch=128+16;
+        constexpr int bufsize=SR*2*KC*pitch;
+        const auto sg=it.get_sub_group();
+        const int lane=sg.get_local_linear_id(), sub=sg.get_group_linear_id();
+        const int mt=sub%SM, nt=sub/SM;
+        const int ng=(rows+SR*32-1)/(SR*32),gid=it.get_group_linear_id();
+        const int t=(gid/ng*SM+mt)*8,n=(gid%ng*SR+nt)*32;
+        const int wb=mt/KC, kk=mt%KC, steps=cols/16;
+        const int safe_n=sycl::min(n,(rows-1)/32*32), safe_t=sycl::min(t,(m-1)/8*8);
+        const uint16_t *pa=parts+size_t(safe_t)*cols*3;
+        const uint32_t *wp=weights+size_t(safe_n/32)*steps*288+(kk*2+wb)*144;
+        uint32_t *sl=&local[0];
+        auto produce=[&](int chunk) {
+            const uint32_t *wg=wp+size_t(chunk)*KC*288;
+            const auto vals=weight_block<b70nv_uint8>(wg,lane);
+            uint32_t *dst=sl+(chunk%2)*bufsize+((nt*2+wb)*KC+kk)*pitch+lane;
+            #pragma unroll
+            for(int i=0;i<8;++i) dst[i*16]=vals[i];
+            dst[128]=wg[128+lane];
+        };
+        auto take=[&](const uint32_t *p) {
+#ifdef __SYCL_DEVICE_ONLY__
+            auto addr=sycl::address_space_cast<sycl::access::address_space::local_space,sycl::access::decorated::yes>(p);
+            return sycl::bit_cast<b70nv_int8>(__spirv_SubgroupBlockReadINTEL<b70nv_uint8>(addr.get_decorated()));
+#else
+            b70nv_int8 v;
+            for(int i=0;i<8;++i) v[i]=int(p[i*16+lane]);
+            return v;
+#endif
+        };
+        b70nv_float8 tot0{},tot1{};
+        produce(0);
+        it.barrier(sycl::access::fence_space::local_space);
+        for(int seg=0;seg<steps/16;++seg) {
+            b70nv_float8 s0{},s1{};
+            for(int chunk=seg*(16/KC);chunk<(seg+1)*(16/KC);++chunk) {
+                if(chunk+1<steps/KC) produce(chunk+1);
+                b70nv_float8 c0{},c1{};
+                #pragma unroll
+                for(int k=0;k<KC;++k) {
+                    const uint32_t *p=sl+(chunk%2)*bufsize+(nt*2*KC+k)*pitch;
+                    const auto b0=take(p), b1=take(p+KC*pitch);
+                    #pragma unroll
+                    for(int part=0;part<3;++part) {
+                        const auto a=sycl::bit_cast<b70nv_short8>(nv::block_read8(pa+part*128,lane));
+                        c0=nv::dpas<8>(a,b0,c0); c1=nv::dpas<8>(a,b1,c1);
+                    }
+                    if(Q6 || k%2) {
+                        float d0=sycl::bit_cast<float>(p[128+lane]),d1=sycl::bit_cast<float>(p[KC*pitch+128+lane]);
+                        #pragma unroll
+                        for(int r=0;r<8;++r) {
+                            s0[r]=sycl::fma(d0,c0[r],s0[r]); s1[r]=sycl::fma(d1,c1[r],s1[r]);
+                        }
+                        c0=nv::c_zero<8>(); c1=nv::c_zero<8>();
+                    }
+                    pa+=384;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            tot0+=s0; tot1+=s1;
+        }
+        #pragma unroll
+        for(int r=0;r<8;++r) if(t+r<m) {
+            if(n+lane<rows) y[size_t(t+r)*rows+n+lane]=tot0[r];
+            if(n+16+lane<rows) y[size_t(t+r)*rows+n+16+lane]=tot1[r];
+        }
+    }
+};
+template<bool Q6>
+inline void tiled_prefill(sycl::queue &q,const uint32_t *w,const ProjectionJob &j,int m,int cols) {
+    constexpr int SM=8, SR=2;
+    const size_t groups=size_t((m+SM*8-1)/(SM*8))*((j.rows+SR*32-1)/(SR*32));
+    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t,1> slm(2*SR*SM*144,h);
+        h.parallel_for(sycl::nd_range<1>(groups*SM*SR*16,SM*SR*16),
+            ProjectionTile<Q6>{{},w,j.parts,j.y,j.rows,cols,m,slm});
+    }));
+}
+} // namespace dense_detail
+
+// Packed M=1 Q8/Q6 weights. Each 256-column group contains precisely the GGUF
+// codes and scales belonging to sixteen output rows (no lossy conversion).
+inline size_t projection_decode_bytes(uint32_t type,int rows,int cols) {
+    if ((type!=GGML_Q6_K && type!=GGML_Q8_0) || rows<=0 || cols<=0 || cols%256)
+        throw std::invalid_argument("compact Inkling projection shape");
+    return size_t((rows+15)/16)*(cols/256)*(type==GGML_Q6_K ? 3360 : 4352);
+}
+
+inline void pack_projection_decode(uint32_t type,int rows,int cols,const uint8_t *raw,uint32_t *dst) {
+    const size_t bytes=projection_decode_bytes(type,rows,cols);
+    std::fill_n(dst,bytes/4,0u);
+    const bool q6=type==GGML_Q6_K;
+    const size_t stride=ggml_row_bytes(type,cols);
+    for(int r=0;r<rows;++r) for(int g=0;g<cols/256;++g) {
+        const uint8_t *src=raw+size_t(r)*stride+size_t(g)*(q6?210:272);
+        uint32_t *wp=dst+(size_t(r/16)*(cols/256)+g)*(q6?840:1088);
+        const int l=r%16;
+        if (q6) {
+            std::memcpy(reinterpret_cast<uint8_t*>(wp+832)+2*l,src+208,2);
+            for(int step=0;step<16;++step) {
+                wp[768+step/4*16+l]|=uint32_t(src[192+step])<<(8*(step%4));
+                for(int k=0;k<16;++k) {
+                    const auto c=uint32_t(dense_detail::q6_code(src,step*16+k)+32);
+                    wp[step*48+(k/8)*16+l]|=(c&15)<<(4*(k%8));
+                    wp[step*48+32+l]|=(c>>4)<<(2*k);
+                }
+            }
+        } else {
+            for(int block=0;block<8;++block) {
+                const uint8_t *v=src+block*34;
+                uint16_t sc;
+                std::memcpy(&sc,v,2);
+                wp[1024+block/2*16+l]|=uint32_t(sc)<<(16*(block%2));
+                for(int i=0;i<8;++i)
+                    std::memcpy(wp+(block*8+i)*16+l,v+2+i*4,4);
+            }
+        }
+    }
+}
+
+struct ProjectionTail {
+    const float *w = nullptr, *in = nullptr, *residual = nullptr;
+    float *state = nullptr, *y = nullptr, *out = nullptr;
+    float scale = 0;
+
+    void store(int row,float value) const {
+        const float *v=in+3*row, *coef=w+4*row;
+        float sum=0;
+        #pragma unroll
+        for (int k=0;k<4;++k) {
+            const float x=k<3 ? v[k] : value;
+#ifdef INK_NO_FMA
+            sum=sum+x*coef[k];
+#else
+            sum=sycl::fma(x,coef[k],sum);
+#endif
+        }
+        const float conv=(value+sum)*scale;
+        if (y) y[row]=conv;
+        if (out) out[row]=residual[row]+conv;
+        float *s=state+3*row;
+        s[0]=v[1]; s[1]=v[2]; s[2]=value;
+    }
+};
+
+namespace dense_detail {
+inline uint32_t bf_pair(int a,int b) {
+    return (sycl::bit_cast<uint32_t>(float(a))>>16)|sycl::bit_cast<uint32_t>(float(b));
+}
+template<bool Q6, int H>
+inline b70nv_int8 decode_b(const b70nv_uint8 &codes,const DenseWords4 &hi) {
+    b70nv_int8 b;
+    #pragma unroll
+    for(int p=0;p<8;++p) {
+        if constexpr (Q6) {
+            const uint32_t lo=codes[H*2+p/4]>>(8*(p%4)), high=hi[H]>>(4*p);
+            const int v0=static_cast<int>((lo&15)|((high&3)<<4))-32;
+            const int v1=static_cast<int>(((lo>>4)&15)|(((high>>2)&3)<<4))-32;
+            b[p]=bf_pair(v0,v1);
+        } else {
+            const uint32_t pair=codes[H*4+p/2]>>(16*(p%2));
+            b[p]=bf_pair(static_cast<int8_t>(pair),static_cast<int8_t>(pair>>8));
+        }
+    }
+    return b;
+}
+
+template<int Segs, bool List, int SGPerRow>
+struct CompactProjectionDecode : KernelProperties {
+    ProjectionList jobs;
+    ProjectionTail tail;
+    sycl::local_accessor<float,1> slm;
+    template<uint32_t Type>
+    float group(const ProjectionJob &j,int tile,int g,int lane) const {
+        constexpr bool q6=Type==GGML_Q6_K, bf=Type==GGML_BF16;
+        constexpr int GW=bf ? 2048 : q6 ? 840 : 1088;
+        const auto *wp=reinterpret_cast<const uint32_t*>(j.weight)+(size_t(tile)*Segs+g)*GW;
+        DenseWords4 scales{};
+        float ds=1;
+        if constexpr (!bf) scales=weight_block<DenseWords4>(wp+(q6?768:1024),lane);
+        if constexpr (q6)
+            ds=static_cast<float>(sycl::bit_cast<sycl::half>(reinterpret_cast<const uint16_t*>(wp+832)[lane]));
+        float sum=0;
+        #pragma unroll 1
+        for(int block=0;block<8;++block) {
+            b70nv_uint8 codes{};
+            DenseWords4 hi{};
+            if constexpr (q6) {
+                // Two consecutive 16-column steps, four low-nibble and two
+                // high-bit words per lane. Each step is 48 words.
+                #pragma unroll
+                for (int h=0;h<2;++h) {
+                    const uint32_t *w=wp+block*96+h*48;
+                    codes[h*2]=w[lane]; codes[h*2+1]=w[16+lane]; hi[h]=w[32+lane];
+                }
+            } else if constexpr (!bf) codes=weight_block<b70nv_uint8>(wp+block*128,lane);
+            float chain=0;
+            auto step=[&]<int H>() {
+                b70nv_int8 b;
+                if constexpr (bf) b=sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(wp+(block*2+H)*128,lane));
+                else b=decode_b<q6,H>(codes,hi);
+                const int k=g*256+block*32+H*16+lane;
+                uint16_t a0,a1,a2;
+                if constexpr (List) {
+                    a0=j.parts[k]; a1=j.parts[Segs*256+k]; a2=j.parts[2*Segs*256+k];
+                } else nvfp4::detail::split3(j.x[k],a0,a1,a2);
+                chain=nvfp4::detail::dpas<1>(static_cast<short>(a0),b,chain);
+                chain=nvfp4::detail::dpas<1>(static_cast<short>(a1),b,chain);
+                chain=nvfp4::detail::dpas<1>(static_cast<short>(a2),b,chain);
+                if constexpr (q6) {
+                    const int step=block*2+H;
+                    const float scale=ds*static_cast<int8_t>(scales[step/4]>>(8*(step%4)));
+                    sum=sycl::fma(scale,chain,sum);
+                    chain=0;
+                }
+            };
+            step.template operator()<0>();
+            step.template operator()<1>();
+            if constexpr (!q6) {
+                const auto bits=static_cast<uint16_t>(scales[block/2]>>(16*(block%2)));
+                const float scale=bf ? 1.0f : static_cast<float>(sycl::bit_cast<sycl::half>(bits));
+                sum=sycl::fma(scale,chain,sum);
+            }
+        }
+        return sum;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg=it.get_sub_group();
+        const int worker=sg.get_group_linear_id(), lane=sg.get_local_linear_id();
+        int tile=it.get_group_linear_id();
+        ProjectionJob j=jobs.jobs[0];
+        if constexpr (List) {
+            #pragma unroll
+            for(int i=0;i<7;++i) {
+                const int tiles=(j.rows+15)/16;
+                if(tile<tiles) break;
+                tile-=tiles;
+                j=jobs.jobs[i+1];
+            }
+        }
+        constexpr int per=(Segs+SGPerRow-1)/SGPerRow;
+        #pragma unroll 1
+        for(int g=worker*per;g<sycl::min((worker+1)*per,Segs);++g) {
+            float val;
+            if constexpr (!List) val=group<GGML_Q8_0>(j,tile,g,lane);
+            else if(j.type==GGML_Q8_0) val=group<GGML_Q8_0>(j,tile,g,lane);
+            else if(j.type==GGML_Q6_K) val=group<GGML_Q6_K>(j,tile,g,lane);
+            else val=group<GGML_BF16>(j,tile,g,lane);
+            slm[g*16+lane]=val;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if(!worker && tile*16+lane<j.rows) {
+            float v=0;
+            #pragma unroll
+            for(int g=0;g<Segs;++g) v+=slm[g*16+lane];
+            const int row=tile*16+lane;
+            if constexpr (!List) {
+                if(tail.w) { tail.store(row,v); return; }
+            }
+            j.y[row]=v;
+        }
+    }
+};
+template<int Segs,bool List,int SGPerRow>
+inline void compact_decode(sycl::queue &q,const ProjectionList &jobs,int tiles,ProjectionTail tail={}) {
+    constexpr int wg=SGPerRow*16;
+    ::b70::prof_emit(q.submit([&](sycl::handler &h){
+        sycl::local_accessor<float,1> partial(Segs*16,h);
+        h.parallel_for(sycl::nd_range<1>(size_t(tiles)*wg,wg),
+                       CompactProjectionDecode<Segs,List,SGPerRow>{{},jobs,tail,partial});
+    }));
+}
+// Each subgroup reads all three BF16 planes for eight K steps up front.
+// Nine subgroups own the nine 256-column segments; only the final, ordered
+// reduction crosses subgroup boundaries. The eight inline job descriptors
+// keep the packed rows, projected output and exclusive row-tile limit together.
+struct CompactJob {
+    const uint32_t *w;
+    const uint16_t *x;
+    float *out;
+    int end, packed;
+};
+struct CompactJobs { CompactJob j[8]{}; };
+struct GroupedInputDecode : KernelProperties {
+    CompactJobs jobs;
+    sycl::local_accessor<float,1> partial;
+    template<uint32_t Type>
+    float segment(const CompactJob &j,int tile,int g,int lane) const {
+        constexpr bool q6=Type==GGML_Q6_K,bf=Type==GGML_BF16;
+        constexpr int GW=bf?2048:q6?840:1088;
+        const uint32_t *wp=j.w+(tile*9+g)*GW;
+        DenseWords4 sc{};float ds=1;
+        if constexpr(!bf) sc=weight_block<DenseWords4>(wp+(q6?768:1024),lane);
+        if constexpr(q6) ds=float(sycl::bit_cast<sycl::half>(reinterpret_cast<const uint16_t*>(wp+832)[lane]));
+        float sum=0;
+        #pragma unroll 1
+        for(int q=0;q<2;++q) {
+            b70nv_ushort8 a0{},a1{},a2{};
+            {
+                const uint16_t *p=j.x+g*256+q*128;
+                a0=nvfp4::detail::block_read8(p,lane);a1=nvfp4::detail::block_read8(p+2304,lane);a2=nvfp4::detail::block_read8(p+4608,lane);
+            }
+            auto run=[&]<int I>() {
+                const int blk=q*4+I;
+                b70nv_uint8 codes{}; DenseWords4 hi{};
+                if constexpr(q6){
+                    #pragma unroll
+                    for(int h=0;h<2;++h){const uint32_t *v=wp+blk*96+h*48;codes[h*2]=v[lane];codes[h*2+1]=v[16+lane];hi[h]=v[32+lane];}
+                }else if constexpr(!bf) codes=weight_block<b70nv_uint8>(wp+blk*128,lane);
+                float c=0;
+                auto step=[&]<int H>(){
+                    b70nv_int8 b;
+                    if constexpr(bf) b=sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(wp+(blk*2+H)*128,lane));
+                    else b=decode_b<q6,H>(codes,hi);
+                    const short x0=short(a0[2*I+H]), x1=short(a1[2*I+H]), x2=short(a2[2*I+H]);
+                    c=nvfp4::detail::dpas<1>(x0,b,c);
+                    c=nvfp4::detail::dpas<1>(x1,b,c);
+                    c=nvfp4::detail::dpas<1>(x2,b,c);
+                    if constexpr(q6){const float d=ds*static_cast<int8_t>(sc[q*2+I/2]>>(8*((I%2)*2+H)));sum=sycl::fma(d,c,sum);c=0;}
+                };
+                step.template operator()<0>();step.template operator()<1>();
+                if constexpr(!q6) {
+                    const uint16_t bits=uint16_t(sc[q*2+I/2]>>(16*(I%2)));
+                    sum=sycl::fma(bf?1.0f:float(sycl::bit_cast<sycl::half>(bits)),c,sum);
+                }
+            };
+            run.template operator()<0>();run.template operator()<1>();run.template operator()<2>();run.template operator()<3>();
+        }
+        return sum;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg=it.get_sub_group();const int l=sg.get_local_linear_id(),sgid=sg.get_group_linear_id();
+        const int group=it.get_group_linear_id();
+        CompactJob j=jobs.j[0];int begin=0;
+        #pragma unroll
+        for(int i=1;i<8;++i) if(group>=jobs.j[i-1].end) {begin=jobs.j[i-1].end;j=jobs.j[i];}
+        const int tile=group-begin,type=j.packed>>16,rows=j.packed&65535;
+        float sum;
+        if(type==GGML_Q8_0) sum=segment<GGML_Q8_0>(j,tile,sgid,l);
+        else if(type==GGML_Q6_K) sum=segment<GGML_Q6_K>(j,tile,sgid,l);
+        else sum=segment<GGML_BF16>(j,tile,sgid,l);
+        partial[sgid*16+l]=sum;
+        it.barrier(sycl::access::fence_space::local_space);
+        if(!sgid && tile*16+l<rows) {
+            float sum=0;
+            #pragma unroll
+            for(int g=0;g<9;++g) sum+=partial[g*16+l];
+            j.out[tile*16+l]=sum;
+        }
+    }
+};
+inline void grouped_input_decode(sycl::queue &q,const ProjectionList &jobs,int tiles){
+    constexpr int SGW=9;
+    CompactJobs js{};int end=0;
+    for(int i=0;i<8;++i){
+        if(i>=jobs.n) { js.j[i].end=end;continue; }
+        const auto &j=jobs.jobs[i];end+=(j.rows+15)/16;
+        js.j[i]={reinterpret_cast<const uint32_t*>(j.weight),j.parts,j.y,end,int(j.type<<16)|j.rows};
+    }
+    ::b70::prof_emit(q.submit([&](sycl::handler &h){
+        sycl::local_accessor<float,1> p(144,h);
+        h.parallel_for(sycl::nd_range<1>(tiles*SGW*16,SGW*16),GroupedInputDecode{{},js,p});
+    }));
+}
+} // namespace dense_detail
+
+inline size_t projection_part_cells(int m, int cols) {
+    return size_t((m+7)/8)*8*cols*3;
+}
+
+inline void split_projection_input(sycl::queue &q, const float *x, uint16_t *parts, int m, int cols) {
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(projection_part_cells(m,cols)/3,128),
+                                       dense_detail::ProjectionSplit{{},x,parts,cols,m}));
+}
+
+// For M>=8 call split_projection_input once per distinct x before launch.
+// For M=1 the input projections use the fused normalization's split planes.
+inline void project_attention(sycl::queue &q, const ProjectionList &list, int m, int cols,
+                              ProjectionTail tail = {}) {
+    ProjectionList decode{}, compact{};
+    int tiles=0, compact_tiles=0;
+    for (int i=0; i<list.n; ++i) {
+        const auto &job=list.jobs[i];
+        if (m==1 && cols==3072 && job.type==GGML_Q8_0) {
+            ProjectionList o{}; o.jobs[0]=job; o.n=1;
+            if (job.compact) {
+                o.jobs[0].weight=reinterpret_cast<const uint8_t*>(job.compact);
+                dense_detail::compact_decode<12,false,6>(q,o,(job.rows+15)/16,tail);
+            } else dense_detail::decode_projections<12,false>(q,o,(job.rows+15)/16);
+        } else if (!dense_detail::xmx_type(job.type) || (m>1 && m<8)) {
+            dense(q,job.type,job.weight,job.rows,cols,job.x,m,job.y);
+        } else if (m>=8 && job.expanded) {
+            auto run=[&]<bool Q6>() {
+                if (m>=512) dense_detail::tiled_prefill<Q6>(q,job.expanded,job,m,cols);
+                else dense_detail::expanded_prefill<Q6>(q,job.expanded,job,m,cols);
+            };
+            if (job.type==GGML_Q8_0) run.template operator()<false>();
+            else run.template operator()<true>();
+        } else if (m==1 && cols != 2304) {
+            dense(q,job.type,job.weight,job.rows,cols,job.x,m,job.y);
+        } else if (m==1) {
+            if (job.compact || job.type==GGML_BF16) {
+                auto &j=compact.jobs[compact.n++];
+                j=job;
+                if (job.compact) j.weight=reinterpret_cast<const uint8_t*>(job.compact);
+                compact_tiles+=(job.rows+15)/16;
+            } else {
+                decode.jobs[decode.n++]=job;
+                tiles+=(job.rows+15)/16;
+            }
+        } else {
+            auto run=[&]<uint32_t T>() {
+                if (job.rows%32==0) dense_detail::prefill_projection<T,2>(q,job,m,cols);
+                else dense_detail::prefill_projection<T,1>(q,job,m,cols);
+            };
+            if (job.type==GGML_Q8_0) run.template operator()<GGML_Q8_0>();
+            else if (job.type==GGML_Q6_K) run.template operator()<GGML_Q6_K>();
+            else run.template operator()<GGML_BF16>();
+        }
+    }
+    if (compact.n) dense_detail::grouped_input_decode(q,compact,compact_tiles);
+    if (decode.n) {
+        if (cols!=2304) throw std::invalid_argument("Inkling grouped decode projection width");
+        dense_detail::decode_projections<9,true>(q,decode,tiles);
+    }
+}
+
 // Look up token embeddings directly in the original Q8_0 rows.
 inline void embedding_q8(sycl::queue &q, const uint8_t *raw, const int32_t *ids, int M, int cols, float *y) {
     if (!raw || !ids || !y || M <= 0 || cols <= 0 || cols % 32) throw std::invalid_argument("Inkling embedding");
-    q.parallel_for(sycl::nd_range<1>(size_t(M)*cols,16),dense_detail::Embed{{},raw,ids,y,cols});
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(M)*cols,16),dense_detail::Embed{{},raw,ids,y,cols}));
 }
 } // namespace b70::inkling_ops
 #if !defined(__SYCL_DEVICE_ONLY__)
@@ -406,7 +1188,7 @@ inline void output_q6(sycl::queue &q, const uint32_t *w, int rows, int cols, con
     if (!w || !x || !logits || M <= 0) throw std::invalid_argument("Q6 vocabulary projection");
     auto run = [&]<int MT>() {
         const size_t groups = (size_t(rows)+7)/8 * ((size_t(M)+MT-1)/MT);
-        q.parallel_for(sycl::nd_range<1>(groups*128,128),dense_detail::PackedHead<MT>{{},w,x,logits,cols,rows,M});
+        prof_emit(q.parallel_for(sycl::nd_range<1>(groups*128,128),dense_detail::PackedHead<MT>{{},w,x,logits,cols,rows,M}));
     };
     if (M==1) run.template operator()<1>();
     else run.template operator()<4>();
@@ -415,9 +1197,9 @@ inline void softcap_argmax(sycl::queue &q, float *logits, int M, int stride, int
                                 int32_t *ids, int32_t *parts) {
     if (!logits || !ids || !parts || M <= 0 || stride < vocab || vocab <= 0 || !std::isfinite(cap))
         throw std::invalid_argument("Inkling parallel softcap and argmax");
-    q.parallel_for(sycl::nd_range<1>(size_t(M)*64*128,128),
-                   dense_detail::CapPart{{},logits,parts,stride,vocab,cap,cap>0 ? 1.0f/cap : 0.0f});
-    q.parallel_for(sycl::nd_range<1>(size_t(M)*64,64),dense_detail::FoldIds{{},logits,parts,ids,stride,vocab});
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(M)*64*128,128),
+                   dense_detail::CapPart{{},logits,parts,stride,vocab,cap,cap>0 ? 1.0f/cap : 0.0f}));
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(M)*64,64),dense_detail::FoldIds{{},logits,parts,ids,stride,vocab}));
 }
 } // namespace b70::inkling_ops
 
@@ -479,7 +1261,7 @@ struct ExpertRoute {
 inline void route(sycl::queue &q, const float *logits, const float *bias, float scale,
                   int32_t *ids, float *weights, int M) {
     if (M < 1 || !logits || !ids || !weights) throw std::invalid_argument("Inkling router inputs");
-    q.parallel_for(sycl::nd_range<1>(size_t(M) * 16, 16), ExpertRoute{logits, bias, scale, ids, weights});
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(M) * 16, 16), ExpertRoute{logits, bias, scale, ids, weights}));
 }
 
 namespace expert_detail {
@@ -557,41 +1339,74 @@ inline bool supported(int type) {
     return type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_IQ4_XS ||
            type == GGML_Q5_0 || type == GGML_IQ4_NL;
 }
-inline size_t unit_words(bool affine) { return (affine ? 10 : 9) * 16; }
+template <int F>
+constexpr bool fifth_bit = F == GGML_Q5_K || F == GGML_Q5_0;
+
+inline size_t unit_words(int type) {
+    const bool high = type == GGML_Q5_K || type == GGML_Q5_0;
+    const bool affine = type == GGML_Q5_K || type == GGML_Q4_K;
+    return 16 * (5 + high + affine);
+}
+
+// Four interleaved nibble planes, optional fifth-bit plane, and the original FP32
+// scale and affine correction. Each plane covers the same sixteen output rows.
 template<int T>
 inline void pack(const uint8_t *raw, int rows, int cols, uint32_t *dst) {
     using namespace expert_detail;
-    const size_t rb = size_t(cols / block_cols<T>) * block_bytes<T>, blocks = cols / 32;
-    constexpr bool affine_t = affine<T>;
-    const size_t words = unit_words(affine_t);
-    for (int r = 0; r < rows; ++r) {
-        const int lane = r & 15;
-        for (size_t b = 0; b < blocks; ++b) {
-            const uint8_t *src = raw + size_t(r) * rb + b / (block_cols<T> / 32) * block_bytes<T>;
-            const int sub = int(b % (block_cols<T> / 32));
-            uint32_t *dst_row = dst + (size_t(r / 16) * blocks + b) * words + lane;
-            float scale, offset = 0;
-            block_params<T>(src, sub, scale, offset);
-            dst_row[8 * 16] = std::bit_cast<uint32_t>(scale);
-            if constexpr (affine_t) dst_row[9 * 16] = std::bit_cast<uint32_t>(offset);
-            for (int i = 0; i < 8; ++i) {
-                uint32_t codes = 0;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int q = static_cast<int>(signed_code<T>(src, sub, 4 * i + j));
-                    codes |= uint32_t(q & 255) << (8 * j);
+    const int nb = cols / 32;
+    const size_t row_bytes = size_t(cols / block_cols<T>) * block_bytes<T>;
+    constexpr int meta = 4 + fifth_bit<T>;
+    for (int row = 0; row < rows; ++row) {
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t *src = raw + row * row_bytes + (b / (block_cols<T> / 32)) * block_bytes<T>;
+            const int sub = b % (block_cols<T> / 32);
+            uint32_t *p = dst + (size_t(row / 16) * nb + b) * unit_words(T) + row % 16;
+            uint32_t high = 0;
+            for (int plane = 0; plane < 4; ++plane) {
+                uint32_t low = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int k = 8 * plane + j;
+                    int nib;
+                    if constexpr (affine<T>) {
+                        const int start = fifth_bit<T> ? 48 : 16;
+                        nib = src[start + 32 * (sub / 2) + k] >> (4 * (sub % 2));
+                        if constexpr (fifth_bit<T>) high |= ((uint32_t(src[16 + k]) >> sub) & 1u) << k;
+                    } else {
+                        constexpr int start = T == GGML_Q5_0 ? 6 : T == GGML_IQ4_XS ? 8 : 2;
+                        nib = src[start + sub * 16 + k % 16] >> (4 * (k / 16));
+                    }
+                    low |= uint32_t(nib & 15) << (4 * j);
                 }
-                dst_row[i * 16] = codes;
+                p[plane * 16] = low;
             }
+            if constexpr (T == GGML_Q5_0)
+                high = uint32_t(rd_u16(src + 2)) | (uint32_t(rd_u16(src + 4)) << 16);
+            if constexpr (fifth_bit<T>) p[4 * 16] = high;
+            float scale, offset = 0.f;
+            block_params<T>(src, sub, scale, offset);
+            p[meta * 16] = std::bit_cast<uint32_t>(scale);
+            if constexpr (affine<T>) p[(meta + 1) * 16] = std::bit_cast<uint32_t>(offset);
         }
     }
+}
+
+template<int T>
+inline uint32_t bf16_pair(unsigned i) {
+    auto bits = [](unsigned nib, unsigned high) {
+        float v;
+        if constexpr (T == GGML_IQ4_XS || T == GGML_IQ4_NL) v = iq4nl_val(nib);
+        else if constexpr (T == GGML_Q4_K) v = float(int(nib) - 8);
+        else v = float(int(nib | (high << 4)) - 16);
+        return sycl::bit_cast<uint32_t>(v) >> 16;
+    };
+    return bits(i & 15, (i >> 8) & 1) | (bits((i >> 4) & 15, (i >> 9) & 1) << 16);
 }
 
 #if !defined(__SYCL_DEVICE_ONLY__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpsabi"
 #endif
-template <int R, bool Gate, bool Affine>
+template <int R, bool Gate, int T>
 struct TailProduct {
     const uint32_t *W;
     const float *input, *sums, *scales;
@@ -601,6 +1416,7 @@ struct TailProduct {
     int rows, cols, segments;
     float beta, linear_beta;
     sycl::local_accessor<float, 1> partial;
+    sycl::local_accessor<uint32_t, 1> lut;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
             sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
@@ -622,7 +1438,13 @@ struct TailProduct {
 #pragma unroll
             for (int r = 0; r < R; ++r) slots[r] = first + r < tile_n[tile] ? tile_slot[tile * 16 + first + r] : -1;
         }
-        constexpr int words = (Affine ? 10 : 9) * 16;
+        constexpr bool Affine = expert_detail::affine<T>;
+        constexpr int meta = 4 + fifth_bit<T>;
+        constexpr int words = (meta + 1 + Affine) * 16;
+        constexpr unsigned entries = fifth_bit<T> ? 1024 : 256;
+        for (unsigned i = it.get_local_linear_id(); i < entries; i += it.get_local_range(1))
+            lut[i] = bf16_pair<T>(i);
+        sycl::group_barrier(it.get_group());
         const int nb = cols / 32;
         const size_t wt_tile = (size_t(expert) * (Gate ? 2 : 1) + side) * (rows / 16) + row_tile;
         const uint32_t *weights = W + wt_tile * nb * words;
@@ -647,23 +1469,18 @@ struct TailProduct {
 #ifdef __SYCL_DEVICE_ONLY__
                 b70nv_int8 B;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t c = p[(4 * h + j) * 16];
-#pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const float x = float(static_cast<int8_t>(c >> (16 * i)));
-                        const float y = float(static_cast<int8_t>(c >> (16 * i + 8)));
-                        B[2 * j + i] = sycl::bit_cast<int>((sycl::bit_cast<uint32_t>(x) >> 16) |
-                                                            (sycl::bit_cast<uint32_t>(y) & 0xffff0000u));
-                    }
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t pair = (p[(2 * h + j / 4) * 16] >> (8 * (j % 4))) & 255u;
+                    const uint32_t high = fifth_bit<T> ? (p[4 * 16] >> (16 * h + 2 * j)) & 3u : 0u;
+                    B[j] = sycl::bit_cast<int>(lut[pair | (high << 8)]);
                 }
                 acc = dpas<R>(a0, B, acc); acc = dpas<R>(a1, B, acc); acc = dpas<R>(a2, B, acc);
 #else
                 (void)a0; (void)a1; (void)a2;
 #endif
             }
-            const float scale = sycl::bit_cast<float>(p[8 * 16]);
-            const float offset = Affine ? sycl::bit_cast<float>(p[9 * 16]) : 0.f;
+            const float scale = sycl::bit_cast<float>(p[meta * 16]);
+            const float offset = Affine ? sycl::bit_cast<float>(p[(meta + 1) * 16]) : 0.f;
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 float g = sycl::fma(scale, c_get<R>(acc, r), c_get<R>(group, r));
@@ -692,23 +1509,258 @@ struct TailProduct {
 #pragma clang diagnostic pop
 #endif
 
-template<int R, bool Gate, bool Affine>
+// Prompt tiles retain each 256-input subtotal in its owning subgroup. Four
+// gate/up pairs (or eight down blocks) share a workgroup and its code-pair LUT.
+
+template<bool Gate, int T>
+struct PromptTail : dense_detail::KernelProperties {
+    const uint32_t *weights;
+    const float *sums, *scales;
+    const int32_t *ntiles, *tile_n, *tile_slot, *tile_exp;
+    const uint16_t *parts;
+    float *out;
+    int rows, cols;
+    float beta, lb;
+    sycl::local_accessor<float,1> gates;
+    sycl::local_accessor<uint32_t,1> lut;
+    void operator()(sycl::nd_item<2> it) const {
+#ifndef __SYCL_DEVICE_ONLY__
+        (void)it;
+#else
+        using namespace nvfp4::detail;
+        const auto sg = it.get_sub_group();
+        const int w = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+        const int first = (it.get_group(0) % 2) * 8, tile = it.get_group(0) / 2;
+        if (tile >= *ntiles || first >= tile_n[tile]) return;
+        const int count = sycl::min(8, tile_n[tile] - first);
+        const int expert = tile_exp[tile];
+        const int rowtile = Gate ? int(it.get_group(1))*4 + w/2 : int(it.get_group(1))*8 + w;
+        const int side = Gate ? w%2 : 0;
+        constexpr int meta = 4 + fifth_bit<T>;
+        constexpr bool affine = expert_detail::affine<T>;
+        constexpr int words = (meta + 1 + affine) * 16;
+        const int nb = cols / 32;
+        const size_t wt_tile = (size_t(expert) * (Gate ? 2 : 1) + side) * (rows/16) + rowtile;
+        const uint32_t *wp = weights + wt_tile * nb * words;
+        constexpr int entries = fifth_bit<T> ? 1024 : 256;
+        for (unsigned i = it.get_local_linear_id(); i < entries; i += 128) lut[i] = bf16_pair<T>(i);
+        sycl::group_barrier(it.get_group());
+        int slot = -1;
+        if constexpr (affine) {
+            if (lane < count) slot = tile_slot[tile*16 + first + lane];
+        }
+        auto total = c_zero<8>();
+        for (int b0 = 0; b0 < nb; b0 += 8) {
+            auto group = c_zero<8>();
+            for (int b = b0; b < sycl::min(nb,b0+8); ++b) {
+                const uint32_t *p = wp + size_t(b)*words + lane;
+                auto acc = c_zero<8>();
+#pragma unroll
+                for (int h=0; h<2; ++h) {
+#ifdef __SYCL_DEVICE_ONLY__
+                    b70nv_int8 B;
+                    const uint32_t lo = p[(2*h)*16], hi = p[(2*h+1)*16];
+                    const uint32_t high = fifth_bit<T> ? p[4*16] >> (16*h) : 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const unsigned pair = ((j<4 ? lo : hi) >> (8*(j%4))) & 255;
+                        B[j] = sycl::bit_cast<int>(lut[pair | (((high>>(2*j)) & 3)<<8)]);
+                    }
+                    const uint16_t *pa = parts + ((size_t(tile)*(cols/16)+2*b+h)*3*16+first)*16;
+                    acc = dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(pa,lane)), B, acc);
+                    acc = dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(pa+256,lane)), B, acc);
+                    acc = dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(pa+512,lane)), B, acc);
+#endif
+                }
+                const float scale = sycl::bit_cast<float>(p[meta*16]);
+                const float offset = affine ? sycl::bit_cast<float>(p[(meta+1)*16]) : 0.f;
+                const float xsum = affine && slot >= 0 ? sums[size_t(slot/8)*nb+b] : 0.f;
+#pragma unroll
+                for (int r=0; r<8; ++r) {
+                    group[r] = sycl::fma(scale,acc[r],group[r]);
+                    if constexpr (affine) group[r] = sycl::fma(offset,sycl::select_from_group(sg,xsum,r),group[r]);
+                }
+            }
+            total += group;
+        }
+        if constexpr (Gate) {
+            if (!side) {
+#pragma unroll
+                for (int r=0;r<8;++r) gates[((w/2)*8+r)*16+lane] = total[r];
+            }
+            sycl::group_barrier(it.get_group());
+            if (!side) return;
+        }
+#pragma unroll
+        for (int r=0; r<8; ++r) {
+            if (r >= count) break;
+            const int s = tile_slot[tile*16+first+r];
+            float v = total[r];
+            if constexpr (Gate)
+                v = act_eval(int(nvfp4::Act::SITU),gates[((w/2)*8+r)*16+lane],v,
+                             scales ? scales[expert] : 1.f,scales!=nullptr,beta,lb);
+            out[size_t(s)*rows+rowtile*16+lane] = v;
+        }
+#endif
+    }
+};
+
+template<bool Gate,int T>
+inline void prompt_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *w, const float *in,
+                           const float *sums, const float *esc, float *out, int m,
+                           int rows, int cols, float beta, float lb) {
+    const int mt = nvfp4::max_tiles_for(m,8,128);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate ? 8 : 1,m,cols,mt);
+    const size_t blocks = rows/(Gate ? 64 : 128);
+    prof_emit(q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float,1> gates(Gate ? 4*8*16 : 1,h);
+        sycl::local_accessor<uint32_t,1> lut(fifth_bit<T> ? 1024 : 256,h);
+        h.parallel_for(sycl::nd_range<2>({size_t(2*mt),blocks*128},{1,128}),
+            PromptTail<Gate,T>{{},reinterpret_cast<const uint32_t*>(w),sums,esc,ws.ntiles,ws.tile_n,
+                ws.tile_slot,ws.tile_exp,ws.parts,out,rows,cols,beta,lb,gates,lut});
+    }));
+}
+
+
+// Fold two RC8 DPAS tiles together so each BF16 matrix fragment is decoded once.
+template<bool Gate,int T>
+struct PairedPromptTail :dense_detail::KernelProperties {
+    const uint32_t *weights;
+    const float *sums,*scales;
+    const int32_t *ntiles,*tile_n,*tile_slot,*tile_exp;
+    const uint16_t*parts;
+    float*out;
+    float beta, linear_beta;
+    sycl::local_accessor<float,1> gates;
+    sycl::local_accessor<uint32_t,1> lut;
+    void operator()(sycl::nd_item<2> it)const{
+#ifdef __SYCL_DEVICE_ONLY__
+        using namespace nvfp4::detail;
+        constexpr int cols=Gate?2304:1152,rows=Gate?1152:2304,nb=cols/32;
+        constexpr bool affine=expert_detail::affine<T>;
+        constexpr int meta=4+fifth_bit<T>,words=(meta+1+affine)*16;
+        int tile0=it.get_group(0),nt=*ntiles;
+        if(tile0>=nt)return;
+        const int e=tile_exp[tile0];
+        if((tile0&1)&&tile_exp[tile0-1]==e)return;
+        auto sg=it.get_sub_group();
+        const int w=sg.get_group_linear_id(),lane=sg.get_local_linear_id(),tile_index=w%2;
+        const int tile=tile0+tile_index,which=w/2;
+        const bool live=tile<nt && (tile==tile0 || (!(tile0&1)&&tile_exp[tile]==e));
+        const int count=live?tile_n[tile]:0;
+        const int rowtile=Gate?int(it.get_group(1))*4+which/2:int(it.get_group(1))*8+which;
+        const int side=Gate?which%2:0;
+        const uint32_t*wp=weights+((size_t(e)*(Gate?2:1)+side)*(rows/16)+rowtile)*nb*words;
+        constexpr unsigned entries=fifth_bit<T>?1024:256;
+        for(unsigned i=it.get_local_linear_id();i<entries;i+=256)lut[i]=bf16_pair<T>(i);
+        sycl::group_barrier(it.get_group());
+        // Multitile workers can be idle at expert boundaries. They must still
+        // participate in the gate exchange below.
+        const uint16_t*pt=parts+size_t(live?tile:tile0)*nb*2*3*16*16;
+        int slot=-1;
+        if constexpr(affine)if(lane<count)slot=tile_slot[tile*16+lane];
+        b70nv_float8 total[2]{};
+        if(live)for(int b0=0;b0<nb;b0+=8){
+            b70nv_float8 group[2]{};
+            for(int b=b0;b<sycl::min(b0+8,nb);++b){
+                auto*p=wp+size_t(b)*words+lane;
+                b70nv_float8 acc[2]{};
+#pragma unroll
+                for(int h=0;h<2;++h){
+                    uint32_t lo=p[2*h*16],hi=p[(2*h+1)*16],bits=fifth_bit<T>?p[4*16]>>(16*h):0;
+                    b70nv_int8 op;
+#pragma unroll
+                    for(int j=0;j<8;++j){
+                        unsigned pair=((j<4?lo:hi)>>(8*(j%4)))&255;
+                        op[j]=sycl::bit_cast<int>(lut[pair|(((bits>>(2*j))&3)<<8)]);
+                    }
+                    const uint16_t *ap=pt+(2*b+h)*3*256;
+#pragma unroll
+                    for(int k=0;k<2;++k){
+                        auto*v=ap+k*128;
+                        acc[k]=dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(v,lane)),op,acc[k]);
+                        acc[k]=dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(v+256,lane)),op,acc[k]);
+                        acc[k]=dpas<8>(sycl::bit_cast<b70nv_short8>(block_read8(v+512,lane)),op,acc[k]);
+                    }
+                }
+                float scale=sycl::bit_cast<float>(p[meta*16]);
+                float offset=affine?sycl::bit_cast<float>(p[(meta+1)*16]):0.f;
+                float xsum=affine&&slot>=0?sums[size_t(slot/8)*nb+b]:0.f;
+#pragma unroll
+                for(int k=0;k<2;++k){
+#pragma unroll
+                    for(int i=0;i<8;++i){
+                        group[k][i]=sycl::fma(scale,acc[k][i],group[k][i]);
+                        if constexpr(affine)group[k][i]=sycl::fma(offset,sycl::select_from_group(sg,xsum,k*8+i),group[k][i]);
+                    }
+                }
+            }
+#pragma unroll
+            for(int k=0;k<2;++k)total[k]+=group[k];
+        }
+        const int base=(tile_index*4+which/2)*16*16;
+        if constexpr(Gate){
+            if(!side){
+#pragma unroll
+                for(int k=0;k<2;++k)
+#pragma unroll
+                    for(int i=0;i<8;++i)gates[base+(k*8+i)*16+lane]=total[k][i];
+            }
+            sycl::group_barrier(it.get_group());if(!side)return;
+        }
+        if(!live)return;
+#pragma unroll
+        for(int k=0;k<2;++k)
+#pragma unroll
+            for(int i=0;i<8;++i){
+                int r=k*8+i;if(r>=count)continue;
+                float v=total[k][i];
+                if constexpr(Gate)v=act_eval(int(nvfp4::Act::SITU),gates[base+r*16+lane],v,scales?scales[e]:1.f,scales!=nullptr,beta,linear_beta);
+                out[size_t(tile_slot[tile*16+r])*rows+rowtile*16+lane]=v;
+            }
+#else
+        (void)it;
+#endif
+    }
+};
+template<bool Gate,int T>
+inline void pair_project(sycl::queue&q,nvfp4::Workspace&ws,const uint8_t*w,const float*in,const float*sums,const float*esc,float*out,int m,float beta,float lb){
+    int mt=nvfp4::max_tiles_for(m,8,128);constexpr int cols=Gate?2304:1152,rows=Gate?1152:2304;
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate?8:1,m,cols,mt);
+    constexpr size_t groups=rows/(Gate?64:128),wg=256;
+    prof_emit(q.submit([&](sycl::handler&h){
+        sycl::local_accessor<float,1> gates(Gate?8*16*16:1,h);
+        sycl::local_accessor<uint32_t,1> lut(fifth_bit<T>?1024:256,h);
+        h.parallel_for(sycl::nd_range<2>({size_t(mt),groups*wg},{1,wg}),PairedPromptTail<Gate,T>{
+            {},reinterpret_cast<const uint32_t*>(w),sums,esc,ws.ntiles,ws.tile_n,ws.tile_slot,ws.tile_exp,ws.parts,out,beta,lb,gates,lut});
+    }));
+}
+
+template<int R, bool Gate, int T>
 inline void project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *W, const float *in, const float *sums,
                     const float *esc, const int32_t *ids, float *out, int M, int rows, int cols, float beta, float lb) {
-    const int segments = (cols + 255) / 256;
-    const size_t wg = 16u * segments * (Gate ? 2 : 1);
-    int tasks = M * 8;
     if constexpr (R == 8) {
-        const int mt = nvfp4::max_tiles_for(M, 8, 128);
-        tasks = 2 * mt;
-        nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, cols, Gate ? 8 : 1, M, cols, mt);
+        if constexpr (!Gate || T != GGML_IQ4_XS) {
+            // With at least 64 routed slots per expert on average, reuse B across
+            // both halves of each 16-slot tile. Small prompts retain the RC8 path.
+            if (M >= 1024) {
+                pair_project<Gate,T>(q,ws,W,in,sums,esc,out,M,beta,lb);
+                return;
+            }
+        }
+        prompt_project<Gate,T>(q,ws,W,in,sums,esc,out,M,rows,cols,beta,lb);
+    } else {
+        const int segments = (cols + 255) / 256;
+        const size_t wg = 16u * segments * (Gate ? 2 : 1);
+        const int tasks = M*8;
+        prof_emit(q.submit([&](sycl::handler &cgh) {
+            sycl::local_accessor<float,1> partial(wg * R, cgh);
+            sycl::local_accessor<uint32_t,1> lut(fifth_bit<T> ? 1024 : 256, cgh);
+            cgh.parallel_for(sycl::nd_range<2>({size_t(tasks), size_t(rows / 16) * wg}, {1, wg}),
+                TailProduct<R,Gate,T>{reinterpret_cast<const uint32_t*>(W), in, sums, esc, ids, ws.ntiles,
+                    ws.tile_n, ws.tile_slot, ws.tile_exp, ws.parts, out, rows, cols, segments, beta, lb, partial, lut});
+        }));
     }
-    q.submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<float,1> partial(wg * R, cgh);
-        cgh.parallel_for(sycl::nd_range<2>({size_t(tasks), size_t(rows / 16) * wg}, {1, wg}),
-            TailProduct<R,Gate,Affine>{reinterpret_cast<const uint32_t*>(W), in, sums, esc, ids, ws.ntiles,
-                ws.tile_n, ws.tile_slot, ws.tile_exp, ws.parts, out, rows, cols, segments, beta, lb, partial});
-    });
 }
 } // namespace expert_fast_detail
 
@@ -716,7 +1768,7 @@ inline size_t packed_tail_bytes(int type, int rows, int cols) {
     const bool down = type == GGML_Q5_0 || type == GGML_IQ4_NL;
     if (!expert_fast_detail::supported(type) || rows != 2304 || cols != (down ? 1152 : 2304))
         throw std::invalid_argument("Inkling packed tail shape or type");
-    return size_t(rows / 16) * (cols / 32) * expert_fast_detail::unit_words(type == GGML_Q4_K || type == GGML_Q5_K) * 4;
+    return size_t(rows / 16) * (cols / 32) * expert_fast_detail::unit_words(type) * 4;
 }
 inline void pack_tail_host(int type, const uint8_t *raw, int rows, int cols, uint32_t *dst) {
     (void)packed_tail_bytes(type, rows, cols);
@@ -730,9 +1782,534 @@ inline void pack_tail_host(int type, const uint8_t *raw, int rows, int cols, uin
         case GGML_IQ4_NL: pack<GGML_IQ4_NL>(raw,rows,cols,dst); break;
     }
 }
+// Incoming X is grouped once. Gate/up consumes the compact expert directly and
+// writes three exact BF16 components at the down product's tile pitch. The two
+// products share a tile plan, including the final partially populated tile.
+namespace compact_prefill_detail {
+using namespace nvfp4::detail;
+
+struct GateTile : ProdK<8,2,KIND_GATEUP,ROWS_TILES,1,1,0,true> {
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg = it.get_sub_group();
+        const int tile = int(it.get_group(0)), feature = int(it.get_group(1));
+        if (tile >= ntiles[0]) return;
+        const int expert = tile_exp[tile];
+        const int lid = int(sg.get_local_linear_id()), sgi = int(sg.get_group_linear_id());
+        const int branch = sgi / nw, row_block = feature + branch * (nout / 16);
+        const uint32_t *expert_w = W + size_t(expert) * estride;
+        const int blocks[1] = {row_block}, offsets[8]{};
+        const uint32_t *weights[1] = {expert_w + size_t(row_block) * steps * 32};
+        const auto *x = P + size_t(tile) * steps * 3 * R * 16;
+        for (int segment = sgi % nw; segment < nseg; segment += nw) {
+            b70nv_float8 pair[1][2];
+            seg<8,1>(expert_w, blocks, lid, weights, segment, x, offsets, pair);
+            float *out = &part[(size_t(segment) * 2 + branch) * R * 16 + lid];
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) out[(j * 8 + r) * 16] = pair[0][j][r];
+        }
+        sycl::group_barrier(it.get_group());
+        for (int r = sgi; r < R; r += 2 * nw) {
+            float actval = 0.0f;
+            if (r < tile_n[tile]) {
+                float gate = 0.0f, up = 0.0f;
+                for (int s = 0; s < nseg; ++s) {
+                    gate += part[((size_t(s) * 2) * R + r) * 16 + lid];
+                    up += part[((size_t(s) * 2 + 1) * R + r) * 16 + lid];
+                }
+                actval = act_eval(int(nvfp4::Act::SITU), gate, up, escale[expert], true, beta, lb);
+            }
+            auto *o = Hp + ((size_t(tile) * (nout / 16) + feature) * 3 * R + r) * 16 + lid;
+            split3(actval, o[0], o[R * 16], o[2 * R * 16]);
+        }
+    }
+};
+} // namespace compact_prefill_detail
+
+// The router returns eight distinct experts. For a single token, one work-group
+// reads one selected expert and folds its nine K segments in model order.
+// The normalization already produced the three planes of the input.
+namespace compact_decode {
+struct Convolution {
+    const float *weight, *previous, *residual;
+    float *state, *dump, *out;
+
+    void store(int c, float v) const {
+        const size_t pos = size_t(c) * 3;
+        const float a = previous[pos], b = previous[pos+1], d = previous[pos+2];
+        const float* w = weight + size_t(c) * 4;
+        float sum = sycl::fma(a,w[0],0.0f);
+        sum = sycl::fma(b,w[1],sum);
+        sum = sycl::fma(d,w[2],sum);
+        sum = sycl::fma(v,w[3],sum);
+        const float y = (v + sum) * 0.447213590145111083984375f;
+        state[pos] = b; state[pos+1] = d; state[pos+2] = v;
+        if (dump) dump[c] = y;
+        out[c] = residual[c] + y;
+    }
+};
+template<int Steps, bool PlaneMajor, bool Raw>
+inline float segment(const uint32_t *expert_w, int block, int seg, int lane, const uint16_t *input, const uint32_t *raw) {
+#ifndef __SYCL_DEVICE_ONLY__
+    (void)expert_w; (void)block; (void)seg; (void)lane; (void)input; (void)raw;
+    return 0.0f;
+#else
+    using namespace nvfp4::detail;
+    constexpr int ns=(Steps+15)/16, blocks=144;
+    constexpr size_t codes=size_t(blocks)*Steps*32;
+    const int nk=sycl::min(16,Steps-seg*16);
+    uint32_t scales[4];
+    if constexpr (!Raw) {
+        const auto *desc=expert_w+codes;
+        const auto *payload=expert_w+((codes+blocks*ns+15)&~size_t(15));
+        const uint32_t d=desc[block*ns+seg];
+        cd_expand_row(cd_load_row(payload+cd_off16(d)*4u,d,nk,lane),d,nk,scales);
+    }
+    const uint32_t *wp=expert_w+(size_t(block)*Steps+seg*16)*32;
+    float hi=0,lo=0;
+    for (int pass=0;pass<nk/4;++pass) {
+        const uint32_t sc=Raw ? raw[(size_t(block)*(Steps/4)+seg*4+pass)*16+lane] : scales[pass];
+        #pragma unroll
+        for (int k=0;k<4;++k) {
+            const int ix=seg*16+pass*4+k;
+            const uint16_t *a=input+ix*(PlaneMajor ? 16 : 48)+lane;
+            constexpr int pitch=PlaneMajor ? Steps*16 : 16;
+            uint32_t code[2];
+            load_code_step(wp+(pass*4+k)*32,lane,code);
+            auto b=decode_b(code[0],code[1],(sc>>(k*8))&255);
+            hi=dpas<1>(static_cast<short>(a[0]),b,hi);
+            lo=dpas<1>(static_cast<short>(a[pitch]),b,lo);
+            lo=dpas<1>(static_cast<short>(a[2*pitch]),b,lo);
+        }
+    }
+    return hi+lo;
+#endif
+}
+template<bool Raw> struct Gate : dense_detail::KernelProperties {
+    const uint32_t *w, *raw;
+    const uint16_t* x;
+    uint16_t* h;
+    const int32_t* ids;
+    const float* scales;
+    sycl::local_accessor<float,1> partial;
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg=it.get_sub_group();
+        const int sid=sg.get_group_linear_id(), lane=sg.get_local_linear_id();
+        const int slot=it.get_group(0), feature=it.get_group(1), e=ids[slot];
+        const uint32_t* we=w+size_t(e)*2304*2304/64*9;
+        const int seg=sid%9;
+        if constexpr (Raw) {
+            const auto *ce=raw+size_t(e)*2304*2304/64;
+            partial[sid*16+lane]=segment<144,true,true>(we,feature,seg,lane,x,ce);
+            partial[(sid+9)*16+lane]=segment<144,true,true>(we,feature+72,seg,lane,x,ce);
+        } else {
+            partial[sid*16+lane]=segment<144,true,false>(we,feature+(sid/9)*72,seg,lane,x,nullptr);
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sid) return;
+        float g=0,u=0;
+        #pragma unroll
+        for (int i=0;i<9;++i) { g+=partial[i*16+lane]; u+=partial[(9+i)*16+lane]; }
+        float act=nvfp4::detail::act_eval(int(nvfp4::Act::SITU),g,u,scales[e],true,4.0f,25.0f);
+        auto dst=h+(slot*72+feature)*48+lane;
+        nvfp4::detail::split3(act,dst[0],dst[16],dst[32]);
+    }
+};
+template<bool Raw> struct Down : dense_detail::KernelProperties {
+    const uint32_t *w, *raw;
+    const uint16_t* h;
+    const int32_t* ids;
+    const float *scales,*weights;
+    Convolution conv;
+    sycl::local_accessor<float,1> partial;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg=it.get_sub_group();
+        const int slot=sg.get_group_linear_id(), lane=sg.get_local_linear_id(), feature=it.get_group_linear_id();
+        const auto* we=w+size_t(ids[slot])*2304*1152/64*9;
+        float total=0;
+        const auto *ce=Raw ? raw+size_t(ids[slot])*2304*1152/64 : nullptr;
+        for (int s=0;s<5;++s) total+=segment<72,false,Raw>(we,feature,s,lane,h+slot*72*48,ce);
+        partial[slot*16+lane]=total*scales[ids[slot]]*weights[slot];
+        it.barrier(sycl::access::fence_space::local_space);
+        if (!slot) {
+            float sum=partial[lane];
+            #pragma unroll
+            for (int k=1;k<8;++k) sum+=partial[k*16+lane];
+            conv.store(feature*16+lane,sum);
+        }
+    }
+};
+inline void launch(sycl::queue& q,nvfp4::Workspace& ws,const uint8_t* gu,const uint8_t* dn,
+                   const float* gs,const float* ds,const uint16_t* x,const int32_t* ids,const float* wt,Convolution conv,
+                   const uint32_t *raw_gu=nullptr,const uint32_t *raw_dn=nullptr) {
+    auto run = [&]<bool Raw>() {
+        constexpr int wg = Raw ? 144 : 288;
+        prof_emit(q.submit([&](sycl::handler &ch) {
+            sycl::local_accessor<float,1> partial(288,ch);
+            ch.parallel_for(sycl::nd_range<2>({8,72*wg},{1,wg}),
+                Gate<Raw>{{},reinterpret_cast<const uint32_t*>(gu),raw_gu,x,ws.hparts,ids,gs,partial});
+        }));
+        prof_emit(q.submit([&](sycl::handler &ch) {
+            sycl::local_accessor<float,1> partial(128,ch);
+            ch.parallel_for(sycl::nd_range<1>(144*128,128),
+                Down<Raw>{{},reinterpret_cast<const uint32_t*>(dn),raw_dn,ws.hparts,ids,ds,wt,conv,partial});
+        }));
+    };
+    if (raw_gu && raw_dn) run.template operator()<true>();
+    else run.template operator()<false>();
+}
+} // namespace compact_decode
+
+// Four consecutive tiles of one expert share each unpacked weight tile through
+// SLM. At an expert boundary the partial group ends early; the remaining lanes
+// still participate in producing B tiles and in the work-group barriers.
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#endif
+template<bool GU>
+struct CompactSuperTile {
+    const uint32_t *w, *raw;
+    const uint16_t *parts;
+    uint16_t *hidden;
+    float *y;
+    const float *scales;
+    const int32_t *ntiles, *tile_exp, *tile_n, *slots, *supers;
+    sycl::local_accessor<uint32_t,1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<2> it) const {
+        using namespace nvfp4::detail;
+        constexpr int cols = GU ? 2304 : 1152, rows = 2304, ff = 1152;
+        constexpr int steps = cols / 16, segments = (steps + 15) / 16;
+        constexpr int blocks = rows / 16, sr = 2, kc = 4, sm = 8, r = 16;
+        constexpr int buf_words = sr * 2 * kc * 128;
+        const int si=int(it.get_group(0)), nt=*ntiles;
+        if(si>=supers[0])return;
+        const int tile0 = supers[1+si],e=tile_exp[tile0];
+        const auto sg = it.get_sub_group();
+        const int sgi = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+        const int mt = sgi % sm, strip = sgi / sm, feature = int(it.get_group(1))*sr + strip;
+        const int tile = tile0 + mt/2, row = (mt%2)*8;
+        const bool valid = tile < nt && tile_exp[tile] == e;
+        const int live = valid ? tile_n[tile] : 0;
+        const int branch = mt/kc, kk = mt%kc;
+        const int block = GU ? branch*(ff/16) + feature : feature*2 + branch;
+        const auto *we = w + size_t(e) * (size_t(rows)*cols/64u*9u);
+        const auto *codes = we + size_t(block)*steps*32;
+        auto *buf = &slm[0];
+        const uint16_t *pt = parts + size_t(valid ? tile : tile0)*steps*3*r*16 + row*16;
+        auto load_b = [&](int bufno, int j, int step_in_chunk) {
+            auto *src = buf + bufno*buf_words + ((strip*2+j)*kc+step_in_chunk)*128;
+#ifdef __SYCL_DEVICE_ONLY__
+            const auto addr = sycl::address_space_cast<sycl::access::address_space::local_space,sycl::access::decorated::yes>(src);
+            return sycl::bit_cast<b70nv_int8>(__spirv_SubgroupBlockReadINTEL<b70nv_uint8>(addr.get_decorated()));
+#else
+            b70nv_int8 b;
+            for (int i=0;i<8;++i) b[i] = int(src[i*16+lane]);
+            return b;
+#endif
+        };
+        auto produce = [&](int chunk, int bufno) {
+            const int step = chunk*kc + kk;
+            const size_t packed_row = size_t(e)*blocks + block;
+            const uint32_t byte = (raw[(packed_row*(steps/4) + chunk)*16 + lane] >> (kk*8)) & 255u;
+            sycl::vec<uint32_t,2> code;
+            code.load(0,gptr(codes + size_t(step)*32 + 2*lane));
+            const auto b = decode_b(code[0],code[1],byte);
+            auto *dst = buf + bufno*buf_words + ((strip*2+branch)*kc+kk)*128;
+#ifdef __SYCL_DEVICE_ONLY__
+            {
+                const auto addr=sycl::address_space_cast<sycl::access::address_space::local_space,sycl::access::decorated::yes>(dst);
+                __spirv_SubgroupBlockWriteINTEL(addr.get_decorated(),sycl::bit_cast<b70nv_uint8>(b));
+            }
+#else
+            {
+#pragma unroll
+                for (int i=0;i<8;++i) dst[i*16+lane]=uint32_t(b[i]);
+            }
+#endif
+        };
+        b70nv_float8 regsum[2]={b70nv_float8(0.0f),b70nv_float8(0.0f)};
+        // Keep down's second strip in SLM across segment boundaries. Its scatter
+        // epilogue otherwise makes IGC allocate a private stack on Xe2.
+        volatile float *down_sum = nullptr;
+        if constexpr (!GU) {
+            down_sum = reinterpret_cast<volatile float *>(buf + 2*buf_words) + sgi*8*16 + lane;
+#pragma unroll
+            for (int i=0;i<8;++i) down_sum[i*16]=0.0f;
+        }
+        produce(0,0);
+        sycl::group_barrier(it.get_group());
+        for(int seg=0;seg<segments;++seg) {
+            b70nv_float8 first[2] = {b70nv_float8(0.0f), b70nv_float8(0.0f)};
+            b70nv_float8 rest[2] = {b70nv_float8(0.0f), b70nv_float8(0.0f)};
+            for(int chunk=seg*4; chunk<sycl::min(seg*4+4,steps/kc); ++chunk) {
+                if (chunk+1 < steps/kc) produce(chunk+1,(chunk+1)%2);
+                if (row<live) {
+#pragma unroll
+                    for (int k=0;k<kc;++k) {
+                        auto *at = pt + (chunk*kc+k)*3*r*16;
+                        const auto a0=sycl::bit_cast<b70nv_short8>(block_read8(at,lane));
+                        const auto a1=sycl::bit_cast<b70nv_short8>(block_read8(at+r*16,lane));
+                        const auto a2=sycl::bit_cast<b70nv_short8>(block_read8(at+2*r*16,lane));
+#pragma unroll
+                        for (int j=0;j<2;++j) {
+                            const auto b=load_b(chunk%2,j,k);
+                            first[j]=dpas<8>(a0,b,first[j]);
+                            rest[j]=dpas<8>(a1,b,rest[j]);
+                            rest[j]=dpas<8>(a2,b,rest[j]);
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+            }
+#pragma unroll
+            for (int j=0;j<2;++j)
+#pragma unroll
+                for (int i=0;i<8;++i) {
+                    const float partial = first[j][i]+rest[j][i];
+                    if constexpr (GU) regsum[j][i] += partial;
+                    else if (j == 0) regsum[0][i] += partial;
+                    else down_sum[i*16] = down_sum[i*16] + partial;
+                }
+        }
+        if(!valid) return;
+        auto sum = [&](int j,int i) {
+            if constexpr (GU) return regsum[j][i];
+            else return j == 0 ? regsum[0][i] : float(down_sum[i*16]);
+        };
+#pragma unroll
+        for(int i=0;i<8;++i) {
+            if constexpr(GU) {
+                float v=0.0f;
+                if (row+i<live) v=act_eval(int(nvfp4::Act::SITU),sum(0,i),sum(1,i),scales[e],true,4.0f,25.0f);
+                auto *hp=hidden+((size_t(tile)*(ff/16)+feature)*3*r+row+i)*16+lane;
+                split3(v,hp[0],hp[r*16],hp[2*r*16]);
+            } else if(row+i<live) {
+                auto *o=y+size_t(slots[size_t(tile)*r+row+i])*rows+feature*32+lane;
+                o[0]=sum(0,i); o[16]=sum(1,i);
+            }
+        }
+    }
+};
+
+struct CompactSuperPlan : b70::inkling_ops::dense_detail::KernelProperties {
+    const int32_t *n,*exp;
+    int32_t *supers;
+    void operator()(sycl::nd_item<1> it) const {
+        const int e=it.get_local_linear_id();
+        const auto lower=[&](int needle) {
+            int lo=0,hi=*n;
+            while(lo<hi) {
+                const int mid=(lo+hi)/2;
+                if(exp[mid]<needle)lo=mid+1;
+                else hi=mid;
+            }
+            return lo;
+        };
+        const int first=lower(e),count=(lower(e+1)-first+3)/4;
+        const int base=sycl::exclusive_scan_over_group(it.get_group(),count,sycl::plus<int>{});
+        if(e==127)supers[0]=base+count;
+        for(int i=0;i<count;++i)supers[1+base+i]=first+4*i;
+    }
+};
+inline void compact_super_plan(sycl::queue &q,nvfp4::Workspace &ws) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(128,128),
+        CompactSuperPlan{{},ws.ntiles,ws.tile_exp,reinterpret_cast<int32_t*>(ws.hparts)}));
+}
+template<bool GU> inline void compact_super(sycl::queue &q,nvfp4::Workspace &ws,const uint8_t *w,
+                                            const uint16_t *parts,uint16_t *hp,const float *gs,
+                                            int max_super,const uint32_t *raw) {
+    constexpr size_t wg = 256, strips = 36, slm_words = 2*2*2*4*128 + (GU ? 0 : 16*8*16);
+    prof_emit(q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t,1> slm(slm_words,h);
+        CompactSuperTile<GU> product{reinterpret_cast<const uint32_t*>(w),raw,parts,hp,ws.y,gs,
+                                     ws.ntiles,ws.tile_exp,ws.tile_n,ws.tile_slot,
+                                     reinterpret_cast<int32_t*>(ws.hparts),slm};
+        h.parallel_for(sycl::nd_range<2>({size_t(max_super),strips*wg},{1,wg}),product);
+    }));
+}
+
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic pop
+#endif
+
+// A 256-slot block builds eight 32-bit occupancy masks per expert. Preserving
+// slot order within and between blocks makes the tile list deterministic.
+template<bool Scatter> struct RouteBlock : dense_detail::KernelProperties {
+    const int32_t* ids;
+    int32_t *offsets,*slots;
+    int n;
+    sycl::local_accessor<uint32_t,1> mask;
+    void operator()(sycl::nd_item<1> it) const {
+        int l=it.get_local_linear_id(), block=it.get_group_linear_id(), i=block*256+l;
+        for (int j=l;j<128*8;j+=256) mask[j]=0;
+        it.barrier(sycl::access::fence_space::local_space);
+        const int e=i<n ? ids[i] : -1;
+        if (e>=0 && e<128) {
+            sycl::atomic_ref<uint32_t,sycl::memory_order::relaxed,sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space> bits(mask[e*8+l/32]);
+            bits.fetch_or(1u<<(l%32));
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if constexpr (Scatter) {
+            if (e<0 || e>=128) return;
+            int rank=0;
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                uint32_t word=mask[e*8+j];
+                if (j==l/32) word&=(1u<<(l%32))-1;
+                if (j<=l/32) rank+=sycl::popcount(word);
+            }
+            slots[offsets[block*128+e]+rank]=i;
+        } else if(l<128) {
+            int count=0;
+            #pragma unroll
+            for (int j=0;j<8;++j) count+=sycl::popcount(mask[l*8+j]);
+            offsets[block*128+l]=count;
+        }
+    }
+};
+
+struct RouteOffsets : dense_detail::KernelProperties {
+    int32_t *offsets,*ntiles,*exps,*counts;
+    int blocks;
+    void operator()(sycl::nd_item<1> it) const {
+        const int e=it.get_local_linear_id();
+        int count=0;
+        for (int b=0;b<blocks;++b) count+=offsets[b*128+e];
+        const int tiles=(count+15)/16;
+        const int base=sycl::exclusive_scan_over_group(it.get_group(),tiles,sycl::plus<int>());
+        if(e==127) *ntiles=base+tiles;
+        for(int t=0;t<tiles;++t) {
+            exps[base+t]=e; counts[base+t]=sycl::min(16,count-t*16);
+        }
+        int slot=base*16;
+        for(int b=0;b<blocks;++b) {
+            const int n=offsets[b*128+e];
+            offsets[b*128+e]=slot;
+            slot+=n;
+        }
+    }
+};
+
+inline void group_routes(sycl::queue& q,nvfp4::Workspace& ws,const int32_t* ids,int m,int32_t* offsets) {
+    if (m < 256) {
+        nvfp4::detail::launch_group(q,ws,ids,m*8,0,128);
+        return;
+    }
+    int blocks=(m*8+255)/256;
+    auto stage=[&]<bool Scatter>() {
+        prof_emit(q.submit([&](sycl::handler &h) {
+            sycl::local_accessor<uint32_t,1> mask(1024,h);
+            h.parallel_for(sycl::nd_range<1>(size_t(blocks)*256,256),
+                           RouteBlock<Scatter>{{},ids,offsets,ws.tile_slot,m*8,mask});
+        }));
+    };
+    stage.template operator()<false>();
+    prof_emit(q.parallel_for(sycl::nd_range<1>(128,128),
+              RouteOffsets{{},offsets,ws.ntiles,ws.tile_exp,ws.tile_n,blocks}));
+    stage.template operator()<true>();
+}
+
+// An SG16 gathers eight routed rows of sixteen features. Each output plane is
+// one subgroup block write, matching the contiguous DPAS-A block reads in GU.
+struct GatherExpertParts : dense_detail::KernelProperties {
+    const float *x;
+    const int32_t *ntiles, *counts, *slots;
+    uint16_t *parts;
+
+    void operator()(sycl::nd_item<2> it) const {
+#ifdef __SYCL_DEVICE_ONLY__
+        constexpr int width = 2304, steps = width / 16;
+        const int tile = it.get_group(0);
+        if (tile >= *ntiles) return;
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id(), group = it.get_global_id(1) / 16;
+        const int step = group / 2, row = (group % 2) * 8;
+        const int token = lane < 8 && row + lane < counts[tile] ? slots[tile * 16 + row + lane] / 8 : -1;
+        b70nv_ushort8 high{}, middle{}, low{};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = sycl::select_from_group(sg, token, j);
+            if (t >= 0) {
+                uint16_t a, b, c;
+                nvfp4::detail::split3(x[size_t(t) * width + 16 * step + lane], a, b, c);
+                high[j] = a; middle[j] = b; low[j] = c;
+            }
+        }
+        uint16_t *dst = parts + ((size_t(tile) * steps + step) * 3 * 16 + row) * 16;
+        auto store = [](uint16_t *p, b70nv_ushort8 v) {
+            auto ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                sycl::access::decorated::yes>(p);
+            __spirv_SubgroupBlockWriteINTEL(ptr.get_decorated(), v);
+        };
+        store(dst, high); store(dst + 256, middle); store(dst + 512, low);
+#else
+        (void)it;
+#endif
+    }
+};
+
+inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, const uint8_t *dn,
+                            const float *gs, const float *ds, const float *x, const int32_t *ids,
+                            const float *wts, uint16_t *grouped_hidden, float *out, int m,
+                            const uint32_t* gu_raw, const uint32_t* dn_raw, int32_t* offsets) {
+    using namespace nvfp4::detail;
+    constexpr int e = 2304, ff = 1152, k = 8, nexp = 128;
+    const int mt = nvfp4::max_tiles_for(m,k,nexp);
+    auto *prof = prof_sub_sink().acc;
+    {
+        ScopedProfSink sink(prof,"NV grouping");
+        group_routes(q,ws,ids,m,offsets);
+    }
+    {
+        ScopedProfSink sink(prof,"NV input split");
+        prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(mt),size_t(e*2)},{1,256}),
+                  GatherExpertParts{{},x,ws.ntiles,ws.tile_n,ws.tile_slot,ws.parts}));
+    }
+    if (m >= 512 && gu_raw && dn_raw) {
+        const int max_super = (m*k)/64 + nexp;
+        // During prefill, the small-M hidden parts are available for the plan.
+        compact_super_plan(q,ws);
+        {
+            ScopedProfSink sink(prof,"NV gate and up");
+            compact_super<true>(q,ws,gu,ws.parts,grouped_hidden,gs,max_super,gu_raw);
+        }
+        ScopedProfSink sink(prof,"NV down");
+        compact_super<false>(q,ws,dn,grouped_hidden,grouped_hidden,gs,max_super,dn_raw);
+    } else {
+        auto bind = [&](auto &prod, const uint8_t *w, int rows, int cols) {
+            prod.W = reinterpret_cast<const uint32_t*>(w);
+            prod.estride = nvfp4::tile_words(rows,cols);
+            prod.K = cols; prod.steps = cols/16; prod.nseg = (prod.steps + nvfp4::SEG-1)/nvfp4::SEG;
+            prod.nw = seg_workers(prod.nseg,prod.GS);
+            prod.tile_n = ws.tile_n; prod.tile_exp = ws.tile_exp; prod.tile_slot = ws.tile_slot; prod.ntiles = ws.ntiles;
+        };
+        compact_prefill_detail::GateTile gate;
+        bind(gate, gu, 2*ff, e);
+        gate.nout = ff; gate.P = ws.parts; gate.Hp = grouped_hidden; gate.escale = gs;
+        launch_prod(q,gate,mt,ff/16);
+        ProdK<8,2,KIND_PLAIN,ROWS_TILES,1,1,0,true> down;
+        bind(down, dn, e, ff);
+        down.nout = e; down.P = grouped_hidden; down.Y = ws.y; down.ldy = e;
+        launch_prod(q,down,mt,e/16);
+    }
+    CombineK combine;
+    combine.Y=ws.y; combine.ids=ids; combine.wts=wts; combine.escale=ds; combine.out=out;
+    combine.M=m; combine.top_k=k; combine.E=e; combine.exp_hi=nexp; combine.full=true;
+    prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(m),size_t(e)}, {1,256}),combine));
+}
+
 inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int gt, const uint8_t *dn, int dt,
                                 const float *gs, const float *ds, const float *X, const int32_t *ids, const float *wt,
-                                float *H, float *out, int M, int E, int FF, float beta, float lb) {
+                                float *H, float *out, int M, int E, int FF, float beta, float lb,
+                                nvfp4::WeightFormat format = nvfp4::WeightFormat::NVT, int32_t* group_offsets = nullptr) {
     if (!gu || !dn || !X || !ids || !wt || !H || !out || E != 2304 || FF != 1152 ||
         M < 1 || M > ws.max_tokens || M > std::numeric_limits<int>::max() / 8 || ws.max_k < E ||
         ws.max_n < E || ws.n_exp != 128 || ws.top_k != 8 || !ws.y || !ws.ntiles || !ws.tile_n ||
@@ -742,31 +2319,287 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
     if (ws.max_tiles < nvfp4::max_tiles_for(M, 8, 128)) throw std::invalid_argument("Inkling expert workspace capacity");
     if (gt == GGML_NVFP4 && dt == GGML_NVFP4) {
         nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), X,
-            ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128);
+            ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128, false, format);
         nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), H,
-            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true);
+            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, false);
         return;
     }
     if (!(gt == GGML_Q4_K || gt == GGML_Q5_K || gt == GGML_IQ4_XS) || !(dt == GGML_Q5_0 || dt == GGML_IQ4_NL))
         throw std::invalid_argument("Inkling packed tail weight formats");
     if (gt != GGML_IQ4_XS) {
         const size_t count = size_t(M) * (E / 32);
-        q.parallel_for(sycl::nd_range<1>((count + 15) / 16 * 16,16), expert_detail::CompensatedSum{X, ws.y, count});
+        prof_emit(q.parallel_for(sycl::nd_range<1>((count + 15) / 16 * 16,16), expert_detail::CompensatedSum{X, ws.y, count}));
     }
     auto run = [&]<int R>() {
         using namespace expert_fast_detail;
-        if (gt == GGML_IQ4_XS) project<R,true,false>(q,ws,gu,X,nullptr,gs,ids,H,M,FF,E,beta,lb);
-        else project<R,true,true>(q,ws,gu,X,ws.y,gs,ids,H,M,FF,E,beta,lb);
-        project<R,false,false>(q,ws,dn,H,nullptr,nullptr,ids,ws.y,M,E,FF,beta,lb);
+        if (gt == GGML_IQ4_XS) project<R,true,GGML_IQ4_XS>(q,ws,gu,X,nullptr,gs,ids,H,M,FF,E,beta,lb);
+        else if (gt == GGML_Q5_K) project<R,true,GGML_Q5_K>(q,ws,gu,X,ws.y,gs,ids,H,M,FF,E,beta,lb);
+        else project<R,true,GGML_Q4_K>(q,ws,gu,X,ws.y,gs,ids,H,M,FF,E,beta,lb);
+        if (dt == GGML_IQ4_NL) project<R,false,GGML_IQ4_NL>(q,ws,dn,H,nullptr,nullptr,ids,ws.y,M,E,FF,beta,lb);
+        else project<R,false,GGML_Q5_0>(q,ws,dn,H,nullptr,nullptr,ids,ws.y,M,E,FF,beta,lb);
     };
     if (M <= 8) run.template operator()<1>();
     else {
-        nvfp4::detail::launch_group(q,ws,ids,M*8,0,128);
+        if (M >= 256 && group_offsets) group_routes(q,ws,ids,M,group_offsets);
+        else nvfp4::detail::launch_group(q,ws,ids,M*8,0,128);
         run.template operator()<8>();
     }
     nvfp4::detail::CombineK combine;
     combine.Y=ws.y; combine.ids=ids; combine.wts=wt; combine.escale=ds; combine.out=out;
     combine.M=M; combine.top_k=8; combine.E=E; combine.exp_hi=128; combine.full=true;
-    q.parallel_for(sycl::nd_range<2>({size_t(M),size_t(E)}, {1,256}),combine);
+    prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(M),size_t(E)}, {1,256}),combine));
+}
+} // namespace b70::inkling_ops
+
+// The scalar GGUF contract partitions K into 32-product FMAs, then sums chunks
+// by lane before the XOR fold. Group four consecutive K values for vector
+// loads and interleave the sixteen lane chunks. This also fits the short final
+// group (2304 columns end with eight chunks).
+namespace b70::inkling_ops {
+inline bool exact_high16(const uint8_t *raw, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, raw + 4 * i, sizeof(bits));
+        if (bits & 0xffffu) return false;
+    }
+    return true;
+}
+
+inline void pack_scalar_rows(uint32_t type, const uint8_t *raw, int rows, int cols,
+                             bool high16, uint8_t *packed) {
+    if ((type != GGML_F32 && type != GGML_Q5_K) || !raw || !packed ||
+        rows < 1 || cols < 1 || cols % (type == GGML_Q5_K ? 256 : 32) ||
+        (high16 && type != GGML_F32))
+        throw std::invalid_argument("Inkling scalar row packing");
+    const size_t rb = ggml_row_bytes(type, cols);
+    for (int row = 0; row < rows; ++row) {
+        const uint8_t *w = raw + row * rb;
+        for (int chunk = 0; chunk < cols / 32; ++chunk) {
+            const int turn = chunk / 16, lane = chunk % 16;
+            const int span = std::min(16, cols / 32 - 16 * turn);
+            for (int i = 0; i < 32; ++i) {
+                const int k = chunk * 32 + i;
+                uint32_t bits;
+                if (type == GGML_Q5_K)
+                    bits = std::bit_cast<uint32_t>(dense_detail::value<GGML_Q5_K>(w, k));
+                else std::memcpy(&bits, w + 4 * k, sizeof(bits));
+                const size_t dst = size_t(row) * cols + turn * 512 + (i / 4 * span + lane) * 4 + i % 4;
+                if (high16) {
+                    if (bits & 0xffffu) throw std::invalid_argument("Inexact Inkling router high halves");
+                    const uint16_t half = uint16_t(bits >> 16);
+                    std::memcpy(packed + 2 * dst, &half, sizeof(half));
+                } else std::memcpy(packed + 4 * dst, &bits, sizeof(bits));
+            }
+        }
+    }
+}
+
+namespace dense_detail {
+template<bool High>
+inline sycl::float4 scalar_weights4(const uint8_t *w, size_t i) {
+    if constexpr (High) {
+        auto v = reinterpret_cast<const sycl::ushort4 *>(w)[i / 4];
+        return sycl::bit_cast<sycl::float4>(v.template convert<uint32_t>() << 16);
+    } else return reinterpret_cast<const sycl::float4 *>(w)[i / 4];
+}
+
+template<bool High>
+struct ScalarOne : KernelProperties {
+    const uint8_t *weights;
+    const float *input;
+    float *out;
+    int cols;
+    sycl::local_accessor<float,1> partial;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int turn = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+        const int row = it.get_group_linear_id(), nc = cols / 32;
+        const int span = sycl::min(16,nc - 16 * turn);
+        float part = 0.f;
+        if (lane < span) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const auto w = scalar_weights4<High>(weights, size_t(row) * cols + 512 * turn + (i * span + lane) * 4);
+                const auto x = reinterpret_cast<const sycl::float4 *>(input)[(16 * turn + lane) * 8 + i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) part = sycl::fma(w[j], x[j], part);
+            }
+        }
+        partial[turn * 16 + lane] = part;
+        sycl::group_barrier(it.get_group());
+        if (turn) return;
+        float sum = 0.f;
+        for (int j = 0; j * 16 + lane < nc; ++j) sum += partial[j * 16 + lane];
+#pragma unroll
+        for (int d = 8; d; d /= 2) sum += sycl::permute_group_by_xor(sg, sum, d);
+        if (!lane) out[row] = sum;
+    }
+};
+
+// Compute sixteen tokens per subgroup. Reverse the four chunk-index bits so
+// the adjacent binary-tree additions replay the original SG16 XOR reduction.
+struct ScalarInputTile : KernelProperties {
+    const float* x;
+    float *tiles;
+    int m,cols;
+    void operator()(sycl::nd_item<2> it) const {
+        const int t0=it.get_group(0)*16, i=it.get_global_id(1), col=i/16, lane=i%16;
+        tiles[(size_t(it.get_group(0))*cols+col)*16+lane]=
+            t0+lane<m ? x[size_t(t0+lane)*cols+col] : 0.f;
+    }
+};
+
+template<bool High> struct ScalarPrompt : KernelProperties {
+    const uint8_t *weights;
+    const float *tiles;
+    float *out;
+    int m,rows,cols;
+    void operator()(sycl::nd_item<2> it) const {
+#ifdef __SYCL_DEVICE_ONLY__
+        const auto sg=it.get_sub_group();
+        const int lane=sg.get_local_linear_id(), t0=it.get_group(0)*16;
+        constexpr int nr=4;
+        const int r0=(it.get_group(1)*32+sg.get_group_linear_id())*nr;
+        if (r0>=rows) return;
+        const float *in=tiles+size_t(t0)*cols;
+        const int chunks=cols/32;
+        float tree[nr][4]{}, result[nr]{};
+        #pragma unroll
+        for(int vi=0;vi<16;++vi) {
+            int v=((vi&1)<<3)|((vi&2)<<1)|((vi&4)>>1)|((vi&8)>>3);
+            float a[nr]{};
+            for (int ck=v;ck<chunks;ck+=16) {
+                const int span=sycl::min(16,chunks-(ck/16)*16);
+                float lo[nr],hi[nr],part[nr]{};
+                #pragma unroll
+                for (int r=0;r<nr;++r) {
+                    const size_t row=size_t(r0+r)*cols+(ck/16)*512+v*4;
+                    const size_t p=row+(lane/4)*span*4+lane%4;
+                    if constexpr(High) {
+                        const auto *w=reinterpret_cast<const uint16_t*>(weights);
+                        lo[r]=sycl::bit_cast<float>(uint32_t(w[p])<<16);
+                        hi[r]=sycl::bit_cast<float>(uint32_t(w[p+16*span])<<16);
+                    } else {
+                        const auto *w=reinterpret_cast<const float*>(weights);
+                        lo[r]=w[p]; hi[r]=w[p+16*span];
+                    }
+                }
+                #pragma unroll
+                for(int b=0;b<4;++b) {
+                    auto *src=reinterpret_cast<const uint32_t*>(in+(ck*32+b*8)*16);
+                    const auto x=sycl::bit_cast<b70nv_float8>(weight_block<b70nv_uint8>(src,lane));
+                    #pragma unroll
+                    for(int j=0;j<8;++j) {
+                        #pragma unroll
+                        for(int r=0;r<nr;++r) {
+                            const float w=sycl::select_from_group(sg,b<2?lo[r]:hi[r],b%2*8+j);
+                            part[r]=sycl::fma(w,x[j],part[r]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for(int r=0;r<nr;++r) a[r]+=part[r];
+            }
+            #pragma unroll
+            for(int r=0;r<nr;++r) {
+                float p=a[r];
+                #pragma unroll
+                for(int lev=0;lev<4;++lev) {
+                    if (((vi+1)&((1<<lev)-1))!=0) break;
+                    if ((vi&(1<<lev))==0) {tree[r][lev]=p;break;}
+                    p=tree[r][lev]+p;
+                }
+                if(vi==15) result[r]=p;
+            }
+        }
+        if(t0+lane<m) {
+            #pragma unroll
+            for(int r=0;r<nr;++r) out[size_t(t0+lane)*rows+r0+r]=result[r];
+        }
+#else
+        (void)it;
+#endif
+    }
+};
+
+template<bool High, int MT = 4, int NR = 2>
+struct ScalarTile : KernelProperties {
+    const uint8_t *weights;
+    const float *input;
+    float *out;
+    int cols, rows, M;
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id(), t0 = it.get_group(0) * MT;
+        const int row0 = (it.get_group(1) * 4 + sg.get_group_linear_id()) * NR;
+        if (row0 >= rows) return;
+        float total[NR][MT]{};
+        const int nc = cols / 32;
+        for (int turn = 0; 16 * turn + lane < nc; ++turn) {
+            const int span = sycl::min(16,nc - 16 * turn);
+            float part[NR][MT]{};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sycl::float4 w[NR];
+#pragma unroll
+                for (int r = 0; r < NR; ++r)
+                    w[r] = scalar_weights4<High>(weights, size_t(row0 + r) * cols + 512 * turn + (i * span + lane) * 4);
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const auto *x = input + size_t(sycl::min(t0 + t,M-1)) * cols;
+                    const auto xv = reinterpret_cast<const sycl::float4 *>(x)[(16 * turn + lane) * 8 + i];
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) part[r][t] = sycl::fma(w[r][j], xv[j], part[r][t]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < NR; ++r)
+#pragma unroll
+                for (int t = 0; t < MT; ++t) total[r][t] += part[r][t];
+        }
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                float sum = total[r][t];
+#pragma unroll
+                for (int d = 8; d; d /= 2) sum += sycl::permute_group_by_xor(sg,sum,d);
+                if (!lane && t0+t < M) out[size_t(t0+t)*rows+row0+r] = sum;
+            }
+        }
+    }
+};
+} // namespace dense_detail
+
+inline void packed_scalar(sycl::queue &q, const uint8_t *w, bool high16, int rows,
+                          int cols, const float *x, int M, float *y, float* tile_workspace=nullptr) {
+    if (!w || !x || !y || rows < 2 || rows % 2 || cols < 32 || cols > 4096 || cols % 32 || M < 1)
+        throw std::invalid_argument("Inkling packed scalar projection");
+    auto launch = [&]<bool High>() {
+        if (M == 1) {
+            const size_t wg = size_t((cols + 511) / 512) * 16;
+            prof_emit(q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<float,1> partial(wg,h);
+                h.parallel_for(sycl::nd_range<1>(size_t(rows)*wg,wg),
+                    dense_detail::ScalarOne<High>{{},w,x,y,cols,partial});
+            }));
+        } else if (M >= 128 && rows%4==0 && tile_workspace) {
+            const size_t nt=(size_t(M)+15)/16;
+            prof_emit(q.parallel_for(sycl::nd_range<2>({nt,size_t(cols)*16},{1,256}),
+                      dense_detail::ScalarInputTile{{},x,tile_workspace,M,cols}));
+            const size_t ng=(size_t(rows)+127)/128;
+            prof_emit(q.parallel_for(sycl::nd_range<2>({nt,ng*512},{1,512}),
+                      dense_detail::ScalarPrompt<High>{{},w,tile_workspace,y,M,rows,cols}));
+        } else {
+            const size_t ng = (size_t(rows)+7)/8, nt = (size_t(M)+3)/4;
+            prof_emit(q.parallel_for(sycl::nd_range<2>({nt,ng*64},{1,64}),
+                dense_detail::ScalarTile<High>{{},w,x,y,cols,rows,M}));
+        }
+    };
+    if (high16) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 } // namespace b70::inkling_ops

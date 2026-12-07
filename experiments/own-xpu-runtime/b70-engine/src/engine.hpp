@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -268,11 +269,22 @@ public:
         if (toks.empty()) return -1;
         const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
+        struct PrefillFutureGuard {
+            ModelGraph* g;
+            ~PrefillFutureGuard() { if (g) g->set_prefill_future_tokens(0); }
+        } future_guard{graph.get()};
         size_t off = 0;
         int32_t next_tok = -1;
         while (off < toks.size()) {
             int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
             bool is_last = (off + chunk == toks.size());
+            const size_t rem = toks.size() - (off + static_cast<size_t>(chunk));
+            if (graph) {
+                graph->set_prefill_future_tokens(
+                    rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                        ? std::numeric_limits<int>::max()
+                        : static_cast<int>(rem));
+            }
             next_tok = forward_chunk(toks.data() + off, chunk, is_last);
             off += chunk;
         }
