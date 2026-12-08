@@ -949,10 +949,12 @@ public:
             if (!cache_load_path.empty()) {   // one-shot runs: the first prompt starts from the file
                 const std::string path = std::exchange(cache_load_path, std::string());
                 const auto t = clock::now();
-                const auto st = b70::ink_state::load_file(path, g->state_geometry(), uint64_t(max_ctx));
-                if (!g->state_matches(st, toks))
-                    throw std::invalid_argument("cache file " + path + ": the prompt does not start with its " +
-                                                std::to_string(st.tokens.size()) + " tokens (or their picture rows differ)");
+                const auto st = b70::ink_state::load_file_checked_prefix(
+                    path, g->state_geometry(), uint64_t(max_ctx), [&](const b70::ink_state::State& prefix) {
+                        if (!g->state_matches(prefix, toks))
+                            throw std::invalid_argument("cache file " + path + ": the prompt does not start with its " +
+                                                        std::to_string(prefix.tokens.size()) + " tokens (or their picture rows differ)");
+                    });
                 next_tok = g->restore_state(st);
                 done = st.tokens.size();
                 last_prefill.restore_ms = ms_since(t);
