@@ -1354,7 +1354,7 @@ class Inkling2Rank {
         swa_relpe::launch_conv_residual(queue(), conv);
     }
 
-    float *forward_blocks(float *embedding, int m, int pos) {
+    float *forward_blocks(float *embedding, int m, int pos, bool capture_taps) {
         const size_t cells = size_t(m) * block_width;
         num_saved = 0;
         BlockList saved, prelude, bank;
@@ -1379,7 +1379,7 @@ class Inkling2Rank {
                 block_mix(bank, bank_last, loop_query + row, 2, m, bs.loop_messages);
                 block_mix(bank, bank_last, loop_kv_query + row, 2, m, bs.loop_messages + 2 * cells);
             }
-            if (taps && (il == 5 || il == 23 || il == 41)) tap(cur, m, il / 18);
+            if (capture_taps && taps && (il == 5 || il == 23 || il == 41)) tap(cur, m, il / 18);
             const float *inputs[3]{};
             attention_inputs(saved, w, cur, il % 6 == 5, messages, il, m, inputs);
             const bool boundary = p % 6 == 0;
@@ -1437,7 +1437,7 @@ class Inkling2Rank {
         mix.norm = true; mix.norm_w[0] = final_norm; mix.y[0] = bs.normalized;
         depth_mix::launch_mix(queue(), mix);
         if (dumping()) dump_tensor("result_norm", bs.normalized, block_width, m);
-        if (taps) tap(bs.normalized, m, 3);
+        if (capture_taps && taps) tap(bs.normalized, m, 3);
         block_parity ^= 1;
         return bs.normalized;
     }
@@ -1502,7 +1502,7 @@ class Inkling2Rank {
     // slice. ids_out (one card) receives the arg-max of the last row, or of every row when keep; at TP > 1 the
     // rank's picks go to pick_host instead. before_wait runs on this rank's queue before the final wait.
     void run_step(const int32_t* tokens, int m, int position, int rows, bool keep, int32_t* ids_out,
-                  const std::function<void()>& before_wait) {
+                  bool capture_taps, const std::function<void()>& before_wait) {
         keep_states = keep;
         auto* prof = profile(m);
         ScopedProfSink sink(prof, "depth mix and controls");
@@ -1514,7 +1514,7 @@ class Inkling2Rank {
         a.nj = 1; a.nrows = m; a.n = width; a.eps = norm_epsilon;
         a.j[0] = {embedding, width, weight_f32("token_embd_norm.weight"), embedding, width};
         depth_mix::launch_rmsnorm(dc.q, a);
-        float* final = forward_blocks(embedding, m, position);
+        float* final = forward_blocks(embedding, m, position, capture_taps);
         keep_states = false;
         const int id_count = rows ? (keep ? rows : 1) : 0;
         if (rows) {
@@ -2095,11 +2095,15 @@ private:
         last_row = -1;
         valid_logits_rows = 0;
         const bool keep = is_check && m > 1;
+        bool capture_taps = true;
         std::function<void()> inject;
         if (df2 && !is_check) {
             // Prompt rows more than a window before the end of the prompt are never read by a draft.
             const int64_t end_est = int64_t(position) + m + future_tokens;
             const int skip = int(std::clamp(end_est - ink_df2::WIN, int64_t(position), int64_t(position) + m) - position);
+            // A wholly skipped span updates the draft cursors without reading taps.
+            // Keep the callback and continue capturing checks for the subsequent accept().
+            capture_taps = skip < m;
             inject = [this, m, skip] {
                 ScopedProfSink inj(r0().profile(m), "drafter context");
                 df2->inject(r0().taps, position, m, skip);
@@ -2108,7 +2112,8 @@ private:
         const std::function<void()> none;
         try {
             coll.run([&](int r) {
-                ranks[size_t(r)]->run_step(tokens, m, position, rows, keep, checked_ids.data(), r == 0 ? inject : none);
+                ranks[size_t(r)]->run_step(tokens, m, position, rows, keep, checked_ids.data(),
+                                          capture_taps, r == 0 ? inject : none);
             });
         } catch (...) {
             drain_all();
