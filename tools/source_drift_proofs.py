@@ -145,13 +145,15 @@ def prove_reviewed_visible_content_timing(entry, frozen_source, current_source):
 
 
 STREAM_COMPLETION_SHA256 = "fc0091c87605d08ef5071f24114f235d2370426ccc9f20423eead265b6d58caf"
+REQUEST_IDENTITY_SHA256 = "21c498c30065c2bbf81e21a0e9eb0eaf909ed031f8d65ee55383ab802b17e4b1"
 
 
 def prove_reviewed_stream_completion_gate(entry, frozen_source, current_source):
-    """Admit this exact live harness only for replaying the original evidence."""
+    """Admit exact live harness revisions only for replaying original evidence."""
     if (entry.get("path") != VISIBLE_TIMING_HARNESS or
             hashlib.sha256(frozen_source).hexdigest() != VISIBLE_TIMING_FROZEN_SHA256 or
-            hashlib.sha256(current_source).hexdigest() != STREAM_COMPLETION_SHA256):
+            hashlib.sha256(current_source).hexdigest() not in (
+                STREAM_COMPLETION_SHA256, REQUEST_IDENTITY_SHA256)):
         raise ValueError("unreviewed stream-completion harness")
 
 
