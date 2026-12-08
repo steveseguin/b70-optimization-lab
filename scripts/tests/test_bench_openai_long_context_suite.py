@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,6 +58,83 @@ class StreamTokenIdentityTests(unittest.TestCase):
                 "http://127.0.0.1:1", "model", "prompt", 2, 1, 42, {}, True
             )
         self.assertFalse(row["token_ids_complete"])
+
+
+class ColdReceiptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.wire = b""
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(test.wire)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base_url = f"http://127.0.0.1:{server.server_port}"
+
+    def receipt(self, *, finish="stop", done=b"data: [DONE]\n\n", cached=0, error=False):
+        case = {
+            "id": "fixture",
+            "project_code": "P42",
+            "answer_phrase": "correct",
+            "sort_order": "ascending",
+            "arithmetic_result": 9,
+        }
+        answer = json.dumps(MODULE.expected_json(case))
+        events = [{"choices": [{"delta": {"content": answer}}]}]
+        if finish is not None:
+            events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+        events.append({
+            "choices": [],
+            "usage": {"prompt_tokens": 32768, "completion_tokens": 5,
+                      "prompt_tokens_details": {"cached_tokens": cached}},
+        })
+        if error:
+            events.append({"error": {"message": "fixture interrupted"}})
+        self.wire = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + done
+        row = MODULE.stream_chat(self.base_url, "model", "prompt", 5, 1, 42, {}, False)
+        row.update(prompt_sha256="unique", validation=MODULE.validate(case, row["text"]))
+        return row, MODULE.summarize([row])
+
+    def test_complete_cold_stream_reaches_gate_with_unchanged_metrics(self) -> None:
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                row, summary = self.receipt(finish=finish)
+                self.assertTrue(summary["long_context_gate"]["passed"])
+                self.assertTrue(row["stream_done"])
+                self.assertEqual(row["finish_reasons"], [finish])
+                self.assertEqual(row["chunk_count"], 1)
+                self.assertEqual(row["completion_tokens"], 5)
+                self.assertGreater(summary["prefill_tok_s_approx"]["median"], 0)
+
+    def test_partial_or_invalid_streams_stay_diagnostic_only(self) -> None:
+        for options in (
+            {"done": b""},
+            {"done": b"data: [DONE]"},
+            {"finish": None},
+            {"finish": "tool_calls"},
+            {"error": True},
+            {"cached": False},
+            {"cached": None},
+            {"cached": 12},
+        ):
+            with self.subTest(options=options):
+                row, summary = self.receipt(**options)
+                self.assertTrue(row["validation"]["pass"])
+                self.assertEqual(row["completion_tokens"], 5)
+                self.assertFalse(summary["long_context_gate"]["passed"])
 
 
 if __name__ == "__main__":

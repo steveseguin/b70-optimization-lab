@@ -106,6 +106,9 @@ def stream_chat(
     content_delta_count = 0
     reasoning_delta_count = 0
     usage: dict[str, Any] = {}
+    saw_done = False
+    stream_error = False
+    finish_reasons: list[str] = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -113,11 +116,18 @@ def stream_chat(
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                saw_done = raw.endswith(b"\n")
                 break
             event = json.loads(data)
+            if "error" in event:
+                stream_error = True
+                break
             if event.get("usage"):
                 usage = event["usage"]
             for choice in event.get("choices", []):
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None:
+                    finish_reasons.append(finish_reason)
                 choice_token_ids = choice.get("token_ids")
                 if isinstance(choice_token_ids, list):
                     now = time.perf_counter()
@@ -162,6 +172,12 @@ def stream_chat(
         "elapsed_s": elapsed_s,
         "ttft_s": ttft_s,
         "post_ttft_s": post_ttft_s,
+        "stream_done": saw_done,
+        "stream_error": stream_error,
+        "finish_reasons": finish_reasons,
+        "stream_complete": (
+            saw_done and not stream_error and finish_reasons in (["stop"], ["length"])
+        ),
         "chunk_count": len(chunk_offsets),
         "stream_token_id_count": len(token_id_offsets),
         "token_ids": token_ids,
@@ -308,7 +324,7 @@ def cached_tokens(row: dict[str, Any]) -> int | None:
     if not isinstance(details, dict):
         return None
     value = details.get("cached_tokens")
-    return value if isinstance(value, int) else None
+    return value if type(value) is int else None
 
 
 def stats(rows: list[dict[str, Any]], key: str) -> dict[str, float] | None:
@@ -346,17 +362,20 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         len(known_cached) == len(rows) and all(value == 0 for value in known_cached)
     )
     prompts_unique = len(prompt_hashes) == len(set(prompt_hashes))
+    streams_complete = bool(rows) and all(row.get("stream_complete") is True for row in rows)
     return {
         "requests": len(rows),
         "quality_pass_all": quality_all,
         "cached_tokens_all_zero": cached_all_zero,
         "cached_tokens": cached,
         "prompts_unique": prompts_unique,
+        "streams_complete": streams_complete,
         "long_context_gate": {
-            "passed": bool(rows) and quality_all and cached_all_zero and prompts_unique,
+            "passed": streams_complete and quality_all and cached_all_zero and prompts_unique,
             "required_policy": (
                 "fixed deterministic long-context suite; each prompt once; "
-                "cached_tokens=0 every row; exact JSON retrieval fields pass"
+                "integer cached_tokens=0 every row; complete error-free streams; "
+                "exact JSON retrieval fields pass"
             ),
         },
         "prompt_tokens": stats(rows, "prompt_tokens"),
