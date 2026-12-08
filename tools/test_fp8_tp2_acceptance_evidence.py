@@ -47,6 +47,21 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(path=path),self.assertRaisesRegex(AssertionError,'nothing declares the change'):
                 MODULE.check_sources(self.sources(),{k:v for k,v in declared.items() if k!=path},self.files)
 
+    def test_visible_timing_proof_rejects_other_bytes_or_path(self):
+        path = 'scripts/bench-openai-realistic-suite.py'
+        archived = self.files['source/' + path]
+        current = (ROOT / path).read_bytes()
+        entry = self.drift()[path]
+        proof = MODULE.PROOFS[entry['proof']['kind']]
+        proof(entry, archived, current)
+        for candidate, before, after in (
+            (entry, archived + b'\n', current),
+            (dict(entry, current_sha256=MODULE.digest(current + b'\n')), archived, current + b'\n'),
+            (dict(entry, path='scripts/unrelated.py'), archived, current),
+        ):
+            with self.assertRaisesRegex(ValueError, 'unreviewed visible-content timing harness'):
+                proof(candidate, before, after)
+
     def test_drift_entry_cannot_hide_a_second_change(self):
         declared=self.drift()
         entry=declared.get('packages/qwen38-27b-fp8-tp2-b70/scripts/serve.py')

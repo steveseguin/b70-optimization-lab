@@ -15,7 +15,20 @@
       "frozen_source": "experiments/qwen38-27b-b70/data/2026-10-07-source-drift/model-direct-before-tokenizer.json",
       "change": "Commit 8a9770b7eea6ff26ee7d1bfa2bf4a64455e1a985 adds pinned tokenizer and runtime metadata at the same revision. All 66 original weights and all original model identity fields remain exact. This does not rerun the archived serving acceptance.",
       "declared": "2026-10-07"
+    },
+    {
+      "path": "scripts/bench-openai-realistic-suite.py",
+      "frozen_sha256": "7b4aef6fca0ffebf6ab83ac0b70bb13505cb4b93010f45529623dcf8892fc130",
+      "current_sha256": "ff0c833d9c989715f519f69ec56be167de5063e87d985541b1a36bb802eab576",
+      "acceptance": "pending",
+      "reason": "The Wave-8M checkout adds 12 lines recording first non-whitespace chat content and its aggregate latency. Existing TTFT, token accounting, requests, and acceptance gates are unchanged. The archived replay uses the original harness bytes.",
+      "retire_by": "A separately authorized acceptance packet with the current exact source identity; do not rewrite the historical packet.",
+      "proof": {
+        "kind": "reviewed_visible_content_timing"
+      },
+      "frozen_source": "experiments/qwen38-27b-b70/data/2026-12-07-source-drift/bench-openai-realistic-suite-before-visible-timing.py",
+      "declared": "2026-12-07"
     }
   ],
-  "replay_scope": "The untouched verifier replays original evidence against original source bytes after a separate proof checks current manifest metadata-only drift. Current acceptance remains pending."
+  "replay_scope": "The untouched verifier replays original evidence against original source bytes after separate checks for model metadata and the exact reviewed harness timing addition. Current acceptance remains pending."
 }
