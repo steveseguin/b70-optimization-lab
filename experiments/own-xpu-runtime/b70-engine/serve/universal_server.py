@@ -765,18 +765,6 @@ class EngineWorker:
 
         self.cmd = cmd
         self.card_spec = card_spec
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            env=proc_env,
-            text=False,
-            bufsize=0,
-        )
-        assert self.proc.stdin and self.proc.stdout
-        self._in_fd = self.proc.stdin.fileno()
-        self._out_fd = self.proc.stdout.fileno()
         self._rx_buf = bytearray()
         self.lock = threading.Lock()
         self.arch = "llama"
@@ -799,6 +787,29 @@ class EngineWorker:
         self.observed_spec_depth: int | None = None
         self.has_native_tok = False
         self.ready = False
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            env=proc_env,
+            text=False,
+            bufsize=0,
+        )
+        try:
+            assert self.proc.stdin and self.proc.stdout
+            self._in_fd = self.proc.stdin.fileno()
+            self._out_fd = self.proc.stdout.fileno()
+            self._wait_until_ready()
+        except BaseException:
+            # The replica pool cannot close a worker whose constructor failed.
+            try:
+                self.close()
+            except Exception as exc:
+                print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
+
+    def _wait_until_ready(self) -> None:
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
@@ -1017,22 +1028,25 @@ class EngineWorker:
         return gen_n
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                self._write_all(b"Q\n")
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.terminate()
+        try:
+            if self.proc.poll() is None:
                 try:
-                    self.proc.wait(timeout=3)
+                    self._write_all(b"Q\n")
+                    self.proc.wait(timeout=5)
                 except Exception:
-                    self.proc.kill()
-        for pipe in (self.proc.stdin, self.proc.stdout):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except Exception:
-                    pass
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=3)
+        finally:
+            for pipe in (self.proc.stdin, self.proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
 
 @dataclass
