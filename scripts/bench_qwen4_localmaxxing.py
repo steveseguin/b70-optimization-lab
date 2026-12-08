@@ -936,6 +936,56 @@ def main(argv: list[str] | None = None) -> int:
             cards=cards,
         )
 
+        # Save the allowlisted startup evidence so --from-result cannot lose a known
+        # DFlash-2 mode when no live server is reachable. Legacy health lacks observed fields.
+        startup = {
+            key: health[key]
+            for key in ("spec", "observed_spec_kind")
+            if isinstance(health.get(key), str)
+        }
+        if startup:
+            result["spec_startup"] = startup
+
+        # Preserve known topology without copying mutable worker stats or arbitrary health metadata.
+        topology: dict[str, Any] = {}
+        if type(health.get("replicas")) is int and health["replicas"] > 0:
+            topology["replicas"] = health["replicas"]
+        status = health.get("replica_status")
+        if isinstance(status, list) and status:
+            topology["reported_groups"] = len(status)
+        spec = health.get("cards")
+        if isinstance(spec, str) and re.fullmatch(r"[0-9]+(?:[,;][0-9]+)*", spec):
+            topology["card_groups"] = spec.split(";")
+        if topology:
+            result["replica_topology"] = topology
+
+    problems = []
+    startup = result.get("spec_startup", {})
+    if isinstance(startup, dict) and any(
+        startup.get(key) == "dflash2" for key in ("spec", "observed_spec_kind")
+    ):
+        problems.append(
+            "DFlash-2 is diagnostic-only in this harness: its submission builder describes "
+            "MTP, not a separate DFlash-2 drafter."
+        )
+    topology = result.get("replica_topology")
+    if isinstance(topology, dict) and (
+        any(type(topology.get(key)) is int and topology[key] > 1 for key in ("replicas", "reported_groups"))
+        or (isinstance(topology.get("card_groups"), list) and len(topology["card_groups"]) > 1)
+    ):
+        problems.append(
+            "Multi-replica timing is diagnostic-only in this harness: the submission builder "
+            "describes one GPU group and one tensor-parallel width."
+        )
+    if problems:
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic = {"benchmark_result": result, "validation_problems": problems}
+            args.out.write_text(json.dumps(diagnostic, indent=2) + "\n", encoding="utf-8")
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return 2
+
     eff_kv = args.kv or str(health.get("kv") or "f16")
     eff_ctx = args.ctx if args.ctx is not None else int(health.get("max_context") or 8192)
     eff_mtp = args.mtp if args.mtp is not None else int(health.get("mtp") or 0)

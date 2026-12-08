@@ -1509,3 +1509,16 @@ Submitted at 15:56 UTC after local validation and the 15:53 UTC server dry-run (
 **Result:** median of six prompt-class medians, each prompt using 99 inter-token intervals from generated events 1–100: **37.595605 tok/s**. All-prompt median 38.436544, p10 35.685356; median TTFT 1.736 s, wall rate 25.315351 tok/s. All twelve registered cold prompts returned 128 exact tokens each (1,536 total), with `cached_tokens=0` and no prompt/KV/response reuse. [Prepared result](../experiments/own-xpu-runtime/stage2/packet196-onecard-diet-chain/submission/prepared-a/result.json) and [result packet](../experiments/own-xpu-runtime/stage2/packet196-onecard-diet-chain/submission/prepared-a/result-packet.md).
 
 **Scope:** owner-authorized 128-token submission; strict512 and the strict 512-cap realistic final gate remain false. WS/WS128x/WS128 provide fresh exactness repeats; this submission uses the one timed WS128, and an independent fresh whole-host timing repeat remains pending. Standard 512-token prefill and full natural completion remain unmeasured. This is an approved improvement over the pinned local ledger, not a current global-record claim.
+
+---
+
+### 2026-12-07 — Arcane v1.1-universal (`d616c6b781`, Wave-8Q · IGC 2.43.9 / NEO 26.44, Strict Lossless FP16 KV)
+
+| Submission ID | Status | Model (`hfId`) | Quant | GPUs | Spec | `tokSOut` (99-interval) | `tokSTotal` | TTFT | Receipt |
+|---|---|---|---|---:|---|---:|---:|---:|---|
+| `cmxdev4kg00kkml011jpy8cqj` | **APPROVED** | `SergiioB/Qwen4-35B-A3B-XeBit4` | `XeBit4` | 4× B70 | DFlash-2 (`spec=7`, P2P+fused HC) | **305.94 tok/s** | 280.17 | 29.6 ms | [`data/localmaxxing-qwen4-35b-a3b-xebit4-b70-4x-tp4-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-xebit4-b70-4x-tp4-v11-20261207.json) |
+| `cmxdex6o600koml018j9s5da9` | **APPROVED** | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q4_K_XL` | 4× B70 | MTP=5 Adaptive (P2P+fused HC) | **262.27 tok/s** | 246.80 | 34.2 ms | [`data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-4x-tp4-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-4x-tp4-v11-20261207.json) |
+| `cmxdetyfa00khml01hlqjvirm` | **APPROVED** | `SergiioB/Qwen4-35B-A3B-XeBit4` | `XeBit4` | 2× B70 | DFlash-2 (`spec=7`, P2P+fused HC) | **226.81 tok/s** | 223.45 | 31.5 ms | [`data/localmaxxing-qwen4-35b-a3b-xebit4-b70-2x-tp2-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-xebit4-b70-2x-tp2-v11-20261207.json) |
+| `cmxdeleru00jzml01gulws9lo` | **APPROVED** | `SergiioB/Qwen4-35B-A3B-XeBit4` | `XeBit4` | 1× B70 | DFlash-2 (`spec=7`) | **213.40 tok/s** | 211.92 | 53.8 ms | [`data/localmaxxing-qwen4-35b-a3b-xebit4-b70-1x-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-xebit4-b70-1x-v11-20261207.json) |
+| `cmxdeqhso00kbml01ikx9b2en` | **APPROVED** | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q4_K_XL` | 1× B70 | DFlash-2 (`spec=7`) | **165.13 tok/s** | 160.34 | 53.1 ms | [`data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-1x-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-1x-v11-20261207.json) |
+| `cmxdepb4200k7ml01k0ynjl36` | **APPROVED** | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q4_K_XL` | 2× B70 | DFlash-2 (`spec=7`, P2P+fused HC) | **202.30 tok/s** | 189.83 | 38.0 ms | [`data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-2x-tp2-v11-20261207.json`](../data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-2x-tp2-v11-20261207.json) |

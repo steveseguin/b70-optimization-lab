@@ -1143,6 +1143,7 @@ struct FlashFoldK {
         const int t = t_first + rl / a.nh, hh = rl % a.nh, p = a.pos0 + t;
         const size_t row = (size_t)t * a.nh + hh, rr = (size_t)rl;  // absolute row (gate / out), chunk-relative row
         const int nb = sycl::min(p / PVB + 1 - b0, nblk);
+        if (from && to && nb <= 0) return;
         const float *pr = gptr(part) + rr * nblk * HD + c, *pm = gptr(pml) + rr * nblk * 2;
         float M = a.sink[(size_t)t * sld + hh], L = 1.0f, A = 0.0f;
         if (from) {
@@ -1705,6 +1706,847 @@ inline void launch_conv_residual(sycl::queue &q, const ConvResArgs &a) {
     case 7: go.template operator()<7>(); break;
     default: go.template operator()<8>(); break;
     }
+}
+
+// =====================================================================================================================
+// Wide steps (B <= 32 multi-sequence decode): one token per row, every row its own sequence ("slot") at its own
+// position. A row's values are those of a one-token step of its sequence, bit for bit: the kernels below are PrepK,
+// WinDecK (no table: the bias from Rc and rel_bias, the table's chain), FlashPartK (NT 1) + FlashFoldK and ConvResK
+// (TT 1) with every arithmetic expression unchanged; only the addressing differs. Row r reads rows[r] = {slot, pos, par}:
+//  - caches (WideCache): K [slot][npos][kd], V transposed [slot][kd][vld]; the cache position of p is the 9-block ring
+//    ring9_slot(p) = ((p >> 7) mod 9) x 128 + (p & 127) = p mod 1,152 (vld = RING9: windowed applications), or p itself
+//    (a linear cache, vld > every position: full ones). A 128-position block, and with it every 16-aligned group of 16
+//    positions, stays contiguous and 16-half aligned in either map. A step at p stores p (evicting p - 1,152 from a
+//    ring) before it reads [max(0, p - win + 1), p], so RING9 >= win + 1 is enough for one-token steps.
+//  - convolution states: block (par, slot) of st at (par x slots + slot) x st_slot floats, the application at + st_app,
+//    the PrepK / ConvResK channel-major layout inside; a row reads parity par and writes par ^ 1 (the one-token step's
+//    double buffer, kept per sequence).
+// The row table is device memory the caller filled from host-validated rows (distinct slots < slots, 0 <= pos below the
+// cache's positions and the tau entries). Prompt steps of a ring9 sequence run the one-sequence kernels above on a
+// power-of-two staging ring (launch_cache_copy gathers the window before the prep and commits the new positions back).
+struct WideRow {
+    int32_t slot = 0, pos = 0, par = 0, pad = 0;
+};
+inline constexpr int RING9 = 9 * PVB;  // 1,152 positions
+[[gnu::always_inline]] inline constexpr int ring9_slot(int pos) {
+    return (int)((((unsigned)pos >> 7) % 9u) * 128u + ((unsigned)pos & 127u));
+}
+struct WideCache {
+    sycl::half *K = nullptr, *Vt = nullptr;  // every slot's K [npos][kd] and transposed V [kd][vld], slot_halves apart
+    size_t slot_halves = 0;                  // >= npos x kd and >= kd x vld
+    int vld = 0;                             // positions a slot keeps (RING9 for a ring)
+    bool ring9 = false;
+};
+
+struct WidePrepArgs {
+    int nrows = 0, nh = 0, nkvh = 0, nr = 16, slots = 0;
+    bool full = false;                   // dynamic K / V taps and log-scaled positions
+    const float *tau = nullptr;          // tau[pos]: the factor of a row at pos (full layers)
+    float *Q = nullptr;                  // [nrows][q_ld] in place
+    int q_ld = 0;                        // 0: nh * HD
+    const float *q_clip = nullptr;       // [nh][HD]
+    float qk_clip = 0.0f;
+    const float *Kr = nullptr, *Vr = nullptr;  // raw projections [nrows][kv_ld]
+    int kv_ld = 0;                       // 0: nkvh * HD
+    const float *dynK = nullptr, *dynV = nullptr;  // [nrows][nkvh * ktaps] (full layers)
+    const float *k_conv = nullptr, *v_conv = nullptr;  // [nkvh * HD][ktaps]
+    int ktaps = 4;
+    float kv_scale = 0.0f, eps = 0.0f;
+    float *st = nullptr;                 // states [2][slots][st_slot]: K channel c at st_app + c, V at st_app + kd + c
+    size_t st_slot = 0, st_app = 0;
+    WideCache kv;
+    const float *R = nullptr;            // raw rel projections [nrows][r_ld]
+    int r_ld = 0;                        // 0: nh * nr
+    float *Rc = nullptr;                 // clipped [nrows][nh][nr]
+    const float *rel_clip = nullptr;     // [nh][nr]
+    float rel_clip_thr = 0.0f;
+    const WideRow *rows = nullptr;
+};
+
+struct WideAttnArgs {
+    int nrows = 0, nh = 0, nkvh = 0;
+    int win = 0;                         // > 0: windowed definition (keys [max(0, p - win + 1), p]); 0: flash definition
+    int ext = 0;                         // bias distances
+    float scale = 0.0f;
+    const float *Q = nullptr; int q_ld = 0;
+    WideCache kv;
+    const float *Rc = nullptr, *rel_bias = nullptr;  // the bias: sum_i mac(rel_bias[dist][i], Rc[row][i])
+    int nr = 16;
+    const float *sink = nullptr; int sink_ld = 0;
+    const float *gate = nullptr;
+    float *out = nullptr;                // [nrows][nh][HD]
+    const WideRow *rows = nullptr;
+};
+
+struct WideConvArgs {
+    int nrows = 0, C = 0, ktaps = 4, slots = 0;
+    float scale = 0.0f;
+    const float *x = nullptr;            // [nrows][C]
+    const float *w = nullptr;            // [C][ktaps]
+    float *st = nullptr;                 // states [2][slots][st_slot]: channel c at st_app + (st_off + c) (ktaps - 1)
+    size_t st_slot = 0, st_app = 0;
+    int st_off = 0;
+    float *y = nullptr;                  // [nrows][C] the convolution (nullable)
+    const float *res = nullptr; float *out = nullptr;  // out = res + y (nullable pair)
+    const WideRow *rows = nullptr;
+};
+
+// One sequence's cache as launch_cache_copy sees it: K [npos][kd], transposed V [kd][vld], position -> cache position.
+enum class CacheMap : int { linear = 0, mask = 1, ring9 = 2 };  // pos; pos & (vld - 1) (vld a power of two); ring9_slot
+struct CacheView {
+    sycl::half *K = nullptr, *Vt = nullptr;
+    int vld = 0;
+    CacheMap map = CacheMap::linear;
+};
+
+namespace detail {
+
+// ---- wide prep: PrepK's rows (one sub-group per row, 8 rows per work-group, no barriers) for rows of different
+// sequences: Q rows [0, nq), K rows [nq, nq + nk), V rows [.., + nk), R rows [.., + nq) (no table) ----
+template <int KT, bool R9>
+struct WidePrepK {
+    static_assert(KT >= 1 && KT <= KT_MAX, "WidePrepK: taps");
+    static constexpr int NS = KT - 1;
+    WidePrepArgs a;
+    int nq = 0, nk = 0, nrows = 0, qld = 0, kvld = 0, rld = 0, kd = 0;
+    B70_SWA_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id(), s = (int)sg.get_group_linear_id();
+        const int row = (int)it.get_group(0) * 8 + s;
+        if (row >= nrows) return;
+        if (row < nq) { q_row(sg, lane, row); return; }
+        int r = row - nq;
+        if (r < 2 * nk) { kv_row(sg, lane, r >= nk, r >= nk ? r - nk : r); return; }
+        r_row(sg, lane, r - 2 * nk);
+    }
+    void q_row(sycl::sub_group sg, int lane, int g) const {
+        const int t = g / a.nh, h = g % a.nh;
+        float *row = a.Q + (size_t)t * qld + (size_t)h * HD;
+        const float *cs = a.q_clip + (size_t)h * HD;
+        const float tf = a.full ? a.tau[a.rows[t].pos] : 1.0f;
+        float v[NSV];
+#pragma unroll
+        for (int k = 0; k < NSV; ++k) v[k] = row[16 * k + lane] * cs[16 * k + lane];
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NSV; ++k) tot += sg_sum(sg, v[k] * v[k]);
+        const float f = clip_factor(tot, a.qk_clip);
+#pragma unroll
+        for (int k = 0; k < NSV; ++k) {
+            float x = v[k] * f;
+            if (a.full) x = x * tf;
+            row[16 * k + lane] = x;
+        }
+    }
+    void kv_row(sycl::sub_group sg, int lane, bool isv, int g) const {
+        const int t = g / a.nkvh, h = g % a.nkvh;
+        const WideRow rw = a.rows[t];
+        const float *xr = (isv ? a.Vr : a.Kr) + (size_t)t * kvld;
+        const float *wc = isv ? a.v_conv : a.k_conv;
+        const float *dyn = a.full ? (isv ? a.dynV : a.dynK) : nullptr;
+        const int soff = isv ? kd : 0;
+        // the window of the row's one token: the sequence's previous NS inputs (state par), then its own input
+        const float *si = a.st + ((size_t)rw.par * a.slots + rw.slot) * a.st_slot + a.st_app;
+        float *so = a.st + ((size_t)(rw.par ^ 1) * a.slots + rw.slot) * a.st_slot + a.st_app;
+        constexpr int CK = KT <= 4 ? NSV : NSV / 2;
+        float dt[KT], v[NSV];
+#pragma unroll
+        for (int i = 0; i < KT; ++i) dt[i] = dyn ? dyn[(size_t)t * a.nkvh * KT + (size_t)h * KT + i] : 0.0f;
+#pragma unroll
+        for (int k0 = 0; k0 < NSV; k0 += CK) {
+            float w[CK][KT], cw[CK][KT];
+#pragma unroll
+            for (int kk = 0; kk < CK; ++kk) {
+                const int c = h * HD + 16 * (k0 + kk) + lane;
+#pragma unroll
+                for (int i = 0; i < KT; ++i) {
+                    const bool cur = i == NS;
+                    const float *base = cur ? xr : si;
+                    const size_t idx = cur ? (size_t)c : (size_t)(soff + c) * NS + (size_t)i;
+                    w[kk][i] = base[idx];
+                    cw[kk][i] = wc[(size_t)c * KT + i];
+                }
+            }
+#pragma unroll
+            for (int kk = 0; kk < CK; ++kk) {
+                const int c = h * HD + 16 * (k0 + kk) + lane;
+                float s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < KT; ++i) s = mac(s, w[kk][i], cw[kk][i]);
+                if (dyn) {
+#pragma unroll
+                    for (int lag = 0; lag < KT; ++lag) s = s + w[kk][NS - lag] * dt[lag];
+                }
+                v[k0 + kk] = (w[kk][NS] + s) * a.kv_scale;
+#pragma unroll
+                for (int i = 0; i < NS; ++i) so[(size_t)(soff + c) * NS + i] = w[kk][1 + i];
+            }
+        }
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NSV; ++k) tot += sg_sum(sg, v[k] * v[k]);
+        const float f = isv ? 1.0f / sycl::sqrt(tot / HD + a.eps) : clip_factor(tot, a.qk_clip);
+        const int cp = R9 ? ring9_slot(rw.pos) : rw.pos;
+        sycl::half *Kc = a.kv.K + (size_t)rw.slot * a.kv.slot_halves;
+        sycl::half *Vc = a.kv.Vt + (size_t)rw.slot * a.kv.slot_halves;
+#pragma unroll
+        for (int k = 0; k < NSV; ++k) {
+            const int c = h * HD + 16 * k + lane;
+            const float x = v[k] * f;
+            if (isv) Vc[(size_t)c * a.kv.vld + cp] = sycl::half(x);
+            else Kc[(size_t)cp * kd + c] = sycl::half(x);
+        }
+    }
+    [[gnu::always_inline]] float r_load(int lane, int t, int h) const {
+        const int li = lane < a.nr ? lane : 0;
+        const float rv = a.R[(size_t)t * rld + (size_t)h * a.nr + li], cl = a.rel_clip[(size_t)h * a.nr + li];
+        return lane < a.nr ? rv * cl : 0.0f;
+    }
+    [[gnu::always_inline]] float r_clip(sycl::sub_group sg, float v, float tf) const {
+        float tot = 0.0f;
+        tot += sg_sum(sg, v * v);
+#pragma unroll
+        for (int k = 1; k < NSV; ++k) tot += 0.0f;
+        float x = v * clip_factor(tot, a.rel_clip_thr);
+        if (a.full) x = x * tf;
+        return x;
+    }
+    void r_row(sycl::sub_group sg, int lane, int g) const {
+        const int t = g / a.nh, h = g % a.nh;
+        const float tf = a.full ? a.tau[a.rows[t].pos] : 1.0f;
+        const float x = r_clip(sg, r_load(lane, t, h), tf);
+        if (lane < a.nr) a.Rc[((size_t)t * a.nh + h) * a.nr + lane] = x;
+    }
+};
+
+// ---- wide windowed attention: WinDecK (TAB false) with a row per sequence ----
+template <int G, int CS, int WGS, bool R9>
+struct WideWinK {
+    static constexpr int NS = WGS / SG, NB = WGS / PVB + 1, CH = HD / CS;
+    static constexpr bool NO = WGS > 512;
+    static_assert(G >= 1 && G * 128 <= WGS && HD % CS == 0 && CH % SG == 0 && (NB - 1) * CH <= WGS, "WideWinK shape");
+    static constexpr bool SLIM = CS == 1;
+    WideAttnArgs a;
+    sycl::local_accessor<float, 1> qs, S, part, red, st;
+    int kd = 0, qld = 0, sld = 0;
+    B70_SWA_PROPS
+    [[gnu::always_inline]] static int ad(int pos) {
+        if constexpr (R9) return ring9_slot(pos);
+        else return pos;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id(), sgi = (int)sg.get_group_linear_id();
+        const int l = SLIM ? sgi * SG + lane : (int)it.get_local_id(0);
+        const int gq = (int)it.get_group(0), cs = gq % CS, grp = gq / CS, t = grp / a.nkvh, kvh = grp % a.nkvh;
+        const WideRow rw = gptr(a.rows)[t];
+        const int p = rw.pos, lo = sycl::max(0, p - a.win + 1), nk = p - lo + 1;
+        const sycl::half *Kb = gptr(a.kv.K) + (size_t)rw.slot * a.kv.slot_halves;
+        const sycl::half *Vb = gptr(a.kv.Vt) + (size_t)rw.slot * a.kv.slot_halves;
+        const float *Rc = gptr(a.Rc), *rb = gptr(a.rel_bias), *sink = gptr(a.sink);
+        const size_t row0 = (size_t)t * a.nh + (size_t)kvh * G;  // the G rows (t, kvh G + g)
+        if (l < G * HD) qs[l] = gptr(a.Q)[(size_t)t * qld + (size_t)kvh * G * HD + l];
+        lbar(it);
+        { // scores
+            const int j = lo + l;
+            const bool in = l < nk;
+            float sc[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) sc[g] = 0.0f;
+            if (sycl::any_of_group(sg, in)) {
+                const sycl::half *kr = Kb + (size_t)ad(in ? j : p) * kd + (size_t)kvh * HD;
+#pragma unroll
+                for (int d0 = 0; d0 < HD; d0 += SG) {
+                    const sycl::vec<sycl::half, 16> kk = ldh<16>(kr + d0);
+                    float qv[G];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) qv[g] = qs[g * HD + d0 + lane];
+#pragma unroll
+                    for (int u = 0; u < SG; ++u) {
+                        const float kf = (float)kk[u];
+#pragma unroll
+                        for (int g = 0; g < G; ++g) sc[g] = mac(sc[g], sycl::select_from_group(sg, qv[g], u), kf);
+                    }
+                }
+            }
+            const int dist = p - j;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                float v = sc[g] * a.scale;
+                if (in && dist < a.ext) v = v + rel_term(rb, Rc + (row0 + g) * a.nr, a.nr, dist);
+                v = in ? v : -INFINITY;
+                S[g * WGS + l] = v;
+                const float m = sg_max(sg, v);
+                if (lane == 0) red[g * NS + sgi] = m;
+            }
+        }
+        lbar(it);
+        if (l < G) { // the maximum (any order) with the sink
+            float mx = -INFINITY;
+            for (int i = 0; i < NS; ++i) mx = sycl::fmax(mx, red[l * NS + i]);
+            st[l] = sycl::fmax(mx, sink[(size_t)t * sld + kvh * G + l]);
+        }
+        lbar(it);
+        if (l < G * 128) { // exponentials and the lane-strided sums: row l / 128, thread l % 128
+            const int g = l / 128, ta = l % 128;
+            const float mx = st[g];
+            float acc = 0.0f;
+            for (int i = ta; i < nk; i += 128) {
+                const float e = sycl::exp(S[g * WGS + i] - mx);
+                S[g * WGS + i] = e;
+                acc += e;
+            }
+            acc = sg_sum(sg, acc);
+            if (lane == 0) red[g * NS + ta / SG] = acc;
+        }
+        lbar(it);
+        if (l < G) {
+            float tt = 0.0f;
+            for (int i = 0; i < 128 / SG; ++i) tt += red[l * NS + i];
+            st[G + l] = 1.0f / (tt + sycl::exp(sink[(size_t)t * sld + kvh * G + l] - st[l]));
+        }
+        lbar(it);
+        if constexpr (NO) { // P = e * (1 / total) once per key
+            if (l < nk) {
+                float iv[G];
+#pragma unroll
+                for (int g = 0; g < G; ++g) iv[g] = st[G + g];
+#pragma unroll
+                for (int g = 0; g < G; ++g) S[g * WGS + l] = S[g * WGS + l] * iv[g];
+            }
+            lbar(it);
+        }
+        const int nb = p / PVB - lo / PVB + 1;
+        if (l < sycl::min(nb, NB - 1) * CH) {
+            const int bi = l / CH, lc = l % CH;
+            pv_block(Vb, sg, lane, bi, lc, cs, kvh, lo, p);
+            if (nb == NB && bi == 0) pv_block(Vb, sg, lane, NB - 1, lc, cs, kvh, lo, p);
+        }
+        lbar(it);
+        if (l < G * CH) { // the blocks in order, then the gate
+            const int g = l / CH, c = cs * CH + l % CH;
+            float acc = 0.0f;
+            for (int bi = 0; bi < nb; ++bi) acc += part[(g * NB + bi) * CH + l % CH];
+            const size_t i = (row0 + g) * HD + c;
+            gptr(a.out)[i] = acc * sigmoid_gate(gptr(a.gate)[i]);
+        }
+    }
+    // block bi's part of channel c: keys [max(lo, kb), min(p, kb + 127)] ascending from 0.0f, P = e * (1 / total)
+    [[gnu::always_inline]] void pv_block(const sycl::half *Vb, sycl::sub_group sg, int lane, int bi, int lc, int cs, int kvh,
+                                         int lo, int p) const {
+        const int c = cs * CH + lc;
+        const int kb = (lo / PVB + bi) * PVB, ja = sycl::max(lo, kb), jb = sycl::min(p, kb + PVB - 1);
+        const sycl::half *vr = Vb + (size_t)(kvh * HD + c) * a.kv.vld;
+        float iv[G], acc[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) { iv[g] = st[G + g]; acc[g] = 0.0f; }  // P = NO ? S : S * iv
+        if (ja == kb && jb == kb + PVB - 1) {
+#pragma unroll
+            for (int j0 = 0; j0 < PVB; j0 += SG) {
+                const sycl::vec<sycl::half, 16> vv = ldh<16>(vr + ad(kb + j0));
+                const int rel = (kb - lo) + j0 + lane;
+                float pv[G];
+#pragma unroll
+                for (int g = 0; g < G; ++g) pv[g] = NO ? S[g * WGS + rel] : S[g * WGS + rel] * iv[g];
+#pragma unroll
+                for (int u = 0; u < SG; ++u) {
+                    const float vf = (float)vv[u];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) acc[g] = mac(acc[g], sycl::select_from_group(sg, pv[g], u), vf);
+                }
+            }
+        } else if (ja <= jb) {
+            for (int j0 = (ja - kb) & ~(SG - 1); kb + j0 <= jb; j0 += SG) {
+                const int g0 = kb + j0;
+                if (g0 >= ja && g0 + SG - 1 <= jb) {
+                    const sycl::vec<sycl::half, 16> vv = ldh<16>(vr + ad(g0));
+                    const int rel = (g0 - lo) + lane;
+                    float pv[G];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) pv[g] = NO ? S[g * WGS + rel] : S[g * WGS + rel] * iv[g];
+#pragma unroll
+                    for (int u = 0; u < SG; ++u) {
+                        const float vf = (float)vv[u];
+#pragma unroll
+                        for (int g = 0; g < G; ++g) acc[g] = mac(acc[g], sycl::select_from_group(sg, pv[g], u), vf);
+                    }
+                } else {
+                    for (int j = sycl::max(ja, g0); j <= sycl::min(jb, g0 + SG - 1); ++j) {
+                        const float vf = (float)vr[ad(j)];
+                        const int rel = j - lo;
+#pragma unroll
+                        for (int g = 0; g < G; ++g) acc[g] = mac(acc[g], NO ? S[g * WGS + rel] : (S[g * WGS + rel] * iv[g]), vf);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) part[(g * NB + bi) * CH + lc] = acc[g];
+    }
+};
+
+// ---- wide full attention, parts: FlashPartK with one token (NT 1) per row group, each row its own sequence; a
+// work-group = (row, KV head, one 128-key block); blocks past the row's position write nothing ----
+template <int G, bool R9>
+struct WideFlashPartK {
+    static constexpr int NR = G, KG = PVB / SG;
+    WideAttnArgs a;
+    sycl::local_accessor<float, 1> sx, smx;
+    float *part = nullptr, *pml = nullptr;
+    int nblk = 0, b0 = 0, t_first = 0, kd = 0, qld = 0;  // rows [t_first, t_first + launched rows)
+    B70_SWA_PROPS
+    [[gnu::always_inline]] static int ad(int pos) {
+        if constexpr (R9) return ring9_slot(pos);
+        else return pos;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id(), sgi = (int)sg.get_group_linear_id(), c = (int)it.get_local_id(0);
+        const int gid = (int)it.get_group(0), b = gid % nblk, kvh = (gid / nblk) % a.nkvh, t = t_first + gid / nblk / a.nkvh;
+        const WideRow rw = gptr(a.rows)[t];
+        const int kb = (b0 + b) * PVB, p = rw.pos;
+        const sycl::half *Kb = gptr(a.kv.K) + (size_t)rw.slot * a.kv.slot_halves;
+        const sycl::half *Vb = gptr(a.kv.Vt) + (size_t)rw.slot * a.kv.slot_halves;
+        const float *Q = gptr(a.Q), *Rc = gptr(a.Rc), *rb = gptr(a.rel_bias);
+        float vv[NR];
+        {
+            const int g0 = kb + sgi * SG, j = g0 + lane;
+            if (g0 > p) {
+                if (lane == 0)
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) smx[r * KG + sgi] = -INFINITY;
+#pragma unroll
+                for (int r = 0; r < NR; ++r) vv[r] = -INFINITY;
+            } else {
+                const int jc = sycl::min(j, p);
+                const sycl::half *kr = Kb + (size_t)ad(jc) * kd + (size_t)kvh * HD;
+                float s[NR];
+#pragma unroll
+                for (int r = 0; r < NR; ++r) s[r] = 0.0f;
+#pragma unroll
+                for (int d0 = 0; d0 < HD; d0 += SG) {
+                    const sycl::vec<sycl::half, 16> kk = ldh<16>(kr + d0);
+                    float qv[NR];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) qv[g] = Q[(size_t)t * qld + (size_t)(kvh * G + g) * HD + d0 + lane];
+#pragma unroll
+                    for (int u = 0; u < SG; ++u) {
+                        const float kf = (float)kk[u];
+#pragma unroll
+                        for (int r = 0; r < NR; ++r) s[r] = mac(s[r], sycl::select_from_group(sg, qv[r], u), kf);
+                    }
+                }
+                const int dist = p - j;
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const size_t row = (size_t)t * a.nh + kvh * G + g;
+                    float v = s[g] * a.scale;
+                    if (j <= p && dist < a.ext) v = v + rel_term(rb, Rc + row * a.nr, a.nr, dist);
+                    vv[g] = v;
+                    const float mg = sg_max(sg, j <= p ? v : -INFINITY);
+                    if (lane == 0) smx[g * KG + sgi] = mg;
+                }
+            }
+        }
+        lbar(it);
+        float mb[NR], ls[NR], acc[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            mb[r] = sg_max(sg, smx[r * KG + (lane & (KG - 1))]);
+            ls[r] = 0.0f;
+            acc[r] = 0.0f;
+        }
+        {
+            const int g0 = kb + sgi * SG, j = g0 + lane;
+            if (g0 <= p)
+#pragma unroll
+                for (int g = 0; g < G; ++g) sx[g * PVB + sgi * SG + lane] = j <= p ? sycl::exp(vv[g] - mb[g]) : 0.0f;
+        }
+        lbar(it);
+        const sycl::half *vrow = Vb + (size_t)(kvh * HD + c) * a.kv.vld;
+        for (int gk = 0; gk < KG; ++gk) {
+            const int g0 = kb + gk * SG;
+            if (g0 > p) break;
+            float ev[NR];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                ev[r] = sx[r * PVB + gk * SG + lane];
+                ls[r] = ls[r] + ev[r];
+            }
+            if (g0 + SG - 1 <= p) {
+                const sycl::vec<sycl::half, 16> v = ldh<16>(vrow + ad(g0));
+#pragma unroll
+                for (int u = 0; u < SG; ++u) {
+                    const float vf = (float)v[u];
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) acc[r] = mac(acc[r], sycl::select_from_group(sg, ev[r], u), vf);
+                }
+            } else {
+                for (int u = 0; u <= p - g0; ++u) {
+                    const float vf = (float)vrow[ad(g0 + u)];
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) acc[r] = mac(acc[r], sycl::select_from_group(sg, ev[r], u), vf);
+                }
+            }
+        }
+        if (p < kb) return;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float x = sg_sum(sg, ls[g]);
+            const size_t r = ((size_t)(t - t_first) * a.nh + kvh * G + g) * nblk + b;  // chunk-relative row
+            gptr(part)[r * HD + c] = acc[g];
+            if (c == 0) { gptr(pml)[2 * r] = mb[g]; gptr(pml)[2 * r + 1] = x; }
+        }
+    }
+};
+
+// ---- wide full attention, fold: FlashFoldK with the row's own position ----
+struct WideFlashFoldK {
+    WideAttnArgs a;
+    sycl::local_accessor<float, 1> sl, sal, sbe, sgm;
+    const float *part = nullptr, *pml = nullptr;
+    float *st = nullptr;
+    int nblk = 0, b0 = 0, t_first = 0, from = 0, to = 0, sld = 0;
+    B70_SWA_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int U = 32, NB = 128;
+        const auto sg = it.get_sub_group();
+        const int rl = (int)it.get_group(0), c = (int)it.get_local_id(0);
+        const int t = t_first + rl / a.nh, hh = rl % a.nh, p = gptr(a.rows)[t].pos;
+        const size_t row = (size_t)t * a.nh + hh, rr = (size_t)rl;  // absolute row (gate / out), chunk-relative row
+        const int nb = sycl::min(p / PVB + 1 - b0, nblk);
+        if (from && to && nb <= 0) return;
+        const float *pr = gptr(part) + rr * nblk * HD + c, *pm = gptr(pml) + rr * nblk * 2;
+        float M = gptr(a.sink)[(size_t)t * sld + hh], L = 1.0f, A = 0.0f;
+        if (from) {
+            const float *sr = gptr(st) + rr * (HD + 2);
+            A = sr[c]; M = sr[HD]; L = sr[HD + 1];
+        }
+        for (int c0 = 0; c0 < nb; c0 += NB) {
+            const int cnt = sycl::min(NB, nb - c0);
+            const bool ok = c < cnt;
+            const float mb = ok ? pm[2 * (c0 + c)] : -INFINITY;
+            if (ok) sl[c] = pm[2 * (c0 + c) + 1];
+            const int sid = (int)sg.get_group_linear_id();
+            const float si = sycl::inclusive_scan_over_group(sg, mb, sycl::maximum<float>());
+            const float se = sycl::exclusive_scan_over_group(sg, mb, sycl::maximum<float>());
+            if (sg.get_local_linear_id() == 15) sgm[sid] = si;
+            lbar(it);
+            float pre = -INFINITY, all = -INFINITY;
+#pragma unroll
+            for (int k = 0; k < NB / SG; ++k) {
+                const float v = sgm[k];
+                if (k < sid) pre = sycl::fmax(pre, v);
+                all = sycl::fmax(all, v);
+            }
+            const float mn = sycl::fmax(M, sycl::fmax(pre, si)), mp = sycl::fmax(M, sycl::fmax(pre, se));
+            if (ok) { sal[c] = sycl::exp(mp - mn); sbe[c] = sycl::exp(mb - mn); }
+            lbar(it);
+            int i = 0;
+            for (; i + U - 1 < cnt; i += U) {
+                float v[U];
+#pragma unroll
+                for (int u = 0; u < U; ++u) v[u] = pr[(size_t)(c0 + i + u) * HD];
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    const float al = sal[i + u], be = sbe[i + u];
+                    L = mac(L * al, sl[i + u], be);
+                    A = mac(A * al, v[u], be);
+                }
+            }
+            for (; i < cnt; ++i) {
+                const float al = sal[i], be = sbe[i];
+                L = mac(L * al, sl[i], be);
+                A = mac(A * al, pr[(size_t)(c0 + i) * HD], be);
+            }
+            M = sycl::fmax(M, all);
+            sycl::group_barrier(it.get_group());
+        }
+        if (to) {
+            float *sr = gptr(st) + rr * (HD + 2);
+            sr[c] = A;
+            if (c == 0) { sr[HD] = M; sr[HD + 1] = L; }
+            return;
+        }
+        const size_t o = row * HD + c;
+        gptr(a.out)[o] = (A * (1.0f / L)) * sigmoid_gate(gptr(a.gate)[o]);
+    }
+};
+
+// ---- wide post convolution + residual: ConvResK (TT 1) with each row's states; thread = (row, channel) ----
+template <int KT>
+struct WideConvK {
+    static constexpr int NS = KT - 1;
+    WideConvArgs a;
+    B70_SWA_PROPS
+    void operator()(sycl::nd_item<2> it) const {
+        const int t = (int)it.get_global_id(0), c = (int)it.get_global_id(1);
+        if (c >= a.C) return;
+        const WideRow rw = a.rows[t];
+        const float *si = a.st + ((size_t)rw.par * a.slots + rw.slot) * a.st_slot + a.st_app;
+        float *so = a.st + ((size_t)(rw.par ^ 1) * a.slots + rw.slot) * a.st_slot + a.st_app;
+        const size_t i = (size_t)t * a.C + c;
+        float cw[KT], win[KT];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) cw[k] = a.w[(size_t)c * KT + k];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const bool cur = k == NS;
+            const float *base = cur ? a.x : si;
+            const size_t idx = cur ? i : (size_t)(a.st_off + c) * NS + (size_t)k;
+            win[k] = base[idx];
+        }
+        const float r = a.res ? a.res[i] : 0.0f;
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KT; ++k) s = mac(s, win[k], cw[k]);
+        const float o = (win[NS] + s) * a.scale;
+        if (a.y) a.y[i] = o;
+        if (a.res) a.out[i] = r + o;
+#pragma unroll
+        for (int k = 0; k < NS; ++k) so[(size_t)(a.st_off + c) * NS + k] = win[1 + k];
+    }
+};
+
+// ---- cache copy: K rows of 16 halves and transposed-V groups of 16 positions, one item each (edge groups word by
+// word); every destination word of the span written once, as the source's bits ----
+[[gnu::always_inline]] inline int cache_pos(CacheMap m, int vld, int pos) {
+    return m == CacheMap::ring9 ? ring9_slot(pos) : m == CacheMap::mask ? (pos & (vld - 1)) : pos;
+}
+struct CacheCopyK {
+    CacheView s, d;
+    int lo = 0, hi = 0, kd = 0, kc = 0, g0 = 0, ng = 0;
+    size_t nk = 0, nv = 0;
+    B70_SWA_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        size_t i = it.get_global_linear_id();
+        if (i < nk) {
+            const int pos = lo + (int)(i / (size_t)kc), w = (int)(i % (size_t)kc) * SG;
+            const sycl::half *src = gptr(s.K) + (size_t)cache_pos(s.map, s.vld, pos) * kd + w;
+            sycl::half *dst = gptr(d.K) + (size_t)cache_pos(d.map, d.vld, pos) * kd + w;
+            const sycl::vec<sycl::half, 16> v = ldh<16>(src);
+            std::memcpy(__builtin_assume_aligned(dst, 32), &v, sizeof(v));
+            return;
+        }
+        i -= nk;
+        if (i >= nv) return;
+        const int r = (int)(i / (size_t)ng), grp = g0 + SG * (int)(i % (size_t)ng);
+        const sycl::half *srow = gptr(s.Vt) + (size_t)r * s.vld;
+        sycl::half *drow = gptr(d.Vt) + (size_t)r * d.vld;
+        if (grp >= lo && hi - grp >= SG) {
+            const sycl::vec<sycl::half, 16> v = ldh<16>(srow + cache_pos(s.map, s.vld, grp));
+            std::memcpy(__builtin_assume_aligned(drow + cache_pos(d.map, d.vld, grp), 32), &v, sizeof(v));
+            return;
+        }
+        const int ja = sycl::max(grp, lo), jb = hi - grp > SG ? grp + SG : hi;
+        for (int j = ja; j < jb; ++j)
+            std::memcpy(drow + cache_pos(d.map, d.vld, j), srow + cache_pos(s.map, s.vld, j), sizeof(sycl::half));
+    }
+};
+
+inline void check_wide_cache(const WideCache &c, int nkvh, const char *who) {
+    need(c.K && c.Vt && c.vld > 0 && c.vld % 16 == 0 && (!c.ring9 || c.vld == RING9), who, "cache geometry");
+    need(c.slot_halves >= (size_t)c.vld * (size_t)nkvh * HD && c.slot_halves % 16 == 0, who, "cache slot stride");
+    need(aligned_to(c.K, 32) && aligned_to(c.Vt, 32), who, "caches must be 32-byte aligned");
+}
+inline void check_wide_attn(const WideAttnArgs &a, int G, int max_pos, const char *who) {
+    need(a.nrows >= 1 && a.nkvh >= 1 && a.nh == a.nkvh * G, who, "nh must be nkvh * G");
+    need(a.Q && a.sink && a.gate && a.out && a.rows, who, "null tensor");
+    check_wide_cache(a.kv, a.nkvh, who);
+    need(a.ext >= 0 && (a.ext == 0 || (a.Rc && a.rel_bias && a.nr >= 1 && a.nr <= NR_MAX)), who, "bias source");
+    need(a.ext == 0 || a.nr != NR_MAX || (aligned_to(a.rel_bias, 16) && aligned_to(a.Rc, 16)), who,
+         "rel_bias and Rc must be 16-byte aligned");
+    need(max_pos >= 0 && (int64_t)max_pos + a.ext <= (int64_t)std::numeric_limits<int>::max() - 256, who, "positions");
+    need(a.kv.ring9 ? (a.win > 0 && a.win <= RING9 - 1) : max_pos < a.kv.vld, who, "the cache must hold the window");
+    const int qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, sld = a.sink_ld > 0 ? a.sink_ld : a.nh;
+    need(qld >= a.nh * HD && sld >= a.nh, who, "q_ld/sink_ld too small");
+}
+
+} // namespace detail
+
+inline void launch_wide_prep(sycl::queue &q, const WidePrepArgs &a) {
+    using namespace detail;
+    const char *who = "launch_wide_prep";
+    need(a.nrows >= 1 && a.nh >= 1 && a.nkvh >= 1 && a.nh % a.nkvh == 0 && a.slots >= 1, who, "shape");
+    need(a.nr >= 1 && a.nr <= NR_MAX, who, "nr must be 1..16");
+    need(a.ktaps >= 1 && a.ktaps <= KT_MAX, who, "ktaps must be 1..8");
+    need(a.Q && a.q_clip && a.Kr && a.Vr && a.k_conv && a.v_conv && a.R && a.Rc && a.rel_clip && a.rows, who, "null tensor");
+    need(!a.full || (a.tau && a.dynK && a.dynV), who, "full layers need tau and dynamic taps");
+    check_wide_cache(a.kv, a.nkvh, who);
+    const int kd = a.nkvh * HD;
+    const size_t need_st = (size_t)2 * (size_t)kd * (size_t)(a.ktaps - 1);
+    need(a.st && a.st_app <= a.st_slot && need_st <= a.st_slot - a.st_app, who, "states");
+    const int qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, kvld = a.kv_ld > 0 ? a.kv_ld : kd, rld = a.r_ld > 0 ? a.r_ld : a.nh * a.nr;
+    need(qld >= a.nh * HD && kvld >= kd && rld >= a.nh * a.nr, who, "row strides");
+    const size_t nq = mul_ck((size_t)a.nrows, (size_t)a.nh, who), nk = mul_ck((size_t)a.nrows, (size_t)a.nkvh, who);
+    const size_t nrows = 2 * nq + 2 * nk, nwg = round_up(nrows, 8) / 8;
+    need(nrows < (size_t)std::numeric_limits<int>::max() / 2 && nwg < (size_t)std::numeric_limits<int>::max() / 128, who,
+         "too many rows");
+    const sycl::nd_range<1> nd(nwg * 128, 128);
+    auto go = [&]<int KT>() {
+        if (a.kv.ring9) ::b70::prof_emit(q.parallel_for(nd, WidePrepK<KT, true>{a, (int)nq, (int)nk, (int)nrows, qld, kvld, rld, kd}));
+        else ::b70::prof_emit(q.parallel_for(nd, WidePrepK<KT, false>{a, (int)nq, (int)nk, (int)nrows, qld, kvld, rld, kd}));
+    };
+    switch (a.ktaps) {
+    case 1: go.template operator()<1>(); break;
+    case 2: go.template operator()<2>(); break;
+    case 3: go.template operator()<3>(); break;
+    case 4: go.template operator()<4>(); break;
+    case 5: go.template operator()<5>(); break;
+    case 6: go.template operator()<6>(); break;
+    case 7: go.template operator()<7>(); break;
+    default: go.template operator()<8>(); break;
+    }
+}
+
+// Windowed applications (a.win in 1..1024), every row one token of its own sequence; max_pos: the largest row position
+// (host-known). Channel splits CS = 2 for 1..2 rows, else 1; 512-thread work-groups when every row has <= 512 keys (the
+// one-token step's choices; the values do not depend on them).
+template <int G>
+inline void launch_wide_attn_window(sycl::queue &q, const WideAttnArgs &a, int max_pos) {
+    using namespace detail;
+    const char *who = "launch_wide_attn_window";
+    check_wide_attn(a, G, max_pos, who);
+    need(a.win > 0 && a.win <= 1024, who, "win must be 1..1024");
+    const int kd = a.nkvh * HD, qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, sld = a.sink_ld > 0 ? a.sink_ld : a.nh;
+    const int nkmax = std::min(a.win, max_pos + 1);
+    auto run = [&]<int CS, int WGS>() {
+        auto go = [&]<bool R9>() {
+            using K = WideWinK<G, CS, WGS, R9>;
+            const size_t ng = mul_ck((size_t)a.nrows * a.nkvh, CS, who);
+            ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+                K k{a, sycl::local_accessor<float, 1>(G * HD, h), sycl::local_accessor<float, 1>(G * WGS, h),
+                    sycl::local_accessor<float, 1>(G * K::NB * K::CH, h), sycl::local_accessor<float, 1>(G * K::NS, h),
+                    sycl::local_accessor<float, 1>(2 * G, h), kd, qld, sld};
+                h.parallel_for(sycl::nd_range<1>(ng * WGS, WGS), k);
+            }));
+        };
+        if (a.kv.ring9) go.template operator()<true>();
+        else go.template operator()<false>();
+    };
+    if constexpr (G <= 4) {
+        if (nkmax <= 512) { if (a.nrows <= 2) run.template operator()<2, 512>(); else run.template operator()<1, 512>(); return; }
+    }
+    if (a.nrows <= 2) run.template operator()<2, 1024>(); else run.template operator()<1, 1024>();
+}
+
+// Full-attention applications (a.win == 0, flash definition), every row one token of its own sequence: parts of
+// (row, block) + the fold, in row chunks (all blocks) or, past the workspace, block chunks of 128-block multiples with
+// the fold state in ws.st (launch_attn_full's chunking; the values do not depend on it).
+template <int G>
+inline void launch_wide_attn_full(sycl::queue &q, const WideAttnArgs &a, const Workspace &ws, int max_pos) {
+    using namespace detail;
+    const char *who = "launch_wide_attn_full";
+    need(q.is_in_order(), who, "needs an in-order queue");
+    check_wide_attn(a, G, max_pos, who);
+    need(a.win == 0, who, "win must be 0");
+    const int kd = a.nkvh * HD, qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, sld = a.sink_ld > 0 ? a.sink_ld : a.nh;
+    const int nball = max_pos / PVB + 1;
+    const size_t rows_tok = (size_t)a.nh;
+    need(ws.part && ws.pml && ws.part_rows_blocks >= rows_tok, who, "workspace parts too small");
+    auto launch_part = [&](int t_first, int ntk, int b0, int nblk) {
+        const size_t ng = mul_ck(mul_ck((size_t)ntk, (size_t)a.nkvh, who), (size_t)nblk, who);
+        need(ng <= (size_t)std::numeric_limits<int>::max(), who, "grid");
+        auto go = [&]<bool R9>() {
+            ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+                WideFlashPartK<G, R9> k{a, sycl::local_accessor<float, 1>((size_t)G * PVB, h),
+                                        sycl::local_accessor<float, 1>((size_t)G * (PVB / SG), h),
+                                        ws.part, ws.pml, nblk, b0, t_first, kd, qld};
+                h.parallel_for(sycl::nd_range<1>(ng * HD, HD), k);
+            }));
+        };
+        if (a.kv.ring9) go.template operator()<true>();
+        else go.template operator()<false>();
+    };
+    auto launch_fold = [&](int t_first, int ntk, int b0, int nblk, int from, int to) {
+        ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+            WideFlashFoldK k{a, sycl::local_accessor<float, 1>(HD, h), sycl::local_accessor<float, 1>(HD, h),
+                             sycl::local_accessor<float, 1>(HD, h), sycl::local_accessor<float, 1>(HD / SG, h),
+                             ws.part, ws.pml, ws.st, nblk, b0, t_first, from, to, sld};
+            h.parallel_for(sycl::nd_range<1>(mul_ck((size_t)ntk * a.nh, HD, who), HD), k);
+        }));
+    };
+    const size_t per_tok = mul_ck(rows_tok, (size_t)nball, who);
+    if (per_tok <= ws.part_rows_blocks) {
+        const int tchunk = (int)std::min<size_t>((size_t)a.nrows, ws.part_rows_blocks / per_tok);
+        for (int t = 0; t < a.nrows; t += tchunk) {
+            const int n = std::min(tchunk, a.nrows - t);
+            launch_part(t, n, 0, nball);
+            launch_fold(t, n, 0, nball, 0, 0);
+        }
+        return;
+    }
+    const int tchunk = std::min(a.nrows, 8);
+    const size_t bcap = ws.part_rows_blocks / (rows_tok * (size_t)tchunk) / 128 * 128;
+    need(bcap >= 128, who, "workspace parts too small for a 128-block chunk");
+    need(ws.st && ws.st_rows >= (size_t)tchunk * a.nh, who, "workspace fold state too small");
+    for (int t = 0; t < a.nrows; t += tchunk) {
+        const int n = std::min(tchunk, a.nrows - t);
+        for (int b0 = 0; b0 < nball; b0 += (int)bcap) {
+            const int nblk = (int)std::min<size_t>(bcap, (size_t)(nball - b0));
+            launch_part(t, n, b0, nblk);
+            launch_fold(t, n, b0, nblk, b0 > 0, b0 + nblk < nball);
+        }
+    }
+}
+
+inline void launch_wide_conv(sycl::queue &q, const WideConvArgs &a) {
+    using namespace detail;
+    const char *who = "launch_wide_conv";
+    need(a.nrows >= 1 && a.C >= 1 && a.ktaps >= 1 && a.ktaps <= KT_MAX && a.x && a.w && a.rows && a.slots >= 1, who, "shape");
+    need(a.st_off >= 0 && a.st_off <= std::numeric_limits<int>::max() - a.C, who, "state offset");
+    const size_t need_st = (size_t)(a.st_off + a.C) * (size_t)(a.ktaps - 1);
+    need(a.st && a.st_app <= a.st_slot && need_st <= a.st_slot - a.st_app, who, "states");
+    need((a.res == nullptr) == (a.out == nullptr), who, "res and out go together");
+    need(a.y || a.out, who, "no output");
+    need(a.y != a.x && a.out != a.x, who, "in-place conv");
+    (void)mul_ck((size_t)a.nrows, (size_t)a.C, who);
+    need(a.C <= std::numeric_limits<int>::max() - 256, who, "channels");
+    const sycl::nd_range<2> nd(sycl::range<2>((size_t)a.nrows, round_up((size_t)a.C, 256)), sycl::range<2>(1, 256));
+    auto go = [&]<int KT>() { ::b70::prof_emit(q.parallel_for(nd, WideConvK<KT>{a})); };
+    switch (a.ktaps) {
+    case 1: go.template operator()<1>(); break;
+    case 2: go.template operator()<2>(); break;
+    case 3: go.template operator()<3>(); break;
+    case 4: go.template operator()<4>(); break;
+    case 5: go.template operator()<5>(); break;
+    case 6: go.template operator()<6>(); break;
+    case 7: go.template operator()<7>(); break;
+    default: go.template operator()<8>(); break;
+    }
+}
+
+// Positions [lo, hi) of one sequence from cache s to cache d (separate allocations, 32-byte aligned bases, in-order
+// queue): bit copies. Every position of the span needs its own cache position in d (hi - lo <= d's positions).
+inline void launch_cache_copy(sycl::queue &q, const CacheView &s, const CacheView &d, int lo, int hi, int kd) {
+    using namespace detail;
+    const char *who = "launch_cache_copy";
+    need(lo >= 0 && hi >= lo && kd >= SG && kd % SG == 0, who, "span or kd");
+    if (hi == lo) return;
+    need(q.is_in_order(), who, "needs an in-order queue");
+    for (const CacheView *c : {&s, &d}) {
+        need(c->K && c->Vt && c->vld >= SG && c->vld % SG == 0, who, "cache geometry");
+        need(aligned_to(c->K, 32) && aligned_to(c->Vt, 32), who, "caches must be 32-byte aligned");
+        need(c->map != CacheMap::mask || (c->vld & (c->vld - 1)) == 0, who, "mask caches need a power-of-two vld");
+        need(c->map != CacheMap::ring9 || c->vld == RING9, who, "ring9 caches have vld RING9");
+        need(c->map != CacheMap::linear || hi <= c->vld, who, "linear cache too short");
+    }
+    need(hi - lo <= s.vld && hi - lo <= d.vld, who, "the span does not fit the caches");
+    const size_t bytes_s = (size_t)s.vld * kd * sizeof(sycl::half), bytes_d = (size_t)d.vld * kd * sizeof(sycl::half);
+    auto apart = [](const void *x, size_t xn, const void *y, size_t yn) {
+        const auto u = reinterpret_cast<uintptr_t>(x), v = reinterpret_cast<uintptr_t>(y);
+        return u + xn <= v || v + yn <= u;
+    };
+    need(apart(d.K, bytes_d, d.Vt, bytes_d) && apart(d.K, bytes_d, s.K, bytes_s) && apart(d.K, bytes_d, s.Vt, bytes_s) &&
+             apart(d.Vt, bytes_d, s.K, bytes_s) && apart(d.Vt, bytes_d, s.Vt, bytes_s),
+         who, "the destination overlaps a source or itself");
+    CacheCopyK k{s, d, lo, hi, kd, kd / SG, lo & ~(SG - 1), 0, 0, 0};
+    k.ng = (hi - 1 - k.g0) / SG + 1;
+    k.nk = mul_ck((size_t)(hi - lo), (size_t)k.kc, who);
+    k.nv = mul_ck((size_t)kd, (size_t)k.ng, who);
+    const size_t items = round_up(k.nk + k.nv, 128);
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(items, 128), k));
 }
 
 #undef B70_SWA_PROPS

@@ -345,6 +345,9 @@ struct MixLiveK {
     size_t sld = 0, qld = 0, old = 0, yld = 0;
     int nA = 0, ngq = 1;
     static constexpr bool PRE = MV * (NS + 2) <= 54;  // the blocks' reads go out with the current state's
+    // At n = 4096 the wide save+norm variants are register-bound. Read the norm weight at its use instead of keeping
+    // a fourth MV-element vector live through the mix; the loaded values and every arithmetic operation are unchanged.
+    static constexpr bool LATE_W = MV == 16 && NS >= 4 && NORM && SAVE;
     B70_DMIX_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
@@ -357,13 +360,13 @@ struct MixLiveK {
         const float *x = a.st[NS - 1] + ro;
         const float *qp = role_a ? a.query + (size_t)j * qld : x;
         const float *w = NORM && role_a ? pick(a.norm_w, j) : nullptr;
-        float xv[MV], qv[MV], wv[MV];
+        float xv[MV], qv[MV], wv[LATE_W ? 1 : MV];
 #pragma unroll
         for (int u = 0; u < MV; ++u) {
             const int i = l + WG * u;
             xv[u] = (FULL || i < n) ? x[i] : 0.0f;
             qv[u] = (FULL || i < n) ? qp[i] : 0.0f;
-            if constexpr (NORM) wv[u] = (w && (FULL || i < n)) ? w[i] : 0.0f;
+            if constexpr (NORM && !LATE_W) wv[u] = (w && (FULL || i < n)) ? w[i] : 0.0f;
         }
         constexpr int NB = NS > 1 ? NS - 1 : 1;
         float tiv[NB], tsv[NB];
@@ -476,7 +479,8 @@ struct MixLiveK {
             for (int u = 0; u < MV; ++u) {
                 const int i = l + WG * u;
                 if ((FULL || i < n)) {
-                    const float v = w ? (ov[u] * rs) * wv[u] : ov[u] * rs;
+                    const float wu = LATE_W ? (w ? w[i] : 0.0f) : wv[LATE_W ? 0 : u];
+                    const float v = w ? (ov[u] * rs) * wu : ov[u] * rs;
                     if (yr) yr[i] = v;
                     if (pr) split3_store(v, pr + i, a.ps);
                 }

@@ -182,11 +182,27 @@ inline CompactRow cd_load_row(const uint32_t *pay, uint32_t d, int ns, int ln) {
     const uint32_t w = cd_width(d);
     if (!w) return r;
     const int lw = cd_low_words(ns);
-    r.lo0 = pay[ln * lw];
-    if (lw == 2) r.lo1 = pay[ln * 2 + 1];
+    if (lw == 2) {
+#ifdef __SYCL_DEVICE_ONLY__
+        sycl::vec<uint32_t, 2> v;
+        v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(pay + ln * 2));
+        r.lo0 = v[0]; r.lo1 = v[1];
+#else
+        r.lo0 = pay[2 * ln]; r.lo1 = pay[2 * ln + 1];
+#endif
+    } else {
+        r.lo0 = pay[ln];
+    }
     const uint32_t *hp = pay + 16 * lw;
     const uint32_t hbits = (uint32_t)cd_hi_steps(ns) * (w - 4u);
     if (!hbits) return r;
+    // Full and eight-step segments have naturally aligned 8/16/32/64-bit rows. Avoid synthesizing a 64-bit
+    // sliding window when the payload row is already one scalar (or two for 64 bits).
+    if (hbits == 64u) { r.hi0 = hp[2 * ln]; r.hi1 = hp[2 * ln + 1]; return r; }
+    if (hbits == 32u) { r.hi0 = hp[ln]; return r; }
+    if (hbits == 16u) { r.hi0 = hp[ln >> 1] >> (16 * (ln & 1)); return r; }
+    if (hbits == 8u) { r.hi0 = hp[ln >> 2] >> (8 * (ln & 3)); return r; }
+    if (hbits == 4u) { r.hi0 = hp[ln >> 3] >> (4 * (ln & 7)); return r; }
     const uint32_t bit = (uint32_t)ln * hbits, sh = bit & 31u, wi = bit >> 5;
     const uint32_t h0 = hp[wi], h1 = sh + hbits > 32u ? hp[wi + 1] : 0u;
     const uint64_t hv = ((uint64_t)h0 | ((uint64_t)h1 << 32)) >> sh;
@@ -440,6 +456,15 @@ inline void load_code_step(const uint32_t *wp, int ln, uint32_t (&cw)[2]) {
     v.load(0, gptr(wp + 2 * ln));
     cw[0] = v[0]; cw[1] = v[1];
 }
+inline uint16_t block_read1(const uint16_t *p, int ln) {
+#ifdef __SYCL_DEVICE_ONLY__
+    (void)ln;
+    const auto mp = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p);
+    return __spirv_SubgroupBlockReadINTEL<uint16_t>(mp.get_decorated());
+#else
+    return p[ln];
+#endif
+}
 inline b70nv_ushort8 block_read8(const uint16_t *p, int ln) {
 #ifdef __SYCL_DEVICE_ONLY__
     (void)ln;
@@ -566,20 +591,20 @@ struct ProdK {
                 } else {
 #pragma unroll
                     for (int r = 0; r < RCX; ++r) {
-                        a_set<RCX>(a0, r, (short)pk[r * 16 + ln]);
-                        a_set<RCX>(a1, r, (short)pk[R * 16 + r * 16 + ln]);
-                        a_set<RCX>(a2, r, (short)pk[2 * R * 16 + r * 16 + ln]);
+                        a_set<RCX>(a0, r, (short)(CMP ? block_read1(pk + r * 16, ln) : pk[r * 16 + ln]));
+                        a_set<RCX>(a1, r, (short)(CMP ? block_read1(pk + R * 16 + r * 16, ln) : pk[R * 16 + r * 16 + ln]));
+                        a_set<RCX>(a2, r, (short)(CMP ? block_read1(pk + 2 * R * 16 + r * 16, ln) : pk[2 * R * 16 + r * 16 + ln]));
                     }
                 }
             } else {
                 static_assert(NT == 1, "gathered parts: one tile");
                 (void)j;
-                const uint16_t *pk = ptile + (size_t)k * (3 * apitch * 16) + ln;
+                const uint16_t *pk = ptile + (size_t)k * (3 * apitch * 16);
 #pragma unroll
                 for (int r = 0; r < RCX; ++r) {
-                    a_set<RCX>(a0, r, (short)(ro[r] >= 0 ? pk[ro[r]] : 0));
-                    a_set<RCX>(a1, r, (short)(ro[r] >= 0 ? pk[apitch * 16 + ro[r]] : 0));
-                    a_set<RCX>(a2, r, (short)(ro[r] >= 0 ? pk[2 * apitch * 16 + ro[r]] : 0));
+                    a_set<RCX>(a0, r, (short)(ro[r] >= 0 ? (CMP ? block_read1(pk + ro[r], ln) : pk[ro[r] + ln]) : 0));
+                    a_set<RCX>(a1, r, (short)(ro[r] >= 0 ? (CMP ? block_read1(pk + apitch * 16 + ro[r], ln) : pk[apitch * 16 + ro[r] + ln]) : 0));
+                    a_set<RCX>(a2, r, (short)(ro[r] >= 0 ? (CMP ? block_read1(pk + 2 * apitch * 16 + ro[r], ln) : pk[2 * apitch * 16 + ro[r] + ln]) : 0));
                 }
             }
         };
@@ -1057,7 +1082,7 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
             this->template seg<RCX, 2>(we, bi, ln, wb, sgi, this->P, ro, o);
 #pragma unroll
             for (int r = 0; r < RCX; ++r) {
-                if (split) {
+                if (split && r < n) {
                     this->part[(size_t)sgi * 128 + r * 16 + ln] = c_get<RCX>(o[0][0], r);
                     ub[r] = c_get<RCX>(o[1][0], r);
                 } else if (r < n) {
@@ -1073,15 +1098,16 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
             else if (rc == 2) compute(std::integral_constant<int, 2>{}, up);
             else compute(std::integral_constant<int, 4>{}, up);
         }
-        sycl::group_barrier(it.get_group());
+        it.barrier(sycl::access::fence_space::local_space);
         float tg = 0.0f;
         if (split && sgi < n)
             for (int s = 0; s < this->nseg; ++s) tg = tg + this->part[(size_t)s * 128 + sgi * 16 + ln];
         if (split) {
-            sycl::group_barrier(it.get_group());
+            it.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) this->part[(size_t)sgi * 128 + r * 16 + ln] = up[r];
-            sycl::group_barrier(it.get_group());
+            for (int r = 0; r < 8; ++r)
+                if (r < n) this->part[(size_t)sgi * 128 + r * 16 + ln] = up[r];
+            it.barrier(sycl::access::fence_space::local_space);
         }
         if (sgi >= n) return;
         float t0 = 0.0f, t1 = 0.0f;
@@ -1098,7 +1124,7 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
         const float sv = scd ? this->escale[el] : 1.0f;
         const float v = act_eval(this->act, t0, t1, sv, scd, this->beta, this->lb);
         const int t = (int)((toks >> (8 * sgi)) & 0xFFu), k = (int)((ksl >> (8 * sgi)) & 0xFFu);
-        this->Y[(size_t)(t * this->top_k + k) * this->ldy + fb * 16 + ln] = v;
+        if (this->Y) this->Y[(size_t)(t * this->top_k + k) * this->ldy + fb * 16 + ln] = v;
         if (this->Hp) {
             uint16_t h0, h1, h2;
             split3(v, h0, h1, h2);
@@ -1145,7 +1171,7 @@ struct DnListK : ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP> {
         else if (rc == 2) compute(std::integral_constant<int, 2>{});
         else if (rc == 4) compute(std::integral_constant<int, 4>{});
         else compute(std::integral_constant<int, 8>{});
-        sycl::group_barrier(it.get_group());
+        it.barrier(sycl::access::fence_space::local_space);
         for (int r = sgi; r < n; r += 5) {
             float y0 = 0.0f, y1 = 0.0f;
 #pragma unroll

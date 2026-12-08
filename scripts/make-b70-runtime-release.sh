@@ -13,11 +13,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v1.0-universal"
-TAG="arcane-v1.0-universal"
+VERSION="v1.1-universal"
+TAG="arcane-v1.1-universal"
 INK_VER="win62"
 INK_COMMIT="d2d1c7db82"
-UNIV_VER="v1.0"
+UNIV_VER="v1.1"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -293,7 +293,7 @@ manifest = {
             "mtp_adaptive": True,
             "native_tokenizer": True,
             "xmx_dpas_prefill": True,
-            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
+            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
             "binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",

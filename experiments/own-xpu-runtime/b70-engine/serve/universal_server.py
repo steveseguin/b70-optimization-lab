@@ -761,6 +761,9 @@ class EngineWorker:
         self.dflash = dflash
         self.dflash_spec = dflash_spec if dflash else 0
         self.spec_kind = "dflash2" if dflash else ("mtp" if mtp > 0 else "none")
+        # Compatibility fields can fall back to requested settings. Keep native evidence separate.
+        self.observed_spec_kind: str | None = None
+        self.observed_spec_depth: int | None = None
         self.has_native_tok = False
         self.ready = False
         while True:
@@ -786,6 +789,8 @@ class EngineWorker:
                             self.eos_id = int(v)
                         elif k == "mtp":
                             self.mtp = int(v)
+                            # @@READY uses mtp= for the effective depth of either draft method.
+                            self.observed_spec_depth = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
                         elif k == "slots":
@@ -796,6 +801,7 @@ class EngineWorker:
                             self.has_native_tok = (v == "1")
                         elif k == "spec":
                             self.spec_kind = v
+                            self.observed_spec_kind = v or None
                 self.ready = True
                 break
 
@@ -1455,6 +1461,8 @@ def make_http_handler(
                     "mtp_tau_cum": primary_eng.mtp_tau_cum,
                     "spec": primary_eng.spec_kind,
                     "dflash_spec": primary_eng.dflash_spec,
+                    "observed_spec_kind": primary_eng.observed_spec_kind,
+                    "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
                     "tokenizer": tok_mode,
                     **phealth,
