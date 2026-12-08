@@ -8055,7 +8055,10 @@ private:
         lk_toks[0] = cur_tok;
         int lk_nd = 0;
         double lk_ms = 0.0;
-        if (lookup.enabled() && slot_token_history[0].size() == static_cast<size_t>(pos0)) {
+        // Neither selection nor shadow scoring can use fewer than kLookupMinLen guesses.
+        // If a later step has room, propose() catches up from the same committed history.
+        if (n_req_full >= qdf2::kLookupMinLen && lookup.enabled() &&
+            slot_token_history[0].size() == static_cast<size_t>(pos0)) {
             const double lt0 = prof_on ? now_s() : 0.0;
             lk_nd = lookup.propose(slot_token_history[0].data(), pos0, cur_tok, n_req_full, lk_toks + 1);
             if (prof_on) lk_ms = (now_s() - lt0) * 1e3;
