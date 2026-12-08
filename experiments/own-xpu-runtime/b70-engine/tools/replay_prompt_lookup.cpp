@@ -4,11 +4,13 @@
 // Use actual native IDs, not HTTP text re-tokenized. Each request gets a fresh index.
 // Scores every committed anchor with enough remaining tokens; does not simulate
 // live step selection, yield gating, or DFlash-2 speed.
+// Optional --phase-timing appends first index-build and later lookup timings.
 #include "../src/models/qwen4_dflash2_host.hpp"
 
 #include <chrono>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 
 namespace {
 using b70::qdf2::PromptLookup;
@@ -76,21 +78,34 @@ public:
 struct Result {
     int steps = 0, eligible = 0, matched = 0;
     size_t entries = 0;
-    long long ns = 0;
+    long long ns = 0, first_index_ns = 0, later_ns = 0, later_p95_ns = 0;
+    int first_index_prefix_ids = 0, later_steps = 0;
     std::array<int, max_draft + 1> accepted{};
 };
 
 template <typename Lookup>
-Result replay(const std::vector<int32_t>& ids, int start, int n, int cap) {
+Result replay(const std::vector<int32_t>& ids, int start, int n, int cap, bool phase_timing) {
     Lookup lookup;
     lookup.configure(n);
     Result r;
+    std::vector<long long> later_samples;
     const int len = static_cast<int>(ids.size());
     for (int i = start; i + min_proposal < len; ++i) {
         int32_t draft[max_draft];
         const auto t0 = std::chrono::steady_clock::now();
         const int nd = lookup.propose(ids.data(), i, ids[i], std::min(cap, len - i - 1), draft);
-        r.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        r.ns += ns;
+        if (phase_timing) {
+            // The first indexable n-gram needs at least one known follower.
+            if (r.first_index_prefix_ids) {
+                r.later_ns += ns;
+                later_samples.push_back(ns);
+            } else if (i > n) {
+                r.first_index_prefix_ids = i;
+                r.first_index_ns = ns;
+            }
+        }
         ++r.steps;
         if (nd < min_proposal) continue;
         ++r.eligible;
@@ -100,13 +115,24 @@ Result replay(const std::vector<int32_t>& ids, int start, int n, int cap) {
         r.matched += accepted;
     }
     r.entries = lookup.entries();
+    r.later_steps = static_cast<int>(later_samples.size());
+    if (!later_samples.empty()) {
+        // Nearest-rank p95 without sorting the entire trace.
+        const auto rank = later_samples.size() - later_samples.size() / 20 - 1;
+        auto nth = later_samples.begin() + rank;
+        std::nth_element(later_samples.begin(), nth, later_samples.end());
+        r.later_p95_ns = *nth;
+    }
     return r;
 }
 
-void print(const std::string& name, const char* arm, const Result& r) {
+void print(const std::string& name, const char* arm, const Result& r, bool phase_timing) {
     std::cout << name << ',' << arm << ',' << r.steps << ',' << r.eligible << ',' << r.matched
               << ',' << r.entries << ',' << r.ns;
     for (int count : r.accepted) std::cout << ',' << count;
+    if (phase_timing)
+        std::cout << ',' << r.first_index_prefix_ids << ',' << r.first_index_ns << ',' << r.later_steps
+                  << ',' << r.later_ns << ',' << r.later_p95_ns;
     std::cout << '\n';
 }
 } // namespace
@@ -120,10 +146,15 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("parameter out of range");
             return value;
         };
-        if (argc != 3) throw std::runtime_error("usage: replay_prompt_lookup N DRAFT_CAP < traces.txt");
+        const bool phase_timing = argc == 4 && std::string_view(argv[3]) == "--phase-timing";
+        if (argc != 3 && !phase_timing)
+            throw std::runtime_error("usage: replay_prompt_lookup N DRAFT_CAP [--phase-timing] < traces.txt");
         const int n = checked_int(argv[1], 1, PromptLookup::MAX_N);
         const int cap = checked_int(argv[2], min_proposal, max_draft);
-        std::cout << "request,arm,steps,eligible,matched,entries,lookup_ns,a0,a1,a2,a3,a4,a5,a6,a7\n";
+        std::cout << "request,arm,steps,eligible,matched,entries,lookup_ns,a0,a1,a2,a3,a4,a5,a6,a7";
+        if (phase_timing)
+            std::cout << ",first_index_prefix_ids,first_index_ns,later_steps,later_lookup_ns,later_p95_ns";
+        std::cout << '\n';
         std::string line;
         size_t requests = 0;
         while (std::getline(std::cin, line)) {
@@ -140,8 +171,8 @@ int main(int argc, char** argv) {
                 static_cast<size_t>(prompt) >= ids.size() ||
                 ids.size() - static_cast<size_t>(prompt) <= static_cast<size_t>(min_proposal))
                 throw std::runtime_error("need a prompt and at least three committed IDs");
-            print(name, "latest", replay<PromptLookup>(ids, prompt, n, cap));
-            print(name, "left4", replay<RecentLookup>(ids, prompt, n, cap));
+            print(name, "latest", replay<PromptLookup>(ids, prompt, n, cap, phase_timing), phase_timing);
+            print(name, "left4", replay<RecentLookup>(ids, prompt, n, cap, phase_timing), phase_timing);
             ++requests;
         }
         if (!requests) throw std::runtime_error("no requests");
