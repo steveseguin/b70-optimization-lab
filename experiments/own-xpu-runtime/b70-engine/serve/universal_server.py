@@ -309,6 +309,25 @@ class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
 
 
+def _reject_structured_tools(req: dict[str, Any]) -> None:
+    """Reject tool options that this text-only handler would otherwise discard."""
+    for field in ("tools", "functions"):
+        if req.get(field):
+            raise ChatRequestError(f"Structured tool calling is not supported: {field}.")
+    for field in ("tool_choice", "function_call"):
+        if req.get(field) not in (None, "none"):
+            raise ChatRequestError(f"Structured tool calling is not supported: {field}.")
+    messages = req.get("messages")
+    if not isinstance(messages, list):
+        return
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if (message.get("tool_calls") or message.get("function_call")
+                or message.get("tool_call_id") is not None or message.get("role") == "function"):
+            raise ChatRequestError("Structured tool call history is not supported.")
+
+
 # Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
 QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
 _QWEN4_EFFORT_ALIASES = {
@@ -1643,11 +1662,19 @@ def make_http_handler(
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else None
 
+            is_chat = (self.path == "/v1/chat/completions")
+            if is_chat:
+                try:
+                    _reject_structured_tools(req)
+                except ChatRequestError as exc:
+                    self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}},
+                               extra_headers=extra_hdrs)
+                    return
+
             replica = pool.acquire()
             eng = replica.engine
             gen_n = 0
             try:
-                is_chat = (self.path == "/v1/chat/completions")
                 started_in_think = False
                 if is_chat:
                     messages = req.get("messages") or []
