@@ -805,10 +805,15 @@ public:
                 if (serve_mode) {   // held apart from the snapshots (INK_SNAP=0 too): a request that starts with it continues from it
                     const auto t = std::chrono::steady_clock::now();
                     held = b70::ink_state::load_file(cache_load, g->state_geometry(), uint64_t(max_ctx));
-                    std::fprintf(stderr, "[b70_engine] cache: %zu positions held from %s (%.1f MiB, counted against "
-                                 "INK_SNAP_MAX_MB; %.3f s)\n", held.tokens.size(), cache_load.c_str(),
-                                 double(held.bytes()) / double(1u << 20),
-                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+                    // An explicit file is retained independently of automatic snapshot admission.
+                    const size_t held_bytes = held.bytes();
+                    const size_t auto_cap = size_t(std::max(1, b70::env_int("INK_SNAP_MAX_MB", 1024))) << 20;
+                    const size_t auto_remaining = snapshots && held_bytes < auto_cap ? auto_cap - held_bytes : 0;
+                    std::fprintf(stderr, "[b70_engine] cache: %zu positions held from %s (%.1f MiB; %.3f s)"
+                                 " held_bytes=%zu auto_enabled=%d auto_limit_bytes=%zu auto_remaining_bytes=%zu\n",
+                                 held.tokens.size(), cache_load.c_str(), double(held_bytes) / double(1u << 20),
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(),
+                                 held_bytes, int(snapshots), auto_cap, auto_remaining);
                 } else {
                     cache_load_path = cache_load;
                 }
@@ -1333,7 +1338,9 @@ int main(int argc, char** argv) {
                 "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
                 "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
-                "                    served: held for every fresh prompt), INK_SNAP=0: no in-memory prompt snapshots when serving;\n"
+                "                    served: held even if INK_SNAP=0 or the file exceeds INK_SNAP_MAX_MB);\n"
+                "                    INK_SNAP=0 disables automatic snapshots only. INK_SNAP_MAX_MB (default 1024 MiB)\n"
+                "                    limits admission of automatic snapshots after counting the held file.\n"
                 "                    Inkling-2 only (legacy: one card, one sequence)\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
                 "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
