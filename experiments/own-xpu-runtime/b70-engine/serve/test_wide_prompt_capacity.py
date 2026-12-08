@@ -15,12 +15,14 @@ class FakeEngine:
 
     def __init__(self):
         self.positions = []
+        self.single_calls = []
 
     def wide_step(self, entries):
         self.positions.extend(entries)
         return [tok + 1 for _, _, tok in entries]
 
     def generate_with_reason(self, prompt, limit, stop, on_token, on_flush=None, on_prefill=None):
+        self.single_calls.append((len(prompt), limit))
         on_token(2)
         return (1, "length")
 
@@ -39,8 +41,9 @@ class FakeTokenizer:
 
 
 class WidePromptCapacityTests(unittest.TestCase):
-    def set_up_server(self, *, wide=True):
+    def set_up_server(self, *, wide=True, native_ctx=False):
         worker = FakeEngine()
+        worker.has_native_ctx = native_ctx
         scheduler = ContinuousBatchScheduler(worker) if wide else None
         pool = ReplicaPool([ReplicaWorker(0, "0", worker, scheduler)])
         self.addCleanup(pool.close)
@@ -91,12 +94,30 @@ class WidePromptCapacityTests(unittest.TestCase):
             self.assertEqual(obj["choices"][0]["finish_reason"], "length")
             self.assertEqual(len(worker.positions) - before, count)
 
-    def test_single_slot_path_is_unchanged(self):
+    def test_legacy_single_slot_without_observed_context_is_unchanged(self):
         worker, base = self.set_up_server(wide=False)
         status, _, raw = self.post(base, "xxxxx")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 1)
         self.assertEqual(worker.positions, [])
+        self.assertEqual(worker.single_calls, [(5, 2)])
+
+    def test_native_single_slot_oversize_prompt_never_starts_generation(self):
+        worker, base = self.set_up_server(wide=False, native_ctx=True)
+        for chat in (False, True):
+            for stream in (False, True):
+                with self.subTest(chat=chat, stream=stream):
+                    status, content_type, raw = self.post(base, "xxxxx", stream=stream, chat=chat)
+                    self.assertEqual((status, content_type), (400, "application/json"))
+                    error = json.loads(raw)["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertIn(f"{7 if chat else 5} tokens", error["message"])
+                    self.assertIn("effective context of 4 tokens", error["message"])
+        self.assertEqual(worker.single_calls, [])
+        status, _, raw = self.post(base, "xxxx")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 1)
+        self.assertEqual(worker.single_calls, [(4, 2)])
 
 
 if __name__ == "__main__":

@@ -794,6 +794,7 @@ class EngineWorker:
         self.lock = threading.Lock()
         self.arch = "llama"
         self.ctx = ctx
+        self.has_native_ctx = False
         self.kv = kv
         self.mode = mode
         self.wire = "f32"
@@ -848,6 +849,7 @@ class EngineWorker:
                             self.arch = v
                         elif k == "ctx":
                             self.ctx = int(v)
+                            self.has_native_ctx = self.ctx > 0
                         elif k == "kv":
                             self.kv = v
                         elif k == "mode":
@@ -1671,9 +1673,11 @@ def make_http_handler(
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
                     stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
 
-                # A wide slot cannot consume even the prompt in this case. Report
-                # the effective limit before committing a success/SSE response.
-                if replica.scheduler is not None and len(prompt_ids) > eng.ctx:
+                # Refuse a prompt that cannot fit before committing a success/SSE response.
+                # Legacy single-slot workers may lack a native ctx field; do not
+                # enforce the requested launch value as an observed capacity.
+                known_context = replica.scheduler is not None or getattr(eng, "has_native_ctx", False)
+                if known_context and len(prompt_ids) > eng.ctx:
                     raise ChatRequestError(
                         f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
                         f"effective context of {eng.ctx} tokens."
