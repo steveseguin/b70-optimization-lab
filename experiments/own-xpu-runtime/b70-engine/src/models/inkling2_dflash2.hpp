@@ -772,11 +772,14 @@ public:
         hs.reserve(base_ids.size() + extra.size());
         for (int32_t v = 0; v < VOCAB; ++v)
             if (seen[static_cast<size_t>(v)]) hs.push_back(v);
-        if (hs == shortlist) return;
+        if (Vs != 0 && hs == shortlist) return;
         const int next_vs = static_cast<int>(hs.size());
         const int next_vh = (next_vs + 63) / 64 * 64;
         std::vector<int32_t> padded = hs;
         padded.resize(static_cast<size_t>(next_vh), padded.back());
+        // The upload and gather can modify the device buffers before a wait fails.
+        // Do not reuse the old host shortlist until both buffers are rebuilt.
+        Vs = Vh = 0;
         q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t)).wait_and_throw();
         q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh) / 16 * (E / 256) * 64, 64),
                        detail::GatherCompactQ6K{tg.head, hmap, hsub});
