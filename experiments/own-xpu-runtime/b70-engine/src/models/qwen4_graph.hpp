@@ -301,18 +301,8 @@ struct PleVramCard {
     }
 };
 
-// Caller holds vc.mu. Enqueue on the card's side queue the gather of every slot i in [i0, i1) whose row is
-// resident on card `owner`: codes H2D, gather kernel, raw rows D2H. Returns the row count (0: nothing enqueued).
-inline int ple_vram_card_submit(PleVramCard& vc, const std::vector<PleVramSeg>& segs, const int32_t* rows,
-                                int i0, int i1, int owner, size_t row_bytes) {
-    vc.h_codes.clear();
-    vc.h_slot.clear();
-    for (int i = i0; i < i1; ++i) {
-        const PleVramSeg* s = ple_vram_find(segs, rows[i]);
-        if (!s || s->rank != owner) continue;
-        vc.h_codes.push_back(ple_vram_code(*s, rows[i]));
-        vc.h_slot.push_back(i);
-    }
+// Caller holds vc.mu and has filled h_codes / h_slot in the original slot order.
+inline int ple_vram_card_submit_prepared(PleVramCard& vc, size_t row_bytes) {
     const int n = static_cast<int>(vc.h_codes.size());
     if (n == 0) return 0;
     if (static_cast<size_t>(n) > vc.cap_rows) {
@@ -326,6 +316,21 @@ inline int ple_vram_card_submit(PleVramCard& vc, const std::vector<PleVramSeg>& 
     launch_ple_vram_gather(q, vc.d_bases, vc.d_codes, n, static_cast<uint32_t>(row_bytes / 2u), vc.d_raw);
     q.memcpy(vc.h_raw.data(), vc.d_raw, raw_bytes);
     return n;
+}
+
+// Caller holds vc.mu. Enqueue on the card's side queue the gather of every slot i in [i0, i1) whose row is
+// resident on card `owner`: codes H2D, gather kernel, raw rows D2H. Returns the row count (0: nothing enqueued).
+inline int ple_vram_card_submit(PleVramCard& vc, const std::vector<PleVramSeg>& segs, const int32_t* rows,
+                                int i0, int i1, int owner, size_t row_bytes) {
+    vc.h_codes.clear();
+    vc.h_slot.clear();
+    for (int i = i0; i < i1; ++i) {
+        const PleVramSeg* s = ple_vram_find(segs, rows[i]);
+        if (!s || s->rank != owner) continue;
+        vc.h_codes.push_back(ple_vram_code(*s, rows[i]));
+        vc.h_slot.push_back(i);
+    }
+    return ple_vram_card_submit_prepared(vc, row_bytes);
 }
 
 // Caller holds vc.mu. Wait for the card's n gathered rows and dequantize them into host_buf (slot i at
@@ -6046,12 +6051,38 @@ private:
         std::array<std::unique_lock<std::mutex>, TP_MAX_RANKS> locks;
         std::array<int, TP_MAX_RANKS> counts{};
         try {
-            for (int o = r_lo; o < r_hi; ++o) {
-                PleVramCard& vc = *ple_vram_ranks[static_cast<size_t>(o)];
-                if (!vc.active) continue;
-                locks[static_cast<size_t>(o)] = std::unique_lock<std::mutex>(vc.mu);
-                counts[static_cast<size_t>(o)] = -1;   // the catch below drains this card if submit throws midway
-                counts[static_cast<size_t>(o)] = ple_vram_card_submit(vc, ple_vram_segs, rows, i0, i1, o, ple_row_bytes);
+            // Opt-in A/B for large all-owner gathers (prefill pool, part 0 on TP). Leave the per-rank decode,
+            // NVMe worker partitions and layer-0 overlap unchanged. Bucket in original slot order; do not dedup.
+            static const bool classify_once = env_flag("B70_PLE_VRAM_CLASSIFY_ONCE", false);
+            if (classify_once && only_rank < 0 && tp > 1 && i1 - i0 >= 256) {
+                for (int o = r_lo; o < r_hi; ++o) {
+                    PleVramCard& vc = *ple_vram_ranks[static_cast<size_t>(o)];
+                    if (!vc.active) continue;
+                    locks[static_cast<size_t>(o)] = std::unique_lock<std::mutex>(vc.mu);
+                    vc.h_codes.clear();
+                    vc.h_slot.clear();
+                }
+                for (int i = i0; i < i1; ++i) {
+                    const PleVramSeg* s = ple_vram_find(ple_vram_segs, rows[i]);
+                    if (!s) continue;  // unchanged NVMe path validates and fills these slots
+                    PleVramCard& vc = *ple_vram_ranks[static_cast<size_t>(s->rank)];
+                    vc.h_codes.push_back(ple_vram_code(*s, rows[i]));
+                    vc.h_slot.push_back(i);
+                }
+                for (int o = r_lo; o < r_hi; ++o) {
+                    if (!locks[static_cast<size_t>(o)].owns_lock()) continue;
+                    counts[static_cast<size_t>(o)] = -1;  // drain on any partial submit
+                    counts[static_cast<size_t>(o)] =
+                        ple_vram_card_submit_prepared(*ple_vram_ranks[static_cast<size_t>(o)], ple_row_bytes);
+                }
+            } else {
+                for (int o = r_lo; o < r_hi; ++o) {
+                    PleVramCard& vc = *ple_vram_ranks[static_cast<size_t>(o)];
+                    if (!vc.active) continue;
+                    locks[static_cast<size_t>(o)] = std::unique_lock<std::mutex>(vc.mu);
+                    counts[static_cast<size_t>(o)] = -1;   // the catch below drains this card if submit throws midway
+                    counts[static_cast<size_t>(o)] = ple_vram_card_submit(vc, ple_vram_segs, rows, i0, i1, o, ple_row_bytes);
+                }
             }
             for (int o = r_lo; o < r_hi; ++o) {
                 const int n = counts[static_cast<size_t>(o)];
