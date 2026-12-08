@@ -6,6 +6,7 @@
 //   - Ordinary pageable 4096-byte aligned host RAM ONLY (no sycl::malloc_host, no mlock).
 //   - Bounded page-cache release via madvise(MADV_DONTNEED) + posix_fadvise(POSIX_FADV_DONTNEED).
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -247,6 +248,7 @@ struct MappedFile {
         uint8_t* d = static_cast<uint8_t*>(dst);
         while (n) {
             ssize_t g = ::pread(fd, d, n, static_cast<off_t>(off));
+            if (g < 0 && errno == EINTR) continue; // No bytes consumed; retry the same range.
             if (g <= 0) throw std::runtime_error("MappedFile::read_at failed");
             d += g; n -= static_cast<size_t>(g); off += static_cast<uint64_t>(g);
         }

@@ -1,6 +1,7 @@
 """Narrow CPU proofs for declared drift; none establishes fresh acceptance."""
 import ast
 import copy
+import hashlib
 import json
 
 TIMEOUT_VALIDATOR = """def validate_timeout_seconds(timeout_seconds):
@@ -130,6 +131,20 @@ def prove_allow_cached_default_false(entry, frozen_source, current_source):
     assert dump(before) == dump(after), "module differs beyond optional allow-cached default equivalence"
 
 
+VISIBLE_TIMING_HARNESS = "scripts/bench-openai-realistic-suite.py"
+VISIBLE_TIMING_FROZEN_SHA256 = "7b4aef6fca0ffebf6ab83ac0b70bb13505cb4b93010f45529623dcf8892fc130"
+VISIBLE_TIMING_SHA256 = "ff0c833d9c989715f519f69ec56be167de5063e87d985541b1a36bb802eab576"
+
+
+def prove_reviewed_visible_content_timing(entry, frozen_source, current_source):
+    """Admit only the exact reviewed observation-only harness diff."""
+    if (entry.get("path") != VISIBLE_TIMING_HARNESS or
+            hashlib.sha256(frozen_source).hexdigest() != VISIBLE_TIMING_FROZEN_SHA256 or
+            hashlib.sha256(current_source).hexdigest() != VISIBLE_TIMING_SHA256):
+        raise ValueError("unreviewed visible-content timing harness")
+
+
 PROOFS = {"default_timeout_120": prove_default_timeout_120,
           "model_metadata_addition": prove_model_metadata_addition,
-          "allow_cached_default_false": prove_allow_cached_default_false}
+          "allow_cached_default_false": prove_allow_cached_default_false,
+          "reviewed_visible_content_timing": prove_reviewed_visible_content_timing}

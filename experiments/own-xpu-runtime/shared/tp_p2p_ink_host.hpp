@@ -1,0 +1,420 @@
+#pragma once
+// shared/tp_p2p_ink_host.hpp — the host-only parts of the Inkling-2-Mini expert-sharded TP (shared/tp_p2p_ink.hpp):
+// expert placements, the fixed partial-sum tree, the sum-mode rule the CLI reports, the ordered peer self-test plan
+// and the bookkeeping of the process-owned exchange buffers. No SYCL here, so test_shared_cpu checks all of it with g++.
+
+#include "platform.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace b70::ink_p2p {
+
+constexpr int max_ranks = 4;
+constexpr int experts = 128;
+constexpr int width = 2304;
+
+// ---- Expert placement -------------------------------------------------------------------------------------------
+// Per physical MoE layer (24), each expert is held by one rank ('0'..'3') or by every rank ('*', a shared expert). A
+// shared expert's slots are evaluated by the rank with the least work in that step (slot_ranks for one-token NVFP4
+// steps, AssignStep otherwise), so the slowest rank of a step has fewer slots to stream; non-shared experts split
+// evenly. Placement never changes a value: every slot is computed with the one-card arithmetic by the rank that
+// evaluates it, every rank derives the same assignment from the routed ids, and the exact sums read each slot from that
+// rank. Default at TP = 2 with exact sums: the built-in balanced table (trained_rows, nothing shared); INK_TP_PLACE=0
+// contiguous ranges, 2 the built-in table with 16 shared experts, <file> 24 lines of 128 characters. Exact sums only
+// (partial sums, INK_TP_EXACT=0, keep contiguous ranges: placement would change their association).
+// Device table, per rank, [24][128] int32: holder + 1 in bits 0..3 (0 = shared), this rank's local index + 1 from bit 4
+// (0 = not held here). Local indices follow expert order, so the contiguous table gives e - lo as before.
+constexpr int moe_layers = 24;
+inline int entry_owner(int32_t v) { return int(v & 15) - 1; }
+inline int entry_local(int32_t v) { return int(v >> 4) - 1; }
+
+// Built-in TP = 2 placements (Wave-8V), from one-card routing traces (every routed row of prompts and one-token steps)
+// of five 1.5K-token windows of the lab's n200k prompt text, positions 30K-190K, which share no text with any benchmark
+// prompt (4-gram overlap with long / p300 / code / haiku at most 1.1 %): holders by pair swaps minimizing the slowest
+// rank's slots, shared experts = the most routed of the layer (/tmp/bench_w8v_ink2_p2p_placegen.py). Held-out (the
+// benchmark prompts' one-token rows) extra slots on the slowest rank: contiguous 1.09, balanced 0.81, 16 shared 0.27.
+// shared = 0 or 16; TP = 4 has none yet (empty: contiguous).
+inline std::vector<std::string> trained_rows(int tp, int shared) {
+    if (tp != 2) return {};
+    if (shared == 0)
+        return {
+            "11001001100000000000111000111001101110100000000101010100101000001110000110001001011110110001110110111011101011111111110110111100",
+            "01010010100110001100011000001001010010110101001011110000100110000101000111011111110111111000101111110110000110000111111010000011",
+            "11011100011101100100011111011000001001100011011011001100010011001010001000000100010101000110101011010111100111111010111010110010",
+            "00001100000100011010000111110001010001100001000011101111111000101000000001001011010111101110001011011101110101110011111110110110",
+            "00111100000011001001000101011011001011001100101100001101101001000111010010000101111100101001000111111110111110111001001010010011",
+            "10011000110111101110100011110100010000010011000000000100000110111010011010100101011101111110011000110011111001100111101110000110",
+            "01110000010011010001010101101000111101000111000100000001001000000111001011000011111101101111111111000100000011111101101111010110",
+            "00011011001100011110000000011010001011010011011011110000110011011101001000000101111011010111100110011101000101111110010110001010",
+            "01111111000000001000000001100001011011100000101101000010000010011110001101111110111011110111000010011101111101111100111000011001",
+            "01101110000011001001101000000011111110001100000000100100100000101101100010110001011110111110111111100000001111110101011010011111",
+            "10100000010001000011000000001011010000010110101111000010110001001101111011101011111010111111011111011110000100100110101110100011",
+            "10100100000111101101100100010001000000010101010011101001001101010100001011110001110101101110110111110111101011011100000001010111",
+            "11101001100010000000110110010000100000010001110000010001000000001101101011111111111110101001110010111100110111101111101010011110",
+            "00000000110010001000001001010000101101000100010101001101000001000101111101111101101111100111010000100111111111111101111110011001",
+            "01000011101111011010000000110011011000001000110110000101010000000101111111111011010101110100001111011001001000101011100111110011",
+            "01011001101011000000001100100100001111001110110100100100000100001111001000010011110001110111110111110101001011110110100111011001",
+            "00111010000010111111001001010010110100011001001000011010000110110001111101011011101101000111100101101110111001110010100100110000",
+            "00000100001000110001010001100001010101110010011111101001111100001110100010111000100110110100110010110011010011110111001011111101",
+            "00000100011111010010000111010100011100101001111001110100010100000011111011110000111000000101010110110110010110100110101011111011",
+            "11101111000100000000101000010011100000111000000000011100100011111001111011001010011001010111111111011100111000111110001010101011",
+            "00101010111111100100010111001100011110110000100100100110000000001101011000110110111001011001000110001111110100111100001100111011",
+            "01100100100100000000110100110111100000100101101100000000110011110100111111111111101110100010110100000101111110011001100100110011",
+            "01100010011101001000011100000000011000000110111110111100010100001110111110010111100101100100001111100011111000011110100011111010",
+            "00011101001111001001000001100001000101100111100011100001111000001110100111101001010111011010111111011100110000111001101010100001",
+        };
+    if (shared == 16)
+        return {
+            "0101001000*01110110001101*1*1110100011100*1001001100001110*000*1011*0111111*0111110*1010001**10100001011*001010*0100*100011*1*10",
+            "0000010*01*1010*1111110011010*00100011*101001000100011111*0100*0111100111000*010**0***11000001**0111111000111010*101001110111010",
+            "0011011**1000100000001101000111101100000010110000000**10*11*00111101111*010010*11**110100*0111*1010*1011010*00*111011110011101*0",
+            "*11011*001010000101*110000*11*00001001011110*1011*0101000011001110101111*000001*001101*00100111*1*11000*110011101*1110*011*00010",
+            "0000010*100*11101001001100011*00*10000101001000*10101110111011*000101001110001*111*1110111010*10011*0101**01*11010*10100*1110*01",
+            "11010110010*011001101*100001*0101*00*0*10110110*00000010*01*0*10001011101111001111111001*110101*01010111*00100001101*11*1*001000",
+            "000101**11*101000001001*1101*00010110111010*001101*10000001010*000011011111*0001*011011011101101*1000110*111*010100110**1001011*",
+            "**001001*1000101111*01100*10011**0100001001**01010*0100001010110**1000111101101100111101001100101010110*10100**111001101011100*1",
+            "00011100110*01010000000001000110100010*000**0011000101110**100*11*1*110110010111*100111*01*1*11010010111*0011001*1111111101*0100",
+            "001*1010*00000010*1*00000**00101011111010*0011010000011101110001111*1110111*11111011**0000001001*11100011*1*001*01110100100110*1",
+            "011001000100*11000101*0**0000*01*10*00001111**0011010010100*001010*11*11011011111110010**1111001010111010100110111101000011010**",
+            "1*001000*1*1101101010001001000*00100*001011011101101010101001111*01110*110*00*1*1100100011110*1110*1*11010001*01100*11001001100*",
+            "0001010011*1001101011000001*110100010*011*0100*10*0001100*0010100*1000**011111110**1000011110010110**011*11010111110*10111100110",
+            "0000010*1000*010001000*00*0101110*11*010*10110*1001*1*00011*0100000101101100*0011000*11101111100111001101*1111111011*110100*1011",
+            "*0000001110101010100011*10010010001101101*0*110100*0001**00110011101101*11000000011100010*110001011*01*100*10011*01111111111**1*",
+            "1*0010*01011010*0111*000110*0111110000000111001*0*010**111*01000*00*0110*111110010011*101010001111101000101*011011000110001011*1",
+            "0011110*0001101111010*0*10110000110000001001*0100*10101000000110*10*11*101010101111110101110**1110101*01*101011010***01*00111000",
+            "001*101*111010000010000111000000101010110*1*011*000001010100110*00111101*101111101101*0111010110*1000110**0011**000111*00101**11",
+            "*10*000000000000*11010100000011100011101111000110*101*010000111000*1*1101001100110100*10010101111001*111*11111100*1*11*011*011**",
+            "1110011*01110100***1000011000101111*0000010100011*00*0000111001*110111010001*00010*01111001*1010001*011110**0011*01011111100011*",
+            "01*000000100100100100011000000011101011011100001*1000*1110101110*100010*011111*1*00*11110*1111*0010101100*1100***10*111110101*01",
+            "0001111011**1**1001*0001000011011000100*10**01110*010*00100010000010101010110011*10011100111100*0011111*1*11*000111001111010011*",
+            "00*100*00001*001100100111*1000*0100000*01110111011011000*001*00*00101111101*1101010011101**011011110101*10101001*1*11000001*1111",
+            "*0001011*1*0101000111*101*000*0**01110011011100110011001000*1000011011*1*111001*01100010*101**110111011001010001111101*000010001",
+        };
+    return {};
+}
+struct Placement {
+    int tp = 1, shared = 0;
+    std::vector<std::string> rows;   // [moe_layers] x experts characters
+    std::string source = "contiguous";
+    int held() const { return (experts - shared) / tp + shared; }
+    bool holds(int layer, int rank, int e) const {
+        const char c = rows.at(size_t(layer))[size_t(e)];
+        return c == '*' || c - '0' == rank;
+    }
+    static Placement make(int tp, std::vector<std::string> rows, std::string source) {
+        if (tp != 2 && tp != 4) throw std::invalid_argument("Inkling placement: TP is 2 or 4");
+        if (rows.size() != size_t(moe_layers)) throw std::invalid_argument("Inkling placement: needs 24 layers");
+        Placement p;
+        p.tp = tp;
+        p.source = std::move(source);
+        for (int l = 0; l < moe_layers; ++l) {
+            const auto &row = rows[size_t(l)];
+            if (row.size() != size_t(experts)) throw std::invalid_argument("Inkling placement: needs 128 experts per layer");
+            int shared = 0, count[max_ranks]{};
+            for (char c : row) {
+                if (c == '*') ++shared;
+                else if (c >= '0' && c < '0' + tp) ++count[c - '0'];
+                else throw std::invalid_argument("Inkling placement: unknown holder");
+            }
+            if (l == 0) p.shared = shared;
+            if (shared != p.shared || (experts - shared) % tp)
+                throw std::invalid_argument("Inkling placement: shared experts must be the same count on every layer");
+            for (int r = 0; r < tp; ++r)
+                if (count[r] != (experts - shared) / tp)
+                    throw std::invalid_argument("Inkling placement: unbalanced layer");
+        }
+        p.rows = std::move(rows);
+        return p;
+    }
+    static Placement contiguous(int tp) {
+        if (tp != 2 && tp != 4) throw std::invalid_argument("Inkling placement: TP is 2 or 4");
+        std::vector<std::string> rows(size_t(moe_layers), std::string(size_t(experts), '0'));
+        for (auto &row : rows)
+            for (int e = 0; e < experts; ++e) row[size_t(e)] = char('0' + e / (experts / tp));
+        return make(tp, std::move(rows), "contiguous");
+    }
+    // This rank's device table (see above).
+    std::vector<int32_t> table(int rank) const {
+        std::vector<int32_t> t(size_t(moe_layers) * experts);
+        for (int l = 0; l < moe_layers; ++l) {
+            int next = 0;
+            for (int e = 0; e < experts; ++e) {
+                const char c = rows[size_t(l)][size_t(e)];
+                const int owner = c == '*' ? -1 : c - '0';
+                const int local = holds(l, rank, e) ? next++ : -1;
+                t[size_t(l) * experts + size_t(e)] = int32_t(((local + 1) << 4) | (owner + 1));
+            }
+        }
+        return t;
+    }
+    // The one-token kernels' mode (SlotPlace): 0 contiguous ranges, 1 one holder per expert, 2 shared experts.
+    int mode() const {
+        if (shared) return 2;
+        const auto c = contiguous(tp);
+        return rows == c.rows ? 0 : 1;
+    }
+    // Local index of expert e on rank `rank` (-1: not held).
+    int local(int layer, int rank, int e) const {
+        if (!holds(layer, rank, e)) return -1;
+        int i = 0;
+        for (int j = 0; j < e; ++j) i += holds(layer, rank, j);
+        return i;
+    }
+};
+// INK_TP_PLACE (value v; null or empty = unset):
+//   unset or 1: the built-in balanced placement where one exists (TP = 2 with exact sums), otherwise contiguous ranges
+//               (TP = 4, or partial sums) — explicit 1 means exactly what unset means;
+//   0: contiguous ranges;
+//   2: the built-in TP = 2 placement with 16 shared experts per layer (8 more experts per card). There is no built-in
+//      shared table for TP = 4 and partial sums cannot use one, so 2 fails there with the reason (give a table file);
+//   otherwise: a table file (24 lines of 128 holders, '#' lines skipped), exact sums only.
+inline Placement placement_for(const char *v, int tp, bool exact) {
+    if (tp != 2 && tp != 4) throw std::invalid_argument("Inkling placement: TP is 2 or 4");
+    const std::string_view mode = v && *v ? std::string_view(v) : std::string_view("1");
+    if (mode == "0") return Placement::contiguous(tp);
+    if (mode == "1") {
+        auto rows = exact ? trained_rows(tp, 0) : std::vector<std::string>{};
+        if (rows.empty()) return Placement::contiguous(tp);
+        return Placement::make(tp, std::move(rows), "built-in");
+    }
+    if (mode == "2") {
+        if (!exact) throw std::invalid_argument("INK_TP_PLACE=2 needs exact sums (INK_TP_EXACT=1)");
+        auto rows = trained_rows(tp, 16);
+        if (rows.empty())
+            throw std::invalid_argument("INK_TP_PLACE=2: the built-in table with shared experts is for TP = 2 only; "
+                                        "use INK_TP_PLACE=1 or 0, or give a TP = " + std::to_string(tp) + " table file");
+        return Placement::make(tp, std::move(rows), "built-in, shared");
+    }
+    if (!exact) throw std::invalid_argument("INK_TP_PLACE needs exact sums (INK_TP_EXACT=1)");
+    std::ifstream in{std::string(mode)};
+    if (!in) throw std::invalid_argument("INK_TP_PLACE: cannot read " + std::string(mode));
+    std::vector<std::string> rows;
+    for (std::string line; std::getline(in, line);)
+        if (!line.empty() && line[0] != '#') rows.push_back(line);
+    return Placement::make(tp, std::move(rows), std::string(mode));
+}
+inline Placement placement(int tp, bool exact) { return placement_for(std::getenv("INK_TP_PLACE"), tp, exact); }
+
+// ---- Sum mode ---------------------------------------------------------------------------------------------------
+// Expert-sharded TP adds the ranks' outputs exactly in the one-card slot order unless INK_TP_EXACT=0, which adds
+// per-rank partials in the fixed tree below: fewer bytes exchanged, but FP32 association differs from one card and can
+// flip near-tied expert choices and tokens. That is lossy, so it never runs under --mode lossless: the caller must
+// ask for a non-lossless mode and then reports the mode and "tp_sums=partial" everywhere it reports its mode.
+inline bool exact_sums_requested() { return env_flag("INK_TP_EXACT", true); }
+inline bool replicated_requested() {
+    const char *v = std::getenv("INK_TP_REPLICATED");
+    return v && std::string_view(v) == "1";
+}
+// True when a graph over `world` cards would add partial sums (lossy) with the current environment.
+inline bool partial_sums_selected(int world) {
+    return world > 1 && !replicated_requested() && !exact_sums_requested();
+}
+// Empty when the requested quality mode admits the sum mode; otherwise the reason to refuse the run.
+inline std::string sum_mode_error(bool partial_sums, bool lossless_mode) {
+    if (partial_sums && lossless_mode)
+        return "INK_TP_EXACT=0 (partial TP sums, FP32 reassociation: can change tokens) is lossy and cannot run "
+               "--mode lossless; unset INK_TP_EXACT, or pass --mode balanced or speed to accept it";
+    return {};
+}
+
+// ---- Reduce (the fixed tree) ------------------------------------------------------------------------------------
+template<int TP> inline float tree_sum(float a, float b, float c, float d) {
+    static_assert(TP == 2 || TP == 4, "Inkling TP is 2 or 4");
+    if constexpr (TP == 2) {
+        (void)c; (void)d;
+        return a + b;
+    } else {
+        const float ab = a + b;
+        const float cd = c + d;
+        return ab + cd;
+    }
+}
+inline float tree_sum_n(int tp, float a, float b, float c, float d) {
+    return tp == 2 ? tree_sum<2>(a, b, 0.0f, 0.0f) : tree_sum<4>(a, b, c, d);
+}
+
+// ---- Peer self-test plan (PeerMap::self_test) -----------------------------------------------------------------------
+// Every rank r's phase buffer ph (own[r] + ph * cap) starts with a distinct power-of-two tag(r, ph) in floats [0, 4)
+// and NaN in the rest of the test region. Each job runs the production reduce kernel on one reader over 4 floats from
+// tp sources (a source is rank k's phase buffer at an offset, read through the reader's mapping of rank k) into the
+// reader's own phase buffer; the expected values are exact (powers of two). Stage 1, per reader and phase: the full
+// tree of every rank's tag (the old sum-only check), then each ordered (reader, source) pair alone: all tp inputs read
+// rank k's tag, so a mapping that reads another rank's or the other phase's buffer gives a different value (the sum of
+// all tags is the same under any permutation, so the full tree alone cannot see swapped mappings). Stage 2, per reader,
+// phase and source: rank k's own stage-1 output for itself, written by rank k's kernel, read through the mapping, so
+// kernel writes on one card are seen by every peer's reads. Stages run with every queue drained in between.
+namespace selftest {
+constexpr size_t rows = 4;                 // floats per job
+constexpr size_t region = 8 + 8 * max_ranks;   // floats of one phase buffer the test uses
+constexpr size_t min_cap = 64;             // the test needs this many floats per phase
+inline float tag(int rank, int phase) { return float(1u << unsigned(rank + 4 * phase)); }
+inline size_t full_at() { return 4; }
+inline size_t pair_at(int k) { return 8 + 4 * size_t(k); }
+inline size_t seen_at(int tp, int k) { return 8 + 4 * size_t(tp) + 4 * size_t(k); }
+struct Ref {
+    int rank = 0, phase = 0;
+    size_t offset = 0;   // floats from the rank's phase buffer
+};
+struct Job {
+    int reader = 0;
+    std::array<Ref, max_ranks> src{};   // [0, tp)
+    Ref dst{};                          // on the reader
+    float want = 0.0f;
+    std::string what;
+};
+inline std::vector<std::vector<Job>> plan(int tp) {
+    if (tp != 2 && tp != 4) throw std::invalid_argument("Inkling peer self-test: TP is 2 or 4");
+    std::vector<std::vector<Job>> stages(2);
+    for (int r = 0; r < tp; ++r)
+        for (int ph = 0; ph < 2; ++ph) {
+            Job full;
+            full.reader = r;
+            float t[max_ranks]{};
+            for (int k = 0; k < tp; ++k) {
+                full.src[size_t(k)] = {k, ph, 0};
+                t[k] = tag(k, ph);
+            }
+            full.dst = {r, ph, full_at()};
+            full.want = tree_sum_n(tp, t[0], t[1], t[2], t[3]);
+            full.what = "rank " + std::to_string(r) + " phase " + std::to_string(ph) + " tree of every rank";
+            stages[0].push_back(full);
+            for (int k = 0; k < tp; ++k) {
+                Job pair;
+                pair.reader = r;
+                for (int i = 0; i < tp; ++i) pair.src[size_t(i)] = {k, ph, 0};
+                pair.dst = {r, ph, pair_at(k)};
+                const float v = tag(k, ph);
+                pair.want = tree_sum_n(tp, v, v, v, v);
+                pair.what = "rank " + std::to_string(r) + " reading rank " + std::to_string(k) + " phase " +
+                            std::to_string(ph);
+                stages[0].push_back(pair);
+                Job seen;
+                seen.reader = r;
+                for (int i = 0; i < tp; ++i) seen.src[size_t(i)] = {k, ph, pair_at(k)};
+                seen.dst = {r, ph, seen_at(tp, k)};
+                const float w = pair.want;   // rank k's own pair job for itself has the same value
+                seen.want = tree_sum_n(tp, w, w, w, w);
+                seen.what = "rank " + std::to_string(r) + " reading rank " + std::to_string(k) + "'s kernel output, phase " +
+                            std::to_string(ph);
+                stages[1].push_back(seen);
+            }
+        }
+    return stages;
+}
+// Initial contents of one phase buffer's test region.
+inline std::vector<float> initial_region(int rank, int phase) {
+    std::vector<float> v(region, std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < rows; ++i) v[i] = tag(rank, phase);
+    return v;
+}
+// Empty when the job's 4 output floats (got) hold its expected value; otherwise the mismatch.
+inline std::string check(const Job &job, const float *got) {
+    for (size_t i = 0; i < rows; ++i)
+        if (!(got[i] == job.want))
+            return "peer self-test mismatch: " + job.what + " (got " + std::to_string(got[i]) + ", want " +
+                   std::to_string(job.want) + ")";
+    return {};
+}
+} // namespace selftest
+
+// ---- Process-owned exchange buffers -------------------------------------------------------------------------------
+// Direct peer reads export each rank's exchange buffer once (zeMemGetIpcHandle) and never put the handle back: Intel
+// NEO caches imported mappings by dma-buf FD number, so a returned FD would be reused by the next export and alias a
+// stale buffer (shared/tp_allreduce.hpp). The export also holds host pages 1:1 with the exported allocation for as
+// long as its FD lives. So exported buffers belong to the process, not to a graph: a graph leases one per card, and a
+// later graph on that card reuses an idle one (the same allocation, the same cached export handle) instead of
+// exporting a new allocation. ExchangeBook is the bookkeeping: at most max_per_device buffers per card; a lease takes
+// the smallest idle buffer that fits; a card at its bound first frees idle buffers that were never exported; when the
+// card is still at its bound the lease fails and the caller stages through host memory instead (bounded host pins).
+class ExchangeBook {
+public:
+    static constexpr int max_per_device = 2;
+    struct Entry {
+        int device = -1;
+        size_t bytes = 0;
+        void *ptr = nullptr;
+        bool busy = false, exported = false;
+    };
+    struct Lease {
+        void *ptr = nullptr;
+        size_t bytes = 0;
+        bool fresh = false;   // allocated by this lease (the caller's free memory just dropped by `bytes`)
+    };
+    // alloc(bytes) -> void* (nullptr: no room), release(ptr) frees an idle never-exported buffer.
+    template<class Alloc, class Free> Lease lease(int device, size_t bytes, Alloc &&alloc, Free &&release) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (device < 0 || !bytes) return {};
+        Entry *best = nullptr;
+        for (auto &e : book)
+            if (e.device == device && !e.busy && e.bytes >= bytes && (!best || e.bytes < best->bytes)) best = &e;
+        if (best) {
+            best->busy = true;
+            return {best->ptr, best->bytes, false};
+        }
+        for (size_t i = 0; i < book.size() && count_unlocked(device) >= max_per_device;) {
+            const Entry &e = book[i];
+            if (e.device == device && !e.busy && !e.exported) {
+                release(e.ptr);
+                book.erase(book.begin() + std::ptrdiff_t(i));
+            } else {
+                ++i;
+            }
+        }
+        if (count_unlocked(device) >= max_per_device) return {};
+        void *p = alloc(bytes);
+        if (!p) return {};
+        book.push_back({device, bytes, p, true, false});
+        return {p, bytes, true};
+    }
+    // The lease ends (every queue that used the buffer has drained and every import of it is closed).
+    void give_back(void *ptr) noexcept {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto &e : book)
+            if (e.ptr == ptr) e.busy = false;
+    }
+    void mark_exported(void *ptr) noexcept {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto &e : book)
+            if (e.ptr == ptr) e.exported = true;
+    }
+    bool owns(const void *ptr, size_t *bytes = nullptr, bool *exported = nullptr) const {
+        std::lock_guard<std::mutex> lock(mu);
+        for (const auto &e : book)
+            if (e.ptr == ptr) {
+                if (bytes) *bytes = e.bytes;
+                if (exported) *exported = e.exported;
+                return true;
+            }
+        return false;
+    }
+    int count(int device) const {
+        std::lock_guard<std::mutex> lock(mu);
+        return count_unlocked(device);
+    }
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return book.size();
+    }
+
+private:
+    mutable std::mutex mu;
+    std::vector<Entry> book;
+    int count_unlocked(int device) const noexcept {
+        int n = 0;
+        for (const auto &e : book) n += e.device == device;
+        return n;
+    }
+};
+
+} // namespace b70::ink_p2p

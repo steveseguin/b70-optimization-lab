@@ -28,7 +28,7 @@ if [[ -n "$LOCAL_CLI" ]]; then
 else
   echo "Downloading b70 CLI from $RAW_BASE..."
   curl -fsSL "$RAW_BASE/cli/b70" -o "$CLI_DIR/b70"
-  for mod in __init__.py config.py dashboard.py gguf.py hardware.py catalog.py downloader.py planner.py daemon.py main.py; do
+  for mod in __init__.py config.py dashboard.py gguf.py hardware.py catalog.py downloader.py planner.py daemon.py tokenizer.py main.py; do
     curl -fsSL "$RAW_BASE/cli/b70_cli/$mod" -o "$PKG_DIR/$mod"
   done
 fi

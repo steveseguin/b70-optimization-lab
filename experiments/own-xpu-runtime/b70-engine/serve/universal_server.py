@@ -16,6 +16,7 @@ import argparse
 import codecs
 import collections
 import concurrent.futures
+from contextlib import ExitStack
 import json
 import json.encoder
 import os
@@ -61,20 +62,33 @@ class ThinkStreamSplitter:
         self.in_think = in_think
         self._buf = ""
         self._end_tag = "</think>"
+        self._trim_answer_start = False
+
+    def can_emit_plain_piece(self) -> bool:
+        return not self.in_think and not self._trim_answer_start
+
+    def _answer(self, text: str) -> str:
+        if self._trim_answer_start:
+            text = text.lstrip("\n")
+            if text:
+                self._trim_answer_start = False
+        return text
 
     def push(self, chunk: str) -> tuple[str, str]:
         if not chunk:
             return "", ""
         if not self.in_think:
-            return "", chunk
+            return "", self._answer(chunk)
         self._buf += chunk
         idx = self._buf.find(self._end_tag)
         if idx != -1:
             rc = self._buf[:idx]
-            rest = self._buf[idx + len(self._end_tag):].lstrip("\n")
+            rest = self._buf[idx + len(self._end_tag):]
             self._buf = ""
             self.in_think = False
-            return rc, rest
+            # Match the non-streaming split even when the separator spans tokens.
+            self._trim_answer_start = True
+            return rc, self._answer(rest)
         # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
         keep = len(self._end_tag) - 1
         if len(self._buf) > keep:
@@ -102,14 +116,28 @@ class TokHelper:
             stderr=subprocess.DEVNULL,
         )
         self.lock = threading.Lock()
-        assert self.p.stdin and self.p.stdout
-        self.p.stdin.write(b"V\n")
-        self.p.stdin.flush()
-        hdr = self.p.stdout.readline().split()
-        if not hdr or hdr[0] not in (b"N", b"V"):
-            raise RuntimeError(f"tokhelper failed to initialize vocabulary (got {hdr!r})")
-        n = int(hdr[1])
-        self.pieces = [bytes.fromhex(self.p.stdout.readline().strip().decode()) for _ in range(n)]
+        try:
+            assert self.p.stdin and self.p.stdout
+            self.p.stdin.write(b"V\n")
+            self.p.stdin.flush()
+            hdr = self.p.stdout.readline().split()
+            if len(hdr) < 2 or hdr[0] not in (b"N", b"V"):
+                raise RuntimeError(f"tokhelper failed to initialize vocabulary (got {hdr!r})")
+            n = int(hdr[1])
+            self.pieces = []
+            for tid in range(n):
+                line = self.p.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"tokhelper vocabulary ended before piece {tid} of {n}")
+                self.pieces.append(bytes.fromhex(line.strip().decode()))
+        except BaseException:
+            # A caller may fall back to native tokenization. The helper is
+            # not yet available to that caller's shutdown code.
+            try:
+                self.close()
+            except Exception:
+                pass  # Keep the original startup failure.
+            raise
 
     def encode(self, text: str, parse_special: bool = True, worker: Any = None) -> list[int]:
         del parse_special, worker
@@ -127,12 +155,18 @@ class TokHelper:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
     def close(self) -> None:
-        if self.p.poll() is None:
-            self.p.terminate()
-            try:
-                self.p.wait(timeout=3)
-            except Exception:
-                self.p.kill()
+        try:
+            if self.p.poll() is None:
+                self.p.terminate()
+                try:
+                    self.p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                    self.p.wait()
+        finally:
+            for pipe in (self.p.stdin, self.p.stdout):
+                if pipe is not None:
+                    pipe.close()
 
 
 class NativeEngineTokenizer:
@@ -760,6 +794,9 @@ class EngineWorker:
         self.dflash = dflash
         self.dflash_spec = dflash_spec if dflash else 0
         self.spec_kind = "dflash2" if dflash else ("mtp" if mtp > 0 else "none")
+        # Compatibility fields can fall back to requested settings. Keep native evidence separate.
+        self.observed_spec_kind: str | None = None
+        self.observed_spec_depth: int | None = None
         self.has_native_tok = False
         self.ready = False
         while True:
@@ -785,6 +822,8 @@ class EngineWorker:
                             self.eos_id = int(v)
                         elif k == "mtp":
                             self.mtp = int(v)
+                            # @@READY uses mtp= for the effective depth of either draft method.
+                            self.observed_spec_depth = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
                         elif k == "slots":
@@ -795,6 +834,7 @@ class EngineWorker:
                             self.has_native_tok = (v == "1")
                         elif k == "spec":
                             self.spec_kind = v
+                            self.observed_spec_kind = v or None
                 self.ready = True
                 break
 
@@ -863,6 +903,26 @@ class EngineWorker:
             parts = line.split()[1:]
             return [int(x) for x in parts]
 
+    def reset(self) -> None:
+        """R: clear every sequence, and the engine's needs-reset state after a failed step."""
+        with self.lock:
+            self._write_all(b"R\n")
+            line = self._readline_bytes().decode("ascii", errors="replace").strip()
+            if line != "@@OK":
+                raise RuntimeError(f"b70_engine reset failed: {line!r}")
+
+    def _drain_request(self, f_pending: bool) -> None:
+        """After a failed R or F of a pipelined R/F/G request, read the replies the engine still sends for it (F's one
+        line, then G's lines up to @@DONE or @@ERR), so the next request reads its own replies."""
+        if f_pending and not self._readline_bytes():
+            raise RuntimeError("Engine terminated during a failed request")
+        while True:
+            raw = self._readline_bytes()
+            if not raw:
+                raise RuntimeError("Engine terminated during a failed request")
+            if raw.startswith(b"@@DONE") or raw.startswith(b"@@ERR"):
+                return
+
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
         if not slot_pos_toks:
             return []
@@ -902,10 +962,12 @@ class EngineWorker:
         with self.lock:
             self._write_all(req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if ok.startswith("@@ERR"):
-                raise RuntimeError(ok)
+            if ok != "@@OK":
+                self._drain_request(f_pending=True)
+                raise RuntimeError(f"b70_engine reset failed: {ok!r}")
             fed = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not fed.startswith("@@FED"):
+                self._drain_request(f_pending=False)
                 raise RuntimeError(f"Unexpected prefill reply: {fed}")
 
             gen_n = 0
@@ -1009,6 +1071,8 @@ class ContinuousBatchScheduler:
         # Live telemetry (updated by scheduler thread, read under _cond)
         self.total_wide_steps = 0
         self.total_wide_tokens = 0
+        self.total_wide_prefill_positions = 0
+        self.total_wide_output_tokens = 0
         self.max_batch_seen = 0
         self.active_count = 0
         self.waiting_count = 0
@@ -1148,23 +1212,29 @@ class ContinuousBatchScheduler:
                 for slot, _p, _t, req in batch_entries:
                     req.out_queue.put(("err", exc))
                     self._release_slot(slot)
+                # Every active slot was in this batch: clear the engine (a failed step leaves it needing R) so the
+                # next requests start clean; a failed reset leaves later steps answering @@ERR, not a dead worker.
+                if not self._active:
+                    try:
+                        self.worker.reset()
+                    except Exception as reset_exc:  # noqa: BLE001 - reported, the scheduler keeps running
+                        print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
+                              file=sys.stderr, flush=True)
                 continue
 
-            # 4. Update telemetry and dispatch tokens concurrently to each slot's queue
+            # 4. Dispatch tokens to each slot's queue and count this successful batch.
             b_size = len(batch_entries)
-            with self._cond:
-                self.total_wide_steps += 1
-                self.total_wide_tokens += b_size
-                if b_size > self.max_batch_seen:
-                    self.max_batch_seen = b_size
-
+            prefill_positions = 0
+            output_tokens = 0
             for (slot, _pos, _in_tok, req), next_tok in zip(batch_entries, out_toks):
+                was_prefill = req.phase == "prefill"
+                prefill_positions += was_prefill
                 req.pos += 1
                 if req.cancel_event.is_set():
                     self._release_slot(slot)
                     continue
 
-                if req.phase == "prefill":
+                if was_prefill:
                     req.prompt_idx += 1
                     if req.prompt_idx < len(req.prompt_ids):
                         # Still stepping through prompt tokens
@@ -1182,11 +1252,22 @@ class ContinuousBatchScheduler:
                 else:
                     req.gen_count += 1
                     req.out_queue.put(("tok", next_tok))
+                    output_tokens += 1
                     if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
                         req.out_queue.put(("done", ("length", req.gen_count)))
                         self._release_slot(slot)
                     else:
                         req.cur_tok = next_tok
+
+            # Publish one coherent snapshot after dispatch; cancellations in flight still
+            # cost engine positions but cannot contribute a queued output token.
+            with self._cond:
+                self.total_wide_steps += 1
+                self.total_wide_tokens += b_size
+                self.total_wide_prefill_positions += prefill_positions
+                self.total_wide_output_tokens += output_tokens
+                if b_size > self.max_batch_seen:
+                    self.max_batch_seen = b_size
 
     def stats(self) -> dict[str, int]:
         with self._cond:
@@ -1194,7 +1275,11 @@ class ContinuousBatchScheduler:
                 "active_slots": self.active_count,
                 "waiting_requests": self.waiting_count,
                 "wide_steps": self.total_wide_steps,
+                # Legacy name: successful engine input positions, not completions.
                 "wide_tokens": self.total_wide_tokens,
+                "wide_prefill_positions": self.total_wide_prefill_positions,
+                "wide_decode_positions": self.total_wide_tokens - self.total_wide_prefill_positions,
+                "wide_output_tokens": self.total_wide_output_tokens,
                 "max_batch_seen": self.max_batch_seen,
             }
 
@@ -1348,23 +1433,38 @@ def _spawn_replicas(
             speed_delta=speed_delta,
             decode_wire=decode_wire,
         )
-        sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        try:
+            sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        except Exception:
+            # A worker that never returned cannot be recovered from its future.
+            try:
+                eng.close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
 
     if len(card_groups) == 1:
         return ReplicaPool([_build_one(0, card_groups[0])])
 
     replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
+    futs: dict[concurrent.futures.Future[ReplicaWorker], int] = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(card_groups)) as ex:
-            futs = {ex.submit(_build_one, idx, grp): idx for idx, grp in enumerate(card_groups)}
+            for idx, group in enumerate(card_groups):
+                futs[ex.submit(_build_one, idx, group)] = idx
             for fut in concurrent.futures.as_completed(futs):
-                idx = futs[fut]
-                replicas[idx] = fut.result()
+                replicas[futs[fut]] = fut.result()
     except Exception:
-        for r in replicas:
-            if r is not None:
-                r.close()
+        # The executor has joined its threads. Some successful workers may
+        # have completed after as_completed() stopped at the first failure.
+        for fut in futs:
+            if fut.cancelled() or fut.exception() is not None:
+                continue
+            try:
+                fut.result().close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
         raise
     return ReplicaPool([r for r in replicas if r is not None])
 
@@ -1454,6 +1554,8 @@ def make_http_handler(
                     "mtp_tau_cum": primary_eng.mtp_tau_cum,
                     "spec": primary_eng.spec_kind,
                     "dflash_spec": primary_eng.dflash_spec,
+                    "observed_spec_kind": primary_eng.observed_spec_kind,
+                    "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
                     "tokenizer": tok_mode,
                     **phealth,
@@ -1512,6 +1614,14 @@ def make_http_handler(
                     else:
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
                     stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
+
+                # A wide slot cannot consume even the prompt in this case. Report
+                # the effective limit before committing a success/SSE response.
+                if replica.scheduler is not None and len(prompt_ids) > eng.ctx:
+                    raise ChatRequestError(
+                        f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
+                        f"effective context of {eng.ctx} tokens."
+                    )
 
                 stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
                 for ss in stop_strs:
@@ -1582,7 +1692,7 @@ def make_http_handler(
 
                     def on_tok(tid: int) -> None:
                         if (
-                            not think_split.in_think
+                            think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
                             and 0 <= tid < piece_json_len
@@ -1698,6 +1808,18 @@ def make_http_handler(
     return Handler
 
 
+def _register_close(stack: ExitStack, label: str, close: Callable[[], None]) -> None:
+    def cleanup(_exc_type, error, _traceback) -> None:
+        try:
+            close()
+        except Exception as exc:
+            if error is None:
+                raise
+            print(f"[universal_server] {label} cleanup failed: {exc}", file=sys.stderr, flush=True)
+
+    stack.push(cleanup)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
@@ -1752,63 +1874,60 @@ def main(argv: list[str] | None = None) -> int:
         decode_wire=args.decode_wire,
     )
 
-    eng = pool.primary.engine
-    tok_mode = "native"
-    tok: Any = None
-    want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
-    if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp"):
-        tok = NativeEngineTokenizer(eng)
-    elif want_legacy:
-        try:
-            tok = TokHelper(args.tokhelper, args.model)
-            tok_mode = "tokhelper"
-        except Exception as exc:
-            if eng.has_native_tok:
-                print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
-                tok = NativeEngineTokenizer(eng)
-            else:
-                pool.close()
-                raise
-    elif eng.has_native_tok:
-        tok = NativeEngineTokenizer(eng)
-    else:
-        pool.close()
-        raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
+    with ExitStack() as resources:
+        _register_close(resources, "replica pool", pool.close)
+        eng = pool.primary.engine
+        tok_mode = "native"
+        tok: Any = None
+        want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
+        if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp"):
+            tok = NativeEngineTokenizer(eng)
+        elif want_legacy:
+            try:
+                tok = TokHelper(args.tokhelper, args.model)
+                tok_mode = "tokhelper"
+            except Exception as exc:
+                if eng.has_native_tok:
+                    print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
+                    tok = NativeEngineTokenizer(eng)
+                else:
+                    raise
+        elif eng.has_native_tok:
+            tok = NativeEngineTokenizer(eng)
+        else:
+            raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
-    handler_cls = make_http_handler(
-        pool=pool,
-        tok=tok,
-        tok_mode=tok_mode,
-        model_name=args.model_name,
-        card_groups=card_groups,
-        default_card=args.card,
-    )
-    srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
-    srv.daemon_threads = True
+        _register_close(resources, "tokenizer", tok.close)
+        handler_cls = make_http_handler(
+            pool=pool,
+            tok=tok,
+            tok_mode=tok_mode,
+            model_name=args.model_name,
+            card_groups=card_groups,
+            default_card=args.card,
+        )
+        srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        _register_close(resources, "HTTP listener", srv.server_close)
+        srv.daemon_threads = True
 
-    def _sig(*_a):
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        def _sig(*_a):
+            threading.Thread(target=srv.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
-    cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
-    mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
-    if eng.spec_kind == "dflash2":
-        mtp_lbl = f"dflash2(k={eng.dflash_spec})"
-    print(
-        f"[universal_server] Ready: {args.model_name} "
-        f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
-        f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
-        f"on http://{args.host}:{args.port}",
-        file=sys.stderr,
-        flush=True,
-    )
-    try:
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+        cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
+        mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
+        if eng.spec_kind == "dflash2":
+            mtp_lbl = f"dflash2(k={eng.dflash_spec})"
+        print(
+            f"[universal_server] Ready: {args.model_name} "
+            f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+            f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
+            f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
         srv.serve_forever(poll_interval=0.5)
-    finally:
-        srv.server_close()
-        pool.close()
-        tok.close()
     return 0
 
 

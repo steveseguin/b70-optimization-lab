@@ -289,12 +289,21 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--package", action="append")
+    ap.add_argument("--package", action="append", help="exact package or standalone guide ID; repeat to select several")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--markdown", type=Path)
     ap.add_argument("--offline", action="store_true", help="skip network release checks and explicitly mark them unavailable")
     a = ap.parse_args()
     catalog = json.loads((ROOT / "packages/catalog.json").read_text())
+    # Packaged guides are already covered by their package ID.
+    packaged_guides = {pkg["guide"] for pkg in catalog["packages"]}
+    guide_catalog = json.loads((ROOT / "repro/guide-catalog.json").read_text())
+    standalone_guides = [guide for guide in guide_catalog["guides"] if guide["guide"] not in packaged_guides]
+    requested = set(a.package or ())
+    known = {pkg["id"] for pkg in catalog["packages"]} | {guide["id"] for guide in standalone_guides}
+    if unknown := requested - known:
+        ap.error("unknown --package ID(s): " + ", ".join(repr(name) for name in sorted(unknown)))
+
     tracked = tracked_files()
     container_scripts = container_entrypoints(tracked)
     rel_cache: dict = {}
@@ -302,18 +311,14 @@ def main() -> int:
         print("warning: offline scan; release assets unavailable and not checked", file=sys.stderr)
     reports = []
     for pkg in catalog["packages"]:
-        if a.package and pkg["id"] not in a.package:
+        if requested and pkg["id"] not in requested:
             continue
         reports.append(scan_package(pkg, tracked, rel_cache, container_scripts, a.offline))
     # Guides that have no model package (lab-replay, research-status, capsules)
     # are scanned too, as informational lanes: their findings are reported but
     # never fail the scan, because they do not promise portability.
-    packaged_guides = {pkg["guide"] for pkg in catalog["packages"]}
-    guide_catalog = json.loads((ROOT / "repro/guide-catalog.json").read_text())
-    for guide in guide_catalog["guides"]:
-        if guide["guide"] in packaged_guides:
-            continue
-        if a.package and guide["id"] not in a.package:
+    for guide in standalone_guides:
+        if requested and guide["id"] not in requested:
             continue
         lane = {
             "id": guide["id"],

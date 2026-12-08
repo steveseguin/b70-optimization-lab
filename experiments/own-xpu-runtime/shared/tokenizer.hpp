@@ -1,12 +1,13 @@
 #pragma once
 // shared/tokenizer.hpp — Native Zero-Dependency GGUF BPE / SentencePiece Tokenizer
-// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3.
+// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3, Inkling-2 (GPT-4o pre-tokenizer).
 //
 // Host-only safe (pure C++20 STL + shared/platform.hpp; zero SYCL, zero llama.cpp, zero external deps).
 // Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
 
 #include "platform.hpp"
 #include "safetensors.hpp"
+#include "tokenizer_unicode_classes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -138,6 +139,206 @@ inline const char* normalize_reasoning_effort(std::string_view v) noexcept {
     for (auto a : kLow)   if (s == a) return "low";
     for (auto a : kHigh)  if (s == a) return "high";
     for (auto a : kXhigh) if (s == a) return "xhigh";
+    return nullptr;
+}
+
+// -----------------------------------------------------------------------------
+// GPT-4o pre-tokenizer (tokenizer.ggml.pre gpt-4o, llama4, inkling, inkling2)
+// -----------------------------------------------------------------------------
+// The checkpoint's reference tokenizer (llama.cpp b12588, which the Inkling-2-Mini GGUF was made with and its
+// tokhelper runs) splits text with one regular expression, evaluated by std::regex (ECMAScript, leftmost alternative,
+// backtracking) over a "collapsed" copy of the text: ASCII as is, every other code point replaced by one class byte
+// (shared/tokenizer_unicode_classes.hpp: 0x0B White_Space, 0xD1 number, 0xD2 letter, 0xD3 punctuation, 0xD4 mark,
+// 0xD5 symbol, 0xD0 other), with \p{L} = [\xD2A-Za-z], \p{N} = [\xD10-9], \p{M} = [\xD4]:
+//   A1 [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+//   A2 [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|...)?
+//   A3 \p{N}{1,3}     A4  ?[^\s\p{L}\p{N}]+[\r\n/]*     A5 \s*[\r\n]+     A6 \s+(?!\S)     A7 \s+
+// split_collapsed() is that expression's match sequence written out (the first alternative that matches at a
+// position, each quantifier's first successful choice in backtracking order); test_shared_cpu checks it against
+// std::regex on random collapsed text and the whole tokenizer against tokhelper's ids. Code points come from the
+// reference's UTF-8 rules (an invalid byte is one U+FFFD; surrogates are accepted), and each word's bytes are
+// re-encoded from its code points, as the reference does.
+namespace gpt4o {
+inline uint8_t code_point_class(uint32_t cp) noexcept {
+    if (cp < 0x80u) return uint8_t(cp);
+    if (cp >= 0x110000u) return 0xD0;
+    unsigned lo = 0, hi = unicode_classes::count;   // last range with first <= cp
+    while (hi - lo > 1) {
+        const unsigned mid = (lo + hi) / 2;
+        if (unicode_classes::ranges[mid].first <= cp) lo = mid;
+        else hi = mid;
+    }
+    return unicode_classes::ranges[lo].cls;
+}
+// The reference's UTF-8 decoder: an invalid or truncated sequence yields U+FFFD and consumes one byte.
+inline std::vector<uint32_t> code_points(std::string_view s) {
+    std::vector<uint32_t> out;
+    out.reserve(s.size());
+    const auto u = [&](size_t i) { return uint32_t(uint8_t(s[i])); };
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint32_t b0 = u(i);
+        auto cont = [&](size_t k) { return i + k < s.size() && (u(i + k) & 0xC0u) == 0x80u; };
+        if (b0 < 0x80u) { out.push_back(b0); i += 1; continue; }
+        uint32_t cp = 0;
+        size_t len = 0;
+        if ((b0 & 0x40u) == 0) {
+            len = 0;
+        } else if ((b0 & 0x20u) == 0) {
+            if (cont(1)) {
+                cp = ((b0 & 0x1Fu) << 6) | (u(i + 1) & 0x3Fu);
+                len = cp >= 0x80u ? 2 : 0;
+            }
+        } else if ((b0 & 0x10u) == 0) {
+            if (cont(1) && cont(2)) {
+                cp = ((b0 & 0x0Fu) << 12) | ((u(i + 1) & 0x3Fu) << 6) | (u(i + 2) & 0x3Fu);
+                len = cp >= 0x800u ? 3 : 0;
+            }
+        } else if ((b0 & 0x08u) == 0) {
+            if (cont(1) && cont(2) && cont(3)) {
+                cp = ((b0 & 0x07u) << 18) | ((u(i + 1) & 0x3Fu) << 12) | ((u(i + 2) & 0x3Fu) << 6) | (u(i + 3) & 0x3Fu);
+                len = cp >= 0x10000u && cp <= 0x10FFFFu ? 4 : 0;
+            }
+        }
+        if (!len) { out.push_back(0xFFFDu); i += 1; continue; }
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+inline void append_utf8(uint32_t cp, std::string &out) {
+    if (cp < 0x80u) {
+        out.push_back(char(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(char(0xC0u | (cp >> 6)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(char(0xE0u | (cp >> 12)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(char(0xF0u | (cp >> 18)));
+        out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    }
+}
+inline std::string collapse(const std::vector<uint32_t> &cps) {
+    std::string c(cps.size(), '\0');
+    for (size_t i = 0; i < cps.size(); ++i) c[i] = char(code_point_class(cps[i]));
+    return c;
+}
+// Word lengths (in collapsed characters = code points) of one text fragment.
+inline void split_collapsed(std::string_view text, std::vector<size_t> &lens) {
+    const size_t n = text.size();
+    auto at = [&](size_t i) { return uint8_t(text[i]); };
+    auto lower = [](uint8_t x) { return x >= 'a' && x <= 'z'; };
+    auto upper = [](uint8_t x) { return x >= 'A' && x <= 'Z'; };
+    auto letter = [&](uint8_t x) { return x == 0xD2 || lower(x) || upper(x); };
+    auto number = [](uint8_t x) { return x == 0xD1 || (x >= '0' && x <= '9'); };
+    auto space = [](uint8_t x) { return x == ' ' || (x >= '\t' && x <= '\r'); };   // \s in the C locale
+    auto newline = [](uint8_t x) { return x == '\r' || x == '\n'; };
+    auto prefix = [&](uint8_t x) { return !newline(x) && !letter(x) && !number(x); };    // [^\r\n\p{L}\p{N}]
+    auto U = [&](uint8_t x) { return (letter(x) || x == 0xD4) && !lower(x); };        // (?=[\p{L}\p{M}])[^a-z]
+    auto W = [&](uint8_t x) { return (letter(x) || x == 0xD4) && !upper(x); };        // (?=[\p{L}\p{M}])[^A-Z]
+    auto sym = [&](uint8_t x) { return !space(x) && !letter(x) && !number(x); };       // [^\s\p{L}\p{N}]
+    auto run = [&](size_t x, auto &&pred) {
+        size_t k = 0;
+        while (x + k < n && pred(at(x + k))) ++k;
+        return k;
+    };
+    auto contraction = [&](size_t e) -> size_t {
+        if (e + 1 >= n || at(e) != '\'') return 0;
+        const uint8_t a = at(e + 1) | 0x20u;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+        if (e + 2 >= n) return 0;
+        const uint8_t b = at(e + 2) | 0x20u;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+        return 0;
+    };
+    auto match = [&](size_t i) -> size_t {
+        const int first_p = prefix(at(i)) ? 1 : 0;
+        for (int p = first_p; p >= 0; --p) {   // A1
+            const size_t x = i + size_t(p);
+            const size_t k = run(x, U);
+            for (size_t j = k + 1; j-- > 0;)
+                if (x + j < n && W(at(x + j))) {
+                    const size_t e = x + j + run(x + j, W);
+                    return e + contraction(e);
+                }
+        }
+        for (int p = first_p; p >= 0; --p) {   // A2
+            const size_t x = i + size_t(p);
+            const size_t k = run(x, U);
+            if (k) {
+                const size_t e = x + k + run(x + k, W);
+                return e + contraction(e);
+            }
+        }
+        if (number(at(i))) return i + std::min<size_t>(3, run(i, number));   // A3
+        {   // A4
+            const size_t x = at(i) == ' ' ? i + 1 : i;
+            if (x < n && sym(at(x))) {
+                size_t e = x + run(x, sym);
+                while (e < n && (newline(at(e)) || at(e) == '/')) ++e;
+                return e;
+            }
+        }
+        if (space(at(i))) {   // A5 / A6 / A7
+            size_t e = i, last = n;
+            while (e < n && space(at(e))) {
+                if (newline(at(e))) last = e;
+                ++e;
+            }
+            if (last < n) return last + 1;
+            if (e == n) return n;
+            return e - i >= 2 ? e - 1 : e;
+        }
+        return i;   // no alternative (not reachable: every character matches one)
+    };
+    for (size_t i = 0; i < n;) {
+        size_t e = match(i);
+        if (e <= i) e = i + 1;
+        lens.push_back(e - i);
+        i = e;
+    }
+}
+// The words of one fragment as UTF-8 re-encoded from its code points.
+inline std::vector<std::string> words(std::string_view text) {
+    const auto cps = code_points(text);
+    std::vector<size_t> lens;
+    split_collapsed(collapse(cps), lens);
+    std::vector<std::string> out;
+    out.reserve(lens.size());
+    size_t at = 0;
+    for (size_t len : lens) {
+        std::string w;
+        for (size_t k = 0; k < len; ++k) append_utf8(cps[at + k], w);
+        out.push_back(std::move(w));
+        at += len;
+    }
+    return out;
+}
+} // namespace gpt4o
+
+// Inkling-2 chat template "Thinking effort level" for an effort name (the template's effort_map: none 0, minimal 0.1,
+// low 0.2, medium 0.7, high 0.9, xhigh / max 0.99, printed as the template prints them; "" is the template default 0.9).
+// The CLI aliases off / disabled (none) and ultra (max) are accepted too. nullptr for anything else.
+inline const char* inkling_effort_level(std::string_view v) noexcept {
+    auto is_blank = [](char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    while (!v.empty() && is_blank(v.front())) v.remove_prefix(1);
+    while (!v.empty() && is_blank(v.back())) v.remove_suffix(1);
+    if (v.empty()) return "0.9";
+    if (v.size() > 16) return nullptr;
+    char low[17] = {};
+    for (size_t i = 0; i < v.size(); ++i) low[i] = (v[i] >= 'A' && v[i] <= 'Z') ? char(v[i] - 'A' + 'a') : v[i];
+    const std::string_view s(low, v.size());
+    if (s == "none" || s == "off" || s == "disabled") return "0";
+    if (s == "minimal") return "0.1";
+    if (s == "low") return "0.2";
+    if (s == "medium") return "0.7";
+    if (s == "high") return "0.9";
+    if (s == "xhigh" || s == "max" || s == "ultra") return "0.99";
     return nullptr;
 }
 
@@ -320,11 +521,49 @@ public:
         } else if (arch == "phi3") {
             add_id(token_id("<|end|>"));
             add_id(token_id("<|endoftext|>"));
+        } else if (is_inkling_arch()) {
+            // The reference's end-of-generation set: EOS = EOT, <|content_model_end_sampling|>, <|endoftext|>.
+            add_id(token_id("<|content_model_end_sampling|>"));
+            add_id(token_id("<|endoftext|>"));
         } else {
             add_id(token_id("<|eot_id|>"));
             add_id(token_id("<|end_of_text|>"));
         }
         return stops;
+    }
+
+    // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
+    bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
+    // Pre-tokenizer types that the reference splits with the GPT-4o expression (gpt4o::split_collapsed).
+    bool uses_gpt4o_pre() const {
+        return pre_type == "gpt-4o" || pre_type == "llama4" || pre_type == "inkling" || pre_type == "inkling2";
+    }
+
+    // Inkling-2 chat prompt, text-only subset of the official template: system / user / assistant / tool messages
+    // (other roles throw, as the template raises), the "Thinking effort level" system turn before the first
+    // non-system message (or at the end), no generation prompt (the model writes <|message_model|> itself).
+    // effort: an inkling_effort_level() name, "" = the template default 0.9. Framing tokens are special, message text
+    // is not (a control token's text inside a message stays text); for any message free of control-token text the
+    // ids equal the reference's tokenization of the rendered template.
+    std::vector<int32_t> encode_inkling_chat(const std::vector<ChatMessage>& msgs, std::string_view effort,
+                                             std::vector<int32_t>* out_stop_ids = nullptr) const {
+        const auto segs = inkling_chat_segments(msgs, effort);
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::vector<int32_t> out;
+        for (const auto& seg : segs) {
+            if (seg.first.empty()) continue;
+            auto ids = encode(seg.first, false, seg.second);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        return out;
+    }
+    std::string format_inkling_chat(const std::vector<ChatMessage>& msgs, std::string_view effort,
+                                    std::vector<int32_t>* out_stop_ids = nullptr) const {
+        const auto segs = inkling_chat_segments(msgs, effort);
+        if (out_stop_ids) *out_stop_ids = default_stop_ids();
+        std::string s;
+        for (const auto& seg : segs) s += seg.first;
+        return s;
     }
 
     // Wave-8G: chat prompt at an explicit reasoning effort (off | low | high | xhigh or an alias, see
@@ -333,6 +572,7 @@ public:
     // unknown effort or (qwen4exp) an unknown message role.
     std::string format_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                    std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (is_inkling_arch()) return format_inkling_chat(msgs, effort, out_stop_ids);
         const char* eff = require_effort(effort);
         if (arch != "qwen4exp") return format_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -343,6 +583,7 @@ public:
 
     std::vector<int32_t> encode_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                             std::vector<int32_t>* out_stop_ids = nullptr) const {
+        if (is_inkling_arch()) return encode_inkling_chat(msgs, effort, out_stop_ids);
         const char* eff = require_effort(effort);
         if (arch != "qwen4exp") return encode_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -361,6 +602,7 @@ public:
                             bool enable_thinking = false,
                             std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (arch == "qwen4exp") return format_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
+        if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
         if (is_qwen_chat_arch()) {
@@ -419,6 +661,7 @@ public:
                                      bool enable_thinking = false,
                                      std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (arch == "qwen4exp") return encode_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
+        if (is_inkling_arch()) return encode_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::vector<int32_t> out;
         auto append = [&](std::string_view piece, bool allow_special) {
@@ -596,6 +839,44 @@ private:
         segs.emplace_back("assistant\n", false);
         segs.emplace_back("<think>", true);
         if (std::string_view(eff) == "off") segs.emplace_back("</think>", true);
+        return segs;
+    }
+
+    // The official Inkling-2 chat_template.jinja for text messages as (text, allow_special) segments.
+    static std::vector<std::pair<std::string, bool>> inkling_chat_segments(const std::vector<ChatMessage>& msgs,
+                                                                           std::string_view effort) {
+        const char* level = inkling_effort_level(effort);
+        if (!level)
+            throw std::invalid_argument("unsupported Inkling reasoning effort '" + std::string(effort) +
+                                        "' (expected none, minimal, low, medium, high, xhigh or max)");
+        std::vector<std::pair<std::string, bool>> segs;
+        segs.reserve(4 * msgs.size() + 8);
+        auto effort_turn = [&] {
+            segs.emplace_back("<|message_system|>", true);
+            segs.emplace_back("<|content_text|>", true);
+            segs.emplace_back(std::string("Thinking effort level: ") + level, false);
+            segs.emplace_back("<|end_message|>", true);
+        };
+        bool effort_emitted = false;
+        for (const auto& m : msgs) {
+            const char* role_token = m.role == "system" ? "<|message_system|>"
+                                   : m.role == "user" ? "<|message_user|>"
+                                   : m.role == "assistant" ? "<|message_model|>"
+                                   : m.role == "tool" ? "<|message_tool|>" : nullptr;
+            if (!role_token)
+                throw std::invalid_argument("unexpected Inkling chat role '" + m.role +
+                                            "' (expected system, user, assistant or tool)");
+            if (!effort_emitted && m.role != "system") {
+                effort_turn();
+                effort_emitted = true;
+            }
+            segs.emplace_back(role_token, true);
+            segs.emplace_back("<|content_text|>", true);
+            segs.emplace_back(m.content, false);
+            segs.emplace_back("<|end_message|>", true);
+            if (m.role == "assistant") segs.emplace_back("<|content_model_end_sampling|>", true);
+        }
+        if (!effort_emitted) effort_turn();
         return segs;
     }
 
@@ -1104,6 +1385,21 @@ private:
 
     void encode_segment(std::string_view seg, std::vector<int32_t>& out, bool is_start) const {
         if (seg.empty()) return;
+        if (model_type == "gpt2" && uses_gpt4o_pre() && !tiktoken_mode_) {
+            std::vector<int32_t> piece_ids;
+            for (const auto& word : gpt4o::words(seg)) {
+                piece_ids.clear();
+                piece_ids.reserve(word.size());
+                for (char ch : word) {
+                    const int32_t bid = byte_to_id_[static_cast<uint8_t>(ch)];
+                    if (bid >= 0) piece_ids.push_back(bid);
+                    else if (unk_id >= 0) piece_ids.push_back(unk_id);
+                }
+                bpe_merge_ids(piece_ids);
+                out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+            }
+            return;
+        }
         if (model_type == "gpt2") {
             std::vector<std::pair<size_t, size_t>> spans;
             spans.reserve(seg.size() / 3u + 4u);

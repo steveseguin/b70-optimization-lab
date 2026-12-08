@@ -2,7 +2,9 @@
 """Unit tests for the b70 CLI: GGUF parser, catalog, two-axis presets, downloader, and daemon routing."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import struct
@@ -20,6 +22,52 @@ CLI_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(CLI_ROOT))
 
 from b70_cli import catalog, daemon, downloader, gguf, hardware, main, planner, tokenizer  # noqa: E402
+
+
+class TestPullEngineOptionScope(unittest.TestCase):
+    def test_model_pull_rejects_engine_only_options_before_any_lookup_or_download(self):
+        for option, args in (
+            ("--tarball", ["--tarball", "arcane.tar.gz"]),
+            ("--force", ["--force"]),
+        ):
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr),
+                    mock.patch.object(main, "resolve_model") as resolve,
+                    mock.patch.object(main, "pull_model") as pull,
+                    mock.patch.object(main, "install_inkling2_release") as install,
+                ):
+                    self.assertEqual(main.main(["pull", "qwen4", *args]), 1)
+                self.assertIn(f"Use --engine-only with {option}", stderr.getvalue())
+                resolve.assert_not_called()
+                pull.assert_not_called()
+                install.assert_not_called()
+
+    def test_engine_only_passes_local_tarball_and_force_to_installer(self):
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(main, "pull_model") as pull,
+            mock.patch.object(main, "install_inkling2_release", return_value=Path("engine")) as install,
+        ):
+            self.assertEqual(main.main(["pull", "--engine-only", "--tarball", "arcane.tar.gz", "--force"]), 0)
+        install.assert_called_once_with(force=True, local_tarball=Path("arcane.tar.gz"))
+        pull.assert_not_called()
+
+    def test_model_only_pull_still_supports_no_engine(self):
+        entry = mock.Mock(id="qwen4-35b-a3b", local_path=Path("model.gguf"))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(main, "resolve_model", return_value=entry) as resolve,
+            mock.patch.object(main, "pull_model") as pull,
+            mock.patch.object(main, "install_inkling2_release") as install,
+        ):
+            self.assertEqual(main.main(["pull", "qwen4", "--no-engine"]), 0)
+        resolve.assert_called_once_with("qwen4")
+        pull.assert_called_once_with(
+            entry, models_dir=None, include_drafter=True, include_vision=False, include_engine=False
+        )
+        install.assert_not_called()
 
 
 def _make_synthetic_gguf(
@@ -1632,6 +1680,233 @@ class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
                     self.assertEqual(cfg_wide["seqs_per_card"], 16)
                     self.assertEqual(cfg_wide["engine_env"]["INK_RING9"], "auto")
                     Path(plan_wide.temp_files[0]).unlink(missing_ok=True)
+
+
+# ---- Wave-8V Track A audit fixes: request recovery in universal_server, and b70_engine argument checks ----------------
+FAULTY_ENGINE_SCRIPT = r"""#!/usr/bin/env python3
+# Mock b70_engine with the real serve loop's failure semantics: MOCK_FAIL="R:1,G:2" fails the 1st R and the 2nd G.
+# A failed R/G/W leaves the engine needing R (F, G and W answer "@@ERR needs_reset" until R succeeds); a bad F answers
+# "@@ERR bad_request" and changes nothing; every command gets exactly one final reply.
+import os
+import sys
+
+fail = {}
+for item in filter(None, os.environ.get("MOCK_FAIL", "").split(",")):
+    cmd, n = item.split(":")
+    fail.setdefault(cmd, set()).add(int(n))
+seen = {}
+log = os.environ.get("MOCK_LOG")
+needs_reset = False
+pending = -1
+sys.stdout.write("@@READY arch=inkling2 ctx=64 kv=f16 vocab=16 eos=15 tp=1 slots=%s mtp=0 mtp_adaptive=0 tok=0 spec=none mode=lossless\n"
+                 % (sys.argv[sys.argv.index("--slots") + 1] if "--slots" in sys.argv else "1"))
+sys.stdout.flush()
+for raw in sys.stdin:
+    f = raw.split()
+    if not f:
+        continue
+    cmd = f[0]
+    seen[cmd] = seen.get(cmd, 0) + 1
+    failing = seen[cmd] in fail.get(cmd, ())
+    if log and cmd != "Q":
+        with open(log, "a") as lf:
+            lf.write(cmd + ("!" if failing else "") + "\n")
+    out = []
+    if cmd == "R":
+        pending = -1
+        if failing:
+            needs_reset = True
+            out.append("@@ERR failed R: mock")
+        else:
+            needs_reset = False
+            out.append("@@OK")
+    elif cmd == "F":
+        if failing:
+            pending = -1
+            out.append("@@ERR bad_request token 99 is outside the vocabulary")
+        elif needs_reset:
+            pending = -1
+            out.append("@@ERR needs_reset")
+        else:
+            pending = 1 + len(f) % 4
+            out.append("@@FED %d %d 0.10" % (len(f) - 1, pending))
+    elif cmd == "G":
+        n = int(f[1])
+        if needs_reset:
+            out.append("@@ERR needs_reset")
+        else:
+            cur, gen = pending, 0
+            pending = -1
+            while cur >= 0 and gen < n:
+                out.append("@@TOK %d" % cur)
+                gen += 1
+                cur = 1 + (cur % 4)
+                if failing and gen == 2:
+                    break
+            if failing:
+                needs_reset = True
+                out.append("@@ERR failed G: mock")
+            else:
+                out.append("@@DONE %d 0.50" % gen)
+    elif cmd == "W":
+        if needs_reset:
+            out.append("@@ERR needs_reset")
+        elif failing:
+            needs_reset = True
+            out.append("@@ERR failed W: mock")
+        else:
+            toks = [2 + (int(t.split(":")[2]) % 3) for t in f[2:]]
+            out.append("@@WTOK " + " ".join(str(t) for t in toks) + " 0.10")
+    elif cmd == "Q":
+        out.append("@@BYE")
+    else:
+        out.append("@@ERR unknown_cmd")
+    sys.stdout.write("".join(line + "\n" for line in out))
+    sys.stdout.flush()
+    if cmd == "Q":
+        break
+"""
+
+
+class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        if str(srv_dir) not in sys.path:
+            sys.path.insert(0, str(srv_dir))
+        import universal_server  # type: ignore
+        cls.us = universal_server
+
+    def _worker(self, td: Path, fail: str, slots: int = 1):
+        mock_bin = td / "faulty_b70_engine.py"
+        mock_bin.write_text(FAULTY_ENGINE_SCRIPT, encoding="utf-8")
+        mock_bin.chmod(0o755)
+        log = td / "commands.log"
+        with mock.patch.dict(os.environ, {"MOCK_FAIL": fail, "MOCK_LOG": str(log)}):
+            w = self.us.EngineWorker(engine_bin=str(mock_bin), on_card=None, card=0, cards="", gguf="/tmp/x.gguf",
+                                     ctx=64, kv="f16", slots=slots)
+        return w, log
+
+    def _generate(self, w, n: int = 3):
+        toks: list[int] = []
+        gen_n, reason = w.generate_with_reason([1, 2, 3], n, [15], toks.append)
+        return gen_n, reason, toks
+
+    def test_failed_reset_prefill_or_generation_keeps_the_stream_in_step(self):
+        # Every failure is raised to the caller, and the next request reads its own replies (no leftover lines).
+        for fail, expect in (("R:1", "reset failed"), ("F:1", "prefill reply"), ("G:1", "failed G")):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as td:
+                w, log = self._worker(Path(td), fail)
+                try:
+                    with self.assertRaises(RuntimeError) as cm:
+                        self._generate(w)
+                    self.assertIn(expect, str(cm.exception))
+                    gen_n, reason, toks = self._generate(w)
+                    self.assertEqual((gen_n, reason, toks), (3, "length", [1, 2, 3]))
+                    self.assertEqual(log.read_text().split(), ["R" + ("!" if fail == "R:1" else ""),
+                                                               "F" + ("!" if fail == "F:1" else ""),
+                                                               "G" + ("!" if fail == "G:1" else ""), "R", "F", "G"])
+                finally:
+                    w.close()
+
+    def test_reset_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, _ = self._worker(Path(td), "R:2")
+            try:
+                w.reset()
+                with self.assertRaises(RuntimeError):
+                    w.reset()
+                w.reset()
+            finally:
+                w.close()
+
+    def test_wide_scheduler_resets_the_engine_after_a_failed_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, log = self._worker(Path(td), "W:2", slots=2)
+            sched = self.us.ContinuousBatchScheduler(w)
+            try:
+                with self.assertRaises(RuntimeError):
+                    sched.generate_with_reason([1, 2], 4, [15], lambda t: None)
+                # The scheduler cleared the engine (R) and the next request runs.
+                got: list[int] = []
+                gen_n, reason = sched.generate_with_reason([3], 3, [15], got.append)
+                self.assertEqual((gen_n, reason), (3, "length"))
+                cmds = log.read_text().split()
+                self.assertEqual(cmds[:3], ["W", "W!", "R"])
+                self.assertTrue(all(c == "W" for c in cmds[3:]))
+            finally:
+                sched.close()
+                w.close()
+
+    # b70_engine --print-dispatch runs the launch checks: invalid --cards / --slots and bad Inkling topologies exit 2.
+    def _engine_bin(self) -> Path:
+        override = os.environ.get("B70_ENGINE_BIN")
+        eng_root = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine"
+        binary = Path(override) if override else eng_root / "build" / "b70_engine"
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            self.skipTest(f"SKIPPED: no b70_engine binary at {binary} (build it, or set B70_ENGINE_BIN)")
+        if not override:
+            sources = [eng_root / "tools" / "b70_engine.cpp", eng_root / "tools" / "b70_cli_args.hpp"]
+            newest = max(p.stat().st_mtime for p in sources)
+            if binary.stat().st_mtime < newest:
+                self.skipTest(f"SKIPPED: {binary} is older than tools/b70_engine.cpp or tools/b70_cli_args.hpp; rebuild "
+                              "it (or set B70_ENGINE_BIN) to check the current argument rules")
+        return binary
+
+    def _engine_env(self, extra=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("INK_TP_EXACT", "INK_TP_REPLICATED", "INK_TP_PLACE")}
+        lib_dirs = [
+            "/opt/intel/oneapi/compiler/latest/lib",
+            "/opt/intel/oneapi/umf/latest/lib",
+            "/opt/intel/oneapi/tcm/latest/lib",
+            "/opt/intel/oneapi/tbb/latest/lib/intel64/gcc4.8",
+        ]
+        existing = [d for d in lib_dirs if os.path.isdir(d)]
+        if existing:
+            cur = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = ":".join(existing + ([cur] if cur else []))
+        if extra:
+            env.update(extra)
+        return env
+
+    def _dispatch(self, binary: Path, gguf: Path, *args: str, extra_env=None):
+        import subprocess
+        return subprocess.run([str(binary), "--model", str(gguf), "--print-dispatch", *args], capture_output=True,
+                              text=True, timeout=120, env=self._engine_env(extra_env))
+
+    def test_print_dispatch_rejects_invalid_cards_and_slots(self):
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            ok = self._dispatch(binary, gguf, "--cards", "0,1")
+            if ok.returncode == 127 and "cannot open shared object file" in ok.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({ok.stderr.strip()})")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("backend=inkling2-native", ok.stdout)
+            self.assertIn("mode=lossless", ok.stdout)
+            for args in (["--cards", "0,0"], ["--cards", "-1"], ["--cards", "0,x"], ["--cards", ""], ["--cards", "0,,1"],
+                         ["--cards", "0,1,2"], ["--slots", "0"], ["--slots", "-4"], ["--slots", "65"], ["--slots", "2x"],
+                         ["--slots", "4", "--cards", "0,1"], ["--inkling2-legacy", "--slots", "16", "--cards", "0,1"],
+                         ["--inkling2-legacy", "--wide", "--cards", "0,1"],
+                         ["--draft", "/tmp/none.gguf", "--spec", "9"], ["--draft", "/tmp/none.gguf", "--spec", "0"],
+                         ["--ctx", "0"], ["--card", "-2"]):
+                with self.subTest(args=args):
+                    r = self._dispatch(binary, gguf, *args)
+                    self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+                    self.assertNotIn("DISPATCH", r.stdout)
+
+    def test_print_dispatch_refuses_partial_tp_sums_under_lossless(self):
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            r = self._dispatch(binary, gguf, "--cards", "0,1", extra_env={"INK_TP_EXACT": "0"})
+            if r.returncode == 127 and "cannot open shared object file" in r.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({r.stderr.strip()})")
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("INK_TP_EXACT=0", r.stderr)
+            r = self._dispatch(binary, gguf, "--cards", "0,1", "--mode", "balanced", extra_env={"INK_TP_EXACT": "0"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("mode=balanced tp_sums=partial", r.stdout)
 
 
 if __name__ == "__main__":

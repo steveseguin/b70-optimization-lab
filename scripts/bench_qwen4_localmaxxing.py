@@ -290,6 +290,9 @@ def post_stream_prompt(
 
     started = time.perf_counter()
     first_at: float | None = None
+    first_reasoning_s: float | None = None
+    visible_offsets_s: list[float] = []
+    done_s: float | None = None
     chunk_offsets: list[float] = []
     text_parts: list[str] = []
     finish_reasons: list[str] = []
@@ -304,6 +307,7 @@ def post_stream_prompt(
                 continue
             body = line[5:].strip()
             if body == "[DONE]":
+                done_s = time.perf_counter() - started
                 stream_done_received = raw.endswith(b"\n")
                 break
             ev = json.loads(body)
@@ -317,12 +321,15 @@ def post_stream_prompt(
                 fr = choice.get("finish_reason")
                 if isinstance(fr, str):
                     finish_reasons.append(fr)
+                reasoning = ""
+                visible = ""
                 if api_mode == "chat":
                     delta = choice.get("delta") or {}
                     # The closing think marker can leave both fragments in one delta.
                     # Preserve the full text without counting that delta twice for timing.
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    piece = reasoning + (delta.get("content") or "")
+                    visible = delta.get("content") or ""
+                    piece = reasoning + visible
                 else:
                     piece = choice.get("text") or ""
                 if piece:
@@ -330,7 +337,12 @@ def post_stream_prompt(
                     if first_at is None:
                         first_at = now
                     text_parts.append(piece)
-                    chunk_offsets.append(now - started)
+                    offset = now - started
+                    chunk_offsets.append(offset)
+                    if first_reasoning_s is None and reasoning.strip():
+                        first_reasoning_s = offset
+                    if visible.strip():
+                        visible_offsets_s.append(offset)
 
     ended = time.perf_counter()
     full_text = "".join(text_parts)
@@ -353,8 +365,27 @@ def post_stream_prompt(
     tok_s_wall = (comp_toks / elapsed_s) if comp_toks > 0 else None
     tok_s_after_ttft = (comp_toks / post_ttft_s) if (comp_toks > 0 and post_ttft_s) else None
 
+    # These are client-side SSE delivery times, not token-commit timestamps.
+    visible_gaps_ms = sorted(
+        (b - a) * 1000.0 for a, b in zip(visible_offsets_s, visible_offsets_s[1:])
+    )
+
+    def visible_gap_percentile(percent: int) -> float | None:
+        # Nearest rank; one visible event does not yield a gap observation.
+        n = len(visible_gaps_ms)
+        return visible_gaps_ms[(percent * n + 99) // 100 - 1] if n else None
+
     return {
         "elapsed_s": elapsed_s,
+        "sse_done_s": done_s,
+        "chat_delivery": {
+            "first_reasoning_s": first_reasoning_s,
+            "first_visible_content_s": visible_offsets_s[0] if visible_offsets_s else None,
+            "last_visible_content_s": visible_offsets_s[-1] if visible_offsets_s else None,
+            "visible_content_events": len(visible_offsets_s),
+            "visible_gap_p95_ms": visible_gap_percentile(95),
+            "visible_gap_p99_ms": visible_gap_percentile(99),
+        } if api_mode == "chat" else None,
         "ttft_s": ttft_s,
         "post_ttft_s": post_ttft_s,
         "chunk_count": len(chunk_offsets),
@@ -844,6 +875,13 @@ def run_benchmark_suite(
         if isinstance(r.get("tok_s_1_100_intervals_after_ttft"), (int, float))
     ]
 
+    visible_vals = [
+        row["chat_delivery"]["first_visible_content_s"] * 1000.0
+        for row in rows
+        if row["chat_delivery"] is not None
+        and row["chat_delivery"]["first_visible_content_s"] is not None
+    ]
+
     return {
         "suite_id": suite_id,
         "suite_version": suite_meta.get("version", 1),
@@ -856,6 +894,11 @@ def run_benchmark_suite(
         "hardware": detect_host_hardware(len(cards)),
         "realistic_final_gate": gate,
         "summary": {
+            "chat_first_visible_content_ms": {
+                "count": len(visible_vals),
+                "missing": len(rows) - len(visible_vals),
+                "median": statistics.median(visible_vals) if visible_vals else None,
+            } if api_mode == "chat" else None,
             "class_balanced_tok_s_1_100_intervals_after_ttft": cb_stats,
             "tok_s_1_100_intervals_after_ttft": {
                 "count": len(interval_vals),
@@ -951,6 +994,56 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             cards=cards,
         )
+
+        # Save the allowlisted startup evidence so --from-result cannot lose a known
+        # DFlash-2 mode when no live server is reachable. Legacy health lacks observed fields.
+        startup = {
+            key: health[key]
+            for key in ("spec", "observed_spec_kind")
+            if isinstance(health.get(key), str)
+        }
+        if startup:
+            result["spec_startup"] = startup
+
+        # Preserve known topology without copying mutable worker stats or arbitrary health metadata.
+        topology: dict[str, Any] = {}
+        if type(health.get("replicas")) is int and health["replicas"] > 0:
+            topology["replicas"] = health["replicas"]
+        status = health.get("replica_status")
+        if isinstance(status, list) and status:
+            topology["reported_groups"] = len(status)
+        spec = health.get("cards")
+        if isinstance(spec, str) and re.fullmatch(r"[0-9]+(?:[,;][0-9]+)*", spec):
+            topology["card_groups"] = spec.split(";")
+        if topology:
+            result["replica_topology"] = topology
+
+    problems = []
+    startup = result.get("spec_startup", {})
+    if isinstance(startup, dict) and any(
+        startup.get(key) == "dflash2" for key in ("spec", "observed_spec_kind")
+    ):
+        problems.append(
+            "DFlash-2 is diagnostic-only in this harness: its submission builder describes "
+            "MTP, not a separate DFlash-2 drafter."
+        )
+    topology = result.get("replica_topology")
+    if isinstance(topology, dict) and (
+        any(type(topology.get(key)) is int and topology[key] > 1 for key in ("replicas", "reported_groups"))
+        or (isinstance(topology.get("card_groups"), list) and len(topology["card_groups"]) > 1)
+    ):
+        problems.append(
+            "Multi-replica timing is diagnostic-only in this harness: the submission builder "
+            "describes one GPU group and one tensor-parallel width."
+        )
+    if problems:
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic = {"benchmark_result": result, "validation_problems": problems}
+            args.out.write_text(json.dumps(diagnostic, indent=2) + "\n", encoding="utf-8")
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return 2
 
     eff_kv = args.kv or str(health.get("kv") or "f16")
     eff_ctx = args.ctx if args.ctx is not None else int(health.get("max_context") or 8192)

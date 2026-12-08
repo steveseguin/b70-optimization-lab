@@ -16,6 +16,8 @@
 #include "xe2_ops.hpp"
 #include "dispatch_m.hpp"
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
+#include "tp_p2p_ink_host.hpp"
+#include "../b70-engine/tools/b70_cli_args.hpp"
 
 #include <unistd.h>
 
@@ -29,7 +31,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
+#include <regex>
 #include <thread>
 #include <vector>
 
@@ -613,6 +617,45 @@ static void test_qwen4_split_gguf_autodiscovery() {
         b70::dequant_iq4_nl_row(ple_ti.host_ptr + b70::ggml_row_bytes(ple_ti.type, 128), row1, 128);
         assert(std::fabs(row1[0] - 2.0f) < 1e-6f && std::fabs(row1[127] - 2.0f) < 1e-6f);
     }
+
+    const fs::path sidecar = dir / "ngram_bf16.gguf";
+    {
+        std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+        write_pod(buf, uint32_t(3)); // version
+        write_pod(buf, uint64_t(1)); // n_tensors
+        write_pod(buf, uint64_t(0)); // n_kv
+        write_str(buf, "per_layer_token_embd.weight");
+        write_pod(buf, uint32_t(2));
+        write_pod(buf, uint64_t(128));
+        write_pod(buf, uint64_t(2));
+        write_pod(buf, uint32_t(b70::GGML_BF16));
+        write_pod(buf, uint64_t(0));
+        while (buf.size() % 32 != 0) buf.push_back(0);
+        for (int i = 0; i < 256; ++i) write_pod(buf, uint16_t(0x3f80)); // BF16 1.0
+        std::ofstream os(sidecar, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    {
+        b70::GGUFFile gf(s1.string(), sidecar.string());
+        const auto& table = gf.require("per_layer_token_embd.weight");
+        assert(table.type == b70::GGML_BF16 && table.file_ptr->path == sidecar.string());
+        assert(gf.require("output_hc_norm.weight").file_ptr == &gf.file);
+    }
+    {
+        // A normal second shard already discovered by filename is not loaded twice.
+        b70::GGUFFile gf(s1.string(), s2.string());
+        assert(gf.require("per_layer_token_embd.weight").file_ptr->path == s2.string());
+    }
+    const fs::path redundant_model = dir / "model-copy.gguf";
+    fs::copy_file(s1, redundant_model, fs::copy_options::overwrite_existing);
+    bool rejected = false;
+    try {
+        b70::GGUFFile gf(s1.string(), redundant_model.string());
+    } catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()) == "Duplicate GGUF tensor name: output_hc_norm.weight";
+    }
+    assert(rejected && "A PLE sidecar must not override ordinary model weights");
 
     fs::remove_all(dir);
     std::printf("[PASS] Qwen4 split GGUF auto-discovery (-00001-of-00002 -> -00002-of-00002) & lazy mmap PLE\n");
@@ -3820,6 +3863,648 @@ static void test_wave8k_tp_p2p() {
                 "double buffer race-free over 400 mixed P2P/host steps per TP, abort + reset realign phases\n");
 }
 
+// ---- Wave-8V Track A audit fixes: Inkling GPT-4o pre-tokenizer + chat template, TP placement / self-test / sum mode,
+// process-owned exchange buffers, b70_engine argument checks --------------------------------------------------------
+namespace wave8v {
+
+// Generated on 2026-12-08 from llama.cpp b12588-mix c0c3de8 (tokhelper: llama_tokenize, add_special=false,
+// parse_special=true) on Inkling-2-Mini-UD-IQ4_XS.gguf, and the GGUF's tokenizer.chat_template rendered with jinja2.
+struct TextFixture { const char* text; std::vector<int32_t> ids; };
+static const std::vector<TextFixture>& text_fixtures() {
+    static const std::vector<TextFixture> f = {
+        {"123", {70904}},
+        {"1234", {70904, 19}},
+        {"12345678", {70904, 81554, 68706}},
+        {"HelloWorld", {32269, 3402}},
+        {"camelCaseString", {39907, 4474, 1620}},
+        {"XMLHttpRequest", {145992, 31126, 43683}},
+        {"ABCdef GHI", {146104, 1719, 199321, 40}},
+        {"I'm you're we'll they've he'd she's DON'T It'S", {40, 6, 76, 149941, 6, 261, 149961, 6, 359, 150051, 6, 290, 150026, 6, 67, 150295, 6, 82, 199445, 6, 51, 150129, 6, 50}},
+        {"  leading", {220, 154384}},
+        {"a  b   c", {64, 220, 149963, 149859, 149972}},
+        {"line1\nline2\n\n  indented\r\n\ttab", {909, 16, 198, 909, 17, 68014, 220, 181070, 302, 68247, 197, 4338}},
+        {"trailing   ", {31229, 279, 149862}},
+        {"\303\234n\303\257c\303\266d\303\251 caf\303\251 na\303\257ve", {5214, 77, 138472, 5176, 68096, 162389, 149946, 5169, 290}},
+        {"\346\227\245\346\234\254\350\252\236\343\201\256\343\203\206\343\202\255\343\202\271\343\203\210123", {90626, 22912, 6084, 2804, 2064, 3527, 3529, 70904}},
+        {"emoji \360\237\216\211\360\237\232\200 ok", {40688, 220, 105041, 108185, 150720}},
+        {"x/y//z\n/", {87, 14, 88, 145055, 89, 198, 14}},
+        {"price: $1,234.56!", {2254, 25, 196979, 16, 11, 78294, 13, 69048, 0}},
+        {"\331\205\330\261\330\255\330\250\330\247 \330\250\330\247\331\204\330\271\330\247\331\204\331\205", {80401, 150701, 72897}},
+        {"e\314\201 combining", {108114, 172469}},
+        {"a\302\240b", {64, 1377, 65}},
+        {"\342\200\250sep", {718, 101, 33408}},
+        {"x\343\200\200y", {87, 68911, 88}},
+        {"\302\275 \342\205\223 \342\221\240\342\221\241 \331\243\331\244\331\245", {5153, 220, 149804, 220, 88784, 91877, 220, 119077, 121933, 121801}},
+        {"Hello, world! How's it going?\n\n```python\nprint('hi')\n```\n", {32269, 11, 150770, 0, 151337, 6, 82, 149921, 151228, 30, 68014, 68790, 4326, 198, 1160, 7, 6, 1910, 6, 8, 198, 68790, 198}},
+    };
+    return f;
+}
+struct ChatFixture { std::vector<b70::ChatMessage> msgs; const char* effort; const char* rendered; std::vector<int32_t> ids; };
+static const std::vector<ChatFixture>& chat_fixtures() {
+    static const std::vector<ChatFixture> f = {
+        {{{"user", "Hello"}}, "",
+         "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "none",
+         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "minimal",
+         "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 16, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "low",
+         "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 17, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "medium",
+         "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 22, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "high",
+         "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "xhigh",
+         "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68436, 200010, 200000, 200004, 32269, 200010}},
+        {{{"user", "Hello"}}, "max",
+         "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68436, 200010, 200000, 200004, 32269, 200010}},
+        {{{"system", "You are terse."}, {"user", "What is 1234 + 56789?"}}, "high",
+         "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is 1234 + 56789?<|end_message|>",
+         {200002, 200004, 1735, 149914, 172044, 13, 200010, 200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 1775, 149884, 220, 70904, 19, 196986, 220, 93679, 69526, 30, 200010}},
+        {{{"system", "Be brief."}, {"user", "Hi there, I'm Ana."}, {"assistant", "Hello Ana! How's it going?"}, {"tool", "{\"ok\": true}"}, {"user", "Bye\n\n  see you\t123456"}}, "medium",
+         "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hi there, I'm Ana.<|end_message|><|message_model|><|content_text|>Hello Ana! How's it going?<|end_message|><|content_model_end_sampling|><|message_tool|><|content_text|>{\"ok\": true}<|end_message|><|message_user|><|content_text|>Bye\n\n  see you\t123456<|end_message|>",
+         {200002, 200004, 1618, 156834, 13, 200010, 200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 22, 200010, 200000, 200004, 4896, 150102, 11, 149904, 6, 76, 163524, 13, 200010, 200001, 200004, 32269, 163524, 0, 151337, 6, 82, 149921, 151228, 30, 200010, 200006, 200003, 200004, 90, 1, 873, 1, 25, 150302, 92, 200010, 200000, 200004, 48135, 68014, 220, 150294, 149941, 197, 70904, 81554, 200010}},
+        {{{"system", "Only a system turn."}}, "low",
+         "<|message_system|><|content_text|>Only a system turn.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>",
+         {200002, 200004, 74790, 149878, 150200, 152439, 13, 200010, 200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 17, 200010}},
+        {{}, "",
+         "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+         {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010}},
+    };
+    return f;
+}
+static const int32_t ref_end_sampling = 200006, ref_endoftext = 199999;
+
+// The reference splitter: llama.cpp unicode_regex_split's std::regex path for the GPT-4o expression (llama-vocab.cpp
+// LLAMA_VOCAB_PRE_TYPE_GPT4O, which tokenizer.ggml.pre "inkling2" selects), with the regex collapsed exactly as
+// unicode.cpp collapses it (each \p{..} becomes its class byte plus its ASCII members) and the same match loop.
+static std::string reference_collapsed_regex() {
+    const std::string expr =
+        "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV]"
+        "[eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:"
+        "'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+"
+        "|\\s+(?!\\S)|\\s+";
+    struct Cat { const char* pat; char cls; const char* ascii; };
+    const Cat cats[] = {
+        {"\\p{N}", char(0xD1), "0-9"},
+        {"\\p{L}", char(0xD2), "A-Za-z"},
+        {"\\p{P}", char(0xD3), "!-#%-*,-/:-;?-@\\[-\\]_\\{\\}"},
+        {"\\p{M}", char(0xD4), ""},
+        {"\\p{S}", char(0xD5), "\\$\\+<->^`\\|\\~"},
+    };
+    std::string out;
+    bool inside = false;
+    for (size_t i = 0; i < expr.size(); ++i) {
+        if (expr[i] == '[' && (i == 0 || expr[i - 1] != '\\')) { out += '['; inside = true; continue; }
+        if (inside && expr[i] == ']' && expr[i - 1] != '\\') { out += ']'; inside = false; continue; }
+        bool done = false;
+        for (const auto& c : cats)
+            if (expr.compare(i, 5, c.pat) == 0) {
+                if (!inside) out += '[';
+                out += c.cls;
+                out += c.ascii;
+                if (!inside) out += ']';
+                i += 4;
+                done = true;
+                break;
+            }
+        if (!done) out += expr[i];
+    }
+    return out;
+}
+static std::vector<size_t> reference_split(const std::string& collapsed, const std::regex& re) {
+    std::vector<size_t> out;
+    int64_t start_idx = 0;
+    for (std::sregex_iterator it(collapsed.begin(), collapsed.end(), re), end; it != end; ++it) {
+        if (it->position() > start_idx) out.push_back(size_t(it->position() - start_idx));
+        out.push_back(size_t(it->length()));
+        start_idx = it->position() + it->length();
+    }
+    if (start_idx < int64_t(collapsed.size())) out.push_back(collapsed.size() - size_t(start_idx));
+    return out;
+}
+
+static void test_gpt4o_classes_and_utf8() {
+    using b70::gpt4o::code_point_class;
+    assert(code_point_class('a') == 'a' && code_point_class('\n') == '\n');
+    assert(code_point_class(0x00E9) == 0xD2);   // é Ll
+    assert(code_point_class(0x0301) == 0xD4);   // combining acute Mn
+    assert(code_point_class(0x0663) == 0xD1);   // Arabic-Indic 3 Nd
+    assert(code_point_class(0x00BD) == 0xD1);   // ½ No
+    assert(code_point_class(0x2160) == 0xD1);   // Ⅰ Nl
+    assert(code_point_class(0x00A0) == 0x0B && code_point_class(0x2028) == 0x0B && code_point_class(0x3000) == 0x0B &&
+           code_point_class(0x0085) == 0x0B);   // White_Space
+    assert(code_point_class(0x200B) == 0xD0);   // ZWSP Cf, not White_Space
+    assert(code_point_class(0x00AB) == 0xD3);   // « Pi
+    assert(code_point_class(0x20AC) == 0xD5);   // € Sc
+    assert(code_point_class(0x1F389) == 0xD5);  // 🎉 So
+    assert(code_point_class(0x0378) == 0xD0);   // unassigned
+    assert(code_point_class(0xD800) == 0xD0);   // surrogate Cs
+    assert(code_point_class(0x2FFC) == 0xD5 && code_point_class(0x31EF) == 0xD5 && code_point_class(0x2EBF0) == 0xD2);  // 15.1
+    assert(code_point_class(0x10FFFF) == 0xD0 && code_point_class(0x110000) == 0xD0);
+    // The reference decoder: one U+FFFD per invalid lead or truncated sequence (one byte consumed), surrogates decoded.
+    using b70::gpt4o::code_points;
+    assert((code_points("a\xC3\xA9") == std::vector<uint32_t>{'a', 0xE9}));
+    assert((code_points("\xFF" "a") == std::vector<uint32_t>{0xFFFD, 'a'}));
+    assert((code_points("\xC3") == std::vector<uint32_t>{0xFFFD}));
+    assert((code_points("\xE2\x82") == std::vector<uint32_t>{0xFFFD, 0xFFFD}));
+    assert((code_points("\xC0\xAF") == std::vector<uint32_t>{0xFFFD, 0xFFFD}));   // overlong
+    assert((code_points("\xED\xA0\x80") == std::vector<uint32_t>{0xD800}));
+    assert((code_points("\xF0\x9F\x8E\x89") == std::vector<uint32_t>{0x1F389}));
+    assert((code_points("\xF4\x90\x80\x80") == std::vector<uint32_t>{0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD}));   // > U+10FFFF
+    // Words are re-encoded from code points (an invalid byte becomes U+FFFD's bytes, as in the reference).
+    assert((b70::gpt4o::words("a\xFF") == std::vector<std::string>{"a", "\xEF\xBF\xBD"}));
+}
+
+static void test_gpt4o_split_matches_std_regex() {
+    const std::regex re(reference_collapsed_regex(), std::regex_constants::optimize | std::regex_constants::nosubs);
+    auto ours = [](const std::string& collapsed) {
+        std::vector<size_t> lens;
+        b70::gpt4o::split_collapsed(collapsed, lens);
+        return lens;
+    };
+    // Named cases: numbers in threes, case changes, contractions, whitespace and newline runs, symbols with / and \n.
+    const std::vector<std::pair<std::string, std::vector<std::string>>> named = {
+        {"123", {"123"}},
+        {"1234", {"123", "4"}},
+        {"12345678", {"123", "456", "78"}},
+        {"HelloWorld", {"Hello", "World"}},
+        {"camelCaseString", {"camel", "Case", "String"}},
+        {"XMLHttpRequest", {"XMLHttp", "Request"}},
+        {"I'm DON'T it'S", {"I'm", " DON'T", " it'S"}},
+        {"a  b   c", {"a", " ", " b", "  ", " c"}},
+        {"x\n\n  y", {"x", "\n\n", " ", " y"}},
+        {"end   ", {"end", "   "}},
+        {"x/y//z\n/", {"x", "/y", "//", "z", "\n", "/"}},
+        {"price: $1,234.56!", {"price", ":", " $", "1", ",", "234", ".", "56", "!"}},
+    };
+    for (const auto& [text, want] : named) {
+        const auto got = b70::gpt4o::words(text);
+        if (got != want) {
+            std::fprintf(stderr, "gpt4o words mismatch on '%s':", text.c_str());
+            for (const auto& w : got) std::fprintf(stderr, " [%s]", w.c_str());
+            std::fprintf(stderr, "\n");
+        }
+        assert(got == want);
+        assert(ours(text) == reference_split(text, re));
+    }
+    // Differential: random collapsed strings over every class byte and the ASCII the expression distinguishes.
+    const std::string alphabet = std::string("aAzZsStTrReEvVlLmMdDqQ09'/ !$.,_-\n\r\t\v\f") +
+                                 std::string("\xD0\xD1\xD2\xD3\xD4\xD5\x0B\xD2\xD4\xD1", 10);
+    std::mt19937 rng(20261208u);
+    size_t cases = 0, words = 0;
+    for (int it = 0; it < 30000; ++it) {
+        const size_t n = 1 + rng() % 24;
+        std::string s(n, ' ');
+        for (auto& c : s) c = alphabet[rng() % alphabet.size()];
+        const auto want = reference_split(s, re);
+        const auto got = ours(s);
+        if (got != want) {
+            std::fprintf(stderr, "gpt4o split mismatch on:");
+            for (unsigned char c : s) std::fprintf(stderr, " %02X", c);
+            std::fprintf(stderr, "\n");
+        }
+        assert(got == want);
+        ++cases;
+        words += got.size();
+    }
+    std::printf("[PASS] Wave-8V GPT-4o pre-tokenizer: %zu named + %zu random collapsed strings (%zu words) equal "
+                "llama.cpp's std::regex split of the collapsed expression\n", named.size(), cases, words);
+}
+
+static void test_inkling_chat_template() {
+    b70::GGUFTokenizer t;
+    t.arch = "inkling2";
+    assert(t.is_inkling_arch());
+    for (const auto& f : chat_fixtures()) {
+        const std::string got = t.format_inkling_chat(f.msgs, f.effort);
+        if (got != f.rendered) std::fprintf(stderr, "inkling chat mismatch:\n got  %s\n want %s\n", got.c_str(), f.rendered);
+        assert(got == f.rendered);
+    }
+    const std::vector<b70::ChatMessage> one = {{"user", "Hello"}};
+    // The generic entry points route Inkling to its template: thinking on = high (0.9), off = none (0).
+    assert(t.format_chat(one, true) == t.format_inkling_chat(one, "high"));
+    assert(t.format_chat(one, false) == t.format_inkling_chat(one, "none"));
+    assert(t.format_chat_effort(one, "medium") == t.format_inkling_chat(one, "medium"));
+    assert(t.format_chat_effort(one, "max") == t.format_inkling_chat(one, "xhigh"));
+    assert(t.format_chat_effort(one, " High ") == t.format_inkling_chat(one, "high"));
+    assert(t.format_inkling_chat(one, "") == t.format_inkling_chat(one, "high"));
+    assert(std::string(b70::inkling_effort_level("none")) == "0" && std::string(b70::inkling_effort_level("minimal")) == "0.1" &&
+           std::string(b70::inkling_effort_level("low")) == "0.2" && std::string(b70::inkling_effort_level("medium")) == "0.7" &&
+           std::string(b70::inkling_effort_level("high")) == "0.9" && std::string(b70::inkling_effort_level("xhigh")) == "0.99");
+    assert(b70::inkling_effort_level("turbo") == nullptr);
+    bool threw = false;
+    try { (void)t.format_inkling_chat(one, "turbo"); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { (void)t.format_inkling_chat({{"narrator", "x"}}, "high"); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    // No generation prompt: the prompt ends right after the last message (the model writes <|message_model|>).
+    const std::string p = t.format_inkling_chat(one, "high");
+    assert(p.size() > 15 && p.compare(p.size() - 15, 15, "<|end_message|>") == 0);
+    std::printf("[PASS] Wave-8V Inkling chat template: %zu conversations equal the GGUF's chat_template.jinja (effort "
+                "turn placement, every effort level, system/user/assistant/tool), generic routes, bad role/effort throw\n",
+                chat_fixtures().size());
+}
+
+// Reads "I <ids>" replies of tokhelper for each line of `texts` (hex framed); empty when the helper cannot run.
+static std::vector<std::vector<int32_t>> reference_tokenize(const std::string& helper, const std::string& gguf,
+                                                            const std::vector<std::string>& texts) {
+    const std::string in_path = "/tmp/b70_w8v_tok_in_" + std::to_string(::getpid()) + ".txt";
+    {
+        std::ofstream in(in_path, std::ios::binary);
+        static const char* hx = "0123456789abcdef";
+        for (const auto& s : texts) {
+            in << "T ";
+            for (unsigned char c : s) in << hx[c >> 4] << hx[c & 15];
+            in << '\n';
+        }
+    }
+    std::vector<std::vector<int32_t>> out;
+    const std::string cmd = "'" + helper + "' '" + gguf + "' < '" + in_path + "' 2>/dev/null";
+    if (FILE* p = ::popen(cmd.c_str(), "r")) {
+        std::string line;
+        int ch;
+        while ((ch = std::fgetc(p)) != EOF) {
+            if (ch != '\n') { line.push_back(char(ch)); continue; }
+            if (line.size() >= 1 && line[0] == 'I') {
+                std::vector<int32_t> ids;
+                const char* q = line.c_str() + 1;
+                char* end = nullptr;
+                for (long v = std::strtol(q, &end, 10); end != q; v = std::strtol(q, &end, 10)) {
+                    ids.push_back(int32_t(v));
+                    q = end;
+                }
+                out.push_back(std::move(ids));
+            }
+            line.clear();
+        }
+        ::pclose(p);
+    }
+    std::remove(in_path.c_str());
+    if (out.size() != texts.size()) out.clear();
+    return out;
+}
+
+static void test_inkling_tokenizer_live() {
+    const std::string gguf = "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf";
+    if (!std::filesystem::exists(gguf)) {
+        std::printf("[SKIP] Wave-8V Inkling tokenizer live test (GGUF not found)\n");
+        return;
+    }
+    const auto tok = b70::GGUFTokenizer::from_gguf(gguf);
+    assert(tok.is_inkling_arch() && tok.pre_type == "inkling2" && tok.uses_gpt4o_pre());
+    for (const auto& f : text_fixtures()) {
+        const auto got = tok.encode(f.text, false, true);
+        if (got != f.ids) std::fprintf(stderr, "inkling tokenizer mismatch on '%s'\n", f.text);
+        assert(got == f.ids);
+    }
+    for (const auto& f : chat_fixtures()) {
+        std::vector<int32_t> stops;
+        const auto got = tok.encode_inkling_chat(f.msgs, f.effort, &stops);
+        assert(got == f.ids);
+        assert(tok.encode_chat_effort(f.msgs, *f.effort ? f.effort : "high") == f.ids);
+        assert(std::find(stops.begin(), stops.end(), ref_end_sampling) != stops.end());
+        assert(std::find(stops.begin(), stops.end(), ref_endoftext) != stops.end());
+    }
+    assert(tok.token_id("<|content_model_end_sampling|>") == ref_end_sampling && tok.token_id("<|endoftext|>") == ref_endoftext);
+    const auto stops = tok.default_stop_ids();
+    assert(stops.size() == 2 && stops[0] == ref_end_sampling && stops[1] == ref_endoftext);
+    size_t diffs = 0;
+    const std::string helper = "/home/steve/inkling-serve/bin/tokhelper";
+    if (::access(helper.c_str(), X_OK) == 0) {
+        // Random text over ASCII words, digits, contractions, whitespace runs, scripts with marks, CJK, emoji, Unicode
+        // spaces and invalid UTF-8, compared with llama.cpp's tokenizer id for id.
+        const std::vector<std::string> pieces = {
+            "Hello", "world", "XML", "iPhone", "McDonald", "a", "Z", "1", "12", "123", "1234567", "'s", "'T", "'ll", "'RE",
+            "'", "!", "?", ".", ",", "/", "//", "$", "(", ")", "\"", "-", "_", "@", "#", "~", "`", " ", "  ", "\n", "\n\n",
+            "\r\n", "\t", " \n ", "\v", "\f", "\xC3\xA9", "\xC3\x9C", "\xC3\x9F", "e\xCC\x81", "\xCC\x88", "\xE6\x97\xA5\xE6\x9C\xAC",
+            "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "\xD0\x9F\xD1\x80\xD0\xB8", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7",
+            "\xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80", "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2",
+            "\xF0\x9F\x8E\x89", "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD", "\xC2\xA0", "\xE2\x80\xA8", "\xE3\x80\x80", "\xE2\x80\x8B",
+            "\xEF\xBB\xBF", "\xC2\xBD", "\xE2\x91\xA0", "\xD9\xA3", "\xE2\x85\xAB", "\xE2\x84\xA2", "\xE2\x82\xAC", "\xE2\x80\x94",
+            "\xE2\x80\xA6", "\xC2\xAB", "\xC2\xBB", "\xC2\x85", "\xFF", "\xC3", "\xED\xA0\x80", "\xC0\xAF"};
+        std::mt19937 rng(8u);
+        std::vector<std::string> texts;
+        for (int i = 0; i < 4000; ++i) {
+            std::string s;
+            const int n = 1 + int(rng() % 12);
+            for (int k = 0; k < n; ++k) s += pieces[rng() % pieces.size()];
+            texts.push_back(std::move(s));
+        }
+        const auto ref = reference_tokenize(helper, gguf, texts);
+        if (ref.empty()) {
+            std::printf("[SKIP] Wave-8V random-text comparison with llama.cpp (tokhelper did not run)\n");
+        } else {
+            for (size_t i = 0; i < texts.size(); ++i)
+                if (tok.encode(texts[i], false, true) != ref[i]) {
+                    if (!diffs) {
+                        std::fprintf(stderr, "inkling tokenizer differs from llama.cpp on:");
+                        for (unsigned char c : texts[i]) std::fprintf(stderr, " %02X", c);
+                        std::fprintf(stderr, "\n");
+                    }
+                    ++diffs;
+                }
+            assert(diffs == 0);
+            std::printf("[PASS] Wave-8V Inkling tokenizer: %zu random texts equal llama.cpp b12588 (tokhelper) id for id\n",
+                        texts.size());
+        }
+    } else {
+        std::printf("[SKIP] Wave-8V random-text comparison with llama.cpp (%s not found)\n", helper.c_str());
+    }
+    std::printf("[PASS] Wave-8V Inkling tokenizer on the GGUF: %zu text fixtures (123, 1234, mixed case, contractions, "
+                "whitespace/newlines, Unicode) and %zu chat prompts equal the reference ids; stops %d and %d\n",
+                text_fixtures().size(), chat_fixtures().size(), ref_end_sampling, ref_endoftext);
+}
+
+// Restores one environment variable on scope exit.
+struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old;
+    explicit EnvGuard(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) { had = true; old = v; }
+    }
+    void set(const char* v) const { if (v) ::setenv(name.c_str(), v, 1); else ::unsetenv(name.c_str()); }
+    ~EnvGuard() { set(had ? old.c_str() : nullptr); }
+};
+
+static void test_tp_placement_and_sum_mode() {
+    namespace ip = b70::ink_p2p;
+    const auto c4 = ip::Placement::contiguous(4);
+    // TP = 4: unset and explicit 1 mean the same (contiguous: no built-in table); 0 contiguous; 2 fails with a reason.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1", "0"}) {
+        const auto p = ip::placement_for(v, 4, true);
+        assert(p.rows == c4.rows && p.mode() == 0 && p.held() == 32);
+        assert(ip::placement_for(v, 4, false).rows == c4.rows);
+    }
+    bool threw = false;
+    try { (void)ip::placement_for("2", 4, true); } catch (const std::invalid_argument& e) {
+        threw = std::string(e.what()).find("TP = 2 only") != std::string::npos;
+    }
+    assert(threw);
+    // TP = 2: 1 is the built-in balanced table (= unset), 2 the shared one; partial sums keep contiguous ranges.
+    const auto t2 = ip::placement_for(nullptr, 2, true);
+    assert(t2.mode() == 1 && t2.source == "built-in" && ip::placement_for("1", 2, true).rows == t2.rows);
+    assert(ip::placement_for("1", 2, false).rows == ip::Placement::contiguous(2).rows);
+    const auto s2 = ip::placement_for("2", 2, true);
+    assert(s2.mode() == 2 && s2.shared == 16 && s2.held() == 72);
+    threw = false;
+    try { (void)ip::placement_for("2", 2, false); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    // A TP = 4 table file: interleaved holders; each rank's table numbers its experts in expert order.
+    const std::string path = "/tmp/b70_w8v_place4_" + std::to_string(::getpid()) + ".txt";
+    {
+        std::ofstream f(path);
+        f << "# interleaved\n";
+        for (int l = 0; l < ip::moe_layers; ++l) {
+            for (int e = 0; e < ip::experts; ++e) f << char('0' + (e + l) % 4);
+            f << '\n';
+        }
+    }
+    const auto f4 = ip::placement_for(path.c_str(), 4, true);
+    assert(f4.mode() == 1 && f4.held() == 32);
+    for (int r = 0; r < 4; ++r) {
+        const auto tab = f4.table(r);
+        for (int l = 0; l < ip::moe_layers; ++l) {
+            int next = 0;
+            for (int e = 0; e < ip::experts; ++e) {
+                const int32_t v = tab[size_t(l) * ip::experts + size_t(e)];
+                assert(ip::entry_owner(v) == (e + l) % 4);
+                assert(ip::entry_local(v) == (ip::entry_owner(v) == r ? next++ : -1));
+                assert(f4.local(l, r, e) == ip::entry_local(v));
+            }
+            assert(next == 32);
+        }
+    }
+    threw = false;
+    try { (void)ip::placement_for(path.c_str(), 4, false); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    std::remove(path.c_str());
+    // Sum mode: INK_TP_EXACT=0 selects partial sums on 2+ cards (not on one card, not with INK_TP_REPLICATED=1), and
+    // partial sums are refused under lossless and admitted only under an explicit non-lossless mode.
+    {
+        EnvGuard exact("INK_TP_EXACT"), repl("INK_TP_REPLICATED");
+        exact.set(nullptr);
+        repl.set(nullptr);
+        assert(!ip::partial_sums_selected(2) && !ip::partial_sums_selected(4));
+        exact.set("0");
+        assert(ip::partial_sums_selected(2) && ip::partial_sums_selected(4) && !ip::partial_sums_selected(1));
+        repl.set("1");
+        assert(!ip::partial_sums_selected(4));
+        repl.set(nullptr);
+        exact.set("1");
+        assert(!ip::partial_sums_selected(4));
+    }
+    assert(!ip::sum_mode_error(true, true).empty());
+    assert(ip::sum_mode_error(true, true).find("INK_TP_EXACT=0") != std::string::npos);
+    assert(ip::sum_mode_error(true, false).empty() && ip::sum_mode_error(false, true).empty());
+    assert(ip::tree_sum<4>(1.0f, 1e8f, -1e8f, 1.0f) == (1.0f + 1e8f) + (-1e8f + 1.0f));
+    std::printf("[PASS] Wave-8V TP placement: INK_TP_PLACE unset = 1 at TP=2 and TP=4 (TP=4 contiguous), 2 at TP=4 "
+                "refused with a reason, TP=4 table file indexed in expert order; INK_TP_EXACT=0 refused under lossless\n");
+}
+
+// Runs the self-test plan on host buffers through a mapping view(reader, rank, phase) -> that rank's phase buffer;
+// returns the first mismatch ("" when every job holds its expected value).
+template<class View> static std::string run_selftest_plan(int tp, const std::vector<b70::ink_p2p::selftest::Job>* only,
+                                                          View&& view) {
+    namespace st = b70::ink_p2p::selftest;
+    std::vector<std::array<std::vector<float>, 2>> buf(static_cast<size_t>(tp));
+    for (int r = 0; r < tp; ++r)
+        for (int ph = 0; ph < 2; ++ph) buf[size_t(r)][size_t(ph)] = st::initial_region(r, ph);
+    auto own = [&](int r, int ph) { return buf[size_t(r)][size_t(ph)].data(); };
+    const auto stages = st::plan(tp);
+    for (size_t si = 0; si < stages.size(); ++si) {
+        const auto& stage = only && si == 0 ? *only : stages[si];
+        if (only && si > 0) break;
+        for (const auto& job : stage) {
+            float v[4][st::rows];
+            for (int i = 0; i < tp; ++i) {
+                const auto& s = job.src[size_t(i)];
+                const float* p = view(own, job.reader, s.rank, s.phase) + s.offset;
+                for (size_t k = 0; k < st::rows; ++k) v[i][k] = p[k];
+            }
+            float* d = own(job.dst.rank, job.dst.phase) + job.dst.offset;
+            for (size_t k = 0; k < st::rows; ++k)
+                d[k] = b70::ink_p2p::tree_sum_n(tp, v[0][k], v[1][k], tp > 2 ? v[2][k] : 0.0f, tp > 2 ? v[3][k] : 0.0f);
+        }
+    }
+    for (size_t si = 0; si < stages.size(); ++si) {
+        const auto& stage = only && si == 0 ? *only : stages[si];
+        if (only && si > 0) break;
+        for (const auto& job : stage)
+            if (auto err = st::check(job, own(job.dst.rank, job.dst.phase) + job.dst.offset); !err.empty()) return err;
+    }
+    return {};
+}
+
+static void test_tp_selftest_ordered() {
+    namespace st = b70::ink_p2p::selftest;
+    for (int tp : {2, 4}) {
+        const auto stages = st::plan(tp);
+        assert(stages.size() == 2 && stages[0].size() == size_t(tp * 2 * (1 + tp)) && stages[1].size() == size_t(tp * 2 * tp));
+        for (const auto& stage : stages)
+            for (const auto& job : stage) {
+                assert(job.dst.rank == job.reader && job.dst.offset + st::rows <= st::region);
+                for (int i = 0; i < tp; ++i) assert(job.src[size_t(i)].offset + st::rows <= st::region);
+                assert(job.want > 0.0f && std::isfinite(job.want));
+            }
+        auto identity = [](auto& own, int, int k, int ph) { return own(k, ph); };
+        assert(run_selftest_plan(tp, nullptr, identity).empty());
+    }
+    // TP = 4, reader 1's mappings of ranks 2 and 3 trade places: the old full-tree-only check passes (the sum of all
+    // tags is permutation-invariant), the ordered pairs catch it.
+    auto swapped = [](auto& own, int reader, int k, int ph) {
+        if (reader == 1 && (k == 2 || k == 3)) return own(5 - k, ph);
+        return own(k, ph);
+    };
+    std::vector<st::Job> full_only;
+    const auto plan4 = st::plan(4);
+    for (const auto& job : plan4[0])
+        if (job.dst.offset == st::full_at()) full_only.push_back(job);
+    assert(full_only.size() == 8);
+    assert(run_selftest_plan(4, &full_only, swapped).empty());
+    const std::string err = run_selftest_plan(4, nullptr, swapped);
+    assert(err.find("rank 1 reading rank 2") != std::string::npos);
+    // A mapping that reads the other phase, and a mapping that misses rank 0's kernel writes (a stale copy) are caught.
+    auto phase_flip = [](auto& own, int reader, int k, int ph) { return own(k, reader == 3 && k == 0 ? 1 - ph : ph); };
+    assert(!run_selftest_plan(4, nullptr, phase_flip).empty());
+    std::vector<float> stale = st::initial_region(0, 0);
+    auto stale_view = [&stale](auto& own, int reader, int k, int ph) {
+        return reader == 2 && k == 0 && ph == 0 ? stale.data() : own(k, ph);
+    };
+    const std::string err2 = run_selftest_plan(4, nullptr, stale_view);
+    assert(err2.find("kernel output") != std::string::npos);
+    std::printf("[PASS] Wave-8V ordered peer self-test: TP=2/4 plans in bounds; a TP=4 swapped pair passes the old "
+                "full-tree check and fails the ordered one; phase flips and stale peer views are caught\n");
+}
+
+static void test_exchange_book() {
+    using Book = b70::ink_p2p::ExchangeBook;
+    Book book;
+    std::vector<std::unique_ptr<char[]>> heap;
+    int allocs = 0, frees = 0;
+    auto alloc = [&](size_t b) -> void* { ++allocs; heap.emplace_back(new char[b]); return heap.back().get(); };
+    auto release = [&](void*) { ++frees; };
+    const auto a = book.lease(0, 100, alloc, release);
+    const auto b = book.lease(0, 50, alloc, release);
+    assert(a.ptr && a.fresh && a.bytes == 100 && b.ptr && b.fresh && b.ptr != a.ptr);
+    assert(book.count(0) == Book::max_per_device);
+    // At the bound with both busy: no lease (the caller stages through host memory), nothing freed or allocated.
+    assert(!book.lease(0, 10, alloc, release).ptr && allocs == 2 && frees == 0);
+    // Another card is independent.
+    const auto c = book.lease(1, 10, alloc, release);
+    assert(c.ptr && c.fresh && book.count(1) == 1);
+    // Reuse: the smallest idle buffer that fits, not fresh, same pointer.
+    book.give_back(a.ptr);
+    book.give_back(b.ptr);
+    const auto r1 = book.lease(0, 40, alloc, release);
+    assert(r1.ptr == b.ptr && !r1.fresh && r1.bytes == 50 && allocs == 3);
+    const auto r2 = book.lease(0, 80, alloc, release);
+    assert(r2.ptr == a.ptr && !r2.fresh);
+    // Exported buffers are never freed; idle never-exported ones make room for a larger request.
+    book.mark_exported(a.ptr);
+    size_t bytes = 0;
+    bool exported = false;
+    assert(book.owns(a.ptr, &bytes, &exported) && bytes == 100 && exported);
+    assert(book.owns(b.ptr, &bytes, &exported) && !exported);
+    assert(!book.owns(&bytes));
+    book.give_back(a.ptr);
+    book.give_back(b.ptr);
+    const auto big = book.lease(0, 400, alloc, release);
+    assert(big.ptr && big.fresh && frees == 1 && !book.owns(b.ptr) && book.owns(a.ptr) && book.count(0) == 2);
+    // Two exported buffers at the bound, none fitting: no lease and nothing freed (the export stays valid).
+    book.mark_exported(big.ptr);
+    book.give_back(big.ptr);
+    assert(!book.lease(0, 1000, alloc, release).ptr && frees == 1 && book.count(0) == 2);
+    // A later graph reuses an exported buffer (its cached export handle) instead of exporting a new allocation.
+    const auto again = book.lease(0, 300, alloc, release);
+    assert(again.ptr == big.ptr && !again.fresh);
+    assert(book.size() == 3 && !book.lease(-1, 8, alloc, release).ptr && !book.lease(0, 0, alloc, release).ptr);
+    // No room on the card: the allocator declines and the lease fails without a book entry.
+    book.give_back(again.ptr);
+    Book other;
+    assert(!other.lease(0, 64, [](size_t) -> void* { return nullptr; }, release).ptr && other.size() == 0);
+    std::printf("[PASS] Wave-8V process-owned exchange buffers: at most %d per card, smallest-fit reuse across graphs, "
+                "exported buffers kept (never re-exported), idle unexported freed for room, full pool -> host staging\n",
+                Book::max_per_device);
+}
+
+static void test_cli_args() {
+    namespace cli = b70::cli;
+    int v = 7;
+    assert(cli::parse_int("0", v) && v == 0 && cli::parse_int("-12", v) && v == -12);
+    assert(cli::parse_int("2147483647", v) && v == 2147483647 && cli::parse_int("-2147483648", v) && v == INT32_MIN);
+    v = 5;
+    for (const char* bad : {"", "-", "+1", " 1", "1 ", "1a", "0x10", "2147483648", "-2147483649", "99999999999999999999"})
+        assert(!cli::parse_int(bad, v) && v == 5);
+    std::vector<int> cards{9};
+    assert(cli::parse_cards("0", cards).empty() && (cards == std::vector<int>{0}));
+    assert(cli::parse_cards("3,1,0,2", cards).empty() && (cards == std::vector<int>{3, 1, 0, 2}));
+    for (const char* bad : {"", ",", "0,", ",1", "0,,1", "0,0", "-1", "1,-2", "a", "0;1", "1 ,2"}) {
+        std::vector<int> keep{42};
+        assert(!cli::parse_cards(bad, keep).empty() && (keep == std::vector<int>{42}));
+    }
+    assert(!cli::check_slots(0).empty() && !cli::check_slots(-3).empty() && cli::check_slots(1).empty() &&
+           cli::check_slots(cli::max_slots).empty() && !cli::check_slots(cli::max_slots + 1).empty());
+    using B = cli::Backend;
+    for (size_t n : {size_t(1), size_t(2), size_t(4)}) {
+        assert(cli::check_topology(B::InklingNative, n, 1).empty());
+        assert(cli::check_topology(B::InklingLegacySingle, n, 1).empty());
+    }
+    for (size_t n : {size_t(0), size_t(3), size_t(5), size_t(8)}) {
+        assert(!cli::check_topology(B::InklingNative, n, 1).empty());
+        assert(!cli::check_topology(B::InklingLegacySingle, n, 1).empty());
+    }
+    assert(cli::check_topology(B::InklingNativeWide, 1, 32).empty() && !cli::check_topology(B::InklingNativeWide, 1, 33).empty() &&
+           !cli::check_topology(B::InklingNativeWide, 1, 0).empty() && !cli::check_topology(B::InklingNativeWide, 2, 4).empty());
+    assert(cli::check_topology(B::InklingLegacyWide, 1, 8).empty() && !cli::check_topology(B::InklingLegacyWide, 2, 8).empty());
+    assert(cli::check_topology(B::Universal, 3, 1).empty() && !cli::check_topology(B::Universal, 0, 1).empty());
+    assert(std::string(cli::backend_name(B::InklingNativeWide)) == "inkling2-wide-native");
+    // Serve fields: validated whole before anything changes.
+    const auto f = cli::split_fields("F 1  2\t3\r");
+    assert(f.size() == 4 && f[0] == "F" && f[3] == "3");
+    std::vector<int32_t> ids{7};
+    assert(cli::parse_token_fields(f, 1, 10, ids).empty() && (ids == std::vector<int32_t>{1, 2, 3}));
+    ids = {7};
+    assert(!cli::parse_token_fields(cli::split_fields("F 1 10"), 1, 10, ids).empty() && (ids == std::vector<int32_t>{7}));
+    assert(!cli::parse_token_fields(cli::split_fields("F 1 -1"), 1, 10, ids).empty());
+    assert(!cli::parse_token_fields(cli::split_fields("F 1 x"), 1, 10, ids).empty() && (ids == std::vector<int32_t>{7}));
+    std::vector<cli::WideTuple> w;
+    assert(cli::parse_wide_fields(cli::split_fields("W 2 0:0:5 3:17:9"), 1, 4, 64, 10, w).empty() && w.size() == 2 &&
+           w[1].slot == 3 && w[1].pos == 17 && w[1].tok == 9);
+    for (const char* bad : {"W", "W 0", "W 5 0:0:1 1:0:1 2:0:1 3:0:1 4:0:1", "W 2 0:0:1", "W 1 0:0", "W 1 0:0:1:2",
+                            "W 1 a:0:1", "W 1 4:0:1", "W 1 0:64:1", "W 1 0:-1:1", "W 1 0:0:10", "W 2 1:0:1 1:3:2",
+                            "W x 0:0:1"}) {
+        std::vector<cli::WideTuple> keep(1);
+        assert(!cli::parse_wide_fields(cli::split_fields(bad), 1, 4, 64, 10, keep).empty() && keep.size() == 1);
+    }
+    std::printf("[PASS] Wave-8V b70_engine arguments: strict integers, --cards (empty/duplicate/negative/garbage refused), "
+                "--slots 1..%d, Inkling topologies per backend, serve F/W fields validated before any change\n",
+                cli::max_slots);
+}
+
+} // namespace wave8v
+
+static void test_wave8v_tracka_fixes() {
+    wave8v::test_gpt4o_classes_and_utf8();
+    wave8v::test_gpt4o_split_matches_std_regex();
+    wave8v::test_inkling_chat_template();
+    wave8v::test_inkling_tokenizer_live();
+    wave8v::test_tp_placement_and_sum_mode();
+    wave8v::test_tp_selftest_ordered();
+    wave8v::test_exchange_book();
+    wave8v::test_cli_args();
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -3851,6 +4536,7 @@ int main() {
     test_wave8i_ddtree();
     test_wave8j_speed_topk();
     test_wave8k_tp_p2p();
+    test_wave8v_tracka_fixes();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_fixture();

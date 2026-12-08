@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from source_drift_proofs import PROOFS
+from source_drift_proofs import PROOFS, VISIBLE_TIMING_HARNESS
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKET = ROOT / "experiments/qwen38-27b-b70/data/2026-09-14-fp8-prefill-focus"
@@ -45,11 +45,13 @@ def checked_source(root, row, declarations):
     frozen = frozen_path.read_bytes()
     if digest(frozen) != row["sha256"] or len(frozen) != row["bytes"]:
         raise ValueError("historical source does not match frozen manifest")
-    # This replay only admits the reviewed metadata addition, never verifier
-    # changes or an unrelated source change under a broad allow-list.
-    if entry["proof"]["kind"] != "model_metadata_addition" or not relative.endswith("/model-direct.json"):
+    kind = entry["proof"]["kind"]
+    if kind == "model_metadata_addition" and relative.endswith("/model-direct.json"):
+        PROOFS["model_metadata_addition"](entry, frozen, current)
+    elif kind == "reviewed_visible_content_timing" and relative == VISIBLE_TIMING_HARNESS:
+        PROOFS[kind](dict(entry, path=relative), frozen, current)
+    else:
         raise ValueError("unsupported prefill source drift")
-    PROOFS["model_metadata_addition"](entry, frozen, current)
     return frozen, entry
 
 
