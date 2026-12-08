@@ -2,6 +2,7 @@
 import contextlib
 import errno
 import io
+import signal
 import socket
 import subprocess
 import sys
@@ -140,6 +141,114 @@ class ServerStartupProcessTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(f"[Errno {errno.EADDRINUSE}]", result.stderr)
             self.assertTrue(receipt.is_file(), "worker did not receive its normal Q shutdown")
+            self.assertEqual(receipt.read_text(), "Q")
+
+
+class EngineHandshakeProcessTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def launch_fixture(self, body, *, shorten_waits=False):
+        original_popen = subprocess.Popen
+        children = []
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "fake-engine"
+            receipt = Path(tmp) / "command"
+            helper.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, sys, time\n"
+                "from pathlib import Path\n"
+                f"receipt = Path({str(receipt)!r})\n"
+                + textwrap.dedent(body)
+            )
+            helper.chmod(0o700)
+
+            def launch(*args, **kwargs):
+                child = original_popen(*args, **kwargs)
+                children.append(child)
+                if shorten_waits:
+                    wait = child.wait
+
+                    def shorter_wait(timeout=None):
+                        return wait(timeout=0.15 if timeout is not None else None)
+
+                    child.wait = shorter_wait
+                return child
+
+            try:
+                with patch.object(server.subprocess, "Popen", side_effect=launch):
+                    yield str(helper), receipt, children
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+                    child.stdin.close()
+                    child.stdout.close()
+
+    @staticmethod
+    def worker(helper):
+        return server.EngineWorker(helper, None, 0, "0", "fixture.gguf", 8192, "f16")
+
+    def assert_closed_and_reaped(self, child, expected=None):
+        # Do not poll here: it would reap an exited child for the code under test.
+        self.assertIsNotNone(child.returncode)
+        if expected is not None:
+            self.assertEqual(child.returncode, expected)
+        self.assertTrue(child.stdin.closed)
+        self.assertTrue(child.stdout.closed)
+
+    def test_bad_ready_field_closes_and_reaps_worker(self):
+        body = """
+            print("@@READY ctx=bogus", flush=True)
+            receipt.write_text(sys.stdin.readline().strip())
+        """
+        with self.launch_fixture(body) as (helper, receipt, children):
+            with self.assertRaisesRegex(ValueError, "bogus"):
+                self.worker(helper)
+            self.assert_closed_and_reaped(children[0], 0)
+            self.assertEqual(receipt.read_text(), "Q")
+
+    def test_exit_before_ready_keeps_error_and_closes_pipes(self):
+        with self.launch_fixture("sys.exit(23)\n") as (helper, _, children):
+            with self.assertRaisesRegex(RuntimeError, "exited before @@READY"):
+                self.worker(helper)
+            self.assert_closed_and_reaped(children[0], 23)
+
+    def test_bad_ready_reaps_worker_that_ignores_quit_and_term(self):
+        body = """
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            print("@@READY ctx=bogus", flush=True)
+            receipt.write_text(sys.stdin.readline().strip())
+            time.sleep(30)
+        """
+        with self.launch_fixture(body, shorten_waits=True) as (helper, receipt, children):
+            with self.assertRaisesRegex(ValueError, "bogus"):
+                self.worker(helper)
+            self.assert_closed_and_reaped(children[0], -signal.SIGKILL)
+            self.assertEqual(receipt.read_text(), "Q")
+
+    def test_interrupted_read_closes_worker_and_preserves_exception(self):
+        body = "receipt.write_text(sys.stdin.readline().strip())\n"
+        interrupted = KeyboardInterrupt()
+        with self.launch_fixture(body) as (helper, receipt, children):
+            with patch.object(server.EngineWorker, "_readline_bytes", side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt) as failure:
+                    self.worker(helper)
+            self.assertIs(failure.exception, interrupted)
+            self.assert_closed_and_reaped(children[0], 0)
+            self.assertEqual(receipt.read_text(), "Q")
+
+    def test_good_readiness_keeps_worker_alive_until_normal_close(self):
+        body = """
+            print("@@READY arch=inkling2 ctx=128 slots=1 mtp=0 tok=1 spec=none", flush=True)
+            receipt.write_text(sys.stdin.readline().strip())
+        """
+        with self.launch_fixture(body) as (helper, receipt, children):
+            eng = self.worker(helper)
+            self.assertTrue(eng.ready)
+            self.assertEqual((eng.arch, eng.ctx, eng.slots, eng.has_native_tok), ("inkling2", 128, 1, True))
+            self.assertIsNone(children[0].returncode)
+            eng.close()
+            self.assert_closed_and_reaped(children[0], 0)
             self.assertEqual(receipt.read_text(), "Q")
 
 
