@@ -6,6 +6,7 @@
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
 #include "inkling2_dflash2.hpp"
+#include "inkling2_spec_cost.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1781,20 +1782,7 @@ public:
         if (position || batch < verify_max) throw std::logic_error("Attach the Inkling drafter before the first step");
         double parsed_cost[verify_max];
         std::copy_n(cost0, verify_max, parsed_cost);
-        bool parsed_adapt = true;
-        if (const char* c = std::getenv("INK_SPEC_COST"); c && *c) {
-            std::istringstream in(c);
-            std::string item;
-            int n_parsed = 0;
-            for (int k = 0; k < verify_max && std::getline(in, item, ','); ++k) {
-                const double v = std::stod(item);
-                if (!std::isfinite(v) || v <= 0.0)
-                    throw std::invalid_argument("INK_SPEC_COST entries must be finite and positive");
-                parsed_cost[k] = v;
-                ++n_parsed;
-            }
-            if (n_parsed > 0) parsed_adapt = false;
-        }
+        const bool parsed_adapt = !inkling_spec::apply_checked_cost_override(std::getenv("INK_SPEC_COST"), parsed_cost);
         if (vocab_list.empty())
             if (const char* v = std::getenv("INK_DF2_VOCAB")) vocab_list = v;
         auto& d = r0();
