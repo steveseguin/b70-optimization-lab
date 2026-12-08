@@ -14,7 +14,7 @@ class StubEngine:
     tokens = ()
 
     def generate_with_reason(self, prompt_ids, max_tokens, stop_ids, on_token,
-                             cancel_event=None, on_flush=None):
+                             cancel_event=None, on_flush=None, on_prefill=None):
         for tid in range(len(self.tokens)):
             on_token(tid)
             if on_flush is not None:

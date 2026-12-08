@@ -682,6 +682,31 @@ def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) ->
         raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
 
 
+def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
+    """Old workers do not reuse prefixes. New workers report restored and evaluated rows."""
+    words = fed.split()
+    if len(words) < 4 or words[0] != "@@FED":
+        return None
+    counts: dict[str, int] = {}
+    for field in words[4:]:
+        name, sep, value = field.partition("=")
+        if name not in ("restored", "eval"):
+            continue
+        if not sep or name in counts or not value.isascii() or not value.isdecimal():
+            return None
+        # Counts cannot exceed the number of submitted tokens. Check length
+        # before int() so even an invalid oversized count leaves the pipe usable.
+        if len(value) > len(str(submitted_tokens)):
+            return None
+        counts[name] = int(value)
+    if not counts:
+        return None if any(x.partition("=")[0] == "restore_ms" for x in words[4:]) else 0
+    if (words[1] != str(submitted_tokens) or counts.keys() != {"restored", "eval"}
+            or counts["restored"] + counts["eval"] != submitted_tokens):
+        return None
+    return counts["restored"]
+
+
 class EngineWorker:
     def __init__(
         self,
@@ -962,6 +987,7 @@ class EngineWorker:
         stop_ids: list[int],
         on_token: Callable[[int], None],
         on_flush: Callable[[], None] | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
     ) -> tuple[int, str]:
         if max_tokens <= 0:
             return 0, "length"
@@ -986,6 +1012,9 @@ class EngineWorker:
             if not fed.startswith("@@FED"):
                 self._drain_request(f_pending=False)
                 raise RuntimeError(f"Unexpected prefill reply: {fed}")
+
+            if on_prefill is not None:
+                on_prefill(fed_cached_tokens(fed, len(prompt_ids)))
 
             gen_n = 0
             saw_eos = False
@@ -1328,8 +1357,13 @@ class ReplicaWorker:
         on_token: Callable[[int], None],
         cancel_event: threading.Event | None = None,
         on_flush: Callable[[], None] | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
     ) -> tuple[int, str]:
         if self.scheduler is not None:
+            # Wide slots do not restore native single-slot snapshots.
+            if on_prefill is not None:
+                on_prefill(0)
+
             def _tok_and_flush(tid: int) -> None:
                 on_token(tid)
                 if on_flush is not None:
@@ -1338,7 +1372,9 @@ class ReplicaWorker:
                 prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
-        return self.engine.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush)
+        return self.engine.generate_with_reason(
+            prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill
+        )
 
     def close(self) -> None:
         if self.scheduler is not None:
@@ -1655,6 +1691,22 @@ def make_http_handler(
                 cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
+                cached_tokens: int | None = 0
+
+                def note_prefill(restored: int | None) -> None:
+                    nonlocal cached_tokens
+                    cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
+
+                def usage_for(completed: int) -> dict[str, Any]:
+                    usage: dict[str, Any] = {
+                        "prompt_tokens": len(prompt_ids),
+                        "completion_tokens": completed,
+                        "total_tokens": len(prompt_ids) + completed,
+                    }
+                    if cached_tokens is not None:
+                        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+                    return usage
+
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -1729,7 +1781,8 @@ def make_http_handler(
 
                     try:
                         gen_n, finish_reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev, on_flush=_flush_frames
+                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev,
+                            on_flush=_flush_frames, on_prefill=note_prefill
                         )
                         tail = utf8_dec.flush()
                         if tail:
@@ -1738,12 +1791,7 @@ def make_http_handler(
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
                         _flush_frames()
-                        usage_obj = {
-                            "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": gen_n,
-                            "total_tokens": len(prompt_ids) + gen_n,
-                            "prompt_tokens_details": {"cached_tokens": 0},
-                        }
+                        usage_obj = usage_for(gen_n)
                         if is_chat:
                             end_ev: dict[str, Any] = {
                                 "id": cid, "object": "chat.completion.chunk", "created": created,
@@ -1769,14 +1817,10 @@ def make_http_handler(
                         max_tokens,
                         stop_ids,
                         lambda tid: out_bytes.extend(tok.piece_bytes(tid)),
+                        on_prefill=note_prefill,
                     )
                     full_text = out_bytes.decode("utf-8", errors="replace")
-                    usage_obj = {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": gen_n,
-                        "total_tokens": len(prompt_ids) + gen_n,
-                        "prompt_tokens_details": {"cached_tokens": 0},
-                    }
+                    usage_obj = usage_for(gen_n)
                     if is_chat:
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         if started_in_think:
