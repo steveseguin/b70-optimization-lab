@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -103,7 +104,7 @@ inline size_t ple_vram_scratch_bytes(size_t cap_rows, size_t row_bytes) {
 // with unlimited budgets so the fallback message can state what the full table needs per rank.
 inline PleVramPlan ple_vram_plan(const std::vector<uint32_t>& head_offsets, const std::vector<uint32_t>& head_vocab,
                                  int n_heads, size_t row_bytes, int64_t n_rows, const std::vector<size_t>& avail,
-                                 size_t max_seg_bytes, size_t scratch_bytes) {
+                                 size_t max_seg_bytes, size_t scratch_bytes, bool retry_full = false) {
     PleVramPlan plan;
     const int tp = static_cast<int>(avail.size());
     plan.heads_total = n_heads;
@@ -137,6 +138,25 @@ inline PleVramPlan ple_vram_plan(const std::vector<uint32_t>& head_offsets, cons
         }
     }
     std::vector<int> segs_used(static_cast<size_t>(tp), 0);
+    auto place = [&](int h, int best) {
+        const uint64_t off = head_offsets[static_cast<size_t>(h)];
+        const uint64_t vs = head_vocab[static_cast<size_t>(h)];
+        const size_t hb = head_bytes(h);
+        const int64_t hs = segs_of(h);
+        const size_t add = hb + (plan.table_bytes[static_cast<size_t>(best)] == 0u ? scratch_bytes : 0u);
+        plan.need_bytes[static_cast<size_t>(best)] += add;
+        plan.table_bytes[static_cast<size_t>(best)] += hb;
+        for (int64_t s = 0; s < hs; ++s) {
+            PleVramSeg sg;
+            sg.row_lo = static_cast<int64_t>(off) + s * seg_rows_max;
+            sg.row_hi = std::min<int64_t>(sg.row_lo + seg_rows_max, static_cast<int64_t>(off + vs));
+            sg.head = h;
+            sg.rank = best;
+            sg.local = segs_used[static_cast<size_t>(best)]++;
+            plan.segs.push_back(sg);
+        }
+        ++plan.heads_resident;
+    };
     for (int h = 0; h < n_heads; ++h) {
         const uint64_t off = head_offsets[static_cast<size_t>(h)];
         const uint64_t vs = head_vocab[static_cast<size_t>(h)];
@@ -155,19 +175,72 @@ inline PleVramPlan ple_vram_plan(const std::vector<uint32_t>& head_offsets, cons
             if (best < 0 || left > best_left) { best = r; best_left = left; }
         }
         if (best < 0) continue;
-        const size_t add = hb + (plan.table_bytes[static_cast<size_t>(best)] == 0u ? scratch_bytes : 0u);
-        plan.need_bytes[static_cast<size_t>(best)] += add;
-        plan.table_bytes[static_cast<size_t>(best)] += hb;
-        for (int64_t s = 0; s < hs; ++s) {
-            PleVramSeg sg;
-            sg.row_lo = static_cast<int64_t>(off) + s * seg_rows_max;
-            sg.row_hi = std::min<int64_t>(sg.row_lo + seg_rows_max, static_cast<int64_t>(off + vs));
-            sg.head = h;
-            sg.rank = best;
-            sg.local = segs_used[static_cast<size_t>(best)]++;
-            plan.segs.push_back(sg);
+        place(h, best);
+    }
+    // Full mode can fall back to disk even when a legal whole-head packing exists.
+    // Preserve every successful greedy plan and all partial-mode placements.
+    if (retry_full && !plan.full() && n_heads <= 16 && tp >= 2 && tp <= 4 &&
+        max_seg_bytes >= row_bytes) {
+        std::array<int, 16> order{}, owner{};
+        bool valid = true;
+        for (int h = 0; h < n_heads; ++h) {
+            order[h] = h;
+            const uint64_t off = head_offsets[h], rows = head_vocab[h];
+            if (!rows || off + rows > static_cast<uint64_t>(n_rows) ||
+                rows > std::numeric_limits<size_t>::max() / row_bytes ||
+                segs_of(h) > PLE_VRAM_MAX_SEGS_PER_RANK) {
+                valid = false;
+                break;
+            }
         }
-        ++plan.heads_resident;
+        if (valid) {
+            std::sort(order.begin(), order.begin() + n_heads, [&](int a, int b) {
+                return head_vocab[a] != head_vocab[b] ? head_vocab[a] > head_vocab[b] : a < b;
+            });
+            // An active rank pays scratch once. Deduct it before placing any head,
+            // so capacity comparisons never add untrusted sizes together.
+            std::array<size_t, 4> bytes_left{};
+            std::array<int, 4> segments_left{};
+            for (int r = 0; r < tp; ++r) {
+                bytes_left[r] = avail[r] > scratch_bytes ? avail[r] - scratch_bytes : 0u;
+                segments_left[r] = PLE_VRAM_MAX_SEGS_PER_RANK;
+            }
+            int visits_left = 8192;
+            auto assign = [&](auto&& self, int depth) -> bool {
+                if (depth == n_heads) return true;
+                if (visits_left <= 0) return false;
+                --visits_left;
+                const int h = order[depth];
+                const size_t bytes = head_bytes(h);
+                const int segments = static_cast<int>(segs_of(h));
+                for (int r = 0; r < tp; ++r) {
+                    if (bytes > bytes_left[r] || segments > segments_left[r]) continue;
+                    bool equivalent = false;
+                    for (int prev = 0; prev < r; ++prev) {
+                        if (bytes_left[r] == bytes_left[prev] && segments_left[r] == segments_left[prev]) {
+                            equivalent = true;
+                            break;
+                        }
+                    }
+                    if (equivalent) continue;
+                    bytes_left[r] -= bytes;
+                    segments_left[r] -= segments;
+                    owner[h] = r;
+                    if (self(self, depth + 1)) return true;
+                    bytes_left[r] += bytes;
+                    segments_left[r] += segments;
+                }
+                return false;
+            };
+            if (assign(assign, 0)) {
+                plan.segs.clear();
+                std::fill(plan.table_bytes.begin(), plan.table_bytes.end(), 0u);
+                std::fill(plan.need_bytes.begin(), plan.need_bytes.end(), 0u);
+                std::fill(segs_used.begin(), segs_used.end(), 0);
+                plan.heads_resident = 0;
+                for (int h = 0; h < n_heads; ++h) place(h, owner[h]);
+            }
+        }
     }
     std::sort(plan.segs.begin(), plan.segs.end(),
               [](const PleVramSeg& a, const PleVramSeg& b) { return a.row_lo < b.row_lo; });
@@ -6092,10 +6165,10 @@ private:
             }
             const size_t min_avail = *std::min_element(avail.begin(), avail.end());
             plan = ple_vram_plan(cfg.ple_head_offsets, cfg.ple_head_vocab_sizes, n_heads, rb, ple_n_rows,
-                                 avail, max_seg, scratch);
+                                 avail, max_seg, scratch, mode == PleVramMode::Full);
             if (plan.heads_resident == 0 || (mode == PleVramMode::Full && !plan.full())) {
                 std::fprintf(stderr,
-                             "[qwen4] --ple-vram requested but needs %.2f GiB/rank > available %.2f GiB/rank; "
+                             "[qwen4] --ple-vram requested but found no placement (balanced estimate %.2f GiB/rank, minimum available %.2f GiB/rank); "
                              "falling back to NVMe PLE%s\n",
                              plan.full_need_max / GiB, min_avail / GiB,
                              free_known ? "" : " (free VRAM unknown: set ZES_ENABLE_SYSMAN=1)");
