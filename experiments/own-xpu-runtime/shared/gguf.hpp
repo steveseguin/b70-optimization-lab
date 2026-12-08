@@ -698,7 +698,7 @@ private:
         }
     }
 
-    void parse_file(const MappedFile& mf, bool is_primary, bool allow_override = false) {
+    void parse_file(const MappedFile& mf, bool is_primary, bool is_ple_sidecar = false) {
         cur_file_ = &mf;
         if (mf.size < 24 || std::memcmp(mf.data, "GGUF", 4) != 0)
             throw std::runtime_error("Not a valid GGUF file");
@@ -792,7 +792,9 @@ private:
         for (auto& ti : list) {
             if (d_off > mf.size || ti.offset > mf.size - d_off || ti.nbytes > mf.size - d_off - ti.offset)
                 throw std::runtime_error("Tensor out of bounds: " + ti.name);
-            if (tensors.count(ti.name) && !allow_override)
+            // An explicit PLE file may replace the token table, not base weights.
+            const bool replace_ple_table = is_ple_sidecar && ti.name == "per_layer_token_embd.weight";
+            if (tensors.count(ti.name) && !replace_ple_table)
                 throw std::runtime_error("Duplicate GGUF tensor name: " + ti.name);
             ti.host_ptr = mf.data + d_off + ti.offset;
             ti.file_ptr = &mf;
@@ -858,7 +860,7 @@ private:
             }
             if (!already) {
                 auto mf = std::make_unique<MappedFile>(extra_ple_path, true);
-                parse_file(*mf, false, /*allow_override=*/true);
+                parse_file(*mf, false, /*is_ple_sidecar=*/true);
                 extra_files.push_back(std::move(mf));
             }
         }
