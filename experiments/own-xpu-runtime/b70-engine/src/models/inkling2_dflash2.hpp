@@ -443,11 +443,11 @@ struct GatherCompactQ6K {
     }
 };
 
-// Top-16 stage 1: work-group (r, a) reduces chunk a of row r (columns [0, Vs) of logits[r * ld], ids hmap[c]).
+// Top-16 stage 1: work-group (r, a) reduces chunk a of row r over columns [0, Vs).
+// The unpadded hmap is strictly increasing, so column order gives the same tie break as token-ID order.
 struct TopK1K {
     static constexpr int NSG = TOPK_WG / SG;
     const float* logits;
-    const int32_t* hmap;
     float* sv;
     int32_t* si;
     int Vs, ld, span;
@@ -464,7 +464,7 @@ struct TopK1K {
         Cand acc = sentinel();
         for (int c0 = lo + sgi * SG; c0 < hi; c0 += TOPK_WG) {
             const int c = c0 + ln;
-            const Cand inc = c < hi ? make_cand(row[c], hmap[c]) : sentinel();
+            const Cand inc = c < hi ? make_cand(row[c], c) : sentinel();
             const Cand thr = sg_select(sg, acc, TOPK - 1);
             if (sycl::any_of_group(sg, better(inc, thr))) acc = sg_merge16(sg, acc, inc, ln, false);
         }
@@ -486,12 +486,13 @@ struct TopK1K {
     }
 };
 
-// Top-16 stage 2: merge row r's TOPK_AG sorted lists -> cand [r][16], unary [r][16] (best first).
+// Top-16 stage 2: merge row r's TOPK_AG lists, then translate winning columns to token IDs.
 struct TopK2K {
     static constexpr int NSG = TOPK_WG / SG;
     static_assert(2 * NSG == TOPK_AG, "TopK2K: one sub-group merges two lists");
     const float* sv;
     const int32_t* si;
+    const int32_t* hmap;
     int32_t* cand;
     float* unary;
     sycl::local_accessor<float, 1> sm_v;
@@ -516,7 +517,8 @@ struct TopK2K {
             sycl::group_barrier(it.get_group());
         }
         if (sgi == 0) {
-            cand[static_cast<size_t>(r) * TOPK + ln] = acc.id;
+            const int32_t sid = acc.id == sentinel().id ? acc.id : hmap[acc.id];
+            cand[static_cast<size_t>(r) * TOPK + ln] = sid;
             unary[static_cast<size_t>(r) * TOPK + ln] = acc.val;
         }
     }
@@ -860,13 +862,13 @@ public:
                 sycl::local_accessor<float, 1> sv(detail::TopK1K::NSG * TOPK, h);
                 sycl::local_accessor<int32_t, 1> si(detail::TopK1K::NSG * TOPK, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_AG * TOPK_WG, TOPK_WG),
-                               detail::TopK1K{logits, hmap, tk_v, tk_i, Vs, Vh, span, sv, si});
+                               detail::TopK1K{logits, tk_v, tk_i, Vs, Vh, span, sv, si});
             }));
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> sv(detail::TopK2K::NSG * TOPK, h);
                 sycl::local_accessor<int32_t, 1> si(detail::TopK2K::NSG * TOPK, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_WG, TOPK_WG),
-                               detail::TopK2K{tk_v, tk_i, cand, unary, sv, si});
+                               detail::TopK2K{tk_v, tk_i, hmap, cand, unary, sv, si});
             }));
         }
         mm(sel_hidden, yd, n, gate);
