@@ -65,6 +65,24 @@ def _measuring_host() -> dict[str, Any]:
     return info
 
 
+# The fixed suite and its receipt own these request fields. Backend-specific
+# extras (for example, chat_template_kwargs) still pass through unchanged.
+SUITE_REQUEST_FIELDS = frozenset({
+    "model", "messages", "prompt",
+    "max_tokens", "max_completion_tokens", "seed", "temperature", "top_p",
+    "stream", "stream_options", "return_token_ids", "n", "best_of",
+})
+
+
+def validate_request_extra(request_extra: dict[str, Any]) -> None:
+    reserved = SUITE_REQUEST_FIELDS.intersection(request_extra)
+    if reserved:
+        raise ValueError(
+            "--request-extra-json cannot override fixed suite fields: "
+            + ", ".join(sorted(reserved))
+        )
+
+
 def stream_chat(
     base_url: str,
     model: str,
@@ -75,6 +93,7 @@ def stream_chat(
     request_extra: dict[str, Any],
     return_token_ids: bool,
 ) -> dict[str, Any]:
+    validate_request_extra(request_extra)
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -418,7 +437,8 @@ def main() -> int:
         "--request-extra-json",
         default="{}",
         help=(
-            "JSON object merged into every request payload, for example "
+            "Backend-specific options; fixed suite request fields cannot be overridden. "
+            "For example, "
             "'{\"chat_template_kwargs\":{\"enable_thinking\":false}}'."
         ),
     )
@@ -435,6 +455,11 @@ def main() -> int:
     request_extra = json.loads(args.request_extra_json)
     if not isinstance(request_extra, dict):
         raise SystemExit("--request-extra-json must decode to a JSON object")
+
+    try:
+        validate_request_extra(request_extra)
+    except ValueError as error:
+        parser.error(str(error))
 
     suite, cases = load_cases(args)
     rows: list[dict[str, Any]] = []
