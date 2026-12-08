@@ -5904,12 +5904,7 @@ private:
         if (do_pread && n_miss > 0) {
             if (n_miss > 1) {
                 if (ple_is_sharded && !ple_shard_physical_order) {
-                    std::sort(miss_idx, miss_idx + n_miss, [&](int a, int b) {
-                        int fa = 0, fb = 0;
-                        const uint64_t oa = ple_row_file_off(rows[a], fa);
-                        const uint64_t ob = ple_row_file_off(rows[b], fb);
-                        return (fa != fb) ? (fa < fb) : (oa < ob);
-                    });
+                    ple_sharded_tbl.sort_miss_slots(rows, miss_idx, n_miss, i0, cnt);
                 } else {
                     std::sort(miss_idx, miss_idx + n_miss, [&](int a, int b) {
                         return rows[a] < rows[b];

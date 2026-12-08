@@ -540,6 +540,45 @@ struct PleShardedTable {
         return next_row == total_rows;
     }
 
+    // Sort misses for the pread path. Indices refer to the original slot array;
+    // retaining that int sort preserves even equivalent-key ordering.
+    void sort_miss_slots(const int32_t* rows, int* missed, int n_miss, int i0, int count) const {
+        if (n_miss <= 1) return;
+        struct Key {
+            uint64_t offset;
+            int file;
+        };
+        auto key = [&](int slot) {
+            Key k;
+            if (!resolve_row(rows[slot], k.file, k.offset)) {
+                throw std::out_of_range("PLE sharded row index out of range");
+            }
+            return k;
+        };
+        auto less = [](const Key& a, const Key& b) {
+            return a.file != b.file ? a.file < b.file : a.offset < b.offset;
+        };
+        // Avoid allocating a large sparse key array for a mostly cached slice.
+        if (n_miss < 32 || static_cast<int64_t>(n_miss) * 4 < count) {
+            std::sort(missed, missed + n_miss, [&](int a, int b) { return less(key(a), key(b)); });
+            return;
+        }
+        Key small[128];
+        std::vector<Key> large;
+        Key* prepared = small;
+        if (count > 128) {
+            large.resize(static_cast<size_t>(count));
+            prepared = large.data();
+        }
+        for (int j = 0; j < n_miss; ++j) {
+            const int slot = missed[j];
+            prepared[slot - i0] = key(slot);
+        }
+        std::sort(missed, missed + n_miss, [&](int a, int b) {
+            return less(prepared[a - i0], prepared[b - i0]);
+        });
+    }
+
     // Maps global row_id in [0, total_rows) to (file_idx, absolute file byte offset).
     bool resolve_row(int64_t row_id, int& out_file_idx, uint64_t& out_file_off) const noexcept {
         if (row_id < 0 || row_id >= total_rows || shards.empty()) return false;
