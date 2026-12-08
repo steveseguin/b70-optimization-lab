@@ -2585,13 +2585,14 @@ public:
             g.keep[size_t(il)] = il % 6 == 5 ? std::numeric_limits<uint64_t>::max() : uint64_t(R::window);
         return g;
     }
-    // DFlash-2: keep the drafter's context inputs (target taps) of the last WIN positions on rank 0 (WIN x FCAT
-    // floats, 72 MiB) so a state carries them. Before the first step. (A restore injects a state's taps either way.)
+    // Keep up to WIN rows of DFlash-2 context inputs on rank 0 so snapshots can carry them.
+    // Positions are bounded by capacity (including on restore). Below WIN no physical slot wraps or reaches capacity,
+    // so the existing WIN mask works with only capacity rows allocated. Call before the first step.
     void keep_draft_context() {
         if (!df2) throw std::logic_error("Inkling drafter context: attach the DFlash-2 drafter first");
         if (position) throw std::logic_error("Inkling drafter context: call before the first step");
         auto& d = r0();
-        if (!d.tap_ring) d.tap_ring = d.alloc<float>(size_t(ink_df2::WIN) * ink_df2::FCAT);
+        if (!d.tap_ring) d.tap_ring = d.alloc<float>(size_t(std::min(capacity, ink_df2::WIN)) * ink_df2::FCAT);
         tap_lo = tap_hi = 0;
     }
     bool keeps_draft_context() const { return ranks[0]->tap_ring != nullptr; }
