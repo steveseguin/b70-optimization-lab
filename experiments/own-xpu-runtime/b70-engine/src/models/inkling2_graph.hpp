@@ -2962,19 +2962,22 @@ public:
             cost[k] = std::isfinite(ck) && ck > 0.0 ? ck : cost0[k];
         }
         // Lookup guesses: the tokens after the most recent earlier occurrence of the last 4, 3 or 2 tokens.
-        seen.push_back(cur_tok);
-        const int H = int(seen.size());
         std::vector<int32_t> gl;
         int lnn = 0;
-        for (int nn = 4; nn >= 2 && gl.empty(); --nn) {
-            const int st = sp.find(seen, H, nn);
-            if (st < 0) continue;
-            lnn = nn;
-            // (a picture row is never a guess: the target only picks tokens)
-            for (int j = st + nn; j < H && int(gl.size()) < std::min(spec_max, room) && seen[size_t(j)] < vocab; ++j)
-                gl.push_back(seen[size_t(j)]);
+        // With no room to verify a guess, defer index catch-up until the next eligible step.
+        if (room > 0) {
+            seen.push_back(cur_tok);
+            const int H = int(seen.size());
+            for (int nn = 4; nn >= 2 && gl.empty(); --nn) {
+                const int st = sp.find(seen, H, nn);
+                if (st < 0) continue;
+                lnn = nn;
+                // (a picture row is never a guess: the target only picks tokens)
+                for (int j = st + nn; j < H && int(gl.size()) < std::min(spec_max, room) && seen[size_t(j)] < vocab; ++j)
+                    gl.push_back(seen[size_t(j)]);
+            }
+            seen.pop_back();
         }
-        seen.pop_back();
         const float ql = lnn ? float(sp.lk_k[lnn] / sp.lk_n[lnn]) : 0.0f;
         bool skipd = lnn == 4 && gl.size() >= 4 && ql >= lk_skip;
         if (skipd) ++sp.lk_skipped;
