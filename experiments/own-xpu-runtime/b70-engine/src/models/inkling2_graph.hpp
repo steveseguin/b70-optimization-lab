@@ -2207,9 +2207,7 @@ class Inkling2Graph final : public ModelGraph {
         }
     }
     // Row r of the last head, assembled from the ranks' vocabulary slices via 4 KiB-aligned pageable staging.
-    std::vector<float> logits_row(int r) {
-        PageAlignedBuffer<float> staged;
-        staged.resize(size_t(vocab));
+    void copy_logits_row(int r, float* dst) {
         std::vector<Inkling2Rank*> submitted;
         submitted.reserve(ranks.size());
         std::exception_ptr first_err;
@@ -2217,7 +2215,7 @@ class Inkling2Graph final : public ModelGraph {
             for (auto& rk : ranks) {
                 const int n = std::min(rk->head_rows, vocab - rk->head_first);
                 if (n <= 0) continue;
-                rk->dc.q.memcpy(staged.data() + rk->head_first, rk->logits_buf + size_t(r) * rk->head_rows,
+                rk->dc.q.memcpy(dst + rk->head_first, rk->logits_buf + size_t(r) * rk->head_rows,
                                 size_t(n) * sizeof(float));
                 submitted.push_back(rk.get());
             }
@@ -2225,6 +2223,11 @@ class Inkling2Graph final : public ModelGraph {
             first_err = std::current_exception();
         }
         Inkling2Rank::wait_submitted(submitted, submitted.size(), first_err);
+    }
+    std::vector<float> logits_row(int r) {
+        PageAlignedBuffer<float> staged;
+        staged.resize(size_t(vocab));
+        copy_logits_row(r, staged.data());
         return std::vector<float>(staged.data(), staged.data() + vocab);
     }
     void dump_assembled_head(int rows) {
@@ -2653,11 +2656,9 @@ public:
         st.tokens = tokens;
         st.pictures = fed_pictures;
         ink_state::DrainOnThrow drain(all_queues());   // after st: an unwinding copy finishes before st is freed
-        {
-            const auto row = logits_row(last_row);
-            st.logits.resize(row.size());
-            std::copy(row.begin(), row.end(), st.logits.data());
-        }
+        // Copy directly into the aligned state buffer; no transient assembled row or host recopy.
+        st.logits.resize(size_t(vocab));
+        copy_logits_row(last_row, st.logits.data());
         if (ink_state::argmax_row(st.logits.data(), st.logits.count) != committed_next)
             throw std::logic_error("Inkling state: the committed token is not the arg-max of the kept logits row");
         st.conv.resize(conv_all);
