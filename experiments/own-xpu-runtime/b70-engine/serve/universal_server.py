@@ -103,14 +103,28 @@ class TokHelper:
             stderr=subprocess.DEVNULL,
         )
         self.lock = threading.Lock()
-        assert self.p.stdin and self.p.stdout
-        self.p.stdin.write(b"V\n")
-        self.p.stdin.flush()
-        hdr = self.p.stdout.readline().split()
-        if not hdr or hdr[0] not in (b"N", b"V"):
-            raise RuntimeError(f"tokhelper failed to initialize vocabulary (got {hdr!r})")
-        n = int(hdr[1])
-        self.pieces = [bytes.fromhex(self.p.stdout.readline().strip().decode()) for _ in range(n)]
+        try:
+            assert self.p.stdin and self.p.stdout
+            self.p.stdin.write(b"V\n")
+            self.p.stdin.flush()
+            hdr = self.p.stdout.readline().split()
+            if len(hdr) < 2 or hdr[0] not in (b"N", b"V"):
+                raise RuntimeError(f"tokhelper failed to initialize vocabulary (got {hdr!r})")
+            n = int(hdr[1])
+            self.pieces = []
+            for tid in range(n):
+                line = self.p.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"tokhelper vocabulary ended before piece {tid} of {n}")
+                self.pieces.append(bytes.fromhex(line.strip().decode()))
+        except BaseException:
+            # A caller may fall back to native tokenization. The helper is
+            # not yet available to that caller's shutdown code.
+            try:
+                self.close()
+            except Exception:
+                pass  # Keep the original startup failure.
+            raise
 
     def encode(self, text: str, parse_special: bool = True, worker: Any = None) -> list[int]:
         del parse_special, worker
@@ -128,12 +142,18 @@ class TokHelper:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
     def close(self) -> None:
-        if self.p.poll() is None:
-            self.p.terminate()
-            try:
-                self.p.wait(timeout=3)
-            except Exception:
-                self.p.kill()
+        try:
+            if self.p.poll() is None:
+                self.p.terminate()
+                try:
+                    self.p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                    self.p.wait()
+        finally:
+            for pipe in (self.p.stdin, self.p.stdout):
+                if pipe is not None:
+                    pipe.close()
 
 
 class NativeEngineTokenizer:
