@@ -48,7 +48,7 @@ def checked_source(root, row, declarations):
     kind = entry["proof"]["kind"]
     if kind == "model_metadata_addition" and relative.endswith("/model-direct.json"):
         PROOFS["model_metadata_addition"](entry, frozen, current)
-    elif kind == "reviewed_visible_content_timing" and relative == VISIBLE_TIMING_HARNESS:
+    elif kind in ("reviewed_visible_content_timing", "reviewed_stream_completion_gate") and relative == VISIBLE_TIMING_HARNESS:
         PROOFS[kind](dict(entry, path=relative), frozen, current)
     else:
         raise ValueError("unsupported prefill source drift")

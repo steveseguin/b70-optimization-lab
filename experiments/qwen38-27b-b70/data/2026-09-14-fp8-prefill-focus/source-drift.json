@@ -19,15 +19,16 @@
     {
       "path": "scripts/bench-openai-realistic-suite.py",
       "frozen_sha256": "7b4aef6fca0ffebf6ab83ac0b70bb13505cb4b93010f45529623dcf8892fc130",
-      "current_sha256": "ff0c833d9c989715f519f69ec56be167de5063e87d985541b1a36bb802eab576",
+      "current_sha256": "fc0091c87605d08ef5071f24114f235d2370426ccc9f20423eead265b6d58caf",
       "acceptance": "pending",
-      "reason": "The Wave-8M checkout adds 12 lines recording first non-whitespace chat content and its aggregate latency. Existing TTFT, token accounting, requests, and acceptance gates are unchanged. The archived replay uses the original harness bytes.",
+      "reason": "Live benchmark records terminal and cap evidence before promoting new streams; the archived results are replayed with their original harness bytes. Current-source runtime acceptance remains pending.",
       "retire_by": "A separately authorized acceptance packet with the current exact source identity; do not rewrite the historical packet.",
       "proof": {
-        "kind": "reviewed_visible_content_timing"
+        "kind": "reviewed_stream_completion_gate"
       },
       "frozen_source": "experiments/qwen38-27b-b70/data/2026-12-07-source-drift/bench-openai-realistic-suite-before-visible-timing.py",
-      "declared": "2026-12-07"
+      "declared": "2026-12-07",
+      "change": "Live generic benchmark checks protocol completion, effective cap and integer cache evidence before promotion."
     }
   ],
   "replay_scope": "The untouched verifier replays original evidence against original source bytes after separate checks for model metadata and the exact reviewed harness timing addition. Current acceptance remains pending."
