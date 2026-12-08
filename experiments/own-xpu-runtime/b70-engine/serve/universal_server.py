@@ -62,20 +62,33 @@ class ThinkStreamSplitter:
         self.in_think = in_think
         self._buf = ""
         self._end_tag = "</think>"
+        self._trim_answer_start = False
+
+    def can_emit_plain_piece(self) -> bool:
+        return not self.in_think and not self._trim_answer_start
+
+    def _answer(self, text: str) -> str:
+        if self._trim_answer_start:
+            text = text.lstrip("\n")
+            if text:
+                self._trim_answer_start = False
+        return text
 
     def push(self, chunk: str) -> tuple[str, str]:
         if not chunk:
             return "", ""
         if not self.in_think:
-            return "", chunk
+            return "", self._answer(chunk)
         self._buf += chunk
         idx = self._buf.find(self._end_tag)
         if idx != -1:
             rc = self._buf[:idx]
-            rest = self._buf[idx + len(self._end_tag):].lstrip("\n")
+            rest = self._buf[idx + len(self._end_tag):]
             self._buf = ""
             self.in_think = False
-            return rc, rest
+            # Match the non-streaming split even when the separator spans tokens.
+            self._trim_answer_start = True
+            return rc, self._answer(rest)
         # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
         keep = len(self._end_tag) - 1
         if len(self._buf) > keep:
@@ -1679,7 +1692,7 @@ def make_http_handler(
 
                     def on_tok(tid: int) -> None:
                         if (
-                            not think_split.in_think
+                            think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
                             and 0 <= tid < piece_json_len
