@@ -47,6 +47,10 @@ def native_cached_tokens(event: dict[str, Any]) -> int | None:
     return None
 
 
+def canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def post_stream(
     *,
     base_url: str,
@@ -113,7 +117,24 @@ def post_stream(
         payload["prompt"] = prompt
     else:
         endpoint = "completion"
+    # Compare suite-owned fields after the documented extras overlay. Keep
+    # custom settings usable for screening, but do not promote changed work.
+    core_fields = (
+        "model", "messages", "prompt", "seed", "temperature", "top_p",
+        "stream", "return_tokens", "return_token_ids", "n", "best_of",
+    )
+    intended = {"n": 1, "best_of": 1}
+    intended.update((key, payload[key]) for key in core_fields if key in payload)
     payload.update(request_extra)
+    identity_changed = [
+        key for key in core_fields if key in request_extra and (
+            key not in intended or canonical_json(payload[key]) != canonical_json(intended[key])
+        )
+    ]
+    # Native's generation input is the rendered prompt, not the earlier
+    # /apply-template input. Never write the wire prompt itself to the receipt.
+    wire_prompt = payload.get("messages" if api_mode == "chat" else "prompt")
+    generation_prompt_sha256 = hashlib.sha256(canonical_json(wire_prompt)).hexdigest()
     if native_mode:
         output_cap = payload.get("n_predict")
     elif "max_completion_tokens" in payload:
@@ -321,6 +342,8 @@ def post_stream(
         "stream_terminal_received": native_stop_received if native_mode else done_received,
         "stream_error_received": stream_error_received,
         "request_output_cap_tokens": output_cap,
+        "request_identity_fields_changed": identity_changed,
+        "generation_prompt_sha256": generation_prompt_sha256,
         "usage": usage,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -693,6 +716,8 @@ def main() -> int:
     ]
     cached_values = [row.get("cached_tokens") for row in rows]
     prompt_hashes = [row["prompt_sha256"] for row in rows]
+    wire_prompt_hashes = [row["generation_prompt_sha256"] for row in rows]
+    wire_prompts_unique = len(wire_prompt_hashes) == len(set(wire_prompt_hashes))
     completion_counts = [row.get("completion_tokens") for row in rows]
     chunk_counts = [row.get("chunk_count") for row in rows]
     token_id_counts = [row.get("stream_token_id_count") for row in rows]
@@ -742,6 +767,10 @@ def main() -> int:
         ignore_eos=request_extra.get("ignore_eos") is True,
         prompt_classes=[item["prompt_class"] for item in prompts],
     )
+    if any(row["request_identity_fields_changed"] for row in rows):
+        promotion_failures.append("request_extras_changed_suite_identity")
+    if not wire_prompts_unique:
+        promotion_failures.append("duplicate_generation_prompt")
     if any(row["stream_terminal_received"] is not True for row in rows):
         promotion_failures.append("missing_stream_terminal")
     if any(row["stream_error_received"] for row in rows):
@@ -774,7 +803,7 @@ def main() -> int:
         "overall_public_promotion_requires_independent_quality_attestation": True,
         "promotion_failures": promotion_failures,
         "required_policy": (
-            "complete fixed varied-prompt suite; every prompt exactly once; "
+            "complete fixed varied-prompt suite; every generation prompt exactly once; "
             "cached_tokens=0 every row; no prompt subset, prompt/KV/history/"
             "response reuse, ignore_eos, or warmed-prompt averaging; exactly "
             "a 512-token natural-completion cap with every response covering "
@@ -785,6 +814,7 @@ def main() -> int:
         "suite_prompt_count": suite_prompt_count,
         "completed_prompt_count": len(rows),
         "full_suite_selected": not args.prompt_id and len(rows) == suite_prompt_count,
+        "generation_prompts_unique": wire_prompts_unique,
         "prompt_classes": sorted({row["prompt_class"] for row in rows}),
         "required_distinct_prompt_classes": MIN_PROMOTION_PROMPT_CLASSES,
         "required_output_cap_tokens": PROMOTION_OUTPUT_TOKENS,
