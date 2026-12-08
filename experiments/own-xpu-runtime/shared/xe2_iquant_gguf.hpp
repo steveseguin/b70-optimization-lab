@@ -1438,6 +1438,121 @@ inline IQ3SFloatGrid load_iq3s_float(const uint8_t* blk, const DeviceLut* lut,
     }
 }
 
+// Fill one packed 16-weight DPAS B tile and return its FP32 scale.
+// step 0 covers l=0,1 and step 1 covers l=2,3 within one 32-weight iblock.
+// Every packed field is byte-assembled; odd-sized GGUF rows need no pointer casts.
+template <uint32_t WType, typename ElemT>
+inline float load_iquant_xmx_tile(const uint8_t* blk, const DeviceLut* lut,
+                                  int ib, int step, ElemT (&bv)[16]) {
+    static_assert(WType == GGML_IQ1_M || WType == GGML_IQ2_XXS ||
+                  WType == GGML_IQ2_XS || WType == GGML_IQ2_S ||
+                  WType == GGML_IQ3_XXS);
+    if constexpr (WType == GGML_IQ2_XXS) {
+        const float d = half_float(load_u16(blk));
+        const uint32_t qv = load_u32(blk + 2 + ib * 8);
+        const uint32_t sv = load_u32(blk + 6 + ib * 8);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int l = step * 2 + g;
+            const uint64_t grid = lut->iq2xxs[(qv >> (8 * l)) & 255u];
+            const uint8_t signs = lut->ksigns[(sv >> (7 * l)) & 127u];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                if (signs & (1u << j)) v = -v;
+                bv[g * 8 + j] = static_cast<ElemT>(v);
+            }
+        }
+        return d * (0.5f + static_cast<float>(sv >> 28)) * 0.25f;
+    } else if constexpr (WType == GGML_IQ2_XS) {
+        const float d = half_float(load_u16(blk));
+        const uint8_t sc = blk[66 + ib];
+        const int sn = step ? (sc >> 4) : (sc & 15);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int l = step * 2 + g;
+            const uint16_t qv = load_u16(blk + 2 + (ib * 4 + l) * 2);
+            const uint64_t grid = lut->iq2xs[qv & 511u];
+            const uint8_t signs = lut->ksigns[qv >> 9];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                if (signs & (1u << j)) v = -v;
+                bv[g * 8 + j] = static_cast<ElemT>(v);
+            }
+        }
+        return d * (0.5f + static_cast<float>(sn)) * 0.25f;
+    } else if constexpr (WType == GGML_IQ2_S) {
+        const float d = half_float(load_u16(blk));
+        const uint8_t sc = blk[74 + ib];
+        const uint8_t qh = blk[66 + ib];
+        const int sn = step ? (sc >> 4) : (sc & 15);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int l = step * 2 + g;
+            const uint32_t idx = static_cast<uint32_t>(blk[2 + ib * 4 + l]) |
+                                 ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
+            const uint64_t grid = lut->iq2s[idx];
+            const uint8_t signs = blk[34 + ib * 4 + l];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                if (signs & (1u << j)) v = -v;
+                bv[g * 8 + j] = static_cast<ElemT>(v);
+            }
+        }
+        return d * (0.5f + static_cast<float>(sn)) * 0.25f;
+    } else if constexpr (WType == GGML_IQ3_XXS) {
+        const float d = half_float(load_u16(blk));
+        const uint32_t sv = load_u32(blk + 66 + ib * 4);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int l = step * 2 + (q >> 1);
+            const int second = q & 1;
+            const uint32_t grid = lut->iq3xxs[blk[2 + ib * 8 + q + step * 4]];
+            const uint8_t signs = lut->ksigns[(sv >> (7 * l)) & 127u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int v = static_cast<int>((grid >> (8 * j)) & 255u);
+                if (signs & (1u << (second * 4 + j))) v = -v;
+                bv[q * 4 + j] = static_cast<ElemT>(v);
+            }
+        }
+        return d * (0.5f + static_cast<float>(sv >> 28)) * 0.5f;
+    } else {
+        const uint16_t sc0 = load_u16(blk + 48);
+        const uint16_t sc1 = load_u16(blk + 50);
+        const uint16_t sc2 = load_u16(blk + 52);
+        const uint16_t sc3 = load_u16(blk + 54);
+        const uint16_t dbits = static_cast<uint16_t>((sc0 >> 12) |
+            ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+        const float diq1 = half_float(dbits);
+        const uint16_t sc = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+        const int shift = 6 * (ib & 1) + 3 * step;
+        const float db = diq1 * static_cast<float>(2 * ((sc >> shift) & 7) + 1);
+        const uint8_t qh0 = blk[32 + ib * 2];
+        const uint8_t qh1 = blk[33 + ib * 2];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int l = step * 2 + g;
+            const uint8_t q = blk[ib * 4 + l];
+            const uint8_t qh = step ? qh1 : qh0;
+            const uint32_t idx = static_cast<uint32_t>(q) |
+                ((l & 1) ? ((static_cast<uint32_t>(qh) << 4) & 0x700u)
+                         : ((static_cast<uint32_t>(qh) << 8) & 0x700u));
+            const bool neg = (l & 1) ? ((qh & 0x80u) != 0) : ((qh & 0x08u) != 0);
+            const float delta = neg ? -0.125f : 0.125f;
+            const uint64_t grid = lut->iq1s[idx];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int gv = static_cast<int>(static_cast<int8_t>((grid >> (8 * j)) & 255u));
+                bv[g * 8 + j] = static_cast<ElemT>(static_cast<float>(gv) + delta);
+            }
+        }
+        return db;
+    }
+}
+
 template <uint32_t WType>
 inline void accumulate_moe_block(const uint8_t* blk, const DeviceLut* lut,
                                  const float* x, int k0, int lane, float& acc) {

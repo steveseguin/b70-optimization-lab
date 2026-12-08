@@ -97,13 +97,25 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### J. Active Priority Queue (Wave-8U NEXT & Beyond)
+### J. Completed Wave-8U (Verified, Codex `xhigh` Audited, Committed & Pushed — `M6` WIDE `B<=32` 0-ULP + `1× GSQ-RCO-IQ3_S` P2048 `2,450 tok/s` [`5.73×` vs W8O]!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **U1a** | **True Unified Framework Phase 8 (`M6`: Native Inkling-2-Mini Wide `B <= 32` + Ring9 Admission in `b70-engine/src/models/inkling2_wide.hpp` + `shared/xe2_swa_relpe.hpp`)** | **DONE (Standalone Harness Gate)** | Opus `xhigh` + Codex `xhigh` audited & hardened (all 2 P0 + 5 P1 + 2 P2 fixed: snapshotted `slots` in `decode_wide`, `q.is_in_order()` in `launch_wide_attn_full`, `from && to && nb <= 0` race fix, typed `staged_rows`/`rows_dev` + live-row upload, drain-on-failure in `upload`/`download`/`init()`, `prefill_seq` length-before-scan, overflow-safe state/window & both-view cache-copy bounds; `0` `inkling2/` includes/diff, `inkling2_graph.hpp` untouched): **`545/545` `.ze_info` kernels `0` failing (`0 B` spill/priv/scratch, `128-GRF`, `SG16`)**, `0` source warnings, `TOTAL_NEW_GPU_FAULTS=0`. **0-ULP bit-exact (`IDENTICAL`)** on Card 5 across 3,531 rows (`W=1..32` + Ring9 wrap past `1,024` & `1,152` to `pos=2,023`, 492 rows past 1,152) and 2,746 rows vs Win #62 (`W=1`: `102.7` vs `98.8` [`1.04×`], `W=4..8`: `0.95–0.96×`, `W=32`: `427.9` vs `624.1` [`0.69×`]). *(Not yet wired into `b70_engine.cpp` — directly wired in Wave-8V!)* |
+| **U1b** | **Remaining 5 Grouped-MoE I-Quant XMX DPAS Prefill Formats (`IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ2_XS`, `IQ1_M` in `shared/xe2_iquant_gguf.hpp` + `shared/xe2_gemv.hpp`)** | **DONE (Live `build/arcane` Verified)** | Kimi `max` + Codex `xhigh` audited & hardened (all 5 tile decoders verified bit-for-bit; fixed `n_exp_total` + `q.is_in_order()` guards, per-projection `exact_fp32` mixed-format dispatch, `size_t` overflow/launch bounds & `N-n0>=16`, direct XMX `K%256==0`/`m_tile` checks, strict-aliasing-safe `sycl::float4::load/store`, branchless nonfinite scale): Card-3 cold DRAM **`15.13×`** `IQ3_XXS`, **`16.26×`** `IQ2_XXS`, **`12.67×`** `IQ2_XS`, **`9.65×`** `IQ1_M`, **`9.22×`** `IQ2_S` (`10/10` new `.ze_info` `0 B` spill, `RESULT PASS failures=0`, `LOSSLESS 0-ULP PASS` `M=1..64`, AVX-512F + scalar CPU pass). Unified 327 MiB `build/b70_engine`: `0` non-inkling warnings, `0` non-inkling spills, `TOTAL_NEW_GPU_FAULTS=0`. **Live `build/arcane` `1× Qwen4-35B-A3B-GSQ-RCO-IQ3_S` lossless (Card 0):** **P2048 jumped `901.8 -> 2,450.0 tok/s` (`835.9 ms`, `+171.7%` / `2.72×` vs W8T, `5.73×` vs W8O!!)**, 3-prompt lossless avg **`163.57 tok/s`**, `MTP=0 == MTP=2 == DFlash-2` **`EXACT_100PCT`** on Code 128 and P2048! *(Closes out `IQ3_S` prefill track cleanly!)* |
 
-#### P1 — Wave-8U (NEXT — Two Parallel Tracks)
+---
+
+### K. Active Priority Queue (Wave-8V NEXT — REAL `build/arcane` INKLING2 CUTOVER & PR TRIAGE!)
+
+#### P0 — PR Backlog Triage & Merge (RIGHT NOW, Before Wave-8V Edits `inkling2_graph.hpp` / `b70_engine.cpp`)
+- Merge high-value clean PRs: **`#159`** (broken README quick-start installer P0), **`#164` & `#163`** (`inkling2_graph.hpp` prefill tap-skip & full `INK_SPEC_COST` validation), **`#142`** (`--ple` weight-overwrite guard), **`#146`** (`EINTR` read retry), **`#156`** (`pair_bytes` profiler), **`#127` / `#141`** (fixes red CI `#140`), **`#157` / `#158` / `#161` / `#162`** (CLI + LocalMaxxing `#160` metadata fix), and review **`#144`** (`build.sh` AOT cache stamp).
+
+#### P1 — Wave-8V (NEXT — BOTH Tracks Dedicated to Finishing the Real Inkling-2-Mini Cutover!)
 | ID | Task | Status | Why / Impact |
 |---|---|---|---|
-| **U1a** | **True Unified Framework Phase 8 (`M6`: Native Inkling-2-Mini Wide `B <= 32` + Ring9 Admission in `b70-engine/src/models/inkling2_wide.hpp` / `shared/`!)** | **NEXT (Opus `xhigh`, Cards 4–5)** | Clears the second-to-last architecture milestone before `M7` (Vision/Cache) -> `M8` (Speed Gate + P2P TP) -> `M9` deletion of the entire 5.6 MB / 7,100-kernel `inkling2/` sub-runtime (cutting `build.sh` link time 3×)! |
-| **U1b** | **Remaining Grouped-MoE I-Quant XMX DPAS Prefill (`IQ3_XXS`, `IQ2_XXS`, `IQ2_S`, `IQ2_XS`, `IQ1_M` in `shared/xe2_iquant_gguf.hpp` + `shared/xe2_gemv.hpp`)** | **NEXT (Kimi `max`, Card 3)** | Wave-8T GGUF census proved the remaining 13 scalar routed MoE layers (`9× IQ3_XXS`, `3× IQ2_S`, `2× IQ2_XXS`, `1× IQ2_XS`, `1× IQ1_M`) dominate `1× GSQ-RCO-IQ3_S` prefill (`901.8 tok/s`) — lifting them onto Xe2 XMX DPAS blasts `16.77 GiB` Qwen4 P2048 past **`2,000+ tok/s`**! |
+| **V1a** | **Real `build/arcane` Cutover (`b70_engine.cpp` wiring for native `Inkling2Graph` + `Inkling2WideGraph`, `--inkling2-legacy` fallback) + Direct GPU P2P Expert-Sharded TP=2/4** | **NEXT (Opus `xhigh`, Cards 4–5)** | Actually migrates `build/arcane --model Inkling-2-Mini...` off the legacy `inkling2_single_tu.o`/`inkling2_wide_tu.o` silos onto the unified native engine AND replaces 19 GiB/card host-staged TP replication with direct GPU P2P (`zeMemOpenIpcHandle`, pairwise tree) to match/beat Win #62 TP2/TP4 (~9 GiB/card)! |
+| **V1b** | **Close Wide `W=16..32` (`428 -> 624+ tok/s`) & `1× DF2` (`0.92× -> >=1.00×`) Speed Gaps (`M6b`/`M8` prep)** | **NEXT (Kimi `max`, Card 3)** | Single-pass 32-user projections, one-pass 32-user Q6_K output head, wide tail experts (`p20..23`), and 1–4 user/expert NVFP4 tuning so native Inkling2 passes **`M8` (`<= 1%` vs Win #62)** and lets us **DELETE** the 5.6 MB / 7,100-kernel legacy `inkling2` TUs (`M9`)! |
+| **V2** | **`M7` (Native Vision `mmproj` + KV cache/snapshot) -> `M8` Full ABBA Speed Gate -> `M9` Deletion of `inkling2_single_tu.cpp`, `inkling2_wide_tu.cpp`, `B70_NO_INKLING`** | **QUEUED** | Cuts unified AOT link time by ~3× and completes North Star Pillar #1 (One Genuine Unified Xe2 Framework). |
 | **O4** | **Official Qwen4 NVFP4 QAT KV (`Q1`) + Remaining `M4c` (`M=2..8` NVFP4/dense to clear `>=1.00×` Win #62 DF2 on all 4 workloads)** | **QUEUED** | 4× context capacity (512K–1M on `1× B70`) + final `M8` speed gate polish. |
 | **O5** | **Remaining Kernel Micro-Levers:** `hc_down_inject` / `hc_up` fusion (`K8`), planar-repacked GGUF MoE (`K3` v2), `Q8_K4` / single-launch FlashDecoding (`K5`), opt-in 16-bit GDN state (`K6`), 16-tok prompt lookup (`Q3`). | **QUEUED** | Pushes every remaining decode & long-ctx bottleneck. |
 
@@ -123,28 +135,33 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### F. GitHub PRs & 73-Item Arcane Source Audit Backlog (`#124–#156`, Index `#139`)
+### F. GitHub PRs & 105-Item Arcane Source Audit Backlog (`#124–#164`, Index `#139`, Issue `#160`)
 
-#### Open PRs (Avoid Stepping On — Keep Clean / Merge Before Conflicting Edits)
-| PR | Files | Summary & Conflict Note |
+#### Open PRs (Actively Triaging & Merging Clean Wins Before Wave-8V!)
+| PR | Files | Summary & Triage Status |
 |---|---|---|
-| **#144** | `scripts/build.sh` | Replaces 4-level mtime check in `B70_REUSE_OBJ=1` with real dep/flag/object content stamp. Keep `obj_is_fresh` untouched so #144 merges cleanly! |
-| **#142** | `shared/gguf.hpp`, `shared/test_shared_cpu.cpp` | Restricts `--ple <file.gguf>` override to `per_layer_token_embd.weight` only (prevents accidentally overwriting model weights). |
-| **#146** | `shared/platform.hpp` | Retries `EINTR` in `MappedFile::read_at` (`pread` on NVMe PLE reads) without advancing offset/count. |
-| **#145 / #148–#150 / #155** | `serve/universal_server.py` | Startup replica cleanup (`#145`) + server lifecycle/handshake/HTTP fixes (`#148–#150/#155`). Keep `universal_server.py` untouched until merged! |
-| **#143 / #153** | `scripts/bench_qwen4_localmaxxing.py` | Separates first-reasoning vs. first-visible-content latency & SSE stream completion diagnostics. |
-| **#147** | Host prompt-lookup tools (`#132`) | Standalone offline `capture_prompt_lookup.py` + `replay_prompt_lookup.cpp` comparing 4-occurrence left-context ranking before touching `qwen4_graph.hpp`. |
-| **#156** | `qwen4_graph.hpp` (+2/-2) | Fixes submitted `pair_bytes` accounting in Qwen4 argmax readback profiler event (`#133 B11`). |
-| **#127 / #141** | CI / repro validators (`#140`) | Fixes Guide CI replay-digest hash drift (`Inkling d2d1c7db`, `Qwen3.8 FP8` prefill harness, `bench-openai-realistic-suite.py`). |
-| **#124 / #125** | Merged references | `#124` (`dot/arcane-mtp-startup-cap`, keep intact in `qwen4_graph.hpp`); `#125` (`dominick253` Qwen4-35B-A3B-FP8 vLLM XPU TP2 on 2× B70 — 10-arm benchmark/idea reference). |
+| **#159** | `scripts/install-b70.sh`, `cli/test_b70_installer.py`, CI | **P0 User Bug — MERGE NOW:** Quick-start `curl \| bash` installer omitted `b70_cli/tokenizer.py`, breaking fresh installs. |
+| **#164** | `b70-engine/src/models/inkling2_graph.hpp` | **High-Value Win (`#134 D20`) — MERGE BEFORE W8V:** Skips 4 DFlash target tap copies for wholly discarded prefill chunks (`72 -> 20` launches, `-234 MiB` dead writes at P9018). |
+| **#163** | `inkling2_graph.hpp`, `inkling2_spec_cost.hpp`, test | **MERGE BEFORE W8V:** Validates full `INK_SPEC_COST` override (rejects trailing garbage/commas/>8 entries before allocation). |
+| **#161 / #162** | `universal_server.py`, `bench_qwen4_localmaxxing.py`, tests | **Fixes Issue `#160`:** Separates native draft mode/depth in `/health` and prevents DFlash-2 runs from being emitted with `--mtp 7` LocalMaxxing command snippets. |
+| **#157 / #158** | `cli/b70_cli/catalog.py`, `cli/b70_cli/main.py`, test | Fixes v1.1 GGUF timings in `b70 list` (`#157`) and rejects ignored `--tarball`/`--force` flags on `b70 pull` (`#158`). |
+| **#144** | `scripts/build.sh`, `scripts/aot-cache-key.py`, test | Replaces 4-level mtime check in `B70_REUSE_OBJ=1` with real dep/flag/object content stamp (check `B70_AOT_TOOLCHAIN_MANIFEST` default before merging). |
+| **#142** | `shared/gguf.hpp`, `shared/test_shared_cpu.cpp` | **MERGE NOW:** Restricts `--ple <file.gguf>` override to `per_layer_token_embd.weight` only (prevents silently overwriting model weights). |
+| **#146** | `shared/platform.hpp`, `shared/test_mapped_file_pread.cpp` | **MERGE NOW:** Retries `EINTR` in `MappedFile::read_at` (`pread` on NVMe PLE reads) without advancing offset/count. |
+| **#145 / #148–#150 / #155** | `serve/universal_server.py` | Startup replica cleanup (`#145`) + server lifecycle/handshake/HTTP fixes (`#148–#150/#155`). |
+| **#143 / #153 / #154** | `scripts/bench_qwen4_localmaxxing.py`, generic bench | First-reasoning vs. visible-content latency & SSE stream completion guards. |
+| **#147 / #151 / #152** | Offline tools / CI hygiene | Prompt-lookup offline replay (`#147`), Inkling ledger coverage (`#151`), closure scanner unknown target (`#152`). |
+| **#156** | `qwen4_graph.hpp` (+2/-2) | **MERGE NOW:** Fixes submitted `pair_bytes` accounting in Qwen4 argmax readback profiler event (`#133 B11`). |
+| **#127 / #141** | CI / repro validators (`#140`) | **MERGE NOW:** Unblocks red Guide CI (`#140`) replay-digest hash drift (`Inkling d2d1c7db`, `Qwen3.8 FP8` prefill harness). |
+| **#124 / #125** | Merged references | `#124` (`dot/arcane-mtp-startup-cap`, keep intact in `qwen4_graph.hpp`); `#125` (`dominick253` Qwen4-35B-A3B-FP8 vLLM XPU TP2 on 2× B70). |
 
-#### Bucketed High-Leverage Audit Issues (`#128–#140`, Index `#139`)
+#### Bucketed High-Leverage Audit Issues (`#128–#140`, `#160`, Index `#139` — 105 Candidates + 12 Controls)
 | Priority | Issue | Bucketed Target | Why / Impact |
 |---|---|---|---|
 | **DONE (W8Q)** | **#131** | `shared/xe2_gguf_moe_fast.hpp` | Shipped `NB=1/2` (`FF_exp=256/512`) with `EP>=2` guard: **`+7.2%` to `+13.5%`** live `2× GGUF` (`259–260 tok/s`, `PARITY=EXACT`), `0%` regression on `1×`/`4×`. |
-| **DONE (W8Q)** | **#129** | `shared/xe2_gemv.hpp` (Grouped-MoE XMX) | Tighter `moe_max_tiles_bound` removes up to 32 empty WGs (`+3.6%` at M=256; exact across 37,248 combos; W8R fixes comment typo `floor((n_i-1)/m)`). |
-| **DONE (W8Q)** | **#134 (D1)** | `model_graph.hpp` / `engine.hpp` / `qwen4_graph.hpp` | 0-VRAM `df2_skip_rows` + `df2_valid_from_pos` aborted-prefill guard cuts `P9018` `df2_inject` **`4.13×`** (`4.18 -> 1.01 ms`), `100%` bit-exact across 216 combos & 249,204 stop points. |
-| **DONE (W8S)** | **#135 (K1)** | `shared/xe2_gguf_moe_fast.hpp` | Shipped 8-lane parallel epilogue (`+40–50%` cold DRAM `FF=256 M=1`, `+20–30%` `FF=512 M=1`, `+6–19%` `M=6/8`, `0 ULP`, `35%` smaller code) -> live **`2× GGUF` `+2.4%` (`292.31 tok/s`, `389.5` maths)** & `1× GGUF` `217.80 tok/s`. Remaining `#135` items (`K2/K4/K18/K19`) queued. |
-| **P1 (CI Unblock)** | **#140** | CI / repro validators | Unblock Guide CI replay digest drift (fixed by PRs `#127` + `#141`). |
-| **P2 (Serving)** | **#130, #128, #136** | `serve/universal_server.py` (after `#145/#148–#155`) | Move HTTP prompt tokenization outside decode worker lock (`#130`); chunked prefill interleaving so long prefills don't stall live decoders (`#128`); serving queue/lifecycle polish (`#136`). |
-| **P2–P3 (Loader / Host)** | **#137 (H10) & #138 (L1/L3/L6/L15/L18/L20)** | `device.hpp`, `qwen4_graph.hpp`, `inkling2_graph.hpp` | `#137 H10` host dispatch polish; `#138 L1` double-buffered 8 MiB H2D weight upload overlap; `#138 L3` coalesce cold PLE reads on shared 4 KiB pages; `#138 L6` pin Inkling DFlash-2 HF revision; `#138 L15` `io_uring` fixed files; `#138 L18/L20` loader/startup optimizations. |
+| **DONE (W8Q)** | **#129** | `shared/xe2_gemv.hpp` (Grouped-MoE XMX) | Tighter `moe_max_tiles_bound` removes up to 32 empty WGs (`+3.6%` at M=256; exact across 37,248 combos). |
+| **DONE (W8Q)** | **#134 (D1)** | `model_graph.hpp` / `engine.hpp` / `qwen4_graph.hpp` | 0-VRAM `df2_skip_rows` + `df2_valid_from_pos` aborted-prefill guard cuts `P9018` `df2_inject` **`4.13×`** (`4.18 -> 1.01 ms`). New `#134` additions: `D17–D18` Inkling shortlist boundary isolation, `D20` -> PR `#164`. |
+| **DONE (W8S)** | **#135 (K1)** | `shared/xe2_gguf_moe_fast.hpp` | Shipped 8-lane parallel epilogue (`+40–50%` cold DRAM `FF=256 M=1`, `+20–30%` `FF=512 M=1`, `2× GGUF` `292.31 tok/s`). Open `#135` candidates queued after Inkling cutover: `K2` (pack activation once/tok), `K3` (expert-aware tile raster), `K4` (hot Q6_K head pitch), `K9` (320-row draft shortlist), `K21`. |
+| **P1 (CI & Provenance)** | **#140, #160** | CI / repro validators / LocalMaxxing metadata | Unblock Guide CI (`#127` + `#141`); prevent DFlash-2 `--mtp 7` metadata bug (`#161` + `#162`). |
+| **P2 (Serving)** | **#130, #128, #136** | `serve/universal_server.py` (after `#145/#148–#155/#161`) | Move HTTP prompt tokenization outside decode worker lock (`#130`); chunked prefill interleaving (`#128`); serving queue/lifecycle polish (`#136`). |
+| **P2–P3 (Loader / Host)** | **#137 (H10) & #138 (28 items: L1/L3/L6/L15/L18/L20)** | `device.hpp`, `qwen4_graph.hpp`, `inkling2_graph.hpp` | `#137 H10` host dispatch polish; `#138 L1` double-buffered 8 MiB H2D upload overlap; `L3` cold PLE 4 KiB page coalescing; `L6` actual draft hash verification; `L15` `io_uring` fixed files. |
