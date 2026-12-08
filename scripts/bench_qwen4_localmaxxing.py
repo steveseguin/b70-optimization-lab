@@ -290,6 +290,9 @@ def post_stream_prompt(
 
     started = time.perf_counter()
     first_at: float | None = None
+    first_reasoning_s: float | None = None
+    visible_offsets_s: list[float] = []
+    done_s: float | None = None
     chunk_offsets: list[float] = []
     text_parts: list[str] = []
     finish_reasons: list[str] = []
@@ -302,6 +305,7 @@ def post_stream_prompt(
                 continue
             body = line[5:].strip()
             if body == "[DONE]":
+                done_s = time.perf_counter() - started
                 break
             ev = json.loads(body)
             if isinstance(ev.get("usage"), dict):
@@ -310,12 +314,15 @@ def post_stream_prompt(
                 fr = choice.get("finish_reason")
                 if isinstance(fr, str):
                     finish_reasons.append(fr)
+                reasoning = ""
+                visible = ""
                 if api_mode == "chat":
                     delta = choice.get("delta") or {}
                     # The closing think marker can leave both fragments in one delta.
                     # Preserve the full text without counting that delta twice for timing.
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    piece = reasoning + (delta.get("content") or "")
+                    visible = delta.get("content") or ""
+                    piece = reasoning + visible
                 else:
                     piece = choice.get("text") or ""
                 if piece:
@@ -323,7 +330,12 @@ def post_stream_prompt(
                     if first_at is None:
                         first_at = now
                     text_parts.append(piece)
-                    chunk_offsets.append(now - started)
+                    offset = now - started
+                    chunk_offsets.append(offset)
+                    if first_reasoning_s is None and reasoning.strip():
+                        first_reasoning_s = offset
+                    if visible.strip():
+                        visible_offsets_s.append(offset)
 
     ended = time.perf_counter()
     full_text = "".join(text_parts)
@@ -346,8 +358,27 @@ def post_stream_prompt(
     tok_s_wall = (comp_toks / elapsed_s) if comp_toks > 0 else None
     tok_s_after_ttft = (comp_toks / post_ttft_s) if (comp_toks > 0 and post_ttft_s) else None
 
+    # These are client-side SSE delivery times, not token-commit timestamps.
+    visible_gaps_ms = sorted(
+        (b - a) * 1000.0 for a, b in zip(visible_offsets_s, visible_offsets_s[1:])
+    )
+
+    def visible_gap_percentile(percent: int) -> float | None:
+        # Nearest rank; one visible event does not yield a gap observation.
+        n = len(visible_gaps_ms)
+        return visible_gaps_ms[(percent * n + 99) // 100 - 1] if n else None
+
     return {
         "elapsed_s": elapsed_s,
+        "sse_done_s": done_s,
+        "chat_delivery": {
+            "first_reasoning_s": first_reasoning_s,
+            "first_visible_content_s": visible_offsets_s[0] if visible_offsets_s else None,
+            "last_visible_content_s": visible_offsets_s[-1] if visible_offsets_s else None,
+            "visible_content_events": len(visible_offsets_s),
+            "visible_gap_p95_ms": visible_gap_percentile(95),
+            "visible_gap_p99_ms": visible_gap_percentile(99),
+        } if api_mode == "chat" else None,
         "ttft_s": ttft_s,
         "post_ttft_s": post_ttft_s,
         "chunk_count": len(chunk_offsets),
@@ -828,6 +859,13 @@ def run_benchmark_suite(
         if isinstance(r.get("tok_s_1_100_intervals_after_ttft"), (int, float))
     ]
 
+    visible_vals = [
+        row["chat_delivery"]["first_visible_content_s"] * 1000.0
+        for row in rows
+        if row["chat_delivery"] is not None
+        and row["chat_delivery"]["first_visible_content_s"] is not None
+    ]
+
     return {
         "suite_id": suite_id,
         "suite_version": suite_meta.get("version", 1),
@@ -840,6 +878,11 @@ def run_benchmark_suite(
         "hardware": detect_host_hardware(len(cards)),
         "realistic_final_gate": gate,
         "summary": {
+            "chat_first_visible_content_ms": {
+                "count": len(visible_vals),
+                "missing": len(rows) - len(visible_vals),
+                "median": statistics.median(visible_vals) if visible_vals else None,
+            } if api_mode == "chat" else None,
             "class_balanced_tok_s_1_100_intervals_after_ttft": cb_stats,
             "tok_s_1_100_intervals_after_ttft": {
                 "count": len(interval_vals),
