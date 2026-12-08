@@ -95,7 +95,7 @@ template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s%s\n",
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s g2=1 %s%s\n",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(),
@@ -292,7 +292,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if (cmd == "G") {
+        } else if (cmd == "G" || cmd == "G2") {
+            // G2 opts into terminal metadata; keep legacy G byte-compatible.
             int max_gen = 64;
             std::vector<int32_t> stops;
             if (fields.size() > 1 && (!b70::cli::parse_int(fields[1], max_gen) || max_gen < 0)) {
@@ -326,6 +327,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             int gen_n = 0;
             int32_t cur = pending_tok;
             pending_tok = -1;
+            bool ended_early = false;
             std::vector<int32_t> step_toks;
             char out_buf[256];
             try {
@@ -346,13 +348,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     if (eng.mtp_draft_count() > 0) {
                         const int rem = std::min(max_gen - gen_n, eng.max_ctx - eng.cur_pos);
                         eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
-                        if (step_toks.empty()) break;
+                        if (step_toks.empty()) { ended_early = true; break; }
                         int bpos = 0;
                         bool stopped = false;
                         for (size_t si = 0; si < step_toks.size(); ++si) {
                             int32_t t = step_toks[si];
                             if (is_stop(t)) {
                                 bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
+                                ended_early = true;
                                 stopped = true;
                                 break;
                             }
@@ -372,6 +375,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                         if (is_stop(cur)) {
                             std::printf("@@EOS %d\n", cur);
                             std::fflush(stdout);
+                            ended_early = true;
                             break;
                         }
                         std::printf("@@TOK %d\n", cur);
@@ -385,7 +389,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             }
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("@@DONE %d %.2f\n", gen_n, ms);
+            const bool context_limit = !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
+            std::printf("@@DONE %d %.2f%s\n", gen_n, ms,
+                        cmd == "G2" && context_limit ? " reason=context" : "");
             std::fflush(stdout);
             if constexpr (requires { eng.finish_request(); }) eng.finish_request();
         } else {

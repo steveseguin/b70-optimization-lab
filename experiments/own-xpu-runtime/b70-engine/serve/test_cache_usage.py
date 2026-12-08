@@ -109,5 +109,41 @@ class CacheUsageTest(unittest.TestCase):
         ])
 
 
+class ScriptedFinishPipe(ScriptedPipe):
+    def __init__(self, g2, replies, limit):
+        self.lines = deque([b"@@READY g2=1\n" if g2 else b"@@READY\n"])
+        self._wait_until_ready()
+        self.lock = threading.Lock()
+        self.scripted_finish = replies
+        self.expected_command = b"G2" if g2 else b"G"
+        self.limit = limit
+
+    def _write_all(self, req):
+        assert req == b"R\nF 2 3 4 5\n" + self.expected_command + f" {self.limit}\n".encode(), req
+        self.lines = deque([b"@@OK\n", b"@@FED 4 6 0.01\n"])
+
+    def _read_lines_batch(self):
+        return list(self.scripted_finish)
+
+
+class FinishReasonTest(unittest.TestCase):
+    def test_generation_capability_and_terminal_reason(self):
+        token, eos = b"@@TOK 6", b"@@EOS 7"
+        for g2, marker, tokens, limit, expected in [
+            (False, b"@@DONE 1 0.01", [token], 2, "stop"),
+            (False, b"@@DONE 1 0.01 reason=context", [token], 2, "stop"),
+            (True, b"@@DONE 1 0.01 reason=context", [token], 2, "length"),
+            (True, b"@@DONE 1 0.01", [token], 2, "stop"),
+            (True, b"@@DONE 1 0.01", [token], 1, "length"),
+            (True, b"@@DONE 1 0.01 reason=context", [token, eos], 2, "stop"),
+            (True, b"@@DONE 1 0.01 reason=other", [token], 2, "stop"),
+        ]:
+            with self.subTest(g2=g2, marker=marker, tokens=tokens):
+                worker = ScriptedFinishPipe(g2, [*tokens, marker], limit)
+                got = []
+                self.assertEqual(worker.generate_with_reason([2, 3, 4, 5], limit, [], got.append), (1, expected))
+                self.assertEqual(got, [6])
+
+
 if __name__ == "__main__":
     unittest.main()
