@@ -20,7 +20,7 @@ class FakeEngine:
         self.positions.extend(entries)
         return [tok + 1 for _, _, tok in entries]
 
-    def generate_with_reason(self, prompt, limit, stop, on_token, on_flush=None):
+    def generate_with_reason(self, prompt, limit, stop, on_token, on_flush=None, on_prefill=None):
         on_token(2)
         return (1, "length")
 
