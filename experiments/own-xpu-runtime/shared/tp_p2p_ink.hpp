@@ -551,6 +551,182 @@ inline void gather_rows(sycl::queue &q, int tp, const float *const *src, const i
     else prof_emit(q.parallel_for(range, GatherRows<4>{{}, src[0], src[1], src[2], src[3], ids, emap, out, m}));
 }
 
+// ---- Head-split attention output (Wave-8W) ----------------------------------------------------------------------
+// With the attention heads split (Inkling2Rank::heads_split), rank r holds query heads [r 24 / TP, (r + 1) 24 / TP), so
+// columns [r 3072 / TP, (r + 1) 3072 / TP) of the output projection wo's input: wo_segs = 12 / TP of its 256-column
+// segments (segment g = heads 2g and 2g + 1, so no segment is shared). Every one-card wo kernel (CompactProjectionDecode
+// one-token, CompactProjectionRows 2..8 rows, CompactProjectionWide 9..32, ProjectionWide / ProjectionTile /
+// ProjectionPrefill prompt steps, AttentionProjection) computes a row as: per segment g, s_g = an FMA chain from 0 over
+// its eight 32-column blocks (three split3 BF16 DPAS per 16 columns into a chain, then s = fma(block scale, chain, s)),
+// then v = 0; v += s_g for g = 0..11 in order. WoSegs computes s_g of this rank's segments with that arithmetic
+// (CompactProjectionRows::segment, Q8_0 compact operand of the rank's columns) and stores them unfolded; after the
+// exchange WoFold adds all twelve from 0 in ascending g, each read from its rank, so every rank holds the one-card bits
+// (one-token steps then apply the one-card fused post-convolution tail, ProjectionTail::store).
+// Rows: RC per DPAS (1, 2, 4, 8), NG token tiles per sub-group (prompt steps: RC = 8, NG = 4, and checks of 2..8 rows:
+// RC = 8, NG = 1, pre-split parts as CompactProjectionWide reads them; one-token steps, or INK_TP_WO_SPLIT=0 for checks:
+// x split in registers as CompactProjectionRows without parts).
+constexpr int wo_tiles = width / 16;      // 144 row tiles of the 2304 output rows
+constexpr int wo_group_words = 1088;      // one (row tile, segment) group of the Q8_0 compact operand
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#endif
+template<int RC, int NG, bool Parts> struct WoSegs : Props {
+    const uint32_t *w;    // [wo_tiles][segs][wo_group_words] (pack_projection_decode of the rank's columns)
+    const float *x;       // [m][cols] the rank's attention rows (cols = segs * 256); Parts: unused
+    const uint16_t *parts;   // Parts: split_projection_input(x, m, cols)
+    float *out;           // [segs][m][2304]
+    int m, segs;
+    void operator()(sycl::nd_item<1> it) const {
+        namespace nv = nvfp4::detail;
+        namespace dd = inkling_ops::dense_detail;
+        using A = typename nv::DV<RC>::A;
+        using C = typename nv::DV<RC>::C;
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id()), g = int(sg.get_group_linear_id());
+        const int grp = int(it.get_group_linear_id()), tile = grp % wo_tiles, t0 = grp / wo_tiles * (RC * NG);
+        const int cols = segs * 256;
+        const uint32_t *wp = w + (size_t(tile) * size_t(segs) + size_t(g)) * wo_group_words;
+        const dd::DenseWords4 sc = dd::weight_block<dd::DenseWords4>(wp + 1024, lane);
+        C sum[NG];
+#pragma unroll
+        for (int n = 0; n < NG; ++n) sum[n] = nv::c_zero<RC>();
+#pragma unroll 1
+        for (int blk = 0; blk < 8; ++blk) {
+            const b70nv_uint8 codes = dd::weight_block<b70nv_uint8>(wp + blk * 128, lane);
+            C c[NG];
+#pragma unroll
+            for (int n = 0; n < NG; ++n) c[n] = nv::c_zero<RC>();
+            auto step = [&]<int H>() {
+                const b70nv_int8 b = dd::decode_b<false, H>(codes, dd::DenseWords4{});
+#pragma unroll
+                for (int n = 0; n < NG; ++n) {
+                    const int tn = t0 + n * RC;
+                    if (tn >= m) continue;
+                    A a0{}, a1{}, a2{};
+                    if constexpr (Parts) {
+                        static_assert(RC == 8, "WoSegs parts: eight-row tiles");
+                        const uint16_t *pt = parts + (size_t(tn / 8) * size_t(cols / 16) + size_t(g * 16 + blk * 2 + H)) * 384;
+                        a0 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt, lane));
+                        a1 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt + 128, lane));
+                        a2 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt + 256, lane));
+                    } else {
+                        const int k = g * 256 + blk * 32 + H * 16 + lane;
+#pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            uint16_t x0 = 0, x1 = 0, x2 = 0;
+                            if (tn + r < m) nv::split3(x[size_t(tn + r) * size_t(cols) + size_t(k)], x0, x1, x2);
+                            nv::a_set<RC>(a0, r, short(x0));
+                            nv::a_set<RC>(a1, r, short(x1));
+                            nv::a_set<RC>(a2, r, short(x2));
+                        }
+                    }
+                    c[n] = nv::dpas<RC>(a0, b, c[n]);
+                    c[n] = nv::dpas<RC>(a1, b, c[n]);
+                    c[n] = nv::dpas<RC>(a2, b, c[n]);
+                }
+            };
+            step.template operator()<0>();
+            step.template operator()<1>();
+            const uint16_t bits = uint16_t(sc[blk / 2] >> (16 * (blk % 2)));
+            const float d = float(sycl::bit_cast<sycl::half>(bits));
+#pragma unroll
+            for (int n = 0; n < NG; ++n) {
+                if constexpr (RC == 1) sum[n] = sycl::fma(d, c[n], sum[n]);
+                else {
+#pragma unroll
+                    for (int r = 0; r < RC; ++r) sum[n][r] = sycl::fma(d, c[n][r], sum[n][r]);
+                }
+            }
+        }
+        const size_t row = size_t(tile) * 16 + size_t(lane);
+#pragma unroll
+        for (int n = 0; n < NG; ++n)
+#pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                const int t = t0 + n * RC + r;
+                if (t < m) out[(size_t(g) * size_t(m) + size_t(t)) * width + row] = nv::c_get<RC>(sum[n], r);
+            }
+    }
+};
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic pop
+#endif
+// out[k][t][2304] = s_g (g = this rank's k-th segment) of row t, k < segs. w: the rank's compact Q8_0 columns;
+// x: [m][segs 256]; parts: the projection parts buffer (prompt steps split x into it first).
+inline void wo_segments(sycl::queue &q, const uint32_t *w, const float *x, uint16_t *parts, float *out, int m, int segs) {
+    if (!w || !x || !out || m < 1 || segs < 1 || segs > 12 || 12 % segs || (m > 8 && !parts))
+        throw std::invalid_argument("Inkling TP head-split output projection");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp head wo");
+    const int cols = segs * 256;
+    auto run = [&]<int RC, int NG, bool P>() {
+        const size_t groups = size_t(wo_tiles) * size_t((m + RC * NG - 1) / (RC * NG));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(groups * size_t(segs) * 16, size_t(segs) * 16),
+                                 WoSegs<RC, NG, P>{{}, w, x, parts, out, m, segs}));
+    };
+    // Checks of 2..8 rows: x split once into the parts buffer (one small launch, padding rows zero) and block-read by
+    // every row tile, instead of each of the 144 row tiles reloading and splitting the rows itself (the one-card
+    // checks' split_checks). The same parts, so the same DPAS operands and sums. INK_TP_WO_SPLIT=0: split inside.
+    static const bool split_checks = [] {
+        const char *v = std::getenv("INK_TP_WO_SPLIT");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (m == 1) run.template operator()<1, 1, false>();
+    else if (m <= 8 && parts && split_checks) {
+        inkling_ops::split_projection_input(q, x, parts, m, cols);
+        run.template operator()<8, 1, true>();
+    } else if (m == 2) run.template operator()<2, 1, false>();
+    else if (m <= 4) run.template operator()<4, 1, false>();
+    else if (m <= 8) run.template operator()<8, 1, false>();
+    else {
+        inkling_ops::split_projection_input(q, x, parts, m, cols);
+        run.template operator()<8, 4, true>();
+    }
+}
+// v = 0; v += s_g for g = 0..11, s_g from rank g / segs (its row k = g % segs). Tail: one-token steps, the one-card
+// fused post-convolution tail (ProjectionTail::store per row); otherwise out[t][2304].
+template<int TP, bool Tail> struct WoFold : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    inkling_ops::ProjectionTail tail;
+    int m;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int segs = 12 / TP;
+        const int i = int(it.get_global_linear_id()), t = i / (width / 4), c = i % (width / 4) * 4;
+        if (t >= m) return;
+        f4 v{0.0f};
+#pragma unroll
+        for (int g = 0; g < 12; ++g)
+            v += load4(pick<TP>(s0, s1, s2, s3, g / segs) + (size_t(g % segs) * size_t(m) + size_t(t)) * width + size_t(c));
+        if constexpr (Tail) {
+            tail.store(c, v[0]);
+            tail.store(c + 1, v[1]);
+            tail.store(c + 2, v[2]);
+            tail.store(c + 3, v[3]);
+        } else {
+            *reinterpret_cast<f4 *>(out + size_t(t) * width + size_t(c)) = v;
+        }
+    }
+};
+// src[k]: rank k's WoSegs rows [12 / TP][m][2304]. tail (one-token steps): the ProjectionTail of the one-card M = 1
+// path (out unused); otherwise out[m][2304] (the caller then runs the post-convolution as one card does).
+inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, float *out,
+                    const inkling_ops::ProjectionTail *tail) {
+    check_src(tp, src, "Inkling TP head-split fold");
+    if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state)) || (!tail && !out))
+        throw std::invalid_argument("Inkling TP head-split fold");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp head fold");
+    const size_t n = size_t(m) * (width / 4);
+    const sycl::nd_range<1> range((n + 63) / 64 * 64, 64);
+    const inkling_ops::ProjectionTail t = tail ? *tail : inkling_ops::ProjectionTail{};
+    auto go = [&]<int TP, bool T>() {
+        prof_emit(q.parallel_for(range, WoFold<TP, T>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
+                                                    TP == 4 ? src[3] : nullptr, out, t, m}));
+    };
+    if (tp == 2) { if (tail) go.template operator()<2, true>(); else go.template operator()<2, false>(); }
+    else { if (tail) go.template operator()<4, true>(); else go.template operator()<4, false>(); }
+}
+
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) && !defined(__SYCL_DEVICE_ONLY__)
     __builtin_ia32_pause();

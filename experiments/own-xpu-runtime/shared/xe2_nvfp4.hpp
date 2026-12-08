@@ -562,13 +562,14 @@ struct ProdK {
     // ro[r] (AIN 0 / 2): row r's offset (fp32 row x ldx / row x 16 in a part block), -1 a zero row
     // NTX is the number of adjacent DPAS tiles computed by this call. R remains the storage pitch, so a dynamic
     // 16-row tile can compute only its live RCX rows (NTX=1) without changing the packed A or partial layouts.
-    template <int RCX, int NB, int NTX = NT>
+    template <int RCX, int NB, int NTX = NT, int FIXED_STEPS = 0>
     void seg(const uint32_t *we, const int (&bi)[NB], int ln, const uint32_t *const (&wb)[NB], int sgm,
              const uint16_t *ptile, const int (&ro)[RCX], typename DV<RCX>::C (&out)[NB][NTX],
              const uint32_t *pre = nullptr) const {
         using A = typename DV<RCX>::A;
         using C = typename DV<RCX>::C;
-        const int k0 = sgm * SEG, ns = sycl::min(SEG, steps - k0);
+        const int nsteps = FIXED_STEPS ? FIXED_STEPS : steps;
+        const int k0 = sgm * SEG, ns = FIXED_STEPS ? SEG : sycl::min(SEG, nsteps - k0);
         C c1[NB][NTX], c23[NB][NTX];
 #pragma unroll
         for (int b = 0; b < NB; ++b)
@@ -634,7 +635,7 @@ struct ProdK {
         };
         if constexpr (CMP) {
             const int nblk = KIND == KIND_GATEUP ? 2 * (nout / 16) : nout / 16;
-            const size_t code_words = (size_t)nblk * steps * 32u;
+            const size_t code_words = (size_t)nblk * nsteps * 32u;
             const uint32_t *desc = we + code_words;
             const uint32_t *pay = we + ((code_words + (size_t)nblk * nseg + 15u) & ~(size_t)15u);
             uint32_t sw[NB][4];
@@ -1078,7 +1079,7 @@ struct SplitK {
 
 // M=2..8 gate|up with the 4,608 B dual-branch SLM schedule. Tiles of <=4 rows need one barrier; larger tiles retain
 // their up partial in registers while the same SLM is folded for gate, then reused for up (three barriers total).
-template <bool CMP>
+template <bool CMP, bool INK9 = false, bool SMALL_ONLY = false>
 struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
     using Base = ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP>;
     static constexpr int R = 4; // launch_prod's SLM allocation; Base::R remains 8 for H-part addressing
@@ -1098,7 +1099,7 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
             bi[b] = this->block_of(fb, b);
             wb[b] = we + (size_t)bi[b] * this->steps * (CMP ? 32u : (unsigned)STEP_WORDS);
         }
-        const bool split = n > 4;
+        const bool split = !SMALL_ONLY && n > 4;
         float up[8] = {};
         auto compute = [&](auto tag, float (&ub)[8]) {
             constexpr int RCX = decltype(tag)::value;
@@ -1106,7 +1107,8 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
 #pragma unroll
             for (int r = 0; r < RCX; ++r) ro[r] = r < n ? (int)((toks >> (8 * r)) & 0xFFu) * 16 : -1;
             typename DV<RCX>::C o[2][1];
-            this->template seg<RCX, 2>(we, bi, ln, wb, sgi, this->P, ro, o);
+            if constexpr (INK9) this->template seg<RCX, 2, 1, 144>(we, bi, ln, wb, sgi, this->P, ro, o);
+            else this->template seg<RCX, 2>(we, bi, ln, wb, sgi, this->P, ro, o);
 #pragma unroll
             for (int r = 0; r < RCX; ++r) {
                 if (split && r < n) {
@@ -1126,9 +1128,11 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
             else compute(std::integral_constant<int, 4>{}, up);
         }
         it.barrier(sycl::access::fence_space::local_space);
+        const int fold_nseg = INK9 ? 9 : this->nseg;
         float tg = 0.0f;
         if (split && sgi < n)
-            for (int s = 0; s < this->nseg; ++s) tg = tg + this->part[(size_t)s * 128 + sgi * 16 + ln];
+            #pragma unroll
+            for (int s = 0; s < fold_nseg; ++s) tg = tg + this->part[(size_t)s * 128 + sgi * 16 + ln];
         if (split) {
             it.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
@@ -1140,9 +1144,11 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
         float t0 = 0.0f, t1 = 0.0f;
         if (split) {
             t0 = tg;
-            for (int s = 0; s < this->nseg; ++s) t1 = t1 + this->part[(size_t)s * 128 + sgi * 16 + ln];
+            #pragma unroll
+            for (int s = 0; s < fold_nseg; ++s) t1 = t1 + this->part[(size_t)s * 128 + sgi * 16 + ln];
         } else {
-            for (int s = 0; s < this->nseg; ++s) {
+            #pragma unroll
+            for (int s = 0; s < fold_nseg; ++s) {
                 t0 = t0 + this->part[(size_t)s * 128 + sgi * 32 + ln];
                 t1 = t1 + this->part[(size_t)s * 128 + sgi * 32 + 16 + ln];
             }
@@ -1210,6 +1216,137 @@ struct DnListK : ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP> {
             float *yo = this->Y + (size_t)(t * this->top_k + k) * this->ldy + 2 * fb * 16 + ln;
             yo[0] = y0; yo[16] = y1;
         }
+    }
+};
+
+// Wide COMPACT-code + RAW8-scale full-input schedule: one SG per (eight-row half-tile, weight unit), four units per WG.
+// It uses bounded one-step code loads and packed four-step scale reads, no SLM, no barriers, and no compact residual
+// payload. Each segment retains c1/c23 and the ascending segment fold exactly.
+template <int KIND>
+struct WideFullRawK {
+    const uint32_t* W = nullptr;
+    const uint32_t* raw = nullptr;   // packed four RAW8 scales per lane, [expert][block][pass][lane]
+    size_t estride = 0, raw_estride = 0;
+    int steps = 0, nout = 0;
+    const int32_t* ntiles = nullptr;
+    const int32_t* tile_exp = nullptr;
+    const int32_t* tile_n = nullptr;
+    const int32_t* tile_slot = nullptr;
+    const uint16_t* P = nullptr;
+    uint16_t* Hp = nullptr;
+    float* Y = nullptr;
+    const float* escale = nullptr;
+    float beta = 4.0f, lb = 25.0f;
+    B70_NVFP4_PROPS
+
+    template <int RCX>
+    void run(int tile, int first, int nr, int u, int ln) const {
+        using A = typename DV<RCX>::A;
+        using C = typename DV<RCX>::C;
+        const int e = tile_exp[tile];
+        const uint32_t* we = W + static_cast<size_t>(e) * estride;
+        int bi[2];
+        if constexpr (KIND == KIND_GATEUP) { bi[0] = u; bi[1] = nout / 16 + u; }
+        else { bi[0] = 2 * u; bi[1] = 2 * u + 1; }
+        const uint32_t* re = raw + static_cast<size_t>(e) * raw_estride;
+        const uint32_t* wb[2];
+        const uint32_t* rs[2];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            wb[b] = we + static_cast<size_t>(bi[b]) * steps * 32u;
+            rs[b] = re + static_cast<size_t>(bi[b]) * (steps / 4) * 16u;
+        }
+        const uint16_t* pt = P + static_cast<size_t>(tile) * steps * (3 * 16 * 16) + first * 16;
+        C total[2] = {c_zero<RCX>(), c_zero<RCX>()};
+        for (int k0 = 0; k0 < steps; k0 += SEG) {
+            const int ns = sycl::min(SEG, steps - k0);
+            C c1[2] = {c_zero<RCX>(), c_zero<RCX>()}, c23[2] = {c_zero<RCX>(), c_zero<RCX>()};
+            uint32_t cw[2][2], sc[2];
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                load_code_step(wb[b] + static_cast<size_t>(k0) * 32u, ln, cw[b]);
+                sc[b] = rs[b][static_cast<size_t>(k0 / 4) * 16 + ln];
+            }
+            for (int k = 0; k < ns; ++k) {
+                uint32_t next[2][2];
+                const int kn = k0 + (k + 1 < ns ? k + 1 : k);
+#pragma unroll
+                for (int b = 0; b < 2; ++b) load_code_step(wb[b] + static_cast<size_t>(kn) * 32u, ln, next[b]);
+                A a0{}, a1{}, a2{};
+                const uint16_t* pk = pt + static_cast<size_t>(k0 + k) * (3 * 16 * 16);
+                if constexpr (RCX == 8) {
+                    a0 = sycl::bit_cast<b70nv_short8>(block_read8(pk, ln));
+                    a1 = sycl::bit_cast<b70nv_short8>(block_read8(pk + 16 * 16, ln));
+                    a2 = sycl::bit_cast<b70nv_short8>(block_read8(pk + 2 * 16 * 16, ln));
+                } else {
+#pragma unroll
+                    for (int r = 0; r < RCX; ++r) {
+                        a_set<RCX>(a0, r, static_cast<short>(pk[r * 16 + ln]));
+                        a_set<RCX>(a1, r, static_cast<short>(pk[16 * 16 + r * 16 + ln]));
+                        a_set<RCX>(a2, r, static_cast<short>(pk[2 * 16 * 16 + r * 16 + ln]));
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const b70nv_int8 bw = decode_b(cw[b][0], cw[b][1], (sc[b] >> (8 * (k & 3))) & 255u);
+                    c1[b] = dpas<RCX>(a0, bw, c1[b]);
+                    c23[b] = dpas<RCX>(a1, bw, c23[b]);
+                    c23[b] = dpas<RCX>(a2, bw, c23[b]);
+                    cw[b][0] = next[b][0]; cw[b][1] = next[b][1];
+                }
+                if ((k & 3) == 3 && k + 1 < ns) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) sc[b] = rs[b][static_cast<size_t>((k0 + k + 1) / 4) * 16 + ln];
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < 2; ++b) total[b] = total[b] + (c1[b] + c23[b]);
+        }
+        if constexpr (KIND == KIND_GATEUP) {
+            const float sv = escale ? escale[e] : 1.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float v = 0.0f;
+                if (r < nr) v = act_eval(static_cast<int>(Act::SITU), c_get<RCX>(total[0], r),
+                                         c_get<RCX>(total[1], r), sv, escale != nullptr, beta, lb);
+                uint16_t h0, h1, h2;
+                split3(v, h0, h1, h2);
+                uint16_t* o = Hp + ((static_cast<size_t>(tile) * (nout / 16) + u) * (3 * 16) + first + r) * 16 + ln;
+                o[0] = h0; o[16 * 16] = h1; o[2 * 16 * 16] = h2;
+            }
+        } else {
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+#pragma unroll
+                for (int r = 0; r < RCX; ++r) if (r < nr) {
+                    const int slot = tile_slot[static_cast<size_t>(tile) * TS + first + r];
+                    Y[static_cast<size_t>(slot) * nout + (2 * u + b) * 16 + ln] = c_get<RCX>(total[b], r);
+                }
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int task = static_cast<int>(it.get_group(0));
+        const int tile = task >> 1, first = (task & 1) * 8;
+        if (tile >= ntiles[0]) return;
+        const int nr = sycl::min(8, tile_n[tile] - first);
+        const int sgi = static_cast<int>(it.get_sub_group().get_group_linear_id());
+        const int ln = static_cast<int>(it.get_sub_group().get_local_linear_id());
+        const int u = static_cast<int>(it.get_group(1)) * 4 + sgi;
+        if (nr <= 0) {
+            // A tile of at most 8 rows: its empty second half of the gate / up planes is zero-filled, so all 16 rows
+            // of the three hidden planes are deterministic padding (the down product skips the same half).
+            if constexpr (KIND == KIND_GATEUP) {
+                uint16_t* o = Hp + ((static_cast<size_t>(tile) * (nout / 16) + u) * (3 * 16) + first) * 16 + ln;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) { o[r * 16] = 0; o[r * 16 + 16 * 16] = 0; o[r * 16 + 2 * 16 * 16] = 0; }
+            }
+            return;
+        }
+        if (nr == 1) run<1>(tile, first, nr, u, ln);
+        else if (nr == 2) run<2>(tile, first, nr, u, ln);
+        else if (nr <= 4) run<4>(tile, first, nr, u, ln);
+        else run<8>(tile, first, nr, u, ln);
     }
 };
 
@@ -1387,6 +1524,39 @@ struct Workspace {
         return *this;
     }
 };
+namespace detail {
+// The shape rule of launch_wide_full_raw (empty when admitted): positive dimensions, cols a multiple of 64 (four
+// 16-input steps per packed RAW8 scale word), and exactly whole four-unit groups of outputs (gate / up: rows a
+// multiple of 64, 16 outputs per unit; down: a multiple of 128, 32 per unit), with 2 x rows representable.
+template <int KIND> inline const char* wide_full_raw_shape_error(int rows, int cols) {
+    if (rows <= 0 || cols <= 0) return "nvfp4 wide RAW8: rows and cols must be positive";
+    if (cols % 64) return "nvfp4 wide RAW8: cols must be a multiple of 64";
+    if (rows % (KIND == KIND_GATEUP ? 64 : 128))
+        return KIND == KIND_GATEUP ? "nvfp4 wide RAW8: gate / up rows must be a multiple of 64"
+                                   : "nvfp4 wide RAW8: down rows must be a multiple of 128";
+    if (KIND == KIND_GATEUP && rows > std::numeric_limits<int>::max() / 2) return "nvfp4 wide RAW8: rows too large";
+    return nullptr;
+}
+// tile_bound: tiles this step can hold (max_tiles_for(m, ...); <= 0 or above the workspace: ws.max_tiles). Tiles past
+// *ntiles return at once, so the bound only trims empty work-groups.
+template <int KIND>
+inline void launch_wide_full_raw(sycl::queue& q, const Workspace& ws, const uint32_t* W, const uint32_t* raw,
+                                 int rows, int cols, const uint16_t* P, uint16_t* Hp, float* Y, const float* escale,
+                                 int tile_bound = 0, float beta = 4.0f, float lb = 25.0f) {
+    if (const char* err = wide_full_raw_shape_error<KIND>(rows, cols)) throw std::invalid_argument(err);
+    const size_t out_rows = KIND == KIND_GATEUP ? size_t(2) * size_t(rows) : size_t(rows);
+    WideFullRawK<KIND> k;
+    k.W = W; k.raw = raw; k.estride = tile_words(static_cast<int>(out_rows), cols);
+    k.raw_estride = out_rows * static_cast<size_t>(cols) / 64u;
+    k.steps = cols / 16; k.nout = rows;
+    k.ntiles = ws.ntiles; k.tile_exp = ws.tile_exp; k.tile_n = ws.tile_n; k.tile_slot = ws.tile_slot;
+    k.P = P; k.Hp = Hp; k.Y = Y; k.escale = escale; k.beta = beta; k.lb = lb;
+    const int units = KIND == KIND_GATEUP ? rows / 16 : rows / 32;
+    const int tiles = tile_bound > 0 && tile_bound < ws.max_tiles ? tile_bound : ws.max_tiles;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(tiles) * 2,
+                                                       static_cast<size_t>(units / 4) * 64}, {1, 64}), k));
+}
+} // namespace detail
 inline int max_tiles_for(int max_tokens, int top_k, int n_exp) {
     const size_t nslots = (size_t)max_tokens * (size_t)top_k;
     const size_t dense = ((size_t)max_tokens + (size_t)TS - 1u) / (size_t)TS;
@@ -1637,9 +1807,15 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                 launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
                 const int nw_list = seg_workers(nseg, GuListK<true>::GS);
                 if (nw_list == nseg && nw_list >= M) {
-                    GuListK<true> k;
-                    fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
-                    launch_prod(q, k, nslots, FF / 16);
+                    auto run = [&]<bool FIXED9, bool SMALL>() {
+                        GuListK<true, FIXED9, SMALL> k;
+                        fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                        launch_prod(q, k, nslots, FF / 16);
+                    };
+                    // the fixed specialization runs exactly 144 steps (K = 2304); shorter widths (K = 2112 .. 2240, also nine
+                    // segments) keep the dynamic path
+                    if (steps == 144 && M >= 3 && M <= 4) run.template operator()<true, true>();
+                    else run.template operator()<false, false>();
                 } else {
                     ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 1, -1, true> k;
                     fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;

@@ -85,6 +85,7 @@ private:
     std::array<RawScales, 20> raw_scales{};
     float *embedding = nullptr, *router_logits = nullptr, *route_weights = nullptr;
     float *expert_hidden = nullptr, *logits_buf = nullptr, *head_lanes = nullptr;
+    size_t head_lanes_cap = 0;   // floats of head_lanes: inkling_ops::head_lanes_capacity(32, width)
     int32_t *head_part_ids = nullptr, *route_ids = nullptr, *next_ids = nullptr;
     // Step inputs as separately typed device buffers (zero reinterpret_cast object-lifetime UB).
     int32_t *input_ids = nullptr;
@@ -588,7 +589,8 @@ private:
         input_ids = alloc<int32_t>(size_t(batch));
         embedding = alloc<float>(size_t(batch) * width);
         logits_buf = alloc<float>(size_t(padded_vocab) * logit_rows);
-        head_lanes = alloc<float>(inkling_ops::head_lanes_cells(verify_max, width));
+        head_lanes_cap = inkling_ops::head_lanes_capacity(32, width);   // every head of up to 32 rows
+        head_lanes = alloc<float>(head_lanes_cap);
         next_ids = alloc<int32_t>(size_t(logit_rows));
         head_part_ids = alloc<int32_t>(size_t(logit_rows) * 64);
     }
@@ -912,6 +914,15 @@ private:
                 if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
             }
         }
+        if (m > 8 && plan.table && (jobs.jobs[0].compact || t.type == GGML_BF16)) {
+            tail.w = w.aconv;
+            tail.wide_rows = reinterpret_cast<const uint8_t*>(rows_dev);
+            tail.wide_states = states; tail.wide_st_slot = conv_all;
+            tail.wide_st_app = size_t(il) * conv_stride; tail.wide_slots = nslots; tail.wide_st_off = 2 * kv_width;
+            tail.scale = 1.0f / std::sqrt(5.0f);
+            tail.y = boundary ? bs.attn_out : nullptr;
+            if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
+        }
         inkling_ops::project_attention(q, jobs, m, query_width, tail, split && m <= verify_max);
         return tail.w != nullptr;
     }
@@ -1026,16 +1037,8 @@ private:
         if (plan.rows) {
             ScopedProfSink head(prof, "output head");
             const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight"));
-            if (plan.wide && plan.rows > verify_max) {
-                for (int r0 = 0; r0 < plan.rows; r0 += verify_max) {
-                    const int mg = std::min(verify_max, plan.rows - r0);
-                    inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(r0) * width, mg,
-                                           logits_buf + size_t(r0) * padded_vocab, head_lanes);
-                }
-            } else {
-                inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(m - plan.rows) * width, plan.rows,
-                                       logits_buf, head_lanes);
-            }
+            inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(m - plan.rows) * width, plan.rows,
+                                   logits_buf, inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, plan.rows, width));
             inkling_ops::softcap_argmax(q, logits_buf, plan.rows, padded_vocab, vocab, 30.0f, next_ids, head_part_ids);
             q.memcpy(pick_host.data(), next_ids, size_t(plan.rows) * sizeof(int32_t));
         }

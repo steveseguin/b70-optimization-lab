@@ -6,6 +6,8 @@
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
 #include "../../../shared/tp_p2p_ink.hpp"
+#include "inkling2_cache.hpp"
+#include "inkling2_vision.hpp"
 #include "inkling2_dflash2.hpp"
 #include "inkling2_spec_cost.hpp"
 
@@ -15,12 +17,15 @@
 #include <cstddef>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <sstream>
 #include <string>
@@ -204,12 +209,16 @@ public:
 };
 
 // Byte gathers between the ranks' device buffers through two alternating pageable host buffers. A rank copies its own
-// bytes out and waits for them (Level Zero: appended to the queue's in-order immediate list, completion event; else a
-// SYCL copy and wait), meets its peers at the barrier, then queues the copies of the peers' bytes in (no wait).
+// bytes out (a SYCL copy and wait), meets its peers at the barrier, then copies the peers' bytes in (copy and wait).
 // Reuse of host buffer n % 2 at gather n + 2 is safe: every peer reaches barrier n + 1 only after its copy out of
-// gather n + 1 finished, which its in-order queue runs after its copies in of gather n.
+// gather n + 1 finished, which comes after its copies in of gather n finished.
 // (Deferring the copies behind events does not work with pageable memory on NEO 26.44: such copies can hold the host
-// thread inside the driver until the event chain completes, which deadlocks; Wave-8T M5 notes.)
+// thread inside the driver until the event chain completes, which deadlocks; Wave-8T M5 notes. Wave-8W removed the
+// copy out appended to the queue's Level Zero immediate list with a polled completion event: on NEO 26.44 that event
+// can report a copy into pageable memory complete before the host buffer holds the bytes, so a peer then reads stale
+// bytes. A two-card stress of 20,000 patterned gathers gave 71,248 wrong values that way and 0 with SYCL copies and
+// waits (0 in 200,000 too, at the same 85-92 us per gather); in the model it surfaced as one host-staged TP=2 run of
+// about 20 whose logits differed from token 4 on.)
 class Collective {
 public:
     int world = 1;
@@ -223,7 +232,6 @@ public:
         pool.start(world, &barrier);
         for (auto& h : host) h.resize(max_bytes);
         cap = max_bytes;
-        raw = init_l0(devs);
     }
     // Grow the host staging to `bytes` per buffer (at construction, before any gather).
     void reserve(size_t bytes) {
@@ -237,18 +245,15 @@ public:
         if (r < 0 || r >= world || !buf || !bounds) throw std::logic_error("Inkling gather bounds");
         const size_t lo = bounds[r], hi = bounds[r + 1], end = bounds[world];
         if (hi <= lo || hi > end || end > cap) throw std::logic_error("Inkling gather bounds");
-        auto& rs = state[size_t(r)];
-        uint8_t* h = host[rs.next++ & 1u].data();
+        uint8_t* h = host[next[size_t(r)]++ & 1u].data();
         auto* d = static_cast<uint8_t*>(buf);
-        if (!copy_out(r, q, h + lo, d + lo, hi - lo)) {
-            // Drain producer before submitting a pageable memcpy so NEO 26.44 never queues it behind a device event.
-            q.wait_and_throw();
-            q.memcpy(h + lo, d + lo, hi - lo);
-            q.wait_and_throw();
-        }
+        // Drain the producer before submitting a pageable copy so NEO 26.44 never queues it behind a device event.
+        q.wait_and_throw();
+        q.memcpy(h + lo, d + lo, hi - lo);
+        q.wait_and_throw();
         barrier.arrive();
         for (auto [a, b] : {std::pair{size_t(0), lo}, std::pair{hi, end}}) {
-            if (b > a && !copy_in(r, q, d + a, h + a, b - a)) {
+            if (b > a) {
                 q.memcpy(d + a, h + a, b - a);
                 q.wait_and_throw();
             }
@@ -259,131 +264,17 @@ public:
         const std::function<void(int)> fn(std::forward<F>(f));
         pool.run(fn);
     }
-    // Once every queue has drained (reset, failure): restart buffer alternation and rearm any L0 events.
+    // Once every queue has drained (reset, failure): restart buffer alternation and rearm the barrier.
     void resync() noexcept {
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        const auto& api = L0FastApi::get();
-        if (api.ok) {
-            for (int r = 0; r < world; ++r) {
-                auto& rs = state[size_t(r)];
-                if (rs.done) {
-                    if (rs.copy_pending) (void)api.ev_sync(rs.done, 1'000'000'000ULL);
-                    if (api.ev_reset(rs.done) != ZE_RESULT_SUCCESS) raw = false;
-                    rs.copy_pending = false;
-                }
-            }
-        }
-#endif
-        for (auto& rs : state) rs.next = 0;
+        next.fill(0);
         barrier.reset();
     }
-    void release() noexcept {
-        pool.stop();
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        const auto& api = L0FastApi::get();
-        for (auto& rs : state) {
-            if (rs.done) (void)api.ev_destroy(rs.done);
-            if (rs.events) (void)api.pool_destroy(rs.events);
-            rs = RankState{};
-        }
-#endif
-        raw = false;
-    }
+    void release() noexcept { pool.stop(); }
 
 private:
-    struct RankState {
-        uint32_t next = 0;
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        ze_command_list_handle_t list = nullptr;
-        ze_event_pool_handle_t events = nullptr;
-        ze_event_handle_t done = nullptr;
-        bool copy_pending = false;
-#endif
-    };
-    std::array<RankState, max_ranks> state{};
+    std::array<uint32_t, max_ranks> next{};
     std::array<PageAlignedBuffer<uint8_t>, 2> host;
     size_t cap = 0;
-    bool raw = false;
-
-#if defined(B70_HAS_L0_BCS_INTEROP)
-    static void LZ(ze_result_t rc, const char* what) {
-        if (rc != ZE_RESULT_SUCCESS)
-            throw std::runtime_error(std::string("Inkling TP ") + what + " (Level Zero " + std::to_string(int(rc)) + ")");
-    }
-#endif
-    bool init_l0(std::vector<DeviceContext>& devs) noexcept {
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        const auto& api = L0FastApi::get();
-        if (!api.ok) return false;
-        try {
-            for (int r = 0; r < world; ++r) {
-                auto& rs = state[size_t(r)];
-                rs.list = extract_l0_imm_cl(devs[size_t(r)].q);
-                if (!rs.list) return false;
-                auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[size_t(r)].dev);
-                auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[size_t(r)].ctx);
-                ze_event_pool_desc_t pd{};
-                pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-                pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-                pd.count = 1;
-                if (api.pool_create(ze_ctx, &pd, 1, &ze_dev, &rs.events) != ZE_RESULT_SUCCESS) return false;
-                ze_event_desc_t ed{};
-                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-                if (api.ev_create(rs.events, &ed, &rs.done) != ZE_RESULT_SUCCESS) return false;
-                rs.copy_pending = false;
-            }
-            return true;
-        } catch (...) {
-            return false;
-        }
-#else
-        (void)devs;
-        return false;
-#endif
-    }
-    bool copy_out(int r, sycl::queue& q, void* h, const void* d, size_t bytes) {
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        if (!raw) return false;
-        const auto& api = L0FastApi::get();
-        auto& rs = state[size_t(r)];
-        if (extract_l0_imm_cl(q) != rs.list) return false;
-        LZ(api.append_copy(rs.list, h, d, bytes, rs.done, 0, nullptr), "gather copy out");
-        rs.copy_pending = true;
-        for (uint32_t spins = 0;; ++spins) {
-            const auto rc = api.ev_query(rs.done);
-            if (rc == ZE_RESULT_SUCCESS) break;
-            if (rc != ZE_RESULT_NOT_READY) LZ(rc, "gather copy-out wait");
-            if ((spins & 63u) == 0) barrier.check();
-            if (spins > (1u << 20)) {
-                const auto s = api.ev_sync(rs.done, 1'000'000);
-                if (s == ZE_RESULT_SUCCESS) break;
-                if (s != ZE_RESULT_NOT_READY) LZ(s, "gather copy-out wait");
-            } else {
-                cpu_relax();
-            }
-        }
-        LZ(api.ev_reset(rs.done), "gather event reset");
-        rs.copy_pending = false;
-        return true;
-#else
-        (void)r; (void)q; (void)h; (void)d; (void)bytes;
-        return false;
-#endif
-    }
-    bool copy_in(int r, sycl::queue& q, void* d, const void* h, size_t bytes) {
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        if (!raw) return false;
-        auto& rs = state[size_t(r)];
-        if (extract_l0_imm_cl(q) != rs.list) return false;
-        LZ(L0FastApi::get().append_copy(rs.list, d, h, bytes, nullptr, 0, nullptr), "gather copy in");
-        return true;
-#else
-        (void)r; (void)q; (void)d; (void)h; (void)bytes;
-        return false;
-#endif
-    }
 };
 
 // TP head: rank-local arg-max (vocabulary index made global) and its logit, as two 32-bit words per row.
@@ -468,6 +359,18 @@ class Inkling2Rank {
     int32_t *step_map = nullptr;             // [128]: the rank evaluating each expert in the current step (assign_step)
     std::array<const float*, ink_p2p::moe_layers> local_gs{}, local_ds{};
     bool head_sliced = false;                // only rows [head_first, head_first + head_rows) of output.weight here
+    // Host embedding (INK_TP_HOST_EMBED, as Win #62 keeps its table in host memory): no token_embd table on this
+    // card; each step's rows are expanded on the host from one host copy of the table (rank 0's embd_owned, shared by
+    // the ranks; the device lookup's int8 x half products, exact in float) and copied in. Rank 0 uploads a card copy
+    // only when the DFlash-2 drafter is attached (its anchor rows are read on the card).
+    bool host_embed = false;
+    const uint8_t* embd_table = nullptr;     // [vocab rows][2448] Q8_0 (host)
+    PageAlignedBuffer<uint8_t> embd_owned;   // rank 0: the host copy
+    PageAlignedBuffer<float> embd_host;      // [batch][width]
+    // Picture rows (Inkling2Graph::add_picture): ids from picture_id0 up stand for rows of 2304 floats in host memory,
+    // read in place of a token's embedding and without the token norm (the graph's map, shared by the ranks).
+    static constexpr int32_t picture_id0 = int32_t(1) << 30;
+    const std::unordered_map<int32_t, const float*>* pictures = nullptr;
     int32_t *local_route_ids = nullptr;      // [batch][top_k]: local expert index or -1 (another rank's expert)
     // Exchanged rows, peer reads: [2 phases][stride]; host staging: [world][stride] (stride = part_stride()). Exact
     // sums: the expert workspace's y (slot rows [batch * top_k][width]) then a prompt step's finished rows
@@ -480,6 +383,34 @@ class Inkling2Rank {
     int phase = 0;                           // peer reads: the phase this rank writes next (all ranks in step)
     const ink_p2p::PeerMap *peers = nullptr; // set when direct peer reads passed their self-test
     ink_p2p::QueueFence fence;
+    // Attention heads split across the ranks (Wave-8W, expert-sharded TP only; INK_TP_HEADS: 1 every layer (default),
+    // full = the full-attention layers only, 0 = replicated). In a split layer this rank holds query heads
+    // [head0, head0 + nh) and KV heads [kvh0, kvh0 + nkv): its rows of attn_q / attn_gate / attn_k / attn_v / attn_rel /
+    // attn_sink_proj / attn_{k,v}_conv_proj, its KV caches, and wo_segs 256-column segments of attn_output's input (a
+    // compact Q8_0 operand of its columns, ink_p2p::wo_segments). The segment sums are exchanged and every rank adds all
+    // twelve in the one-card order (ink_p2p::wo_fold), so the outputs stay those of one card, bit for bit.
+    bool heads_split = false;
+    std::array<bool, 24> split_layer{};
+    int nh = 24, nkv = 8, head0 = 0, kvh0 = 0, wo_segs = 12;
+    struct HeadSlice { int first = 0, count = 0; bool columns = false; };
+    static int layer_of(const std::string& name) {
+        return name.starts_with("blk.") ? std::atoi(name.c_str() + 4) : -1;
+    }
+    // This rank's part of a split attention tensor: output rows [first, first + count), or (columns) input columns of
+    // attn_output. count 0: the tensor is whole on every rank.
+    HeadSlice head_slice(const std::string& name) const {
+        const int p = layer_of(name);
+        if (!heads_split || p < 0 || p >= 24 || !split_layer[size_t(p)]) return {};
+        const std::string_view s = std::string_view(name).substr(name.find('.', 4) + 1);
+        if (s == "attn_q.weight" || s == "attn_gate.weight") return {head0 * 128, nh * 128};
+        if (s == "attn_k.weight" || s == "attn_v.weight") return {kvh0 * 128, nkv * 128};
+        if (s == "attn_rel.weight") return {head0 * 16, nh * 16};
+        if (s == "attn_sink_proj.weight") return {head0, nh};
+        if (s == "attn_k_conv_proj.weight" || s == "attn_v_conv_proj.weight") return {kvh0 * 4, nkv * 4};
+        if (s == "attn_output.weight") return {head0 * 128, nh * 128, true};
+        return {};
+    }
+    static int physical_of(int il) { return il < 6 ? il : il < 42 ? 6 + (il - 6) % 12 : il - 24; }
     bool holds(int layer, int e) const { return local_index(layer, e) >= 0; }
     int local_index(int layer, int e) const {
         return ink_p2p::entry_local(place_host[size_t(layer) * experts_per_layer + size_t(e)]);
@@ -680,7 +611,9 @@ class Inkling2Rank {
         return peers ? partials + size_t(phase) * part_stride() : partials + size_t(rank) * size_t(rows) * width;
     }
     // Floats per phase (peer reads) or per rank (host staging) of the exchanged buffer.
-    size_t part_stride() const { return size_t(batch) * width * size_t(exact_sums ? top_k + 1 : 1); }
+    size_t part_stride() const {
+        return size_t(batch) * width * size_t(std::max(exact_sums ? top_k + 1 : 1, heads_split ? wo_segs : 1));
+    }
     // Joins the ranks' partials of this step: sets src[k] = rank k's rows as this rank reads them and submits
     // consume() (the reduce) once every rank's partial is complete.
     // Peer reads: this rank's queue reaches its producers' end, one barrier, then the reduce is submitted and reads the
@@ -842,7 +775,7 @@ class Inkling2Rank {
             std::exception_ptr first_err;
             try {
                 for (; submitted < rs.size(); ++submitted)
-                    rs[submitted]->dc.q.memcpy(dst[submitted] + offset, src, bytes);
+                    if (dst[submitted]) rs[submitted]->dc.q.memcpy(dst[submitted] + offset, src, bytes);
             } catch (...) {
                 first_err = std::current_exception();
             }
@@ -862,6 +795,11 @@ class Inkling2Rank {
             wait_ranks(rs, first_err);
         };
         for (const auto* t : ordered) {
+            if (rs[0]->head_slice(t->name).count) {   // split attention tensor: every rank its own part
+                load_split(rs, *t);
+                t->file_ptr->release_pages(t->host_ptr, t->nbytes);
+                continue;
+            }
             const int k = int(t->ne[0]), n = int(t->ne[1]);
             const bool packed = t->name.starts_with("blk.") && t->ne[2] == 1 &&
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
@@ -872,7 +810,17 @@ class Inkling2Rank {
             const bool high16 = scalar && t->type == GGML_F32 && inkling_ops::exact_high16(t->host_ptr,size_t(n)*k);
             const size_t bytes = scalar ? size_t(n)*k*(high16 ? 2 : 4) : tail ? size_t(experts_per_layer) * inkling_ops::packed_tail_bytes(t->type, n, k) :
                                  is_head ? inkling_ops::head_bytes(n, k) : packed ? inkling_ops::dense_bytes(t->type, n, k) : t->nbytes;
+            const bool embd = t->name == "token_embd.weight";
             for (size_t r = 0; r < rs.size(); ++r) {
+                if (embd && rs[r]->host_embed) {
+                    dst[r] = nullptr;
+                    if (rs[0]->embd_owned.count != t->nbytes) {
+                        rs[0]->embd_owned.resize(t->nbytes);
+                        std::memcpy(rs[0]->embd_owned.data(), t->host_ptr, t->nbytes);
+                    }
+                    rs[r]->embd_table = rs[0]->embd_owned.data();
+                    continue;
+                }
                 size_t kept = bytes;
                 if (expert_tensor) kept = bytes / experts_per_layer * size_t(rs[r]->expert_count);
                 else if (is_head && rs[r]->head_sliced) kept = inkling_ops::head_bytes(rs[r]->head_rows, k);
@@ -941,6 +889,91 @@ class Inkling2Rank {
         }
     }
 
+    // A split attention tensor (head_slice): each rank packs and uploads its own rows, or for attn_output its input
+    // columns as a compact Q8_0 operand (pack_projection_decode of the column slice; ink_p2p::wo_segments reads it at
+    // every row count). Q8_0 / Q6_K rows: only the operands project_attention reads, the compact one up to
+    // compact_rows_max rows and (prompt steps above that) the expanded XMX one, both packed from the same bytes as the
+    // one-card loaders pack them; the packed rows they come from stay on the host. weights[name] is then the compact
+    // operand (the key of both maps). BF16 rows: pack_dense; Q5_K rows: pack_scalar_rows.
+    static void load_split(const std::vector<Inkling2Rank*>& rs, const TensorInfo& t) {
+        const int k = int(t.ne[0]), n = int(t.ne[1]);
+        const size_t rb = ggml_row_bytes(t.type, k);
+        auto upload = [](Inkling2Rank* rk, void* dst, const void* src, size_t bytes) {
+            try {
+                rk->dc.q.memcpy(dst, src, bytes);
+                rk->dc.q.wait_and_throw();
+            } catch (...) {
+                try { rk->dc.q.wait(); } catch (...) {}
+                throw;
+            }
+        };
+        for (auto* rk : rs) {
+            const auto s = rk->head_slice(t.name);
+            if (s.count < 1 || s.first < 0) throw std::logic_error("Inkling head split: " + t.name);
+            if (!s.columns && (t.type == GGML_Q8_0 || t.type == GGML_Q6_K)) {
+                if (s.first + s.count > n) throw std::logic_error("Inkling head split: rows " + t.name);
+                const uint8_t* raw = t.host_ptr + size_t(s.first) * rb;
+                const size_t cb = inkling_ops::projection_decode_bytes(t.type, s.count, k);
+                PageAlignedBuffer<uint32_t> operand;
+                operand.resize(cb / 4);
+                inkling_ops::pack_projection_decode(t.type, s.count, k, raw, operand.data());
+                auto* compact = rk->alloc<uint32_t>(operand.count);
+                auto* key = reinterpret_cast<uint8_t*>(compact);
+                rk->weights.emplace(t.name, key);
+                rk->compact_projections.emplace(key, compact);
+                upload(rk, compact, operand.data(), cb);
+                if (rk->batch > compact_rows_max) {
+                    PageAlignedBuffer<uint8_t> packed;
+                    packed.resize(inkling_ops::dense_bytes(t.type, s.count, k));
+                    inkling_ops::pack_dense(t.type, s.count, k, raw, packed.data());
+                    const size_t xb = inkling_ops::projection_xmx_bytes(s.count, k);
+                    operand.resize(xb / 4);
+                    inkling_ops::expand_projection_xmx(t.type, s.count, k, packed.data(), operand.data());
+                    auto* wide = rk->alloc<uint32_t>(operand.count);
+                    rk->expanded.emplace(key, wide);
+                    upload(rk, wide, operand.data(), xb);
+                }
+                continue;
+            }
+            PageAlignedBuffer<uint8_t> tile;
+            size_t bytes = 0;
+            bool scalar = false;
+            if (s.columns) {
+                if (t.type != GGML_Q8_0 || s.first % 256 || s.count % 256 || s.first + s.count > k)
+                    throw std::logic_error("Inkling head split: attn_output columns " + t.name);
+                const size_t cb = size_t(s.count) / 32 * 34, at = size_t(s.first) / 32 * 34;   // the rank's bytes per row
+                PageAlignedBuffer<uint8_t> raw;
+                raw.resize(size_t(n) * cb);
+                for (int r = 0; r < n; ++r) std::memcpy(raw.data() + size_t(r) * cb, t.host_ptr + size_t(r) * rb + at, cb);
+                bytes = inkling_ops::projection_decode_bytes(GGML_Q8_0, n, s.count);
+                tile.resize(bytes);
+                inkling_ops::pack_projection_decode(GGML_Q8_0, n, s.count, raw.data(), reinterpret_cast<uint32_t*>(tile.data()));
+            } else {
+                if (s.first + s.count > n) throw std::logic_error("Inkling head split: rows " + t.name);
+                const uint8_t* raw = t.host_ptr + size_t(s.first) * rb;
+                if (t.type == GGML_Q5_K) {
+                    scalar = true;
+                    bytes = size_t(s.count) * size_t(k) * 4;
+                    tile.resize(bytes);
+                    inkling_ops::pack_scalar_rows(t.type, raw, s.count, k, false, tile.data());
+                } else {
+                    bytes = inkling_ops::dense_bytes(t.type, s.count, k);
+                    tile.resize(bytes);
+                    inkling_ops::pack_dense(t.type, s.count, k, raw, tile.data());
+                }
+            }
+            uint8_t* dst = rk->alloc<uint8_t>(bytes);
+            rk->weights.emplace(t.name, dst);
+            if (scalar) rk->scalar_layout.emplace(dst, false);
+            upload(rk, dst, tile.data(), bytes);
+        }
+    }
+    // Rows of a projection on this rank (its slice of a split attention tensor, or the whole tensor).
+    int local_rows(const std::string& name, const TensorInfo& t) const {
+        const auto s = head_slice(name);
+        return s.count && !s.columns ? s.count : int(t.ne[1]);
+    }
+
     // Optional operands are admitted on every rank or on none, so all ranks run the same kernels.
     static bool room_all(const std::vector<Inkling2Rank*>& rs, size_t bytes) {
         return std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) { return rk->room(bytes); });
@@ -954,6 +987,9 @@ class Inkling2Rank {
             if (!t->name.starts_with("blk.") || t->ne[2] != 1 ||
                 (t->type != GGML_Q8_0 && t->type != GGML_Q6_K)) continue;
             const int n = int(t->ne[1]), k = int(t->ne[0]);
+            const auto slice = rs[0]->head_slice(t->name);
+            // Head-split tensors: load_split built this rank's operands.
+            if (slice.count) continue;
             const size_t bytes = inkling_ops::projection_xmx_bytes(n,k);
             if (!room_all(rs, bytes)) break;
             auto& q0 = rs[0]->queue();
@@ -979,6 +1015,9 @@ class Inkling2Rank {
             if (!t->name.starts_with("blk.") || t->ne[2] != 1 ||
                 (t->type != GGML_Q8_0 && t->type != GGML_Q6_K)) continue;
             const int n = int(t->ne[1]), k = int(t->ne[0]);
+            const auto slice = rs[0]->head_slice(t->name);
+            // Head-split tensors: load_split built this rank's operands.
+            if (slice.count) continue;
             const size_t bytes = inkling_ops::projection_decode_bytes(t->type,n,k);
             if (!room_all(rs, bytes)) break;
             PageAlignedBuffer<uint32_t> operand;
@@ -1131,7 +1170,11 @@ class Inkling2Rank {
     // Drafter taps [batch][4][width] (rank 0 only): the streams entering applications 5, 23 and 41 and the final
     // normed rows of every step (nullptr: no drafter attached).
     float *taps = nullptr;
+    // keep_draft_context(): the taps of the last ink_df2::WIN positions (slot = position mod WIN), rank 0 only, so a
+    // prefix state can rebuild the drafter's context (Inkling2Graph::capture_state / restore_state).
+    float *tap_ring = nullptr;
     float *head_lanes = nullptr;   // multi-row head input in sub-group lane layout (inkling_ops::output_q6)
+    size_t head_lanes_cap = 0;     // its floats: inkling_ops::head_lanes_capacity(32, width), any head of <= 32 rows
     struct TapCopy : inkling_ops::dense_detail::KernelProperties {
         const float *src;
         float *dst;
@@ -1241,8 +1284,10 @@ class Inkling2Rank {
             const bool wrapped = il % 6 != 5 && ring < linear;
             h.stride = static_cast<int>(wrapped ? ring : linear);
             if (wrapped) h.mask = h.stride - 1;
-            h.key = alloc<sycl::half>(size_t(h.stride) * kv_width);
-            h.value = alloc<sycl::half>(size_t(h.stride) * kv_width);
+            // A split layer keeps this rank's KV heads only.
+            const size_t kvw = size_t(split_layer[size_t(physical_of(il))] ? nkv : kv_heads) * head_width;
+            h.key = alloc<sycl::half>(size_t(h.stride) * kvw);
+            h.value = alloc<sycl::half>(size_t(h.stride) * kvw);
         }
         // Enough parts for eight queries through 128 blocks. At longer contexts
         // the shared fold carries max/sum/accumulator through consecutive chunks.
@@ -1280,6 +1325,118 @@ class Inkling2Rank {
                 for (int j = 0; j < 4; ++j) {
                     const std::string name(names[j]);
                     w.down[j] = get(name+"down"); w.gain[j] = get(name+"gain"); w.forget[j] = get(name+"forget");
+                }
+            }
+        }
+    }
+
+    // ---- Prefix state (inkling2_cache.hpp): this rank's part of the one-card layout ----
+    // Convolution states of every application (conv_stride floats each): a split application holds only its KV heads'
+    // channels, K channel c at 3 c and V at 3 (kd + c) (kd = this rank's KV width), the post-convolutions at
+    // 6 kv_width as one card. whole: this rank also gives / takes the parts every rank holds alike.
+    void conv_to_canonical(const float* local, float* canon, bool whole) const {
+        for (int il = 0; il < applications; ++il) {
+            const float* src = local + size_t(il) * conv_stride;
+            float* dst = canon + size_t(il) * conv_stride;
+            if (!split_layer[size_t(physical_of(il))]) {
+                if (whole) std::copy_n(src, conv_stride, dst);
+                continue;
+            }
+            const size_t kd = size_t(nkv) * head_width, k0 = size_t(kvh0) * head_width;
+            std::copy_n(src, 3 * kd, dst + 3 * k0);
+            std::copy_n(src + 3 * kd, 3 * kd, dst + 3 * (kv_width + k0));
+            if (whole) std::copy_n(src + 6 * kv_width, conv_stride - 6 * kv_width, dst + 6 * kv_width);
+        }
+    }
+    void conv_from_canonical(const float* canon, float* local) const {
+        std::fill_n(local, conv_all, 0.0f);
+        for (int il = 0; il < applications; ++il) {
+            const float* src = canon + size_t(il) * conv_stride;
+            float* dst = local + size_t(il) * conv_stride;
+            if (!split_layer[size_t(physical_of(il))]) {
+                std::copy_n(src, conv_stride, dst);
+                continue;
+            }
+            const size_t kd = size_t(nkv) * head_width, k0 = size_t(kvh0) * head_width;
+            std::copy_n(src + 3 * k0, 3 * kd, dst);
+            std::copy_n(src + 3 * (kv_width + k0), 3 * kd, dst + 3 * kd);
+            std::copy_n(src + 6 * kv_width, conv_stride - 6 * kv_width, dst + 6 * kv_width);
+        }
+    }
+    // FP16 halfs of bs.loop_messages (free between steps): the staging rows of a transposed value cache.
+    size_t state_scratch_halfs() const { return size_t(4) * size_t(batch) * block_width * 2; }
+    // Positions per host transfer piece of kv_rows / kv_load: the host scratch `part` is at most this many rows.
+    static constexpr int state_piece = 4096;
+    // Positions [p0, p0 + n) of application il's caches as one-card rows [n][kv_width] (this rank's columns of them),
+    // in pieces of state_piece positions; part: host scratch the caller keeps alive (resized here).
+    void kv_rows(int il, int p0, int n, uint16_t* krows, uint16_t* vrows, PageAlignedBuffer<uint16_t>& part) {
+        const auto& h = history[size_t(il)];
+        const bool split = split_layer[size_t(physical_of(il))];
+        const int kd = (split ? nkv : kv_heads) * head_width, c0 = split ? kvh0 * head_width : 0;
+        auto& q = dc.q;
+        auto* scratch = reinterpret_cast<uint16_t*>(bs.loop_messages);
+        if (kd != kv_width && part.count < size_t(std::min(n, state_piece)) * size_t(kd))
+            part.resize(size_t(std::min(n, state_piece)) * size_t(kd));
+        ink_state::DrainOnThrow drain(q);   // after part: an unwinding copy finishes before part can be freed
+        for (int f0 = 0; f0 < n; f0 += state_piece) {
+            const int pn = std::min(state_piece, n - f0);
+            const int chunk = int(std::min<size_t>(state_scratch_halfs() / size_t(kd), size_t(pn)));
+            for (int pass = 0; pass < 2; ++pass) {
+                uint16_t* rows = (pass ? vrows : krows) + size_t(f0) * kv_width;
+                uint16_t* dst = kd == kv_width ? rows : part.data();
+                if (pass == 0) {
+                    ink_state::slot_runs(p0 + f0, int64_t(p0) + f0 + pn, h.mask, [&](int64_t sl, int64_t first, int64_t cnt) {
+                        ink_state::copy_wait(q, dst + size_t(first) * size_t(kd),
+                                             reinterpret_cast<const uint16_t*>(h.key) + size_t(sl) * size_t(kd),
+                                             size_t(cnt) * size_t(kd) * sizeof(uint16_t));
+                    });
+                } else {
+                    for (int f = 0; f < pn; f += chunk) {
+                        const int c = std::min(chunk, pn - f);
+                        ink_state::value_rows(q, reinterpret_cast<const uint16_t*>(h.value), kd, h.stride, h.mask,
+                                              p0 + f0 + f, c, scratch);
+                        ink_state::copy_wait(q, dst + size_t(f) * size_t(kd), scratch, size_t(c) * size_t(kd) * sizeof(uint16_t));
+                    }
+                }
+                if (dst != rows)
+                    for (int p = 0; p < pn; ++p)
+                        std::copy_n(part.data() + size_t(p) * size_t(kd), kd, rows + size_t(p) * kv_width + size_t(c0));
+            }
+        }
+    }
+    // The inverse: one-card rows [n][kv_width] of positions [p0, p0 + n) into application il's caches.
+    void kv_load(int il, int p0, int n, const uint16_t* krows, const uint16_t* vrows, PageAlignedBuffer<uint16_t>& part) {
+        const auto& h = history[size_t(il)];
+        const bool split = split_layer[size_t(physical_of(il))];
+        const int kd = (split ? nkv : kv_heads) * head_width, c0 = split ? kvh0 * head_width : 0;
+        auto& q = dc.q;
+        auto* scratch = reinterpret_cast<uint16_t*>(bs.loop_messages);
+        if (kd != kv_width && part.count < size_t(std::min(n, state_piece)) * size_t(kd))
+            part.resize(size_t(std::min(n, state_piece)) * size_t(kd));
+        ink_state::DrainOnThrow drain(q);   // after part
+        for (int f0 = 0; f0 < n; f0 += state_piece) {
+            const int pn = std::min(state_piece, n - f0);
+            const int chunk = int(std::min<size_t>(state_scratch_halfs() / size_t(kd), size_t(pn)));
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint16_t* rows = (pass ? vrows : krows) + size_t(f0) * kv_width;
+                const uint16_t* src = rows;
+                if (kd != kv_width) {
+                    for (int p = 0; p < pn; ++p)
+                        std::copy_n(rows + size_t(p) * kv_width + size_t(c0), kd, part.data() + size_t(p) * size_t(kd));
+                    src = part.data();
+                }
+                if (pass == 0) {
+                    ink_state::slot_runs(p0 + f0, int64_t(p0) + f0 + pn, h.mask, [&](int64_t sl, int64_t first, int64_t cnt) {
+                        ink_state::copy_wait(q, reinterpret_cast<uint16_t*>(h.key) + size_t(sl) * size_t(kd),
+                                             src + size_t(first) * size_t(kd), size_t(cnt) * size_t(kd) * sizeof(uint16_t));
+                    });
+                } else {
+                    for (int f = 0; f < pn; f += chunk) {
+                        const int c = std::min(chunk, pn - f);
+                        ink_state::copy_wait(q, scratch, src + size_t(f) * size_t(kd), size_t(c) * size_t(kd) * sizeof(uint16_t));
+                        ink_state::value_scatter(q, scratch, kd, h.stride, h.mask, p0 + f0 + f, c,
+                                                 reinterpret_cast<uint16_t*>(h.value));
+                    }
                 }
             }
         }
@@ -1474,6 +1631,9 @@ class Inkling2Rank {
     bool attention_product(int il, int m, int pos, const VisitWeights &w, const float *const (&inputs)[3],
                            const float *residual, bool boundary) {
         const bool full = il % 6 == 5;
+        // Head split (split_layer): this rank's query heads [h0, h0 + lnh) and KV heads [k0, k0 + lnkv) only.
+        const bool hs = split_layer[size_t(physical_of(il))];
+        const int lnh = hs ? nh : query_heads, lnkv = hs ? nkv : kv_heads, h0 = hs ? head0 : 0, k0 = hs ? kvh0 : 0;
         auto &q = queue();
         {
             ScopedProfSink projections(profile(m), "dense projection");
@@ -1483,16 +1643,17 @@ class Inkling2Rank {
             auto add = [&](const char* key, int j, float* dst) {
                 const auto name = w.prefix + key + ".weight";
                 const auto& t = gg.require(name);
+                const int rows = local_rows(name, t);
                 const int plane = inputs[j] == inputs[0] ? 0 : j;
                 const auto addr = weights.at(name);
                 if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
                     ScopedProfSink scalar(profile(m), "scalar attention projection");
-                    inkling_ops::packed_scalar(q,addr,it->second,int(t.ne[1]),block_width,inputs[j],m,dst,expert_hidden);
+                    inkling_ops::packed_scalar(q,addr,it->second,rows,block_width,inputs[j],m,dst,expert_hidden);
                     return;
                 }
                 const auto it = expanded.find(addr);
                 jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + plane * stride, dst, t.type,
-                                       int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
+                                       rows, it == expanded.end() ? nullptr : it->second};
                 if (m <= compact_rows_max) {   // one-row steps, checks and 9..32-row steps read the compact operands
                     const auto compact=compact_projections.find(addr);
                     if (compact!=compact_projections.end()) jobs.jobs[jobs.n-1].compact=compact->second;
@@ -1511,20 +1672,22 @@ class Inkling2Rank {
         }
         auto &h = history[il];
         swa_relpe::PrepArgs prep{};
-        prep.ntok = m; prep.pos0 = pos; prep.nh = query_heads; prep.nkvh = kv_heads; prep.ext = window;
-        prep.full = full; prep.tau = bs.tau + pos; prep.Q = bs.q; prep.q_clip = w.qclip; prep.qk_clip = std::sqrt(512.0f);
+        prep.ntok = m; prep.pos0 = pos; prep.nh = lnh; prep.nkvh = lnkv; prep.ext = window;
+        prep.full = full; prep.tau = bs.tau + pos; prep.Q = bs.q; prep.q_clip = w.qclip + size_t(h0) * head_width;
+        prep.qk_clip = std::sqrt(512.0f);
         prep.Kr = bs.k; prep.Vr = bs.v; prep.dynK = bs.kdyn; prep.dynV = bs.vdyn;
-        prep.k_conv = w.kconv; prep.v_conv = w.vconv; prep.kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
+        prep.k_conv = w.kconv + size_t(k0) * head_width * 4; prep.v_conv = w.vconv + size_t(k0) * head_width * 4;
+        prep.kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         prep.eps = norm_epsilon; prep.st_in = bs.conv[block_parity] + size_t(il) * conv_stride;
         prep.st_out = bs.conv[block_parity^1] + size_t(il) * conv_stride;
         if (keep_states) { prep.st_tok = conv_tok + size_t(il) * conv_stride; prep.sst = conv_all; }
         prep.Kx = dumping() ? bs.kx : nullptr; prep.Vx = dumping() ? bs.vx : nullptr;
         prep.Kc = h.key; prep.Vc = h.value; prep.vld = h.stride; prep.km = h.mask;
-        prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f;
+        prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip + size_t(h0) * rel_width; prep.rel_clip_thr = 8.0f;
         prep.rel_bias = w.bias; prep.tab = m < 16 ? bs.table : nullptr; prep.tab_live = std::min(window,pos+m);
         ScopedProfSink sink(profile(m), "attention");
         swa_relpe::launch_prep(queue(), prep);
-        if (dumping()) {
+        if (dumping() && !hs) {   // (a split layer holds a slice of the heads: these per-head rows are not dumped)
             const std::string suffix = dumping() ? "-" + std::to_string(il) : std::string{};
             dump_tensor("Qcur"+suffix, bs.q, head_width, query_heads, m);
             dump_tensor("Kcur"+suffix, bs.kx, head_width, kv_heads, m);
@@ -1532,7 +1695,7 @@ class Inkling2Rank {
             dump_tensor("Rcur"+suffix, bs.rc, rel_width, query_heads, m);
         }
         swa_relpe::AttnArgs attn{};
-        attn.ntok = m; attn.pos0 = pos; attn.nh = query_heads; attn.nkvh = kv_heads;
+        attn.ntok = m; attn.pos0 = pos; attn.nh = lnh; attn.nkvh = lnkv;
         attn.win = full ? 0 : window; attn.ext = window; attn.scale = 1.0f / std::sqrt(float(head_width));
         attn.Q = bs.q; attn.K = h.key; attn.Vt = h.value; attn.vld = h.stride; attn.km = h.mask;
         attn.tab = prep.tab; attn.Rc = bs.rc; attn.rel_bias = w.bias;
@@ -1541,6 +1704,25 @@ class Inkling2Rank {
         else swa_relpe::launch_attn_window<3>(queue(), attn, attn_workspace);
         ScopedProfSink output(profile(m), "attention output projection");
         const auto key = w.prefix + "attn_output.weight";
+        if (hs) {
+            // This rank's segment sums of wo into its exchanged rows, then every rank adds all twelve in the one-card
+            // order: one-token steps through the one-card fused post-convolution tail, otherwise into bs.projected
+            // (the caller's block_convolution then runs as on one card).
+            inkling_ops::ProjectionTail tail{};
+            if (m == 1) {
+                const size_t off = size_t(il) * conv_stride + size_t(2 * kv_width) * 3;
+                tail.w = w.aconv; tail.in = bs.conv[block_parity] + off; tail.state = bs.conv[block_parity ^ 1] + off;
+                tail.scale = 1.0f / std::sqrt(5.0f);
+                tail.y = boundary || dumping() ? bs.attn_out : nullptr;
+                if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
+            }
+            const int rows = wo_segs * m;
+            ink_p2p::wo_segments(q, reinterpret_cast<const uint32_t*>(weights.at(key)), bs.att, bs.proj_parts,
+                                 partial_rows(rows), m, wo_segs);
+            const float* src[ink_p2p::max_ranks]{};
+            exchange(m, rows, src, [&] { ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr); });
+            return m == 1;
+        }
         const auto& t = gg.require(key);
         inkling_ops::ProjectionList jobs{};
         const auto addr = weights.at(key);
@@ -1714,6 +1896,22 @@ class Inkling2Rank {
                 place_mode = place.mode();
                 expert_count = place.held();
                 head_sliced = rank > 0;   // rank 0 keeps the whole head for the DFlash-2 drafter
+                // INK_TP_HOST_EMBED (default 1): the ranks expand their steps' token rows on the host
+                // (host_embedding) instead of holding the 470 MiB table (0: every card holds it).
+                host_embed = env_flag("INK_TP_HOST_EMBED", true);
+                // Attention heads (INK_TP_HEADS): split every layer (default), the full-attention layers only
+                // ("full"), or none ("0"). The split output projection reads Q8_0 compact segments: a model with
+                // another attn_output type keeps the attention whole on every rank.
+                const char* hv = std::getenv("INK_TP_HEADS");
+                if (const std::string err = ink_p2p::tp_heads_error(hv); !err.empty()) throw std::invalid_argument(err);
+                const std::string_view hm = hv && *hv ? std::string_view(hv) : std::string_view("1");
+                bool q8 = true;
+                for (int p = 0; p < 24; ++p)
+                    q8 = q8 && gg.require("blk." + std::to_string(p) + ".attn_output.weight").type == GGML_Q8_0;
+                heads_split = hm != "0" && q8;
+                for (int p = 0; p < 24; ++p) split_layer[size_t(p)] = heads_split && (hm == "1" || p % 6 == 5);
+                nh = query_heads / world; nkv = kv_heads / world;
+                head0 = rank * nh; kvh0 = rank * nkv; wo_segs = 12 / world;
             }
             for (int s = 0; s <= world; ++s) {
                 hidden_bounds[s] = size_t(s) * inkling_ops::compact_decode::split_hidden_bytes(world);
@@ -1752,12 +1950,16 @@ class Inkling2Rank {
         reset_blocks();
         init_mix_tables();
         staged_ids.resize(batch);
+        if (embd_table) embd_host.resize(size_t(batch) * width);
         input_ids = alloc<int32_t>(batch);
         embedding = alloc<float>(size_t(batch) * width);
         const int logit_rows = dump_head ? batch : std::min(batch, verify_max);
         logits_buf = alloc<float>(size_t(head_rows) * logit_rows);
         conv_tok = alloc<float>(size_t(std::max(1, std::min(batch, verify_max) - 1)) * conv_all);
-        head_lanes = alloc<float>(inkling_ops::head_lanes_cells(verify_max, width));
+        // Sized for every head of up to 32 rows (checks: <= verify_max; a dumped prompt chunk: up to batch rows, of
+        // which <= 32 use the scratch); a larger head gets nullptr (the scratch-free path, the same sums).
+        head_lanes_cap = inkling_ops::head_lanes_capacity(std::max(verify_max, 32), width);
+        head_lanes = alloc<float>(head_lanes_cap);
         next_ids = alloc<int32_t>(logit_rows);
         head_part_ids = alloc<int32_t>(size_t(logit_rows) * 64);
         pick_host.resize(2 * verify_max);
@@ -1789,6 +1991,46 @@ class Inkling2Rank {
         }
     }
 
+    // The embedding rows of tokens[0..m) without the table on the card: from the host table's Q8_0 rows, value c =
+    // int8 code x half scale of its 32-block (the device lookup's product; 8 x 11 significant bits, so exact in
+    // float), copied to embedding. The staging buffer is reused after the step's final wait.
+    void host_embedding(const int32_t* tokens, int m) {
+        constexpr size_t row_bytes = size_t(width) / 32 * 34;
+        for (int i = 0; i < m; ++i) {
+            if (tokens[i] >= picture_id0) {
+                std::memcpy(embd_host.data() + size_t(i) * width, picture_row(tokens[i]), size_t(width) * sizeof(float));
+                continue;
+            }
+            for (int b = 0; b < width / 32; ++b) {
+                const uint8_t* blk = embd_table + size_t(tokens[i]) * row_bytes + size_t(b) * 34;
+                const float d = float(sycl::bit_cast<sycl::half>(uint16_t(blk[0] | (blk[1] << 8))));
+                float* out = embd_host.data() + size_t(i) * width + size_t(b) * 32;
+                for (int c = 0; c < 32; ++c) out[c] = float(int8_t(blk[2 + c])) * d;
+            }
+        }
+        dc.q.memcpy(embedding, embd_host.data(), size_t(m) * width * sizeof(float));
+    }
+
+    const float* picture_row(int32_t id) const {
+        if (pictures)
+            if (const auto it = pictures->find(id); it != pictures->end()) return it->second;
+        throw std::out_of_range("Inkling picture row " + std::to_string(id) + " is not loaded");
+    }
+    // Card table: the lookup ran with 0 in place of each picture id; the picture rows overwrite those rows, run by run
+    // (staged in embd_host, which a step reuses only after its final wait).
+    void picture_embedding(const int32_t* tokens, int m) {
+        if (embd_host.count < size_t(batch) * width) embd_host.resize(size_t(batch) * width);
+        for (int i = 0; i < m;) {
+            if (tokens[i] < picture_id0) { ++i; continue; }
+            int j = i;
+            for (; j < m && tokens[j] >= picture_id0; ++j)
+                std::memcpy(embd_host.data() + size_t(j) * width, picture_row(tokens[j]), size_t(width) * sizeof(float));
+            dc.q.memcpy(embedding + size_t(i) * width, embd_host.data() + size_t(i) * width,
+                        size_t(j - i) * width * sizeof(float));
+            i = j;
+        }
+    }
+
     // One step on this rank: embedding, the 48 applications and (rows > 0) the head over this rank's vocabulary
     // slice. ids_out (one card) receives the arg-max of the last row, or of every row when keep; at TP > 1 the
     // rank's picks go to pick_host instead. before_wait runs on this rank's queue before the final wait.
@@ -1799,12 +2041,27 @@ class Inkling2Rank {
         ScopedProfSink sink(prof, "depth mix and controls");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::copy_n(tokens, m, staged_ids.data());
+        bool pics = false;
+        for (int i = 0; i < m; ++i)
+            if (tokens[i] >= picture_id0) { pics = true; staged_ids[size_t(i)] = 0; }
         dc.q.memcpy(input_ids, staged_ids.data(), size_t(m) * sizeof(*tokens));
-        inkling_ops::embedding_q8(dc.q, weights.at("token_embd.weight"), input_ids, m, width, embedding);
-        depth_mix::NormArgs a{};
-        a.nj = 1; a.nrows = m; a.n = width; a.eps = norm_epsilon;
-        a.j[0] = {embedding, width, weight_f32("token_embd_norm.weight"), embedding, width};
-        depth_mix::launch_rmsnorm(dc.q, a);
+        if (embd_table) host_embedding(tokens, m);
+        else {
+            inkling_ops::embedding_q8(dc.q, weights.at("token_embd.weight"), input_ids, m, width, embedding);
+            if (pics) picture_embedding(tokens, m);
+        }
+        // The token norm, run by run of token rows when pictures are present (each row's norm stands alone).
+        for (int i = 0; i < m;) {
+            if (tokens[i] >= picture_id0) { ++i; continue; }
+            int j = i;
+            while (j < m && tokens[j] < picture_id0) ++j;
+            float* rows0 = embedding + size_t(i) * width;
+            depth_mix::NormArgs a{};
+            a.nj = 1; a.nrows = j - i; a.n = width; a.eps = norm_epsilon;
+            a.j[0] = {rows0, width, weight_f32("token_embd_norm.weight"), rows0, width};
+            depth_mix::launch_rmsnorm(dc.q, a);
+            i = j;
+        }
         float* final = forward_blocks(embedding, m, position, capture_taps);
         keep_states = false;
         const int id_count = rows ? (keep ? rows : 1) : 0;
@@ -1814,7 +2071,7 @@ class Inkling2Rank {
                                  inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_sliced ? 0 : head_first);
             const int slice_vocab = std::min(head_rows, vocab - head_first);
             inkling_ops::output_q6(dc.q, head_w, head_rows, width, final + size_t(m - rows) * width, rows, logits_buf,
-                                   head_lanes);
+                                   inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, rows, width));
             inkling_ops::softcap_argmax(dc.q, logits_buf, rows, head_rows, slice_vocab, 30.0f, next_ids, head_part_ids);
             if (world == 1) {
                 dump_tensor("result_output", logits_buf, vocab, rows, 1, 1, padded_vocab);
@@ -1872,6 +2129,60 @@ class Inkling2Graph final : public ModelGraph {
     std::array<int32_t, verify_max> checked_ids{};
     int last_row = -1;                      // logits row of the newest committed token (-1: none)
     int valid_logits_rows = 0;
+    // The token chosen after the newest committed position (-1: none yet): slot 0 after a regular step with a head,
+    // slot k - 1 after accept(k), a restored state's next. A prefix state saves this one (never a logits-row index).
+    int32_t committed_next = -1;
+    uint64_t model_id = 0;                  // prefix states: model_identity()
+    uint64_t arith_id = 0;                  // prefix states: arithmetic_identity()
+    int draft_cold_until = 0;               // restored without drafter context: no drafts before this position
+    // Drafter-context ring (keep_draft_context): positions [tap_lo, tap_hi) hold this request's taps, contiguous (its
+    // steps', accepted rows' or a restored state's; a span the drafter skipped restarts the interval after it). A
+    // state carries taps only when this interval covers all of them.
+    int tap_lo = 0, tap_hi = 0;
+    // Picture rows fed in this request: position and the digest of the row it stood for (a state records them).
+    std::vector<ink_state::PictureSlot> fed_pictures;
+    // Pictures (inkling2_vision.hpp): the image encoder on rank 0's card and the registered rows by id, in host memory
+    // (the ranks read picture_rows; see Inkling2Rank::pictures), with each row's digest by id.
+    std::unique_ptr<ink_vision::Encoder> vision;
+    std::string vision_path;
+    // content: XXH64 of (w, h, RGB bytes) seeded with the encoder's projector identity (or of the rows themselves).
+    struct Picture { PageAlignedBuffer<float> rows; int count = 0, w = 0, h = 0; uint64_t used = 0, content = 0; };
+    std::map<uint32_t, Picture> pics;
+    std::unordered_map<int32_t, const float*> picture_rows;
+    std::unordered_map<int32_t, uint64_t> picture_digests;   // id -> XXH64 of its row's floats
+    size_t picture_bytes = 0;
+    uint64_t picture_clock = 0;
+    static_assert(Inkling2Rank::picture_id0 == ink_state::picture_id0, "one picture id base");
+
+    std::vector<sycl::queue*> all_queues() {
+        std::vector<sycl::queue*> v;
+        for (auto& d : devs) v.push_back(&d.q);
+        return v;
+    }
+    // The drafter-context ring now holds this request's taps for positions [p0, p1) (p1 <= p0: none of a span ending
+    // at p1, which restarts the interval there).
+    void taps_written(int p0, int p1) {
+        if (p1 <= p0) { tap_lo = tap_hi = p1; return; }
+        if (tap_hi != p0) tap_lo = p0;
+        tap_hi = p1;
+    }
+    // The taps a state taken now carries: min(position, WIN - 1) rows ending at position, when the ring holds all.
+    int state_tap_rows() const {
+        if (!df2 || !ranks[0]->tap_ring || position < 1) return 0;
+        const int tc = std::min(position, ink_df2::WIN - 1);
+        return tap_hi == position && tap_lo <= position - tc ? tc : 0;
+    }
+
+    // Taps of rows pos0 .. pos0 + n - 1 (src: rank 0's tap rows) into the drafter-context ring (keep_draft_context),
+    // queued on rank 0 after the drafter read them.
+    void ring_put(int pos0, int n, const float* src) {
+        auto& d = r0();
+        if (!d.tap_ring || n <= 0) return;
+        ink_state::slot_runs(pos0, int64_t(pos0) + n, ink_df2::WIN - 1, [&](int64_t sl, int64_t first, int64_t cnt) {
+            d.dc.q.memcpy(d.tap_ring + size_t(sl) * ink_df2::FCAT, src + size_t(first) * ink_df2::FCAT,
+                          size_t(cnt) * ink_df2::FCAT * sizeof(float));
+        });
+    }
 
     Inkling2Rank& r0() { return *ranks[0]; }
     void wait_all() {
@@ -1957,9 +2268,10 @@ class Inkling2Graph final : public ModelGraph {
         }
         exchange = p2p ? "p2p" : "host";
         std::fprintf(stderr, "[inkling2] TP=%d: experts sharded, %d per card (placement %s, %d shared per layer); "
-                     "%s exchanged %s%s%s\n", world, r0().expert_count, r0().place.source.c_str(), r0().place.shared,
-                     r0().exact_sums ? "slot rows (one-card sum order)" : "partial sums",
-                     p2p ? "by direct peer reads" : "through host staging", p2p ? "" : " (", p2p ? "" : (why + ")").c_str());
+                     "%s exchanged %s%s%s; attention heads %s\n", world, r0().expert_count, r0().place.source.c_str(),
+                     r0().place.shared, r0().exact_sums ? "slot rows (one-card sum order)" : "partial sums",
+                     p2p ? "by direct peer reads" : "through host staging", p2p ? "" : " (", p2p ? "" : (why + ")").c_str(),
+                     heads_mode());
     }
     // After a failure or reset (every queue drained): all ranks restart the exchange phases together.
     void resync_exchange() noexcept {
@@ -1967,6 +2279,23 @@ class Inkling2Graph final : public ModelGraph {
             rk->phase = 0;
             rk->fence.resync();
         }
+    }
+
+    // Prefix states: the one-card sum order (one card, replicated or exact expert-sharded TP give the same values, so
+    // a state moves between TP = 1, 2 and 4), or partial sums named by their TP width and expert placement. The NVFP4
+    // operand form (B70_INKLING_NV_COMPACT) is named too.
+    uint64_t compute_arithmetic_identity() const {
+        const auto& r = *ranks[0];
+        const bool partial = r.shard && !r.exact_sums;
+        ink_state::Xxh64 x(0x494e4b41524954ull);   // "INKARIT"
+        const uint32_t tag[3] = {partial ? 2u : 1u, r.compact_nv ? 1u : 0u, partial ? uint32_t(world) : 0u};
+        x.update(tag, sizeof(tag));
+        if (partial)
+            for (const auto& rk : ranks) {
+                x.update(&rk->place_mode, sizeof(rk->place_mode));
+                x.update(rk->place_host.data(), rk->place_host.size() * sizeof(int32_t));
+            }
+        return x.digest();
     }
 
     static int validate_world_size(size_t n) {
@@ -1985,6 +2314,18 @@ public:
         if (ctx <= 0 || ctx > gg.meta_i.at("inkling2.context_length") || batch <= 0)
             throw std::invalid_argument("Invalid Inkling context or prefill chunk");
         const auto model_weights = Inkling2Rank::validate_model(gg);
+        {   // the model's identity for prefix states: its tensor table (names, types, shapes, offsets) and sampled bytes
+            // of every tensor's data (ink_state::sample_bytes: its size and four 256-byte windows)
+            ink_state::Xxh64 id;
+            for (const auto* t : model_weights) {
+                id.update(t->name.data(), t->name.size());
+                id.update(&t->type, sizeof(t->type));
+                id.update(t->ne, sizeof(t->ne));
+                id.update(&t->offset, sizeof(t->offset));
+                ink_state::sample_bytes(id, t->host_ptr, t->nbytes);
+            }
+            model_id = id.digest();
+        }
         devs.reserve(size_t(world));
         // Peer reads: every card's context is the process-owned one of ink_p2p::ExchangePool, so the exchanged
         // buffers come from its bounded pool and their IPC exports are made once per process.
@@ -1999,6 +2340,7 @@ public:
             for (int r = 0; r < world; ++r)
                 ranks.push_back(std::unique_ptr<Inkling2Rank>(
                     new Inkling2Rank(gg, devs[size_t(r)], r, world, &coll, ctx, batch, r == 0)));
+            for (auto& rk : ranks) rk->pictures = &picture_rows;
             std::vector<Inkling2Rank*> rs;
             for (auto& rk : ranks) rs.push_back(rk.get());
             dump_head = r0().want_dump("result_output");
@@ -2007,6 +2349,7 @@ public:
             for (int p = 6; p < 18; ++p) Inkling2Rank::pack_layer_controls(rs, p);
             for (auto* rk : rs) rk->init_tail_buffers(dump_head);
             setup_exchange();
+            arith_id = compute_arithmetic_identity();
             Inkling2Rank::load_prefill_operands(rs, model_weights);
             Inkling2Rank::load_nv_raw_scales(rs);
             Inkling2Rank::load_decode_operands(rs, model_weights);
@@ -2056,6 +2399,385 @@ public:
     bool experts_sharded() const { return world > 1 && ranks[0]->shard; }
     // Expert-sharded TP with one-card slot-order sums (INK_TP_EXACT, default): outputs equal one card's, bit for bit.
     bool sums_exact() const { return world > 1 && ranks[0]->exact_sums; }
+    // Attention heads across the ranks (INK_TP_HEADS): "split" (every layer: 24 / TP query and 8 / TP KV heads per
+    // card), "split-full" (the full-attention layers only) or "replicated" (also TP = 1). Exact either way.
+    const char* heads_mode() const {
+        if (world == 1 || !ranks[0]->heads_split) return "replicated";
+        return std::all_of(ranks[0]->split_layer.begin(), ranks[0]->split_layer.end(), [](bool b) { return b; })
+            ? "split" : "split-full";
+    }
+
+    // ---- Pictures (inkling2_vision.hpp) --------------------------------------------------------------------------
+    // A picture's rows are fed as ids picture_id(key, 0 .. rows - 1), in the prompt where the picture goes; they
+    // replace the token rows and skip the token norm (at any TP). Keys are 0 .. picture_span - 1 (e.g. a hash of the
+    // picture) and a picture's ids are contiguous: key + rows <= picture_span (picture_key_fits), never wrapping.
+    static constexpr int32_t picture_id0 = Inkling2Rank::picture_id0;
+    static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
+    static bool picture_key_fits(uint64_t key, int64_t rows) {
+        return rows >= 1 && key < picture_span && key + uint64_t(rows) <= picture_span;
+    }
+    static int32_t picture_id(uint32_t key, int row) {
+        if (row < 0 || !picture_key_fits(key, int64_t(row) + 1))
+            throw std::invalid_argument("Inkling picture id: key " + std::to_string(key) + " row " + std::to_string(row) +
+                                        " is outside the id range (key + rows <= " + std::to_string(picture_span) + ")");
+        return picture_id0 + int32_t(key) + int32_t(row);
+    }
+    // The encoder on rank 0's card (its weights and buffers count against that card's reserve). INK_VISION_MAX_ROWS
+    // (default and at most 4096) rows per picture at most. A failed attach frees what it allocated (after a drain).
+    void attach_vision(const std::string& mmproj) {
+        if (vision) throw std::logic_error("Inkling2Graph: an image encoder is attached already");
+        const int max_rows = env_int("INK_VISION_MAX_ROWS", ink_vision::max_rows_limit);
+        (void)ink_vision::check_image_geometry(1, 1, max_rows);   // 1 .. 4096, std::invalid_argument otherwise
+        auto& d = r0();
+        const size_t prev_allocs = d.dc.allocs.size();
+        const size_t prev_vram = d.dc.total_vram_bytes;
+        try {
+            vision = std::make_unique<ink_vision::Encoder>(
+                mmproj, d.dc.q, [&d](size_t bytes) -> void* { return d.alloc<uint8_t>(bytes); }, max_rows, batch);
+            d.dc.q.wait_and_throw();
+        } catch (...) {
+            vision.reset();
+            try { d.dc.q.wait(); } catch (...) {}
+            while (d.dc.allocs.size() > prev_allocs) {
+                sycl::free(d.dc.allocs.back(), d.dc.ctx);
+                d.dc.allocs.pop_back();
+            }
+            d.dc.total_vram_bytes = prev_vram;
+            throw;
+        }
+        vision_path = mmproj;
+    }
+    bool has_vision() const { return bool(vision); }
+    const std::string& vision_file() const { return vision_path; }
+    size_t vision_vram_bytes() const { return vision ? vision->device_bytes() : 0; }
+    int max_picture_rows() const { return vision ? vision->max_picture_rows() : 0; }
+    double last_picture_seconds() const { return vision ? vision->last_seconds() : 0.0; }
+    bool is_picture(int32_t id) const { return id >= picture_id0 && picture_rows.count(id); }
+    // The digest of the row a picture id stands for now (nullopt: not registered).
+    std::optional<uint64_t> picture_digest(int32_t id) const {
+        const auto it = picture_digests.find(id);
+        return it == picture_digests.end() ? std::nullopt : std::optional<uint64_t>(it->second);
+    }
+    // The identity of a picture for the encoder attached: XXH64 of (w, h, RGB bytes) seeded with its projector identity.
+    uint64_t picture_content(const uint8_t* rgb, size_t rgb_len, int w, int h) const {
+        if (!vision) throw std::logic_error("Inkling2Graph: no image encoder (attach_vision)");
+        ink_state::Xxh64 x(vision->projector_identity());
+        const int32_t dims[2] = {w, h};
+        x.update(dims, sizeof(dims));
+        x.update(rgb, rgb_len);
+        return x.digest();
+    }
+    // The rows (count x 2304) of an 8-bit RGB picture, w x h, rows top first (rgb_len: exactly w x h x 3 bytes);
+    // nothing registered.
+    int encode_picture(const uint8_t* rgb, size_t rgb_len, int w, int h, PageAlignedBuffer<float>& rows) {
+        if (!vision) throw std::logic_error("Inkling2Graph: no image encoder (attach_vision)");
+        int count = 0;
+        vision->encode(rgb, rgb_len, w, h, rows, count);
+        return count;
+    }
+    // Encode and register a picture under key. A picture already held under that key with the same content (pixels,
+    // size, encoder) is reused (*cached = true); other content under a held key is refused (image-id-collision).
+    // Geometry and the id range are checked before anything is encoded or changed.
+    int add_picture(uint32_t key, const uint8_t* rgb, size_t rgb_len, int w, int h, bool* cached = nullptr) {
+        if (!vision) throw std::logic_error("Inkling2Graph: no image encoder (attach_vision)");
+        const auto geo = ink_vision::check_image_geometry(w, h, vision->max_picture_rows());
+        if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("Inkling picture: RGB data of the wrong size");
+        if (!picture_key_fits(key, geo.rows))
+            throw std::invalid_argument("image key " + std::to_string(key) + " with " + std::to_string(geo.rows) +
+                                        " rows leaves the picture id range (key + rows <= " + std::to_string(picture_span) +
+                                        ")");
+        const uint64_t content = picture_content(rgb, rgb_len, w, h);
+        if (const auto it = pics.find(key); it != pics.end()) {
+            if (it->second.content != content || it->second.w != w || it->second.h != h)
+                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
+            it->second.used = ++picture_clock;
+            if (cached) *cached = true;
+            return it->second.count;
+        }
+        PageAlignedBuffer<float> rows;
+        const int count = encode_picture(rgb, rgb_len, w, h, rows);
+        add_picture_rows(key, std::move(rows), count, w, h, content);
+        if (cached) *cached = false;
+        return count;
+    }
+    // Register rows computed elsewhere (content: the picture's identity; 0 = the rows' own digest). Held rows stay
+    // within INK_VISION_HOST_MB (default 256) MiB: a picture larger than that is refused before anything changes; the
+    // new picture's maps and accounting are committed together (or not at all); then the least recently registered or
+    // reused other pictures go until the held rows fit.
+    void add_picture_rows(uint32_t key, PageAlignedBuffer<float>&& rows, int count, int w, int h, uint64_t content = 0) {
+        if (count < 1 || rows.count != size_t(count) * width) throw std::invalid_argument("Inkling picture rows");
+        if (!picture_key_fits(key, count))
+            throw std::invalid_argument("image key " + std::to_string(key) + " with " + std::to_string(count) +
+                                        " rows leaves the picture id range");
+        if (pics.count(key)) throw std::invalid_argument("image-id-collision");
+        for (int r = 0; r < count; ++r)
+            if (picture_rows.count(picture_id(key, r))) throw std::invalid_argument("image-id-collision");
+        const size_t nb = rows.count * sizeof(float);
+        const size_t cap = size_t(std::max(1, env_int("INK_VISION_HOST_MB", 256))) << 20;
+        if (nb > cap)
+            throw std::invalid_argument("picture of " + std::to_string(nb >> 20) + " MiB exceeds INK_VISION_HOST_MB (" +
+                                        std::to_string(cap >> 20) + " MiB)");
+        std::vector<uint64_t> digests(static_cast<size_t>(count));
+        for (int r = 0; r < count; ++r)
+            digests[size_t(r)] = ink_state::Xxh64::of(rows.data() + size_t(r) * width, size_t(width) * sizeof(float));
+        if (!content) content = ink_state::Xxh64::of(rows.data(), nb);
+        picture_rows.reserve(picture_rows.size() + size_t(count));
+        picture_digests.reserve(picture_digests.size() + size_t(count));
+        const auto [it, fresh] = pics.try_emplace(key);
+        (void)fresh;
+        try {
+            Picture& p = it->second;
+            p.rows = std::move(rows);
+            p.count = count;
+            p.w = w;
+            p.h = h;
+            p.content = content;
+            p.used = ++picture_clock;
+            for (int r = 0; r < count; ++r) {
+                const int32_t id = picture_id(key, r);
+                picture_rows.emplace(id, p.rows.data() + size_t(r) * width);
+                picture_digests.emplace(id, digests[size_t(r)]);
+            }
+        } catch (...) {
+            for (int r = 0; r < count; ++r) {
+                picture_rows.erase(picture_id0 + int32_t(key) + r);
+                picture_digests.erase(picture_id0 + int32_t(key) + r);
+            }
+            pics.erase(it);
+            throw;
+        }
+        picture_bytes += nb;
+        while (picture_bytes > cap) {
+            auto lru = pics.end();
+            for (auto i = pics.begin(); i != pics.end(); ++i)
+                if (i->first != key && (lru == pics.end() || i->second.used < lru->second.used)) lru = i;
+            if (lru == pics.end()) break;
+            drop_picture(lru->first);
+        }
+    }
+    void drop_picture(uint32_t key) {
+        const auto it = pics.find(key);
+        if (it == pics.end()) return;
+        for (int r = 0; r < it->second.count; ++r) {
+            picture_rows.erase(picture_id0 + int32_t(it->first) + r);
+            picture_digests.erase(picture_id0 + int32_t(it->first) + r);
+        }
+        picture_bytes -= it->second.rows.count * sizeof(float);
+        pics.erase(it);
+    }
+
+    // ---- Prefix state (inkling2_cache.hpp): in-memory snapshot and cache file, one-card layout at any TP ----------
+    uint64_t model_identity() const { return model_id; }
+    uint64_t arithmetic_identity() const { return arith_id; }
+    // What a state of this graph must be (model, arithmetic, sizes, positions kept, drafter context geometry).
+    ink_state::Geometry state_geometry() const {
+        using R = Inkling2Rank;
+        ink_state::Geometry g;
+        g.model_id = model_id;
+        g.arith_id = arith_id;
+        g.applications = R::applications;
+        g.kv_width = R::kv_width;
+        g.conv_stride = R::conv_stride;
+        g.vocab = vocab;
+        g.fcat = ink_df2::FCAT;
+        g.tap_window = ink_df2::WIN - 1;
+        for (int il = 0; il < R::applications; ++il)
+            g.keep[size_t(il)] = il % 6 == 5 ? std::numeric_limits<uint64_t>::max() : uint64_t(R::window);
+        return g;
+    }
+    // DFlash-2: keep the drafter's context inputs (target taps) of the last WIN positions on rank 0 (WIN x FCAT
+    // floats, 72 MiB) so a state carries them. Before the first step. (A restore injects a state's taps either way.)
+    void keep_draft_context() {
+        if (!df2) throw std::logic_error("Inkling drafter context: attach the DFlash-2 drafter first");
+        if (position) throw std::logic_error("Inkling drafter context: call before the first step");
+        auto& d = r0();
+        if (!d.tap_ring) d.tap_ring = d.alloc<float>(size_t(ink_df2::WIN) * ink_df2::FCAT);
+        tap_lo = tap_hi = 0;
+    }
+    bool keeps_draft_context() const { return ranks[0]->tap_ring != nullptr; }
+    // The header of the state capture_state() would take now (positions kept, pictures, taps; next unset).
+    ink_state::Header state_header() const {
+        using R = Inkling2Rank;
+        ink_state::Header h{};
+        std::memcpy(h.magic, ink_state::file_magic, sizeof(h.magic));
+        h.model_id = model_id;
+        h.arith_id = arith_id;
+        h.n = uint64_t(std::max(position, 0));
+        h.applications = R::applications;
+        h.kv_width = R::kv_width;
+        h.conv_stride = R::conv_stride;
+        h.vocab = vocab;
+        h.next = -1;
+        h.picture_count = fed_pictures.size();
+        for (int il = 0; il < R::applications; ++il) {
+            const auto& hist = ranks[0]->history[size_t(il)];
+            const bool linear = hist.mask == std::numeric_limits<int>::max();
+            h.count[il] = uint64_t(linear ? position : std::min(position, hist.stride));
+        }
+        if (const int tc = state_tap_rows()) {
+            h.fcat = uint64_t(ink_df2::FCAT);
+            h.tap_count = uint64_t(tc);
+        }
+        return h;
+    }
+    // Host bytes of the state capture_state() would take now (the retained copy; its transfer scratch is bounded
+    // apart: Inkling2Rank::state_piece positions).
+    size_t capture_bytes() const { return position > 0 ? size_t(ink_state::state_bytes(state_header())) : 0; }
+    // A state that ids can continue from: ids start with its tokens, and each picture id among them stands for the
+    // same row now (registered, same digest) as when the state was taken.
+    bool state_matches(const ink_state::State& st, const std::vector<int32_t>& ids) const {
+        if (!st.fits(ids)) return false;
+        for (const auto& slot : st.pictures) {
+            if (slot.pos >= ids.size()) return false;
+            const auto d = picture_digest(ids[size_t(slot.pos)]);
+            if (!d || *d != slot.digest) return false;
+        }
+        return true;
+    }
+    // The state after the tokens read so far (tokens: exactly those, current_pos() of them) once the last step
+    // computed its logits row (a prompt's last chunk, a one-row step, or accept()).
+    ink_state::State capture_state(const std::vector<int32_t>& tokens) {
+        using R = Inkling2Rank;
+        if (!usable || checked_rows) throw std::logic_error("Inkling state: finish the step (accept the checked rows) first");
+        if (position < 1 || tokens.size() != size_t(position))
+            throw std::invalid_argument("Inkling state: the tokens must be the positions read");
+        if (last_row < 0 || last_row >= valid_logits_rows || committed_next < 0)
+            throw std::logic_error("Inkling state: no logits row to keep");
+        if (const std::string err = ink_state::tokens_error(tokens, fed_pictures, uint64_t(vocab)); !err.empty())
+            throw std::invalid_argument("Inkling state: " + err + " (the tokens must be the positions read)");
+        wait_all();
+        ink_state::State st;
+        st.h = state_header();
+        st.h.next = committed_next;
+        st.tokens = tokens;
+        st.pictures = fed_pictures;
+        ink_state::DrainOnThrow drain(all_queues());   // after st: an unwinding copy finishes before st is freed
+        {
+            const auto row = logits_row(last_row);
+            st.logits.resize(row.size());
+            std::copy(row.begin(), row.end(), st.logits.data());
+        }
+        if (ink_state::argmax_row(st.logits.data(), st.logits.count) != committed_next)
+            throw std::logic_error("Inkling state: the committed token is not the arg-max of the kept logits row");
+        st.conv.resize(conv_all);
+        {
+            PageAlignedBuffer<float> local;
+            local.resize(conv_all);
+            ink_state::DrainOnThrow drain_local(all_queues());
+            for (auto& rk : ranks) {
+                ink_state::copy_wait(rk->dc.q, local.data(), rk->bs.conv[rk->block_parity], conv_all * sizeof(float));
+                rk->conv_to_canonical(local.data(), st.conv.data(), rk->rank == 0);
+            }
+        }
+        st.kv.resize(st.kv_halfs());
+        {
+            PageAlignedBuffer<uint16_t> part;   // kv_rows sizes it (at most Inkling2Rank::state_piece positions)
+            ink_state::DrainOnThrow drain_part(all_queues());
+            for (int il = 0; il < R::applications; ++il) {
+                const int cnt = int(st.h.count[il]);
+                uint16_t* krows = st.kv.data() + st.kv_offset(il);
+                for (auto& rk : ranks)
+                    if (rk->rank == 0 || rk->split_layer[size_t(R::physical_of(il))])
+                        rk->kv_rows(il, position - cnt, cnt, krows, krows + size_t(cnt) * R::kv_width, part);
+            }
+        }
+        if (const int tc = int(st.h.tap_count)) {
+            auto& d = r0();
+            st.taps.resize(size_t(tc) * ink_df2::FCAT);
+            ink_state::slot_runs(position - tc, position, ink_df2::WIN - 1, [&](int64_t sl, int64_t first, int64_t cnt) {
+                ink_state::copy_wait(d.dc.q, st.taps.data() + size_t(first) * ink_df2::FCAT,
+                                     d.tap_ring + size_t(sl) * ink_df2::FCAT, size_t(cnt) * ink_df2::FCAT * sizeof(float));
+            });
+        }
+        return st;
+    }
+    // Starts a request from a state (reset, then the state's positions and logits row as they were); returns the
+    // token chosen after its last position (the next one to feed). Everything is checked before anything changes.
+    // With a drafter, its context is rebuilt from the state's taps whether or not this graph keeps a tap ring (a
+    // state without them: no drafts for the next WIN - 1 positions; the emitted tokens are the same).
+    int32_t restore_state(const ink_state::State& st) {
+        using R = Inkling2Rank;
+        const auto& h = st.h;
+        if (const std::string err = ink_state::header_error(h, state_geometry(), uint64_t(capacity), false); !err.empty())
+            throw std::invalid_argument("Inkling state: " + err);
+        if (st.tokens.size() != h.n || st.pictures.size() != h.picture_count || st.logits.count != size_t(vocab) ||
+            st.conv.count != conv_all || st.kv.count != st.kv_halfs() || st.taps.count != size_t(h.tap_count * h.fcat))
+            throw std::invalid_argument("Inkling state: inconsistent sizes");
+        if (const std::string err = ink_state::tokens_error(st.tokens, st.pictures, uint64_t(vocab)); !err.empty())
+            throw std::invalid_argument("Inkling state: " + err);
+        if (ink_state::argmax_row(st.logits.data(), st.logits.count) != h.next)
+            throw std::invalid_argument("Inkling state: its next token is not the arg-max of its logits row");
+        const int n = int(h.n);
+        reset();
+        usable = false;
+        try {
+            PageAlignedBuffer<float> local;
+            local.resize(conv_all);
+            PageAlignedBuffer<uint16_t> part;
+            ink_state::DrainOnThrow drain(all_queues());   // after local / part
+            for (auto& rk : ranks) {
+                rk->conv_from_canonical(st.conv.data(), local.data());
+                rk->block_parity = 0;
+                ink_state::copy_wait(rk->dc.q, rk->bs.conv[0], local.data(), conv_all * sizeof(float));
+                for (int il = 0; il < R::applications; ++il) {
+                    const auto& hist = rk->history[size_t(il)];
+                    const bool linear = hist.mask == std::numeric_limits<int>::max();
+                    const int cnt = int(h.count[il]), k = linear ? cnt : std::min(cnt, hist.stride);
+                    const uint16_t* krows = st.kv.data() + st.kv_offset(il) + size_t(cnt - k) * R::kv_width;
+                    rk->kv_load(il, n - k, k, krows, krows + size_t(cnt) * R::kv_width, part);
+                }
+                const int nv = std::min(rk->head_rows, vocab - rk->head_first);
+                if (nv > 0)
+                    ink_state::copy_wait(rk->dc.q, rk->logits_buf, st.logits.data() + rk->head_first, size_t(nv) * sizeof(float));
+            }
+            position = n;
+            fed_pictures = st.pictures;
+            tap_lo = tap_hi = n;
+            if (df2) {
+                seen = st.tokens;
+                auto& d = r0();
+                df2->reset();
+                if (const int tc = int(h.tap_count)) {   // header_error: tc == min(n, WIN - 1), fcat == FCAT
+                    if (d.tap_ring) {
+                        ink_state::slot_runs(n - tc, n, ink_df2::WIN - 1, [&](int64_t sl, int64_t first, int64_t cnt) {
+                            ink_state::copy_wait(d.dc.q, d.tap_ring + size_t(sl) * ink_df2::FCAT,
+                                                 st.taps.data() + size_t(first) * ink_df2::FCAT,
+                                                 size_t(cnt) * ink_df2::FCAT * sizeof(float));
+                        });
+                        for (int p = n - tc; p < n;) {
+                            const int sl = p % ink_df2::WIN, len = std::min({n - p, ink_df2::WIN - sl, batch});
+                            df2->inject(d.tap_ring + size_t(sl) * ink_df2::FCAT, p, len);
+                            p += len;
+                        }
+                        tap_lo = n - tc;
+                    } else {   // no ring kept: through the step tap buffer (batch rows), piece by piece
+                        for (int p = n - tc; p < n;) {
+                            const int len = std::min(n - p, batch);
+                            ink_state::copy_wait(d.dc.q, d.taps, st.taps.data() + size_t(p - (n - tc)) * ink_df2::FCAT,
+                                                 size_t(len) * ink_df2::FCAT * sizeof(float));
+                            df2->inject(d.taps, p, len);
+                            d.dc.q.wait_and_throw();   // the next piece reuses d.taps
+                            p += len;
+                        }
+                    }
+                } else {
+                    draft_cold_until = n + ink_df2::WIN - 1;
+                    std::fprintf(stderr, "[inkling2] state without drafter context: no drafts before position %d\n",
+                                 draft_cold_until);
+                }
+            }
+            wait_all();
+        } catch (...) {
+            drain_all();
+            throw;   // usable stays false: reset() before the next request
+        }
+        checked_ids[0] = int32_t(h.next);
+        committed_next = int32_t(h.next);
+        last_row = 0;
+        valid_logits_rows = 1;
+        usable = true;
+        return int32_t(h.next);
+    }
 
     void reset() override {
         usable = false;
@@ -2067,9 +2789,13 @@ public:
         position = 0;
         last_row = -1;
         valid_logits_rows = 0;
+        committed_next = -1;
         checked_rows = 0;
         future_tokens = 0;
         seen.clear();
+        fed_pictures.clear();
+        tap_lo = tap_hi = 0;
+        draft_cold_until = 0;
         if (df2) df2->reset();
         finish_request_stats(stderr);
         spec = SpecState{};
@@ -2106,14 +2832,18 @@ public:
         if (df2) {
             ScopedProfSink sink(r0().profile(1), "drafter context");
             df2->inject(r0().taps, pos0, k);
+            ring_put(pos0, k, r0().taps);
         }
         wait_all();
+        if (df2) taps_written(pos0, pos0 + k);
         if (k < m) {
             position -= m - k;
             if (df2) seen.resize(size_t(position));
+            std::erase_if(fed_pictures, [&](const ink_state::PictureSlot& p) { return p.pos >= uint64_t(position); });
         }
         checked_rows = 0;
         last_row = k - 1;
+        committed_next = checked_ids[size_t(k - 1)];
         usable = true;
     }
 
@@ -2146,13 +2876,19 @@ public:
         if (vocab_list.empty())
             if (const char* v = std::getenv("INK_DF2_VOCAB")) vocab_list = v;
         auto& d = r0();
-        ink_df2::Target t{d.weights.at("token_embd.weight"), d.weight_f32("token_embd_norm.weight"),
-                          reinterpret_cast<const uint32_t*>(d.weights.at("output.weight"))};
         const size_t prev_allocs = d.dc.allocs.size();
         const size_t prev_vram = d.dc.total_vram_bytes;
         float* new_taps = nullptr;
         std::unique_ptr<ink_df2::Drafter> new_df2;
+        const bool card_table = d.weights.contains("token_embd.weight");
         try {
+            if (!card_table) {   // host-embedding ranks: the drafter reads anchor rows on rank 0's card
+                auto* table = d.alloc<uint8_t>(d.embd_owned.count);
+                ink_state::copy_wait(d.dc.q, table, d.embd_owned.data(), d.embd_owned.count);
+                d.weights.emplace("token_embd.weight", table);
+            }
+            ink_df2::Target t{d.weights.at("token_embd.weight"), d.weight_f32("token_embd_norm.weight"),
+                              reinterpret_cast<const uint32_t*>(d.weights.at("output.weight"))};
             new_taps = d.alloc<float>(size_t(batch) * ink_df2::FCAT);
             new_df2 = std::make_unique<ink_df2::Drafter>(
                 draft_gguf_path, d.dc.q, t, batch,
@@ -2161,6 +2897,7 @@ public:
         } catch (...) {
             d.dc.q.wait();
             new_df2.reset();
+            if (!card_table) d.weights.erase("token_embd.weight");
             while (d.dc.allocs.size() > prev_allocs) {
                 sycl::free(d.dc.allocs.back(), d.dc.ctx);
                 d.dc.allocs.pop_back();
@@ -2232,7 +2969,9 @@ public:
             const int st = sp.find(seen, H, nn);
             if (st < 0) continue;
             lnn = nn;
-            for (int j = st + nn; j < H && int(gl.size()) < std::min(spec_max, room); ++j) gl.push_back(seen[size_t(j)]);
+            // (a picture row is never a guess: the target only picks tokens)
+            for (int j = st + nn; j < H && int(gl.size()) < std::min(spec_max, room) && seen[size_t(j)] < vocab; ++j)
+                gl.push_back(seen[size_t(j)]);
         }
         seen.pop_back();
         const float ql = lnn ? float(sp.lk_k[lnn] / sp.lk_n[lnn]) : 0.0f;
@@ -2240,6 +2979,7 @@ public:
         if (skipd) ++sp.lk_skipped;
         if (position >= qmin && sp.skip_drafts > 0) { skipd = true; --sp.skip_drafts; ++sp.draft_skipped; }
         if (capacity - position < ink_df2::B + 1) skipd = true;
+        if (position < draft_cold_until) skipd = true;   // restored without the drafter's context
         const bool drafted = room > 0 && !skipd;
         std::vector<int32_t> g;
         float probs[ink_df2::MAX_DRAFT]{};
@@ -2448,12 +3188,18 @@ private:
         if (!tokens || m < 1 || m > batch || m > capacity - position)
             throw std::invalid_argument("Invalid Inkling token count or context overflow");
         for (int i = 0; i < m; ++i)
-            if (tokens[i] < 0 || tokens[i] >= vocab) throw std::out_of_range("Inkling token ID");
+            if (tokens[i] < 0 || (tokens[i] >= vocab && !is_picture(tokens[i]))) throw std::out_of_range("Inkling token ID");
+        // The rows the picture ids stand for now (a state records them).
+        std::vector<ink_state::PictureSlot> new_pictures;
+        for (int i = 0; i < m; ++i)
+            if (tokens[i] >= picture_id0) new_pictures.push_back({uint64_t(position) + uint64_t(i), picture_digests.at(tokens[i])});
         usable = false;
         last_row = -1;
         valid_logits_rows = 0;
+        committed_next = -1;
         const bool keep = is_check && m > 1;
         bool capture_taps = true;
+        int ring_from = m;   // the first row of this step whose taps reach the drafter-context ring
         std::function<void()> inject;
         if (df2 && !is_check) {
             // Prompt rows more than a window before the end of the prompt are never read by a draft.
@@ -2462,9 +3208,12 @@ private:
             // A wholly skipped span updates the draft cursors without reading taps.
             // Keep the callback and continue capturing checks for the subsequent accept().
             capture_taps = skip < m;
+            ring_from = std::min(m, std::max(skip, m - ink_df2::WIN));
             inject = [this, m, skip] {
                 ScopedProfSink inj(r0().profile(m), "drafter context");
                 df2->inject(r0().taps, position, m, skip);
+                const int from = std::max(skip, m - ink_df2::WIN);
+                ring_put(position + from, m - from, r0().taps + size_t(from) * ink_df2::FCAT);
             };
         }
         const std::function<void()> none;
@@ -2485,9 +3234,14 @@ private:
         }
         future_tokens = 0;
         if (df2) seen.insert(seen.end(), tokens, tokens + m);
+        if (df2 && !is_check) taps_written(position + ring_from, position + m);
+        fed_pictures.insert(fed_pictures.end(), new_pictures.begin(), new_pictures.end());
         position += m;
         valid_logits_rows = rows;
         last_row = rows ? rows - 1 : -1;
+        // Slot 0 holds the last row's pick after a regular step (world 1: run_step; TP: merge_picks of one row); a
+        // check's picks wait for accept().
+        committed_next = rows && !keep ? checked_ids[0] : -1;
         usable = true;
     }
 };

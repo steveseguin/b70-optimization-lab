@@ -18,10 +18,19 @@
 #include "../b70-engine/src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "../b70-engine/tools/b70_cli_args.hpp"
+#include "xe2_inkling_ops.hpp"
+#include "../b70-engine/src/models/inkling2_vision.hpp"   // includes inkling2_cache.hpp
+
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <functional>
 #include <cassert>
 #include <cmath>
 #include <iterator>
@@ -4505,6 +4514,374 @@ static void test_wave8v_tracka_fixes() {
     wave8v::test_cli_args();
 }
 
+// ---- Wave-8W Codex audit fixes (host-only parts) -------------------------------------------------------------------
+namespace wave8w {
+namespace st = b70::ink_state;
+namespace fs = std::filesystem;
+
+static fs::path scratch_dir(const char* tag) {
+    const fs::path d = fs::temp_directory_path() / (std::string("b70-w8w-") + tag + "-" + std::to_string(::getpid()));
+    fs::remove_all(d);
+    fs::create_directories(d);
+    return d;
+}
+static bool throws_with(const std::function<void()>& f, const char* what) {
+    try {
+        f();
+    } catch (const std::exception& e) {
+        if (std::strstr(e.what(), what)) return true;
+        std::fprintf(stderr, "    unexpected message: %s (wanted '%s')\n", e.what(), what);
+        return false;
+    }
+    std::fprintf(stderr, "    no exception (wanted '%s')\n", what);
+    return false;
+}
+static size_t temp_files(const fs::path& d) {
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(d))
+        if (e.path().filename().string().find(".tmp.") != std::string::npos) ++n;
+    return n;
+}
+
+static void test_xxh64() {
+    assert(st::Xxh64::of("", 0) == 0xEF46DB3751D8E999ull);
+    assert(st::Xxh64::of("abc", 3) == 0x44BC2CF5AD770999ull);
+    std::vector<uint8_t> buf(1000);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = uint8_t((i * 31 + 7) & 0xff);
+    // Reference values from the system libxxhash (XXH64(buf, n, seed)).
+    struct V { size_t n; uint64_t seed, want; };
+    for (const V v : {V{1000, 0, 0x99594f4828043d35ull}, V{1000, 12345, 0xcbd42ae414e71a03ull}, V{31, 0, 0x4a74f3a1a39ad4a1ull},
+                      V{32, 0, 0x8d57d6a4671cc43dull}, V{33, 7, 0x338dacb2402dbbbfull}, V{100, 0, 0xefa0ad2d3e70c151ull}}) {
+        assert(st::Xxh64::of(buf.data(), v.n, v.seed) == v.want);
+        // Streaming in uneven pieces gives the same digest.
+        for (size_t piece : {size_t(1), size_t(5), size_t(31), size_t(33), size_t(64)}) {
+            st::Xxh64 x(v.seed);
+            for (size_t at = 0; at < v.n; at += piece) x.update(buf.data() + at, std::min(piece, v.n - at));
+            assert(x.digest() == v.want);
+        }
+    }
+    // sample_bytes: small tensors whole, large ones by size + four windows; a changed sampled byte changes the id.
+    std::vector<uint8_t> big(1 << 16, 3);
+    st::Xxh64 a, b;
+    st::sample_bytes(a, big.data(), big.size());
+    big[big.size() / 3 + 7] ^= 1;
+    st::sample_bytes(b, big.data(), big.size());
+    assert(a.digest() != b.digest());
+    st::Xxh64 c, d;
+    st::sample_bytes(c, big.data(), big.size());
+    st::sample_bytes(d, big.data(), big.size() - 1);
+    assert(c.digest() != d.digest());
+    const float nanf = std::numeric_limits<float>::quiet_NaN();
+    const float r1[] = {nanf, 1.0f, 3.0f, 3.0f, 2.0f};
+    const float r2[] = {nanf, nanf};
+    const float r3[] = {-std::numeric_limits<float>::infinity(), -1.0f};
+    assert(st::argmax_row(r1, 5) == 2 && st::argmax_row(r2, 2) == 0 && st::argmax_row(r3, 2) == 1);
+    std::printf("[PASS] Wave-8W XXH64 (libxxhash vectors, streaming), sampled weight identity, head arg-max (NaN, ties)\n");
+}
+
+// A small state: 3 applications (0 full attention, 1 and 2 windowed by 2), 8-wide KV, 16-entry vocabulary, a drafter
+// context of 3 tap rows of 4 floats, 5 positions with two picture rows.
+static st::Geometry small_geometry() {
+    st::Geometry g;
+    g.model_id = 0x1111; g.arith_id = 0x2222; g.applications = 3; g.kv_width = 8; g.conv_stride = 5; g.vocab = 16;
+    g.fcat = 4; g.tap_window = 3;
+    g.keep[0] = UINT64_MAX; g.keep[1] = 2; g.keep[2] = 2;
+    return g;
+}
+static st::State small_state(const st::Geometry& g, int32_t salt) {
+    st::State s;
+    std::memcpy(s.h.magic, st::file_magic, 8);
+    s.h.model_id = g.model_id; s.h.arith_id = g.arith_id; s.h.n = 5; s.h.applications = g.applications;
+    s.h.kv_width = g.kv_width; s.h.conv_stride = g.conv_stride; s.h.vocab = g.vocab; s.h.fcat = g.fcat;
+    s.h.tap_count = 3; s.h.picture_count = 2;
+    s.h.count[0] = 5; s.h.count[1] = 2; s.h.count[2] = 2;
+    s.tokens = {1 + salt % 8, 2, st::picture_id0, st::picture_id0 + 1, 3};
+    s.pictures = {{2, 0xAAAA0000ull + uint64_t(salt)}, {3, 0xBBBB}};
+    s.logits.resize(16);
+    for (int i = 0; i < 16; ++i) s.logits[size_t(i)] = float((i * 7 + salt) % 16) * 0.5f;
+    s.h.next = st::argmax_row(s.logits.data(), 16);
+    s.conv.resize(15);
+    for (size_t i = 0; i < 15; ++i) s.conv[i] = float(i) * 0.25f - float(salt);
+    s.kv.resize(s.kv_halfs());
+    for (size_t i = 0; i < s.kv.count; ++i) s.kv[i] = uint16_t(i * 13 + size_t(salt));
+    s.taps.resize(12);
+    for (size_t i = 0; i < 12; ++i) s.taps[i] = float(i) + 0.5f * float(salt);
+    return s;
+}
+static bool same_state(const st::State& a, const st::State& b) {
+    auto eq = [](const auto& x, const auto& y) {
+        return x.count == y.count && (x.count == 0 || std::memcmp(x.data(), y.data(), x.count * sizeof(x[0])) == 0);
+    };
+    return a.h.n == b.h.n && a.h.next == b.h.next && a.tokens == b.tokens && a.pictures == b.pictures &&
+           std::memcmp(a.h.count, b.h.count, sizeof(a.h.count)) == 0 && eq(a.logits, b.logits) && eq(a.conv, b.conv) &&
+           eq(a.kv, b.kv) && eq(a.taps, b.taps);
+}
+static void patch_file(const fs::path& p, uint64_t off, uint8_t xor_mask) {
+    std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(std::streamoff(off));
+    char c = 0;
+    f.read(&c, 1);
+    c = char(uint8_t(c) ^ xor_mask);
+    f.seekp(std::streamoff(off));
+    f.write(&c, 1);
+}
+
+static void test_state_file() {
+    const fs::path dir = scratch_dir("state");
+    const st::Geometry g = small_geometry();
+    const st::State s = small_state(g, 0);
+    assert(s.kv_halfs() == 2 * (5 + 2 + 2) * 8);
+    const std::string path = (dir / "p.inkn").string();
+    const size_t wrote = st::save_file(s, path);
+    assert(wrote == st::state_bytes(s.h) && wrote == s.bytes() && fs::file_size(path) == wrote);
+    assert(temp_files(dir) == 0);
+    const st::State r = st::load_file(path, g, 5);
+    assert(same_state(s, r));
+    assert(std::memcmp(r.h.magic, "INKN0002", 8) == 0 && r.h.header_digest != 0 && r.h.payload_digest != 0);
+    assert(st::file_tokens(path, g, 5) == s.tokens);
+    assert(st::file_tokens(path, g, 4).empty());
+    assert(throws_with([&] { (void)st::load_file(path, g, 4); }, "context is too small"));
+    // A state is reused by requests that start with its tokens: equal length included, shorter or different not.
+    assert(r.fits(s.tokens));
+    std::vector<int32_t> longer = s.tokens;
+    longer.push_back(9);
+    assert(r.fits(longer) && !r.fits(std::vector<int32_t>(s.tokens.begin(), s.tokens.end() - 1)));
+    longer[0] = 7;
+    assert(!r.fits(longer));
+    // Another model, arithmetic or geometry is refused.
+    auto with = [&](auto&& edit) { st::Geometry w = g; edit(w); return w; };
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.model_id ^= 1; }), 5); }, "another model"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.arith_id ^= 1; }), 5); }, "another arithmetic"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.vocab = 32; }), 5); }, "engine geometry"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.kv_width = 16; }), 5); }, "engine geometry"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.tap_window = 4; }), 5); }, "drafter context"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.fcat = 0; }), 5); }, "drafter context"));
+    assert(throws_with([&] { (void)st::load_file(path, with([](st::Geometry& w) { w.keep[1] = 3; }), 5); }, "position count"));
+    // Corruption anywhere is refused: header bytes, payload bytes, the magic, a short or long file.
+    const std::vector<char> good = [&] {
+        std::ifstream f(path, std::ios::binary);
+        return std::vector<char>(std::istreambuf_iterator<char>(f), {});
+    }();
+    auto reset = [&] { std::ofstream(path, std::ios::binary | std::ios::trunc).write(good.data(), std::streamsize(good.size())); };
+    patch_file(path, offsetof(st::Header, conv_stride), 0x01);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "header checksum"));
+    reset();
+    patch_file(path, offsetof(st::Header, reserved), 0x01);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "header checksum"));
+    reset();
+    patch_file(path, 7, 0x03);   // INKN0002 -> INKN0001
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "magic INKN0002"));
+    reset();
+    // Payload bytes: a token still in the vocabulary (1 -> 0), a picture digest, the middle (KV), the last tap byte.
+    for (const auto& [off, mask] : {std::pair<uint64_t, uint8_t>{sizeof(st::Header), 0x01},
+                                   std::pair<uint64_t, uint8_t>{sizeof(st::Header) + 20 + 8, 0x40},
+                                   std::pair<uint64_t, uint8_t>{sizeof(st::Header) + (good.size() - sizeof(st::Header)) / 2, 0x40},
+                                   std::pair<uint64_t, uint8_t>{good.size() - 1, 0x40}}) {
+        patch_file(path, off, mask);
+        assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "payload checksum"));
+        reset();
+    }
+    // A token pushed out of the vocabulary or a picture slot moved is refused before the large buffers are allocated.
+    patch_file(path, sizeof(st::Header) + 4, 0x40);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "outside the vocabulary"));
+    reset();
+    patch_file(path, sizeof(st::Header) + 20, 0x01);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "picture slots do not match"));
+    reset();
+    fs::resize_file(path, good.size() - 1);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "size does not match"));
+    reset();
+    std::ofstream(path, std::ios::binary | std::ios::app).put('\0');
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "size does not match"));
+    fs::resize_file(path, 100);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "shorter than its header"));
+    reset();
+    assert(same_state(s, st::load_file(path, g, 5)));
+    // A saved pick that is not the arg-max of the saved logits row (consistent checksums) is refused on load.
+    st::State bad = small_state(g, 0);
+    bad.h.next = (bad.h.next + 1) % 16;
+    st::save_file(bad, path);
+    assert(throws_with([&] { (void)st::load_file(path, g, 5); }, "arg-max"));
+    // Tokens and picture slots must agree; inconsistent states are never written.
+    std::vector<st::PictureSlot> pics = s.pictures;
+    assert(st::tokens_error(s.tokens, pics, 16).empty());
+    assert(!st::tokens_error(s.tokens, {pics[0]}, 16).empty());
+    pics[1].pos = 4;
+    assert(!st::tokens_error(s.tokens, pics, 16).empty());
+    assert(!st::tokens_error({1, 16}, {}, 16).empty() && !st::tokens_error({-1}, {}, 16).empty());
+    assert(!st::tokens_error({1}, {{0, 1}}, 16).empty());
+    st::State wrong = small_state(g, 0);
+    wrong.tokens[4] = 99;
+    assert(throws_with([&] { st::save_file(wrong, path); }, "outside the vocabulary"));
+    wrong = small_state(g, 0);
+    wrong.kv.resize(wrong.kv.count - 1);
+    assert(throws_with([&] { st::save_file(wrong, path); }, "nothing consistent"));
+    assert(temp_files(dir) == 0);
+    // Header checks without a file.
+    st::Header h = s.h;
+    assert(st::header_error(h, g, 5, false).empty());
+    h.next = 16;
+    assert(st::header_error(h, g, 5, false) == "invalid next token");
+    h = s.h; h.next = -1;
+    assert(st::header_error(h, g, 5, false) == "invalid next token");
+    h = s.h; h.n = 0;
+    assert(st::header_error(h, g, 5, false) == "holds no positions");
+    h = s.h; h.count[5] = 1;
+    assert(st::header_error(h, g, 5, false) == "invalid position count");
+    h = s.h; h.count[0] = 6;
+    assert(st::header_error(h, g, 6, false) == "invalid position count");
+    h = s.h; h.picture_count = 6;
+    assert(st::header_error(h, g, 5, false) == "invalid picture count");
+    h = s.h; h.tap_count = 2;
+    assert(st::header_error(h, g, 5, false) == "invalid drafter context geometry");
+    h = s.h; h.tap_count = 0;
+    assert(st::header_error(h, g, 5, false) == "invalid drafter context geometry");   // fcat without taps
+    h = s.h; h.tap_count = 0; h.fcat = 0;
+    assert(st::header_error(h, g, 5, false).empty());                                // a state without drafter context
+    h = s.h; h.n = UINT64_MAX / 2; h.count[0] = h.n;
+    assert(st::state_bytes(h) == 0);
+    h = s.h; h.applications = 65;
+    assert(st::state_bytes(h) == 0);
+    fs::remove_all(dir);
+    std::printf("[PASS] Wave-8W INKN0002: round trip bit for bit, equal-length reuse, model/arithmetic/geometry/tap/"
+                "count refusal, header+payload checksums, short/long/old-magic files, saved pick = arg-max, token/"
+                "picture-slot agreement\n");
+}
+
+static void test_atomic_save_and_nonregular() {
+    const fs::path dir = scratch_dir("atomic");
+    const st::Geometry g = small_geometry();
+    const std::string path = (dir / "shared.inkn").string();
+    // Concurrent writers of the same path: every published file is one writer's whole state.
+    std::vector<st::State> states;
+    for (int w = 0; w < 4; ++w) states.push_back(small_state(g, w + 1));
+    std::atomic<int> failures{0};
+    std::vector<std::thread> ts;
+    for (int w = 0; w < 4; ++w)
+        ts.emplace_back([&, w] {
+            for (int i = 0; i < 25; ++i) {
+                try { st::save_file(states[size_t(w)], path); } catch (...) { ++failures; }
+            }
+        });
+    std::atomic<bool> done{false};
+    std::atomic<int> reads{0}, bad_reads{0};
+    std::thread reader([&] {
+        while (!done) {
+            try {
+                const st::State r = st::load_file(path, g, 5);
+                bool one = false;
+                for (const auto& s : states) one = one || same_state(s, r);
+                if (!one) ++bad_reads;
+                ++reads;
+            } catch (const std::exception& e) {
+                if (!std::strstr(e.what(), "No such file")) ++bad_reads;
+            }
+        }
+    });
+    for (auto& t : ts) t.join();
+    done = true;
+    reader.join();
+    assert(failures == 0 && bad_reads == 0);
+    const st::State last = st::load_file(path, g, 5);
+    bool whole = false;
+    for (const auto& s : states) whole = whole || same_state(s, last);
+    assert(whole && temp_files(dir) == 0);
+    // A failed publish (the target is a directory) leaves no temporary file behind.
+    const fs::path blocked = dir / "blocked";
+    fs::create_directories(blocked / "inside");
+    assert(throws_with([&] { st::save_file(states[0], blocked.string()); }, "rename failed"));
+    assert(temp_files(dir) == 0 && fs::is_directory(blocked));
+    // A missing directory fails before anything is written.
+    assert(throws_with([&] { st::save_file(states[0], (dir / "no" / "x.inkn").string()); }, "temporary file"));
+    // Non-regular inputs are refused at once, never waited on: a FIFO with no writer, a directory, a device.
+    const std::string fifo = (dir / "pipe").string();
+    assert(::mkfifo(fifo.c_str(), 0600) == 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(throws_with([&] { (void)st::load_file(fifo, g, 5); }, "not a regular file"));
+    assert(st::file_tokens(fifo, g, 5).empty());
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file(fifo, 12); }, "not a regular file"));
+    assert(throws_with([&] { (void)st::load_file(dir.string(), g, 5); }, "not a regular file"));
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file(dir.string(), 12); }, "not a regular file"));
+    assert(throws_with([&] { (void)st::load_file("/dev/zero", g, 5); }, "not a regular file"));
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file("/dev/zero", 12); }, "not a regular file"));
+    assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    // RGB files: exactly w x h x 3 bytes, shorter and longer refused.
+    const std::string rgb = (dir / "img.rgb").string();
+    {
+        std::ofstream f(rgb, std::ios::binary);
+        for (int i = 0; i < 12; ++i) f.put(char(i * 17));
+    }
+    const std::vector<uint8_t> px = b70::ink_vision::read_rgb_file(rgb, 12);
+    assert(px.size() == 12 && px[0] == 0 && px[11] == uint8_t(11 * 17));
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file(rgb, 13); }, "holds 12 bytes"));
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file(rgb, 11); }, "holds 12 bytes"));
+    assert(throws_with([&] { (void)b70::ink_vision::read_rgb_file((dir / "none.rgb").string(), 12); }, "cannot open"));
+    fs::remove_all(dir);
+    std::printf("[PASS] Wave-8W atomic saves (4 writers x 25 + a reader: %d whole reads, 0 torn, no temp files; failed "
+                "publish cleans up), FIFO/directory/device refused without blocking, RGB exact size\n", reads.load());
+}
+
+static void test_image_geometry() {
+    using b70::ink_vision::check_image_geometry;
+    const auto a = check_image_geometry(1, 1, 1);
+    assert(a.rows == 1 && a.nx == 40 && a.ny == 40 && a.wp == 2 && a.hp == 2 && a.rgb_bytes == 3);
+    const auto b = check_image_geometry(640, 640, 4096);
+    assert(b.rows == 256 && b.nx == 640 && b.wp == 32 && b.rgb_bytes == 640u * 640u * 3u);
+    const auto c = check_image_geometry(41, 80, 4);
+    assert(c.rows == 4 && c.nx == 80 && c.ny == 80);
+    const auto d = check_image_geometry(40 * 4096, 1, 4096);
+    assert(d.rows == 4096 && d.rgb_bytes == size_t(40) * 4096 * 3);
+    assert(check_image_geometry(2560, 2560, 4096).rows == 4096);
+    auto bad = [](int64_t w, int64_t h, int64_t m) {
+        try { (void)check_image_geometry(w, h, m); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    assert(bad(41, 40, 1) && bad(40 * 4096 + 1, 1, 4096) && bad(2561, 2560, 4096));
+    assert(bad(1, 1, 0) && bad(1, 1, -1) && bad(1, 1, 4097) && bad(0, 1, 16) && bad(1, 0, 16) && bad(-40, 40, 16));
+    const int64_t big = std::numeric_limits<int64_t>::max();
+    assert(bad(big, 1, 4096) && bad(1, big, 4096) && bad(big, big, 4096) && bad(int64_t(1) << 31, int64_t(1) << 31, 4096));
+    assert(bad(int64_t(1) << 33, 40, 4096) && bad(std::numeric_limits<int64_t>::min(), 1, 4096));
+    std::printf("[PASS] Wave-8W image geometry: one 64-bit check (rows 1..4096, 40-pixel groups, no overflow at INT64 "
+                "extremes) before any allocation\n");
+}
+
+static void test_head_lanes_and_tp_heads() {
+    using namespace b70::inkling_ops;
+    static_assert(head_lanes_cells(1, 2304) == 0 && head_lanes_cells(2, 2304) == 2 * 5 * 512);
+    static_assert(head_lanes_cells(8, 2304) == 20480 && head_lanes_cells(9, 2304) == 36864);
+    static_assert(head_lanes_cells(16, 2304) == 36864 && head_lanes_cells(17, 2304) == 73728);
+    static_assert(head_lanes_cells(32, 2304) == 73728 && head_lanes_cells(33, 2304) == 0 && head_lanes_cells(0, 2304) == 0);
+    static_assert(head_lanes_cells(8, 1024) == 8 * 2 * 512 && head_lanes_cells(12, 1024) == 1024 * 16);
+    static_assert(head_lanes_capacity(8, 2304) == 20480 && head_lanes_capacity(32, 2304) == 73728);
+    static_assert(head_lanes_capacity(1000, 2304) == 73728 && head_lanes_capacity(1, 2304) == 0);
+    // The capacity covers every M up to its max_m (cells grow with M within each regime but jump between them).
+    for (int cols : {512, 1024, 2304, 4096})
+        for (int mx = 1; mx <= 40; ++mx)
+            for (int m = 1; m <= std::min(mx, 32); ++m) assert(head_lanes_cells(m, cols) <= head_lanes_capacity(mx, cols));
+    float scratch[1];
+    // The old graph buffer (sized for M <= 8) must not be handed to an M = 9..32 head: nullptr (scratch-free path).
+    for (int m = 9; m <= 32; ++m) assert(head_lanes_for(scratch, head_lanes_capacity(8, 2304), m, 2304) == nullptr);
+    for (int m = 1; m <= 32; ++m) assert(head_lanes_for(scratch, head_lanes_capacity(32, 2304), m, 2304) == scratch);
+    assert(head_lanes_for<float>(nullptr, 1 << 20, 4, 2304) == nullptr);
+    using b70::ink_p2p::tp_heads_error;
+    for (const char* ok : {static_cast<const char*>(nullptr), "", "0", "1", "full"}) assert(tp_heads_error(ok).empty());
+    for (const char* no : {"2", "bogus", "FULL", " 1", "1 ", "01", "-1", "true"}) {
+        const std::string e = tp_heads_error(no);
+        assert(e.rfind("INK_TP_HEADS=", 0) == 0 && e.find("expected 0, 1 or full") != std::string::npos);
+    }
+    std::printf("[PASS] Wave-8W head scratch: head_lanes_cells per regime (M 2..8 lanes, 9..16 and 17..32 tiles), "
+                "capacity covers every M, undersized buffers fall back to nullptr; INK_TP_HEADS validation\n");
+}
+} // namespace wave8w
+
+static void test_wave8w_codex_fixes() {
+    wave8w::test_xxh64();
+    wave8w::test_state_file();
+    wave8w::test_atomic_save_and_nonregular();
+    wave8w::test_image_geometry();
+    wave8w::test_head_lanes_and_tp_heads();
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -4537,6 +4914,7 @@ int main() {
     test_wave8j_speed_topk();
     test_wave8k_tp_p2p();
     test_wave8v_tracka_fixes();
+    test_wave8w_codex_fixes();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_fixture();

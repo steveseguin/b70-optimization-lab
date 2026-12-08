@@ -1,9 +1,9 @@
 // b70_engine.cpp — Single-binary unified Xe2 SYCL/ESIMD GGUF engine CLI & persistent --serve worker.
 // Supports ALL models in ONE executable:
 //   - Inkling-2-Mini (inkling2 / inkling2_loop): native clean-room graphs for --model runs (Inkling2Graph: 1x/TP2/TP4 with
-//     expert-sharded TP and DFlash-2; Inkling2WideGraph: up to 32 sequences on one card); the embedded Mega-Win #62
-//     backend stays behind ink_run / ink_run_multi, --inkling2-single / --inkling2-wide, positional invocation,
-//     --inkling2-legacy and --vision
+//     expert-sharded TP and DFlash-2, --vision image encoder, prefix cache files and snapshots; Inkling2WideGraph: up
+//     to 32 sequences on one card); the embedded Mega-Win #62 backend stays behind ink_run / ink_run_multi,
+//     --inkling2-single / --inkling2-wide, positional invocation and --inkling2-legacy
 //   - Qwen4-35B-A3B (qwen4exp): HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..7 + adaptive, TP=1/2/4, wide B<=32
 //   - Gemma 4 (gemma4), Qwen 3.5/3.6/3.8 (qwen35 / qwen35moe), Llama / Qwen2 / Qwen3 / Qwen3MoE / Phi3
 // with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching.
@@ -191,9 +191,41 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
+        } else if (cmd == "I") {
+            // I <key> <width> <height> <rgb file>: encode a picture (8-bit RGB rows, top first; a regular file of exactly
+            // width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
+            // the contiguous ids first .. first + rows - 1. key: 0 .. 2^30 - 2 with key + rows <= 2^30 - 1.
+            // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
+            // other content under a held key: image-id-collision); nothing in the sequence changes.
+            if constexpr (requires(Engine& e, std::string& out) { e.add_picture(0, 0, 0, std::string(), out); }) {
+                int key = 0, w = 0, h = 0;
+                if (fields.size() != 5 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+                    !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
+                    reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
+                    continue;
+                }
+                try {
+                    std::string out;
+                    eng.add_picture(key, w, h, std::string(fields[4]), out);
+                    reply(out);
+                } catch (const std::invalid_argument& e) {
+                    reply("@@ERR bad_request I: " + one_line(e.what()));
+                } catch (const std::exception& e) {
+                    reply("@@ERR failed I: " + one_line(e.what()));
+                }
+            } else {
+                reply("@@ERR no_vision");
+            }
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
-            std::string err = b70::cli::parse_token_fields(fields, 1, vocab_limit, toks);
+            // An engine with registered pictures (I) also takes their ids in a prompt.
+            constexpr bool pictures = requires(Engine& e) { e.is_picture(int32_t{}); };
+            std::string err =
+                b70::cli::parse_token_fields(fields, 1, pictures ? std::numeric_limits<int>::max() : vocab_limit, toks);
+            if constexpr (pictures)
+                for (size_t i = 0; err.empty() && i < toks.size(); ++i)
+                    if (toks[i] >= vocab_limit && !eng.is_picture(toks[i]))
+                        err = "token " + std::to_string(toks[i]) + " is outside the vocabulary";
             if (err.empty() && toks.size() > static_cast<size_t>(std::max(0, eng.max_ctx - eng.cur_pos)))
                 err = "prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
                       std::to_string(eng.max_ctx - eng.cur_pos) + " positions left)";
@@ -212,7 +244,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 pending_tok = eng.prefill(toks);
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
+                // "@@FED <tokens> <next> <ms>"; an engine with prefix reuse appends the split: positions restored from a
+                // cache file or snapshot, positions evaluated, and the restore's milliseconds (ms stays the whole F).
+                if constexpr (requires { eng.last_prefill.restored; }) {
+                    const auto& pf = eng.last_prefill;
+                    std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f\n", toks.size(), pending_tok, ms,
+                                pf.restored, pf.evaluated, pf.restore_ms);
+                } else {
+                    std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
+                }
                 std::fflush(stdout);
             } catch (const std::exception& e) {
                 failed(e);
@@ -688,8 +728,12 @@ public:
 
     // spec_k: the DFlash-2 draft ceiling (1..7) when draft_path is set. requested: --mode; a non-lossless mode is
     // used only to admit partial TP sums (and then reported), otherwise the engine runs and reports lossless.
+    // vision_path: the image encoder (mmproj GGUF) on the first card. cache_load / cache_save: a prefix state file read
+    // before the first prompt (served: held as the snapshot) / written after it. serve_mode: snapshots (INK_SNAP).
     NativeInklingEngine(const std::string& path, const std::vector<int>& card_list, int ctx_limit, int slots,
-                        bool wide, const std::string& draft_path, int spec_k, b70::QualityMode requested)
+                        bool wide, const std::string& draft_path, int spec_k, b70::QualityMode requested,
+                        const std::string& vision_path = {}, const std::string& cache_load = {},
+                        const std::string& cache_save = {}, bool serve_mode = false)
         : cards(card_list) {
         const auto t0 = std::chrono::steady_clock::now();
         {
@@ -713,6 +757,8 @@ public:
             devices.push_back(gpus[static_cast<size_t>(c)]);
         }
         std::string extra;
+        if (wide && (!vision_path.empty() || !cache_load.empty() || !cache_save.empty()))
+            throw std::runtime_error("native Inkling-2 wide decoding has no image encoder or prefix cache; use --slots 1");
         if (wide) {
             if (devices.size() != 1)
                 throw std::runtime_error("native Inkling-2 wide decoding runs on one card (got " +
@@ -743,6 +789,29 @@ public:
                              draft_path.c_str(), g->mtp_draft_count(), vocab.empty() ? "whole" : vocab.c_str(),
                              origin.c_str());
             }
+            if (!vision_path.empty()) {
+                g->attach_vision(vision_path);
+                std::fprintf(stderr, "[b70_engine] Inkling-2 image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
+                             vision_path.c_str(), cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
+                             g->max_picture_rows());
+            }
+            cache_save_path = cache_save;
+            snapshots = serve_mode && snap.on;
+            // A saved or snapshotted state carries the drafter's context (its taps), kept from position 0. (A restore
+            // injects a file's taps whether or not this ring is kept.)
+            if (g->supports_mtp() && (snapshots || !cache_save.empty())) g->keep_draft_context();
+            if (!cache_load.empty()) {
+                if (serve_mode) {   // held apart from the snapshots (INK_SNAP=0 too): a request that starts with it continues from it
+                    const auto t = std::chrono::steady_clock::now();
+                    held = b70::ink_state::load_file(cache_load, g->state_geometry(), uint64_t(max_ctx));
+                    std::fprintf(stderr, "[b70_engine] cache: %zu positions held from %s (%.1f MiB, counted against "
+                                 "INK_SNAP_MAX_MB; %.3f s)\n", held.tokens.size(), cache_load.c_str(),
+                                 double(held.bytes()) / double(1u << 20),
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+                } else {
+                    cache_load_path = cache_load;
+                }
+            }
             graph = std::move(g);
         }
         if (graph->slot_ctx_limit() > 0) max_ctx = graph->slot_ctx_limit();
@@ -766,6 +835,19 @@ public:
                      max_ctx, wide_slots, quality_desc(" ").c_str(), graph->spec_kind(),
                      double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
     }
+
+    std::string cache_load_path, cache_save_path;
+    b70::ink_state::State held;   // serving: the --cache-load file, consulted for every fresh prompt
+    b70::ink_state::Snapshot<b70::Inkling2Graph> snap;
+    bool snapshots = false;   // serving: keep the state after each prompt (INK_SNAP=0: off)
+    // The last prefill(): positions restored from a cache file or snapshot (restore_ms: that restore), positions the
+    // model evaluated, and keep_ms: saving a cache file or keeping a snapshot. PREFILL / @@FED report them apart so a
+    // restored prefix never counts as evaluated throughput.
+    struct PrefillStats {
+        size_t restored = 0, evaluated = 0;
+        double restore_ms = 0.0, keep_ms = 0.0;
+    };
+    PrefillStats last_prefill;
 
     const char* kv_name() const { return "f16"; }
     int mtp_draft_count() const { return graph->mtp_draft_count(); }
@@ -800,8 +882,131 @@ public:
         cur_pos = graph->current_pos();
         return tok;
     }
+    // ---- Pictures and prefix state (one-sequence Inkling2Graph) ----
+    b70::Inkling2Graph* ink() const { return dynamic_cast<b70::Inkling2Graph*>(graph.get()); }
+    bool is_picture(int32_t id) const {
+        const auto* g = ink();
+        return g && g->is_picture(id);
+    }
+    // Encode an 8-bit RGB picture file (w x h, rows top first) and register its rows (serve: I). Geometry, key range
+    // and the file (regular, exactly w x h x 3 bytes, opened without blocking) are checked before anything is read or
+    // encoded; std::invalid_argument for a bad request.
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        auto* g = ink();
+        if (!g || !g->has_vision()) throw std::invalid_argument("no image encoder (start with --vision <mmproj.gguf>)");
+        const auto geo = b70::ink_vision::check_image_geometry(w, h, g->max_picture_rows());
+        if (key < 0 || !b70::Inkling2Graph::picture_key_fits(uint64_t(key), geo.rows))
+            throw std::invalid_argument("key " + std::to_string(key) + " with " + std::to_string(geo.rows) +
+                                        " rows: keys are 0.." + std::to_string(b70::Inkling2Graph::picture_span - 1) +
+                                        " with key + rows <= " + std::to_string(b70::Inkling2Graph::picture_span));
+        const auto rgb = b70::ink_vision::read_rgb_file(path, geo.rgb_bytes);
+        bool cached = false;
+        const int rows = g->add_picture(uint32_t(key), rgb.data(), rgb.size(), w, h, &cached);
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, rows, b70::Inkling2Graph::picture_id(uint32_t(key), 0),
+                      cached ? 0.0 : g->last_picture_seconds(), cached ? " cached" : "");
+        reply = b;
+    }
+    // INK_IMAGE_TEST=<rgb file>:<width>:<height>:<out file>: encode one picture, save its rows (F32), stop.
+    int image_test(const std::string& spec) {
+        auto* g = ink();
+        if (!g || !g->has_vision()) throw std::invalid_argument("INK_IMAGE_TEST needs --vision <mmproj.gguf>");
+        const size_t c1 = spec.find(':');
+        const size_t c2 = c1 == std::string::npos ? std::string::npos : spec.find(':', c1 + 1);
+        const size_t c3 = c2 == std::string::npos ? std::string::npos : spec.find(':', c2 + 1);
+        int w = 0, h = 0;
+        if (c3 == std::string::npos || c1 == 0 || c3 + 1 >= spec.size() ||
+            !b70::cli::parse_int(spec.substr(c1 + 1, c2 - c1 - 1), w) ||
+            !b70::cli::parse_int(spec.substr(c2 + 1, c3 - c2 - 1), h))
+            throw std::invalid_argument("INK_IMAGE_TEST=<rgb file>:<width>:<height>:<out file>");
+        const auto geo = b70::ink_vision::check_image_geometry(w, h, g->max_picture_rows());
+        const auto rgb = b70::ink_vision::read_rgb_file(spec.substr(0, c1), geo.rgb_bytes);
+        b70::PageAlignedBuffer<float> rows;
+        const int count = g->encode_picture(rgb.data(), rgb.size(), w, h, rows);
+        std::ofstream o(spec.substr(c3 + 1), std::ios::binary);
+        o.write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.count * sizeof(float)));
+        if (!o) throw std::runtime_error("INK_IMAGE_TEST: cannot write " + spec.substr(c3 + 1));
+        std::fprintf(stderr, "[b70_engine] vision: %d x %d -> %d rows in %.3f s\n", w, h, count, g->last_picture_seconds());
+        return 0;
+    }
+
     int32_t prefill(const std::vector<int32_t>& toks) {
+        last_prefill = {};
         if (toks.empty()) return -1;
+        auto* g = ink();
+        const bool fresh = g && g->current_pos() == 0;
+        using clock = std::chrono::steady_clock;
+        const auto ms_since = [](clock::time_point t) {
+            return std::chrono::duration<double, std::milli>(clock::now() - t).count();
+        };
+        size_t done = 0;
+        int32_t next_tok = -1;
+        if (fresh) {
+            // The whole prompt (restored prefix and evaluated suffix) must fit the context.
+            if (toks.size() > static_cast<size_t>(max_ctx))
+                throw std::invalid_argument("prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
+                                            std::to_string(max_ctx) + ")");
+            if (!cache_load_path.empty()) {   // one-shot runs: the first prompt starts from the file
+                const std::string path = std::exchange(cache_load_path, std::string());
+                const auto t = clock::now();
+                const auto st = b70::ink_state::load_file(path, g->state_geometry(), uint64_t(max_ctx));
+                if (!g->state_matches(st, toks))
+                    throw std::invalid_argument("cache file " + path + ": the prompt does not start with its " +
+                                                std::to_string(st.tokens.size()) + " tokens (or their picture rows differ)");
+                next_tok = g->restore_state(st);
+                done = st.tokens.size();
+                last_prefill.restore_ms = ms_since(t);
+                std::fprintf(stderr, "[b70_engine] cache: %zu of %zu prompt positions loaded from %s in %.3f s\n", done,
+                             toks.size(), path.c_str(), last_prefill.restore_ms / 1e3);
+            } else {
+                // Serving: the longer of the held cache file and the snapshot that this prompt continues.
+                const b70::ink_state::State* from = nullptr;
+                if (held.held() && g->state_matches(held, toks)) from = &held;
+                if (snapshots && snap.fits(*g, toks) && (!from || snap.st.tokens.size() > from->tokens.size())) from = &snap.st;
+                if (from) {
+                    const auto t = clock::now();
+                    next_tok = g->restore_state(*from);
+                    done = from->tokens.size();
+                    last_prefill.restore_ms = ms_since(t);
+                    std::fprintf(stderr, "[b70_engine] %s: %zu of %zu prompt positions restored in %.3f s\n",
+                                 from == &held ? "cache" : "snapshot", done, toks.size(), last_prefill.restore_ms / 1e3);
+                }
+            }
+        }
+        last_prefill.restored = done;
+        last_prefill.evaluated = toks.size() - done;
+        if (done < toks.size()) next_tok = feed(toks, done);
+        cur_pos = graph->current_pos();
+        if (fresh && !cache_save_path.empty()) {
+            const auto t = clock::now();
+            const size_t bytes = b70::ink_state::save_file(g->capture_state(toks), cache_save_path);
+            const double save_ms = ms_since(t);
+            last_prefill.keep_ms += save_ms;
+            std::fprintf(stderr, "[b70_engine] cache: %zu positions saved to %s (%.1f MiB, %.3f s)\n", toks.size(),
+                         cache_save_path.c_str(), double(bytes) / double(1u << 20), save_ms / 1e3);
+            cache_save_path.clear();   // after the first prompt only
+        }
+        // Serving: the state after a prompt read from position 0, for a later request that starts with it. Prompts of
+        // at least INK_SNAP_MIN (16) tokens whose retained copy (exact state bytes), with the held cache file, stays
+        // within INK_SNAP_MAX_MB (1024) of host memory.
+        if (fresh && snapshots && done < toks.size() && toks.size() >= size_t(std::max(1, b70::env_int("INK_SNAP_MIN", 16)))) {
+            const size_t want = g->capture_bytes(), kept = held.held() ? held.bytes() : 0;
+            const size_t cap = size_t(std::max(1, b70::env_int("INK_SNAP_MAX_MB", 1024))) << 20;
+            if (want <= cap && kept <= cap - want) {
+                const auto t = clock::now();
+                snap.take(*g, toks);
+                const double take_ms = ms_since(t);
+                last_prefill.keep_ms += take_ms;
+                std::fprintf(stderr, "[b70_engine] snapshot: %zu positions kept (%.1f MiB, %.3f s)\n", toks.size(),
+                             double(snap.st.bytes()) / double(1u << 20), take_ms / 1e3);
+            } else {
+                std::fprintf(stderr, "[b70_engine] snapshot: %zu positions not kept (%.1f MiB%s exceeds INK_SNAP_MAX_MB)\n",
+                             toks.size(), double(want) / double(1u << 20), kept ? " with the held cache file" : "");
+            }
+        }
+        return next_tok;
+    }
+    int32_t feed(const std::vector<int32_t>& toks, size_t from) {
         const int g_max = graph->max_prefill_chunk();
         const int max_chunk = std::max(1, std::min(g_max, b70::env_int("B70_PREFILL_CHUNK", g_max)));
         struct FutureGuard {
@@ -809,7 +1014,7 @@ public:
             ~FutureGuard() { g->set_prefill_future_tokens(0); }
         } guard{graph.get()};
         int32_t next_tok = -1;
-        for (size_t off = 0; off < toks.size();) {
+        for (size_t off = from; off < toks.size();) {
             const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
             const size_t rem = toks.size() - off - static_cast<size_t>(chunk);
             graph->set_prefill_future_tokens(static_cast<int>(std::min<size_t>(rem, std::numeric_limits<int>::max())));
@@ -917,6 +1122,7 @@ int main(int argc, char** argv) {
     std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
     std::string vision_path;
+    std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
     int spec_k = -1;
     bool force_wide = false;
@@ -998,7 +1204,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
-        else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--vision" || a == "--cache-load" || a == "--cache-save") {
+            // A file path must follow (not missing, empty, or another option): exit 2 before anything else.
+            std::string& out = a == "--vision" ? vision_path : a == "--cache-load" ? cache_load : cache_save;
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: %s needs a file path\n", a.c_str());
+                return 2;
+            }
+            out = argv[++i];
+        }
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
         else if (a == "--spec" && i + 1 < argc) int_arg(a, argv[++i], spec_k);
         else if (a == "--wide") force_wide = true;
@@ -1079,7 +1293,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
-                "                 Inkling2WideGraph --slots 2..32 on one card; --inkling2-legacy or --vision: Mega-Win #62),\n"
+                "                 Inkling2WideGraph --slots 2..32 on one card; --inkling2-legacy: Mega-Win #62),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
@@ -1107,7 +1321,13 @@ int main(int argc, char** argv) {
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  [--inkling2-legacy] (Inkling-2 --model runs: embedded Mega-Win #62 backend instead of native;\n"
-                "                    also implied by --vision and INK_SPLIT_PIPE)\n"
+                "                    also implied by INK_SPLIT_PIPE)\n"
+                "                  Inkling-2 native, one sequence: --vision <mmproj.gguf> (image encoder on the first card; serve\n"
+                "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
+                "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
+                "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
+                "                    served: held for every fresh prompt), INK_SNAP=0: no in-memory prompt snapshots when serving;\n"
+                "                    Inkling-2 only (legacy: one card, one sequence)\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
                 "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
             );
@@ -1354,8 +1574,26 @@ int main(int argc, char** argv) {
         double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
         int dec_steps = static_cast<int>(gen.size()) > 1 ? static_cast<int>(gen.size()) - 1 : 1;
 
-        std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
-                    prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
+        // Throughput counts evaluated positions only: a prefix restored from a cache file or snapshot (and the time a
+        // cache save took) is reported apart, never as prefill speed.
+        size_t pf_restored = 0, pf_eval = prompt.size();
+        double pf_restore_ms = 0.0, pf_keep_ms = 0.0;
+        if constexpr (requires { eng.last_prefill.restored; }) {
+            pf_restored = eng.last_prefill.restored;
+            pf_eval = eng.last_prefill.evaluated;
+            pf_restore_ms = eng.last_prefill.restore_ms;
+            pf_keep_ms = eng.last_prefill.keep_ms;
+        }
+        if (pf_restored == 0 && pf_keep_ms == 0.0) {
+            std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
+                        prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
+        } else {
+            const double eval_ms = std::max(0.0, pref_ms - pf_restore_ms - pf_keep_ms);
+            std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)%s restored=%zu eval=%zu restore_ms=%.2f save_ms=%.2f "
+                        "prompt=%zu\n", pf_eval, pf_eval ? eval_ms : 0.0,
+                        pf_eval ? double(pf_eval) * 1000.0 / std::max(eval_ms, 1e-3) : 0.0, pf_eval ? "" : " cached",
+                        pf_restored, pf_eval, pf_restore_ms, pf_keep_ms, prompt.size());
+        }
         // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
@@ -1396,8 +1634,8 @@ int main(int argc, char** argv) {
         return 0;
     };
 
-    // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V), or the compiled-in Mega-Win #62 backend for
-    //    --inkling2-legacy, --vision (native vision lands with M7) and INK_SPLIT_PIPE (2-card Split+Pipe).
+    // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7), or the compiled-in
+    //    Mega-Win #62 backend for --inkling2-legacy and INK_SPLIT_PIPE (2-card Split+Pipe).
     const std::string detected_arch = peek_gguf_architecture(model_path);
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
@@ -1405,8 +1643,16 @@ int main(int argc, char** argv) {
             return 2;
         }
         const char* split_pipe = std::getenv("INK_SPLIT_PIPE");
-        const bool legacy = inkling2_legacy || !vision_path.empty() ||
-                            (split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0);
+        const bool legacy = inkling2_legacy || (split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0);
+        // Prefix state files: the CLI flags, else INK_CACHE_LOAD / INK_CACHE_SAVE (or Win #62's INK_LOAD_CACHE /
+        // INK_SAVE_CACHE names).
+        auto env_path = [](const char* a, const char* b) {
+            const char* v = std::getenv(a);
+            if (!v || !*v) v = std::getenv(b);
+            return std::string(v && *v ? v : "");
+        };
+        if (cache_load.empty()) cache_load = env_path("INK_CACHE_LOAD", "INK_LOAD_CACHE");
+        if (cache_save.empty()) cache_save = env_path("INK_CACHE_SAVE", "INK_SAVE_CACHE");
         const bool use_wide = legacy ? (force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide())
                                      : (force_wide || (wide_bench > 0) || (slots > 1));
         const int eff_seqs = std::max(slots, wide_bench);
@@ -1438,11 +1684,37 @@ int main(int argc, char** argv) {
                                  "--slots 1\n");
             return 2;
         }
+        const bool ink_files = !vision_path.empty() || !cache_load.empty() || !cache_save.empty();
+        if (!legacy && use_wide && ink_files) {
+            std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no image encoder or prefix cache; drop "
+                                 "--vision / --cache-load / --cache-save or run --slots 1\n");
+            return 2;
+        }
+        // Mega-Win #62 reads INK_VISION / INK_LOAD_CACHE / INK_SAVE_CACHE on one card with one sequence only (its TP,
+        // split and wide paths refuse or ignore them): refuse those combinations here rather than report a dispatch.
+        const bool split_pipe_on = split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0;
+        if (legacy && ink_files && (use_wide || cards.size() != 1 || eff_seqs > 1 || split_pipe_on)) {
+            std::fprintf(stderr, "ERROR: the Mega-Win #62 backend takes --vision / --cache-load / --cache-save on one card "
+                                 "with one sequence only (not TP, wide or INK_SPLIT_PIPE); drop them or use the native "
+                                 "graph (no --inkling2-legacy)\n");
+            return 2;
+        }
+        // The native one-sequence graph's attention-head mode: checked before a dispatch is printed or anything loads.
+        if (!legacy && !use_wide) {
+            if (const std::string err = b70::ink_p2p::tp_heads_error(std::getenv("INK_TP_HEADS")); !err.empty()) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 2;
+            }
+        }
+
         if (print_dispatch) {
-            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d mode=%s%s\n",
+            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d mode=%s%s "
+                        "vision=%s cache_load=%s cache_save=%s\n",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
-                        legacy ? "legacy" : b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "");
+                        legacy ? "legacy" : b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "",
+                        vision_path.empty() ? "none" : vision_path.c_str(), cache_load.empty() ? "none" : cache_load.c_str(),
+                        cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
         }
         if (!legacy) {
@@ -1462,7 +1734,8 @@ int main(int argc, char** argv) {
             try {
                 auto tok = load_tokenizer();
                 NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path, ink_spec,
-                                        ink_mode);
+                                        ink_mode, vision_path, cache_load, cache_save, serve);
+                if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
                 return run_loaded(eng, tok.get());
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
@@ -1480,6 +1753,8 @@ int main(int argc, char** argv) {
         if (!vision_path.empty()) {
             setenv("INK_VISION", vision_path.c_str(), 1);
         }
+        if (!cache_load.empty()) setenv("INK_LOAD_CACHE", cache_load.c_str(), 1);   // Win #62's names
+        if (!cache_save.empty()) setenv("INK_SAVE_CACHE", cache_save.c_str(), 1);
         if (serve) {
             setenv("INK_SERVE", "1", 1);
         }
@@ -1559,6 +1834,13 @@ int main(int argc, char** argv) {
         return use_wide
             ? b70::inkling2_wide_main(static_cast<int>(ink_argv.size()), ink_argv.data())
             : b70::inkling2_single_main(static_cast<int>(ink_argv.size()), ink_argv.data());
+    }
+
+    // Image encoder and prefix cache files exist for Inkling-2 only: another model refuses them (exit 2).
+    if (!vision_path.empty() || !cache_load.empty() || !cache_save.empty()) {
+        std::fprintf(stderr, "ERROR: --vision / --cache-load / --cache-save are Inkling-2 options (this model's "
+                             "architecture is %s)\n", detected_arch.empty() ? "unknown" : detected_arch.c_str());
+        return 2;
     }
 
     // Wave-8G: the BF16 decode wire rounds the TP partial sums; it never runs lossless (fail closed, no relabel).

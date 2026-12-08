@@ -228,6 +228,17 @@ inline std::string sum_mode_error(bool partial_sums, bool lossless_mode) {
     return {};
 }
 
+// ---- Attention heads (INK_TP_HEADS) -----------------------------------------------------------------------------
+// Empty when v (INK_TP_HEADS; unset or empty = the default "1") names a head mode: 1 (split every layer), full (the
+// full-attention layers only) or 0 (replicated); otherwise the reason to refuse the run. Checked by the launcher
+// before it prints a dispatch or loads anything, and by the graph.
+inline std::string tp_heads_error(const char *v) {
+    if (!v || !*v) return {};
+    const std::string_view s(v);
+    if (s == "0" || s == "1" || s == "full") return {};
+    return "INK_TP_HEADS=" + std::string(s) + ": expected 0, 1 or full";
+}
+
 // ---- Reduce (the fixed tree) ------------------------------------------------------------------------------------
 template<int TP> inline float tree_sum(float a, float b, float c, float d) {
     static_assert(TP == 2 || TP == 4, "Inkling TP is 2 or 4");

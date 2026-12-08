@@ -57,10 +57,10 @@ inline constexpr int R = 256, TOPK = 16, FCAT = 4 * E, MAX_DRAFT = B - 1;
 inline constexpr int VOCAB = 200058, VOCAB_PAD = 201024, MASK_ID = 200056, TAIL_IDS = 199990;
 inline constexpr int HEAD_WORDS = E / 32 * 7;   // packed Q6 words per output row
 inline constexpr float EPS = 1.0e-6f, THETA = 10000.0f, SOFTCAP = 30.0f;
-inline constexpr int SG = 16, TOPK_AG = 32, TOPK_WG = 256, SCORE_R_TILE = 128, NORM_WG = 256;
+inline constexpr int SG = 16, TOPK_AG = 32, TOPK_WG = 256, SCORE_R_TILE = 256, NORM_WG = 256;
 inline constexpr int ATTN_NCH_CAP = 32;
 inline constexpr int PROMPT_IDS_CAP = 8192;     // shortlist room for prompt tokens outside the frequency list
-static_assert(R % SCORE_R_TILE == 0 && E % NORM_WG == 0 && TOPK == SG, "ink_df2: kernel geometry");
+static_assert(R == SCORE_R_TILE && E % NORM_WG == 0 && TOPK == SG, "ink_df2: kernel geometry");
 
 #define INK_DF2_PROPS                                                                         \
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {                        \
@@ -326,6 +326,48 @@ struct RmsNormK {
     }
 };
 
+// Live draft rows only: RmsNormK plus the exact BF16 ProjectionSplit stores, without a second kernel or FP32 reread.
+struct RmsPartsK {
+    const float* x;
+    const float* w;
+    float* y;
+    uint16_t* parts;
+    int rows;
+    sycl::local_accessor<float, 1> slm;
+    INK_DF2_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t row = it.get_group(0);
+        const int li = static_cast<int>(it.get_local_id(0));
+        const float* xr = x + row * E;
+        float v[E / NORM_WG];
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < E / NORM_WG; ++i) {
+            v[i] = xr[li + i * NORM_WG];
+            ss = sycl::fma(v[i], v[i], ss);
+        }
+        const float inv = 1.0f / sycl::sqrt(wg_sum(it, ss, &slm[0]) / static_cast<float>(E) + EPS);
+#pragma unroll
+        for (int i = 0; i < E / NORM_WG; ++i) {
+            const int c = li + i * NORM_WG;
+            const float value = v[i] * inv * w[c];
+            y[row * E + c] = value;
+            uint16_t a, b, d;
+            nvfp4::detail::split3(value, a, b, d);
+            uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + row * 16 + (c & 15);
+            out[0] = a; out[128] = b; out[256] = d;
+        }
+        for (int pad = rows + static_cast<int>(row); pad < B; pad += rows) {
+#pragma unroll
+            for (int i = 0; i < E / NORM_WG; ++i) {
+                const int c = li + i * NORM_WG;
+                uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + pad * 16 + (c & 15);
+                out[0] = 0; out[128] = 0; out[256] = 0;
+            }
+        }
+    }
+};
+
 // Dynamic grouped convolution along the block (2 taps, zero before slot 0): w = base[side][tap][c] + dyn[t][side][tap][c / 16];
 // out[t][c] = sum_tap w * in[t - tap][c], or out += that (add).
 struct ConvK {
@@ -537,7 +579,7 @@ struct ScoreK {
     int ncb;
     int32_t anchor;
     sycl::local_accessor<float, 1> pred_s;   // [TOPK][SCORE_R_TILE]
-    sycl::local_accessor<float, 1> succ_s;   // [SCORE_R_TILE][TOPK]
+    sycl::local_accessor<float, 1> succ_s;   // [SCORE_R_TILE][TOPK + 1] (padded against SLM bank conflicts)
     INK_DF2_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
@@ -556,11 +598,10 @@ struct ScoreK {
             for (int idx = li; idx < TOPK * SCORE_R_TILE; idx += WG) {
                 const int kk = idx / SCORE_R_TILE, rr = idx % SCORE_R_TILE;
                 const int32_t sid = cand[static_cast<size_t>(s) * TOPK + kk];
-                succ_s[rr * TOPK + kk] = (sid >= 0 && sid < ncb) ? q8_at(next, sid, r0 + rr, R) : 0.0f;
+                succ_s[rr * (TOPK + 1) + kk] = (sid >= 0 && sid < ncb) ? q8_at(next, sid, r0 + rr, R) : 0.0f;
             }
             sycl::group_barrier(it.get_group());
-            for (int rr = 0; rr < SCORE_R_TILE; ++rr) acc = acc + pred_s[p * SCORE_R_TILE + rr] * succ_s[rr * TOPK + ln];
-            sycl::group_barrier(it.get_group());
+            for (int rr = 0; rr < SCORE_R_TILE; ++rr) acc = acc + pred_s[p * SCORE_R_TILE + rr] * succ_s[rr * (TOPK + 1) + ln];
         }
         const int32_t pid = s == 0 ? anchor : cand[static_cast<size_t>(s - 1) * TOPK + p];
         const int32_t sid = cand[static_cast<size_t>(s) * TOPK + ln];
@@ -782,7 +823,8 @@ public:
         // The upload and gather can modify the device buffers before a wait fails.
         // Do not reuse the old host shortlist until both buffers are rebuilt.
         Vs = Vh = 0;
-        q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t)).wait_and_throw();
+        q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t));
+        q.wait_and_throw();   // a queue wait: rank queues may discard events
         q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh) / 16 * (E / 256) * 64, 64),
                        detail::GatherCompactQ6K{tg.head, hmap, hsub});
         q.wait_and_throw();
@@ -849,14 +891,18 @@ public:
             conv(ao, L.ffn_base, 1, x);
         }
         ScopedProfSink s8(acc, "drafter head");
-        rms(x, out_norm, y, B);
+        submit_rows(static_cast<size_t>(n), [&](sycl::handler& h, sycl::nd_range<1> nr) {
+            sycl::local_accessor<float, 1> slm(NORM_WG / SG, h);
+            h.parallel_for(nr, detail::RmsPartsK{x + E, out_norm, y + E, parts, n, slm});
+        });
         const float* yd = y + E;   // slots 1..n
-        {   // XMX over the shortlist's compact Q6_K rows (exact codes and scales, x split in three BF16 parts)
-            inkling_ops::split_projection_input(q, yd, parts, n, E);
-            inkling_ops::ProjectionList head{};
-            head.jobs[0].x = yd; head.jobs[0].parts = parts; head.jobs[0].y = logits; head.jobs[0].type = GGML_Q6_K;
-            head.jobs[0].rows = Vh; head.jobs[0].compact = hsub; head.n = 1;
-            inkling_ops::dense_detail::compact_rows(q, head, n, E, true);
+        {   // RmsPartsK already split the shared head/selector input.
+            inkling_ops::ProjectionList projections{};
+            projections.jobs[0] = {nullptr, yd, parts, logits, GGML_Q6_K, Vh, nullptr, hsub};
+            projections.jobs[1] = {sel_hidden.p, yd, parts, gate, GGML_Q8_0, sel_hidden.rows, nullptr,
+                                   sel_hidden.compact};
+            projections.n = 2;
+            inkling_ops::dense_detail::compact_rows(q, projections, n, E, true);
         }
         ScopedProfSink s9(acc, "drafter select");
         {
@@ -874,19 +920,19 @@ public:
                                detail::TopK2K{tk_v, tk_i, hmap, cand, unary, sv, si});
             }));
         }
-        mm(sel_hidden, yd, n, gate);
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ps(TOPK * SCORE_R_TILE, h);
-            sycl::local_accessor<float, 1> ss(SCORE_R_TILE * TOPK, h);
+            sycl::local_accessor<float, 1> ss(SCORE_R_TILE * (TOPK + 1), h);
             h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * detail::ScoreK::WG, detail::ScoreK::WG),
                            detail::ScoreK{gate, cand, unary, sel_prev, sel_next, scores, sel_vocab, anchor, ps, ss});
         }));
-        sycl::event ev_cand = q.memcpy(h_cand.data(), cand, sizeof(int32_t) * static_cast<size_t>(n) * TOPK);
+        // The rank queue discards events: wait on the queue, and drain it before the host buffers can go away.
         try {
+            q.memcpy(h_cand.data(), cand, sizeof(int32_t) * static_cast<size_t>(n) * TOPK);
             q.memcpy(h_scores.data(), scores, sizeof(float) * static_cast<size_t>(n) * TOPK * TOPK);
             q.wait_and_throw();
         } catch (...) {
-            ev_cand.wait();
+            q.wait();
             throw;
         }
         return walk_lattice(h_cand.data(), h_scores.data(), n, out, probs);
@@ -1085,14 +1131,16 @@ private:
             std::vector<uint8_t> packed(size_t(rows / 16) * (cols / 32) * 288);
             detail::q4_pack_q8(t.host_ptr, rows, cols, packed.data());
             uint32_t* d = dalloc<uint32_t>(packed.size() / 4);
-            q.memcpy(d, packed.data(), packed.size()).wait_and_throw();
+            q.memcpy(d, packed.data(), packed.size());
+            q.wait_and_throw();   // a queue wait: rank queues may discard events
             out.q4 = d;
         }
         if (q8_mode || prompt || !make_q4) {
             std::vector<uint32_t> words(inkling_ops::projection_decode_bytes(GGML_Q8_0, rows, cols) / 4);
             inkling_ops::pack_projection_decode(GGML_Q8_0, rows, cols, t.host_ptr, words.data());
             uint32_t* d = dalloc<uint32_t>(words.size());
-            q.memcpy(d, words.data(), words.size() * 4).wait_and_throw();
+            q.memcpy(d, words.data(), words.size() * 4);
+            q.wait_and_throw();   // a queue wait: rank queues may discard events
             out.compact = d;
         }
         if (!prompt) {
@@ -1115,14 +1163,16 @@ private:
         }
         if (t.file_ptr) t.file_ptr->release_pages(t.host_ptr, t.nbytes);
         uint8_t* p = dalloc<uint8_t>(packed.size());
-        q.memcpy(p, packed.data(), packed.size()).wait_and_throw();
+        q.memcpy(p, packed.data(), packed.size());
+        q.wait_and_throw();   // a queue wait: rank queues may discard events
         out.p = p;
         return out;
     }
     const uint8_t* upload_raw(const GGUFFile& gg, const std::string& name) {
         const auto& t = gg.require(name);
         uint8_t* p = dalloc<uint8_t>(t.nbytes);
-        q.memcpy(p, t.host_ptr, t.nbytes).wait_and_throw();
+        q.memcpy(p, t.host_ptr, t.nbytes);
+        q.wait_and_throw();   // a queue wait: rank queues may discard events
         if (t.file_ptr) t.file_ptr->release_pages(t.host_ptr, t.nbytes);
         return p;
     }
@@ -1163,7 +1213,8 @@ private:
         for (int j = 0; j < HD / 2; ++j)
             fr[static_cast<size_t>(j)] = static_cast<float>(std::pow(static_cast<double>(THETA), -2.0 * j / HD));
         float* f = dalloc<float>(fr.size());
-        q.memcpy(f, fr.data(), fr.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(f, fr.data(), fr.size() * sizeof(float));
+        q.wait_and_throw();   // a queue wait: rank queues may discard events
         inv_freq = f;
     }
 

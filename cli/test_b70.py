@@ -1854,7 +1854,10 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
         return binary
 
     def _engine_env(self, extra=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("INK_TP_EXACT", "INK_TP_REPLICATED", "INK_TP_PLACE")}
+        # Every environment knob the Inkling dispatch reads is cleared, so a caller's shell cannot change a verdict.
+        ink_env = ("INK_TP_EXACT", "INK_TP_REPLICATED", "INK_TP_PLACE", "INK_TP_HEADS", "INK_SPLIT_PIPE",
+                   "INK_CACHE_SAVE", "INK_CACHE_LOAD", "INK_SAVE_CACHE", "INK_LOAD_CACHE")
+        env = {k: v for k, v in os.environ.items() if k not in ink_env}
         lib_dirs = [
             "/opt/intel/oneapi/compiler/latest/lib",
             "/opt/intel/oneapi/umf/latest/lib",
@@ -1907,6 +1910,99 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             r = self._dispatch(binary, gguf, "--cards", "0,1", "--mode", "balanced", extra_env={"INK_TP_EXACT": "0"})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("mode=balanced tp_sums=partial", r.stdout)
+
+    def test_print_dispatch_routes_vision_to_the_native_graph(self):
+        # Wave-8W M7: --vision runs on the native graph (one sequence, any TP); --inkling2-legacy keeps Win #62; the
+        # native wide graph has no image encoder or prefix cache (exit 2 before anything loads).
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            mmproj = str(Path(td) / "mmproj-BF16.gguf")
+            r = self._dispatch(binary, gguf, "--vision", mmproj)
+            if r.returncode == 127 and "cannot open shared object file" in r.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({r.stderr.strip()})")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("backend=inkling2-native", r.stdout)
+            self.assertIn(f"vision={mmproj}", r.stdout)
+            r = self._dispatch(binary, gguf, "--vision", mmproj, "--cards", "0,1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("backend=inkling2-native", r.stdout)
+            r = self._dispatch(binary, gguf, "--vision", mmproj, "--inkling2-legacy")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("backend=inkling2-legacy", r.stdout)
+            self.assertIn(f"vision={mmproj}", r.stdout)
+            r = self._dispatch(binary, gguf)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("vision=none", r.stdout)
+            for args in (["--vision", mmproj, "--slots", "4"], ["--cache-save", str(Path(td) / "c.state"), "--wide"]):
+                with self.subTest(args=args):
+                    r = self._dispatch(binary, gguf, *args)
+                    self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r}")
+                    self.assertNotIn("DISPATCH", r.stdout)
+
+    def test_print_dispatch_vision_and_cache_rules(self):
+        # Wave-8W Codex fixes: option values are required, the native graph takes --vision / --cache-* at TP = 1, 2, 4,
+        # the legacy backend only on one card with one sequence, other models never, and INK_TP_HEADS is checked before
+        # a dispatch is printed (exit 2, nothing printed on stdout).
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            other = _make_synthetic_gguf(Path(td) / "llama.gguf", "llama", "Custom Llama 8B")
+            mmproj = str(Path(td) / "mmproj-BF16.gguf")
+            state = str(Path(td) / "prefix.inkn")
+            r = self._dispatch(binary, gguf, "--vision", mmproj, "--cards", "0,1,2,3")
+            if r.returncode == 127 and "cannot open shared object file" in r.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({r.stderr.strip()})")
+
+            def ok(*args, env=None, want=()):
+                r = self._dispatch(binary, gguf, *args, extra_env=env)
+                self.assertEqual(r.returncode, 0, f"{args} {env}: {r.stderr}")
+                for w in want:
+                    self.assertIn(w, r.stdout)
+                return r
+
+            def refused(*args, env=None, model=None, msg=None):
+                r = self._dispatch(binary, model or gguf, *args, extra_env=env)
+                self.assertEqual(r.returncode, 2, f"{args} {env}: rc={r.returncode} stdout={r.stdout!r}")
+                self.assertNotIn("DISPATCH", r.stdout)
+                if msg:
+                    self.assertIn(msg, r.stderr)
+
+            with self.subTest("native TP=4 vision"):
+                ok("--vision", mmproj, "--cards", "0,1,2,3",
+                   want=("backend=inkling2-native", "cards=0,1,2,3", f"vision={mmproj}"))
+            with self.subTest("cache load / save dispatch"):
+                ok("--cache-load", state, want=(f"cache_load={state}", "cache_save=none"))
+                ok("--cache-save", state, "--cards", "0,1", want=("cache_load=none", f"cache_save={state}"))
+                ok(env={"INK_CACHE_LOAD": state}, want=(f"cache_load={state}",))
+                ok(env={"INK_LOAD_CACHE": state}, want=(f"cache_load={state}",))
+                ok(env={"INK_SAVE_CACHE": state}, want=(f"cache_save={state}",))
+                ok(want=("vision=none", "cache_load=none", "cache_save=none"))
+            for args in (["--vision"], ["--vision", "--cards", "0,1"], ["--cache-load"], ["--cache-save", ""],
+                         ["--cache-load", "-x"], ["--cards", "0", "--cache-save"]):
+                with self.subTest("missing value", args=args):
+                    refused(*args, msg="needs a file path")
+            for args in (["--vision", mmproj], ["--cache-load", state], ["--cache-save", state]):
+                with self.subTest("non-Inkling model", args=args):
+                    refused(*args, model=other, msg="Inkling-2 options")
+            for args, env in ((["--inkling2-legacy", "--cards", "0,1", "--vision", mmproj], None),
+                              (["--inkling2-legacy", "--cards", "0,1,2,3", "--cache-load", state], None),
+                              (["--inkling2-legacy", "--wide", "--cache-save", state], None),
+                              (["--inkling2-legacy", "--slots", "2", "--vision", mmproj], None),
+                              (["--vision", mmproj], {"INK_SPLIT_PIPE": "1"}),
+                              (["--cards", "0,1", "--cache-load", state], {"INK_SPLIT_PIPE": "1"})):
+                with self.subTest("legacy combination", args=args, env=env):
+                    refused(*args, env=env)
+            with self.subTest("legacy one card keeps its files; legacy TP without files still dispatches"):
+                ok("--inkling2-legacy", "--cache-load", state, want=("backend=inkling2-legacy", f"cache_load={state}"))
+                ok("--inkling2-legacy", "--cards", "0,1", want=("backend=inkling2-legacy", "vision=none"))
+            for value in ("bogus", "2", "FULL", " 1"):
+                with self.subTest("INK_TP_HEADS", value=value):
+                    refused(env={"INK_TP_HEADS": value}, msg="INK_TP_HEADS=")
+                    refused("--cards", "0,1", env={"INK_TP_HEADS": value}, msg="INK_TP_HEADS=")
+            for value in ("0", "1", "full"):
+                with self.subTest("INK_TP_HEADS ok", value=value):
+                    ok("--cards", "0,1", env={"INK_TP_HEADS": value}, want=("backend=inkling2-native",))
 
 
 if __name__ == "__main__":
