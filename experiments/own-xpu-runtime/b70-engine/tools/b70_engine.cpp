@@ -24,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -977,9 +978,11 @@ public:
         last_prefill.evaluated = toks.size() - done;
         if (done < toks.size()) next_tok = feed(toks, done);
         cur_pos = graph->current_pos();
+        std::optional<b70::ink_state::State> saved;
         if (fresh && !cache_save_path.empty()) {
             const auto t = clock::now();
-            const size_t bytes = b70::ink_state::save_file(g->capture_state(toks), cache_save_path);
+            saved.emplace(g->capture_state(toks));
+            const size_t bytes = b70::ink_state::save_file(*saved, cache_save_path);
             const double save_ms = ms_since(t);
             last_prefill.keep_ms += save_ms;
             std::fprintf(stderr, "[b70_engine] cache: %zu positions saved to %s (%.1f MiB, %.3f s)\n", toks.size(),
@@ -994,7 +997,9 @@ public:
             const size_t cap = size_t(std::max(1, b70::env_int("INK_SNAP_MAX_MB", 1024))) << 20;
             if (want <= cap && kept <= cap - want) {
                 const auto t = clock::now();
-                snap.take(*g, toks);
+                // The file save above captured the exact same committed prompt state.
+                if (saved) snap.st = std::move(*saved);
+                else snap.take(*g, toks);
                 const double take_ms = ms_since(t);
                 last_prefill.keep_ms += take_ms;
                 std::fprintf(stderr, "[b70_engine] snapshot: %zu positions kept (%.1f MiB, %.3f s)\n", toks.size(),
