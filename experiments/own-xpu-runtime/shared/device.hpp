@@ -32,6 +32,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1237,16 +1238,29 @@ struct DeviceContext {
             worker(0, n_rows);
             return;
         }
-        std::vector<std::thread> ths;
-        ths.reserve(static_cast<size_t>(n_thr - 1));
+        // Join any already-started workers even if a later thread cannot start.
+        struct JoinWorkers {
+            std::vector<std::thread> threads;
+            ~JoinWorkers() {
+                for (auto& th : threads) if (th.joinable()) th.join();
+            }
+        } group;
+        group.threads.reserve(static_cast<size_t>(n_thr - 1));
         const int chunk = (n_rows + n_thr - 1) / n_thr;
         for (int t = 1; t < n_thr; ++t) {
             const int r0 = t * chunk;
             const int r1 = std::min(n_rows, r0 + chunk);
-            if (r0 < r1) ths.emplace_back(worker, r0, r1);
+            if (r0 >= r1) break;
+            try {
+                group.threads.emplace_back(worker, r0, r1);
+            } catch (const std::system_error& e) {
+                if (e.code() != std::errc::resource_unavailable_try_again) throw;
+                // Existing helpers own earlier chunks; finish this disjoint tail here.
+                worker(r0, n_rows);
+                break;
+            }
         }
         worker(0, std::min(n_rows, chunk));
-        for (auto& th : ths) th.join();
     }
 
     // Upload BF16 2D weight [N_tot, K] (row slice [row0, row0+n_rows)) either as BF16 or quantized to Q8_0_P.
