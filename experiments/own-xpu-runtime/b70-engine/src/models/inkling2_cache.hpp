@@ -436,7 +436,11 @@ inline Header read_header(detail::Reader& f, const Geometry& want, uint64_t max_
 
 // Reads a state file. Everything is checked before the large buffers are allocated (header, size, tokens, picture
 // slots), and after reading: the payload digest and the saved pick against the saved logits row.
-inline State load_file(const std::string& path, const Geometry& want, uint64_t max_n) {
+// A one-shot prompt can reject a different prefix before reading the bulky body. The caller's check only sees
+// the parsed prefix of the same open file; a successful return still requires the full payload and logits checks.
+template <class CheckPrefix>
+inline State load_file_checked_prefix(const std::string& path, const Geometry& want, uint64_t max_n,
+                                      CheckPrefix&& check_prefix) {
     detail::Reader f(path);
     State s;
     s.h = read_header(f, want, max_n);
@@ -446,6 +450,7 @@ inline State load_file(const std::string& path, const Geometry& want, uint64_t m
     s.pictures.resize(size_t(s.h.picture_count));
     if (!s.pictures.empty()) f.get(s.pictures.data(), s.pictures.size() * sizeof(PictureSlot), &payload);
     if (const std::string err = tokens_error(s.tokens, s.pictures, s.h.vocab); !err.empty()) detail::fail(path, err);
+    check_prefix(std::as_const(s));
     s.logits.resize(size_t(s.h.vocab));
     f.get(s.logits.data(), s.logits.count * sizeof(float), &payload);
     s.conv.resize(size_t(s.h.applications * s.h.conv_stride));
@@ -461,6 +466,10 @@ inline State load_file(const std::string& path, const Geometry& want, uint64_t m
     if (argmax_row(s.logits.data(), s.logits.count) != s.h.next)
         detail::fail(path, "the saved next token is not the arg-max of the saved logits row");
     return s;
+}
+
+inline State load_file(const std::string& path, const Geometry& want, uint64_t max_n) {
+    return load_file_checked_prefix(path, want, max_n, [](const State&) {});
 }
 
 // The tokens of a state file (empty when it is not one this graph can restore or holds more than max_n positions).

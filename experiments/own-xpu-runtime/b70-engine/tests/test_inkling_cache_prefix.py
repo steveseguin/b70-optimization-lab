@@ -1,0 +1,169 @@
+"""CPU regression for native Inkling's one-shot cache-load prefill path."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ENGINE = Path(__file__).resolve().parents[1]
+HARNESS = r"""
+#include "inkling2_cache.hpp"
+#include <cassert>
+#include <chrono>
+#include <fstream>
+
+using namespace b70::ink_state;
+using Ids = std::vector<int32_t>;
+static size_t read_bytes;
+extern "C" ssize_t __real_read(int, void*, size_t);
+extern "C" ssize_t __wrap_read(int fd, void* buf, size_t n) {
+    const ssize_t r = __real_read(fd, buf, n);
+    if (r > 0) read_bytes += size_t(r);
+    return r;
+}
+
+static Geometry geometry() {
+    Geometry g{};
+    g.applications = 1;
+    g.vocab = 8;
+    g.kv_width = 128;
+    g.conv_stride = 4;
+    g.keep[0] = 1;
+    return g;
+}
+struct Graph {
+    int pos = 0;
+    uint64_t picture = 42;
+    int current_pos() const { return pos; }
+    size_t capture_bytes() const { return 0; }
+    Geometry state_geometry() const { return geometry(); }
+    bool state_matches(const State& s, const Ids& ids) const {
+        return s.fits(ids) && (s.pictures.empty() || s.pictures[0].digest == picture);
+    }
+    int32_t restore_state(const State& s) {
+        assert(s.kv.count != 0 && s.kv.data()[0] == 0x3c00);
+        pos = int(s.h.n);
+        return int32_t(s.h.next);
+    }
+    State capture_state(const Ids&) { std::abort(); }
+};
+struct Subject {
+    Graph g; Graph* graph = &g;
+    std::string cache_load_path, cache_save_path;
+    size_t max_ctx = 8192;
+    int cur_pos = 0;
+    bool snapshots = false;
+    Snapshot<Graph> snap;
+    State held;
+    struct Timing {
+        size_t restored = 0, evaluated = 0;
+        double restore_ms = 0, keep_ms = 0;
+    } last_prefill;
+    Graph* ink() { return &g; }
+    int32_t feed(const Ids& ids, size_t from) {
+        assert(from == static_cast<size_t>(g.pos));
+        g.pos = int(ids.size());
+        return 5;
+    }
+    PRODUCTION_PREFILL
+};
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    const std::string file = argv[1];
+    State s;
+    s.tokens.assign(4096, 3);
+    s.tokens[23] = picture_id0;
+    s.pictures = {{23, 42}};
+    s.h.picture_count = s.pictures.size();
+    s.h.n = s.tokens.size();
+    s.h.count[0] = s.tokens.size();
+    s.h.applications = 1;
+    s.h.vocab = 8;
+    s.h.next = 7;
+    s.h.kv_width = 128;
+    s.h.conv_stride = 4;
+    s.conv.resize(4);
+    std::fill_n(s.conv.data(), s.conv.count, 0.0f);
+    s.kv.resize(s.kv_halfs());
+    std::fill_n(s.kv.data(), s.kv.count, uint16_t{0x3c00});
+    s.logits.resize(8);
+    for (int i = 0; i < 8; ++i) s.logits.data()[i] = float(i);
+    assert(save_file(s, file) == s.bytes());
+
+    const auto hit = [&](const Ids& ids, int expected) {
+        Subject x;
+        x.cache_load_path = file;
+        read_bytes = 0;
+        assert(x.prefill(ids) == expected);
+        assert(x.last_prefill.restored == s.tokens.size());
+        assert(x.last_prefill.evaluated == ids.size() - s.tokens.size());
+        assert(x.cur_pos == int(ids.size()) && read_bytes == s.bytes());
+    };
+    hit(s.tokens, 7);
+    Ids ids = s.tokens;
+    ids.push_back(2);
+    hit(ids, 5);
+
+    const auto miss = [&](const Ids& input, uint64_t picture) {
+        Subject x;
+        x.cache_load_path = file;
+        x.g.picture = picture;
+        read_bytes = 0;
+        try {
+            x.prefill(input);
+            std::abort();
+        } catch (const std::invalid_argument& e) {
+            assert(std::string(e.what()).find("the prompt does not start with its 4096 tokens") != std::string::npos);
+        }
+        assert(x.g.pos == 0 && x.last_prefill.restored == 0);
+        const size_t prefix = sizeof(Header) + s.tokens.size() * sizeof(int32_t) + sizeof(PictureSlot);
+        if (read_bytes != prefix) {
+            std::fprintf(stderr, "cache mismatch read %zu bytes, expected %zu\n", read_bytes, prefix);
+            std::exit(1);
+        }
+    };
+    ids[0] = 4;
+    miss(ids, 42);
+    miss(Ids{3}, 42);
+    miss(s.tokens, 99);
+
+    // A matching prefix still requires the complete payload checksum.
+    {
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        assert(f);
+        f.seekp(-1, std::ios::end);
+        f.put(0);
+        assert(f);
+    }
+    Subject x;
+    x.cache_load_path = file;
+    read_bytes = 0;
+    try {
+        x.prefill(s.tokens);
+        std::abort();
+    } catch (const std::runtime_error& e) {
+        assert(std::string(e.what()).find("payload checksum mismatch") != std::string::npos);
+    }
+    assert(x.g.pos == 0 && read_bytes == s.bytes());
+}
+"""
+
+
+def main():
+    cpp = (ENGINE / "tools/b70_engine.cpp").read_text()
+    start = cpp.index("    int32_t prefill(const std::vector<int32_t>& toks)")
+    end = cpp.index("    int32_t feed(", start)
+    with tempfile.TemporaryDirectory() as d:
+        work = Path(d)
+        test, exe = work / "test.cpp", work / "test"
+        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", cpp[start:end]))
+        flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
+                 if os.getenv("SANITIZE") == "1" else [])
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-DB70_SHARED_HOST_ONLY", "-I", ENGINE / "src/models", *flags,
+                        test, "-Wl,--wrap=read", "-o", exe], check=True)
+        subprocess.run([exe, work / "fixture.ink"], check=True)
+
+
+if __name__ == "__main__":
+    main()
