@@ -164,8 +164,8 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen4exp",
             aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
-            summary="Single-binary native Xe2 Arcane v1.1-universal (direct GPU P2P + fused P2P-HC, DFlash-2 + DDTree, lossless BF16 PLE, 7 shared I-quants IQ1_M..IQ4_XS, IGC 2.43.9 AOT, 305.9 LMX / 432-445 tok/s 4x B70).",
-            verified_tps="182.6 CLI / 161.8 LMX #5 (1x) | 213.2 CLI / 190.1 LMX #4 (2x TP=2) | 253.0 CLI / 221.3 LMX #1 (4x TP=4) | 643.9 tok/s (B=32 wide)",
+            summary="UD-Q4_K_XL GGUF on native Xe2 Arcane v1.1-universal (IGC 2.43.9 AOT; DFlash-2 or adaptive MTP; direct GPU P2P + fused HC on TP2/TP4).",
+            verified_tps="LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 tok/s (1x, DFlash-2) | 202.30 tok/s (2x, DFlash-2) | 262.27 tok/s (4x, adaptive MTP=5)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
             files=[
