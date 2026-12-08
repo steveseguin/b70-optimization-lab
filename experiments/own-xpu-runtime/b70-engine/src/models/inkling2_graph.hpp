@@ -1753,7 +1753,7 @@ public:
         wait_all();
         if (k < m) {
             position -= m - k;
-            seen.resize(size_t(position));
+            if (df2) seen.resize(size_t(position));
         }
         checked_rows = 0;
         last_row = k - 1;
@@ -2059,7 +2059,7 @@ private:
         }
     } spec;
     std::unique_ptr<ink_df2::Drafter> df2;
-    std::vector<int32_t> seen;     // every committed token since reset (the prompt, then the emitted ones)
+    std::vector<int32_t> seen;     // DFlash-2 request history: prompt and committed tokens
     int future_tokens = 0;
     bool spec_stats = false;
     std::ostream* gen_sink = nullptr;
@@ -2113,7 +2113,7 @@ private:
             if (dump_head) dump_assembled_head(rows);
         }
         future_tokens = 0;
-        seen.insert(seen.end(), tokens, tokens + m);
+        if (df2) seen.insert(seen.end(), tokens, tokens + m);
         position += m;
         valid_logits_rows = rows;
         last_row = rows ? rows - 1 : -1;
