@@ -861,8 +861,11 @@ class EngineWorker:
 
     def _readline_bytes(self) -> bytes:
         buf = self._rx_buf
+        # Long native tokenizer replies put every ID on one line. Do not
+        # rescan the prefix we already know has no newline after each read.
+        scanned = 0
         while True:
-            nl = buf.find(b"\n")
+            nl = buf.find(b"\n", scanned)
             if nl != -1:
                 line = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
@@ -874,13 +877,15 @@ class EngineWorker:
                     buf.clear()
                     return line
                 return b""
+            scanned = len(buf)
             buf.extend(chunk)
 
     def _read_lines_batch(self) -> list[bytes]:
         """Read at least one newline-terminated line, draining all lines currently in the OS pipe."""
         buf = self._rx_buf
+        scanned = 0
         while True:
-            nl = buf.rfind(b"\n")
+            nl = buf.rfind(b"\n", scanned)
             if nl != -1:
                 block = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
@@ -892,6 +897,7 @@ class EngineWorker:
                     buf.clear()
                     return rem.splitlines()
                 return []
+            scanned = len(buf)
             buf.extend(chunk)
 
     def load_vocab_pieces(self) -> list[bytes]:
