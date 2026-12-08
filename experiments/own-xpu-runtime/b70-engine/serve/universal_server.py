@@ -1174,6 +1174,8 @@ class ContinuousBatchScheduler:
             while True:
                 kind, payload = req.out_queue.get()
                 if kind == "tok":
+                    if cancel.is_set():
+                        raise concurrent.futures.CancelledError()
                     gen_n += 1
                     on_token(int(payload))
                 elif kind == "done":
@@ -1193,12 +1195,22 @@ class ContinuousBatchScheduler:
         self._active.pop(slot, None)
         self._free_slots.append(slot)
 
+    @staticmethod
+    def _notify_cancelled(req: _BatchRequest) -> None:
+        # Reclaiming a slot alone does not wake a consumer blocked on out_queue.get().
+        req.out_queue.put(("err", concurrent.futures.CancelledError()))
+
+    def _cancel_active(self, slot: int) -> None:
+        req = self._active[slot]
+        self._release_slot(slot)
+        self._notify_cancelled(req)
+
     def _run_loop(self) -> None:
         while True:
             # 1. Reap any cancelled active slots before building the batch
             for s in list(self._active.keys()):
                 if self._active[s].cancel_event.is_set():
-                    self._release_slot(s)
+                    self._cancel_active(s)
 
             # 2. Wait for work when idle and admit waiting requests into any free slots
             with self._cond:
@@ -1221,6 +1233,7 @@ class ContinuousBatchScheduler:
                 while self._free_slots and self._waiting:
                     req = self._waiting.popleft()
                     if req.cancel_event.is_set():
+                        self._notify_cancelled(req)
                         continue
                     slot = self._free_slots.popleft()
                     req.slot = slot
@@ -1242,7 +1255,7 @@ class ContinuousBatchScheduler:
             for slot in sorted(self._active.keys()):
                 req = self._active[slot]
                 if req.cancel_event.is_set():
-                    self._release_slot(slot)
+                    self._cancel_active(slot)
                     continue
                 if req.pos >= self.worker.ctx:
                     req.out_queue.put(("done", ("length", req.gen_count)))
@@ -1280,7 +1293,7 @@ class ContinuousBatchScheduler:
                 prefill_positions += was_prefill
                 req.pos += 1
                 if req.cancel_event.is_set():
-                    self._release_slot(slot)
+                    self._cancel_active(slot)
                     continue
 
                 if was_prefill:

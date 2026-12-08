@@ -1,4 +1,6 @@
 """CPU scheduler tests; no engine process, model, or accelerator required."""
+import concurrent.futures
+import queue
 import threading
 import time
 import unittest
@@ -83,7 +85,52 @@ class WideTelemetryTests(unittest.TestCase):
         req.cancel_event.set()
         proceed.set()
         self.assert_counts(sched, steps=1, prefill=1, decode=0, output=0)
+        kind, status = req.out_queue.get(timeout=1)
+        self.assertEqual(kind, "err")
+        self.assertIsInstance(status, concurrent.futures.CancelledError)
         self.assertTrue(req.out_queue.empty())
+
+    def test_queued_cancel_unblocks_generation_without_a_native_step(self):
+        seen = []
+
+        class RecordingWorker(FakeWorker):
+            def wide_step(self, entries):
+                seen.extend(entries)
+                return super().wide_step(entries)
+
+        sched = self.scheduler(RecordingWorker())
+        cancelled = threading.Event()
+        cancelled.set()
+        result = queue.Queue()
+
+        def consume():
+            try:
+                outcome = sched.generate_with_reason([5], 1, [], lambda tok: None, cancel_event=cancelled)
+            except Exception as err:
+                outcome = err
+            result.put(outcome)
+
+        threading.Thread(target=consume, daemon=True).start()
+        self.assertIsInstance(result.get(timeout=1), concurrent.futures.CancelledError)
+        self.assertEqual(seen, [])
+        followup = sched.submit([8], 1, [])
+        self.assertEqual(followup.out_queue.get(timeout=1), ("tok", 9))
+        self.assertEqual(followup.out_queue.get(timeout=1), ("done", ("length", 1)))
+        self.assertEqual(len(seen), 1)
+
+    def test_cancelled_consumer_does_not_emit_an_already_queued_token(self):
+        sched = self.scheduler()
+        req = sched.submit([3], 1, [])
+        deadline = time.monotonic() + 1
+        while req.out_queue.qsize() < 2 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(req.out_queue.qsize(), 2)
+        req.cancel_event.set()
+        sched.submit = lambda *args, **kwargs: req
+        emitted = []
+        with self.assertRaises(concurrent.futures.CancelledError):
+            sched.generate_with_reason([3], 1, [], emitted.append, cancel_event=req.cancel_event)
+        self.assertEqual(emitted, [])
 
 
 if __name__ == "__main__":
