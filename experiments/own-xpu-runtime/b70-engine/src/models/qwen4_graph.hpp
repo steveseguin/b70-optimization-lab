@@ -20,6 +20,7 @@
 #include "../../../shared/tp_p2p_hc_fused.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/xe2_gdn_fused.hpp"
 
 #include <algorithm>
 #include <array>
@@ -598,6 +599,12 @@ public:
         // Wave-8I DDTree verify (DFlash-2 + DC-GDN only). tree_active is set by decode_step_dflash on this rank's
         // thread for the duration of one branching verify pass (DdTreeVerifyGuard) and read by the layer code.
         float* d_gdn_tree_S = nullptr;          // [kDdTreeSlots][hv_local * S * S] GDN state save slots
+        // Wave-8X fused GDN step: this rank's validated head plan (built once at init; not fusable -> unfused chain, so
+        // a launch does no head census and no allocation) and the per-(row, K head) arrival counters that elect the one
+        // work-group writing that K head's Q/K conv state (zero between launches; reset() clears them).
+        ::b70::gdn_fused::Plan gdn_fused_plan{};
+        uint32_t* d_gdn_qk_arrive = nullptr;    // [wide_slots][hk_local] (chain launches use row 0)
+        size_t gdn_qk_arrive_n = 0;             // counters allocated
         sycl::half* d_idx_tree_pooled = nullptr; // [kDdTreeRows][idx_dim] per-row pooled indexer blocks
         bool tree_active = false;
         DdTreePlan tree{};
@@ -961,6 +968,7 @@ public:
     int v_dim_loc = 4096;
     int conv_dim_loc = 8192;
     bool gdn_shard_qk = false;
+    bool gdn_fused_on = false;   // Wave-8X: B70_GDN_FUSED (default 1), read once at init
 
     int idx_n_head = 4;
     int idx_dim = 128;
@@ -3664,6 +3672,7 @@ private:
         const size_t partial_elems = static_cast<size_t>(prefill_chunk_cap) * cfg.n_embd;
         tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled();
         tp_p2p_on = false;
+        gdn_fused_on = env_flag("B70_GDN_FUSED", true);
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
             if (n_rec_layers > 0) {
@@ -3671,6 +3680,20 @@ private:
                 rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(ssm_slabs_alloc * ssm_snap_stride);
                 if (mtp_draft > 0 || spec_max > 0) {
                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
+                }
+                // Wave-8X: B70_GDN_FUSED=0 builds no plan and allocates no counters. Counters: one row per configured
+                // wide slot (a wide batch has B <= wide_slots rows; chain launches use row 0).
+                rk.gdn_fused_plan = ::b70::gdn_fused::Plan{};
+                if (gdn_fused_on && H_k > 0 && H_v > 0) {
+                    rk.gdn_fused_plan = ::b70::gdn_fused::Plan::make(
+                        S, hk_local, hv_local, gdn_shard_qk ? 0 : (r * hv_local), cfg.hf_gdn_grouped ? (H_v / H_k) : 0);
+                    const size_t n_ctr = rk.gdn_fused_plan.counters_needed(wide_slots);
+                    if (n_ctr > 0) {
+                        rk.d_gdn_qk_arrive = devs[r].alloc_dev<uint32_t>(n_ctr);
+                        rk.gdn_qk_arrive_n = n_ctr;
+                        devs[r].q.memset(rk.d_gdn_qk_arrive, 0, n_ctr * sizeof(uint32_t));
+                        devs[r].q.wait_and_throw();
+                    }
                 }
                 int rec_idx = 0;
                 for (int l = 0; l < total_layers_to_load; ++l) {
@@ -3921,6 +3944,11 @@ public:
             if (n_rec_layers > 0) {
                 devs[r].q.memset(ranks[r].d_conv_state_slab, 0, slabs_to_zero * conv_snap_stride * sizeof(float));
                 devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_slabs_to_zero * ssm_snap_stride  * sizeof(float));
+            }
+            if (ranks[r].d_gdn_qk_arrive != nullptr) {
+                // Wave-8X: a launch cut short by a fault can leave a partial arrival count, which would elect a Q/K
+                // conv-state writer before every reader has read the old taps. Clear all counters (same in-order queue).
+                devs[r].q.memset(ranks[r].d_gdn_qk_arrive, 0, ranks[r].gdn_qk_arrive_n * sizeof(uint32_t));
             }
             for (auto& lw : ranks[r].layers) {
                 if (lw.is_ple && lw.ple_conv_state) {
@@ -5035,39 +5063,42 @@ private:
         int in_stride = lw.fused_qkv_z ? qkvz_stride : conv_dim_loc;
         const bool conv_ring = (!wide) && save_snaps && (n_state_slabs > 1);
         if (wide) {
-            {
-                const double conv_bytes = static_cast<double>(M) * static_cast<double>(conv_dim_loc) * 8.0 * 4.0;
-                ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
-                launch_conv1d_silu_split_strided_wide(q, rk.d_qkvz, in_stride, lw.ssm_conv1d,
-                                                      lw.conv_state, conv_snap_stride,
-                                                      q_buf, k_buf, v_buf,
-                                                      M, qk_dim, v_dim_loc, rk.d_slots, rk.d_pos);
+            if (!try_gdn_fused_wide_rank(r, lw, M, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride)) {
+                {
+                    const double conv_bytes = static_cast<double>(M) * static_cast<double>(conv_dim_loc) * 8.0 * 4.0;
+                    ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
+                    launch_conv1d_silu_split_strided_wide(q, rk.d_qkvz, in_stride, lw.ssm_conv1d,
+                                                          lw.conv_state, conv_snap_stride,
+                                                          q_buf, k_buf, v_buf,
+                                                          M, qk_dim, v_dim_loc, rk.d_slots, rk.d_pos);
+                }
+                {
+                    ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
+                    launch_head_l2_norm(q, q_buf, M, hk_local, S, cfg.rms_eps);
+                }
+                {
+                    ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
+                    launch_head_l2_norm(q, k_buf, M, hk_local, S, cfg.rms_eps);
+                }
+                {
+                    const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+                    const double gdn_step_bytes  = 2.0 * static_cast<double>(M) * ssm_state_bytes;
+                    const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
+                    const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
+                    ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
+                    launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                               lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
+                                               M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
+                }
+                {
+                    ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
+                    launch_gated_rmsnorm_sigmoid_strided(
+                        q, rk.d_gdn_out, z_ptr, z_stride, z_off, lw.ssm_norm, rk.d_gdn_norm,
+                        M, hv_local, S, cfg.rms_eps);
+                }
             }
-            {
-                ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
-                launch_head_l2_norm(q, q_buf, M, hk_local, S, cfg.rms_eps);
-            }
-            {
-                ScopedProfSink _(pr, "gdn_conv1d", static_cast<double>(M) * qk_dim * 8.0);
-                launch_head_l2_norm(q, k_buf, M, hk_local, S, cfg.rms_eps);
-            }
-            {
-                const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
-                const double gdn_step_bytes  = 2.0 * static_cast<double>(M) * ssm_state_bytes;
-                const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
-                const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
-                ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
-                launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                           lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
-                                           M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
-            }
-            {
-                ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
-                launch_gated_rmsnorm_sigmoid_strided(
-                    q, rk.d_gdn_out, z_ptr, z_stride, z_off, lw.ssm_norm, rk.d_gdn_norm,
-                    M, hv_local, S, cfg.rms_eps);
-            }
-        } else {
+        } else if (!try_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                       z_ptr, z_stride, z_off, in_stride)) {
             {
                 double conv_bytes = static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M + (conv_ring && M > 1 ? 3.0 * (M - 1) : 0.0)) * 4.0;
                 ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
@@ -5215,6 +5246,124 @@ private:
                 launch_gemm_normed_xmx(q, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, false, nullptr, false, !wide);
             }
         }
+    }
+
+    // Wave-8X: one fused launch (shared/xe2_gdn_fused.hpp) for the non-wide conv1d + L2 + recurrence + gated norm
+    // chain of run_gdn_block_rank, M < 16: decode, MTP ring verify, DC-GDN chain and DDTree verify, prompt tails.
+    // Same state / replay / output contract and the same bits as the chain (0 ULP); it routes exactly where the chain
+    // takes its sequential kernels: not the M >= 16 chunked prefill GDN, not the XeBit4 fp16 FWHT prefill operand.
+    // B70_GDN_FUSED=0 (read at init: no plan, no counters) keeps the chain.
+    bool try_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md,
+                            float* q_buf, float* k_buf, float* v_buf, const float* g_buf, const float* beta_buf,
+                            const float* z_ptr, int z_stride, int z_off, int in_stride) {
+        auto& rk = ranks[r];
+        const auto& plan = rk.gdn_fused_plan;
+        if (!gdn_fused_on || !plan.fusable() || M < 1 || M >= 16 || M > ::b70::gdn_fused::kMaxRows) return false;
+        if (rk.gdn_qk_arrive_n < plan.counters_needed(1)) return false;
+        if (plan.S() != S) return false;
+        static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
+        const bool xe_out = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128);
+        const bool gdn_xe_fuse_dec = xe_out && (Md <= 7);
+        const bool gdn_xe_fuse_prf = xe_out && (Md >= 8) && xmx_prefill_gdn;
+        if (gdn_xe_fuse_prf || (gdn_xe_fuse_dec && M > 8)) return false;
+        const bool conv_ring = save_snaps && (n_state_slabs > 1);
+        if (rk.tree_active && !(use_dc && rk.d_gdn_tree_S && conv_ring)) return false;   // the chain raises the error
+        const bool ssm_ring = save_snaps && !use_dc && (n_ssm_slabs > 1);
+        auto& q = devs[r].q;
+        ProfAccum* pr = prof_for_rank(r);
+
+        ::b70::gdn_fused::StepArgs a;
+        a.qkvz_in = rk.d_qkvz;
+        a.in_row_stride = in_stride;
+        a.conv_w = lw.ssm_conv1d;
+        a.conv_state = conv_ring ? lw.conv_state
+                                 : (lw.conv_state + static_cast<size_t>(rk.active_conv_slab) * conv_snap_stride);
+        a.conv_snap_stride = conv_snap_stride;
+        a.conv_ring_n = conv_ring ? n_state_slabs : 0;
+        a.conv_ring_active = rk.active_conv_slab;
+        a.g = g_buf;
+        a.beta = beta_buf;
+        a.z_base = z_ptr;
+        a.z_row_stride = z_stride;
+        a.z_col_offset = z_off;
+        a.ssm_norm = lw.ssm_norm;
+        a.ssm_state = ssm_ring ? lw.ssm_state : (lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride);
+        a.ssm_snap_stride = ssm_snap_stride;
+        a.ssm_ring_n = ssm_ring ? n_ssm_slabs : 0;
+        a.ssm_ring_active = rk.active_ssm_slab;
+        a.final_only_dst = use_dc
+            ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
+                                                           : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
+            : nullptr;
+        a.norm_out = rk.d_gdn_norm;
+        if (gdn_xe_fuse_dec && M <= 8) {   // the chain's FWHT-rotated rows for the XeBit4 ssm_out GEMM (reuse_rot)
+            const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
+            a.xebit4_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
+            a.xebit4_sign_off = meta_out.had_k_off;
+        }
+        if (use_dc) {   // DC-GDN / lazy-M2 replay rows (replay_gdn_rank reads them on a partial accept)
+            a.q_store = q_buf;
+            a.k_store = k_buf;
+            a.v_store = v_buf;
+        }
+        a.M = M;
+        a.eps = cfg.rms_eps;
+        a.qk_arrive = rk.d_gdn_qk_arrive;
+        a.qk_arrive_count = rk.gdn_qk_arrive_n;
+
+        const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+        const double bytes = (ssm_ring ? static_cast<double>(1 + M) * ssm_state_bytes : 2.0 * ssm_state_bytes) +
+                             static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M) * 4.0 +
+                             static_cast<double>(M) * v_dim_loc * 8.0;
+        ScopedProfSink _(pr, "gdn_fused", bytes);
+        if (rk.tree_active) {
+            if (S == 128) ::b70::gdn_fused::launch_step_tree<128>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
+            else          ::b70::gdn_fused::launch_step_tree<64>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
+        } else {
+            if (S == 128) ::b70::gdn_fused::launch_step<128>(q, plan, a);
+            else          ::b70::gdn_fused::launch_step<64>(q, plan, a);
+        }
+        return true;
+    }
+
+    // Wave-8X: one fused launch for the wide (continuous batching) GDN chain: conv1d (per-slot, fresh slots from zero),
+    // the two per-head L2 norms, the per-slot recurrence and the gated norm. Same bits as the wide chain.
+    bool try_gdn_fused_wide_rank(int r, const LayerShard& lw, int B, const float* g_buf, const float* beta_buf,
+                                 const float* z_ptr, int z_stride, int z_off, int in_stride) {
+        auto& rk = ranks[r];
+        const auto& plan = rk.gdn_fused_plan;
+        if (!gdn_fused_on || !plan.fusable() || B < 1 || B > MAX_WIDE_SLOTS || B > ::b70::gdn_fused::kMaxWideRows) return false;
+        if (rk.gdn_qk_arrive_n < plan.counters_needed(B)) return false;   // B <= wide_slots: never taken
+        if (plan.S() != S) return false;
+        auto& q = devs[r].q;
+        ProfAccum* pr = prof_for_rank(r);
+        ::b70::gdn_fused::WideArgs a;
+        a.qkvz_in = rk.d_qkvz;
+        a.in_row_stride = in_stride;
+        a.conv_w = lw.ssm_conv1d;
+        a.conv_state = lw.conv_state;
+        a.conv_slot_stride = conv_snap_stride;
+        a.g = g_buf;
+        a.beta = beta_buf;
+        a.z_base = z_ptr;
+        a.z_row_stride = z_stride;
+        a.z_col_offset = z_off;
+        a.ssm_norm = lw.ssm_norm;
+        a.ssm_state = lw.ssm_state;
+        a.ssm_slot_stride = ssm_snap_stride;
+        a.norm_out = rk.d_gdn_norm;
+        a.d_slots = rk.d_slots;
+        a.d_pos = rk.d_pos;
+        a.B = B;
+        a.eps = cfg.rms_eps;
+        a.qk_arrive = rk.d_gdn_qk_arrive;
+        a.qk_arrive_count = rk.gdn_qk_arrive_n;
+        const double bytes = 2.0 * static_cast<double>(B) * static_cast<double>(hv_local) * S * S * 4.0 +
+                             static_cast<double>(B) * static_cast<double>(conv_dim_loc) * 8.0 * 4.0;
+        ScopedProfSink _(pr, "gdn_fused", bytes);
+        if (S == 128) ::b70::gdn_fused::launch_wide<128>(q, plan, a);
+        else          ::b70::gdn_fused::launch_wide<64>(q, plan, a);
+        return true;
     }
 
     // DC-GDN partial-accept replay (Wave-8B; generalises the MTP=1 M=1 replay): the active SSM slab still

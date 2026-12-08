@@ -1812,9 +1812,9 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                         fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
                         launch_prod(q, k, nslots, FF / 16);
                     };
-                    // the fixed specialization runs exactly 144 steps (K = 2304); shorter widths (K = 2112 .. 2240, also nine
-                    // segments) keep the dynamic path
-                    if (steps == 144 && M >= 3 && M <= 4) run.template operator()<true, true>();
+                    // K = 2304: compile-time 144 steps and nine full segments. M <= 4 also removes the unreachable
+                    // high-overlap path; larger tiles retain the measured dynamic schedule. Shorter widths stay dynamic.
+                    if (steps == 144 && M <= 4) run.template operator()<true, true>();
                     else run.template operator()<false, false>();
                 } else {
                     ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 1, -1, true> k;

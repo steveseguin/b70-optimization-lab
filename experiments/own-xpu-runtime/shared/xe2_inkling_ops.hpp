@@ -1216,9 +1216,10 @@ struct CompactProjectionRows : KernelProperties {
 template<int Segs, int NG, int TS = 1>
 struct CompactProjectionWide : KernelProperties {
     static_assert((TS == 1 || TS == 2) && NG * TS <= 4, "compact wide token schedule");
+    static constexpr int NR = 8 * NG * TS;
     RowsJobs jobs;
     int M;
-    sycl::local_accessor<float,1> partial;   // [Segs][32][16]
+    sycl::local_accessor<float,1> partial;   // [Segs][NR][16], NR = live 8-row token tiles
     ProjectionTail tail;
     template<uint32_t Type>
     void segment(const RowsJob &j,int tile,int seg,int lane,int tb) const {
@@ -1286,7 +1287,7 @@ struct CompactProjectionWide : KernelProperties {
         #pragma unroll
         for(int t=0;t<NG;++t) if((tb+t)*8<M) {
             #pragma unroll
-            for(int r=0;r<8;++r) partial[(seg*32+(tb+t)*8+r)*16+lane]=sum[t][r];
+            for(int r=0;r<8;++r) partial[(seg*NR+(tb+t)*8+r)*16+lane]=sum[t][r];
         }
     }
     void operator()(sycl::nd_item<1> it) const {
@@ -1306,7 +1307,7 @@ struct CompactProjectionWide : KernelProperties {
             for(int r=sgi;r<8*NG*TS;r+=Segs*TS) if(r<M) {
                 float v=0;
                 #pragma unroll
-                for(int s=0;s<Segs;++s) v+=partial[(s*32+r)*16+l];
+                for(int s=0;s<Segs;++s) v+=partial[(s*NR+r)*16+l];
                 if(tail.wide_rows) tail.store_wide(r,tile*16+l,rows,v);
                 else j.out[size_t(r)*rows+tile*16+l]=v;
             }
@@ -1377,7 +1378,7 @@ inline void compact_wide(sycl::queue &q,const ProjectionList &jobs,int m,int col
     auto run=[&]<int Segs,int NG,int TS>(){
         constexpr size_t wg=size_t(Segs)*TS*16;
         ::b70::prof_emit(q.submit([&](sycl::handler &h){
-            sycl::local_accessor<float,1> p(Segs*32*16,h);
+            sycl::local_accessor<float,1> p(Segs*8*NG*TS*16,h);
             h.parallel_for(sycl::nd_range<1>(size_t(end)*wg,wg),CompactProjectionWide<Segs,NG,TS>{{},js,m,p,tail});
         }));
     };
