@@ -177,5 +177,101 @@ class StreamPromotionTest(unittest.TestCase):
                 thread.join()
 
 
+class RequestIdentityPromotionTest(unittest.TestCase):
+    def test_generation_request_identity_in_all_modes(self):
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_POST(self):
+                arm = self.path.split("/")[1]
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path.endswith("/apply-template"):
+                    if arm == "template-collapse":
+                        prompt = "same rendered prompt"
+                    else:
+                        prompt = "rendered:" + payload["messages"][-1]["content"]
+                    result = json.dumps({"prompt": prompt}).encode()
+                    media_type = "application/json"
+                elif self.path.endswith("/completion"):
+                    result = frame({"content": "x", "tokens": [7], "stop": False}) * 120
+                    result += frame({
+                        "stop": True, "stop_type": "eos", "tokens_predicted": 120,
+                        "tokens_evaluated": 5, "timings": {"cache_n": 0},
+                    })
+                    media_type = "text/event-stream"
+                else:
+                    choice = {"delta": {"content": "x"}} if "chat/" in self.path else {"text": "x"}
+                    result = frame({"choices": [choice]}) * 120
+                    result += frame({"choices": [{"finish_reason": "stop"}], "usage": {
+                        "completion_tokens": 120, "prompt_tokens": 5,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    }})
+                    result += b"data: [DONE]\n\n"
+                    media_type = "text/event-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", media_type)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+            def log_message(self, *_args):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                suite = Path(directory) / "suite.json"
+                suite.write_text(json.dumps({"prompts": [
+                    {"id": f"p{i}", "prompt": f"distinct {i}", "prompt_class": f"class-{i % 5}"}
+                    for i in range(12)
+                ]}))
+
+                def run(mode, arm, extras, screening=False):
+                    result = subprocess.run([
+                        sys.executable, str(SCRIPT), "--suite", str(suite),
+                        "--base-url", f"http://127.0.0.1:{server.server_port}/{arm}",
+                        "--api-mode", mode, "--timeout", "2", "--model", "original",
+                        "--require-natural-eos", "--request-extra-json", json.dumps(extras),
+                    ] + (["--allow-screening"] if screening else []), capture_output=True, text=True, timeout=15)
+                    self.assertTrue(result.stdout, result.stderr)
+                    return result.returncode, json.loads(result.stdout)
+
+                for mode in ("chat", "completions", "native", "native-raw"):
+                    with self.subTest(mode=mode):
+                        extras = (
+                            {"messages": [{"role": "user", "content": "same"}]}
+                            if mode == "chat" else {"prompt": "same"}
+                        )
+                        code, body = run(mode, "replaced", dict(extras, seed=99))
+                        self.assertEqual(code, 2)
+                        self.assertEqual(body["realistic_final_gate"]["promotion_failures"], [
+                            "request_extras_changed_suite_identity", "duplicate_generation_prompt",
+                        ])
+                        self.assertEqual(len(set(body["prompt_sha256s"])), 12)
+                        self.assertEqual(len({r["generation_prompt_sha256"] for r in body["rows"]}), 1)
+                        self.assertTrue(all(r["text"] == "x" * 120 for r in body["rows"]))
+                        code, body = run(mode, "normal", {"chat_template_kwargs": {"enable_thinking": False}})
+                        self.assertEqual(code, 0)
+                        self.assertTrue(body["realistic_final_gate"]["passed"])
+                        self.assertEqual(len({r["generation_prompt_sha256"] for r in body["rows"]}), 12)
+
+                for mode, arm, extras, failures in (
+                    ("native", "template-collapse", {}, ["duplicate_generation_prompt"]),
+                    ("chat", "model-override", {"model": "alternate"}, ["request_extras_changed_suite_identity"]),
+                    ("chat", "bool-seed", {"seed": True}, ["request_extras_changed_suite_identity"]),
+                    ("chat", "same-settings", {"model": "original", "seed": 1, "n": 1,
+                                                 "max_completion_tokens": 512}, []),
+                ):
+                    with self.subTest(arm=arm):
+                        code, body = run(mode, arm, extras)
+                        self.assertEqual(code, 2 if failures else 0)
+                        self.assertEqual(body["realistic_final_gate"]["promotion_failures"], failures)
+                code, body = run("chat", "screening", {"model": "alternate"}, screening=True)
+                self.assertEqual(code, 0)
+                self.assertFalse(body["realistic_final_gate"]["passed"])
+            finally:
+                server.shutdown()
+                thread.join()
+
+
 if __name__ == "__main__":
     unittest.main()
