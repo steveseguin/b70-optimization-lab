@@ -1,6 +1,7 @@
 import datetime as dt
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -72,6 +73,69 @@ class InklingScoreboardTests(unittest.TestCase):
             self.assertEqual(result["campaigns_by_lane_outcome"], {"other": {"accepted": 1}})
             self.assertEqual(result["prereg_to_result_latency_hours"], {"median": 0, "max": 0, "n": 1})
             self.assertIn("not campaigns or total attempts", markdown.read_text())
+
+
+class MeasurementCoverageTests(unittest.TestCase):
+    def test_latest_valid_row_can_predate_the_reporting_window(self):
+        today = dt.date(2026, 12, 7)
+        data = "\n".join([HEADER, row("2026-12-05"), row("2026-12-06", speed="nan"), row("2026-12-08")])
+        scored = METRICS.summarize_inkling_scoreboard(data, today, 1)
+        self.assertEqual(scored["total"], 0)
+        self.assertEqual(scored["latest_valid_utc_date"], "2026-12-05")
+
+    def test_cli_separates_arcane_source_changes_from_measurement_rows(self):
+        today = dt.datetime.now(dt.timezone.utc).date()
+        row_day = today - dt.timedelta(days=2)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args, stamp=None):
+                env = os.environ.copy()
+                if stamp:
+                    env.update(GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+                subprocess.run(["git", "-C", temp, *args], check=True, capture_output=True, env=env)
+
+            def commit(path, contents, stamp, subject):
+                f = repo / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(contents)
+                git("add", path)
+                git("-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "-qm", subject, stamp=stamp)
+
+            def report():
+                markdown = repo / "report.md"
+                result = json.loads(subprocess.check_output(
+                    [sys.executable, str(SCRIPT), "--repo", temp, "--days", "7", "--markdown", str(markdown)]))
+                return result, markdown.read_text()
+
+            git("init", "-q")
+            commit(METRICS.INKLING_SCOREBOARD, HEADER + "\n" + row(str(row_day)) + "\n",
+                   f"{row_day}T12:00:00+00:00", "Inkling win")
+            source = "experiments/own-xpu-runtime/b70-engine/src/test-fixture.hpp"
+            commit(source, "same UTC day", f"{row_day}T22:00:00+00:00", "Inkling source edit")
+            commit("experiments/own-xpu-runtime/notes/report.md", "notes only",
+                   f"{today - dt.timedelta(days=1)}T12:00:00+00:00", "Audit note")
+            quiet, _ = report()
+            self.assertEqual(quiet["inkling_measurement_coverage"]["status"], "no_later_arcane_source_changes")
+            self.assertEqual(quiet["inkling_measurement_coverage"]["later_arcane_source_commits"], 0)
+
+            # In Git's local offset this is still row_day; the UTC date is the following day.
+            commit(source, "new UTC day", f"{row_day}T23:30:00-02:00", "Renamed series without a ledger row")
+            # A working-tree ledger edit must not clear the warning.
+            (repo / METRICS.INKLING_SCOREBOARD).write_text(HEADER + "\n" + row(str(today)) + "\n")
+            result, markdown = report()
+            signal = result["inkling_measurement_coverage"]
+            self.assertEqual(signal["status"], "arcane_source_changes_after_latest_row")
+            self.assertEqual(signal["latest_inkling_row_utc_date"], str(row_day))
+            self.assertEqual(signal["later_arcane_source_commits"], 1)
+            self.assertEqual(result["inkling_published_measurement_rows"]["total"], 1)
+            self.assertIn("not a measurement count", markdown)
+
+            commit(METRICS.INKLING_SCOREBOARD, "malformed header\n", f"{today}T00:01:00+00:00", "Corrupt ledger")
+            missing, _ = report()
+            self.assertIsNone(missing["inkling_published_measurement_rows"])
+            self.assertEqual(missing["inkling_measurement_coverage"]["status"], "ledger_unavailable")
 
 
 if __name__ == "__main__":
