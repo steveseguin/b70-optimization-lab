@@ -502,11 +502,14 @@ inline int rc_for(int m) { return m <= 1 ? 1 : m <= 2 ? 2 : m <= 4 ? 4 : 8; }
 // sub-group computes the segment partials (c1 + c23) of its segments for the tile's rows into SLM; after one barrier
 // the sub-groups fold them in segment order and run the epilogue. RC = the tile's DPAS rows (ROWS_LIST: the largest;
 // the expert's own tile size is picked at run time, uniform over the work-group).
-template <int RC, int NT, int KIND, int ROWS, int AIN, int BS = 1, int PF = -1, bool CMP = false>
+template <int RC, int NT, int KIND, int ROWS, int AIN, int BS = 1, int PF = -1, bool CMP = false,
+          bool DYNAMIC_TILE = false>
 struct ProdK {
     static_assert(BS == 1 || BS == 2, "BS: 1 or 2 blocks per sub-group");
     static_assert(KIND == KIND_GATEUP || BS == 1 || NT == 1, "plain BS = 2: one tile");
     static_assert(ROWS != ROWS_LIST || (RC == 8 && NT == 1), "list: RC 8 tile, rows picked per expert");
+    static_assert(!DYNAMIC_TILE || (ROWS == ROWS_TILES && RC == 8 && NT == 2 && AIN == 1),
+                  "dynamic tiles: two RC8 slots in a 16-row part tile");
     static constexpr int R = RC * NT;                       // rows of the tile (and the parts' row pitch)
     // 16-row blocks per work-group (gate|up: G / 2 pairs of a gate and an up block of the same 16 features)
     static constexpr int G = KIND == KIND_GATEUP ? 2 : BS;
@@ -557,22 +560,24 @@ struct ProdK {
 
     // segment partials (c1 + c23) of one segment for this sub-group's BS weight blocks (wb[b] at step 0), RCX rows
     // ro[r] (AIN 0 / 2): row r's offset (fp32 row x ldx / row x 16 in a part block), -1 a zero row
-    template <int RCX, int NB>
+    // NTX is the number of adjacent DPAS tiles computed by this call. R remains the storage pitch, so a dynamic
+    // 16-row tile can compute only its live RCX rows (NTX=1) without changing the packed A or partial layouts.
+    template <int RCX, int NB, int NTX = NT>
     void seg(const uint32_t *we, const int (&bi)[NB], int ln, const uint32_t *const (&wb)[NB], int sgm,
-             const uint16_t *ptile, const int (&ro)[RCX], typename DV<RCX>::C (&out)[NB][NT],
+             const uint16_t *ptile, const int (&ro)[RCX], typename DV<RCX>::C (&out)[NB][NTX],
              const uint32_t *pre = nullptr) const {
         using A = typename DV<RCX>::A;
         using C = typename DV<RCX>::C;
         const int k0 = sgm * SEG, ns = sycl::min(SEG, steps - k0);
-        C c1[NB][NT], c23[NB][NT];
+        C c1[NB][NTX], c23[NB][NTX];
 #pragma unroll
         for (int b = 0; b < NB; ++b)
 #pragma unroll
-            for (int j = 0; j < NT; ++j) { c1[b][j] = c_zero<RCX>(); c23[b][j] = c_zero<RCX>(); }
+            for (int j = 0; j < NTX; ++j) { c1[b][j] = c_zero<RCX>(); c23[b][j] = c_zero<RCX>(); }
         // the A operands of step k, tile j
         auto load_a = [&](int k, int j, A &a0, A &a1, A &a2) {
             if constexpr (AIN == 0) {
-                static_assert(NT == 1, "fp32 input: one tile");
+                static_assert(NTX == 1, "fp32 input: one tile");
                 (void)j;
 #pragma unroll
                 for (int r = 0; r < RCX; ++r) {
@@ -597,7 +602,7 @@ struct ProdK {
                     }
                 }
             } else {
-                static_assert(NT == 1, "gathered parts: one tile");
+                static_assert(NTX == 1, "gathered parts: one tile");
                 (void)j;
                 const uint16_t *pk = ptile + (size_t)k * (3 * apitch * 16);
 #pragma unroll
@@ -614,7 +619,7 @@ struct ProdK {
             for (int i = 0; i < 4; ++i) {
                 const int k = kp + i;
 #pragma unroll
-                for (int j = 0; j < NT; ++j) {
+                for (int j = 0; j < NTX; ++j) {
                     A a0, a1, a2;
                     load_a(k, j, a0, a1, a2);
 #pragma unroll
@@ -663,7 +668,7 @@ struct ProdK {
 #pragma unroll
                     for (int b = 0; b < NB; ++b) bw[b] = decode_b(cw[b][0], cw[b][1], sq[b] & 0xFFu);
 #pragma unroll
-                    for (int j = 0; j < NT; ++j) {
+                    for (int j = 0; j < NTX; ++j) {
                         A a0, a1, a2;
                         load_a(k0 + kk, j, a0, a1, a2);
 #pragma unroll
@@ -714,7 +719,7 @@ struct ProdK {
 #pragma unroll
         for (int b = 0; b < NB; ++b)
 #pragma unroll
-            for (int j = 0; j < NT; ++j) out[b][j] = c1[b][j] + c23[b][j];
+            for (int j = 0; j < NTX; ++j) out[b][j] = c1[b][j] + c23[b][j];
     }
 
     void operator()(sycl::nd_item<2> it) const {
@@ -752,6 +757,7 @@ struct ProdK {
             if (src >= ntiles[0]) return;
             el = tile_exp[src] - exp_lo;
             nr = tile_n[src];
+            if constexpr (DYNAMIC_TILE) rcn = nr > 8 ? 8 : rc_for(nr);
         } else {
             const int cnt = (int)lead[0];
             if (src >= cnt) return;
@@ -778,8 +784,9 @@ struct ProdK {
             const int tile = (AIN == 2 || (AIN == 1 && ROWS == ROWS_LEADER && KIND == KIND_GATEUP)) ? 0 : src;
             ptile = P + (size_t)tile * (size_t)steps * (3 * R * 16);
         }
-        auto run = [&](auto tag) {
+        auto run = [&](auto tag, auto ntt) {
             constexpr int RCX = decltype(tag)::value;
+            constexpr int NTX = decltype(ntt)::value;
             // the rows' input offsets (registers; every input index of an fp32-input step fits 32 bits: launchers
             // check rows x ldx < 2^31)
             int ro[RCX];
@@ -797,12 +804,12 @@ struct ProdK {
             // this sub-group's blocks [b0, b0 + NB) of segment sgm
             auto one = [&](auto nbt, int sgm, int b0, const uint32_t *const (&wbs)[decltype(nbt)::value]) {
                 constexpr int NB = decltype(nbt)::value;
-                typename DV<RCX>::C o[NB][NT];
-                seg<RCX, NB>(we, bi, ln, wbs, sgm, ptile, ro, o);
+                typename DV<RCX>::C o[NB][NTX];
+                seg<RCX, NB, NTX>(we, bi, ln, wbs, sgm, ptile, ro, o);
 #pragma unroll
                 for (int b = 0; b < NB; ++b)
 #pragma unroll
-                    for (int j = 0; j < NT; ++j)
+                    for (int j = 0; j < NTX; ++j)
 #pragma unroll
                         for (int r = 0; r < RCX; ++r)
                             part[(((size_t)sgm * G + (BS >= 2 ? b0 + b : g)) * R + j * RCX + r) * 16 + ln] = c_get<RCX>(o[b][j], r);
@@ -810,12 +817,18 @@ struct ProdK {
             for (int sgm = w; sgm < nseg; sgm += nw) one(std::integral_constant<int, NBS>{}, sgm, 0, wb);
         };
         if constexpr (ROWS == ROWS_LIST) {
-            if (rcn == 1) run(std::integral_constant<int, 1>{});
-            else if (rcn == 2) run(std::integral_constant<int, 2>{});
-            else if (rcn == 4) run(std::integral_constant<int, 4>{});
-            else run(std::integral_constant<int, 8>{});
+            if (rcn == 1) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+            else if (rcn == 2) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+            else if (rcn == 4) run(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+            else run(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
+        } else if constexpr (DYNAMIC_TILE) {
+            if (nr > 8) run(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+            else if (rcn == 1) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+            else if (rcn == 2) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+            else if (rcn == 4) run(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+            else run(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
         } else {
-            run(std::integral_constant<int, RC>{});
+            run(std::integral_constant<int, RC>{}, std::integral_constant<int, NT>{});
         }
         sycl::group_barrier(it.get_group());
         // ---- epilogue: fold the segments in order, then the output
@@ -834,21 +847,21 @@ struct ProdK {
             float v = t0;
             if constexpr (KIND == KIND_GATEUP) v = act_eval(act, t0, t1, sv, scd, beta, lb);
             else if (bias) v = t0 + bias[col];
+            if constexpr (KIND == KIND_GATEUP) {
+                if (Hp) { // the down kernel's A rows of this tile: step f, row r
+                    uint16_t h0, h1, h2;
+                    split3(v, h0, h1, h2);
+                    uint16_t *o = Hp + ((size_t)src * (size_t)(nout / 16) + (size_t)f) * (3 * R * 16) + (size_t)r * 16 + ln;
+                    o[0] = h0;
+                    o[R * 16] = h1;
+                    o[2 * R * 16] = h2;
+                }
+            }
             if constexpr (ROWS == ROWS_DENSE) {
                 Y[(size_t)(src * R + r) * ldy + col] = v;
             } else if constexpr (ROWS == ROWS_TILES) {
-                Y[(size_t)tile_slot[(size_t)src * TS + r] * ldy + col] = v;
+                if (Y) Y[(size_t)tile_slot[(size_t)src * TS + r] * ldy + col] = v;
             } else {
-                if constexpr (KIND == KIND_GATEUP) {
-                    if (Hp) { // the down kernel's A rows of this tile: step f, row r
-                        uint16_t h0, h1, h2;
-                        split3(v, h0, h1, h2);
-                        uint16_t *o = Hp + ((size_t)src * (size_t)(nout / 16) + (size_t)f) * (3 * R * 16) + (size_t)r * 16 + ln;
-                        o[0] = h0;
-                        o[R * 16] = h1;
-                        o[2 * R * 16] = h2;
-                    }
-                }
                 if constexpr (ROWS == ROWS_LEADER) {
                     // token r: every slot of it on this expert (one, for distinct top-k ids)
                     if (r < M)
@@ -861,6 +874,20 @@ struct ProdK {
                         const int t = (int)((toks >> (8 * r)) & 0xFFu), k = (int)((ksl >> (8 * r)) & 0xFFu);
                         Y[(size_t)(t * top_k + k) * ldy + col] = v;
                     }
+                }
+            }
+        }
+        if constexpr (KIND == KIND_GATEUP && DYNAMIC_TILE) {
+            const int pad_end = nr > 8 ? 16 : rcn;
+            if (Hp && pad_end > nr) {
+                const int pad_rows = pad_end - nr;
+                for (int q = sgi; q < pad_rows * NOUT; q += nsg) {
+                    const int r = nr + q / NOUT, b = q % NOUT;
+                    const int f = fb * FPW + b;
+                    uint16_t *o = Hp + ((size_t)src * (size_t)(nout / 16) + (size_t)f) * (3 * R * 16) + (size_t)r * 16 + ln;
+                    o[0] = 0;
+                    o[R * 16] = 0;
+                    o[2 * R * 16] = 0;
                 }
             }
         }

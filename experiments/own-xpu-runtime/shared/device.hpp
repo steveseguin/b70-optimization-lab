@@ -458,6 +458,11 @@ struct DeviceContext {
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
           q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
+    // The same in an existing context of d (e.g. a process-owned one shared with an exchange-buffer pool).
+    DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
+        : card_idx(idx), prof_enabled(b70_prof_enabled()),
+          discard_events(!prof_enabled && discard_ev), dev(d), ctx(c),
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;

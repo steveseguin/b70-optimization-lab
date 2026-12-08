@@ -46,6 +46,10 @@ UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_s
 [[ -f "$UNIV_SERVER" ]] || { echo "ERROR: missing $UNIV_SERVER" >&2; exit 1; }
 
 INK_SERVE_SRC="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/serve"
+# The DFlash-2 draft head's default token shortlist: b70_engine looks for it beside the drafter, beside the binary and
+# in <bin>/../share; without it a relocated binary drafts over the whole 200,058-token vocabulary (a larger head).
+INK_DRAFT_VOCAB="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/data/dsp-vocab-freq.txt"
+[[ -s "$INK_DRAFT_VOCAB" ]] || { echo "ERROR: missing $INK_DRAFT_VOCAB" >&2; exit 1; }
 if [[ -n "$INK_SRC_DIR" ]]; then
   [[ -d "$INK_SRC_DIR" ]] || { echo "ERROR: --ink-dir $INK_SRC_DIR not found" >&2; exit 1; }
 fi
@@ -57,7 +61,7 @@ trap cleanup EXIT
 
 PKG="${BRAND}-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
 STAGE="$STAGE_BASE/$PKG"
-mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/configs" "$OUT_DIR"
+mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/configs" "$STAGE/share" "$OUT_DIR"
 
 # 1) Copy the SINGLE unified Arcane binary + zero-overhead compatibility symlinks
 cp -p "$UNIV_BIN" "$STAGE/bin/arcane"
@@ -114,6 +118,8 @@ fi
 [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/scripts/run-server.sh" ]] && cp -p "$INK_SRC_DIR/scripts/run-server.sh" "$STAGE/scripts/run-server.sh"
 cp -p "$UNIV_SERVER" "$STAGE/serve/universal_server.py"
 chmod 0755 "$STAGE/serve/universal_server.py"
+cp -p "$INK_DRAFT_VOCAB" "$STAGE/share/dsp-vocab-freq.txt"
+chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
 
 # 4) Unified portable on-card.sh:
 #    - Injects shared lib/ (zero Intel oneAPI install required)
@@ -276,6 +282,7 @@ manifest = {
             "wide_binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine", "bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
             "server": "server.py",
+            "draft_vocab": finfo("share/dsp-vocab-freq.txt"),
             "qualities": {
                 "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
                 "balanced": {"supported": False, "fallback": "lossless"},
@@ -341,6 +348,7 @@ UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py"
+cmp -s "$INK_DRAFT_VOCAB" "$UNP/share/dsp-vocab-freq.txt" || { echo "ERROR: share/dsp-vocab-freq.txt missing or differs" >&2; exit 1; }
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
 for link in b70_engine ink_run ink_run_multi inkling2; do
   [[ -L "$UNP/bin/$link" && -x "$UNP/bin/$link" ]] || { echo "ERROR: missing symlink bin/$link" >&2; exit 1; }

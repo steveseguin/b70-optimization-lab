@@ -1146,6 +1146,107 @@ struct CompactProjectionRows : KernelProperties {
         }
     }
 };
+// Wide checks of 9..32 rows. One subgroup owns one (weight tile, K segment) and reuses every decoded B operand
+// across up to four independent DPAS-8 token tiles. ProjectionSplit stores those tiles consecutively, so the A reads
+// remain block reads. Per real row the DPAS chains, scale FMAs, and ascending segment fold are CompactProjectionRows's.
+template<int Segs>
+struct CompactProjectionWide : KernelProperties {
+    RowsJobs jobs;
+    int M;
+    sycl::local_accessor<float,1> partial;   // [Segs][32][16]
+    static constexpr int NG = 4;
+    template<uint32_t Type>
+    void segment(const RowsJob &j,int tile,int seg,int lane) const {
+        namespace nv = nvfp4::detail;
+        constexpr bool q6=Type==GGML_Q6_K,bf=Type==GGML_BF16;
+        constexpr int GW=bf?2048:q6?840:1088;
+        constexpr int cols=Segs*256;
+        const uint32_t *wp=j.w+(size_t(tile)*Segs+seg)*GW;
+        DenseWords4 sc{};float ds=1;
+        if constexpr(!bf) sc=weight_block<DenseWords4>(wp+(q6?768:1024),lane);
+        if constexpr(q6) {
+            const uint32_t word = wp[832 + (lane >> 1)];
+            const uint16_t bits = static_cast<uint16_t>((word >> (16 * (lane & 1))) & 0xffffu);
+            ds = float(sycl::bit_cast<sycl::half>(bits));
+        }
+        b70nv_float8 sum[NG];
+        #pragma unroll
+        for(int t=0;t<NG;++t) sum[t]=nv::c_zero<8>();
+        #pragma unroll 1
+        for(int blk=0;blk<8;++blk) {
+            b70nv_uint8 codes{}; DenseWords4 hi{};
+            if constexpr(q6){
+                #pragma unroll
+                for(int h=0;h<2;++h){const uint32_t *v=wp+blk*96+h*48;codes[h*2]=v[lane];codes[h*2+1]=v[16+lane];hi[h]=v[32+lane];}
+            }else if constexpr(!bf) codes=weight_block<b70nv_uint8>(wp+blk*128,lane);
+            b70nv_float8 chain[NG];
+            #pragma unroll
+            for(int t=0;t<NG;++t) chain[t]=nv::c_zero<8>();
+            auto step=[&]<int H>(){
+                b70nv_int8 b;
+                if constexpr(bf) b=sycl::bit_cast<b70nv_int8>(weight_block<b70nv_uint8>(wp+(blk*2+H)*128,lane));
+                else b=decode_b<q6,H>(codes,hi);
+                const uint16_t *pp=j.parts+size_t(seg*16+blk*2+H)*384;
+                #pragma unroll
+                for(int t=0;t<NG;++t) if(t*8<M) {
+                    const uint16_t *pt=pp+size_t(t)*cols*24;
+                    const auto a0=sycl::bit_cast<b70nv_short8>(nv::block_read8(pt,lane));
+                    const auto a1=sycl::bit_cast<b70nv_short8>(nv::block_read8(pt+128,lane));
+                    const auto a2=sycl::bit_cast<b70nv_short8>(nv::block_read8(pt+256,lane));
+                    chain[t]=nv::dpas<8>(a0,b,chain[t]);
+                    chain[t]=nv::dpas<8>(a1,b,chain[t]);
+                    chain[t]=nv::dpas<8>(a2,b,chain[t]);
+                }
+                if constexpr(q6){
+                    const float d=ds*static_cast<int8_t>(sc[blk/2]>>(8*((blk%2)*2+H)));
+                    #pragma unroll
+                    for(int t=0;t<NG;++t) if(t*8<M) {
+                        #pragma unroll
+                        for(int r=0;r<8;++r) sum[t][r]=sycl::fma(d,chain[t][r],sum[t][r]);
+                        chain[t]=nv::c_zero<8>();
+                    }
+                }
+            };
+            step.template operator()<0>();step.template operator()<1>();
+            if constexpr(!q6) {
+                const uint16_t bits=uint16_t(sc[blk/2]>>(16*(blk%2)));
+                const float d=bf?1.0f:float(sycl::bit_cast<sycl::half>(bits));
+                #pragma unroll
+                for(int t=0;t<NG;++t) if(t*8<M) {
+                    #pragma unroll
+                    for(int r=0;r<8;++r) sum[t][r]=sycl::fma(d,chain[t][r],sum[t][r]);
+                }
+            }
+        }
+        #pragma unroll
+        for(int t=0;t<NG;++t) if(t*8<M) {
+            #pragma unroll
+            for(int r=0;r<8;++r) partial[(seg*32+t*8+r)*16+lane]=sum[t][r];
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg=it.get_sub_group();const int l=sg.get_local_linear_id(),seg=sg.get_group_linear_id();
+        const int group=it.get_group_linear_id();
+        RowsJob j=jobs.j[0];int begin=0;
+        #pragma unroll
+        for(int i=1;i<8;++i) if(group>=jobs.j[i-1].end) {begin=jobs.j[i-1].end;j=jobs.j[i];}
+        const int tile=group-begin,rows=j.rows;
+        if(j.type==GGML_Q8_0) segment<GGML_Q8_0>(j,tile,seg,l);
+        else if(j.type==GGML_Q6_K) segment<GGML_Q6_K>(j,tile,seg,l);
+        else segment<GGML_BF16>(j,tile,seg,l);
+        it.barrier(sycl::access::fence_space::local_space);
+        if(!seg && tile*16+l<rows) {
+            #pragma unroll 4
+            for(int r=0;r<32;++r) if(r<M) {
+                float v=0;
+                #pragma unroll
+                for(int s=0;s<Segs;++s) v+=partial[(s*32+r)*16+l];
+                j.out[size_t(r)*rows+tile*16+l]=v;
+            }
+        }
+    }
+};
+
 // Jobs share the input width cols (2304: 9 segments, 3072: 12; also 4096, 6912, 9216 for the DFlash-2 drafter). x of
 // each job is [m][cols] (1 <= m <= 8); y is [m][rows].
 inline bool compact_rows_width(int cols) {
@@ -1190,6 +1291,30 @@ inline void compact_rows(sycl::queue &q,const ProjectionList &jobs,int m,int col
     default: rc.template operator()<36>(); break;
     }
 }
+inline void compact_wide(sycl::queue &q,const ProjectionList &jobs,int m,int cols){
+    if(m<=8||m>32||(cols!=2304&&cols!=3072)||jobs.n<1||jobs.n>8)
+        throw std::invalid_argument("Inkling compact wide rows");
+    RowsJobs js{};int end=0;
+    for(int i=0;i<8;++i){
+        if(i>=jobs.n) { js.j[i].end=end;continue; }
+        const auto &j=jobs.jobs[i];
+        const uint32_t *wptr = j.compact ? j.compact : reinterpret_cast<const uint32_t*>(j.weight);
+        if(j.rows<1||!j.parts||!j.y||!wptr||(j.type!=GGML_Q8_0&&j.type!=GGML_Q6_K&&j.type!=GGML_BF16)||
+           (!j.compact&&j.type!=GGML_BF16)) throw std::invalid_argument("Inkling compact wide job");
+        const size_t ntiles = size_t(1) + size_t(j.rows - 1) / 16u;
+        if(ntiles > size_t(std::numeric_limits<int>::max() - end))
+            throw std::invalid_argument("Inkling compact wide tile overflow");
+        end += int(ntiles);
+        js.j[i]={wptr,j.x,j.y,end,j.rows,j.type,j.parts};
+    }
+    auto run=[&]<int Segs>(){
+        ::b70::prof_emit(q.submit([&](sycl::handler &h){
+            sycl::local_accessor<float,1> p(Segs*32*16,h);
+            h.parallel_for(sycl::nd_range<1>(size_t(end)*Segs*16,Segs*16),CompactProjectionWide<Segs>{{},js,m,p});
+        }));
+    };
+    if(cols==2304) run.template operator()<9>(); else run.template operator()<12>();
+}
 } // namespace dense_detail
 
 inline size_t projection_part_cells(int m, int cols) {
@@ -1213,11 +1338,14 @@ inline void split_projection_inputs(sycl::queue &q, const float *const (&x)[3], 
 // split_checks: checks of 2..8 rows read every job's parts (split_projection_input done) instead of splitting x inside.
 inline void project_attention(sycl::queue &q, const ProjectionList &list, int m, int cols,
                               ProjectionTail tail = {}, bool split_checks = false) {
-    ProjectionList decode{}, compact{}, checks{};
+    if (list.n < 0 || list.n > 8) throw std::invalid_argument("Inkling projection list");
+    ProjectionList decode{}, compact{}, checks{}, wide{};
     int tiles=0, compact_tiles=0;
     for (int i=0; i<list.n; ++i) {
         const auto &job=list.jobs[i];
-        if (m>1 && m<=8 && (cols==2304 || cols==3072) && (job.compact || job.type==GGML_BF16)) {
+        if (m>8 && m<=32 && (cols==2304 || cols==3072) && (job.compact || job.type==GGML_BF16)) {
+            wide.jobs[wide.n++]=job;
+        } else if (m>1 && m<=8 && (cols==2304 || cols==3072) && (job.compact || job.type==GGML_BF16)) {
             checks.jobs[checks.n++]=job;
         } else if (m==1 && cols==3072 && job.type==GGML_Q8_0) {
             ProjectionList o{}; o.jobs[0]=job; o.n=1;
@@ -1256,6 +1384,7 @@ inline void project_attention(sycl::queue &q, const ProjectionList &list, int m,
             else run.template operator()<GGML_BF16>();
         }
     }
+    if (wide.n) dense_detail::compact_wide(q,wide,m,cols);
     if (checks.n) dense_detail::compact_rows(q,checks,m,cols,split_checks);
     if (compact.n) dense_detail::grouped_input_decode(q,compact,compact_tiles);
     if (decode.n) {
@@ -1861,12 +1990,13 @@ struct TailCheck {
     float beta, linear_beta;
     sycl::local_accessor<float, 1> partial;
     sycl::local_accessor<uint32_t, 1> lut;
+    bool paired = false;             // wide: task = (16-row tile, 8-row half); narrow checks: one task per expert
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
             sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
     }
     template <int R>
-    void run(sycl::nd_item<2> it, int tile, int n) const {
+    void run(sycl::nd_item<2> it, int tile, int n, int first) const {
         using namespace nvfp4::detail;
         const auto sg = it.get_sub_group();
         const int w = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
@@ -1874,7 +2004,7 @@ struct TailCheck {
         const int expert = tile_exp[tile];
         int slots[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) slots[r] = r < n ? tile_slot[tile * 16 + r] : -1;
+        for (int r = 0; r < R; ++r) slots[r] = r < n ? tile_slot[tile * 16 + first + r] : -1;
         constexpr bool Affine = expert_detail::affine<T>;
         constexpr int meta = 4 + fifth_bit<T>;
         constexpr int words = (meta + 1 + Affine) * 16;
@@ -1891,7 +2021,7 @@ struct TailCheck {
             auto acc = c_zero<R>();
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const uint16_t *pa = parts + (size_t(tile) * (cols / 16) + 2 * b + h) * 3 * 16 * 16;
+                const uint16_t *pa = parts + (size_t(tile) * (cols / 16) + 2 * b + h) * 3 * 16 * 16 + first * 16;
                 typename DV<R>::A a[3];
 #pragma unroll
                 for (int plane = 0; plane < 3; ++plane) {
@@ -1943,13 +2073,16 @@ struct TailCheck {
         }
     }
     void operator()(sycl::nd_item<2> it) const {
-        const int tile = it.get_group(0);
+        const int task = it.get_group(0);
+        const int tile = paired ? task / 2 : task;
         if (tile >= *ntiles) return;
-        const int n = tile_n[tile];
-        if (n <= 1) run<1>(it, tile, n);
-        else if (n <= 2) run<2>(it, tile, n);
-        else if (n <= 4) run<4>(it, tile, n);
-        else run<8>(it, tile, n);
+        const int first = paired ? (task & 1) * 8 : 0;
+        const int n = sycl::min(8, tile_n[tile] - first);
+        if (n <= 0) return;
+        if (n <= 1) run<1>(it, tile, n, first);
+        else if (n <= 2) run<2>(it, tile, n, first);
+        else if (n <= 4) run<4>(it, tile, n, first);
+        else run<8>(it, tile, n, first);
     }
 };
 #if !defined(__SYCL_DEVICE_ONLY__)
@@ -2229,6 +2362,23 @@ inline void check_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *W
                 ws.tile_exp, ws.parts, out, rows, cols, segments, beta, lb, partial, lut});
     }));
 }
+template<bool Gate, int T>
+inline void wide_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *W, const float *in,
+                         const float *sums, const float *esc, float *out, int M, int rows, int cols,
+                         float beta, float lb) {
+    if (M <= 8 || M > 32) throw std::invalid_argument("Inkling wide tail rows");
+    const int tiles = nvfp4::max_tiles_for(M, 8, 128);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles);
+    const int segments = (cols + 255) / 256;
+    const size_t wg = 16u * segments * (Gate ? 2 : 1);
+    prof_emit(q.submit([&](sycl::handler &cgh) {
+        sycl::local_accessor<float,1> partial(wg * 8, cgh);
+        sycl::local_accessor<uint32_t,1> lut(fifth_bit<T> ? 1024 : 256, cgh);
+        cgh.parallel_for(sycl::nd_range<2>({size_t(2 * tiles), size_t(rows / 16) * wg}, {1, wg}),
+            TailCheck<Gate,T>{reinterpret_cast<const uint32_t*>(W), sums, esc, ws.ntiles, ws.tile_n, ws.tile_slot,
+                ws.tile_exp, ws.parts, out, rows, cols, segments, beta, lb, partial, lut, true});
+    }));
+}
 } // namespace expert_fast_detail
 
 inline size_t packed_tail_bytes(int type, int rows, int cols) {
@@ -2252,6 +2402,10 @@ inline void pack_tail_host(int type, const uint8_t *raw, int rows, int cols, uin
 // Incoming X is grouped once. Gate/up consumes the compact expert directly and
 // writes three exact BF16 components at the down product's tile pitch. The two
 // products share a tile plan, including the final partially populated tile.
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#endif
 namespace compact_prefill_detail {
 using namespace nvfp4::detail;
 
@@ -2293,6 +2447,9 @@ struct GateTile : ProdK<8,2,KIND_GATEUP,ROWS_TILES,1,1,0,true> {
     }
 };
 } // namespace compact_prefill_detail
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic pop
+#endif
 
 // The router returns eight distinct experts. For a single token, one work-group
 // reads one selected expert and folds its nine K segments in model order.
@@ -2897,7 +3054,25 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
         prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(mt),size_t(e*2)},{1,256}),
                   GatherExpertParts{{},x,ws.ntiles,ws.tile_n,ws.tile_slot,ws.parts}));
     }
-    if (m >= 512 && gu_raw && dn_raw) {
+    auto bind = [&](auto &prod, const uint8_t *w, int rows, int cols) {
+        prod.W = reinterpret_cast<const uint32_t*>(w);
+        prod.estride = nvfp4::tile_words(rows,cols);
+        prod.K = cols; prod.steps = cols/16; prod.nseg = (prod.steps + nvfp4::SEG-1)/nvfp4::SEG;
+        prod.nw = seg_workers(prod.nseg,prod.GS);
+        prod.tile_n = ws.tile_n; prod.tile_exp = ws.tile_exp; prod.tile_slot = ws.tile_slot; prod.ntiles = ws.ntiles;
+    };
+    if (m <= 32) {
+        // Wide batches average only a few slots per expert. Pick DPAS 1/2/4/8 from each tile's live count and skip
+        // the second RC8 half when it is empty; the partial layout and ascending segment folds are unchanged.
+        ProdK<8,2,KIND_GATEUP,ROWS_TILES,1,1,0,true,true> gate;
+        bind(gate, gu, 2*ff, e);
+        gate.nout = ff; gate.P = ws.parts; gate.Hp = grouped_hidden; gate.escale = gs;
+        launch_prod(q,gate,mt,ff/16);
+        ProdK<8,2,KIND_PLAIN,ROWS_TILES,1,1,0,true,true> down;
+        bind(down, dn, e, ff);
+        down.nout = e; down.P = grouped_hidden; down.Y = ws.y; down.ldy = e;
+        launch_prod(q,down,mt,e/16);
+    } else if (m >= 512 && gu_raw && dn_raw) {
         const int max_super = (m*k)/64 + nexp;
         // During prefill, the small-M hidden parts are available for the plan.
         compact_super_plan(q,ws);
@@ -2908,13 +3083,6 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
         ScopedProfSink sink(prof,"NV down");
         compact_super<false>(q,ws,dn,grouped_hidden,grouped_hidden,gs,max_super,dn_raw);
     } else {
-        auto bind = [&](auto &prod, const uint8_t *w, int rows, int cols) {
-            prod.W = reinterpret_cast<const uint32_t*>(w);
-            prod.estride = nvfp4::tile_words(rows,cols);
-            prod.K = cols; prod.steps = cols/16; prod.nseg = (prod.steps + nvfp4::SEG-1)/nvfp4::SEG;
-            prod.nw = seg_workers(prod.nseg,prod.GS);
-            prod.tile_n = ws.tile_n; prod.tile_exp = ws.tile_exp; prod.tile_slot = ws.tile_slot; prod.ntiles = ws.ntiles;
-        };
         compact_prefill_detail::GateTile gate;
         bind(gate, gu, 2*ff, e);
         gate.nout = ff; gate.P = ws.parts; gate.Hp = grouped_hidden; gate.escale = gs;
@@ -2930,10 +3098,13 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
     prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(m),size_t(e)}, {1,256}),combine));
 }
 
+// write_y: the fused one-token NVFP4 down kernel also stores the per-slot rows in ws.y (the exact sums of
+// expert-sharded TP read them; every other path stores them anyway). Default off: one card needs only `out`.
 inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int gt, const uint8_t *dn, int dt,
                                 const float *gs, const float *ds, const float *X, const int32_t *ids, const float *wt,
                                 float *H, float *out, int M, int E, int FF, float beta, float lb,
-                                nvfp4::WeightFormat format = nvfp4::WeightFormat::NVT, int32_t* group_offsets = nullptr) {
+                                nvfp4::WeightFormat format = nvfp4::WeightFormat::NVT, int32_t* group_offsets = nullptr,
+                                bool write_y = false) {
     if (!gu || !dn || !X || !ids || !wt || !H || !out || E != 2304 || FF != 1152 ||
         M < 1 || M > ws.max_tokens || M > std::numeric_limits<int>::max() / 8 || ws.max_k < E ||
         ws.max_n < E || ws.n_exp != 128 || ws.top_k != 8 || !ws.y || !ws.ntiles || !ws.tile_n ||
@@ -2945,7 +3116,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
         nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), X,
             ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128, false, format);
         nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), H,
-            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, false);
+            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, write_y);
         return;
     }
     if (!(gt == GGML_Q4_K || gt == GGML_Q5_K || gt == GGML_IQ4_XS) || !(dt == GGML_Q5_0 || dt == GGML_IQ4_NL))
@@ -2974,7 +3145,14 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
     } else {
         if (M >= 256 && group_offsets) group_routes(q,ws,ids,M,group_offsets);
         else nvfp4::detail::launch_group(q,ws,ids,M*8,0,128);
-        run.template operator()<8>();
+        if (M <= 32) {
+            using namespace expert_fast_detail;
+            if (gt == GGML_IQ4_XS) wide_project<true,GGML_IQ4_XS>(q,ws,gu,X,nullptr,gs,H,M,FF,E,beta,lb);
+            else if (gt == GGML_Q5_K) wide_project<true,GGML_Q5_K>(q,ws,gu,X,ws.y,gs,H,M,FF,E,beta,lb);
+            else wide_project<true,GGML_Q4_K>(q,ws,gu,X,ws.y,gs,H,M,FF,E,beta,lb);
+            if (dt == GGML_IQ4_NL) wide_project<false,GGML_IQ4_NL>(q,ws,dn,H,nullptr,nullptr,ws.y,M,E,FF,beta,lb);
+            else wide_project<false,GGML_Q5_0>(q,ws,dn,H,nullptr,nullptr,ws.y,M,E,FF,beta,lb);
+        } else run.template operator()<8>();
     }
     nvfp4::detail::CombineK combine;
     combine.Y=ws.y; combine.ids=ids; combine.wts=wt; combine.escale=ds; combine.out=out;

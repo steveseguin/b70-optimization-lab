@@ -869,6 +869,26 @@ class EngineWorker:
             parts = line.split()[1:]
             return [int(x) for x in parts]
 
+    def reset(self) -> None:
+        """R: clear every sequence, and the engine's needs-reset state after a failed step."""
+        with self.lock:
+            self._write_all(b"R\n")
+            line = self._readline_bytes().decode("ascii", errors="replace").strip()
+            if line != "@@OK":
+                raise RuntimeError(f"b70_engine reset failed: {line!r}")
+
+    def _drain_request(self, f_pending: bool) -> None:
+        """After a failed R or F of a pipelined R/F/G request, read the replies the engine still sends for it (F's one
+        line, then G's lines up to @@DONE or @@ERR), so the next request reads its own replies."""
+        if f_pending and not self._readline_bytes():
+            raise RuntimeError("Engine terminated during a failed request")
+        while True:
+            raw = self._readline_bytes()
+            if not raw:
+                raise RuntimeError("Engine terminated during a failed request")
+            if raw.startswith(b"@@DONE") or raw.startswith(b"@@ERR"):
+                return
+
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
         if not slot_pos_toks:
             return []
@@ -908,10 +928,12 @@ class EngineWorker:
         with self.lock:
             self._write_all(req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if ok.startswith("@@ERR"):
-                raise RuntimeError(ok)
+            if ok != "@@OK":
+                self._drain_request(f_pending=True)
+                raise RuntimeError(f"b70_engine reset failed: {ok!r}")
             fed = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not fed.startswith("@@FED"):
+                self._drain_request(f_pending=False)
                 raise RuntimeError(f"Unexpected prefill reply: {fed}")
 
             gen_n = 0
@@ -1154,6 +1176,14 @@ class ContinuousBatchScheduler:
                 for slot, _p, _t, req in batch_entries:
                     req.out_queue.put(("err", exc))
                     self._release_slot(slot)
+                # Every active slot was in this batch: clear the engine (a failed step leaves it needing R) so the
+                # next requests start clean; a failed reset leaves later steps answering @@ERR, not a dead worker.
+                if not self._active:
+                    try:
+                        self.worker.reset()
+                    except Exception as reset_exc:  # noqa: BLE001 - reported, the scheduler keeps running
+                        print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
+                              file=sys.stderr, flush=True)
                 continue
 
             # 4. Update telemetry and dispatch tokens concurrently to each slot's queue

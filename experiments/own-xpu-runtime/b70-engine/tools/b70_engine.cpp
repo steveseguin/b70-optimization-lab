@@ -1,20 +1,28 @@
 // b70_engine.cpp — Single-binary unified Xe2 SYCL/ESIMD GGUF engine CLI & persistent --serve worker.
 // Supports ALL models in ONE executable:
-//   - Inkling-2-Mini (inkling2 / inkling2_loop): embedded Mega-Win #62 single/TP2/TP4/DFlash2 & Wide B<=32/Split+Pipe
+//   - Inkling-2-Mini (inkling2 / inkling2_loop): native clean-room graphs for --model runs (Inkling2Graph: 1x/TP2/TP4 with
+//     expert-sharded TP and DFlash-2; Inkling2WideGraph: up to 32 sequences on one card); the embedded Mega-Win #62
+//     backend stays behind ink_run / ink_run_multi, --inkling2-single / --inkling2-wide, positional invocation,
+//     --inkling2-legacy and --vision
 //   - Qwen4-35B-A3B (qwen4exp): HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..7 + adaptive, TP=1/2/4, wide B<=32
 //   - Gemma 4 (gemma4), Qwen 3.5/3.6/3.8 (qwen35 / qwen35moe), Llama / Qwen2 / Qwen3 / Qwen3MoE / Phi3
 // with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching.
 
 #include "../src/engine.hpp"
 #include "../src/inkling2_backend.hpp"
+#include "../src/models/inkling2_graph.hpp"
+#include "../src/models/inkling2_wide.hpp"
 #include "../../shared/tokenizer.hpp"
+#include "b70_cli_args.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -55,27 +63,35 @@ static bool hex_decode(std::string_view hx, std::string& out) {
     return true;
 }
 
-static std::vector<int32_t> parse_csv_tokens(const std::string& s) {
-    std::vector<int32_t> out;
+// "1,2,3" (empty items skipped): every item a decimal integer >= 0. Returns "" or the reason.
+static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& out) {
+    out.clear();
     std::stringstream ss(s);
     std::string item;
     while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(std::stoi(item));
+        if (item.empty()) continue;
+        int v = 0;
+        if (!b70::cli::parse_int(item, v) || v < 0) return "'" + item + "' is not a token id";
+        out.push_back(v);
     }
-    return out;
+    return {};
 }
 
-static std::vector<int> parse_csv_cards(const std::string& s) {
-    std::vector<int> out;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(std::stoi(item));
-    }
-    return out;
+// A serve reply never spans lines: newlines in an exception message become spaces.
+static std::string one_line(std::string s) {
+    for (char& c : s)
+        if (c == '\n' || c == '\r') c = ' ';
+    return s;
 }
 
-static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok) {
+// Engine: b70::UniversalEngine or NativeInklingEngine (same members and methods).
+// Requests are checked completely before anything changes: a malformed or out-of-range request is answered
+// "@@ERR bad_request <reason>" (W: "@@ERR bad_wide_args <reason>") and changes nothing. A failure inside the engine
+// (an exception from a forward, prefill or reset) is answered "@@ERR failed <command>: <message>" (G after its @@TOK
+// lines, instead of @@DONE) and leaves the sequence state unknown, so F, W and G answer "@@ERR needs_reset" until an R
+// succeeds. Tokenizer commands (V, E, D) never touch the engine.
+template <class Engine>
+static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s %s%s\n",
@@ -85,99 +101,145 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
+    const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
     int32_t pending_tok = -1;
+    bool needs_reset = false;
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
-        std::istringstream iss(line);
-        std::string cmd;
-        iss >> cmd;
-        if (cmd == "Q") {
-            std::printf("@@BYE\n");
+        const auto fields = b70::cli::split_fields(line);
+        if (fields.empty()) continue;
+        const std::string cmd(fields[0]);
+        auto reply = [](const std::string& text) {
+            std::printf("%s\n", text.c_str());
             std::fflush(stdout);
+        };
+        auto failed = [&](const std::exception& e) {
+            needs_reset = true;
+            pending_tok = -1;
+            reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
+        };
+        if (cmd == "Q") {
+            reply("@@BYE");
             break;
         } else if (cmd == "V") {
-            if (!tok) {
-                std::printf("@@ERR no_tokenizer\n");
-            } else {
-                const int32_t nv = tok->vocab_size();
-                std::printf("@@VOCAB %d\n", nv);
-                for (int32_t i = 0; i < nv; ++i) {
-                    std::string hx = hex_encode(tok->piece_bytes(i, false));
-                    std::printf("%s\n", hx.c_str());
-                }
-            }
-            std::fflush(stdout);
-        } else if (cmd == "E" || cmd == "E0") {
-            if (!tok) {
-                std::printf("@@ERR no_tokenizer\n");
-            } else {
-                std::string hx;
-                iss >> hx;
-                std::string raw;
-                if (!hx.empty() && !hex_decode(hx, raw)) {
-                    std::printf("@@ERR bad_hex\n");
+            try {
+                if (!tok) {
+                    reply("@@ERR no_tokenizer");
                 } else {
-                    const bool parse_special = (cmd == "E");
-                    auto ids = tok->encode(raw, false, parse_special);
-                    std::printf("@@IDS");
-                    for (int32_t id : ids) std::printf(" %d", id);
-                    std::printf("\n");
+                    const int32_t nv = tok->vocab_size();
+                    std::printf("@@VOCAB %d\n", nv);
+                    for (int32_t i = 0; i < nv; ++i) {
+                        std::string hx = hex_encode(tok->piece_bytes(i, false));
+                        std::printf("%s\n", hx.c_str());
+                    }
+                    std::fflush(stdout);
                 }
+            } catch (const std::exception& e) {
+                reply("@@ERR failed V: " + one_line(e.what()));
             }
-            std::fflush(stdout);
+        } else if (cmd == "E" || cmd == "E0") {
+            try {
+                if (!tok) {
+                    reply("@@ERR no_tokenizer");
+                } else {
+                    const std::string hx = fields.size() > 1 ? std::string(fields[1]) : std::string();
+                    std::string raw;
+                    if (fields.size() > 2 || (!hx.empty() && !hex_decode(hx, raw))) {
+                        reply("@@ERR bad_hex");
+                    } else {
+                        const bool parse_special = (cmd == "E");
+                        auto ids = tok->encode(raw, false, parse_special);
+                        std::string out = "@@IDS";
+                        for (int32_t id : ids) out += " " + std::to_string(id);
+                        reply(out);
+                    }
+                }
+            } catch (const std::exception& e) {
+                reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
+            }
         } else if (cmd == "D") {
-            if (!tok) {
-                std::printf("@@ERR no_tokenizer\n");
-            } else {
-                std::vector<int32_t> ids;
-                int32_t id = 0;
-                while (iss >> id) ids.push_back(id);
-                std::string hx = hex_encode(tok->decode(ids, false));
-                std::printf("@@HEX %s\n", hx.c_str());
+            try {
+                if (!tok) {
+                    reply("@@ERR no_tokenizer");
+                } else {
+                    std::vector<int32_t> ids;
+                    const std::string err = b70::cli::parse_token_fields(fields, 1, tok->vocab_size(), ids);
+                    if (!err.empty()) reply("@@ERR bad_request " + err);
+                    else reply("@@HEX " + hex_encode(tok->decode(ids, false)));
+                }
+            } catch (const std::exception& e) {
+                reply("@@ERR failed D: " + one_line(e.what()));
             }
-            std::fflush(stdout);
         } else if (cmd == "O") {
-            std::string key;
             int val = 0;
-            if ((iss >> key >> val) && eng.set_runtime_option(key, val)) {
-                std::printf("@@OK\n");
-            } else {
-                std::printf("@@ERR bad_option\n");
+            if (fields.size() != 3 || !b70::cli::parse_int(fields[2], val)) {
+                reply("@@ERR bad_option");
+                continue;
             }
-            std::fflush(stdout);
+            try {
+                reply(eng.set_runtime_option(std::string(fields[1]), val) ? "@@OK" : "@@ERR bad_option");
+            } catch (const std::exception& e) {
+                failed(e);
+            }
         } else if (cmd == "R") {
-            eng.reset();
             pending_tok = -1;
-            std::printf("@@OK\n");
-            std::fflush(stdout);
+            try {
+                eng.reset();
+                needs_reset = false;
+                reply("@@OK");
+            } catch (const std::exception& e) {
+                failed(e);
+            }
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
-            int32_t t;
-            while (iss >> t) toks.push_back(t);
-            auto t0 = std::chrono::steady_clock::now();
-            pending_tok = eng.prefill(toks);
-            auto t1 = std::chrono::steady_clock::now();
-            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
-            std::fflush(stdout);
+            std::string err = b70::cli::parse_token_fields(fields, 1, vocab_limit, toks);
+            if (err.empty() && toks.size() > static_cast<size_t>(std::max(0, eng.max_ctx - eng.cur_pos)))
+                err = "prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
+                      std::to_string(eng.max_ctx - eng.cur_pos) + " positions left)";
+            if (!err.empty()) {
+                pending_tok = -1;
+                reply("@@ERR bad_request " + err);
+                continue;
+            }
+            if (needs_reset) {
+                pending_tok = -1;
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            try {
+                auto t0 = std::chrono::steady_clock::now();
+                pending_tok = eng.prefill(toks);
+                auto t1 = std::chrono::steady_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                failed(e);
+            }
         } else if (cmd == "W") {
             // Wide batch step: W <B> <slot0:pos0:tok0> <slot1:pos1:tok1> ...
-            int B = 0;
-            iss >> B;
+            std::vector<b70::cli::WideTuple> tuples;
+            std::string err = b70::cli::parse_wide_fields(fields, 1, std::max(1, eng.wide_slots), eng.max_ctx,
+                                                          vocab_limit, tuples);
             std::vector<int32_t> slots, pos_arr, toks, out_next;
-            std::string tup;
-            for (int b = 0; b < B && (iss >> tup); ++b) {
-                auto c1 = tup.find(':');
-                auto c2 = tup.find(':', c1 + 1);
-                if (c1 == std::string::npos || c2 == std::string::npos) break;
-                slots.push_back(std::stoi(tup.substr(0, c1)));
-                pos_arr.push_back(std::stoi(tup.substr(c1 + 1, c2 - c1 - 1)));
-                toks.push_back(std::stoi(tup.substr(c2 + 1)));
+            for (const auto& t : tuples) {
+                slots.push_back(t.slot);
+                pos_arr.push_back(t.pos);
+                toks.push_back(t.tok);
             }
-            if (static_cast<int>(toks.size()) != B || B <= 0) {
-                std::printf("@@ERR bad_wide_args\n");
-            } else {
+            if constexpr (requires { eng.wide_request_error(toks, slots, pos_arr); }) {
+                if (err.empty()) err = eng.wide_request_error(toks, slots, pos_arr);
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            try {
                 auto t0 = std::chrono::steady_clock::now();
                 eng.decode_wide(toks, slots, pos_arr, out_next);
                 auto t1 = std::chrono::steady_clock::now();
@@ -185,14 +247,32 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
                 std::printf("@@WTOK");
                 for (int32_t nt : out_next) std::printf(" %d", nt);
                 std::printf(" %.2f\n", ms);
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                failed(e);
             }
-            std::fflush(stdout);
         } else if (cmd == "G") {
             int max_gen = 64;
-            iss >> max_gen;
             std::vector<int32_t> stops;
-            int32_t st;
-            while (iss >> st) stops.push_back(st);
+            if (fields.size() > 1 && (!b70::cli::parse_int(fields[1], max_gen) || max_gen < 0)) {
+                reply("@@ERR bad_request G: max_gen must be an integer >= 0");
+                continue;
+            }
+            bool bad = false;
+            for (size_t i = 2; i < fields.size() && !bad; ++i) {
+                int st = 0;
+                bad = !b70::cli::parse_int(fields[i], st);
+                stops.push_back(st);
+            }
+            if (bad) {
+                reply("@@ERR bad_request G: stop ids must be integers");
+                continue;
+            }
+            if (needs_reset) {
+                pending_tok = -1;
+                reply("@@ERR needs_reset");
+                continue;
+            }
             if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
             if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
 
@@ -204,70 +284,78 @@ static void run_serve_loop(b70::UniversalEngine& eng, const b70::GGUFTokenizer* 
             auto t0 = std::chrono::steady_clock::now();
             int gen_n = 0;
             int32_t cur = pending_tok;
+            pending_tok = -1;
             std::vector<int32_t> step_toks;
             char out_buf[256];
-            if (gen_n < max_gen && cur >= 0) {
-                if (is_stop(cur)) {
-                    std::printf("@@EOS %d\n", cur);
-                    std::fflush(stdout);
-                    cur = -1;
-                } else {
-                    std::printf("@@TOK %d\n", cur);
-                    std::fflush(stdout);
-                    gen_n++;
-                }
-            }
-            while (gen_n < max_gen && cur >= 0 && eng.cur_pos + 1 < eng.max_ctx) {
-                if (eng.mtp_draft_count() > 0) {
-                    int rem = max_gen - gen_n;
-                    eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
-                    if (step_toks.empty()) break;
-                    int bpos = 0;
-                    bool stopped = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int32_t t = step_toks[si];
-                        if (is_stop(t)) {
-                            bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
-                            stopped = true;
-                            break;
-                        }
-                        bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@TOK %d\n", t);
-                        gen_n++;
-                        cur = t;
-                        if (gen_n >= max_gen) { stopped = true; break; }
-                    }
-                    if (bpos > 0) {
-                        std::fwrite(out_buf, 1, static_cast<size_t>(bpos), stdout);
-                        std::fflush(stdout);
-                    }
-                    if (stopped) break;
-                } else {
-                    cur = eng.decode_step(cur);
-                    if (cur < 0) break;
+            try {
+                if (gen_n < max_gen && cur >= 0) {
                     if (is_stop(cur)) {
                         std::printf("@@EOS %d\n", cur);
                         std::fflush(stdout);
-                        break;
+                        cur = -1;
+                    } else {
+                        std::printf("@@TOK %d\n", cur);
+                        std::fflush(stdout);
+                        gen_n++;
                     }
-                    std::printf("@@TOK %d\n", cur);
-                    std::fflush(stdout);
-                    gen_n++;
                 }
+                // Feeding `cur` writes position cur_pos, so a step is legal while cur_pos < max_ctx; a speculative
+                // step emits at most as many tokens as positions remain.
+                while (gen_n < max_gen && cur >= 0 && eng.cur_pos < eng.max_ctx) {
+                    if (eng.mtp_draft_count() > 0) {
+                        const int rem = std::min(max_gen - gen_n, eng.max_ctx - eng.cur_pos);
+                        eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
+                        if (step_toks.empty()) break;
+                        int bpos = 0;
+                        bool stopped = false;
+                        for (size_t si = 0; si < step_toks.size(); ++si) {
+                            int32_t t = step_toks[si];
+                            if (is_stop(t)) {
+                                bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
+                                stopped = true;
+                                break;
+                            }
+                            bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@TOK %d\n", t);
+                            gen_n++;
+                            cur = t;
+                            if (gen_n >= max_gen) { stopped = true; break; }
+                        }
+                        if (bpos > 0) {
+                            std::fwrite(out_buf, 1, static_cast<size_t>(bpos), stdout);
+                            std::fflush(stdout);
+                        }
+                        if (stopped) break;
+                    } else {
+                        cur = eng.decode_step(cur);
+                        if (cur < 0) break;
+                        if (is_stop(cur)) {
+                            std::printf("@@EOS %d\n", cur);
+                            std::fflush(stdout);
+                            break;
+                        }
+                        std::printf("@@TOK %d\n", cur);
+                        std::fflush(stdout);
+                        gen_n++;
+                    }
+                }
+            } catch (const std::exception& e) {
+                failed(e);
+                continue;
             }
-            pending_tok = -1;
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             std::printf("@@DONE %d %.2f\n", gen_n, ms);
             std::fflush(stdout);
+            if constexpr (requires { eng.finish_request(); }) eng.finish_request();
         } else {
-            std::printf("@@ERR unknown_cmd\n");
-            std::fflush(stdout);
+            reply("@@ERR unknown_cmd");
         }
     }
 }
 
+template <class Engine>
 static int run_wide_bench(
-    b70::UniversalEngine& eng, int B, const std::vector<int32_t>& user_prompt, int gen_n
+    Engine& eng, int B, const std::vector<int32_t>& user_prompt, int gen_n
 ) {
     if (!eng.graph || !eng.graph->supports_wide_batch()) {
         std::fprintf(stderr, "[b70_engine] ERROR: architecture '%s' does not support wide-batch mode\n",
@@ -380,8 +468,10 @@ static int run_wide_bench(
         int32_t first_bad_wide = -1, first_bad_ref = -1;
 
         for (int b = 0; b < B; ++b) {
+            // The reference prompt goes through prefill(), in steps of the graph's largest prompt step (the native
+            // wide graph takes at most 512 positions per forward_chunk).
             eng.reset();
-            int32_t ref_tok = eng.forward_chunk(slot_prompts[static_cast<size_t>(b)].data(), P, true);
+            int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
             bool slot_ok = true;
             ++total_toks;
             if (ref_tok == wide_gen[static_cast<size_t>(b)][0]) {
@@ -525,6 +615,254 @@ static std::string peek_gguf_architecture(const std::string& path) {
     return "";
 }
 
+// ---- Native Inkling-2-Mini (Wave-8V) -----------------------------------------------------------------------------
+// Directory of this executable ("" if unknown).
+static std::string self_exe_dir() {
+#if defined(__linux__)
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        std::string p(buf);
+        const auto slash = p.find_last_of('/');
+        if (slash != std::string::npos) return p.substr(0, slash);
+    }
+#endif
+    return "";
+}
+
+static bool readable_file(const std::string& p) {
+    std::ifstream f(p);
+    return static_cast<bool>(f);
+}
+
+// The DFlash-2 draft head's token list (Win #62's 47,912-token dsp-vocab-freq.txt). INK_DF2_VOCAB (or the legacy
+// INK_DSP_VOCAB=<file>) wins; INK_DSP_VOCAB=0 asks for the whole vocabulary; otherwise the first dsp-vocab-freq.txt
+// beside the drafter GGUF, beside this binary, or in this source tree's inkling2/data. "" = the whole vocabulary.
+// The list only steers which tokens get drafted; the target model checks every draft, so the output is the same.
+static std::string find_inkling_draft_vocab(const std::string& draft_path, std::string& origin) {
+    if (const char* v = std::getenv("INK_DF2_VOCAB"); v && *v) { origin = "INK_DF2_VOCAB"; return v; }
+    if (const char* v = std::getenv("INK_DSP_VOCAB"); v && *v) {
+        if (std::strcmp(v, "0") == 0) { origin = "INK_DSP_VOCAB=0"; return ""; }
+        if (std::strcmp(v, "1") != 0) { origin = "INK_DSP_VOCAB"; return v; }
+    }
+    std::vector<std::string> dirs;
+    const auto slash = draft_path.find_last_of('/');
+    dirs.push_back(slash == std::string::npos ? std::string(".") : draft_path.substr(0, slash));
+    if (const std::string exe = self_exe_dir(); !exe.empty()) {
+        dirs.push_back(exe);
+        dirs.push_back(exe + "/../share");
+    }
+    {
+        const std::string src(__FILE__);   // .../b70-engine/tools/b70_engine.cpp
+        const auto at = src.rfind("/b70-engine/tools/");
+        if (at != std::string::npos) dirs.push_back(src.substr(0, at) + "/inkling2/data");
+    }
+    for (const auto& d : dirs) {
+        const std::string p = d + "/dsp-vocab-freq.txt";
+        if (readable_file(p)) { origin = "found"; return p; }
+    }
+    origin = "dsp-vocab-freq.txt not found";
+    return "";
+}
+
+// The clean-room Inkling graphs behind the part of b70::UniversalEngine's interface the CLI paths use, so --serve,
+// --prompt / --chat / --tokens and --wide-bench run the same code for every model:
+//   - b70::Inkling2Graph: one sequence on 1 card or tensor-parallel over 2 / 4 cards, optional DFlash-2 drafter;
+//   - b70::Inkling2WideGraph: 1..32 sequences on one card (--slots > 1, --wide, --wide-bench).
+// Lossless by default: FP16 KV and the unchanged model's greedy output (DFlash-2 commits only the target's own
+// choices; expert-sharded TP adds in the one-card order). The one lossy lever, partial TP sums (INK_TP_EXACT=0), runs
+// only under an explicit non-lossless --mode and is then reported as that mode plus tp_sums=partial on the load
+// banner, @@READY, the generation report and `O mode`.
+class NativeInklingEngine {
+public:
+    b70::ModelConfig cfg;
+    std::vector<int> cards;
+    int max_ctx = 8192;
+    int wide_slots = 1;
+    bool q8_kv = false;
+    int cur_pos = 0;
+    b70::QualityMode mode = b70::QualityMode::Lossless;   // effective mode (lossless unless partial sums run)
+    bool partial_sums = false;
+    std::unique_ptr<b70::ModelGraph> graph;
+
+    // spec_k: the DFlash-2 draft ceiling (1..7) when draft_path is set. requested: --mode; a non-lossless mode is
+    // used only to admit partial TP sums (and then reported), otherwise the engine runs and reports lossless.
+    NativeInklingEngine(const std::string& path, const std::vector<int>& card_list, int ctx_limit, int slots,
+                        bool wide, const std::string& draft_path, int spec_k, b70::QualityMode requested)
+        : cards(card_list) {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            b70::GGUFFile gguf(path);   // metadata; the graph maps the file itself
+            cfg = gguf.cfg;
+            // Rows past the unpadded vocabulary are head padding, never tokens.
+            if (auto it = gguf.meta_i.find("inkling2.vocab_size_unpadded"); it != gguf.meta_i.end())
+                cfg.vocab_size = static_cast<int>(it->second);
+            // Both architecture names keep their keys under "inkling2." (the graphs read inkling2.context_length);
+            // the generic reader looks under the architecture's own prefix, which the inkling2_loop alias lacks.
+            if (auto it = gguf.meta_i.find("inkling2.context_length"); it != gguf.meta_i.end() && it->second > 0)
+                cfg.max_ctx_train = static_cast<int>(std::min<int64_t>(it->second, std::numeric_limits<int>::max()));
+        }
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        const auto gpus = b70::enumerate_intel_gpus();
+        std::vector<sycl::device> devices;
+        for (int c : cards) {
+            if (c < 0 || c >= static_cast<int>(gpus.size()))
+                throw std::runtime_error("card " + std::to_string(c) + " is not one of the " +
+                                         std::to_string(gpus.size()) + " visible Intel GPUs");
+            devices.push_back(gpus[static_cast<size_t>(c)]);
+        }
+        std::string extra;
+        if (wide) {
+            if (devices.size() != 1)
+                throw std::runtime_error("native Inkling-2 wide decoding runs on one card (got " +
+                                         std::to_string(devices.size()) + "); --inkling2-legacy has 2-card Split+Pipe");
+            if (!draft_path.empty())
+                throw std::runtime_error("native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or use --slots 1");
+            graph = std::make_unique<b70::Inkling2WideGraph>(path, devices[0], max_ctx, slots);
+            wide_slots = graph->max_wide_slots();
+            extra = " wide";
+        } else {
+            auto g = std::make_unique<b70::Inkling2Graph>(path, devices, max_ctx);
+            partial_sums = g->experts_sharded() && !g->sums_exact();
+            if (partial_sums) {
+                if (const std::string err = b70::ink_p2p::sum_mode_error(true, requested == b70::QualityMode::Lossless);
+                    !err.empty())
+                    throw std::invalid_argument(err);
+                mode = requested;
+            }
+            if (g->tp_world() > 1)
+                extra = std::string(" experts=") + (g->experts_sharded() ? "sharded" : "replicated") +
+                        (g->experts_sharded() ? (g->sums_exact() ? " sums=exact" : " sums=partial") : "") +
+                        " exchange=" + g->exchange_mode();
+            if (!draft_path.empty()) {
+                std::string origin;
+                const std::string vocab = find_inkling_draft_vocab(draft_path, origin);
+                g->attach_dflash2(draft_path, vocab, spec_k);
+                std::fprintf(stderr, "[b70_engine] Inkling-2 DFlash-2 drafter %s, up to %d drafts, draft vocabulary %s (%s)\n",
+                             draft_path.c_str(), g->mtp_draft_count(), vocab.empty() ? "whole" : vocab.c_str(),
+                             origin.c_str());
+            }
+            graph = std::move(g);
+        }
+        if (graph->slot_ctx_limit() > 0) max_ctx = graph->slot_ctx_limit();
+        std::string card_s, per_card;
+        for (size_t i = 0; i < cards.size(); ++i) {
+            if (i) card_s += ",";
+            card_s += std::to_string(cards[i]);
+        }
+        if (auto* g = dynamic_cast<b70::Inkling2Graph*>(graph.get()); g && g->tp_world() > 1) {
+            char b[64];
+            for (int r = 0; r < g->tp_world(); ++r) {
+                std::snprintf(b, sizeof(b), "%s%.2f", r ? "/" : " per card ", double(g->rank_vram_bytes(r)) / double(1u << 30));
+                per_card += b;
+            }
+        }
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s (TP=%zu) | ctx=%d slots=%d "
+                     "kv=f16 %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
+                     cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(), card_s.c_str(), cards.size(),
+                     max_ctx, wide_slots, quality_desc(" ").c_str(), graph->spec_kind(),
+                     double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
+    }
+
+    const char* kv_name() const { return "f16"; }
+    int mtp_draft_count() const { return graph->mtp_draft_count(); }
+    bool mtp_is_adaptive() const { return graph->mtp_is_adaptive(); }
+    const char* spec_kind() const { return graph->spec_kind(); }
+    void set_spec_stats(bool on) { graph->set_spec_stats(on); }
+    // The serve loop's end of a G request: the request's DFlash-2 summary (set_spec_stats) while its counters remain.
+    void finish_request() {
+        if (auto* g = dynamic_cast<b70::Inkling2Graph*>(graph.get())) g->finish_request_stats(stderr);
+    }
+    // No other quality levers: `O mode <m>` is accepted only for the mode this engine runs (lossless, or the mode that
+    // admitted partial TP sums) on an empty sequence; every other mode is refused.
+    bool set_runtime_option(const std::string& key, int val) {
+        if (key == "mode") return val == static_cast<int>(mode) && graph->current_pos() == 0 && cur_pos == 0;
+        return graph->set_runtime_option(key, val);
+    }
+    std::string quality_desc(const char* sep) const {
+        std::string d = std::string("mode=") + b70::quality_mode_name(mode);
+        if (partial_sums) d += std::string(sep) + "tp_sums=partial";
+        return d;
+    }
+    std::string wire_desc(const char* sep) const {
+        return cards.size() > 1 ? std::string(sep) + "wire=f32" : std::string();   // FP32 partial sums
+    }
+
+    void reset() {
+        graph->reset();
+        cur_pos = 0;
+    }
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
+        const int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
+        cur_pos = graph->current_pos();
+        return tok;
+    }
+    int32_t prefill(const std::vector<int32_t>& toks) {
+        if (toks.empty()) return -1;
+        const int g_max = graph->max_prefill_chunk();
+        const int max_chunk = std::max(1, std::min(g_max, b70::env_int("B70_PREFILL_CHUNK", g_max)));
+        struct FutureGuard {
+            b70::ModelGraph* g;
+            ~FutureGuard() { g->set_prefill_future_tokens(0); }
+        } guard{graph.get()};
+        int32_t next_tok = -1;
+        for (size_t off = 0; off < toks.size();) {
+            const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
+            const size_t rem = toks.size() - off - static_cast<size_t>(chunk);
+            graph->set_prefill_future_tokens(static_cast<int>(std::min<size_t>(rem, std::numeric_limits<int>::max())));
+            next_tok = forward_chunk(toks.data() + off, chunk, off + static_cast<size_t>(chunk) == toks.size());
+            off += static_cast<size_t>(chunk);
+        }
+        return next_tok;
+    }
+    int32_t decode_step(int32_t tok) { return forward_chunk(&tok, 1, true); }
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted = nullptr, int* out_accepted = nullptr,
+                         const std::vector<int32_t>* stop_ids = nullptr) {
+        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        cur_pos = graph->current_pos();
+    }
+    // "" or why a wide step cannot run, checked before anything changes: sizes, slots in range and distinct, tokens in
+    // the vocabulary, and (native wide graph) each position either the slot's next one or 0. Position 0 on a slot that
+    // holds a sequence starts a new one there: universal_server's scheduler hands a finished request's slot to the
+    // next request at position 0.
+    std::string wide_request_error(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                                   const std::vector<int32_t>& pos_arr) const {
+        if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() || tokens.empty() ||
+            tokens.size() > static_cast<size_t>(std::max(1, wide_slots)))
+            return "batch size must be 1.." + std::to_string(std::max(1, wide_slots));
+        auto* w = dynamic_cast<b70::Inkling2WideGraph*>(graph.get());
+        if (!w) return "this engine runs one sequence (no wide graph)";
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const int s = slots[i];
+            if (s < 0 || s >= w->num_slots()) return "slot " + std::to_string(s) + " is out of range";
+            for (size_t j = 0; j < i; ++j)
+                if (slots[j] == s) return "slot " + std::to_string(s) + " is listed twice";
+            if (tokens[i] < 0 || tokens[i] >= cfg.vocab_size)
+                return "token " + std::to_string(tokens[i]) + " is outside the vocabulary";
+            if (pos_arr[i] != 0 && pos_arr[i] != w->seq_pos(s))
+                return "slot " + std::to_string(s) + " is at position " + std::to_string(w->seq_pos(s)) + ", not " +
+                       std::to_string(pos_arr[i]);
+            if (pos_arr[i] >= max_ctx) return "position " + std::to_string(pos_arr[i]) + " is outside the context";
+        }
+        return {};
+    }
+    void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                     const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next) {
+        if (const std::string err = wide_request_error(tokens, slots, pos_arr); !err.empty())
+            throw std::invalid_argument("decode_wide: " + err);
+        auto* w = dynamic_cast<b70::Inkling2WideGraph*>(graph.get());
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (pos_arr[i] == 0 && w->seq_pos(slots[i]) != 0) w->reset_seq(slots[i]);
+        out_next.resize(tokens.size());
+        graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), static_cast<int>(tokens.size()),
+                                  out_next.data());
+    }
+};
+
 struct ScopedTempFile {
     std::string path;
     ~ScopedTempFile() {
@@ -583,7 +921,9 @@ int main(int argc, char** argv) {
     int spec_k = -1;
     bool force_wide = false;
     bool print_dispatch = false;
+    bool inkling2_legacy = false;   // Wave-8V: --model Inkling runs on the native graphs unless this is set
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
+    bool cards_given = false;
     std::string cards_csv;
     int max_ctx = 8192;
     int slots = 1;
@@ -630,6 +970,8 @@ int main(int argc, char** argv) {
     bool serve = false;
     bool tokenize_only = false;
     std::string chat_effort = "off";  // Wave-8G: qwen4exp official effort off|low|high|xhigh (--think = high)
+    // Inkling-2: the template's own effort names (none, minimal, low, medium, high, xhigh, max); "" = its default 0.9.
+    std::string inkling_effort;
     bool has_prompt = false;
     bool has_chat = false;
     std::string prompt_text;
@@ -639,6 +981,11 @@ int main(int argc, char** argv) {
     std::string decode_csv;
     int gen_n = 32;
 
+    // Integer options: decimal digits only (exit 2 otherwise), parsed after the loop.
+    std::string bad_number;
+    auto int_arg = [&](const std::string& name, const char* v, int& out) {
+        if (!b70::cli::parse_int(v, out) && bad_number.empty()) bad_number = name + " " + v;
+    };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
@@ -653,10 +1000,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
-        else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
+        else if (a == "--spec" && i + 1 < argc) int_arg(a, argv[++i], spec_k);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
-        else if (a == "--mtp" && i + 1 < argc) mtp_draft = std::atoi(argv[++i]);
+        else if (a == "--inkling2-legacy") inkling2_legacy = true;
+        else if (a == "--mtp" && i + 1 < argc) int_arg(a, argv[++i], mtp_draft);
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
         else if (a == "--mtp-tau" && i + 1 < argc) { mtp_adaptive.tau_step = std::strtof(argv[++i], nullptr); mtp_tau_explicit = true; }
@@ -665,12 +1013,12 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-depth-decay" && i + 1 < argc) { mtp_adaptive.depth_decay = std::strtof(argv[++i], nullptr); mtp_decay_explicit = true; }
         else if (a == "--mtp-drop-tail") { mtp_adaptive.drop_tail = true; mtp_drop_tail_explicit = true; }
         else if (a == "--no-mtp-drop-tail") { mtp_adaptive.drop_tail = false; mtp_drop_tail_explicit = true; }
-        else if (a == "--mtp-min-nd" && i + 1 < argc) mtp_min_nd_cli = std::atoi(argv[++i]);
-        else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
-        else if (a == "--cards" && i + 1 < argc) cards_csv = argv[++i];
-        else if ((a == "-c" || a == "--ctx") && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
-        else if (a == "--slots" && i + 1 < argc) slots = std::atoi(argv[++i]);
-        else if (a == "--wide-bench" && i + 1 < argc) wide_bench = std::atoi(argv[++i]);
+        else if (a == "--mtp-min-nd" && i + 1 < argc) int_arg(a, argv[++i], mtp_min_nd_cli);
+        else if (a == "--card" && i + 1 < argc) int_arg(a, argv[++i], card);
+        else if (a == "--cards" && i + 1 < argc) { cards_csv = argv[++i]; cards_given = true; }
+        else if ((a == "-c" || a == "--ctx") && i + 1 < argc) int_arg(a, argv[++i], max_ctx);
+        else if (a == "--slots" && i + 1 < argc) int_arg(a, argv[++i], slots);
+        else if (a == "--wide-bench" && i + 1 < argc) int_arg(a, argv[++i], wide_bench);
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
             q8_kv = (kv == "q8" || kv == "q8_0" || kv == "balanced");
@@ -692,7 +1040,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--speed-topk" && i + 1 < argc) {
-            speed_topk_cli = std::atoi(argv[++i]);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
+            int_arg(a, argv[++i], speed_topk_cli);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
             if (speed_topk_cli < 0) {
                 std::fprintf(stderr, "ERROR: --speed-topk must be >= 0 (got %d)\n", speed_topk_cli);
                 return 2;
@@ -708,8 +1056,8 @@ int main(int argc, char** argv) {
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
         else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
         else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
-        else if (a == "--think") chat_effort = "high";
-        else if (a == "--no-think") chat_effort = "off";
+        else if (a == "--think") { chat_effort = "high"; inkling_effort = "high"; }
+        else if (a == "--no-think") { chat_effort = "off"; inkling_effort = "none"; }
         else if ((a == "--reasoning-effort" || a == "--effort") && i + 1 < argc) {
             const char* ev = argv[++i];
             const char* eff = b70::normalize_reasoning_effort(ev);
@@ -719,14 +1067,19 @@ int main(int argc, char** argv) {
                 return 2;
             }
             chat_effort = eff;
+            // Inkling-2 keeps the template's distinct levels (minimal 0.1, medium 0.7); other aliases map through
+            // the normalized name.
+            inkling_effort = b70::inkling_effort_level(ev) ? std::string(ev)
+                             : (std::string_view(eff) == "off" ? std::string("none") : std::string(eff));
         }
         else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
-        else if (a == "--gen" && i + 1 < argc) gen_n = std::atoi(argv[++i]);
+        else if (a == "--gen" && i + 1 < argc) int_arg(a, argv[++i], gen_n);
         else if (a == "-h" || a == "--help") {
             std::printf(
                 "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
-                "  Architectures: inkling2 / inkling2_loop (Mega-Win #62 single/TP/DFlash2 & wide),\n"
+                "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
+                "                 Inkling2WideGraph --slots 2..32 on one card; --inkling2-legacy or --vision: Mega-Win #62),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
@@ -753,6 +1106,8 @@ int main(int argc, char** argv) {
                 "                     effort system turn; --think = high, default off) |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
+                "                  [--inkling2-legacy] (Inkling-2 --model runs: embedded Mega-Win #62 backend instead of native;\n"
+                "                    also implied by --vision and INK_SPLIT_PIPE)\n"
                 "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
                 "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
             );
@@ -760,9 +1115,50 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!bad_number.empty()) {
+        std::fprintf(stderr, "ERROR: %s: expected a decimal integer\n", bad_number.c_str());
+        return 2;
+    }
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
+    }
+    // Cards, slots and sizes are checked before anything is printed or loaded (--print-dispatch included).
+    std::vector<int> cards;
+    if (cards_given) {
+        if (const std::string err = b70::cli::parse_cards(cards_csv, cards); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }   // --cards wins over --card, as before
+    } else {
+        if (card < 0) {
+            std::fprintf(stderr, "ERROR: --card %d is negative\n", card);
+            return 2;
+        }
+        cards.push_back(card);
+    }
+    if (const std::string err = b70::cli::check_slots(slots); !err.empty()) {
+        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return 2;
+    }
+    if (wide_bench < 0 || wide_bench > b70::cli::max_slots) {
+        std::fprintf(stderr, "ERROR: --wide-bench must be 1..%d (got %d)\n", b70::cli::max_slots, wide_bench);
+        return 2;
+    }
+    if (max_ctx <= 0) {
+        std::fprintf(stderr, "ERROR: --ctx must be > 0 (got %d)\n", max_ctx);
+        return 2;
+    }
+    if (gen_n < 0) {
+        std::fprintf(stderr, "ERROR: --gen must be >= 0 (got %d)\n", gen_n);
+        return 2;
+    }
+    std::vector<int32_t> cli_tokens, cli_decode;
+    for (auto [csv, out, name] : {std::tuple{&tokens_csv, &cli_tokens, "--tokens"}, std::tuple{&decode_csv, &cli_decode, "--decode"}}) {
+        if (const std::string err = parse_csv_tokens(*csv, *out); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s: %s\n", name, err.c_str());
+            return 2;
+        }
     }
 #if defined(__linux__)
     // R3 --ple-vram: read by Qwen4Graph at the end of construction. The budget check needs the card's real free
@@ -777,6 +1173,7 @@ int main(int argc, char** argv) {
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
     // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
     // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
+    const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule (Inkling: FP16 KV only)
     if (kv_explicit) {
         if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
         if (q8_kv && quality == b70::QualityMode::Lossless) {
@@ -820,7 +1217,7 @@ int main(int argc, char** argv) {
         try {
             auto tok = b70::GGUFTokenizer::from_gguf(model_path);
             if (!decode_csv.empty()) {
-                auto ids = parse_csv_tokens(decode_csv);
+                const auto& ids = cli_decode;
                 std::string text = tok.decode(ids, false);
                 std::printf("TEXT %s\n", text.c_str());
                 return 0;
@@ -830,7 +1227,7 @@ int main(int argc, char** argv) {
                 std::vector<b70::ChatMessage> msgs;
                 if (!system_text.empty()) msgs.push_back({"system", system_text});
                 msgs.push_back({"user", chat_text});
-                ids = tok.encode_chat_effort(msgs, chat_effort);
+                ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() ? inkling_effort : chat_effort);
             } else {
                 ids = tok.encode(prompt_text, false, true);
             }
@@ -849,30 +1246,228 @@ int main(int argc, char** argv) {
         if (mtp_draft < 0) mtp_draft = 0;
     }
 
-    std::vector<int> cards = cards_csv.empty() ? std::vector<int>{card} : parse_csv_cards(cards_csv);
-    if (cards.empty()) cards.push_back(card);
     std::string cards_joined;
     for (size_t i = 0; i < cards.size(); ++i) {
         if (i) cards_joined += ",";
         cards_joined += std::to_string(cards[i]);
     }
 
-    // 3) Auto-dispatch Inkling-2-Mini GGUFs to the compiled-in Mega-Win #62 backend
+    // The native tokenizer for --serve / --prompt / --chat (required for the latter two).
+    auto load_tokenizer = [&]() {
+        std::unique_ptr<b70::GGUFTokenizer> tok;
+        if (serve || has_prompt || has_chat) {
+            try {
+                tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
+            } catch (const std::exception& e) {
+                if (has_prompt || has_chat) throw;
+                std::fprintf(stderr, "[b70_engine] WARN: native tokenizer unavailable (%s)\n", e.what());
+            }
+        }
+        return tok;
+    };
+    // --serve, --wide-bench or one prompt with a loaded engine (b70::UniversalEngine or NativeInklingEngine).
+    auto run_loaded = [&](auto& eng, const b70::GGUFTokenizer* tok) -> int {
+        if (serve) {
+            eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
+            run_serve_loop(eng, tok);
+            return 0;
+        }
+
+        std::vector<int32_t> chat_stops;
+        std::vector<int32_t> prompt;
+        if (has_chat && tok) {
+            std::vector<b70::ChatMessage> msgs;
+            if (!system_text.empty()) msgs.push_back({"system", system_text});
+            msgs.push_back({"user", chat_text});
+            prompt = tok->encode_chat_effort(msgs, tok->is_inkling_arch() ? inkling_effort : chat_effort, &chat_stops);
+        } else if (has_prompt && tok) {
+            prompt = tok->encode(prompt_text, false, true);
+            chat_stops = tok->default_stop_ids();
+        } else if (!tokens_csv.empty()) {
+            prompt = cli_tokens;
+        }
+
+        if (wide_bench > 0) {
+            return run_wide_bench(eng, wide_bench, prompt, gen_n);
+        }
+
+        if (prompt.empty()) {
+            prompt = {eng.cfg.bos_id >= 0 ? eng.cfg.bos_id : 1};
+        }
+        if (prompt.size() > static_cast<size_t>(eng.max_ctx)) {
+            std::fprintf(stderr, "[b70_engine] ERROR: the prompt (%zu tokens) does not fit --ctx %d\n", prompt.size(),
+                         eng.max_ctx);
+            return 2;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        int32_t next_tok = eng.prefill(prompt);
+        auto t1 = std::chrono::steady_clock::now();
+        double pref_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        std::vector<int32_t> stops = chat_stops;
+        auto add_stop = [&](int32_t id) {
+            if (id < 0) return;
+            for (int32_t s : stops) if (s == id) return;
+            stops.push_back(id);
+        };
+        add_stop(eng.cfg.eos_id);
+        add_stop(eng.cfg.eot_id);
+        auto is_stop = [&](int32_t id) {
+            for (int32_t s : stops) if (s == id) return true;
+            return false;
+        };
+
+        std::vector<int32_t> gen;
+        gen.reserve(gen_n);
+        int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
+        auto t2 = std::chrono::steady_clock::now();
+        int32_t cur = next_tok;
+        if (gen_n > 0) {
+            gen.push_back(cur);
+            std::vector<int32_t> step_toks;
+            // Feeding `cur` writes position cur_pos: legal while cur_pos < max_ctx; a speculative step emits at most
+            // the remaining positions.
+            while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur) && eng.cur_pos < eng.max_ctx) {
+                if (eng.mtp_draft_count() > 0) {
+                    const int rem = std::min(gen_n - static_cast<int>(gen.size()), eng.max_ctx - eng.cur_pos);
+                    int dn = 0, an = 0;
+                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
+                    total_drafted += dn;
+                    total_accepted += an;
+                    ++mtp_steps;
+                    for (int32_t t : step_toks) {
+                        gen.push_back(t);
+                        cur = t;
+                        if (is_stop(cur) || static_cast<int>(gen.size()) >= gen_n) break;
+                    }
+                } else {
+                    cur = eng.decode_step(cur);
+                    gen.push_back(cur);
+                }
+            }
+            if (static_cast<int>(gen.size()) < gen_n && !is_stop(cur) && eng.cur_pos >= eng.max_ctx)
+                std::fprintf(stderr, "[b70_engine] WARN: the context (%d positions) is full after %zu generated tokens\n",
+                             eng.max_ctx, gen.size());
+        }
+        auto t3 = std::chrono::steady_clock::now();
+        double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        int dec_steps = static_cast<int>(gen.size()) > 1 ? static_cast<int>(gen.size()) - 1 : 1;
+
+        std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
+                    prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
+        // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
+        const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
+        if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
+            if (eng.mtp_is_adaptive()) {
+                const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
+                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
+                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            eng.kv_name(), cards.size(), slots,
+                            eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
+                            total_accepted, total_drafted,
+                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
+            } else {
+                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
+                // spec label: "mtp" (blk.40) or "dflash2" (Wave-8B native drafter; the value is --spec)
+                const bool is_df2 = std::string(eng.spec_kind()) == "dflash2";
+                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
+                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            eng.kv_name(), cards.size(), slots,
+                            is_df2 ? "dflash2" : "mtp", eng.mtp_draft_count(), mtp_steps, tok_per_step,
+                            total_accepted, total_drafted,
+                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
+            }
+        } else {
+            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
+                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                        eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
+        }
+        std::printf("TOKENS ");
+        for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
+        std::printf("\n");
+        if (tok && (has_prompt || has_chat)) {
+            std::vector<int32_t> clean_gen = gen;
+            if (!clean_gen.empty() && is_stop(clean_gen.back())) clean_gen.pop_back();
+            std::string decoded = tok->decode(clean_gen, true);
+            std::printf("TEXT %s\n", decoded.c_str());
+        }
+        return 0;
+    };
+
+    // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V), or the compiled-in Mega-Win #62 backend for
+    //    --inkling2-legacy, --vision (native vision lands with M7) and INK_SPLIT_PIPE (2-card Split+Pipe).
     const std::string detected_arch = peek_gguf_architecture(model_path);
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
             std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
             return 2;
         }
-        const bool use_wide = force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide();
+        const char* split_pipe = std::getenv("INK_SPLIT_PIPE");
+        const bool legacy = inkling2_legacy || !vision_path.empty() ||
+                            (split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0);
+        const bool use_wide = legacy ? (force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide())
+                                     : (force_wide || (wide_bench > 0) || (slots > 1));
         const int eff_seqs = std::max(slots, wide_bench);
+        // The same checks for --print-dispatch and a launch: topology, drafter, draft depth and sum mode (exit 2).
+        const auto backend = legacy ? (use_wide ? b70::cli::Backend::InklingLegacyWide : b70::cli::Backend::InklingLegacySingle)
+                                    : (use_wide ? b70::cli::Backend::InklingNativeWide : b70::cli::Backend::InklingNative);
+        if (const std::string err = b70::cli::check_topology(backend, cards.size(), eff_seqs); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        // Both Inkling drafters (DFlash-2 and the legacy prompt lookup) check at most 7 tokens per step.
+        if (spec_k < -1 || spec_k > 7 || (spec_k == 0 && !draft_path.empty())) {
+            std::fprintf(stderr, "ERROR: --spec must be %s for Inkling-2 (got %d)\n",
+                         draft_path.empty() ? "0..7" : "1..7 with --draft", spec_k);
+            return 2;
+        }
+        const int ink_spec = draft_path.empty() ? (legacy ? std::max(spec_k, 0) : 0) : (spec_k < 0 ? 7 : spec_k);
+        // Partial TP sums (INK_TP_EXACT=0) are lossy: only under an explicit non-lossless --mode (or B70_MODE).
+        const bool ink_partial = !legacy && !use_wide && b70::ink_p2p::partial_sums_selected(int(cards.size()));
+        const b70::QualityMode ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless;
+        if (const std::string err = b70::ink_p2p::sum_mode_error(ink_partial, ink_requested == b70::QualityMode::Lossless);
+            !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        const b70::QualityMode ink_mode = ink_partial ? ink_requested : b70::QualityMode::Lossless;
+        if (!legacy && use_wide && !draft_path.empty()) {
+            std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or run "
+                                 "--slots 1\n");
+            return 2;
+        }
         if (print_dispatch) {
-            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d\n",
-                        use_wide ? "inkling2-wide" : "inkling2-single",
-                        detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
-                        max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(),
-                        serve ? 1 : 0);
+            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d mode=%s%s\n",
+                        b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
+                        max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
+                        legacy ? "legacy" : b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "");
             return 0;
+        }
+        if (!legacy) {
+            if (ink_partial)
+                std::fprintf(stderr, "[b70_engine] WARN: INK_TP_EXACT=0: partial TP sums (FP32 reassociation, can change "
+                                     "tokens), running --mode %s%s\n", b70::quality_mode_name(ink_mode),
+                             kv_explicit ? "; --kv ignored (FP16 KV)" : "");
+            else if (quality != b70::QualityMode::Lossless || kv_explicit)
+                std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
+            if (draft_path.empty() && spec_k >= 0)
+                std::fprintf(stderr, "[b70_engine] WARN: --spec %d needs --draft <dflash2.gguf>; ignored\n", spec_k);
+            if (mtp_draft > 0)
+                std::fprintf(stderr, "[b70_engine] WARN: Inkling-2 has no MTP head; --mtp %d ignored (use --draft)\n", mtp_draft);
+#if defined(__linux__)
+            setenv("ZES_ENABLE_SYSMAN", "1", 0);   // the graphs size their buffers from the card's free memory
+#endif
+            try {
+                auto tok = load_tokenizer();
+                NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path, ink_spec,
+                                        ink_mode);
+                return run_loaded(eng, tok.get());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
+                return 1;
+            }
         }
 #if defined(__linux__)
         if (!draft_path.empty()) {
@@ -914,7 +1509,7 @@ int main(int argc, char** argv) {
                         std::vector<b70::ChatMessage> msgs;
                         if (!system_text.empty()) msgs.push_back({"system", system_text});
                         msgs.push_back({"user", chat_text});
-                        prompt_ids = tok.encode_chat_effort(msgs, chat_effort);
+                        prompt_ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() ? inkling_effort : chat_effort);
                     } else {
                         prompt_ids = tok.encode(prompt_text, false, true);
                     }
@@ -923,7 +1518,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             } else if (!tokens_csv.empty()) {
-                prompt_ids = parse_csv_tokens(tokens_csv);
+                prompt_ids = cli_tokens;
             } else {
                 prompt_ids = {1};
             }
@@ -1012,136 +1607,11 @@ int main(int argc, char** argv) {
     }
 
     try {
-        std::unique_ptr<b70::GGUFTokenizer> tok;
-        if (serve || has_prompt || has_chat) {
-            try {
-                tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
-            } catch (const std::exception& e) {
-                if (has_prompt || has_chat) throw;
-                std::fprintf(stderr, "[b70_engine] WARN: native tokenizer unavailable (%s)\n", e.what());
-            }
-        }
-
+        auto tok = load_tokenizer();
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire);
-        if (serve) {
-            eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
-            run_serve_loop(eng, tok.get());
-            return 0;
-        }
-
-        std::vector<int32_t> chat_stops;
-        std::vector<int32_t> prompt;
-        if (has_chat && tok) {
-            std::vector<b70::ChatMessage> msgs;
-            if (!system_text.empty()) msgs.push_back({"system", system_text});
-            msgs.push_back({"user", chat_text});
-            prompt = tok->encode_chat_effort(msgs, chat_effort, &chat_stops);
-        } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, false, true);
-            chat_stops = tok->default_stop_ids();
-        } else if (!tokens_csv.empty()) {
-            prompt = parse_csv_tokens(tokens_csv);
-        }
-
-        if (wide_bench > 0) {
-            return run_wide_bench(eng, wide_bench, prompt, gen_n);
-        }
-
-        if (prompt.empty()) {
-            prompt = {eng.cfg.bos_id >= 0 ? eng.cfg.bos_id : 1};
-        }
-
-        auto t0 = std::chrono::steady_clock::now();
-        int32_t next_tok = eng.prefill(prompt);
-        auto t1 = std::chrono::steady_clock::now();
-        double pref_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-        std::vector<int32_t> stops = chat_stops;
-        auto add_stop = [&](int32_t id) {
-            if (id < 0) return;
-            for (int32_t s : stops) if (s == id) return;
-            stops.push_back(id);
-        };
-        add_stop(eng.cfg.eos_id);
-        add_stop(eng.cfg.eot_id);
-        auto is_stop = [&](int32_t id) {
-            for (int32_t s : stops) if (s == id) return true;
-            return false;
-        };
-
-        std::vector<int32_t> gen;
-        gen.reserve(gen_n);
-        int total_drafted = 0, total_accepted = 0, mtp_steps = 0;
-        auto t2 = std::chrono::steady_clock::now();
-        int32_t cur = next_tok;
-        if (gen_n > 0) {
-            gen.push_back(cur);
-            std::vector<int32_t> step_toks;
-            while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur)) {
-                if (eng.mtp_draft_count() > 0) {
-                    int rem = gen_n - static_cast<int>(gen.size());
-                    int dn = 0, an = 0;
-                    eng.decode_step_mtp(cur, rem, step_toks, &dn, &an, &stops);
-                    total_drafted += dn;
-                    total_accepted += an;
-                    ++mtp_steps;
-                    for (int32_t t : step_toks) {
-                        gen.push_back(t);
-                        cur = t;
-                        if (is_stop(cur) || static_cast<int>(gen.size()) >= gen_n) break;
-                    }
-                } else {
-                    cur = eng.decode_step(cur);
-                    gen.push_back(cur);
-                }
-            }
-        }
-        auto t3 = std::chrono::steady_clock::now();
-        double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-        int dec_steps = static_cast<int>(gen.size()) > 1 ? static_cast<int>(gen.size()) - 1 : 1;
-
-        std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
-                    prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
-        // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
-        const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
-        if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
-            if (eng.mtp_is_adaptive()) {
-                const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
-                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
-                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
-                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                            eng.kv_name(), cards.size(), slots,
-                            eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
-                            total_accepted, total_drafted,
-                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
-            } else {
-                const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
-                // spec label: "mtp" (blk.40) or "dflash2" (Wave-8B native drafter; the value is --spec)
-                const bool is_df2 = std::string(eng.spec_kind()) == "dflash2";
-                std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
-                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                            eng.kv_name(), cards.size(), slots,
-                            is_df2 ? "dflash2" : "mtp", eng.mtp_draft_count(), mtp_steps, tok_per_step,
-                            total_accepted, total_drafted,
-                            100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
-            }
-        } else {
-            std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
-                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
-                        eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
-        }
-        std::printf("TOKENS ");
-        for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
-        std::printf("\n");
-        if (tok && (has_prompt || has_chat)) {
-            std::vector<int32_t> clean_gen = gen;
-            if (!clean_gen.empty() && is_stop(clean_gen.back())) clean_gen.pop_back();
-            std::string decoded = tok->decode(clean_gen, true);
-            std::printf("TEXT %s\n", decoded.c_str());
-        }
-        return 0;
+        return run_loaded(eng, tok.get());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
         return 1;

@@ -5,6 +5,7 @@
 #include "../../../shared/xe2_depth_mix.hpp"
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
+#include "../../../shared/tp_p2p_ink.hpp"
 #include "inkling2_dflash2.hpp"
 #include "inkling2_spec_cost.hpp"
 
@@ -29,16 +30,29 @@
 namespace b70 {
 
 // ---- Tensor parallelism (TP = 1, 2 or 4 cards) -----------------------------------------------------------------
-// Every rank runs the whole graph on its own card and context, so each rank's activations, KV and convolution
-// histories and every logit are the one-card bits. Work is split only where an exact partition exists, and partial
-// results are joined by byte gathers or host selections, never by floating-point sums:
-//   - the output head (M = 1..8 rows): each rank projects one vocabulary slice; the arg-max picks are merged on the
-//     host with the one-card rule (largest value, lowest index on ties). No device exchange.
-//   - optional (INK_TP_MOE=1): single-token NVFP4 experts (physical layers 0..19) split gate/up features and output
-//     tiles across ranks (inkling_ops::compact_decode::split_gate / split_down), with a byte gather after each. Off by
-//     default: on cards 4,5 a host-staged gather costs 8-30 us, more than the split saves (Wave-8T M5 notes).
-//   - everything else (attention, depth mixes, router, tail experts, prompt chunks, checks) is replicated.
-// Host staging is ordinary page-aligned pageable memory (no USM host allocations, no mlock, no peer access).
+// Every rank runs the whole graph on its own card and context. Default (Wave-8V): the experts are sharded.
+//   - experts: each rank holds 128 / TP experts of all 24 MoE layers (64 per card at TP = 2, 32 at TP = 4) and
+//     evaluates only the routed slots on those experts with the one-card per-slot arithmetic. Which experts: at TP = 2
+//     with exact sums a trained balanced placement per layer (fewer slots on the busier card per step), otherwise
+//     contiguous ranges [r * 128 / TP, (r + 1) * 128 / TP); INK_TP_PLACE=0 contiguous, 2 adds 16 shared experts
+//     every rank holds, whose slots go to the less busy rank of each step (ink_p2p::Placement; values unchanged).
+//     Default (INK_TP_EXACT=1): the ranks exchange those slot rows and every rank adds all eight slots of a token in
+//     the one-card slot order, so TP = 2 / 4 reproduce one card bit for bit (shared/tp_p2p_ink.hpp, exact sums).
+//     INK_TP_EXACT=0: each rank sums its own slots and the partials are added in a fixed tree, TP=2 p0 + p1,
+//     TP=4 (p0 + p1) + (p2 + p3) (Win #62's TP arithmetic; less exchanged data, differs from one card by FP32
+//     association). Either way every rank adds the same bits in the same order, so all ranks keep identical
+//     activations, and a row's arithmetic does not depend on the step's row count (plain steps, checks and prompt
+//     steps agree bit for bit).
+//     The rows are read straight from the peers' memory (Level Zero IPC, B70_TP_P2P=1, default, self-tested at
+//     construction) or, with B70_TP_P2P=0 or a failed self-test, gathered through host staging; the same sum
+//     kernels run in both modes, so both give the same bits.
+//   - the output head (M = 1..8 rows): each rank projects one vocabulary slice (ranks > 0 load only their slice);
+//     the arg-max picks are merged on the host with the one-card rule (largest value, lowest index on ties).
+//   - everything else (attention, depth mixes, router, prompt chunks, checks) is replicated.
+// INK_TP_REPLICATED=1 keeps Wave-8T M5's layout instead: every expert on every card, results identical to one card,
+// with the optional exact feature split of single-token NVFP4 experts (INK_TP_MOE=1, inkling_ops::compact_decode::
+// split_gate / split_down joined by byte gathers).
+// Host staging is ordinary page-aligned pageable memory (no USM host allocations, no mlock).
 namespace ink2_tp {
 constexpr int max_ranks = 4;
 
@@ -210,6 +224,12 @@ public:
         for (auto& h : host) h.resize(max_bytes);
         cap = max_bytes;
         raw = init_l0(devs);
+    }
+    // Grow the host staging to `bytes` per buffer (at construction, before any gather).
+    void reserve(size_t bytes) {
+        if (world == 1 || bytes <= cap) return;
+        for (auto& h : host) h.resize(bytes);
+        cap = bytes;
     }
     // Every rank calls gather() at the same point with the same bounds: rank r contributes bytes
     // [bounds[r], bounds[r + 1]) of its device buffer, and every rank's buffer receives all [0, bounds[world]).
@@ -430,10 +450,40 @@ class Inkling2Rank {
     PageAlignedBuffer<int32_t> pick_host;
     float *split_sums = nullptr;
     std::array<size_t, ink2_tp::max_ranks + 1> hidden_bounds{}, sum_bounds{};
-    const bool split_moe = [] {   // INK_TP_MOE=1: split the single-token NVFP4 experts too (see ink2_tp)
+    const bool split_moe = [] {   // INK_TP_MOE=1 (replicated layout only): exact feature split of one-token experts
         const char *v = std::getenv("INK_TP_MOE");
         return v && std::string_view(v) == "1";
     }();
+    // Expert-sharded TP (see ink2_tp): this rank holds expert_count experts of every MoE layer (ink_p2p::Placement:
+    // contiguous ranges by default, INK_TP_PLACE for another), back to back in expert order at the one-card
+    // per-expert stride; the expert scale vectors stay whole (128 floats) with gathered local copies for the shared
+    // launchers (local_gs / local_ds).
+    bool shard = false;
+    bool exact_sums = false;                 // INK_TP_EXACT (default 1): one-card slot-order sums (exchanged slot rows)
+    int expert_count = experts_per_layer;
+    ink_p2p::Placement place;
+    int place_mode = 0;                      // ink_p2p::SlotPlace mode of place (0 contiguous, 1 table, 2 shared)
+    std::vector<int32_t> place_host;         // this rank's placement entries [24][128] (ink_p2p::Placement::table)
+    int32_t *place_table = nullptr;          // the same on the card
+    int32_t *step_map = nullptr;             // [128]: the rank evaluating each expert in the current step (assign_step)
+    std::array<const float*, ink_p2p::moe_layers> local_gs{}, local_ds{};
+    bool head_sliced = false;                // only rows [head_first, head_first + head_rows) of output.weight here
+    int32_t *local_route_ids = nullptr;      // [batch][top_k]: local expert index or -1 (another rank's expert)
+    // Exchanged rows, peer reads: [2 phases][stride]; host staging: [world][stride] (stride = part_stride()). Exact
+    // sums: the expert workspace's y (slot rows [batch * top_k][width]) then a prompt step's finished rows
+    // [batch][width]; partial sums: one row per token.
+    float *partials = nullptr;
+    // Peer reads: partials is a buffer of ink_p2p::ExchangePool (process-owned, in the pool's context of this card, so
+    // its IPC export is made once per process and reused by later graphs); given back when the rank goes.
+    void *pooled_partials = nullptr;
+    size_t pooled_bytes = 0;
+    int phase = 0;                           // peer reads: the phase this rank writes next (all ranks in step)
+    const ink_p2p::PeerMap *peers = nullptr; // set when direct peer reads passed their self-test
+    ink_p2p::QueueFence fence;
+    bool holds(int layer, int e) const { return local_index(layer, e) >= 0; }
+    int local_index(int layer, int e) const {
+        return ink_p2p::entry_local(place_host[size_t(layer) * experts_per_layer + size_t(e)]);
+    }
     std::filesystem::path dump_dir;
     std::vector<std::string> dump_prefixes;
     std::ofstream dump_index;
@@ -499,7 +549,9 @@ class Inkling2Rank {
             inkling_ops::packed_scalar(dc.q,addr,it->second,int(t.ne[1]),int(t.ne[0]),x,m,y,expert_hidden);
         else inkling_ops::dense(dc.q,t.type,addr,int(t.ne[1]),int(t.ne[0]),x,m,y);
     }
-    void moe(int physical, const float* x, float* combined, int m,
+    // The MoE block of one application. Returns true when it also applied the FFN post-convolution tail (one-token
+    // steps through the fused tails); otherwise the caller runs block_convolution over `combined`.
+    bool moe(int physical, const float* x, float* combined, int m,
              const inkling_ops::compact_decode::Convolution &tail) {
         const auto prefix = "blk." + std::to_string(physical) + ".";
         const auto gu = prefix + "ffn_gate_up_exps", down = prefix + "ffn_down_exps";
@@ -510,6 +562,8 @@ class Inkling2Rank {
         const auto *g = weights.at(gu + ".weight"), *d = weights.at(down + ".weight");
         const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
         const auto *ds = weights.contains(down + ".scale") ? weight_f32(down + ".scale") : nullptr;
+        const auto gt = gg.require(gu + ".weight").type, dt = gg.require(down + ".weight").type;
+        if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds);
         if (compact_nv && physical < 20 && m == 1) {
             const bool raw = raw_scales[physical].gu && raw_scales[physical].dn;
             if (world > 1 && split_moe) {
@@ -521,21 +575,151 @@ class Inkling2Rank {
                                raw ? raw_scales[physical].dn : nullptr);
                 coll->gather(rank, dc.q, split_sums, sum_bounds.data());
                 cd::store_tail(dc.q, split_sums, tail);
-                return;
+                return true;
             }
             inkling_ops::compact_decode::launch(dc.q,nv_ws,g,d,gs,ds,bs.proj_parts,route_ids,route_weights,tail,
                                                 raw_scales[physical].gu,raw_scales[physical].dn);
-            return;
+            return true;
         }
         if (compact_nv && physical < 20 && m > 8) {
             inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gs, ds, x, route_ids, route_weights,
                                          grouped_hidden, combined, m, raw_scales[physical].gu, raw_scales[physical].dn, group_offsets);
-            return;
+            return false;
         }
         const auto fmt = physical < 20 && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
-        inkling_ops::experts(dc.q, nv_ws, g, gg.require(gu + ".weight").type, d, gg.require(down + ".weight").type,
-                             gs, ds, x, route_ids, route_weights, expert_hidden, combined, m,
+        inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gs, ds, x, route_ids, route_weights, expert_hidden, combined, m,
                              width, expert_width, 4.0f, 25.0f, fmt, group_offsets);
+        return false;
+    }
+
+    // Expert-sharded MoE (ink2_tp): this rank's experts with local ids (the shared launchers skip -1). Exact sums
+    // (default): the slot rows are exchanged and every rank adds them in the one-card order (one-token NVFP4 steps
+    // inside the post-convolution tail, as compact_decode::launch; otherwise into `combined`, which the caller's
+    // block_convolution takes, as one card). Partial sums (INK_TP_EXACT=0): joined in the ink_p2p tree.
+    bool sharded_moe(int physical, const float* x, float* combined, int m,
+                     const inkling_ops::compact_decode::Convolution &tail, const uint8_t* g, uint32_t gt,
+                     const uint8_t* d, uint32_t dt, const float* gs, const float* ds) {
+        const float *gsl = gs ? local_gs[size_t(physical)] : nullptr, *dsl = ds ? local_ds[size_t(physical)] : nullptr;
+        const int32_t *table = place_table + size_t(physical) * experts_per_layer;
+        const ink_p2p::SlotPlace slots{table, world, rank, place_mode, world == 2 ? 6 : 5};   // 64 / 32 per rank
+        const bool nv = physical < 20;
+        const RawScales raw = nv ? raw_scales[size_t(physical)] : RawScales{};
+        const float* src[ink_p2p::max_ranks]{};
+        if (exact_sums) {
+            // This step's slot rows: the expert kernels write this rank's slots there, the peers read them after the
+            // exchange (the other phase, or another host-staging region, takes the next step's rows).
+            const int rows = m * top_k;
+            nv_ws.y = partial_rows(rows);
+            if (nv && compact_nv && m == 1) {
+                ink_p2p::shard_decode(dc.q, nv_ws, g, d, gs, ds, bs.proj_parts, route_ids, slots, route_weights,
+                                      nv_ws.y, raw.gu, raw.dn);
+                exchange(m, rows, src, [&] { ink_p2p::exact_slot_tail(dc.q, world, src, route_ids, slots, tail); });
+                return true;
+            }
+            ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, rows, rank, world, m > 8,
+                                 place.shared > 0);
+            // `combined` takes the launchers' local combine here and the exact sum after the exchange.
+            if (nv && compact_nv && m > 8) {
+                inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gsl, dsl, x, local_route_ids, route_weights,
+                                             grouped_hidden, combined, m, raw.gu, raw.dn, group_offsets);
+            } else {
+                // write_y: the exact sums read this step's slot rows (the fused one-token NVT down kernel skips them
+                // otherwise, B70_INKLING_NV_COMPACT=0).
+                const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
+                inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights,
+                                     expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets,
+                                     true);
+            }
+            // One-token steps and checks: every rank sums every token. (Splitting the checks too measured no gain:
+            // the second exchange costs what the fewer peer reads save at 2..8 rows.)
+            if (m <= 8) {
+                exchange(m, rows, src, [&] {
+                    ink_p2p::exact_combine(dc.q, world, src, route_ids, step_map, route_weights, ds, combined, m);
+                });
+                return false;
+            }
+            // Prompt steps: each token summed once, by token_rank, into this rank's finished rows (after the slot rows
+            // of the phase, or after every rank's slot rows when staging through host memory); then the row gather.
+            const size_t done_at = peers ? size_t(batch) * top_k * width : size_t(world) * rows * width;
+            float* done = peers ? nv_ws.y + done_at : partials + done_at + size_t(rank) * m * width;
+            exchange(m, rows, src, [&] {
+                ink_p2p::exact_combine(dc.q, world, src, route_ids, step_map, route_weights, ds, done, m, rank);
+            });
+            exchange_at(m, m, done_at, false, src, [&] {
+                ink_p2p::gather_rows(dc.q, world, src, route_ids, step_map, combined, m);
+            });
+            return false;
+        }
+        if (nv && compact_nv && m == 1) {
+            // Slot values in the expert workspace (idle on this path), then this rank's slot-order sum as its partial.
+            ink_p2p::shard_decode(dc.q, nv_ws, g, d, gs, ds, bs.proj_parts, route_ids, slots, route_weights,
+                                  nv_ws.y, raw.gu, raw.dn);
+            ink_p2p::slot_sum(dc.q, nv_ws.y, route_ids, slots, partial_rows(1));
+            exchange(m, 1, src, [&] { ink_p2p::reduce_tail(dc.q, world, src, tail); });
+            return true;
+        }
+        ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, m * top_k, rank, world, m > 8,
+                             place.shared > 0);
+        float* part = partial_rows(m);
+        if (nv && compact_nv && m > 8) {
+            inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gsl, dsl, x, local_route_ids, route_weights, grouped_hidden,
+                                         part, m, raw.gu, raw.dn, group_offsets);
+        } else {
+            const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
+            inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights, expert_hidden,
+                                 part, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets);
+        }
+        exchange(m, m, src, [&] {
+            if (m == 1) ink_p2p::reduce_tail(dc.q, world, src, tail);
+            else ink_p2p::reduce_rows(dc.q, world, src, combined, size_t(m) * width);
+        });
+        return m == 1;
+    }
+    // Where this rank writes its partial of a step: `rows` rows (the step's rows, or top_k slot rows).
+    float* partial_rows(int rows) {
+        return peers ? partials + size_t(phase) * part_stride() : partials + size_t(rank) * size_t(rows) * width;
+    }
+    // Floats per phase (peer reads) or per rank (host staging) of the exchanged buffer.
+    size_t part_stride() const { return size_t(batch) * width * size_t(exact_sums ? top_k + 1 : 1); }
+    // Joins the ranks' partials of this step: sets src[k] = rank k's rows as this rank reads them and submits
+    // consume() (the reduce) once every rank's partial is complete.
+    // Peer reads: this rank's queue reaches its producers' end, one barrier, then the reduce is submitted and reads the
+    // peers' current phase (the next write to that phase is a producer submitted after the next barrier, which every
+    // rank reaches only after its queue, including this reduce, has drained). The reduce is never queued before the
+    // barrier: a rank that fails or aborts leaves no reader of unfinished rows queued and nothing waiting on the host
+    // (the withdrawn INK_TP_STAGED gate). Host staging: a byte gather into this rank's buffer.
+    template<class Consume> void exchange(int m, int rows, const float* (&src)[ink_p2p::max_ranks], Consume&& consume) {
+        exchange_at(m, rows, 0, true, src, std::forward<Consume>(consume));
+    }
+    // offset: floats into every rank's phase region (peer reads) or to the gathered region (host staging). A second
+    // exchange of a step's rows (advance = false) reads the phase the first one used.
+    template<class Consume> void exchange_at(int m, int rows, size_t offset, bool advance,
+                                             const float* (&src)[ink_p2p::max_ranks], Consume&& consume) {
+        ScopedProfSink sink(profile(m), "tp exchange");
+        if (peers) {
+            const int ph = advance ? phase : phase ^ 1;
+            for (int k = 0; k < world; ++k) src[k] = peers->src(rank, k, ph) + offset;
+            if (advance) phase ^= 1;
+            if (ink_p2p::QueueFence::trace_on()) {
+                const double t0 = now_s();
+                fence.wait(dc.q, [this] { coll->barrier.check(); });
+                const double t1 = now_s();
+                coll->barrier.arrive();
+                const double t2 = now_s();
+                consume();
+                fence.note(t1 - t0, t2 - t1, now_s() - t2);
+                return;
+            }
+            fence.wait(dc.q, [this] { coll->barrier.check(); });
+            coll->barrier.arrive();
+            consume();
+            return;
+        }
+        std::array<size_t, ink2_tp::max_ranks + 1> bounds{};
+        for (int k = 0; k <= world; ++k) bounds[size_t(k)] = size_t(k) * size_t(rows) * width * sizeof(float);
+        coll->gather(rank, dc.q, partials + offset, bounds.data());
+        for (int k = 0; k < world; ++k) src[k] = partials + offset + size_t(k) * size_t(rows) * width;
+        consume();
     }
 
     // Validate before launching kernels with fixed head, loop and expert geometry. Returns the tensors to upload.
@@ -641,7 +825,13 @@ class Inkling2Rank {
         if (first_err) std::rethrow_exception(first_err);
     }
 
-    // Upload every tensor to every rank: each host layout is prepared once in 4 KiB-aligned pageable memory and copied.
+    // Drain every rank queue (after copies to any subset of the ranks); rethrow the first error.
+    static void wait_ranks(const std::vector<Inkling2Rank*>& rs, std::exception_ptr first_err = {}) {
+        wait_submitted(rs, rs.size(), first_err);
+    }
+
+    // Upload the tensors: each host layout is prepared once in 4 KiB-aligned pageable memory and copied to the ranks
+    // that keep it (every rank, except an expert tensor's experts and the head rows of a sliced head).
     static void load_weights(const std::vector<Inkling2Rank*>& rs, const std::vector<const TensorInfo*>& ordered) {
         PageAlignedBuffer<uint8_t> stage;
         stage.resize(8u << 20);
@@ -658,21 +848,40 @@ class Inkling2Rank {
             }
             wait_submitted(rs, submitted, first_err);
         };
+        // Expert e of a layer to every rank holding it, at its local slot.
+        auto copy_expert = [&](int layer, int e, const void* src, size_t stride) {
+            std::exception_ptr first_err;
+            try {
+                for (auto* rk : rs)
+                    if (!rk->shard || rk->holds(layer, e))
+                        rk->dc.q.memcpy(dst[size_t(rk->rank)] + size_t(rk->shard ? rk->local_index(layer, e) : e) * stride,
+                                        src, stride);
+            } catch (...) {
+                first_err = std::current_exception();
+            }
+            wait_ranks(rs, first_err);
+        };
         for (const auto* t : ordered) {
             const int k = int(t->ne[0]), n = int(t->ne[1]);
             const bool packed = t->name.starts_with("blk.") && t->ne[2] == 1 &&
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
             const bool is_head = t->name == "output.weight";
-            const bool tail = t->ne[2] == experts_per_layer && t->type != GGML_NVFP4;
+            const bool expert_tensor = t->ne[2] == experts_per_layer;
+            const bool tail = expert_tensor && t->type != GGML_NVFP4;
             const bool scalar = t->name.ends_with("ffn_gate_inp.weight") || (t->type == GGML_Q5_K && !tail);
             const bool high16 = scalar && t->type == GGML_F32 && inkling_ops::exact_high16(t->host_ptr,size_t(n)*k);
             const size_t bytes = scalar ? size_t(n)*k*(high16 ? 2 : 4) : tail ? size_t(experts_per_layer) * inkling_ops::packed_tail_bytes(t->type, n, k) :
                                  is_head ? inkling_ops::head_bytes(n, k) : packed ? inkling_ops::dense_bytes(t->type, n, k) : t->nbytes;
             for (size_t r = 0; r < rs.size(); ++r) {
-                dst[r] = rs[r]->alloc<uint8_t>(bytes);
+                size_t kept = bytes;
+                if (expert_tensor) kept = bytes / experts_per_layer * size_t(rs[r]->expert_count);
+                else if (is_head && rs[r]->head_sliced) kept = inkling_ops::head_bytes(rs[r]->head_rows, k);
+                dst[r] = rs[r]->alloc<uint8_t>(kept);
                 rs[r]->weights.emplace(t->name, dst[r]);
             }
-            if (t->ne[2] == experts_per_layer) {
+            if (expert_tensor) {
+                const int layer = std::stoi(t->name.substr(4));   // "blk.<physical>.ffn_..."
+                if (layer < 0 || layer >= ink_p2p::moe_layers) throw std::runtime_error("Inkling expert tensor layer");
                 const size_t raw_stride = t->nbytes / experts_per_layer;
                 const size_t packed_stride = bytes / experts_per_layer;
                 PageAlignedBuffer<uint32_t> tile;
@@ -682,7 +891,7 @@ class Inkling2Rank {
                     if (tail) inkling_ops::pack_tail_host(t->type, raw, n, k, tile.data());
                     else if (compact_nv) nvfp4::pack_tiles_compact_host(raw, n, k, tile.data());
                     else nvfp4::pack_tiles_host(raw, n, k, tile.data());
-                    copy_all(size_t(e) * packed_stride, tile.data(), packed_stride);
+                    copy_expert(layer, e, tile.data(), packed_stride);
                 }
             } else if (scalar) {
                 PageAlignedBuffer<uint8_t> tile;
@@ -694,11 +903,27 @@ class Inkling2Rank {
                 constexpr int stripe = 2048;
                 PageAlignedBuffer<uint32_t> tile;
                 tile.resize(inkling_ops::head_bytes(stripe, k) / sizeof(uint32_t));
+                const size_t row_bytes = inkling_ops::head_bytes(1, k);   // packed rows are independent
                 for (int first = 0; first < n; first += stripe) {
                     const int count = std::min(stripe, n - first);
                     const size_t raw_stride = ggml_row_bytes(GGML_Q6_K, k);
                     inkling_ops::pack_head(count, k, t->host_ptr + size_t(first) * raw_stride, tile.data());
-                    copy_all(size_t(first) * inkling_ops::head_bytes(1, k), tile.data(), inkling_ops::head_bytes(count, k));
+                    std::exception_ptr first_err;
+                    try {
+                        for (auto* rk : rs) {
+                            const int lo = rk->head_sliced ? std::max(first, rk->head_first) : first;
+                            const int hi = rk->head_sliced ? std::min(first + count, rk->head_first + rk->head_rows)
+                                                           : first + count;
+                            if (hi <= lo) continue;
+                            const size_t at = size_t(lo - (rk->head_sliced ? rk->head_first : 0)) * row_bytes;
+                            rk->dc.q.memcpy(dst[size_t(rk->rank)] + at,
+                                            reinterpret_cast<const uint8_t*>(tile.data()) + size_t(lo - first) * row_bytes,
+                                            size_t(hi - lo) * row_bytes);
+                        }
+                    } catch (...) {
+                        first_err = std::current_exception();
+                    }
+                    wait_ranks(rs, first_err);
                 }
             } else if (packed) {
                 PageAlignedBuffer<uint8_t> tile;
@@ -783,15 +1008,19 @@ class Inkling2Rank {
             const auto prefix = "blk." + std::to_string(physical) + ".ffn_";
             const auto &gu = r0.gg.require(prefix + "gate_up_exps.weight");
             const auto &dn = r0.gg.require(prefix + "down_exps.weight");
-            const size_t bytes = (gu.nbytes + dn.nbytes) / 9;
+            // A rank keeps the scale words of its own experts only (expert_count of 128), at the one-card stride.
+            const size_t bytes = (gu.nbytes + dn.nbytes) / 9 / experts_per_layer;   // one expert
             if (!std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
+                    const size_t mine = bytes * size_t(rk->expert_count);
                     const size_t free = rk->dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
-                    return free > reserve_bytes && bytes <= free - reserve_bytes &&
-                           bytes <= rk->memory_budget - rk->dc.total_vram_bytes; }))
+                    return free > reserve_bytes && mine <= free - reserve_bytes &&
+                           mine <= rk->memory_budget - rk->dc.total_vram_bytes; }))
                 break;
             std::vector<uint32_t*> pair(rs.size());
-            for (size_t r = 0; r < rs.size(); ++r) pair[r] = rs[r]->alloc<uint32_t>(bytes / sizeof(uint32_t));
-            auto pack = [&](const TensorInfo &t, size_t word_offset) {
+            for (size_t r = 0; r < rs.size(); ++r)
+                pair[r] = rs[r]->alloc<uint32_t>(bytes * size_t(rs[r]->expert_count) / sizeof(uint32_t));
+            const size_t gu_words = gu.nbytes / 36 / experts_per_layer;   // per expert
+            auto pack = [&](const TensorInfo &t, bool down) {
                 const size_t blocks = t.ne[0] / 64, rows = t.ne[1];
                 PageAlignedBuffer<uint32_t> tile;
                 tile.resize(blocks * rows);
@@ -801,22 +1030,27 @@ class Inkling2Rank {
                         for (size_t j = 0; j < blocks; ++j)
                             std::memcpy(&tile[((row/16)*blocks+j)*16+row%16],
                                         raw+(row*blocks+j)*36, sizeof(uint32_t));
-                    size_t submitted = 0;
                     std::exception_ptr first_err;
                     try {
-                        for (; submitted < rs.size(); ++submitted)
-                            rs[submitted]->dc.q.memcpy(pair[submitted] + word_offset + size_t(e)*tile.count,
-                                                       tile.data(), tile.count*sizeof(uint32_t));
+                        for (size_t r = 0; r < rs.size(); ++r) {
+                            auto* rk = rs[r];
+                            if (rk->shard && !rk->holds(physical, e)) continue;
+                            const size_t base = down ? gu_words * size_t(rk->expert_count) : 0;
+                            const int at = rk->shard ? rk->local_index(physical, e) : e;
+                            rk->dc.q.memcpy(pair[r] + base + size_t(at) * tile.count,
+                                            tile.data(), tile.count * sizeof(uint32_t));
+                        }
                     } catch (...) {
                         first_err = std::current_exception();
                     }
-                    wait_submitted(rs, submitted, first_err);
+                    wait_ranks(rs, first_err);
                 }
                 t.file_ptr->release_pages(t.host_ptr,t.nbytes);
             };
-            pack(gu, 0); pack(dn, gu.nbytes / 36);
-            for (size_t r = 0; r < rs.size(); ++r) rs[r]->raw_scales[physical] = {pair[r], pair[r] + gu.nbytes / 36};
-            added += bytes;
+            pack(gu, false); pack(dn, true);
+            for (size_t r = 0; r < rs.size(); ++r)
+                rs[r]->raw_scales[physical] = {pair[r], pair[r] + gu_words * size_t(rs[r]->expert_count)};
+            added += bytes * size_t(rs[0]->expert_count);
         }
         if (b70_prof_enabled()) std::fprintf(stderr, "[inkling2] NVFP4 raw scale bytes %zu per card\n", added);
     }
@@ -838,7 +1072,7 @@ class Inkling2Rank {
         w.xparts = alloc<uint16_t>(small); w.hparts = alloc<uint16_t>(small * nvfp4::SMALL_SLOTS);
         static_assert(small * nvfp4::SMALL_SLOTS >= 8 * 72 * 48, "split expert hidden buffer");
         w.lead = alloc<uint32_t>(1 + nvfp4::detail::LEAD_W * nvfp4::SMALL_SLOTS);
-        w.y = alloc<float>(size_t(batch) * top_k * width);
+        if (!exact_sums) w.y = alloc<float>(size_t(batch) * top_k * width);   // exact TP: y is the exchanged buffer
         expert_hidden = alloc<float>(size_t(batch) * top_k * expert_width);
         route_ids = alloc<int32_t>(size_t(batch) * top_k);
         route_weights = alloc<float>(size_t(batch) * top_k);
@@ -887,6 +1121,10 @@ class Inkling2Rank {
     // KV rows past the accepted ones are rewritten before any later query reads them (ring >= window +
     // the largest step), so they need no rollback.
     static constexpr int verify_max = 8;
+    // Attention projections of up to this many rows read the loaded Q8_0 / Q6_K compact operands (project_attention:
+    // 2..8 rows CompactProjectionRows, 9..32 rows CompactProjectionWide, as Inkling2WideGraph), independent of the
+    // speculative-check limit; longer prompt steps use the expanded operands.
+    static constexpr int compact_rows_max = 32;
     static constexpr size_t conv_all = size_t(applications) * conv_stride;
     float *conv_tok = nullptr;              // [verify_max - 1][conv_all]
     bool keep_states = false;
@@ -1255,7 +1493,7 @@ class Inkling2Rank {
                 const auto it = expanded.find(addr);
                 jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + plane * stride, dst, t.type,
                                        int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
-                if (m <= verify_max) {   // one-row steps and checks read the compact operands
+                if (m <= compact_rows_max) {   // one-row steps, checks and 9..32-row steps read the compact operands
                     const auto compact=compact_projections.find(addr);
                     if (compact!=compact_projections.end()) jobs.jobs[jobs.n-1].compact=compact->second;
                 }
@@ -1314,7 +1552,7 @@ class Inkling2Rank {
         jobs.jobs[jobs.n++] = {addr,bs.att,bs.proj_parts,bs.projected,t.type,block_width,
                                it == expanded.end() ? nullptr : it->second};
         inkling_ops::ProjectionTail tail{};
-        if (m > 1 && m <= verify_max) {
+        if (m > 1 && m <= compact_rows_max) {
             const auto compact=compact_projections.find(addr);
             if (compact!=compact_projections.end()) jobs.jobs[0].compact=compact->second;
         }
@@ -1424,8 +1662,7 @@ class Inkling2Rank {
             inkling_ops::compact_decode::Convolution tail{
                 w.fconv,bs.conv[block_parity]+state,ffn_input,bs.conv[block_parity^1]+state,
                 dumping() ? bs.ffn_out : nullptr,next};
-            moe(p, bs.normalized, bs.combined, m, tail);
-            if (m != 1 || p >= 20 || !compact_nv)
+            if (!moe(p, bs.normalized, bs.combined, m, tail))
                 block_convolution(il, m, 2 * kv_width + block_width, w.fconv, bs.combined,
                                   dumping() ? bs.ffn_out : nullptr, ffn_input, next);
             if (dumping()) {
@@ -1468,6 +1705,16 @@ class Inkling2Rank {
         if (world > 1) {
             head_rows = padded_vocab / world;
             head_first = rank * head_rows;
+            const char* replicated = std::getenv("INK_TP_REPLICATED");
+            shard = !(replicated && std::string_view(replicated) == "1");
+            exact_sums = shard && env_flag("INK_TP_EXACT", true);
+            if (shard) {
+                place = ink_p2p::placement(world, exact_sums);
+                place_host = place.table(rank);
+                place_mode = place.mode();
+                expert_count = place.held();
+                head_sliced = rank > 0;   // rank 0 keeps the whole head for the DFlash-2 drafter
+            }
             for (int s = 0; s <= world; ++s) {
                 hidden_bounds[s] = size_t(s) * inkling_ops::compact_decode::split_hidden_bytes(world);
                 sum_bounds[s] = size_t(s) * inkling_ops::compact_decode::split_sum_bytes(world);
@@ -1479,6 +1726,27 @@ class Inkling2Rank {
     void init_buffers() {
         init_moe();
         init_blocks(capacity, batch);
+    }
+    // Expert-sharded ranks: the placement entries on the card, the step map, and each layer's expert scales in this
+    // rank's local order (the shared launchers index them by local id; contiguous ranges give the old gs + lo values).
+    void init_placement() {
+        place_table = alloc<int32_t>(place_host.size());
+        dc.q.memcpy(place_table, place_host.data(), place_host.size() * sizeof(int32_t));
+        step_map = alloc<int32_t>(experts_per_layer);
+        dc.q.memset(step_map, 0, experts_per_layer * sizeof(int32_t));
+        for (int p = 0; p < ink_p2p::moe_layers; ++p) {
+            const auto prefix = "blk." + std::to_string(p) + ".ffn_";
+            for (auto [name, out] : {std::pair{prefix + "gate_up_exps.scale", &local_gs[size_t(p)]},
+                                     std::pair{prefix + "down_exps.scale", &local_ds[size_t(p)]}}) {
+                if (!weights.contains(name)) continue;
+                const float* whole = weight_f32(name);
+                float* mine = alloc<float>(size_t(expert_count));
+                for (int e = 0; e < experts_per_layer; ++e)
+                    if (const int i = local_index(p, e); i >= 0) dc.q.memcpy(mine + i, whole + e, sizeof(float));
+                *out = mine;
+            }
+        }
+        dc.q.wait_and_throw();
     }
     void init_tail_buffers(bool dump_head) {
         reset_blocks();
@@ -1495,7 +1763,29 @@ class Inkling2Rank {
         pick_host.resize(2 * verify_max);
         if (world > 1) {
             pick_dev = alloc<int32_t>(2 * verify_max);
-            if (split_moe) split_sums = alloc<float>(width);
+            if (split_moe && !shard) split_sums = alloc<float>(width);
+        }
+        if (shard) {
+            local_route_ids = alloc<int32_t>(size_t(batch) * top_k);
+            init_placement();
+            // Two phases for peer reads, or one region per rank for host staging (sized for the larger, so the
+            // exchange can fall back to host staging after a failed peer self-test without reallocating). Peer reads
+            // need a pooled buffer (ink_p2p::ExchangePool); without one (B70_TP_P2P=0, another context, or the pool
+            // at its bound on this card) the buffer is an ordinary allocation and the exchange uses host staging.
+            const size_t part_count = size_t(std::max(2, world)) * part_stride();
+            auto& pool = ink_p2p::ExchangePool::get();
+            if (ink_p2p::p2p_requested() && dc.ctx == pool.context(dc.dev)) {
+                const auto lease = pool.lease(dc.dev, part_count * sizeof(float),
+                                              [this](size_t bytes) { return room(bytes); });
+                if (lease.ptr) {
+                    pooled_partials = lease.ptr;
+                    pooled_bytes = lease.bytes;
+                    if (lease.fresh) memory_budget -= lease.bytes;   // room() checked it fits the budget
+                    partials = static_cast<float*>(lease.ptr);
+                }
+            }
+            if (!partials) partials = alloc<float>(part_count);
+            if (exact_sums) nv_ws.y = partials;   // re-pointed at this step's rows by sharded_moe
         }
     }
 
@@ -1521,7 +1811,7 @@ class Inkling2Rank {
         if (rows) {
             ScopedProfSink head(prof, "output head");
             const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight")) +
-                                 inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_first);
+                                 inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_sliced ? 0 : head_first);
             const int slice_vocab = std::min(head_rows, vocab - head_first);
             inkling_ops::output_q6(dc.q, head_w, head_rows, width, final + size_t(m - rows) * width, rows, logits_buf,
                                    head_lanes);
@@ -1553,6 +1843,11 @@ public:
     ~Inkling2Rank() {
         decode_prof.report(stderr);
         prefill_prof.report(stderr);
+        // The graph drained every queue and closed every peer import of this buffer before the ranks go.
+        if (pooled_partials) {
+            try { dc.q.wait(); } catch (...) {}
+            ink_p2p::ExchangePool::get().give_back(pooled_partials);
+        }
     }
 };
 
@@ -1567,6 +1862,8 @@ class Inkling2Graph final : public ModelGraph {
     GGUFFile gg;
     ink2_tp::Collective coll;            // declared before the contexts: its host buffers outlive every queue
     std::vector<DeviceContext> devs;     // one context and in-order queue per card
+    ink_p2p::PeerMap peers;              // expert-sharded TP: peer mappings of the partial sums (closed before devs go)
+    const char* exchange = "none";       // expert-sharded TP: "p2p" or "host"; "replicated" for INK_TP_REPLICATED=1
     std::vector<std::unique_ptr<Inkling2Rank>> ranks;
     int world, capacity, batch, position = 0;
     bool usable = true;
@@ -1633,6 +1930,45 @@ class Inkling2Graph final : public ModelGraph {
         d.dump_index << "result_output\tf32\t" << vocab << '\t' << rows << "\t1\t1" << std::endl;
     }
 
+    // Expert-sharded TP: map the peers' exchanged buffers (B70_TP_P2P=1, default) or size the host staging for them.
+    void setup_exchange() {
+        if (world == 1) return;
+        if (!r0().shard) {
+            exchange = "replicated";
+            return;
+        }
+        std::string why = "B70_TP_P2P=0";
+        bool p2p = false;
+        if (ink_p2p::p2p_requested()) {
+            std::array<float*, ink_p2p::max_ranks> own{};
+            for (int r = 0; r < world; ++r) own[size_t(r)] = ranks[size_t(r)]->partials;
+            p2p = peers.init(devs, own, r0().part_stride(), why);
+        }
+        if (p2p) {
+            for (auto& rk : ranks) {
+                rk->peers = &peers;
+                (void)rk->fence.init(rk->dc);
+            }
+            if (const char* v = std::getenv("INK_TP_STAGED"); v && *v)
+                std::fprintf(stderr, "[inkling2] INK_TP_STAGED=%s ignored: the gated exchange was withdrawn; every peer "
+                             "exchange waits for the producers, meets, then submits the reader\n", v);
+        } else {
+            coll.reserve(size_t(world) * r0().part_stride() * sizeof(float));
+        }
+        exchange = p2p ? "p2p" : "host";
+        std::fprintf(stderr, "[inkling2] TP=%d: experts sharded, %d per card (placement %s, %d shared per layer); "
+                     "%s exchanged %s%s%s\n", world, r0().expert_count, r0().place.source.c_str(), r0().place.shared,
+                     r0().exact_sums ? "slot rows (one-card sum order)" : "partial sums",
+                     p2p ? "by direct peer reads" : "through host staging", p2p ? "" : " (", p2p ? "" : (why + ")").c_str());
+    }
+    // After a failure or reset (every queue drained): all ranks restart the exchange phases together.
+    void resync_exchange() noexcept {
+        for (auto& rk : ranks) {
+            rk->phase = 0;
+            rk->fence.resync();
+        }
+    }
+
     static int validate_world_size(size_t n) {
         if (n != 1 && n != 2 && n != 4)
             throw std::invalid_argument("Inkling2Graph supports 1, 2 or 4 cards");
@@ -1650,7 +1986,14 @@ public:
             throw std::invalid_argument("Invalid Inkling context or prefill chunk");
         const auto model_weights = Inkling2Rank::validate_model(gg);
         devs.reserve(size_t(world));
-        for (int r = 0; r < world; ++r) devs.emplace_back(devices[size_t(r)], r, true);
+        // Peer reads: every card's context is the process-owned one of ink_p2p::ExchangePool, so the exchanged
+        // buffers come from its bounded pool and their IPC exports are made once per process.
+        const bool pooled = world > 1 && ink_p2p::p2p_requested();
+        for (int r = 0; r < world; ++r) {
+            const sycl::device& d = devices[size_t(r)];
+            if (pooled) devs.emplace_back(d, ink_p2p::ExchangePool::get().context(d), r, true);
+            else devs.emplace_back(d, r, true);
+        }
         try {
             coll.init(devs, gather_bytes);
             for (int r = 0; r < world; ++r)
@@ -1663,18 +2006,20 @@ public:
             for (auto* rk : rs) rk->init_buffers();
             for (int p = 6; p < 18; ++p) Inkling2Rank::pack_layer_controls(rs, p);
             for (auto* rk : rs) rk->init_tail_buffers(dump_head);
+            setup_exchange();
             Inkling2Rank::load_prefill_operands(rs, model_weights);
             Inkling2Rank::load_nv_raw_scales(rs);
             Inkling2Rank::load_decode_operands(rs, model_weights);
             if (b70_prof_enabled())
                 for (auto* rk : rs)
                     std::fprintf(stderr, "[inkling2] rank %d/%d NVFP4 %s, VRAM allocated %zu, free %zu, reserve %zu bytes\n",
-                                 rk->rank, world, rk->compact_nv ? "compact" : "NVT", rk->dc.total_vram_bytes,
+                                 rk->rank, world, rk->compact_nv ? "compact" : "NVT", rk->dc.total_vram_bytes + rk->pooled_bytes,
                                  size_t(rk->dc.dev.get_info<sycl::ext::intel::info::device::free_memory>()),
                                  Inkling2Rank::reserve_bytes);
             wait_all();
         } catch (...) {
             drain_all();
+            peers.release();
             ranks.clear();
             coll.release();
             throw;
@@ -1684,8 +2029,10 @@ public:
         : Inkling2Graph(path, std::vector<sycl::device>{device}, ctx, max_step) {}
 
     ~Inkling2Graph() override {
+        try { finish_request_stats(stderr); } catch (...) {}
         drain_all();
         df2.reset();
+        peers.release();   // close the peer imports after the drain, while every context is alive
         ranks.clear();
         coll.release();
     }
@@ -1695,12 +2042,20 @@ public:
     int max_prefill_chunk() const override { return batch; }
     int current_pos() const override { return position; }
     // Device memory allocated on every card together; rank_vram_bytes(r) for one card.
+    // A rank's pooled exchange buffer (ink_p2p::ExchangePool) counts too.
     size_t total_vram_bytes() const override {
         size_t sum = 0;
-        for (const auto& d : devs) sum += d.total_vram_bytes;
+        for (int r = 0; r < int(devs.size()); ++r) sum += rank_vram_bytes(r);
         return sum;
     }
-    size_t rank_vram_bytes(int r) const { return devs.at(size_t(r)).total_vram_bytes; }
+    size_t rank_vram_bytes(int r) const {
+        return devs.at(size_t(r)).total_vram_bytes + (size_t(r) < ranks.size() ? ranks[size_t(r)]->pooled_bytes : 0);
+    }
+    // TP > 1: "p2p" (direct peer reads), "host" (host staging) or "replicated" (INK_TP_REPLICATED=1); "none" at TP = 1.
+    const char* exchange_mode() const { return exchange; }
+    bool experts_sharded() const { return world > 1 && ranks[0]->shard; }
+    // Expert-sharded TP with one-card slot-order sums (INK_TP_EXACT, default): outputs equal one card's, bit for bit.
+    bool sums_exact() const { return world > 1 && ranks[0]->exact_sums; }
 
     void reset() override {
         usable = false;
@@ -1708,6 +2063,7 @@ public:
         for (auto& rk : ranks) rk->reset_blocks();
         wait_all();
         coll.resync();
+        resync_exchange();
         position = 0;
         last_row = -1;
         valid_logits_rows = 0;
@@ -1715,6 +2071,7 @@ public:
         future_tokens = 0;
         seen.clear();
         if (df2) df2->reset();
+        finish_request_stats(stderr);
         spec = SpecState{};
         usable = true;
     }
@@ -1776,8 +2133,11 @@ public:
     // step (prompt chunks, one-row steps, accepted check rows); decode_step_mtp drafts, checks and commits only the
     // target's own choices, so the emitted tokens and their logits are those of one-row greedy decoding.
     // vocab_list: the draft head's token frequency list (one id per line; empty = INK_DF2_VOCAB or the whole vocabulary).
-    void attach_dflash2(const std::string& draft_gguf_path, std::string vocab_list = {}) {
+    // spec_k: at most this many guesses per check (1..7, Win #62's 7 by default), for the drafter and the lookup.
+    void attach_dflash2(const std::string& draft_gguf_path, std::string vocab_list = {}, int spec_k = spec_limit) {
         if (df2) throw std::logic_error("Inkling DFlash-2 drafter already attached");
+        if (spec_k < 1 || spec_k > spec_limit)
+            throw std::invalid_argument("Inkling DFlash-2 draft depth must be 1.." + std::to_string(spec_limit));
         if (dump_head) throw std::logic_error("Inkling DFlash-2 cannot be attached when dumping result_output");
         if (position || batch < verify_max) throw std::logic_error("Attach the Inkling drafter before the first step");
         double parsed_cost[verify_max];
@@ -1812,6 +2172,7 @@ public:
         df2 = std::move(new_df2);
         std::copy_n(parsed_cost, verify_max, cost0);
         adapt_m8 = parsed_adapt;
+        spec_max = spec_k;
     }
     bool supports_mtp() const override { return df2 != nullptr; }
     int mtp_draft_count() const override { return df2 ? spec_max : 0; }
@@ -1830,6 +2191,7 @@ public:
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (cur_tok < 0 || cur_tok >= vocab) throw std::out_of_range("Inkling token ID");
+        spec_dirty = true;
         if (!df2) {
             out_tokens.reserve(1);
             const int32_t next = forward_chunk(&cur_tok, 1, true);
@@ -1993,6 +2355,12 @@ public:
         }
     }
 
+    // End of a request: with set_spec_stats(true) and a drafter, the [spec] summary of the request that just ran (once;
+    // reset() and the destructor call it too, so no request's counters are dropped).
+    void finish_request_stats(std::FILE* f) {
+        if (spec_stats && df2 && spec_dirty) print_spec_stats(f);
+        spec_dirty = false;
+    }
     // Win #62-style [spec] summary of the current request.
     void print_spec_stats(std::FILE* f) const {
         const auto& sp = spec;
@@ -2016,7 +2384,8 @@ public:
 
 private:
     // Win #62's speculation policy (inkling2/tools/ink_run.cpp, INK_SPEC=7 with the DFlash-2 calibration), restated.
-    static constexpr int spec_max = 7, qmin = 2048, plain_skip = 8;
+    static constexpr int spec_limit = 7, qmin = 2048, plain_skip = 8;
+    int spec_max = spec_limit;   // the draft ceiling of this graph (attach_dflash2's spec_k, 1..spec_limit)
     static constexpr double kv1 = 6.2e-5, kvx = 3.85e-6, lk_decay = 0.9;
     static constexpr float lk_skip = 0.8f;
     static constexpr float qk_base[10] = {0.12f, 0.16f, 0.25f, 0.35f, 0.41f, 0.48f, 0.58f, 0.64f, 0.74f, 0.935f};
@@ -2062,6 +2431,7 @@ private:
     std::vector<int32_t> seen;     // every committed token since reset (the prompt, then the emitted ones)
     int future_tokens = 0;
     bool spec_stats = false;
+    bool spec_dirty = false;       // the current request ran a drafted or plain step since its stats were printed
     std::ostream* gen_sink = nullptr;
 
     void write_rows(int r0_, int n, bool last) {
@@ -2106,6 +2476,7 @@ private:
         } catch (...) {
             drain_all();
             coll.resync();
+            resync_exchange();
             throw;
         }
         if (rows && world > 1) {

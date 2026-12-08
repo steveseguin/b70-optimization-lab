@@ -603,25 +603,8 @@ private:
         bool wide = false;     // a decode_wide step (profiler bucket only)
     };
 
-    // Wide steps of 9..32 rows run the attention projections and the head as row groups of 2..8 rows (ceil(m / 8)
-    // groups of near-equal size) through the check kernels, which read the compact operands once per group; their rows
-    // are the one-row rows (the kernel contract), so only the speed changes. B70_INKLING_WIDE_GROUPS=0 turns it off.
-    const bool wide_groups = [] {
-        const char *v = std::getenv("B70_INKLING_WIDE_GROUPS");
-        return !v || std::string_view(v) != "0";
-    }();
-    bool grouped(const Plan &plan) const { return wide_groups && plan.wide && plan.m > verify_max; }
-    std::vector<std::pair<int, int>> row_groups(const Plan &plan) const {
-        if (!grouped(plan)) return {{0, plan.m}};
-        const int g = (plan.m + verify_max - 1) / verify_max, base = plan.m / g, extra = plan.m % g;
-        std::vector<std::pair<int, int>> groups;
-        for (int i = 0, r0 = 0; i < g; ++i) {
-            const int mg = base + (i < extra ? 1 : 0);
-            groups.emplace_back(r0, mg);
-            r0 += mg;
-        }
-        return groups;
-    }
+    // Wide 9..32-row attention projections read their weights in one pass. The vocabulary head retains exact eight-row
+    // XL groups; one-pass scalar head variants were slower in the matched microbenchmark. All row arithmetic is unchanged.
 
     void dense(const std::string& key, const float* x, float* y, int m) {
         ScopedProfSink sink(prof, key.ends_with("ffn_gate_inp.weight") ? "router projection" : "dense projection");
@@ -813,41 +796,34 @@ private:
         auto &q = dc.q;
         {
             ScopedProfSink projections(prof, "dense projection");
-            for (const auto &[r0, mg] : row_groups(plan)) {
-                const float *in[3] = {inputs[0] + size_t(r0) * block_width, inputs[1] + size_t(r0) * block_width,
-                                      inputs[2] + size_t(r0) * block_width};
-                const size_t cells = size_t(mg) * block_width;
-                const size_t stride = mg == 1 ? 3 * cells : inkling_ops::projection_part_cells(mg, block_width);
-                inkling_ops::ProjectionList jobs{};
-                auto add = [&](const char* key, int j, float* dst) {
-                    const auto name = w.prefix + key + ".weight";
-                    const auto& t = gg.require(name);
-                    const int plane = inputs[j] == inputs[0] ? 0 : j;
-                    const auto addr = weights.at(name);
-                    float *y = dst + size_t(r0) * size_t(t.ne[1]);
-                    if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
-                        ScopedProfSink scalar(prof, "scalar attention projection");
-                        inkling_ops::packed_scalar(q, addr, it->second, int(t.ne[1]), block_width, in[j], mg, y, expert_hidden);
-                        return;
-                    }
-                    const auto it = expanded.find(addr);
-                    jobs.jobs[jobs.n++] = {addr, in[j], bs.proj_parts + size_t(plane) * stride, y, t.type,
-                                           int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
-                    if (mg <= verify_max) {
-                        const auto compact = compact_projections.find(addr);
-                        if (compact != compact_projections.end()) jobs.jobs[jobs.n - 1].compact = compact->second;
-                    }
-                };
-                add("attn_q", 0, bs.q); add("attn_k", 1, bs.k); add("attn_v", 2, bs.v);
-                add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
-                if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
-                const bool split = mg > 1 && (mg <= verify_max || needs_parts(jobs, mg));
-                if (split) {
-                    if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, in[0], bs.proj_parts, mg, block_width);
-                    else inkling_ops::split_projection_inputs(q, in, bs.proj_parts, stride, mg, block_width);
+            const size_t stride = m == 1 ? 3 * size_t(m) * block_width : inkling_ops::projection_part_cells(m, block_width);
+            inkling_ops::ProjectionList jobs{};
+            auto add = [&](const char* key, int j, float* dst) {
+                const auto name = w.prefix + key + ".weight";
+                const auto& t = gg.require(name);
+                const int plane = inputs[j] == inputs[0] ? 0 : j;
+                const auto addr = weights.at(name);
+                if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
+                    ScopedProfSink scalar(prof, "scalar attention projection");
+                    inkling_ops::packed_scalar(q, addr, it->second, int(t.ne[1]), block_width, inputs[j], m, dst,
+                                               expert_hidden);
+                    return;
                 }
-                inkling_ops::project_attention(q, jobs, mg, block_width, {}, split && mg <= verify_max);
+                const auto it = expanded.find(addr);
+                jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + size_t(plane) * stride, dst, t.type,
+                                       int(t.ne[1]), it == expanded.end() ? nullptr : it->second};
+                if (const auto compact = compact_projections.find(addr); compact != compact_projections.end())
+                    jobs.jobs[jobs.n - 1].compact = compact->second;
+            };
+            add("attn_q", 0, bs.q); add("attn_k", 1, bs.k); add("attn_v", 2, bs.v);
+            add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
+            if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
+            const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
+            if (split) {
+                if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
+                else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
             }
+            inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
         }
         const float kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         const float attn_scale = 1.0f / std::sqrt(float(head_width));
@@ -917,26 +893,11 @@ private:
             return false;
         }
         const auto it = expanded.find(addr);
-        if (grouped(plan)) {  // wide steps of 9..32 rows: row groups of 2..8 through the check kernels
-            for (const auto &[r0, mg] : row_groups(plan)) {
-                inkling_ops::ProjectionList group{};
-                const float *x = bs.att + size_t(r0) * query_width;
-                group.jobs[group.n++] = {addr, x, bs.proj_parts, bs.projected + size_t(r0) * block_width, t.type, block_width,
-                                         it == expanded.end() ? nullptr : it->second};
-                const auto compact = compact_projections.find(addr);
-                if (compact != compact_projections.end()) group.jobs[0].compact = compact->second;
-                inkling_ops::split_projection_input(q, x, bs.proj_parts, mg, query_width);
-                inkling_ops::project_attention(q, group, mg, query_width, {}, true);
-            }
-            return false;
-        }
         jobs.jobs[jobs.n++] = {addr, bs.att, bs.proj_parts, bs.projected, t.type, block_width,
                                it == expanded.end() ? nullptr : it->second};
         inkling_ops::ProjectionTail tail{};
-        if (m > 1 && m <= verify_max) {
-            const auto compact = compact_projections.find(addr);
-            if (compact != compact_projections.end()) jobs.jobs[0].compact = compact->second;
-        }
+        if (const auto compact = compact_projections.find(addr); compact != compact_projections.end())
+            jobs.jobs[0].compact = compact->second;
         const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
         if (split) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
         if (m == 1 && t.type == GGML_Q8_0) {
@@ -1065,13 +1026,16 @@ private:
         if (plan.rows) {
             ScopedProfSink head(prof, "output head");
             const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight"));
-            if (grouped(plan))
-                for (const auto &[r0, mg] : row_groups(plan))
+            if (plan.wide && plan.rows > verify_max) {
+                for (int r0 = 0; r0 < plan.rows; r0 += verify_max) {
+                    const int mg = std::min(verify_max, plan.rows - r0);
                     inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(r0) * width, mg,
                                            logits_buf + size_t(r0) * padded_vocab, head_lanes);
-            else
+                }
+            } else {
                 inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(m - plan.rows) * width, plan.rows,
                                        logits_buf, head_lanes);
+            }
             inkling_ops::softcap_argmax(q, logits_buf, plan.rows, padded_vocab, vocab, 30.0f, next_ids, head_part_ids);
             q.memcpy(pick_host.data(), next_ids, size_t(plan.rows) * sizeof(int32_t));
         }
