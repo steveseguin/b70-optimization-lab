@@ -134,9 +134,13 @@ class VmmKvPool {
         mutable std::mutex mutex;
         bool rollback_failed = false;
 
+        void require_available() const {
+            if (rollback_failed) throw std::logic_error("VMM unavailable after failed rollback");
+        }
+
         auto lock() const {
             std::unique_lock guard(mutex);
-            if (rollback_failed) throw std::logic_error("VMM unavailable after failed rollback");
+            require_available();
             return guard;
         }
 
@@ -349,6 +353,17 @@ public:
         s.unmap_to(slot, keep / page_size());
         return before - keep;
     }
+    // Full reset for an exclusively owned pool. This also drains an empty
+    // pool's queue, which may still have graph work pending.
+    void release_all_slots() {
+        auto& s = state();
+        std::unique_lock guard(s.mutex);
+        // Drain graph work even if an earlier mapping rollback poisoned the pool.
+        s.queue.wait_and_throw();
+        s.require_available();
+        for (size_t slot = 0; slot < s.slots.size(); ++slot) s.unmap_to(slot, 0);
+    }
+
     size_t shrink_free_pool(size_t target_free_pages = 0) {
         auto& s = state();
         auto guard = s.lock();

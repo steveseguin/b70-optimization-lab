@@ -431,6 +431,19 @@ public:
         for (const Layer& lw : layers) {
             if (lw.conv_state) dev->q.memset(lw.conv_state, 0, sizeof(float) * 6 * cfg.n_embd);
         }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        // Experimental: the pool retains a copy of dev->q. Both convolution
+        // clears above and all accesses to these mappings are ordered on it.
+        static const bool batch_vmm_reset = [] {
+            const char* flag = std::getenv("B70_LFM3_BATCH_VMM_RESET");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        if (vmm_kv && batch_vmm_reset) {
+            vmm_committed_pos = 0;  // also invalidate the prefix if unmapping throws
+            vmm_kv->release_all_slots();
+            return;
+        }
+#endif
         dev->q.wait_and_throw();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (vmm_kv) {
