@@ -3694,8 +3694,11 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
                 for (int m = 0; m < M_CONST; ++m) acc_u[m] += (gu[m] - 8.0f * sx[m]) * ug_u;
             }
             if constexpr (PIPE) {
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) cur_q[i] = nxt_q[i];
+                // No lookahead was loaded on the last u-row; leave cur_q untouched.
+                if (ur + KS < n_urows) {
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) cur_q[i] = nxt_q[i];
+                }
             }
         }
 
