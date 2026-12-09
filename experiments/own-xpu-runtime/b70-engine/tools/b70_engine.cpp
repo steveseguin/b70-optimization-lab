@@ -96,6 +96,7 @@ static std::string one_line(std::string s) {
 // succeeds. Tokenizer commands (V, E, D) never touch the engine.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
+    std::printf("@@CAP g2=1\n");
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -386,7 +387,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if (cmd == "G") {
+        } else if (cmd == "G" || cmd == "G2") {
+            // G2 opts into terminal metadata; keep legacy G byte-compatible.
             int max_gen = 64;
             std::vector<int32_t> stops;
             if (fields.size() > 1 && (!b70::cli::parse_int(fields[1], max_gen) || max_gen < 0)) {
@@ -420,6 +422,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             int gen_n = 0;
             int32_t cur = pending_tok;
             pending_tok = -1;
+            bool ended_early = false;
             std::vector<int32_t> step_toks;
             char out_buf[256];
             try {
@@ -440,13 +443,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     if (eng.mtp_draft_count() > 0) {
                         const int rem = std::min(max_gen - gen_n, eng.max_ctx - eng.cur_pos);
                         eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
-                        if (step_toks.empty()) break;
+                        if (step_toks.empty()) { ended_early = true; break; }
                         int bpos = 0;
                         bool stopped = false;
                         for (size_t si = 0; si < step_toks.size(); ++si) {
                             int32_t t = step_toks[si];
                             if (is_stop(t)) {
                                 bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
+                                ended_early = true;
                                 stopped = true;
                                 break;
                             }
@@ -466,6 +470,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                         if (is_stop(cur)) {
                             std::printf("@@EOS %d\n", cur);
                             std::fflush(stdout);
+                            ended_early = true;
                             break;
                         }
                         std::printf("@@TOK %d\n", cur);
@@ -479,7 +484,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             }
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("@@DONE %d %.2f\n", gen_n, ms);
+            const bool context_limit = !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
+            std::printf("@@DONE %d %.2f%s\n", gen_n, ms,
+                        cmd == "G2" && context_limit ? " reason=context" : "");
             std::fflush(stdout);
             if constexpr (requires { eng.finish_request(); }) eng.finish_request();
         } else {
@@ -1072,7 +1079,9 @@ int main(int argc, char** argv) {
                 "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
                 "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
-                "                    served: held for every fresh prompt), INK_SNAP=0: no in-memory prompt snapshots when serving;\n"
+                "                    served: held even if INK_SNAP=0 or the file exceeds INK_SNAP_MAX_MB);\n"
+                "                    INK_SNAP=0 disables automatic snapshots only. INK_SNAP_MAX_MB (default 1024 MiB)\n"
+                "                    limits admission of automatic snapshots after counting the held file.\n"
                 "                    Inkling-2 only\n"
             );
             return 0;

@@ -1334,13 +1334,8 @@ struct WideFullRawK {
         const int ln = static_cast<int>(it.get_sub_group().get_local_linear_id());
         const int u = static_cast<int>(it.get_group(1)) * 4 + sgi;
         if (nr <= 0) {
-            // A tile of at most 8 rows: its empty second half of the gate / up planes is zero-filled, so all 16 rows
-            // of the three hidden planes are deterministic padding (the down product skips the same half).
-            if constexpr (KIND == KIND_GATEUP) {
-                uint16_t* o = Hp + ((static_cast<size_t>(tile) * (nout / 16) + u) * (3 * 16) + first) * 16 + ln;
-#pragma unroll
-                for (int r = 0; r < 8; ++r) { o[r * 16] = 0; o[r * 16 + 16 * 16] = 0; o[r * 16 + 2 * 16 * 16] = 0; }
-            }
+            // Wave-9P: down skips any empty second half (nr <= 0) before reading Hp, so zero-filling it is dead work
+            // (Card-5 cold-DRAM ABBA: WideFullRawK gate_up +2.7% at M=16, +2.8-4.0% at M=32, 0 raw-bit diffs).
             return;
         }
         if (nr == 1) run<1>(tile, first, nr, u, ln);

@@ -1,4 +1,4 @@
-"""CPU regression for native Inkling's one-shot cache-load prefill path."""
+"""CPU regressions for native Inkling cache-load reporting and restore."""
 import os
 from pathlib import Path
 import subprocess
@@ -67,6 +67,10 @@ struct Subject {
         g.pos = int(ids.size());
         return 5;
     }
+    void init_cache(const std::string& cache_load, bool serve_mode) {
+        Graph* g = &this->g;
+        PRODUCTION_STARTUP
+    }
     PRODUCTION_PREFILL
 };
 
@@ -92,6 +96,24 @@ int main(int argc, char** argv) {
     s.logits.resize(8);
     for (int i = 0; i < 8; ++i) s.logits.data()[i] = float(i);
     assert(save_file(s, file) == s.bytes());
+
+    const auto startup = [&](const char* cap, bool automatic) {
+        assert(::setenv("INK_SNAP_MAX_MB", cap, 1) == 0);
+        Subject x;
+        x.snapshots = automatic;
+        read_bytes = 0;
+        x.init_cache(file, true);
+        assert(x.held.tokens == s.tokens && x.held.bytes() == s.bytes() && read_bytes == s.bytes());
+    };
+    startup("1", true);
+    startup("4", true);
+    startup("4", false);
+
+    Subject deferred;
+    read_bytes = 0;
+    deferred.init_cache(file, false);
+    assert(read_bytes == 0 && !deferred.held.held() && deferred.cache_load_path == file);
+    assert(::unsetenv("INK_SNAP_MAX_MB") == 0);
 
     const auto hit = [&](const Ids& ids, int expected) {
         Subject x;
@@ -162,18 +184,30 @@ def production_prefill(source):
 
 
 def main():
-    snippet = production_prefill(ENGINE / "src/models/inkling2_tu.cpp")
+    source = ENGINE / "src/models/inkling2_tu.cpp"
+    snippet = production_prefill(source)
+    cpp = source.read_text()
+    init = cpp.index("        if (!cache_load.empty()) {")
+    init_end = cpp.index("        graph = std::move(g);", init)
     assert "load_file_checked_prefix" in snippet
     with tempfile.TemporaryDirectory() as d:
         work = Path(d)
         test, exe = work / "test.cpp", work / "test"
-        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", snippet))
+        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", snippet)
+                        .replace("PRODUCTION_STARTUP", cpp[init:init_end]))
         flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
                  if os.getenv("SANITIZE") == "1" else [])
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-DB70_SHARED_HOST_ONLY", "-I", ENGINE / "src/models", *flags,
                         test, "-Wl,--wrap=read", "-o", exe], check=True)
-        subprocess.run([exe, work / "fixture.ink"], check=True)
+        run = subprocess.run([exe, work / "fixture.ink"], check=True, text=True, stderr=subprocess.PIPE)
+        lines = [line.split(" held_bytes=", 1)[-1] for line in run.stderr.splitlines()
+                 if "positions held from" in line]
+        assert lines == [
+            "2114240 auto_enabled=1 auto_limit_bytes=1048576 auto_remaining_bytes=0",
+            "2114240 auto_enabled=1 auto_limit_bytes=4194304 auto_remaining_bytes=2080064",
+            "2114240 auto_enabled=0 auto_limit_bytes=4194304 auto_remaining_bytes=0",
+        ], run.stderr
 
 
 if __name__ == "__main__":

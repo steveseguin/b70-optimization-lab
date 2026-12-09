@@ -299,40 +299,12 @@ struct EmbedNormK {
     }
 };
 
-// y[r] = RMSNorm(x[r]) * w (rows of E; in place allowed).
+// y[r] = RMSNorm(x[r]) * w (rows of E; in place allowed). Optionally emits FP16 rows to half_x.
 struct RmsNormK {
     const float* x;
     const float* w;
     float* y;
-    sycl::local_accessor<float, 1> slm;
-    INK_DF2_PROPS
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t row = it.get_group(0);
-        const int li = static_cast<int>(it.get_local_id(0));
-        const float* xr = x + row * E;
-        float v[E / NORM_WG];
-        float ss = 0.0f;
-#pragma unroll
-        for (int i = 0; i < E / NORM_WG; ++i) {
-            v[i] = xr[li + i * NORM_WG];
-            ss = sycl::fma(v[i], v[i], ss);
-        }
-        const float inv = 1.0f / sycl::sqrt(wg_sum(it, ss, &slm[0]) / static_cast<float>(E) + EPS);
-#pragma unroll
-        for (int i = 0; i < E / NORM_WG; ++i) {
-            const int c = li + i * NORM_WG;
-            y[row * E + c] = v[i] * inv * w[c];
-        }
-    }
-};
-
-// Live draft rows only: RmsNormK plus the exact BF16 ProjectionSplit stores, without a second kernel or FP32 reread.
-struct RmsPartsK {
-    const float* x;
-    const float* w;
-    float* y;
-    uint16_t* parts;
-    int rows;
+    uint16_t* half_x;
     sycl::local_accessor<float, 1> slm;
     INK_DF2_PROPS
     void operator()(sycl::nd_item<1> it) const {
@@ -352,29 +324,19 @@ struct RmsPartsK {
             const int c = li + i * NORM_WG;
             const float value = v[i] * inv * w[c];
             y[row * E + c] = value;
-            uint16_t a, b, d;
-            nvfp4::detail::split3(value, a, b, d);
-            uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + row * 16 + (c & 15);
-            out[0] = a; out[128] = b; out[256] = d;
-        }
-        for (int pad = rows + static_cast<int>(row); pad < B; pad += rows) {
-#pragma unroll
-            for (int i = 0; i < E / NORM_WG; ++i) {
-                const int c = li + i * NORM_WG;
-                uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + pad * 16 + (c & 15);
-                out[0] = 0; out[128] = 0; out[256] = 0;
-            }
+            if (half_x) half_x[row * E + c] = sycl::bit_cast<uint16_t>(sycl::half(value));
         }
     }
 };
 
 // Dynamic grouped convolution along the block (2 taps, zero before slot 0): w = base[side][tap][c] + dyn[t][side][tap][c / 16];
-// out[t][c] = sum_tap w * in[t - tap][c], or out += that (add).
+// out[t][c] = sum_tap w * in[t - tap][c], or out += that (add). When !add, out may be nullptr if half_x is set.
 struct ConvK {
     const float* in;     // [B][E]
     const float* dyn;    // [B][CPROJ]
     const float* base;   // [2][CONV_K][E]
     float* out;          // [B][E]
+    uint16_t* half_x;    // optional [B][E] FP16 output when !add
     int side;
     int add;
     INK_DF2_PROPS
@@ -390,7 +352,85 @@ struct ConvK {
             const float xv = t >= tap ? in[static_cast<size_t>(t - tap) * E + c] : 0.0f;
             acc = tap == 0 ? w * xv : acc + w * xv;
         }
-        out[idx] = add ? out[idx] + acc : acc;
+        if (add) {
+            out[idx] = out[idx] + acc;
+        } else {
+            if (out) out[idx] = acc;
+            if (half_x) half_x[idx] = sycl::bit_cast<uint16_t>(sycl::half(acc));
+        }
+    }
+};
+
+// Fused side-1 dynamic conv + residual add into x[t][c], followed by RMSNorm over x_new[t] in registers
+// (0-ULP bit-exact with ConvK(side=1, add=1) + RmsNormK / RmsPartsK; zero global reread of x).
+// When WRITE_PARTS is true (final layer), updates x for all B rows, then for draft rows t in [1, out_rows]
+// writes y[t - 1], exact BF16 ProjectionSplit planes into parts, and zero-pads rows [out_rows, B).
+template <bool WRITE_PARTS>
+struct ConvResNormK {
+    const float* ao;       // [B][E]
+    const float* dyn;      // [B][CPROJ]
+    const float* base;     // [2][CONV_K][E] (side 1 used)
+    float* x;              // [B][E] residual, updated in place
+    const float* nw;       // [E]
+    float* y;              // [B][E] (!WRITE_PARTS) or y + E (WRITE_PARTS)
+    uint16_t* half_x;      // optional [B][E] FP16 output (!WRITE_PARTS && !q8_mode)
+    uint16_t* parts;       // ProjectionSplit output (when WRITE_PARTS)
+    int out_rows;          // n (1..MAX_DRAFT) when WRITE_PARTS
+    sycl::local_accessor<float, 1> slm;
+    INK_DF2_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_group(0));
+        const int li = static_cast<int>(it.get_local_id(0));
+        const float* bs = base + static_cast<size_t>(1) * CONV_K * E;
+        const float* dr = dyn + static_cast<size_t>(t) * CPROJ + static_cast<size_t>(1) * CONV_K * NGROUPS;
+        float* xr = x + static_cast<size_t>(t) * E;
+        float v[E / NORM_WG];
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < E / NORM_WG; ++i) {
+            const int c = li + i * NORM_WG;
+            float acc = 0.0f;
+#pragma unroll
+            for (int tap = 0; tap < CONV_K; ++tap) {
+                const float w_tap = bs[static_cast<size_t>(tap) * E + c] + dr[tap * NGROUPS + c / CONV_G];
+                const float xv = t >= tap ? ao[static_cast<size_t>(t - tap) * E + c] : 0.0f;
+                acc = tap == 0 ? w_tap * xv : acc + w_tap * xv;
+            }
+            const float x_new = xr[c] + acc;
+            xr[c] = x_new;
+            v[i] = x_new;
+            ss = sycl::fma(x_new, x_new, ss);
+        }
+        if constexpr (WRITE_PARTS) {
+            if (t < 1 || t > out_rows) return;
+        }
+        const float inv = 1.0f / sycl::sqrt(wg_sum(it, ss, &slm[0]) / static_cast<float>(E) + EPS);
+        const int out_row = WRITE_PARTS ? (t - 1) : t;
+        float* yr = y + static_cast<size_t>(out_row) * E;
+#pragma unroll
+        for (int i = 0; i < E / NORM_WG; ++i) {
+            const int c = li + i * NORM_WG;
+            const float value = v[i] * inv * nw[c];
+            yr[c] = value;
+            if constexpr (WRITE_PARTS) {
+                uint16_t a, b, d;
+                nvfp4::detail::split3(value, a, b, d);
+                uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + static_cast<size_t>(out_row) * 16 + (c & 15);
+                out[0] = a; out[128] = b; out[256] = d;
+            } else if (half_x) {
+                half_x[static_cast<size_t>(t) * E + c] = sycl::bit_cast<uint16_t>(sycl::half(value));
+            }
+        }
+        if constexpr (WRITE_PARTS) {
+            for (int pad = out_rows + out_row; pad < B; pad += out_rows) {
+#pragma unroll
+                for (int i = 0; i < E / NORM_WG; ++i) {
+                    const int c = li + i * NORM_WG;
+                    uint16_t* out = parts + static_cast<size_t>(c / 16) * 384 + static_cast<size_t>(pad) * 16 + (c & 15);
+                    out[0] = 0; out[128] = 0; out[256] = 0;
+                }
+            }
+        }
     }
 };
 
@@ -416,16 +456,19 @@ struct QkNormRopeK {
     }
 };
 
-// act = silu(gate) * up, [rows][F].
+// act = silu(gate) * up, [rows][F]. Optionally emits FP16 rows to half_x.
 struct SiluMulK {
     const float* gate;
     const float* up;
     float* act;
+    uint16_t* half_x;
     INK_DF2_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const size_t i = it.get_global_id(0);
         const float g = gate[i];
-        act[i] = (g / (1.0f + sycl::exp(-g))) * up[i];
+        const float v = (g / (1.0f + sycl::exp(-g))) * up[i];
+        if (act) act[i] = v;
+        if (half_x) half_x[i] = sycl::bit_cast<uint16_t>(sycl::half(v));
     }
 };
 
@@ -660,20 +703,41 @@ inline b70nv_float8 q4_dpas(b70nv_short8 a, b70nv_int8 b, b70nv_float8 c) {
 #endif
 }
 
+struct Q4GemmJob {
+    const uint32_t* W = nullptr;
+    float* Y = nullptr;
+    int rows = 0;
+    int end = 0;
+};
+struct Q4GemmJobs {
+    Q4GemmJob j[4]{};
+};
+
 // One output tile per 128-item work-group; eight K partitions reduce in ascending order. All canonical draft shapes
 // have K % 256 == 0. Inputs are zero-padded to eight rows, so n = 1..8 uses the same DPAS tile.
+// Up to 4 projections sharing the same FP16 input X and width K can be batched in one launch.
 struct Q4GemmK {
-    const uint32_t* W;  // 72 words per 16 x 32 tile
+    Q4GemmJobs jobs;
     const uint16_t* X;  // [8][K]
-    float* Y;
-    int K, KB, kbs, out_slots, rows;
+    int K, KB, kbs, out_slots;
     sycl::local_accessor<float, 1> red;
     INK_DF2_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
-        const int nt = int(it.get_group(0)), sgi = int(sg.get_group_linear_id()), ln = int(sg.get_local_linear_id());
+        const int group = int(it.get_group(0));
+        Q4GemmJob job = jobs.j[0];
+        int begin = 0;
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (group >= jobs.j[i - 1].end) {
+                begin = jobs.j[i - 1].end;
+                job = jobs.j[i];
+            }
+        }
+        const int nt = group - begin;
+        const int sgi = int(sg.get_group_linear_id()), ln = int(sg.get_local_linear_id());
         const int li = int(it.get_local_id(0)), b0 = sgi * kbs;
-        const uint32_t* wt = W + (size_t(nt) * KB + b0) * 72;
+        const uint32_t* wt = job.W + (size_t(nt) * KB + b0) * 72;
         b70df_uint4 cur = q4_load_codes(wt);
         float d = float(sycl::bit_cast<sycl::half>(uint16_t((wt[64 + (ln >> 1)] >> (16 * (ln & 1))) & 0xffffu)));
         b70nv_float8 acc(0.0f);
@@ -709,7 +773,7 @@ struct Q4GemmK {
             float v = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k) v = v + red[k * 128 + li];
-            Y[size_t(t) * rows + row] = v;
+            job.Y[size_t(t) * job.rows + row] = v;
         }
     }
 };
@@ -852,14 +916,17 @@ public:
         const int nctx = P0 - lo, nk = nctx + B;
         const df2_attn::Plan plan = df2_attn::plan_for(nk, ATTN_NCH_CAP);
         ProfAccum* acc = prof_sub_sink().acc;
+        {
+            ScopedProfSink s_l0(acc, "drafter norm+conv");
+            rms(x, layers[0].attn_norm, hh, B, q4_half());
+        }
         for (int l = 0; l < NL; ++l) {
             const Layer& L = layers[l];
             ScopedProfSink s0(acc, "drafter norm+conv");
-            rms(x, L.attn_norm, hh, B);
-            mm(L.attn_cproj, hh, B, dyn);
-            conv(hh, L.attn_base, 0, xc);
+            mm(L.attn_cproj, hh, B, dyn, true);
+            conv0(hh, L.attn_base, q8_mode ? xc : nullptr, q4_half());
             ScopedProfSink s1(acc, "drafter qkv");
-            mm_jobs({job(L.wq, xc, qb), job(L.wk, xc, kb), job(L.wv, xc, vb)}, E, B);
+            mm_jobs({job(L.wq, xc, qb), job(L.wk, xc, kb), job(L.wv, xc, vb)}, E, B, true, true);
             ScopedProfSink s2(acc, "drafter attention");
             submit_hd(static_cast<size_t>(B) * (HQ + HKV), [&](sycl::handler& h, sycl::nd_range<1> nr) {
                 sycl::local_accessor<float, 1> slm(HD / SG + HD, h);
@@ -878,25 +945,26 @@ public:
             ScopedProfSink s3(acc, "drafter wo");
             mm(L.wo, ah, B, ao);
             ScopedProfSink s4(acc, "drafter norm+conv");
-            conv(ao, L.attn_base, 1, x);
-            rms(x, L.ffn_norm, hh, B);
-            mm(L.ffn_cproj, hh, B, dyn);
-            conv(hh, L.ffn_base, 0, xc);
+            conv_res_norm(ao, L.attn_base, L.ffn_norm, hh, q4_half());
+            mm(L.ffn_cproj, hh, B, dyn, true);
+            conv0(hh, L.ffn_base, q8_mode ? xc : nullptr, q4_half());
             ScopedProfSink s5(acc, "drafter gate/up");
-            mm_jobs({job(L.gate, xc, gt), job(L.up, xc, up)}, E, B);
-            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * F, 256), detail::SiluMulK{gt, up, gt}));
+            mm_jobs({job(L.gate, xc, gt), job(L.up, xc, up)}, E, B, true, true);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * F, 256),
+                                     detail::SiluMulK{gt, up, q8_mode ? gt : nullptr, q4_half()}));
             ScopedProfSink s6(acc, "drafter down");
-            mm(L.down, gt, B, ao);
-            ScopedProfSink s7(acc, "drafter norm+conv");
-            conv(ao, L.ffn_base, 1, x);
+            mm(L.down, gt, B, ao, true);
+            if (l + 1 < NL) {
+                ScopedProfSink s7(acc, "drafter norm+conv");
+                conv_res_norm(ao, L.ffn_base, layers[l + 1].attn_norm, hh, q4_half());
+            } else {
+                ScopedProfSink s7(acc, "drafter head");
+                conv_res_norm_parts(ao, L.ffn_base, out_norm, y + E, parts, n);
+            }
         }
         ScopedProfSink s8(acc, "drafter head");
-        submit_rows(static_cast<size_t>(n), [&](sycl::handler& h, sycl::nd_range<1> nr) {
-            sycl::local_accessor<float, 1> slm(NORM_WG / SG, h);
-            h.parallel_for(nr, detail::RmsPartsK{x + E, out_norm, y + E, parts, n, slm});
-        });
         const float* yd = y + E;   // slots 1..n
-        {   // RmsPartsK already split the shared head/selector input.
+        {   // ConvResNormK<true> already split the shared head/selector input.
             inkling_ops::ProjectionList projections{};
             projections.jobs[0] = {nullptr, yd, parts, logits, GGML_Q6_K, Vh, nullptr, hsub};
             projections.jobs[1] = {sel_hidden.p, yd, parts, gate, GGML_Q8_0, sel_hidden.rows, nullptr,
@@ -996,15 +1064,29 @@ private:
     template <class Fn> void submit_hd(size_t groups, Fn&& fn) {
         prof_emit(q.submit([&](sycl::handler& h) { fn(h, sycl::nd_range<1>(groups * HD, HD)); }));
     }
-    void rms(const float* in, const float* w, float* out, int rows) {
+    uint16_t* q4_half() const { return q8_mode ? nullptr : half_x; }
+    void rms(const float* in, const float* w, float* out, int rows, uint16_t* half_out = nullptr) {
         submit_rows(static_cast<size_t>(rows), [&](sycl::handler& h, sycl::nd_range<1> nr) {
             sycl::local_accessor<float, 1> slm(NORM_WG / SG, h);
-            h.parallel_for(nr, detail::RmsNormK{in, w, out, slm});
+            h.parallel_for(nr, detail::RmsNormK{in, w, out, half_out, slm});
         });
     }
-    void conv(const float* in, const float* base, int side, float* out) {
+    void conv0(const float* in, const float* base, float* out, uint16_t* half_out) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * E, 256),
-                                 detail::ConvK{in, dyn, base, out, side, side}));
+                                 detail::ConvK{in, dyn, base, out, half_out, 0, 0}));
+    }
+    void conv_res_norm(const float* in, const float* base, const float* nw, float* out, uint16_t* half_out) {
+        submit_rows(B, [&](sycl::handler& h, sycl::nd_range<1> nr) {
+            sycl::local_accessor<float, 1> slm(NORM_WG / SG, h);
+            h.parallel_for(nr, detail::ConvResNormK<false>{in, dyn, base, x, nw, out, half_out, nullptr, 0, slm});
+        });
+    }
+    void conv_res_norm_parts(const float* in, const float* base, const float* nw, float* out, uint16_t* dst_parts,
+                             int rows) {
+        submit_rows(B, [&](sycl::handler& h, sycl::nd_range<1> nr) {
+            sycl::local_accessor<float, 1> slm(NORM_WG / SG, h);
+            h.parallel_for(nr, detail::ConvResNormK<true>{in, dyn, base, x, nw, out, nullptr, dst_parts, rows, slm});
+        });
     }
     struct QJob {
         const QMat* w;
@@ -1012,19 +1094,36 @@ private:
         float* out;
     };
     static QJob job(const QMat& w, const float* in, float* out) { return QJob{&w, in, out}; }
-    // One launch for up to 8 Q8 projections of the same input width, or a shared FP16 conversion plus Q4 DPAS tiles.
-    void mm_jobs(std::initializer_list<QJob> list, int cols, int m, bool draft_q4 = true) {
+    // One launch for up to 8 Q8 projections of the same input width, or a shared FP16 conversion plus batched Q4 DPAS tiles.
+    void mm_jobs(std::initializer_list<QJob> list, int cols, int m, bool draft_q4 = true, bool input_ready = false) {
         bool use_q4 = draft_q4;
         for (const auto& j : list) use_q4 = use_q4 && j.w->q4 != nullptr;
         if (use_q4) {
             if (cols > PARTS_COLS || cols % 256 || m < 1 || m > B) throw std::logic_error("ink_df2: Q4 input shape");
-            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(B) * cols, 256), detail::Q4InputK{list.begin()->in, half_x, m, cols}));
-            for (const auto& j : list) {
-                const int kb = cols / 32;
+            if (!input_ready) {
+                prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(B) * cols, 256),
+                                         detail::Q4InputK{list.begin()->in, half_x, m, cols}));
+            }
+            const int kb = cols / 32;
+            const auto* it = list.begin();
+            const int total = static_cast<int>(list.size());
+            for (int off = 0; off < total; off += 4) {
+                const int cnt = std::min(4, total - off);
+                detail::Q4GemmJobs jobs{};
+                int end = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if (i < cnt) {
+                        const auto& j = it[off + i];
+                        end += j.w->rows / 16;
+                        jobs.j[i] = {j.w->q4, j.out, j.w->rows, end};
+                    } else {
+                        jobs.j[i].end = end;
+                    }
+                }
                 prof_emit(q.submit([&](sycl::handler& h) {
                     sycl::local_accessor<float, 1> red(8 * 128, h);
-                    h.parallel_for(sycl::nd_range<1>(size_t(j.w->rows / 16) * 128, 128),
-                                   detail::Q4GemmK{j.w->q4, half_x, j.out, cols, kb, kb / 8, m, j.w->rows, red});
+                    h.parallel_for(sycl::nd_range<1>(size_t(end) * 128, 128),
+                                   detail::Q4GemmK{jobs, half_x, cols, kb, kb / 8, m, red});
                 }));
             }
             return;
@@ -1045,8 +1144,8 @@ private:
         }
         inkling_ops::dense_detail::compact_rows(q, jobs, m, cols, split);
     }
-    void mm(const QMat& w, const float* in, int m, float* out) {
-        if (m <= 8) { mm_jobs({job(w, in, out)}, w.cols, m); return; }
+    void mm(const QMat& w, const float* in, int m, float* out, bool input_ready = false) {
+        if (m <= 8) { mm_jobs({job(w, in, out)}, w.cols, m, true, input_ready); return; }
         if (!w.p) throw std::logic_error("ink_df2: no prompt operand for this projection");
         for (int r = 0; r < m; r += 512) {   // AttentionProjection<8>: groups of 8 rows read the tiles from L2
             const int n = std::min(512, m - r);

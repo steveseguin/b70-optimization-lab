@@ -678,8 +678,10 @@ private:
     }
 
     // The previous pass's two states as the loop messages of up to eight rows (the depth-mix tree and bank order).
+    // Reuses saved_boundaries' precomputed inverse RMS for `older` (bank[0]) when present.
+    template <bool HAVE_INV_A>
     struct PassMessages {
-        const float *older, *last, *res_queries, *kv_queries;
+        const float *older, *last, *res_queries, *kv_queries, *inv_older;
         float *out;
         int m;
         sycl::local_accessor<float, 1> slm;
@@ -698,28 +700,39 @@ private:
             const int lane = int(it.get_local_linear_id());
             const size_t base = size_t(t) * block_width + size_t(lane);
             constexpr int turns = block_width / depth_mix::WG;
-            float a[turns], b[turns], qa[turns];
-            float na = 0.0f, nb = 0.0f;
+            float a[turns], b[turns];
+            float ia;
+            if constexpr (HAVE_INV_A) {
+                ia = inv_older[t];
+            } else {
+                float na = 0.0f;
+#pragma unroll
+                for (int k = 0; k < turns; ++k) {
+                    a[k] = older[base + size_t(k) * depth_mix::WG];
+                    na = dm::mac(na, a[k], a[k]);
+                }
+                ia = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, na, slm, 48) / block_width + norm_epsilon);
+            }
+            float nb = 0.0f;
 #pragma unroll
             for (int k = 0; k < turns; ++k) {
-                a[k] = older[base + size_t(k) * depth_mix::WG];
                 b[k] = last[base + size_t(k) * depth_mix::WG];
-                qa[k] = query[lane + k * depth_mix::WG];
-                na = dm::mac(na, a[k], a[k]);
                 nb = dm::mac(nb, b[k], b[k]);
             }
-            const float ia = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, na, slm, 0) / block_width + norm_epsilon);
-            const float ib = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, nb, slm, 16) / block_width + norm_epsilon);
+            const float ib = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, nb, slm, 0) / block_width + norm_epsilon);
             float sa = 0.0f, sb = 0.0f;
 #pragma unroll
             for (int k = 0; k < turns; ++k) {
-                a[k] *= ia; b[k] *= ib;
-                sa = dm::mac(sa, a[k], qa[k]);
-                sb = dm::mac(sb, b[k], qa[k]);
+                if constexpr (HAVE_INV_A) a[k] = older[base + size_t(k) * depth_mix::WG] * ia;
+                else a[k] *= ia;
+                b[k] *= ib;
+                const float qv = query[lane + k * depth_mix::WG];
+                sa = dm::mac(sa, a[k], qv);
+                sb = dm::mac(sb, b[k], qv);
             }
             const float scale = 1.0f / sycl::sqrt(float(block_width));
-            sa = dm::wg_sum_at(it, sg, sa, slm, 32) * scale;
-            sb = dm::wg_sum_at(it, sg, sb, slm, 48) * scale;
+            sa = dm::wg_sum_at(it, sg, sa, slm, 16) * scale;
+            sb = dm::wg_sum_at(it, sg, sb, slm, 32) * scale;
             const float hi = sycl::fmax(sa, sb);
             const float ea = sycl::exp(sa - hi), eb = sycl::exp(sb - hi);
             const float inv = 1.0f / ((0.0f + ea) + eb);
@@ -732,10 +745,21 @@ private:
     };
     void prepare_decode_messages(const BlockList &bank, const float *last, int m) {
         if (bank.size() != 1) throw std::logic_error("Inkling previous-pass bank geometry");
+        const auto end = saved_boundaries.begin() + num_saved;
+        const auto it = std::find(saved_boundaries.begin(), end, bank[0]);
+        const float *inv_a = (it != end && m <= batch)
+            ? decode_inv + size_t(it - saved_boundaries.begin()) * size_t(batch)
+            : nullptr;
         prof_emit(dc.q.submit([&](sycl::handler &h) {
-            sycl::local_accessor<float, 1> slm(64, h);
-            h.parallel_for(sycl::nd_range<1>(size_t(48 * m) * depth_mix::WG, depth_mix::WG),
-                           PassMessages{bank[0], last, loop_query, loop_kv_query, bs.decode_messages, m, slm});
+            if (inv_a) {
+                sycl::local_accessor<float, 1> slm(48, h);
+                h.parallel_for(sycl::nd_range<1>(size_t(48 * m) * depth_mix::WG, depth_mix::WG),
+                               PassMessages<true>{bank[0], last, loop_query, loop_kv_query, inv_a, bs.decode_messages, m, slm});
+            } else {
+                sycl::local_accessor<float, 1> slm(64, h);
+                h.parallel_for(sycl::nd_range<1>(size_t(48 * m) * depth_mix::WG, depth_mix::WG),
+                               PassMessages<false>{bank[0], last, loop_query, loop_kv_query, nullptr, bs.decode_messages, m, slm});
+            }
         }));
     }
 

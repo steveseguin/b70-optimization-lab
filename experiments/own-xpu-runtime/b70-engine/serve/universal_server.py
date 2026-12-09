@@ -1026,6 +1026,8 @@ class WideMtpUnavailable(RuntimeError):
 
 
 class EngineWorker:
+    has_g2 = False
+
     def __init__(
         self,
         engine_bin: str,
@@ -1181,6 +1183,9 @@ class EngineWorker:
             if not raw_line:
                 raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
             line = raw_line.decode("utf-8", errors="replace").strip()
+            if line == "@@CAP g2=1":
+                self.has_g2 = True
+                continue
             if line.startswith("@@READY"):
                 reported_wide_mtp = None
                 for tok in line.split()[1:]:
@@ -1426,7 +1431,7 @@ class EngineWorker:
         req_wire = (
             "R\nF "
             + " ".join(str(t) for t in prompt_ids)
-            + f"\nG {max_tokens}"
+            + f"\n{'G2' if self.has_g2 else 'G'} {max_tokens}"
             + (f" {stop_s}" if stop_s else "")
             + "\n"
         ).encode("ascii")
@@ -1446,6 +1451,7 @@ class EngineWorker:
 
             gen_n = 0
             saw_eos = False
+            context_limit = False
             done = False
             client_err: Exception | None = None
             while not done:
@@ -1466,6 +1472,8 @@ class EngineWorker:
                     elif raw.startswith(b"@@EOS"):
                         saw_eos = True
                     elif raw.startswith(b"@@DONE"):
+                        if self.has_g2:
+                            context_limit = raw.split()[3:] == [b"reason=context"]
                         done = True
                         break
                     elif raw.startswith(b"@@ERR"):
@@ -1477,7 +1485,7 @@ class EngineWorker:
                         client_err = exc
             if client_err is not None:
                 raise client_err
-            finish_reason = "stop" if saw_eos else ("length" if gen_n >= max_tokens else "stop")
+            finish_reason = "length" if not saw_eos and (context_limit or gen_n >= max_tokens) else "stop"
             return gen_n, finish_reason
 
     def generate(
