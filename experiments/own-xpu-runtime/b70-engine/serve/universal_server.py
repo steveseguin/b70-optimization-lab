@@ -269,12 +269,14 @@ class TokHelper:
 
     def encode(self, text: str, parse_special: bool = True, worker: Any = None) -> list[int]:
         del parse_special, worker
-        raw = text.encode("utf-8")
+        command = b"T " + text.encode("utf-8").hex().encode("ascii") + b"\n"
+        # This lock only owns the helper's pipes, independent of every decode worker.
         with self.lock:
             assert self.p.stdin and self.p.stdout
-            self.p.stdin.write(b"T " + raw.hex().encode() + b"\n")
+            self.p.stdin.write(command)
             self.p.stdin.flush()
-            r = self.p.stdout.readline().split()
+            reply = self.p.stdout.readline()
+        r = reply.split()
         if not r or r[0] != b"I":
             raise RuntimeError("tokhelper encode failed")
         return [int(x) for x in r[1:]]
@@ -924,17 +926,14 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
 
 
 def _env_flag_enabled(name: str, default: bool = True) -> bool:
-    """Match C++ b70::env_flag(name, default) numeric semantics (0 / 00 / empty -> off)."""
+    """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or raw == "":
         return default
-    raw = raw.strip()
-    if not raw:
-        return default
-    try:
-        return int(raw, 10) != 0
-    except ValueError:
-        return raw.lower() not in ("false", "off", "no")
+    # Nonempty whitespace or a non-numeric prefix converts to zero.
+    # Unlike int(), atoi accepts a numeric prefix and only ASCII digits.
+    match = re.match(r"[ \t\n\r\v\f]*[+-]?([0-9]+)", raw)
+    return bool(match and match[1].lstrip("0"))
 
 
 def validate_p2p_mode(p2p: str | None) -> None:
@@ -1283,13 +1282,16 @@ class EngineWorker:
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
         hx = text.encode("utf-8").hex()
         cmd = "E" if parse_special else "E0"
+        command = f"{cmd} {hx}\n".encode("ascii")
+        # Native tokenization shares R/F/G and W/WM stdin/stdout. Keep each
+        # command and reply atomic, but prepare the wire and unpack IDs off-lock.
         with self.lock:
-            self._write_all(f"{cmd} {hx}\n".encode("ascii"))
-            line = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if not line.startswith("@@IDS"):
-                raise RuntimeError(f"b70_engine native encode failed: {line!r}")
-            parts = line.split()[1:]
-            return [int(x) for x in parts]
+            self._write_all(command)
+            reply = self._readline_bytes()
+        parts = reply.split()
+        if not parts or parts[0] != b"@@IDS":
+            raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
+        return [int(x) for x in parts[1:]]
 
     def reset(self) -> None:
         """R: clear every sequence, and the engine's needs-reset state after a failed step."""
@@ -1452,7 +1454,7 @@ class EngineWorker:
                         pass
 
 
-@dataclass
+@dataclass(eq=False)
 class _BatchRequest:
     prompt_ids: list[int]
     max_tokens: int
@@ -1470,11 +1472,17 @@ class _BatchRequest:
 class ContinuousBatchScheduler:
     """Advance prompt and single-token rows with W and eligible speculative decode rows with WM."""
 
+    _MAX_ADMISSION_BYPASSES = 7
+    _SHORT_PROMPT = 128
+    _LONG_PROMPT = 256
+
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
         self.max_slots = max(1, worker.slots)
         self._cond = threading.Condition()
         self._waiting: collections.deque[_BatchRequest] = collections.deque()
+        self._admission_bypasses = 0
+        self._contended_prefill_ticks = 0
         self._free_slots: collections.deque[int] = collections.deque(range(self.max_slots))
         self._active: dict[int, _BatchRequest] = {}
         self._stopped = False
@@ -1534,17 +1542,18 @@ class ContinuousBatchScheduler:
         cancel = cancel_event if cancel_event is not None else threading.Event()
         req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel)
         gen_n = 0
-        finish_reason = "stop"
         try:
-            while not cancel.is_set():
+            while True:
+                if cancel.is_set():
+                    raise concurrent.futures.CancelledError()
                 try:
-                    # A cancelled queued or in-flight slot is simply recycled by the scheduler.
+                    # An external event can fire while the scheduler is inside a native step.
                     kind, payload = req.out_queue.get(timeout=0.1 if cancel_event is not None else None)
                 except queue.Empty:
                     continue
                 if kind == "tok":
                     if cancel.is_set():
-                        break
+                        raise concurrent.futures.CancelledError()
                     gen_n += 1
                     on_token(int(payload))
                 elif kind == "done":
@@ -1552,7 +1561,6 @@ class ContinuousBatchScheduler:
                     return gen_n, finish_reason
                 elif kind == "err":
                     raise payload
-            return gen_n, "stop"
         except BaseException:
             cancel.set()
             with self._cond:
@@ -1565,12 +1573,50 @@ class ContinuousBatchScheduler:
         self._active.pop(slot, None)
         self._free_slots.append(slot)
 
+    @staticmethod
+    def _notify_cancelled(req: _BatchRequest) -> None:
+        req.out_queue.put(("err", concurrent.futures.CancelledError()))
+
+    def _cancel_active(self, slot: int) -> None:
+        req = self._active[slot]
+        self._release_slot(slot)
+        self._notify_cancelled(req)
+
+    def _next_waiting(self) -> _BatchRequest:
+        # Preserve FIFO when everyone fits. Under contention the oldest request
+        # can lose at most seven admissions, even if short requests keep arriving.
+        if (len(self._waiting) > len(self._free_slots)
+                and self._admission_bypasses < self._MAX_ADMISSION_BYPASSES):
+            shortest = min(self._waiting, key=lambda req: len(req.prompt_ids))
+            if shortest is not self._waiting[0]:
+                self._waiting.remove(shortest)
+                self._admission_bypasses += 1
+                return shortest
+        self._admission_bypasses = 0
+        return self._waiting.popleft()
+
+    def _prioritize_plain(self, plain: list[_BatchRequest]) -> list[_BatchRequest]:
+        # Each W row advances just one position. Let latency-sensitive slots run
+        # narrower batches, then include every long prefill on the shared tick.
+        priority = [req for req in plain if req.phase == "decode" or len(req.prompt_ids) <= self._LONG_PROMPT]
+        interval = 1
+        if priority and len(priority) < len(plain):
+            if any(req.phase == "prefill" and len(req.prompt_ids) <= self._SHORT_PROMPT for req in priority):
+                interval = 4
+            elif any(req.phase == "decode" for req in priority):
+                interval = 2
+        if interval == 1:
+            self._contended_prefill_ticks = 0
+            return plain
+        self._contended_prefill_ticks += 1
+        return priority if self._contended_prefill_ticks % interval else plain
+
     def _run_loop(self) -> None:
         while True:
             # 1. Reap any cancelled active slots before building the batch
             for s in list(self._active.keys()):
                 if self._active[s].cancel_event.is_set():
-                    self._release_slot(s)
+                    self._cancel_active(s)
 
             # 2. Wait for work when idle and admit waiting requests into any free slots
             with self._cond:
@@ -1591,8 +1637,9 @@ class ContinuousBatchScheduler:
                     return
 
                 while self._free_slots and self._waiting:
-                    req = self._waiting.popleft()
+                    req = self._next_waiting()
                     if req.cancel_event.is_set():
+                        self._notify_cancelled(req)
                         continue
                     slot = self._free_slots.popleft()
                     req.slot = slot
@@ -1614,7 +1661,7 @@ class ContinuousBatchScheduler:
             for slot in sorted(self._active.keys()):
                 req = self._active[slot]
                 if req.cancel_event.is_set():
-                    self._release_slot(slot)
+                    self._cancel_active(slot)
                     continue
                 if req.pos >= self.worker.ctx:
                     req.out_queue.put(("done", ("length", req.gen_count)))
@@ -1627,7 +1674,9 @@ class ContinuousBatchScheduler:
                     plain.append(req)
 
             try:
-                for requests, use_mtp in ((plain, False), (speculative, True)):
+                # All eligible decoders share one WM, followed by at most one W
+                # before the next admission and decode round.
+                for requests, use_mtp in ((speculative, True), (self._prioritize_plain(plain), False)):
                     batch = [req for req in requests if not req.cancel_event.is_set()]
                     if batch:
                         self._step(batch, use_mtp)
@@ -1662,7 +1711,7 @@ class ContinuousBatchScheduler:
         for req, row in zip(batch, rows):
             for next_tok in row:
                 if req.cancel_event.is_set():
-                    self._release_slot(req.slot)
+                    self._cancel_active(req.slot)
                     break
                 req.pos += 1
                 if req.phase == "prefill":
@@ -2051,13 +2100,14 @@ def make_http_handler(
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else None
 
+            # acquire() only accounts for routing. Template formatting and
+            # helper encoding can proceed while this replica is generating.
             replica = pool.acquire()
             eng = replica.engine
             gen_n = 0
             try:
                 is_chat = (self.path == "/v1/chat/completions")
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
-                marker_ids: dict[int, str] = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 started_in_think = False
                 if is_chat:
                     messages = req.get("messages") or []
@@ -2116,6 +2166,7 @@ def make_http_handler(
                     elif len(enc) > 1:
                         text_stops.append(ss)
 
+                marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
@@ -2148,10 +2199,15 @@ def make_http_handler(
                         if matcher.matched:
                             cancel_ev.set()
 
-                    count, reason = replica.generate_with_reason(
-                        prompt_ids, max_tokens, stop_ids, filter_token if text_stops else on_token,
-                        cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
-                    )
+                    try:
+                        count, reason = replica.generate_with_reason(
+                            prompt_ids, max_tokens, stop_ids, filter_token if text_stops else on_token,
+                            cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
+                        )
+                    except concurrent.futures.CancelledError:
+                        if matcher.matched:
+                            return consumed, "stop"
+                        raise
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:

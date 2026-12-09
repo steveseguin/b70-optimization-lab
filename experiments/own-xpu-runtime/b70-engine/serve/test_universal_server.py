@@ -1,9 +1,10 @@
 """CPU-only tests for Arcane replica startup and wide serving."""
 import concurrent.futures
 import contextlib
+import http.client
 import io
 import json
-import queue
+import os
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -148,6 +149,58 @@ class ReplicaStartupTest(unittest.TestCase):
 
 
 class P2pArgTest(unittest.TestCase):
+    def test_health_p2p_policy_uses_native_integer_prefix(self):
+        cases = (
+            (None, "auto"),
+            ("", "auto"),
+            (" ", "off"),
+            ("0", "off"),
+            ("00", "off"),
+            ("1", "auto"),
+            (" -002tail", "auto"),
+            ("+000tail", "off"),
+            ("yes", "off"),
+            ("off", "off"),
+            ("1e2", "auto"),
+            ("+ 1", "off"),
+            ("٠١", "off"),
+        )
+        eng = server.EngineWorker.__new__(server.EngineWorker)
+        eng.__dict__.update(
+            ready=True, arch="qwen4exp", mode="lossless", kv="f16", ctx=4096,
+            tp=2, p2p=None, mtp=0, mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            spec_kind="none", dflash_spec=0, observed_spec_kind=None,
+            observed_spec_depth=None, slots=1, card_spec="0,1",
+        )
+        replica = server.ReplicaWorker(index=0, engine=eng, scheduler=None, card_spec="0,1")
+        handler = server.make_http_handler(server.ReplicaPool([replica]), None, "mock", "qwen4", ["0,1"], 0)
+
+        def get_mode():
+            with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=2)) as conn:
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.load(response)["p2p"]
+
+        with server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                for raw, expected in cases:
+                    with self.subTest(raw=raw), patch.dict(os.environ):
+                        if raw is None:
+                            os.environ.pop("B70_TP_P2P", None)
+                        else:
+                            os.environ["B70_TP_P2P"] = raw
+                        self.assertEqual(get_mode(), expected)
+                for explicit, raw in (("auto", "0"), ("off", "1")):
+                    with self.subTest(explicit=explicit), patch.dict(os.environ, {"B70_TP_P2P": raw}):
+                        eng.p2p = explicit
+                        self.assertEqual(get_mode(), explicit)
+            finally:
+                httpd.shutdown()
+                thread.join()
+
     def test_validate_and_parse_p2p_flags(self):
         server.validate_p2p_mode(None)
         server.validate_p2p_mode("auto")
@@ -343,12 +396,10 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(self.result(next_req), ([71], "length"))
         self.assertTrue(cancelled.is_set())
         self.assertEqual(interrupted.out_queue.get(timeout=2), ("tok", 11))
-        try:
-            remaining = interrupted.out_queue.get_nowait()
-        except queue.Empty:
-            pass
-        else:
-            self.assertEqual(remaining[0], "done")
+        kind, error = interrupted.out_queue.get(timeout=2)
+        self.assertEqual(kind, "err")
+        self.assertIsInstance(error, concurrent.futures.CancelledError)
+        self.assertTrue(interrupted.out_queue.empty())
         self.assertEqual(next_req.slot, interrupted.slot)
 
     def test_disabled_wide_mtp_uses_w(self):
@@ -433,6 +484,72 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(obj["choices"][0]["text"], "AB")
         self.assertEqual(obj["choices"][0]["finish_reason"], "stop")
         self.assertEqual(obj["usage"]["completion_tokens"], 2)
+
+
+class HttpTokenizerLockTest(unittest.TestCase):
+    def test_helper_prepares_both_endpoints_while_worker_lock_is_held(self):
+        worker = server.EngineWorker.__new__(server.EngineWorker)
+        worker.arch, worker.eos_id = "phi3", -1
+        worker.lock = threading.Lock()
+        replica = server.ReplicaWorker(0, "0", worker, None)
+        pool = server.ReplicaPool([replica])
+        helper = server.TokHelper.__new__(server.TokHelper)
+        helper.lock = threading.Lock()
+        helper.p = Mock()
+        helper.p.stdout.readline.return_value = b"I 11\n"
+        handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
+        ready_to_decode = threading.Event()
+
+        def generate(prompt_ids, *_args, **_kwargs):
+            ready_to_decode.set()
+            with worker.lock:
+                self.assertTrue(prompt_ids)
+                return 0, "stop"
+
+        worker.generate_with_reason = generate
+        for path, body, expected_count in (
+            ("/v1/completions", {"prompt": "hello"}, 1),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}, 4),
+        ):
+            with self.subTest(path=path):
+                ready_to_decode.clear()
+                helper.p.stdin.write.reset_mock()
+                h = handler.__new__(handler)
+                raw = json.dumps(body).encode()
+                h.path, h.rfile, h.wfile = path, io.BytesIO(raw), io.BytesIO()
+                h.headers = {"Content-Length": str(len(raw))}
+                h.send_response = Mock()
+                h.send_header = h.end_headers = Mock()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    with worker.lock:
+                        response = executor.submit(h.do_POST)
+                        self.assertTrue(ready_to_decode.wait(2), "prompt preparation waited for decode")
+                        helper.p.stdin.write.assert_any_call(b"T 68656c6c6f\n")
+                    response.result(timeout=2)
+                h.send_response.assert_called_once_with(200)
+                self.assertEqual(json.loads(h.wfile.getvalue())["usage"]["prompt_tokens"], expected_count)
+
+    def test_native_tokenizer_owns_pipe_only_until_reply_is_read(self):
+        worker = server.EngineWorker.__new__(server.EngineWorker)
+        worker.lock = threading.Lock()
+        lock_states = []
+
+        class Reply(bytes):
+            def split(self):
+                lock_states.append(("parse", worker.lock.locked()))
+                return super().split()
+
+        def write(command):
+            self.assertEqual(command, b"E0 c3a9\n")
+            lock_states.append(("write", worker.lock.locked()))
+
+        def read():
+            lock_states.append(("read", worker.lock.locked()))
+            return Reply(b"@@IDS 8 9\n")
+
+        worker._write_all, worker._readline_bytes = write, read
+        self.assertEqual(worker.encode_text("é", parse_special=False), [8, 9])
+        self.assertEqual(lock_states, [("write", True), ("read", True), ("parse", False)])
 
 
 if __name__ == "__main__":
