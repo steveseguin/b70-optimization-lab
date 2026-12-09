@@ -1497,6 +1497,9 @@ class ContinuousBatchScheduler:
         self._admission_bypasses = 0
         self._contended_prefill_ticks = 0
         self._free_slots: collections.deque[int] = collections.deque(range(self.max_slots))
+        # Experimental: avoid touching cold high-ID KV slots during sparse traffic.
+        self._pack_slots = (getattr(worker, "arch", None) == "qwen4exp"
+                            and os.environ.get("B70_WIDE_PACK_SLOTS") == "1")
         self._active: dict[int, _BatchRequest] = {}
         self._stopped = False
 
@@ -1654,7 +1657,11 @@ class ContinuousBatchScheduler:
                     if req.cancel_event.is_set():
                         self._notify_cancelled(req)
                         continue
-                    slot = self._free_slots.popleft()
+                    if self._pack_slots:
+                        slot = min(self._free_slots)
+                        self._free_slots.remove(slot)
+                    else:
+                        slot = self._free_slots.popleft()
                     req.slot = slot
                     req.pos = 0
                     req.prompt_idx = 0
