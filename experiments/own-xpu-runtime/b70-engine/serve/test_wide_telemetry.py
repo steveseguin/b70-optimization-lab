@@ -64,11 +64,15 @@ class WideTelemetryTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "1"}):
             sched = self.scheduler(RecordingWorker())
+        self.assertTrue(sched.stats()["wide_slot_packing"])
+        self.assertEqual(sched.stats()["max_wide_slot_id_seen"], -1)
         for tok in range(32):
             req = sched.submit([tok], 1, [])
             self.assertEqual(req.out_queue.get(timeout=2), ("tok", tok + 1))
             self.assertEqual(req.out_queue.get(timeout=2), ("done", ("length", 1)))
         self.assertEqual(calls, [[(0, 0, tok)] for tok in range(32)])
+        self.assert_counts(sched, steps=32, prefill=32, decode=0, output=32)
+        self.assertEqual(sched.stats()["max_wide_slot_id_seen"], 0)
 
         with sched._cond:
             burst = [sched.submit([tok], 1, []) for tok in range(16)]
@@ -76,6 +80,8 @@ class WideTelemetryTests(unittest.TestCase):
             self.assertEqual(req.out_queue.get(timeout=2), ("tok", tok + 1))
             self.assertEqual(req.out_queue.get(timeout=2), ("done", ("length", 1)))
         self.assertEqual(calls[-1], [(tok, 0, tok) for tok in range(16)])
+        self.assert_counts(sched, steps=33, prefill=48, decode=0, output=48)
+        self.assertEqual(sched.stats()["max_wide_slot_id_seen"], 15)
 
     def test_slot_packing_defaults_off_and_is_limited_to_qwen4(self):
         for arch, flag in (("qwen4exp", ""), ("inkling2", "1"), ("gemma4", "1")):
@@ -91,6 +97,9 @@ class WideTelemetryTests(unittest.TestCase):
                     self.assertEqual(req.out_queue.get(timeout=2), ("done", ("length", 1)))
                     slots.append(req.slot)
                 self.assertEqual(slots, [0, 1, 0, 1])
+                self.assert_counts(sched, steps=4, prefill=4, decode=0, output=4)
+                self.assertFalse(sched.stats()["wide_slot_packing"])
+                self.assertEqual(sched.stats()["max_wide_slot_id_seen"], 1)
 
     def test_context_exhausted_during_prefill(self):
         worker = FakeWorker()
