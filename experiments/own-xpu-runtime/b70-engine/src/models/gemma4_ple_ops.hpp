@@ -10,6 +10,7 @@
 
 namespace b70 {
 
+template <bool PrefixProjection = false>
 struct Gemma4PlePrepareLocalKernel {
     static constexpr int SG = 16;
     static constexpr int WG_PAIRS = 16;
@@ -17,6 +18,7 @@ struct Gemma4PlePrepareLocalKernel {
     float* out_per_layer;
     int M, L, E_ple;
     float proj_eps, inv_sqrt2, sqrt_e_ple;
+    int projection_layers;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -32,7 +34,10 @@ struct Gemma4PlePrepareLocalKernel {
         if (pair >= static_cast<size_t>(M) * L) return;
         const size_t m = pair / L;
         const size_t l = pair % L;
-        const float* p_row = ple_proj + pair * E_ple;
+        // In the prefix arm only token staging is compact; projection stays full.
+        size_t projection_pair = pair;
+        if constexpr (PrefixProjection) projection_pair = m * projection_layers + l;
+        const float* p_row = ple_proj + projection_pair * E_ple;
         const float* t_row = ple_tok + pair * E_ple;
         float* o_row = out_per_layer + (l * M + m) * E_ple;
         float s = 0.0f;
@@ -52,20 +57,25 @@ struct Gemma4PlePrepareLocalKernel {
     }
 };
 
+template <bool PrefixProjection = false>
 inline sycl::event launch_gemma4_ple_prepare_local(
     sycl::queue& q,
     const float* ple_proj, const float* ple_tok, const float* proj_norm_w,
     float* out_per_layer, int M, int L, int E_ple,
-    float proj_eps, float inv_sqrt2, float sqrt_e_ple
+    float proj_eps, float inv_sqrt2, float sqrt_e_ple, int projection_layers = 0
 ) {
     if (!q.is_in_order()) throw std::invalid_argument("Gemma-4 PLE needs an in-order queue");
-    constexpr int pairs = Gemma4PlePrepareLocalKernel::WG_PAIRS;
-    constexpr int wg = pairs * Gemma4PlePrepareLocalKernel::SG;
+    using Kernel = Gemma4PlePrepareLocalKernel<PrefixProjection>;
+    if constexpr (PrefixProjection) {
+        if (projection_layers < L) throw std::invalid_argument("Gemma-4 PLE projection stride smaller than live width");
+    }
+    constexpr int pairs = Kernel::WG_PAIRS;
+    constexpr int wg = pairs * Kernel::SG;
     const size_t num_wgs = (static_cast<size_t>(M) * L + pairs - 1) / pairs;
     return q.parallel_for(
         sycl::nd_range<1>(num_wgs * wg, wg),
-        Gemma4PlePrepareLocalKernel{ple_proj, ple_tok, proj_norm_w, out_per_layer,
-                                    M, L, E_ple, proj_eps, inv_sqrt2, sqrt_e_ple}
+        Kernel{ple_proj, ple_tok, proj_norm_w, out_per_layer,
+               M, L, E_ple, proj_eps, inv_sqrt2, sqrt_e_ple, projection_layers}
     );
 }
 

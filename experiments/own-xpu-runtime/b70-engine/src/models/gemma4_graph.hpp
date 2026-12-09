@@ -100,6 +100,10 @@ public:
         const char* env = std::getenv("B70_GEMMA4_SKIP_KV_SHARED_SUFFIX");
         return env && env[0] == '1' && env[1] == '\0';
     }();
+    const bool trim_ple_token_staging = [] {
+        const char* env = std::getenv("B70_GEMMA4_TRIM_PLE_STAGING");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
     int n_layer_kv_from_start = 0;
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
@@ -554,6 +558,18 @@ private:
 #endif
     }
 
+    // Only the block-local host decoders covered by #239's prefix parity check.
+    static bool gemma4_ple_can_decode_prefix(uint32_t type, int width) {
+        switch (type) {
+            case GGML_F32: case GGML_F16: case GGML_BF16:
+            case GGML_Q4_0: case GGML_Q8_0:
+            case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ4_XS:
+                return width > 0 && static_cast<size_t>(width) % ggml_block_elems(type) == 0;
+            default:
+                return false;
+        }
+    }
+
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide, bool kv_only = false) {
         auto& q = dev.q;
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
@@ -566,6 +582,11 @@ private:
         } else {
             ensure_vmm_kv(0, cur_pos + M);
         }
+        const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
+        const bool prefix_ple = has_ple && trim_ple_token_staging && !wide && kv_only &&
+            n_layer_kv_from_start < cfg.n_layers &&
+            gemma4_ple_can_decode_prefix(ple_emb_type, writer_ple_dim);
+        const int token_dim = prefix_ple ? writer_ple_dim : ple_total_dim;
         if (has_ple) {
             for (int m = 0; m < M; ++m) {
                 const int32_t tok = tokens[m];
@@ -574,8 +595,8 @@ private:
                 }
                 const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
                 dequant_row(ple_emb_type, src,
-                            h_ple_stage.data() + static_cast<size_t>(m) * ple_total_dim,
-                            ple_total_dim);
+                            h_ple_stage.data() + static_cast<size_t>(m) * token_dim,
+                            token_dim);
             }
         }
         try {
@@ -584,7 +605,7 @@ private:
                 q.memcpy(d_slots, slots, sizeof(int32_t) * M);
                 q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
             }
-            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * ple_total_dim * sizeof(float));
+            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * token_dim * sizeof(float));
             q.wait_and_throw();
         } catch (...) {
             try { q.wait(); } catch (...) {}
@@ -598,8 +619,13 @@ private:
             const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
             const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
             const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
-            prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                                      M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+            if (prefix_ple) {
+                prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                    M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
+            } else {
+                prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                    M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+            }
         }
 
         // A no-logits call only retains KV. All writers are in the prefix;
