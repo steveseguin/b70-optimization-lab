@@ -5,8 +5,7 @@ for qwen4exp / qwen35 / qwen35moe / gemma4 / llama / qwen2 / qwen3 / phi3 GGUF m
 
 Supports:
   - Single-slot ultra-low-latency MTP fast path (--slots 1, --mtp 0..7, --mtp-adaptive, --mtp-tau, --mtp-tau-cum)
-  - True Continuous Wide-Batching Scheduler (--slots 2..32) driving concurrent prefill + decode in one
-    `W <k> <slot:pos:tok>...` step per tick with live concurrent SSE streaming & immediate slot reclamation
+  - Continuous wide batching with W prompt steps and verified multi-token WM decode on capable engines
   - Multi-Replica Data-Parallel Proxy (--replicas N / --replica-cards "0;1;2;3;4;5" or "0,1;2,3;4,5")
     with least-in-flight routing behind a single OpenAI-compatible HTTP endpoint
 """
@@ -54,6 +53,39 @@ class Utf8StreamDecoder:
     def flush(self) -> str:
         self._clean = True
         return self._dec.decode(b"", final=True)
+
+
+class _StopStrings:
+    """Hold a possible stop prefix until the following token resolves it."""
+
+    def __init__(self, stops: list[str]) -> None:
+        self.stops = [s.encode("utf-8") for s in stops]
+        self.pending = b""
+        self.matched = False
+
+    def push(self, piece: bytes) -> bytes:
+        data = self.pending + piece
+        keep_from = len(data)
+        for stop in self.stops:
+            pos = data.find(stop)
+            if pos >= 0:
+                keep_from = min(keep_from, pos)
+                self.matched = True
+        if self.matched:
+            self.pending = b""
+            return data[:keep_from]
+
+        for stop in self.stops:
+            # Only a proper prefix at the end can complete in a later token.
+            start = max(0, len(data) - len(stop) + 1)
+            pos = data.find(stop[:1], start, keep_from)
+            while pos >= 0:
+                if stop.startswith(data[pos:]):
+                    keep_from = pos
+                    break
+                pos = data.find(stop[:1], pos + 1, keep_from)
+        self.pending = data[keep_from:]
+        return data[:keep_from]
 
 
 class ThinkStreamSplitter:
@@ -987,6 +1019,10 @@ def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
     return counts["restored"]
 
 
+class WideMtpUnavailable(RuntimeError):
+    """The engine rejected WM before advancing any slot."""
+
+
 class EngineWorker:
     def __init__(
         self,
@@ -1096,6 +1132,7 @@ class EngineWorker:
         self.p2p = p2p
         self.eos_id = -1
         self.mtp = max(0, mtp)
+        self.wide_mtp = False
         self.mtp_adaptive = bool(mtp_adaptive)
         self.mtp_tau = mtp_tau
         self.mtp_tau_cum = mtp_tau_cum
@@ -1140,6 +1177,7 @@ class EngineWorker:
                 raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
             line = raw_line.decode("utf-8", errors="replace").strip()
             if line.startswith("@@READY"):
+                reported_wide_mtp = None
                 for tok in line.split()[1:]:
                     if "=" in tok:
                         k, v = tok.split("=", 1)
@@ -1161,6 +1199,8 @@ class EngineWorker:
                             self.observed_spec_depth = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
+                        elif k == "wide_mtp":
+                            reported_wide_mtp = v in ("1", "true", "True")
                         elif k == "slots":
                             self.slots = int(v)
                         elif k == "tp":
@@ -1170,6 +1210,13 @@ class EngineWorker:
                         elif k == "spec":
                             self.spec_kind = v
                             self.observed_spec_kind = v or None
+                # Wave-9D advertised the effective Qwen4 MTP depth before it had a
+                # separate WM capability field. An explicit capability takes precedence.
+                if reported_wide_mtp is None:
+                    reported_wide_mtp = (self.arch == "qwen4exp" and self.slots <= 8
+                                         and self.observed_spec_kind in (None, "mtp")
+                                         and 0 < (self.observed_spec_depth or 0) <= 3)
+                self.wide_mtp = self.slots > 1 and self.mtp > 0 and reported_wide_mtp
                 self.ready = True
                 break
 
@@ -1278,6 +1325,28 @@ class EngineWorker:
                 raise RuntimeError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
             # Trailing field is elapsed ms
             return [int(x) for x in parts[: len(slot_pos_toks)]]
+
+    def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
+        if not entries:
+            return []
+        args = " ".join(f"{slot}:{pos}:{tok}:{cap}" for slot, pos, tok, cap in entries)
+        with self.lock:
+            self._write_all(f"WM {len(entries)} {args}\n".encode("ascii"))
+            line = self._readline_bytes().decode("ascii", errors="replace").strip()
+        if line in ("@@ERR no_wide_mtp", "@@ERR unknown_cmd"):
+            self.wide_mtp = False
+            raise WideMtpUnavailable(line)
+        fields = line.split()
+        if len(fields) != len(entries) + 2 or fields[0] != "@@WMTOK":
+            raise RuntimeError(f"Unexpected wide MTP reply: {line!r}")
+        try:
+            float(fields[-1])  # elapsed milliseconds
+            rows = [[int(t) for t in field.split(",")] for field in fields[1:-1]]
+        except ValueError as exc:
+            raise RuntimeError(f"Malformed wide MTP reply: {line!r}") from exc
+        if any(len(row) > cap or min(row) < 0 for row, (_, _, _, cap) in zip(rows, entries)):
+            raise RuntimeError(f"Invalid wide MTP token row: {line!r}")
+        return rows
 
     def generate_with_reason(
         self,
@@ -1399,13 +1468,7 @@ class _BatchRequest:
 
 
 class ContinuousBatchScheduler:
-    """True continuous wide-batching scheduler driving b70_engine `W <B> <slot:pos:tok>...`.
-
-    Every tick batches ALL active slots (both newly admitted prefilling slots starting at pos=0
-    and actively decoding slots) into ONE `W` wide-batch call, streaming generated tokens back
-    to each client's queue concurrently and immediately freeing slots on EOS, max_tokens,
-    context limit, or client disconnect.
-    """
+    """Advance prompt and single-token rows with W and eligible speculative decode rows with WM."""
 
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
@@ -1421,6 +1484,9 @@ class ContinuousBatchScheduler:
         self.total_wide_tokens = 0
         self.total_wide_prefill_positions = 0
         self.total_wide_output_tokens = 0
+        self.total_wide_mtp_steps = 0
+        self.total_wide_mtp_rows = 0
+        self.total_wide_mtp_tokens = 0
         self.max_batch_seen = 0
         self.active_count = 0
         self.waiting_count = 0
@@ -1470,9 +1536,15 @@ class ContinuousBatchScheduler:
         gen_n = 0
         finish_reason = "stop"
         try:
-            while True:
-                kind, payload = req.out_queue.get()
+            while not cancel.is_set():
+                try:
+                    # A cancelled queued or in-flight slot is simply recycled by the scheduler.
+                    kind, payload = req.out_queue.get(timeout=0.1 if cancel_event is not None else None)
+                except queue.Empty:
+                    continue
                 if kind == "tok":
+                    if cancel.is_set():
+                        break
                     gen_n += 1
                     on_token(int(payload))
                 elif kind == "done":
@@ -1480,6 +1552,7 @@ class ContinuousBatchScheduler:
                     return gen_n, finish_reason
                 elif kind == "err":
                     raise payload
+            return gen_n, "stop"
         except BaseException:
             cancel.set()
             with self._cond:
@@ -1536,8 +1609,8 @@ class ContinuousBatchScheduler:
             if not self._active:
                 continue
 
-            # 3. Assemble ONE wide batch W <B> <slot:pos:tok>... across all active slots
-            batch_entries: list[tuple[int, int, int, _BatchRequest]] = []
+            plain: list[_BatchRequest] = []
+            speculative: list[_BatchRequest] = []
             for slot in sorted(self._active.keys()):
                 req = self._active[slot]
                 if req.cancel_event.is_set():
@@ -1547,75 +1620,83 @@ class ContinuousBatchScheduler:
                     req.out_queue.put(("done", ("length", req.gen_count)))
                     self._release_slot(slot)
                     continue
-                tok = req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok
-                batch_entries.append((slot, req.pos, tok, req))
+                if (getattr(self.worker, "wide_mtp", False) and req.phase == "decode"
+                        and min(req.max_tokens - req.gen_count, self.worker.ctx - req.pos) > 1):
+                    speculative.append(req)
+                else:
+                    plain.append(req)
 
-            if not batch_entries:
-                continue
-
-            step_args = [(s, p, t) for s, p, t, _ in batch_entries]
             try:
-                out_toks = self.worker.wide_step(step_args)
+                for requests, use_mtp in ((plain, False), (speculative, True)):
+                    batch = [req for req in requests if not req.cancel_event.is_set()]
+                    if batch:
+                        self._step(batch, use_mtp)
             except Exception as exc:
-                for slot, _p, _t, req in batch_entries:
+                # All slots share one engine reset, including a cohort that did not run yet.
+                for slot, req in list(self._active.items()):
                     req.out_queue.put(("err", exc))
                     self._release_slot(slot)
-                # Every active slot was in this batch: clear the engine (a failed step leaves it needing R) so the
-                # next requests start clean; a failed reset leaves later steps answering @@ERR, not a dead worker.
-                if not self._active:
-                    try:
-                        self.worker.reset()
-                    except Exception as reset_exc:  # noqa: BLE001 - reported, the scheduler keeps running
-                        print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
-                              file=sys.stderr, flush=True)
-                continue
+                try:
+                    self.worker.reset()
+                except Exception as reset_exc:
+                    print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
+                          file=sys.stderr, flush=True)
 
-            # 4. Dispatch tokens to each slot's queue and count this successful batch.
-            b_size = len(batch_entries)
-            prefill_positions = 0
-            output_tokens = 0
-            for (slot, _pos, _in_tok, req), next_tok in zip(batch_entries, out_toks):
-                was_prefill = req.phase == "prefill"
-                prefill_positions += was_prefill
-                req.pos += 1
+    def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
+        args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
+                for req in batch]
+        if use_mtp:
+            entries = [(*arg, min(self.worker.mtp + 1, req.max_tokens - req.gen_count, self.worker.ctx - req.pos))
+                       for arg, req in zip(args, batch)]
+            try:
+                rows = self.worker.wide_mtp_step(entries)
+            except WideMtpUnavailable:
+                # These replies explicitly guarantee that WM never advanced the engine.
+                use_mtp = False
+        if not use_mtp:
+            rows = [[token] for token in self.worker.wide_step(args)]
+
+        prefill_positions = sum(req.phase == "prefill" for req in batch)
+        positions = sum(len(row) for row in rows)
+        output_tokens = 0
+        for req, row in zip(batch, rows):
+            for next_tok in row:
                 if req.cancel_event.is_set():
-                    self._release_slot(slot)
-                    continue
-
-                if was_prefill:
+                    self._release_slot(req.slot)
+                    break
+                req.pos += 1
+                if req.phase == "prefill":
                     req.prompt_idx += 1
                     if req.prompt_idx < len(req.prompt_ids):
-                        # Still stepping through prompt tokens
                         if req.pos >= self.worker.ctx:
                             req.out_queue.put(("done", ("length", req.gen_count)))
-                            self._release_slot(slot)
-                        continue
-                    # Last prompt token finished -> next_tok is first generated token!
+                            self._release_slot(req.slot)
+                        break
                     req.phase = "decode"
-
-                # Decode output handling
                 if next_tok in req.stop_ids:
                     req.out_queue.put(("done", ("stop", req.gen_count)))
-                    self._release_slot(slot)
-                else:
-                    req.gen_count += 1
-                    req.out_queue.put(("tok", next_tok))
-                    output_tokens += 1
-                    if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
-                        req.out_queue.put(("done", ("length", req.gen_count)))
-                        self._release_slot(slot)
-                    else:
-                        req.cur_tok = next_tok
+                    self._release_slot(req.slot)
+                    break
+                req.cur_tok = next_tok
+                req.gen_count += 1
+                req.out_queue.put(("tok", next_tok))
+                output_tokens += 1
+                if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+                    break
 
-            # Publish one coherent snapshot after dispatch; cancellations in flight still
-            # cost engine positions but cannot contribute a queued output token.
-            with self._cond:
-                self.total_wide_steps += 1
-                self.total_wide_tokens += b_size
-                self.total_wide_prefill_positions += prefill_positions
-                self.total_wide_output_tokens += output_tokens
-                if b_size > self.max_batch_seen:
-                    self.max_batch_seen = b_size
+        # Engine positions include verified suffixes discarded at a stop or disconnect.
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += positions
+            self.total_wide_prefill_positions += prefill_positions
+            self.total_wide_output_tokens += output_tokens
+            self.max_batch_seen = max(self.max_batch_seen, len(batch))
+            if use_mtp:
+                self.total_wide_mtp_steps += 1
+                self.total_wide_mtp_rows += len(batch)
+                self.total_wide_mtp_tokens += positions
 
     def stats(self) -> dict[str, int]:
         with self._cond:
@@ -1628,6 +1709,10 @@ class ContinuousBatchScheduler:
                 "wide_prefill_positions": self.total_wide_prefill_positions,
                 "wide_decode_positions": self.total_wide_tokens - self.total_wide_prefill_positions,
                 "wide_output_tokens": self.total_wide_output_tokens,
+                "wide_mtp": getattr(self.worker, "wide_mtp", False),
+                "wide_mtp_steps": self.total_wide_mtp_steps,
+                "wide_mtp_rows": self.total_wide_mtp_rows,
+                "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "max_batch_seen": self.max_batch_seen,
             }
 
@@ -1736,6 +1821,10 @@ class ReplicaPool:
             "total_slots": total_slots,
             "in_flight": total_in_flight,
             "continuous_batching": any(r.scheduler is not None for r in self.replicas),
+            "wide_mtp": any(st.get("wide_mtp", False) for st in rep_status),
+            "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
+            "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
+            "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
         }
 
@@ -1861,7 +1950,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Direct GPU P2P on TP>1: auto (default, with host fallback) or off (host-staging AllReduce)")
     ap.add_argument("--no-p2p", dest="p2p", action="store_const", const="off",
                     help="Disable direct GPU P2P on TP>1 (alias for --p2p off)")
-    ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..7 (-1 = auto)")
+    ap.add_argument("--mtp", type=int, default=-1,
+                    help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
@@ -1954,7 +2044,7 @@ def make_http_handler(
                 return
             length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            max_tokens = int(req.get("max_tokens") or 512)
+            max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
             stream = bool(req.get("stream", False))
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
@@ -2003,7 +2093,19 @@ def make_http_handler(
                         f"effective context of {eng.ctx} tokens."
                     )
 
-                stop_ids = [eng.eos_id] if eng.eos_id >= 0 else []
+                text_stops = req.get("stop")
+                if text_stops is None:
+                    text_stops = []
+                elif isinstance(text_stops, str):
+                    text_stops = [text_stops]
+                if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
+                    raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+                extra_ids = req.get("stop_token_ids", [])
+                if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
+                    raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
+                stop_ids = list(extra_ids)
+                if eng.eos_id >= 0:
+                    stop_ids.append(eng.eos_id)
                 for ss in stop_strs:
                     if isinstance(tok, NativeEngineTokenizer):
                         enc = tok.encode(ss, parse_special=True, worker=eng)
@@ -2011,6 +2113,8 @@ def make_http_handler(
                         enc = tok.encode(ss, parse_special=True)
                     if len(enc) == 1 and enc[0] not in stop_ids:
                         stop_ids.append(enc[0])
+                    elif len(enc) > 1:
+                        text_stops.append(ss)
 
                 cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
@@ -2020,6 +2124,39 @@ def make_http_handler(
                 def note_prefill(restored: int | None) -> None:
                     nonlocal cached_tokens
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
+
+                cancel_ev = threading.Event()
+
+                def token_piece(tid: int) -> bytes:
+                    marker = marker_ids.get(tid)
+                    return marker.encode("utf-8") if marker is not None else tok.piece_bytes(tid)
+
+                def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
+                             on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
+                    # Match decoded pieces so a stop can begin inside one token and end in a later WM reply.
+                    matcher = _StopStrings(text_stops)
+                    consumed = 0
+
+                    def filter_token(tid: int) -> None:
+                        nonlocal consumed
+                        if matcher.matched:
+                            return
+                        consumed += 1
+                        visible = matcher.push(token_piece(tid))
+                        if visible:
+                            emit_bytes(visible)
+                        if matcher.matched:
+                            cancel_ev.set()
+
+                    count, reason = replica.generate_with_reason(
+                        prompt_ids, max_tokens, stop_ids, filter_token if text_stops else on_token,
+                        cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
+                    )
+                    if matcher.matched:
+                        return consumed, "stop"
+                    if matcher.pending:
+                        emit_bytes(matcher.pending)
+                    return count, reason
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
@@ -2043,7 +2180,6 @@ def make_http_handler(
                     think_split: Any = (
                         InklingStreamSplitter() if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
-                    cancel_ev = threading.Event()
                     frame_buf: list[bytes] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
@@ -2088,6 +2224,11 @@ def make_http_handler(
                         elif rc:
                             frame_buf.append(sse_pre_rc + _enc_str(rc).encode("utf-8") + sse_suf)
 
+                    def emit_bytes(raw: bytes) -> None:
+                        piece = utf8_dec.push(raw)
+                        if piece:
+                            _emit(*think_split.push(piece))
+
                     def on_tok(tid: int) -> None:
                         if inkling_chat:
                             mk = marker_ids.get(tid)
@@ -2106,17 +2247,10 @@ def make_http_handler(
                             if jb is not None:
                                 frame_buf.append(sse_pre_c + jb + sse_suf)
                                 return
-                        piece = utf8_dec.push(tok.piece_bytes(tid))
-                        if not piece:
-                            return
-                        rc, txt = think_split.push(piece)
-                        _emit(rc, txt)
+                        emit_bytes(tok.piece_bytes(tid))
 
                     try:
-                        gen_n, finish_reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, on_tok, cancel_event=cancel_ev,
-                            on_flush=_flush_frames, on_prefill=note_prefill
-                        )
+                        gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
                         tail = utf8_dec.flush()
                         if tail:
                             rc, txt = think_split.push(tail)
@@ -2147,16 +2281,9 @@ def make_http_handler(
                     out_bytes = bytearray()
 
                     def collect(tid: int) -> None:
-                        mk = marker_ids.get(tid) if inkling_chat else None
-                        out_bytes.extend(mk.encode("utf-8") if mk is not None else tok.piece_bytes(tid))
+                        out_bytes.extend(token_piece(tid))
 
-                    gen_n, finish_reason = replica.generate_with_reason(
-                        prompt_ids,
-                        max_tokens,
-                        stop_ids,
-                        collect,
-                        on_prefill=note_prefill,
-                    )
+                    gen_n, finish_reason = generate(collect, out_bytes.extend)
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:

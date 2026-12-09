@@ -1493,6 +1493,7 @@ public:
     bool prof_on = false;
     ProfAccum prof_prefill;
     ProfAccum prof_decode;
+    ProfAccum prof_wide_mtp{"wide_mtp", prof_on};
     ProfAccum* active_prof = nullptr;
 
     const MappedFile* release_if_last(const TensorInfo& ti, int r) const {
@@ -3998,6 +3999,7 @@ public:
         if (prof_on) {
             prof_prefill.report(stderr);
             prof_decode.report(stderr);
+            prof_wide_mtp.report(stderr);
         }
     }
 
@@ -4018,6 +4020,10 @@ public:
         if (prof_on) {
             prof_prefill.reset_all();
             prof_decode.reset_all();
+            // Wide-bench resets between measurement and its serial parity pass.
+            prof_wide_mtp.report(stderr);
+            prof_wide_mtp.reset_all();
+            active_prof = nullptr;
         }
         allreduce.reset_diag();
         // On single-slot (wide_slots == 1), active slabs always reset to 0 and future MTP ring writes
@@ -6190,9 +6196,12 @@ private:
 
         const float* src_hc = (use_mtp_res ? rk.d_mtp_res_hc : rk.d_res_hc) + static_cast<size_t>(row_offset) * hc_dim;
         const HCWeights& hw = use_mtp_res ? rk.layers[n_trunk].mtp_hc_head : rk.hc_head;
-        const bool decode_hc = !wide || (wide_mtp_loaded() && ::b70::verify_mode_on());
+        // At <= 6 rows the XeBit4 draft head consumes the FP32 rotation. Let a
+        // compatible HC up kernel produce it directly, as on the single-slot path.
+        const bool rotate_hc = lm_w.type == GGML_XEBIT4 &&
+            (!wide || (wide_mtp_loaded() && (::b70::verify_mode_on() || (use_short && B_out <= 6))));
         const CurPack lm_rot_ready = run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc, false, false,
-                                                  (decode_hc && lm_w.type == GGML_XEBIT4), nullptr, nullptr, wide);
+                                                     rotate_hc, nullptr, nullptr, wide);
         {
             ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
             if (lm_w.type == GGML_XEBIT4) {
@@ -6940,13 +6949,17 @@ private:
         }
     }
 
-    // Run Layer-40 MTP block on rank r (called concurrently by all `tp` ranks inside allreduce.run_parallel()).
-    void upload_wide_rows(int r, const int32_t* slots, const int32_t* positions, int rows) {
+    void stage_wide_rows(int r, const int32_t* slots, const int32_t* positions, int rows) {
         const size_t bytes = sizeof(int32_t) * static_cast<size_t>(rows);
-        sync_upload_slot(r, slot_upload_evs[r], slot_ev_valid[r]);
-        sync_upload_slot(r, pos_upload_evs[r], pos_ev_valid[r]);
+        // The MTP layout uses host slot spans for QSA, GDN and PLE. No kernel
+        // reads d_slots/d_pos in that layout, even when runtime draft depth is zero.
+        if (!wide_mtp_loaded()) {
+            sync_upload_slot(r, slot_upload_evs[r], slot_ev_valid[r]);
+            sync_upload_slot(r, pos_upload_evs[r], pos_ev_valid[r]);
+        }
         std::memcpy(h_slot_stage[r].data(), slots, bytes);
         std::memcpy(h_pos_stage[r].data(), positions, bytes);
+        if (wide_mtp_loaded()) return;
         enqueue_upload_slot(r, slot_upload_evs[r], ranks[r].d_slots, h_slot_stage[r].data(), bytes, &slot_ev_valid[r]);
         enqueue_upload_slot(r, pos_upload_evs[r], ranks[r].d_pos, h_pos_stage[r].data(), bytes, &pos_ev_valid[r]);
     }
@@ -7527,7 +7540,7 @@ private:
             enqueue_upload_slot(r, tok_upload_evs[r], rk.d_tokens, h_tok_stage[r].data(), sizeof(int32_t) * static_cast<size_t>(M), &tok_ev_valid[r]);
             if (pr) pr->add_event("embed_init", tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
         }
-        if (wide) upload_wide_rows(r, slots, pos_arr, M);
+        if (wide) stage_wide_rows(r, slots, pos_arr, M);
         {
             ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr,
@@ -8033,19 +8046,36 @@ private:
         }
     }
 
+    struct WideStepProfile {
+        ProfAccum*& active;
+        const bool owns;
+        const double start;
+
+        WideStepProfile(ProfAccum*& current, ProfAccum& accumulator)
+            : active(current), owns(accumulator.on && !current), start(owns ? now_s() : 0.0) {
+            if (owns) active = &accumulator;
+        }
+        void collect(int emitted) const {
+            if (owns) active->collect((now_s() - start) * 1e3, emitted);
+        }
+        ~WideStepProfile() {
+            if (owns) {
+                // A failed submission can leave uncollected events in this step.
+                active->pending.clear();
+                active = nullptr;
+            }
+        }
+    };
+
     // PLE row IDs are ready before entry. QSA consumes logical positions, while recurrent
     // layers consume contiguous same-slot runs and retain their intermediate ring states.
+    template<class BeforeHead, class AfterHead>
     void run_wide_target(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
-                         int B, int32_t* out_next_tokens) {
+                         int B, int32_t* out_next_tokens, BeforeHead&& before_head, AfterHead&& after_head) {
         int avg_pos = 0;
         for (int i = 0; i < B; ++i) avg_pos += pos_arr[i];
         avg_pos /= B;
-        const bool own_prof = prof_on && (active_prof == nullptr);
-        double step_t0 = 0.0;
-        if (own_prof) {
-            active_prof = &prof_decode;
-            step_t0 = now_s();
-        }
+        WideStepProfile profile(active_prof, prof_decode);
 
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
         bool async_ple_started = false;
@@ -8068,30 +8098,65 @@ private:
         }
 
         allreduce.run_parallel([&](int r) {
-            ::b70::VerifyScope exact(wide_mtp_loaded());
-            run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
-                                  has_ple ? ple_rows_buf.data() : nullptr,
-                                  /*ple_already_prefetched=*/!async_ple_started,
-                                  /*async_ple_inflight=*/async_ple_started,
-                                  slots, pos_arr, /*wide=*/true);
+            {
+                ::b70::VerifyScope exact(wide_mtp_loaded());
+                run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
+                                      has_ple ? ple_rows_buf.data() : nullptr, !async_ple_started,
+                                      async_ple_started, slots, pos_arr, /*wide=*/true);
+            }
+            before_head(r);
             int32_t local_out[MAX_WIDE_SLOTS]{};
-            run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, B, local_out, /*wide=*/true);
+            {
+                ::b70::VerifyScope exact(wide_mtp_loaded());
+                run_lm_head_argmax_rank(r, false, 0, B, local_out, true);
+            }
+            after_head(r, local_out);
             if (r == 0) {
                 std::memcpy(out_next_tokens, local_out, sizeof(int32_t) * static_cast<size_t>(B));
             }
         });
-        if (own_prof) {
+        if (profile.owns) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
-            active_prof->collect((now_s() - step_t0) * 1e3, B);
-            active_prof = nullptr;
+            profile.collect(B);
         }
+    }
+
+    struct WideHiddenRow {
+        const float* base;  // null denotes the zero hidden at position zero
+        int index;
+    };
+
+    // The EH norm/concat consumes all h_in before blk.40 writes d_mtp_res_hc
+    // on this in-order queue. Dense slices (also from the preceding draft) can
+    // therefore be read in place. Compact sparse or restarted slots into scratch.
+    template<class RowAt>
+    const float* wide_hidden_input(int r, int count, RowAt&& row_at) {
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        const size_t bytes = static_cast<size_t>(hc_dim) * sizeof(float);
+        for (int i = 0; i < count;) {
+            const auto row = row_at(i);
+            int end = i + 1;
+            while (end < count) {
+                const auto next = row_at(end);
+                if (next.base != row.base || (row.base && next.index != row.index + end - i)) break;
+                ++end;
+            }
+            const float* src = row.base ? row.base + static_cast<size_t>(row.index) * hc_dim : nullptr;
+            if (src && i == 0 && end == count) return src;
+            auto* dst = rk.d_mtp_h_in + static_cast<size_t>(i) * hc_dim;
+            auto ev = src ? q.memcpy(dst, src, (end - i) * bytes) : q.memset(dst, 0, (end - i) * bytes);
+            if (auto* pr = prof_for_rank(r)) pr->add_event("mtp_eh", std::move(ev), (end - i) * bytes);
+            i = end;
+        }
+        return rk.d_mtp_h_in;
     }
 
     // KV-only replay pairs each accepted draft input with its exact preceding trunk
     // hidden. The anchor KV was already written at draft depth zero. Stale speculative
     // suffixes lie beyond the committed position and are overwritten before use.
-    void commit_wide_rows(const int32_t* tokens, const int32_t* slots, const int32_t* positions,
-                          const int* offsets, const int* accepted, const int* drafted, int B) {
+    void commit_wide_rows_rank(int r, const int32_t* tokens, const int32_t* slots, const int32_t* positions,
+                               const int* offsets, const int* accepted, const int* drafted, int B) {
         std::array<int32_t, MAX_WIDE_SLOTS> sync_tokens{}, sync_slots{}, sync_pos{};
         std::array<int, MAX_WIDE_SLOTS> prev_rows{};
         int count = 0;
@@ -8109,36 +8174,41 @@ private:
         }
 
         const size_t bytes = static_cast<size_t>(hc_dim) * sizeof(float);
-        allreduce.run_parallel([&](int r) {
-            auto& rk = ranks[r];
-            auto& q = devs[r].q;
-            if (count) {
-                for (int i = 0; i < count; ++i) {
-                    float* dst = rk.d_mtp_h_in + static_cast<size_t>(i) * hc_dim;
-                    if (sync_pos[i] == 0) q.memset(dst, 0, bytes);
-                    else {
-                        const float* src = prev_rows[i] >= 0
-                            ? rk.d_res_hc + static_cast<size_t>(prev_rows[i]) * hc_dim
-                            : rk.d_wide_mtp_h + static_cast<size_t>(sync_slots[i]) * hc_dim;
-                        q.memcpy(dst, src, bytes);
-                    }
-                }
-                upload_wide_rows(r, sync_slots.data(), sync_pos.data(), count);
-                run_mtp_layers_rank_impl(r, sync_tokens.data(), rk.d_mtp_h_in, count, 0, false, nullptr,
-                                         []() noexcept {}, nullptr, true);
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        if (count) {
+            const float* hidden = wide_hidden_input(r, count, [&](int i) -> WideHiddenRow {
+                if (sync_pos[i] == 0) return {nullptr, 0};
+                if (prev_rows[i] >= 0) return {rk.d_res_hc, prev_rows[i]};
+                return {rk.d_wide_mtp_h, sync_slots[i]};
+            });
+            stage_wide_rows(r, sync_slots.data(), sync_pos.data(), count);
+            run_mtp_layers_rank_impl(r, sync_tokens.data(), hidden, count, 0, false, nullptr,
+                                     []() noexcept {}, nullptr, true);
+        }
+        for (int b = 0; b < B;) {
+            if (offsets[b] == offsets[b + 1]) { ++b; continue; }
+            const int first = offsets[b], slot = slots[first], last = first + accepted[b];
+            if (slot == 0) {
+                const int active = (slot_active_slab[0] + accepted[b]) % n_state_slabs;
+                rk.active_ple_slab = rk.active_conv_slab = rk.active_ssm_slab = active;
             }
-            for (int b = 0; b < B; ++b) {
-                if (offsets[b] == offsets[b + 1]) continue;
-                const int first = offsets[b], slot = slots[first];
-                q.memcpy(rk.d_wide_mtp_h + static_cast<size_t>(slot) * hc_dim,
-                         rk.d_res_hc + static_cast<size_t>(first + accepted[b]) * hc_dim, bytes);
-                if (slot == 0) {
-                    const int active = (slot_active_slab[0] + accepted[b]) % n_state_slabs;
-                    rk.active_ple_slab = rk.active_conv_slab = rk.active_ssm_slab = active;
-                }
+            // In W every completed row usually belongs to the next physical slot.
+            int end = b + 1;
+            while (end < B && offsets[end] != offsets[end + 1] &&
+                   slots[offsets[end]] == slot + end - b &&
+                   offsets[end] + accepted[end] == last + end - b) ++end;
+            if (mtp_draft > 0) {
+                auto ev = q.memcpy(rk.d_wide_mtp_h + static_cast<size_t>(slot) * hc_dim,
+                                   rk.d_res_hc + static_cast<size_t>(last) * hc_dim, bytes * (end - b));
+                if (auto* pr = prof_for_rank(r)) pr->add_event("mtp_snapshot_save", std::move(ev), bytes * (end - b));
             }
-            q.wait_and_throw();  // complete KV resync and hidden copies before publishing slot cursors
-        });
+            b = end;
+        }
+    }
+
+    void advance_wide_slots(const int32_t* tokens, const int32_t* slots, const int32_t* positions,
+                            const int* offsets, const int* accepted, int B) {
         for (int b = 0; b < B; ++b) {
             if (offsets[b] == offsets[b + 1]) continue;
             const int first = offsets[b], slot = slots[first], pos = positions[first];
@@ -8166,12 +8236,19 @@ public:
                                         cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(),
                                         cfg.ple_head_vocab_sizes.data(), ple_rows_buf.data());
         }
-        run_wide_target(tokens, slots, pos_arr, B, out_next_tokens);
-        if (wide_mtp_loaded()) {
-            std::array<int, MAX_WIDE_MTP_SLOTS + 1> offsets{};
-            std::array<int, MAX_WIDE_MTP_SLOTS> zero{};
+        std::array<int, MAX_WIDE_SLOTS + 1> offsets{};
+        std::array<int, MAX_WIDE_SLOTS> zero{};
+        const bool commit = wide_mtp_loaded();
+        if (commit) {
             for (int b = 0; b <= B; ++b) offsets[b] = b;
-            commit_wide_rows(tokens, slots, pos_arr, offsets.data(), zero.data(), zero.data(), B);
+        }
+        run_wide_target(tokens, slots, pos_arr, B, out_next_tokens, [&](int r) {
+            // The trunk hidden is ready and plain W commits all rows. Queue blk.40
+            // before the target head so its existing argmax readback drains both.
+            if (commit) commit_wide_rows_rank(r, tokens, slots, pos_arr, offsets.data(), zero.data(), zero.data(), B);
+        }, [](int, const int32_t*) {});
+        if (commit) {
+            advance_wide_slots(tokens, slots, pos_arr, offsets.data(), zero.data(), B);
         } else {
             for (int b = 0; b < B; ++b) {
                 auto& hist = slot_token_history[slots[b]];
@@ -8185,6 +8262,7 @@ public:
     void forward_wide_batch_mtp(const int32_t* cur_tokens, const int32_t* slots, const int32_t* positions,
                                 const int32_t* max_new, int B, std::vector<std::vector<int32_t>>& out_tokens,
                                 int* out_drafted = nullptr, int* out_accepted = nullptr) override {
+        WideStepProfile profile(active_prof, prof_wide_mtp);
         if (!wide_mtp_loaded()) throw std::logic_error("Qwen4 wide MTP was not allocated at startup");
         if (!max_new) throw std::invalid_argument("Missing wide MTP output budgets");
         validate_wide_rows(cur_tokens, slots, positions, B);
@@ -8211,8 +8289,8 @@ public:
         const int rows = offsets[B];
         if (!rows) return;
 
-        // Compact live slots at each depth. Save each blk.40 output before compaction
-        // changes its row number on the following depth.
+        const double draft_t0 = profile.owns ? now_s() : 0.0;
+        // Remember each slot's previous blk.40 output row across compaction.
         std::array<int, MAX_WIDE_MTP_SLOTS> prev_draft_row{};
         for (int d = 0; d < mtp_draft; ++d) {
             std::array<int, MAX_WIDE_MTP_SLOTS> owners{};
@@ -8228,15 +8306,13 @@ public:
             if (!live) break;
             allreduce.run_parallel([&](int r) {
                 auto& rk = ranks[r];
-                for (int i = 0; i < live; ++i) {
-                    const float* src = d == 0 ? rk.d_wide_mtp_h + static_cast<size_t>(ds[i]) * hc_dim
-                        : rk.d_mtp_res_hc + static_cast<size_t>(prev_draft_row[owners[i]]) * hc_dim;
-                    devs[r].q.memcpy(rk.d_mtp_h_in + static_cast<size_t>(i) * hc_dim, src,
-                                     static_cast<size_t>(hc_dim) * sizeof(float));
-                }
-                upload_wide_rows(r, ds.data(), dp.data(), live);
+                const float* hidden = wide_hidden_input(r, live, [&](int i) -> WideHiddenRow {
+                    if (d == 0) return {rk.d_wide_mtp_h, ds[i]};
+                    return {rk.d_mtp_res_hc, prev_draft_row[owners[i]]};
+                });
+                stage_wide_rows(r, ds.data(), dp.data(), live);
                 std::array<int32_t, MAX_WIDE_MTP_SLOTS> ids{};
-                run_mtp_layers_rank_impl(r, dt.data(), rk.d_mtp_h_in, live, 0, true, ids.data(),
+                run_mtp_layers_rank_impl(r, dt.data(), hidden, live, 0, true, ids.data(),
                                          []() noexcept {}, nullptr, true);
                 if (r == 0)
                     for (int i = 0; i < live; ++i) tokens[offsets[owners[i]] + d + 1] = ids[i];
@@ -8244,23 +8320,45 @@ public:
             for (int i = 0; i < live; ++i) prev_draft_row[owners[i]] = i;
         }
 
+        const double verify_t0 = profile.owns ? now_s() : 0.0;
+        if (profile.owns) active_prof->add_host("mtp_draft", (verify_t0 - draft_t0) * 1e3);
         for (int b = 0; has_ple && b < B; ++b) {
             if (max_new[b] == 0) continue;
             compute_ple_rows_window(positions[b], tokens.data() + offsets[b], depths[b] + 1,
                                     ple_rows_buf.data() + offsets[b] * cfg.ple_n_heads, slots[b]);
         }
-        run_wide_target(tokens.data(), row_slots.data(), row_pos.data(), rows, predicted.data());
+        run_wide_target(tokens.data(), row_slots.data(), row_pos.data(), rows, predicted.data(),
+                        [](int) {}, [&](int r, const int32_t* target) {
+            const double replay_t0 = (profile.owns && r == 0) ? now_s() : 0.0;
+            // Argmax returns the same globally reduced IDs on every rank. Each rank
+            // can queue its exact KV replay here, without another worker dispatch.
+            std::array<int, MAX_WIDE_MTP_SLOTS> kept{};
+            for (int b = 0; b < B; ++b) {
+                const int first = offsets[b];
+                while (kept[b] < depths[b] && target[first + kept[b]] == tokens[first + kept[b] + 1]) ++kept[b];
+            }
+            commit_wide_rows_rank(r, tokens.data(), row_slots.data(), row_pos.data(), offsets.data(),
+                                  kept.data(), depths.data(), B);
+            devs[r].q.wait_and_throw();
+            if (r == 0) {
+                accepted = kept;
+                if (profile.owns) {
+                    active_prof->add_host("mtp_verify", (replay_t0 - verify_t0) * 1e3);
+                    active_prof->add_host("mtp_resync", (now_s() - replay_t0) * 1e3);
+                }
+            }
+        });
+        int emitted = 0;
         for (int b = 0; b < B; ++b) {
             if (max_new[b] == 0) continue;
             const int first = offsets[b];
-            while (accepted[b] < depths[b] &&
-                   predicted[first + accepted[b]] == tokens[first + accepted[b] + 1]) ++accepted[b];
             out_tokens[b].assign(predicted.begin() + first, predicted.begin() + first + accepted[b] + 1);
+            emitted += accepted[b] + 1;
             if (out_drafted) *out_drafted += depths[b];
             if (out_accepted) *out_accepted += accepted[b];
         }
-        commit_wide_rows(tokens.data(), row_slots.data(), row_pos.data(), offsets.data(),
-                         accepted.data(), depths.data(), B);
+        advance_wide_slots(tokens.data(), row_slots.data(), row_pos.data(), offsets.data(), accepted.data(), B);
+        profile.collect(emitted);
     }
 
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,

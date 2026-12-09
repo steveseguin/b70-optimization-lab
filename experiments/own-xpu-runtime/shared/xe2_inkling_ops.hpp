@@ -39,6 +39,7 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 #ifndef B70_SHARED_HOST_ONLY
 #include "gguf.hpp"
 #include "xe2_nvfp4.hpp"
+#include "xe2_iquant_gguf.hpp"
 #include <bit>
 
 // The generator's subgroup BF16 operands map directly onto cooperative matrix
@@ -50,29 +51,28 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #ifdef __SYCL_DEVICE_ONLY__
 namespace b70::inkling_matrix_detail {
-template<class A, class C>
+template<class A, class C, class Element = sycl::ext::oneapi::bfloat16>
 __attribute__((always_inline)) inline C multiply(A a, b70nv_int8 b, C c) {
     namespace m = sycl::ext::oneapi::experimental::matrix;
-    using bf = sycl::ext::oneapi::bfloat16;
     constexpr int rows = sizeof(C)/sizeof(float);
     const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
-    m::joint_matrix<sycl::sub_group,bf,m::use::a,rows,16,m::layout::row_major> ma;
-    m::joint_matrix<sycl::sub_group,bf,m::use::b,16,16,m::layout::ext_intel_packed> mb;
+    m::joint_matrix<sycl::sub_group,Element,m::use::a,rows,16,m::layout::row_major> ma;
+    m::joint_matrix<sycl::sub_group,Element,m::use::b,16,16,m::layout::ext_intel_packed> mb;
     m::joint_matrix<sycl::sub_group,float,m::use::accumulator,rows,16> mc;
-    m::joint_matrix_fill(sg,ma,bf(0.f));
-    m::joint_matrix_fill(sg,mb,bf(0.f));
+    m::joint_matrix_fill(sg,ma,Element(0.f));
+    m::joint_matrix_fill(sg,mb,Element(0.f));
     m::joint_matrix_fill(sg,mc,0.f);
     auto av = sycl::ext::oneapi::detail::get_wi_data(sg,ma);
     auto bv = sycl::ext::oneapi::detail::get_wi_data(sg,mb);
     auto cv = sycl::ext::oneapi::detail::get_wi_data(sg,mc);
 #pragma unroll
     for (int i=0; i<rows; ++i) {
-        if constexpr (rows == 1) { av[i] = sycl::bit_cast<bf>(a); cv[i] = c; }
-        else { av[i] = sycl::bit_cast<bf>(a[i]); cv[i] = c[i]; }
+        if constexpr (rows == 1) { av[i] = sycl::bit_cast<Element>(a); cv[i] = c; }
+        else { av[i] = sycl::bit_cast<Element>(a[i]); cv[i] = c[i]; }
     }
 #pragma unroll
     for (int i=0; i<16; ++i)
-        bv[i] = sycl::bit_cast<bf>(uint16_t(uint32_t(b[i/2]) >> (16*(i%2))));
+        bv[i] = sycl::bit_cast<Element>(uint16_t(uint32_t(b[i/2]) >> (16*(i%2))));
     m::joint_matrix_mad(sg,mc,ma,mb,mc);
 #pragma unroll
     for (int i=0; i<rows; ++i) {
@@ -136,6 +136,15 @@ template <uint32_t Type> inline float value(const uint8_t *row, int k) {
         return reinterpret_cast<const float *>(row)[k];
     } else if constexpr (Type == GGML_F16) {
         return half_at(row + 2 * k);
+    } else if constexpr (Type == GGML_BF16) {
+        return sycl::bit_cast<float>(static_cast<uint32_t>(rd_u16(row + 2 * k)) << 16);
+    } else if constexpr (Type == GGML_Q8_0) {
+        const uint8_t* block = row + size_t(k / 32) * 34;
+        return half_at(block) * static_cast<int8_t>(block[2 + k % 32]);
+    } else if constexpr (Type == GGML_IQ4_NL) {
+        const uint8_t* block = row + size_t(k / 32) * 18;
+        const int code = (block[2 + k % 16] >> (4 * (k / 16 % 2))) & 15;
+        return half_at(block) * iq4nl_code(code);
     } else if constexpr (Type == GGML_Q6_K) {
         const uint8_t *b = row + 210 * (k / 256);
         return q6_scale(b, k % 256) * q6_code(b, k % 256);
@@ -350,7 +359,7 @@ inline void pack_dense(uint32_t type, int rows, int cols, const uint8_t *raw, ui
 }
 
 inline void dense(sycl::queue &q, uint32_t type, const uint8_t *packed, int rows, int cols,
-                  const float *x, int M, float *y) {
+                  const float *x, int M, float *y, const iquant_detail::DeviceLut* general_lut = nullptr) {
     if (!packed || !x || !y || rows <= 0 || M <= 0 || cols <= 0 || cols % 32)
         throw std::invalid_argument("Inkling dense projection");
     dense_bytes(type,rows,cols);
@@ -367,6 +376,20 @@ inline void dense(sycl::queue &q, uint32_t type, const uint8_t *packed, int rows
     case GGML_Q4_K: dense_detail::scalar<GGML_Q4_K>(q,packed,rows,cols,x,M,y); break;
     case GGML_Q5_K: dense_detail::scalar<GGML_Q5_K>(q,packed,rows,cols,x,M,y); break;
     case GGML_IQ4_XS: dense_detail::scalar<GGML_IQ4_XS>(q,packed,rows,cols,x,M,y); break;
+    case GGML_IQ3_XXS:
+    case GGML_IQ3_S:
+    case GGML_IQ1_S:
+    case GGML_IQ1_M:
+    case GGML_IQ2_XXS:
+    case GGML_IQ2_XS:
+    case GGML_IQ2_S:
+    case GGML_Q2_0:
+        if (!try_launch_iquant_gemm(q,type,packed,x,y,rows,cols,M,nullptr,false,general_lut))
+            throw std::invalid_argument("Inkling dense I-quant launch");
+        break;
+    case GGML_IQ4_NL:
+        dense_detail::scalar<GGML_IQ4_NL>(q,packed,rows,cols,x,M,y);
+        break;
     default: throw std::invalid_argument("Inkling dense weight type");
     }
 }
@@ -3897,6 +3920,201 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
     combine.Y=ws.y; combine.ids=ids; combine.wts=wts; combine.escale=ds; combine.out=out;
     combine.M=m; combine.top_k=k; combine.E=e; combine.exp_hi=nexp; combine.full=true;
     prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(m),size_t(e)}, {1,256}),combine));
+}
+
+namespace general_expert_detail {
+
+template <uint32_t T>
+inline float dot(sycl::sub_group sg, int lane, const uint8_t* wrow, const float* x, int K,
+                 const iquant_detail::DeviceLut* lut) {
+    if constexpr (T == GGML_Q2_0) {
+        return sycl::reduce_over_group(sg, iquant_detail::q20_lane(wrow, x, K, lane), sycl::plus<float>());
+    } else if constexpr (T == GGML_IQ1_S || T == GGML_IQ1_M || T == GGML_IQ2_XXS ||
+                         T == GGML_IQ2_XS || T == GGML_IQ2_S) {
+        float acc = 0.0f;
+        for (int b = 0; b < K / 256; ++b)
+            iquant_detail::accumulate_moe_block<T>(wrow + static_cast<size_t>(b) * iquant_detail::block_bytes(T),
+                                                   lut, x, b * 256, lane, acc);
+        return sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+    } else {
+        float acc = 0.0f;
+        for (int k = lane; k < K; k += 16) {
+            float w;
+            if constexpr (T == GGML_Q5_0) {
+                const uint8_t* block = wrow + size_t(k / 32) * 22;
+                w = dense_detail::half_at(block) * expert_detail::signed_code<T>(block, 0, k % 32);
+            } else {
+                w = dense_detail::value<T>(wrow, k);
+            }
+            acc = sycl::fma(w, x[k], acc);
+        }
+        return sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+    }
+}
+
+template <uint32_t T>
+struct GateUp : iquant_detail::Q20Props {
+    const uint8_t* W;
+    const float* X;
+    const int32_t* ids;
+    const float* gs;
+    float* H;
+    const iquant_detail::DeviceLut* lut;
+    size_t rb, eb, jobs;
+    int FF, K;
+    float beta, lb;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * iquant_detail::WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int ff = static_cast<int>(job % static_cast<size_t>(FF));
+        const size_t mk = job / static_cast<size_t>(FF);
+        const int m = static_cast<int>(mk / 8);
+        const int eid = ids[mk];
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        if (static_cast<unsigned>(eid) >= 128) {
+            if (lane == 0) H[mk * static_cast<size_t>(FF) + ff] = 0;
+            return;
+        }
+        const uint8_t* base = W + static_cast<size_t>(eid) * eb;
+        const float* x = X + static_cast<size_t>(m) * K;
+        const float gv = dot<T>(sg, lane, base + static_cast<size_t>(ff) * rb, x, K, lut);
+        const float uv = dot<T>(sg, lane, base + static_cast<size_t>(FF + ff) * rb, x, K, lut);
+        if (lane == 0)
+            H[mk * static_cast<size_t>(FF) + ff] = nvfp4::detail::act_eval(
+                static_cast<int>(nvfp4::Act::SITU), gv, uv, gs ? gs[eid] : 0.0f, gs != nullptr, beta, lb);
+    }
+};
+
+template <uint32_t T>
+struct Down : iquant_detail::Q20Props {
+    const uint8_t* W;
+    const float* H;
+    const int32_t* ids;
+    const float* wts;
+    const float* ds;
+    float* out;
+    const iquant_detail::DeviceLut* lut;
+    size_t rb, eb, jobs;
+    int top_k, E, FF;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * iquant_detail::WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int row = static_cast<int>(job % static_cast<size_t>(E));
+        const int m = static_cast<int>(job / static_cast<size_t>(E));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        float sum = 0.0f;
+        bool first = true;
+        for (int k = 0; k < top_k; ++k) {
+            const size_t mk = static_cast<size_t>(m) * top_k + k;
+            const int eid = ids[mk];
+            if (static_cast<unsigned>(eid) >= 128) continue;
+            const float vdot = dot<T>(sg, lane, W + static_cast<size_t>(eid) * eb + static_cast<size_t>(row) * rb,
+                                      H + mk * static_cast<size_t>(FF), FF, lut);
+            if (lane == 0) {
+                float v = vdot;
+                if (ds) v = v * ds[eid];
+                v = v * wts[mk];
+                sum = first ? v : sum + v;
+                first = false;
+            }
+        }
+        if (lane == 0) out[static_cast<size_t>(m) * E + row] = sum;
+    }
+};
+
+template <uint32_t T>
+inline void gate(sycl::queue& q, const uint8_t* W, const float* gs, const float* X,
+                 const int32_t* ids, float* H, int M, int FF, int K, float beta, float lb,
+                 const iquant_detail::DeviceLut* lut) {
+    const size_t rb = ggml_row_bytes(T, K), eb = rb * static_cast<size_t>(2 * FF);
+    const size_t jobs = static_cast<size_t>(M) * 8 * FF;
+    iquant_detail::launch_nd(q, jobs, GateUp<T>{{}, W, X, ids, gs, H, lut, rb, eb, jobs, FF, K, beta, lb});
+}
+
+template <uint32_t T>
+inline void down(sycl::queue& q, const uint8_t* W, const float* ds, const float* H,
+                 const int32_t* ids, const float* wts, float* out, int M, int E, int FF,
+                 const iquant_detail::DeviceLut* lut) {
+    const size_t rb = ggml_row_bytes(T, FF), eb = rb * static_cast<size_t>(E);
+    const size_t jobs = static_cast<size_t>(M) * E;
+    iquant_detail::launch_nd(q, jobs, Down<T>{{}, W, H, ids, wts, ds, out, lut, rb, eb, jobs, 8, E, FF});
+}
+
+} // namespace general_expert_detail
+
+// Raw GGUF experts for non-NVFP4 Inkling quantizations. Gate/up rows are the GGUF's
+// [expert][gate 0..FF | up FF..2*FF] layout; every row uses the same dot path for every M.
+inline void general_experts(sycl::queue& q, const uint8_t* gu, uint32_t gt,
+                            const uint8_t* dn, uint32_t dt, const float* gs, const float* ds,
+                            const float* X, const int32_t* ids, const float* wts,
+                            float* H, float* out, int M, int E, int FF, float beta, float lb,
+                            const iquant_detail::DeviceLut* general_lut = nullptr) {
+    if (!q.is_in_order() || !gu || !dn || !X || !ids || !wts || !H || !out ||
+        M <= 0 || M > std::numeric_limits<int>::max() / 8 || E <= 0 || E > 2304 ||
+        FF <= 0 || FF > 1152 || !std::isfinite(beta) || beta <= 0.0f || !std::isfinite(lb))
+        throw std::invalid_argument("Inkling general expert inputs");
+    auto uses_grid = [](uint32_t t) {
+        return t == GGML_IQ1_S || t == GGML_IQ1_M || t == GGML_IQ2_XXS ||
+               t == GGML_IQ2_XS || t == GGML_IQ2_S;
+    };
+    auto valid = [&](uint32_t t) {
+        return uses_grid(t) || t == GGML_Q2_0 || t == GGML_Q8_0 || t == GGML_Q4_K ||
+               t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_BF16 || t == GGML_F16 ||
+               t == GGML_F32 || t == GGML_IQ4_XS || t == GGML_IQ4_NL;
+    };
+    if (!valid(gt) || (!valid(dt) && dt != GGML_Q5_0) ||
+        E % ggml_block_elems(gt) || FF % ggml_block_elems(dt))
+        throw std::invalid_argument("Inkling general expert weight type or block dimensions");
+    const iquant_detail::DeviceLut* lut = general_lut;
+    if (!lut && (uses_grid(gt) || uses_grid(dt))) {
+        lut = iquant_detail::device_lut(q);
+        if (!lut) throw std::runtime_error("Inkling I-quant table allocation failed");
+    }
+    auto gate = [&]<uint32_t T>() {
+        general_expert_detail::gate<T>(q, gu, gs, X, ids, H, M, FF, E, beta, lb, lut);
+    };
+    switch (gt) {
+        case GGML_Q8_0: gate.template operator()<GGML_Q8_0>(); break;
+        case GGML_Q4_K: gate.template operator()<GGML_Q4_K>(); break;
+        case GGML_Q5_K: gate.template operator()<GGML_Q5_K>(); break;
+        case GGML_Q6_K: gate.template operator()<GGML_Q6_K>(); break;
+        case GGML_BF16: gate.template operator()<GGML_BF16>(); break;
+        case GGML_F16: gate.template operator()<GGML_F16>(); break;
+        case GGML_F32: gate.template operator()<GGML_F32>(); break;
+        case GGML_IQ4_XS: gate.template operator()<GGML_IQ4_XS>(); break;
+        case GGML_IQ4_NL: gate.template operator()<GGML_IQ4_NL>(); break;
+        case GGML_IQ2_XXS: gate.template operator()<GGML_IQ2_XXS>(); break;
+        case GGML_IQ2_XS: gate.template operator()<GGML_IQ2_XS>(); break;
+        case GGML_IQ2_S: gate.template operator()<GGML_IQ2_S>(); break;
+        case GGML_IQ1_M: gate.template operator()<GGML_IQ1_M>(); break;
+        case GGML_IQ1_S: gate.template operator()<GGML_IQ1_S>(); break;
+        case GGML_Q2_0: gate.template operator()<GGML_Q2_0>(); break;
+        default: throw std::invalid_argument("Inkling general gate/up weight type");
+    }
+    auto down = [&]<uint32_t T>() {
+        general_expert_detail::down<T>(q, dn, ds, H, ids, wts, out, M, E, FF, lut);
+    };
+    switch (dt) {
+        case GGML_Q8_0: down.template operator()<GGML_Q8_0>(); break;
+        case GGML_Q5_0: down.template operator()<GGML_Q5_0>(); break;
+        case GGML_Q4_K: down.template operator()<GGML_Q4_K>(); break;
+        case GGML_Q5_K: down.template operator()<GGML_Q5_K>(); break;
+        case GGML_Q6_K: down.template operator()<GGML_Q6_K>(); break;
+        case GGML_BF16: down.template operator()<GGML_BF16>(); break;
+        case GGML_F16: down.template operator()<GGML_F16>(); break;
+        case GGML_F32: down.template operator()<GGML_F32>(); break;
+        case GGML_IQ4_XS: down.template operator()<GGML_IQ4_XS>(); break;
+        case GGML_IQ4_NL: down.template operator()<GGML_IQ4_NL>(); break;
+        case GGML_IQ2_XXS: down.template operator()<GGML_IQ2_XXS>(); break;
+        case GGML_IQ2_XS: down.template operator()<GGML_IQ2_XS>(); break;
+        case GGML_IQ2_S: down.template operator()<GGML_IQ2_S>(); break;
+        case GGML_IQ1_M: down.template operator()<GGML_IQ1_M>(); break;
+        case GGML_IQ1_S: down.template operator()<GGML_IQ1_S>(); break;
+        case GGML_Q2_0: down.template operator()<GGML_Q2_0>(); break;
+        default: throw std::invalid_argument("Inkling general down weight type");
+    }
 }
 
 // write_y: the fused one-token NVFP4 down kernel also stores the per-slot rows in ws.y (the exact sums of

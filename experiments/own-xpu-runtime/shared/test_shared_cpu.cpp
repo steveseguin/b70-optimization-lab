@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -75,6 +76,8 @@ static void test_bf16_split3() {
 
 static void test_ggml_geometry_and_helpers() {
     assert(b70::ggml_block_elems(b70::GGML_Q8_0) == 32 && b70::ggml_block_bytes(b70::GGML_Q8_0) == 34);
+    assert(b70::ggml_block_elems(b70::GGML_Q2_0) == 64 && b70::ggml_block_bytes(b70::GGML_Q2_0) == 18 && std::string(b70::ggml_type_name(b70::GGML_Q2_0)) == "Q2_0");
+    assert(b70::ggml_block_elems(b70::GGML_IQ1_S) == 256 && b70::ggml_block_bytes(b70::GGML_IQ1_S) == 50 && std::string(b70::ggml_type_name(b70::GGML_IQ1_S)) == "IQ1_S");
     assert(b70::ggml_block_elems(b70::GGML_Q4_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q4_K) == 144);
     assert(b70::ggml_block_elems(b70::GGML_Q5_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q5_K) == 176);
     assert(b70::ggml_block_elems(b70::GGML_Q6_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q6_K) == 210);
@@ -93,6 +96,80 @@ static void test_ggml_geometry_and_helpers() {
     assert(std::fabs(b70::ue4m3_to_f32(7 << 3) - 0.5f) < 1e-6f);
     assert(b70::iq4nl_val(0) == -127.0f && b70::iq4nl_val(15) == 113.0f);
     std::printf("[PASS] GGML block geometry, NVFP4 UE4M3, and IQ4_NL LUT\n");
+}
+
+static void test_q20_iq1s_dequant() {
+    static_assert(b70::GGML_Q2_0 == 42 && b70::GGML_IQ1_S == 19);
+    std::vector<uint8_t> q20(2 * 18);
+    auto put16 = [](uint8_t* p, uint16_t v) { p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8); };
+    put16(q20.data(), 0x3c00);       // +1
+    put16(q20.data() + 18, 0x3555); // +1/3
+    for (int b = 0; b < 2; ++b)
+        for (int j = 0; j < 16; ++j) q20[b * 18 + 2 + j] = static_cast<uint8_t>(j * 73 + b * 91);
+    std::vector<float> got(128), expected(128);
+    b70::dequant_row(b70::GGML_Q2_0, q20.data(), got.data(), 128);
+    for (int b = 0; b < 2; ++b) {
+        const float d = b70::f16_bits_to_f32(b == 0 ? 0x3c00 : 0x3555);
+        for (int j = 0; j < 64; ++j) {
+            const uint8_t qv = q20[b * 18 + 2 + (j >> 2)];
+            expected[b * 64 + j] = static_cast<float>(((qv >> ((j & 3) * 2)) & 3) - 1) * d;
+        }
+    }
+    for (int i = 0; i < 128; ++i) assert(std::bit_cast<uint32_t>(got[i]) == std::bit_cast<uint32_t>(expected[i]));
+
+    // The full device table is exercised by test_inkling_iq2s_gpu. This host fixture covers low/high indices,
+    // every scale nibble, both delta signs, negative scales, zero, and subnormal FP16 scales.
+    std::array<uint64_t, 2048> grid;
+    // Make indices distinguishable even when the high three index bits differ.
+    std::mt19937 random(193);
+    for (auto& entry : grid) {
+        entry = 0;
+        for (int j = 0; j < 8; ++j)
+            entry |= uint64_t(static_cast<uint8_t>(int(random() % 3) - 1)) << (8 * j);
+    }
+    constexpr uint64_t first[16] = {
+        0xffffffffffffffffull, 0xffffffffffffff01ull, 0xffffffffffff0000ull, 0xffffffffffff01ffull,
+        0xffffffffffff0101ull, 0xffffffffff00ff00ull, 0xffffffffff000000ull, 0xffffffffff01ffffull,
+        0xffffffffff01ff01ull, 0xffffffffff0101ffull, 0xffffffffff010101ull, 0xffffffff00ff0000ull,
+        0xffffffff0000ff00ull, 0xffffffff000000ffull, 0xffffffff00000001ull, 0xffffffff00010000ull
+    };
+    std::copy_n(first, 16, grid.begin());
+    got.resize(256);
+    expected.resize(256);
+    for (uint16_t d : {uint16_t(0x3c00), uint16_t(0xbc00), uint16_t(0x0001), uint16_t(0x0000)}) {
+        std::vector<uint8_t> raw(50);
+        put16(raw.data(), d);
+        for (int i = 0; i < 32; ++i) raw[2 + i] = static_cast<uint8_t>(i * 7 + 3);
+        for (int ib = 0; ib < 8; ++ib) put16(raw.data() + 34 + 2 * ib,
+            static_cast<uint16_t>((ib * 0x1021u) | (ib & 1 ? 0x8000u : 0u) | ((ib & 3) << 12)));
+        b70::dequant_row(b70::GGML_IQ1_S, raw.data(), got.data(), 256, grid.data());
+        const float scale = b70::f16_bits_to_f32(d);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t qh = static_cast<uint16_t>(raw[34 + 2 * ib] | (raw[35 + 2 * ib] << 8));
+            const float dl = scale * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+            const float delta = qh & 0x8000u ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = static_cast<uint32_t>(raw[2 + 4 * ib + l]) | (((qh >> (3 * l)) & 7u) << 8);
+                for (int j = 0; j < 8; ++j) {
+                    const int8_t gv = static_cast<int8_t>((grid[idx] >> (8 * j)) & 255u);
+                    expected[ib * 32 + l * 8 + j] = dl * (static_cast<float>(gv) + delta);
+                }
+            }
+        }
+        for (int i = 0; i < 256; ++i)
+            assert(std::bit_cast<uint32_t>(got[i]) == std::bit_cast<uint32_t>(expected[i]));
+    }
+    bool rejected = false;
+    try { b70::dequant_row(b70::GGML_IQ1_S, q20.data(), got.data(), 256); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    for (const auto type : {b70::GGML_Q2_0, b70::GGML_IQ1_S}) {
+        rejected = false;
+        try { b70::dequant_row(type, q20.data(), got.data(), 1, grid.data()); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    std::printf("[PASS] Q2_0 + IQ1_S CPU dequant (finite/subnormal/zero scales, grid high bits, both deltas)\n");
 }
 
 static void test_tp_reduction_and_alignment() {
@@ -5523,6 +5600,7 @@ static void test_wave8y_qsa_decode() {
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
+    test_q20_iq1s_dequant();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_q12_64_pack_and_reduce();

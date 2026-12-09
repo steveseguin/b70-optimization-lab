@@ -60,6 +60,7 @@ enum GGMLType : uint32_t {
     GGML_BF16    = 30,
     GGML_MXFP4   = 39,
     GGML_NVFP4   = 40,
+    GGML_Q2_0    = 42,
     // Internal runtime-only repacked layouts (0 extra VRAM, never written to GGUF files)
     GGML_Q8_0_P  = 1008, // Planar Q8_0: [N, K] contiguous int8 qs followed by [N, K/32] contiguous fp16 scales
     GGML_Q4_0_P  = 1009, // Planar Q4_0: [K/16,2,N] interleaved-nibble dwords, then [K/32,N] fp16 scales
@@ -87,6 +88,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_PLE_BF16_SHARDED: return 1;
         case GGML_I32:    return 1;
         case GGML_Q4_0:   return 32;
+        case GGML_Q2_0:   return 64;
         case GGML_Q5_0:   return 32;
         case GGML_Q8_0:   return 32;
         case GGML_Q8_0_P: return 32;
@@ -97,6 +99,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_Q5_K_P: return 256;
         case GGML_Q6_K:   return 256;
         case GGML_Q6_K_P: return 256;
+        case GGML_IQ1_S:   return 256;
         case GGML_IQ1_M:   return 256;
         case GGML_IQ2_XXS: return 256;
         case GGML_IQ2_XS:  return 256;
@@ -120,6 +123,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_PLE_BF16_SHARDED: return 2;
         case GGML_I32:    return 4;
         case GGML_Q4_0:   return 18;
+        case GGML_Q2_0:   return 18;
         case GGML_Q5_0:   return 22;
         case GGML_Q8_0:   return 34;
         case GGML_Q8_0_P: return 34;
@@ -130,6 +134,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_Q5_K_P: return 176;
         case GGML_Q6_K:   return 210;
         case GGML_Q6_K_P: return 210;
+        case GGML_IQ1_S:   return 50;
         case GGML_IQ1_M:   return 56;
         case GGML_IQ2_XXS: return 66;
         case GGML_IQ2_XS:  return 74;
@@ -163,6 +168,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_BF16:   return "BF16";
         case GGML_I32:    return "I32";
         case GGML_Q4_0:   return "Q4_0";
+        case GGML_Q2_0:   return "Q2_0";
         case GGML_Q5_0:   return "Q5_0";
         case GGML_Q8_0:   return "Q8_0";
         case GGML_Q8_0_P: return "Q8_0_P";
@@ -173,6 +179,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_Q5_K_P: return "Q5_K_P";
         case GGML_Q6_K:   return "Q6_K";
         case GGML_Q6_K_P: return "Q6_K_P";
+        case GGML_IQ1_S:   return "IQ1_S";
         case GGML_IQ1_M:   return "IQ1_M";
         case GGML_IQ2_XXS: return "IQ2_XXS";
         case GGML_IQ2_XS:  return "IQ2_XS";
@@ -332,7 +339,51 @@ inline void dequant_iq4_nl_row(const uint8_t* src, float* dst, int n) {
     }
 }
 
-inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n) {
+inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n,
+                        const uint64_t* iq1s_grid = nullptr) {
+    if (wtype == GGML_Q2_0) {
+        if (n < 0 || n % 64 || (n && (!src || !dst)))
+            throw std::invalid_argument("Q2_0 dequant requires complete 64-element blocks");
+        const int nb = n / 64;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const uint8_t* qs = blk + 2;
+            float* out = dst + static_cast<size_t>(b) * 64;
+            for (int j = 0; j < 64; ++j) {
+                const int q = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
+                out[j] = static_cast<float>(q - 1) * d;
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_IQ1_S) {
+        if (n < 0 || n % 256 || (n && (!src || !dst)))
+            throw std::invalid_argument("IQ1_S dequant requires complete 256-element blocks");
+        if (!iq1s_grid) throw std::invalid_argument("IQ1_S dequant requires iq1s_grid[2048]");
+        const int nb = n / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * 50;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const uint8_t* qs = blk + 2;
+            float* out = dst + static_cast<size_t>(b) * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qh = rd_u16(blk + 34 + 2 * ib);
+                const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+                const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + l]) |
+                                         ((static_cast<uint32_t>(qh >> (3 * l)) & 7u) << 8);
+                    const uint64_t grid = iq1s_grid[idx];
+                    for (int j = 0; j < 8; ++j) {
+                        const int8_t gv = static_cast<int8_t>((grid >> (8 * j)) & 255u);
+                        out[ib * 32 + l * 8 + j] = dl * (static_cast<float>(gv) + delta);
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (wtype == GGML_PLE_INT8_BF16) {
         const int nb = n / 128;
         for (int b = 0; b < nb; ++b) {
@@ -898,6 +949,19 @@ private:
         cfg.arch = meta_s.count("general.architecture") ? meta_s["general.architecture"] : "llama";
         cfg.name = meta_s.count("general.name") ? meta_s["general.name"] : cfg.arch;
         const std::string p = cfg.arch + ".";
+
+        // Native CLI and Wide readers use the original Inkling metadata namespace.
+        // Keep the file's physical layer count intact for geometry validation.
+        if (cfg.arch == "inkling2_loop") {
+            for (const char* suffix : {"context_length", "embedding_length", "block_count", "vocab_size_unpadded"}) {
+                const auto src = meta_i.find(p + suffix);
+                if (src == meta_i.end()) continue;
+                const int64_t value = src->second;
+                const auto [dst, inserted] = meta_i.try_emplace(std::string("inkling2.") + suffix, value);
+                if (!inserted && dst->second != value)
+                    throw std::runtime_error(std::string("Conflicting Inkling metadata for ") + suffix);
+            }
+        }
 
         auto gi = [&](const std::string& suffix, int def) -> int {
             auto it = meta_i.find(p + suffix);

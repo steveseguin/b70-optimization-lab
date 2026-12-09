@@ -1187,7 +1187,8 @@ inline const DeviceLut* device_lut(sycl::queue& q) {
         // Use a dedicated event-producing queue so callers with discard_events
         // never throw errc::invalid on .wait() and never stall behind unrelated work.
         sycl::queue init_q(ctx, dev, sycl::property::queue::in_order{});
-        init_q.memcpy(p, &host_lut(), sizeof(DeviceLut)).wait_and_throw();
+        init_q.memcpy(p, &host_lut(), sizeof(DeviceLut));
+        init_q.wait_and_throw();
         cache.push_back({ctx, dev, p});
     } catch (...) {
         sycl::free(p, ctx);
@@ -1197,13 +1198,15 @@ inline const DeviceLut* device_lut(sycl::queue& q) {
 }
 
 inline constexpr bool supported(uint32_t t) {
-    return t == GGML_IQ1_M || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
+    return t == GGML_IQ1_S || t == GGML_IQ1_M || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
            t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ3_S ||
-           t == GGML_IQ4_XS;
+           t == GGML_IQ4_XS || t == GGML_Q2_0;
 }
 
 inline constexpr size_t block_bytes(uint32_t t) {
     switch (t) {
+        case GGML_Q2_0:    return 18;
+        case GGML_IQ1_S:   return 50;
         case GGML_IQ1_M:   return 56;
         case GGML_IQ2_XXS: return 66;
         case GGML_IQ2_XS:  return 74;
@@ -1216,7 +1219,8 @@ inline constexpr size_t block_bytes(uint32_t t) {
 }
 
 inline size_t row_bytes(uint32_t t, int k) {
-    return static_cast<size_t>(k / 256) * block_bytes(t);
+    return t == GGML_Q2_0 ? static_cast<size_t>(k / 64) * 18u
+                          : static_cast<size_t>(k / 256) * block_bytes(t);
 }
 
 inline uint16_t load_u16(const uint8_t* p) {
@@ -1262,6 +1266,11 @@ template <> struct IqGrid<GGML_IQ3_XXS> {
     using T = uint32_t;
     static constexpr int N = 256;
     static const T* global(const DeviceLut* l) { return l->iq3xxs; }
+};
+template <> struct IqGrid<GGML_IQ1_S> {
+    using T = uint64_t;
+    static constexpr int N = 2048;
+    static const T* global(const DeviceLut* l) { return l->iq1s; }
 };
 template <> struct IqGrid<GGML_IQ1_M> {
     using T = uint64_t;
@@ -1391,6 +1400,24 @@ inline void visit_block_g(const uint8_t* blk, const DeviceLut* lut, const typena
                                  ((signs & (1u << (j + 4))) ? -1.0f : 1.0f);
                 visit(k0 + ib * 32 + l * 8 + j, w1);
                 visit(k0 + ib * 32 + l * 8 + 4 + j, w2);
+            }
+        }
+    } else if constexpr (WType == GGML_IQ1_S) {
+        const float d = half_float(load_u16(blk));
+        const uint16_t qh = load_u16(blk + 34 + 2 * ib);
+        const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        #pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = lbase + ll;
+            const uint32_t idx = static_cast<uint32_t>(blk[2 + ib * 4 + l]) |
+                ((static_cast<uint32_t>(qh >> (3 * l)) & 7u) << 8);
+            const uint64_t grid = gridt[idx];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int8_t gv = static_cast<int8_t>((grid >> (8 * j)) & 255u);
+                visit(k0 + ib * 32 + l * 8 + j,
+                      dl * (static_cast<float>(gv) + delta));
             }
         }
     } else if constexpr (WType == GGML_IQ1_M) {
@@ -1666,6 +1693,136 @@ inline void accumulate_iq3s_pair_float(const uint8_t* gb, const uint8_t* ub,
         au = mac(au, u.db, ru);
     }
 }
+
+inline float q20_lane(const uint8_t* wrow, const float* x, int K, int lane, float acc = 0.0f) {
+    for (int b = 0; b < K / 64; ++b) {
+        const uint8_t* blk = wrow + static_cast<size_t>(b) * 18u;
+        const float d = half_float(load_u16(blk));
+        const int j0 = lane * 4;
+        const uint8_t qv = blk[2 + (j0 >> 2)];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = (qv >> (j * 2)) & 3;
+            acc = mac(acc, static_cast<float>(q - 1) * d, x[b * 64 + j0 + j]);
+        }
+    }
+    return acc;
+}
+
+struct Q20Props {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+};
+
+struct Q20GemmKernel : Q20Props {
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* bias;
+    size_t rb, jobs;
+    int N, K, M;
+    bool add_to_y;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int row = static_cast<int>(job % static_cast<size_t>(N));
+        const int m0 = static_cast<int>(job / static_cast<size_t>(N)) * DENSE_MTILE;
+        const int active = sycl::min(DENSE_MTILE, M - m0);
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const uint8_t* wrow = W + static_cast<size_t>(row) * rb;
+        float acc[DENSE_MTILE] = {};
+        for (int m = 0; m < active; ++m)
+            acc[m] = q20_lane(wrow, X + static_cast<size_t>(m0 + m) * K, K, lane);
+        for (int m = 0; m < active; ++m) {
+            const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+            if (lane == 0) {
+                float v = sum;
+                if (bias) v += bias[row];
+                float& dst = Y[static_cast<size_t>(m0 + m) * N + row];
+                if (add_to_y) dst += v;
+                else dst = v;
+            }
+        }
+    }
+};
+
+template <bool USE_GEGLU>
+struct Q20GateUpKernel : Q20Props {
+    const uint8_t* Wg;
+    const uint8_t* Wu;
+    const float* X;
+    const int32_t* ids;
+    float* out;
+    size_t rb, ebg, ebu, jobs;
+    int jpm, top_k, FF, K, elo, ehi;
+    static float act(float g, float u) {
+        if constexpr (USE_GEGLU) {
+            constexpr float c = 0.7978845608028654f;
+            return 0.5f * g * (1.0f + sycl::tanh(c * (g + 0.044715f * g * g * g))) * u;
+        }
+        return g / (1.0f + sycl::exp(-g)) * u;
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int ff = static_cast<int>(job % static_cast<size_t>(jpm));
+        const size_t mk = job / static_cast<size_t>(jpm);
+        const int m = static_cast<int>(mk / static_cast<size_t>(top_k));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int eid = ids[mk];
+        if (eid < elo || eid >= ehi) {
+            if (lane == 0) out[mk * static_cast<size_t>(FF) + ff] = 0.0f;
+            return;
+        }
+        const size_t le = static_cast<size_t>(eid - elo);
+        const uint8_t* g = Wg + le * ebg + static_cast<size_t>(ff) * rb;
+        const uint8_t* u = Wu ? Wu + le * ebu + static_cast<size_t>(ff) * rb
+                              : Wg + le * ebg + (static_cast<size_t>(FF) + ff) * rb;
+        const float* x = X + static_cast<size_t>(m) * K;
+        const float gv = sycl::reduce_over_group(sg, q20_lane(g, x, K, lane), sycl::plus<float>());
+        const float uv = sycl::reduce_over_group(sg, q20_lane(u, x, K, lane), sycl::plus<float>());
+        if (lane == 0) out[mk * static_cast<size_t>(FF) + ff] = act(gv, uv);
+    }
+};
+
+struct Q20DownKernel : Q20Props {
+    const uint8_t* W;
+    const float* act;
+    const int32_t* ids;
+    const float* wts;
+    float* out;
+    size_t rb, eb, jobs;
+    int top_k, E, FF, elo, ehi;
+    bool add;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int row = static_cast<int>(job % static_cast<size_t>(E));
+        const int m = static_cast<int>(job / static_cast<size_t>(E));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        float sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const size_t mk = static_cast<size_t>(m) * top_k + k;
+            const int eid = ids[mk];
+            if (eid < elo || eid >= ehi) continue;
+            const uint8_t* w = W + static_cast<size_t>(eid - elo) * eb + static_cast<size_t>(row) * rb;
+            const float dot = sycl::reduce_over_group(
+                sg, q20_lane(w, act + mk * static_cast<size_t>(FF), FF, lane), sycl::plus<float>());
+            if (lane == 0) sum = mac(sum, wts[mk], dot);
+        }
+        if (lane == 0) {
+            float& dst = out[static_cast<size_t>(m) * E + row];
+            if (add) dst += sum;
+            else dst = sum;
+        }
+    }
+};
 
 template <uint32_t WType>
 struct GemmKernel {
@@ -2211,8 +2368,8 @@ inline bool aligned4(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u;
 }
 
-inline bool common_dims(int M, int top_k, int ff, int k, int elo, int ehi) {
-    return M > 0 && top_k > 0 && ff > 0 && k > 0 && (k % 256) == 0 &&
+inline bool common_dims(uint32_t type, int M, int top_k, int ff, int k, int elo, int ehi) {
+    return M > 0 && top_k > 0 && ff > 0 && k > 0 && (k % (type == GGML_Q2_0 ? 64 : 256)) == 0 &&
            elo >= 0 && ehi >= elo;
 }
 
@@ -2220,10 +2377,52 @@ inline size_t ceil_div_sz(size_t a, size_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
 }
 
+// The router and matrix shapes are supplied independently at the dispatch boundary.
+// Check byte extents before multiplying them into device pointer offsets.
+inline bool routed_extents_fit(int M, int top_k, int FF, size_t expert_rows,
+                               size_t rb, int elo, int ehi) {
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    const size_t routes = static_cast<size_t>(M) * top_k;
+    const size_t experts = static_cast<size_t>(ehi - elo);
+    return routes <= (limit / sizeof(float)) / static_cast<size_t>(FF) &&
+           (!experts || expert_rows <= (limit / experts) / rb);
+}
+
 template <typename Kernel>
 inline void launch_nd(sycl::queue& q, size_t jobs, Kernel kernel) {
     const size_t groups = ceil_div_sz(jobs, static_cast<size_t>(WG_SG));
+    if (groups > std::numeric_limits<size_t>::max() / (WG_SG * SG))
+        throw std::overflow_error("I-quant work-item count overflow");
     prof_emit(q.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(WG_SG * SG), WG_SG * SG), kernel));
+}
+
+inline void q20_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+                     int N, int K, int M, const float* bias, bool add) {
+    const size_t tiles = ceil_div_sz(static_cast<size_t>(M), static_cast<size_t>(DENSE_MTILE));
+    const size_t jobs = static_cast<size_t>(N) * tiles;
+    launch_nd(q, jobs, Q20GemmKernel{{}, W, X, Y, bias, row_bytes(GGML_Q2_0, K), jobs, N, K, M, add});
+}
+
+inline void q20_gate(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint8_t* Wu,
+                     const float* X, const int32_t* ids, float* out, int M, int top_k,
+                     int FF, int K, int elo, int ehi) {
+    const size_t rb = row_bytes(GGML_Q2_0, K);
+    const size_t ebg = rb * static_cast<size_t>(FF) * (Wu ? 1u : 2u);
+    const size_t ebu = rb * static_cast<size_t>(FF);
+    const size_t jobs = static_cast<size_t>(M) * top_k * FF;
+    if (geglu) launch_nd(q, jobs, Q20GateUpKernel<true>{{}, Wg, Wu, X, ids, out, rb, ebg, ebu, jobs,
+                                                        FF, top_k, FF, K, elo, ehi});
+    else launch_nd(q, jobs, Q20GateUpKernel<false>{{}, Wg, Wu, X, ids, out, rb, ebg, ebu, jobs,
+                                                   FF, top_k, FF, K, elo, ehi});
+}
+
+inline void q20_down(sycl::queue& q, const uint8_t* W, const float* act,
+                     const int32_t* ids, const float* wts, float* out, int M,
+                     int top_k, int E, int FF, bool add, int elo, int ehi) {
+    const size_t rb = row_bytes(GGML_Q2_0, FF);
+    const size_t jobs = static_cast<size_t>(M) * E;
+    launch_nd(q, jobs, Q20DownKernel{{}, W, act, ids, wts, out, rb, rb * static_cast<size_t>(E), jobs,
+                                     top_k, E, FF, elo, ehi, add});
 }
 
 template <uint32_t T>
@@ -2340,14 +2539,22 @@ inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
 
 inline bool try_launch_iquant_gemm(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
+    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
+    const iquant_detail::DeviceLut* owned_lut = nullptr
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W || !X || !Y || N <= 0 || K <= 0 || M <= 0 ||
-        (K % 256) != 0 || !aligned4(X) || !aligned4(Y) || (bias && !aligned4(bias))) return false;
-    const DeviceLut* lut = device_lut(q);
+        K % (wtype == GGML_Q2_0 ? 64 : 256) || !aligned4(X) || !aligned4(Y) ||
+        (bias && !aligned4(bias))) return false;
+    if ((wtype == GGML_Q2_0 || wtype == GGML_IQ1_S) && !q.is_in_order()) return false;
+    if (wtype == GGML_Q2_0) {
+        q20_gemm(q, W, X, Y, N, K, M, bias, add_to_y);
+        return true;
+    }
+    const DeviceLut* lut = owned_lut ? owned_lut : device_lut(q);
     if (!lut) return false;
     switch (wtype) {
+        case GGML_IQ1_S:   gemm_typed<GGML_IQ1_S>(q,W,X,Y,N,K,M,bias,add_to_y,lut); break;
         case GGML_IQ1_M:   gemm_typed<GGML_IQ1_M>(q,W,X,Y,N,K,M,bias,add_to_y,lut); break;
         case GGML_IQ2_XXS: gemm_typed<GGML_IQ2_XXS>(q,W,X,Y,N,K,M,bias,add_to_y,lut); break;
         case GGML_IQ2_XS:  gemm_typed<GGML_IQ2_XS>(q,W,X,Y,N,K,M,bias,add_to_y,lut); break;
@@ -2368,11 +2575,21 @@ inline bool try_launch_iquant_moe_gate_up_act(
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W_gate || !X || !exp_ids || !act_out ||
-        !common_dims(M,top_k,FF_exp,K,exp_lo,exp_hi) || !aligned4(X) ||
+        !common_dims(wtype,M,top_k,FF_exp,K,exp_lo,exp_hi) || !aligned4(X) ||
         !aligned4(exp_ids) || !aligned4(act_out)) return false;
+    if (wtype == GGML_Q2_0 || wtype == GGML_IQ1_S) {
+        const size_t expert_rows = static_cast<size_t>(FF_exp) * (W_up ? 1u : 2u);
+        if (!q.is_in_order() || !routed_extents_fit(M, top_k, FF_exp, expert_rows,
+                                                    row_bytes(wtype, K), exp_lo, exp_hi)) return false;
+    }
+    if (wtype == GGML_Q2_0) {
+        q20_gate(q, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+        return true;
+    }
     const DeviceLut* lut = device_lut(q);
     if (!lut) return false;
     switch (wtype) {
+        case GGML_IQ1_S: gate_typed<GGML_IQ1_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ1_M: gate_typed<GGML_IQ1_M>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ2_XXS: gate_typed<GGML_IQ2_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ2_XS: gate_typed<GGML_IQ2_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
@@ -2393,11 +2610,20 @@ inline bool try_launch_iquant_moe_down_reduce(
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W_down || !act_in || !exp_ids || !exp_wts || !out ||
-        E <= 0 || !common_dims(M,top_k,FF_exp,FF_exp,exp_lo,exp_hi) ||
+        E <= 0 || !common_dims(wtype,M,top_k,FF_exp,FF_exp,exp_lo,exp_hi) ||
         !aligned4(act_in) || !aligned4(exp_ids) || !aligned4(exp_wts) || !aligned4(out)) return false;
+    if (wtype == GGML_Q2_0 || wtype == GGML_IQ1_S) {
+        if (!q.is_in_order() || !routed_extents_fit(M, top_k, FF_exp, static_cast<size_t>(E),
+                                                    row_bytes(wtype, FF_exp), exp_lo, exp_hi)) return false;
+    }
+    if (wtype == GGML_Q2_0) {
+        q20_down(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        return true;
+    }
     const DeviceLut* lut = device_lut(q);
     if (!lut) return false;
     switch (wtype) {
+        case GGML_IQ1_S: down_typed<GGML_IQ1_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
         case GGML_IQ1_M: down_typed<GGML_IQ1_M>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
         case GGML_IQ2_XXS: down_typed<GGML_IQ2_XXS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
         case GGML_IQ2_XS: down_typed<GGML_IQ2_XS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;

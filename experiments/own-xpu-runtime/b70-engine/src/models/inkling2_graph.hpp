@@ -326,6 +326,15 @@ class Inkling2Rank {
         const char *v = std::getenv("B70_INKLING_NV_COMPACT");
         return !v || std::string_view(v) != "0";
     }();
+    bool official_layout = false;
+    bool bf16_embedding = false;
+    uint32_t head_type = GGML_Q6_K;
+    iquant_detail::DeviceLut* general_lut = nullptr;
+    static const char* controller_stem(bool per_block, int j) {
+        constexpr const char* legacy[] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
+        constexpr const char* local[] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"};
+        return per_block ? local[j] : legacy[j];
+    }
     int32_t* group_offsets = nullptr;
     uint16_t *grouped_hidden = nullptr;
     struct RawScales { const uint32_t *gu = nullptr, *dn = nullptr; };
@@ -478,7 +487,7 @@ class Inkling2Rank {
         const auto* addr = weights.at(key);
         if (auto it = scalar_layout.find(addr); it != scalar_layout.end())
             inkling_ops::packed_scalar(dc.q,addr,it->second,int(t.ne[1]),int(t.ne[0]),x,m,y,expert_hidden);
-        else inkling_ops::dense(dc.q,t.type,addr,int(t.ne[1]),int(t.ne[0]),x,m,y);
+        else inkling_ops::dense(dc.q,t.type,addr,int(t.ne[1]),int(t.ne[0]),x,m,y,general_lut);
     }
     // The MoE block of one application. Returns true when it also applied the FFN post-convolution tail (one-token
     // steps through the fused tails); otherwise the caller runs block_convolution over `combined`.
@@ -494,6 +503,11 @@ class Inkling2Rank {
         const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
         const auto *ds = weights.contains(down + ".scale") ? weight_f32(down + ".scale") : nullptr;
         const auto gt = gg.require(gu + ".weight").type, dt = gg.require(down + ".weight").type;
+        if (!official_layout) {
+            inkling_ops::general_experts(dc.q, g, gt, d, dt, gs, ds, x, route_ids, route_weights,
+                                         expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, general_lut);
+            return false;
+        }
         if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds);
         if (compact_nv && physical < 20 && m == 1) {
             const bool raw = raw_scales[physical].gu && raw_scales[physical].dn;
@@ -655,17 +669,38 @@ class Inkling2Rank {
         consume();
     }
 
+    static bool is_official_layout(const GGUFFile& gg) {
+        if (gg.require("output.weight").type != GGML_Q6_K || gg.require("token_embd.weight").type != GGML_Q8_0) return false;
+        for (int p = 0; p < 24; ++p) {
+            const auto prefix = "blk." + std::to_string(p) + ".ffn_";
+            const uint32_t gt = gg.require(prefix + "gate_up_exps.weight").type;
+            const uint32_t dt = gg.require(prefix + "down_exps.weight").type;
+            const uint32_t eg = p < 20 ? GGML_NVFP4 : p < 22 ? GGML_Q5_K : p == 22 ? GGML_Q4_K : GGML_IQ4_XS;
+            const uint32_t ed = p < 20 ? GGML_NVFP4 : p < 23 ? GGML_Q5_0 : GGML_IQ4_NL;
+            if (gt != eg || dt != ed) return false;
+        }
+        return true;
+    }
+
     // Validate before launching kernels with fixed head, loop and expert geometry. Returns the tensors to upload.
     static std::vector<const TensorInfo*> validate_model(GGUFFile& gg) {
         std::vector<const TensorInfo*> model_weights;
         if (gg.cfg.arch != "inkling2" && gg.cfg.arch != "inkling2_loop")
             throw std::invalid_argument("Inkling2Graph requires an Inkling-2-Mini GGUF");
+        const bool loop_alias = gg.meta_i.contains("inkling2_loop.embedding_length");
+        const std::string meta_prefix = loop_alias ? "inkling2_loop." : "inkling2.";
         auto integer = [&](const char* key, int expected) {
-            if (gg.meta_i.at(std::string("inkling2.") + key) != expected)
-                throw std::invalid_argument(std::string("Unsupported Inkling geometry: ") + key);
+            const auto full = meta_prefix + key;
+            const auto it = gg.meta_i.find(full);
+            if (it == gg.meta_i.end() || it->second != expected)
+                throw std::invalid_argument(std::string("Unsupported Inkling geometry: ") + full);
         };
-        integer("embedding_length", width); integer("block_count", 48);
-        integer("loop.core_start", 6); integer("loop.core_end", 18); integer("num_loops", 3);
+        integer("embedding_length", width); integer("block_count", loop_alias ? 24 : 48);
+        if (loop_alias) {
+            integer("loop.varying", 0); integer("loop.start", 6); integer("loop.end", 18); integer("loop.count", 3);
+        } else {
+            integer("loop.core_start", 6); integer("loop.core_end", 18); integer("num_loops", 3);
+        }
         integer("loop.gate_rank", 64); integer("attn_res.block_size", 6);
         integer("shortconv.l_cache", 4); integer("expert_count", experts_per_layer);
         integer("expert_used_count", top_k); integer("expert_feed_forward_length", expert_width);
@@ -674,8 +709,10 @@ class Inkling2Rank {
         integer("attention.value_length", 128); integer("vocab_size", padded_vocab);
         integer("vocab_size_unpadded", vocab);
         auto param = [&](const char* key, float expected) {
-            if (float(gg.meta_f.at(std::string("inkling2.") + key)) != expected)
-                throw std::invalid_argument(std::string("Unsupported Inkling parameter: ") + key);
+            const auto full = meta_prefix + key;
+            const auto it = gg.meta_f.find(full);
+            if (it == gg.meta_f.end() || float(it->second) != expected)
+                throw std::invalid_argument(std::string("Unsupported Inkling parameter: ") + full);
         };
         param("attention.layer_norm_rms_epsilon", 1e-6f); param("attention.qk_clip", std::sqrt(512.f));
         param("attention.relative_clip", 8); integer("attention.log_scale_floor", 8192);
@@ -684,31 +721,48 @@ class Inkling2Rank {
         param("final_logit_softcapping", 30);
         for (int i = 0; i < 48; ++i) {
             auto check = [&](const char* key, int value) {
-                const auto& arr = gg.meta_ia.at(std::string("inkling2.attention.") + key);
-                if (arr.size() != 48 || arr[i] != value)
-                    throw std::invalid_argument(std::string("Unsupported Inkling attention pattern: ") + key);
+                const auto full = meta_prefix + "attention." + key;
+                const auto it = gg.meta_ia.find(full);
+                const int ai = loop_alias ? physical_of(i) : i;
+                if (it == gg.meta_ia.end() || it->second.size() != (loop_alias ? 24u : 48u) ||
+                    ai >= int(it->second.size()) || it->second[ai] != value)
+                    throw std::invalid_argument(std::string("Unsupported Inkling attention pattern: ") + full);
             };
             check("head_count", 24); check("head_count_kv", 8); check("sliding_window_pattern", i % 6 != 5);
         }
         auto shape = [&](const std::string& key, uint32_t type, int k, int n = 1, int e = 1) {
             const auto& t = gg.require(key);
             if (t.type != type || t.ne[0] != unsigned(k) || t.ne[1] != unsigned(n) ||
-                t.ne[2] != unsigned(e) || t.ne[3] != 1)
+                t.ne[2] != unsigned(e) || t.ne[3] != 1 || unsigned(k) % ggml_block_elems(type) ||
+                t.nbytes != ggml_row_bytes(type, k) * size_t(n) * size_t(e))
                 throw std::invalid_argument("Unexpected Inkling weight type or shape: " + key);
             model_weights.push_back(&t);
         };
-        shape("token_embd.weight", GGML_Q8_0, width, padded_vocab);
-        shape("output.weight", GGML_Q6_K, width, padded_vocab);
+        const bool official = is_official_layout(gg);
+        auto general_type = [](uint32_t t) {
+            return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K || t == GGML_Q4_K ||
+                   t == GGML_BF16 || t == GGML_F16 || t == GGML_F32 || t == GGML_IQ4_XS ||
+                   t == GGML_IQ4_NL || t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S ||
+                   t == GGML_IQ1_M || t == GGML_IQ1_S || t == GGML_Q2_0;
+        };
+        const auto emb_type = gg.require("token_embd.weight").type;
+        if (emb_type != GGML_Q8_0 && emb_type != GGML_BF16)
+            throw std::invalid_argument("Unsupported Inkling token_embd.weight type");
+        shape("token_embd.weight", emb_type, width, padded_vocab);
+        const auto& output = gg.require("output.weight");
+        if (!general_type(output.type)) throw std::invalid_argument("Unsupported Inkling output.weight type");
+        shape("output.weight", output.type, width, padded_vocab);
         for (auto key : {"token_embd_norm.weight", "output_norm.weight", "output_res_query.weight"})
             shape(key, GGML_F32, width);
-        for (auto key : {"loop_res_query.weight", "loop_kv_res_query.weight"}) shape(key, GGML_F32, width, 24);
+        if (!loop_alias)
+            for (auto key : {"loop_res_query.weight", "loop_kv_res_query.weight"}) shape(key, GGML_F32, width, 24);
         for (int p = 0; p < 24; ++p) {
             auto prefix = "blk." + std::to_string(p) + ".";
             auto f = [&](const std::string& name, int k, int n = 1) { shape(prefix + name, GGML_F32, k, n); };
             auto mat = [&](const char* name, int k, int n) {
                 auto key = prefix + name;
                 auto type = gg.require(key).type;
-                if (type != GGML_Q8_0 && type != GGML_Q6_K && type != GGML_Q5_K)
+                if (!general_type(type) || (official && type != GGML_Q8_0 && type != GGML_Q6_K && type != GGML_Q5_K))
                     throw std::invalid_argument("Unsupported attention projection: " + key);
                 shape(key, type, k, n);
             };
@@ -729,18 +783,22 @@ class Inkling2Rank {
             if (p > 0) f("attn_res_query.weight", width, p % 6 == 5 ? 3 : 1);
             f("ffn_res_query.weight", width); f("ffn_norm.weight", width);
             f("ffn_gate_inp.weight", width, 128); f("exp_probs_b.bias", 128);
-            shape(prefix + "ffn_gate_up_exps.weight", p < 20 ? GGML_NVFP4 : p < 22 ? GGML_Q5_K :
-                  p == 22 ? GGML_Q4_K : GGML_IQ4_XS, width, 2 * expert_width, 128);
-            shape(prefix + "ffn_down_exps.weight", p < 20 ? GGML_NVFP4 : p < 23 ? GGML_Q5_0 : GGML_IQ4_NL,
-                  expert_width, width, 128);
+            const auto& gut = gg.require(prefix + "ffn_gate_up_exps.weight");
+            const auto& dnt = gg.require(prefix + "ffn_down_exps.weight");
+            if (!official && (!general_type(gut.type) || (dnt.type != GGML_Q5_0 && !general_type(dnt.type))))
+                throw std::invalid_argument("Unsupported Inkling expert weight type at " + prefix);
+            shape(prefix + "ffn_gate_up_exps.weight", gut.type, width, 2 * expert_width, 128);
+            shape(prefix + "ffn_down_exps.weight", dnt.type, expert_width, width, 128);
             for (auto scale : {"ffn_gate_up_exps.scale", "ffn_down_exps.scale"})
-                if (gg.find(prefix + scale) || p < 20) f(scale, 128);
-            if (p >= 6 && p < 18)
-                for (auto mod : {"attn", "k", "v", "mlp"}) {
-                    const auto stem = std::string("loop_") + mod;
-                    f(stem + "_down.weight", width * 2, 64);
-                    f(stem + "_gain.weight", 64, width); f(stem + "_forget.weight", 64, width);
+                if (gg.find(prefix + scale) || (official && p < 20)) f(scale, 128);
+            if (p >= 6 && p < 18) {
+                if (loop_alias) f("loop_msg_query.weight", width, 4);
+                for (int j = 0; j < 4; ++j) {
+                    const std::string stem = controller_stem(loop_alias, j);
+                    f(stem + "down.weight", width * 2, 64);
+                    f(stem + "gain.weight", 64, width); f(stem + "forget.weight", 64, width);
                 }
+            }
         }
         std::sort(model_weights.begin(), model_weights.end(), [](auto a, auto b) { return a->offset < b->offset; });
         return model_weights;
@@ -801,15 +859,17 @@ class Inkling2Rank {
                 continue;
             }
             const int k = int(t->ne[0]), n = int(t->ne[1]);
-            const bool packed = t->name.starts_with("blk.") && t->ne[2] == 1 &&
+            const bool packed = (t->name.starts_with("blk.") || t->name == "output.weight") && t->ne[2] == 1 &&
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
             const bool is_head = t->name == "output.weight";
+            const bool packed_head = is_head && t->type == GGML_Q6_K;
             const bool expert_tensor = t->ne[2] == experts_per_layer;
-            const bool tail = expert_tensor && t->type != GGML_NVFP4;
-            const bool scalar = t->name.ends_with("ffn_gate_inp.weight") || (t->type == GGML_Q5_K && !tail);
+            const bool packed_expert = expert_tensor && rs[0]->official_layout;
+            const bool tail = expert_tensor && packed_expert && t->type != GGML_NVFP4;
+            const bool scalar = t->name.ends_with("ffn_gate_inp.weight") || (rs[0]->official_layout && t->type == GGML_Q5_K && !expert_tensor);
             const bool high16 = scalar && t->type == GGML_F32 && inkling_ops::exact_high16(t->host_ptr,size_t(n)*k);
             const size_t bytes = scalar ? size_t(n)*k*(high16 ? 2 : 4) : tail ? size_t(experts_per_layer) * inkling_ops::packed_tail_bytes(t->type, n, k) :
-                                 is_head ? inkling_ops::head_bytes(n, k) : packed ? inkling_ops::dense_bytes(t->type, n, k) : t->nbytes;
+                                 packed_head ? inkling_ops::head_bytes(n, k) : packed ? inkling_ops::dense_bytes(t->type, n, k) : t->nbytes;
             const bool embd = t->name == "token_embd.weight";
             for (size_t r = 0; r < rs.size(); ++r) {
                 if (embd && rs[r]->host_embed) {
@@ -827,7 +887,7 @@ class Inkling2Rank {
                 dst[r] = rs[r]->alloc<uint8_t>(kept);
                 rs[r]->weights.emplace(t->name, dst[r]);
             }
-            if (expert_tensor) {
+            if (packed_expert) {
                 const int layer = std::stoi(t->name.substr(4));   // "blk.<physical>.ffn_..."
                 if (layer < 0 || layer >= ink_p2p::moe_layers) throw std::runtime_error("Inkling expert tensor layer");
                 const size_t raw_stride = t->nbytes / experts_per_layer;
@@ -847,7 +907,7 @@ class Inkling2Rank {
                 inkling_ops::pack_scalar_rows(t->type,t->host_ptr,n,k,high16,tile.data());
                 copy_all(0, tile.data(), bytes);
                 for (size_t r = 0; r < rs.size(); ++r) rs[r]->scalar_layout.emplace(dst[r],high16);
-            } else if (is_head) {
+            } else if (packed_head) {
                 constexpr int stripe = 2048;
                 PageAlignedBuffer<uint32_t> tile;
                 tile.resize(inkling_ops::head_bytes(stripe, k) / sizeof(uint32_t));
@@ -1038,7 +1098,7 @@ class Inkling2Rank {
     // after mandatory allocations so larger contexts retain the 512 MiB reserve.
     static void load_nv_raw_scales(const std::vector<Inkling2Rank*>& rs) {
         auto& r0 = *rs[0];
-        if (!r0.compact_nv || r0.batch < 512) return;
+        if (!r0.official_layout || !r0.compact_nv || r0.batch < 512) return;
         const char *setting = std::getenv("B70_INKLING_NV_RAW8");
         if (setting && std::string_view(setting) == "0") return;
         constexpr std::array<int,20> order{6,7,8,9,10,11,12,13,14,15,16,17,0,1,2,3,4,5,18,19};
@@ -1201,10 +1261,10 @@ class Inkling2Rank {
         std::vector<Packed> tensors;
         auto& gg = rs[0]->gg;
         const auto &w0 = rs[0]->visit_weights[p];
-        constexpr const char *mods[] = {"attn", "k", "v", "mlp"};
+        const bool per_block = gg.meta_i.contains("inkling2_loop.embedding_length");
         bool exact_all = true;
         for (int j = 0; j < 4 && exact_all; ++j) {
-            const std::string base = w0.prefix + "loop_" + mods[j] + "_";
+            const std::string base = w0.prefix + controller_stem(per_block, j);
             constexpr std::array<std::pair<const char*, int>, 3> specs{{{"down.weight", 0}, {"gain.weight", 1}, {"forget.weight", 2}}};
             for (const auto& [suffix, which] : specs) {
                 Packed target{suffix, which, j, {}};
@@ -1302,8 +1362,25 @@ class Inkling2Rank {
             attn_workspace.scr = alloc<float>(attn_workspace.scr_floats);
         }
 
-        loop_query = weight_f32("loop_res_query.weight");
-        loop_kv_query = weight_f32("loop_kv_res_query.weight");
+        const bool per_block = gg.meta_i.contains("inkling2_loop.embedding_length");
+        if (per_block) {
+            // The local rows are Q,K,V,FFN. The graph consumes Q,FFN and K,V in two banks.
+            float* res = alloc<float>(24 * width);
+            float* kv = alloc<float>(24 * width);
+            for (int p = 6; p < 18; ++p) {
+                const float* src = weight_f32("blk." + std::to_string(p) + ".loop_msg_query.weight");
+                const size_t off = size_t(p - 6) * 2 * width;
+                queue().memcpy(res + off, src, width * sizeof(float));
+                queue().memcpy(res + off + width, src + 3 * width, width * sizeof(float));
+                queue().memcpy(kv + off, src + width, 2 * width * sizeof(float));
+            }
+            queue().wait_and_throw();
+            loop_query = res;
+            loop_kv_query = kv;
+        } else {
+            loop_query = weight_f32("loop_res_query.weight");
+            loop_kv_query = weight_f32("loop_kv_res_query.weight");
+        }
         final_query = weight_f32("output_res_query.weight");
         final_norm = weight_f32("output_norm.weight");
         for (int p = 0; p < 24; ++p) {
@@ -1321,9 +1398,8 @@ class Inkling2Rank {
             w.kconv = get("attn_k_conv"); w.vconv = get("attn_v_conv");
             w.aconv = get("attn_post_conv"); w.fconv = get("ffn_post_conv");
             if (p >= 6 && p < 18) {
-                const char* names[] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
                 for (int j = 0; j < 4; ++j) {
-                    const std::string name(names[j]);
+                    const std::string name(controller_stem(per_block, j));
                     w.down[j] = get(name+"down"); w.gain[j] = get(name+"gain"); w.forget[j] = get(name+"forget");
                 }
             }
@@ -1651,6 +1727,10 @@ class Inkling2Rank {
                     inkling_ops::packed_scalar(q,addr,it->second,rows,block_width,inputs[j],m,dst,expert_hidden);
                     return;
                 }
+                if (!official_layout) {
+                    inkling_ops::dense(q, t.type, addr, rows, block_width, inputs[j], m, dst, general_lut);
+                    return;
+                }
                 const auto it = expanded.find(addr);
                 jobs.jobs[jobs.n++] = {addr, inputs[j], bs.proj_parts + plane * stride, dst, t.type,
                                        rows, it == expanded.end() ? nullptr : it->second};
@@ -1663,7 +1743,7 @@ class Inkling2Rank {
             add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
             if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
             // Prompt steps and checks (2..verify_max rows) read split input planes.
-            const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
+            const bool split = jobs.n && m > 1 && (m <= verify_max || needs_parts(jobs, m));
             if (split) {
                 if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
                 else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
@@ -1728,6 +1808,10 @@ class Inkling2Rank {
         const auto addr = weights.at(key);
         if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
             inkling_ops::packed_scalar(q,addr,it->second,block_width,query_width,bs.att,m,bs.projected,expert_hidden);
+            return false;
+        }
+        if (!official_layout) {
+            inkling_ops::dense(q, t.type, addr, block_width, query_width, bs.att, m, bs.projected, general_lut);
             return false;
         }
         const auto it = expanded.find(addr);
@@ -1869,6 +1953,9 @@ class Inkling2Rank {
           decode_prof(r ? "inkling-decode-r" + std::to_string(r) : std::string("inkling-decode")),
           prefill_prof(r ? "inkling-prefill-r" + std::to_string(r) : std::string("inkling-prefill")),
           capacity(ctx), batch(std::min(ctx, max_step)) {
+        official_layout = is_official_layout(gg);
+        bf16_embedding = gg.require("token_embd.weight").type == GGML_BF16;
+        head_type = gg.require("output.weight").type;
         if (!dc.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Free card memory unavailable (enable ZES_ENABLE_SYSMAN=1)");
         const size_t available = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
@@ -1922,6 +2009,11 @@ class Inkling2Rank {
 
     // Buffers after the weights (same order as the one-card graph so its optional operands see the same free memory).
     void init_buffers() {
+        if (!official_layout) {
+            general_lut = alloc<iquant_detail::DeviceLut>(1);
+            dc.q.memcpy(general_lut, &iquant_detail::host_lut(), sizeof(*general_lut));
+            dc.q.wait_and_throw();
+        }
         init_moe();
         init_blocks(capacity, batch);
     }
@@ -1994,6 +2086,17 @@ class Inkling2Rank {
     // The embedding rows of tokens[0..m) without the table on the card: from the host table's Q8_0 rows, value c =
     // int8 code x half scale of its 32-block (the device lookup's product; 8 x 11 significant bits, so exact in
     // float), copied to embedding. The staging buffer is reused after the step's final wait.
+    struct EmbedBF16 : inkling_ops::dense_detail::KernelProperties {
+        const uint16_t* table;
+        const int32_t* ids;
+        float* output;
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_linear_id();
+            const uint32_t bits = uint32_t(table[size_t(ids[i / width]) * width + i % width]) << 16;
+            output[i] = sycl::bit_cast<float>(bits);
+        }
+    };
+
     void host_embedding(const int32_t* tokens, int m) {
         constexpr size_t row_bytes = size_t(width) / 32 * 34;
         for (int i = 0; i < m; ++i) {
@@ -2047,7 +2150,11 @@ class Inkling2Rank {
         dc.q.memcpy(input_ids, staged_ids.data(), size_t(m) * sizeof(*tokens));
         if (embd_table) host_embedding(tokens, m);
         else {
-            inkling_ops::embedding_q8(dc.q, weights.at("token_embd.weight"), input_ids, m, width, embedding);
+            const auto* table = weights.at("token_embd.weight");
+            if (bf16_embedding) {
+                prof_emit(dc.q.parallel_for(sycl::nd_range<1>(size_t(m) * width, 256),
+                        EmbedBF16{{}, reinterpret_cast<const uint16_t*>(table), input_ids, embedding}));
+            } else inkling_ops::embedding_q8(dc.q, table, input_ids, m, width, embedding);
             if (pics) picture_embedding(tokens, m);
         }
         // The token norm, run by run of token rows when pictures are present (each row's norm stands alone).
@@ -2067,11 +2174,16 @@ class Inkling2Rank {
         const int id_count = rows ? (keep ? rows : 1) : 0;
         if (rows) {
             ScopedProfSink head(prof, "output head");
-            const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight")) +
-                                 inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_sliced ? 0 : head_first);
+            if (head_type == GGML_Q6_K) {
+                const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight")) +
+                                     inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_sliced ? 0 : head_first);
+                inkling_ops::output_q6(dc.q, head_w, head_rows, width, final + size_t(m - rows) * width, rows, logits_buf,
+                                       inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, rows, width));
+            } else {
+                inkling_ops::dense(dc.q, head_type, weights.at("output.weight"), head_rows, width,
+                                   final + size_t(m - rows) * width, rows, logits_buf, general_lut);
+            }
             const int slice_vocab = std::min(head_rows, vocab - head_first);
-            inkling_ops::output_q6(dc.q, head_w, head_rows, width, final + size_t(m - rows) * width, rows, logits_buf,
-                                   inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, rows, width));
             inkling_ops::softcap_argmax(dc.q, logits_buf, rows, head_rows, slice_vocab, 30.0f, next_ids, head_part_ids);
             if (world == 1) {
                 dump_tensor("result_output", logits_buf, vocab, rows, 1, 1, padded_vocab);
@@ -2311,9 +2423,14 @@ public:
         for (int i = 0; i < world; ++i)
             for (int j = 0; j < i; ++j)
                 if (devices[size_t(i)] == devices[size_t(j)]) throw std::invalid_argument("Inkling2Graph: repeated card");
-        if (ctx <= 0 || ctx > gg.meta_i.at("inkling2.context_length") || batch <= 0)
+        const auto context_it = gg.meta_i.contains("inkling2_loop.context_length")
+            ? gg.meta_i.find("inkling2_loop.context_length") : gg.meta_i.find("inkling2.context_length");
+        if (context_it == gg.meta_i.end()) throw std::invalid_argument("Inkling context_length metadata is missing");
+        if (ctx <= 0 || ctx > context_it->second || batch <= 0)
             throw std::invalid_argument("Invalid Inkling context or prefill chunk");
         const auto model_weights = Inkling2Rank::validate_model(gg);
+        if (world > 1 && !Inkling2Rank::is_official_layout(gg))
+            throw std::invalid_argument("Inkling general GGUF currently supports one card only; TP requires the official NVFP4 layout");
         {   // the model's identity for prefix states: its tensor table (names, types, shapes, offsets) and sampled bytes
             // of every tensor's data (ink_state::sample_bytes: its size and four 256-byte windows)
             ink_state::Xxh64 id;
@@ -2350,9 +2467,11 @@ public:
             for (auto* rk : rs) rk->init_tail_buffers(dump_head);
             setup_exchange();
             arith_id = compute_arithmetic_identity();
-            Inkling2Rank::load_prefill_operands(rs, model_weights);
-            Inkling2Rank::load_nv_raw_scales(rs);
-            Inkling2Rank::load_decode_operands(rs, model_weights);
+            if (r0().official_layout) {
+                Inkling2Rank::load_prefill_operands(rs, model_weights);
+                Inkling2Rank::load_nv_raw_scales(rs);
+                Inkling2Rank::load_decode_operands(rs, model_weights);
+            }
             if (b70_prof_enabled())
                 for (auto* rk : rs)
                     std::fprintf(stderr, "[inkling2] rank %d/%d NVFP4 %s, VRAM allocated %zu, free %zu, reserve %zu bytes\n",
@@ -2867,6 +2986,8 @@ public:
     // spec_k: at most this many guesses per check (1..7, Win #62's 7 by default), for the drafter and the lookup.
     void attach_dflash2(const std::string& draft_gguf_path, std::string vocab_list = {}, int spec_k = spec_limit) {
         if (df2) throw std::logic_error("Inkling DFlash-2 drafter already attached");
+        if (!r0().official_layout)
+            throw std::invalid_argument("Inkling DFlash-2 currently requires the official NVFP4 target layout");
         if (spec_k < 1 || spec_k > spec_limit)
             throw std::invalid_argument("Inkling DFlash-2 draft depth must be 1.." + std::to_string(spec_limit));
         if (dump_head) throw std::logic_error("Inkling DFlash-2 cannot be attached when dumping result_output");

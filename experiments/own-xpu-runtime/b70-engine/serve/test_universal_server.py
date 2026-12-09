@@ -1,7 +1,9 @@
-"""CPU-only tests for parallel Arcane replica startup."""
+"""CPU-only tests for Arcane replica startup and wide serving."""
 import concurrent.futures
 import contextlib
 import io
+import json
+import queue
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -181,6 +183,256 @@ class P2pArgTest(unittest.TestCase):
         self.assertEqual(captured["cmd"][captured["cmd"].index("--p2p") + 1], "off")
         self.assertEqual(captured["env"].get("B70_TP_P2P"), "0")
         self.assertEqual(w.p2p, "off")
+
+
+class WidePipe(server.EngineWorker):
+    """Exercise the real READY/command/reply parser with a deterministic greedy model."""
+
+    def __init__(self, *, mtp=2, advertised=True, ctx=32):
+        flag = "" if advertised is None else f" wide_mtp={int(advertised)}"
+        self.reply = (f"@@READY arch=qwen4exp ctx={ctx} eos=999 slots=2 "
+                      f"mtp={mtp} spec=mtp{flag}\n").encode()
+        self.commands = []
+        self.on_wm = None
+        self.accept_limit = {}
+        with patch.object(server.subprocess, "Popen"):
+            super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=2, slots=2)
+
+    def _readline_bytes(self):
+        reply, self.reply = self.reply, None
+        return reply
+
+    def _write_all(self, data):
+        fields = data.decode("ascii").split()
+        cmd = fields[0]
+        if cmd == "R":
+            self.reply = b"@@OK\n"
+            self.commands.append((cmd, []))
+            return
+        rows = [tuple(map(int, field.split(":"))) for field in fields[2:]]
+        if int(fields[1]) != len(rows):
+            raise AssertionError(f"Wrong row count in {data!r}")
+        self.commands.append((cmd, rows))
+        if cmd == "W":
+            tokens = [str(tok + 1) for _, _, tok in rows]
+            label = "@@WTOK"
+        elif cmd == "WM":
+            if self.on_wm:
+                override = self.on_wm()
+                if override is not None:
+                    self.reply = override
+                    return
+            tokens = []
+            for slot, _, tok, cap in rows:
+                n = min(self.mtp + 1, cap, self.accept_limit.get(slot, cap))
+                tokens.append(",".join(str(tok + i + 1) for i in range(n)))
+            label = "@@WMTOK"
+        else:
+            raise AssertionError(f"Unexpected wire command {data!r}")
+        self.reply = (" ".join([label, *tokens, "0.25"]) + "\n").encode()
+
+
+class WideMtpServingTest(unittest.TestCase):
+    def setUp(self):
+        self.worker = WidePipe()
+        self.sched = server.ContinuousBatchScheduler(self.worker)
+        self.addCleanup(self.sched.close)
+
+    def result(self, req):
+        tokens = []
+        while True:
+            kind, value = req.out_queue.get(timeout=2)
+            if kind == "err":
+                raise value
+            if kind == "done":
+                self.assertEqual(value[1], len(tokens))
+                return tokens, value[0]
+            self.assertEqual(kind, "tok")
+            tokens.append(value)
+
+    def http(self, path, body=None, *, pieces=None):
+        class Tokenizer:
+            def encode(self, text, parse_special=True):
+                return [999] if text.startswith("<|") else list(text.encode())
+
+            def piece_bytes(self, tid):
+                return (pieces or {}).get(tid, bytes([tid]))
+
+        pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.worker, self.sched)])
+        handler = server.make_http_handler(pool, Tokenizer(), "mock", "fake-model", ["0"], 0)
+        h = handler.__new__(handler)
+        h.path = path
+        h.wfile = io.BytesIO()
+        h.send_response = Mock()
+        h.send_header = h.end_headers = Mock()
+        if body is None:
+            h.do_GET()
+        else:
+            raw = json.dumps(body).encode()
+            h.rfile = io.BytesIO(raw)
+            h.headers = {"Content-Length": str(len(raw))}
+            h.do_POST()
+        h.send_response.assert_called_once_with(200)
+        return h.wfile.getvalue()
+
+    def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
+        # Slot 0 gets two verified tokens including its stop. Slot 1 accepts only one
+        # on the very same tick and must resume at its own position.
+        self.worker.accept_limit[1] = 1
+        with self.sched._cond:
+            stopped = self.sched.submit([10], 3, [13])
+            limited = self.sched.submit([50], 5, [])
+        self.assertEqual(self.result(stopped), ([11, 12], "stop"))
+        self.assertEqual(self.result(limited), ([51, 52, 53, 54, 55], "length"))
+        self.assertEqual(self.worker.commands, [
+            ("W", [(0, 0, 10), (1, 0, 50)]),
+            ("WM", [(0, 1, 11, 2), (1, 1, 51, 3)]),
+            ("WM", [(1, 2, 52, 3)]),
+            ("WM", [(1, 3, 53, 2)]),
+            ("W", [(1, 4, 54)]),
+        ])
+        self.sched.close()  # account for the last dispatch before inspecting /health
+        health = json.loads(self.http("/health"))
+        replica = health["replica_status"][0]
+        self.assertTrue(health["wide_mtp"])
+        self.assertTrue(replica["wide_mtp"])
+        self.assertEqual(health["mtp"], 2)
+        self.assertEqual(replica["wide_mtp_steps"], 3)
+        self.assertEqual(replica["wide_mtp_rows"], 4)
+        self.assertEqual(replica["wide_mtp_tokens"], 5)
+        for counter in ("wide_mtp_steps", "wide_mtp_rows", "wide_mtp_tokens"):
+            self.assertEqual(health[counter], replica[counter])
+        self.assertEqual(replica["wide_prefill_positions"], 2)
+        self.assertEqual(replica["wide_output_tokens"], 7)
+        self.assertEqual(replica["max_batch_seen"], 2)
+
+    def test_stop_in_middle_of_verified_row_drops_suffix_and_reuses_slot(self):
+        with self.sched._cond:
+            first = self.sched.submit([10], 8, [13])
+            peer = self.sched.submit([50], 4, [])
+            next_req = self.sched.submit([70], 2, [])
+        self.assertEqual(self.result(first), ([11, 12], "stop"))
+        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
+        self.assertEqual(self.result(next_req), ([71, 72], "length"))
+        self.assertEqual(next_req.slot, first.slot)
+        self.assertIn(("W", [(first.slot, 0, 70)]), self.worker.commands)
+
+    def test_prefill_and_context_boundary_use_plain_w(self):
+        self.worker.ctx = 4
+        with self.sched._cond:
+            first = self.sched.submit([1, 2, 3], 20, [])
+            peer = self.sched.submit([50], 20, [])
+        self.assertEqual(self.result(first), ([4, 5], "length"))
+        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
+        for cmd, rows in self.worker.commands:
+            for slot, pos, _tok, *cap in rows:
+                self.assertLess(pos, self.worker.ctx)
+                if slot == first.slot:
+                    self.assertEqual(cmd, "W")
+                if cap:
+                    self.assertLessEqual(cap[0], self.worker.ctx - pos)
+
+    def test_cancel_in_flight_keeps_peer_and_reclaims_slot(self):
+        cancelled = threading.Event()
+        self.worker.on_wm = cancelled.set
+        with self.sched._cond:
+            interrupted = self.sched.submit([10], 7, [], cancel_event=cancelled)
+            peer = self.sched.submit([50], 4, [])
+            next_req = self.sched.submit([70], 1, [])
+        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
+        self.assertEqual(self.result(next_req), ([71], "length"))
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(interrupted.out_queue.get(timeout=2), ("tok", 11))
+        try:
+            remaining = interrupted.out_queue.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.assertEqual(remaining[0], "done")
+        self.assertEqual(next_req.slot, interrupted.slot)
+
+    def test_disabled_wide_mtp_uses_w(self):
+        for options in ({"advertised": False}, {"mtp": 0}):
+            with self.subTest(options=options):
+                worker = WidePipe(**options)
+                sched = server.ContinuousBatchScheduler(worker)
+                try:
+                    self.assertEqual(self.result(sched.submit([40], 4, [])), ([41, 42, 43, 44], "length"))
+                    self.assertEqual([cmd for cmd, _ in worker.commands], ["W"] * 4)
+                finally:
+                    sched.close()
+
+    def test_legacy_ready_reports_effective_depth(self):
+        self.assertTrue(WidePipe(advertised=None, mtp=2).wide_mtp)
+        self.assertFalse(WidePipe(advertised=None, mtp=0).wide_mtp)
+
+    def test_explicit_unsupported_reply_falls_back_at_same_position(self):
+        self.worker.on_wm = lambda: b"@@ERR no_wide_mtp\n"
+        self.assertEqual(self.result(self.sched.submit([40], 4, [])), ([41, 42, 43, 44], "length"))
+        self.assertEqual(self.worker.commands, [
+            ("W", [(0, 0, 40)]),
+            ("WM", [(0, 1, 41, 3)]),
+            ("W", [(0, 1, 41)]), ("W", [(0, 2, 42)]), ("W", [(0, 3, 43)]),
+        ])
+
+    def test_rejects_bad_wm_responses(self):
+        for reply in (b"@@WTOK 1 2 0.1", b"@@WMTOK 2 0.1", b"@@WMTOK 2, 5 0.1",
+                      b"@@WMTOK 1,2,3 4 0.1", b"@@WMTOK -1 3 0.1",
+                      b"@@WMTOK 1 2,3", b"@@ERR needs_reset"):
+            with self.subTest(reply=reply):
+                self.worker.on_wm = lambda: reply
+                with self.assertRaises(RuntimeError):
+                    self.worker.wide_mtp_step([(0, 1, 10, 2), (1, 2, 40, 2)])
+                self.assertTrue(self.worker.wide_mtp)
+
+    def test_failed_wm_fails_other_active_slots_before_reuse(self):
+        self.worker.on_wm = lambda: b"@@ERR failed WM: synthetic error"
+        with self.sched._cond:
+            decode = self.sched.submit([10], 7, [])
+            prefill = self.sched.submit([20, 21, 22], 4, [])
+        for req in (decode, prefill):
+            with self.assertRaisesRegex(RuntimeError, "synthetic error"):
+                self.result(req)
+        self.assertEqual(self.result(self.sched.submit([70], 1, [])), ([71], "length"))
+        commands = [cmd for cmd, _ in self.worker.commands]
+        self.assertEqual(commands[commands.index("WM"):], ["WM", "R", "W"])
+
+    def test_streams_all_verified_tokens_and_stops_across_pieces(self):
+        for stop, expected, reason in ((None, "ABCD", "length"), (["CD"], "AB", "stop")):
+            with self.subTest(stop=stop):
+                body = {"prompt": "@", "stream": True, "max_tokens": 4}
+                if stop:
+                    body["stop"] = stop
+                raw = self.http("/v1/completions", body)
+                frames = [line.removeprefix(b"data: ") for line in raw.splitlines() if line]
+                self.assertEqual(frames.pop(), b"[DONE]")
+                choices = [json.loads(frame)["choices"][0] for frame in frames]
+                self.assertEqual("".join(c["text"] for c in choices), expected)
+                if stop is None:
+                    self.assertEqual([c["text"] for c in choices[:-1]], list(expected))
+                self.assertEqual(choices[-1]["finish_reason"], reason)
+        self.assertEqual(sum(cmd == "WM" for cmd, _ in self.worker.commands), 2)
+
+    def test_nonstream_stop_inside_token_and_zero_budget(self):
+        body = {"prompt": "@", "max_tokens": 8, "stop": "CD"}
+        raw = self.http("/v1/completions", body, pieces={66: b"bC", 67: b"Dtail"})
+        choice = json.loads(raw)["choices"][0]
+        self.assertEqual((choice["text"], choice["finish_reason"]), ("Ab", "stop"))
+        self.assertIn("WM", [cmd for cmd, _ in self.worker.commands])
+        self.worker.commands.clear()
+        raw = self.http("/v1/completions", {"prompt": "@", "max_tokens": 0})
+        obj = json.loads(raw)
+        self.assertEqual(obj["choices"][0]["text"], "")
+        self.assertEqual(obj["choices"][0]["finish_reason"], "length")
+        self.assertEqual(obj["usage"]["completion_tokens"], 0)
+        self.assertEqual(self.worker.commands, [])
+
+    def test_http_stop_token_ids_drop_verified_suffix(self):
+        raw = self.http("/v1/completions", {"prompt": "@", "max_tokens": 4, "stop_token_ids": [67]})
+        obj = json.loads(raw)
+        self.assertEqual(obj["choices"][0]["text"], "AB")
+        self.assertEqual(obj["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(obj["usage"]["completion_tokens"], 2)
 
 
 if __name__ == "__main__":
