@@ -105,6 +105,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
+    if (tok && tok->is_lfm3_chat()) std::printf(" lfm3_chat=1");
     std::printf(" %s%s\n", eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -164,6 +165,49 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 }
             } catch (const std::exception& e) {
                 reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
+            }
+        } else if (cmd == "LC") {
+            // Tokenizer-only: LFM3's native template owns BOS, framing and stop IDs.
+            if (!tok || !tok->is_lfm3_chat()) {
+                reply("@@ERR no_lfm3_chat");
+                continue;
+            }
+            if (fields.size() < 2 || (fields[1] != "0" && fields[1] != "1")) {
+                reply("@@ERR bad_lfm3_chat");
+                continue;
+            }
+            try {
+                std::vector<b70::ChatMessage> messages;
+                messages.reserve(fields.size() - 2);
+                bool valid = true;
+                for (size_t i = 2; i < fields.size(); ++i) {
+                    const auto field = fields[i];
+                    const auto colon = field.find(':');
+                    const auto role = field.substr(0, colon);
+                    std::string body;
+                    if (colon == field.npos || (role != "system" && role != "user" && role != "assistant")
+                            || !hex_decode(field.substr(colon + 1), body)) {
+                        valid = false;
+                        break;
+                    }
+                    messages.push_back({std::string(role), std::move(body)});
+                }
+                if (!valid) {
+                    reply("@@ERR bad_lfm3_chat");
+                    continue;
+                }
+                std::vector<int32_t> stops;
+                const auto ids = tok->encode_chat(messages, fields[1] == "1", &stops);
+                std::string out = "@@LCHAT ";
+                if (stops.empty()) out += "-";
+                for (size_t i = 0; i < stops.size(); ++i) {
+                    if (i) out += ",";
+                    out += std::to_string(stops[i]);
+                }
+                for (int32_t id : ids) out += " " + std::to_string(id);
+                reply(out);
+            } catch (const std::exception& e) {
+                reply("@@ERR failed LC: " + one_line(e.what()));
             }
         } else if (cmd == "D") {
             try {
