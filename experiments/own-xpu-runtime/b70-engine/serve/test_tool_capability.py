@@ -62,6 +62,16 @@ class ToolCapabilityTests(unittest.TestCase):
         with response:
             return response.getcode(), response.headers, response.read()
 
+    def test_required_tool_choice_without_tools_across_native_arches(self):
+        for arch in ("qwen4exp", "inkling2", "inkling2_loop", "lfm3"):
+            self.pool.primary.engine.arch = arch
+            for stream in (False, True):
+                with self.subTest(arch=arch, stream=stream):
+                    status, headers, raw = self.post(stream=stream, tool_choice="required")
+                    self.assertEqual(status, 400)
+                    self.assertIn(b"not supported", raw)
+        self.assertEqual(self.pool.acquisitions, 0)
+
     def test_structured_turns_reject_before_acquiring_replica(self):
         cases = (
             {"tools": [{"type": "function", "function": {"name": "status"}}], "tool_choice": "none"},
