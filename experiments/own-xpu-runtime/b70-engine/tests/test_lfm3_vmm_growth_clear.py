@@ -6,8 +6,8 @@ import shlex
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-GRAPH = ROOT / "experiments/own-xpu-runtime/b70-engine/src/models/lfm3_graph.hpp"
+ENGINE = Path(__file__).resolve().parents[1]
+GRAPH = ENGINE / "src/models/lfm3_graph.hpp"
 text = GRAPH.read_text()
 begin = text.index("    void ensure_vmm_kv(int end_pos) {")
 end = text.index("\n    }\n", begin) + len("\n    }")
@@ -105,4 +105,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run([str(exe), row, "0" if setting == "1" else "1", mode],
                                env=env, check=True)
                 count += 1
-    print(f"{count} LFM3 VMM growth cases passed (host stubs only)")
+    subprocess.run([*cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                    *flags, str(cpp), "-o", str(exe)], check=True)
+    env = {**os.environ, "B70_LFM3_SKIP_NEW_KV_CLEAR": "1"}
+    subprocess.run([str(exe), "1024", "0", "static"], env=env, check=True)
+    print(f"{count} LFM3 VMM growth cases and one non-Level Zero stub case passed")
