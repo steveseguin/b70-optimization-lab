@@ -7,6 +7,7 @@
 #include "dense_graph.hpp"
 #include "gemma4_graph.hpp"
 #include "qwen35_graph.hpp"
+#include "lfm3_graph.hpp"
 
 #include <memory>
 #include <vector>
@@ -15,6 +16,11 @@ namespace b70 {
 
 std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {
+    if (gguf.cfg.arch == "lfm3") {
+        if (cards.size() != 1 || num_slots != 1)
+            throw std::invalid_argument("LFM3 requires exactly one GPU and one sequence slot");
+        return std::make_unique<Lfm3Graph>(gguf, cards.front(), ctx_limit, use_q8_kv);
+    }
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 

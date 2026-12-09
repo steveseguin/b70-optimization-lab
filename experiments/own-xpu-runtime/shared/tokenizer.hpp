@@ -512,7 +512,7 @@ public:
         };
         add_id(eos_id);
         add_id(eot_id);
-        if (is_qwen_chat_arch() || is_minicpm5_chat()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat()) {
             add_id(token_id("<|im_end|>"));
             add_id(token_id("<|endoftext|>"));
         } else if (arch == "gemma4") {
@@ -534,6 +534,7 @@ public:
 
     // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
     bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
+    bool is_lfm3_chat() const { return arch == "lfm3"; }
     // Pre-tokenizer types that the reference splits with the GPT-4o expression (gpt4o::split_collapsed).
     bool uses_gpt4o_pre() const {
         return pre_type == "gpt-4o" || pre_type == "llama4" || pre_type == "inkling" || pre_type == "inkling2";
@@ -605,6 +606,10 @@ public:
         if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
+        if (is_lfm3_chat()) {
+            lfm3_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
             if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) {
                 s += tokens[static_cast<size_t>(bos_id)];
@@ -680,6 +685,10 @@ public:
             auto ids = encode(piece, false, allow_special);
             out.insert(out.end(), ids.begin(), ids.end());
         };
+        if (is_lfm3_chat()) {
+            lfm3_chat_parts(msgs, enable_thinking, append);
+            return out;
+        }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
             if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) out.push_back(bos_id);
             for (const auto& m : msgs) {
@@ -815,6 +824,56 @@ private:
         return pre_type == "minicpm5";
     }
 
+    // Text-only branches of the LFM3 GGUF chat template. Only the template can emit control tokens.
+    template<class Append>
+    void lfm3_chat_parts(const std::vector<ChatMessage>& msgs, bool thinking, Append append) const {
+        if (bos_id < 0 || bos_id >= vocab_size()) throw std::runtime_error("LFM3 BOS outside vocabulary");
+        append(tokens[static_cast<size_t>(bos_id)], true);
+        size_t last_user = msgs.size();
+        for (size_t i = 0; i < msgs.size(); ++i) if (msgs[i].role == "user") last_user = i;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (i == 0 && m.role == "system" && m.content.empty()) continue;
+            append("<|im_start|>", true);
+            if (m.role == "assistant") {
+                append("assistant\n", false);
+                std::string_view body = m.content;
+                constexpr std::string_view close = "</think>";
+                const size_t end = body.rfind(close);
+                if (i < last_user && last_user != msgs.size()) {
+                    if (end != body.npos) {
+                        body.remove_prefix(end + close.size());
+                        const auto first = body.find_first_not_of(" \n\r\t\v\f");
+                        if (first == body.npos) body = {};
+                        else body = body.substr(first, body.find_last_not_of(" \n\r\t\v\f") - first + 1);
+                    }
+                    append("<think></think>", true);
+                } else if (end == body.npos) {
+                    append("<think></think>", true);
+                } else {
+                    if (body.starts_with("<think>")) {
+                        append("<think>", true);
+                        body.remove_prefix(7);
+                    }
+                    const auto closing = body.rfind(close);
+                    append(body.substr(0, closing), false);
+                    append(close, true);
+                    body.remove_prefix(closing + close.size());
+                }
+                append(body, false);
+            } else if (m.role == "tool" && m.content.find("<tool_response>") == std::string::npos) {
+                append("tool\n<tool_response>\n" + m.content + "\n</tool_response>", false);
+            } else {
+                append(m.role + "\n" + m.content, false);
+            }
+            append("<|im_end|>", true);
+            append("\n", false);
+        }
+        append("<|im_start|>", true);
+        append("assistant\n", false);
+        append(thinking ? "<think>" : "<think></think>", true);
+    }
+
     static const char* require_effort(std::string_view effort) {
         const char* eff = normalize_reasoning_effort(effort);
         if (!eff) {
@@ -912,7 +971,7 @@ private:
     int pre_max_digits() const {
         if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
             pre_type == "deepseek-v3" || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
-            pre_type == "minicpm5") {
+            pre_type == "minicpm5" || pre_type == "lfm2") {
             return 3;
         }
         // Qwen2 / Qwen3 / Qwen3.5 / Qwen4 split digits 1-by-1
@@ -1116,6 +1175,17 @@ private:
 
         const size_t N = cps.size();
         const int max_digits = pre_max_digits();
+        // lfm2 uses the Llama-3 expression: Unicode letters exclude combining marks.
+        const bool lfm2 = pre_type == "lfm2";
+        const auto letter = [lfm2](uint32_t c) {
+            if (!lfm2) return is_unicode_letter_or_mark(c);
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || gpt4o::code_point_class(c) == 0xD2;
+        };
+        const auto number = [lfm2](uint32_t c) {
+            if (!lfm2) return is_unicode_number(c);
+            return (c >= '0' && c <= '9') || gpt4o::code_point_class(c) == 0xD1;
+        };
+
         size_t i = 0;
         while (i < N) {
             const uint32_t cp = cps[i];
@@ -1139,34 +1209,34 @@ private:
             }
 
             // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-            if (is_unicode_letter_or_mark(cp)) {
+            if (letter(cp)) {
                 size_t j = i + 1;
-                while (j < N && is_unicode_letter_or_mark(cps[j])) ++j;
+                while (j < N && letter(cps[j])) ++j;
                 spans.emplace_back(offs[i], offs[j]);
                 i = j;
                 continue;
             }
-            if (cp != '\r' && cp != '\n' && !is_unicode_number(cp) &&
-                i + 1 < N && is_unicode_letter_or_mark(cps[i + 1])) {
+            if (cp != '\r' && cp != '\n' && !number(cp) &&
+                i + 1 < N && letter(cps[i + 1])) {
                 size_t j = i + 2;
-                while (j < N && is_unicode_letter_or_mark(cps[j])) ++j;
+                while (j < N && letter(cps[j])) ++j;
                 spans.emplace_back(offs[i], offs[j]);
                 i = j;
                 continue;
             }
 
             // 3. \p{N}{1,max_digits}
-            if (is_unicode_number(cp)) {
+            if (number(cp)) {
                 size_t j = i + 1;
-                while (j < N && static_cast<int>(j - i) < max_digits && is_unicode_number(cps[j])) ++j;
+                while (j < N && static_cast<int>(j - i) < max_digits && number(cps[j])) ++j;
                 spans.emplace_back(offs[i], offs[j]);
                 i = j;
                 continue;
             }
 
             // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-            auto is_sym = [](uint32_t c) noexcept {
-                return !is_unicode_ws(c) && !is_unicode_letter_or_mark(c) && !is_unicode_number(c);
+            auto is_sym = [&](uint32_t c) noexcept {
+                return !is_unicode_ws(c) && !letter(c) && !number(c);
             };
             if (is_sym(cp) || (cp == ' ' && i + 1 < N && is_sym(cps[i + 1]))) {
                 size_t j = (cp == ' ') ? (i + 1) : i;
@@ -1442,7 +1512,7 @@ private:
             }
             std::vector<int32_t> piece_ids;
             std::string surf;
-            const bool ignore_merges = (pre_type == "minicpm5");
+            const bool ignore_merges = (pre_type == "minicpm5" || pre_type == "lfm2");
             for (const auto& [st, en] : spans) {
                 if (ignore_merges) {
                     surf.clear();
