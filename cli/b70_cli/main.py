@@ -31,6 +31,7 @@ from .planner import (
     VALID_QUALITIES,
     LaunchOptions,
     build_launch_plan,
+    normalize_mtp_weights,
     parse_ctx_size,
     pick_free_port,
     start_worker,
@@ -112,6 +113,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter / MTP (run plain target).")
     p.add_argument("--mtp", type=int, choices=tuple(range(8)), default=None, help="MTP speculative draft depth 0..7 (native b70_engine, e.g. qwen4exp).")
+    p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
     p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
@@ -168,6 +170,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         ctxkeeper_budget=args.ctxkeeper_budget,
         ctxkeeper_recipe=args.ctxkeeper_recipe,
         mtp=getattr(args, "mtp", None),
+        mtp_weights=getattr(args, "mtp_weights", None),
         mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
         mtp_tau=getattr(args, "mtp_tau", None),
         mtp_tau_cum=getattr(args, "mtp_tau_cum", None),
@@ -430,6 +433,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
         args.port = port
 
+    mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
+    if mtp_weights is not None and not args.model:
+        raise ValueError("--mtp-weights requires an initial model for serve")
     initial_load = None
     if args.model:
         entry = _ensure_model_present(args.model, yes=args.yes)
@@ -450,6 +456,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctxkeeper_budget": args.ctxkeeper_budget,
             "ctxkeeper_recipe": args.ctxkeeper_recipe,
             "mtp": args.mtp,
+            "mtp_weights": mtp_weights,
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
             "mtp_tau_cum": args.mtp_tau_cum,
@@ -481,6 +488,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.append("--no-drafter")
         if args.mtp is not None:
             cmd.extend(["--mtp", str(args.mtp)])
+        if mtp_weights is not None:
+            cmd.extend(["--mtp-weights", mtp_weights])
         if args.mtp_adaptive:
             cmd.append("--mtp-adaptive")
         if args.mtp_tau is not None:
@@ -563,6 +572,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_budget": args.ctxkeeper_budget,
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
         "mtp": args.mtp,
+        "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,
         "mtp_tau_cum": args.mtp_tau_cum,

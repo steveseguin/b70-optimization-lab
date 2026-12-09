@@ -211,18 +211,26 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### X. Active Priority Queue (Strict ~25–35 Min Waves)
+### X. Completed Wave-9H (13-Min Zero-Opus Wave — Hardware-MMU `2 MiB` Unified Paged KV Pool Live on Card 5 + `--mtp-weights` CLI Wiring + PR `#200`/`#206`/`#207` Closed!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **9H-A** | **Hardware-MMU `2 MiB` Unified Paged KV Pool (`shared/xe2_vmm_kv.hpp` + `shared/test_vmm_kv_gpu.cpp`, `xe-serve` RFC `#25` Foundation)** | **DONE (Live Card-5 Verified)** | Codex `high` (`7m 50s`, `0` warnings under `-Werror`, `0 B` VRAM leaked, `0` new kernel journal entries on stock host `NEO 26.22` `1.15.38646+7`): dynamic Level Zero `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap` / `zeVirtualMemSetAccessAttribute` with strict `512 MiB` VRAM reserve guard & full partial-failure rollback. **LIVE Card 5:** `vmm_supported=true` (`2 MiB` hardware pages), `8` slots reserved **`4 GiB`** virtual address space at **`0 B`** physical VRAM, flat-pointer `128-GRF`/`SG16` SYCL kernels across non-contiguous physical pages passed **`0` mismatches** (`1.57M` words/slot), Slot 7 reused all `6 MiB` released by Slot 0 with **`additional_creates=0`**, all 3 fault-injection rollbacks (`physical_create`, `after_successful_map`, `set_access`) + cap & VRAM reserve guards **PASS**! |
+| **9H-B** | **First-Class `--mtp-weights` CLI Forwarding (`cli/b70_cli/main.py`, `planner.py`, `daemon.py`, `cli/test_b70.py`) + Closed Landed PRs `#200`, `#206`, `#207`** | **DONE (73/73 Tests PASS)** | Neon direct + Codex `high` audit (`4m 10s`): `--mtp-weights` wired across `b70 run`/`serve`/`switch`/`load`/`b70d` (caller-CWD/tilde resolution, fail-closed validation before stopping active workers, rejection on Inkling/llama/non-`qwen4exp`, `B70_MTP_WEIGHTS` fallback for older server bundles); **`73/73` `cli/` tests PASS**; closed PRs `#200`, `#206`, `#207` with exact commit refs. |
+
+---
+
+### Y. Active Priority Queue (Strict ~25–35 Min Waves)
 
 #### P0 — Completed Quick CLI UX Polish (10-Min Neon Direct + Codex `high` Audit + `1m 57s` Host-TU Rebuild!)
 | ID | Task | Status | Verified Results |
 |---|---|---|---|
 | **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `daemon.py`, `cli/test_b70.py`, `serve/test_universal_server.py`) | **DONE (Live 2-Card Verified)** | Neon direct + Codex `high` audit (`1m 41s`, all 5 findings fixed) + `1m 57s` incremental host-TU rebuild (`0` warnings, `0` spills): `--p2p auto\|off` & `--no-p2p` override `B70_TP_P2P` when set (honor env when omitted), print `p2p=auto\|off` in `--print-dispatch`, exit `2` on invalid/attached values, forward cleanly through `b70 run`/`serve`/`switch`/`load`/`daemon.py` & `universal_server.py` (with `B70_TP_P2P` fallback for older bundles). `cli` `66/66` OK, `serve` `57/57` OK; **LIVE `2× XeBit4` (Cards 0,1): default auto-P2P == `--no-p2p` 100% BIT-EXACT (`len=664`), `TOTAL_NEW_GPU_FAULTS=0`!** |
 
-#### P1 — Next High-ROI Parallel Feature Waves (Wave-9H NEXT!)
+#### P1 — Next High-ROI Parallel Feature Waves (Wave-9I NEXT!)
 | Tier / ID | Task | Why / Impact |
 |---|---|---|
-| **PRs + CLI/Catalog (W9H-A)** | **Clean Open PR Triage Batch (`#192`, `#203`, `#204`, `#153`, `#211`, close already-landed `#200`/`#206`/`#207`) + `cli/b70_cli/catalog.py` & `planner.py` `v1.2` Model Promotions (`MiniCPM5-2B`, `Gemma-4 E4B`, `LFM3-1.7B-NVFP4`, `Inkling-2-Mini IQ2_S`, `Ternary-Bonsai 27B`, `"1207"` `--mtp-weights`, native Inkling serve)** | Cleans out the PR backlog and prepares `arcane-v1.2-universal` (`94 MiB`, `3.5×` smaller than `v1.1`, 6 new models, `25.9×` preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill)! |
-| **T2-2 (W9H-B)** | **Hardware-MMU 2 MiB Unified Paged KV Pool Prototype (`xe-serve` RFC `#25`, Level Zero `zeVirtualMemReserve`/`zePhysicalMemCreate`/`zeVirtualMemMap`)** | Fixed slot VAs backed by dynamic 2 MiB physical VRAM pages -> lets dual-slot DFlash-2 / multi-slot `256K` virtual contexts fit in less VRAM than static `C=1`! |
+| **T2-2b (W9I-A)** | **Wire `VmmKvPool` (`shared/xe2_vmm_kv.hpp`) into `Qwen4Graph` (`B70_VMM_KV=1`, opt-in/auto for `wide_slots > 1` or `max_ctx >= 16K`)** | Turns our verified 2 MiB Hardware-MMU Paged KV Pool into massive live Qwen4 VRAM savings (e.g. `8 × 32K` / `4 × 64K` virtual slots sharing a tiny physical pool, zero changes to flat-pointer QSA kernels, 0-ULP bit-exact!). |
+| **PRs + Release (W9I-B)** | **Fold Clean High-Value PRs (`#213` LFM3 topology guard, `#192` Qwen4 PLE incremental hash, `#203` Inkling lookup room, `#204` Inkling snapshot drain, `#153` LocalMaxxing stream guard) + `arcane-v1.2-universal` Release Packaging (`make-release.sh` + `manifest.json`)** | Cleans up the open PR queue and packages `arcane-v1.2-universal` (`94 MiB`, `3.5×` smaller than `v1.1`, 6 new models, `25.9×` HTTP preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill, Hardware-MMU 2 MiB Paged KV)! |
 | **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: `df2_lm_head` already sharded `0.049 ms` on 4×; 131K QSA radix top-512 `13.9×` DONE in W8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
 | **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
 | **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |

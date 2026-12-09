@@ -2330,7 +2330,7 @@ class TestP2pCliToggle(unittest.TestCase):
             (eng / "bin").mkdir(parents=True)
             (eng / "serve").mkdir(parents=True)
             (eng / "bin" / "b70_engine").write_text("#!/bin/sh\n", encoding="utf-8")
-            (eng / "serve" / "universal_server.py").write_text('"--mode" "--draft" "--p2p"\n', encoding="utf-8")
+            (eng / "serve" / "universal_server.py").write_text('ap.add_argument("--mode")\nap.add_argument("--draft")\nap.add_argument("--p2p")\n', encoding="utf-8")
             (eng / "manifest.json").write_text(json.dumps({"inkling_native_serve": True}), encoding="utf-8")
             q_gguf = _make_synthetic_gguf(root / "qwen4.gguf", "qwen4exp", "Qwen4-35B-A3B")
             i_gguf = _make_synthetic_gguf(root / "ink.gguf", "inkling2", "Inkling-2-Mini")
@@ -2412,6 +2412,152 @@ class TestP2pCliToggle(unittest.TestCase):
                     r_bad = helper._dispatch(binary, gguf, "--cards", "0,1", *bad)
                     self.assertEqual(r_bad.returncode, 2, f"{bad}: rc={r_bad.returncode} stderr={r_bad.stderr!r}")
                     self.assertNotIn("DISPATCH", r_bad.stdout)
+
+
+class TestMtpWeights(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.model = self.root / "qwen.gguf"
+        self.model.touch()
+        self.entry = catalog.ModelEntry(
+            id="qwen4-test", name="Qwen4", tier=1, engine="b70-universal",
+            architecture="qwen4exp", local_path=str(self.model),
+        )
+        self.weights = self.root / "mtp weights.safetensors"
+        self.weights.touch()
+
+    def test_planner_forwards_supported_flag_and_falls_back_to_env(self):
+        server = self.root / "serve" / "universal_server.py"
+        server.parent.mkdir()
+        # HF cache symlinks can point at an extensionless blob.
+        blob = self.root / "blob"
+        blob.touch()
+        gguf = self.root / "drafter.gguf"
+        gguf.symlink_to(blob)
+        with (
+            mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root),
+            mock.patch.dict(os.environ, {"HOME": str(self.root), "B70_MTP_WEIGHTS": "inherited"}),
+        ):
+            for script, supports_flag in [('ap.add_argument("--mtp-weights")', True),
+                                          ('child_args = ["--mtp-weights"]', False), ("", False)]:
+                server.write_text(script, encoding="utf-8")
+                for raw, expected in [(os.path.relpath(gguf), gguf), ("~/" + self.weights.name, self.weights),
+                                      (str(self.root), self.root)]:
+                    with self.subTest(script=script, raw=raw):
+                        opts = planner.LaunchOptions(mtp_weights=raw)
+                        plan = planner.build_launch_plan(self.entry, opts, free_cards=[0])
+                        self.assertEqual(plan.env["B70_MTP_WEIGHTS"], str(expected))
+                        self.assertEqual("--mtp-weights" in plan.command, supports_flag)
+                        if supports_flag:
+                            self.assertEqual(plan.command[plan.command.index("--mtp-weights") + 1], str(expected))
+            plan = planner.build_launch_plan(self.entry, planner.LaunchOptions(), free_cards=[0])
+            self.assertEqual(plan.env["B70_MTP_WEIGHTS"], "inherited")
+            self.assertNotIn("--mtp-weights", plan.command)
+
+    def test_unsupported_backends_reject_before_engine_lookup(self):
+        opts = planner.LaunchOptions(mtp_weights=str(self.weights))
+        cases = [
+            ("inkling2", "inkling2", "find_installed_inkling2_engine"),
+            ("llama", "b70-universal", "find_installed_universal_engine"),
+            ("llama", "llama-server", "find_llama_server"),
+            ("qwen4exp", "llama-server", "find_llama_server"),
+        ]
+        for arch, engine, lookup in cases:
+            entry = dataclasses.replace(self.entry, architecture=arch, engine=engine)
+            with self.subTest(arch=arch, engine=engine), mock.patch.object(planner, lookup) as find_engine:
+                with self.assertRaisesRegex(ValueError, "--mtp-weights.*qwen4exp"):
+                    planner.build_launch_plan(entry, opts, free_cards=[0])
+                find_engine.assert_not_called()
+
+    def test_run_and_bench_options(self):
+        parser = main.build_parser()
+        for command in ("run", "bench"):
+            args = parser.parse_args([command, self.entry.id, "--mtp-weights", str(self.weights)])
+            self.assertEqual(main._opts_from_args(args).mtp_weights, str(self.weights))
+
+    def test_switch_and_load_send_absolute_paths_to_daemon(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), mock.patch.object(main, "_http_json", return_value={}) as post:
+            for command, raw in [("load", os.path.relpath(self.weights)), ("switch", "~/" + self.weights.name)]:
+                with self.subTest(command=command):
+                    self.assertEqual(main.main([command, self.entry.id, "--port", "8001", "--mtp-weights", raw]), 0)
+                    payload = post.call_args.kwargs["payload"]
+                    self.assertEqual(payload["mtp_weights"], str(self.weights))
+                    self.assertEqual(payload["keep_existing"], command == "load")
+
+    def test_serve_forwards_to_foreground_and_detached_daemons(self):
+        argv = ["serve", self.entry.id, "--port", "8001", "--mtp-weights", os.path.relpath(self.weights)]
+        with mock.patch.object(main, "_ensure_model_present", return_value=self.entry):
+            with mock.patch.object(main, "run_daemon", return_value=0) as foreground:
+                self.assertEqual(main.main(argv), 0)
+                self.assertEqual(foreground.call_args.kwargs["initial_load"]["mtp_weights"], str(self.weights))
+            status = {"active": dict(model="qwen4-test", backend="b70-universal", topology="1", fidelity_badge="lossless")}
+            with (
+                mock.patch.object(main, "get_b70_home", return_value=self.root),
+                mock.patch.object(main, "_http_json", return_value=status),
+                mock.patch.object(main.subprocess, "Popen") as spawn,
+            ):
+                spawn.return_value.poll.return_value = None
+                self.assertEqual(main.main([*argv, "--daemon"]), 0)
+                cmd = spawn.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--mtp-weights") + 1], str(self.weights))
+
+    def test_invalid_cli_overrides_fail_before_daemon_or_request(self):
+        with (
+            mock.patch.object(main, "_ensure_model_present", return_value=self.entry),
+            mock.patch.object(main, "run_daemon") as foreground,
+            mock.patch.object(main.subprocess, "Popen") as spawn,
+            mock.patch.object(main, "_http_json") as post,
+        ):
+            for prefix in (["serve", self.entry.id], ["serve", self.entry.id, "-d"], ["switch", self.entry.id],
+                           ["load", self.entry.id], ["serve"]):
+                raw = str(self.weights) if len(prefix) == 1 else ""
+                with self.subTest(prefix=prefix), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(main.main([*prefix, "--port", "8001", "--mtp-weights", raw]), 1)
+                    self.assertIn("--mtp-weights", err.getvalue())
+            foreground.assert_not_called()
+            spawn.assert_not_called()
+            post.assert_not_called()
+
+    def test_daemon_validates_before_replacing_and_forwards_to_plan(self):
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
+        old_slot = daemon.ManagedSlot(name=self.entry.id, handle=mock.Mock())
+        old_slot.handle.plan.cards = [1]
+        ctrl.slots[self.entry.id] = old_slot
+        ctrl.primary_slot = self.entry.id
+        invalid_file = self.root / "weights.txt"
+        invalid_file.touch()
+        fifo = self.root / "weights.gguf"
+        os.mkfifo(fifo)
+        with (
+            mock.patch.object(daemon, "resolve_model", return_value=self.entry) as resolve,
+            mock.patch.object(daemon, "stop_worker") as stop,
+            mock.patch.object(daemon, "run_doctor") as doctor,
+        ):
+            for raw, error in [("", ValueError), ("  ", ValueError), (42, ValueError),
+                               (str(self.root / "absent"), FileNotFoundError),
+                               (str(invalid_file), ValueError), (str(fifo), ValueError)]:
+                with self.subTest(raw=raw), self.assertRaisesRegex(error, "--mtp-weights"):
+                    ctrl.load_model({"model": self.entry.id, "mtp_weights": raw})
+            resolve.return_value = dataclasses.replace(self.entry, engine="llama-server")
+            with self.assertRaisesRegex(ValueError, "--mtp-weights.*qwen4exp"):
+                ctrl.load_model({"model": self.entry.id, "keep_existing": True, "mtp_weights": str(self.weights)})
+            self.assertIs(ctrl.slots[self.entry.id], old_slot)
+            stop.assert_not_called()
+            doctor.assert_not_called()
+
+            resolve.return_value = self.entry
+            doctor.return_value.free_b70_cards = [0]
+            with (
+                mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root),
+                mock.patch.object(daemon, "start_worker") as start,
+                contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(ctrl, "status", return_value={}),
+            ):
+                ctrl.load_model({"model": self.entry.id, "slot": "second", "keep_existing": True,
+                                 "mtp_weights": os.path.relpath(self.weights)})
+                self.assertEqual(start.call_args.args[0].env["B70_MTP_WEIGHTS"], str(self.weights))
 
 
 if __name__ == "__main__":

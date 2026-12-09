@@ -27,6 +27,7 @@ from .planner import (
     pick_free_port,
     start_worker,
     stop_worker,
+    validate_mtp_weights,
 )
 
 
@@ -314,6 +315,8 @@ class DaemonController:
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),
             ctxkeeper_recipe=str(payload.get("ctxkeeper_recipe") or "agent"),
             mtp=int(mtp_raw) if mtp_raw is not None else None,
+            # Validate before a switch or same-name load stops the existing worker.
+            mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,
             mtp_tau_cum=float(mtp_tau_cum_raw) if mtp_tau_cum_raw is not None else None,

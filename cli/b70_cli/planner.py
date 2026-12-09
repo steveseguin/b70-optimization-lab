@@ -1,6 +1,7 @@
 """Two-axis preset planner (Quality x Workload), Tier-1/Tier-2 backend adapters, and opt-in ctxkeeper sidecar."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import signal
@@ -90,6 +91,33 @@ class LaunchOptions:
     replicas: int = 1                # Multi-replica DP count for b70-universal
     replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
     p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
+    mtp_weights: str | None = None   # Optional blk.40 MTP weights override path (GGUF / safetensors / HF dir)
+
+
+def normalize_mtp_weights(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--mtp-weights must be a non-empty path string")
+    # Keep the user's filename, including a symlink's .gguf or .safetensors suffix.
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"--mtp-weights path not found: {path}")
+    if path.is_dir():
+        return str(path.resolve())
+    if path.is_file() and path.suffix in (".gguf", ".safetensors"):
+        return str(path.parent.resolve() / path.name)
+    raise ValueError(f"--mtp-weights expects a .gguf file, .safetensors file, or shard directory: {path}")
+
+
+def validate_mtp_weights(entry: ModelEntry, raw: str | None, *, backend: str | None = None) -> str | None:
+    if raw is None:
+        return None
+    if backend is None:
+        backend = _select_adapter(entry).name
+    if backend != "b70-universal" or (entry.architecture or "").lower() != "qwen4exp":
+        raise ValueError(f"--mtp-weights requires qwen4exp on b70-universal (got {entry.architecture!r} on {backend})")
+    return normalize_mtp_weights(raw)
 
 
 def _validate_p2p_opt(p2p: str | None) -> str | None:
@@ -104,10 +132,15 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
     if not server_py.is_file():
         return False
     try:
-        txt = server_py.read_text(encoding="utf-8", errors="ignore")
-        return (f'"{flag}"' in txt) or (f"'{flag}'" in txt) or (txt == "")
-    except OSError:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
         return False
+    # A worker command can mention the flag even when the server parser rejects it.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            if any(isinstance(arg, ast.Constant) and arg.value == flag for arg in node.args):
+                return True
+    return False
 
 
 @dataclass
@@ -219,6 +252,7 @@ class Inkling2Adapter:
         return 0
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -666,6 +700,7 @@ class B70UniversalAdapter:
         return 0
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        mtp_weights_path = validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -851,6 +886,8 @@ class B70UniversalAdapter:
             cmd.extend(["--cards", ",".join(map(str, cards))])
         if eff_mtp is not None:
             cmd.extend(["--mtp", str(eff_mtp)])
+        if mtp_weights_path is not None and _server_supports_flag(server_py, "--mtp-weights"):
+            cmd.extend(["--mtp-weights", mtp_weights_path])
         if opts.mtp_adaptive:
             cmd.append("--mtp-adaptive")
         if opts.mtp_tau is not None:
@@ -871,6 +908,8 @@ class B70UniversalAdapter:
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
+        if mtp_weights_path is not None:
+            env["B70_MTP_WEIGHTS"] = mtp_weights_path
 
         extra_lbl = []
         if eff_mtp is not None:
@@ -926,6 +965,7 @@ class LlamaServerAdapter:
         return 10
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -1052,15 +1092,19 @@ def _plan_ctxkeeper(opts: LaunchOptions, model_id: str) -> tuple[list[str] | Non
 ADAPTERS = (Inkling2Adapter(), B70UniversalAdapter(), LlamaServerAdapter())
 
 
+def _select_adapter(entry: ModelEntry) -> Inkling2Adapter | B70UniversalAdapter | LlamaServerAdapter:
+    best = max(ADAPTERS, key=lambda a: a.supports(entry))
+    if best.supports(entry) <= 0:
+        raise RuntimeError(f"No backend adapter supports model '{entry.id}' ({entry.architecture})")
+    return best
+
+
 def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[int] | None = None) -> LaunchPlan:
     """Route a model entry to the highest-priority compatible backend adapter."""
     if free_cards is None:
         gpus = detect_intel_gpus()
         free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
-    best = max(ADAPTERS, key=lambda a: a.supports(entry))
-    if best.supports(entry) <= 0:
-        raise RuntimeError(f"No backend adapter supports model '{entry.id}' ({entry.architecture})")
-    return best.plan(entry, opts, free_cards)
+    return _select_adapter(entry).plan(entry, opts, free_cards)
 
 
 def start_worker(plan: LaunchPlan, wait_ready_s: float = 300.0) -> WorkerHandle:
