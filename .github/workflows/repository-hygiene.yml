@@ -27,6 +27,10 @@ jobs:
         working-directory: experiments/own-xpu-runtime/b70-engine/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Test LFM3 inline embedding on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_inline_embedding.py
       - name: Test benchmark receipt gates
         working-directory: scripts
         timeout-minutes: 2
