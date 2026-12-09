@@ -531,9 +531,14 @@ private:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_kv || end_pos <= vmm_committed_pos) return;
         const size_t needed = static_cast<size_t>(end_pos) * vmm_row_bytes;
+        // Experiment: each attention layer overwrites its new K and V rows on
+        // the in-order queue before any causal attention read. Keep the pool's
+        // normal synchronous clear unless explicitly testing this LFM3 path.
+        const char* skip_clear = std::getenv("B70_LFM3_SKIP_NEW_KV_CLEAR");
+        const bool zero_new = !(skip_clear && skip_clear[0] == '1' && skip_clear[1] == '\0');
         size_t common_end = static_cast<size_t>(max_ctx);
         for (int s = 0; s < vmm_slots; ++s) {
-            const size_t mapped = vmm_kv->ensure_committed(s, needed);
+            const size_t mapped = vmm_kv->ensure_committed(s, needed, zero_new);
             common_end = std::min(common_end, mapped / vmm_row_bytes);
         }
         vmm_committed_pos = static_cast<int>(common_end);
