@@ -3556,7 +3556,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
 };
 
 // Fused Shared-Expert Gate+Up+SwiGLU for XeBit4 (M=1..6, reuses X_rot from moe_gate_up!)
-template <int M_CONST, int NT, int KS>
+template <int M_CONST, int NT, int KS, bool PIPE = false>
 struct ShexpGateUpSwigluXeBit4EsimdKernel {
     const uint32_t* q_pack; // [K/8, 2 * sff]
     const uint16_t* u_pack; // [K/64, 2 * sff]
@@ -3584,10 +3584,40 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
 
+        // PIPE: cur_* hold this u-row's 2 u vectors + 16 q vectors ([g][gate sub0, sub1, up sub0, sub1]); the next
+        // u-row's are issued before the current one is consumed. Loaded values and their use are identical.
+        es::simd<uint16_t, NT> cur_ug = 0u, cur_uu = 0u;
+        es::simd<uint32_t, NT> cur_q[PIPE ? 16 : 1];
+        auto load_ur = [&](int ur_l, es::simd<uint16_t, NT>& ug_l, es::simd<uint16_t, NT>& uu_l,
+                           es::simd<uint32_t, NT>* q_l) SYCL_ESIMD_FUNCTION {
+            const size_t ub = static_cast<size_t>(ur_l) * static_cast<size_t>(N_gu) + n0;
+            ug_l = es::block_load<uint16_t, NT>(u_pack + ub);
+            uu_l = es::block_load<uint16_t, NT>(u_pack + ub + sff);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const size_t qb = static_cast<size_t>(ur_l * 8 + g * 2 + sub) * static_cast<size_t>(N_gu) + n0;
+                    q_l[g * 4 + sub]     = es::block_load<uint32_t, NT>(q_pack + qb);
+                    q_l[g * 4 + 2 + sub] = es::block_load<uint32_t, NT>(q_pack + qb + sff);
+                }
+            }
+        };
+        if constexpr (PIPE) {
+            if (tid < n_urows) load_ur(tid, cur_ug, cur_uu, cur_q);
+        }
         for (int ur = tid; ur < n_urows; ur += KS) {
-            const size_t u_row_base = static_cast<size_t>(ur) * static_cast<size_t>(N_gu) + n0;
-            const es::simd<uint16_t, NT> uw_g = es::block_load<uint16_t, NT>(u_pack + u_row_base);
-            const es::simd<uint16_t, NT> uw_u = es::block_load<uint16_t, NT>(u_pack + u_row_base + sff);
+            es::simd<uint16_t, NT> uw_g, uw_u;
+            es::simd<uint32_t, NT> nxt_q[PIPE ? 16 : 1];
+            if constexpr (PIPE) {
+                uw_g = cur_ug;
+                uw_u = cur_uu;
+                if (ur + KS < n_urows) load_ur(ur + KS, cur_ug, cur_uu, nxt_q);
+            } else {
+                const size_t u_row_base = static_cast<size_t>(ur) * static_cast<size_t>(N_gu) + n0;
+                uw_g = es::block_load<uint16_t, NT>(u_pack + u_row_base);
+                uw_u = es::block_load<uint16_t, NT>(u_pack + u_row_base + sff);
+            }
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -3603,17 +3633,19 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
                     sx[m] = es::reduce<float>(xv[m], std::plus<>{});
                 }
 
-                const int r_base = ur * 8 + g * 2;
-                const size_t qb0 = static_cast<size_t>(r_base + 0) * static_cast<size_t>(N_gu) + n0;
-                const size_t qb1 = static_cast<size_t>(r_base + 1) * static_cast<size_t>(N_gu) + n0;
-                const es::simd<uint32_t, NT> qwg[2] = {
-                    es::block_load<uint32_t, NT>(q_pack + qb0),
-                    es::block_load<uint32_t, NT>(q_pack + qb1)
-                };
-                const es::simd<uint32_t, NT> qwu[2] = {
-                    es::block_load<uint32_t, NT>(q_pack + qb0 + sff),
-                    es::block_load<uint32_t, NT>(q_pack + qb1 + sff)
-                };
+                es::simd<uint32_t, NT> qwg[2], qwu[2];
+                if constexpr (PIPE) {
+                    qwg[0] = cur_q[g * 4 + 0]; qwg[1] = cur_q[g * 4 + 1];
+                    qwu[0] = cur_q[g * 4 + 2]; qwu[1] = cur_q[g * 4 + 3];
+                } else {
+                    const int r_base = ur * 8 + g * 2;
+                    const size_t qb0 = static_cast<size_t>(r_base + 0) * static_cast<size_t>(N_gu) + n0;
+                    const size_t qb1 = static_cast<size_t>(r_base + 1) * static_cast<size_t>(N_gu) + n0;
+                    qwg[0] = es::block_load<uint32_t, NT>(q_pack + qb0);
+                    qwg[1] = es::block_load<uint32_t, NT>(q_pack + qb1);
+                    qwu[0] = es::block_load<uint32_t, NT>(q_pack + qb0 + sff);
+                    qwu[1] = es::block_load<uint32_t, NT>(q_pack + qb1 + sff);
+                }
 
                 es::simd<float, NT> gg[M_CONST];
                 #pragma unroll
@@ -3660,6 +3692,10 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
                 }
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) acc_u[m] += (gu[m] - 8.0f * sx[m]) * ug_u;
+            }
+            if constexpr (PIPE) {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) cur_q[i] = nxt_q[i];
             }
         }
 
@@ -3714,10 +3750,27 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
             return;
         }
     }
+    // Wave-9A: the column tile NT only sets how many output columns one work-group carries; every column's K loop,
+    // unpack, accumulation chain and ascending KS reduction are lane-local, so a narrower NT with the same KS gives the
+    // same bits and NT_old / NT_new times more work-groups (sff = 128 at TP = 4 ran on 16 WGs, i.e. half the Xe cores).
     if (xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 8) {
-        // On TP=2/4 (sff=256/128), NT=8 doubles WG count (16..32 WGs) to fill Xe2 cores while keeping WG=8!
-        const int n_tiles8 = sff / 8;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles8) * 8u, 8u),
+        // TP=2/4 (sff=256/128) on the WG <= 8 driver: unchanged <NT = 8, KS = 8> tiling (NT = 4 measured no faster:
+        // each thread walks n_urows / 8 = 4 u-rows in series). Wave-9A: at M = 1, PIPE loads the next u-row's weights
+        // while the current one computes (load timing only; same arithmetic and order). Card-4 cold-DRAM: M = 1
+        // 1.06-1.08x, M = 3 1.00x, M = 8 0.91x, hence M = 1 only.
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 8u, 8u),
+            ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8, (M_CONST == 1)>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+        return;
+    }
+    if (!xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 16) {
+        // TP=1 kernel family on sff <= 256: KS = 16 kept, NT 16 -> 8.
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 16u, 16u),
+            ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 16>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+        return;
+    }
+    if (xebit4_is_multi_gpu() && (sff % 8) == 0 && n_urows >= 8) {
+        // sff > 256 on the WG <= 8 driver: KS = 8 kept, NT 16 -> 8.
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 8u, 8u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
         return;
     }
@@ -5625,6 +5678,17 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
         const int n0  = (static_cast<int>(it.get_group(0)) * TPW + lt) * NT;
         if (n0 >= E) return;
 
+        // Wave-9A: issue this thread's whole weight slice (u row + all 8 q rows of its single ur) before the
+        // gate-dot / FWHT prep so the DRAM latency overlaps it. Load timing only; the arithmetic is unchanged.
+        const int ur = ks;
+        const size_t E_sz = static_cast<size_t>(E);
+        const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(u_pack + static_cast<size_t>(ur) * E_sz + n0);
+        const int r_ur = ur * 8;
+        es::simd<uint32_t, NT> qw_all[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r)
+            qw_all[r] = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(r_ur + r) * E_sz + n0);
+
         // 1a. Compute exact 16 logical gate dot partials (8 threads x 2 chunks of 128 floats = 2048!)
         if (w_gate != nullptr) {
             #pragma unroll
@@ -5659,13 +5723,6 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
         es::barrier();
 
         // 2. XeBit4 GEMV reading rotated act directly from SLM (KS == SFF_CONST/64 -> 1 ur per thread!)
-        const int ur = ks;
-        const size_t E_sz = static_cast<size_t>(E);
-        const es::simd<uint16_t, NT> uw = es::block_load<uint16_t, NT>(u_pack + static_cast<size_t>(ur) * E_sz + n0);
-        const int r_ur = ur * 8;
-        es::simd<uint32_t, NT> qw0 = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(r_ur + 0) * E_sz + n0);
-        es::simd<uint32_t, NT> qw1 = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(r_ur + 1) * E_sz + n0);
-
         es::simd<float, NT> acc[M_CONST];
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
@@ -5683,12 +5740,8 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
                     SLM_DOT_BYTES + static_cast<uint32_t>((m * SFF_CONST + k_g) * sizeof(float)));
                 sx[m] = es::reduce<float>(xv[m], std::plus<>{});
             }
-            es::simd<uint32_t, NT> qw0_n = 0u, qw1_n = 0u;
-            if (g < 3) {
-                const int rn = r_ur + (g + 1) * 2;
-                qw0_n = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(rn + 0) * E_sz + n0);
-                qw1_n = es::block_load<uint32_t, NT>(q_pack + static_cast<size_t>(rn + 1) * E_sz + n0);
-            }
+            const es::simd<uint32_t, NT> qw0 = qw_all[2 * g + 0];
+            const es::simd<uint32_t, NT> qw1 = qw_all[2 * g + 1];
             es::simd<float, NT> gacc[M_CONST];
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) gacc[m] = 0.0f;
@@ -5726,7 +5779,6 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
             }
             #pragma unroll
             for (int m = 0; m < M_CONST; ++m) acc[m] += (gacc[m] - 8.0f * sx[m]) * ug;
-            if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
         }
 
         // Write partials to dedicated non-overlapping SLM_RED region -> only 1 reduce barrier!

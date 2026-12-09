@@ -146,29 +146,41 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### P. Active Priority Queue (Strict Fast-Velocity Contract: ~30–45 Min Waves, 1 Deliverable / Turn!)
+### P. Completed Wave-9A (XeBit4 Shared-Expert Overlap + Multi-Card Dispatch Polish + Multi-Model Routing Update)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **9A-A** | **XeBit4 Shared Expert (`shexp_down` weight-load/setup overlap + `shexp_gate_up` narrower tiles & `M=1` pipeline in `shared/xe2_xebit4.hpp` + `shared/test_shexp_hc_gpu.cpp`)** | **DONE (Live 6-Card Verified)** | Opus `high` (`15.7m`, Card 4) + Codex `high` audit (`1.3m`, `0` P0, `0` P1 in `xe2_xebit4.hpp`; test-harness P1/P2 fixed): **`598/598` `0-ULP` gate PASS**, **`129/129` `.ze_info` `128-GRF`/`0 B` spill**, `0` warnings. Card-4 cold DRAM: `shexp_down` **`1.17–1.24×`** (`4×`), **`1.13–1.22×`** (`2×`), `1.02–1.05×` (`1×`); `shexp_gate_up` **`1.23×`** (`M=1` 4×/2×) & **`1.24×`** (`M=8` `sff=512`). Live `91 MiB` 4-TU `build/arcane`: `1×`, `2×`, and `4×` `XeBit4` `MTP=0 == DFlash-2` **100% BIT-EXACT**, `TOTAL_NEW_GPU_FAULTS=0`. *(Note: Track B `router` & `hc` `Q8_0_P`/`BF16` benchmarked honestly on Card 5 at `0.41–1.03×` vs tuned kernels -> cleanly dropped, zero dead code!)* |
 
-#### P0 — PR Backlog Status (42 PRs Merged!)
-- **Merged into `origin/main` (`45dd6552f6` + `3f12afe375` + `96d1195012` + `526f658427`, 42 PRs):** `#127`, `#141–#143`, `#145–#152`, `#154–#159`, `#161–#174`, `#176`, `#178–#183`, `#185`, `#188–#189`.
-- **Remaining Open to Triage:** `#144`, `#153`, `#190`, `#192`, `#194`, `#196`, `#198–#200`, `#202–#204`, plus old Dependabot `#79`/`#80`.
+---
 
-#### P1 — Wave-9A (NEXT — Fast 30–45 Min Single-Deliverable Qwen4 Turbo Wave!)
-| Tier / ID | Task | Why / Impact |
-|---|---|---|
-| **T1-3 (W9A-A)** | **TP-Distributed `df2_lm_head` Over Level Zero P2P** (`tolewis/TensorFold` `#6796`/`#6386`/`#6756`, `qwen4_dflash2.hpp` / `qwen4_graph.hpp`) | Shards DFlash-2 drafter vocab head across TP=2/4 ranks over P2P, directly pushing `4× XeBit4` lossless `434+ -> 460+ tok/s` (`0 ULP` bit-exact!). |
-| **T1-2 (W9A-B)** | **Official Qwen4-35B-A3B `"1207"` MTP Weights (`--mtp-weights` override) + Multi-Slot Batched MTP (`C=1..4`)** (HF shards 31–33 + `xe-serve` v0.9.0) | Official refreshed MTP head (main weights untouched -> identical output quality; `d1 ~51% -> 77–81%`, `d2 30–44% -> 64–86%`, `+16–25%` speed); batched MTP lifts `C=2` `+67.5%` & `C=4` `+24.9%` at `ndiff=0`. |
-| **T1-4 (W9B)** | **Fused `route_topk + compact` & Fused `hc_down`/`hc_upmix` (`K8` + `TensorFold` `#6772`) + Qwen4 NVFP4 QAT KV (`Q1`)** | Removes launch & VRAM overhead in MoE routing/HC combine (`0` SLM, `ACT[256]` in registers) + 4× context capacity (512K–1M on 1× B70). |
-| **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: 131K QSA radix top-512 select `13.9×` & short-prompt QSA skip DONE in Wave-8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
-| **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
-| **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |
-| **T2-4** | **Bit-Exact Level Zero Recorded Regular Command-List Replay with `DPOS` Indirection (`TensorFold` `#6771`)** | Cuts `1×` decode host dispatch overhead at `0 ULP` (evaluate after `fn_gdn_exact` launch reduction). |
-| **Q2** | **Monitor `dymoo/Qwen4-35B-A3B-DFlash2`** | Apache-2.0 post-PLE Layer-1 drafter once weights upload. |
+### Q. Updated Model Routing & Velocity Policy (Effective 2026-12-08 23:01 — Target ~25–35 Min Waves)
+- **Conserve Claude Opus 5.5:** Nearly out of quota — stop using for routine coding, wiring, Python/CLI, or fix passes; reserve strictly for rare high-leverage architecture/diagnosis calls.
+- **Gemini Neon (direct):** Orchestration, `B70_PROF=1` profiling, 4-TU builds, 6-card verification, PR merges, Python/CLI/server/script changes, and straightforward C++ glue (paired with fast 3–5 min Codex audit).
+- **Codex Astra 6.2 (`high` / `xhigh`):** Primary C++/SYCL/ESIMD author for graph wiring, bug fixes, and code audits.
+- **Kimi (`omp`):** Use **`--model kimi-code/k3.1-pro-highspeed --thinking high --max-time=20m`** for isolated/async kernel & quantization work, keeping standalone GPU test harnesses decoupled from giant headers (`xe2_gemv.hpp`) so compiles stay ~20s.
+- **Gemini 4 Carbon (`Model="pro"` subagent / CLI if available):** High-reasoning stand-in for Opus on multi-file design/refactors (still paired with Codex audit for C++/SYCL); log observed strengths/weaknesses in ledger.
 
-#### P3 — Low-Priority Background Track (Opportunistic on Spare CPU / Network, USB SSD Only)
+---
+
+### R. Active Priority Queue (Strict ~25–35 Min Waves)
+
+#### P0 — Immediate Quick CLI UX Polish (~10–15 Min, Neon Direct + Codex Audit + ~2m Host-TU Rebuild)
 | ID | Task | Why / Impact |
 |---|---|---|
-| **BG1b** | **Fix Tier-1 Canary Findings:** `MiniCPM5-2B` tokenizer/template/`muP` check + `gemma4_graph.hpp` E4B PLE/shared-KV support (`Gemma-4-E4B`, `Nemotron-3.5-Bolt-E4B`, `CellGemma-E4B`) | Fast shared-framework wins unlocking 4 popular `<= 16 GB` models. |
-| **BG2** | **Tier-2 Broad-Support & Cross-Pollination Models (`<= 16 GB` Intel GPUs):** `openai/gpt-oss-20b` (`MXFP4`, `H=2880`, `HD=64`, sinks), `prism-ml/Ternary-Bonsai-2.5-27B` (`PTQ1_0` ternary + MTP on existing `qwen35_graph`), `MiniCPM5-15B-A2.5B` (`top_k=16, gqa=16`), `LFM3-1.7B` (`NVFP4` + conv/SWA) | Hardens shared quant/attention/MoE primitives for 12–16 GB Arc users + harvest read-only third-party Intel Xe optimization ideas that feed back into Qwen4 & all Arcane models. |
+| **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `b70_cli_args.hpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `cli/test_b70.py`) | Clean user-facing CLI control over existing auto-on + host-fallback P2P (overrides `B70_TP_P2P` when set, prints `p2p=auto\|off` in `--print-dispatch`, clear startup log, verified 2-card auto-P2P == `--no-p2p` bit-exact). |
+
+#### P1 — Next High-ROI Parallel Feature Waves
+| Tier / ID | Task | Why / Impact |
+|---|---|---|
+| **T1-2 (W9B-A)** | **Official Qwen4-35B-A3B `"1207"` MTP Weights (`--mtp-weights` override) + Multi-Slot Batched MTP (`C=1..4`)** (HF shards 31–33 + `xe-serve` v0.9.0) | Official refreshed MTP head (main weights untouched -> identical output quality; `d1 ~51% -> 77–81%`, `d2 30–44% -> 64–86%`, `+16–25%` speed); batched MTP lifts `C=2` `+67.5%` & `C=4` `+24.9%` at `ndiff=0`. |
+| **SM-1 (W9B-B)** | **Fast Small-Model Sprint Phase 1 (3 Already-Local `canary-bench/` Models, Zero Download, ~10–15 Min Loops):** `MiniCPM5-2B` (tokenizer/template/`muP` fix), `Nemotron-3.5-Bolt-E4B` (`gemma4_graph.hpp` E4B PLE/shared-KV), `Qwen3.5-4B` regression gate | Highest broad engine ROI & unlocks `Gemma-4-E4B`, `Nemotron-3.5-Bolt-E4B`, `CellGemma-E4B`, and `MiniCPM5-2B` on 12–16 GB Intel GPUs! |
+| **SM-2 (W9C)** | **Fast Small-Model Sprint Phase 2 (~16 GB Quick-Win Trio on USB SSD, <6s load, 12 GB-friendly):** `LFM3-1.7B` NVFP4 (`1.2 GB`), `Inkling-2-Mini GSQ-RCO IQ2_S` (`9.0 GB`), `Ternary-Bonsai-2.5-27B PTQ1_0` (`5.8 GB`) | Each tests a distinct shared kernel family (NVFP4+conv/SWA, I-quant Inkling, PTQ1_0 ternary+MTP) and feeds wins back into Qwen4 & all Arcane models. |
+| **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: `df2_lm_head` already sharded `0.049 ms` on 4×; 131K QSA radix top-512 `13.9×` DONE in W8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
+| **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
+| **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |
+| **T2-4** | **Bit-Exact Level Zero Recorded Regular Command-List Replay with `DPOS` Indirection (`TensorFold` `#6771`)** | Cuts `1×` decode host dispatch overhead at `0 ULP`. |
+| **PRs** | **Triage Open PR Backlog (42 Merged; Open: `#144`, `#153`, `#190`, `#192`, `#194`, `#196`, `#198–#200`, `#202–#204`)** | Keep clean fixes flowing in without conflicts. |
+| **Q2** | **Monitor `dymoo/Qwen4-35B-A3B-DFlash2`** | Apache-2.0 post-PLE Layer-1 drafter once weights upload. |
 
 ---
 
