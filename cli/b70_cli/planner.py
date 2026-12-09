@@ -828,9 +828,10 @@ class B70UniversalAdapter:
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         if opts.slots is not None:
             eff_slots = opts.slots
-        elif opts.profile == "concurrent":
+        elif opts.profile == "concurrent" and arch_low != "lfm3":
             eff_slots = max(1, min(32, int(opts.concurrency)))
         else:
+            # LFM3 supports parallel requests via replicas, not wide slots.
             eff_slots = 1
 
         engine_bin = engine_dir / "bin" / "b70_engine"
