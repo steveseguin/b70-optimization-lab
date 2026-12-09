@@ -596,13 +596,18 @@ Style genome (duotone-hixffp):
           <tbody>
             <tr>
               <td><strong>Qwen4-35B-A3B</strong> <small style="color:var(--muted);">(XeBit4 / UD-Q4_K_XL / IQ3_S / BF16)</small></td>
-              <td><strong>305.9</strong> (4&times; XeBit4 LMX) &middot; <strong>262.3</strong> (4&times; Q4 LMX) &middot; <strong>432&ndash;445 tok/s</strong> (4&times; DF2)</td>
-              <td>Single-binary <code>Arcane v1.1</code> &middot; Direct GPU P2P + fused HC &middot; 16.8 GiB IQ3_S (154&ndash;165) &middot; Full BF16 (269&ndash;326)</td>
+              <td><strong>305.9</strong> (4&times; XeBit4 LMX) &middot; <strong>402.7</strong> (4&times; 1-user) &middot; <strong>614.6 agg tok/s</strong> (4&times; C=4 MTP)</td>
+              <td>Single 94 MiB <code>Arcane v1.2</code> &middot; 2 MiB VMM KV (-5.8 GiB) &middot; Batched MTP/DF2 &middot; 25.9&times; TTFT preemption &middot; IQ3_S (175&ndash;184)</td>
             </tr>
             <tr>
-              <td><strong>Inkling-2-Mini</strong></td>
+              <td><strong>Inkling-2-Mini</strong> <small style="color:var(--muted);">(UD-IQ4_XS / IQ2_S)</small></td>
               <td><strong>222</strong> (1&times;) &middot; <strong>279</strong> (2&times;) &middot; <strong>295&ndash;339</strong> (4&times;) &middot; <strong>807 tok/s</strong> (wide)</td>
-              <td>Embedded Mega-Win #62 &middot; Live 1M&ndash;2M context &middot; 128/128 LMX verified</td>
+              <td>Unified native graph + HTTP &middot; <strong>512K ctx on 1&times; B70</strong> (16.1 GiB VMM) &middot; IQ2_S (9.18 GiB, 40.3 tok/s)</td>
+            </tr>
+            <tr>
+              <td><strong>MiniCPM5-2B, LFM3-1.7B &amp; Gemma-4 E4B</strong></td>
+              <td><strong>181.0</strong> &middot; <strong>113.8</strong> (1.23 GiB) &middot; <strong>86.3 tok/s</strong> (3.00 GiB)</td>
+              <td>NEW in <code>Arcane v1.2</code> &middot; Native NVFP4/PLE/shortconv &middot; 256K LFM3 &amp; 64K E4B VMM KV</td>
             </tr>
             <tr>
               <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>

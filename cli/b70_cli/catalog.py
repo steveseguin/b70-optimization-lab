@@ -15,28 +15,28 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v1.1-universal",
-    "version": "v1.1-universal",
-    "asset_name": "arcane-v1.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v1.2-universal",
+    "version": "v1.2-universal",
+    "asset_name": "arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.1-universal/arcane-v1.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v1.2-universal/arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "2caca814cf8b11c8b72bb7380905bb2e050445dbb81c2161c1f15481da49bdae",
-    "asset_bytes": 96056988,
+    "asset_sha256": "b7e6758daafd7855a9e15c0c2e1fbab07b7ff7b604af975b820f4a0d5640a71f",
+    "asset_bytes": 46025517,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.1-universal/manifest.json"
+        "arcane-v1.2-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.1-universal/SHA256SUMS.txt"
+        "arcane-v1.2-universal/SHA256SUMS.txt"
     ),
 }
 
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "qwen35", "qwen4exp"})
+B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "lfm2", "lfm3", "qwen35", "qwen4exp"})
 B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp"})
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 
@@ -50,9 +50,6 @@ def is_native_universal_meta(meta: dict[str, Any]) -> bool:
         return False
     if int(meta.get("expert_count") or 0) > 0:
         return False
-    if arch == "gemma4":
-        if int(meta.get("shared_kv_layers") or 0) > 0 or int(meta.get("n_embd_per_layer") or 0) > 0:
-            return False
     return True
 
 
