@@ -31,6 +31,9 @@ jobs:
         working-directory: scripts
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_bench_openai_realistic_suite test_bench_qwen4_localmaxxing
+      - name: Test Gemma4 PLE prefix staging on CPU
+        timeout-minutes: 2
+        run: python3 -B tests/test_gemma4_ple_prefix_staging.py
       - name: Test cold long-context benchmark receipts
         working-directory: scripts
         timeout-minutes: 2
