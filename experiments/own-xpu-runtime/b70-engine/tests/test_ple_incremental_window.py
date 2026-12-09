@@ -64,14 +64,14 @@ int main() {
                 std::fill(got.begin(), got.end(), -777);
                 for (int j = 0; j < M; ++j) {
                     // Simulates one submit at a time, checking future stashes remain untouched.
-                    g.compute_ple_rows_window(pos, tok, j + 1, got.data(), j);
+                    g.compute_ple_rows_suffix(pos, tok, j + 1, got.data(), j);
                     assert(std::equal(ref.begin(), ref.begin() + (j + 1) * H, got.begin()));
                     assert(std::all_of(got.begin() + (j + 1) * H, got.end(), [](int x) { return x == -777; }));
                 }
                 for (int begin = 0; begin < M; ++begin) {
                     // A ready/final deferred range may contain multiple missing rows.
                     std::fill(got.begin(), got.end(), -777);
-                    g.compute_ple_rows_window(pos, tok, M, got.data(), begin);
+                    g.compute_ple_rows_suffix(pos, tok, M, got.data(), begin);
                     assert(std::all_of(got.begin(), got.begin() + begin * H, [](int x) { return x == -777; }));
                     assert(std::equal(ref.begin() + begin * H, ref.end(), got.begin() + begin * H));
                     checked += size_t(M - begin) * H;

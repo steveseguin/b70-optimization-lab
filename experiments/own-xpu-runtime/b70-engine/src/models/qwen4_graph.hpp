@@ -5962,10 +5962,26 @@ private:
         run_lm_head_argmax_prob_rank_overlap(r, use_mtp_res, row_offset, out_res, []() noexcept {});
     }
 
-    // Thread-safe read-only PLE n-gram row computation from immutable slot_token_history[0][0..pos0-1] + tokens[0..M-1].
-    // Incremental paths only materialize [first_tok, M), still hashing their preceding draft tokens.
-    void compute_ple_rows_window(int pos0, const int32_t* tokens, int M, int32_t* out_rows,
-                                 int first_tok = 0) const {
+    // Thread-safe read-only PLE n-gram row computation from immutable slot_token_history[0][0..pos0-1] + tokens[0..M-1]
+    void compute_ple_rows_window(int pos0, const int32_t* tokens, int M, int32_t* out_rows) const {
+        const auto& hist0 = slot_token_history[0];
+        const int pre_len = std::min(pos0, cfg.ple_ngram_size - 1);
+        int32_t win[MAX_PREFILL_CHUNK_1X + 8];
+        for (int i = 0; i < pre_len; ++i) {
+            win[i] = hist0[static_cast<size_t>(pos0 - pre_len + i)];
+        }
+        std::memcpy(win + pre_len, tokens, sizeof(int32_t) * static_cast<size_t>(M));
+        ple_compute_ngram_rows(
+            win, pre_len, M,
+            cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
+            cfg.ple_layer_multipliers.data(), cfg.ple_head_offsets.data(), cfg.ple_head_vocab_sizes.data(),
+            out_rows
+        );
+    }
+
+    // TP1 MTP overlap only: hash the unsubmitted suffix, using the preceding draft tokens when needed.
+    void compute_ple_rows_suffix(int pos0, const int32_t* tokens, int M, int32_t* out_rows,
+                                int first_tok) const {
         const auto& hist0 = slot_token_history[0];
         const int pre_len = std::min(pos0 + first_tok, cfg.ple_ngram_size - 1);
         int32_t win[MAX_PREFILL_CHUNK_1X + 8];
@@ -7748,7 +7764,7 @@ public:
 
                 // While GPU executes Draft j (~0.53 ms), submit ver_toks[j] PLE (j >= 1) without blocking!
                 if (j > 0 && use_uring_mtp) {
-                    compute_ple_rows_window(pos0, ver_toks, j + 1, ple_rows_buf.data(), j);
+                    compute_ple_rows_suffix(pos0, ver_toks, j + 1, ple_rows_buf.data(), j);
                     const int row_lo = j * cfg.ple_n_heads;
                     const int row_hi = (j + 1) * cfg.ple_n_heads;
                     ple_uring.submit_range(this, ple_rows_buf.data(), row_lo, row_hi);
@@ -7758,7 +7774,7 @@ public:
                         ple_pool.wait_async();
                         ple_inflight = false;
                     }
-                    compute_ple_rows_window(pos0, ver_toks, j + 1, ple_rows_buf.data(), j);
+                    compute_ple_rows_suffix(pos0, ver_toks, j + 1, ple_rows_buf.data(), j);
                     const int row_lo = j * cfg.ple_n_heads;
                     const int row_hi = (j + 1) * cfg.ple_n_heads;
                     ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
@@ -7806,7 +7822,7 @@ public:
                 if (!has_ple) return;
                 double pt0 = pr ? now_s() : 0.0;
                 if (ple_done_tok < cur_nd) {
-                    compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
+                    compute_ple_rows_suffix(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
                     const int row_lo = (ple_done_tok + 1) * cfg.ple_n_heads;
                     const int row_hi = M_ver_cur * cfg.ple_n_heads;
                     ple_uring.submit_range(this, ple_rows_buf.data(), row_lo, row_hi);
@@ -7836,7 +7852,7 @@ public:
                         ple_inflight = false;
                     }
                     if (ple_done_tok < cur_nd) {
-                        compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
+                        compute_ple_rows_suffix(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
                         const int row_lo = (ple_done_tok + 1) * cfg.ple_n_heads;
                         const int row_hi = M_ver_cur * cfg.ple_n_heads;
                         ple_async_ctx.set(this, ple_rows_buf.data(), row_lo, row_hi, /*do_prefetch=*/ple_pf_flag, ple_use_pread);
@@ -7857,7 +7873,7 @@ public:
                     ple_inflight = false;
                 }
                 if (ple_done_tok < cur_nd) {
-                    compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
+                    compute_ple_rows_suffix(pos0, ver_toks, M_ver_cur, ple_rows_buf.data(), ple_done_tok + 1);
                     const int row_lo = (ple_done_tok + 1) * cfg.ple_n_heads;
                     const int row_hi = M_ver_cur * cfg.ple_n_heads;
                     PLETaskCtx tc;
