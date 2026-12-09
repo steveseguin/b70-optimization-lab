@@ -3074,6 +3074,72 @@ inline void launch_geglu(
     }));
 }
 
+// Gemma-4 E4B/E2B PLE preparation. Each subgroup normalizes one projected row
+// and writes the combined input to its contiguous [L, M, E_ple] layer slice.
+struct Gemma4PlePrepareKernel {
+    static constexpr int SG = 16;
+    static constexpr int WG_PAIRS = 16;
+    const float *ple_proj, *ple_tok, *proj_norm_w;
+    float* out_per_layer;
+    int M, L, E_ple;
+    float proj_eps, inv_sqrt2, sqrt_e_ple;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t pair = it.get_group(0) * WG_PAIRS + sg.get_group_linear_id();
+        if (pair >= static_cast<size_t>(M) * L) return;
+        const size_t m = pair / L;
+        const size_t l = pair % L;
+        const float* p_row = ple_proj + pair * E_ple;
+        const float* t_row = ple_tok + pair * E_ple;
+        float* o_row = out_per_layer + (l * M + m) * E_ple;
+        float s = 0.0f;
+        for (int i = lane; i < E_ple; i += SG) {
+            const float v = p_row[i];
+            s += v * v;
+        }
+        s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+        const float inv_rms = sycl::rsqrt(s / static_cast<float>(E_ple) + proj_eps);
+        for (int i = lane; i < E_ple; i += SG) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            const float proj_normed = p_row[i] * inv_rms * proj_norm_w[i];
+            o_row[i] = (proj_normed + t_row[i] * sqrt_e_ple) * inv_sqrt2;
+        }
+    }
+};
+
+inline void launch_gemma4_ple_prepare(
+    sycl::queue& q,
+    const float* ple_proj,      // [M, L, E_ple]
+    const float* ple_tok,       // [M, L, E_ple]
+    const float* proj_norm_w,   // [E_ple]
+    float* out_per_layer,       // [L, M, E_ple]
+    int M, int L, int E_ple,
+    float proj_eps,
+    float inv_sqrt2,
+    float sqrt_e_ple
+) {
+    if (!q.is_in_order()) throw std::invalid_argument("Gemma-4 PLE needs an in-order queue");
+    constexpr int pairs = Gemma4PlePrepareKernel::WG_PAIRS;
+    constexpr int wg = pairs * Gemma4PlePrepareKernel::SG;
+    const size_t num_wgs = (static_cast<size_t>(M) * L + pairs - 1) / pairs;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(num_wgs * wg, wg),
+        Gemma4PlePrepareKernel{ple_proj, ple_tok, proj_norm_w, out_per_layer,
+                               M, L, E_ple, proj_eps, inv_sqrt2, sqrt_e_ple}
+    ));
+}
+
 inline void launch_add_inplace(sycl::queue& q, float* dst, const float* src, size_t count) {
     const int wg = 256;
     const size_t glob = ((count + wg - 1) / wg) * wg;

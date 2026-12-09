@@ -27,6 +27,7 @@ class SafetensorsSet;
 struct AdaptiveMtpConfig;
 
 // ---- qwen4_tu.cpp -------------------------------------------------------------------------------------------------
+void validate_qwen4_mtp_layer(const Qwen4MtpWeights& weights, const ModelConfig& cfg);
 std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
                                                          int ctx_limit, bool use_q8_kv, int mtp_draft, int num_slots,
                                                          const AdaptiveMtpConfig& mtp_adaptive,

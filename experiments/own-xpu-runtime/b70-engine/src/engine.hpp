@@ -27,6 +27,23 @@
 
 namespace b70 {
 
+// The native HF reader implements Qwen4. Check the checkpoint's own identity before
+// accepting a Qwen4-only override, including on host-only dispatch probes.
+inline std::string safetensors_target_arch(const std::string& path) {
+    const auto config = parse_json_file((std::filesystem::path(path) / "config.json").string());
+    bool recognized = false;
+    for (const JsonVal* section : {&config, config.find("text_config")}) {
+        if (!section) continue;
+        const auto* model_type = section->find("model_type");
+        if (!model_type) continue;
+        const auto& type = model_type->as_str();
+        if (type != "qwen4exp" && type != "qwen4_exp" && type != "qwen4_moe" && type != "qwen4_moe_text")
+            return type.empty() ? "unknown" : type;
+        recognized = true;
+    }
+    return recognized ? "qwen4exp" : "unknown";
+}
+
 class UniversalEngine {
 public:
     static constexpr int MAX_WIDE_BATCH = 64;
@@ -55,7 +72,7 @@ public:
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
-                    DecodeWire decode_wire = DecodeWire::Auto)
+                    DecodeWire decode_wire = DecodeWire::Auto, const std::string& mtp_weights = {})
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -65,8 +82,27 @@ public:
             if (!dflash_dir.empty())
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
         };
+        if (!mtp_weights.empty() && !dflash_dir.empty())
+            throw std::invalid_argument("--mtp-weights and --dflash are mutually exclusive");
+        auto apply_mtp = [&](auto& reader) {
+            if (mtp_weights.empty()) return;
+            if (reader.cfg.arch != "qwen4exp")
+                throw std::invalid_argument("--mtp-weights supports only qwen4exp (got " + reader.cfg.arch + ")");
+            size_t count;
+            try {
+                count = reader.load_mtp_override(mtp_weights);
+                validate_qwen4_mtp_layer(reader.mtp_override, reader.cfg);
+            } catch (const std::runtime_error& err) {
+                throw std::invalid_argument("--mtp-weights " + mtp_weights + ": " + err.what());
+            }
+            std::fprintf(stderr, "[b70_engine] MTP weights override loaded from %s (%zu blk.40 tensors)\n",
+                         mtp_weights.c_str(), count);
+        };
         if (is_safetensors_dir(gguf_path)) {
+            if (!mtp_weights.empty() && safetensors_target_arch(gguf_path) != "qwen4exp")
+                throw std::invalid_argument("--mtp-weights supports only qwen4exp safetensors targets");
             SafetensorsSet sf(gguf_path, ple_path);
+            apply_mtp(sf);
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
@@ -77,6 +113,7 @@ public:
             }
         } else {
             GGUFFile gguf(gguf_path, ple_path);
+            apply_mtp(gguf);
             cfg = gguf.cfg;
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.

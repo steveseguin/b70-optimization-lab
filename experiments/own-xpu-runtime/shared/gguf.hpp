@@ -499,6 +499,25 @@ struct TensorInfo {
     const MappedFile* file_ptr = nullptr;
 };
 
+class GGUFFile;
+
+// A layer-only tensor directory. Each view points directly into its source mmap.
+struct Qwen4MtpWeights {
+    std::unique_ptr<GGUFFile> gguf_source;
+    std::vector<std::unique_ptr<MappedFile>> shards;
+    std::unordered_map<std::string, TensorInfo> tensors;
+    bool hf_layout = false; // HF RMSNorm weights need a unit offset at upload.
+
+    const TensorInfo* find(const std::string& name) const {
+        const auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+    const TensorInfo& require(const std::string& name) const {
+        if (const auto* view = find(name)) return *view;
+        throw std::runtime_error("Missing required --mtp-weights tensor: " + name);
+    }
+};
+
 struct ModelConfig {
     std::string arch;
     std::string name;
@@ -593,6 +612,15 @@ public:
     std::unordered_map<std::string, std::vector<int64_t>> meta_ia;
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
+    Qwen4MtpWeights mtp_override;
+
+    // The cross-format implementation lives with the safetensors header parser.
+    size_t load_mtp_override(const std::string& path);
+
+    struct SingleFileOnly {};
+    GGUFFile(const std::string& path, SingleFileOnly) : file(path) {
+        parse_file(file, true);
+    }
 
     explicit GGUFFile(const std::string& path, const std::string& extra_ple_path = "")
         : file(path) {

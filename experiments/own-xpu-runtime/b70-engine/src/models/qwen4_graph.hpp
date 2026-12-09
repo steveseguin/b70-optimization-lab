@@ -1489,6 +1489,49 @@ public:
     ProfAccum prof_decode;
     ProfAccum* active_prof = nullptr;
 
+    const MappedFile* release_if_last(const TensorInfo& ti, int r) const {
+        return r == tp - 1 ? ti.file_ptr : nullptr;
+    }
+
+    // HF publishes zero-centered RMSNorm gains. GGUF encodes the effective multiplier.
+    float* upload_norm(int r, const TensorInfo& ti, bool hf_layout) {
+        if (!hf_layout) return devs[r].upload_f32(ti);
+        SFTensorInfo raw;
+        raw.name = ti.name;
+        raw.ggml_type = ti.type;
+        raw.host_ptr = ti.host_ptr;
+        raw.nbytes = ti.nbytes;
+        return devs[r].upload_sf_f32(raw, 1.0f);
+    }
+
+    template<class Weights>
+    HCWeights load_hc_weights(const Weights& gguf, std::vector<uint8_t>& stage, bool hf_layout, int r,
+                              const std::string& norm_n, const std::string& di_n, const std::string& d_n,
+                              const std::string& inj_n, const std::string& u_n, bool need_inject) {
+        HCWeights w;
+        const TensorInfo& n_ti = gguf.require(norm_n);
+        const TensorInfo& u_ti = gguf.require(u_n);
+        w.norm = upload_norm(r, n_ti, hf_layout);
+        w.up   = devs[r].upload_weight(u_ti, stage, release_if_last(u_ti, r));
+        if (need_inject) {
+            if (const TensorInfo* di_ti = gguf.find(di_n)) {
+                w.fused_down_inject = true;
+                w.down_inject = devs[r].upload_weight(*di_ti, stage, release_if_last(*di_ti, r));
+            } else {
+                const TensorInfo& d_ti = gguf.require(d_n);
+                const TensorInfo& i_ti = gguf.require(inj_n);
+                w.fused_down_inject = false;
+                w.down   = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
+                w.inject = devs[r].upload_weight(i_ti, stage, release_if_last(i_ti, r));
+            }
+        } else {
+            const TensorInfo& d_ti = gguf.require(d_n);
+            w.fused_down_inject = false;
+            w.down = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
+        }
+        return w;
+    }
+
     Qwen4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv,
                int req_mtp_draft = -1, int num_slots = 1, const AdaptiveMtpConfig& req_mtp_adaptive = {},
                const std::string& req_dflash_dir = "", int req_spec_k = -1)
@@ -1529,7 +1572,8 @@ public:
         has_moe = (cfg.expert_count > 0);
         has_ple = (cfg.ple_n_heads > 0);
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
-                   gguf.find("blk." + std::to_string(n_trunk) + ".nextn.eh_proj.weight") != nullptr);
+                   (!gguf.mtp_override.tensors.empty() ||
+                    gguf.find("blk." + std::to_string(n_trunk) + ".nextn.eh_proj.weight") != nullptr));
         if (req_mtp_draft < 0) {
             mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
         } else {
@@ -1838,37 +1882,6 @@ public:
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
 
-        auto release_if_last = [&](const TensorInfo& ti, int r) -> const MappedFile* {
-            return (r == tp - 1) ? ti.file_ptr : nullptr;
-        };
-
-        auto load_hc_weights = [&](int r, const std::string& norm_n, const std::string& di_n,
-                                   const std::string& d_n, const std::string& inj_n, const std::string& u_n,
-                                   bool need_inject) -> HCWeights {
-            HCWeights w;
-            const TensorInfo& n_ti = gguf.require(norm_n);
-            const TensorInfo& u_ti = gguf.require(u_n);
-            w.norm = devs[r].upload_f32(n_ti);
-            w.up   = devs[r].upload_weight(u_ti, stage, release_if_last(u_ti, r));
-            if (need_inject) {
-                if (const TensorInfo* di_ti = gguf.find(di_n)) {
-                    w.fused_down_inject = true;
-                    w.down_inject = devs[r].upload_weight(*di_ti, stage, release_if_last(*di_ti, r));
-                } else {
-                    const TensorInfo& d_ti = gguf.require(d_n);
-                    const TensorInfo& i_ti = gguf.require(inj_n);
-                    w.fused_down_inject = false;
-                    w.down   = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
-                    w.inject = devs[r].upload_weight(i_ti, stage, release_if_last(i_ti, r));
-                }
-            } else {
-                const TensorInfo& d_ti = gguf.require(d_n);
-                w.fused_down_inject = false;
-                w.down = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
-            }
-            return w;
-        };
-
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
         const TensorInfo* out_w_ti = gguf.find("output.weight");
         const TensorInfo& lm_ti = out_w_ti ? *out_w_ti : emb_ti;
@@ -1916,15 +1929,97 @@ public:
             ranks[r].lm_head  = (tp == 1)
                 ? devs[r].upload_weight(lm_ti, stage, release_if_last(lm_ti, r))
                 : devs[r].upload_weight_row_slice(lm_ti, ranks[r].v_start, ranks[r].v_count, stage, release_if_last(lm_ti, r));
-            ranks[r].hc_head  = load_hc_weights(r, "output_hc_norm.weight", "", "output_hc_down.weight", "", "output_hc_up.weight", false);
+            ranks[r].hc_head  = load_hc_weights(gguf, stage, false, r, "output_hc_norm.weight", "", "output_hc_down.weight", "", "output_hc_up.weight", false);
             ranks[r].layers.resize(total_layers_to_load);
         }
 
+        const bool external_mtp = !gguf.mtp_override.tensors.empty();
+        const int native_end = external_mtp ? std::min(n_trunk, total_layers_to_load) : total_layers_to_load;
+        load_canonical_layers(gguf, stage, 0, native_end, false);
+        if (native_end < total_layers_to_load)
+            load_canonical_layers(gguf.mtp_override, stage, native_end, total_layers_to_load,
+                                  gguf.mtp_override.hf_layout);
+
+        // Load-time lossless Q8_0 -> GGML_Q8_0_P planar repacking (0 extra permanent VRAM, ~10 ms total!)
+        if (env_flag("B70_Q8_PLANAR", true)) {
+            for (int r = 0; r < tp; ++r) {
+                uint8_t* tmp_repack = nullptr;
+                size_t tmp_cap = 0;
+                auto rp = [&](DevWeight& w) { repack_q8_0_dev_weight(devs[r], w, tmp_repack, tmp_cap); };
+                auto rp_hc = [&](HCWeights& hw) {
+                    rp(hw.down_inject); rp(hw.down); rp(hw.inject); rp(hw.up);
+                };
+                rp_hc(ranks[r].hc_head);
+                for (auto& lw : ranks[r].layers) {
+                    rp_hc(lw.hc_attn);
+                    rp_hc(lw.hc_ffn);
+                    rp(lw.ple_key); rp(lw.ple_value);
+                    rp(lw.wq); rp(lw.wk); rp(lw.wv); rp(lw.wo);
+                    rp(lw.idx_q_proj); rp(lw.idx_k_proj);
+                    // Planar Q8_0_P on wqkv_z enables ESIMD decode (540 GB/s M=1, 524 GB/s M=3) & GRF128 pre-scaled FP16 XMX (-1.3 ms P256!)
+                    rp(lw.wqkv_z);
+                    rp(lw.wqkv); rp(lw.wgate_z);
+                    rp(lw.w_ba); rp(lw.w_beta); rp(lw.w_alpha); rp(lw.ssm_out);
+                    rp(lw.wgate); rp(lw.wup); rp(lw.wdown);
+                    rp(lw.w_gate_shexp); rp(lw.w_up_shexp); rp(lw.w_down_shexp);
+                    rp(lw.mtp_eh_proj);
+                    rp_hc(lw.mtp_hc_head);
+                }
+                if (tmp_repack) {
+                    devs[r].q.wait();
+                    sycl::free(tmp_repack, devs[r].ctx);
+                }
+            }
+        }
+
+        // Load-time lossless In-Place Planar K-Quants (Q6_K/Q5_K/Q4_K -> Q6_K_P/Q5_K_P/Q4_K_P, 0 B extra permanent VRAM!)
+        // Skip MoE experts with K < 512 (nb == 1 under TP=2/4 n_ff-split): 1-block planar scatters a single 210B block
+        // across 4 non-contiguous streams, whereas K >= 512 (1x MoE nb=2, lm_head/mtp_lm_head nb=8) is a solid win!
+        if (env_flag("B70_KQUANT_PLANAR", true)) {
+            // Wave-8M: keep raw Q6_K by default when B70_GGUF_FAST_ESIMD=1 so Q6_K MoE down layers
+            // hit XMX prefill (+24.5% P2048) and MoeDownQ6KEsimdKernel (1 launch/layer), and Q6_K
+            // lm_head / df2_lm_head hit Q6KSmallMEsimdKernel (2.31x faster df2_lm_head).
+            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", !env_flag("B70_GGUF_FAST_ESIMD", true));
+            const bool allow_q5k = env_flag("B70_Q5K_PLANAR", false);
+            const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
+            const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
+            const int  min_moe_k = env_int("B70_MOE_PLANAR_MIN_K", 512);
+            for (int r = 0; r < tp; ++r) {
+                uint8_t* tmp_repack = nullptr;
+                size_t tmp_cap = 0;
+                auto rpk = [&](DevWeight& w) {
+                    repack_kquant_dev_weight(devs[r], w, tmp_repack, tmp_cap, allow_q6k, allow_q5k, allow_q4k);
+                };
+                for (auto& lw : ranks[r].layers) {
+                    if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
+                    if (lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
+                    if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
+                }
+                if (allow_lm) {
+                    rpk(ranks[r].mtp_lm_head_short);
+                    rpk(ranks[r].lm_head);
+                }
+                if (tmp_repack) {
+                    devs[r].q.wait();
+                    sycl::free(tmp_repack, devs[r].ctx);
+                }
+            }
+        }
+
+        finish_init_runtime_buffers(total_layers_to_load);
+        attach_dflash();
+        ple_vram_init();
+    }
+
+    // GGUF and external MTP on either base format share the same tensor-type dispatch and TP slicing.
+    template<class Weights>
+    void load_canonical_layers(const Weights& gguf, std::vector<uint8_t>& stage, int first_layer,
+                               int end_layer, bool hf_layout) {
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
 
-        for (int l = 0; l < total_layers_to_load; ++l) {
+        for (int l = first_layer; l < end_layer; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
             bool is_rec = (l < static_cast<int>(cfg.layer_is_recurrent.size()))
                               ? cfg.layer_is_recurrent[l]
@@ -1937,12 +2032,12 @@ public:
                 auto& lw = ranks[r].layers[l];
                 lw.is_recurrent = is_rec;
                 lw.is_ple = is_ple_l;
-                lw.hc_attn = load_hc_weights(r, pre + "hc_attn_norm.weight",
+                lw.hc_attn = load_hc_weights(gguf, stage, hf_layout, r, pre + "hc_attn_norm.weight",
                                              pre + "hc_attn_down_inject.weight",
                                              pre + "hc_attn_down.weight",
                                              pre + "hc_attn_inject.weight",
                                              pre + "hc_attn_up.weight", true);
-                lw.hc_ffn  = load_hc_weights(r, pre + "hc_ffn_norm.weight",
+                lw.hc_ffn  = load_hc_weights(gguf, stage, hf_layout, r, pre + "hc_ffn_norm.weight",
                                              pre + "hc_ffn_down_inject.weight",
                                              pre + "hc_ffn_down.weight",
                                              pre + "hc_ffn_inject.weight",
@@ -1976,13 +2071,14 @@ public:
                 const TensorInfo* qn_ti = gguf.find(pre + "attn_q_norm.weight");
                 const TensorInfo* kn_ti = gguf.find(pre + "attn_k_norm.weight");
 
+                const TensorInfo* iqk_ti = gguf.find(pre + "indexer.qk_proj.weight");
                 const TensorInfo* iqp_ti = gguf.find(pre + "indexer.q_proj.weight");
                 const TensorInfo* ikp_ti = gguf.find(pre + "indexer.k_proj.weight");
                 const TensorInfo* iqn_ti = gguf.find(pre + "indexer.q_norm.weight");
                 const TensorInfo* ikn_ti = gguf.find(pre + "indexer.k_norm.weight");
-                const int n_idx_tensors = (iqp_ti != nullptr) + (ikp_ti != nullptr) +
+                const int n_idx_tensors = 2 * (iqk_ti != nullptr) + (iqp_ti != nullptr) + (ikp_ti != nullptr) +
                                           (iqn_ti != nullptr) + (ikn_ti != nullptr);
-                const bool expects_qsa = (l < static_cast<int>(cfg.compress_ratios.size()) && cfg.compress_ratios[l] > 0);
+                const bool expects_qsa = (l < static_cast<int>(cfg.compress_ratios.size()) && cfg.compress_ratios[l] > 0) || (l >= n_trunk && n_idx_tensors > 0);
                 if ((n_idx_tensors > 0 && n_idx_tensors < 4) || (expects_qsa && n_idx_tensors != 4)) {
                     throw std::runtime_error("Incomplete QSA indexer tensor group on layer " + std::to_string(l));
                 }
@@ -2009,8 +2105,8 @@ public:
                         lw.wv = devs[r].upload_weight_row_slice(wv_ti, kv_row0, kv_dim_loc, stage, release_if_last(wv_ti, r));
                         lw.wo = devs[r].upload_weight_col_slice(wo_ti, r * q_dim_loc, q_dim_loc, stage, release_if_last(wo_ti, r));
                     }
-                    if (qn_ti) lw.q_norm = devs[r].upload_f32(*qn_ti);
-                    if (kn_ti) lw.k_norm = devs[r].upload_f32(*kn_ti);
+                    if (qn_ti) lw.q_norm = upload_norm(r, *qn_ti, hf_layout);
+                    if (kn_ti) lw.k_norm = upload_norm(r, *kn_ti, hf_layout);
 
                     const size_t layer_kv_pos = (l < n_trunk)
                         ? (static_cast<size_t>(wide_slots) * static_cast<size_t>(slot_ctx))
@@ -2029,10 +2125,16 @@ public:
 
                     if (layer_qsa) {
                         lw.has_qsa = true;
-                        lw.idx_q_proj = devs[r].upload_weight(*iqp_ti, stage, release_if_last(*iqp_ti, r));
-                        lw.idx_k_proj = devs[r].upload_weight(*ikp_ti, stage, release_if_last(*ikp_ti, r));
-                        lw.idx_q_norm = devs[r].upload_f32(*iqn_ti);
-                        lw.idx_k_norm = devs[r].upload_f32(*ikn_ti);
+                        if (iqk_ti) {
+                            lw.idx_q_proj = devs[r].upload_weight_row_slice(*iqk_ti, 0, idx_n_head * idx_dim, stage);
+                            lw.idx_k_proj = devs[r].upload_weight_row_slice(*iqk_ti, idx_n_head * idx_dim, idx_dim,
+                                                                          stage, release_if_last(*iqk_ti, r));
+                        } else {
+                            lw.idx_q_proj = devs[r].upload_weight(*iqp_ti, stage, release_if_last(*iqp_ti, r));
+                            lw.idx_k_proj = devs[r].upload_weight(*ikp_ti, stage, release_if_last(*ikp_ti, r));
+                        }
+                        lw.idx_q_norm = upload_norm(r, *iqn_ti, hf_layout);
+                        lw.idx_k_norm = upload_norm(r, *ikn_ti, hf_layout);
                         lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
                         lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
                     }
@@ -2301,8 +2403,28 @@ public:
                     throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape on layer " + std::to_string(l));
                 }
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
+                int layer_ff_ways = moe_ff_ways;
+                const auto down_block = ggml_block_elems(de_ti.type);
+                while (layer_ff_ways > 1 && (cfg.expert_ff_len / layer_ff_ways) % down_block != 0)
+                    layer_ff_ways /= 2;
+                const int layer_ep_ways = tp / layer_ff_ways;
+                const int layer_ff_local = cfg.expert_ff_len / layer_ff_ways;
+                const int layer_exp_local = cfg.expert_count / layer_ep_ways;
                 const TensorInfo* gs_ti  = gguf.find(pre + "ffn_gate_shexp.weight");
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
+                // Split a pre-fused shared projection into two row views. The existing
+                // upload packs each rank's gate and up slices contiguously.
+                TensorInfo gate_view, up_view;
+                if (const auto* gu = gguf.find(pre + "ffn_gate_up_shexp.weight")) {
+                    gate_view = *gu;
+                    gate_view.ne[1] /= 2;
+                    gate_view.nbytes /= 2;
+                    up_view = gate_view;
+                    up_view.host_ptr += gate_view.nbytes;
+                    up_view.offset += gate_view.nbytes;
+                    gs_ti = &gate_view;
+                    us_ti = &up_view;
+                }
                 const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
                 const TensorInfo* gis_ti = gguf.find(pre + "ffn_gate_inp_shexp.weight");
                 const int n_shexp_tensors = (gs_ti != nullptr) + (us_ti != nullptr) + (ds_ti != nullptr);
@@ -2331,43 +2453,43 @@ public:
                         ? devs[r].upload_weight_bf16_if_exact(*router_ti, stage, release_if_last(*router_ti, r), &rtr_bf16)
                         : devs[r].upload_weight(*router_ti, stage, release_if_last(*router_ti, r));
                     if (r == 0 && rtr_bf16) ++router_bf16_certified_layers;
-                    const int ep_idx = r / moe_ff_ways;
-                    const int ff_idx = r % moe_ff_ways;
-                    const int exp0   = ep_idx * exp_local;
-                    const int ff0    = ff_idx * moe_ff_local;
+                    const int ep_idx = r / layer_ff_ways;
+                    const int ff_idx = r % layer_ff_ways;
+                    const int exp0   = ep_idx * layer_exp_local;
+                    const int ff0    = ff_idx * layer_ff_local;
                     lw.moe_e_lo   = unsharded ? 0                 : exp0;
-                    lw.moe_e_hi   = unsharded ? cfg.expert_count  : (exp0 + exp_local);
-                    lw.moe_ff_loc = unsharded ? cfg.expert_ff_len : moe_ff_local;
-                    lw.moe_ep_w   = unsharded ? 1                 : moe_ep_ways;
+                    lw.moe_e_hi   = unsharded ? cfg.expert_count  : (exp0 + layer_exp_local);
+                    lw.moe_ff_loc = unsharded ? cfg.expert_ff_len : layer_ff_local;
+                    lw.moe_ep_w   = unsharded ? 1                 : layer_ep_ways;
                     if (gu_ti) {
                         lw.fused_moe_gu = true;
                         if (unsharded) {
                             lw.w_gate_exps = devs[r].upload_weight(*gu_ti, stage, release_if_last(*gu_ti, r));
-                        } else if (moe_ff_ways == 1) {
-                            lw.w_gate_exps = devs[r].upload_weight_expert_slice(*gu_ti, exp0, exp_local, stage, release_if_last(*gu_ti, r));
+                        } else if (layer_ff_ways == 1) {
+                            lw.w_gate_exps = devs[r].upload_weight_expert_slice(*gu_ti, exp0, layer_exp_local, stage, release_if_last(*gu_ti, r));
                         } else {
                             lw.w_gate_exps = devs[r].upload_weight_expert_gate_up_row_slice(
-                                *gu_ti, exp0, exp_local, cfg.expert_ff_len, ff0, moe_ff_local, stage, release_if_last(*gu_ti, r));
+                                *gu_ti, exp0, layer_exp_local, cfg.expert_ff_len, ff0, layer_ff_local, stage, release_if_last(*gu_ti, r));
                         }
                     } else {
                         lw.fused_moe_gu = false;
                         if (unsharded) {
                             lw.w_gate_exps = devs[r].upload_weight(*ge_ti, stage, release_if_last(*ge_ti, r));
                             lw.w_up_exps   = devs[r].upload_weight(*ue_ti, stage, release_if_last(*ue_ti, r));
-                        } else if (moe_ff_ways == 1) {
-                            lw.w_gate_exps = devs[r].upload_weight_expert_slice(*ge_ti, exp0, exp_local, stage, release_if_last(*ge_ti, r));
-                            lw.w_up_exps   = devs[r].upload_weight_expert_slice(*ue_ti, exp0, exp_local, stage, release_if_last(*ue_ti, r));
+                        } else if (layer_ff_ways == 1) {
+                            lw.w_gate_exps = devs[r].upload_weight_expert_slice(*ge_ti, exp0, layer_exp_local, stage, release_if_last(*ge_ti, r));
+                            lw.w_up_exps   = devs[r].upload_weight_expert_slice(*ue_ti, exp0, layer_exp_local, stage, release_if_last(*ue_ti, r));
                         } else {
-                            lw.w_gate_exps = devs[r].upload_weight_expert_row_slice(*ge_ti, exp0, exp_local, ff0, moe_ff_local, stage, release_if_last(*ge_ti, r));
-                            lw.w_up_exps   = devs[r].upload_weight_expert_row_slice(*ue_ti, exp0, exp_local, ff0, moe_ff_local, stage, release_if_last(*ue_ti, r));
+                            lw.w_gate_exps = devs[r].upload_weight_expert_row_slice(*ge_ti, exp0, layer_exp_local, ff0, layer_ff_local, stage, release_if_last(*ge_ti, r));
+                            lw.w_up_exps   = devs[r].upload_weight_expert_row_slice(*ue_ti, exp0, layer_exp_local, ff0, layer_ff_local, stage, release_if_last(*ue_ti, r));
                         }
                     }
                     if (unsharded) {
                         lw.w_down_exps = devs[r].upload_weight(de_ti, stage, release_if_last(de_ti, r));
-                    } else if (moe_ff_ways == 1) {
-                        lw.w_down_exps = devs[r].upload_weight_expert_slice(de_ti, exp0, exp_local, stage, release_if_last(de_ti, r));
+                    } else if (layer_ff_ways == 1) {
+                        lw.w_down_exps = devs[r].upload_weight_expert_slice(de_ti, exp0, layer_exp_local, stage, release_if_last(de_ti, r));
                     } else {
-                        lw.w_down_exps = devs[r].upload_weight_expert_col_slice(de_ti, exp0, exp_local, ff0, moe_ff_local, stage, release_if_last(de_ti, r));
+                        lw.w_down_exps = devs[r].upload_weight_expert_col_slice(de_ti, exp0, layer_exp_local, ff0, layer_ff_local, stage, release_if_last(de_ti, r));
                     }
 
                     if (gs_ti && us_ti && ds_ti) {
@@ -2444,91 +2566,29 @@ public:
 
             // MTP extra weights on blk.40
             if (l >= n_trunk) {
-                const TensorInfo& eh_ti = gguf.require(pre + "nextn.eh_proj.weight");
+                const TensorInfo* eh_ti = gguf.find(pre + "nextn.eh_proj.weight");
                 const TensorInfo& en_ti = gguf.require(pre + "nextn.enorm.weight");
                 const TensorInfo& hn_ti = gguf.require(pre + "nextn.hnorm.weight");
                 for (int r = 0; r < r_end; ++r) {
                     auto& lw = ranks[r].layers[l];
-                    lw.mtp_eh_proj = devs[r].upload_weight(eh_ti, stage, release_if_last(eh_ti, r));
-                    lw.mtp_enorm   = devs[r].upload_f32(en_ti);
-                    lw.mtp_hnorm   = devs[r].upload_f32(hn_ti);
-                    lw.mtp_hc_head = load_hc_weights(r,
+                    if (eh_ti) {
+                        lw.mtp_eh_proj = devs[r].upload_weight(*eh_ti, stage, release_if_last(*eh_ti, r));
+                    } else {
+                        const auto& emb = gguf.require(pre + "nextn.fc_embedding.weight");
+                        const auto& hid = gguf.require(pre + "nextn.fc_hidden.weight");
+                        lw.mtp_split_eh = true;
+                        lw.mtp_fc_emb = devs[r].upload_weight(emb, stage, release_if_last(emb, r));
+                        lw.mtp_fc_hid = devs[r].upload_weight(hid, stage, release_if_last(hid, r));
+                    }
+                    lw.mtp_enorm   = upload_norm(r, en_ti, hf_layout);
+                    lw.mtp_hnorm   = upload_norm(r, hn_ti, hf_layout);
+                    lw.mtp_hc_head = load_hc_weights(gguf, stage, hf_layout, r,
                                                      pre + "nextn.hc_head_norm.weight", "",
                                                      pre + "nextn.hc_head_down.weight", "",
                                                      pre + "nextn.hc_head_up.weight", false);
                 }
             }
         }
-
-        // Load-time lossless Q8_0 -> GGML_Q8_0_P planar repacking (0 extra permanent VRAM, ~10 ms total!)
-        if (env_flag("B70_Q8_PLANAR", true)) {
-            for (int r = 0; r < tp; ++r) {
-                uint8_t* tmp_repack = nullptr;
-                size_t tmp_cap = 0;
-                auto rp = [&](DevWeight& w) { repack_q8_0_dev_weight(devs[r], w, tmp_repack, tmp_cap); };
-                auto rp_hc = [&](HCWeights& hw) {
-                    rp(hw.down_inject); rp(hw.down); rp(hw.inject); rp(hw.up);
-                };
-                rp_hc(ranks[r].hc_head);
-                for (auto& lw : ranks[r].layers) {
-                    rp_hc(lw.hc_attn);
-                    rp_hc(lw.hc_ffn);
-                    rp(lw.ple_key); rp(lw.ple_value);
-                    rp(lw.wq); rp(lw.wk); rp(lw.wv); rp(lw.wo);
-                    rp(lw.idx_q_proj); rp(lw.idx_k_proj);
-                    // Planar Q8_0_P on wqkv_z enables ESIMD decode (540 GB/s M=1, 524 GB/s M=3) & GRF128 pre-scaled FP16 XMX (-1.3 ms P256!)
-                    rp(lw.wqkv_z);
-                    rp(lw.wqkv); rp(lw.wgate_z);
-                    rp(lw.w_ba); rp(lw.w_beta); rp(lw.w_alpha); rp(lw.ssm_out);
-                    rp(lw.wgate); rp(lw.wup); rp(lw.wdown);
-                    rp(lw.w_gate_shexp); rp(lw.w_up_shexp); rp(lw.w_down_shexp);
-                    rp(lw.mtp_eh_proj);
-                    rp_hc(lw.mtp_hc_head);
-                }
-                if (tmp_repack) {
-                    devs[r].q.wait();
-                    sycl::free(tmp_repack, devs[r].ctx);
-                }
-            }
-        }
-
-        // Load-time lossless In-Place Planar K-Quants (Q6_K/Q5_K/Q4_K -> Q6_K_P/Q5_K_P/Q4_K_P, 0 B extra permanent VRAM!)
-        // Skip MoE experts with K < 512 (nb == 1 under TP=2/4 n_ff-split): 1-block planar scatters a single 210B block
-        // across 4 non-contiguous streams, whereas K >= 512 (1x MoE nb=2, lm_head/mtp_lm_head nb=8) is a solid win!
-        if (env_flag("B70_KQUANT_PLANAR", true)) {
-            // Wave-8M: keep raw Q6_K by default when B70_GGUF_FAST_ESIMD=1 so Q6_K MoE down layers
-            // hit XMX prefill (+24.5% P2048) and MoeDownQ6KEsimdKernel (1 launch/layer), and Q6_K
-            // lm_head / df2_lm_head hit Q6KSmallMEsimdKernel (2.31x faster df2_lm_head).
-            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", !env_flag("B70_GGUF_FAST_ESIMD", true));
-            const bool allow_q5k = env_flag("B70_Q5K_PLANAR", false);
-            const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
-            const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
-            const int  min_moe_k = env_int("B70_MOE_PLANAR_MIN_K", 512);
-            for (int r = 0; r < tp; ++r) {
-                uint8_t* tmp_repack = nullptr;
-                size_t tmp_cap = 0;
-                auto rpk = [&](DevWeight& w) {
-                    repack_kquant_dev_weight(devs[r], w, tmp_repack, tmp_cap, allow_q6k, allow_q5k, allow_q4k);
-                };
-                for (auto& lw : ranks[r].layers) {
-                    if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
-                    if (lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
-                    if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
-                }
-                if (allow_lm) {
-                    rpk(ranks[r].mtp_lm_head_short);
-                    rpk(ranks[r].lm_head);
-                }
-                if (tmp_repack) {
-                    devs[r].q.wait();
-                    sycl::free(tmp_repack, devs[r].ctx);
-                }
-            }
-        }
-
-        finish_init_runtime_buffers(total_layers_to_load);
-        attach_dflash();
-        ple_vram_init();
     }
 
     // Unified HuggingFace Safetensors Constructor:
@@ -2563,7 +2623,7 @@ public:
         has_moe = (cfg.expert_count > 0);
         has_ple = (sf.has_ple_bin || sf.has_ple_sharded) && (cfg.ple_n_heads > 0);
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
-                   ((sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) ||
+                   (!sf.mtp_override.tensors.empty() || (sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) ||
                     (sf.find("mtp.fc_embedding.weight") != nullptr && sf.find("mtp.fc_hidden.weight") != nullptr)));
         if (req_mtp_draft < 0) {
             mtp_draft = (has_mtp && wide_slots == 1) ? (req_mtp_adaptive.enabled ? 5 : 2) : 0;
@@ -3000,6 +3060,10 @@ public:
 
         for (int l = 0; l < total_layers_to_load; ++l) {
             const bool is_mtp_l = (l >= n_trunk);
+            if (is_mtp_l && !sf.mtp_override.tensors.empty()) {
+                load_canonical_layers(sf.mtp_override, stage, l, l + 1, sf.mtp_override.hf_layout);
+                continue;
+            }
             const std::string pfx = is_mtp_l
                 ? "mtp.layers.0."
                 : ("model.language_model.layers." + std::to_string(l) + ".");
@@ -3798,7 +3862,8 @@ private:
 
             const int r_q_dim = tp_local_mtp ? (cfg.n_heads * cfg.head_dim) : q_dim_loc;
             const int r_kv_dim = tp_local_mtp ? (cfg.n_kv_heads * cfg.head_dim) : kv_dim_loc;
-            const int r_moe_ff = (tp_local_mtp && has_moe) ? std::max(moe_ff_local, cfg.expert_ff_len) : moe_ff_local;
+            const int r_moe_ff = (has_moe && total_layers_to_load > n_trunk)
+                ? std::max(moe_ff_local, rk.layers[n_trunk].moe_ff_loc) : moe_ff_local;
             const int r_scratch_ff = tp_local_mtp
                 ? std::max({scratch_ff, has_moe ? cfg.expert_ff_len : cfg.n_ff})
                 : scratch_ff;

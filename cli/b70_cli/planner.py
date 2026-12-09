@@ -732,6 +732,11 @@ class B70UniversalAdapter:
                 raise ValueError(
                     f"--replicas ({opts.replicas}) does not match --replica-cards group count ({len(parsed_groups)})"
                 )
+            if arch_low not in B70_UNIVERSAL_TP_ARCHS and any(len(g) > 1 for g in parsed_groups):
+                raise ValueError(
+                    f"Architecture '{entry.architecture}' runs on 1 card per replica "
+                    f"(got --replica-cards '{opts.replica_cards}')"
+                )
             cards = [c for g in parsed_groups for c in g]
             replica_groups = [",".join(map(str, g)) for g in parsed_groups]
         elif opts.replicas > 1:
@@ -742,6 +747,11 @@ class B70UniversalAdapter:
                         f"--cards ({opts.cards}) count must be a positive multiple of --replicas ({n_rep})"
                     )
                 tp_per_rep = len(opts.cards) // n_rep
+                if arch_low not in B70_UNIVERSAL_TP_ARCHS and tp_per_rep > 1:
+                    raise ValueError(
+                        f"Architecture '{entry.architecture}' runs on 1 card per replica "
+                        f"(got {len(opts.cards)} cards across {n_rep} replicas)"
+                    )
                 cards = list(opts.cards)
             else:
                 tp_per_rep = int(opts.gpus) if opts.gpus is not None else 1

@@ -512,7 +512,7 @@ public:
         };
         add_id(eos_id);
         add_id(eot_id);
-        if (is_qwen_chat_arch()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat()) {
             add_id(token_id("<|im_end|>"));
             add_id(token_id("<|endoftext|>"));
         } else if (arch == "gemma4") {
@@ -605,17 +605,29 @@ public:
         if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
-        if (is_qwen_chat_arch()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat()) {
+            if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) {
+                s += tokens[static_cast<size_t>(bos_id)];
+            }
             for (const auto& m : msgs) {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 s += "<|im_start|>";
                 s += role;
                 s += "\n";
-                s += m.content;
+                if (is_minicpm5_chat() && role == "assistant" &&
+                    m.content.find("<think>") == std::string::npos &&
+                    m.content.find("</think>") == std::string::npos) {
+                    s += "<think>\n\n</think>\n\n";
+                    size_t p = 0;
+                    while (p < m.content.size() && m.content[p] == '\n') ++p;
+                    s.append(m.content, p, std::string::npos);
+                } else {
+                    s += m.content;
+                }
                 s += "<|im_end|>\n";
             }
             s += "<|im_start|>assistant\n";
-            if (is_thinking_qwen_arch()) {
+            if (is_thinking_qwen_arch() || is_minicpm5_chat()) {
                 if (enable_thinking) {
                     s += "<think>\n";
                 } else {
@@ -656,7 +668,7 @@ public:
         return s;
     }
 
-    // Anti-injection chat encoder: structural framing uses parse_special=true, message content uses parse_special=false.
+    // Parse special tokens in framing and MiniCPM5 assistant history. User content stays literal.
     std::vector<int32_t> encode_chat(const std::vector<ChatMessage>& msgs,
                                      bool enable_thinking = false,
                                      std::vector<int32_t>* out_stop_ids = nullptr) const {
@@ -668,18 +680,31 @@ public:
             auto ids = encode(piece, false, allow_special);
             out.insert(out.end(), ids.begin(), ids.end());
         };
-        if (is_qwen_chat_arch()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat()) {
+            if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) out.push_back(bos_id);
             for (const auto& m : msgs) {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 append("<|im_start|>", true);
                 append(role + "\n", false);
-                append(m.content, false);
+                const bool assistant_history = is_minicpm5_chat() && role == "assistant";
+                if (assistant_history &&
+                    m.content.find("<think>") == std::string::npos &&
+                    m.content.find("</think>") == std::string::npos) {
+                    append("<think>", true);
+                    append("\n\n", false);
+                    append("</think>", true);
+                    size_t p = 0;
+                    while (p < m.content.size() && m.content[p] == '\n') ++p;
+                    append("\n\n" + m.content.substr(p), true);
+                } else {
+                    append(m.content, assistant_history);
+                }
                 append("<|im_end|>", true);
                 append("\n", false);
             }
             append("<|im_start|>", true);
             append("assistant\n", false);
-            if (is_thinking_qwen_arch()) {
+            if (is_thinking_qwen_arch() || is_minicpm5_chat()) {
                 if (enable_thinking) {
                     append("<think>", true);
                     append("\n", false);
@@ -786,6 +811,10 @@ private:
         return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe";
     }
 
+    bool is_minicpm5_chat() const {
+        return pre_type == "minicpm5";
+    }
+
     static const char* require_effort(std::string_view effort) {
         const char* eff = normalize_reasoning_effort(effort);
         if (!eff) {
@@ -882,7 +911,8 @@ private:
 
     int pre_max_digits() const {
         if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
-            pre_type == "deepseek-v3" || pre_type == "gpt-4o" || pre_type == "smaug-bpe") {
+            pre_type == "deepseek-v3" || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
+            pre_type == "minicpm5") {
             return 3;
         }
         // Qwen2 / Qwen3 / Qwen3.5 / Qwen4 split digits 1-by-1
@@ -1411,7 +1441,21 @@ private:
                 return;
             }
             std::vector<int32_t> piece_ids;
+            std::string surf;
+            const bool ignore_merges = (pre_type == "minicpm5");
             for (const auto& [st, en] : spans) {
+                if (ignore_merges) {
+                    surf.clear();
+                    surf.reserve((en - st) * 2u);
+                    for (size_t k = st; k < en; ++k) {
+                        surf += byte_to_utf8_[static_cast<uint8_t>(seg[k])];
+                    }
+                    auto it = token_to_id_.find(surf);
+                    if (it != token_to_id_.end() && token_type(it->second) == TOK_TYPE_NORMAL) {
+                        out.push_back(it->second);
+                        continue;
+                    }
+                }
                 piece_ids.clear();
                 piece_ids.reserve(en - st);
                 for (size_t k = st; k < en; ++k) {

@@ -634,6 +634,65 @@ struct SFTensorInfo {
 // Tag for SafetensorsSet(dir, RawTensorsOnly{}): map shards + parse tensor headers only.
 struct RawTensorsOnly {};
 
+// The HF reader normally uses native parameter names directly. This table describes
+// the layer-40 views shared by both target formats. Fused tensors retain their
+// layout, including HF's separate FCs and its combined QSA indexer projection.
+inline std::string qwen4_mtp_tensor_name(std::string_view name) {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    static constexpr Pair names[] = {
+        {"mtp.fc_embedding.weight", "nextn.fc_embedding.weight"},
+        {"mtp.fc_hidden.weight", "nextn.fc_hidden.weight"},
+        {"mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight"},
+        {"mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight"},
+        {"mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight"},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", "nextn.hc_head_down.weight"},
+        {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", "nextn.hc_head_up.weight"},
+        {"mtp.layers.0.attn_hyper_connection.hc_norm.weight", "hc_attn_norm.weight"},
+        {"mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", "hc_attn_down.weight"},
+        {"mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "hc_attn_up.weight"},
+        {"mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", "hc_attn_inject.weight"},
+        {"mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight"},
+        {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", "hc_ffn_down.weight"},
+        {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", "hc_ffn_up.weight"},
+        {"mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", "hc_ffn_inject.weight"},
+        {"mtp.layers.0.self_attn.q_proj.weight", "attn_q.weight"},
+        {"mtp.layers.0.self_attn.k_proj.weight", "attn_k.weight"},
+        {"mtp.layers.0.self_attn.v_proj.weight", "attn_v.weight"},
+        {"mtp.layers.0.self_attn.o_proj.weight", "attn_output.weight"},
+        {"mtp.layers.0.self_attn.q_norm.weight", "attn_q_norm.weight"},
+        {"mtp.layers.0.self_attn.k_norm.weight", "attn_k_norm.weight"},
+        {"mtp.layers.0.self_attn.indexer.index_qk_proj.weight", "indexer.qk_proj.weight"},
+        {"mtp.layers.0.self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight"},
+        {"mtp.layers.0.self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight"},
+        {"mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight"},
+        {"mtp.layers.0.mlp.experts.gate_up_proj", "ffn_gate_up_exps.weight"},
+        {"mtp.layers.0.mlp.experts.gate_up_proj.weight", "ffn_gate_up_exps.weight"},
+        {"mtp.layers.0.mlp.experts.down_proj", "ffn_down_exps.weight"},
+        {"mtp.layers.0.mlp.experts.down_proj.weight", "ffn_down_exps.weight"},
+        {"mtp.layers.0.mlp.experts.gate_proj", "ffn_gate_exps.weight"},
+        {"mtp.layers.0.mlp.experts.up_proj", "ffn_up_exps.weight"},
+        {"mtp.layers.0.mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight"},
+        {"mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight"},
+        {"mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"},
+        {"mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight"},
+        {"mtp.layers.0.mlp.shared_expert.gate_up_proj.weight", "ffn_gate_up_shexp.weight"},
+    };
+    constexpr std::string_view prefix = "blk.40.";
+    if (name.starts_with("mtp.")) {
+        for (const auto& [hf, gguf] : names)
+            if (name == hf) return std::string(prefix) + std::string(gguf);
+    } else if (name.starts_with(prefix)) {
+        const auto suffix = name.substr(prefix.size());
+        for (const auto& pair : names)
+            if (pair.second == suffix) return std::string(name);
+        // Canonical fused GGUF weights and split GGUF indexer.
+        for (const auto* extra : {"nextn.eh_proj.weight", "hc_attn_down_inject.weight",
+                                 "hc_ffn_down_inject.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"})
+            if (suffix == extra) return std::string(name);
+    }
+    return {};
+}
+
 class SafetensorsSet {
 public:
     std::string dir_path;
@@ -648,6 +707,10 @@ public:
     ModelConfig cfg;
     std::vector<std::unique_ptr<MappedFile>> shards;
     std::unordered_map<std::string, SFTensorInfo> tensors;
+    Qwen4MtpWeights mtp_override;
+
+    size_t load_mtp_override(const std::string& path);
+    static Qwen4MtpWeights read_mtp_override(const std::string& path);
 
     explicit SafetensorsSet(const std::string& model_dir, const std::string& ple_override = "")
         : dir_path(model_dir) {
@@ -1065,7 +1128,7 @@ private:
         for (const auto& sfn : shard_names) {
             // Keep sequential read-ahead during weight load; runtime PLE reader opens its own MADV_RANDOM mmap!
             auto mf = std::make_unique<MappedFile>((root / sfn).string(), /*random_access=*/false);
-            parse_safetensors_shard(*mf, sfn, weight_map);
+            parse_safetensors_shard(*mf, sfn, weight_map, tensors);
             shards.push_back(std::move(mf));
         }
 
@@ -1084,8 +1147,10 @@ private:
         throw std::runtime_error("Unsupported safetensors dtype: " + dt);
     }
 
-    void parse_safetensors_shard(const MappedFile& mf, const std::string& shard,
-                                const std::unordered_map<std::string, std::string>& weight_map) {
+    static void parse_safetensors_shard(const MappedFile& mf, const std::string& shard,
+                                const std::unordered_map<std::string, std::string>& weight_map,
+                                std::unordered_map<std::string, SFTensorInfo>& tensors,
+                                bool mtp_only = false) {
         if (mf.size < 8u) throw std::runtime_error("Safetensors file too small: " + mf.path);
         uint64_t hlen = 0;
         std::memcpy(&hlen, mf.data, 8);
@@ -1097,6 +1162,7 @@ private:
         if (!hdr.is_obj()) throw std::runtime_error("Safetensors header is not a JSON object");
         for (const auto& [name, val] : hdr.obj) {
             if (name == "__metadata__") continue;
+            if (mtp_only && qwen4_mtp_tensor_name(name).empty()) continue;
             if (!weight_map.empty()) {
                 auto it = weight_map.find(name);
                 if (it == weight_map.end() || it->second != shard)
@@ -1137,6 +1203,134 @@ private:
         }
     }
 };
+
+inline Qwen4MtpWeights SafetensorsSet::read_mtp_override(const std::string& path) {
+    namespace fs = std::filesystem;
+    const fs::path root(path);
+    std::vector<fs::path> sf_files, gguf_files;
+    std::unordered_map<std::string, std::string> indexed_mtp;
+    if (fs::is_directory(root) && fs::is_regular_file(root / "model.safetensors.index.json")) {
+        // Official 1207 indexes still list thirty trunk shards in a drafter-only
+        // checkout. Validate assignments and completeness for the MTP subset.
+        const auto index = parse_json_file((root / "model.safetensors.index.json").string());
+        const auto& entries = index.require("weight_map");
+        if (!entries.is_obj()) throw std::runtime_error("--mtp-weights: invalid HF weight_map in " + path);
+        for (const auto& [name, value] : entries.obj) {
+            if (qwen4_mtp_tensor_name(name).empty()) continue;
+            const fs::path shard = value.as_str();
+            if (shard != shard.filename() || shard.extension() != ".safetensors")
+                throw std::runtime_error("--mtp-weights: invalid HF shard path for " + name);
+            indexed_mtp.emplace(name, shard.string());
+            sf_files.push_back(root / shard);
+        }
+        std::sort(sf_files.begin(), sf_files.end());
+        sf_files.erase(std::unique(sf_files.begin(), sf_files.end()), sf_files.end());
+    } else if (fs::is_directory(root)) {
+        // Unindexed directories also work. Retain only maps containing MTP tensors.
+        for (const auto& entry : fs::directory_iterator(root)) {
+            if (!entry.is_regular_file()) continue;
+            if (entry.path().extension() == ".safetensors") sf_files.push_back(entry.path());
+            if (entry.path().extension() == ".gguf") gguf_files.push_back(entry.path());
+        }
+        std::sort(sf_files.begin(), sf_files.end());
+    } else if (!fs::is_regular_file(root)) {
+        throw std::runtime_error("--mtp-weights path does not exist or is not a regular file: " + path);
+    } else if (root.extension() == ".gguf") {
+        gguf_files.push_back(root);
+    } else if (root.extension() == ".safetensors") {
+        sf_files.push_back(root);
+    } else {
+        throw std::runtime_error("--mtp-weights expects a .gguf or .safetensors file or directory: " + path);
+    }
+
+    Qwen4MtpWeights weights;
+    if (sf_files.empty() && !gguf_files.empty()) {
+        if (gguf_files.size() != 1)
+            throw std::runtime_error("--mtp-weights: select one GGUF file from " + path);
+        weights.gguf_source = std::make_unique<GGUFFile>(gguf_files.front().string(), GGUFFile::SingleFileOnly{});
+        auto& source = weights.gguf_source->tensors;
+        std::erase_if(source, [](const auto& entry) {
+            return !entry.first.starts_with("blk.40.") || qwen4_mtp_tensor_name(entry.first).empty();
+        });
+        weights.tensors = std::move(source);
+    }
+    for (const auto& file : sf_files) {
+        auto map = std::make_unique<MappedFile>(file.string());
+        std::unordered_map<std::string, SFTensorInfo> source;
+        parse_safetensors_shard(*map, file.filename().string(), indexed_mtp, source, true);
+        if (source.empty()) continue;
+        for (const auto& [name, sf] : source) {
+            const bool hf_layout = name.starts_with("mtp.");
+            if (!weights.tensors.empty() && weights.hf_layout != hf_layout)
+                throw std::runtime_error("--mtp-weights: mixed HF and GGUF norm conventions in " + path);
+            weights.hf_layout = hf_layout;
+            if (sf.shape.empty() || sf.shape.size() > 4 || sf.nbytes == 0 ||
+                (sf.ggml_type != GGML_F32 && sf.ggml_type != GGML_BF16 && sf.ggml_type != GGML_F16))
+                throw std::runtime_error("--mtp-weights: unsupported MTP tensor dtype or dimensions: " + name);
+            TensorInfo view;
+            view.name = qwen4_mtp_tensor_name(name);
+            view.n_dims = static_cast<uint32_t>(sf.shape.size());
+            std::reverse_copy(sf.shape.begin(), sf.shape.end(), view.ne);
+            view.type = sf.ggml_type;
+            view.offset = sf.file_offset;
+            view.nbytes = sf.nbytes;
+            view.host_ptr = sf.host_ptr;
+            view.file_ptr = map.get();
+            if (!weights.tensors.emplace(view.name, view).second)
+                throw std::runtime_error("--mtp-weights: duplicate MTP tensor " + view.name);
+        }
+        weights.shards.push_back(std::move(map));
+    }
+    if (!indexed_mtp.empty() && indexed_mtp.size() != weights.tensors.size())
+        throw std::runtime_error("--mtp-weights: HF index references missing MTP tensors in " + path);
+    if (weights.tensors.empty())
+        throw std::runtime_error("--mtp-weights: no valid Qwen4 blk.40 / mtp tensors found in " + path);
+    return weights;
+}
+
+inline size_t validate_mtp_override(const std::string& path) {
+    return SafetensorsSet::read_mtp_override(path).tensors.size();
+}
+
+inline ModelConfig qwen4_config_with_mtp(const ModelConfig& base) {
+    if (base.arch != "qwen4exp" || (base.n_layers != 40 && base.n_layers != 41) ||
+        base.nextn_predict_layers < 0 || base.nextn_predict_layers > 1 || base.n_trunk_layers() < 40)
+        throw std::runtime_error("--mtp-weights requires a qwen4exp model with 40 trunk layers");
+    ModelConfig cfg = base;
+    cfg.n_layers = 41;
+    cfg.nextn_predict_layers = 1;
+    cfg.layer_is_recurrent.resize(41, false);
+    cfg.layer_is_recurrent[40] = false;
+    cfg.layer_is_ple.resize(41, false);
+    cfg.layer_is_ple[40] = false;
+    cfg.compress_ratios.resize(41, cfg.indexer_kpool);
+    if (!cfg.layer_is_swa.empty()) cfg.layer_is_swa.resize(41, false);
+    if (!cfg.layer_kv_heads.empty()) cfg.layer_kv_heads.resize(41, cfg.n_kv_heads);
+    return cfg;
+}
+
+inline size_t GGUFFile::load_mtp_override(const std::string& path) {
+    auto next_cfg = qwen4_config_with_mtp(cfg);
+    auto next = SafetensorsSet::read_mtp_override(path);
+    auto replacement = next.tensors;
+    tensors.reserve(tensors.size() + replacement.size());
+    std::erase_if(tensors, [](const auto& entry) { return entry.first.starts_with("blk.40."); });
+    tensors.merge(replacement);
+    mtp_override = std::move(next);
+    cfg = std::move(next_cfg);
+    return mtp_override.tensors.size();
+}
+
+inline size_t SafetensorsSet::load_mtp_override(const std::string& path) {
+    auto next_cfg = qwen4_config_with_mtp(cfg);
+    auto next = read_mtp_override(path);
+    std::erase_if(tensors, [](const auto& entry) {
+        return entry.first.starts_with("mtp.") || entry.first.starts_with("blk.40.");
+    });
+    mtp_override = std::move(next);
+    cfg = std::move(next_cfg);
+    return mtp_override.tensors.size();
+}
 
 // -----------------------------------------------------------------------------
 // 6. Wave-8B: Qwen4 DFlash-2 drafter detection + fail-closed config/tensor validation

@@ -1849,6 +1849,190 @@ static void write_text_file(const std::filesystem::path& p, const std::string& s
     assert(f.good());
 }
 
+namespace mtp_fixture {
+
+using Tensors = std::vector<std::pair<std::string, uint8_t>>;
+
+static void write_safetensors(const std::filesystem::path& path, const Tensors& tensors) {
+    std::string header = "{", payload;
+    for (const auto& [name, marker] : tensors) {
+        if (header.size() > 1) header += ',';
+        const bool expert = name.find("experts.") != std::string::npos;
+        const size_t bytes = expert ? 24 : 12;
+        header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":" +
+                  (expert ? "[2,2,3]" : "[2,3]") + ",\"data_offsets\":[" +
+                  std::to_string(payload.size()) + "," + std::to_string(payload.size() + bytes) + "]}";
+        payload.append(bytes, static_cast<char>(marker));
+    }
+    header += '}';
+    header.append((8 - header.size() % 8) % 8, ' ');
+    const uint64_t size = header.size();
+    write_text_file(path, std::string(reinterpret_cast<const char*>(&size), sizeof(size)) + header + payload);
+}
+
+static void write_gguf(const std::filesystem::path& path, const Tensors& tensors, bool base = false) {
+    std::string header = "GGUF", payload;
+    auto pod = [&](auto value) { header.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    auto str = [&](const std::string& value) { pod(uint64_t(value.size())); header += value; };
+    pod(uint32_t(3));
+    pod(uint64_t(tensors.size()));
+    pod(uint64_t(base ? 3 : 0));
+    if (base) {
+        str("general.architecture"); pod(uint32_t(8)); str("qwen4exp");
+        str("qwen4exp.block_count"); pod(uint32_t(4)); pod(uint32_t(41));
+        str("qwen4exp.nextn_predict_layers"); pod(uint32_t(4)); pod(uint32_t(1));
+    }
+    for (const auto& [name, marker] : tensors) {
+        const bool expert = name.find("_exps.") != std::string::npos;
+        str(name);
+        pod(uint32_t(expert ? 3 : 2));
+        pod(uint64_t(3)); pod(uint64_t(2));
+        if (expert) pod(uint64_t(2));
+        pod(uint32_t(b70::GGML_F32)); pod(uint64_t(payload.size()));
+        payload.append(expert ? 48 : 24, static_cast<char>(marker));
+        payload.append((32 - payload.size() % 32) % 32, '\0');
+    }
+    header.append((32 - header.size() % 32) % 32, '\0');
+    write_text_file(path, header + payload);
+}
+
+static void check_tensor(const b70::TensorInfo& tensor, const std::filesystem::path& file,
+                         uint32_t dtype, int rank, uint8_t marker) {
+    assert(tensor.file_ptr && std::filesystem::equivalent(tensor.file_ptr->path, file));
+    assert(tensor.type == dtype && tensor.n_dims == static_cast<uint32_t>(rank));
+    assert(tensor.ne[0] == 3 && tensor.ne[1] == 2 && (rank == 2 || tensor.ne[2] == 2));
+    assert(tensor.nbytes == (rank == 2 ? 6u : 12u) * (dtype == b70::GGML_F32 ? 4u : 2u));
+    assert(std::all_of(tensor.host_ptr, tensor.host_ptr + tensor.nbytes,
+                       [marker](uint8_t byte) { return byte == marker; }));
+}
+
+} // namespace mtp_fixture
+
+static void test_qwen4_mtp_weights_override() {
+    namespace fs = std::filesystem;
+    using namespace mtp_fixture;
+    const fs::path root = fs::temp_directory_path() / ("b70_mtp_weights_" + std::to_string(::getpid()));
+    const fs::path base_dir = root / "base";
+    const fs::path partial = root / "1207";
+    fs::create_directories(base_dir);
+    fs::create_directories(partial);
+
+    const Tensors gg_trunk{{"blk.0.attn_q.weight", 1}, {"blk.39.attn_q.weight", 2}, {"token_embd.weight", 3},
+                           {"output.weight", 4}, {"output_norm.weight", 5}, {"per_layer_token_embd.weight", 6}};
+    const Tensors hf_trunk{{"model.language_model.layers.0.self_attn.q_proj.weight", 1},
+                           {"model.language_model.layers.39.self_attn.q_proj.weight", 2},
+                           {"model.language_model.embed_tokens.weight", 3}, {"lm_head.weight", 4},
+                           {"model.language_model.norm.weight", 5}, {"per_layer_token_embd.weight", 6}};
+    const std::string fused = "blk.40.ffn_gate_up_exps.weight", split = "blk.40.ffn_gate_exps.weight";
+    const std::string query = "blk.40.attn_q.weight", fc = "blk.40.nextn.fc_embedding.weight";
+    const std::string raw_fused = "mtp.layers.0.mlp.experts.gate_up_proj";
+    const std::string raw_query = "mtp.layers.0.self_attn.q_proj.weight";
+    Tensors gg_base = gg_trunk, hf_base = hf_trunk;
+    gg_base.emplace_back(split, 7);
+    hf_base.emplace_back(raw_fused, 7);
+    write_gguf(root / "base.gguf", gg_base, true);
+    write_safetensors(base_dir / "model.safetensors", hf_base);
+    write_text_file(base_dir / "config.json",
+                    R"({"num_hidden_layers":40,"mtp_num_hidden_layers":0,"hidden_size":3,"num_attention_heads":1,)"
+                    R"("num_key_value_heads":1,"head_dim":3,"vocab_size":2})");
+
+    Tensors poison = gg_trunk;
+    for (const auto& entry : hf_trunk)
+        if (entry.first != "per_layer_token_embd.weight") poison.push_back(entry);
+    poison.emplace_back("blk.400.attn_q.weight", 8);
+    poison.emplace_back("blk.40.unknown.weight", 8);
+    poison.emplace_back("mtp.layers.1.self_attn.q_proj.weight", 8);
+    for (auto& entry : poison) entry.second = 0xEE;
+    auto hf_override = poison, gg_override = poison;
+    hf_override.emplace_back(raw_query, 0x31);
+    hf_override.emplace_back(raw_fused, 0x32);
+    gg_override.emplace_back(query, 0x41);
+    gg_override.emplace_back(split, 0x42);
+    const fs::path single = root / "draft.safetensors", gg = root / "draft.gguf";
+    write_safetensors(single, hf_override);
+    write_gguf(gg, gg_override);
+    write_safetensors(root / "trunk.safetensors", poison);
+    write_gguf(root / "trunk.gguf", poison);
+    write_safetensors(root / "empty.safetensors", {});
+    write_text_file(root / "truncated.gguf", "GGUF");
+
+    const fs::path shard31 = partial / "model-00031-of-00033.safetensors";
+    const fs::path shard32 = partial / "model-00032-of-00033.safetensors";
+    write_safetensors(shard31, {{"mtp.fc_embedding.weight", 0x51}});
+    write_safetensors(shard32, {{raw_query, 0x52}});
+    std::string index = R"({"weight_map":{)";
+    for (int i = 1; i <= 30; ++i) {
+        char filename[64];
+        std::snprintf(filename, sizeof(filename), "model-%05d-of-00033.safetensors", i);
+        index += "\"model.language_model.layers." + std::to_string(i) + ".self_attn.q_proj.weight\":\"" + filename + "\",";
+    }
+    index += "\"mtp.fc_embedding.weight\":\"" + shard31.filename().string() + "\",\"" + raw_query + "\":\"" +
+             shard32.filename().string() + "\"}}";
+
+    auto exercise = [&](auto& reader, const Tensors& trunk, const std::string& stale) {
+        std::vector<const uint8_t*> original_ptrs;
+        for (const auto& [name, marker] : trunk) {
+            const auto& tensor = reader.require(name);
+            assert(tensor.host_ptr[0] == marker);
+            original_ptrs.push_back(tensor.host_ptr);
+        }
+        const auto check_trunk = [&] {
+            for (size_t i = 0; i < trunk.size(); ++i) {
+                const auto& [name, marker] = trunk[i];
+                const auto& tensor = reader.require(name);
+                assert(tensor.host_ptr == original_ptrs[i]);
+                assert(std::all_of(tensor.host_ptr, tensor.host_ptr + tensor.nbytes,
+                                   [marker](uint8_t byte) { return byte == marker; }));
+            }
+            assert(!reader.find("blk.400.attn_q.weight"));
+            assert(reader.cfg.n_trunk_layers() == 40 && reader.cfg.nextn_predict_layers == 1 && reader.cfg.n_layers == 41);
+        };
+        assert(reader.find(stale));
+        assert(reader.load_mtp_override(single.string()) == 2);
+        check_tensor(reader.mtp_override.require(fused), single, b70::GGML_BF16, 3, 0x32);
+        check_tensor(reader.mtp_override.require(query), single, b70::GGML_BF16, 2, 0x31);
+        assert(!reader.find(stale) && !reader.mtp_override.find(split));
+        check_trunk();
+
+        assert(reader.load_mtp_override(gg.string()) == 2);
+        check_tensor(reader.mtp_override.require(split), gg, b70::GGML_F32, 3, 0x42);
+        check_tensor(reader.mtp_override.require(query), gg, b70::GGML_F32, 2, 0x41);
+        assert(!reader.mtp_override.find(fused));
+        check_trunk();
+
+        for (bool with_index : {true, false}) {
+            const fs::path index_file = partial / "model.safetensors.index.json";
+            if (with_index) write_text_file(index_file, index);
+            else fs::remove(index_file);
+            assert(reader.load_mtp_override(partial.string()) == 2);
+            check_tensor(reader.mtp_override.require(fc), shard31, b70::GGML_BF16, 2, 0x51);
+            check_tensor(reader.mtp_override.require(query), shard32, b70::GGML_BF16, 2, 0x52);
+            assert(!reader.mtp_override.find(split));
+            check_trunk();
+        }
+        for (const char* bad : {"missing", "trunk.safetensors", "trunk.gguf", "empty.safetensors", "truncated.gguf"}) {
+            assert(throws_runtime([&] { reader.load_mtp_override((root / bad).string()); }));
+            check_tensor(reader.mtp_override.require(fc), shard31, b70::GGML_BF16, 2, 0x51);
+            check_trunk();
+        }
+        const auto* working_fc = reader.mtp_override.require(fc).host_ptr;
+        write_text_file(partial / "model.safetensors.index.json", index.substr(0, index.size() - 2) +
+                        R"(,"mtp.fc_hidden.weight":"model-00033-of-00033.safetensors"}})");
+        assert(throws_runtime([&] { reader.load_mtp_override(partial.string()); }));
+        assert(reader.mtp_override.require(fc).host_ptr == working_fc);
+        check_tensor(reader.mtp_override.require(query), shard32, b70::GGML_BF16, 2, 0x52);
+        check_trunk();
+    };
+    b70::GGUFFile gguf(root / "base.gguf");
+    exercise(gguf, gg_trunk, split);
+    assert(gguf.require(query).host_ptr == gguf.mtp_override.require(query).host_ptr);
+    b70::SafetensorsSet sf(base_dir.string());
+    assert(sf.cfg.nextn_predict_layers == 0 && sf.cfg.n_layers == 40);
+    exercise(sf, hf_trunk, raw_fused);
+    fs::remove_all(root);
+    std::printf("[PASS] Qwen4 MTP override on both model formats: raw bytes, shard selection, trunk isolation and failure atomicity\n");
+}
+
 static std::string read_text_file(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -5351,6 +5535,7 @@ int main() {
     test_qwen4_hc_mix_and_combine();
     test_qwen4_qsa_kpool_and_tail();
     test_qwen4_split_gguf_autodiscovery();
+    test_qwen4_mtp_weights_override();
     test_qwen4_p0_bounds_and_metadata_validation();
     test_qwen4_mtp_pos0_and_softplus();
     test_w2a_bf16_cert_and_shortlist();

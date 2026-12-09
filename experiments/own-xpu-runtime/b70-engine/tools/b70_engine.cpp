@@ -684,6 +684,8 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string ple_path;
+    std::string mtp_weights;
+    if (const char* path = std::getenv("B70_MTP_WEIGHTS")) mtp_weights = path;
     std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
     std::string vision_path;
@@ -794,7 +796,13 @@ int main(int argc, char** argv) {
             }
             out = argv[++i];
         }
-        else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+        else if (a == "--mtp-weights" || a == "--dflash") {
+            if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: %s needs a path\n", a.c_str());
+                return 2;
+            }
+            (a == "--mtp-weights" ? mtp_weights : dflash_dir) = argv[++i];
+        }
         else if (a == "--spec" && i + 1 < argc) int_arg(a, argv[++i], spec_k);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
@@ -897,6 +905,7 @@ int main(int argc, char** argv) {
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
@@ -1029,6 +1038,30 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (spec_k < 0) spec_k = 7;
+    }
+
+    std::string detected_arch;
+    try {
+        if (!mtp_weights.empty() && !dflash_dir.empty())
+            throw std::invalid_argument("--mtp-weights and --dflash are mutually exclusive");
+        if (!mtp_weights.empty() && mtp_weights.front() == '-')
+            throw std::invalid_argument("--mtp-weights needs a path that does not start with '-'");
+        if (b70::is_safetensors_dir(model_path)) {
+            if (!mtp_weights.empty() || print_dispatch)
+                detected_arch = b70::safetensors_target_arch(model_path);
+        } else if (!tokenize_only || !mtp_weights.empty()) {
+            detected_arch = peek_gguf_architecture(model_path);
+        }
+        if (!mtp_weights.empty()) {
+            if (detected_arch != "qwen4exp")
+                throw std::invalid_argument("--mtp-weights requires qwen4exp (got " +
+                                            (detected_arch.empty() ? "unknown" : detected_arch) + ")");
+            // These host-only modes exit before the engine opens the override.
+            if (print_dispatch || tokenize_only) b70::validate_mtp_override(mtp_weights);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 2;
     }
 
     if (tokenize_only) {
@@ -1234,7 +1267,6 @@ int main(int argc, char** argv) {
 
     // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7). M9 retired the
     //    Mega-Win #62 backend, so INK_SPLIT_PIPE (its 2-card Split+Pipe) exits 2 instead of switching backends.
-    const std::string detected_arch = peek_gguf_architecture(model_path);
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
             std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
@@ -1355,12 +1387,13 @@ int main(int argc, char** argv) {
 
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
-                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str);
+                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
+                    mtp_weights.empty() ? "none" : mtp_weights.c_str());
         return 0;
     }
 #if defined(__linux__)
@@ -1402,8 +1435,11 @@ int main(int argc, char** argv) {
         auto tok = load_tokenizer();
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights);
         return run_loaded(eng, tok.get());
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
         return 1;

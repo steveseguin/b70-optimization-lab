@@ -14,7 +14,10 @@
 #include "../../../shared/xe2_ops.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,9 +32,12 @@ public:
 
     struct Layer {
         bool is_swa = false;
+        bool has_kv = true;
+        int kv_source = 0;
         int head_dim = 256;
         int rope_dim = 256;
         int n_kv_heads = 8;
+        int n_ff = 0;
         float rope_theta = 10000.0f;
 
         float* attn_norm = nullptr;
@@ -48,6 +54,11 @@ public:
         // Dense (or parallel shared) FFN
         DevWeight wgate, wup, wdown;
 
+        // Gemma 4 E4B/E2B Per-Layer Embeddings (PLE)
+        DevWeight ple_inp_gate;             // blk.l.inp_gate.weight [E, E_ple]
+        DevWeight ple_proj;                 // blk.l.proj.weight [E_ple, E]
+        float* ple_post_norm = nullptr;     // blk.l.post_norm.weight [E]
+
         // Gemma 4 MoE (26B-A4B) parallel branch
         bool is_moe = false;
         float* router_scale = nullptr;      // blk.l.ffn_gate_inp.scale [E]
@@ -61,7 +72,7 @@ public:
         DevWeight w_up_exps;                // optional separate
         DevWeight w_down_exps;              // blk.l.ffn_down_exps.weight [FF_exp, E, n_exp]
 
-        // KV Cache: [wide_slots * slot_ctx, n_kv_heads, head_dim]
+        // KV Cache: [wide_slots * slot_ctx, n_kv_heads, head_dim] (allocated only when has_kv == true)
         sycl::half* k_f16 = nullptr;
         sycl::half* v_f16 = nullptr;
         int8_t*     k_q8  = nullptr;
@@ -76,7 +87,10 @@ public:
     int slot_ctx = 8192;
     bool q8_kv = false;
     bool has_moe = false;
+    bool has_ple = false;
+    int n_layer_kv_from_start = 0;
     int cur_pos = 0;
+    std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
 
     DeviceContext dev;
     DevWeight tok_embd;
@@ -84,6 +98,22 @@ public:
     float* output_norm = nullptr;
     float* rope_freqs = nullptr;
     std::vector<Layer> layers;
+
+    // Gemma 4 E4B/E2B Per-Layer Embeddings (PLE) host mmap + device projections
+    std::unique_ptr<MappedFile> ple_owned_file;
+    const uint8_t* ple_table_ptr = nullptr;
+    uint32_t ple_emb_type = 0;
+    int64_t ple_n_rows = 0;
+    size_t ple_row_bytes = 0;
+    int ple_total_dim = 0;
+    DevWeight ple_model_proj;
+    float* ple_proj_norm = nullptr;
+    std::vector<float> h_ple_buf;
+    float* d_ple_tok = nullptr;
+    float* d_ple_proj = nullptr;
+    float* d_ple_all = nullptr;
+    float* d_ple_act = nullptr;
+    float* d_ple_tmp = nullptr;
 
     int32_t* d_tokens = nullptr;
     int32_t* d_slots = nullptr;
@@ -111,9 +141,11 @@ public:
 
     Gemma4Graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
         : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv) {
-        if (cfg.shared_kv_layers > 0 || cfg.n_embd_per_layer > 0) {
-            throw std::runtime_error("Gemma 4 PLE / shared-KV variant (E4B/E2B) is not yet supported by Gemma4Graph");
+        if (cfg.shared_kv_layers < 0 || cfg.shared_kv_layers >= cfg.n_layers) {
+            throw std::runtime_error("Gemma4Graph: invalid shared_kv_layers=" + std::to_string(cfg.shared_kv_layers));
         }
+        n_layer_kv_from_start = cfg.n_layers - cfg.shared_kv_layers;
+        has_ple = (cfg.n_embd_per_layer > 0);
         has_moe = (cfg.expert_count > 0);
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         max_ctx = slot_ctx;
@@ -133,7 +165,43 @@ public:
         else                                                      lm_head = tok_embd;
         if (const TensorInfo* rf = gguf.find("rope_freqs.weight")) rope_freqs = dev.upload_f32(*rf);
 
-        int max_q_dim = 0, max_kv_dim = 0;
+        if (has_ple) {
+            const int64_t total_dim = static_cast<int64_t>(cfg.n_layers) * cfg.n_embd_per_layer;
+            if (total_dim > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("Gemma4Graph: per-layer embedding width exceeds int range");
+            }
+            ple_total_dim = static_cast<int>(total_dim);
+            const TensorInfo& ple_emb_ti = gguf.require("per_layer_token_embd.weight");
+            if (ple_emb_ti.n_dims != 2 || ple_emb_ti.ne[0] != static_cast<uint64_t>(total_dim) ||
+                ple_emb_ti.ne[1] != static_cast<uint64_t>(cfg.vocab_size) || !ple_emb_ti.file_ptr) {
+                throw std::runtime_error("Invalid per_layer_token_embd.weight shape or backing file");
+            }
+            ple_emb_type = ple_emb_ti.type;
+            ple_n_rows = static_cast<int64_t>(ple_emb_ti.ne[1]);
+            ple_row_bytes = ggml_row_bytes(ple_emb_type, ple_emb_ti.ne[0]);
+            const size_t ple_byte_off = static_cast<size_t>(ple_emb_ti.host_ptr - ple_emb_ti.file_ptr->data);
+            ple_owned_file = std::make_unique<MappedFile>(ple_emb_ti.file_ptr->path, /*random_access=*/true);
+            if (ple_byte_off > ple_owned_file->size || ple_emb_ti.nbytes > ple_owned_file->size - ple_byte_off) {
+                throw std::runtime_error("per_layer_token_embd.weight out of bounds");
+            }
+            ple_table_ptr = ple_owned_file->data + ple_byte_off;
+            // Exercise the row decoder on one real block so its supported types stay authoritative.
+            const int block_elems = static_cast<int>(ggml_block_elems(ple_emb_type));
+            std::vector<float> first_block(block_elems);
+            dequant_row(ple_emb_type, ple_table_ptr, first_block.data(), block_elems);
+
+            ple_model_proj = dev.upload_weight(gguf.require("per_layer_model_proj.weight"), stage, mf);
+            if (ple_model_proj.K != cfg.n_embd || ple_model_proj.N != ple_total_dim) {
+                throw std::runtime_error("per_layer_model_proj.weight shape mismatch");
+            }
+            const TensorInfo& pn_ti = gguf.require("per_layer_proj_norm.weight");
+            if (static_cast<int>(pn_ti.ne[0]) != cfg.n_embd_per_layer) {
+                throw std::runtime_error("per_layer_proj_norm.weight shape mismatch");
+            }
+            ple_proj_norm = dev.upload_f32(pn_ti);
+        }
+
+        int max_q_dim = 0, max_kv_dim = 0, max_ff = cfg.n_ff;
         const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
 
         layers.resize(cfg.n_layers);
@@ -141,12 +209,25 @@ public:
             auto& lw = layers[l];
             std::string pre = "blk." + std::to_string(l) + ".";
             lw.is_swa     = (l < static_cast<int>(cfg.layer_is_swa.size())) ? cfg.layer_is_swa[l] : false;
+            lw.has_kv     = (l < n_layer_kv_from_start);
+            lw.kv_source  = l;
             lw.head_dim   = lw.is_swa ? cfg.head_dim_swa : cfg.head_dim;
             lw.rope_dim   = lw.is_swa ? cfg.rope_dim_swa : cfg.rope_dim;
             lw.rope_theta = lw.is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
             lw.n_kv_heads = (l < static_cast<int>(cfg.layer_kv_heads.size())) ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
             if (q8_kv && (lw.head_dim % 32 != 0)) {
                 throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
+            }
+
+            if (!lw.has_kv) {
+                int src = -1;
+                for (int j = n_layer_kv_from_start - 1; j >= 0; --j) {
+                    if (layers[j].is_swa == lw.is_swa) { src = j; break; }
+                }
+                if (src < 0 || layers[src].head_dim != lw.head_dim || layers[src].n_kv_heads != lw.n_kv_heads) {
+                    throw std::runtime_error("Gemma4Graph: invalid shared-KV source mapping for layer " + std::to_string(l));
+                }
+                lw.kv_source = src;
             }
 
             lw.attn_norm      = dev.upload_f32(gguf.require(pre + "attn_norm.weight"));
@@ -158,20 +239,47 @@ public:
             }
 
             lw.wq = dev.upload_weight(gguf.require(pre + "attn_q.weight"), stage, mf);
-            lw.wk = dev.upload_weight(gguf.require(pre + "attn_k.weight"), stage, mf);
-            if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
-                lw.has_wv = true;
-                lw.wv = dev.upload_weight(*wv_ti, stage, mf);
-            } else {
-                lw.has_wv = false;
+            if (lw.has_kv) {
+                lw.wk = dev.upload_weight(gguf.require(pre + "attn_k.weight"), stage, mf);
+                if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
+                    lw.has_wv = true;
+                    lw.wv = dev.upload_weight(*wv_ti, stage, mf);
+                } else {
+                    lw.has_wv = false;
+                }
+                if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = dev.upload_f32(*kn);
             }
             lw.wo = dev.upload_weight(gguf.require(pre + "attn_output.weight"), stage, mf);
             if (const TensorInfo* qn = gguf.find(pre + "attn_q_norm.weight")) lw.q_norm = dev.upload_f32(*qn);
-            if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = dev.upload_f32(*kn);
 
-            lw.wgate = dev.upload_weight(gguf.require(pre + "ffn_gate.weight"), stage, mf);
-            lw.wup   = dev.upload_weight(gguf.require(pre + "ffn_up.weight"), stage, mf);
-            lw.wdown = dev.upload_weight(gguf.require(pre + "ffn_down.weight"), stage, mf);
+            const auto& gate = gguf.require(pre + "ffn_gate.weight");
+            const auto& up   = gguf.require(pre + "ffn_up.weight");
+            const auto& down = gguf.require(pre + "ffn_down.weight");
+            if (gate.n_dims != 2 || up.n_dims != 2 || down.n_dims != 2 ||
+                gate.ne[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                gate.ne[1] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                up.ne[0] != gate.ne[0] || up.ne[1] != gate.ne[1] ||
+                down.ne[0] != gate.ne[1] || down.ne[1] != gate.ne[0]) {
+                throw std::runtime_error("FFN tensor shape mismatch at layer " + std::to_string(l));
+            }
+            lw.wgate = dev.upload_weight(gate, stage, mf);
+            lw.wup   = dev.upload_weight(up, stage, mf);
+            lw.wdown = dev.upload_weight(down, stage, mf);
+            lw.n_ff  = lw.wgate.N;
+            max_ff   = std::max(max_ff, lw.n_ff);
+
+            if (has_ple) {
+                lw.ple_inp_gate = dev.upload_weight(gguf.require(pre + "inp_gate.weight"), stage, mf);
+                lw.ple_proj     = dev.upload_weight(gguf.require(pre + "proj.weight"), stage, mf);
+                const auto& post_norm = gguf.require(pre + "post_norm.weight");
+                if (lw.ple_inp_gate.K != cfg.n_embd || lw.ple_inp_gate.N != cfg.n_embd_per_layer ||
+                    lw.ple_proj.K != cfg.n_embd_per_layer || lw.ple_proj.N != cfg.n_embd ||
+                    post_norm.ne[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                    post_norm.ne[1] != 1 || post_norm.ne[2] != 1 || post_norm.ne[3] != 1) {
+                    throw std::runtime_error("PLE tensor shape mismatch at layer " + std::to_string(l));
+                }
+                lw.ple_post_norm = dev.upload_f32(post_norm);
+            }
 
             if (has_moe) {
                 if (const TensorInfo* r_ti = gguf.find(pre + "ffn_gate_inp.weight")) {
@@ -202,16 +310,18 @@ public:
             max_q_dim = std::max(max_q_dim, q_dim);
             max_kv_dim = std::max(max_kv_dim, kv_dim);
 
-            size_t kv_elems = total_kv_pos * kv_dim;
-            if (!q8_kv) {
-                lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
-                lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
-            } else {
-                size_t sc_elems = total_kv_pos * (kv_dim / 32);
-                lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
-                lw.k_sc = dev.alloc_dev<sycl::half>(sc_elems);
-                lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
-                lw.v_sc = dev.alloc_dev<sycl::half>(sc_elems);
+            if (lw.has_kv) {
+                size_t kv_elems = total_kv_pos * kv_dim;
+                if (!q8_kv) {
+                    lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                    lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                } else {
+                    size_t sc_elems = total_kv_pos * (kv_dim / 32);
+                    lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                    lw.k_sc = dev.alloc_dev<sycl::half>(sc_elems);
+                    lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                    lw.v_sc = dev.alloc_dev<sycl::half>(sc_elems);
+                }
             }
             dev.q.wait();
         }
@@ -227,10 +337,18 @@ public:
         d_k      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
         d_v      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
         d_attn   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_q_dim);
-        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
-        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
-        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_ff);
+        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
+        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
+        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
+        if (has_ple) {
+            h_ple_buf.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+            d_ple_tok  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+            d_ple_proj = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+            d_ple_all  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+            d_ple_act  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd_per_layer);
+            d_ple_tmp  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd_per_layer);
+        }
         if (has_moe) {
             d_dense_out     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
             d_moe_out       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
@@ -242,7 +360,10 @@ public:
         dev.q.wait();
     }
 
-    void reset() override { cur_pos = 0; }
+    void reset() override {
+        cur_pos = 0;
+        wide_slot_len.fill(0);
+    }
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override { return dev.total_vram_bytes; }
     bool supports_wide_batch() const override { return true; }
@@ -251,9 +372,10 @@ public:
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
-        if (cur_pos + M > slot_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         run_layers(tokens, nullptr, nullptr, M, false);
         cur_pos += M;
+        wide_slot_len[0] = cur_pos;
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
@@ -271,6 +393,18 @@ public:
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
+        if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
+        std::array<bool, MAX_WIDE_BATCH> seen{};
+        for (int b = 0; b < B; ++b) {
+            const int slot = slots[b];
+            if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 wide slot out of range");
+            if (seen[slot]) throw std::invalid_argument("Duplicate Gemma4 wide slot");
+            seen[slot] = true;
+            const int pos = pos_arr[b];
+            if (pos < 0 || pos >= slot_ctx || pos > wide_slot_len[slot]) {
+                throw std::out_of_range("Gemma4 wide position outside valid KV prefix");
+            }
+        }
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q = dev.q;
@@ -279,6 +413,8 @@ public:
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
         launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
         q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B).wait();
+        for (int b = 0; b < B; ++b) wide_slot_len[slots[b]] = pos_arr[b] + 1;
+        cur_pos = wide_slot_len[0];
     }
 
 private:
@@ -288,52 +424,85 @@ private:
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
         const float inv_sqrt_e = 1.0f / emb_scale;
 
+        validate_token_ids(tokens, M, cfg.vocab_size);
+        if (has_ple) {
+            for (int m = 0; m < M; ++m) {
+                const int32_t tok = tokens[m];
+                if (tok < 0 || static_cast<int64_t>(tok) >= ple_n_rows) {
+                    throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
+                }
+                const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
+                dequant_row(ple_emb_type, src,
+                            h_ple_buf.data() + static_cast<size_t>(m) * ple_total_dim,
+                            ple_total_dim);
+            }
+        }
         q.memcpy(d_tokens, tokens, sizeof(int32_t) * M);
         if (wide) {
             q.memcpy(d_slots, slots, sizeof(int32_t) * M);
             q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
         }
+        if (has_ple) q.memcpy(d_ple_tok, h_ple_buf.data(), static_cast<size_t>(M) * ple_total_dim * sizeof(float));
+        q.wait_and_throw();
+
         launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, emb_scale);
+
+        if (has_ple) {
+            launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
+            const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
+            const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
+            const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
+            launch_gemma4_ple_prepare(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                                      M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple);
+        }
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& lw = layers[l];
+            const auto& kv_src = layers[lw.kv_source];
             const int q_dim = cfg.n_heads * lw.head_dim;
             const int kv_dim = lw.n_kv_heads * lw.head_dim;
             const float* rf = lw.is_swa ? nullptr : rope_freqs;
             const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
             launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim,  cfg.n_embd, M);
-            launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
-            if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
-            else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+            launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
+            launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
 
-            launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads,   lw.head_dim, cfg.rms_eps);
-            launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-            launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+            if (lw.has_kv) {
+                launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
+                if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
+                else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+
+                launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+            }
 
             if (wide) {
-                launch_rope_wide(q, d_q, M, cfg.n_heads,   lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
-                launch_rope_wide(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
+                launch_rope_wide(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
+                if (lw.has_kv) {
+                    launch_rope_wide(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
+                    if (!q8_kv) launch_kv_write_wide_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                    else        launch_kv_write_wide_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                }
                 if (!q8_kv) {
-                    launch_kv_write_wide_f16(q, d_k, d_v, lw.k_f16, lw.v_f16, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_wide_impl<false>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_attn_wide_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                      d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 } else {
-                    launch_kv_write_wide_q8(q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_wide_impl<true>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    launch_gqa_attn_wide_impl<true>(q, d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
                                                     d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             } else {
-                launch_rope(q, d_q, M, cfg.n_heads,   lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
-                launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                if (lw.has_kv) {
+                    launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                    if (!q8_kv) launch_kv_write_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                    else        launch_kv_write_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                }
                 if (!q8_kv) {
-                    launch_kv_write_f16(q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_impl<false>(q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    launch_gqa_attn_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 } else {
-                    launch_kv_write_q8(q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
                                                d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             }
@@ -344,19 +513,19 @@ private:
 
             if (!lw.is_moe) {
                 launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
-                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   cfg.n_ff, cfg.n_embd, M);
-                launch_geglu(q, d_gate, d_up, d_act, M, cfg.n_ff);
-                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, cfg.n_ff, M);
+                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, lw.n_ff, cfg.n_embd, M);
+                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   lw.n_ff, cfg.n_embd, M);
+                launch_geglu(q, d_gate, d_up, d_act, M, lw.n_ff);
+                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, lw.n_ff, M);
                 launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
                 launch_add_inplace(q, d_x, d_norm, x_elems);
             } else {
                 // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1
                 launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
-                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   cfg.n_ff, cfg.n_embd, M);
-                launch_geglu(q, d_gate, d_up, d_act, M, cfg.n_ff);
-                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, cfg.n_ff, M);
+                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, lw.n_ff, cfg.n_embd, M);
+                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   lw.n_ff, cfg.n_embd, M);
+                launch_geglu(q, d_gate, d_up, d_act, M, lw.n_ff);
+                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, lw.n_ff, M);
                 launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_1, d_dense_out, M, cfg.n_embd, cfg.rms_eps);
 
                 // Parallel Branch 2: Gemma 4 MoE Router + 128-Expert Top-8 GeGLU -> post_ffw_norm_2
@@ -375,6 +544,15 @@ private:
                 // Merge parallel branches -> post_ffw_norm -> residual add into d_x
                 launch_add_inplace(q, d_dense_out, d_moe_out, x_elems);
                 launch_rmsnorm(q, d_dense_out, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+                launch_add_inplace(q, d_x, d_norm, x_elems);
+            }
+
+            if (has_ple) {
+                const float* ple_l = d_ple_all + static_cast<size_t>(l) * M * cfg.n_embd_per_layer;
+                launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
+                launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
+                launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
+                launch_rmsnorm(q, d_tmp, lw.ple_post_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
                 launch_add_inplace(q, d_x, d_norm, x_elems);
             }
 

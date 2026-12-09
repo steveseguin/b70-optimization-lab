@@ -913,10 +913,14 @@ def validate_p2p_mode(p2p: str | None) -> None:
         raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
 
 
-def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) -> None:
+def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mtp_weights: str | None = None) -> None:
     """Wave-8B native Qwen4 DFlash-2: single sequence, replaces blk.40 MTP, 1..7 drafts."""
+    if mtp_weights is not None and (not mtp_weights or mtp_weights.startswith("-")):
+        raise ValueError("--mtp-weights needs a path that does not start with '-'")
     if not dflash:
         return
+    if mtp_weights or os.environ.get("B70_MTP_WEIGHTS"):
+        raise ValueError("--mtp-weights and --dflash are mutually exclusive")
     if slots > 1:
         raise ValueError(f"--dflash requires --slots 1 (got {slots})")
     if mtp > 0:
@@ -1008,6 +1012,7 @@ class EngineWorker:
         p2p: str | None = None,
         draft: str = "",
         vision: str = "",
+        mtp_weights: str | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -1017,7 +1022,7 @@ class EngineWorker:
             raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
-        validate_dflash_args(dflash, dflash_spec, mtp, slots)
+        validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots)
 
         card_spec = cards.strip() if cards.strip() else str(card)
@@ -1026,6 +1031,8 @@ class EngineWorker:
         extra: list[str] = []
         if ple:
             extra.extend(["--ple", ple])
+        if mtp_weights:
+            extra.extend(["--mtp-weights", mtp_weights])
         extra.extend(["--mode", mode])
         if speed_topk is not None:
             extra.extend(["--speed-topk", str(speed_topk)])
@@ -1760,6 +1767,7 @@ def _spawn_replicas(
     p2p: str | None = None,
     draft: str = "",
     vision: str = "",
+    mtp_weights: str | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -1774,6 +1782,7 @@ def _spawn_replicas(
             mtp=mtp,
             slots=slots,
             ple=ple,
+            mtp_weights=mtp_weights,
             mtp_adaptive=mtp_adaptive,
             mtp_tau=mtp_tau,
             mtp_tau_cum=mtp_tau_cum,
@@ -1830,6 +1839,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--on-card", default="")
     ap.add_argument("--model", required=True, help="Path to GGUF file")
     ap.add_argument("--ple", default="", help="Optional secondary shard / PLE GGUF path")
+    ap.add_argument("--mtp-weights", help="Qwen4 layer 40 drafter override (GGUF, safetensors file, or shard directory; defaults to B70_MTP_WEIGHTS)")
     ap.add_argument("--model-name", default="b70-model")
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
@@ -2226,7 +2236,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.slots < 1 or args.slots > 64:
         ap.error(f"--slots must be 1..64 (got {args.slots})")
     try:
-        validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots)
+        validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
         validate_vision_arg(args.vision)
     except ValueError as exc:
@@ -2263,6 +2273,7 @@ def main(argv: list[str] | None = None) -> int:
         mtp=args.mtp,
         slots=args.slots,
         ple=args.ple,
+        mtp_weights=args.mtp_weights,
         mtp_adaptive=args.mtp_adaptive,
         mtp_tau=args.mtp_tau,
         mtp_tau_cum=args.mtp_tau_cum,
