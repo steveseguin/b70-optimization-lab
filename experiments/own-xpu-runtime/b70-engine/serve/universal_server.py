@@ -945,15 +945,15 @@ def validate_p2p_mode(p2p: str | None) -> None:
 
 
 def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mtp_weights: str | None = None) -> None:
-    """Wave-8B native Qwen4 DFlash-2: single sequence, replaces blk.40 MTP, 1..7 drafts."""
+    """Qwen4 DFlash-2 supports up to eight slots and one to seven drafts per slot."""
     if mtp_weights is not None and (not mtp_weights or mtp_weights.startswith("-")):
         raise ValueError("--mtp-weights needs a path that does not start with '-'")
     if not dflash:
         return
     if mtp_weights or os.environ.get("B70_MTP_WEIGHTS"):
         raise ValueError("--mtp-weights and --dflash are mutually exclusive")
-    if slots > 1:
-        raise ValueError(f"--dflash requires --slots 1 (got {slots})")
+    if not 1 <= slots <= 8:
+        raise ValueError(f"--dflash requires --slots 1..8 (got {slots})")
     if mtp > 0:
         raise ValueError(f"--dflash and --mtp {mtp} are mutually exclusive (DFlash-2 replaces blk.40 MTP)")
     if dflash_spec < 1 or dflash_spec > 7:
@@ -965,7 +965,7 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int, mtp: 
     if draft:
         if dflash:
             raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
-        if slots > 1:
+        if slots != 1:
             raise ValueError(f"--draft requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no drafter")
         if mtp > 0:
             raise ValueError(f"--draft and --mtp {mtp} are mutually exclusive (Inkling-2 has no MTP head)")
@@ -1133,6 +1133,7 @@ class EngineWorker:
         self.eos_id = -1
         self.mtp = max(0, mtp)
         self.wide_mtp = False
+        self.wide_df2_prefill_window = 0
         self.mtp_adaptive = bool(mtp_adaptive)
         self.mtp_tau = mtp_tau
         self.mtp_tau_cum = mtp_tau_cum
@@ -1202,6 +1203,8 @@ class EngineWorker:
                             self.mtp_adaptive = v in ("1", "true", "True")
                         elif k == "wide_mtp":
                             reported_wide_mtp = v in ("1", "true", "True")
+                        elif k == "wide_df2_prefill_window":
+                            self.wide_df2_prefill_window = int(v)
                         elif k == "slots":
                             self.slots = int(v)
                         elif k == "tp":
@@ -1217,7 +1220,7 @@ class EngineWorker:
                     reported_wide_mtp = (self.arch == "qwen4exp" and self.slots <= 8
                                          and self.observed_spec_kind in (None, "mtp")
                                          and 0 < (self.observed_spec_depth or 0) <= 3)
-                self.wide_mtp = self.slots > 1 and self.mtp > 0 and reported_wide_mtp
+                self.wide_mtp = self.slots > 1 and (self.mtp > 0 or bool(self.dflash)) and reported_wide_mtp
                 self.ready = True
                 break
 
@@ -1314,6 +1317,14 @@ class EngineWorker:
                 raise RuntimeError("Engine terminated during a failed request")
             if raw.startswith(b"@@DONE") or raw.startswith(b"@@ERR"):
                 return
+
+    def hint_wide_prefill_end(self, slot: int, end: int) -> None:
+        """Let the DFlash-2 graph skip prompt taps older than its attention window."""
+        with self.lock:
+            self._write_all(f"O wide_prefill_end_{slot} {end}\n".encode("ascii"))
+            reply = self._readline_bytes().strip()
+        if reply != b"@@OK":
+            raise RuntimeError(f"Unexpected wide prefill hint reply: {reply!r}")
 
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
         if not slot_pos_toks:
@@ -1697,7 +1708,8 @@ class ContinuousBatchScheduler:
         args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
                 for req in batch]
         if use_mtp:
-            entries = [(*arg, min(self.worker.mtp + 1, req.max_tokens - req.gen_count, self.worker.ctx - req.pos))
+            draft_k = self.worker.dflash_spec if getattr(self.worker, "dflash", "") else self.worker.mtp
+            entries = [(*arg, min(draft_k + 1, req.max_tokens - req.gen_count, self.worker.ctx - req.pos))
                        for arg, req in zip(args, batch)]
             try:
                 rows = self.worker.wide_mtp_step(entries)
@@ -1705,6 +1717,12 @@ class ContinuousBatchScheduler:
                 # These replies explicitly guarantee that WM never advanced the engine.
                 use_mtp = False
         if not use_mtp:
+            window = getattr(self.worker, "wide_df2_prefill_window", 0)
+            if window > 0:
+                for req in batch:
+                    end = min(len(req.prompt_ids), self.worker.ctx)
+                    if req.pos == 0 and end > window:
+                        self.worker.hint_wide_prefill_end(req.slot, end)
             rows = [[token] for token in self.worker.wide_step(args)]
 
         prefill_positions = sum(req.phase == "prefill" for req in batch)
@@ -2007,7 +2025,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
-    ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1, no --mtp > 0)")
+    ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=7,
                     help="DFlash-2 maximum drafts per step 1..7 for --dflash (Qwen4) or --draft (Inkling-2) (default 7)")
     ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF (--slots 1; not with --dflash)")
@@ -2108,6 +2126,9 @@ def make_http_handler(
             eng = replica.engine
             gen_n = 0
             try:
+                if (getattr(eng, "dflash", "") and eng.slots > 1
+                        and req.get("temperature") not in (None, 0)):
+                    raise ChatRequestError("Multi-slot Qwen4 DFlash-2 supports greedy decoding only. Set temperature to 0.")
                 is_chat = (self.path == "/v1/chat/completions")
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False

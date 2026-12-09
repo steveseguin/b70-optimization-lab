@@ -1216,12 +1216,13 @@ public:
         ::b70::DevWeight wo;                 // [E][QD]
         ::b70::DevWeight wgu;                // [GU][E] (gate rows, then up rows)
         ::b70::DevWeight wdown;              // [E][F]
-        sycl::half* ring_k = nullptr;        // [RING][KVD]
+        sycl::half* ring_k = nullptr;        // [num_slots][RING][KVD]
         sycl::half* ring_v = nullptr;
     };
 
     struct RankBufs {
         std::array<LayerW, NL> L{};
+        int proposal_slot = -1;              // top-k and selector scratch belong to the most recent forward
         ::b70::DevWeight fc;                 // [E][FCAT]
         float* hidden_norm = nullptr;
         float* final_norm = nullptr;
@@ -1263,6 +1264,7 @@ public:
     std::string dir;
     WeightMode weight_mode = WeightMode::Q4;
     int fcat_rows = 0;
+    const int num_slots;
     // Wave-8M: fused trunk (ConvResNormK, CprojConvK, AttnFusedK). Bit-identical to the unfused chain;
     // B70_DF2_FUSED=0 restores the 17-launch-per-layer path for A/B parity checks. B70_DF2_ATTN_RH (8 | 16): query
     // rows per fused attention work-group (bits do not depend on it).
@@ -1286,10 +1288,13 @@ public:
     // Loads, validates (fail-closed) and uploads the drafter. Trunk weights are replicated on every rank; codebooks and
     // the selector projection live on rank 0 only. lm_rows[r] = the rank's target LM-head slice width.
     Qwen4DFlash2(const std::string& model_dir, std::vector<::b70::DeviceContext>& devs, int max_fcat_rows,
-                 const std::vector<int>& lm_rows, int target_vocab, int target_embd)
-        : dir(model_dir), fcat_rows(max_fcat_rows) {
+                 const std::vector<int>& lm_rows, int target_vocab, int target_embd, int num_slots = 1)
+        : dir(model_dir), fcat_rows(max_fcat_rows), num_slots(num_slots), devs_(devs) {
+        if (num_slots < 1 || num_slots > 8) throw std::invalid_argument("qdf2: num_slots must be 1..8");
         if (devs.empty() || lm_rows.size() != devs.size())
             throw std::invalid_argument("qdf2: device / LM-slice count mismatch");
+        for (const auto& d : devs)
+            if (!d.q.is_in_order()) throw std::invalid_argument("qdf2: an in-order queue is required on each rank");
         if (max_fcat_rows < B) throw std::invalid_argument("qdf2: tap buffer must hold at least one verify block");
         if (target_embd != E) throw std::runtime_error("qdf2: target hidden size " + std::to_string(target_embd) + " != 2048");
         if (target_vocab <= MASK_ID || target_vocab > VOCAB)
@@ -1366,10 +1371,11 @@ public:
                 L.wo = up2d_big(p + "self_attn.o_proj.weight");
                 L.wgu = up2cat_big(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight");
                 L.wdown = up2d_big(p + "mlp.down_proj.weight");
-                L.ring_k = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
-                L.ring_v = d.alloc_dev<sycl::half>(static_cast<size_t>(RING) * KVD);
-                d.q.memset(L.ring_k, 0, sizeof(sycl::half) * static_cast<size_t>(RING) * KVD);
-                d.q.memset(L.ring_v, 0, sizeof(sycl::half) * static_cast<size_t>(RING) * KVD);
+                const size_t ring_elems = static_cast<size_t>(num_slots) * SLOT_RING_ELEMS;
+                L.ring_k = d.alloc_dev<sycl::half>(ring_elems);
+                L.ring_v = d.alloc_dev<sycl::half>(ring_elems);
+                d.q.memset(L.ring_k, 0, sizeof(sycl::half) * ring_elems);
+                d.q.memset(L.ring_v, 0, sizeof(sycl::half) * ring_elems);
             }
             b.inv_freq = d.alloc_dev<float>(HD / 2);
             d.q.memcpy(b.inv_freq, inv.data(), sizeof(float) * inv.size());
@@ -1426,6 +1432,14 @@ public:
     Qwen4DFlash2(const Qwen4DFlash2&) = delete;
     Qwen4DFlash2& operator=(const Qwen4DFlash2&) = delete;
 
+    void reset_slot(int slot = 0) {
+        clear_rings(ring_offset(slot), SLOT_RING_ELEMS, slot);
+    }
+
+    void reset() {
+        clear_rings(0, static_cast<size_t>(num_slots) * SLOT_RING_ELEMS, -1);
+    }
+
     // Tap slot j (0..4) when trunk layer l reads the hidden state that layer target_layer_ids[j] produced; else -1.
     int tap_for_layer(int l) const noexcept {
         for (int j = 0; j < NTAP; ++j)
@@ -1447,7 +1461,9 @@ public:
     // Context injection for tap rows [row0, row0 + n) at positions pos0 .. pos0 + n - 1:
     // h = RMSNorm(W_fc f; hidden_norm), then per layer k/v = W_kv h, k_norm + RoPE, FP16 ring store.
     // pr (B70_PROF=1, rank 0 only): every launch lands in the "df2_inject" bucket; nullptr = no profiling.
-    void inject_rows_rank(int r, sycl::queue& q, int pos0, int row0, int n, ::b70::ProfAccum* pr = nullptr) {
+    void inject_rows_rank(int r, sycl::queue& q, int pos0, int row0, int n, ::b70::ProfAccum* pr = nullptr,
+                          int slot = 0) {
+        const size_t off = ring_offset(slot);
         if (n <= 0) return;
         if (pos0 < 0 || row0 < 0 || row0 + n > fcat_rows) throw std::out_of_range("qdf2: invalid inject range");
         ::b70::ScopedProfSink prof_sink(pr, "df2_inject");
@@ -1455,16 +1471,16 @@ public:
         const int c0 = (n > RING) ? (n - RING) : 0;   // only the newest RING positions can still be attended
         const int nc = n - c0;
         const float* f = b.fcat + static_cast<size_t>(row0 + c0) * FCAT;
-        ::b70::launch_gemm(q, b.fc.type, b.fc.ptr, f, b.hfc, E, FCAT, nc);
+        project_context(q, b.fc, f, b.hfc, nc);
         ::b70::launch_rmsnorm(q, b.hfc, b.hidden_norm, b.hfc, nc, E, cfg.rms_eps);
         for (int l = 0; l < NL; ++l) {
             auto& L = b.L[static_cast<size_t>(l)];
-            ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.hfc, b.kvc, KVS, E, nc);
+            project_context(q, L.wkv, b.hfc, b.kvc, nc);
             const float* kvc = b.kvc;
             const float* kn = L.k_norm;
             const float* invf = b.inv_freq;
-            sycl::half* rk = L.ring_k;
-            sycl::half* rv = L.ring_v;
+            sycl::half* rk = L.ring_k + off;
+            sycl::half* rv = L.ring_v + off;
             const int p = pos0 + c0;
             const float eps = cfg.rms_eps;
             ::b70::prof_emit(q.submit([&](sycl::handler& h) {
@@ -1520,12 +1536,14 @@ public:
     // rank's per-row top-16. pr (B70_PROF=1, rank 0 only) splits the GPU work into df2_trunk / df2_lm_head /
     // df2_topk buckets; nullptr = no profiling, no overhead.
     void forward_topk_rank(int r, sycl::queue& q, int P0, int32_t anchor, int n, const ::b70::DevWeight& tok_embd,
-                           const LmSlice& lm, ::b70::ProfAccum* pr = nullptr) {
+                           const LmSlice& lm, ::b70::ProfAccum* pr = nullptr, int slot = 0) {
+        const size_t off = ring_offset(slot);
         if (n < 1 || n > MAX_DRAFT) throw std::out_of_range("qdf2: draft length must be 1..7");
         if (P0 < 0 || anchor < 0 || anchor >= VOCAB) throw std::out_of_range("qdf2: invalid anchor / position");
         if (!lm.w || lm.v_cnt <= 0) throw std::invalid_argument("qdf2: missing LM-head slice");
         auto& b = rb[static_cast<size_t>(r)];
         if (lm.v_cnt > b.lm_cap) throw std::out_of_range("qdf2: LM-head slice exceeds the logits buffer");
+        b.proposal_slot = slot;
         const int Mb = n + 1;
         const float eps = cfg.rms_eps;
 
@@ -1557,7 +1575,7 @@ public:
             for (int l = 0; l < NL; ++l) {
                 auto& L = b.L[static_cast<size_t>(l)];
                 cproj_conv0(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, Mb);
-                ::b70::launch_gemm(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
+                project_draft(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
                 ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
                 {
                     float* qb = b.qb;
@@ -1571,20 +1589,20 @@ public:
                                        QkNormRopeK{qb, kvb, qn, kn, invf, P0, eps, slm});
                     }));
                 }
-                if (attn_fast_)         attn_fast(q, b, L, P0, lo, nctx, nk, Mb, scale);
-                else if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
-                else                    attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale);
-                ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                if (attn_fast_)         attn_fast(q, b, L, P0, lo, nctx, nk, Mb, scale, slot);
+                else if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale, off);
+                else                    attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale, off);
+                project_draft(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
                 conv_res_norm(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh, Mb, 0, eps);
 
                 cproj_conv0(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, Mb);
-                ::b70::launch_gemm(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                project_draft(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
                 {
                     const size_t total = static_cast<size_t>(Mb) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
                 }
-                ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                project_draft(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
                 if (l + 1 < NL) conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm, b.hh, Mb, 0, eps);
                 else            conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.final_norm, y1, Mb, 1, eps);
             }
@@ -1596,7 +1614,7 @@ public:
                 ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
                 ::b70::launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.attn_base, b.xc, Mb, 0, false);
-                ::b70::launch_gemm(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
+                project_draft(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
                 ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
                 {
                     float* qb = b.qb;
@@ -1613,8 +1631,8 @@ public:
                 {
                     const float* qb = b.qb;
                     const float* kvb = b.kvb;
-                    const sycl::half* rk = L.ring_k;
-                    const sycl::half* rv = L.ring_v;
+                    const sycl::half* rk = L.ring_k + off;
+                    const sycl::half* rv = L.ring_v + off;
                     float* pO = b.pO;
                     float* pM = b.pM;
                     float* pL = b.pL;
@@ -1629,20 +1647,20 @@ public:
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
                                                     AttnCombK{pO, pM, pL, b.ah, nch, rows_cov}));
                 }
-                ::b70::launch_gemm(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                project_draft(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
                 conv(q, b.ao, b.dyn, L.attn_base, b.x, Mb, 1, true);
 
                 // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
                 ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
                 ::b70::launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.mlp_base, b.xc, Mb, 0, false);
-                ::b70::launch_gemm(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                project_draft(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
                 {
                     const size_t total = static_cast<size_t>(Mb) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
                 }
-                ::b70::launch_gemm(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                project_draft(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
                 conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
             }
 
@@ -1666,16 +1684,16 @@ public:
                 ? static_cast<double>(lm.w->nbytes) * static_cast<double>(rows) / static_cast<double>(lm.v_cnt) : 0.0;
             ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
             if (!use_sl) {
-                ::b70::launch_gemm(q, lm.w->type, lm.w->ptr, y1, b.logits, lm.v_cnt, E, n);
+                project_draft(q, lm.w->type, lm.w->ptr, y1, b.logits, lm.v_cnt, E, n);
             } else if (planar) {
                 launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, 0, sl.prefix_n, y1, b.logits + lay.pre_off, n);
                 if (sl.tail_n > 0)
                     launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, sl.tail_start, sl.tail_n, y1, b.logits + lay.tail_off, n);
             } else {
                 const size_t rbytes = ::b70::ggml_row_bytes(lm.w->type, static_cast<uint64_t>(E));
-                ::b70::launch_gemm(q, lm.w->type, lm.w->ptr, y1, b.logits + lay.pre_off, sl.prefix_n, E, n);
+                project_draft(q, lm.w->type, lm.w->ptr, y1, b.logits + lay.pre_off, sl.prefix_n, E, n);
                 if (sl.tail_n > 0)
-                    ::b70::launch_gemm(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes, y1,
+                    project_draft(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes, y1,
                                        b.logits + lay.tail_off, sl.tail_n, E, n);
             }
         }
@@ -1711,8 +1729,9 @@ public:
     }
 
     // D2H of this rank's top-16 rows (blocking; ordinary pageable host memory owned by RankBufs).
-    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr) {
+    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr, int slot = 0) {
         auto& b = rb[static_cast<size_t>(r)];
+        check_proposal_slot(b, slot);
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
         ::b70::prof_emit(q.memcpy(b.h_top_ids.data(), b.cand_ids, cnt * sizeof(int32_t)));
@@ -1725,8 +1744,9 @@ public:
     // merged == nullptr: rank 0's own device top-16 is already global (TP=1).
     // pr (B70_PROF=1): the selector GEMM, score kernel and copies land in the "df2_select" bucket.
     WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp,
-                            ::b70::ProfAccum* pr = nullptr) {
+                            ::b70::ProfAccum* pr = nullptr, int slot = 0) {
         auto& b = rb[0];
+        check_proposal_slot(b, slot);
         ::b70::ScopedProfSink sel_sink(pr, "df2_select");
         if (merged) {
             for (int i = 0; i < n * TOPK; ++i) {
@@ -1765,7 +1785,9 @@ public:
             return ::b70::df2_attn::plan_for(nk, ATTN_NCH, ATTN_CH);   // AttnFusedK's spans: bit-identical
         return ::b70::df2_attn::plan_for(nk, attn_nch_cap_, attn_ch_, attn_span_);
     }
-    void attn_fast(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int Mb, float scale) const {
+    void attn_fast(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int Mb, float scale,
+                   int slot = 0) const {
+        const size_t off = ring_offset(slot);
         namespace da = ::b70::df2_attn;
         static_assert(da::HD == HD && QD == HQ * HD && KVS == 2 * KVD && (RING & (RING - 1)) == 0, "qdf2: df2_attn layout");
         da::Geom g;
@@ -1774,8 +1796,8 @@ public:
         g.kb = b.kvb;
         g.vb = b.kvb + KVD;
         g.kv_ld = KVS;
-        g.K = L.ring_k;
-        g.V = L.ring_v;
+        g.K = L.ring_k + off;
+        g.V = L.ring_v + off;
         g.kd = KVD;
         g.km = RING - 1;
         g.P0 = P0;
@@ -1800,7 +1822,8 @@ public:
     // Wave-8N A/B hook: layer `layer`'s block attention on rank r's current qb / kvb (as the last forward left them, so
     // the last layer's inputs) through AttnFusedK<8> (fast = false) or b70::df2_attn with the current plan settings
     // (fast = true; attn_fast_ picks exact (1) or split (2)), into b.ah.
-    void attn_layer_ab(int r, sycl::queue& q, int layer, int P0, int n, bool fast) {
+    void attn_layer_ab(int r, sycl::queue& q, int layer, int P0, int n, bool fast, int slot = 0) {
+        const size_t off = ring_offset(slot);
         if (n < 1 || n > MAX_DRAFT || layer < 0 || layer >= NL || P0 < 0 || r < 0) throw std::out_of_range("qdf2: attn_layer_ab args");
         auto& b = rb.at(static_cast<size_t>(r));
         const auto& L = b.L[static_cast<size_t>(layer)];
@@ -1810,14 +1833,82 @@ public:
         const int span = ATTN_CH * std::max(1, (nk + ATTN_CH * ATTN_NCH - 1) / (ATTN_CH * ATTN_NCH));
         const int nch = (nk + span - 1) / span;
         const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
-        if (fast) attn_fast(q, b, L, P0, sp.lo, sp.nctx, nk, Mb, scale);
-        else      attn_fused<8>(q, b, L, P0, sp.lo, sp.nctx, nk, span, nch, Mb, scale);
+        if (fast) attn_fast(q, b, L, P0, sp.lo, sp.nctx, nk, Mb, scale, slot);
+        else      attn_fused<8>(q, b, L, P0, sp.lo, sp.nctx, nk, span, nch, Mb, scale, off);
     }
 
 private:
+    static constexpr size_t SLOT_RING_ELEMS = static_cast<size_t>(RING) * KVD;
+    std::vector<::b70::DeviceContext>& devs_;
+
+    size_t ring_offset(int slot) const {
+        if (slot < 0 || slot >= num_slots) throw std::out_of_range("qdf2: slot outside loaded ring");
+        return static_cast<size_t>(slot) * SLOT_RING_ELEMS;
+    }
+
+    void check_proposal_slot(const RankBufs& b, int slot) const {
+        ring_offset(slot);
+        if (num_slots > 1 && b.proposal_slot != slot)
+            throw std::logic_error("qdf2: proposal scratch belongs to a different slot");
+    }
+
+    // Rank queues also run the draft/verify steps, so a recycled slot is cleared before reuse.
+    void clear_rings(size_t off, size_t elems, int slot) {
+        for (size_t r = 0; r < rb.size(); ++r) {
+            auto& b = rb[r];
+            if (slot < 0 || b.proposal_slot == slot) b.proposal_slot = -1;
+            for (const auto& layer : b.L) {
+                devs_[r].q.memset(layer.ring_k + off, 0, elems * sizeof(sycl::half));
+                devs_[r].q.memset(layer.ring_v + off, 0, elems * sizeof(sycl::half));
+            }
+        }
+    }
+
     std::array<int32_t, MAX_DRAFT * TOPK> h_ids_{};
     std::array<float, MAX_DRAFT * TOPK> h_vals_{};
     std::array<float, MAX_DRAFT * TOPK * TOPK> h_scores_{};
+
+    // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.
+    // Split only those projections, preserving their row-wise sums. Both tiles have at least
+    // two rows (Q8_0_P's M=1 dispatch differs at N=2048). BF16 needs its paired sum on
+    // the non-R2 shape, which is exactly the narrow verify-mode ESIMD dispatch.
+    void project_draft(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
+                       int N, int K, int rows) const {
+        static const bool wide_esimd = ::b70::env_flag("B70_ESIMD_DECODE", true) &&
+                                       ::b70::env_flag("B70_DF2_ESIMD_M8", true);
+        if (num_slots == 1 || rows <= 4 || N < 1024 || !wide_esimd ||
+            (type != ::b70::GGML_Q8_0_P && type != ::b70::GGML_BF16)) {
+            ::b70::launch_gemm(q, type, w, x, y, N, K, rows);
+            return;
+        }
+        const int first = (rows + 1) / 2;
+        ::b70::VerifyScope paired_bf16(type == ::b70::GGML_BF16);
+        ::b70::launch_gemm(q, type, w, x, y, N, K, first);
+        ::b70::launch_gemm(q, type, w, x + static_cast<size_t>(first) * K, y + static_cast<size_t>(first) * N,
+                           N, K, rows - first);
+    }
+
+    // Accepted prefixes (1..8) already use 128 GRFs outside DrafterScope. For long
+    // contiguous prefills the shared XMX dispatcher may use MT=2/4 (256 GRFs).
+    // MT=1 keeps the same DPAS dot products. Match its K splits for the two fixed
+    // context shapes so the final ascending-order partial sum is also identical.
+    void project_context(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y, int rows) const {
+        static const bool use_xmx = ::b70::env_flag("B70_XMX_PREFILL", true);
+        if (num_slots == 1 || rows < 16 || !use_xmx) {
+            ::b70::launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
+            return;
+        }
+        const bool kv = w.N == KVS;
+        const int splits = rows <= 32 ? (kv ? 8 : 4) : (kv && w.type == ::b70::GGML_BF16 ? 4 : 1);
+        auto run = [&]<uint32_t T>() {
+            if (splits > 1)
+                ::b70::launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, w.ptr, x, y, w.N, w.K, rows, splits);
+            else
+                ::b70::launch_gemm_xmx_dpas<T, 1, 4>(q, w.ptr, x, y, w.N, w.K, rows);
+        };
+        if (w.type == ::b70::GGML_Q8_0_P) run.template operator()<::b70::GGML_Q8_0_P>();
+        else                              run.template operator()<::b70::GGML_BF16>();
+    }
 
     // Wave-8H: rows [r0, r0 + cnt) of a planar Q8_0_P [N][K] head for M = 1..7 input rows through the stock planar
     // ESIMD GEMV kernels of shared/xe2_gemv.hpp, picked exactly as launch_gemv_q8p_esimd picks them (R2 for
@@ -1841,34 +1932,40 @@ private:
                                         ::b70::GemvQ8PEsimdKernel<MC>{Wv, X, Y, nullptr, nv, K, n_blocks, false}));
     }
 
-    static void launch_q8p_rows(sycl::queue& q, const uint8_t* W, int N, int K, int r0, int cnt, const float* X, float* Y,
-                                int M) {
+    void launch_q8p_rows(sycl::queue& q, const uint8_t* W, int N, int K, int r0, int cnt, const float* X, float* Y,
+                         int M) const {
+        if (M < 1 || M > MAX_DRAFT) throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
         const int nv = q8p_row_view_n(N, K, r0);
         if (nv < cnt || r0 < 0 || cnt <= 0 || cnt > N - r0 || (cnt % 32) != 0 || (K % 256) != 0)
             throw std::logic_error("qdf2: invalid planar Q8_0_P row view");
         const uint8_t* Wv = W + static_cast<size_t>(r0) * static_cast<size_t>(K);
-        switch (M) {
-            case 1: q8p_rows_m<1>(q, Wv, X, Y, nv, K, cnt); break;
-            case 2: q8p_rows_m<2>(q, Wv, X, Y, nv, K, cnt); break;
-            case 3: q8p_rows_m<3>(q, Wv, X, Y, nv, K, cnt); break;
-            case 4: q8p_rows_m<4>(q, Wv, X, Y, nv, K, cnt); break;
-            case 5: q8p_rows_m<5>(q, Wv, X, Y, nv, K, cnt); break;
-            case 6: q8p_rows_m<6>(q, Wv, X, Y, nv, K, cnt); break;
-            case 7: q8p_rows_m<7>(q, Wv, X, Y, nv, K, cnt); break;
-            default: throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
+        for (int row = 0; row < M;) {
+            const int tile = num_slots > 1 ? std::min(4, M - row) : M;
+            const float* x = X + static_cast<size_t>(row) * K;
+            float* y = Y + static_cast<size_t>(row) * nv;   // planar row-view stride, including the prefix/tail gap
+            switch (tile) {
+                case 1: q8p_rows_m<1>(q, Wv, x, y, nv, K, cnt); break;
+                case 2: q8p_rows_m<2>(q, Wv, x, y, nv, K, cnt); break;
+                case 3: q8p_rows_m<3>(q, Wv, x, y, nv, K, cnt); break;
+                case 4: q8p_rows_m<4>(q, Wv, x, y, nv, K, cnt); break;
+                case 5: q8p_rows_m<5>(q, Wv, x, y, nv, K, cnt); break;
+                case 6: q8p_rows_m<6>(q, Wv, x, y, nv, K, cnt); break;
+                case 7: q8p_rows_m<7>(q, Wv, x, y, nv, K, cnt); break;
+            }
+            row += tile;
         }
     }
 
     // Fused-path attention: AttnFusedK<RH> (+ AttnCombK over the same rows when the block needs several spans).
     template <int RHT>
     static void attn_fused(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int span, int nch,
-                           int Mb, float scale) {
+                           int Mb, float scale, size_t off) {
         const int nrh = (Mb * GQ + RHT - 1) / RHT;
         const int rows_cov = nrh * RHT;
         const float* qb = b.qb;
         const float* kvb = b.kvb;
-        const sycl::half* rk = L.ring_k;
-        const sycl::half* rv = L.ring_v;
+        const sycl::half* rk = L.ring_k + off;
+        const sycl::half* rv = L.ring_v + off;
         float* pO = b.pO;
         float* pM = b.pM;
         float* pL = b.pL;

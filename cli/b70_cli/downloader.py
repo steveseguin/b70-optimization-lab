@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -200,18 +201,22 @@ def _install_engine_release(
     engines_root = get_b70_home() / "engines"
     engines_root.mkdir(parents=True, exist_ok=True)
     target_name = rel["asset_name"].removesuffix(".tar.gz")
-    dest_dir = engines_root / target_name
+    # A local candidate must not warm-hit or replace the catalog's pinned release.
+    # Keep it outside auto-discovery; select it explicitly with B70_ENGINE_DIR.
+    if local_tarball is not None:
+        tarball_path = Path(local_tarball)
+        dest_dir = engines_root / "local" / sha256_file(tarball_path)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest_dir = engines_root / target_name
 
     if not force and (dest_dir / "manifest.json").is_file():
         if (dest_dir / check_relpath).is_file() or (dest_dir / "bin/b70_engine").is_file():
             return dest_dir
 
-    cache_dir = get_b70_home() / "cache" / "releases"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    if local_tarball is not None:
-        tarball_path = Path(local_tarball)
-    else:
+    if local_tarball is None:
+        cache_dir = get_b70_home() / "cache" / "releases"
+        cache_dir.mkdir(parents=True, exist_ok=True)
         tarball_path = cache_dir / rel["asset_name"]
         print(f"Fetching engine release {rel['tag']} from GitHub Releases...", file=sys.stderr)
         download_file(
@@ -220,10 +225,13 @@ def _install_engine_release(
             expected_sha256=rel.get("asset_sha256", ""),
         )
 
-    tmp_unpack = engines_root / f".unpack-{target_name}"
-    if tmp_unpack.exists():
-        shutil.rmtree(tmp_unpack)
-    tmp_unpack.mkdir(parents=True, exist_ok=True)
+    if local_tarball is not None:
+        tmp_unpack = Path(tempfile.mkdtemp(prefix=".unpack-", dir=dest_dir.parent))
+    else:
+        tmp_unpack = engines_root / f".unpack-{target_name}"
+        if tmp_unpack.exists():
+            shutil.rmtree(tmp_unpack)
+        tmp_unpack.mkdir(parents=True, exist_ok=True)
     try:
         with tarfile.open(tarball_path, "r:gz") as tf:
             for member in tf.getmembers():

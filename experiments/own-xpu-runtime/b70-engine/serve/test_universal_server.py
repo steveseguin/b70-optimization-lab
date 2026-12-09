@@ -241,15 +241,17 @@ class P2pArgTest(unittest.TestCase):
 class WidePipe(server.EngineWorker):
     """Exercise the real READY/command/reply parser with a deterministic greedy model."""
 
-    def __init__(self, *, mtp=2, advertised=True, ctx=32):
+    def __init__(self, *, mtp=2, advertised=True, ctx=32, dflash_spec=0, prefill_window=0):
         flag = "" if advertised is None else f" wide_mtp={int(advertised)}"
+        kind = "dflash2" if dflash_spec else "mtp"
         self.reply = (f"@@READY arch=qwen4exp ctx={ctx} eos=999 slots=2 "
-                      f"mtp={mtp} spec=mtp{flag}\n").encode()
+                      f"mtp={mtp} spec={kind}{flag} wide_df2_prefill_window={prefill_window}\n").encode()
         self.commands = []
         self.on_wm = None
         self.accept_limit = {}
         with patch.object(server.subprocess, "Popen"):
-            super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=2, slots=2)
+            super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=0 if dflash_spec else 2,
+                             slots=2, dflash="drafter" if dflash_spec else "", dflash_spec=dflash_spec)
 
     def _readline_bytes(self):
         reply, self.reply = self.reply, None
@@ -261,6 +263,10 @@ class WidePipe(server.EngineWorker):
         if cmd == "R":
             self.reply = b"@@OK\n"
             self.commands.append((cmd, []))
+            return
+        if cmd == "O":
+            self.commands.append((cmd, fields[1:]))
+            self.reply = b"@@OK\n"
             return
         rows = [tuple(map(int, field.split(":"))) for field in fields[2:]]
         if int(fields[1]) != len(rows):
@@ -277,7 +283,7 @@ class WidePipe(server.EngineWorker):
                     return
             tokens = []
             for slot, _, tok, cap in rows:
-                n = min(self.mtp + 1, cap, self.accept_limit.get(slot, cap))
+                n = min((self.dflash_spec or self.mtp) + 1, cap, self.accept_limit.get(slot, cap))
                 tokens.append(",".join(str(tok + i + 1) for i in range(n)))
             label = "@@WMTOK"
         else:
@@ -303,7 +309,7 @@ class WideMtpServingTest(unittest.TestCase):
             self.assertEqual(kind, "tok")
             tokens.append(value)
 
-    def http(self, path, body=None, *, pieces=None):
+    def http(self, path, body=None, *, pieces=None, tokenizer=None, status=200):
         class Tokenizer:
             def encode(self, text, parse_special=True):
                 return [999] if text.startswith("<|") else list(text.encode())
@@ -312,7 +318,7 @@ class WideMtpServingTest(unittest.TestCase):
                 return (pieces or {}).get(tid, bytes([tid]))
 
         pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.worker, self.sched)])
-        handler = server.make_http_handler(pool, Tokenizer(), "mock", "fake-model", ["0"], 0)
+        handler = server.make_http_handler(pool, tokenizer or Tokenizer(), "mock", "fake-model", ["0"], 0)
         h = handler.__new__(handler)
         h.path = path
         h.wfile = io.BytesIO()
@@ -325,7 +331,7 @@ class WideMtpServingTest(unittest.TestCase):
             h.rfile = io.BytesIO(raw)
             h.headers = {"Content-Length": str(len(raw))}
             h.do_POST()
-        h.send_response.assert_called_once_with(200)
+        h.send_response.assert_called_once_with(status)
         return h.wfile.getvalue()
 
     def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
@@ -358,6 +364,66 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(replica["wide_prefill_positions"], 2)
         self.assertEqual(replica["wide_output_tokens"], 7)
         self.assertEqual(replica["max_batch_seen"], 2)
+
+    def test_dflash_slot_range_and_exclusions(self):
+        for slots in (1, 2, 8):
+            server.validate_dflash_args("drafter", 7, 0, slots)
+        for slots in (0, 9):
+            with self.subTest(slots=slots), self.assertRaisesRegex(ValueError, "--slots 1..8"):
+                server.validate_dflash_args("drafter", 7, 0, slots)
+        for mtp, weights in ((1, None), (0, "weights.gguf")):
+            with self.subTest(mtp=mtp, weights=weights), self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                server.validate_dflash_args("drafter", 7, mtp, 2, weights)
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            server.validate_inkling_args("inkling.gguf", "", "", 7, 0, 2)
+
+    def test_dflash_wm_uses_spec_depth_and_remaining_budget(self):
+        # The WM capability and --spec suffice even if the engine reports zero blk.40 depth.
+        worker = WidePipe(mtp=0, dflash_spec=5)
+        sched = server.ContinuousBatchScheduler(worker)
+        self.addCleanup(sched.close)
+        with sched._cond:
+            first = sched.submit([10], 8, [])
+            second = sched.submit([50], 4, [])
+        self.assertEqual(self.result(first), (list(range(11, 19)), "length"))
+        self.assertEqual(self.result(second), ([51, 52, 53, 54], "length"))
+        self.assertEqual(worker.commands, [
+            ("W", [(0, 0, 10), (1, 0, 50)]),
+            ("WM", [(0, 1, 11, 6), (1, 1, 51, 3)]),
+            ("W", [(0, 7, 17)]),
+        ])
+        self.assertEqual(worker.spec_kind, "dflash2")
+        self.assertFalse(WidePipe(mtp=5, dflash_spec=5, advertised=False).wide_mtp)
+
+    def test_dflash_hints_only_long_prompts_before_first_w(self):
+        worker = WidePipe(mtp=3, dflash_spec=3, prefill_window=2)
+        sched = server.ContinuousBatchScheduler(worker)
+        self.addCleanup(sched.close)
+        with sched._cond:
+            long = sched.submit([10, 11, 12], 1, [])
+            short = sched.submit([50, 51], 1, [])
+        self.assertEqual(self.result(long), ([13], "length"))
+        self.assertEqual(self.result(short), ([52], "length"))
+        self.assertEqual(worker.commands[0], ("O", ["wide_prefill_end_0", "3"]))
+        self.assertEqual([cmd for cmd, _ in worker.commands], ["O", "W", "W", "W"])
+
+    def test_wide_dflash_rejects_sampling_before_tokenization(self):
+        self.sched.close()
+        self.worker = WidePipe(mtp=3, dflash_spec=3)
+        self.sched = server.ContinuousBatchScheduler(self.worker)
+        self.addCleanup(self.sched.close)
+        tokenizer = Mock()
+        for path, body in (
+            ("/v1/completions", {"prompt": "Hi"}),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "stream": True}),
+        ):
+            with self.subTest(path=path):
+                raw = self.http(path, dict(body, temperature=0.7), tokenizer=tokenizer, status=400)
+                self.assertIn("temperature to 0", json.loads(raw)["error"]["message"])
+        tokenizer.encode.assert_not_called()
+        self.assertEqual(self.worker.commands, [])
+        raw = self.http("/v1/completions", {"prompt": "@", "temperature": 0, "max_tokens": 3})
+        self.assertEqual(json.loads(raw)["choices"][0]["text"], "ABC")
 
     def test_stop_in_middle_of_verified_row_drops_suffix_and_reuses_slot(self):
         with self.sched._cond:

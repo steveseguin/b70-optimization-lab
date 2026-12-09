@@ -56,11 +56,12 @@ namespace b70 {
 // and how many distinct experts they name. Printed to stderr (cumulative) every 2000 layer-steps and at exit. Used to
 // size an expert-shared verify kernel.
 namespace w8y_route_stats {
+inline constexpr int max_rows = 64;
 struct Stats {
-    uint64_t layers[33] = {}, pairs[33] = {}, distinct[33] = {}, total = 0;
+    uint64_t layers[max_rows + 1] = {}, pairs[max_rows + 1] = {}, distinct[max_rows + 1] = {}, total = 0;
     ~Stats() { print(); }
     void print() const {
-        for (int m = 2; m <= 32; ++m) {
+        for (int m = 2; m <= max_rows; ++m) {
             if (!layers[m]) continue;
             std::fprintf(stderr, "[B70_MOE_ROUTE_STATS] M=%d layer-steps=%llu pairs=%llu distinct=%llu (%.3f of pairs)\n", m,
                          static_cast<unsigned long long>(layers[m]), static_cast<unsigned long long>(pairs[m]),
@@ -78,7 +79,7 @@ inline bool on() {
     return v;
 }
 inline void add(const std::vector<int32_t>& ids, int M, int top_k) {
-    const int mi = M < 32 ? M : 32;
+    const int mi = std::min(M, max_rows);
     std::vector<int32_t> u(ids);
     std::sort(u.begin(), u.end());
     Stats& s = stats();
@@ -453,6 +454,8 @@ public:
     static constexpr int kDecodeWireMaxRows = MV_MAX;  // Wave-8G BF16 decode wire: collectives of M <= 8 rows
     static_assert(MV_MAX == qdf2::B, "DFlash-2 block size must equal the verify row cap");
     static constexpr int MAX_WIDE_SLOTS = 64;
+    static_assert(MAX_WIDE_MTP_SLOTS * (1 + qdf2::MAX_DRAFT) <= MAX_WIDE_SLOTS);
+    static_assert(MAX_WIDE_SLOTS <= MAX_PREFILL_CHUNK && MAX_WIDE_SLOTS <= w8y_route_stats::max_rows);
     static constexpr int RAW_RING = 1024; // minimum raw ring; dynamically sized to raw_ring_cap >= prefill_chunk_cap + kpool + MAX_MTP_DRAFT
 
     struct HCWeights {
@@ -914,7 +917,22 @@ public:
     std::unique_ptr<qdf2::Qwen4DFlash2> df2;
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
     int prefill_future_tokens = 0;       // #134: guaranteed remaining prompt tokens after current chunk (0 VRAM skip)
-    int df2_valid_from_pos = 0;          // #134: earliest KV ring pos guaranteed populated (guards aborted prefill)
+    struct Df2Slot {
+        int valid_from = 0;          // earliest guaranteed populated row after a #134 prefill skip
+        int keep_from = 0;           // first prompt row needed at decode start
+        float acc_ewma = 4.0f;
+        float yield = qdf2::kDf2YieldInit;
+        bool widened = false;
+        qdf2::Df2WidenTracker widen{};
+        size_t scanned = 0;
+
+        void observe(int accepted) noexcept {
+            yield = qdf2::lookup_ewma(yield, static_cast<float>(accepted));
+            acc_ewma = 0.70f * acc_ewma + 0.30f * static_cast<float>(accepted);
+        }
+    };
+    std::array<Df2Slot, MAX_WIDE_MTP_SLOTS> df2_slots{};
+    std::array<int, MAX_WIDE_MTP_SLOTS> next_prefill_end{}; // consumed once at W position zero
     bool df2_stats = false;
     float df2_pmin = 0.0f;
     long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
@@ -922,14 +940,12 @@ public:
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_drafted{};    // per draft slot: times drafted / accepted
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_accepted{};
     std::vector<qdf2::Cand> df2_host_cands;   // [2 phases][MAX_DRAFT][tp][TOPK] per-rank top-16 for the exact merge
-    std::array<std::array<int32_t, qdf2::MAX_DRAFT>, 2> df2_host_draft{};
-    std::array<int, 2> df2_host_nd{};
+    std::array<qdf2::WalkResult, 2> df2_host_walk{};   // rank 0 broadcasts the selected chain or tree
     unsigned df2_phase = 0;
     // Wave-8C adaptive draft depth (B70_DF2_ADAPTIVE=1 default, 0 = fixed spec_max). An EWMA of accepted
     // drafts per step picks the depth on the host before the rank threads start, so every rank drafts the
     // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
     bool df2_adaptive = true;
-    float df2_acc_ewma = 4.0f;
     int spec_max_attached = 0;
     // Wave-8G prompt-lookup n-gram drafter (B70_LOOKUP_N, default 4; `O lookup_n <n>`, 0 = off). Lossless: its
     // drafts are verified exactly like DFlash-2 drafts. When a >= 2-token proposal exists and the lookup yield
@@ -937,7 +953,6 @@ public:
     qdf2::PromptLookup lookup;
     qdf2::LookupShadow lk_shadow;
     float lk_yield = qdf2::kLookupYieldInit;
-    float df2_yield = qdf2::kDf2YieldInit;
     long long lk_steps = 0, lk_drafted = 0, lk_accepted = 0;              // per request
     long long lk_tot_steps = 0, lk_tot_drafted = 0, lk_tot_accepted = 0;  // session
     // Wave-8H draft LM-head shortlist (B70_DF2_SHORTLIST, default auto = rows [0, 98304) U [248000, vocab) at TP = 1
@@ -948,11 +963,8 @@ public:
     qdf2::Df2Shortlist df2_sl{};             // fixed at attach; off when unsupported
     // Wave-8I: one byte per vocab row of the MTP draft shortlist (B70_MTP_SHORTLIST ids; empty = no compact shortlist
     // head). When the drafter scores that compact head, a request that has seen any other token widens to the
-    // full target head (df2_shortlist_widened), so CJK / rare-token prompts keep full-vocab proposals.
+    // full target head for that slot, so CJK / rare-token prompts keep full-vocab proposals.
     std::vector<uint8_t> mtp_shortlist_in_vocab;
-    bool df2_shortlist_widened = false;
-    qdf2::Df2WidenTracker df2_widen{};       // Wave-8I: 32-token rate hysteresis so rare English tokens stay narrow
-    size_t df2_sl_scanned = 0;               // slot_token_history[0] entries already checked
     long long df2_sl_steps = 0, df2_sl_wide_steps = 0;   // per request: drafter passes on the shortlist / widened
     // Wave-8I DDTree (B70_DDTREE, default 1 with DC-GDN; B70_DDTREE_TEMP / B70_DDTREE_CUT; `O ddtree 0|1`): the
     // walk builds a best-first draft tree of up to n_req nodes; a step whose tree branches is verified as a tree
@@ -962,7 +974,6 @@ public:
     bool ddtree_on = false;
     float ddtree_temp = 1.0f;
     float ddtree_cut = 0.0f;
-    std::array<qdf2::DdTreeMeta, 2> df2_host_tree{};   // TP > 1: rank 0's tree, broadcast with df2_host_draft
     long long df2_tree_steps = 0, df2_tree_branch_wins = 0, df2_tree_nodes = 0;   // per request
     long long df2_tot_tree_steps = 0, df2_tot_tree_branch_wins = 0;               // session
     // Wave-8E speed mode. speed_topk / speed_delta are the ACTIVE values read by the rank threads
@@ -1562,6 +1573,8 @@ public:
         if (tp != 1 && tp != 2 && tp != 4) {
             throw std::runtime_error("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
+        if (!req_dflash_dir.empty() && num_slots < 1)
+            throw std::invalid_argument("Qwen4Graph: --dflash supports --slots 1..8");
         if (num_slots > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
                                      " wide slots (got " + std::to_string(num_slots) + ")");
@@ -1595,7 +1608,7 @@ public:
                    (!gguf.mtp_override.tensors.empty() ||
                     gguf.find("blk." + std::to_string(n_trunk) + ".nextn.eh_proj.weight") != nullptr));
         mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled);
-        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
+        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k, !gguf.mtp_override.tensors.empty());
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0 || wide_slots > 1) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -2718,6 +2731,8 @@ public:
             throw std::runtime_error(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
                                      ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
+        if (!req_dflash_dir.empty() && num_slots < 1)
+            throw std::invalid_argument("Qwen4Graph: --dflash supports --slots 1..8");
         if (num_slots > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Qwen4Graph supports up to " + std::to_string(MAX_WIDE_SLOTS) +
                                      " wide slots (got " + std::to_string(num_slots) + ")");
@@ -2736,7 +2751,7 @@ public:
                    (!sf.mtp_override.tensors.empty() || (sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) ||
                     (sf.find("mtp.fc_embedding.weight") != nullptr && sf.find("mtp.fc_hidden.weight") != nullptr)));
         mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled);
-        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k);  // --dflash: mtp_draft = 0 (blk.40 not loaded)
+        apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k, !sf.mtp_override.tensors.empty());
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0 || wide_slots > 1) mtp_adaptive.enabled = false;
         if (mtp_adaptive.enabled) {
@@ -3677,14 +3692,16 @@ public:
     }
 
 private:
-    // Wave-8B: --dflash <dir> --spec k request. DFlash-2 replaces blk.40 MTP (mtp_draft = 0, blk.40 is not loaded),
-    // needs a single sequence (--slots 1) and is mutually exclusive with an explicit --mtp > 0.
-    void apply_spec_request(int req_mtp_draft, const std::string& req_dflash_dir, int req_spec_k) {
+    // Wave-8B: --dflash <dir> --spec k request. DFlash-2 replaces blk.40 MTP.
+    // A wide drafter shares its transient device scratch across slots.
+    void apply_spec_request(int req_mtp_draft, const std::string& req_dflash_dir, int req_spec_k, bool mtp_weights) {
         if (req_dflash_dir.empty()) {
             if (req_spec_k > 0) throw std::runtime_error("Qwen4Graph: --spec requires --dflash <drafter dir>");
             return;
         }
-        if (wide_slots > 1) throw std::runtime_error("Qwen4Graph: --dflash requires --slots 1 (got " + std::to_string(wide_slots) + ")");
+        if (wide_slots > MAX_WIDE_MTP_SLOTS)
+            throw std::runtime_error("Qwen4Graph: --dflash supports --slots 1..8 (got " + std::to_string(wide_slots) + ")");
+        if (mtp_weights) throw std::runtime_error("Qwen4Graph: --dflash and --mtp-weights are mutually exclusive");
         if (req_mtp_draft > 0) throw std::runtime_error("Qwen4Graph: --dflash and --mtp > 0 are mutually exclusive");
         const int k = (req_spec_k < 0) ? qdf2::MAX_DRAFT : req_spec_k;
         if (k < 1 || k > qdf2::MAX_DRAFT) throw std::runtime_error("Qwen4Graph: --spec must be 1..7 (got " + std::to_string(k) + ")");
@@ -3704,6 +3721,11 @@ private:
 
     bool wide_mtp_loaded() const { return wide_slots > 1 && mtp_loaded_draft_cap > 0; }
 
+    bool wide_df2_loaded() const { return wide_slots > 1 && spec_max > 0 && df2 != nullptr; }
+    bool wide_spec_loaded() const { return wide_mtp_loaded() || wide_df2_loaded(); }
+    // The allocation and its stride survive O dflash 0 / O mtp 0 and precede attach_dflash().
+    bool wide_spec_layout() const { return wide_slots > 1 && n_state_slabs > 1; }
+
     // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash
     // (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
     void configure_state_slabs() {
@@ -3712,25 +3734,25 @@ private:
         n_state_slabs = (nd > 0) ? (1 + nd) : 1;
         state_slabs = wide_slots * n_state_slabs;
         logit_batch_cap = std::max(logit_batch_cap, state_slabs);
-        dcgdn_on = (spec_max > 0) && env_flag("B70_DCGDN", true);
+        dcgdn_on = (wide_slots == 1 && spec_max > 0) && env_flag("B70_DCGDN", true);
         n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
     }
 
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
     bool df2_mtp_widenable() const noexcept { return !mtp_shortlist_in_vocab.empty(); }
 
-    qdf2::Qwen4DFlash2::LmSlice df2_lm_slice(int r) const {
+    qdf2::Qwen4DFlash2::LmSlice df2_lm_slice(int r, int slot = 0) const {
         const auto& rk = ranks[r];
         qdf2::Qwen4DFlash2::LmSlice s;
         // Wave-8I: a widened request drafts on the full target head (rk.lm_head, this rank's vocab slice).
         const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0) &&
-                               !(df2_mtp_widenable() && df2_shortlist_widened);
+                               !(df2_mtp_widenable() && df2_slots[slot].widened);
         s.w = use_short ? &rk.mtp_lm_head_short : &rk.lm_head;
         s.v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
         s.id_map = use_short ? rk.d_shortlist_map : nullptr;
         s.v_off = s.id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
         // Wave-8H: df2_sl is only ever on for TP = 1 on the full head (attach_dflash checked it).
-        if (!use_short && df2_sl.on() && !df2_shortlist_widened) {
+        if (!use_short && df2_sl.on() && !df2_slots[slot].widened) {
             s.prefix_n = df2_sl.prefix_n;
             s.tail_start = df2_sl.tail_start;
             s.tail_n = df2_sl.tail_n;
@@ -3741,12 +3763,17 @@ private:
     // Wave-8H/8I: check the history rows not seen yet (prompt / prefill rows and committed rows) plus the anchor
     // using rate hysteresis (Df2WidenTracker) so occasional rare English tokens stay on the compact shortlist while
     // CJK / multilingual prompts widen immediately. Host only, before the rank threads.
-    void df2_shortlist_scan(int32_t anchor) noexcept {
-        if ((!df2_sl.on() && !df2_mtp_widenable()) || df2_shortlist_widened) return;
-        const auto& h = slot_token_history[0];
-        df2_shortlist_widened = df2_sl.on()
-            ? df2_widen.scan_shortlist(df2_sl, h.data(), h.size(), anchor, df2_sl_scanned)
-            : df2_widen.scan_membership(mtp_shortlist_in_vocab, h.data(), h.size(), anchor, df2_sl_scanned);
+    void df2_shortlist_scan(int32_t anchor, int slot = 0) noexcept {
+        auto& state = df2_slots[slot];
+        if (!df2_sl.on() && !df2_mtp_widenable()) return;
+        if (!state.widened) {
+            const auto& h = slot_token_history[slot];
+            state.widened = df2_sl.on()
+                ? state.widen.scan_shortlist(df2_sl, h.data(), h.size(), anchor, state.scanned)
+                : state.widen.scan_membership(mtp_shortlist_in_vocab, h.data(), h.size(), anchor, state.scanned);
+        }
+        if (state.widened) ++df2_sl_wide_steps;
+        else ++df2_sl_steps;
     }
 
     // Wave-8I: nullptr when an exact DDTree verify is available on this geometry, else a short reason.
@@ -3786,7 +3813,7 @@ private:
         }
         // Wave-8Y: a pipelined TP prefill chunk (up to prefill_chunk_cap rows) is tapped in one trunk pass.
         const int rows = std::max(pipelined_prefill_enabled ? prefill_chunk_cap : prefill_mb_cap, MV_MAX);
-        df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd);
+        df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd, wide_slots);
         if (df2->max_tap_layer() >= n_trunk)
             throw std::runtime_error("Qwen4Graph: DFlash-2 tap layer " + std::to_string(df2->max_tap_layer()) +
                                      " is outside the " + std::to_string(n_trunk) + "-layer trunk");
@@ -3874,7 +3901,7 @@ private:
         // Per-layer replay slice for up to MV_MAX verify rows: Q[MV*qk] + K[MV*qk] + V[MV*v] + g[MV*hv] + beta[MV*hv].
         // Lazy-M2 (MTP) uses the first two rows of each sub-array; DC-GDN (DFlash) uses up to MV_MAX rows.
         gdn_replay_layer_stride = static_cast<size_t>(MV_MAX) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
-        // SSM slabs: wide slots, the MTP ring (1 + drafts) or the DC-GDN pair (2): DFlash never pays 1 + spec slabs.
+        // SSM slabs: wide slots, the MTP ring (1 + drafts) or the single-slot DC-GDN pair (2).
         const size_t ssm_slabs_alloc = static_cast<size_t>(wide_slots * n_ssm_slabs);
 
         // Allocate activation scratch buffers per rank
@@ -3892,12 +3919,12 @@ private:
         }
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
-            if (wide_mtp_loaded() && !devs[r].q.is_in_order())
-                throw std::logic_error("Qwen4 wide MTP requires an in-order rank queue");
+            if (wide_spec_layout() && !devs[r].q.is_in_order())
+                throw std::logic_error("Qwen4 wide speculation requires an in-order rank queue");
             if (n_rec_layers > 0) {
                 rk.d_conv_state_slab = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * conv_snap_stride);
                 rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(ssm_slabs_alloc * ssm_snap_stride);
-                if ((mtp_draft > 0 && !wide_mtp_loaded()) || spec_max > 0) {
+                if (wide_slots == 1 && (mtp_draft > 0 || spec_max > 0)) {
                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
                 }
                 // Wave-8X: B70_GDN_FUSED=0 builds no plan and allocates no counters. Counters: one row per configured
@@ -4114,7 +4141,6 @@ public:
         cur_pos = 0;
         mtp_pos = 0;
         prefill_future_tokens = 0;
-        df2_valid_from_pos = 0;
         for (auto& h : slot_token_history) h.clear();
         slot_active_slab.fill(0);
         slot_has_mtp_h.fill(false);
@@ -4134,20 +4160,18 @@ public:
         const size_t slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(state_slabs) : 1u;
         const size_t ssm_slabs_to_zero = (wide_slots > 1) ? static_cast<size_t>(wide_slots * n_ssm_slabs) : 1u;
         df2_finish_request_stats();
+        df2_slots.fill({});
+        next_prefill_end.fill(0);
+        if (df2 && wide_slots > 1) df2->reset();
         wide_state_dirty = false;
         // Wave-8J: a mid-sequence `O dflash N` takes effect on the automatic speed top-k from here on.
         if (speed_topk_pending) {
             speed_topk = speed_topk_for(quality_mode);
             speed_topk_pending = false;
         }
-        df2_acc_ewma = 4.0f;  // Wave-8C: every request starts at full draft depth
         lookup.clear();       // Wave-8G: the n-gram index follows slot_token_history[0]
         lk_shadow.reset();
         lk_yield = qdf2::kLookupYieldInit;
-        df2_yield = qdf2::kDf2YieldInit;
-        df2_shortlist_widened = false;   // Wave-8H: every request starts on the draft shortlist
-        df2_widen.reset();
-        df2_sl_scanned = 0;
         // Wave-8K: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart or an interrupted pipelined copy touched d_partial). Drain compute & copy queues unconditionally when
         // P2P is active (one wait per request, not per step) before resetting phases.
@@ -4217,6 +4241,15 @@ public:
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
     bool set_runtime_option(const std::string& key, int val) override {
+        constexpr std::string_view hint = "wide_prefill_end_";
+        if (key.starts_with(hint)) {
+            if (!df2 || wide_slots == 1 || key.size() != hint.size() + 1 || val < 0 || val > slot_ctx)
+                return false;
+            const int slot = key.back() - '0';
+            if (slot < 0 || slot >= wide_slots) return false;
+            next_prefill_end[slot] = val;
+            return true;
+        }
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
             return true;
@@ -4353,7 +4386,7 @@ public:
     bool mtp_is_adaptive() const override { return mtp_adaptive.enabled; }
     float mtp_tau_step() const override { return mtp_adaptive.tau_step; }
     float mtp_tau_cum() const override { return mtp_adaptive.tau_cum; }
-    bool supports_wide_mtp() const override { return wide_mtp_loaded() && mtp_draft > 0; }
+    bool supports_wide_mtp() const override { return (wide_mtp_loaded() && mtp_draft > 0) || wide_df2_loaded(); }
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
@@ -5052,7 +5085,7 @@ private:
         static const bool qsa_q8_fuse_on = env_flag("B70_QSA_Q8_FUSE", true);
         const bool fuse_qsa_pre_q8 = fuse_qsa_pre && q8_kv && qsa_q8_fuse_on;
         const bool fuse_qsa_pre_qkv = fuse_qsa_pre && !q8_kv;
-        const bool slot_qsa = wide && wide_mtp_loaded();
+        const bool slot_qsa = wide && wide_spec_layout();
         // A slot's rows have consecutive logical positions. Reuse serial decode's
         // RoPE, KV layout and split-softmax arithmetic on that contiguous span.
         const auto for_slot_spans = [&](auto&& fn) {
@@ -5437,7 +5470,7 @@ private:
 
     template<class Fn>
     void for_each_wide_ring(const int32_t* slots, const int32_t* pos_arr, int M, Fn&& fn) const {
-        const int size = 1 + mtp_loaded_draft_cap;
+        const int size = n_state_slabs;
         for (int i = 0; i < M;) {
             const int slot = slots[i];
             int end = i + 1;
@@ -5522,7 +5555,7 @@ private:
         // S_M to the alternate SSM slab (final_only_dst). The active slab keeps S_0 untouched; commit either
         // flips the slab (all rows accepted) or replays the first k rows in place (replay_gdn_rank).
         // Legacy (B70_DCGDN=0 or plain --mtp): M == 2 with the state ring, exactly as before.
-        const bool use_dc = (!wide) && !wide_mtp_loaded() && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
+        const bool use_dc = (!wide) && !wide_spec_layout() && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
                             (dcgdn_on ? (M >= 2 && M <= MV_MAX && n_ssm_slabs == 2)
                                       : (M == 2 && n_state_slabs > 1));
         if (save_snaps && !wide) rk.dc_used = use_dc;  // read by commit_or_rollback_recurrent_states_rank
@@ -5615,7 +5648,7 @@ private:
 
         int in_stride = lw.fused_qkv_z ? qkvz_stride : conv_dim_loc;
         const bool conv_ring = (!wide) && save_snaps && (n_state_slabs > 1);
-        const bool wide_ring = wide && wide_mtp_loaded();
+        const bool wide_ring = wide && wide_spec_layout();
         if (wide_ring) {
             const double state_bytes = static_cast<double>(M) * (hv_local * S * S + conv_dim_loc * 3) * sizeof(float) * 2;
             ScopedProfSink _(pr, "gdn_step", state_bytes);
@@ -6344,7 +6377,7 @@ private:
         // At <= 6 rows the XeBit4 draft head consumes the FP32 rotation. Let a
         // compatible HC up kernel produce it directly, as on the single-slot path.
         const bool rotate_hc = lm_w.type == GGML_XEBIT4 &&
-            (!wide || (wide_mtp_loaded() && (::b70::verify_mode_on() || (use_short && B_out <= 6))));
+            (!wide || (wide_spec_layout() && (::b70::verify_mode_on() || (use_short && B_out <= 6))));
         const CurPack lm_rot_ready = run_hc_mix_rank(r, src_hc, hw, B_out, false, l_hc, false, false,
                                                      rotate_hc, nullptr, nullptr, wide);
         {
@@ -7127,15 +7160,15 @@ private:
         }
 #endif
         const size_t bytes = sizeof(int32_t) * static_cast<size_t>(rows);
-        // The MTP layout uses host slot spans for QSA, GDN and PLE. No kernel
+        // The wide speculative layout uses host slot spans for QSA, GDN and PLE. No kernel
         // reads d_slots/d_pos in that layout, even when runtime draft depth is zero.
-        if (!wide_mtp_loaded()) {
+        if (!wide_spec_layout()) {
             sync_upload_slot(r, slot_upload_evs[r], slot_ev_valid[r]);
             sync_upload_slot(r, pos_upload_evs[r], pos_ev_valid[r]);
         }
         std::memcpy(h_slot_stage[r].data(), slots, bytes);
         std::memcpy(h_pos_stage[r].data(), positions, bytes);
-        if (wide_mtp_loaded()) return;
+        if (wide_spec_layout()) return;
         enqueue_upload_slot(r, slot_upload_evs[r], ranks[r].d_slots, h_slot_stage[r].data(), bytes, &slot_ev_valid[r]);
         enqueue_upload_slot(r, pos_upload_evs[r], ranks[r].d_pos, h_pos_stage[r].data(), bytes, &pos_ev_valid[r]);
     }
@@ -7683,7 +7716,7 @@ private:
         const int n_ple_rows = has_ple ? (M * cfg.ple_n_heads) : 0;
         const size_t ple_bytes = has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(float)) : 0u;
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
-        const bool decode_hc = !wide || (wide_mtp_loaded() && ::b70::verify_mode_on());
+        const bool decode_hc = !wide || (wide_spec_layout() && ::b70::verify_mode_on());
 
         if (has_ple && !async_ple_inflight && !defer_ple_to_l0) {
             sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
@@ -7789,7 +7822,7 @@ private:
                         ? (static_cast<double>(M) * static_cast<double>(hc_dim) * 22.0 * 4.0)
                         : (static_cast<double>(hc_dim) * (18.0 + 4.0 * M + (ple_ring && M > 1 ? 9.0 * (M - 1) : 0.0)) * 4.0);
                     ScopedProfSink _(pr, "ple_conv_add", ple_conv_bytes);
-                    if (wide && wide_mtp_loaded()) {
+                    if (wide && wide_spec_layout()) {
                         const size_t stride = size_t(hc_dim) * 9;
                         for_each_wide_ring(slots, pos_arr, M, [&](const WideRing& ring) {
                             float* state = lw.ple_conv_state + ring.base * stride;
@@ -7826,9 +7859,23 @@ private:
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
-            if (df2 && !wide && !skip_df2_tap) {
+            if (df2 && (!wide || wide_spec_layout()) && !skip_df2_tap) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
-                if (tj >= 0) df2->capture_rank(r, q, rk.d_cur, M, tj);
+                if (tj >= 0) {
+                    if (!wide) {
+                        df2->capture_rank(r, q, rk.d_cur, M, tj);
+                    } else {
+                        // W may mix prompts of different lengths. Keep fcat in the target's
+                        // row order and omit only spans known to fall outside that slot's WIN.
+                        for (int i = 0; i < M;) {
+                            while (i < M && pos_arr[i] < df2_slots[slots[i]].keep_from) ++i;
+                            const int first = i;
+                            while (i < M && pos_arr[i] >= df2_slots[slots[i]].keep_from) ++i;
+                            if (i > first)
+                                df2_capture_rows(r, q, rk.d_cur + size_t(first) * cfg.n_embd, first, i - first, tj);
+                        }
+                    }
+                }
             }
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, M, save_snaps, wide, attn_cur_p_ready, nullptr, slots, pos_arr);
@@ -8176,7 +8223,7 @@ public:
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
         for (int i = 0; i < M; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = tokens[i];
         if (df2 && df2_skip_rows > 0) {
-            df2_valid_from_pos = std::max(df2_valid_from_pos, pos0 + df2_skip_rows);
+            df2_slots[0].valid_from = std::max(df2_slots[0].valid_from, pos0 + df2_skip_rows);
         }
         cur_pos = pos0 + M;
         if (wide_mtp_loaded()) slot_has_mtp_h[0] = mtp_draft > 0;
@@ -8218,10 +8265,51 @@ private:
                 throw std::out_of_range("Qwen4 wide position out of bounds: " + std::to_string(p) +
                                         " (limit " + std::to_string(max_wide_pos) + ")");
             }
-            if (wide_mtp_loaded() && p != 0 && static_cast<size_t>(p) != slot_token_history[s].size()) {
-                throw std::invalid_argument("Qwen4 wide MTP position must continue the slot or restart at zero");
+            if (wide_spec_layout() && p != 0 && static_cast<size_t>(p) != slot_token_history[s].size()) {
+                throw std::invalid_argument("Qwen4 wide speculative position must continue the slot or restart at zero");
             }
         }
+    }
+
+    // W / WM position zero starts a new sequence, even when another slot keeps decoding.
+    // Recurrent kernels zero their selected starting slab before processing this first row.
+    void wide_reset_slot(int slot) {
+        const bool reused = !slot_token_history[slot].empty();
+        slot_token_history[slot].clear();
+        slot_active_slab[slot] = 0;
+        slot_has_mtp_h[slot] = false;
+        df2_slots[slot] = {};
+        if (slot == 0) {
+            lookup.clear();
+            lk_shadow.reset();
+            lk_yield = qdf2::kLookupYieldInit;
+        }
+        if (!reused) return;
+        df2->reset_slot(slot);
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        for (int r = 0; r < tp; ++r) {
+            auto& rk = ranks[r];
+            const int n = rk.vmm_slots_per_buffer;
+            // A flat reservation spans all slots. Its pages stay mapped until whole-graph reset.
+            if (!rk.vmm_kv || n == 1) continue;
+            devs[r].q.wait_and_throw();
+            rk.vmm_slot_committed[slot] = 0;
+            for (size_t i = 0; i < 2 * vmm_row_bytes.size(); ++i)
+                rk.vmm_kv->release_slot(static_cast<int>(i) * n + slot);
+        }
+#endif
+    }
+
+    void prepare_wide_df2_slot(int slot, int pos, bool prompt_row) {
+        if (pos == 0) {
+            wide_reset_slot(slot);
+            static const bool skip = env_flag("B70_DF2_PREFILL_SKIP", true);
+            df2_slots[slot].keep_from = skip ? std::max(0, next_prefill_end[slot] - qdf2::WIN) : 0;
+            next_prefill_end[slot] = 0;
+        }
+        // A WM may end a hinted prefill early. The valid_from guard below keeps it
+        // on target-only steps until a complete attention window has been injected.
+        if (!prompt_row) df2_slots[slot].keep_from = 0;
     }
 
     struct WideStepProfile {
@@ -8277,7 +8365,7 @@ private:
 
         allreduce.run_parallel([&](int r) {
             {
-                ::b70::VerifyScope exact(wide_mtp_loaded());
+                ::b70::VerifyScope exact(wide_spec_layout());
                 run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr, !async_ple_started,
                                       async_ple_started, slots, pos_arr, /*wide=*/true);
@@ -8285,7 +8373,7 @@ private:
             before_head(r);
             int32_t local_out[MAX_WIDE_SLOTS]{};
             {
-                ::b70::VerifyScope exact(wide_mtp_loaded());
+                ::b70::VerifyScope exact(wide_spec_layout());
                 run_lm_head_argmax_rank(r, false, 0, B, local_out, true);
             }
             after_head(r, local_out);
@@ -8341,7 +8429,13 @@ private:
         for (int b = 0; b < B; ++b) {
             if (offsets[b] == offsets[b + 1]) continue; // zero output budget
             const int start = offsets[b];
-            if (mtp_draft > 0) {
+            if (df2) {
+                const int slot = slots[start];
+                const int pos = positions[start];
+                const int skip = std::clamp(df2_slots[slot].keep_from - pos, 0, accepted[b] + 1);
+                df2->inject_rows_rank(r, devs[r].q, pos + skip, start + skip, accepted[b] + 1 - skip,
+                                      prof_for_rank(r), slot);
+            } else if (mtp_draft > 0) {
                 for (int k = drafted[b] > 0 ? 1 : 0; k <= accepted[b]; ++k) {
                     sync_tokens[count] = tokens[start + k];
                     sync_slots[count] = slots[start];
@@ -8392,6 +8486,8 @@ private:
             const int first = offsets[b], slot = slots[first], pos = positions[first];
             slot_active_slab[slot] = (slot_active_slab[slot] + accepted[b]) % n_state_slabs;
             slot_has_mtp_h[slot] = mtp_draft > 0;
+            if (df2 && pos < df2_slots[slot].keep_from)
+                df2_slots[slot].valid_from = std::min(df2_slots[slot].keep_from, pos + accepted[b] + 1);
             auto& hist = slot_token_history[slot];
             hist.resize(static_cast<size_t>(pos));
             hist.insert(hist.end(), tokens + first, tokens + first + 1 + accepted[b]);
@@ -8408,6 +8504,8 @@ public:
                             int B, int32_t* out_next_tokens) override {
         if (!out_next_tokens) throw std::invalid_argument("Missing wide output buffer");
         validate_wide_rows(tokens, slots, pos_arr, B);
+        if (df2 && wide_slots > 1)
+            for (int b = 0; b < B; ++b) prepare_wide_df2_slot(slots[b], pos_arr[b], true);
         if (has_ple) {
             ple_compute_ngram_rows_wide(slot_token_history, tokens, slots, pos_arr, B,
                                         cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
@@ -8416,7 +8514,7 @@ public:
         }
         std::array<int, MAX_WIDE_SLOTS + 1> offsets{};
         std::array<int, MAX_WIDE_SLOTS> zero{};
-        const bool commit = wide_mtp_loaded();
+        const bool commit = wide_spec_layout();
         if (commit) {
             for (int b = 0; b <= B; ++b) offsets[b] = b;
         }
@@ -8441,24 +8539,39 @@ public:
                                 const int32_t* max_new, int B, std::vector<std::vector<int32_t>>& out_tokens,
                                 int* out_drafted = nullptr, int* out_accepted = nullptr) override {
         WideStepProfile profile(active_prof, prof_wide_mtp);
-        if (!wide_mtp_loaded()) throw std::logic_error("Qwen4 wide MTP was not allocated at startup");
+        if (!wide_spec_loaded()) throw std::logic_error("Qwen4 wide speculation is unavailable");
         if (!max_new) throw std::invalid_argument("Missing wide MTP output budgets");
         validate_wide_rows(cur_tokens, slots, positions, B);
         std::array<int, MAX_WIDE_MTP_SLOTS + 1> offsets{};
         std::array<int, MAX_WIDE_MTP_SLOTS> depths{}, accepted{};
         std::array<int32_t, MAX_WIDE_SLOTS> tokens{}, row_slots{}, row_pos{}, predicted{};
         const int limit = std::min(slot_ctx, top_k + kpool - 1);
+        for (int b = 0; b < B; ++b)
+            if (max_new[b] < 0) throw std::invalid_argument("Negative wide speculative output budget");
+        const double draft_t0 = profile.owns ? now_s() : 0.0;
+        const bool dflash = wide_df2_loaded();
+        std::array<bool, MAX_WIDE_MTP_SLOTS> proposed{};
         for (int b = 0; b < B; ++b) {
-            if (max_new[b] < 0) throw std::invalid_argument("Negative wide MTP output budget");
-            offsets[b + 1] = offsets[b];
+            const int start = offsets[b];
+            offsets[b + 1] = start;
             if (max_new[b] == 0) continue;
-            if (positions[b] > 0 && slot_has_mtp_h[slots[b]])
-                depths[b] = std::min({mtp_draft, max_new[b] - 1, limit - positions[b] - 1});
-            tokens[offsets[b]] = cur_tokens[b];
+            const int slot = slots[b], pos = positions[b];
+            const int budget = std::min(max_new[b] - 1, limit - pos - 1);
+            tokens[start] = cur_tokens[b];
+            if (dflash) {
+                prepare_wide_df2_slot(slot, pos, false);
+                const auto& state = df2_slots[slot];
+                if (budget > 0 && pos > 0 && state.valid_from <= std::max(0, pos - qdf2::WIN + 1)) {
+                    depths[b] = wide_df2_draft(slot, pos, cur_tokens[b], budget, tokens.data() + start + 1);
+                    proposed[b] = true;
+                }
+            } else if (pos > 0 && slot_has_mtp_h[slot]) {
+                depths[b] = std::min(mtp_draft, budget);
+            }
             for (int k = 0; k <= depths[b]; ++k) {
                 const int row = offsets[b + 1]++;
-                row_slots[row] = slots[b];
-                row_pos[row] = positions[b] + k;
+                row_slots[row] = slot;
+                row_pos[row] = pos + k;
             }
         }
         out_tokens.assign(B, {});
@@ -8467,7 +8580,6 @@ public:
         const int rows = offsets[B];
         if (!rows) return;
 
-        const double draft_t0 = profile.owns ? now_s() : 0.0;
         // Remember each slot's previous blk.40 output row across compaction.
         std::array<int, MAX_WIDE_MTP_SLOTS> prev_draft_row{};
         for (int d = 0; d < mtp_draft; ++d) {
@@ -8499,7 +8611,7 @@ public:
         }
 
         const double verify_t0 = profile.owns ? now_s() : 0.0;
-        if (profile.owns) active_prof->add_host("mtp_draft", (verify_t0 - draft_t0) * 1e3);
+        if (profile.owns) active_prof->add_host(dflash ? "df2_draft" : "mtp_draft", (verify_t0 - draft_t0) * 1e3);
         for (int b = 0; has_ple && b < B; ++b) {
             if (max_new[b] == 0) continue;
             compute_ple_rows_window(positions[b], tokens.data() + offsets[b], depths[b] + 1,
@@ -8521,8 +8633,8 @@ public:
             if (r == 0) {
                 accepted = kept;
                 if (profile.owns) {
-                    active_prof->add_host("mtp_verify", (replay_t0 - verify_t0) * 1e3);
-                    active_prof->add_host("mtp_resync", (now_s() - replay_t0) * 1e3);
+                    active_prof->add_host(dflash ? "df2_verify" : "mtp_verify", (replay_t0 - verify_t0) * 1e3);
+                    active_prof->add_host(dflash ? "df2_commit" : "mtp_resync", (now_s() - replay_t0) * 1e3);
                 }
             }
         });
@@ -8532,6 +8644,10 @@ public:
             const int first = offsets[b];
             out_tokens[b].assign(predicted.begin() + first, predicted.begin() + first + accepted[b] + 1);
             emitted += accepted[b] + 1;
+            if (dflash) {
+                df2_count_step(depths[b], accepted[b] + 1);
+                if (proposed[b]) df2_slots[slots[b]].observe(accepted[b]);
+            }
             if (out_drafted) *out_drafted += depths[b];
             if (out_accepted) *out_accepted += accepted[b];
         }
@@ -9031,9 +9147,56 @@ private:
                 static_cast<size_t>(r)) * qdf2::TOPK;
     }
 
+    // Each rank scores its vocab slice; rank zero walks the globally merged lattice.
+    // Double buffering lets the subsequent collective start while peers finish reading a proposal.
+    qdf2::WalkResult df2_propose_rank(int r, int slot, int pos, int32_t anchor,
+                                     const qdf2::WalkParams& wp, unsigned phase) {
+        auto& q = devs[r].q;
+        auto* pr = prof_for_rank(r);
+        const int n = wp.n_draft;
+        {
+            ::b70::DrafterScope ds;
+            df2->forward_topk_rank(r, q, pos, anchor, n, ranks[r].tok_embd, df2_lm_slice(r, slot), pr, slot);
+        }
+        if (tp == 1) return df2->select_rank0(q, n, anchor, nullptr, wp, pr, slot);
+
+        std::array<qdf2::Cand, qdf2::MAX_DRAFT * qdf2::TOPK> local{};
+        df2->read_topk_rank(r, q, n, local.data(), pr, slot);
+        for (int i = 0; i < n; ++i)
+            std::copy_n(local.data() + i * qdf2::TOPK, qdf2::TOPK,
+                        df2_host_cands.data() + df2_cand_index(phase, i, r));
+        allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
+        if (r == 0) {
+            for (int i = 0; i < n; ++i)
+                qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(phase, i, 0), tp,
+                                   local.data() + i * qdf2::TOPK);
+            df2_host_walk[phase] = df2->select_rank0(q, n, anchor, local.data(), wp, pr, slot);
+        }
+        allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
+        return df2_host_walk[phase];
+    }
+
+    int wide_df2_draft(int slot, int pos, int32_t anchor, int budget, int32_t* drafts) {
+        const int n = std::min({budget, spec_max, df2_adaptive ? df2_adapt_depth(slot) : spec_max});
+        df2_shortlist_scan(anchor, slot);
+        const qdf2::WalkParams wp{n, 0, df2_pmin, 1.0f, cfg.vocab_size};
+        const unsigned phase = df2_phase++ & 1u;
+        int count = 0;
+        // Finish each chain before the next slot reuses the drafter scratch.
+        allreduce.run_parallel([&](int r) {
+            const auto wr = df2_propose_rank(r, slot, pos, anchor, wp, phase);
+            if (r == 0) {
+                if (wr.n_out < 0 || wr.n_out > n) throw std::logic_error("invalid wide DFlash-2 chain");
+                count = wr.n_out;
+                std::copy_n(wr.draft, count, drafts);
+            }
+        });
+        return count;
+    }
+
     // Wave-8C adaptive depth from the accepted-drafts EWMA (thresholds sit between integer means).
-    int df2_adapt_depth() const noexcept {
-        const float e = df2_acc_ewma;
+    int df2_adapt_depth(int slot = 0) const noexcept {
+        const float e = df2_slots[slot].acc_ewma;
         if (e < 0.85f) return 2;
         if (e < 1.55f) return 3;
         if (e < 2.35f) return 4;
@@ -9043,6 +9206,10 @@ private:
 
     // Wave-8I: slot_depth >= 0 (a DDTree step) counts the per-depth slot stats over the tree's depth, not its node count.
     void df2_count_step(int drafted, int emitted, int slot_depth = -1) noexcept {
+        ++df2_tot_steps;
+        df2_tot_drafted += drafted;
+        df2_tot_accepted += emitted - 1;
+        df2_tot_emitted += emitted;
         ++df2_steps;
         df2_drafted += drafted;
         df2_accepted += std::max(0, emitted - 1);
@@ -9057,10 +9224,6 @@ private:
     // Per-request acceptance line on stderr (--serve or B70_DF2_STATS=1); called by reset() and the destructor.
     void df2_finish_request_stats() noexcept {
         if (!df2 || df2_steps <= 0) return;
-        df2_tot_steps += df2_steps;
-        df2_tot_drafted += df2_drafted;
-        df2_tot_accepted += df2_accepted;
-        df2_tot_emitted += df2_emitted;
         if (df2_stats) {
             char slots[160];
             int off = 0;
@@ -9080,14 +9243,14 @@ private:
             // Wave-8G: the counters above cover every step (DFlash-2 and lookup drafted); this suffix is the
             // lookup-drafted subset (DFlash-2 alone = totals minus lookup).
             char lk_sfx[192] = "";
-            if (lookup.enabled() || lk_steps > 0) {
+            if ((wide_slots == 1 && lookup.enabled()) || lk_steps > 0) {
                 const long long ses_d = lk_tot_drafted + lk_drafted;
                 std::snprintf(lk_sfx, sizeof(lk_sfx),
                               " | lookup n=%d steps=%lld drafted=%lld accepted=%lld accept=%.3f yield=%.2f/df2 %.2f "
                               "session steps=%lld accept=%.3f",
                               lookup.n(), lk_steps, lk_drafted, lk_accepted,
                               (lk_drafted > 0) ? static_cast<double>(lk_accepted) / static_cast<double>(lk_drafted) : 0.0,
-                              static_cast<double>(lk_yield), static_cast<double>(df2_yield), lk_tot_steps + lk_steps,
+                              static_cast<double>(lk_yield), static_cast<double>(df2_slots[0].yield), lk_tot_steps + lk_steps,
                               (ses_d > 0) ? static_cast<double>(lk_tot_accepted + lk_accepted) / static_cast<double>(ses_d)
                                           : 0.0);
             }
@@ -9112,9 +9275,9 @@ private:
                               df2_tot_tree_steps + df2_tree_steps, df2_tot_tree_branch_wins + df2_tree_branch_wins);
             }
             std::fprintf(stderr,
-                         "[b70_engine] DFlash-2 request: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
+                         "[b70_engine] DFlash-2 %s: steps=%lld drafted=%lld accepted=%lld emitted=%lld AL=%.3f "
                          "accept=%.3f avg_drafted=%.3f slot_accept=[%s] | session steps=%lld AL=%.3f%s%s%s%s\n",
-                         df2_steps, df2_drafted, df2_accepted, df2_emitted,
+                         wide_slots == 1 ? "request" : "wide interval", df2_steps, df2_drafted, df2_accepted, df2_emitted,
                          static_cast<double>(df2_emitted) / static_cast<double>(df2_steps),
                          (df2_drafted > 0) ? static_cast<double>(df2_accepted) / static_cast<double>(df2_drafted) : 0.0,
                          static_cast<double>(df2_drafted) / static_cast<double>(df2_steps),
@@ -9162,7 +9325,7 @@ private:
         // Wave-8C adaptive depth: decided here on the host, before the rank threads start.
         if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth());
         const int df2_need_lo = std::max(0, cur_pos - qdf2::WIN + 1);
-        if (n_req <= 0 || cur_pos <= 0 || df2_valid_from_pos > df2_need_lo) {
+        if (n_req <= 0 || cur_pos <= 0 || df2_slots[0].valid_from > df2_need_lo) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
@@ -9220,16 +9383,12 @@ private:
             lk_nd = lookup.propose(slot_token_history[0].data(), pos0, cur_tok, n_req_full, lk_toks + 1);
             if (prof_on) lk_ms = (now_s() - lt0) * 1e3;
         }
-        const bool use_lookup = qdf2::lookup_wins(lk_nd, lk_yield, df2_yield);
+        const bool use_lookup = qdf2::lookup_wins(lk_nd, lk_yield, df2_slots[0].yield);
         if (!use_lookup && lk_nd >= qdf2::kLookupMinLen && !lk_shadow.active()) lk_shadow.start(lk_toks + 1, lk_nd);
         // Wave-8H: decide the draft head on the host before the rank threads start (the prompt rows reach
         // slot_token_history[0] through forward_chunk, so the first scan covers the whole prefill).
         // Wave-8I: the MTP draft shortlist widens the same way (membership table).
-        if (!use_lookup && (df2_sl.on() || df2_mtp_widenable())) {
-            df2_shortlist_scan(cur_tok);
-            if (df2_shortlist_widened) ++df2_sl_wide_steps;
-            else ++df2_sl_steps;
-        }
+        if (!use_lookup) df2_shortlist_scan(cur_tok);
         // Wave-8I DDTree: the walk builds a best-first draft tree within the adaptive n_req budget (up to n_req
         // drafted nodes, depth <= n_req) so low-acceptance prose keeps its lean M = 1 + n_req verify cost while
         // high-acceptance code/maths/CJK scale up to full 7-node trees. Needs the full committed history for PLE.
@@ -9282,39 +9441,10 @@ private:
                 nd = lk_nd;
                 for (int s = 0; s < nd; ++s) ver_toks[s + 1] = lk_toks[s + 1];
             } else {
-                {
-                    ::b70::DrafterScope ds;
-                    df2->forward_topk_rank(r, q, pos0, cur_tok, n_req, rk.tok_embd, df2_lm_slice(r), pr);
-                }
-                if (tp == 1) {
-                    const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, nullptr, wp, pr);
-                    nd = wr.n_out;
-                    for (int s = 0; s < nd; ++s) ver_toks[s + 1] = wr.draft[s];
-                    tmeta = static_cast<const qdf2::DdTreeMeta&>(wr);
-                } else {
-                    std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> mine{};
-                    df2->read_topk_rank(r, q, n_req, mine.data(), pr);
-                    for (int s = 0; s < n_req; ++s) {
-                        std::copy_n(mine.data() + static_cast<size_t>(s) * qdf2::TOPK, qdf2::TOPK,
-                                    df2_host_cands.data() + df2_cand_index(ph, s, r));
-                    }
-                    allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
-                    if (r == 0) {
-                        std::array<qdf2::Cand, static_cast<size_t>(qdf2::MAX_DRAFT) * qdf2::TOPK> merged{};
-                        for (int s = 0; s < n_req; ++s) {
-                            qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(ph, s, 0), tp,
-                                               merged.data() + static_cast<size_t>(s) * qdf2::TOPK);
-                        }
-                        const qdf2::WalkResult wr = df2->select_rank0(q, n_req, cur_tok, merged.data(), wp, pr);
-                        df2_host_nd[ph] = wr.n_out;
-                        for (int s = 0; s < wr.n_out; ++s) df2_host_draft[ph][static_cast<size_t>(s)] = wr.draft[s];
-                        df2_host_tree[ph] = static_cast<const qdf2::DdTreeMeta&>(wr);   // Wave-8I tree broadcast
-                    }
-                    allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
-                    nd = df2_host_nd[ph];
-                    for (int s = 0; s < nd; ++s) ver_toks[s + 1] = df2_host_draft[ph][static_cast<size_t>(s)];
-                    tmeta = df2_host_tree[ph];
-                }
+                const auto wr = df2_propose_rank(r, 0, pos0, cur_tok, wp, ph);
+                nd = wr.n_out;
+                std::copy_n(wr.draft, nd, ver_toks + 1);
+                tmeta = wr;
             }
             // Wave-8I: a branching tree verifies its nodes in DFS pre-order (row i = node i); a chain-shaped walk
             // result (is_tree == false) takes the unchanged chain path.
@@ -9484,10 +9614,10 @@ private:
             lk_accepted += final_k - 1;
             lk_yield = qdf2::lookup_ewma(lk_yield, static_cast<float>(final_k - 1));
         } else {
-            df2_yield = qdf2::lookup_ewma(df2_yield, static_cast<float>(final_k - 1));
-            df2_acc_ewma = 0.70f * df2_acc_ewma + 0.30f * static_cast<float>(final_k - 1);  // Wave-8C adaptive depth
+            df2_slots[0].observe(final_k - 1);
         }
 
+        if (wide_spec_layout()) slot_active_slab[0] = ranks[0].active_conv_slab;
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;
         slot_token_history[0].resize(static_cast<size_t>(cur_pos));

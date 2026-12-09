@@ -13,11 +13,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v1.1-universal"
-TAG="arcane-v1.1-universal"
-INK_VER="win62"
-INK_COMMIT="d2d1c7db82"
-UNIV_VER="v1.1"
+VERSION="v1.2-universal"
+TAG="arcane-v1.2-universal"
+INK_VER="native-v1.2"
+INK_COMMIT="native-unified"
+UNIV_VER="v1.2"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
@@ -273,6 +273,11 @@ manifest = {
     "glibc_min": "2.39",
     "sycl_runtime": "bundled (zero Intel oneAPI install required)",
     "sycl_bundled": True,
+    "inkling_native_serve": True,
+    "vmm_paged_kv": True,
+    "batched_wide_mtp": True,
+    "batched_wide_dflash2": True,
+    "priority_prefill_preemption": True,
     "backends": {
         "inkling2": {
             "version": ink_ver,
@@ -281,7 +286,8 @@ manifest = {
             "binary": "bin/arcane",
             "wide_binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine", "bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
-            "server": "server.py",
+            "server": "serve/universal_server.py",
+            "legacy_server": "server.py",
             "draft_vocab": finfo("share/dsp-vocab-freq.txt"),
             "qualities": {
                 "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
@@ -291,16 +297,20 @@ manifest = {
         },
         "arcane-universal": {
             "version": univ_ver,
-            "architectures": ["inkling2", "inkling2_loop", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
+            "architectures": ["inkling2", "inkling2_loop", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "lfm2", "lfm3", "qwen35", "qwen35moe", "qwen4exp"],
             "tensor_parallel": [1, 2, 4],
             "wide_batch_max_slots": 64,
             "continuous_wide_batching": True,
             "multi_replica_dp": True,
             "mtp_max_depth": 7,
             "mtp_adaptive": True,
+            "vmm_paged_kv": True,
+            "batched_wide_mtp": True,
+            "batched_wide_dflash2": True,
+            "priority_prefill_preemption": True,
             "native_tokenizer": True,
             "xmx_dpas_prefill": True,
-            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
+            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "F16", "BF16", "F32"],
             "binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",

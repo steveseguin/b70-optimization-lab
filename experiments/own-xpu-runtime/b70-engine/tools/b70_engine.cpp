@@ -13,6 +13,7 @@
 // through src/models/model_factories.hpp; nothing here includes a SYCL kernel header.
 #include "../src/engine.hpp"
 #include "../src/models/model_factories.hpp"
+#include "../src/models/qwen4_dflash2_host.hpp"
 #include "../../shared/tokenizer.hpp"
 #include "../../shared/tp_p2p_ink_host.hpp"
 #include "b70_cli_args.hpp"
@@ -98,11 +99,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d %s%s\n",
+    const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
+    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
                 eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
-                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session),
-                eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
+                eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
+    if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
+    std::printf(" %s%s\n", eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
     const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
@@ -489,6 +492,9 @@ static int run_wide_bench(
     }
 
     eng.reset();
+    const bool wide_spec = eng.graph->supports_wide_mtp();
+    const int draft_k = wide_spec ? eng.mtp_draft_count() : 0;
+    const bool wide_df2 = wide_spec && std::string_view(eng.spec_kind()) == "dflash2";
     std::vector<int32_t> slots(static_cast<size_t>(B));
     std::vector<int32_t> pos_arr(static_cast<size_t>(B));
     std::vector<int32_t> toks(static_cast<size_t>(B));
@@ -496,6 +502,11 @@ static int run_wide_bench(
     for (int b = 0; b < B; ++b) slots[static_cast<size_t>(b)] = b;
 
     auto t0 = std::chrono::steady_clock::now();
+    if (wide_df2 && P > b70::qdf2::WIN) {
+        for (int b = 0; b < B; ++b)
+            if (!eng.set_runtime_option("wide_prefill_end_" + std::to_string(b), P))
+                throw std::runtime_error("cannot set wide DFlash-2 prefill length");
+    }
     for (int p = 0; p < P; ++p) {
         for (int b = 0; b < B; ++b) {
             toks[static_cast<size_t>(b)] = slot_prompts[static_cast<size_t>(b)][static_cast<size_t>(p)];
@@ -512,13 +523,11 @@ static int run_wide_bench(
         wide_gen[static_cast<size_t>(b)].push_back(out_next[static_cast<size_t>(b)]);
     }
 
-    const bool wide_mtp = eng.graph->supports_wide_mtp();
-    const int mtp_depth = wide_mtp ? eng.mtp_draft_count() : 0;
     int total_drafted = 0, total_accepted = 0, steps = 0;
     std::vector<int32_t> max_new;
     std::vector<std::vector<int32_t>> output;
     auto t2 = std::chrono::steady_clock::now();
-    if (wide_mtp) {
+    if (wide_spec) {
         for (;;) {
             slots.clear();
             pos_arr.clear();
@@ -530,7 +539,7 @@ static int run_wide_bench(
                 slots.push_back(b);
                 pos_arr.push_back(P + emitted);
                 toks.push_back(wide_gen[b].back());
-                max_new.push_back(gen_n - emitted);
+                max_new.push_back(std::min(draft_k + 1, gen_n - emitted));
             }
             if (slots.empty()) break;
             int drafted = 0, accepted = 0;
@@ -569,15 +578,15 @@ static int run_wide_bench(
                 B, P, pref_toks, pref_ms, pref_agg_tps);
     std::printf("WIDE_DECODE  B=%d gen=%d (%d tok) in %.2f ms | %.2f agg tok/s | %.2f tok/s/slot | %.2f ms/step [kv=%s, tp=%zu, slots=%d, ctx=%d, mtp=%d]",
                 B, gen_n, dec_toks, dec_ms, dec_agg_tps, dec_slot_tps, step_ms,
-                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx, mtp_depth);
-    if (wide_mtp) {
-        std::printf(" | accept=%d/%d (%.2f%%)", total_accepted, total_drafted,
+                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx, draft_k);
+    if (wide_spec) {
+        std::printf(" | spec_kind=%s accept=%d/%d (%.2f%%)", eng.spec_kind(), total_accepted, total_drafted,
                     100.0 * total_accepted / std::max(1, total_drafted));
     }
     std::printf("\n");
 
     // Exact parity check of slots 0..B-1 against single-slot forward_chunk
-    const int default_parity = (wide_mtp || B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
+    const int default_parity = (wide_spec || B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
     const int req_parity = b70::env_int("B70_WIDE_PARITY_STEPS", default_parity);
     const int parity_steps = (req_parity < 0) ? gen_n : std::min(gen_n, req_parity);
     bool parity_failed = false;
@@ -592,8 +601,8 @@ static int run_wide_bench(
             // The reference prompt goes through prefill(), in steps of the graph's largest prompt step (the native
             // wide graph takes at most 512 positions per forward_chunk).
             eng.reset();
-            if (wide_mtp && !eng.set_runtime_option("mtp", 0))
-                throw std::runtime_error("cannot disable MTP for the single-sequence greedy reference");
+            if (wide_spec && !eng.set_runtime_option(wide_df2 ? "dflash" : "mtp", 0))
+                throw std::runtime_error("cannot disable speculation for the single-sequence greedy reference");
             int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
             bool slot_ok = true;
             ++total_toks;
@@ -983,7 +992,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
+                "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
@@ -1102,17 +1111,12 @@ int main(int argc, char** argv) {
                              "(stored for `O mode 2`)\n");
     }
     if (!dflash_dir.empty()) {
-        // Wave-8B DFlash-2 is single-sequence greedy speculative decoding replacing blk.40 MTP.
         if (mtp_draft > 0) {
             std::fprintf(stderr, "ERROR: --dflash and --mtp %d are mutually exclusive (DFlash-2 replaces blk.40 MTP)\n", mtp_draft);
             return 2;
         }
-        if (slots > 1) {
-            std::fprintf(stderr, "ERROR: --dflash requires --slots 1 (got %d)\n", slots);
-            return 2;
-        }
-        if (wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: --dflash cannot be combined with --wide-bench\n");
+        if (std::max(slots, wide_bench) > 8) {
+            std::fprintf(stderr, "ERROR: --dflash supports 1..8 slots (requested %d)\n", std::max(slots, wide_bench));
             return 2;
         }
         if (spec_k == 0 || spec_k < -1 || spec_k > 7) {
