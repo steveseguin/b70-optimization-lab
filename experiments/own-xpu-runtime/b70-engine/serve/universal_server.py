@@ -842,6 +842,9 @@ class EngineWorker:
             if not raw_line:
                 raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
             line = raw_line.decode("utf-8", errors="replace").strip()
+            if line == "@@CAP g2=1":
+                self.has_g2 = True
+                continue
             if line.startswith("@@READY"):
                 for tok in line.split()[1:]:
                     if "=" in tok:
@@ -868,8 +871,6 @@ class EngineWorker:
                             self.slots = int(v)
                         elif k == "tp":
                             self.tp = int(v)
-                        elif k == "g2":
-                            self.has_g2 = (v == "1")
                         elif k == "tok":
                             self.has_native_tok = (v == "1")
                         elif k == "spec":

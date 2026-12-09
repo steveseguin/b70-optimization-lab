@@ -111,7 +111,8 @@ class CacheUsageTest(unittest.TestCase):
 
 class ScriptedFinishPipe(ScriptedPipe):
     def __init__(self, g2, replies, limit):
-        self.lines = deque([b"@@READY g2=1\n" if g2 else b"@@READY\n"])
+        self.slots = 1
+        self.lines = deque(([b"@@CAP g2=1\n"] if g2 else []) + [b"@@READY slots=1\n"])
         self._wait_until_ready()
         self.lock = threading.Lock()
         self.scripted_finish = replies
