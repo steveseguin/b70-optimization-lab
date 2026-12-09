@@ -96,6 +96,10 @@ public:
     bool q8_kv = false;
     bool has_moe = false;
     bool has_ple = false;
+    const bool skip_kv_shared_suffix = [] {
+        const char* env = std::getenv("B70_GEMMA4_SKIP_KV_SHARED_SUFFIX");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
     int n_layer_kv_from_start = 0;
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
@@ -403,7 +407,7 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
-        run_layers(tokens, nullptr, nullptr, M, false);
+        run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         if (!compute_logits) return -1;
@@ -550,7 +554,7 @@ private:
 #endif
     }
 
-    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide) {
+    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide, bool kv_only = false) {
         auto& q = dev.q;
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
@@ -598,7 +602,10 @@ private:
                                       M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
         }
 
-        for (int l = 0; l < cfg.n_layers; ++l) {
+        // A no-logits call only retains KV. All writers are in the prefix;
+        // the shared suffix reads KV and only updates per-call scratch.
+        const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
+        for (int l = 0; l < layer_limit; ++l) {
             const auto& lw = layers[l];
             const auto& kv_src = layers[lw.kv_source];
             const int q_dim = cfg.n_heads * lw.head_dim;
