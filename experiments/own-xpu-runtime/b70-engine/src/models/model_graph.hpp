@@ -72,6 +72,16 @@ public:
     ) {
         throw std::runtime_error("Wide-batch multi-sequence decode not implemented for this graph");
     }
+    virtual bool supports_wide_mtp() const { return false; }
+    // Each output row contains the verified continuation for its input slot.
+    // The optional counts are totals across this call's slots.
+    virtual void forward_wide_batch_mtp(
+        const int32_t* /*cur_tokens*/, const int32_t* /*slots*/, const int32_t* /*pos_arr*/,
+        const int32_t* /*max_new_arr*/, int /*B*/, std::vector<std::vector<int32_t>>& /*out_tokens*/,
+        int* /*out_drafted*/ = nullptr, int* /*out_accepted*/ = nullptr
+    ) {
+        throw std::runtime_error("Wide-batch MTP not implemented for this graph");
+    }
 };
 
 } // namespace b70

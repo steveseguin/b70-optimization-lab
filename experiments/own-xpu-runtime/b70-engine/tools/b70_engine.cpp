@@ -91,7 +91,7 @@ static std::string one_line(std::string s) {
 // Requests are checked completely before anything changes: a malformed or out-of-range request is answered
 // "@@ERR bad_request <reason>" (W: "@@ERR bad_wide_args <reason>") and changes nothing. A failure inside the engine
 // (an exception from a forward, prefill or reset) is answered "@@ERR failed <command>: <message>" (G after its @@TOK
-// lines, instead of @@DONE) and leaves the sequence state unknown, so F, W and G answer "@@ERR needs_reset" until an R
+// lines, instead of @@DONE) and leaves the sequence state unknown, so F, W, WM and G answer "@@ERR needs_reset" until an R
 // succeeds. Tokenizer commands (V, E, D) never touch the engine.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
@@ -105,12 +105,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     std::fflush(stdout);
 
     const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
+    const bool wide_mtp_session = eng.graph->supports_wide_mtp();
     int32_t pending_tok = -1;
     bool needs_reset = false;
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
-        const auto fields = b70::cli::split_fields(line);
+        auto fields = b70::cli::split_fields(line);
         if (fields.empty()) continue;
         const std::string cmd(fields[0]);
         auto reply = [](const std::string& text) {
@@ -181,6 +182,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 continue;
             }
             try {
+                if (wide_mtp_session && fields[1] == "verify_chunk" && val > 4 && b70::verify_wide_grf(5, 4) > 128) {
+                    reply("@@ERR bad_option");
+                    continue;
+                }
                 reply(eng.set_runtime_option(std::string(fields[1]), val) ? "@@OK" : "@@ERR bad_option");
             } catch (const std::exception& e) {
                 failed(e);
@@ -260,11 +265,32 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if (cmd == "W") {
-            // Wide batch step: W <B> <slot0:pos0:tok0> <slot1:pos1:tok1> ...
+        } else if (cmd == "W" || cmd == "WM") {
+            // W B slot:pos:tok ... ; WM B slot:pos:tok:max_new ... . Each WM reply field is one
+            // slot's comma-separated verified tokens, in request order, followed by elapsed ms.
+            const bool speculative = cmd == "WM";
+            std::vector<int32_t> max_new;
+            std::string err;
+            if (speculative) {
+                if (!eng.graph->supports_wide_mtp()) {
+                    reply("@@ERR no_wide_mtp");
+                    continue;
+                }
+                for (size_t i = 2; i < fields.size(); ++i) {
+                    const auto sep = fields[i].rfind(':');
+                    int cap = 0;
+                    if (sep == std::string_view::npos || !b70::cli::parse_int(fields[i].substr(sep + 1), cap) || cap < 1) {
+                        err = "WM expects slot:pos:tok:max_new with max_new >= 1";
+                        break;
+                    }
+                    max_new.push_back(cap);
+                    fields[i] = fields[i].substr(0, sep);
+                }
+            }
             std::vector<b70::cli::WideTuple> tuples;
-            std::string err = b70::cli::parse_wide_fields(fields, 1, std::max(1, eng.wide_slots), eng.max_ctx,
-                                                          vocab_limit, tuples);
+            if (err.empty())
+                err = b70::cli::parse_wide_fields(fields, 1, std::max(1, eng.wide_slots), eng.max_ctx,
+                                                   vocab_limit, tuples);
             std::vector<int32_t> slots, pos_arr, toks, out_next;
             for (const auto& t : tuples) {
                 slots.push_back(t.slot);
@@ -284,11 +310,28 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             }
             try {
                 auto t0 = std::chrono::steady_clock::now();
-                eng.decode_wide(toks, slots, pos_arr, out_next);
+                std::vector<std::vector<int32_t>> output;
+                if (speculative)
+                    eng.graph->forward_wide_batch_mtp(toks.data(), slots.data(), pos_arr.data(), max_new.data(),
+                                                      static_cast<int>(slots.size()), output);
+                else
+                    eng.decode_wide(toks, slots, pos_arr, out_next);
+                if (wide_mtp_session) {
+                    eng.cur_pos = eng.graph->current_pos();
+                    for (size_t i = 0; i < slots.size(); ++i)
+                        if (slots[i] == 0) pending_tok = speculative ? output[i].back() : out_next[i];
+                }
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                std::printf("@@WTOK");
-                for (int32_t nt : out_next) std::printf(" %d", nt);
+                if (speculative) {
+                    std::printf("@@WMTOK");
+                    for (const auto& row : output) {
+                        for (size_t i = 0; i < row.size(); ++i) std::printf("%c%d", i ? ',' : ' ', row[i]);
+                    }
+                } else {
+                    std::printf("@@WTOK");
+                    for (int32_t nt : out_next) std::printf(" %d", nt);
+                }
                 std::printf(" %.2f\n", ms);
                 std::fflush(stdout);
             } catch (const std::exception& e) {
@@ -439,7 +482,7 @@ static int run_wide_bench(
     }
 
     const int P = static_cast<int>(slot_prompts[0].size());
-    if (P + gen_n > eng.max_ctx) {
+    if (gen_n > eng.max_ctx - P) {
         std::fprintf(stderr, "[b70_engine] ERROR: prompt(%d) + gen(%d) exceeds max_ctx(%d)\n",
                      P, gen_n, eng.max_ctx);
         return 1;
@@ -469,17 +512,47 @@ static int run_wide_bench(
         wide_gen[static_cast<size_t>(b)].push_back(out_next[static_cast<size_t>(b)]);
     }
 
-    std::vector<int32_t> cur = out_next;
+    const bool wide_mtp = eng.graph->supports_wide_mtp();
+    const int mtp_depth = wide_mtp ? eng.mtp_draft_count() : 0;
+    int total_drafted = 0, total_accepted = 0, steps = 0;
+    std::vector<int32_t> max_new;
+    std::vector<std::vector<int32_t>> output;
     auto t2 = std::chrono::steady_clock::now();
-    for (int step = 0; step < gen_n; ++step) {
-        for (int b = 0; b < B; ++b) {
-            toks[static_cast<size_t>(b)] = cur[static_cast<size_t>(b)];
-            pos_arr[static_cast<size_t>(b)] = P + step;
+    if (wide_mtp) {
+        for (;;) {
+            slots.clear();
+            pos_arr.clear();
+            toks.clear();
+            max_new.clear();
+            for (int b = 0; b < B; ++b) {
+                const int emitted = static_cast<int>(wide_gen[b].size()) - 1;  // first token came from prefill
+                if (emitted == gen_n) continue;
+                slots.push_back(b);
+                pos_arr.push_back(P + emitted);
+                toks.push_back(wide_gen[b].back());
+                max_new.push_back(gen_n - emitted);
+            }
+            if (slots.empty()) break;
+            int drafted = 0, accepted = 0;
+            eng.graph->forward_wide_batch_mtp(toks.data(), slots.data(), pos_arr.data(), max_new.data(),
+                                              static_cast<int>(slots.size()), output, &drafted, &accepted);
+            if (output.size() != slots.size()) throw std::runtime_error("wrong wide MTP batch size");
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (output[i].empty() || output[i].size() > static_cast<size_t>(max_new[i]))
+                    throw std::runtime_error("wrong wide MTP emission count");
+                auto& sequence = wide_gen[slots[i]];
+                sequence.insert(sequence.end(), output[i].begin(), output[i].end());
+            }
+            total_drafted += drafted;
+            total_accepted += accepted;
+            ++steps;
         }
-        eng.decode_wide(toks, slots, pos_arr, out_next);
-        for (int b = 0; b < B; ++b) {
-            cur[static_cast<size_t>(b)] = out_next[static_cast<size_t>(b)];
-            wide_gen[static_cast<size_t>(b)].push_back(cur[static_cast<size_t>(b)]);
+    } else {
+        for (; steps < gen_n; ++steps) {
+            std::fill(pos_arr.begin(), pos_arr.end(), P + steps);
+            toks = out_next;
+            eng.decode_wide(toks, slots, pos_arr, out_next);
+            for (int b = 0; b < B; ++b) wide_gen[b].push_back(out_next[b]);
         }
     }
     auto t3 = std::chrono::steady_clock::now();
@@ -490,16 +563,21 @@ static int run_wide_bench(
     const double pref_agg_tps = pref_toks * 1000.0 / std::max(pref_ms, 1e-3);
     const double dec_agg_tps  = dec_toks  * 1000.0 / std::max(dec_ms,  1e-3);
     const double dec_slot_tps = gen_n     * 1000.0 / std::max(dec_ms,  1e-3);
-    const double step_ms      = dec_ms / std::max(gen_n, 1);
+    const double step_ms      = dec_ms / std::max(steps, 1);
 
     std::printf("WIDE_PREFILL B=%d P=%d (%d tok) in %.2f ms (%.1f agg tok/s)\n",
                 B, P, pref_toks, pref_ms, pref_agg_tps);
-    std::printf("WIDE_DECODE  B=%d gen=%d (%d tok) in %.2f ms | %.2f agg tok/s | %.2f tok/s/slot | %.2f ms/step [kv=%s, tp=%zu, slots=%d, ctx=%d]\n",
+    std::printf("WIDE_DECODE  B=%d gen=%d (%d tok) in %.2f ms | %.2f agg tok/s | %.2f tok/s/slot | %.2f ms/step [kv=%s, tp=%zu, slots=%d, ctx=%d, mtp=%d]",
                 B, gen_n, dec_toks, dec_ms, dec_agg_tps, dec_slot_tps, step_ms,
-                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx);
+                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx, mtp_depth);
+    if (wide_mtp) {
+        std::printf(" | accept=%d/%d (%.2f%%)", total_accepted, total_drafted,
+                    100.0 * total_accepted / std::max(1, total_drafted));
+    }
+    std::printf("\n");
 
     // Exact parity check of slots 0..B-1 against single-slot forward_chunk
-    const int default_parity = (B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
+    const int default_parity = (wide_mtp || B * gen_n <= 256) ? gen_n : std::min(gen_n, std::max(8, 10 - P));
     const int req_parity = b70::env_int("B70_WIDE_PARITY_STEPS", default_parity);
     const int parity_steps = (req_parity < 0) ? gen_n : std::min(gen_n, req_parity);
     bool parity_failed = false;
@@ -514,6 +592,8 @@ static int run_wide_bench(
             // The reference prompt goes through prefill(), in steps of the graph's largest prompt step (the native
             // wide graph takes at most 512 positions per forward_chunk).
             eng.reset();
+            if (wide_mtp && !eng.set_runtime_option("mtp", 0))
+                throw std::runtime_error("cannot disable MTP for the single-sequence greedy reference");
             int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
             bool slot_ok = true;
             ++total_toks;
@@ -905,6 +985,8 @@ int main(int argc, char** argv) {
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
+                "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
+                "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
@@ -1118,6 +1200,10 @@ int main(int argc, char** argv) {
     };
     // --serve, --wide-bench or one prompt with a loaded engine (b70::UniversalEngine or NativeInklingEngine).
     auto run_loaded = [&](auto& eng, const b70::GGUFTokenizer* tok) -> int {
+        // The CLI owns one graph per process. Stock verify kernels with 5..8 rows
+        // request 256 GRFs; use their 128-GRF tiles on the wide MTP track.
+        if (eng.graph->supports_wide_mtp() && b70::verify_wide_grf(5, 4) > 128)
+            b70::set_verify_chunk_width(std::min(4, b70::verify_chunk_width()));
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok);

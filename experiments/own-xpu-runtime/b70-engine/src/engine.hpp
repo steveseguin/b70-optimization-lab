@@ -204,6 +204,7 @@ public:
         : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
 
     int mtp_draft_count() const { return graph ? graph->mtp_draft_count() : 0; }
+    bool supports_wide_mtp() const { return graph && graph->supports_wide_mtp(); }
     bool mtp_is_adaptive() const { return graph && graph->mtp_is_adaptive(); }
     const char* spec_kind() const { return graph ? graph->spec_kind() : "none"; }
     void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
@@ -334,6 +335,21 @@ public:
         const int B = static_cast<int>(tokens.size());
         out_next.resize(B);
         graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), B, out_next.data());
+        cur_pos = graph->current_pos();
+    }
+
+    void decode_wide_mtp(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                         const std::vector<int32_t>& pos_arr, const std::vector<int32_t>& max_new_arr,
+                         std::vector<std::vector<int32_t>>& out_tokens,
+                         int* out_drafted = nullptr, int* out_accepted = nullptr) {
+        const size_t count = tokens.size();
+        if (count == 0 || count > static_cast<size_t>(wide_slots) || slots.size() != count ||
+            pos_arr.size() != count || max_new_arr.size() != count) {
+            throw std::invalid_argument("decode_wide_mtp: invalid batch or input vector length");
+        }
+        graph->forward_wide_batch_mtp(tokens.data(), slots.data(), pos_arr.data(), max_new_arr.data(),
+                                      static_cast<int>(count), out_tokens, out_drafted, out_accepted);
+        cur_pos = graph->current_pos();
     }
 };
 
