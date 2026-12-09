@@ -148,6 +148,42 @@ inline float read_q8_0_dev(const uint8_t* base, int row, int col) noexcept {
 
 // ---- kernels ---------------------------------------------------------------------------------------------------
 
+// Multi-slot batch descriptors passed by the graph for C=2..8 batched DFlash-2 drafting & injection.
+struct BatchSlotDesc {
+    int slot = 0;
+    int P0 = 0;
+    int32_t anchor = 0;
+    int n = 0;
+};
+
+struct BatchInjectDesc {
+    int slot = 0;
+    int pos0 = 0;
+    int row0 = 0;
+    int n = 0;
+};
+
+inline constexpr int MAX_BATCH_SLOTS = 8;
+
+struct BatchTableArgs {
+    int n_act = 0;
+    int m_tot = 0;
+    int n_tot = 0;
+    int32_t anchor[MAX_BATCH_SLOTS]{};
+    int32_t p0[MAX_BATCH_SLOTS]{};
+    int32_t row_off[MAX_BATCH_SLOTS + 1]{};
+    int32_t mask_off[MAX_BATCH_SLOTS + 1]{};
+};
+
+struct BatchInjectArgs {
+    int n_items = 0;
+    int n_inj = 0;
+    int32_t slot[MAX_BATCH_SLOTS]{};
+    int32_t pos0[MAX_BATCH_SLOTS]{};
+    int32_t row0[MAX_BATCH_SLOTS]{};
+    int32_t off[MAX_BATCH_SLOTS + 1]{};
+};
+
 // Target tap capture: fcat[t][j*E + c] = cur[t][c] for t < M (rk.d_cur right after the attention hc-mix).
 struct TapCopyK {
     static constexpr int WG = 256;
@@ -1059,7 +1095,382 @@ struct SelectorScoreK {
     }
 };
 
+// Populates device row/mask mapping tables for batched multi-slot DFlash-2 (1 WG of 64 lanes, 0 H2D memcpy).
+struct InitBatchTablesK {
+    static constexpr int WG = 64;
+    BatchTableArgs args;
+    int32_t* row_tok;
+    int32_t* row_slot;
+    int32_t* row_local;
+    int32_t* row_p0;
+    int32_t* row_mask;
+    int32_t* mask_slot;
+    int32_t* mask_local;
+    int32_t* mask_anchor;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_local_id(0));
+        if (t < args.m_tot) {
+            int j = 0;
+            int r0 = 0;
+            int m0 = 0;
+            int32_t anc = 0;
+            int32_t p0 = 0;
+#pragma unroll
+            for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+                if (s < args.n_act && t >= args.row_off[s] && t < args.row_off[s + 1]) {
+                    j = s;
+                    r0 = args.row_off[s];
+                    m0 = args.mask_off[s];
+                    anc = args.anchor[s];
+                    p0 = args.p0[s];
+                }
+            }
+            const int loc = t - r0;
+            row_slot[t] = j;
+            row_local[t] = loc;
+            row_p0[t] = p0;
+            row_tok[t] = (loc == 0) ? anc : MASK_ID;
+            row_mask[t] = (loc > 0) ? (m0 + loc - 1) : -1;
+        }
+        if (t < args.n_tot) {
+            int j = 0;
+            int m0 = 0;
+            int32_t anc = 0;
+#pragma unroll
+            for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+                if (s < args.n_act && t >= args.mask_off[s] && t < args.mask_off[s + 1]) {
+                    j = s;
+                    m0 = args.mask_off[s];
+                    anc = args.anchor[s];
+                }
+            }
+            mask_slot[t] = j;
+            mask_local[t] = t - m0;
+            mask_anchor[t] = anc;
+        }
+    }
+};
+
+// Populates device tables for batched multi-slot context K/V injection (1 WG of 64 lanes, 0 H2D memcpy).
+struct InitInjectTablesK {
+    static constexpr int WG = 64;
+    BatchInjectArgs args;
+    int32_t* inj_src;
+    int32_t* inj_slot;
+    int32_t* inj_pos;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_local_id(0));
+        if (t >= args.n_inj) return;
+        int off0 = 0;
+        int32_t sl = 0;
+        int32_t p0 = 0;
+        int32_t r0 = 0;
+#pragma unroll
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+            if (s < args.n_items && t >= args.off[s] && t < args.off[s + 1]) {
+                off0 = args.off[s];
+                sl = args.slot[s];
+                p0 = args.pos0[s];
+                r0 = args.row0[s];
+            }
+        }
+        const int loc = t - off0;
+        inj_src[t] = r0 + loc;
+        inj_slot[t] = sl;
+        inj_pos[t] = p0 + loc;
+    }
+};
+
+// Compacts non-contiguous committed fcat tap rows into a contiguous tail slice [dst_off, dst_off + n_inj).
+struct FcatCompactK {
+    static constexpr int WG = 256;
+    float* fcat;
+    const int32_t* src_rows;
+    int dst_off;
+    int n_inj;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= static_cast<size_t>(n_inj) * FCAT) return;
+        const int r = static_cast<int>(idx / FCAT);
+        const size_t c = idx % FCAT;
+        const int sr = src_rows[r];
+        fcat[static_cast<size_t>(dst_off + r) * FCAT + c] = fcat[static_cast<size_t>(sr) * FCAT + c];
+    }
+};
+
+// Batched context K/V injection across multiple slots into per-slot FP16 rings.
+struct CtxKvBatchK {
+    const float* kv;          // [n_inj][KVS]
+    const float* kn;          // [HD]
+    const float* inv_freq;    // [HD/2]
+    sycl::half* K;            // [num_slots][RING][KVD]
+    sycl::half* V;            // [num_slots][RING][KVD]
+    const int32_t* inj_slot;  // [n_inj]
+    const int32_t* inj_pos;   // [n_inj]
+    size_t slot_ring_elems;
+    float eps;
+    sycl::local_accessor<float, 1> slm;   // [HD/QSG + HD]
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int t = gi / HKV;
+        const int h = gi % HKV;
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const int slot = inj_slot[t];
+        const int p = inj_pos[t];
+        const float* row = kv + static_cast<size_t>(t) * KVS;
+        const float xv = row[h * HD + dd];
+        const float vv = row[KVD + h * HD + dd];
+        const float ko = head_norm_rope(it, xv, kn, inv_freq, p, eps, &slm[0]);
+        const size_t roff = static_cast<size_t>(slot) * slot_ring_elems;
+        const size_t o = roff + static_cast<size_t>(p & (RING - 1)) * KVD + static_cast<size_t>(h * HD + dd);
+        K[o] = static_cast<sycl::half>(ko);
+        V[o] = static_cast<sycl::half>(vv);
+    }
+};
+
+// Batched in-place Q/K RMSNorm + NeoX RoPE across multiple active slots (0-ULP bit-identical to QkNormRopeK).
+struct QkNormRopeBatchK {
+    float* q;                 // [m_tot][QD]
+    float* kv;                // [m_tot][KVS]
+    const float* qn;
+    const float* kn;
+    const float* inv_freq;
+    const int32_t* row_local; // [m_tot]
+    const int32_t* row_p0;    // [m_tot]
+    float eps;
+    sycl::local_accessor<float, 1> slm;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const int t = gi / (HQ + HKV);
+        const int hh = gi % (HQ + HKV);
+        const bool isq = hh < HQ;
+        float* p = isq ? (q + static_cast<size_t>(t) * QD + static_cast<size_t>(hh) * HD)
+                       : (kv + static_cast<size_t>(t) * KVS + static_cast<size_t>(hh - HQ) * HD);
+        const float xv = p[dd];
+        const int pos = row_p0[t] + row_local[t];
+        const float o = head_norm_rope(it, xv, isq ? qn : kn, inv_freq, pos, eps, &slm[0]);
+        p[dd] = o;
+    }
+};
+
+// Batched grouped causal conv across multiple slots (respects per-slot block boundary via row_local).
+struct ConvBatchK {
+    static constexpr int WG = 256;
+    const float* hidden;      // [rows][E]
+    const float* dyn;         // [rows][CPROJ]
+    const float* base;        // [2][CONV_K][E]
+    const int32_t* row_local; // [rows]
+    float* out;               // [rows][E]
+    int rows;
+    int side;
+    int add;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= static_cast<size_t>(rows) * E) return;
+        const int t = static_cast<int>(idx / E);
+        const int c = static_cast<int>(idx % E);
+        const int loc = row_local[t];
+        const int g = c / CONV_G;
+        const float* bs = base + static_cast<size_t>(side) * CONV_K * E;
+        const float* dr = dyn + static_cast<size_t>(t) * CPROJ + static_cast<size_t>(side) * CONV_K * NGROUPS;
+        float acc = 0.0f;
+#pragma unroll
+        for (int tap = 0; tap < CONV_K; ++tap) {
+            const float w = bs[static_cast<size_t>(tap) * E + static_cast<size_t>(c)] + dr[tap * NGROUPS + g];
+            const float xv = (loc >= tap) ? hidden[static_cast<size_t>(t - tap) * E + static_cast<size_t>(c)] : 0.0f;
+            const float term = w * xv;
+            acc = (tap == 0) ? term : (acc + term);
+        }
+        out[idx] = add ? (out[idx] + acc) : acc;
+    }
+};
+
+// Batched [conv(side 1) + residual] + RMSNorm across multiple slots (0-ULP bit-identical to ConvResNormK).
+// When compact_out != 0, anchor rows (row_mask[t] < 0) skip norm write and mask rows pack contiguously into out.
+struct ConvResNormBatchK {
+    static constexpr int WG = 256;
+    static constexpr int NPER = E / WG;
+    const float* ao;
+    const float* dyn;
+    const float* base;
+    float* x;
+    const float* nw;
+    float* out;
+    const int32_t* row_local;
+    const int32_t* row_mask;
+    int compact_out;
+    int do_conv;
+    float eps;
+    float post_scale;
+    sycl::local_accessor<float, 1> ssum;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int t = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int loc = do_conv ? row_local[t] : 0;
+        const float* bs = do_conv ? (base + static_cast<size_t>(1) * CONV_K * E) : nullptr;
+        const float* dr = do_conv ? (dyn + static_cast<size_t>(t) * CPROJ + static_cast<size_t>(1) * CONV_K * NGROUPS) : nullptr;
+        float* xr = x + static_cast<size_t>(t) * E;
+        float xv[NPER];
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) {
+            const int c = tid + k * WG;
+            float v = xr[c];
+            if (do_conv) {
+                const int g = c / CONV_G;
+                float acc = 0.0f;
+#pragma unroll
+                for (int tap = 0; tap < CONV_K; ++tap) {
+                    const float w = bs[static_cast<size_t>(tap) * E + static_cast<size_t>(c)] + dr[tap * NGROUPS + g];
+                    const float hv = (loc >= tap) ? ao[static_cast<size_t>(t - tap) * E + static_cast<size_t>(c)] : 0.0f;
+                    const float term = w * hv;
+                    acc = (tap == 0) ? term : (acc + term);
+                }
+                v = v + acc;
+                xr[c] = v;
+            }
+            xv[k] = v;
+            s += v * v;
+        }
+        float wv[NPER];
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) wv[k] = nw[tid + k * WG];
+        const float tot = rms_tree256(it, s, &ssum[0]);
+        const int out_row = compact_out ? row_mask[t] : t;
+        if (out_row < 0) return;
+        const float inv = sycl::rsqrt(tot / static_cast<float>(E) + eps) * post_scale;
+        float* om = out + static_cast<size_t>(out_row) * E;
+#pragma unroll
+        for (int k = 0; k < NPER; ++k) om[tid + k * WG] = xv[k] * inv * wv[k];
+    }
+};
+
+// Batched selector score across all n_tot mask rows of multiple active slots (0-ULP bit-identical to SelectorScoreK).
+struct SelectorScoreBatchK {
+    static constexpr int WG = TOPK * QSG;
+    const float* gate;
+    const Cand* cands;
+    const uint8_t* prev_cb;
+    const uint8_t* next_cb;
+    float* scores;
+    const int32_t* mask_local;
+    const int32_t* mask_anchor;
+    sycl::local_accessor<float, 1> pred_s;
+    sycl::local_accessor<float, 1> succ_s;
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int s = static_cast<int>(it.get_group(0));
+        const int li = static_cast<int>(it.get_local_id(0));
+        const int p = static_cast<int>(sg.get_group_linear_id());
+        const int ln = static_cast<int>(sg.get_local_linear_id());
+        const int loc = mask_local[s];
+        const int32_t anchor_id = mask_anchor[s];
+        const float* gs = gate + static_cast<size_t>(s) * R;
+        float acc = 0.0f;
+        for (int r0 = 0; r0 < R; r0 += SCORE_R_TILE) {
+            for (int idx = li; idx < TOPK * SCORE_R_TILE; idx += WG) {
+                const int pp = idx / SCORE_R_TILE;
+                const int rr = idx % SCORE_R_TILE;
+                const int32_t pid = (loc == 0) ? anchor_id : cands[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(pp)].id;
+                const float pr = (pid >= 0 && pid < VOCAB) ? read_q8_0_dev(prev_cb, pid, r0 + rr) : 0.0f;
+                pred_s[pp * SCORE_R_TILE + rr] = pr * gs[r0 + rr];
+            }
+            for (int idx = li; idx < TOPK * SCORE_R_TILE; idx += WG) {
+                const int kk = idx / SCORE_R_TILE;
+                const int rr = idx % SCORE_R_TILE;
+                const int32_t sid = cands[static_cast<size_t>(s) * TOPK + static_cast<size_t>(kk)].id;
+                succ_s[rr * TOPK + kk] = (sid >= 0 && sid < VOCAB) ? read_q8_0_dev(next_cb, sid, r0 + rr) : 0.0f;
+            }
+            sycl::group_barrier(it.get_group());
+            for (int rr = 0; rr < SCORE_R_TILE; ++rr) acc = acc + pred_s[p * SCORE_R_TILE + rr] * succ_s[rr * TOPK + ln];
+            sycl::group_barrier(it.get_group());
+        }
+        const int32_t pred_id = (loc == 0) ? anchor_id : cands[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(p)].id;
+        const Cand succ = cands[static_cast<size_t>(s) * TOPK + static_cast<size_t>(ln)];
+        const bool ids_ok = (pred_id >= 0 && pred_id < VOCAB && succ.id >= 0 && succ.id < VOCAB);
+        const float u = succ.val;
+        float out_val = -INFINITY;
+        if (ids_ok && is_finite_f32(u) && is_finite_f32(acc)) {
+            const float sum = u + acc;
+            out_val = is_finite_f32(sum) ? sum : -INFINITY;
+        }
+        scores[(static_cast<size_t>(s) * TOPK + static_cast<size_t>(p)) * TOPK + static_cast<size_t>(ln)] = out_val;
+    }
+};
+
 #undef QDF2_KERNEL_PROPS
+
+// 128-GRF 8-row planar Q8_0_P ESIMD GEMV tile (same per-row arithmetic as GemvQ8PEsimdKernel<1..4>).
+template <int MC>
+struct Q8PBatchEsimdKernel {
+    static_assert(MC == 8, "Q8PBatchEsimdKernel: fixed 8-row 128-GRF tile");
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    int N_stride;
+    int cnt;
+    int K;
+    int n_blocks;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<16>};
+        const int row = static_cast<int>(it.get_global_id(0));
+        if (row >= cnt) return;
+
+        const uint8_t* qr = W + static_cast<size_t>(row) * static_cast<size_t>(K);
+        const uint16_t* dr = reinterpret_cast<const uint16_t*>(W + static_cast<size_t>(N_stride) * static_cast<size_t>(K))
+                           + static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
+
+        es::simd<float, 32> acc[MC];
+#pragma unroll
+        for (int m = 0; m < MC; ++m) acc[m] = 0.0f;
+
+        for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+            es::simd<uint16_t, 8> d_u16 = es::block_load<uint16_t, 8>(dr + b0, al);
+            const es::simd<float, 8> df = es::simd<sycl::half, 8>(d_u16.bit_cast_view<sycl::half>());
+#pragma unroll
+            for (int s4 = 0; s4 < 2; ++s4) {
+                const int b_base = b0 + s4 * 4;
+                es::simd<uint32_t, 32> qw = es::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(qr + static_cast<size_t>(b_base) * 32u), al);
+                auto cb = qw.bit_cast_view<int8_t>();
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float dj = df[s4 * 4 + j];
+                    const es::simd<float, 32> wfd = es::simd<float, 32>(cb.template select<32, 1>(j * 32)) * dj;
+                    const int k_off = (b_base + j) * 32;
+#pragma unroll
+                    for (int m = 0; m < MC; ++m) {
+                        const es::simd<float, 32> xf = es::block_load<float, 32>(X + static_cast<size_t>(m) * K + k_off, al);
+                        acc[m] += wfd * xf;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int m = 0; m < MC; ++m) {
+            const float tot = es::reduce<float>(acc[m], std::plus<>{}) + 0.0f;
+            Y[static_cast<size_t>(m) * static_cast<size_t>(N_stride) + static_cast<size_t>(row)] = tot;
+        }
+    }
+};
 
 // ---- Q4_0_P load-time conversion (pageable host staging only) ---------------------------------------------------
 
@@ -1245,13 +1656,26 @@ public:
         float* pO = nullptr;
         float* pM = nullptr;
         float* pL = nullptr;
-        float* logits = nullptr;             // [MAX_DRAFT][lm_cap]
+        float* logits = nullptr;             // [MAX_DRAFT][lm_cap] (or capped batched logits when num_slots > 1)
         int lm_cap = 0;
-        float* tk_sv = nullptr;              // [MAX_DRAFT][TOPK_AG][TOPK]
+        size_t logits_floats = 0;
+        float* tk_sv = nullptr;              // [cand_rows][TOPK_AG][TOPK]
         int32_t* tk_si = nullptr;
-        Cand* cands = nullptr;               // [MAX_DRAFT][TOPK] packed {val, id} for 1-transfer D2H/H2D
-        float* gate = nullptr;               // rank 0: [MAX_DRAFT][R]
-        float* scores = nullptr;             // rank 0: [MAX_DRAFT][TOPK][TOPK]
+        Cand* cands = nullptr;               // [cand_rows][TOPK] packed {val, id} for 1-transfer D2H/H2D
+        float* gate = nullptr;               // rank 0: [cand_rows][R]
+        float* scores = nullptr;             // rank 0: [cand_rows][TOPK][TOPK]
+        int batch_cap = 0;                   // num_slots * B when num_slots > 1, else 0
+        int32_t* batch_toks = nullptr;       // [batch_cap]
+        int32_t* batch_row_slot = nullptr;   // [batch_cap]
+        int32_t* batch_row_local = nullptr;  // [batch_cap]
+        int32_t* batch_row_p0 = nullptr;     // [batch_cap]
+        int32_t* batch_row_mask = nullptr;   // [batch_cap]
+        int32_t* batch_mask_slot = nullptr;  // [num_slots * MAX_DRAFT]
+        int32_t* batch_mask_local = nullptr; // [num_slots * MAX_DRAFT]
+        int32_t* batch_mask_anchor = nullptr;// [num_slots * MAX_DRAFT]
+        int32_t* inj_src = nullptr;          // [batch_cap]
+        int32_t* inj_slot = nullptr;         // [batch_cap]
+        int32_t* inj_pos = nullptr;          // [batch_cap]
     };
 
     enum class WeightMode { Q4, Q8, BF16 };
@@ -1315,6 +1739,11 @@ public:
         }
 
         const int tp = static_cast<int>(devs.size());
+        const int act_rows = (num_slots > 1) ? (num_slots * B) : B;
+        const int cand_rows = (num_slots > 1) ? (num_slots * MAX_DRAFT) : MAX_DRAFT;
+        h_ids_.assign(static_cast<size_t>(cand_rows) * TOPK, 0);
+        h_cands_.assign(static_cast<size_t>(cand_rows) * TOPK, Cand{});
+        h_scores_.assign(static_cast<size_t>(cand_rows) * TOPK * TOPK, 0.0f);
         rb.resize(static_cast<size_t>(tp));
         std::vector<uint8_t> stage;
         for (int r = 0; r < tp; ++r) {
@@ -1383,34 +1812,58 @@ public:
             b.fcat = zalloc(static_cast<size_t>(fcat_rows) * FCAT);
             b.hfc = zalloc(static_cast<size_t>(fcat_rows) * E);
             b.kvc = zalloc(static_cast<size_t>(fcat_rows) * KVS);
-            b.x = zalloc(static_cast<size_t>(B) * E);
-            b.hh = zalloc(static_cast<size_t>(B) * E);
-            b.xc = zalloc(static_cast<size_t>(B) * E);
-            b.ao = zalloc(static_cast<size_t>(B) * E);
-            b.y = zalloc(static_cast<size_t>(B) * E);
-            b.dyn = zalloc(static_cast<size_t>(B) * CPROJ);
-            b.qb = zalloc(static_cast<size_t>(B) * QD);
-            b.kvb = zalloc(static_cast<size_t>(B) * KVS);
-            b.ah = zalloc(static_cast<size_t>(B) * QD);
-            b.gu = zalloc(static_cast<size_t>(B) * GU);
-            b.act = zalloc(static_cast<size_t>(B) * F);
+            b.x = zalloc(static_cast<size_t>(act_rows) * E);
+            b.hh = zalloc(static_cast<size_t>(act_rows) * E);
+            b.xc = zalloc(static_cast<size_t>(act_rows) * E);
+            b.ao = zalloc(static_cast<size_t>(act_rows) * E);
+            b.y = zalloc(static_cast<size_t>(act_rows) * E);
+            b.dyn = zalloc(static_cast<size_t>(act_rows) * CPROJ);
+            b.qb = zalloc(static_cast<size_t>(act_rows) * QD);
+            b.kvb = zalloc(static_cast<size_t>(act_rows) * KVS);
+            b.ah = zalloc(static_cast<size_t>(act_rows) * QD);
+            b.gu = zalloc(static_cast<size_t>(act_rows) * GU);
+            b.act = zalloc(static_cast<size_t>(act_rows) * F);
             b.pO = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH * HD);   // legacy kernels use stride ATTN_NCH
             b.pM = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH);
             b.pL = zalloc(static_cast<size_t>(HKV) * ATTN_NR * ATTN_FAST_NCH);
             b.lm_cap = std::max(1, lm_rows[static_cast<size_t>(r)]);
-            b.logits = zalloc(static_cast<size_t>(MAX_DRAFT) * static_cast<size_t>(b.lm_cap));
-            b.tk_sv = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK_AG * TOPK);
-            b.tk_si = d.alloc_dev<int32_t>(static_cast<size_t>(MAX_DRAFT) * TOPK_AG * TOPK);
+            constexpr size_t kMaxBatchedLogitsBytes = 32ull * 1024 * 1024;
+            const size_t min_logits = static_cast<size_t>(MAX_DRAFT) * static_cast<size_t>(b.lm_cap);
+            if (num_slots > 1) {
+                const size_t per_row_cap = static_cast<size_t>(b.lm_cap) + ((tp == 1 && b.lm_cap == VOCAB) ? 16384u : 0u);
+                const size_t want_logits = static_cast<size_t>(cand_rows) * per_row_cap;
+                const size_t cap_logits = kMaxBatchedLogitsBytes / sizeof(float);
+                b.logits_floats = std::max(min_logits, std::min(want_logits, cap_logits));
+            } else {
+                b.logits_floats = min_logits;
+            }
+            b.logits = zalloc(b.logits_floats);
+            b.tk_sv = zalloc(static_cast<size_t>(cand_rows) * TOPK_AG * TOPK);
+            b.tk_si = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows) * TOPK_AG * TOPK);
             static_assert(std::is_trivially_copyable_v<Cand> && sizeof(Cand) == sizeof(float) + sizeof(int32_t),
                           "qdf2::Cand must be a packed 8-byte struct");
-            b.cands = d.alloc_dev<Cand>(static_cast<size_t>(MAX_DRAFT) * TOPK);
-            d.q.memset(b.cands, 0, static_cast<size_t>(MAX_DRAFT) * TOPK * sizeof(Cand));
+            b.cands = d.alloc_dev<Cand>(static_cast<size_t>(cand_rows) * TOPK);
+            d.q.memset(b.cands, 0, static_cast<size_t>(cand_rows) * TOPK * sizeof(Cand));
+            if (num_slots > 1) {
+                b.batch_cap = act_rows;
+                b.batch_toks = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.batch_row_slot = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.batch_row_local = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.batch_row_p0 = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.batch_row_mask = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.batch_mask_slot = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
+                b.batch_mask_local = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
+                b.batch_mask_anchor = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
+                b.inj_src = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.inj_slot = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+                b.inj_pos = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
+            }
             if (r == 0) {
                 b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
                 b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"));
                 b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"));
-                b.gate = zalloc(static_cast<size_t>(MAX_DRAFT) * R);
-                b.scores = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
+                b.gate = zalloc(static_cast<size_t>(cand_rows) * R);
+                b.scores = zalloc(static_cast<size_t>(cand_rows) * TOPK * TOPK);
             }
             d.q.wait_and_throw();
             vram_bytes += d.total_vram_bytes - vram0;
@@ -1484,6 +1937,89 @@ public:
                 sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nc) * HKV * HD, HD),
                                CtxKvK{kvc, kn, invf, rk, rv, p, eps, slm});
+            }));
+        }
+    }
+
+    // Batched context injection across multiple active slots (0-ULP bit-identical to per-slot inject_rows_rank).
+    void inject_rows_batch_rank(int r, sycl::queue& q, const BatchInjectDesc* items, int n_items, int src_max,
+                                ::b70::ProfAccum* pr = nullptr) {
+        if (!items || n_items <= 0) return;
+        auto& b = rb[static_cast<size_t>(r)];
+        if (num_slots == 1 || n_items == 1 || b.batch_cap == 0) {
+            for (int j = 0; j < n_items; ++j)
+                inject_rows_rank(r, q, items[j].pos0, items[j].row0, items[j].n, pr, items[j].slot);
+            return;
+        }
+        BatchInjectArgs args{};
+        std::array<int, MAX_BATCH_SLOTS> ncs{};
+        bool contiguous = true;
+        int prev_end = -1;
+        for (int j = 0; j < n_items; ++j) {
+            const auto& it = items[j];
+            if (it.n <= 0) continue;
+            ring_offset(it.slot);
+            if (it.pos0 < 0 || it.row0 < 0 || it.row0 + it.n > fcat_rows)
+                throw std::out_of_range("qdf2: invalid batched inject range");
+            if (args.n_items >= MAX_BATCH_SLOTS) {
+                for (int k = 0; k < n_items; ++k)
+                    inject_rows_rank(r, q, items[k].pos0, items[k].row0, items[k].n, pr, items[k].slot);
+                return;
+            }
+            const int c0 = (it.n > RING) ? (it.n - RING) : 0;
+            const int nc = it.n - c0;
+            const int sr = it.row0 + c0;
+            if (args.n_items == 0) contiguous = true;
+            else if (sr != prev_end) contiguous = false;
+            prev_end = sr + nc;
+            const int idx = args.n_items++;
+            args.slot[idx] = it.slot;
+            args.pos0[idx] = it.pos0 + c0;
+            args.row0[idx] = sr;
+            args.off[idx] = args.n_inj;
+            ncs[idx] = nc;
+            args.n_inj += nc;
+            args.off[idx + 1] = args.n_inj;
+        }
+        if (args.n_inj <= 0) return;
+        if (args.n_items == 1 || args.n_inj > b.batch_cap || args.n_inj > fcat_rows ||
+            (!contiguous && (src_max < 0 || src_max + args.n_inj > fcat_rows))) {
+            for (int j = 0; j < n_items; ++j)
+                inject_rows_rank(r, q, items[j].pos0, items[j].row0, items[j].n, pr, items[j].slot);
+            return;
+        }
+
+        ::b70::ScopedProfSink prof_sink(pr, "df2_inject");
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(InitInjectTablesK::WG, InitInjectTablesK::WG),
+                                        InitInjectTablesK{args, b.inj_src, b.inj_slot, b.inj_pos}));
+        const float* f_in = nullptr;
+        if (contiguous) {
+            f_in = b.fcat + static_cast<size_t>(args.row0[0]) * FCAT;
+        } else {
+            const size_t total = static_cast<size_t>(args.n_inj) * FCAT;
+            const size_t nwg = (total + FcatCompactK::WG - 1) / FcatCompactK::WG;
+            ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * FcatCompactK::WG, FcatCompactK::WG),
+                                            FcatCompactK{b.fcat, b.inj_src, src_max, args.n_inj}));
+            f_in = b.fcat + static_cast<size_t>(src_max) * FCAT;
+        }
+
+        project_context_batch(q, b.fc, f_in, b.hfc, ncs.data(), args.n_items);
+        ::b70::launch_rmsnorm(q, b.hfc, b.hidden_norm, b.hfc, args.n_inj, E, cfg.rms_eps);
+        for (int l = 0; l < NL; ++l) {
+            auto& L = b.L[static_cast<size_t>(l)];
+            launch_kpar_runs(q, L.wkv, b.hfc, b.kvc, KVS, E, ncs.data(), args.n_items, 7);
+            const float* kvc = b.kvc;
+            const float* kn = L.k_norm;
+            const float* invf = b.inv_freq;
+            sycl::half* rk = L.ring_k;
+            sycl::half* rv = L.ring_v;
+            const int32_t* islot = b.inj_slot;
+            const int32_t* ipos = b.inj_pos;
+            const float eps = cfg.rms_eps;
+            ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(args.n_inj) * HKV * HD, HD),
+                               CtxKvBatchK{kvc, kn, invf, rk, rv, islot, ipos, SLOT_RING_ELEMS, eps, slm});
             }));
         }
     }
@@ -1789,6 +2325,287 @@ public:
         return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
     }
 
+    // Batched multi-slot DFlash-2 trunk + LM head + per-row top-16 across n_act active slots (0-ULP bit-identical).
+    void forward_topk_batch_rank(int r, sycl::queue& q, const BatchSlotDesc* items, int n_act,
+                                 const ::b70::DevWeight& tok_embd, const LmSlice* lms,
+                                 ::b70::ProfAccum* pr = nullptr) {
+        if (!items || !lms || n_act < 1 || n_act > num_slots || n_act > MAX_BATCH_SLOTS)
+            throw std::invalid_argument("qdf2: invalid batched forward slot count");
+        auto& b = rb[static_cast<size_t>(r)];
+        if (b.batch_cap == 0) throw std::logic_error("qdf2: batched forward requires num_slots > 1");
+
+        BatchTableArgs args{};
+        args.n_act = n_act;
+        std::array<int, MAX_BATCH_SLOTS> mbs{};
+        std::array<int, MAX_BATCH_SLOTS> ns{};
+        std::array<SpanPlan, MAX_BATCH_SLOTS> plans{};
+        uint32_t seen_slots = 0u;
+        for (int j = 0; j < n_act; ++j) {
+            const auto& it = items[j];
+            ring_offset(it.slot);
+            const uint32_t bit = 1u << static_cast<unsigned>(it.slot);
+            if (seen_slots & bit) throw std::invalid_argument("qdf2: duplicate slot in batched forward");
+            seen_slots |= bit;
+            static_assert(MAX_BATCH_SLOTS * B <= InitBatchTablesK::WG && MAX_BATCH_SLOTS * B <= InitInjectTablesK::WG,
+                      "qdf2: batch/inject init table work-group must cover MAX_BATCH_SLOTS * B");
+        if (it.n < 1 || it.n > MAX_DRAFT) throw std::out_of_range("qdf2: draft length must be 1..7");
+            if (it.P0 < 0 || it.anchor < 0 || it.anchor >= VOCAB) throw std::out_of_range("qdf2: invalid anchor / position");
+            if (!lms[j].w || lms[j].v_cnt <= 0 || lms[j].v_cnt > b.lm_cap)
+                throw std::invalid_argument("qdf2: invalid LM-head slice in batched forward");
+            const int mb = it.n + 1;
+            args.anchor[j] = it.anchor;
+            args.p0[j] = it.P0;
+            args.row_off[j] = args.m_tot;
+            args.mask_off[j] = args.n_tot;
+            mbs[j] = mb;
+            ns[j] = it.n;
+            args.m_tot += mb;
+            args.n_tot += it.n;
+            plans[j] = plan_spans(it.P0);
+        }
+        args.row_off[n_act] = args.m_tot;
+        args.mask_off[n_act] = args.n_tot;
+        if (args.m_tot > b.batch_cap) throw std::out_of_range("qdf2: batched trunk rows exceed scratch capacity");
+
+        b.proposal_slot = -2;
+        b.gate_n = 0;
+        const int m_tot = args.m_tot;
+        const int n_tot = args.n_tot;
+        const float eps = cfg.rms_eps;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+        ::b70::ScopedProfSink trunk_sink(pr, "df2_trunk");
+        ::b70::prof_emit(q.parallel_for(
+            sycl::nd_range<1>(InitBatchTablesK::WG, InitBatchTablesK::WG),
+            InitBatchTablesK{args, b.batch_toks, b.batch_row_slot, b.batch_row_local, b.batch_row_p0, b.batch_row_mask,
+                             b.batch_mask_slot, b.batch_mask_local, b.batch_mask_anchor}));
+        ::b70::launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, b.batch_toks, b.x, m_tot, E, 1.0f);
+
+        float* y1 = b.y;
+        if (fused) {
+            conv_res_norm_batch(q, nullptr, nullptr, nullptr, b.x, b.L[0].attn_norm, b.hh,
+                                b.batch_row_local, b.batch_row_mask, m_tot, false, eps, false);
+            for (int l = 0; l < NL; ++l) {
+                auto& L = b.L[static_cast<size_t>(l)];
+                cproj_conv0_batch(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, b.batch_row_local,
+                                  mbs.data(), args.row_off, n_act, m_tot);
+                project_draft_batch(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, mbs.data(), n_act, m_tot);
+                launch_kpar_runs(q, L.wkv, b.xc, b.kvb, KVS, E, mbs.data(), n_act, 8);
+                {
+                    float* qb = b.qb;
+                    float* kvb = b.kvb;
+                    const float* qn = L.q_norm;
+                    const float* kn = L.k_norm;
+                    const float* invf = b.inv_freq;
+                    const int32_t* rloc = b.batch_row_local;
+                    const int32_t* rp0 = b.batch_row_p0;
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+                        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(m_tot) * (HQ + HKV) * HD, HD),
+                                       QkNormRopeBatchK{qb, kvb, qn, kn, invf, rloc, rp0, eps, slm});
+                    }));
+                }
+                for (int j = 0; j < n_act; ++j) {
+                    const auto& sp = plans[j];
+                    const int mb = mbs[j];
+                    const int nk = sp.nctx + mb;
+                    const int roff = args.row_off[j];
+                    if (attn_fast_) {
+                        attn_fast(q, b, L, items[j].P0, sp.lo, sp.nctx, nk, mb, scale, items[j].slot, roff);
+                    } else {
+                        const int span = ATTN_CH * std::max(1, (nk + ATTN_CH * ATTN_NCH - 1) / (ATTN_CH * ATTN_NCH));
+                        const int nch = (nk + span - 1) / span;
+                        const size_t ring_off = ring_offset(items[j].slot);
+                        if (attn_rh_ == 8) attn_fused<8>(q, b, L, items[j].P0, sp.lo, sp.nctx, nk, span, nch, mb, scale, ring_off, roff);
+                        else                attn_fused<ATTN_RH>(q, b, L, items[j].P0, sp.lo, sp.nctx, nk, span, nch, mb, scale, ring_off, roff);
+                    }
+                }
+                project_draft_batch(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, mbs.data(), n_act, m_tot);
+                conv_res_norm_batch(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh,
+                                    b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
+
+                cproj_conv0_batch(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, b.batch_row_local,
+                                  mbs.data(), args.row_off, n_act, m_tot);
+                project_draft_batch(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, mbs.data(), n_act, m_tot);
+                {
+                    const size_t total = static_cast<size_t>(m_tot) * F;
+                    const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG),
+                                                    SiluMulK{b.gu, b.act, m_tot}));
+                }
+                project_draft_batch(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, mbs.data(), n_act, m_tot);
+                if (l + 1 < NL) {
+                    conv_res_norm_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm,
+                                        b.hh, b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
+                } else {
+                    conv_res_norm_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.final_norm, y1,
+                                        b.batch_row_local, b.batch_row_mask, m_tot, true, eps, true);
+                }
+            }
+        } else {
+            for (int l = 0; l < NL; ++l) {
+                auto& L = b.L[static_cast<size_t>(l)];
+                ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, m_tot, E, eps);
+                launch_kpar_runs(q, L.attn_cproj, b.hh, b.dyn, CPROJ, E, mbs.data(), n_act, 8);
+                conv_batch(q, b.hh, b.dyn, L.attn_base, b.xc, b.batch_row_local, m_tot, 0, false);
+                project_draft_batch(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, mbs.data(), n_act, m_tot);
+                launch_kpar_runs(q, L.wkv, b.xc, b.kvb, KVS, E, mbs.data(), n_act, 8);
+                {
+                    float* qb = b.qb;
+                    float* kvb = b.kvb;
+                    const float* qn = L.q_norm;
+                    const float* kn = L.k_norm;
+                    const float* invf = b.inv_freq;
+                    const int32_t* rloc = b.batch_row_local;
+                    const int32_t* rp0 = b.batch_row_p0;
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+                        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(m_tot) * (HQ + HKV) * HD, HD),
+                                       QkNormRopeBatchK{qb, kvb, qn, kn, invf, rloc, rp0, eps, slm});
+                    }));
+                }
+                for (int j = 0; j < n_act; ++j) {
+                    const auto& sp = plans[j];
+                    const int mb = mbs[j];
+                    const int nk = sp.nctx + mb;
+                    const int span = ATTN_CH * std::max(1, (nk + ATTN_CH * ATTN_NCH - 1) / (ATTN_CH * ATTN_NCH));
+                    const int nch = (nk + span - 1) / span;
+                    const int nrh = (mb * GQ + ATTN_RH - 1) / ATTN_RH;
+                    const int rows_cov = nrh * ATTN_RH;
+                    const int roff = args.row_off[j];
+                    const size_t ring_off = ring_offset(items[j].slot);
+                    const float* qb = b.qb + static_cast<size_t>(roff) * QD;
+                    const float* kvb = b.kvb + static_cast<size_t>(roff) * KVS;
+                    const sycl::half* rk = L.ring_k + ring_off;
+                    const sycl::half* rv = L.ring_v + ring_off;
+                    float* pO = b.pO;
+                    float* pM = b.pM;
+                    float* pL = b.pL;
+                    float* ah = b.ah + static_cast<size_t>(roff) * QD;
+                    const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(nrh);
+                    ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> qs(ATTN_RH * HD, h);
+                        sycl::local_accessor<float, 1> ps(ATTN_RH * ATTN_CH, h);
+                        sycl::local_accessor<float, 1> rs(3 * ATTN_RH, h);
+                        h.parallel_for(sycl::nd_range<1>(ngroups * AttnSpanK::WG, AttnSpanK::WG),
+                                       AttnSpanK{qb, kvb, rk, rv, items[j].P0, sp.lo, sp.nctx, nk, span, nch, nrh, scale,
+                                                 pO, pM, pL, qs, ps, rs});
+                    }));
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
+                                                    AttnCombK{pO, pM, pL, ah, nch, rows_cov}));
+                }
+                project_draft_batch(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, mbs.data(), n_act, m_tot);
+                conv_batch(q, b.ao, b.dyn, L.attn_base, b.x, b.batch_row_local, m_tot, 1, true);
+
+                ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, m_tot, E, eps);
+                launch_kpar_runs(q, L.mlp_cproj, b.hh, b.dyn, CPROJ, E, mbs.data(), n_act, 8);
+                conv_batch(q, b.hh, b.dyn, L.mlp_base, b.xc, b.batch_row_local, m_tot, 0, false);
+                project_draft_batch(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, mbs.data(), n_act, m_tot);
+                {
+                    const size_t total = static_cast<size_t>(m_tot) * F;
+                    const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
+                    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG),
+                                                    SiluMulK{b.gu, b.act, m_tot}));
+                }
+                project_draft_batch(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, mbs.data(), n_act, m_tot);
+                conv_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.batch_row_local, m_tot, 1, true);
+            }
+            for (int j = 0; j < n_act; ++j) {
+                const float* src_x = b.x + static_cast<size_t>(args.row_off[j] + 1) * E;
+                float* dst_y = y1 + static_cast<size_t>(args.mask_off[j]) * E;
+                ::b70::launch_rmsnorm(q, src_x, b.final_norm, dst_y, ns[j], E, eps);
+            }
+        }
+
+        if (r == 0) {
+            ::b70::ScopedProfSink sel_sink(pr, "df2_select");
+            launch_kpar_runs(q, b.sel_hidden, y1, b.gate, R, E, ns.data(), n_act, MAX_DRAFT);
+        }
+
+        for (int j0 = 0; j0 < n_act;) {
+            int j1 = j0 + 1;
+            while (j1 < n_act && same_lm_slice(lms[j0], lms[j1])) ++j1;
+            run_lm_head_topk_group(q, b, lms[j0], y1, ns.data(), args.mask_off, j0, j1, pr);
+            j0 = j1;
+        }
+        if (r == 0) b.gate_n = n_tot;
+    }
+
+    // D2H of this rank's batched top-16 rows (blocking; single packed Cand transfer for all active slots).
+    void read_topk_batch_rank(int r, sycl::queue& q, int n_tot, Cand* out, ::b70::ProfAccum* pr = nullptr) {
+        if (!out) throw std::invalid_argument("qdf2: null batched topk output buffer");
+        auto& b = rb[static_cast<size_t>(r)];
+        if (b.batch_cap == 0 || b.proposal_slot != -2)
+            throw std::logic_error("qdf2: proposal scratch does not hold a batched step");
+        if (n_tot < 1 || n_tot > num_slots * MAX_DRAFT)
+            throw std::out_of_range("qdf2: batched topk row count out of range");
+        const size_t cnt = static_cast<size_t>(n_tot) * TOPK;
+        ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
+        ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
+        q.wait_and_throw();
+    }
+
+    // Rank 0: batched selector score + single D2H + per-slot lattice walk across n_act active slots.
+    void select_batch_rank0(sycl::queue& q, const BatchSlotDesc* items, int n_act, const Cand* merged,
+                            const WalkParams* wps, WalkResult* out_results, ::b70::ProfAccum* pr = nullptr) {
+        if (!items || !wps || !out_results || n_act < 1 || n_act > num_slots || n_act > MAX_BATCH_SLOTS)
+            throw std::invalid_argument("qdf2: invalid batched select args");
+        auto& b = rb[0];
+        if (b.batch_cap == 0 || b.proposal_slot != -2)
+            throw std::logic_error("qdf2: proposal scratch does not hold a batched step");
+        std::array<int, MAX_BATCH_SLOTS> ns{};
+        int n_tot = 0;
+        for (int j = 0; j < n_act; ++j) {
+            if (items[j].n < 1 || items[j].n > MAX_DRAFT || wps[j].n_draft != items[j].n)
+                throw std::invalid_argument("qdf2: mismatched batched WalkParams");
+            ns[j] = items[j].n;
+            n_tot += items[j].n;
+        }
+        const size_t cnt = static_cast<size_t>(n_tot) * TOPK;
+        ::b70::ScopedProfSink sel_sink(pr, "df2_select");
+        if (merged) {
+            for (size_t i = 0; i < cnt; ++i) {
+                h_ids_[i] = merged[i].id;
+                h_cands_[i] = merged[i];
+            }
+            ::b70::prof_emit(q.memcpy(b.cands, h_cands_.data(), cnt * sizeof(Cand)));
+        }
+        const int pre_gate_n = b.gate_n;
+        b.gate_n = 0;
+        if (pre_gate_n != n_tot) {
+            launch_kpar_runs(q, b.sel_hidden, b.y, b.gate, R, E, ns.data(), n_act, MAX_DRAFT);
+        }
+        {
+            const float* gt = b.gate;
+            const Cand* cs = b.cands;
+            const uint8_t* cp = b.cb_prev;
+            const uint8_t* cn = b.cb_next;
+            float* sc = b.scores;
+            const int32_t* mloc = b.batch_mask_local;
+            const int32_t* manc = b.batch_mask_anchor;
+            ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> pred_s(TOPK * SCORE_R_TILE, h);
+                sycl::local_accessor<float, 1> succ_s(SCORE_R_TILE * TOPK, h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tot) * SelectorScoreBatchK::WG,
+                                                 SelectorScoreBatchK::WG),
+                               SelectorScoreBatchK{gt, cs, cp, cn, sc, mloc, manc, pred_s, succ_s});
+            }));
+        }
+        if (!merged) {
+            ::b70::prof_emit(q.memcpy(h_cands_.data(), b.cands, cnt * sizeof(Cand)));
+        }
+        ::b70::prof_emit(q.memcpy(h_scores_.data(), b.scores, static_cast<size_t>(n_tot) * TOPK * TOPK * sizeof(float)));
+        q.wait_and_throw();
+        if (!merged) {
+            for (size_t i = 0; i < cnt; ++i) h_ids_[i] = h_cands_[i].id;
+        }
+        for (int j = 0, m_off = 0; j < n_act; ++j) {
+            out_results[j] = walk_lattice(h_ids_.data() + static_cast<size_t>(m_off) * TOPK,
+                                          h_scores_.data() + static_cast<size_t>(m_off) * TOPK * TOPK, wps[j]);
+            m_off += ns[j];
+        }
+    }
+
     // Wave-8N fast path: b70::df2_attn::SpanK over the Qwen4 layout (q [B][QD], block k | v in kvb [B][KVS], FP16 ring
     // [RING][KVD], causal block, window WIN), + CombK when the plan needs several spans. Writes b.ah.
     // (Mode 1's plan has AttnFusedK's span count, so CombK runs exactly when AttnFusedK would launch AttnCombK.)
@@ -1798,15 +2615,15 @@ public:
         return ::b70::df2_attn::plan_for(nk, attn_nch_cap_, attn_ch_, attn_span_);
     }
     void attn_fast(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int Mb, float scale,
-                   int slot = 0) const {
+                   int slot = 0, int row_off = 0) const {
         const size_t off = ring_offset(slot);
         namespace da = ::b70::df2_attn;
         static_assert(da::HD == HD && QD == HQ * HD && KVS == 2 * KVD && (RING & (RING - 1)) == 0, "qdf2: df2_attn layout");
         da::Geom g;
-        g.q = b.qb;
+        g.q = b.qb + static_cast<size_t>(row_off) * QD;
         g.q_ld = QD;
-        g.kb = b.kvb;
-        g.vb = b.kvb + KVD;
+        g.kb = b.kvb + static_cast<size_t>(row_off) * KVS;
+        g.vb = g.kb + KVD;
         g.kv_ld = KVS;
         g.K = L.ring_k + off;
         g.V = L.ring_v + off;
@@ -1823,7 +2640,7 @@ public:
         g.pO = b.pO;
         g.pM = b.pM;
         g.pL = b.pL;
-        g.out = b.ah;
+        g.out = b.ah + static_cast<size_t>(row_off) * QD;
         g.out_ld = QD;
         sycl::event es, ec;
         const int nl = da::launch<GQ, true>(q, g, attn_fast_plan(nk), HKV, Mb * GQ, &es, &ec);
@@ -1868,7 +2685,7 @@ private:
     void clear_rings(size_t off, size_t elems, int slot) {
         for (size_t r = 0; r < rb.size(); ++r) {
             auto& b = rb[r];
-            if (slot < 0 || b.proposal_slot == slot) {
+            if (slot < 0 || b.proposal_slot == slot || b.proposal_slot < 0) {
                 b.proposal_slot = -1;
                 b.gate_n = 0;
             }
@@ -1879,9 +2696,9 @@ private:
         }
     }
 
-    std::array<int32_t, MAX_DRAFT * TOPK> h_ids_{};
-    std::array<Cand, MAX_DRAFT * TOPK> h_cands_{};
-    std::array<float, MAX_DRAFT * TOPK * TOPK> h_scores_{};
+    std::vector<int32_t> h_ids_;
+    std::vector<Cand> h_cands_;
+    std::vector<float> h_scores_;
 
     // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.
     // Split only those projections, preserving their row-wise sums. Both tiles have at least
@@ -1901,6 +2718,395 @@ private:
         ::b70::launch_gemm(q, type, w, x, y, N, K, first);
         ::b70::launch_gemm(q, type, w, x + static_cast<size_t>(first) * K, y + static_cast<size_t>(first) * N,
                            N, K, rows - first);
+    }
+
+    static bool wide_esimd_enabled() noexcept {
+        static const bool on = ::b70::env_flag("B70_ESIMD_DECODE", true) &&
+                               ::b70::env_flag("B70_DF2_ESIMD_M8", true);
+        return on;
+    }
+
+    static void launch_q8p_esimd_chunks(sycl::queue& q, const uint8_t* w, const float* x, float* y,
+                                        int N, int K, int rows) {
+        const bool can_m8 = wide_esimd_enabled() && ((K % 256) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u);
+        const int n_blocks = K / 32;
+        const size_t glob = static_cast<size_t>((N + 15) / 16) * 16u;
+        for (int off = 0; off < rows;) {
+            const int rem = rows - off;
+            int chunk = 0;
+            if (N < 4096) {
+                if (rem == 1)                chunk = 1;
+                else if (rem == 9 && can_m8) chunk = 4;   // leaves 5 -> 3 + 2, avoiding M=1 SIMT fallback
+                else if (rem >= 8 && can_m8) chunk = 8;
+                else if (rem == 5)           chunk = 3;
+                else                         chunk = std::min(4, rem);
+            } else {
+                chunk = (rem >= 8 && can_m8) ? 8 : std::min(4, rem);
+            }
+            const float* xp = x + static_cast<size_t>(off) * K;
+            float* yp = y + static_cast<size_t>(off) * N;
+            if (chunk == 8) {
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(glob, 16),
+                                                Q8PBatchEsimdKernel<8>{w, xp, yp, N, N, K, n_blocks}));
+            } else {
+                ::b70::launch_gemm(q, ::b70::GGML_Q8_0_P, w, xp, yp, N, K, chunk);
+            }
+            off += chunk;
+        }
+    }
+
+    static void launch_bf16_narrow_chunks(sycl::queue& q, const uint8_t* w, const float* x, float* y,
+                                          int N, int K, int rows, bool paired) {
+        ::b70::VerifyScope paired_bf16(paired);
+        for (int off = 0; off < rows;) {
+            const int rem = rows - off;
+            const int chunk = (rem == 1) ? 1 : ((rem == 5) ? 3 : std::min(4, rem));
+            ::b70::launch_gemm(q, ::b70::GGML_BF16, w, x + static_cast<size_t>(off) * K,
+                               y + static_cast<size_t>(off) * N, N, K, chunk);
+            off += chunk;
+        }
+    }
+
+    static void launch_gemm_max_chunk(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
+                                      int N, int K, int rows, int max_chunk) {
+        for (int off = 0; off < rows;) {
+            const int chunk = std::min(max_chunk, rows - off);
+            ::b70::launch_gemm(q, type, w, x + static_cast<size_t>(off) * K,
+                               y + static_cast<size_t>(off) * N, N, K, chunk);
+            off += chunk;
+        }
+    }
+
+    // Batched M-invariant drafter projection preserving 0-ULP bit identity across all weight types.
+    void project_draft_batch(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
+                             int N, int K, const int* counts, int n_items, int total_rows) const {
+        if (type == ::b70::GGML_Q4_0_P) {
+            if (N < 4096) {
+                ::b70::launch_gemm(q, type, w, x, y, N, K, total_rows);
+                return;
+            }
+            // N >= 4096 (wgu): M=1..6 use KS=4; M=7..8 use KS=8. Group runs with matching KS.
+            auto can_sum_7_8 = [](int rem_v) noexcept {
+                for (int b = 0; b * 8 <= rem_v; ++b) {
+                    if ((rem_v - b * 8) % 7 == 0) return true;
+                }
+                return false;
+            };
+            int off = 0;
+            for (int j0 = 0; j0 < n_items;) {
+                const bool hi = (counts[j0] >= 7);
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && ((counts[j1] >= 7) == hi)) {
+                    run_rows += counts[j1++];
+                }
+                const float* xr = x + static_cast<size_t>(off) * K;
+                float* yr = y + static_cast<size_t>(off) * N;
+                for (int r_off = 0; r_off < run_rows;) {
+                    const int rem = run_rows - r_off;
+                    int chunk = 0;
+                    if (!hi) {
+                        chunk = std::min(6, rem);
+                    } else if (rem <= 8) {
+                        chunk = rem;
+                    } else if (can_sum_7_8(rem - 8)) {
+                        chunk = 8;
+                    } else if (can_sum_7_8(rem - 7)) {
+                        chunk = 7;
+                    } else {
+                        chunk = std::min(8, rem);
+                    }
+                    ::b70::launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
+                                       yr + static_cast<size_t>(r_off) * N, N, K, chunk);
+                    r_off += chunk;
+                }
+                off += run_rows;
+                j0 = j1;
+            }
+            return;
+        }
+        if (type == ::b70::GGML_Q8_0_P && N >= 1024 && wide_esimd_enabled()) {
+            if (N >= 4096 || K <= 1024) {
+                launch_q8p_esimd_chunks(q, w, x, y, N, K, total_rows);
+                return;
+            }
+            int off = 0;
+            for (int j0 = 0; j0 < n_items;) {
+                if (counts[j0] == 1) {
+                    project_draft(q, type, w, x + static_cast<size_t>(off) * K,
+                                  y + static_cast<size_t>(off) * N, N, K, 1);
+                    off += 1;
+                    ++j0;
+                    continue;
+                }
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && counts[j1] >= 2) run_rows += counts[j1++];
+                launch_q8p_esimd_chunks(q, w, x + static_cast<size_t>(off) * K,
+                                        y + static_cast<size_t>(off) * N, N, K, run_rows);
+                off += run_rows;
+                j0 = j1;
+            }
+            return;
+        }
+        if (type == ::b70::GGML_BF16 && N >= 1024 && wide_esimd_enabled()) {
+            if (N >= 4096) {
+                launch_gemm_max_chunk(q, type, w, x, y, N, K, total_rows, 4);
+                return;
+            }
+            // Narrow BF16 (N < 4096): M=1 and M=5..8 use 128-K pair arithmetic; M=2..4 use 64-K non-pair.
+            int off = 0;
+            for (int j0 = 0; j0 < n_items;) {
+                const bool pair = (counts[j0] == 1 || counts[j0] >= 5);
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && ((counts[j1] == 1 || counts[j1] >= 5) == pair)) run_rows += counts[j1++];
+                launch_bf16_narrow_chunks(q, w, x + static_cast<size_t>(off) * K,
+                                          y + static_cast<size_t>(off) * N, N, K, run_rows, pair);
+                off += run_rows;
+                j0 = j1;
+            }
+            return;
+        }
+        if (N <= 512 && K >= 512 &&
+            ((type == ::b70::GGML_Q8_0_P && (K % 64) == 0) || type == ::b70::GGML_Q8_0 ||
+             type == ::b70::GGML_F32 || type == ::b70::GGML_BF16 || type == ::b70::GGML_F16 ||
+             (type == ::b70::GGML_Q5_K && (K % 256) == 0))) {
+            launch_kpar_runs_raw(q, type, w, x, y, N, K, counts, n_items, 7);
+            return;
+        }
+        if (type == ::b70::GGML_Q6_K || type == ::b70::GGML_Q8_0 || type == ::b70::GGML_Q4_K ||
+            type == ::b70::GGML_Q5_K || type == ::b70::GGML_Q4_0 || type == ::b70::GGML_F16 ||
+            type == ::b70::GGML_F32) {
+            launch_gemm_max_chunk(q, type, w, x, y, N, K, total_rows, 7);
+            return;
+        }
+        int off = 0;
+        for (int j = 0; j < n_items; ++j) {
+            project_draft(q, type, w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N,
+                          N, K, counts[j]);
+            off += counts[j];
+        }
+    }
+
+    static void launch_kpar_runs_raw(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
+                                     int N, int K, const int* counts, int n_items, int max_hi_chunk) {
+        int off = 0;
+        for (int j0 = 0; j0 < n_items;) {
+            const bool hi = (counts[j0] >= 5);
+            int j1 = j0;
+            int run_rows = 0;
+            while (j1 < n_items && ((counts[j1] >= 5) == hi)) run_rows += counts[j1++];
+            const float* xr = x + static_cast<size_t>(off) * K;
+            float* yr = y + static_cast<size_t>(off) * N;
+            for (int r_off = 0; r_off < run_rows;) {
+                const int rem = run_rows - r_off;
+                int chunk = 0;
+                if (!hi) {
+                    chunk = std::min(4, rem);
+                } else if (rem <= max_hi_chunk) {
+                    chunk = rem;
+                } else if (rem - max_hi_chunk >= 5) {
+                    chunk = max_hi_chunk;
+                } else {
+                    chunk = rem - 5;
+                }
+                ::b70::launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
+                                   yr + static_cast<size_t>(r_off) * N, N, K, chunk);
+                r_off += chunk;
+            }
+            off += run_rows;
+            j0 = j1;
+        }
+    }
+
+    static void launch_kpar_runs(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
+                                 int N, int K, const int* counts, int n_items, int max_hi_chunk) {
+        if (max_hi_chunk == 8 &&
+            !((w.type == ::b70::GGML_Q8_0_P || w.type == ::b70::GGML_BF16) && wide_esimd_enabled())) {
+            int off = 0;
+            for (int j0 = 0; j0 < n_items;) {
+                if (counts[j0] == 8) {
+                    ::b70::launch_gemm(q, w.type, w.ptr, x + static_cast<size_t>(off) * K,
+                                       y + static_cast<size_t>(off) * N, N, K, 8);
+                    off += 8;
+                    ++j0;
+                    continue;
+                }
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && counts[j1] != 8) run_rows += counts[j1++];
+                launch_kpar_runs_raw(q, w.type, w.ptr, x + static_cast<size_t>(off) * K,
+                                     y + static_cast<size_t>(off) * N, N, K, counts + j0, j1 - j0, 7);
+                off += run_rows;
+                j0 = j1;
+            }
+            return;
+        }
+        launch_kpar_runs_raw(q, w.type, w.ptr, x, y, N, K, counts, n_items, max_hi_chunk);
+    }
+
+    // Batched context fc projection preserving 0-ULP parity with project_context(..., nc <= 8).
+    void project_context_batch(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
+                               const int* counts, int n_items) const {
+        const bool q8_esimd = (w.type == ::b70::GGML_Q8_0_P) && wide_esimd_enabled() && ((w.K % 256) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(w.ptr) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+        int off = 0;
+        for (int j0 = 0; j0 < n_items;) {
+            if (counts[j0] == 1) {
+                project_context(q, w, x + static_cast<size_t>(off) * w.K, y + static_cast<size_t>(off) * w.N, 1);
+                off += 1;
+                ++j0;
+                continue;
+            }
+            if (q8_esimd && w.N >= 1024) {
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && counts[j1] >= 2) run_rows += counts[j1++];
+                launch_q8p_esimd_chunks(q, w.ptr, x + static_cast<size_t>(off) * w.K,
+                                        y + static_cast<size_t>(off) * w.N, w.N, w.K, run_rows);
+                off += run_rows;
+                j0 = j1;
+                continue;
+            }
+            if (w.type == ::b70::GGML_BF16 && w.N >= 1024 && w.N < 4096 && wide_esimd_enabled()) {
+                const bool hi = (counts[j0] >= 5);
+                int j1 = j0;
+                int run_rows = 0;
+                while (j1 < n_items && counts[j1] >= 2 && ((counts[j1] >= 5) == hi)) run_rows += counts[j1++];
+                launch_bf16_narrow_chunks(q, w.ptr, x + static_cast<size_t>(off) * w.K,
+                                          y + static_cast<size_t>(off) * w.N, w.N, w.K, run_rows, hi);
+                off += run_rows;
+                j0 = j1;
+                continue;
+            }
+            project_context(q, w, x + static_cast<size_t>(off) * w.K, y + static_cast<size_t>(off) * w.N, counts[j0]);
+            off += counts[j0];
+            ++j0;
+        }
+    }
+
+    static bool same_lm_slice(const LmSlice& a, const LmSlice& b) noexcept {
+        return a.w == b.w && a.v_cnt == b.v_cnt && a.v_off == b.v_off &&
+               a.id_map == b.id_map && a.prefix_n == b.prefix_n &&
+               a.tail_start == b.tail_start && a.tail_n == b.tail_n;
+    }
+
+    void run_lm_head_topk_group(sycl::queue& q, RankBufs& b, const LmSlice& lm, const float* y1_base,
+                                const int* ns, const int32_t* mask_off, int j0, int j1,
+                                ::b70::ProfAccum* pr) const {
+        const Df2Shortlist sl{lm.prefix_n, lm.tail_start, lm.tail_n};
+        const bool planar = (lm.w->type == ::b70::GGML_Q8_0_P);
+        Df2ShortlistLayout lay0{};
+        bool use_sl = sl.on() && lm.id_map == nullptr && lm.v_off == 0 &&
+                      df2_shortlist_layout(sl, lm.v_cnt, E, planar, std::min(MAX_DRAFT, ns[j0]), lay0);
+        const int rows = use_sl ? sl.rows() : lm.v_cnt;
+
+        int max_chunk = 1;
+        int tv = 0;
+        if (!use_sl) {
+            max_chunk = std::max(1, static_cast<int>(b.logits_floats / static_cast<size_t>(lm.v_cnt)));
+        } else if (!planar) {
+            max_chunk = std::max(1, static_cast<int>(b.logits_floats / static_cast<size_t>(rows)));
+        } else {
+            tv = q8p_row_view_n(lm.v_cnt, E, sl.tail_start);
+            if (tv < sl.tail_n || (sl.prefix_n % 32) != 0 || (sl.tail_n % 32) != 0) {
+                use_sl = false;
+                max_chunk = std::max(1, static_cast<int>(b.logits_floats / static_cast<size_t>(lm.v_cnt)));
+            } else if (sl.tail_n == 0) {
+                max_chunk = std::max(1, static_cast<int>(b.logits_floats / static_cast<size_t>(lm.v_cnt)));
+            } else {
+                const size_t fixed = 15u + static_cast<size_t>(sl.tail_n);
+                const size_t denom = static_cast<size_t>(lm.v_cnt) + static_cast<size_t>(tv);
+                max_chunk = (b.logits_floats > fixed)
+                    ? std::max(MAX_DRAFT, static_cast<int>((b.logits_floats - fixed) / denom))
+                    : MAX_DRAFT;
+            }
+        }
+
+        const int eff_rows = use_sl ? sl.rows() : lm.v_cnt;
+        const size_t rbytes = (!planar && use_sl) ? ::b70::ggml_row_bytes(lm.w->type, static_cast<uint64_t>(E)) : 0u;
+        for (int jc = j0; jc < j1;) {
+            int j_end = jc + 1;
+            int cn = ns[jc];
+            while (j_end < j1 && cn + ns[j_end] <= max_chunk) {
+                cn += ns[j_end++];
+            }
+            const int m0 = mask_off[jc];
+            const float* y_ptr = y1_base + static_cast<size_t>(m0) * E;
+
+            Df2ShortlistLayout lay{};
+            if (use_sl) {
+                if (!planar) {
+                    lay.pre_off = 0;
+                    lay.pre_ld = sl.prefix_n;
+                    lay.tail_off = static_cast<size_t>(cn) * static_cast<size_t>(sl.prefix_n);
+                    lay.tail_ld = std::max(1, sl.tail_n);
+                } else if (cn <= MAX_DRAFT) {
+                    df2_shortlist_layout(sl, lm.v_cnt, E, true, cn, lay);
+                } else {
+                    lay.pre_off = 0;
+                    lay.pre_ld = lm.v_cnt;
+                    lay.tail_off = (static_cast<size_t>(cn) * static_cast<size_t>(lm.v_cnt) + 15u) & ~static_cast<size_t>(15u);
+                    lay.tail_ld = std::max(1, tv);
+                }
+            }
+
+            {
+                const double lm_bytes = (lm.w->nbytes > 0)
+                    ? static_cast<double>(lm.w->nbytes) * static_cast<double>(eff_rows) / static_cast<double>(lm.v_cnt) : 0.0;
+                ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
+                if (!use_sl) {
+                    project_draft_batch(q, lm.w->type, lm.w->ptr, y_ptr, b.logits, lm.v_cnt, E,
+                                        ns + jc, j_end - jc, cn);
+                } else if (planar) {
+                    launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, 0, sl.prefix_n, y_ptr, b.logits + lay.pre_off, cn, true);
+                    if (sl.tail_n > 0)
+                        launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, sl.tail_start, sl.tail_n, y_ptr,
+                                        b.logits + lay.tail_off, cn, true);
+                } else {
+                    project_draft_batch(q, lm.w->type, lm.w->ptr, y_ptr, b.logits + lay.pre_off,
+                                        sl.prefix_n, E, ns + jc, j_end - jc, cn);
+                    if (sl.tail_n > 0)
+                        project_draft_batch(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes,
+                                            y_ptr, b.logits + lay.tail_off, sl.tail_n, E, ns + jc, j_end - jc, cn);
+                }
+            }
+
+            {
+                ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
+                const int span_v = 1 + (eff_rows - 1) / TOPK_AG;
+                const float* lg = b.logits + (use_sl ? lay.pre_off : size_t{0});
+                const int32_t* idm = lm.id_map;
+                const int voff = lm.v_off;
+                const int vs = eff_rows;
+                const int ld1 = use_sl ? lay.pre_ld : lm.v_cnt;
+                const int n1 = use_sl ? sl.prefix_n : eff_rows;
+                const float* lg2 = (use_sl && sl.tail_n > 0) ? (b.logits + lay.tail_off) : lg;
+                const int ld2 = use_sl ? lay.tail_ld : 0;
+                const int id2 = use_sl ? sl.tail_start : 0;
+                float* sv = b.tk_sv;
+                int32_t* si = b.tk_si;
+                Cand* cs = b.cands + static_cast<size_t>(m0) * TOPK;
+                ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sm_v(TopKStage1K::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> sm_i(TopKStage1K::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(cn) * TOPK_AG * TopKStage1K::WG, TopKStage1K::WG),
+                                   TopKStage1K{lg, idm, voff, sv, si, vs, ld1, span_v, lg2, n1, ld2, id2, sm_v, sm_i});
+                }));
+                ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sm_v(TopKStage2K::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> sm_i(TopKStage2K::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(cn) * TopKStage2K::WG, TopKStage2K::WG),
+                                   TopKStage2K{sv, si, cs, sm_v, sm_i});
+                }));
+            }
+            jc = j_end;
+        }
     }
 
     // Accepted prefixes (1..8) already use 128 GRFs outside DrafterScope. For long
@@ -1948,16 +3154,29 @@ private:
     }
 
     void launch_q8p_rows(sycl::queue& q, const uint8_t* W, int N, int K, int r0, int cnt, const float* X, float* Y,
-                         int M) const {
-        if (M < 1 || M > MAX_DRAFT) throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
+                         int M, bool allow_wide = false) const {
+        if (M < 1 || (!allow_wide && M > MAX_DRAFT))
+            throw std::out_of_range("qdf2: planar row view needs 1..7 input rows");
         const int nv = q8p_row_view_n(N, K, r0);
         if (nv < cnt || r0 < 0 || cnt <= 0 || cnt > N - r0 || (cnt % 32) != 0 || (K % 256) != 0)
             throw std::logic_error("qdf2: invalid planar Q8_0_P row view");
         const uint8_t* Wv = W + static_cast<size_t>(r0) * static_cast<size_t>(K);
+        const bool can_m8 = allow_wide && wide_esimd_enabled() &&
+                            ((reinterpret_cast<uintptr_t>(Wv) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u);
+        const int n_blocks = K / 32;
+        const size_t glob = static_cast<size_t>((cnt + 15) / 16) * 16u;
         for (int row = 0; row < M;) {
-            const int tile = num_slots > 1 ? std::min(4, M - row) : M;
             const float* x = X + static_cast<size_t>(row) * K;
             float* y = Y + static_cast<size_t>(row) * nv;   // planar row-view stride, including the prefix/tail gap
+            if (can_m8 && (M - row) >= 8) {
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(glob, 16),
+                                                Q8PBatchEsimdKernel<8>{Wv, x, y, nv, cnt, K, n_blocks}));
+                row += 8;
+                continue;
+            }
+            const int tile = (num_slots > 1 || allow_wide) ? std::min(4, M - row) : M;
             switch (tile) {
                 case 1: q8p_rows_m<1>(q, Wv, x, y, nv, K, cnt); break;
                 case 2: q8p_rows_m<2>(q, Wv, x, y, nv, K, cnt); break;
@@ -1974,17 +3193,17 @@ private:
     // Fused-path attention: AttnFusedK<RH> (+ AttnCombK over the same rows when the block needs several spans).
     template <int RHT>
     static void attn_fused(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int span, int nch,
-                           int Mb, float scale, size_t off) {
+                           int Mb, float scale, size_t off, int row_off = 0) {
         const int nrh = (Mb * GQ + RHT - 1) / RHT;
         const int rows_cov = nrh * RHT;
-        const float* qb = b.qb;
-        const float* kvb = b.kvb;
+        const float* qb = b.qb + static_cast<size_t>(row_off) * QD;
+        const float* kvb = b.kvb + static_cast<size_t>(row_off) * KVS;
         const sycl::half* rk = L.ring_k + off;
         const sycl::half* rv = L.ring_v + off;
         float* pO = b.pO;
         float* pM = b.pM;
         float* pL = b.pL;
-        float* ah = b.ah;
+        float* ah = b.ah + static_cast<size_t>(row_off) * QD;
         const size_t ngroups = static_cast<size_t>(HKV) * static_cast<size_t>(nch) * static_cast<size_t>(nrh);
         ::b70::prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> qs(RHT * HD, h);
@@ -2045,6 +3264,42 @@ private:
         conv(q, hh, dyn, base, xc, Mb, 0, false);
     }
 
+    static void cproj_conv0_batch(sycl::queue& q, const ::b70::DevWeight& w, const float* hh, float* dyn,
+                                  const float* base, float* xc, const int32_t* row_local, const int* mbs,
+                                  const int32_t* row_off, int n_act, int m_tot) {
+        bool any_fused = false;
+        for (int j = 0; j < n_act; ++j) {
+            if (cproj_fused_exact(w, mbs[j])) {
+                any_fused = true;
+                break;
+            }
+        }
+        if (!any_fused) {
+            launch_kpar_runs(q, w, hh, dyn, CPROJ, E, mbs, n_act, 8);
+            conv_batch(q, hh, dyn, base, xc, row_local, m_tot, 0, false);
+            return;
+        }
+        for (int j0 = 0; j0 < n_act;) {
+            if (cproj_fused_exact(w, mbs[j0])) {
+                const int off = row_off[j0];
+                const int mb = mbs[j0];
+                cproj_conv0(q, w, hh + static_cast<size_t>(off) * E, dyn + static_cast<size_t>(off) * CPROJ,
+                            base, xc + static_cast<size_t>(off) * E, mb);
+                ++j0;
+                continue;
+            }
+            int j1 = j0;
+            while (j1 < n_act && !cproj_fused_exact(w, mbs[j1])) ++j1;
+            const int off = row_off[j0];
+            const int run_rows = row_off[j1] - off;
+            launch_kpar_runs(q, w, hh + static_cast<size_t>(off) * E, dyn + static_cast<size_t>(off) * CPROJ,
+                             CPROJ, E, mbs + j0, j1 - j0, 8);
+            conv_batch(q, hh + static_cast<size_t>(off) * E, dyn + static_cast<size_t>(off) * CPROJ, base,
+                       xc + static_cast<size_t>(off) * E, row_local + off, run_rows, 0, false);
+            j0 = j1;
+        }
+    }
+
     // x += conv(side 1)(ao, dyn) (residual), then out = RMSNorm(x; nw) for rows >= out_row0 (one launch).
     // do_conv = false: plain launch_rmsnorm(x -> out) bits (x read only).
     static void conv_res_norm(sycl::queue& q, const float* ao, const float* dyn, const float* base, float* x, const float* nw,
@@ -2057,12 +3312,32 @@ private:
         }));
     }
 
+    static void conv_res_norm_batch(sycl::queue& q, const float* ao, const float* dyn, const float* base, float* x,
+                                    const float* nw, float* out, const int32_t* row_local, const int32_t* row_mask,
+                                    int m_tot, bool compact_out, float eps, bool do_conv) {
+        ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ssum(ConvResNormBatchK::WG + 1, h);
+            const float post_scale = 1.0f;
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(m_tot) * ConvResNormBatchK::WG, ConvResNormBatchK::WG),
+                           ConvResNormBatchK{ao, dyn, base, x, nw, out, row_local, row_mask, compact_out ? 1 : 0,
+                                             do_conv ? 1 : 0, eps, post_scale, ssum});
+        }));
+    }
+
     static void conv(sycl::queue& q, const float* hidden, const float* dyn, const float* base, float* out, int rows, int side,
                      bool add) {
         const size_t total = static_cast<size_t>(rows) * E;
         const size_t nwg = (total + ConvK::WG - 1) / ConvK::WG;
         ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * ConvK::WG, ConvK::WG),
                                         ConvK{hidden, dyn, base, out, rows, side, add ? 1 : 0}));
+    }
+
+    static void conv_batch(sycl::queue& q, const float* hidden, const float* dyn, const float* base, float* out,
+                           const int32_t* row_local, int rows, int side, bool add) {
+        const size_t total = static_cast<size_t>(rows) * E;
+        const size_t nwg = (total + ConvBatchK::WG - 1) / ConvBatchK::WG;
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * ConvBatchK::WG, ConvBatchK::WG),
+                                        ConvBatchK{hidden, dyn, base, row_local, out, rows, side, add ? 1 : 0}));
     }
 
     // GGUF Q8_0 codebook [VOCAB][R] quantised on the host in bounded chunks (ordinary pageable buffers).

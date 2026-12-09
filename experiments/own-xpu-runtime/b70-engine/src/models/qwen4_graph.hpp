@@ -939,9 +939,12 @@ public:
     long long df2_tot_steps = 0, df2_tot_drafted = 0, df2_tot_accepted = 0, df2_tot_emitted = 0;
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_drafted{};    // per draft slot: times drafted / accepted
     std::array<long long, qdf2::MAX_DRAFT> df2_slot_accepted{};
-    std::vector<qdf2::Cand> df2_host_cands;   // [2 phases][MAX_DRAFT][tp][TOPK] per-rank top-16 for the exact merge
+    std::vector<qdf2::Cand> df2_host_cands;   // [2 phases][num_slots * MAX_DRAFT][tp][TOPK] per-rank top-16 for the exact merge
     std::array<qdf2::WalkResult, 2> df2_host_walk{};   // rank 0 broadcasts the selected chain or tree
+    std::array<std::array<qdf2::WalkResult, MAX_WIDE_MTP_SLOTS>, 2> df2_host_batch_walk{};
     unsigned df2_phase = 0;
+    // Wave-9Q batched multi-slot DFlash-2 drafter (B70_WIDE_DF2_BATCH=1 default, 0 = sequential wide_df2_draft).
+    bool wide_df2_batch_on = env_flag("B70_WIDE_DF2_BATCH", true);
     // Wave-8C adaptive draft depth (B70_DF2_ADAPTIVE=1 default, 0 = fixed spec_max). An EWMA of accepted
     // drafts per step picks the depth on the host before the rank threads start, so every rank drafts the
     // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
@@ -3839,7 +3842,8 @@ private:
             if (df2_tap_of_layer[static_cast<size_t>(l)] >= 0) ++n_taps;
         }
         if (n_taps != qdf2::NTAP) throw std::runtime_error("Qwen4Graph: DFlash-2 tap layers are not distinct");
-        df2_host_cands.assign(static_cast<size_t>(2) * qdf2::MAX_DRAFT * static_cast<size_t>(tp) * qdf2::TOPK,
+        df2_host_cands.assign(static_cast<size_t>(2) * static_cast<size_t>(df2->num_slots) * qdf2::MAX_DRAFT *
+                                  static_cast<size_t>(tp) * qdf2::TOPK,
                               qdf2::make_sentinel_cand());
         if (const char* s = std::getenv("B70_DF2_P_MIN"); s && *s) {
             const float v = std::strtof(s, nullptr);
@@ -8515,16 +8519,36 @@ private:
         std::array<int32_t, MAX_WIDE_SLOTS> sync_tokens{}, sync_slots{}, sync_pos{};
         std::array<int, MAX_WIDE_SLOTS> prev_rows{};
         int count = 0;
-        for (int b = 0; b < B; ++b) {
-            if (offsets[b] == offsets[b + 1]) continue; // zero output budget
-            const int start = offsets[b];
-            if (df2) {
-                const int slot = slots[start];
-                const int pos = positions[start];
-                const int skip = std::clamp(df2_slots[slot].keep_from - pos, 0, accepted[b] + 1);
-                df2->inject_rows_rank(r, devs[r].q, pos + skip, start + skip, accepted[b] + 1 - skip,
-                                      prof_for_rank(r), slot);
-            } else if (mtp_draft > 0) {
+        if (df2) {
+            if (wide_df2_batch_on && B >= 2 && B <= MAX_WIDE_MTP_SLOTS) {
+                std::array<qdf2::BatchInjectDesc, MAX_WIDE_MTP_SLOTS> inj{};
+                int n_inj = 0;
+                for (int b = 0; b < B; ++b) {
+                    if (offsets[b] == offsets[b + 1]) continue;
+                    const int start = offsets[b];
+                    const int slot = slots[start];
+                    const int pos = positions[start];
+                    const int skip = std::clamp(df2_slots[slot].keep_from - pos, 0, accepted[b] + 1);
+                    const int nc = accepted[b] + 1 - skip;
+                    if (nc > 0) inj[n_inj++] = {slot, pos + skip, start + skip, nc};
+                }
+                if (n_inj > 0)
+                    df2->inject_rows_batch_rank(r, devs[r].q, inj.data(), n_inj, offsets[B], prof_for_rank(r));
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    if (offsets[b] == offsets[b + 1]) continue;
+                    const int start = offsets[b];
+                    const int slot = slots[start];
+                    const int pos = positions[start];
+                    const int skip = std::clamp(df2_slots[slot].keep_from - pos, 0, accepted[b] + 1);
+                    df2->inject_rows_rank(r, devs[r].q, pos + skip, start + skip, accepted[b] + 1 - skip,
+                                          prof_for_rank(r), slot);
+                }
+            }
+        } else if (mtp_draft > 0) {
+            for (int b = 0; b < B; ++b) {
+                if (offsets[b] == offsets[b + 1]) continue; // zero output budget
+                const int start = offsets[b];
                 for (int k = drafted[b] > 0 ? 1 : 0; k <= accepted[b]; ++k) {
                     sync_tokens[count] = tokens[start + k];
                     sync_slots[count] = slots[start];
@@ -8640,22 +8664,44 @@ public:
         const double draft_t0 = profile.owns ? now_s() : 0.0;
         const bool dflash = wide_df2_loaded();
         std::array<bool, MAX_WIDE_MTP_SLOTS> proposed{};
+        std::array<std::array<int32_t, qdf2::MAX_DRAFT>, MAX_WIDE_MTP_SLOTS> df2_draft_buf{};
+        std::array<WideDf2BatchItem, MAX_WIDE_MTP_SLOTS> df2_items{};
+        int n_df2_act = 0;
+        for (int b = 0; b < B; ++b) {
+            if (max_new[b] == 0) continue;
+            const int slot = slots[b], pos = positions[b];
+            const int budget = std::min(max_new[b] - 1, limit - pos - 1);
+            if (dflash) {
+                prepare_wide_df2_slot(slot, pos, false);
+                const auto& state = df2_slots[slot];
+                if (budget > 0 && pos > 0 && state.valid_from <= std::max(0, pos - qdf2::WIN + 1)) {
+                    df2_items[n_df2_act++] = {b, slot, pos, cur_tokens[b], budget};
+                }
+            } else if (pos > 0 && slot_has_mtp_h[slot]) {
+                depths[b] = std::min(mtp_draft, budget);
+            }
+        }
+        if (dflash && n_df2_act > 0) {
+            if (n_df2_act == 1 || !wide_df2_batch_on) {
+                for (int j = 0; j < n_df2_act; ++j) {
+                    const auto& it = df2_items[j];
+                    depths[it.b_idx] = wide_df2_draft(it.slot, it.pos, it.anchor, it.budget,
+                                                      df2_draft_buf[it.b_idx].data());
+                    proposed[it.b_idx] = true;
+                }
+            } else {
+                wide_df2_draft_batch(df2_items.data(), n_df2_act, df2_draft_buf, depths.data());
+                for (int j = 0; j < n_df2_act; ++j) proposed[df2_items[j].b_idx] = true;
+            }
+        }
         for (int b = 0; b < B; ++b) {
             const int start = offsets[b];
             offsets[b + 1] = start;
             if (max_new[b] == 0) continue;
             const int slot = slots[b], pos = positions[b];
-            const int budget = std::min(max_new[b] - 1, limit - pos - 1);
             tokens[start] = cur_tokens[b];
-            if (dflash) {
-                prepare_wide_df2_slot(slot, pos, false);
-                const auto& state = df2_slots[slot];
-                if (budget > 0 && pos > 0 && state.valid_from <= std::max(0, pos - qdf2::WIN + 1)) {
-                    depths[b] = wide_df2_draft(slot, pos, cur_tokens[b], budget, tokens.data() + start + 1);
-                    proposed[b] = true;
-                }
-            } else if (pos > 0 && slot_has_mtp_h[slot]) {
-                depths[b] = std::min(mtp_draft, budget);
+            if (dflash && proposed[b]) {
+                std::copy_n(df2_draft_buf[b].data(), depths[b], tokens.data() + start + 1);
             }
             for (int k = 0; k <= depths[b]; ++k) {
                 const int row = offsets[b + 1]++;
@@ -9232,7 +9278,8 @@ public:
 private:
     // [phase][draft row][rank][TOPK] host record of every rank's top-16 (TP > 1 merge).
     size_t df2_cand_index(unsigned ph, int row, int r) const noexcept {
-        return ((static_cast<size_t>(ph) * qdf2::MAX_DRAFT + static_cast<size_t>(row)) * static_cast<size_t>(tp) +
+        const size_t rows_per_phase = static_cast<size_t>(df2 ? df2->num_slots : 1) * qdf2::MAX_DRAFT;
+        return ((static_cast<size_t>(ph) * rows_per_phase + static_cast<size_t>(row)) * static_cast<size_t>(tp) +
                 static_cast<size_t>(r)) * qdf2::TOPK;
     }
 
@@ -9263,6 +9310,73 @@ private:
         }
         allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
         return df2_host_walk[phase];
+    }
+
+    struct WideDf2BatchItem {
+        int b_idx = 0;
+        int slot = 0;
+        int pos = 0;
+        int32_t anchor = 0;
+        int budget = 0;
+    };
+
+    void wide_df2_draft_batch(const WideDf2BatchItem* items, int n_act,
+                              std::array<std::array<int32_t, qdf2::MAX_DRAFT>, MAX_WIDE_MTP_SLOTS>& draft_buf,
+                              int* depths) {
+        std::array<qdf2::BatchSlotDesc, MAX_WIDE_MTP_SLOTS> descs{};
+        std::array<qdf2::WalkParams, MAX_WIDE_MTP_SLOTS> wps{};
+        int n_tot = 0;
+        for (int j = 0; j < n_act; ++j) {
+            const auto& it = items[j];
+            const int n = std::min({it.budget, spec_max, df2_adaptive ? df2_adapt_depth(it.slot) : spec_max});
+            df2_shortlist_scan(it.anchor, it.slot);
+            descs[j] = {it.slot, it.pos, it.anchor, n};
+            wps[j] = {n, 0, df2_pmin, 1.0f, cfg.vocab_size};
+            n_tot += n;
+        }
+        const unsigned phase = df2_phase++ & 1u;
+        allreduce.run_parallel([&](int r) {
+            auto& q = devs[r].q;
+            auto* pr = prof_for_rank(r);
+            std::array<qdf2::Qwen4DFlash2::LmSlice, MAX_WIDE_MTP_SLOTS> lms{};
+            for (int j = 0; j < n_act; ++j) lms[j] = df2_lm_slice(r, descs[j].slot);
+            {
+                ::b70::DrafterScope ds;
+                df2->forward_topk_batch_rank(r, q, descs.data(), n_act, ranks[r].tok_embd, lms.data(), pr);
+            }
+            if (tp == 1) {
+                std::array<qdf2::WalkResult, MAX_WIDE_MTP_SLOTS> wrs{};
+                df2->select_batch_rank0(q, descs.data(), n_act, nullptr, wps.data(), wrs.data(), pr);
+                for (int j = 0; j < n_act; ++j) {
+                    const auto& wr = wrs[j];
+                    if (wr.n_out < 0 || wr.n_out > descs[j].n)
+                        throw std::logic_error("invalid batched wide DFlash-2 chain");
+                    depths[items[j].b_idx] = wr.n_out;
+                    std::copy_n(wr.draft, wr.n_out, draft_buf[items[j].b_idx].data());
+                }
+                return;
+            }
+            std::array<qdf2::Cand, MAX_WIDE_MTP_SLOTS * qdf2::MAX_DRAFT * qdf2::TOPK> local{};
+            df2->read_topk_batch_rank(r, q, n_tot, local.data(), pr);
+            for (int i = 0; i < n_tot; ++i)
+                std::copy_n(local.data() + i * qdf2::TOPK, qdf2::TOPK,
+                            df2_host_cands.data() + df2_cand_index(phase, i, r));
+            allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the batched top-16 merge");
+            if (r == 0) {
+                for (int i = 0; i < n_tot; ++i)
+                    qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(phase, i, 0), tp,
+                                       local.data() + i * qdf2::TOPK);
+                df2->select_batch_rank0(q, descs.data(), n_act, local.data(), wps.data(),
+                                        df2_host_batch_walk[phase].data(), pr);
+                for (int j = 0; j < n_act; ++j) {
+                    const auto& wr = df2_host_batch_walk[phase][j];
+                    if (wr.n_out < 0 || wr.n_out > descs[j].n)
+                        throw std::logic_error("invalid batched wide DFlash-2 chain");
+                    depths[items[j].b_idx] = wr.n_out;
+                    std::copy_n(wr.draft, wr.n_out, draft_buf[items[j].b_idx].data());
+                }
+            }
+        });
     }
 
     int wide_df2_draft(int slot, int pos, int32_t anchor, int budget, int32_t* drafts) {

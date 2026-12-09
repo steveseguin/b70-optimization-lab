@@ -1466,6 +1466,7 @@ struct TPAllReduce {
     bool p2p_gpu_ready = false;
     bool p2p_bf16_storage = false; // two packed phases following the mailbox in its IPC allocation
     std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_seq{};
+    std::array<bool, TP_MAX_RANKS> p2p_gpu_warmed{};
     std::array<TpP2pGpuBarrier::View, TP_MAX_RANKS> p2p_inbox{}; // [sender][owner], diagonal owns allocation
     size_t p2p_cap = 0;                                                    // FP32 elements per phase buffer
     std::array<std::array<float*, 2>, TP_MAX_RANKS> p2p_own{};             // [rank][phase], rank's own context
@@ -1640,6 +1641,7 @@ struct TPAllReduce {
         }
         p2p_gpu_ready = false;
         p2p_gpu_seq.fill(0);
+        p2p_gpu_warmed.fill(false);
     }
 
     void init_gpu_inboxes(const std::vector<DeviceContext>& devs,
@@ -1957,6 +1959,14 @@ struct TPAllReduce {
             }
         }
         if (use_gpu_bar) {
+            // Before the very first GPU-side mailbox spin on this P2P session, drain the rank queue and rendezvous
+            // on the host so serialized multi-card lazy zeModuleCreate (e.g. wide_slots > 1 or B70_PREWARM=0)
+            // cannot trip the 3.3s GPU mailbox watchdog on seq=1.
+            if (!p2p_gpu_warmed[r]) {
+                q.wait_and_throw();
+                barrier.arrive("TPAllReduce(p2p): peer aborted during first GPU barrier warmup");
+                p2p_gpu_warmed[r] = true;
+            }
             // Zero is the clear value of the sticky timeout word. UINT32_MAX
             // -> 1 is still a forward step in the signed-delta mailbox protocol.
             if (p2p_gpu_seq[r] == UINT32_MAX) p2p_gpu_seq[r] = 0;
