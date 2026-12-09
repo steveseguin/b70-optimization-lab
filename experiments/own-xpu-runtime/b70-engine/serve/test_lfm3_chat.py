@@ -1,4 +1,4 @@
-"""Loopback tests for the LFM3 native text-chat wire contract (no model or accelerator)."""
+"""Loopback tests for the native text-chat wire contract (no model or accelerator)."""
 import json
 import threading
 import unittest
@@ -13,10 +13,10 @@ class ChatPipe:
     arch, eos_id, ctx, slots, ready = "lfm3", 13, 128, 1, True
     card_spec = "mock"
     has_native_ctx = True
-    encode_lfm3_chat = EngineWorker.encode_lfm3_chat
+    encode_native_text_chat = EngineWorker.encode_native_text_chat
 
     def __init__(self, native=True):
-        self.has_lfm3_chat = native
+        self.native_text_chat = "lfm3" if native else ""
         self.lock = threading.Lock()
         self.commands = []
         self.prefills = []
@@ -25,11 +25,11 @@ class ChatPipe:
         self.commands.append(command)
 
     def _readline_bytes(self):
-        return b"@@LCHAT 13,19 77 2 3\n"
+        return b"@@CHAT 13,19 77 2 3\n"
 
     def generate_with_reason(self, prompt, limit, stops, on_token, on_flush=None, on_prefill=None):
         self.prefills.append((prompt, stops))
-        if self.commands and self.commands[-1].startswith(b"LC 1 "):
+        if self.commands and self.commands[-1].startswith(b"TC 1 "):
             for tid in (4, 5, 6):
                 on_token(tid)
             return 3, "length"
@@ -88,7 +88,7 @@ class Lfm3ChatTests(unittest.TestCase):
                     status, body = self.post(messages=history, max_tokens=3, stream=stream,
                                              stop_token_ids=[23], chat_template_kwargs={"enable_thinking": thinking})
                     self.assertEqual(status, 200)
-                    wire = ("LC " + str(int(thinking)) + " " +
+                    wire = ("TC " + str(int(thinking)) + " " +
                             " ".join(r + ":" + t.encode().hex() for r, t in expected) + "\n").encode()
                     self.assertEqual(self.eng.commands[-1], wire)
                     ids, stops = self.eng.prefills[-1]
@@ -106,21 +106,23 @@ class Lfm3ChatTests(unittest.TestCase):
     def test_ready_flag_is_optional_and_explicit(self):
         class ReadyPipe:
             slots, mtp, dflash = 1, 0, ""
-            has_lfm3_chat = False
+            native_text_chat = ""
             observed_spec_kind, observed_spec_depth = None, None
 
             def _readline_bytes(self):
                 return self.line
 
-        for suffix, expected in ((b"", False), (b" lfm3_chat=0", False), (b" lfm3_chat=1", True)):
+        for suffix, expected in ((b"", ""), (b" native_text_chat=unexpected", ""),
+                                 (b" native_text_chat=lfm3", "lfm3"),
+                                 (b" native_text_chat=minicpm5", "minicpm5")):
             pipe = ReadyPipe()
             pipe.line = b"@@READY arch=lfm3 slots=1" + suffix + b"\n"
             EngineWorker._wait_until_ready(pipe)
             self.assertTrue(pipe.ready)
-            self.assertEqual(pipe.has_lfm3_chat, expected)
+            self.assertEqual(pipe.native_text_chat, expected)
 
     def test_old_engine_errors_for_chat_but_preserves_raw_completion(self):
-        self.eng.has_lfm3_chat = False
+        self.eng.native_text_chat = ""
         status, body = self.post(messages=[{"role": "user", "content": "hi"}], max_tokens=1)
         self.assertEqual(status, 400)
         self.assertIn(b"native LFM3 chat encoding", body)
@@ -130,6 +132,26 @@ class Lfm3ChatTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["choices"][0]["text"], "answer")
         self.assertEqual(self.eng.prefills, [([31], [13])])
+
+    def test_minicpm_uses_tokenizer_identity_not_compute_arch_or_name(self):
+        self.eng.arch = "llama"
+        self.eng.native_text_chat = "minicpm5"
+        history = [{"role": "developer", "content": "system text"}, {"role": "user", "content": "hi"}]
+        for stream in (False, True):
+            for thinking in (False, True):
+                with self.subTest(stream=stream, thinking=thinking):
+                    status, body = self.post(messages=history, max_tokens=3, stream=stream, enable_thinking=thinking)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(self.eng.commands[-1], f"TC {int(thinking)} developer:73797374656d2074657874 user:6869\n".encode())
+                    self.assertEqual(self.eng.prefills[-1][0], [77, 2, 3])
+                    self.assertIn(b"answer", body)
+                    self.assertEqual(b"reasoning_content" in body, thinking)
+        self.eng.commands.clear()
+        self.eng.native_text_chat = ""  # Ordinary Llama keeps its existing formatter.
+        status, _ = self.post(messages=[{"role": "user", "content": "hi"}], model="minicpm5", max_tokens=1)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.eng.commands, [])
+        self.assertIn(31, self.eng.prefills[-1][0])
 
     def test_unsupported_chat_content_never_reaches_native_pipe(self):
         requests = [

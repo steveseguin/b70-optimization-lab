@@ -417,15 +417,16 @@ def parse_replica_card_groups(
 
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
     """Determine whether the optional thinking template should be active."""
-    if arch not in ("qwen4exp", "qwen35", "qwen35moe", "lfm3"):
+    native = arch in ("lfm3", "minicpm5")
+    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
         return False
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and "enable_thinking" in ctk:
         value = ctk["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if arch == "lfm3" else bool(value)
+        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
     if "enable_thinking" in req:
         value = req["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if arch == "lfm3" else bool(value)
+        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
     effort = str(req.get("reasoning_effort") or "").strip().lower()
     if effort in ("none", "off", "disabled", "false", "0"):
         return False
@@ -1128,7 +1129,7 @@ class EngineWorker:
         self.arch = "llama"
         self.ctx = ctx
         self.has_native_ctx = False
-        self.has_lfm3_chat = False
+        self.native_text_chat = ""
         self.kv = kv
         self.mode = mode
         self.wire = "f32"
@@ -1204,8 +1205,8 @@ class EngineWorker:
                             self.observed_spec_depth = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
-                        elif k == "lfm3_chat":
-                            self.has_lfm3_chat = v == "1"
+                        elif k == "native_text_chat" and v in ("lfm3", "minicpm5"):
+                            self.native_text_chat = v
                         elif k == "wide_mtp":
                             reported_wide_mtp = v in ("1", "true", "True")
                         elif k == "wide_df2_prefill_window":
@@ -1303,14 +1304,15 @@ class EngineWorker:
             raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
         return [int(x) for x in parts[1:]]
 
-    def encode_lfm3_chat(self, messages: list[dict[str, Any]], thinking: bool) -> tuple[list[int], list[int]]:
-        fields = ["LC", str(int(thinking))]
+    def encode_native_text_chat(self, messages: list[dict[str, Any]], thinking: bool) -> tuple[list[int], list[int]]:
+        fields = ["TC", str(int(thinking))]
+        roles = ("system", "user", "assistant", "developer") if self.native_text_chat == "minicpm5" else ("system", "user", "assistant")
         for message in messages:
-            if not isinstance(message, dict) or message.get("role") not in ("system", "user", "assistant"):
-                raise ChatRequestError("LFM3 native chat expects system, user, or assistant text turns")
+            if not isinstance(message, dict) or message.get("role") not in roles:
+                raise ChatRequestError("Native chat received an unsupported text turn role")
             role = message["role"]
             if message.get("tool_calls") or message.get("function_call") or message.get("tool_call_id"):
-                raise ChatRequestError("Structured tool call history is not supported by LFM3 native chat")
+                raise ChatRequestError("Structured tool call history is not supported by the native text-only chat endpoint")
             content = message.get("content")
             if isinstance(content, list):
                 parts = []
@@ -1318,16 +1320,16 @@ class EngineWorker:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                         parts.append(part["text"])
                     else:
-                        raise ChatRequestError("LFM3 native chat only supports text content")
+                        raise ChatRequestError("Native chat only supports text content")
                 content = "".join(parts)
             if content is None:
                 content = ""
             if not isinstance(content, str):
-                raise ChatRequestError("LFM3 native chat only supports text content")
+                raise ChatRequestError("Native chat only supports text content")
             reasoning = message.get("reasoning_content")
             if role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
-                    raise ChatRequestError("LFM3 reasoning_content must be text")
+                    raise ChatRequestError("reasoning_content must be text")
                 if not content.startswith("<think>"):
                     content = "<think>" + reasoning + "</think>" + content
             fields.append(role + ":" + content.encode("utf-8").hex())
@@ -1336,8 +1338,8 @@ class EngineWorker:
             self._write_all(command)
             reply = self._readline_bytes()
         parts = reply.split()
-        if len(parts) < 3 or parts[0] != b"@@LCHAT":
-            raise RuntimeError(f"b70_engine native LFM3 chat encode failed: {reply!r}")
+        if len(parts) < 3 or parts[0] != b"@@CHAT":
+            raise RuntimeError(f"b70_engine native text chat encode failed: {reply!r}")
         stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
         return [int(t) for t in parts[2:]], stops
 
@@ -2176,19 +2178,20 @@ def make_http_handler(
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
                 native_stops: list[int] = []
+                native_chat = getattr(eng, "native_text_chat", "")
                 if is_chat:
                     messages = req.get("messages") or []
-                    if eng.arch == "lfm3":
-                        if not getattr(eng, "has_lfm3_chat", False):
-                            raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
+                    if eng.arch == "lfm3" and not native_chat:
+                        raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
+                    if native_chat:
                         if (req.get("tools") or req.get("functions")
                                 or req.get("tool_choice") not in (None, "none")
                                 or req.get("function_call") not in (None, "none")):
                             raise ChatRequestError("Structured tool calling is not supported by LFM3 native chat")
                         if not isinstance(messages, list):
-                            raise ChatRequestError("LFM3 chat messages must be a list")
-                        started_in_think = _resolve_thinking(eng.arch, req, model_name)
-                        prompt_ids, native_stops = eng.encode_lfm3_chat(messages, started_in_think)
+                            raise ChatRequestError("Native chat messages must be a list")
+                        started_in_think = _resolve_thinking(native_chat, req, model_name)
+                        prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
@@ -2205,7 +2208,7 @@ def make_http_handler(
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking
                         )
-                    if eng.arch != "lfm3":
+                    if not native_chat:
                         prompt_ids = encode_chat_segments(tok, segs, worker=eng)
                 else:
                     prompt_str = str(req.get("prompt") or "")
@@ -2564,7 +2567,7 @@ def main(argv: list[str] | None = None) -> int:
         tok_mode = "native"
         tok: Any = None
         want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
-        if eng.has_native_tok and (not want_legacy or eng.arch in ("qwen4exp", "lfm3")):
+        if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp" or eng.native_text_chat):
             tok = NativeEngineTokenizer(eng)
         elif want_legacy:
             try:

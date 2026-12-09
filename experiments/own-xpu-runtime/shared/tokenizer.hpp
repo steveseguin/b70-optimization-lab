@@ -535,6 +535,9 @@ public:
     // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
     bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
     bool is_lfm3_chat() const { return arch == "lfm3"; }
+    const char* native_text_chat_family() const {
+        return is_lfm3_chat() ? "lfm3" : is_minicpm5_chat() ? "minicpm5" : nullptr;
+    }
     // Pre-tokenizer types that the reference splits with the GPT-4o expression (gpt4o::split_collapsed).
     bool uses_gpt4o_pre() const {
         return pre_type == "gpt-4o" || pre_type == "llama4" || pre_type == "inkling" || pre_type == "inkling2";

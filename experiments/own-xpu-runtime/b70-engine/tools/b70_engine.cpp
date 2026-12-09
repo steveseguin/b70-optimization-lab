@@ -105,7 +105,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
-    if (tok && tok->is_lfm3_chat()) std::printf(" lfm3_chat=1");
+    const char* native_chat = tok ? tok->native_text_chat_family() : nullptr;
+    if (native_chat) std::printf(" native_text_chat=%s", native_chat);
     std::printf(" %s%s\n", eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -166,14 +167,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
             }
-        } else if (cmd == "LC") {
-            // Tokenizer-only: LFM3's native template owns BOS, framing and stop IDs.
-            if (!tok || !tok->is_lfm3_chat()) {
-                reply("@@ERR no_lfm3_chat");
+        } else if (cmd == "TC") {
+            // Tokenizer-only: the native text template owns BOS, framing and stop IDs.
+            if (!native_chat) {
+                reply("@@ERR no_native_text_chat");
                 continue;
             }
             if (fields.size() < 2 || (fields[1] != "0" && fields[1] != "1")) {
-                reply("@@ERR bad_lfm3_chat");
+                reply("@@ERR bad_native_text_chat");
                 continue;
             }
             try {
@@ -185,7 +186,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     const auto colon = field.find(':');
                     const auto role = field.substr(0, colon);
                     std::string body;
-                    if (colon == field.npos || (role != "system" && role != "user" && role != "assistant")
+                    if (colon == field.npos || (role != "system" && role != "user" && role != "assistant"
+                            && !(role == "developer" && std::string_view(native_chat) == "minicpm5"))
                             || !hex_decode(field.substr(colon + 1), body)) {
                         valid = false;
                         break;
@@ -193,12 +195,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     messages.push_back({std::string(role), std::move(body)});
                 }
                 if (!valid) {
-                    reply("@@ERR bad_lfm3_chat");
+                    reply("@@ERR bad_native_text_chat");
                     continue;
                 }
                 std::vector<int32_t> stops;
                 const auto ids = tok->encode_chat(messages, fields[1] == "1", &stops);
-                std::string out = "@@LCHAT ";
+                std::string out = "@@CHAT ";
                 if (stops.empty()) out += "-";
                 for (size_t i = 0; i < stops.size(); ++i) {
                     if (i) out += ",";
@@ -207,7 +209,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 for (int32_t id : ids) out += " " + std::to_string(id);
                 reply(out);
             } catch (const std::exception& e) {
-                reply("@@ERR failed LC: " + one_line(e.what()));
+                reply("@@ERR failed TC: " + one_line(e.what()));
             }
         } else if (cmd == "D") {
             try {
