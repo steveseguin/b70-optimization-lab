@@ -12,6 +12,7 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "gemma4_ple_ops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -108,7 +109,7 @@ public:
     int ple_total_dim = 0;
     DevWeight ple_model_proj;
     float* ple_proj_norm = nullptr;
-    std::vector<float> h_ple_buf;
+    std::vector<float> h_ple_stage;
     float* d_ple_tok = nullptr;
     float* d_ple_proj = nullptr;
     float* d_ple_all = nullptr;
@@ -342,7 +343,7 @@ public:
         d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
         if (has_ple) {
-            h_ple_buf.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+            h_ple_stage.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_tok  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_proj = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_all  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
@@ -433,17 +434,22 @@ private:
                 }
                 const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
                 dequant_row(ple_emb_type, src,
-                            h_ple_buf.data() + static_cast<size_t>(m) * ple_total_dim,
+                            h_ple_stage.data() + static_cast<size_t>(m) * ple_total_dim,
                             ple_total_dim);
             }
         }
-        q.memcpy(d_tokens, tokens, sizeof(int32_t) * M);
-        if (wide) {
-            q.memcpy(d_slots, slots, sizeof(int32_t) * M);
-            q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
+        try {
+            q.memcpy(d_tokens, tokens, sizeof(int32_t) * M);
+            if (wide) {
+                q.memcpy(d_slots, slots, sizeof(int32_t) * M);
+                q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
+            }
+            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * ple_total_dim * sizeof(float));
+            q.wait_and_throw();
+        } catch (...) {
+            try { q.wait(); } catch (...) {}
+            throw;
         }
-        if (has_ple) q.memcpy(d_ple_tok, h_ple_buf.data(), static_cast<size_t>(M) * ple_total_dim * sizeof(float));
-        q.wait_and_throw();
 
         launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, emb_scale);
 
@@ -452,8 +458,8 @@ private:
             const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
             const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
             const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
-            launch_gemma4_ple_prepare(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                                      M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple);
+            prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                                      M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
         }
 
         for (int l = 0; l < cfg.n_layers; ++l) {
@@ -552,11 +558,11 @@ private:
                 launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
                 launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
                 launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
-                launch_rmsnorm(q, d_tmp, lw.ple_post_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_add_inplace(q, d_x, d_norm, x_elems);
+                prof_emit(launch_gemma4_ple_post_norm_add_scale(q, d_x, d_tmp, lw.ple_post_norm,
+                                                      lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
+            } else if (lw.layer_output_scale) {
+                launch_scale_by_dev_scalar(q, d_x, lw.layer_output_scale, x_elems);
             }
-
-            if (lw.layer_output_scale) launch_scale_by_dev_scalar(q, d_x, lw.layer_output_scale, x_elems);
         }
     }
 };

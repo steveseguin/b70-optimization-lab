@@ -21,6 +21,7 @@
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
+#include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 
 #include <algorithm>
@@ -5089,6 +5090,77 @@ private:
         }
     }
 
+    // Non-wide S=128 recurrence. The WY solve changes FP32 rounding, so only an explicit
+    // override may select it in lossless mode. Read quality_mode on each call (live mode changes).
+    void run_gdn_prefill_rank_128(int r, int M, const float* Q, const float* K, const float* V,
+                                  const float* g, const float* beta, float* state, float* final_dst,
+                                  int hv_off, int hf_v_per_k, bool ssm_ring) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        static const int policy = [] {
+            const char* s = std::getenv("B70_GDN_XMX_PREFILL");
+            if (!s || std::strcmp(s, "1") == 0) return 1;
+            return std::strcmp(s, "2") == 0 ? 2 : 0;
+        }();
+        const bool enabled = policy == 2 || (policy == 1 && quality_mode != QualityMode::Lossless);
+        float* dst = final_dst ? final_dst : state;
+        auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+        static_assert(MAX_PREFILL_CHUNK_1X <= 4096 && MAX_PREFILL_CHUNK_TP <= 4096);
+        if (enabled && M >= 32 && M <= prefill_mb_cap && !ssm_ring && q.is_in_order() &&
+            hk_local > 0 && hk_local <= 32768 && hv_local > 0 && hv_local <= 32768 &&
+            aligned(Q) && aligned(K) && aligned(V) && aligned(state) && aligned(dst) &&
+            aligned(rk.d_gdn_out) && aligned(rk.d_gdn_norm)) {
+            // d_gdn_norm is written after recurrence, on this same queue. Borrow it for
+            // the prep records so TP workers and independent graphs never share scratch.
+            // ceil(M/16) <= M/8 for M >= 32. Cancel the common hv_local factor in the bound.
+            static_assert(gdnx_detail::ITEM_BYTES <= 8 * 128 * sizeof(float));
+            auto* scratch = reinterpret_cast<uint8_t*>(rk.d_gdn_norm);
+            const int items = ((M + 15) / 16) * hv_local;  // <= 256 * 32768
+            const size_t groups = (static_cast<size_t>(items) + 15) / 16;
+            const float scale = 1.0f / std::sqrt(128.0f);
+            auto launch = [&]<int prec>() {
+                prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 16, 16),
+                    GdnXmxChunkPrepKernel<prec>{Q, K, g, beta, scratch, M, hk_local, hv_local,
+                                                hv_off, hf_v_per_k, items, scale}));
+                auto sequence = [&]<int pairs>() {
+                    using Seq = GdnXmxSeqKernel<pairs, prec>;
+                    const size_t threads = static_cast<size_t>(hv_local) * Seq::WPH * Seq::NT;
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(threads, Seq::NT),
+                        Seq{Q, K, V, scratch, state, dst, rk.d_gdn_out, M, hk_local, hv_local,
+                            hv_off, hf_v_per_k, scale}));
+                };
+                switch (gdn_xmx_default_npair(hv_local)) {
+                    case 16: sequence.template operator()<16>(); break;
+                    case 8:  sequence.template operator()<8>(); break;
+                    default: sequence.template operator()<4>(); break;
+                }
+            };
+            static const GdnXmxPrec precision = [] {
+                const char* s = std::getenv("B70_GDN_XMX_PREC");
+                if (s && std::strcmp(s, "f16") == 0) return GDN_XMX_F16;
+                if (s && std::strcmp(s, "bf16x3") == 0) return GDN_XMX_BF16X3;
+                return GDN_XMX_F16X3;
+            }();
+            switch (precision) {
+                case GDN_XMX_F16:    launch.template operator()<GDN_XMX_F16>(); break;
+                case GDN_XMX_BF16X3: launch.template operator()<GDN_XMX_BF16X3>(); break;
+                default:             launch.template operator()<GDN_XMX_F16X3>(); break;
+            }
+            return;
+        }
+        // The generic step tries XMX again for plain chunks. Go straight to the original
+        // sequential FP32 prefill in that case and preserve the ring/final-only step otherwise.
+        static const bool chunk = env_flag("B70_GDN_CHUNK", true);
+        if (chunk && M >= 16 && !ssm_ring && !final_dst) {
+            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, state, rk.d_gdn_out,
+                                             M, hk_local, hv_local, hv_off, hf_v_per_k);
+            return;
+        }
+        launch_gdn_step_qwen4_impl<128>(q, Q, K, V, g, beta, state, rk.d_gdn_out,
+                                        M, hk_local, hv_local, hv_off, nullptr, ssm_snap_stride,
+                                        ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+    }
+
     void run_gdn_block_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool wide = false,
                             CurPack cur_pack = CurPack::none, float* partial_override = nullptr) {
         auto& q = devs[r].q;
@@ -5334,11 +5406,8 @@ private:
                     {
                         ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                         if (S == 128) {
-                            launch_gdn_step_qwen4_impl<128>(
-                                q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
-                                nullptr, ssm_snap_stride,
-                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                            run_gdn_prefill_rank_128(r, M, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                                     ssm_in_ptr, final_dst, hv_off, hf_v_per_k, ssm_ring);
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
