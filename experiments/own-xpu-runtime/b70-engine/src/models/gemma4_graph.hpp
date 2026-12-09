@@ -354,7 +354,8 @@ public:
         d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
-        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
+        // Single-sequence calls score one row; wide calls reject B > wide_slots.
+        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
         if (has_ple) {
             h_ple_stage.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_tok  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
