@@ -145,5 +145,43 @@ class ReplicaStartupTest(unittest.TestCase):
         self.assertEqual(engine.close_count, 1)
 
 
+class P2pArgTest(unittest.TestCase):
+    def test_validate_and_parse_p2p_flags(self):
+        server.validate_p2p_mode(None)
+        server.validate_p2p_mode("auto")
+        server.validate_p2p_mode("off")
+        with self.assertRaises(ValueError):
+            server.validate_p2p_mode("bogus")
+
+        ap = server.build_arg_parser()
+        base = ["--engine-bin", "/bin/true", "--model", "/tmp/m.gguf"]
+        self.assertIsNone(ap.parse_args(base).p2p)
+        self.assertEqual(ap.parse_args(base + ["--no-p2p"]).p2p, "off")
+        self.assertEqual(ap.parse_args(base + ["--p2p", "off"]).p2p, "off")
+        self.assertEqual(ap.parse_args(base + ["--p2p", "auto"]).p2p, "auto")
+        self.assertEqual(ap.parse_args(base + ["--no-p2p", "--p2p", "auto"]).p2p, "auto")
+
+    def test_engine_worker_forwards_p2p_flag_and_env(self):
+        captured = {}
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = list(cmd)
+                captured["env"] = dict(kwargs.get("env") or {})
+                self.stdin = Mock(fileno=lambda: 0)
+                self.stdout = Mock(fileno=lambda: 1)
+
+            def poll(self):
+                return None
+
+        with (patch.object(server.subprocess, "Popen", side_effect=FakeProc),
+              patch.object(server.EngineWorker, "_wait_until_ready", return_value=None)):
+            w = server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/m.gguf", 4096, "f16", p2p="off")
+        self.assertIn("--p2p", captured["cmd"])
+        self.assertEqual(captured["cmd"][captured["cmd"].index("--p2p") + 1], "off")
+        self.assertEqual(captured["env"].get("B70_TP_P2P"), "0")
+        self.assertEqual(w.p2p, "off")
+
+
 if __name__ == "__main__":
     unittest.main()

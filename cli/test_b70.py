@@ -2306,5 +2306,113 @@ class TestM9LegacyInklingTUsRetired(unittest.TestCase):
         self.assertIn("retired in M9", src)
 
 
+class TestP2pCliToggle(unittest.TestCase):
+    def test_cli_parser_accepts_p2p_and_no_p2p_on_launch_commands(self):
+        parser = main.build_parser()
+        for sub in ("run", "serve", "switch", "load"):
+            a_def = parser.parse_args([sub, "qwen4"])
+            self.assertIsNone(a_def.p2p)
+            a_off = parser.parse_args([sub, "qwen4", "--no-p2p"])
+            self.assertEqual(a_off.p2p, "off")
+            a_auto = parser.parse_args([sub, "qwen4", "--p2p", "auto"])
+            self.assertEqual(a_auto.p2p, "auto")
+            a_p_off = parser.parse_args([sub, "qwen4", "--p2p", "off"])
+            self.assertEqual(a_p_off.p2p, "off")
+            a_override = parser.parse_args([sub, "qwen4", "--no-p2p", "--p2p", "auto"])
+            self.assertEqual(a_override.p2p, "auto")
+            opts = main._opts_from_args(a_off, port=8001)
+            self.assertEqual(opts.p2p, "off")
+
+    def test_planner_forwards_p2p_for_universal_and_native_inkling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng = root / "arcane-m9"
+            (eng / "bin").mkdir(parents=True)
+            (eng / "serve").mkdir(parents=True)
+            (eng / "bin" / "b70_engine").write_text("#!/bin/sh\n", encoding="utf-8")
+            (eng / "serve" / "universal_server.py").write_text('"--mode" "--draft" "--p2p"\n', encoding="utf-8")
+            (eng / "manifest.json").write_text(json.dumps({"inkling_native_serve": True}), encoding="utf-8")
+            q_gguf = _make_synthetic_gguf(root / "qwen4.gguf", "qwen4exp", "Qwen4-35B-A3B")
+            i_gguf = _make_synthetic_gguf(root / "ink.gguf", "inkling2", "Inkling-2-Mini")
+
+            q_entry = catalog.ModelEntry(
+                id="qwen4-test",
+                name="Qwen4",
+                tier=1,
+                engine="b70-universal",
+                architecture="qwen4exp",
+                local_path=str(q_gguf),
+                size_bytes=q_gguf.stat().st_size,
+            )
+            i_entry = catalog.ModelEntry(
+                id="ink-test",
+                name="Inkling",
+                tier=1,
+                engine="inkling2",
+                architecture="inkling2",
+                local_path=str(i_gguf),
+                size_bytes=i_gguf.stat().st_size,
+            )
+            with mock.patch.dict(os.environ, {"B70_ENGINE_DIR": str(eng)}):
+                q_plan = planner.B70UniversalAdapter().plan(q_entry, planner.LaunchOptions(cards=[0, 1], p2p="off"), [0, 1])
+                self.assertIn("--p2p", q_plan.command)
+                self.assertEqual(q_plan.command[q_plan.command.index("--p2p") + 1], "off")
+                self.assertEqual(q_plan.env.get("B70_TP_P2P"), "0")
+
+                q_def = planner.B70UniversalAdapter().plan(q_entry, planner.LaunchOptions(cards=[0, 1]), [0, 1])
+                self.assertNotIn("--p2p", q_def.command)
+
+                i_plan = planner.Inkling2Adapter().plan(i_entry, planner.LaunchOptions(cards=[0, 1], p2p="off"), [0, 1])
+                self.assertIn("--p2p", i_plan.command)
+                self.assertEqual(i_plan.command[i_plan.command.index("--p2p") + 1], "off")
+                self.assertEqual(i_plan.env.get("B70_TP_P2P"), "0")
+
+                i_auto = planner.Inkling2Adapter().plan(i_entry, planner.LaunchOptions(cards=[0, 1], p2p="auto"), [0, 1])
+                self.assertIn("--p2p", i_auto.command)
+                self.assertEqual(i_auto.command[i_auto.command.index("--p2p") + 1], "auto")
+                self.assertEqual(i_auto.env.get("B70_TP_P2P"), "1")
+
+                with self.assertRaises(ValueError):
+                    planner.B70UniversalAdapter().plan(q_entry, planner.LaunchOptions(cards=[0, 1], p2p="bogus"), [0, 1])
+
+    def test_engine_binary_print_dispatch_p2p_flags_and_env(self):
+        helper = TestWave8vServeRecoveryAndDispatch()
+        binary = helper._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            q_gguf = _make_synthetic_gguf(Path(td) / "qwen4.gguf", "qwen4exp", "Qwen4-35B-A3B")
+            i_gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            probe = helper._dispatch(binary, q_gguf, "--cards", "0,1")
+            if probe.returncode == 127 and "cannot open shared object file" in probe.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({probe.stderr.strip()})")
+
+            for gguf in (q_gguf, i_gguf):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("B70_TP_P2P", None)
+                    r_def = helper._dispatch(binary, gguf, "--cards", "0,1")
+                self.assertEqual(r_def.returncode, 0, r_def.stderr)
+                self.assertIn("p2p=auto", r_def.stdout)
+
+                r_env0 = helper._dispatch(binary, gguf, "--cards", "0,1", extra_env={"B70_TP_P2P": "0"})
+                self.assertEqual(r_env0.returncode, 0, r_env0.stderr)
+                self.assertIn("p2p=off", r_env0.stdout)
+
+                r_cli_auto = helper._dispatch(binary, gguf, "--cards", "0,1", "--p2p", "auto", extra_env={"B70_TP_P2P": "0"})
+                self.assertEqual(r_cli_auto.returncode, 0, r_cli_auto.stderr)
+                self.assertIn("p2p=auto", r_cli_auto.stdout)
+
+                r_no_p2p = helper._dispatch(binary, gguf, "--cards", "0,1", "--no-p2p", extra_env={"B70_TP_P2P": "1"})
+                self.assertEqual(r_no_p2p.returncode, 0, r_no_p2p.stderr)
+                self.assertIn("p2p=off", r_no_p2p.stdout)
+
+                r_eq = helper._dispatch(binary, gguf, "--cards", "0,1", "--p2p=off")
+                self.assertEqual(r_eq.returncode, 0, r_eq.stderr)
+                self.assertIn("p2p=off", r_eq.stdout)
+
+                for bad in (["--p2p", "yes"], ["--p2p=bogus"], ["--p2p"], ["--no-p2p=off"]):
+                    r_bad = helper._dispatch(binary, gguf, "--cards", "0,1", *bad)
+                    self.assertEqual(r_bad.returncode, 2, f"{bad}: rc={r_bad.returncode} stderr={r_bad.stderr!r}")
+                    self.assertNotIn("DISPATCH", r_bad.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

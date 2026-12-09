@@ -89,6 +89,25 @@ class LaunchOptions:
     slots: int | None = None         # Native b70_engine wide-batch slot count 1..32
     replicas: int = 1                # Multi-replica DP count for b70-universal
     replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
+    p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
+
+
+def _validate_p2p_opt(p2p: str | None) -> str | None:
+    if p2p is None:
+        return None
+    if p2p not in ("auto", "off"):
+        raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
+    return p2p
+
+
+def _server_supports_flag(server_py: Path, flag: str) -> bool:
+    if not server_py.is_file():
+        return False
+    try:
+        txt = server_py.read_text(encoding="utf-8", errors="ignore")
+        return (f'"{flag}"' in txt) or (f"'{flag}'" in txt) or (txt == "")
+    except OSError:
+        return False
 
 
 @dataclass
@@ -297,6 +316,9 @@ class Inkling2Adapter:
             "INK_SERVE": "1",
             "INK_SERVE_CACHES": str(lib_dir),
         }
+        p2p_opt = _validate_p2p_opt(opts.p2p)
+        if p2p_opt is not None:
+            engine_env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
 
         cfg: dict[str, Any] = {
             "model_name": entry.id,
@@ -580,6 +602,9 @@ class Inkling2Adapter:
             # projector is not loaded: no VRAM spent on it and no vision advertised in /health.
             notes.append("vision mmproj not loaded: universal_server.py does not route image input yet (text-only)")
         # Native Inkling-2 is lossless with FP16 KV only (quality negotiation above already fell back honestly).
+        p2p_opt = _validate_p2p_opt(opts.p2p)
+        if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
+            cmd += ["--p2p", p2p_opt]
         cmd += ["--mode", "lossless", "--host", opts.host, "--port", str(opts.port)]
 
         env = build_sycl_env()
@@ -588,6 +613,8 @@ class Inkling2Adapter:
             cur_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
         env["INK_LOCKS"] = str(get_locks_dir())
+        if p2p_opt is not None:
+            env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
 
         drafter_label = Path(draft_path).name if draft_path else "plain"
         fidelity_badge = (
@@ -822,6 +849,9 @@ class B70UniversalAdapter:
             cmd.extend(["--mtp-tau-cum", str(opts.mtp_tau_cum)])
         if eff_slots > 1:
             cmd.extend(["--slots", str(eff_slots)])
+        p2p_opt = _validate_p2p_opt(opts.p2p)
+        if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
+            cmd.extend(["--p2p", p2p_opt])
 
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
@@ -829,6 +859,8 @@ class B70UniversalAdapter:
             cur_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
         env["INK_LOCKS"] = str(get_locks_dir())
+        if p2p_opt is not None:
+            env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
 
         extra_lbl = []
         if eff_mtp is not None:

@@ -292,6 +292,10 @@ class DaemonController:
         slots_raw = payload.get("slots")
         replicas_raw = payload.get("replicas")
         replica_cards_raw = payload.get("replica_cards")
+        p2p_raw = payload.get("p2p")
+        p2p_val = str(p2p_raw) if p2p_raw is not None else None
+        if p2p_val is not None and p2p_val not in ("auto", "off"):
+            raise ValueError(f"Invalid --p2p {p2p_val!r}; expected auto or off")
         opts = LaunchOptions(
             quality=str(payload.get("quality") or "lossless"),
             strict_quality=bool(payload.get("strict_quality", False)),
@@ -316,6 +320,7 @@ class DaemonController:
             slots=int(slots_raw) if slots_raw is not None else None,
             replicas=int(replicas_raw) if replicas_raw is not None else 1,
             replica_cards=str(replica_cards_raw) if replica_cards_raw else None,
+            p2p=p2p_val,
         )
 
         with self.lock:

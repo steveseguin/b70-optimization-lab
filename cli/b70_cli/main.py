@@ -123,6 +123,19 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         default=None,
         help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5').",
     )
+    p.add_argument(
+        "--p2p",
+        choices=("auto", "off"),
+        default=None,
+        help="Direct GPU P2P on TP>1: auto (default, with host fallback) or off (host-staging AllReduce).",
+    )
+    p.add_argument(
+        "--no-p2p",
+        dest="p2p",
+        action="store_const",
+        const="off",
+        help="Disable direct GPU P2P on TP>1 (alias for --p2p off).",
+    )
     p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
     p.add_argument("--ctxkeeper", action="store_true", help="Opt-in: launch ctxkeeper proxy to extend long sessions.")
     p.add_argument("--ctxkeeper-port", type=int, default=None, help="Port for ctxkeeper proxy (default: port+100).")
@@ -161,6 +174,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         slots=getattr(args, "slots", None),
         replicas=int(getattr(args, "replicas", 1) or 1),
         replica_cards=getattr(args, "replica_cards", None),
+        p2p=getattr(args, "p2p", None),
     )
 
 
@@ -442,6 +456,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "slots": args.slots,
             "replicas": args.replicas,
             "replica_cards": args.replica_cards,
+            "p2p": getattr(args, "p2p", None),
         }
 
     if args.daemon:
@@ -478,6 +493,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--replicas", str(args.replicas)])
         if args.replica_cards:
             cmd.extend(["--replica-cards", args.replica_cards])
+        if getattr(args, "p2p", None) is not None:
+            cmd.extend(["--p2p", args.p2p])
         if args.vision:
             cmd.append("--vision")
         if args.ctxkeeper:
@@ -552,6 +569,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "slots": args.slots,
         "replicas": args.replicas,
         "replica_cards": args.replica_cards,
+        "p2p": getattr(args, "p2p", None),
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])

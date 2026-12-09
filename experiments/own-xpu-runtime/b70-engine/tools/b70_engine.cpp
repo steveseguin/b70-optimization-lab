@@ -734,6 +734,23 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Direct GPU P2P toggle: --p2p auto|off or --no-p2p (overrides B70_TP_P2P when given; default honors B70_TP_P2P or auto).
+    bool p2p_explicit = false;
+    bool p2p_enabled = b70::env_flag("B70_TP_P2P", true);
+    auto parse_p2p_val = [&](const char* flag, const char* v) -> bool {
+        if (std::strcmp(v, "auto") == 0) {
+            p2p_enabled = true;
+            p2p_explicit = true;
+            return true;
+        }
+        if (std::strcmp(v, "off") == 0) {
+            p2p_enabled = false;
+            p2p_explicit = true;
+            return true;
+        }
+        std::fprintf(stderr, "ERROR: %s %s: expected auto or off\n", flag, v);
+        return false;
+    };
     int speed_topk_cli = -1;       // -1 = unset (speed default 6), 0 = every expert
     bool speed_delta_set = false;
     float speed_delta_cli = 0.0f;
@@ -817,6 +834,24 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--p2p") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --p2p requires a value: auto or off\n");
+                return 2;
+            }
+            if (!parse_p2p_val("--p2p", argv[++i])) return 2;
+        }
+        else if (a.rfind("--p2p=", 0) == 0) {
+            if (!parse_p2p_val("--p2p", a.c_str() + 6)) return 2;
+        }
+        else if (a == "--no-p2p") {
+            p2p_enabled = false;
+            p2p_explicit = true;
+        }
+        else if (a.rfind("--no-p2p=", 0) == 0) {
+            std::fprintf(stderr, "ERROR: %s: --no-p2p takes no value (use --p2p auto|off or --no-p2p)\n", a.c_str());
+            return 2;
+        }
         else if (a == "--speed-topk" && i + 1 < argc) {
             int_arg(a, argv[++i], speed_topk_cli);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
             if (speed_topk_cli < 0) {
@@ -878,6 +913,8 @@ int main(int argc, char** argv) {
                 "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
                 "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
                 "                    but rounds the partial sums, so it is refused with lossless\n"
+                "                  [--p2p auto|off | --no-p2p] (B70_TP_P2P; default auto: direct GPU P2P on TP > 1 with\n"
+                "                    automatic host-staging fallback; CLI overrides B70_TP_P2P when specified)\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
@@ -1256,15 +1293,25 @@ int main(int argc, char** argv) {
             }
         }
 
+        const char* p2p_str = p2p_enabled ? "auto" : "off";
         if (print_dispatch) {
             std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d mode=%s%s "
-                        "vision=%s cache_load=%s cache_save=%s\n",
+                        "p2p=%s vision=%s cache_load=%s cache_save=%s\n",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
-                        b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "",
+                        b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "", p2p_str,
                         vision_path.empty() ? "none" : vision_path.c_str(), cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
+        }
+#if defined(__linux__)
+        if (p2p_explicit) {
+            setenv("B70_TP_P2P", p2p_enabled ? "1" : "0", 1);
+        }
+#endif
+        if (cards.size() > 1 && !p2p_enabled) {
+            std::fprintf(stderr, "[b70_engine] TP=%zu P2P disabled (%s); using host-staging AllReduce\n",
+                         cards.size(), p2p_explicit ? "--p2p off / --no-p2p" : "B70_TP_P2P=0");
         }
         if (ink_partial)
             std::fprintf(stderr, "[b70_engine] WARN: INK_TP_EXACT=0: partial TP sums (FP32 reassociation, can change "
@@ -1306,16 +1353,20 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
-                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire));
+                    b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str);
         return 0;
     }
 #if defined(__linux__)
+    if (p2p_explicit) {
+        setenv("B70_TP_P2P", p2p_enabled ? "1" : "0", 1);
+    }
     if (mtp_min_nd_cli > 0) {
         setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
     }
@@ -1326,6 +1377,10 @@ int main(int argc, char** argv) {
         setenv("UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD", "1", 0);
     }
 #endif
+    if (cards.size() > 1 && !p2p_enabled) {
+        std::fprintf(stderr, "[b70_engine] TP=%zu P2P disabled (%s); using host-staging AllReduce\n",
+                     cards.size(), p2p_explicit ? "--p2p off / --no-p2p" : "B70_TP_P2P=0");
+    }
     // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
     // On TP=2/4, per-step TP AllReduce is fixed overhead while marginal verify cost per extra draft
     // drops 2x-4x; we keep 100% lossless greedy parity while avoiding early nd=1 stops and ESIMD M>4 cliffs.

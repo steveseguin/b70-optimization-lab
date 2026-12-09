@@ -164,10 +164,10 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ### R. Active Priority Queue (Strict ~25–35 Min Waves)
 
-#### P0 — Immediate Quick CLI UX Polish (~10–15 Min, Neon Direct + Codex Audit + ~2m Host-TU Rebuild)
-| ID | Task | Why / Impact |
-|---|---|---|
-| **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `b70_cli_args.hpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `cli/test_b70.py`) | Clean user-facing CLI control over existing auto-on + host-fallback P2P (overrides `B70_TP_P2P` when set, prints `p2p=auto\|off` in `--print-dispatch`, clear startup log, verified 2-card auto-P2P == `--no-p2p` bit-exact). |
+#### P0 — Completed Quick CLI UX Polish (10-Min Neon Direct + Codex `high` Audit + `1m 57s` Host-TU Rebuild!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `daemon.py`, `cli/test_b70.py`, `serve/test_universal_server.py`) | **DONE (Live 2-Card Verified)** | Neon direct + Codex `high` audit (`1m 41s`, all 5 findings fixed) + `1m 57s` incremental host-TU rebuild (`0` warnings, `0` spills): `--p2p auto\|off` & `--no-p2p` override `B70_TP_P2P` when set (honor env when omitted), print `p2p=auto\|off` in `--print-dispatch`, exit `2` on invalid/attached values, forward cleanly through `b70 run`/`serve`/`switch`/`load`/`daemon.py` & `universal_server.py` (with `B70_TP_P2P` fallback for older bundles). `cli` `66/66` OK, `serve` `57/57` OK; **LIVE `2× XeBit4` (Cards 0,1): default auto-P2P == `--no-p2p` 100% BIT-EXACT (`len=664`), `TOTAL_NEW_GPU_FAULTS=0`!** |
 
 #### P1 — Next High-ROI Parallel Feature Waves
 | Tier / ID | Task | Why / Impact |

@@ -891,6 +891,28 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
         raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
 
 
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    """Match C++ b70::env_flag(name, default) numeric semantics (0 / 00 / empty -> off)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    raw = raw.strip()
+    if not raw:
+        return default
+    try:
+        return int(raw, 10) != 0
+    except ValueError:
+        return raw.lower() not in ("false", "off", "no")
+
+
+def validate_p2p_mode(p2p: str | None) -> None:
+    """Direct GPU P2P toggle: auto|off (None = defer to B70_TP_P2P / engine default auto)."""
+    if p2p is None:
+        return
+    if p2p not in ("auto", "off"):
+        raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
+
+
 def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) -> None:
     """Wave-8B native Qwen4 DFlash-2: single sequence, replaces blk.40 MTP, 1..7 drafts."""
     if not dflash:
@@ -983,6 +1005,7 @@ class EngineWorker:
         speed_topk: int | None = None,
         speed_delta: float | None = None,
         decode_wire: str | None = None,
+        p2p: str | None = None,
         draft: str = "",
         vision: str = "",
     ):
@@ -993,6 +1016,7 @@ class EngineWorker:
         if mode not in ("lossless", "balanced", "speed"):
             raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
         validate_decode_wire(decode_wire, mode)
+        validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots)
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots)
 
@@ -1009,6 +1033,8 @@ class EngineWorker:
             extra.extend(["--speed-delta", str(speed_delta)])
         if decode_wire is not None:
             extra.extend(["--decode-wire", decode_wire])
+        if p2p is not None:
+            extra.extend(["--p2p", p2p])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
         if mtp_adaptive:
@@ -1048,6 +1074,8 @@ class EngineWorker:
             proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
         if mtp_tau_cum is not None:
             proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
+        if p2p is not None:
+            proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
 
         self.cmd = cmd
         self.card_spec = card_spec
@@ -1058,6 +1086,7 @@ class EngineWorker:
         self.kv = kv
         self.mode = mode
         self.wire = "f32"
+        self.p2p = p2p
         self.eos_id = -1
         self.mtp = max(0, mtp)
         self.mtp_adaptive = bool(mtp_adaptive)
@@ -1728,6 +1757,7 @@ def _spawn_replicas(
     speed_topk: int | None = None,
     speed_delta: float | None = None,
     decode_wire: str | None = None,
+    p2p: str | None = None,
     draft: str = "",
     vision: str = "",
 ) -> ReplicaPool:
@@ -1753,6 +1783,7 @@ def _spawn_replicas(
             speed_topk=speed_topk,
             speed_delta=speed_delta,
             decode_wire=decode_wire,
+            p2p=p2p,
             draft=draft,
             vision=vision,
         )
@@ -1816,6 +1847,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--speed-delta", type=float, default=None, help="Relaxed speculative logit margin in speed mode (e.g. 0.35)")
     ap.add_argument("--decode-wire", choices=("auto", "f32", "bf16"), default=None,
                     help="TP>1 decode allreduce wire (default auto: f32 in lossless, bf16 in balanced/speed; bf16 is lossy)")
+    ap.add_argument("--p2p", choices=("auto", "off"), default=None,
+                    help="Direct GPU P2P on TP>1: auto (default, with host fallback) or off (host-staging AllReduce)")
+    ap.add_argument("--no-p2p", dest="p2p", action="store_const", const="off",
+                    help="Disable direct GPU P2P on TP>1 (alias for --p2p off)")
     ap.add_argument("--mtp", type=int, default=-1, help="MTP speculative draft depth 0..7 (-1 = auto)")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
@@ -1874,6 +1909,7 @@ def make_http_handler(
                     "card": default_card,
                     "cards": cards_display,
                     "tp": primary_eng.tp,
+                    "p2p": getattr(primary_eng, "p2p", None) or ("auto" if _env_flag_enabled("B70_TP_P2P", True) else "off"),
                     "mtp": primary_eng.mtp,
                     "mtp_adaptive": primary_eng.mtp_adaptive,
                     "mtp_tau": primary_eng.mtp_tau,
@@ -2213,6 +2249,7 @@ def main(argv: list[str] | None = None) -> int:
         eff_kv = "f16" if eff_mode == "lossless" else "q8"
     try:
         validate_decode_wire(args.decode_wire, eff_mode)
+        validate_p2p_mode(args.p2p)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -2235,6 +2272,7 @@ def main(argv: list[str] | None = None) -> int:
         speed_topk=args.speed_topk,
         speed_delta=args.speed_delta,
         decode_wire=args.decode_wire,
+        p2p=args.p2p,
         draft=args.draft,
         vision=args.vision,
     )
