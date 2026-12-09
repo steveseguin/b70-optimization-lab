@@ -1,9 +1,11 @@
 import contextlib
 import hashlib
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +22,7 @@ REPORTED_USAGE = {
 def fake_sse(usage, events=None):
     if events is None:
         events = [{"choices": [{"delta": {"content": "x"}}]}] * 105
+        events.append({"choices": [{"finish_reason": "length"}]})
     if usage is not None:
         events.append({"choices": [], "usage": usage})
     return contextlib.nullcontext(
@@ -159,11 +162,68 @@ class PromotionUsageTest(unittest.TestCase):
                     row = self.read_row(dict(REPORTED_USAGE, **{key: bad}))
                     self.assertIn("missing_server_reported_usage", self.gate(row)["promotion_failures"])
 
+    def test_transport_completion_gate_over_loopback(self):
+        def frame(event):
+            return f"data: {json.dumps(event)}\n\n".encode()
+
+        text = frame({"choices": [{"delta": {"content": "x"}}]}) * 105
+        usage = frame({"usage": REPORTED_USAGE})
+        stop = frame({"choices": [{"finish_reason": "stop"}]})
+        length = frame({"choices": [{"finish_reason": "length"}]})
+        done = b"data: [DONE]\n\n"
+        cases = {
+            "/stop": (stop + usage + done, []),
+            "/length": (length + usage + done, []),
+            "/eof-before-usage": (length, ["missing_stream_done_marker", "missing_server_reported_usage"]),
+            "/eof-after-usage": (length + usage, ["missing_stream_done_marker"]),
+            "/partial-marker": (length + usage + b"data: [DONE]", ["missing_stream_done_marker"]),
+            "/no-finish": (usage + done, ["missing_or_unexpected_finish_reason"]),
+            "/unsupported-finish": (frame({"choices": [{"finish_reason": "content_filter"}]}) + usage + done,
+                                    ["missing_or_unexpected_finish_reason"]),
+            "/in-band-error": (length + usage + frame({"error": {"message": "fixture error"}}) + done,
+                               ["stream_error_or_unrecorded_error_status"]),
+        }
+
+        class Fixture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                response = text + cases[self.path.removesuffix("/v1/chat/completions")][0]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                for path, (_, failures) in cases.items():
+                    with self.subTest(path=path):
+                        row = bench.post_stream_prompt(
+                            base_url=f"http://127.0.0.1:{server.server_port}{path}",
+                            model="synthetic", prompt="synthetic prompt", max_tokens=512, timeout=2,
+                        )
+                        gate = self.gate(row)
+                        self.assertEqual(gate["passed"], not failures)
+                        for failure in failures:
+                            self.assertIn(failure, gate["promotion_failures"])
+                        self.assertEqual(row["chunk_count"], 105)
+                        self.assertEqual(row["output_sha256"], hashlib.sha256(b"x" * 105).hexdigest())
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_saved_gate_is_recomputed_before_submission(self):
         complete = self.read_row(REPORTED_USAGE)
         for case, row, expected in (
             ("fresh", complete, 0),
             ("legacy", {k: v for k, v in complete.items() if k != "usage_reported"}, 2),
+            ("termination-unproven", {k: v for k, v in complete.items()
+                                       if k not in {"stream_done_received", "stream_error_received"}}, 2),
             ("uncached-unproven", self.read_row(None), 2),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:

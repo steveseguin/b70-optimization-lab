@@ -219,18 +219,26 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### Y. Active Priority Queue (Strict ~25–35 Min Waves)
+### Y. Completed Wave-9I (15-Min Zero-Opus Wave — LIVE Hardware-MMU `2 MiB` Paged KV in `Qwen4Graph` Slashes `256K` VRAM by `-5.45 to -5.82 GiB` at `0-ULP` + Folded PRs `#213`, `#203`, `#204`, `#153`!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **9I-A** | **Wire `VmmKvPool` (`shared/xe2_vmm_kv.hpp`) Live into `Qwen4Graph` (`B70_VMM_KV=auto\|1\|0`, auto-ON at `>= 256 MiB` static KV/rank)** | **DONE (Live 6-Card Verified)** | Codex `high` (`5m 40s`, `0` warnings, `0` spills, `W9I_BUILD_SECS=341`, `TOTAL_NEW_GPU_FAULTS=0`): flat-pointer `0-ULP` Hardware-MMU `2 MiB` paged KV across trunk, prewarm, MTP, DFlash-2, wide, replicated `blk.40`, FP16 & Q8_0 KV, with zero-cost fast-path prefix check & `reset()` page recycling. **LIVE `94 MiB` `build/arcane` (`4/4` bit-exact):** **`1× XeBit4 --ctx 262144` (`256K` FP16 MTP-2):** VRAM **`25.78 -> 20.33 GiB` (`-5.45 GiB` saved!, `5,632 MiB VA`, `0 MiB` upfront)**, **`242.36 tok/s`** (`+1.4%` faster via 2 MiB TLB!), **`1X_256K_FP16_VMM_EXACT=PASS`**; **`1× 256K DFlash-2`:** **`20.17 GiB`**, **`432.55 tok/s` (`83.3%` accept)**, **`1X_256K_DF2_VMM_EXACT=PASS`**; **`1× 256K Q8_0`:** **`20.50 GiB`**, `391`, **`1X_256K_Q8_VMM_EXACT=PASS`**; **`4× P2P 128K`:** VRAM **`33.18 -> 27.36 GiB` (`-5.82 GiB` saved!)**, **`4X_128K_VMM_EXACT=PASS`**! |
+| **9I-B** | **Folded Clean Open PRs `#213` (LFM3 topology early exit-2 in `b70_engine.cpp`), `#203` (Inkling lookup `room == 0` skip + test), `#204` (stack-only `DrainOnThrow` + test), `#153` (LocalMaxxing incomplete-SSE guard + test)** | **DONE (Live & 12/12 Tests PASS)** | All 4 applied cleanly (`12/12` unit tests PASS in `0.065s`, `0` warnings, `0` spills); live Card 4 verified `LFM3_TP2_RC=2`, `LFM3_WB_RC=2`, and official NVFP4 `Inkling-2-Mini` `103.34 tok/s` (`391`); closed PRs `#213`, `#203`, `#204`, `#153` with exact commit ref. |
+
+---
+
+### Z. Active Priority Queue (Strict ~25–35 Min Waves)
 
 #### P0 — Completed Quick CLI UX Polish (10-Min Neon Direct + Codex `high` Audit + `1m 57s` Host-TU Rebuild!)
 | ID | Task | Status | Verified Results |
 |---|---|---|---|
 | **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `daemon.py`, `cli/test_b70.py`, `serve/test_universal_server.py`) | **DONE (Live 2-Card Verified)** | Neon direct + Codex `high` audit (`1m 41s`, all 5 findings fixed) + `1m 57s` incremental host-TU rebuild (`0` warnings, `0` spills): `--p2p auto\|off` & `--no-p2p` override `B70_TP_P2P` when set (honor env when omitted), print `p2p=auto\|off` in `--print-dispatch`, exit `2` on invalid/attached values, forward cleanly through `b70 run`/`serve`/`switch`/`load`/`daemon.py` & `universal_server.py` (with `B70_TP_P2P` fallback for older bundles). `cli` `66/66` OK, `serve` `57/57` OK; **LIVE `2× XeBit4` (Cards 0,1): default auto-P2P == `--no-p2p` 100% BIT-EXACT (`len=664`), `TOTAL_NEW_GPU_FAULTS=0`!** |
 
-#### P1 — Next High-ROI Parallel Feature Waves (Wave-9I NEXT!)
+#### P1 — Next High-ROI Parallel Feature Waves (Wave-9J NEXT!)
 | Tier / ID | Task | Why / Impact |
 |---|---|---|
-| **T2-2b (W9I-A)** | **Wire `VmmKvPool` (`shared/xe2_vmm_kv.hpp`) into `Qwen4Graph` (`B70_VMM_KV=1`, opt-in/auto for `wide_slots > 1` or `max_ctx >= 16K`)** | Turns our verified 2 MiB Hardware-MMU Paged KV Pool into massive live Qwen4 VRAM savings (e.g. `8 × 32K` / `4 × 64K` virtual slots sharing a tiny physical pool, zero changes to flat-pointer QSA kernels, 0-ULP bit-exact!). |
-| **PRs + Release (W9I-B)** | **Fold Clean High-Value PRs (`#213` LFM3 topology guard, `#192` Qwen4 PLE incremental hash, `#203` Inkling lookup room, `#204` Inkling snapshot drain, `#153` LocalMaxxing stream guard) + `arcane-v1.2-universal` Release Packaging (`make-release.sh` + `manifest.json`)** | Cleans up the open PR queue and packages `arcane-v1.2-universal` (`94 MiB`, `3.5×` smaller than `v1.1`, 6 new models, `25.9×` HTTP preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill, Hardware-MMU 2 MiB Paged KV)! |
+| **T2-2c (W9J-A)** | **Hardware-MMU `2 MiB` Paged KV for `Inkling2Graph` & `Gemma4Graph` / `Lfm3Graph` (`shared/xe2_vmm_kv.hpp`) + Qwen4 Dual-Slot `C=2` DFlash-2 (`ndiff=0`)** | Extends `-5+ GiB` 256K/1M-ctx Hardware-MMU Paged KV savings across Inkling (`1M` ctx!) & Gemma-4/LFM3, AND unlocks dual-slot `C=2` DFlash-2 fitting in less VRAM than static `C=1`! |
+| **Release v1.2 (W9J-B)** | **Build & Verify `arcane-v1.2-universal` Zero-OneAPI Release Bundle (`make-release.sh` + `manifest.json` + `cli/b70_cli/catalog.py` promotions for Gemma-4 E4B, MiniCPM5-2B, LFM3-1.7B-NVFP4, Inkling IQ2_S, Ternary-Bonsai 27B) + Close/Fold Remaining Clean PRs (`#192`, `#194`, `#196`, `#198`, `#199`, `#202`, `#205`, `#211`)** | Ships the massive `v1.1` (`326 MiB`) -> `v1.2` (`94 MiB`, `3.5×` smaller, 6 new models, `-5.8 GiB` 256K Hardware-MMU Paged KV, `25.9×` HTTP preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill)! |
 | **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: `df2_lm_head` already sharded `0.049 ms` on 4×; 131K QSA radix top-512 `13.9×` DONE in W8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
 | **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
 | **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |

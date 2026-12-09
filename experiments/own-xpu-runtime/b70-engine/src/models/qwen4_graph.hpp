@@ -23,6 +23,9 @@
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
+#if defined(B70_HAS_L0_BCS_INTEROP)
+#include "../../../shared/xe2_vmm_kv.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -549,6 +552,12 @@ public:
     };
 
     struct RankState {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        std::unique_ptr<VmmKvPool> vmm_kv;
+        int vmm_slots_per_buffer = 1;
+        // Largest safe exclusive token position across every K/V buffer for each sequence.
+        std::array<int, MAX_WIDE_SLOTS> vmm_slot_committed{};
+#endif
         unsigned reducer_phase = 0; // Both host reducers rendezvous before a phase can be used again.
         DevWeight tok_embd;
         DevWeight lm_head;                // vocab-sharded [E, v_count]
@@ -1480,6 +1489,9 @@ public:
     TPBcsPipe bcs_pipe;              // zero-extra-thread raw Level Zero BCS pipeline (destroyed before devs!)
 #endif
     std::vector<RankState> ranks;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    std::vector<size_t> vmm_row_bytes; // per attention layer, including the optionally unsharded blk.40
+#endif
     std::vector<sycl::event> ple_upload_evs;
     std::vector<sycl::event> tok_upload_evs;
     std::vector<sycl::event> slot_upload_evs;
@@ -1937,6 +1949,7 @@ public:
             ranks[r].layers.resize(total_layers_to_load);
         }
 
+        init_vmm_kv(total_layers_to_load);
         const bool external_mtp = !gguf.mtp_override.tensors.empty();
         const int native_end = external_mtp ? std::min(n_trunk, total_layers_to_load) : total_layers_to_load;
         load_canonical_layers(gguf, stage, 0, native_end, false);
@@ -2015,6 +2028,116 @@ public:
         ple_vram_init();
     }
 
+    bool is_recurrent_layer(int l) const {
+        return l < static_cast<int>(cfg.layer_is_recurrent.size()) ? cfg.layer_is_recurrent[l]
+            : (l < n_trunk && (l + 1) % cfg.full_attn_interval != 0);
+    }
+
+    int layer_kv_heads(int l) const {
+        return tp_local_mtp && l >= n_trunk ? cfg.n_kv_heads : kv_local;
+    }
+
+    void init_vmm_kv(int layer_count) {
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool forced = mode == "1" || mode == "true" || mode == "on";
+        if (!forced && mode != "auto") {
+            std::fprintf(stderr, "[Qwen4] unknown B70_VMM_KV=%s; using static KV\n", env);
+            return;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        std::vector<int> layers;
+        size_t static_bytes = 0, max_row = 0;
+        for (int l = 0; l < layer_count; ++l) {
+            if (is_recurrent_layer(l)) continue;
+            const size_t dim = static_cast<size_t>(layer_kv_heads(l)) * cfg.head_dim;
+            const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+            layers.push_back(l);
+            vmm_row_bytes.push_back(row);
+            max_row = std::max(max_row, row);
+            const size_t scale_row = q8_kv ? dim / 32 * sizeof(sycl::half) : 0;
+            static_bytes += 2 * (row + scale_row) * slot_ctx * wide_slots;
+        }
+        if (layers.empty() || (!forced && static_bytes < (256ULL << 20))) return;
+        for (const auto& d : devs) {
+            if (!vmm_supported(d.q) || !d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+                std::fprintf(stderr, "[Qwen4] VMM KV unavailable on card %d; using static KV on all ranks\n", d.card_idx);
+                return;
+            }
+        }
+
+        const int buffers = 2 * static_cast<int>(layers.size());
+        const size_t stride = max_row * slot_ctx;
+        const bool same_width = std::all_of(vmm_row_bytes.begin(), vmm_row_bytes.end(),
+                                             [max_row](size_t row) { return row == max_row; });
+        // Reserve every rank before publishing any pointers. Failure on one rank falls back on all.
+        try {
+            for (int r = 0; r < tp; ++r) {
+                auto& rk = ranks[r];
+                auto& d = devs[r];
+                const size_t limit = d.vram_limit();
+                const size_t reserve = d.total_mem() - limit;
+                auto make_pool = [&](int slots_per_buffer) {
+                    return std::make_unique<VmmKvPool>(d.q, buffers * slots_per_buffer,
+                        stride * (wide_slots / slots_per_buffer), limit, reserve);
+                };
+                // Independent wide slots must have exactly the stride the existing kernels use.
+                // Mixed TP widths or a rounded stride use one flat reservation per K or V instead.
+                if (wide_slots > 1 && same_width && stride % vmm_detail::min_page == 0) {
+                    rk.vmm_kv = make_pool(wide_slots);
+                    if (rk.vmm_kv->slot_va_size() == stride) rk.vmm_slots_per_buffer = wide_slots;
+                    else rk.vmm_kv.reset();
+                }
+                if (!rk.vmm_kv) rk.vmm_kv = make_pool(1);
+            }
+        } catch (const std::exception& e) {
+            for (auto& rk : ranks) rk.vmm_kv.reset();
+            std::fprintf(stderr, "[Qwen4] VMM KV reservation failed (%s); using static KV on all ranks\n", e.what());
+            return;
+        }
+        for (int r = 0; r < tp; ++r) {
+            auto& rk = ranks[r];
+            const int n = rk.vmm_slots_per_buffer;
+            for (size_t a = 0; a < layers.size(); ++a) {
+                auto& lw = rk.layers[layers[a]];
+                const int first = 2 * static_cast<int>(a) * n;
+                void* k = rk.vmm_kv->slot_ptr(first);
+                void* v = rk.vmm_kv->slot_ptr(first + n);
+                if (q8_kv) {
+                    lw.k_q8 = static_cast<int8_t*>(k);
+                    lw.v_q8 = static_cast<int8_t*>(v);
+                } else {
+                    lw.k_f16 = static_cast<sycl::half*>(k);
+                    lw.v_f16 = static_cast<sycl::half*>(v);
+                }
+            }
+            constexpr double mib = 1048576.0;
+            std::fprintf(stderr, "[Qwen4] VMM Paged KV active (reserved=%.2f MiB VA, physical=%.2f MiB, "
+                         "page=%g MiB) on card %d\n", rk.vmm_kv->slot_va_size() * buffers * n / mib,
+                         rk.vmm_kv->total_physical_allocated_bytes() / mib, rk.vmm_kv->page_size() / mib,
+                         devs[r].card_idx);
+        }
+#else
+        (void)layer_count;
+        if (forced) std::fprintf(stderr, "[Qwen4] Level Zero VMM unavailable; using static KV\n");
+#endif
+    }
+
+    void alloc_layer_kv(int r, LayerShard& lw) {
+        const size_t elems = static_cast<size_t>(wide_slots) * slot_ctx * lw.kv_heads * cfg.head_dim;
+        if (q8_kv) {
+            if (!lw.k_q8) lw.k_q8 = devs[r].alloc_dev<int8_t>(elems);
+            lw.k_sc = devs[r].alloc_dev<sycl::half>(elems / 32);
+            if (!lw.v_q8) lw.v_q8 = devs[r].alloc_dev<int8_t>(elems);
+            lw.v_sc = devs[r].alloc_dev<sycl::half>(elems / 32);
+        } else if (!lw.k_f16) {
+            lw.k_f16 = devs[r].alloc_dev<sycl::half>(elems);
+            lw.v_f16 = devs[r].alloc_dev<sycl::half>(elems);
+        }
+    }
+
     // GGUF and external MTP on either base format share the same tensor-type dispatch and TP slicing.
     template<class Weights>
     void load_canonical_layers(const Weights& gguf, std::vector<uint8_t>& stage, int first_layer,
@@ -2025,9 +2148,7 @@ public:
 
         for (int l = first_layer; l < end_layer; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
-            bool is_rec = (l < static_cast<int>(cfg.layer_is_recurrent.size()))
-                              ? cfg.layer_is_recurrent[l]
-                              : ((l < n_trunk) && ((l + 1) % cfg.full_attn_interval != 0));
+            const bool is_rec = is_recurrent_layer(l);
             bool is_ple_l = (l < static_cast<int>(cfg.layer_is_ple.size())) && cfg.layer_is_ple[l];
             const bool local_mtp_layer = tp_local_mtp && (l >= n_trunk);
             const int r_end = tp;
@@ -2092,9 +2213,7 @@ public:
                     auto& lw = ranks[r].layers[l];
                     const bool unsharded = (tp == 1) || local_mtp_layer;
                     lw.h_heads  = unsharded ? cfg.n_heads    : h_local;
-                    lw.kv_heads = unsharded ? cfg.n_kv_heads : kv_local;
-                    const int l_kv_dim  = lw.kv_heads * cfg.head_dim;
-                    const int l_kv_blks = l_kv_dim / 32;
+                    lw.kv_heads = layer_kv_heads(l);
                     int kv_head_start = (cfg.n_kv_heads >= tp) ? (r * kv_local) : (r / ranks_per_kv);
                     int kv_row0 = kv_head_start * cfg.head_dim;
 
@@ -2112,18 +2231,7 @@ public:
                     if (qn_ti) lw.q_norm = upload_norm(r, *qn_ti, hf_layout);
                     if (kn_ti) lw.k_norm = upload_norm(r, *kn_ti, hf_layout);
 
-                    const size_t layer_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
-                    size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
-                    if (!q8_kv) {
-                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                    } else {
-                        size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
-                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                    }
+                    alloc_layer_kv(r, lw);
 
                     if (layer_qsa) {
                         lw.has_qsa = true;
@@ -3056,6 +3164,7 @@ public:
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int ranks_per_kv = (cfg.n_kv_heads < tp) ? (tp / cfg.n_kv_heads) : 1;
 
+        init_vmm_kv(total_layers_to_load);
         for (int l = 0; l < total_layers_to_load; ++l) {
             const bool is_mtp_l = (l >= n_trunk);
             if (is_mtp_l && !sf.mtp_override.tensors.empty()) {
@@ -3065,7 +3174,7 @@ public:
             const std::string pfx = is_mtp_l
                 ? "mtp.layers.0."
                 : ("model.language_model.layers." + std::to_string(l) + ".");
-            const bool is_rec   = cfg.layer_is_recurrent[static_cast<size_t>(l)];
+            const bool is_rec   = is_recurrent_layer(l);
             const bool is_ple_l = cfg.layer_is_ple[static_cast<size_t>(l)];
             const bool local_mtp_layer = tp_local_mtp && is_mtp_l;
 
@@ -3106,9 +3215,7 @@ public:
                     auto& lw = ranks[r].layers[l];
                     const bool unsharded = (tp == 1) || local_mtp_layer;
                     lw.h_heads  = unsharded ? cfg.n_heads    : h_local;
-                    lw.kv_heads = unsharded ? cfg.n_kv_heads : kv_local;
-                    const int l_kv_dim  = lw.kv_heads * cfg.head_dim;
-                    const int l_kv_blks = l_kv_dim / 32;
+                    lw.kv_heads = layer_kv_heads(l);
                     const int kv_head_start = (cfg.n_kv_heads >= tp) ? (r * kv_local) : (r / ranks_per_kv);
                     const int kv_row0 = kv_head_start * cfg.head_dim;
                     if (is_xe) {
@@ -3143,18 +3250,7 @@ public:
                     lw.q_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.q_norm.weight"), 1.0f);
                     lw.k_norm = devs[r].upload_sf_f32(sf.require(pfx + "self_attn.k_norm.weight"), 1.0f);
 
-                    const size_t layer_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
-                    const size_t kv_elems = layer_kv_pos * static_cast<size_t>(l_kv_dim);
-                    if (!q8_kv) {
-                        lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                        lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                    } else {
-                        const size_t sc_elems = layer_kv_pos * static_cast<size_t>(l_kv_blks);
-                        lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                        lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                        lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                    }
+                    alloc_layer_kv(r, lw);
                     if (layer_qsa) {
                         lw.has_qsa = true;
                         if (is_xe) {
@@ -4068,6 +4164,15 @@ public:
             }
         }
         for (int r = 0; r < tp; ++r) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            auto& rk = ranks[r];
+            if (rk.vmm_kv) {
+                devs[r].q.wait_and_throw();
+                rk.vmm_slot_committed.fill(0);
+                const int count = 2 * static_cast<int>(vmm_row_bytes.size()) * rk.vmm_slots_per_buffer;
+                for (int i = 0; i < count; ++i) rk.vmm_kv->release_slot(i);
+            }
+#endif
             ranks[r].reducer_phase = 0;
             ranks[r].active_conv_slab = 0;
             ranks[r].active_ssm_slab  = 0;
@@ -4096,7 +4201,14 @@ public:
 
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override {
-        size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
+        size_t bytes = 0;
+        for (const auto& d : devs) bytes += d.total_vram_bytes;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        // Recycled unmapped pages still occupy VRAM until the pool destroys their handles.
+        for (const auto& rk : ranks)
+            if (rk.vmm_kv) bytes += rk.vmm_kv->total_physical_allocated_bytes();
+#endif
+        return bytes;
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
@@ -6891,6 +7003,7 @@ private:
     // 1x Inline-token Layer-40 MTP block: passes tok in register (InlineTokens8, ZERO H2D memcpy!)
     // and writes (best_id [, max_logit, sum_exp]) into rk.d_draft_prob[0..2] (12B packed D2H when want_prob!).
     void run_mtp_layers_inline_rank0(int32_t tok, const float* h_in_dev, int mtp_pos0, bool want_prob) {
+        ensure_vmm_kv_rank(0, 0, mtp_pos0 + 1);
         auto& q = devs[0].q;
         auto& rk = ranks[0];
         ProfAccum* pr = prof_for_rank(0);
@@ -6982,7 +7095,37 @@ private:
         }
     }
 
+    // Callers validate positions before launch. Cache the common page-rounded prefix in tokens:
+    // the replicated MTP layer can reach a page boundary before a sharded trunk layer.
+    void ensure_vmm_kv_rank(int r, int slot, int end_pos) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        auto& rk = ranks[r];
+        if (!rk.vmm_kv || end_pos <= rk.vmm_slot_committed[slot]) return;
+        if (end_pos > slot_ctx) throw std::out_of_range("Qwen4 VMM KV position exceeds slot context");
+        const int n = rk.vmm_slots_per_buffer;
+        const size_t start = n == 1 ? static_cast<size_t>(slot) * slot_ctx : 0;
+        const int offset = n == 1 ? 0 : slot;
+        size_t common_end = static_cast<size_t>(slot_ctx);
+        for (size_t a = 0; a < vmm_row_bytes.size(); ++a) {
+            const size_t row = vmm_row_bytes[a];
+            const size_t needed = (start + end_pos) * row;
+            const int k = 2 * static_cast<int>(a) * n + offset;
+            const size_t k_bytes = rk.vmm_kv->ensure_committed(k, needed, true);
+            const size_t v_bytes = rk.vmm_kv->ensure_committed(k + n, needed, true);
+            common_end = std::min(common_end, std::min(k_bytes, v_bytes) / row - start);
+        }
+        rk.vmm_slot_committed[slot] = static_cast<int>(common_end);
+#else
+        (void)r; (void)slot; (void)end_pos;
+#endif
+    }
+
     void stage_wide_rows(int r, const int32_t* slots, const int32_t* positions, int rows) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (ranks[r].vmm_kv) {
+            for (int i = 0; i < rows; ++i) ensure_vmm_kv_rank(r, slots[i], positions[i] + 1);
+        }
+#endif
         const size_t bytes = sizeof(int32_t) * static_cast<size_t>(rows);
         // The MTP layout uses host slot spans for QSA, GDN and PLE. No kernel
         // reads d_slots/d_pos in that layout, even when runtime draft depth is zero.
@@ -7006,6 +7149,7 @@ private:
                                   bool compute_last_logit, int32_t* out_draft_tok, PreAttnArFn&& pre_attn_ar,
                                   ArgmaxProbResult* out_prob = nullptr, bool wide = false) {
         validate_token_ids(tokens, M, cfg.vocab_size);
+        if (!wide) ensure_vmm_kv_rank(r, 0, mtp_pos0 + M); // wide draft/resync already staged by slot
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -7574,6 +7718,7 @@ private:
             if (pr) pr->add_event("embed_init", tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
         }
         if (wide) stage_wide_rows(r, slots, pos_arr, M);
+        else ensure_vmm_kv_rank(r, 0, pos0 + M); // includes pipelined prefill and all verify rows
         {
             ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr,
