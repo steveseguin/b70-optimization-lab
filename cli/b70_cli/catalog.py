@@ -36,7 +36,7 @@ B70_RUNTIME_RELEASE = {
 
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "lfm2", "lfm3", "qwen35", "qwen4exp"})
+B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "lfm3", "qwen35", "qwen4exp"})
 B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp"})
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 
