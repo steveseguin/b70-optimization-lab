@@ -30,3 +30,39 @@ b70 serve /path/to/any-model.gguf              # Gemma 4, Qwen 3.5/3.6/3.8, Llam
 # Or build from source (requires Intel oneAPI icpx)
 bash experiments/own-xpu-runtime/b70-engine/scripts/build.sh experiments/own-xpu-runtime/b70-engine/build/b70_engine
 ```
+
+
+## Experimental Arc B580/B570 developer build (Battlemage G21)
+
+The released Arc Pro B70 build still defaults to `intel_gpu_bmg_g31`. For kernel development on Intel's [Arc B580/B570 G21 target](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-1/ahead-of-time-compilation.html), use an installed oneAPI toolchain that advertises `intel_gpu_bmg_g21`:
+
+```bash
+B70_AOT_TARGET=intel_gpu_bmg_g21 B70_REUSE_OBJ=0 \
+  bash experiments/own-xpu-runtime/b70-engine/scripts/build.sh
+```
+
+That builds `/tmp/arcane-g21-build/arcane-g21` with a separate `obj-g21` directory. For a custom output path use a separate directory from B70 builds. Use `B70_AOT_TARGET`, not `-fsycl-targets` in the compile-only `B70_CFLAGS`. G21 uses the active oneAPI toolchain by default instead of automatically selecting the project's staged G31-tuned ocloc; explicitly set `B70_USE_NEO2644_OCLOC=1` only for a separately pinned comparison. This mode does not change release packaging, the CLI's installed engine, or GPU selection.
+
+Before relying on this build, verify the embedded device image targets G21, isolate one G21 device, and compare the same small GGUF, flags, prompt, and generated token IDs against a known-good B70 build. Include one kernel canary relevant to the code you plan to develop, with device faults and build spill/scratch diagnostics recorded. A successful host option test does not establish compatibility or performance on the card.
+
+### Fast iteration vs. G21 AOT validation
+
+For kernel iteration, the existing `build_dev.sh` is a separate, portable SPIR-V JIT path. It doesn't need `B70_AOT_TARGET`; the selected card and driver compile the kernels at runtime. A successful JIT test is useful, but it does not validate the G21 ahead-of-time (AOT) image or its spill/scratch behavior.
+
+```bash
+bash experiments/own-xpu-runtime/b70-engine/scripts/build_dev.sh /tmp/arcane-g21-dev/arcane_dev
+```
+
+For an AOT canary that needs **no model download**, compile the existing XeBit4 shared-expert test for G21. Set `G21_CARD` to the intended card's Level Zero index under PCI device ordering and confirm the test's printed device name before interpreting the result.
+
+```bash
+: "${G21_CARD:?Set G21_CARD to the verified Level Zero index of the G21 card}"
+icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -O2 -std=c++20 -Wall -Wextra \
+  -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt \
+  -Wno-overriding-option experiments/own-xpu-runtime/shared/test_shexp_hc_gpu.cpp \
+  -o /tmp/arcane-g21-shexp-gate
+ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZE_AFFINITY_MASK="$G21_CARD" \
+  ONEAPI_DEVICE_SELECTOR='level_zero:*' /tmp/arcane-g21-shexp-gate gate
+```
+
+A pass checks the shared-expert gate/up and down kernels and HC/FWHT against their references with synthetic inputs. It does not validate every Arcane kernel or replace the full-engine token-parity test above. Keep G31 AOT validation for B70 changes.

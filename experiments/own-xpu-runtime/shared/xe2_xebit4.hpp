@@ -3556,7 +3556,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
 };
 
 // Fused Shared-Expert Gate+Up+SwiGLU for XeBit4 (M=1..6, reuses X_rot from moe_gate_up!)
-template <int M_CONST, int NT, int KS, bool PIPE = false>
+template <int M_CONST, int NT, int KS, bool PIPE = false, bool ROW_SPLIT = false>
 struct ShexpGateUpSwigluXeBit4EsimdKernel {
     const uint32_t* q_pack; // [K/8, 2 * sff]
     const uint16_t* u_pack; // [K/64, 2 * sff]
@@ -3574,7 +3574,9 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
-        const int n0  = static_cast<int>(it.get_group(0)) * NT;
+        const int wg = static_cast<int>(it.get_group(0));
+        const int n0 = ROW_SPLIT ? (wg % (sff / NT)) * NT : wg * NT;
+        const int row0 = ROW_SPLIT ? wg / (sff / NT) : 0;
         const int tid = static_cast<int>(it.get_local_id(0));
         if (n0 >= sff) return;
 
@@ -3629,7 +3631,7 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
                 float sx[M_CONST];
                 #pragma unroll
                 for (int m = 0; m < M_CONST; ++m) {
-                    xv[m] = es::block_load<float, 16>(X_rot + static_cast<size_t>(m) * K + k_g);
+                    xv[m] = es::block_load<float, 16>(X_rot + static_cast<size_t>(row0 + m) * K + k_g);
                     sx[m] = es::reduce<float>(xv[m], std::plus<>{});
                 }
 
@@ -3730,7 +3732,7 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
             const es::simd<float, NT> gv  = acc_g[m] * dg;
             const es::simd<float, NT> uv  = acc_u[m] * du;
             const es::simd<float, NT> sig = 1.0f / (1.0f + es::exp(-gv));
-            es::block_store<float, NT>(act_out + static_cast<size_t>(m) * static_cast<size_t>(sff) + n0, gv * sig * uv);
+            es::block_store<float, NT>(act_out + static_cast<size_t>(row0 + m) * static_cast<size_t>(sff) + n0, gv * sig * uv);
         }
     }
 };
@@ -3761,6 +3763,14 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
         // each thread walks n_urows / 8 = 4 u-rows in series). Wave-9A: at M = 1, PIPE loads the next u-row's weights
         // while the current one computes (load timing only; same arithmetic and order). Card-4 cold-DRAM: M = 1
         // 1.06-1.08x, M = 3 1.00x, M = 8 0.91x, hence M = 1 only.
+        // Wave-9O: M=6 at sff=128 fills 96 WGs with one row per WG. Per-row arithmetic and KS reduction are unchanged.
+        if constexpr (M_CONST == 6) {
+            if (sff == 128) {
+                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 6u * 8u, 8u),
+                    ShexpGateUpSwigluXeBit4EsimdKernel<1, 8, 8, false, true>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+                return;
+            }
+        }
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 8u, 8u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8, (M_CONST == 1)>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
         return;

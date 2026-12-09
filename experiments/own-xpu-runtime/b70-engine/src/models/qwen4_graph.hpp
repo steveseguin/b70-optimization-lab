@@ -1460,6 +1460,21 @@ public:
         }
     };
 
+    /// RAII guard that drains or discards pending io_uring PLE reads if an exception unwinds after submission.
+    struct PleUringGuard {
+        PLEUringReader& reader;
+        bool armed = false;
+        PleUringGuard(PLEUringReader& r, bool on = false) noexcept : reader(r), armed(on) {}
+        void disarm() noexcept { armed = false; }
+        ~PleUringGuard() noexcept {
+            if (armed) {
+                try { reader.drain_discard(); } catch (...) { reader.shutdown(); }
+            }
+        }
+        PleUringGuard(const PleUringGuard&) = delete;
+        PleUringGuard& operator=(const PleUringGuard&) = delete;
+    };
+
     // Host staging buffers, TPAllReduce, PLERowCache, PLEUringReader, & PLEAsyncPool MUST be declared BEFORE devs
     // so they always outlive every device queue (and ple_host_buf/ple_cache/ple_owned_file outlive ple_pool)!
     std::vector<std::vector<int32_t>> slot_token_history;
@@ -4465,6 +4480,25 @@ private:
             }
         }
         enqueue_upload_slot(r, ple_upload_evs[r], dst, src, bytes, retain_upload ? &ple_ev_valid[r] : nullptr);
+    }
+
+    /// Completes pending io_uring PLE reads and uploads ple_host_buf on TP=1 after Layer 0.
+    void finish_tp1_uring_ple_l0(size_t ple_bytes, bool allow_eventless_memcpy, double extra_host_ms = 0.0) {
+        auto& q = devs[0].q;
+        auto& rk = ranks[0];
+        ProfAccum* pr = prof_for_rank(0);
+        const double pt0 = pr ? now_s() : 0.0;
+        ple_uring.finish_pending(this);
+        if (!pr && allow_eventless_memcpy && (allreduce.eventless_memcpy || devs[0].discard_events) && n_trunk > 1) {
+            // The argmax read-back below synchronises the queue before ple_host_buf is reused.
+            sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
+        } else {
+            enqueue_upload_slot(0, ple_upload_evs[0], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[0]);
+            if (pr) {
+                pr->add_host("ple_host_gather", extra_host_ms + (now_s() - pt0) * 1e3);
+                pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
+            }
+        }
     }
 
     template <class PreWaitFn>
@@ -7955,7 +7989,7 @@ private:
             const CurPack ffn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true, nullptr, true, ffn_xn_p_ready, decode_hc && lw.has_shexp, nullptr, nullptr, wide);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
 
-            const bool defer_l0_inline_tp = (l == 0) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight;
+            const bool defer_l0_inline_tp = (l == 0) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
             const bool moe_gpu_barrier = defer_l0_inline_tp &&
                                          use_p2p_allreduce(r, rk.d_partial, x_elems) &&
                                          allreduce.p2p_gpu_barrier_would_run(x_elems, q);
@@ -8036,6 +8070,10 @@ private:
                     // Background PLEAsyncPool ran on spare CCX CPUs throughout ENTIRE Layer 0 (Attn + FFN)!
                     if (r == 0) ple_pool.wait_async();
                     allreduce.barrier.arrive("Qwen4: peer aborted waiting for async PLE gather");
+                } else if (ple_rows == nullptr) {
+                    // External / io_uring Layer-0 PLE gather: rank 0 finishes into ple_host_buf before peer H2D.
+                    if (r == 0) after_l0_hook();
+                    allreduce.barrier.arrive("Qwen4: peer aborted waiting for PLE uring gather");
                 } else if (moe_gpu_barrier) {
                     // GPU-side P2P mailbox barrier queued ALL of Layer 0 (Attn + MoE FFN) with 0 CPU block;
                     // gather disjoint PLE slices in parallel with Layer 0 GPU execution, then sync before H2D.
@@ -8045,7 +8083,7 @@ private:
                 const double ut0 = pr ? now_s() : 0.0;
                 upload_deferred_ple_rank(r, ple_bytes, retain_ple_upload);
                 if (pr) {
-                    const double host_ms = (!async_ple_inflight && !moe_gpu_barrier)
+                    const double host_ms = (!async_ple_inflight && ple_rows != nullptr && !moe_gpu_barrier)
                         ? (l0_ple_host_ms + (now_s() - ut0) * 1e3)
                         : ((now_s() - pt0) * 1e3);
                     pr->add_host("ple_host_gather", host_ms);
@@ -8161,7 +8199,9 @@ public:
 
         const int pos0 = cur_pos;
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
-        const bool use_uring_l0 = has_ple && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled && (M <= 8);
+        static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
+        const bool use_uring_l0 = has_ple && defer_ple_to_l0 && ple_uring.enabled && !ple_vram_on && (M <= 8) &&
+                                  !(tp > 1 && M >= 2 && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available());
         bool async_ple_started = false;
         if (has_ple) {
             for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
@@ -8185,37 +8225,28 @@ public:
         }
 
         int32_t next_tok = -1;
+        PleUringGuard uring_guard{ple_uring, use_uring_l0};
+        double uring_submit_ms = 0.0;
+        if (use_uring_l0) {
+            const int n_ple_rows = M * cfg.ple_n_heads;
+            const double st0 = prof_for_rank(0) ? now_s() : 0.0;
+            compute_ple_rows_window(pos0, tokens, M, ple_rows_buf.data());
+            ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
+            if (prof_for_rank(0)) uring_submit_ms = (now_s() - st0) * 1e3;
+        }
         allreduce.run_parallel([&](int r) {
             if (use_uring_l0) {
-                auto& q = devs[0].q;
-                auto& rk = ranks[0];
-                ProfAccum* pr = prof_for_rank(0);
-                const int n_ple_rows = M * cfg.ple_n_heads;
+                ProfAccum* pr = prof_for_rank(r);
                 const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
-                double submit_ms = 0.0;
-                {
-                    double st0 = pr ? now_s() : 0.0;
-                    compute_ple_rows_window(pos0, tokens, M, ple_rows_buf.data());
-                    ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
-                    if (pr) submit_ms = (now_s() - st0) * 1e3;
-                }
+                if (tp > 1 && pr && uring_submit_ms > 0.0) pr->add_host("ple_host_gather", uring_submit_ms);
                 auto finish_ple_uring_l0 = [&]() {
-                    double pt0 = pr ? now_s() : 0.0;
-                    ple_uring.finish_pending(this);
-                    if (!pr && compute_logits && (allreduce.eventless_memcpy || devs[0].discard_events) && n_trunk > 1) {
-                        sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-                    } else {
-                        enqueue_upload_slot(0, ple_upload_evs[0], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[0]);
-                        if (pr) {
-                            pr->add_host("ple_host_gather", submit_ms + (now_s() - pt0) * 1e3);
-                            pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
-                        }
-                    }
+                    if (tp > 1) ple_uring.finish_pending(this);
+                    else finish_tp1_uring_ple_l0(ple_bytes, compute_logits, uring_submit_ms);
                 };
-                run_trunk_layers_rank_impl(0, tokens, M, pos0, /*save_snaps=*/false,
+                run_trunk_layers_rank_impl(r, tokens, M, pos0, /*save_snaps=*/false,
                                            nullptr, /*ple_already_prefetched=*/true,
                                            /*async_ple_inflight=*/false, finish_ple_uring_l0,
-                                           nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits);
+                                           nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits || (tp > 1));
             } else {
                 run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr,
@@ -8266,9 +8297,9 @@ public:
             if (compute_logits) {
                 int32_t tok_r = -1;
                 run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
+                if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0; // In-order queue synced at argmax -> PLE upload complete!
                 if (r == 0) {
                     next_tok = tok_r;
-                    if (has_ple && tp == 1) ple_ev_valid[0] = 0; // In-order queue synced at argmax -> PLE upload complete!
                 }
             }
             // DFlash-2 context: committed rows within WIN of prefill end -> drafter K/V ring.
@@ -8277,6 +8308,7 @@ public:
                                       prof_for_rank(r));
             }
         });
+        uring_guard.disarm();
 
         slot_token_history[0].resize(static_cast<size_t>(pos0 + M));
         for (int i = 0; i < M; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = tokens[i];
@@ -9417,14 +9449,13 @@ private:
             for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
         }
 
-        // Wave-8C TP=1 PLE overlap (B70_DF2_PLE_URING=1 default): the anchor's PLE rows (cur_tok at pos0)
+        // Wave-8C/9O TP>=1 PLE overlap (B70_DF2_PLE_URING=1 default): the anchor's PLE rows (cur_tok at pos0)
         // do not depend on the draft, so their io_uring reads are submitted here and run during the draft.
-        // Rows 1..nd follow as soon as the walk returns; everything is finished and uploaded right after
-        // layer 0 is queued (layer 0 takes no PLE input), as forward_chunk's M <= 8 io_uring path does.
-        // The rows and their dequantisation are those of the synchronous path, so the bits are unchanged.
+        // Rank 0 submits rows 1..nd as soon as the walk returns; everything is finished by rank 0 after Layer 0,
+        // synchronized across ranks, and uploaded before Layer 1. The rows and dequantisation bits are unchanged.
         static const bool df2_ple_uring_on = env_flag("B70_DF2_PLE_URING", true);
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
-        const bool use_uring_df2 = df2_ple_uring_on && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled;
+        const bool use_uring_df2 = df2_ple_uring_on && defer_ple_to_l0 && ple_uring.enabled && !ple_vram_on;
         // Wave-8G prompt lookup, on the host before any GPU work. slot_token_history[0] holds positions
         // 0 .. pos0 - 1 here and cur_tok sits at pos0, so the query n-gram is hist[pos0 - (n - 1) .. pos0 - 1] +
         // cur_tok and the proposal is the history that followed its latest earlier occurrence.
@@ -9458,7 +9489,9 @@ private:
             wp.tree_nodes = n_req;
         }
 
+        PleUringGuard uring_guard{ple_uring, false};
         if (use_uring_df2) {
+            uring_guard.armed = true;
             if (use_lookup) {
                 // The whole verify block is known now: submit all 1 + lk_nd rows once (anchor included).
                 compute_ple_rows_window(pos0, lk_toks, 1 + lk_nd, ple_rows_buf.data());
@@ -9539,11 +9572,13 @@ private:
                 if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_ptr);
                 else compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
             } else if (use_uring_df2 && nd > 0 && !use_lookup) {
-                // Drafted rows 1..nd: the anchor rows recomputed here are identical to the ones in flight.
-                // (A lookup step submitted all of its rows before the rank threads started.)
-                if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_rows_buf.data());
-                else compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
-                ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
+                // Drafted rows 1..nd: only rank 0 touches ple_rows_buf / ple_uring (other ranks proceed directly
+                // into Layer 0 and synchronize at Layer-0 end before reading ple_host_buf).
+                if (r == 0) {
+                    if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_rows_buf.data());
+                    else compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
+                    ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
+                }
             }
             int32_t pred[MV_MAX]{};
             float best_vals[MV_MAX]{};
@@ -9567,22 +9602,13 @@ private:
                 if (use_uring_df2) {
                     const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
                     auto finish_ple_uring_l0 = [&]() {
-                        const double pt0 = pr ? now_s() : 0.0;
-                        ple_uring.finish_pending(this);
-                        if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events) && n_trunk > 1) {
-                            // The argmax read-back below synchronises the queue before ple_host_buf is reused.
-                            sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-                        } else {
-                            enqueue_upload_slot(r, ple_upload_evs[r], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[r]);
-                            if (pr) {
-                                pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
-                                pr->add_event("ple_host_gather", ple_upload_evs[r], static_cast<double>(ple_bytes));
-                            }
-                        }
+                        if (tp > 1) ple_uring.finish_pending(this);
+                        else finish_tp1_uring_ple_l0(ple_bytes, true);
                     };
                     run_trunk_layers_rank_impl(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0),
                                                nullptr, /*ple_already_prefetched=*/true,
-                                               /*async_ple_inflight=*/false, finish_ple_uring_l0);
+                                               /*async_ple_inflight=*/false, finish_ple_uring_l0,
+                                               nullptr, nullptr, false, 0, false, /*retain_ple_upload=*/(tp > 1));
                 } else {
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
                                           /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);
@@ -9594,7 +9620,7 @@ private:
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
                 }
             }
-            if (has_ple && tp == 1) ple_ev_valid[0] = 0;  // as the MTP TP=1 path: queue synced at the argmax read-back
+            if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0;  // queue synced at the argmax read-back
             if (pr) pr->add_host("df2_verify", (now_s() - ver_t0) * 1e3);
 
             // 3. Acceptance (identical inputs on every rank -> identical k). delta == 0: exact greedy, emit == pred.
@@ -9642,6 +9668,7 @@ private:
                 final_depth = tdepth;
             }
         });
+        uring_guard.disarm();
 
         // Emitted tokens: accepted drafts (their state is committed) + the exact target argmax of row k - 1.
         // ver_toks[0..k-1] = [cur_tok, emit[0], ..., emit[k-2]] is what the history records below.

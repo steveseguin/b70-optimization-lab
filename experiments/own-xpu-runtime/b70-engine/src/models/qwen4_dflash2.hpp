@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace b70::qdf2 {
@@ -965,15 +966,14 @@ struct TopKStage1K {
     }
 };
 
-// Top-16 stage 2: merge the TOPK_AG sorted chunk lists of a row -> cand_ids / unary (best first).
+// Top-16 stage 2: merge the TOPK_AG sorted chunk lists of a row -> cands (Cand{val, id}, best first).
 struct TopKStage2K {
     static constexpr int WG = TOPK_WG;
     static constexpr int NSG = WG / QSG;
     static_assert(2 * NSG == TOPK_AG, "TopKStage2K: one sub-group merges two chunk lists");
     const float* scratch_val;
     const int32_t* scratch_id;
-    int32_t* cand_ids;
-    float* unary;
+    Cand* cands;
     sycl::local_accessor<float, 1> sm_v;
     sycl::local_accessor<int32_t, 1> sm_i;
     QDF2_KERNEL_PROPS
@@ -1001,21 +1001,18 @@ struct TopKStage2K {
             sycl::group_barrier(it.get_group());
         }
         if (sgi == 0) {
-            const size_t o = static_cast<size_t>(r) * TOPK + static_cast<size_t>(ln);
-            cand_ids[o] = acc.id;
-            unary[o] = acc.val;
+            cands[static_cast<size_t>(r) * TOPK + static_cast<size_t>(ln)] = acc;
         }
     }
 };
 
 // Selector score with GGUF Q8_0 codebooks (one work-group of 16 SG16s per draft step s; sub-group = predecessor,
-// lane = successor): score[s][p][k] = unary[s][k] + sum_r prev[pred_p][r] * gate[s][r] * next[cand_k][r]
+// lane = successor): score[s][p][k] = cands[s][k].val + sum_r prev[pred_p][r] * gate[s][r] * next[cand_k][r]
 // in strict ascending r order (pred of step 0 = anchor). Non-finite or out-of-vocab -> -inf.
 struct SelectorScoreK {
     static constexpr int WG = TOPK * QSG;
     const float* gate;
-    const int32_t* cand_ids;
-    const float* unary;
+    const Cand* cands;
     const uint8_t* prev_cb;
     const uint8_t* next_cb;
     float* scores;
@@ -1035,24 +1032,24 @@ struct SelectorScoreK {
             for (int idx = li; idx < TOPK * SCORE_R_TILE; idx += WG) {
                 const int pp = idx / SCORE_R_TILE;
                 const int rr = idx % SCORE_R_TILE;
-                const int32_t pid = (s == 0) ? anchor_id : cand_ids[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(pp)];
+                const int32_t pid = (s == 0) ? anchor_id : cands[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(pp)].id;
                 const float pr = (pid >= 0 && pid < VOCAB) ? read_q8_0_dev(prev_cb, pid, r0 + rr) : 0.0f;
                 pred_s[pp * SCORE_R_TILE + rr] = pr * gs[r0 + rr];
             }
             for (int idx = li; idx < TOPK * SCORE_R_TILE; idx += WG) {
                 const int kk = idx / SCORE_R_TILE;
                 const int rr = idx % SCORE_R_TILE;
-                const int32_t sid = cand_ids[static_cast<size_t>(s) * TOPK + static_cast<size_t>(kk)];
+                const int32_t sid = cands[static_cast<size_t>(s) * TOPK + static_cast<size_t>(kk)].id;
                 succ_s[rr * TOPK + kk] = (sid >= 0 && sid < VOCAB) ? read_q8_0_dev(next_cb, sid, r0 + rr) : 0.0f;
             }
             sycl::group_barrier(it.get_group());
             for (int rr = 0; rr < SCORE_R_TILE; ++rr) acc = acc + pred_s[p * SCORE_R_TILE + rr] * succ_s[rr * TOPK + ln];
             sycl::group_barrier(it.get_group());
         }
-        const int32_t pred_id = (s == 0) ? anchor_id : cand_ids[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(p)];
-        const int32_t succ_id = cand_ids[static_cast<size_t>(s) * TOPK + static_cast<size_t>(ln)];
-        const bool ids_ok = (pred_id >= 0 && pred_id < VOCAB && succ_id >= 0 && succ_id < VOCAB);
-        const float u = unary[static_cast<size_t>(s) * TOPK + static_cast<size_t>(ln)];
+        const int32_t pred_id = (s == 0) ? anchor_id : cands[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(p)].id;
+        const Cand succ = cands[static_cast<size_t>(s) * TOPK + static_cast<size_t>(ln)];
+        const bool ids_ok = (pred_id >= 0 && pred_id < VOCAB && succ.id >= 0 && succ.id < VOCAB);
+        const float u = succ.val;
         float out_val = -INFINITY;
         if (ids_ok && is_finite_f32(u) && is_finite_f32(acc)) {
             const float sum = u + acc;
@@ -1223,6 +1220,7 @@ public:
     struct RankBufs {
         std::array<LayerW, NL> L{};
         int proposal_slot = -1;              // top-k and selector scratch belong to the most recent forward
+        int gate_n = 0;                      // rank 0: >0 when b.gate was precomputed for gate_n rows in forward_topk_rank
         ::b70::DevWeight fc;                 // [E][FCAT]
         float* hidden_norm = nullptr;
         float* final_norm = nullptr;
@@ -1251,12 +1249,9 @@ public:
         int lm_cap = 0;
         float* tk_sv = nullptr;              // [MAX_DRAFT][TOPK_AG][TOPK]
         int32_t* tk_si = nullptr;
-        int32_t* cand_ids = nullptr;         // [MAX_DRAFT][TOPK]
-        float* unary = nullptr;
+        Cand* cands = nullptr;               // [MAX_DRAFT][TOPK] packed {val, id} for 1-transfer D2H/H2D
         float* gate = nullptr;               // rank 0: [MAX_DRAFT][R]
         float* scores = nullptr;             // rank 0: [MAX_DRAFT][TOPK][TOPK]
-        std::array<int32_t, MAX_DRAFT * TOPK> h_top_ids{};
-        std::array<float, MAX_DRAFT * TOPK> h_top_vals{};
     };
 
     enum class WeightMode { Q4, Q8, BF16 };
@@ -1406,8 +1401,10 @@ public:
             b.logits = zalloc(static_cast<size_t>(MAX_DRAFT) * static_cast<size_t>(b.lm_cap));
             b.tk_sv = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK_AG * TOPK);
             b.tk_si = d.alloc_dev<int32_t>(static_cast<size_t>(MAX_DRAFT) * TOPK_AG * TOPK);
-            b.cand_ids = d.alloc_dev<int32_t>(static_cast<size_t>(MAX_DRAFT) * TOPK);
-            b.unary = zalloc(static_cast<size_t>(MAX_DRAFT) * TOPK);
+            static_assert(std::is_trivially_copyable_v<Cand> && sizeof(Cand) == sizeof(float) + sizeof(int32_t),
+                          "qdf2::Cand must be a packed 8-byte struct");
+            b.cands = d.alloc_dev<Cand>(static_cast<size_t>(MAX_DRAFT) * TOPK);
+            d.q.memset(b.cands, 0, static_cast<size_t>(MAX_DRAFT) * TOPK * sizeof(Cand));
             if (r == 0) {
                 b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
                 b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"));
@@ -1544,6 +1541,7 @@ public:
         auto& b = rb[static_cast<size_t>(r)];
         if (lm.v_cnt > b.lm_cap) throw std::out_of_range("qdf2: LM-head slice exceeds the logits buffer");
         b.proposal_slot = slot;
+        b.gate_n = 0;
         const int Mb = n + 1;
         const float eps = cfg.rms_eps;
 
@@ -1668,6 +1666,13 @@ public:
             ::b70::launch_rmsnorm(q, b.x + E, b.final_norm, y1, n, E, eps);
         }
 
+        // Hoist rank 0's selector hidden GEMM right after df2_trunk while y1 is hot in L2 so b.gate finishes
+        // before read_topk_rank() drains the queue (0-ULP bit-exact: neither y1 nor b.gate changes below).
+        if (r == 0) {
+            ::b70::ScopedProfSink sel_sink(pr, "df2_select");
+            ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, y1, b.gate, R, E, n);
+        }
+
         // Target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of it) and per-row top-16.
 
         // Shortlist: prefix rows land at b.logits + lay.pre_off (ld lay.pre_ld), tail rows at b.logits + lay.tail_off
@@ -1711,8 +1716,7 @@ public:
             const int id2 = use_sl ? sl.tail_start : 0;
             float* sv = b.tk_sv;
             int32_t* si = b.tk_si;
-            int32_t* cid = b.cand_ids;
-            float* un = b.unary;
+            Cand* cs = b.cands;
             ::b70::prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> sm_v(TopKStage1K::NSG * TOPK, h);
                 sycl::local_accessor<int32_t, 1> sm_i(TopKStage1K::NSG * TOPK, h);
@@ -1723,44 +1727,47 @@ public:
                 sycl::local_accessor<float, 1> sm_v(TopKStage2K::NSG * TOPK, h);
                 sycl::local_accessor<int32_t, 1> sm_i(TopKStage2K::NSG * TOPK, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TopKStage2K::WG, TopKStage2K::WG),
-                               TopKStage2K{sv, si, cid, un, sm_v, sm_i});
+                               TopKStage2K{sv, si, cs, sm_v, sm_i});
             }));
         }
+        if (r == 0) b.gate_n = n;
     }
 
-    // D2H of this rank's top-16 rows (blocking; ordinary pageable host memory owned by RankBufs).
+    // D2H of this rank's top-16 rows (blocking; single packed Cand transfer into caller's host buffer).
     void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr, int slot = 0) {
+        if (!out) throw std::invalid_argument("qdf2: null topk output buffer");
         auto& b = rb[static_cast<size_t>(r)];
         check_proposal_slot(b, slot);
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
-        ::b70::prof_emit(q.memcpy(b.h_top_ids.data(), b.cand_ids, cnt * sizeof(int32_t)));
-        ::b70::prof_emit(q.memcpy(b.h_top_vals.data(), b.unary, cnt * sizeof(float)));
+        ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
         q.wait_and_throw();
-        for (size_t i = 0; i < cnt; ++i) out[i] = Cand{b.h_top_vals[i], b.h_top_ids[i]};
     }
 
-    // Rank 0: selector gate + bilinear score over the (merged) top-16 lattice, D2H, greedy walk.
+    // Rank 0: selector gate (if not already hoisted) + bilinear score over the (merged) top-16 lattice, D2H, greedy walk.
     // merged == nullptr: rank 0's own device top-16 is already global (TP=1).
     // pr (B70_PROF=1): the selector GEMM, score kernel and copies land in the "df2_select" bucket.
     WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp,
                             ::b70::ProfAccum* pr = nullptr, int slot = 0) {
         auto& b = rb[0];
         check_proposal_slot(b, slot);
+        const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink sel_sink(pr, "df2_select");
         if (merged) {
-            for (int i = 0; i < n * TOPK; ++i) {
-                h_ids_[static_cast<size_t>(i)] = merged[i].id;
-                h_vals_[static_cast<size_t>(i)] = merged[i].val;
+            for (size_t i = 0; i < cnt; ++i) {
+                h_ids_[i] = merged[i].id;
+                h_cands_[i] = merged[i];
             }
-            ::b70::prof_emit(q.memcpy(b.cand_ids, h_ids_.data(), static_cast<size_t>(n) * TOPK * sizeof(int32_t)));
-            ::b70::prof_emit(q.memcpy(b.unary, h_vals_.data(), static_cast<size_t>(n) * TOPK * sizeof(float)));
+            ::b70::prof_emit(q.memcpy(b.cands, h_cands_.data(), cnt * sizeof(Cand)));
         }
-        ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, b.y + E, b.gate, R, E, n);
+        const int pre_gate_n = b.gate_n;
+        b.gate_n = 0;
+        if (pre_gate_n != n) {
+            ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, b.y + E, b.gate, R, E, n);
+        }
         {
             const float* gt = b.gate;
-            const int32_t* cid = b.cand_ids;
-            const float* un = b.unary;
+            const Cand* cs = b.cands;
             const uint8_t* cp = b.cb_prev;
             const uint8_t* cn = b.cb_next;
             float* sc = b.scores;
@@ -1768,12 +1775,17 @@ public:
                 sycl::local_accessor<float, 1> pred_s(TOPK * SCORE_R_TILE, h);
                 sycl::local_accessor<float, 1> succ_s(SCORE_R_TILE * TOPK, h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * SelectorScoreK::WG, SelectorScoreK::WG),
-                               SelectorScoreK{gt, cid, un, cp, cn, sc, anchor, pred_s, succ_s});
+                               SelectorScoreK{gt, cs, cp, cn, sc, anchor, pred_s, succ_s});
             }));
         }
-        ::b70::prof_emit(q.memcpy(h_ids_.data(), b.cand_ids, static_cast<size_t>(n) * TOPK * sizeof(int32_t)));
+        if (!merged) {
+            ::b70::prof_emit(q.memcpy(h_cands_.data(), b.cands, cnt * sizeof(Cand)));
+        }
         ::b70::prof_emit(q.memcpy(h_scores_.data(), b.scores, static_cast<size_t>(n) * TOPK * TOPK * sizeof(float)));
         q.wait_and_throw();
+        if (!merged) {
+            for (size_t i = 0; i < cnt; ++i) h_ids_[i] = h_cands_[i].id;
+        }
         return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
     }
 
@@ -1856,7 +1868,10 @@ private:
     void clear_rings(size_t off, size_t elems, int slot) {
         for (size_t r = 0; r < rb.size(); ++r) {
             auto& b = rb[r];
-            if (slot < 0 || b.proposal_slot == slot) b.proposal_slot = -1;
+            if (slot < 0 || b.proposal_slot == slot) {
+                b.proposal_slot = -1;
+                b.gate_n = 0;
+            }
             for (const auto& layer : b.L) {
                 devs_[r].q.memset(layer.ring_k + off, 0, elems * sizeof(sycl::half));
                 devs_[r].q.memset(layer.ring_v + off, 0, elems * sizeof(sycl::half));
@@ -1865,7 +1880,7 @@ private:
     }
 
     std::array<int32_t, MAX_DRAFT * TOPK> h_ids_{};
-    std::array<float, MAX_DRAFT * TOPK> h_vals_{};
+    std::array<Cand, MAX_DRAFT * TOPK> h_cands_{};
     std::array<float, MAX_DRAFT * TOPK * TOPK> h_scores_{};
 
     // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.
