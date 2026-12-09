@@ -138,23 +138,26 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### O. Active Priority Queue (Strict Fast-Velocity Contract: ~30–60 Min Waves, 1 Deliverable / Turn!)
+### O. Completed Wave-8Z (26-Min Fast-Velocity Wave — 4-TU Parallel Build Split + Native Inkling `universal_server.py` / `planner.py` Migration!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **Z1a** | **4-TU Multi-Source Split (`src/models/qwen4_tu.cpp`, `inkling2_tu.cpp`, `other_models_tu.cpp`, host-only `tools/b70_engine.cpp`, `model_factories.hpp`, `shared/adaptive_mtp_config.hpp`, `ARCHITECTURE.md`) + Hardened `-MMD` & `.stamp` Build Cache (`build.sh`, `build_dev.sh`)** | **DONE (Live 4-TU Verified)** | Opus `high` (`12.5m` + `2.2m` Codex fix pass) + Codex `high` audited (`0` P0, `0` cross-TU ODR/shared-state/destruction defects, all 6 P1/P2 fixed: per-object compiler+flags+ocloc `.stamp`, `flock` `$OBJ_DIR/.build.lock`, Make-escaped `.d` parser, `B70_COMPILE_JOBS` `00` rejection, `build_dev.sh` `B70_CFLAGS` link passthrough, updated `test_inkling_cache_prefix.py` & `test_inkling2_snapshot_capture.py`): `b70_engine_main.o` is now **`773 KiB` host-only (`0` GPU kernel symbols)**, incremental CLI rebuild **`1m 56s` (`116s`)**, clean 4-TU binary **`91 MiB` (`0` warnings, `0` spills)**, removed 2 leftover M9 enum placeholders. |
+| **Z1b** | **Native Inkling-2-Mini Serving Migration (`serve/universal_server.py` + `cli/b70_cli/planner.py` / `downloader.py` / `main.py` / `hardware.py`)** | **DONE (Live HTTP Verified)** | Opus `high` (`6.0m` + `4.5m` Codex fix pass) + Codex `high` audited (all 7 P1/P2 fixed: capability detection keeping pre-M9 `arcane-v1.1-universal` on `server.py`, streaming + non-streaming Inkling `<|content_thinking|>`/`<|content_text|>` split into `reasoning_content` vs `content`, byte-exact jinja chat template, removed legacy `on-card.sh` wrapper on `universal_server.py`, fail-closed `--vision` until HTTP `I` routing wired, honored explicit concurrent `--slots`/`--replicas`/`--replica-cards`, arch-checked `--draft`, fixed `{"reasoning":{"effort":0}}`): **LIVE verified on Card 4** (`universal_server.py --draft --spec 7`: `/health` `arch=inkling2`, `spec=dflash2`, `observed_spec_depth=7`; `/v1/chat/completions` cleanly split `content='391'` from `reasoning_content`, `0` leaked markers, `TOTAL_NEW_GPU_FAULTS=0`!). |
+
+---
+
+### P. Active Priority Queue (Strict Fast-Velocity Contract: ~30–45 Min Waves, 1 Deliverable / Turn!)
 
 #### P0 — PR Backlog Status (42 PRs Merged!)
 - **Merged into `origin/main` (`45dd6552f6` + `3f12afe375` + `96d1195012` + `526f658427`, 42 PRs):** `#127`, `#141–#143`, `#145–#152`, `#154–#159`, `#161–#174`, `#176`, `#178–#183`, `#185`, `#188–#189`.
-- **Remaining Open to Triage After Wave-8Z Reorg:** `#144`, `#153`, `#190`, `#192`, `#194`, `#196`, `#198–#200`, `#202–#204`, plus old Dependabot `#79`/`#80`.
+- **Remaining Open to Triage:** `#144`, `#153`, `#190`, `#192`, `#194`, `#196`, `#198–#200`, `#202–#204`, plus old Dependabot `#79`/`#80`.
 
-#### P1 — Wave-8Z (NEXT — Dedicated Post-`M9` Refactor, Zero Feature Mix, ~30–45 Min!)
-| ID | Task | Status | Why / Impact |
-|---|---|---|---|
-| **REORG** | **Post-`M9` Arcane Directory & Multi-TU Reorganization + `planner.py` Native Inkling Serve** (inspired by `SergiioB/xe-serve` clean layout) | **NEXT (Wave-8Z)** | Split `b70_engine_main.cpp` into 3–4 parallel AOT TUs (`qwen4_tu`, `inkling2_tu`, `other_models_tu`, `cli_main_tu`) so incremental AOT builds drop from **`5m 20s` -> `~1.5–2 min`**, organize `b70-engine/` cleanly (`kernels/`, `models/`, `runtime/`, `serve/`, `tests/`), migrate `cli/b70_cli/planner.py` Inkling serve path to `universal_server.py`, and remove the 2 leftover `inkling2-retired-m9-*` enum placeholders. |
-
-#### P2 — Post-Reorg Qwen4 & Framework Turbo Waves (Strict 1-Deliverable / ~30–45 Min Turns!)
+#### P1 — Wave-9A (NEXT — Fast 30–45 Min Single-Deliverable Qwen4 Turbo Wave!)
 | Tier / ID | Task | Why / Impact |
 |---|---|---|
-| **T1-2 (W9A)** | **Official Qwen4-35B-A3B `"1207"` MTP Weights (`--mtp-weights` override) + Multi-Slot Batched MTP (`C=1..4`)** (HF shards 31–33 + `xe-serve` v0.9.0) | Official refreshed MTP head (main weights untouched -> identical output quality; `d1 ~51% -> 77–81%`, `d2 30–44% -> 64–86%`, `+16–25%` speed); batched MTP lifts `C=2` `+67.5%` & `C=4` `+24.9%` at `ndiff=0`. |
-| **T1-3 (W9B)** | **TP-Distributed `df2_lm_head` Over Level Zero P2P** (`tolewis/TensorFold` `#6796`/`#6386`/`#6756`) | Shards DFlash-2 drafter vocab head across TP=2/4 ranks over P2P, pushing `4× XeBit4` lossless `434+ -> 460+ tok/s`. |
-| **T1-4 (W9C)** | **Fused `route_topk + compact` & Fused `hc_down`/`hc_upmix` (`K8` + `TensorFold` `#6772`) + Qwen4 NVFP4 QAT KV (`Q1`)** | Removes launch & VRAM overhead in MoE routing/HC combine (`0` SLM, `ACT[256]` in registers) + 4× context capacity (512K–1M on 1× B70). |
+| **T1-3 (W9A-A)** | **TP-Distributed `df2_lm_head` Over Level Zero P2P** (`tolewis/TensorFold` `#6796`/`#6386`/`#6756`, `qwen4_dflash2.hpp` / `qwen4_graph.hpp`) | Shards DFlash-2 drafter vocab head across TP=2/4 ranks over P2P, directly pushing `4× XeBit4` lossless `434+ -> 460+ tok/s` (`0 ULP` bit-exact!). |
+| **T1-2 (W9A-B)** | **Official Qwen4-35B-A3B `"1207"` MTP Weights (`--mtp-weights` override) + Multi-Slot Batched MTP (`C=1..4`)** (HF shards 31–33 + `xe-serve` v0.9.0) | Official refreshed MTP head (main weights untouched -> identical output quality; `d1 ~51% -> 77–81%`, `d2 30–44% -> 64–86%`, `+16–25%` speed); batched MTP lifts `C=2` `+67.5%` & `C=4` `+24.9%` at `ndiff=0`. |
+| **T1-4 (W9B)** | **Fused `route_topk + compact` & Fused `hc_down`/`hc_upmix` (`K8` + `TensorFold` `#6772`) + Qwen4 NVFP4 QAT KV (`Q1`)** | Removes launch & VRAM overhead in MoE routing/HC combine (`0` SLM, `ACT[256]` in registers) + 4× context capacity (512K–1M on 1× B70). |
 | **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: 131K QSA radix top-512 select `13.9×` & short-prompt QSA skip DONE in Wave-8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
 | **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
 | **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |

@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "adaptive_mtp_config.hpp"
+
 #ifndef B70_SHARED_HOST_ONLY
   #include "device.hpp"
   #include "xe2_fa2_esimd.hpp"
@@ -384,16 +386,8 @@ inline ArgmaxProbResult combine_tp_argmax_prob(
     return res;
 }
 
-// 100% Lossless Confidence-Gated Adaptive MTP configuration & per-draft stopping decision.
+// 100% Lossless Confidence-Gated Adaptive MTP configuration (adaptive_mtp_config.hpp) & per-draft stopping decision.
 // Target trunk always verifies with exact greedy argmax over full vocab -> 0% quality loss!
-struct AdaptiveMtpConfig {
-    bool  enabled     = false;
-    float tau_step    = 0.70f; // stop drafting further once p_max_d < tau_step
-    float tau_cum     = 0.30f; // stop drafting further once discounted cum_prob < tau_cum
-    float tau_skip    = 0.0f;  // if > 0 and d == 0 && p_max_0 < tau_skip, skip draft 0 (verify M=1 only)
-    float depth_decay = 0.70f; // per-step Markov confidence discount for recursive drafts d >= 1
-    bool  drop_tail   = true;  // if true and stopping due to cum_prob < tau_cum (d > 0), drop low-conf tail draft d
-};
 
 struct AdaptiveMtpStepDecision {
     bool  keep_draft    = true;  // whether to include draft d in the verify batch (cur_nd = d + 1 vs d)

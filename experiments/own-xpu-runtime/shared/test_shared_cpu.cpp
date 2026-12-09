@@ -4469,17 +4469,16 @@ static void test_cli_args() {
     using B = cli::Backend;
     for (size_t n : {size_t(1), size_t(2), size_t(4)}) {
         assert(cli::check_topology(B::InklingNative, n, 1).empty());
-        assert(cli::check_topology(B::InklingLegacySingle, n, 1).empty());
     }
     for (size_t n : {size_t(0), size_t(3), size_t(5), size_t(8)}) {
         assert(!cli::check_topology(B::InklingNative, n, 1).empty());
-        assert(!cli::check_topology(B::InklingLegacySingle, n, 1).empty());
     }
     assert(cli::check_topology(B::InklingNativeWide, 1, 32).empty() && !cli::check_topology(B::InklingNativeWide, 1, 33).empty() &&
            !cli::check_topology(B::InklingNativeWide, 1, 0).empty() && !cli::check_topology(B::InklingNativeWide, 2, 4).empty());
-    assert(cli::check_topology(B::InklingLegacyWide, 1, 8).empty() && !cli::check_topology(B::InklingLegacyWide, 2, 8).empty());
     assert(cli::check_topology(B::Universal, 3, 1).empty() && !cli::check_topology(B::Universal, 0, 1).empty());
     assert(std::string(cli::backend_name(B::InklingNativeWide)) == "inkling2-wide-native");
+    assert(std::string(cli::backend_name(B::InklingNative)) == "inkling2-native" &&
+           std::string(cli::backend_name(B::Universal)) == "b70-universal");
     // Serve fields: validated whole before anything changes.
     const auto f = cli::split_fields("F 1  2\t3\r");
     assert(f.size() == 4 && f[0] == "F" && f[3] == "3");

@@ -12,6 +12,8 @@ HARNESS = r"""
 #include <fstream>
 
 using namespace b70::ink_state;
+namespace ink_state = b70::ink_state;  // production names, as inside namespace b70
+using b70::env_int;
 using Ids = std::vector<int32_t>;
 static size_t read_bytes;
 extern "C" ssize_t __real_read(int, void*, size_t);
@@ -58,7 +60,8 @@ struct Subject {
         size_t restored = 0, evaluated = 0;
         double restore_ms = 0, keep_ms = 0;
     } last_prefill;
-    Graph* ink() { return &g; }
+    Subject* impl = this;
+    static Graph* ink(Graph* p) { return p; }
     int32_t feed(const Ids& ids, size_t from) {
         assert(from == static_cast<size_t>(g.pos));
         g.pos = int(ids.size());
@@ -149,14 +152,22 @@ int main(int argc, char** argv) {
 """
 
 
+def production_prefill(source):
+    """NativeInklingEngine::prefill (out of line in src/models/inkling2_tu.cpp since Wave-8Z), as an in-class member."""
+    cpp = source.read_text()
+    head = "int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks)"
+    start = cpp.index("\n" + head) + 1
+    end = cpp.index("\nint32_t NativeInklingEngine::feed(", start)
+    return cpp[start:end].replace("NativeInklingEngine::prefill(", "prefill(", 1)
+
+
 def main():
-    cpp = (ENGINE / "tools/b70_engine.cpp").read_text()
-    start = cpp.index("    int32_t prefill(const std::vector<int32_t>& toks)")
-    end = cpp.index("    int32_t feed(", start)
+    snippet = production_prefill(ENGINE / "src/models/inkling2_tu.cpp")
+    assert "load_file_checked_prefix" in snippet
     with tempfile.TemporaryDirectory() as d:
         work = Path(d)
         test, exe = work / "test.cpp", work / "test"
-        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", cpp[start:end]))
+        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", snippet))
         flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
                  if os.getenv("SANITIZE") == "1" else [])
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",

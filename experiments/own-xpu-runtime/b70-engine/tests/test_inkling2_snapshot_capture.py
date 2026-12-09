@@ -8,6 +8,8 @@ import tempfile
 ENGINE = Path(__file__).resolve().parents[1]
 HARNESS = r"""
 using namespace b70::ink_state;
+namespace ink_state = b70::ink_state;  // production names, as inside namespace b70
+using b70::env_int;
 using Ids = std::vector<int32_t>;
 struct Graph {
     int pos = 0;
@@ -51,7 +53,8 @@ struct Subject {
         size_t restored = 0, evaluated = 0;
         double restore_ms = 0, keep_ms = 0;
     } last_prefill;
-    Graph* ink() { return &g; }
+    Subject* impl = this;
+    static Graph* ink(Graph* p) { return p; }
     int32_t feed(const Ids& ids, size_t from) {
         assert(from == static_cast<size_t>(g.pos));
         g.pos = int(ids.size());
@@ -117,12 +120,18 @@ int main(int argc, char** argv) {
 """
 
 
-def main():
-    source = Path(sys.argv[1]) if len(sys.argv) > 1 else ENGINE / "tools/b70_engine.cpp"
+def production_prefill(source):
+    """NativeInklingEngine::prefill (out of line in src/models/inkling2_tu.cpp since Wave-8Z), as an in-class member."""
     cpp = source.read_text()
-    start = cpp.index("    int32_t prefill(const std::vector<int32_t>& toks)")
-    end = cpp.index("    int32_t feed(", start)
-    snippet = cpp[start:end]
+    head = "int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks)"
+    start = cpp.index("\n" + head) + 1
+    end = cpp.index("\nint32_t NativeInklingEngine::feed(", start)
+    return cpp[start:end].replace("NativeInklingEngine::prefill(", "prefill(", 1)
+
+
+def main():
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 else ENGINE / "src/models/inkling2_tu.cpp"
+    snippet = production_prefill(source)
     assert "last_prefill" in snippet
     prelude = """#include "inkling2_cache.hpp"
 #include <cassert>

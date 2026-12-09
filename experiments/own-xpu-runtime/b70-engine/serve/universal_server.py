@@ -21,6 +21,7 @@ import json
 import json.encoder
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -103,6 +104,101 @@ class ThinkStreamSplitter:
         rem = self._buf
         self._buf = ""
         return (rem, "") if self.in_think else ("", rem)
+
+
+INKLING_MARKERS = (
+    "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>",
+    "<|content_model_end_sampling|>",
+)
+
+
+class InklingStreamSplitter:
+    """Routes Inkling-2-Mini output by its structural markers, like the pre-M9 server.py Parts parser:
+    <|message_model|>[name]<|content_thinking|>...<|end_message|> -> reasoning_content and
+    <|content_text|>...<|end_message|> -> content. No <|...|> marker ever reaches either field; the role head
+    (optional name after <|message_model|>) and text between parts are dropped; text written before the first marker
+    is kept as content so no output is lost. Markers are matched in the decoded text (the handler maps the marker
+    token ids to their marker strings) and may span pieces."""
+
+    _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
+    _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
+
+    def __init__(self) -> None:
+        self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
+        self._buf = ""
+
+    def can_emit_plain_piece(self) -> bool:
+        return False  # every piece goes through marker routing
+
+    def _route(self, text: str) -> tuple[str, str]:
+        if self.kind == "think":
+            return text, ""
+        if self.kind in ("text", "other", "lead"):
+            return "", text
+        return "", ""
+
+    def _marker(self, m: str) -> None:
+        if m == "<|message_model|>":
+            self.kind = "head"
+        elif m == "<|content_thinking|>":
+            self.kind = "think"
+        elif m == "<|content_text|>":
+            self.kind = "text"
+        elif m in ("<|end_message|>", "<|content_model_end_sampling|>") or m.startswith("<|message_"):
+            self.kind = None
+        elif m.startswith("<|content_"):
+            # Other parts (e.g. tool calls) are not parsed here yet: keep their text visible, never the marker.
+            self.kind = "other"
+        # Any other <|...|> special token is dropped without changing state.
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        self._buf += chunk
+        rc, txt = [], []
+        pos = 0
+        for m in self._MARKER_RE.finditer(self._buf):
+            r, t = self._route(self._buf[pos:m.start()])
+            rc.append(r)
+            txt.append(t)
+            self._marker(m.group(0))
+            pos = m.end()
+        rest = self._buf[pos:]
+        pm = self._PARTIAL_RE.search(rest)
+        keep = rest[pm.start():] if pm else ""
+        r, t = self._route(rest[:len(rest) - len(keep)])
+        rc.append(r)
+        txt.append(t)
+        self._buf = keep
+        return "".join(rc), "".join(txt)
+
+    def flush(self) -> tuple[str, str]:
+        rem, self._buf = self._buf, ""
+        return self._route(rem)
+
+
+def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
+    """Token id -> marker string for the Inkling structural markers that encode to one special token."""
+    out: dict[int, str] = {}
+    for mk in INKLING_MARKERS:
+        try:
+            if isinstance(tok, NativeEngineTokenizer):
+                ids = tok.encode(mk, parse_special=True, worker=worker)
+            else:
+                ids = tok.encode(mk, parse_special=True)
+        except Exception:
+            continue
+        if len(ids) == 1:
+            out[ids[0]] = mk
+    return out
+
+
+def split_inkling_output(text: str) -> tuple[str, str]:
+    """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
+    sp = InklingStreamSplitter()
+    r1, t1 = sp.push(text)
+    r2, t2 = sp.flush()
+    return r1 + r2, t1 + t2
 
 
 class TokHelper:
@@ -489,6 +585,124 @@ def _format_qwen4_segments(
     return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
 
 
+INKLING2_ARCHS = ("inkling2", "inkling2_loop")
+# Inkling-2-Mini chat_template.jinja effort_map (the GGUF's tokenizer.chat_template); unset -> 0.9.
+_INKLING_EFFORT_MAP = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+_INKLING_EFFORT_ALIASES = {"off": "none", "disabled": "none", "false": "none", "no": "none", "0": "none"}
+_INKLING_ROLE_TOKEN = {"user": "<|message_user|>", "assistant": "<|message_model|>",
+                       "system": "<|message_system|>", "tool": "<|message_tool|>"}
+
+
+def _resolve_inkling_effort(req: dict[str, Any]) -> float:
+    """Inkling-2 thinking effort in [0, 0.99], with the pre-M9 server.py precedence: thinking switched off
+    (enable_thinking/thinking false, thinking.type=disabled) or a "<model>-chat" name -> none; else reasoning_effort
+    (named or numeric; chat_template_kwargs, top level, or reasoning.effort); else the template default 0.9."""
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    thinking = req.get("thinking")
+    off = False
+    for val, name in ((req.get("enable_thinking"), "enable_thinking"), (ctk.get("enable_thinking"), "enable_thinking"),
+                      (thinking if not isinstance(thinking, dict) else None, "thinking")):
+        if val is not None and not _parse_strict_bool(val, name):
+            off = True
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        off = True
+    if off or str(req.get("model") or "").endswith("-chat"):
+        return 0.0
+    raw: Any = ctk.get("reasoning_effort", req.get("reasoning_effort"))
+    if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
+        raw = req["reasoning"]["effort"]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0.9
+    if isinstance(raw, bool):
+        raise ChatRequestError(f"Unsupported reasoning_effort {raw!r} for Inkling-2")
+    if isinstance(raw, (int, float)):
+        num = float(raw)
+    else:
+        key = str(raw).strip().lower()
+        key = _INKLING_EFFORT_ALIASES.get(key, key)
+        if key not in _INKLING_EFFORT_MAP:
+            raise ChatRequestError(
+                f"Unknown reasoning_effort {raw!r}; expected one of {', '.join(_INKLING_EFFORT_MAP)} or a number in [0, 0.99]"
+            )
+        num = _INKLING_EFFORT_MAP[key]
+    if not (0.0 <= num <= 0.99):
+        raise ChatRequestError("reasoning_effort must be in [0.0, 0.99]")
+    return num
+
+
+def _format_inkling2_segments(
+    messages: list[dict[str, Any]], effort: float, tools: Any = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Text turns of the Inkling-2-Mini chat_template.jinja (no generation prompt: the model writes its own
+    <|message_model|> head). Tools, tool calls and image parts are refused rather than rendered approximately."""
+    if tools:
+        raise ChatRequestError("tools are not yet supported by universal_server for Inkling-2")
+    segs: list[tuple[str, bool]] = []
+    eff_txt = "0" if effort == 0.0 else repr(float(effort))
+
+    def emit_effort() -> None:
+        segs.append(("<|message_system|><|content_text|>", True))
+        segs.append((f"Thinking effort level: {eff_txt}", False))
+        segs.append(("<|end_message|>", True))
+
+    effort_emitted = False
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role not in _INKLING_ROLE_TOKEN:
+            raise ChatRequestError(f"Unknown message role: {role}")
+        if not effort_emitted and role != "system":
+            emit_effort()
+            effort_emitted = True
+        if role == "assistant" and m.get("tool_calls"):
+            raise ChatRequestError("assistant tool_calls are not yet supported by universal_server for Inkling-2")
+        name = str(m.get("name") or "") if role in ("tool", "assistant") else ""
+        if role == "tool" and not name and m.get("tool_call_id"):
+            raise ChatRequestError("tool messages need a name for Inkling-2 in universal_server")
+
+        def head(kind: str) -> None:
+            segs.append((_INKLING_ROLE_TOKEN[role], True))
+            if name:
+                segs.append((name, False))
+            segs.append((kind, True))
+
+        rc = m.get("reasoning_content") if role == "assistant" else None
+        if rc:
+            head("<|content_thinking|>")
+            segs.append((str(rc), False))
+            segs.append(("<|end_message|>", True))
+        content = m.get("content")
+        if content is None:
+            pass  # The template renders no text part for a missing/null content.
+        elif isinstance(content, str):
+            text = content
+            if text or not (role == "assistant" and rc):
+                head("<|content_text|>")
+                segs.append((text, False))
+                segs.append(("<|end_message|>", True))
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    text = part
+                elif isinstance(part, dict) and part.get("type", "text") in ("text", "input_text"):
+                    text = part.get("text") if isinstance(part.get("text"), str) else ""
+                elif isinstance(part, dict) and part.get("type") in ("image", "input_image", "image_url"):
+                    raise ChatRequestError("image input is not yet supported by universal_server for Inkling-2")
+                else:
+                    ptype = part.get("type") if isinstance(part, dict) else type(part).__name__
+                    raise ChatRequestError(f"Unsupported content part type: {ptype}")
+                head("<|content_text|>")
+                segs.append((text, False))
+                segs.append(("<|end_message|>", True))
+        else:
+            raise ChatRequestError("message content must be a string or a list of parts")
+        if role == "assistant":
+            segs.append(("<|content_model_end_sampling|>", True))
+    if not effort_emitted:
+        emit_effort()
+    return segs, ["<|content_model_end_sampling|>"], False
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -524,6 +738,13 @@ def format_chat_segments(
         if effort is None:
             effort = "high" if enable_thinking else "off"
         return _format_qwen4_segments(messages, effort, preserve_thinking, _msg_text)
+
+    if arch in INKLING2_ARCHS:
+        if reasoning_effort is None:
+            num = 0.9 if enable_thinking else 0.0
+        else:
+            num = _resolve_inkling_effort({"reasoning_effort": reasoning_effort})
+        return _format_inkling2_segments(messages, num)
 
     if arch == "phi3":
         for m in messages:
@@ -682,6 +903,39 @@ def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int) ->
         raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
 
 
+def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int, mtp: int, slots: int) -> None:
+    """M9 native Inkling-2-Mini: --draft <dflash2.gguf> [--spec 1..7] and --vision <mmproj.gguf>, one sequence only."""
+    if draft:
+        if dflash:
+            raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
+        if slots > 1:
+            raise ValueError(f"--draft requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no drafter")
+        if mtp > 0:
+            raise ValueError(f"--draft and --mtp {mtp} are mutually exclusive (Inkling-2 has no MTP head)")
+        if spec < 1 or spec > 7:
+            raise ValueError(f"Invalid --spec {spec}; expected 1..7 with --draft")
+    if vision and slots > 1:
+        raise ValueError(f"--vision requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no vision encoder")
+
+
+def validate_vision_arg(vision: str) -> None:
+    """HTTP image input is not routed to the engine yet: fail closed rather than load an unusable projector."""
+    if vision:
+        raise ValueError(
+            "--vision is not supported yet: universal_server.py does not route HTTP image input to the engine, "
+            "so loading the mmproj would only waste VRAM. Serve Inkling-2 text-only (omit --vision)."
+        )
+
+
+def validate_draft_arch(draft: str, arch: str) -> None:
+    """--draft is the Inkling-2 DFlash-2 drafter: refuse it for any other loaded architecture."""
+    if draft and arch not in INKLING2_ARCHS:
+        raise ValueError(
+            f"--draft (Inkling-2 DFlash-2 drafter) requires an Inkling-2 model, but the engine loaded arch={arch!r}"
+            " (use --dflash for Qwen4)"
+        )
+
+
 def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
     """Old workers do not reuse prefixes. New workers report restored and evaluated rows."""
     words = fed.split()
@@ -729,6 +983,8 @@ class EngineWorker:
         speed_topk: int | None = None,
         speed_delta: float | None = None,
         decode_wire: str | None = None,
+        draft: str = "",
+        vision: str = "",
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -738,6 +994,7 @@ class EngineWorker:
             raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
         validate_decode_wire(decode_wire, mode)
         validate_dflash_args(dflash, dflash_spec, mtp, slots)
+        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots)
 
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
@@ -764,6 +1021,10 @@ class EngineWorker:
             extra.extend(["--slots", str(slots)])
         if dflash:
             extra.extend(["--dflash", dflash, "--spec", str(dflash_spec)])
+        if draft:
+            extra.extend(["--draft", draft, "--spec", str(dflash_spec)])
+        if vision:
+            extra.extend(["--vision", vision])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -805,8 +1066,10 @@ class EngineWorker:
         self.slots = max(1, slots)
         self.tp = len(card_list) or 1
         self.dflash = dflash
-        self.dflash_spec = dflash_spec if dflash else 0
-        self.spec_kind = "dflash2" if dflash else ("mtp" if mtp > 0 else "none")
+        self.draft = draft
+        self.vision = vision
+        self.dflash_spec = dflash_spec if (dflash or draft) else 0
+        self.spec_kind = "dflash2" if (dflash or draft) else ("mtp" if mtp > 0 else "none")
         # Compatibility fields can fall back to requested settings. Keep native evidence separate.
         self.observed_spec_kind: str | None = None
         self.observed_spec_depth: int | None = None
@@ -1465,6 +1728,8 @@ def _spawn_replicas(
     speed_topk: int | None = None,
     speed_delta: float | None = None,
     decode_wire: str | None = None,
+    draft: str = "",
+    vision: str = "",
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -1488,6 +1753,8 @@ def _spawn_replicas(
             speed_topk=speed_topk,
             speed_delta=speed_delta,
             decode_wire=decode_wire,
+            draft=draft,
+            vision=vision,
         )
         try:
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
@@ -1555,7 +1822,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1, no --mtp > 0)")
-    ap.add_argument("--dflash-spec", type=int, default=7, help="DFlash-2 maximum drafts per step 1..7 (default 7)")
+    ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=7,
+                    help="DFlash-2 maximum drafts per step 1..7 for --dflash (Qwen4) or --draft (Inkling-2) (default 7)")
+    ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF (--slots 1; not with --dflash)")
+    ap.add_argument("--vision", default="", help="Inkling-2-Mini vision mmproj GGUF (--slots 1)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
     return ap
@@ -1610,6 +1880,8 @@ def make_http_handler(
                     "mtp_tau_cum": primary_eng.mtp_tau_cum,
                     "spec": primary_eng.spec_kind,
                     "dflash_spec": primary_eng.dflash_spec,
+                    "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
+                    "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
                     "observed_spec_kind": primary_eng.observed_spec_kind,
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
@@ -1648,10 +1920,16 @@ def make_http_handler(
             gen_n = 0
             try:
                 is_chat = (self.path == "/v1/chat/completions")
+                inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
+                marker_ids: dict[int, str] = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 started_in_think = False
                 if is_chat:
                     messages = req.get("messages") or []
-                    if eng.arch == "qwen4exp":
+                    if eng.arch in INKLING2_ARCHS:
+                        segs, stop_strs, started_in_think = _format_inkling2_segments(
+                            messages, _resolve_inkling_effort(req), tools=req.get("tools"),
+                        )
+                    elif eng.arch == "qwen4exp":
                         effort = _resolve_reasoning_effort(req)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=(effort != "off"),
@@ -1716,7 +1994,9 @@ def make_http_handler(
                     self.send_header("Connection", "close")
                     self.end_headers()
                     utf8_dec = Utf8StreamDecoder()
-                    think_split = ThinkStreamSplitter(started_in_think)
+                    think_split: Any = (
+                        InklingStreamSplitter() if inkling_chat else ThinkStreamSplitter(started_in_think)
+                    )
                     cancel_ev = threading.Event()
                     frame_buf: list[bytes] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
@@ -1763,6 +2043,13 @@ def make_http_handler(
                             frame_buf.append(sse_pre_rc + _enc_str(rc).encode("utf-8") + sse_suf)
 
                     def on_tok(tid: int) -> None:
+                        if inkling_chat:
+                            mk = marker_ids.get(tid)
+                            piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
+                            if piece:
+                                rc, txt = think_split.push(piece)
+                                _emit(rc, txt)
+                            return
                         if (
                             think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
@@ -1812,18 +2099,28 @@ def make_http_handler(
                         cancel_ev.set()
                 else:
                     out_bytes = bytearray()
+
+                    def collect(tid: int) -> None:
+                        mk = marker_ids.get(tid) if inkling_chat else None
+                        out_bytes.extend(mk.encode("utf-8") if mk is not None else tok.piece_bytes(tid))
+
                     gen_n, finish_reason = replica.generate_with_reason(
                         prompt_ids,
                         max_tokens,
                         stop_ids,
-                        lambda tid: out_bytes.extend(tok.piece_bytes(tid)),
+                        collect,
                         on_prefill=note_prefill,
                     )
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
-                        if started_in_think:
+                        if inkling_chat:
+                            reasoning, content = split_inkling_output(full_text)
+                            msg["content"] = content
+                            if reasoning:
+                                msg["reasoning_content"] = reasoning
+                        elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
                                 msg["reasoning_content"] = full_text[:idx]
@@ -1894,6 +2191,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--slots must be 1..64 (got {args.slots})")
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots)
+        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
+        validate_vision_arg(args.vision)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -1936,11 +2235,18 @@ def main(argv: list[str] | None = None) -> int:
         speed_topk=args.speed_topk,
         speed_delta=args.speed_delta,
         decode_wire=args.decode_wire,
+        draft=args.draft,
+        vision=args.vision,
     )
 
     with ExitStack() as resources:
         _register_close(resources, "replica pool", pool.close)
         eng = pool.primary.engine
+        try:
+            validate_draft_arch(args.draft, eng.arch)
+        except ValueError as exc:
+            print(f"[universal_server] error: {exc}", file=sys.stderr, flush=True)
+            return 2
         tok_mode = "native"
         tok: Any = None
         want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())

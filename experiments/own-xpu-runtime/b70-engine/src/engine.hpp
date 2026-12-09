@@ -1,17 +1,20 @@
 #pragma once
 // engine.hpp — Unified Xe2 B70 Runtime Façade
-// Dispatches GGUF models onto thin per-architecture graphs backed by experiments/own-xpu-runtime/shared/:
+// Dispatches GGUF models onto thin per-architecture graphs backed by experiments/own-xpu-runtime/shared/.
+// Host-only: the graphs live in their own translation units (src/models/*_tu.cpp, Wave-8Z) and are reached through
+// models/model_factories.hpp, so this header pulls in no SYCL kernel header:
 //   - DenseGraph  : llama, qwen2, qwen3, phi3, qwen3moe  (1x/2x/4x TP, XMX prefill, wide batch B<=32)
 //   - Gemma4Graph : gemma4 dense (12B) & MoE (26B-A4B)   (1x, SWA+Global HD=512, XMX prefill, wide batch B<=32)
 //   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
 //   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
 
+#include "../../shared/dispatch_m.hpp"
 #include "../../shared/gguf.hpp"
+#include "../../shared/platform.hpp"
 #include "../../shared/safetensors.hpp"
-#include "models/dense_graph.hpp"
-#include "models/gemma4_graph.hpp"
-#include "models/qwen35_graph.hpp"
-#include "models/qwen4_graph.hpp"
+#include "../../shared/adaptive_mtp_config.hpp"
+#include "models/model_factories.hpp"
+#include "models/model_graph.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -67,7 +70,7 @@ public:
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                graph = make_qwen4_graph_safetensors(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
                                                      dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
@@ -77,40 +80,23 @@ public:
             cfg = gguf.cfg;
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
-            if (cfg.arch != "qwen4exp") {
-                bool all_neo_2644 = false;
-                if (cards.size() > 1) {
-                    try {
-                        auto gpus = enumerate_intel_gpus();
-                        all_neo_2644 = !cards.empty();
-                        for (int c : cards) {
-                            if (c < 0 || c >= static_cast<int>(gpus.size()) || !l0_driver_at_least_neo_26_44(gpus[c])) {
-                                all_neo_2644 = false;
-                                break;
-                            }
-                        }
-                    } catch (...) {
-                        all_neo_2644 = false;
-                    }
-                }
-                xebit4_set_multi_gpu(cards.size() > 1, all_neo_2644);
-            }
+            if (cfg.arch != "qwen4exp") engine_set_shared_multi_gpu(cards);   // other_models_tu.cpp
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe") {
-                graph = std::make_unique<DenseGraph>(gguf, cards, max_ctx, q8_kv, wide_slots);
+                graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "gemma4") {
                 if (cards.size() != 1) {
                     throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
                 }
-                graph = std::make_unique<Gemma4Graph>(gguf, cards[0], max_ctx, q8_kv, wide_slots);
+                graph = make_gemma4_graph(gguf, cards[0], max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
-                graph = std::make_unique<Qwen35Graph>(gguf, cards, max_ctx, q8_kv);
+                graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {
-                graph = std::make_unique<Qwen4Graph>(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec);
+                graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
+                                              dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
@@ -227,7 +213,7 @@ public:
     bool apply_quality_mode(QualityMode m, int speed_topk_cfg, float speed_delta_cfg) {
         if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
         ::b70::set_esimd_hc_up_enabled(esimd_hc_up_for_mode(m));
-        ::b70::set_xebit4_int8_prefill_enabled(::b70::xebit4_int8_prefill_for_mode(m));
+        ::b70::engine_apply_xebit4_int8_prefill(m);   // other_models_tu.cpp (xe2_xebit4.hpp stays out of this TU)
         mode = m;
         return true;
     }

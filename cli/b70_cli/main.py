@@ -275,7 +275,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
         print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
-    print(f"Server Python : {rep.server_python or 'not installed (only needed for inkling2; b70-universal uses pure stdlib)'}")
+    print(f"Server Python : {rep.server_python or 'not installed (only needed for pre-M9 inkling2 bundles with bin/ink_run; universal_server.py uses pure stdlib)'}")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")

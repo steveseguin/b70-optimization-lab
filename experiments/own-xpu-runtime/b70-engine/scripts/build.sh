@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD b70_engine binary for Intel Arc Pro B70 from one TU:
-#   - b70_engine_main: Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32),
-#     Qwen4 (qwen4exp), Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 + unified CLI/tokenizer
+# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD b70_engine binary for Intel Arc Pro B70 from four TUs
+# (Wave-8Z), compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
+#   - inkling2_tu.o       : Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32)
+#   - qwen4_tu.o          : Qwen4 (qwen4exp; GGUF + safetensors)
+#   - other_models_tu.o   : Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 (+ shared XeBit4 runtime switches)
+#   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
+# B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
+# beside the object as <obj>.d) are older than it AND whose <obj>.stamp (compiler + ocloc identity, flags incl.
+# B70_CFLAGS, source path) matches this build exactly, so editing one family's graph header recompiles only that
+# family and a flag/toolchain change recompiles everything. An exclusive flock on $OBJ_DIR/.build.lock serializes
+# builds that share an object directory.
 # M9 (2026-12-08): the two legacy Mega-Win #62 wrapper TUs (single and wide) are retired; the
 # historical sources stay under ../inkling2/ for reference only and are no longer compiled or linked here.
 set -euo pipefail
@@ -9,6 +17,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-/tmp/b70-engine-build/b70_engine}"
 OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/obj}"
 mkdir -p "$(dirname "$OUT")" "$OBJ_DIR"
+
+# One build per object directory at a time: overlapping builds would clobber each other's .o/.d.tmp/.rc/.stamp.
+exec 9> "$OBJ_DIR/.build.lock"
+if ! flock -n 9; then
+  echo "==> Waiting for another build holding $OBJ_DIR/.build.lock..."
+  flock 9
+fi
 
 set +u
 if [ "${SETVARS_COMPLETED:-0}" != "1" ]; then
@@ -43,43 +58,132 @@ COMMON_FLAGS=(
 )
 LINK_JOBS="${B70_LINK_JOBS:-2}"
 
+COMPILE_JOBS="${B70_COMPILE_JOBS:-2}"
+if ! [[ "$COMPILE_JOBS" =~ ^[0-9]{1,6}$ ]] || (( 10#$COMPILE_JOBS < 1 )); then
+  echo "build: B70_COMPILE_JOBS must be a positive integer (got '$COMPILE_JOBS')" >&2; exit 2
+fi
+COMPILE_JOBS=$((10#$COMPILE_JOBS))   # normalize "02" -> 2
+# 15 GiB host: about 5 GiB per concurrent heavy icpx -c. Fewer parallel jobs (never fewer than 1) when memory is short.
+if [ "$COMPILE_JOBS" -gt 1 ] && [ $((avail / 5)) -lt "$COMPILE_JOBS" ]; then
+  echo "==> Only $avail GiB host memory available: compiling with $((avail / 5)) job(s) instead of $COMPILE_JOBS"
+  COMPILE_JOBS=$((avail / 5))
+  [ "$COMPILE_JOBS" -ge 1 ] || COMPILE_JOBS=1
+fi
+
+# Toolchain identity for the per-object stamp: resolved icpx and ocloc (which one is on PATH depends on
+# B70_USE_NEO2644_OCLOC/B70_NEO2644_DIR) plus their version banners.
+ICPX_BIN="$(command -v icpx)"
+OCLOC_BIN="$(command -v ocloc || echo none)"
+TOOLCHAIN_ID="icpx=$(readlink -f "$ICPX_BIN")
+$(icpx --version 2>&1)
+ocloc=$( [ "$OCLOC_BIN" = none ] && echo none || readlink -f "$OCLOC_BIN")
+$( [ "$OCLOC_BIN" = none ] || ocloc --version 2>&1)
+ld_library_path=${LD_LIBRARY_PATH:-}"
+
+# obj_stamp <src> <obj>: everything besides the dependency files that decides what the object contains.
+obj_stamp() {
+  printf 'b70-obj-stamp v1\nsrc=%s\nobj=%s\nflags=%s\nb70_cflags=%s\n%s\n' \
+    "$1" "$2" "${COMMON_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
+}
+
+# Make-syntax dependency parser for <obj>.d: honours line continuations and the escapes the compiler writes
+# (backslash-space, backslash-hash, $$), so paths with spaces survive. Prints one prerequisite per line and fails on
+# anything it cannot represent (a newline in a path, no rule at all).
+DEP_PARSER='
+import sys
+text = open(sys.argv[1], encoding="utf-8", errors="surrogateescape").read()
+deps, tok, in_target, rules = [], [], True, 0
+def flush():
+    if tok:
+        if not in_target: deps.append("".join(tok))
+        tok.clear()
+i, n = 0, len(text)
+while i < n:
+    c = text[i]
+    if c == "\\" and i + 1 < n and text[i + 1] == "\n": flush(); i += 2; continue
+    if c == "\\" and i + 1 < n and text[i + 1] in " \t#:": tok.append(text[i + 1]); i += 2; continue
+    if c == "$" and i + 1 < n and text[i + 1] == "$": tok.append("$"); i += 2; continue
+    if c == "\n": flush(); in_target = True; i += 1; continue
+    if c in " \t": flush(); i += 1; continue
+    if c == ":" and in_target and (i + 1 == n or text[i + 1] in " \t\n"):
+        tok.clear(); in_target = False; rules += 1; i += 1; continue
+    tok.append(c); i += 1
+flush()
+if not rules or any("\n" in d for d in deps): sys.exit(1)
+sys.stdout.write("".join(d + "\n" for d in deps))
+'
+
+# <obj>.d (make syntax, written by -MMD) lists the source and every non-system header the TU included. The object is
+# fresh only when its stamp matches this build exactly, that list parses, every file in it still exists, and none is
+# newer than the object.
 obj_is_fresh() {
-  local obj="$1"
-  local src="$2"
-  local hdr_roots="$3"
+  local src="$1" obj="$2"
+  local dep="$obj.d" stamp="$obj.stamp"
   [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
-  [ -f "$obj" ] && [ "$obj" -nt "$src" ] || return 1
-  if [ -n "$hdr_roots" ]; then
-    local newer
-    newer=$(find $hdr_roots -maxdepth 4 -type f \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' \) -newer "$obj" 2>/dev/null | head -n 1 || true)
-    [ -z "$newer" ] || return 1
-  fi
-  return 0
+  [ -f "$obj" ] && [ -s "$dep" ] && [ -f "$stamp" ] || return 1
+  [ "$(cat "$stamp")" = "$(obj_stamp "$src" "$obj")" ] || return 1
+  local deps f n=0
+  deps="$(python3 -c "$DEP_PARSER" "$dep")" || return 1
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$f" ] && ! [ "$f" -nt "$obj" ] || return 1
+    n=$((n + 1))
+  done <<< "$deps"
+  [ "$n" -gt 0 ]
 }
 
-compile_tu() {
-  local step="$1"
-  local label="$2"
-  local src="$3"
-  local obj="$4"
-  local hdr_roots="${5:-}"
-  if obj_is_fresh "$obj" "$src" "$hdr_roots"; then
-    echo "==> [$step/1] Reusing cached $(basename "$obj")..."
-    return 0
+# compile_one <label> <src> <obj> <log>: one icpx -c with its dependency list; the exit code goes to <log>.rc.
+compile_one() {
+  set +e   # runs as a background job: always record the exit code instead of dying under set -e
+  local label="$1" src="$2" obj="$3" log="$4"
+  rm -f "$obj.d" "$obj.stamp" "$log.rc"
+  icpx "${COMMON_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MT "$obj" -c "$src" -o "$obj" > "$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$obj.d.tmp" ]; then
+    mv -f "$obj.d.tmp" "$obj.d"
+    obj_stamp "$src" "$obj" > "$obj.stamp"   # written last: a stamp only ever describes a finished object
+  else
+    rm -f "$obj.d.tmp"
   fi
-  echo "==> [$step/1] Compiling $label -> $(basename "$obj") (-Wall -Wextra, intel_gpu_bmg_g31)..."
-  set +e
-  icpx "${COMMON_FLAGS[@]}" ${B70_CFLAGS:-} -c "$src" -o "$obj" 2>&1 \
-    | grep -vE "Compilation from IR|Build succeeded|^$"
-  local rc=${PIPESTATUS[0]}
-  set -e
-  [ "$rc" -eq 0 ] || { echo "ERROR: compilation failed for $label (exit $rc)" >&2; exit "$rc"; }
+  echo "$rc" > "$log.rc"
 }
 
-OBJ_MAIN="$OBJ_DIR/b70_engine_main.o"
-
-compile_tu 1 "b70_engine.cpp (Inkling2/Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN" "$HERE/src $HERE/tools $HERE/../shared"
-LINK_OBJS=("$OBJ_MAIN")
+# name | source | object | label. Heaviest first so the host-only main TU fills the last slot.
+TUS=(
+  "inkling2|$HERE/src/models/inkling2_tu.cpp|$OBJ_DIR/inkling2_tu.o|Inkling-2 native graphs (Inkling2Graph + Inkling2WideGraph)"
+  "qwen4|$HERE/src/models/qwen4_tu.cpp|$OBJ_DIR/qwen4_tu.o|Qwen4 (qwen4exp) graph"
+  "other|$HERE/src/models/other_models_tu.cpp|$OBJ_DIR/other_models_tu.o|Dense / Gemma4 / Qwen35 graphs"
+  "main|$HERE/tools/b70_engine.cpp|$OBJ_DIR/b70_engine_main.o|b70_engine.cpp CLI + UniversalEngine dispatch (host only)"
+)
+LOG_DIR="$OBJ_DIR/logs"
+mkdir -p "$LOG_DIR"
+LINK_OBJS=()
+STARTED=()
+for spec in "${TUS[@]}"; do
+  IFS='|' read -r name src obj label <<< "$spec"
+  LINK_OBJS+=("$obj")
+  if obj_is_fresh "$src" "$obj"; then
+    echo "==> Reusing cached $(basename "$obj") ($label)"
+    continue
+  fi
+  while [ "$(jobs -rp | wc -l)" -ge "$COMPILE_JOBS" ]; do wait -n || true; done
+  echo "==> Compiling $label -> $(basename "$obj") (-Wall -Wextra, intel_gpu_bmg_g31)..."
+  compile_one "$label" "$src" "$obj" "$LOG_DIR/$name.log" &
+  STARTED+=("$name|$label")
+done
+wait
+fail=0
+for entry in "${STARTED[@]}"; do
+  IFS='|' read -r name label <<< "$entry"
+  log="$LOG_DIR/$name.log"
+  grep -vE "Compilation from IR|Build succeeded|^$" "$log" || true
+  rc=$(cat "$log.rc" 2>/dev/null || echo 1)
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: compilation failed for $label (exit $rc; log: $log)" >&2
+    fail="$rc"
+  fi
+done
+[ "$fail" -eq 0 ] || exit "$fail"
 
 echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS)..."
 set +e

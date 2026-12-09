@@ -284,7 +284,7 @@ def detect_intel_gpus(locks_dir: Path | None = None) -> list[GpuInfo]:
 
 
 def find_server_python() -> str | None:
-    """Find a Python interpreter with aiohttp + jinja2 installed (for inkling2 server.py)."""
+    """Find a Python interpreter with aiohttp + jinja2 installed (for the pre-M9 inkling2 server.py only)."""
     cands: list[str] = []
     if os.environ.get("B70_SERVER_PYTHON"):
         cands.append(os.environ["B70_SERVER_PYTHON"])

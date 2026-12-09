@@ -1,0 +1,162 @@
+#pragma once
+// models/model_factories.hpp — Light, host-only entry points into the model-family translation units (Wave-8Z).
+//
+// b70_engine.cpp and engine.hpp include ONLY this header (plus host-only shared headers), never a graph header, so the
+// CLI translation unit instantiates no SYCL device kernels and compiles in seconds. Each family lives in its own TU:
+//   - qwen4_tu.cpp        : Qwen4Graph (qwen4exp; GGUF and safetensors)
+//   - inkling2_tu.cpp     : Inkling2Graph + Inkling2WideGraph behind NativeInklingEngine (inkling2 / inkling2_loop)
+//   - other_models_tu.cpp : DenseGraph, Gemma4Graph, Qwen35Graph + the shared XeBit4 runtime switches
+// Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
+//
+// Do NOT include device.hpp, xe2_*.hpp, tp_*.hpp or any *_graph.hpp / inkling2_*.hpp here.
+
+#include "model_graph.hpp"
+#include "../../../shared/dispatch_m.hpp"
+#include "../../../shared/gguf.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace b70 {
+
+class GGUFFile;
+class SafetensorsSet;
+struct AdaptiveMtpConfig;
+
+// ---- qwen4_tu.cpp -------------------------------------------------------------------------------------------------
+std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
+                                                         int ctx_limit, bool use_q8_kv, int mtp_draft, int num_slots,
+                                                         const AdaptiveMtpConfig& mtp_adaptive,
+                                                         const std::string& dflash_dir, int spec_k);
+std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                                  bool use_q8_kv, int mtp_draft, int num_slots,
+                                                  const AdaptiveMtpConfig& mtp_adaptive, const std::string& dflash_dir,
+                                                  int spec_k);
+// R3 --ple-vram: B70_PLE_VRAM parses to something other than off (ple_vram_mode_from_env(), with its warning).
+bool qwen4_ple_vram_requested();
+
+// ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
+std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                             bool use_q8_kv, int num_slots);
+std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv,
+                                              int num_slots);
+std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                              bool use_q8_kv);
+// The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
+// runs NEO >= 26.44 (xebit4_set_multi_gpu). Qwen4 configures its own in both loaders.
+void engine_set_shared_multi_gpu(const std::vector<int>& cards);
+// set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m)): process-wide (function-local static) switch.
+void engine_apply_xebit4_int8_prefill(QualityMode m);
+
+// ---- inkling2_tu.cpp ----------------------------------------------------------------------------------------------
+// The clean-room Inkling graphs behind the part of b70::UniversalEngine's interface the CLI paths use, so --serve,
+// --prompt / --chat / --tokens and --wide-bench run the same code for every model:
+//   - b70::Inkling2Graph: one sequence on 1 card or tensor-parallel over 2 / 4 cards, optional DFlash-2 drafter;
+//   - b70::Inkling2WideGraph: 1..32 sequences on one card (--slots > 1, --wide, --wide-bench).
+// Lossless by default: FP16 KV and the unchanged model's greedy output (DFlash-2 commits only the target's own
+// choices; expert-sharded TP adds in the one-card order). The one lossy lever, partial TP sums (INK_TP_EXACT=0), runs
+// only under an explicit non-lossless --mode and is then reported as that mode plus tp_sums=partial on the load
+// banner, @@READY, the generation report and `O mode`.
+class NativeInklingEngine {
+public:
+    ModelConfig cfg;
+    std::vector<int> cards;
+    int max_ctx = 8192;
+    int wide_slots = 1;
+    bool q8_kv = false;
+    int cur_pos = 0;
+    QualityMode mode = QualityMode::Lossless;   // effective mode (lossless unless partial sums run)
+    bool partial_sums = false;
+    std::unique_ptr<ModelGraph> graph;
+
+    // spec_k: the DFlash-2 draft ceiling (1..7) when draft_path is set. requested: --mode; a non-lossless mode is
+    // used only to admit partial TP sums (and then reported), otherwise the engine runs and reports lossless.
+    // vision_path: the image encoder (mmproj GGUF) on the first card. cache_load / cache_save: a prefix state file read
+    // before the first prompt (served: held as the snapshot) / written after it. serve_mode: snapshots (INK_SNAP).
+    NativeInklingEngine(const std::string& path, const std::vector<int>& card_list, int ctx_limit, int slots,
+                        bool wide, const std::string& draft_path, int spec_k, QualityMode requested,
+                        const std::string& vision_path = {}, const std::string& cache_load = {},
+                        const std::string& cache_save = {}, bool serve_mode = false);
+    ~NativeInklingEngine();
+    NativeInklingEngine(const NativeInklingEngine&) = delete;
+    NativeInklingEngine& operator=(const NativeInklingEngine&) = delete;
+
+private:
+    // Prefix-state files and snapshots (cache paths, the held --cache-load state, the INK_SNAP snapshot). Declared
+    // after `graph` so it is destroyed before the graph, as the members it replaces were.
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+public:
+    // The last prefill(): positions restored from a cache file or snapshot (restore_ms: that restore), positions the
+    // model evaluated, and keep_ms: saving a cache file or keeping a snapshot. PREFILL / @@FED report them apart so a
+    // restored prefix never counts as evaluated throughput.
+    struct PrefillStats {
+        size_t restored = 0, evaluated = 0;
+        double restore_ms = 0.0, keep_ms = 0.0;
+    };
+    PrefillStats last_prefill;
+
+    const char* kv_name() const { return "f16"; }
+    int mtp_draft_count() const { return graph->mtp_draft_count(); }
+    bool mtp_is_adaptive() const { return graph->mtp_is_adaptive(); }
+    const char* spec_kind() const { return graph->spec_kind(); }
+    void set_spec_stats(bool on) { graph->set_spec_stats(on); }
+    // The serve loop's end of a G request: the request's DFlash-2 summary (set_spec_stats) while its counters remain.
+    void finish_request();
+    // No other quality levers: `O mode <m>` is accepted only for the mode this engine runs (lossless, or the mode that
+    // admitted partial TP sums) on an empty sequence; every other mode is refused.
+    bool set_runtime_option(const std::string& key, int val) {
+        if (key == "mode") return val == static_cast<int>(mode) && graph->current_pos() == 0 && cur_pos == 0;
+        return graph->set_runtime_option(key, val);
+    }
+    std::string quality_desc(const char* sep) const {
+        std::string d = std::string("mode=") + quality_mode_name(mode);
+        if (partial_sums) d += std::string(sep) + "tp_sums=partial";
+        return d;
+    }
+    std::string wire_desc(const char* sep) const {
+        return cards.size() > 1 ? std::string(sep) + "wire=f32" : std::string();   // FP32 partial sums
+    }
+
+    void reset() {
+        graph->reset();
+        cur_pos = 0;
+    }
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
+        const int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
+        cur_pos = graph->current_pos();
+        return tok;
+    }
+    // ---- Pictures and prefix state (one-sequence Inkling2Graph) ----
+    bool is_picture(int32_t id) const;
+    // Encode an 8-bit RGB picture file (w x h, rows top first) and register its rows (serve: I). Geometry, key range
+    // and the file (regular, exactly w x h x 3 bytes, opened without blocking) are checked before anything is read or
+    // encoded; std::invalid_argument for a bad request.
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply);
+    // INK_IMAGE_TEST=<rgb file>:<width>:<height>:<out file>: encode one picture, save its rows (F32), stop.
+    int image_test(const std::string& spec);
+
+    int32_t prefill(const std::vector<int32_t>& toks);
+    int32_t feed(const std::vector<int32_t>& toks, size_t from);
+    int32_t decode_step(int32_t tok) { return forward_chunk(&tok, 1, true); }
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted = nullptr, int* out_accepted = nullptr,
+                         const std::vector<int32_t>* stop_ids = nullptr) {
+        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        cur_pos = graph->current_pos();
+    }
+    // "" or why a wide step cannot run, checked before anything changes: sizes, slots in range and distinct, tokens in
+    // the vocabulary, and (native wide graph) each position either the slot's next one or 0. Position 0 on a slot that
+    // holds a sequence starts a new one there: universal_server's scheduler hands a finished request's slot to the
+    // next request at position 0.
+    std::string wide_request_error(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                                   const std::vector<int32_t>& pos_arr) const;
+    void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                     const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next);
+};
+
+} // namespace b70

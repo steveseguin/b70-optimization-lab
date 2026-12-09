@@ -1,0 +1,54 @@
+// models/other_models_tu.cpp — Dense / Gemma4 / Qwen3.5 model-family translation unit (Wave-8Z 4-TU split).
+// Also owns the engine's XeBit4 runtime switches (xe2_xebit4.hpp stays out of the CLI TU). Their state lives in
+// function-local statics of inline functions (xebit4_multi_gpu_flag, xebit4_int8_prefill_storage), which the linker
+// merges across TUs, so a switch set here is the one every model TU's kernels read.
+
+#include "model_factories.hpp"
+#include "dense_graph.hpp"
+#include "gemma4_graph.hpp"
+#include "qwen35_graph.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace b70 {
+
+std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                             bool use_q8_kv, int num_slots) {
+    return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
+}
+
+std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv,
+                                              int num_slots) {
+    return std::make_unique<Gemma4Graph>(gguf, card, ctx_limit, use_q8_kv, num_slots);
+}
+
+std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                              bool use_q8_kv) {
+    return std::make_unique<Qwen35Graph>(gguf, cards, ctx_limit, use_q8_kv);
+}
+
+void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
+    bool all_neo_2644 = false;
+    if (cards.size() > 1) {
+        try {
+            auto gpus = enumerate_intel_gpus();
+            all_neo_2644 = !cards.empty();
+            for (int c : cards) {
+                if (c < 0 || c >= static_cast<int>(gpus.size()) || !l0_driver_at_least_neo_26_44(gpus[c])) {
+                    all_neo_2644 = false;
+                    break;
+                }
+            }
+        } catch (...) {
+            all_neo_2644 = false;
+        }
+    }
+    xebit4_set_multi_gpu(cards.size() > 1, all_neo_2644);
+}
+
+void engine_apply_xebit4_int8_prefill(QualityMode m) {
+    set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));
+}
+
+} // namespace b70

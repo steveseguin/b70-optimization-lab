@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import dataclasses
 import json
 import os
 import struct
@@ -1629,6 +1630,7 @@ class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
                 json.dumps({
                     "format": "b70-runtime-release-v1",
                     "unified_single_binary": True,
+                    "inkling_native_serve": True,
                     "version": "v0.9-universal",
                     "qualities": {
                         "lossless": {"supported": True, "default": True},
@@ -1653,33 +1655,248 @@ class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
                 self.assertEqual(downloader.find_installed_inkling2_engine(), eng)
                 self.assertEqual(downloader.find_installed_universal_engine(), eng)
 
-                with mock.patch.object(planner, "find_server_python", return_value=sys.executable):
-                    # 1. Single + DFlash2 + TP=4 routes through bin/b70_engine with INK_DRAFT & INK_SPEC=7
+                # M9: the unified bundle plans universal_server.py (stdlib) over native `b70_engine --model ... --serve`;
+                # no server.py, no positional engine call, no INK_* config handoff, no aiohttp Python needed.
+                server_py = str(eng / "serve" / "universal_server.py")
+                engine_bin = str(eng / "bin" / "b70_engine")
+
+                def arg(cmd, flag):
+                    return cmd[cmd.index(flag) + 1]
+
+                def assert_universal(plan):
+                    self.assertEqual(plan.backend, "inkling2")
+                    self.assertEqual(plan.command[:2], [sys.executable, server_py])
+                    self.assertNotIn(str(eng / "server.py"), plan.command)
+                    self.assertEqual(arg(plan.command, "--engine-bin"), engine_bin)
+                    self.assertEqual(arg(plan.command, "--tokhelper"), "native")
+                    self.assertEqual(arg(plan.command, "--model"), str(gguf_real.resolve()))
+                    self.assertEqual(arg(plan.command, "--mode"), "lossless")
+                    # The legacy inkling2 on-card.sh is never handed to universal_server.py (Codex audit P1).
+                    self.assertNotIn("--on-card", plan.command)
+                    self.assertFalse(any(c.endswith("on-card.sh") for c in plan.command))
+                    self.assertNotIn("--vision", plan.command)
+                    self.assertNotIn("INK_SERVE_CONFIG", plan.env)
+                    self.assertEqual(plan.temp_files, [])
+
+                with mock.patch.object(planner, "find_server_python", side_effect=AssertionError("legacy only")):
+                    # 1. Single card, plain: --card + default 64K ctx, no drafter / vision / slots.
+                    plan_1 = planner.build_launch_plan(
+                        resolved, planner.LaunchOptions(profile="single", use_drafter=False), free_cards=[3])
+                    assert_universal(plan_1)
+                    self.assertEqual(arg(plan_1.command, "--card"), "3")
+                    self.assertEqual(arg(plan_1.command, "--ctx"), "65536")
+                    for flag in ("--cards", "--draft", "--spec", "--vision", "--slots", "--replicas"):
+                        self.assertNotIn(flag, plan_1.command)
+                    self.assertEqual(plan_1.topology_label, "1xB70 (card 3)")
+
+                    # 2. Single + DFlash2 + TP=4: --cards 0,1,2,3 --draft <gguf> --spec 7.
                     plan_tp4 = planner.build_launch_plan(
                         resolved,
                         planner.LaunchOptions(quality="lossless", profile="single", gpus=4, use_drafter=True),
                         free_cards=[0, 1, 2, 3],
                     )
-                    cfg_tp4 = json.loads(Path(plan_tp4.temp_files[0]).read_text())
-                    self.assertEqual(cfg_tp4["engine_bin"], str(eng / "bin" / "b70_engine"))
-                    self.assertEqual(cfg_tp4["engine_multi_bin"], str(eng / "bin" / "b70_engine"))
-                    self.assertEqual(cfg_tp4["engine_env"]["INK_DRAFT"], str(draft_gguf.resolve()))
-                    self.assertEqual(cfg_tp4["engine_env"]["INK_SPEC"], "7")
-                    self.assertTrue(cfg_tp4["tp4"])
-                    Path(plan_tp4.temp_files[0]).unlink(missing_ok=True)
+                    assert_universal(plan_tp4)
+                    self.assertEqual(arg(plan_tp4.command, "--cards"), "0,1,2,3")
+                    self.assertEqual(arg(plan_tp4.command, "--draft"), str(draft_gguf.resolve()))
+                    self.assertEqual(arg(plan_tp4.command, "--spec"), "7")
+                    self.assertIn("TP=4", plan_tp4.topology_label)
+                    self.assertIn(draft_gguf.name, plan_tp4.fidelity_badge)
 
-                    # 2. Concurrent wide profile routes through the SAME bin/b70_engine (no separate ink_run_multi!)
+                    # 3. TP=2 long-ctx with vision requested: --cards 4,5, 1M ctx; no --vision until HTTP image
+                    #    routing is wired in universal_server.py (honest warning instead).
+                    mmproj = td_path / "mmproj-Inkling-2-Mini.gguf"
+                    mmproj.write_bytes(b"fake")
+                    vis_entry = dataclasses.replace(resolved, vision_path=str(mmproj))
+                    plan_tp2 = planner.build_launch_plan(
+                        vis_entry,
+                        planner.LaunchOptions(profile="long-ctx", gpus=2, use_drafter=False, use_vision=True),
+                        free_cards=[4, 5],
+                    )
+                    assert_universal(plan_tp2)
+                    self.assertEqual(arg(plan_tp2.command, "--cards"), "4,5")
+                    self.assertEqual(arg(plan_tp2.command, "--ctx"), "1048576")
+                    self.assertIn("vision mmproj not loaded", plan_tp2.quality_warning)
+                    self.assertNotIn("--draft", plan_tp2.command)
+                    with self.assertRaises(ValueError):
+                        planner.build_launch_plan(
+                            resolved, planner.LaunchOptions(gpus=2, ctx=2097152), free_cards=[4, 5])
+
+                    # 4. Concurrent wide: one-card --slots per replica, no drafter / vision even when requested.
                     plan_wide = planner.build_launch_plan(
-                        resolved,
-                        planner.LaunchOptions(profile="concurrent", concurrency=32, ctx_per_session=8192, gpus=2),
+                        vis_entry,
+                        planner.LaunchOptions(profile="concurrent", concurrency=32, ctx_per_session=8192, gpus=2,
+                                              use_drafter=True, use_vision=True),
                         free_cards=[0, 1],
                     )
-                    cfg_wide = json.loads(Path(plan_wide.temp_files[0]).read_text())
-                    self.assertEqual(cfg_wide["engine_bin"], str(eng / "bin" / "b70_engine"))
-                    self.assertEqual(cfg_wide["engine_multi_bin"], str(eng / "bin" / "b70_engine"))
-                    self.assertEqual(cfg_wide["seqs_per_card"], 16)
-                    self.assertEqual(cfg_wide["engine_env"]["INK_RING9"], "auto")
-                    Path(plan_wide.temp_files[0]).unlink(missing_ok=True)
+                    assert_universal(plan_wide)
+                    self.assertEqual(arg(plan_wide.command, "--slots"), "16")
+                    self.assertEqual(arg(plan_wide.command, "--ctx"), "8192")
+                    self.assertEqual(arg(plan_wide.command, "--replicas"), "2")
+                    self.assertEqual(arg(plan_wide.command, "--replica-cards"), "0;1")
+                    self.assertNotIn("--cards", plan_wide.command)
+                    self.assertNotIn("--draft", plan_wide.command)
+                    self.assertNotIn("--vision", plan_wide.command)
+                    self.assertEqual(plan_wide.concurrency, 32)
+                    plan_wide1 = planner.build_launch_plan(
+                        resolved, planner.LaunchOptions(profile="concurrent", concurrency=8, ctx_per_session=4096),
+                        free_cards=[2])
+                    self.assertEqual(arg(plan_wide1.command, "--slots"), "8")
+                    self.assertEqual(arg(plan_wide1.command, "--card"), "2")
+                    self.assertNotIn("--replicas", plan_wide1.command)
+
+                # 5. bin/arcane alone also counts as the unified binary.
+                (eng / "bin" / "b70_engine").unlink()
+                (eng / "bin" / "arcane").write_bytes(b"fake-unified")
+                plan_arc = planner.build_launch_plan(resolved, planner.LaunchOptions(), free_cards=[0])
+                self.assertEqual(arg(plan_arc.command, "--engine-bin"), str(eng / "bin" / "arcane"))
+
+                # 6. Without a native-Inkling universal_server.py the bundle is pre-M9: its server.py drives its
+                #    b70_engine; without server.py either, a clean error.
+                (eng / "serve" / "universal_server.py").unlink()
+                with mock.patch.object(planner, "find_server_python", return_value=sys.executable):
+                    plan_old = planner.build_launch_plan(resolved, planner.LaunchOptions(), free_cards=[0])
+                self.assertEqual(plan_old.command, [sys.executable, str(eng / "server.py")])
+                self.assertEqual(json.loads(Path(plan_old.temp_files[0]).read_text())["engine_bin"],
+                                 str(eng / "bin" / "arcane"))
+                Path(plan_old.temp_files[0]).unlink(missing_ok=True)
+                (eng / "server.py").unlink()
+                with mock.patch.object(planner, "find_installed_inkling2_engine", return_value=eng), \
+                     self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    planner.Inkling2Adapter().plan(resolved, planner.LaunchOptions(), [0])
+
+    def test_inkling2_pre_m9_bundle_keeps_legacy_server_py(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "b70home"
+            eng = home / "engines" / "inkling2-win48-bmg_g31-ubuntu2404-x86_64"
+            (eng / "bin").mkdir(parents=True)
+            for b in ("ink_run", "ink_run_multi"):
+                (eng / "bin" / b).write_bytes(b"fake")
+            (eng / "server.py").write_text("# fake", encoding="utf-8")
+            gguf = _make_synthetic_gguf(td_path / "Inkling-2-Mini-UD-IQ4_XS.gguf", "inkling2", "Inkling-2-Mini")
+            entry = catalog.ModelEntry(id="inkling-2-mini", name="Inkling", tier=1, engine="inkling2",
+                                       architecture="inkling2", local_path=str(gguf))
+            with mock.patch.dict(os.environ, {"B70_HOME": str(home), "B70_ENGINE_DIR": str(eng)}):
+                with mock.patch.object(planner, "find_server_python", return_value=sys.executable):
+                    plan = planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=[0])
+                self.assertEqual(plan.command, [sys.executable, str(eng / "server.py")])
+                cfg = json.loads(Path(plan.temp_files[0]).read_text())
+                self.assertEqual(cfg["engine_bin"], str(eng / "bin" / "ink_run"))
+                Path(plan.temp_files[0]).unlink(missing_ok=True)
+                # Neither layout present: a clean, helpful error.
+                (eng / "bin" / "ink_run").unlink()
+                with mock.patch.object(planner, "find_installed_inkling2_engine", return_value=eng), \
+                     self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    planner.Inkling2Adapter().plan(entry, planner.LaunchOptions(), [0])
+
+    def _bundle(self, root: Path, name: str, universal_src: str, manifest: dict | None = None,
+                on_card: bool = True) -> Path:
+        eng = root / "engines" / name
+        for sub in ("bin", "serve", "scripts"):
+            (eng / sub).mkdir(parents=True)
+        (eng / "bin" / "b70_engine").write_bytes(b"fake-unified")
+        (eng / "server.py").write_text("# legacy inkling2 server.py", encoding="utf-8")
+        (eng / "serve" / "universal_server.py").write_text(universal_src, encoding="utf-8")
+        if on_card:
+            (eng / "scripts" / "on-card.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        if manifest is not None:
+            (eng / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return eng
+
+    PRE_M9_UNIVERSAL = (
+        'ap.add_argument("--dflash", default="")\nap.add_argument("--slots", type=int, default=1)\n'
+        "# pre-M9: no Inkling arches, no --draft\n"
+    )
+    M9_UNIVERSAL = (
+        'INKLING2_ARCHS = ("inkling2", "inkling2_loop")\nap.add_argument("--draft", default="")\n'
+    )
+
+    def test_pinned_pre_m9_arcane_v11_bundle_selects_server_py(self):
+        """arcane-v1.1-universal ships bin/b70_engine + a pre-M9 serve/universal_server.py (no --draft) + server.py."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            eng = self._bundle(td_path, "arcane-v1.1-universal-bmg_g31-ubuntu2404-x86_64", self.PRE_M9_UNIVERSAL,
+                               manifest={"format": "b70-runtime-release-v1", "version": "v1.1-universal"})
+            gguf = _make_synthetic_gguf(td_path / "Inkling-2-Mini-UD-IQ4_XS.gguf", "inkling2", "Inkling-2-Mini")
+            entry = catalog.ModelEntry(id="inkling-2-mini", name="Inkling", tier=1, engine="inkling2",
+                                       architecture="inkling2", local_path=str(gguf))
+            self.assertFalse(downloader.inkling_native_serve_supported(eng))
+            with mock.patch.dict(os.environ, {"B70_HOME": str(td_path), "B70_ENGINE_DIR": str(eng)}):
+                self.assertEqual(downloader.find_installed_inkling2_engine(), eng)
+                with mock.patch.object(planner, "find_server_python", return_value=sys.executable):
+                    for opts, free in ((planner.LaunchOptions(), [0]),
+                                       (planner.LaunchOptions(profile="concurrent", concurrency=8), [0])):
+                        plan = planner.build_launch_plan(entry, opts, free_cards=free)
+                        self.assertEqual(plan.command, [sys.executable, str(eng / "server.py")])
+                        self.assertNotIn(str(eng / "serve" / "universal_server.py"), plan.command)
+                        cfg = json.loads(Path(plan.temp_files[0]).read_text())
+                        self.assertEqual(cfg["engine_bin"], str(eng / "bin" / "b70_engine"))
+                        Path(plan.temp_files[0]).unlink(missing_ok=True)
+            # A manifest flag is authoritative both ways; without one, the M9 server script is detected by content.
+            (eng / "manifest.json").write_text(json.dumps({"inkling_native_serve": True}), encoding="utf-8")
+            self.assertTrue(downloader.inkling_native_serve_supported(eng))
+            (eng / "manifest.json").unlink()
+            (eng / "serve" / "universal_server.py").write_text(self.M9_UNIVERSAL, encoding="utf-8")
+            self.assertTrue(downloader.inkling_native_serve_supported(eng))
+            (eng / "manifest.json").write_text(json.dumps({"inkling_native_serve": False}), encoding="utf-8")
+            self.assertFalse(downloader.inkling_native_serve_supported(eng))
+
+    def test_native_concurrent_honors_slots_replicas_and_never_legacy_on_card(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            eng = self._bundle(td_path, "arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64", self.M9_UNIVERSAL)
+            gguf = _make_synthetic_gguf(td_path / "Inkling-2-Mini-UD-IQ4_XS.gguf", "inkling2", "Inkling-2-Mini")
+            entry = catalog.ModelEntry(id="inkling-2-mini", name="Inkling", tier=1, engine="inkling2",
+                                       architecture="inkling2", local_path=str(gguf))
+
+            def arg(cmd, flag):
+                return cmd[cmd.index(flag) + 1]
+
+            with mock.patch.dict(os.environ, {"B70_HOME": str(td_path), "B70_ENGINE_DIR": str(eng)}), \
+                    mock.patch.object(planner, "find_server_python", side_effect=AssertionError("legacy only")):
+                plan = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(profile="concurrent", slots=4, replicas=2, replica_cards="0;1"),
+                    free_cards=[0, 1, 2, 3])
+                self.assertEqual(plan.command[1], str(eng / "serve" / "universal_server.py"))
+                self.assertEqual(arg(plan.command, "--slots"), "4")
+                self.assertEqual(arg(plan.command, "--replicas"), "2")
+                self.assertEqual(arg(plan.command, "--replica-cards"), "0;1")
+                self.assertEqual(arg(plan.command, "--card"), "0")
+                self.assertEqual((plan.cards, plan.concurrency), ([0, 1], 8))
+                # The bundle's legacy scripts/on-card.sh is never passed (it would pin every replica to card 0).
+                self.assertNotIn("--on-card", plan.command)
+                self.assertFalse(any(c.endswith("on-card.sh") for c in plan.command))
+
+                plan = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(profile="concurrent", slots=6, replicas=3), free_cards=[2, 3, 4, 5])
+                self.assertEqual((arg(plan.command, "--replica-cards"), arg(plan.command, "--slots")), ("2;3;4", "6"))
+                plan = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(profile="concurrent", replica_cards="5;3"), free_cards=[0])
+                self.assertEqual((arg(plan.command, "--replicas"), arg(plan.command, "--replica-cards")), ("2", "5;3"))
+
+                for opts, err in (
+                    (planner.LaunchOptions(profile="concurrent", replicas=2, replica_cards="0;1;2"), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replica_cards="0,1;2,3"), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replica_cards="0;0"), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replica_cards=";"), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", slots=0), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", slots=33), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replicas=0), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replicas=2, cards=[0, 1, 2]), ValueError),
+                    (planner.LaunchOptions(profile="concurrent", replicas=5), RuntimeError),
+                    (planner.LaunchOptions(profile="single", slots=4), ValueError),
+                    (planner.LaunchOptions(profile="single", replicas=2), ValueError),
+                ):
+                    with self.subTest(opts=opts), self.assertRaises(err):
+                        planner.build_launch_plan(entry, opts, free_cards=[0, 1, 2, 3])
+
+                # A wrapper the bundle declares universal-compatible is used; the legacy one never is.
+                (eng / "scripts" / "card-universal.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+                (eng / "manifest.json").write_text(json.dumps(
+                    {"inkling_native_serve": True, "universal_card_wrapper": "scripts/card-universal.sh"}),
+                    encoding="utf-8")
+                plan = planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=[1])
+                self.assertEqual(arg(plan.command, "--on-card"), str((eng / "scripts" / "card-universal.sh").resolve()))
 
 
 # ---- Wave-8V Track A audit fixes: request recovery in universal_server, and b70_engine argument checks ----------------
@@ -2071,16 +2288,15 @@ class TestM9LegacyInklingTUsRetired(unittest.TestCase):
     # back into them.
     ENG = Path(__file__).resolve().parent.parent / "experiments" / "own-xpu-runtime" / "b70-engine"
 
-    def test_wrapper_tus_deleted_and_build_has_one_tu(self):
+    def test_wrapper_tus_deleted_and_build_has_four_native_tus(self):
         for name in ("inkling2_single_tu.cpp", "inkling2_wide_tu.cpp", "inkling2_backend.hpp"):
             self.assertFalse((self.ENG / "src" / name).exists(), name)
         build = (self.ENG / "scripts" / "build.sh").read_text(encoding="utf-8")
         for needle in ("inkling2_single_tu", "inkling2_wide_tu", "B70_NO_INKLING", "$HERE/../inkling2"):
             self.assertNotIn(needle, build)
-        for needle in ("B70_REUSE_OBJ", "B70_LINK_JOBS", "B70_USE_NEO2644_OCLOC", "per_source"):
+        for needle in ("B70_REUSE_OBJ", "B70_LINK_JOBS", "B70_USE_NEO2644_OCLOC", "per_source",
+                       "qwen4_tu.o", "inkling2_tu.o", "other_models_tu.o", "b70_engine_main.o"):
             self.assertIn(needle, build)
-        self.assertEqual(build.count("compile_tu 1 "), 1)
-        self.assertNotIn("compile_tu 2 ", build)
 
     def test_engine_source_has_no_legacy_backend_calls(self):
         src = (self.ENG / "tools" / "b70_engine.cpp").read_text(encoding="utf-8")

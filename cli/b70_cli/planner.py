@@ -19,6 +19,7 @@ from .catalog import B70_UNIVERSAL_ARCHS, B70_UNIVERSAL_TP_ARCHS, ModelEntry
 from .downloader import (
     find_installed_inkling2_engine,
     find_installed_universal_engine,
+    inkling_native_serve_supported,
     install_inkling2_release,
     install_universal_release,
 )
@@ -210,14 +211,6 @@ class Inkling2Adapter:
         if not engine_dir:
             engine_dir = install_inkling2_release(entry.release)
 
-        srv_py = find_server_python()
-        if not srv_py:
-            raise RuntimeError(
-                "No Python interpreter with aiohttp + jinja2 found for inkling2 server.py.\n"
-                f"Fix: python3 -m venv {get_b70_home() / 'venv'} && "
-                f"{get_b70_home() / 'venv/bin/pip'} install aiohttp jinja2 pillow"
-            )
-
         # Read engine manifest capabilities if present
         manifest: dict[str, Any] = {}
         mpath = engine_dir / "manifest.json"
@@ -248,13 +241,6 @@ class Inkling2Adapter:
                 f"--quality {opts.quality}; falling back honestly to '{effective_quality}' (FP16 KV)."
             )
 
-        cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
-        cache_root = get_b70_home() / "cache" / "inkling2"
-        lib_dir = cache_root / "lib"
-        img_dir = cache_root / "img"
-        lib_dir.mkdir(parents=True, exist_ok=True)
-        img_dir.mkdir(parents=True, exist_ok=True)
-
         on_card = engine_dir / "scripts" / "on-card.sh"
         if not on_card.is_file():
             # Fallback to lab on-card.sh when using /home/steve/inkling-serve directly
@@ -262,12 +248,47 @@ class Inkling2Adapter:
             if lab_oc.is_file():
                 on_card = lab_oc
 
-        # Prefer the single unified b70_engine binary (embeds Mega-Win #62 single/TP/DFlash2 + wide);
-        # fall back to legacy bin/ink_run & bin/ink_run_multi only on older release bundles.
-        unified_bin = engine_dir / "bin" / "b70_engine"
-        if unified_bin.is_file():
-            engine_bin = unified_bin
-            multi_bin = unified_bin
+        # M9 retired the positional Mega-Win #62 backend (`b70_engine <gguf> <card> ...`, --inkling2-legacy,
+        # INK_SPLIT_PIPE): a post-M9 bundle serves Inkling-2-Mini natively through serve/universal_server.py.
+        # Pinned pre-M9 bundles (e.g. arcane-v1.1-universal) also ship bin/b70_engine + serve/universal_server.py,
+        # but that universal_server.py rejects --draft and never serves Inkling, and that b70_engine still runs the
+        # legacy positional serve: such bundles keep server.py. Capability comes from the bundle, never from layout.
+        unified_bin = next(
+            (b for b in (engine_dir / "bin" / "b70_engine", engine_dir / "bin" / "arcane") if b.is_file()), None
+        )
+        server_py = engine_dir / "serve" / "universal_server.py"
+        if unified_bin is not None and inkling_native_serve_supported(engine_dir):
+            return self._plan_universal(
+                entry, opts, free_cards, engine_dir, unified_bin, server_py, manifest,
+                effective_quality, quality_warning,
+            )
+        legacy_bin = unified_bin if unified_bin is not None else engine_dir / "bin" / "ink_run"
+        if not legacy_bin.is_file() or not (engine_dir / "server.py").is_file():
+            raise RuntimeError(
+                f"Inkling-2 engine bundle {engine_dir} is incomplete: a post-M9 bundle needs bin/b70_engine (or "
+                "bin/arcane) + a native-Inkling serve/universal_server.py, and a pre-M9 bundle needs server.py + "
+                "bin/b70_engine or bin/ink_run. Reinstall the current B70 runtime release."
+            )
+
+        srv_py = find_server_python()
+        if not srv_py:
+            raise RuntimeError(
+                "No Python interpreter with aiohttp + jinja2 found for the pre-M9 inkling2 server.py.\n"
+                f"Fix: python3 -m venv {get_b70_home() / 'venv'} && "
+                f"{get_b70_home() / 'venv/bin/pip'} install aiohttp jinja2 pillow"
+            )
+
+        cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
+        cache_root = get_b70_home() / "cache" / "inkling2"
+        lib_dir = cache_root / "lib"
+        img_dir = cache_root / "img"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
+
+        # Pre-M9 bundle: its b70_engine (embeds the legacy positional single/TP/DFlash2 + wide serve) or the older
+        # bin/ink_run & bin/ink_run_multi pair, under server.py.
+        if unified_bin is not None:
+            engine_bin = multi_bin = unified_bin
         else:
             engine_bin = engine_dir / "bin" / "ink_run"
             multi_bin = engine_dir / "bin" / "ink_run_multi"
@@ -407,6 +428,195 @@ class Inkling2Adapter:
             env=env,
             cwd=str(engine_dir),
             temp_files=[str(tmp_cfg)],
+            ctxkeeper_command=ctxk_cmd,
+            ctxkeeper_port=ctxk_port,
+        )
+
+    @staticmethod
+    def _inkling_tp(cards: list[int]) -> tuple[list[int], list[int], int]:
+        """Clamp to the native 1x/TP2/TP4 topologies: (cards, ctx tiers, max ctx)."""
+        if len(cards) >= 4:
+            return cards[:4], [65536, 131072, 300000, 515000, 1048576, 2097152], 2097152
+        if len(cards) >= 2:
+            return cards[:2], [65536, 131072, 300000, 515000, 1048576], 1048576
+        return cards[:1], [65536, 131072, 300000, 515000], 515000
+
+    @staticmethod
+    def _inkling_replica_cards(opts: LaunchOptions, free_cards: list[int]) -> list[int]:
+        """One card per native wide replica: explicit --replica-cards, else --replicas (+ --cards), else auto."""
+        if opts.replicas < 1:
+            raise ValueError(f"Invalid --replicas {opts.replicas}; expected >= 1")
+        if opts.replica_cards:
+            cards: list[int] = []
+            for raw_grp in opts.replica_cards.split(";"):
+                grp = [x.strip() for x in raw_grp.split(",") if x.strip() != ""]
+                if not grp:
+                    continue
+                if len(grp) != 1:
+                    raise ValueError(
+                        f"--replica-cards '{opts.replica_cards}': native Inkling-2 wide replicas are one card each "
+                        "(no TP groups); use e.g. '0;1'"
+                    )
+                try:
+                    c = int(grp[0])
+                except ValueError:
+                    raise ValueError(f"Invalid card '{grp[0]}' in --replica-cards '{opts.replica_cards}'") from None
+                if c < 0:
+                    raise ValueError(f"Invalid card {c} in --replica-cards '{opts.replica_cards}'")
+                if c in cards:
+                    raise ValueError(f"Duplicate card {c} across --replica-cards '{opts.replica_cards}'")
+                cards.append(c)
+            if not cards:
+                raise ValueError(f"Empty --replica-cards '{opts.replica_cards}'")
+            if opts.replicas > 1 and len(cards) != opts.replicas:
+                raise ValueError(
+                    f"--replicas ({opts.replicas}) does not match --replica-cards group count ({len(cards)})"
+                )
+            if opts.cards and sorted(opts.cards) != sorted(cards):
+                raise ValueError(f"--cards {opts.cards} conflicts with --replica-cards '{opts.replica_cards}'")
+            return cards
+        if opts.replicas > 1:
+            n_rep = opts.replicas
+            if opts.cards:
+                if len(opts.cards) != n_rep or len(set(opts.cards)) != n_rep:
+                    raise ValueError(
+                        f"--cards {opts.cards} must name exactly {n_rep} distinct card(s) for --replicas {n_rep} "
+                        "(native Inkling-2 wide replicas are one card each)"
+                    )
+                return list(opts.cards)
+            if len(free_cards) < n_rep:
+                raise RuntimeError(
+                    f"Requested {n_rep} Inkling-2 wide replica(s), but only {len(free_cards)} free B70 card(s) "
+                    f"detected: {free_cards}"
+                )
+            return list(free_cards[:n_rep])
+        cards = select_cards(opts, free_cards, "concurrent", opts.ctx)
+        if not cards:
+            raise RuntimeError("No free B70 card available for Inkling-2-Mini")
+        return cards
+
+    def _plan_universal(
+        self,
+        entry: ModelEntry,
+        opts: LaunchOptions,
+        free_cards: list[int],
+        engine_dir: Path,
+        engine_bin: Path,
+        server_py: Path,
+        manifest: dict[str, Any],
+        effective_quality: str,
+        quality_warning: str | None,
+    ) -> LaunchPlan:
+        """Post-M9 native Inkling-2-Mini: stdlib universal_server.py over `b70_engine --model ... --serve`."""
+        model_path = str(Path(entry.local_path).resolve())
+        cmd = [
+            sys.executable,
+            str(server_py),
+            "--engine-bin", str(engine_bin),
+            "--tokhelper", "native",
+            "--model", model_path,
+            "--model-name", entry.id,
+        ]
+        # The legacy inkling2 scripts/on-card.sh leaves every GPU visible (all replicas would land on card 0) and
+        # rejects comma-separated TP groups, so it is never handed to universal_server.py. Only a wrapper the bundle
+        # declares universal-compatible is used; otherwise universal_server.py passes --card/--cards directly.
+        wrapper_rel = manifest.get("universal_card_wrapper") if isinstance(manifest, dict) else None
+        if isinstance(wrapper_rel, str) and wrapper_rel.strip():
+            wrapper = (engine_dir / wrapper_rel).resolve()
+            if wrapper.is_file() and engine_dir.resolve() in wrapper.parents:
+                cmd += ["--on-card", str(wrapper)]
+        draft_path: str | None = None
+        notes: list[str] = []
+        if opts.profile != "concurrent" and (
+            (opts.slots is not None and opts.slots > 1) or opts.replicas > 1 or opts.replica_cards
+        ):
+            raise ValueError(
+                "--slots/--replicas/--replica-cards apply to native Inkling-2-Mini only with --profile concurrent "
+                "(single/long-ctx run one sequence on 1x/TP2/TP4)."
+            )
+
+        if opts.profile == "concurrent":
+            # Native wide decoding runs on one card; more cards become one-card data-parallel replicas.
+            cards = self._inkling_replica_cards(opts, free_cards)
+            n_cards = len(cards)
+            if opts.slots is not None:
+                if not (1 <= opts.slots <= 32):
+                    raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
+                slots = opts.slots
+            else:
+                slots = max(2, min(32, (opts.concurrency + n_cards - 1) // n_cards))
+            eff_ctx = opts.ctx_per_session
+            cmd += ["--card", str(cards[0]), "--ctx", str(eff_ctx), "--slots", str(slots)]
+            if n_cards > 1:
+                cmd += ["--replicas", str(n_cards), "--replica-cards", ";".join(map(str, cards))]
+            topology = f"{n_cards}xB70 DP wide (c={slots * n_cards} @ {eff_ctx // 1024}K, {slots} slots/card)"
+            eff_conc = slots * n_cards
+        else:
+            cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
+            if not cards:
+                raise RuntimeError("No free B70 card available for Inkling-2-Mini")
+            cards, default_tiers, max_cap = self._inkling_tp(cards)
+            if len(cards) == 1:
+                topology = f"1xB70 (card {cards[0]})"
+            else:
+                topology = f"{len(cards)}xB70 TP={len(cards)} (cards {','.join(map(str, cards))})"
+            if opts.ctx:
+                if opts.ctx > max_cap:
+                    raise ValueError(f"Requested --ctx {opts.ctx} exceeds {topology} capacity ({max_cap})")
+                eff_ctx = opts.ctx
+            elif opts.profile == "long-ctx":
+                eff_ctx = max_cap
+            else:
+                eff_ctx = default_tiers[0]
+            cmd += ["--card", str(cards[0]), "--ctx", str(eff_ctx)]
+            if len(cards) > 1:
+                cmd += ["--cards", ",".join(map(str, cards))]
+            if opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
+                draft_path = str(Path(entry.drafter_path).resolve())
+                cmd += ["--draft", draft_path, "--spec", "7"]
+            eff_conc = 1
+        if opts.use_vision and entry.vision_path and Path(entry.vision_path).is_file():
+            # HTTP image routing is not wired in universal_server.py yet (it fails closed on --vision), so the
+            # projector is not loaded: no VRAM spent on it and no vision advertised in /health.
+            notes.append("vision mmproj not loaded: universal_server.py does not route image input yet (text-only)")
+        # Native Inkling-2 is lossless with FP16 KV only (quality negotiation above already fell back honestly).
+        cmd += ["--mode", "lossless", "--host", opts.host, "--port", str(opts.port)]
+
+        env = build_sycl_env()
+        bundled_lib = engine_dir / "lib"
+        if bundled_lib.is_dir():
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
+        env["INK_LOCKS"] = str(get_locks_dir())
+
+        drafter_label = Path(draft_path).name if draft_path else "plain"
+        fidelity_badge = (
+            f"LOSSLESS | FP16 KV | IEEE precise | {drafter_label} | "
+            f"{'bit-exact 1xB70' if len(cards) == 1 or opts.profile == 'concurrent' else '0-ULP TP'}"
+        )
+        if notes:
+            quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
+        ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
+        return LaunchPlan(
+            model_id=entry.id,
+            model_path=model_path,
+            backend=self.name,
+            tier=1,
+            effective_quality=effective_quality,
+            requested_quality=opts.quality,
+            fidelity_badge=fidelity_badge,
+            quality_warning=quality_warning,
+            profile=opts.profile,
+            cards=cards,
+            topology_label=topology,
+            ctx=eff_ctx,
+            concurrency=eff_conc,
+            host=opts.host,
+            port=opts.port,
+            command=cmd,
+            env=env,
+            cwd=str(engine_dir),
+            temp_files=[],
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
         )

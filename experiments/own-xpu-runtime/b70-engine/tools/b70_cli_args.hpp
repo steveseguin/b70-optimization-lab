@@ -64,22 +64,19 @@ inline std::string check_slots(int slots) {
     return {};
 }
 
-// InklingLegacySingle / InklingLegacyWide: the Mega-Win #62 backend retired in M9. b70_engine never dispatches them
-// (its legacy entry points exit 2); the values and their old topology rules stay only for the shared CPU test.
-enum class Backend { InklingNative, InklingNativeWide, InklingLegacySingle, InklingLegacyWide, Universal };
+// The Mega-Win #62 legacy backend retired in M9 has no value here: its entry points exit 2 before any dispatch.
+enum class Backend { InklingNative, InklingNativeWide, Universal };
 
 inline const char* backend_name(Backend b) {
     switch (b) {
         case Backend::InklingNative: return "inkling2-native";
         case Backend::InklingNativeWide: return "inkling2-wide-native";
-        case Backend::InklingLegacySingle: return "inkling2-retired-m9-single";
-        case Backend::InklingLegacyWide: return "inkling2-retired-m9-wide";
         default: return "b70-universal";
     }
 }
 
 // Card count and sequence count a backend runs: native single sequence on 1, 2 or 4 cards; native wide 1..32
-// sequences on one card; the retired legacy values keep their old rules (single: 1, 2 or 4 cards; wide: one card).
+// sequences on one card.
 // The universal backend's graphs check their own card counts.
 inline std::string check_topology(Backend b, size_t ncards, int seqs) {
     if (ncards == 0) return "no card selected";
@@ -94,14 +91,6 @@ inline std::string check_topology(Backend b, size_t ncards, int seqs) {
                        "); use --slots 1 with --cards 0,1 / 0,1,2,3 for TP";
             if (seqs < 1 || seqs > 32)
                 return "native Inkling-2 wide decoding takes 1..32 sequences (got " + std::to_string(seqs) + ")";
-            return {};
-        case Backend::InklingLegacySingle:
-            if (ncards != 1 && ncards != 2 && ncards != 4)
-                return "retired Inkling-2-Mini legacy backend ran on 1, 2 or 4 cards (got " + std::to_string(ncards) + ")";
-            return {};
-        case Backend::InklingLegacyWide:
-            if (ncards != 1)
-                return "retired Inkling-2-Mini legacy wide backend ran on one card (got " + std::to_string(ncards) + ")";
             return {};
         default:
             return {};

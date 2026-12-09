@@ -117,8 +117,36 @@ def hf_download_url(spec: ModelFileSpec) -> str:
     return f"https://huggingface.co/{spec.hf_repo}/resolve/{spec.revision}/{path}?download=true"
 
 
+def inkling_native_serve_supported(d: Path) -> bool:
+    """True when the bundle's serve/universal_server.py + unified binary serve Inkling-2-Mini natively (post-M9).
+
+    A manifest ``"inkling_native_serve"`` flag is authoritative either way. Without it, the bundled
+    universal_server.py must itself carry the M9 Inkling serve path (Inkling arches and the ``--draft`` flag):
+    pinned pre-M9 bundles such as arcane-v1.1-universal ship bin/b70_engine and a universal_server.py that
+    rejects ``--draft`` and never formats Inkling chats, so they must keep the legacy server.py path.
+    """
+    unified = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "arcane").is_file()
+    srv = d / "serve" / "universal_server.py"
+    if not (unified and srv.is_file()):
+        return False
+    mpath = d / "manifest.json"
+    if mpath.is_file():
+        try:
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        flag = manifest.get("inkling_native_serve") if isinstance(manifest, dict) else None
+        if isinstance(flag, bool):
+            return flag
+    try:
+        txt = srv.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return ('"--draft"' in txt or "'--draft'" in txt) and "INKLING2_ARCHS" in txt
+
+
 def find_installed_inkling2_engine() -> Path | None:
-    """Return directory containing bin/b70_engine (or legacy bin/ink_run) + server.py (preferring unified Arcane and b70-runtime bundles)."""
+    """Return a directory with bin/b70_engine|arcane + serve/universal_server.py, or a pre-M9 bin/ink_run + server.py bundle (unified Arcane / b70-runtime first)."""
     cands: list[Path] = []
     if os.environ.get("B70_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_ENGINE_DIR"]))
@@ -132,8 +160,13 @@ def find_installed_inkling2_engine() -> Path | None:
     if lab_serve.is_dir():
         cands.append(lab_serve)
     for d in cands:
-        has_bin = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "ink_run").is_file()
-        if has_bin and (d / "server.py").is_file():
+        # M9: a unified bundle serves Inkling-2 through serve/universal_server.py; a pre-M9 bundle needs
+        # bin/ink_run + server.py (the legacy positional path, which a post-M9 b70_engine refuses).
+        # A pre-M9 unified bundle (e.g. arcane-v1.1-universal) still serves Inkling through its legacy server.py.
+        if inkling_native_serve_supported(d):
+            return d
+        unified = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "arcane").is_file()
+        if (unified or (d / "bin" / "ink_run").is_file()) and (d / "server.py").is_file():
             return d
     return None
 
