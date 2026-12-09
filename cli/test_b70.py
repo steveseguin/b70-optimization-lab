@@ -1506,9 +1506,9 @@ class TestLocalMaxxingQwen4Harness(unittest.TestCase):
                 "tok_s_wall_full": rate_target * 0.98,
                 "tok_s_after_ttft_full": rate_target,
                 "tok_s_1_100_intervals_after_ttft": interval_rate,
+                "finish_reasons": ["length"],
                 "stream_done_received": True,
                 "stream_error_received": False,
-                "finish_reasons": ["length"],
             })
 
         gate = lmx.evaluate_promotion_gate(
