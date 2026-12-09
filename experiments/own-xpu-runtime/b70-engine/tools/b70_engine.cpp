@@ -2,14 +2,14 @@
 // Supports ALL models in ONE executable:
 //   - Inkling-2-Mini (inkling2 / inkling2_loop): native clean-room graphs for --model runs (Inkling2Graph: 1x/TP2/TP4 with
 //     expert-sharded TP and DFlash-2, --vision image encoder, prefix cache files and snapshots; Inkling2WideGraph: up
-//     to 32 sequences on one card); the embedded Mega-Win #62 backend stays behind ink_run / ink_run_multi,
-//     --inkling2-single / --inkling2-wide, positional invocation and --inkling2-legacy
+//     to 32 sequences on one card). M9 retired the embedded Mega-Win #62 backend: its old entry points (ink_run /
+//     ink_run_multi names, --inkling2-single / --inkling2-wide / -multi-bench, positional invocation, the legacy flag
+//     and INK_SPLIT_PIPE) exit 2 with an explanation
 //   - Qwen4-35B-A3B (qwen4exp): HC=4, lazy-mmap PLE, GDN+QSA, 256x8 MoE XMX, MTP 0..7 + adaptive, TP=1/2/4, wide B<=32
 //   - Gemma 4 (gemma4), Qwen 3.5/3.6/3.8 (qwen35 / qwen35moe), Llama / Qwen2 / Qwen3 / Qwen3MoE / Phi3
 // with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching.
 
 #include "../src/engine.hpp"
-#include "../src/inkling2_backend.hpp"
 #include "../src/models/inkling2_graph.hpp"
 #include "../src/models/inkling2_wide.hpp"
 #include "../../shared/tokenizer.hpp"
@@ -572,14 +572,22 @@ static bool is_inkling2_arch(std::string_view arch) {
     return arch == "inkling2" || arch == "inkling2_loop";
 }
 
-static bool env_wants_inkling2_wide() {
-    if (const char* sp = std::getenv("INK_SPLIT_PIPE"); sp && sp[0] != '\0' && std::strcmp(sp, "0") != 0) {
-        return true;
-    }
-    if (const char* sq = std::getenv("INK_SEQS"); sq && sq[0] != '\0') {
-        if (std::atoi(sq) > 8) return true;
-    }
-    return false;
+// M9: the legacy Mega-Win #62 Inkling-2-Mini backend is no longer compiled in. Every way into it prints this and the
+// caller exits 2; the historical sources stay under experiments/own-xpu-runtime/inkling2/ for reference only.
+static int inkling2_legacy_retired(const char* what) {
+    std::fprintf(stderr,
+                 "ERROR: %s asks for the legacy Mega-Win #62 Inkling-2-Mini backend, which was retired in M9 and is no\n"
+                 "       longer built into b70_engine. All Inkling-2-Mini modes run on the native graphs: --model <gguf> with\n"
+                 "       --card N or --cards 0,1 / 0,1,2,3 (1x / TP2 / TP4), --draft <dflash2.gguf> (DFlash-2), --slots 2..32\n"
+                 "       (wide, one card), --vision <mmproj.gguf>, --cache-save / --cache-load <file> (INKN0002 prefix\n"
+                 "       state). 2-card Split+Pipe (INK_SPLIT_PIPE) has no native replacement; use TP2 instead.\n",
+                 what);
+    return 2;
+}
+
+static bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
 // Fast, zero-GPU GGUF header metadata peeker for `general.architecture`.
@@ -763,7 +771,7 @@ public:
         if (wide) {
             if (devices.size() != 1)
                 throw std::runtime_error("native Inkling-2 wide decoding runs on one card (got " +
-                                         std::to_string(devices.size()) + "); --inkling2-legacy has 2-card Split+Pipe");
+                                         std::to_string(devices.size()) + "); use --cards 0,1 / 0,1,2,3 with --slots 1 for TP");
             if (!draft_path.empty())
                 throw std::runtime_error("native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or use --slots 1");
             graph = std::make_unique<b70::Inkling2WideGraph>(path, devices[0], max_ctx, slots);
@@ -1075,53 +1083,17 @@ public:
     }
 };
 
-struct ScopedTempFile {
-    std::string path;
-    ~ScopedTempFile() {
-        if (!path.empty()) std::remove(path.c_str());
-    }
-};
-
-static int dispatch_shifted_inkling2(int argc, char** argv, bool wide) {
-    std::vector<char*> sub_argv;
-    sub_argv.reserve(static_cast<size_t>(argc));
-    sub_argv.push_back(argv[0]);
-    for (int i = 2; i < argc; ++i) sub_argv.push_back(argv[i]);
-    const int sub_argc = static_cast<int>(sub_argv.size());
-    return wide ? b70::inkling2_wide_main(sub_argc, sub_argv.data())
-                : b70::inkling2_single_main(sub_argc, sub_argv.data());
-}
-
 int main(int argc, char** argv) {
-    // 1) Drop-in compatibility dispatch when invoked via ink_run / ink_run_multi symlink
+    // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
+    //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
-    if (prog_name == "ink_run") {
-        return b70::inkling2_single_main(argc, argv);
-    }
-    if (prog_name == "ink_run_multi") {
-        return b70::inkling2_wide_main(argc, argv);
-    }
-
-    // 2) Explicit embedded Inkling-2-Mini submodes & native positional invocation
+    if (prog_name == "ink_run" || prog_name == "ink_run_multi") return inkling2_legacy_retired(prog_name.c_str());
     if (argc > 1) {
         std::string_view a1(argv[1]);
-        if (a1 == "--inkling2-single") {
-            return dispatch_shifted_inkling2(argc, argv, false);
-        }
-        if (a1 == "--inkling2-wide") {
-            return dispatch_shifted_inkling2(argc, argv, true);
-        }
-        if (a1 == "-multi-bench") {
-            return b70::inkling2_wide_main(argc, argv);
-        }
-        if (argc >= 4 && !a1.empty() && a1[0] != '-') {
-            const std::string pos_arch = peek_gguf_architecture(std::string(a1));
-            if (is_inkling2_arch(pos_arch)) {
-                return env_wants_inkling2_wide()
-                    ? b70::inkling2_wide_main(argc, argv)
-                    : b70::inkling2_single_main(argc, argv);
-            }
-        }
+        if (a1 == "--inkling2-single" || a1 == "--inkling2-wide" || a1 == "-multi-bench")
+            return inkling2_legacy_retired(argv[1]);
+        if (argc >= 4 && !a1.empty() && a1[0] != '-' && is_inkling2_arch(peek_gguf_architecture(std::string(a1))))
+            return inkling2_legacy_retired("positional <gguf> <card> <tokens> invocation");
     }
 
     std::string model_path;
@@ -1134,7 +1106,6 @@ int main(int argc, char** argv) {
     int spec_k = -1;
     bool force_wide = false;
     bool print_dispatch = false;
-    bool inkling2_legacy = false;   // Wave-8V: --model Inkling runs on the native graphs unless this is set
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
     bool cards_given = false;
     std::string cards_csv;
@@ -1224,7 +1195,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) int_arg(a, argv[++i], spec_k);
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
-        else if (a == "--inkling2-legacy") inkling2_legacy = true;
+        else if (a == "--inkling2-legacy") return inkling2_legacy_retired("--inkling2-legacy");
         else if (a == "--mtp" && i + 1 < argc) int_arg(a, argv[++i], mtp_draft);
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
@@ -1300,7 +1271,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
-                "                 Inkling2WideGraph --slots 2..32 on one card; --inkling2-legacy: Mega-Win #62),\n"
+                "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1, no --mtp > 0)\n"
@@ -1327,16 +1298,13 @@ int main(int argc, char** argv) {
                 "                     effort system turn; --think = high, default off) |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
-                "                  [--inkling2-legacy] (Inkling-2 --model runs: embedded Mega-Win #62 backend instead of native;\n"
-                "                    also implied by INK_SPLIT_PIPE)\n"
+                "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
                 "                  Inkling-2 native, one sequence: --vision <mmproj.gguf> (image encoder on the first card; serve\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
                 "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
                 "                    served: held for every fresh prompt), INK_SNAP=0: no in-memory prompt snapshots when serving;\n"
-                "                    Inkling-2 only (legacy: one card, one sequence)\n"
-                "       b70_engine [--inkling2-single | --inkling2-wide] <inkling2.gguf> <card> <tokens.txt|/dev/null> [n_gen] [ctx]\n"
-                "       b70_engine -multi-bench <n_seqs> <n_gen> <ctx> <inkling2.gguf> <card> <tokens.txt|/dev/null>\n"
+                "                    Inkling-2 only\n"
             );
             return 0;
         }
@@ -1641,16 +1609,15 @@ int main(int argc, char** argv) {
         return 0;
     };
 
-    // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7), or the compiled-in
-    //    Mega-Win #62 backend for --inkling2-legacy and INK_SPLIT_PIPE (2-card Split+Pipe).
+    // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7). M9 retired the
+    //    Mega-Win #62 backend, so INK_SPLIT_PIPE (its 2-card Split+Pipe) exits 2 instead of switching backends.
     const std::string detected_arch = peek_gguf_architecture(model_path);
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
             std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
             return 2;
         }
-        const char* split_pipe = std::getenv("INK_SPLIT_PIPE");
-        const bool legacy = inkling2_legacy || (split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0);
+        if (env_flag_on("INK_SPLIT_PIPE")) return inkling2_legacy_retired("INK_SPLIT_PIPE");
         // Prefix state files: the CLI flags, else INK_CACHE_LOAD / INK_CACHE_SAVE (or Win #62's INK_LOAD_CACHE /
         // INK_SAVE_CACHE names).
         auto env_path = [](const char* a, const char* b) {
@@ -1660,25 +1627,23 @@ int main(int argc, char** argv) {
         };
         if (cache_load.empty()) cache_load = env_path("INK_CACHE_LOAD", "INK_LOAD_CACHE");
         if (cache_save.empty()) cache_save = env_path("INK_CACHE_SAVE", "INK_SAVE_CACHE");
-        const bool use_wide = legacy ? (force_wide || (wide_bench > 0) || (slots > 8) || env_wants_inkling2_wide())
-                                     : (force_wide || (wide_bench > 0) || (slots > 1));
+        const bool use_wide = force_wide || (wide_bench > 0) || (slots > 1);
         const int eff_seqs = std::max(slots, wide_bench);
         // The same checks for --print-dispatch and a launch: topology, drafter, draft depth and sum mode (exit 2).
-        const auto backend = legacy ? (use_wide ? b70::cli::Backend::InklingLegacyWide : b70::cli::Backend::InklingLegacySingle)
-                                    : (use_wide ? b70::cli::Backend::InklingNativeWide : b70::cli::Backend::InklingNative);
+        const auto backend = use_wide ? b70::cli::Backend::InklingNativeWide : b70::cli::Backend::InklingNative;
         if (const std::string err = b70::cli::check_topology(backend, cards.size(), eff_seqs); !err.empty()) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 2;
         }
-        // Both Inkling drafters (DFlash-2 and the legacy prompt lookup) check at most 7 tokens per step.
+        // The DFlash-2 drafter checks at most 7 tokens per step.
         if (spec_k < -1 || spec_k > 7 || (spec_k == 0 && !draft_path.empty())) {
             std::fprintf(stderr, "ERROR: --spec must be %s for Inkling-2 (got %d)\n",
                          draft_path.empty() ? "0..7" : "1..7 with --draft", spec_k);
             return 2;
         }
-        const int ink_spec = draft_path.empty() ? (legacy ? std::max(spec_k, 0) : 0) : (spec_k < 0 ? 7 : spec_k);
+        const int ink_spec = draft_path.empty() ? 0 : (spec_k < 0 ? 7 : spec_k);
         // Partial TP sums (INK_TP_EXACT=0) are lossy: only under an explicit non-lossless --mode (or B70_MODE).
-        const bool ink_partial = !legacy && !use_wide && b70::ink_p2p::partial_sums_selected(int(cards.size()));
+        const bool ink_partial = !use_wide && b70::ink_p2p::partial_sums_selected(int(cards.size()));
         const b70::QualityMode ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless;
         if (const std::string err = b70::ink_p2p::sum_mode_error(ink_partial, ink_requested == b70::QualityMode::Lossless);
             !err.empty()) {
@@ -1686,28 +1651,19 @@ int main(int argc, char** argv) {
             return 2;
         }
         const b70::QualityMode ink_mode = ink_partial ? ink_requested : b70::QualityMode::Lossless;
-        if (!legacy && use_wide && !draft_path.empty()) {
+        if (use_wide && !draft_path.empty()) {
             std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or run "
                                  "--slots 1\n");
             return 2;
         }
         const bool ink_files = !vision_path.empty() || !cache_load.empty() || !cache_save.empty();
-        if (!legacy && use_wide && ink_files) {
+        if (use_wide && ink_files) {
             std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no image encoder or prefix cache; drop "
                                  "--vision / --cache-load / --cache-save or run --slots 1\n");
             return 2;
         }
-        // Mega-Win #62 reads INK_VISION / INK_LOAD_CACHE / INK_SAVE_CACHE on one card with one sequence only (its TP,
-        // split and wide paths refuse or ignore them): refuse those combinations here rather than report a dispatch.
-        const bool split_pipe_on = split_pipe && split_pipe[0] != '\0' && std::strcmp(split_pipe, "0") != 0;
-        if (legacy && ink_files && (use_wide || cards.size() != 1 || eff_seqs > 1 || split_pipe_on)) {
-            std::fprintf(stderr, "ERROR: the Mega-Win #62 backend takes --vision / --cache-load / --cache-save on one card "
-                                 "with one sequence only (not TP, wide or INK_SPLIT_PIPE); drop them or use the native "
-                                 "graph (no --inkling2-legacy)\n");
-            return 2;
-        }
         // The native one-sequence graph's attention-head mode: checked before a dispatch is printed or anything loads.
-        if (!legacy && !use_wide) {
+        if (!use_wide) {
             if (const std::string err = b70::ink_p2p::tp_heads_error(std::getenv("INK_TP_HEADS")); !err.empty()) {
                 std::fprintf(stderr, "ERROR: %s\n", err.c_str());
                 return 2;
@@ -1719,128 +1675,34 @@ int main(int argc, char** argv) {
                         "vision=%s cache_load=%s cache_save=%s\n",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
-                        legacy ? "legacy" : b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "",
+                        b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "",
                         vision_path.empty() ? "none" : vision_path.c_str(), cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
         }
-        if (!legacy) {
-            if (ink_partial)
-                std::fprintf(stderr, "[b70_engine] WARN: INK_TP_EXACT=0: partial TP sums (FP32 reassociation, can change "
-                                     "tokens), running --mode %s%s\n", b70::quality_mode_name(ink_mode),
-                             kv_explicit ? "; --kv ignored (FP16 KV)" : "");
-            else if (quality != b70::QualityMode::Lossless || kv_explicit)
-                std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
-            if (draft_path.empty() && spec_k >= 0)
-                std::fprintf(stderr, "[b70_engine] WARN: --spec %d needs --draft <dflash2.gguf>; ignored\n", spec_k);
-            if (mtp_draft > 0)
-                std::fprintf(stderr, "[b70_engine] WARN: Inkling-2 has no MTP head; --mtp %d ignored (use --draft)\n", mtp_draft);
+        if (ink_partial)
+            std::fprintf(stderr, "[b70_engine] WARN: INK_TP_EXACT=0: partial TP sums (FP32 reassociation, can change "
+                                 "tokens), running --mode %s%s\n", b70::quality_mode_name(ink_mode),
+                         kv_explicit ? "; --kv ignored (FP16 KV)" : "");
+        else if (quality != b70::QualityMode::Lossless || kv_explicit)
+            std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
+        if (draft_path.empty() && spec_k >= 0)
+            std::fprintf(stderr, "[b70_engine] WARN: --spec %d needs --draft <dflash2.gguf>; ignored\n", spec_k);
+        if (mtp_draft > 0)
+            std::fprintf(stderr, "[b70_engine] WARN: Inkling-2 has no MTP head; --mtp %d ignored (use --draft)\n", mtp_draft);
 #if defined(__linux__)
-            setenv("ZES_ENABLE_SYSMAN", "1", 0);   // the graphs size their buffers from the card's free memory
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);   // the graphs size their buffers from the card's free memory
 #endif
-            try {
-                auto tok = load_tokenizer();
-                NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path, ink_spec,
-                                        ink_mode, vision_path, cache_load, cache_save, serve);
-                if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
-                return run_loaded(eng, tok.get());
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
-                return 1;
-            }
+        try {
+            auto tok = load_tokenizer();
+            NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path, ink_spec,
+                                    ink_mode, vision_path, cache_load, cache_save, serve);
+            if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
+            return run_loaded(eng, tok.get());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
+            return 1;
         }
-#if defined(__linux__)
-        if (!draft_path.empty()) {
-            setenv("INK_DRAFT", draft_path.c_str(), 1);
-            if (spec_k >= 0) setenv("INK_SPEC", std::to_string(spec_k).c_str(), 1);
-            else setenv("INK_SPEC", "7", 0);
-        } else if (spec_k > 0) {
-            setenv("INK_SPEC", std::to_string(spec_k).c_str(), 1);
-        }
-        if (!vision_path.empty()) {
-            setenv("INK_VISION", vision_path.c_str(), 1);
-        }
-        if (!cache_load.empty()) setenv("INK_LOAD_CACHE", cache_load.c_str(), 1);   // Win #62's names
-        if (!cache_save.empty()) setenv("INK_SAVE_CACHE", cache_save.c_str(), 1);
-        if (serve) {
-            setenv("INK_SERVE", "1", 1);
-        }
-        if (use_wide) {
-            if (eff_seqs > 1) setenv("INK_SEQS", std::to_string(eff_seqs).c_str(), 1);
-        } else {
-            if (eff_seqs > 1) setenv("INK_SEQS", std::to_string(eff_seqs).c_str(), 1);
-            if (cards.size() == 2) {
-                setenv("INK_TP2", cards_joined.c_str(), 1);
-            } else if (cards.size() == 4) {
-                setenv("INK_TP4", cards_joined.c_str(), 1);
-            } else if (cards.size() != 1) {
-                std::fprintf(stderr, "[b70_engine] ERROR: Inkling-2-Mini supports 1, 2 (TP=2), or 4 (TP=4) cards (got %zu)\n", cards.size());
-                return 2;
-            }
-        }
-#endif
-        ScopedTempFile tmp_toks;
-        std::string tok_arg = "/dev/null";
-        std::string gen_arg = serve ? "0" : std::to_string(gen_n);
-        if (!serve) {
-            std::vector<int32_t> prompt_ids;
-            if (has_prompt || has_chat) {
-                try {
-                    auto tok = b70::GGUFTokenizer::from_gguf(model_path);
-                    if (has_chat) {
-                        std::vector<b70::ChatMessage> msgs;
-                        if (!system_text.empty()) msgs.push_back({"system", system_text});
-                        msgs.push_back({"user", chat_text});
-                        prompt_ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() ? inkling_effort : chat_effort);
-                    } else {
-                        prompt_ids = tok.encode(prompt_text, false, true);
-                    }
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] FATAL (inkling2 tokenize): %s\n", e.what());
-                    return 1;
-                }
-            } else if (!tokens_csv.empty()) {
-                prompt_ids = cli_tokens;
-            } else {
-                prompt_ids = {1};
-            }
-            if (prompt_ids.empty()) prompt_ids = {1};
-#if defined(__linux__)
-            char tmpl[] = "/tmp/b70_ink_tok_XXXXXX";
-            int fd = mkstemp(tmpl);
-            if (fd < 0) {
-                std::fprintf(stderr, "[b70_engine] FATAL: mkstemp failed for Inkling-2-Mini prompt tokens\n");
-                return 1;
-            }
-            tmp_toks.path = tmpl;
-            FILE* fp = fdopen(fd, "w");
-            if (!fp) {
-                close(fd);
-                std::fprintf(stderr, "[b70_engine] FATAL: fdopen failed for Inkling-2-Mini prompt tokens\n");
-                return 1;
-            }
-            for (size_t i = 0; i < prompt_ids.size(); ++i) {
-                std::fprintf(fp, "%s%d", i ? " " : "", prompt_ids[i]);
-            }
-            std::fprintf(fp, "\n");
-            std::fclose(fp);
-            tok_arg = tmp_toks.path;
-#endif
-        }
-
-        std::string card_arg = std::to_string(cards[0]);
-        std::string ctx_arg  = std::to_string(max_ctx);
-        std::vector<char*> ink_argv = {
-            argv[0],
-            model_path.data(),
-            card_arg.data(),
-            tok_arg.data(),
-            gen_arg.data(),
-            ctx_arg.data(),
-        };
-        return use_wide
-            ? b70::inkling2_wide_main(static_cast<int>(ink_argv.size()), ink_argv.data())
-            : b70::inkling2_single_main(static_cast<int>(ink_argv.size()), ink_argv.data());
     }
 
     // Image encoder and prefix cache files exist for Inkling-2 only: another model refuses them (exit 2).

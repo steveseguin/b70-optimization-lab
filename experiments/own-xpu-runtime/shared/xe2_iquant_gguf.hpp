@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 namespace b70 {
@@ -1235,11 +1237,57 @@ inline float half_float(uint16_t h) {
 
 using ::b70::mac;
 
+// Grid table of an I-quant type with a 4/8-value lookup grid (the B70_IQ_MOE_FAST kernels copy it to SLM).
+template <uint32_t WType> struct IqGrid {
+    using T = uint32_t;
+    static constexpr int N = 0;
+    static const T* global(const DeviceLut*) { return nullptr; }
+};
+template <> struct IqGrid<GGML_IQ2_XXS> {
+    using T = uint64_t;
+    static constexpr int N = 256;
+    static const T* global(const DeviceLut* l) { return l->iq2xxs; }
+};
+template <> struct IqGrid<GGML_IQ2_XS> {
+    using T = uint64_t;
+    static constexpr int N = 512;
+    static const T* global(const DeviceLut* l) { return l->iq2xs; }
+};
+template <> struct IqGrid<GGML_IQ2_S> {
+    using T = uint64_t;
+    static constexpr int N = 1024;
+    static const T* global(const DeviceLut* l) { return l->iq2s; }
+};
+template <> struct IqGrid<GGML_IQ3_XXS> {
+    using T = uint32_t;
+    static constexpr int N = 256;
+    static const T* global(const DeviceLut* l) { return l->iq3xxs; }
+};
+template <> struct IqGrid<GGML_IQ1_M> {
+    using T = uint64_t;
+    static constexpr int N = 2048;
+    static const T* global(const DeviceLut* l) { return l->iq1s; }
+};
+
+// ksigns_iq2xs[i] == i | parity(i) << 7: the eighth sign makes the number of negative signs even. Checked against
+// the table for all 128 entries by the I-quant MoE gate.
+inline uint8_t ksign_calc(uint32_t i) {
+    return static_cast<uint8_t>(i | ((sycl::popcount(i) & 1u) << 7));
+}
+
 // Visit 16 weights owned by one lane. k is the absolute row element index.
 // Visitor inlining keeps dense accumulators in registers and gives MoE a scalar path.
-template <uint32_t WType, typename Visit>
-inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
-                        int k0, int lane, Visit&& visit) {
+// gridt: the type's grid (IqGrid<WType>::global(lut) or an SLM copy); CSIGN computes ksigns instead of reading the
+// table. Both choices give the same weights; the FP sequence is the same either way.
+template <uint32_t WType, bool CSIGN, typename Visit>
+inline void visit_block_g(const uint8_t* blk, const DeviceLut* lut, const typename IqGrid<WType>::T* gridt,
+                          int k0, int lane, Visit&& visit) {
+    auto ks = [&](uint32_t i) -> uint8_t {
+        if constexpr (CSIGN) return ksign_calc(i);
+        else return lut->ksigns[i];
+    };
+    (void)gridt;
+    (void)ks;
     const int ib = lane >> 1;
     const int lh = lane & 1;
     const int lbase = lh * 2;
@@ -1252,8 +1300,8 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
         #pragma unroll
         for (int ll = 0; ll < 2; ++ll) {
             const int l = lbase + ll;
-            const uint64_t grid = lut->iq2xxs[(qv >> (8 * l)) & 255u];
-            const uint8_t signs = lut->ksigns[(sv >> (7 * l)) & 127u];
+            const uint64_t grid = gridt[(qv >> (8 * l)) & 255u];
+            const uint8_t signs = ks((sv >> (7 * l)) & 127u);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float gv = static_cast<float>((grid >> (8 * j)) & 255u);
@@ -1268,8 +1316,8 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
         for (int ll = 0; ll < 2; ++ll) {
             const int l = lbase + ll;
             const uint16_t qv = load_u16(blk + 2 + (ib * 4 + l) * 2);
-            const uint64_t grid = lut->iq2xs[qv & 511u];
-            const uint8_t signs = lut->ksigns[qv >> 9];
+            const uint64_t grid = gridt[qv & 511u];
+            const uint8_t signs = ks(qv >> 9);
             const int sn = (l & 2) ? (sc >> 4) : (sc & 15);
             const float db = d * (0.5f + static_cast<float>(sn)) * 0.25f;
             #pragma unroll
@@ -1288,7 +1336,7 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
             const int l = lbase + ll;
             const uint32_t idx = static_cast<uint32_t>(blk[2 + ib * 4 + l]) |
                                  ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
-            const uint64_t grid = lut->iq2s[idx];
+            const uint64_t grid = gridt[idx];
             const uint8_t signs = blk[34 + ib * 4 + l];
             const int sn = (l & 2) ? (sc >> 4) : (sc & 15);
             const float db = d * (0.5f + static_cast<float>(sn)) * 0.25f;
@@ -1306,9 +1354,9 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
         #pragma unroll
         for (int ll = 0; ll < 2; ++ll) {
             const int l = lbase + ll;
-            const uint32_t g1 = lut->iq3xxs[blk[2 + ib * 8 + 2 * l]];
-            const uint32_t g2 = lut->iq3xxs[blk[3 + ib * 8 + 2 * l]];
-            const uint8_t signs = lut->ksigns[(sv >> (7 * l)) & 127u];
+            const uint32_t g1 = gridt[blk[2 + ib * 8 + 2 * l]];
+            const uint32_t g2 = gridt[blk[3 + ib * 8 + 2 * l]];
+            const uint8_t signs = ks((sv >> (7 * l)) & 127u);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float w1 = db * static_cast<float>((g1 >> (8 * j)) & 255u) *
@@ -1370,7 +1418,7 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
             const bool neg = (l & 1) ? ((qh & 0x80u) != 0) : ((qh & 0x08u) != 0);
             const float delta = neg ? -0.125f : 0.125f;
             const float dl = (l < 2) ? dl1 : dl2;
-            const uint64_t grid = lut->iq1s[idx];
+            const uint64_t grid = gridt[idx];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int8_t gv = static_cast<int8_t>((grid >> (8 * j)) & 255u);
@@ -1395,6 +1443,12 @@ inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
     }
 }
 
+template <uint32_t WType, typename Visit>
+inline void visit_block(const uint8_t* blk, const DeviceLut* lut,
+                        int k0, int lane, Visit&& visit) {
+    visit_block_g<WType, false>(blk, lut, IqGrid<WType>::global(lut), k0, lane, visit);
+}
+
 // MoE hot path: one lane decodes one packed 4-value IQ3_S grid. Packed qs
 // bytes are contiguous across the subgroup; a 32-weight scale is applied after
 // four FMAs. Dense retains literal GGML dequantization for exact oracle checks.
@@ -1413,9 +1467,9 @@ inline float iq3s_scale(const uint8_t* blk, int ib, float d) {
 struct IQ3SRawGrid { uint32_t grid, signs; float db; };
 struct IQ3SFloatGrid { sycl::float4 grid; float db; };
 
-inline IQ3SRawGrid load_iq3s_raw(const uint8_t* blk, const DeviceLut* lut,
+inline IQ3SRawGrid load_iq3s_raw(const uint8_t* blk, const uint32_t* grid,
                                  int ib, int l, int second, float d) {
-    return {lut->iq3s[iq3s_index(blk, ib, l, second)], blk[74 + ib * 4 + l],
+    return {grid[iq3s_index(blk, ib, l, second)], blk[74 + ib * 4 + l],
             iq3s_scale(blk, ib, d)};
 }
 
@@ -1560,8 +1614,9 @@ inline void accumulate_moe_block(const uint8_t* blk, const DeviceLut* lut,
     visit_block<WType>(blk, lut, k0, lane, visit);
 }
 
+// grid: lut->iq3s (global) or a work-group SLM copy of it; the arithmetic is the same either way.
 inline void accumulate_iq3s_pair_raw(const uint8_t* gb, const uint8_t* ub,
-                                     const DeviceLut* lut, const float* x, int k0,
+                                     const uint32_t* grid, const float* x, int k0,
                                      int lane, float& ag, float& au) {
     const int r = lane & 7, half = lane >> 3, l = r >> 1, second = r & 1;
     const float dg = half_float(load_u16(gb));
@@ -1569,8 +1624,8 @@ inline void accumulate_iq3s_pair_raw(const uint8_t* gb, const uint8_t* ub,
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
         const int ib = 2 * p + half;
-        const IQ3SRawGrid g = load_iq3s_raw(gb, lut, ib, l, second, dg);
-        const IQ3SRawGrid u = load_iq3s_raw(ub, lut, ib, l, second, du);
+        const IQ3SRawGrid g = load_iq3s_raw(gb, grid, ib, l, second, dg);
+        const IQ3SRawGrid u = load_iq3s_raw(ub, grid, ib, l, second, du);
         const int kb = k0 + ib * 32 + l * 8 + second * 4;
         float rg = 0.0f, ru = 0.0f;
         #pragma unroll
@@ -1669,9 +1724,13 @@ struct GemmKernel {
     }
 };
 
-template <uint32_t WType, bool USE_GEGLU>
+// IQ3S_FAST (IQ3_S only, B70_IQ3S_MOE_FAST, default on): the 2 KiB grid is copied to SLM once per work-group
+// and the block loop is unrolled by 2. Every lane runs the same loads and the same FP sequence, so the
+// output is bit-identical; the per-lane grid gathers from global memory were L1-gather bound.
+template <uint32_t WType, bool USE_GEGLU, bool IQ3S_FAST = false>
 struct GateUpKernel {
     static constexpr int R = (WType == GGML_IQ3_S) ? 2 : 1;
+    static constexpr bool kSlmGrid = WType == GGML_IQ3_S && IQ3S_FAST;
     const uint8_t* W_gate;
     const uint8_t* W_up;
     const float* X;
@@ -1700,6 +1759,14 @@ struct GateUpKernel {
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
         const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        const uint32_t* grid = lut->iq3s;
+        if constexpr (kSlmGrid) {
+            // Before any early return: every work-item of the group reaches the barrier.
+            auto* sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[512]>(it.get_group());
+            for (int i = static_cast<int>(it.get_local_linear_id()); i < 512; i += WG_SG * SG) sm[i] = lut->iq3s[i];
+            sycl::group_barrier(it.get_group());
+            grid = sm;
+        }
         if (job >= jobs) return;
         const int ff0 = static_cast<int>(job % static_cast<size_t>(jobs_per_mk)) * R;
         const size_t mk = job / static_cast<size_t>(jobs_per_mk);
@@ -1726,10 +1793,12 @@ struct GateUpKernel {
                     ? W_up + le * exp_bytes_up + static_cast<size_t>(ff1) * rb
                     : W_gate + le * exp_bytes_gate + (static_cast<size_t>(FF) + static_cast<size_t>(ff1)) * rb;
                 float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                constexpr int kUnroll = kSlmGrid ? 2 : 1;
+                #pragma unroll kUnroll
                 for (int b = 0; b < K / 256; ++b) {
                     const size_t off = static_cast<size_t>(b) * block_bytes(WType);
-                    accumulate_iq3s_pair_raw(g0 + off, u0 + off, lut, x, b * 256, lane, ag0, au0);
-                    accumulate_iq3s_pair_raw(g1 + off, u1 + off, lut, x, b * 256, lane, ag1, au1);
+                    accumulate_iq3s_pair_raw(g0 + off, u0 + off, grid, x, b * 256, lane, ag0, au0);
+                    accumulate_iq3s_pair_raw(g1 + off, u1 + off, grid, x, b * 256, lane, ag1, au1);
                 }
                 const float gv0 = sycl::reduce_over_group(sg, ag0, sycl::plus<float>());
                 const float uv0 = sycl::reduce_over_group(sg, au0, sycl::plus<float>());
@@ -1749,6 +1818,7 @@ struct GateUpKernel {
                 const float gv = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
                 const float uv = sycl::reduce_over_group(sg, au, sycl::plus<float>());
                 if (lane == 0) out[out_base] = act_mul(gv, uv);
+                (void)grid;
             }
         }
     }
@@ -1830,6 +1900,313 @@ struct DownKernel {
     }
 };
 
+// IQ3_S down with the top_k experts spread over the work-group's sub-groups (B70_IQ3S_MOE_FAST, default on).
+// Sub-group s computes the per-expert dot products of experts s, s + WG_SG, ... for kRows output rows with exactly
+// the lanes and FP sequence DownKernel uses (accumulate_iq3s_pair_float, then reduce_over_group), lane 0 parks them
+// in SLM, and after one barrier lanes 0..kRows-1 of sub-group 0 fold them per row in expert order with the mac
+// chain DownKernel's lane 0 runs. Same skipped experts, same order: bit-identical, with 8x the parallelism over the
+// expert loop. It reads the compact table for every M (DownKernel uses it for M = 1 only); the values equal the full
+// table's because every IQ3_S grid magnitude is nonzero (see host_lut). top_k above kMaxTopK keeps DownKernel.
+// KR (Wave-8Y): output rows per work-group. It only partitions rows; each row's dot products and fold are the same
+// for any KR, so the output bits do not depend on it. down_typed uses 8 for odd M >= 3 (B70_IQ3S_DOWN_ODD8, default
+// on): M * E / 16 work-groups leave half a wave idle at odd M, and 8 rows fill it (card 5, M = 3/5/7: 1.17x, 1.09x,
+// 1.05x); 16 stays faster for M = 1 and even M.
+template <int KR>
+struct DownIq3sKernelT {
+    static constexpr int kRows = KR;
+    static_assert(KR >= 2 && KR <= 16 && KR % 2 == 0);
+    static constexpr int kMaxTopK = 16;
+    const uint8_t* W;
+    const float* act;
+    const int32_t* exp_ids;
+    const float* exp_wts;
+    float* out;
+    const DeviceLut* lut;
+    size_t rb, exp_bytes;
+    int groups_per_m, top_k, E, FF, exp_lo, exp_hi;
+    bool add_to_out;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int s = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        // size_t group id: M * groups_per_m may exceed INT_MAX before m / r0 are narrowed.
+        const size_t g = it.get_group(0);
+        const size_t gpm = static_cast<size_t>(groups_per_m);
+        const int m = static_cast<int>(g / gpm);
+        const int r0 = static_cast<int>(g % gpm) * kRows;
+        auto* dots = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kMaxTopK * kRows]>(it.get_group());
+        for (int ki = s; ki < top_k; ki += WG_SG) {
+            const size_t mk = static_cast<size_t>(m) * static_cast<size_t>(top_k) + static_cast<size_t>(ki);
+            const int eid = exp_ids[mk];
+            if (eid < exp_lo || eid >= exp_hi) continue;
+            const float* x = act + mk * static_cast<size_t>(FF);
+            const uint8_t* we = W + static_cast<size_t>(eid - exp_lo) * exp_bytes;
+            #pragma unroll
+            for (int rp = 0; rp < kRows; rp += 2) {
+                const uint8_t* w0 = we + static_cast<size_t>(sycl::min(r0 + rp, E - 1)) * rb;
+                const uint8_t* w1 = we + static_cast<size_t>(sycl::min(r0 + rp + 1, E - 1)) * rb;
+                float a0 = 0.0f, a1 = 0.0f;
+                for (int b = 0; b < FF / 256; ++b) {
+                    const size_t off = static_cast<size_t>(b) * block_bytes(GGML_IQ3_S);
+                    accumulate_iq3s_pair_float<true>(w0 + off, w1 + off, lut, x, b * 256, lane, a0, a1);
+                }
+                const float d0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
+                const float d1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
+                if (lane == 0) {
+                    dots[ki * kRows + rp] = d0;
+                    dots[ki * kRows + rp + 1] = d1;
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (s == 0 && lane < kRows && r0 + lane < E) {
+            float sum = 0.0f;
+            for (int ki = 0; ki < top_k; ++ki) {
+                const size_t mk = static_cast<size_t>(m) * static_cast<size_t>(top_k) + static_cast<size_t>(ki);
+                const int eid = exp_ids[mk];
+                if (eid < exp_lo || eid >= exp_hi) continue;
+                sum = mac(sum, exp_wts[mk], dots[ki * kRows + lane]);
+            }
+            float& dst = out[static_cast<size_t>(m) * static_cast<size_t>(E) + static_cast<size_t>(r0 + lane)];
+            if (add_to_out) dst += sum;
+            else dst = sum;
+        }
+    }
+};
+
+using DownIq3sKernel = DownIq3sKernelT<16>;
+
+// Wave-8Y: B70_IQ3S_MOE_FAST=0 keeps the original IQ3_S MoE kernels (same output bits either way).
+// B70_IQ_MOE_FAST (default on): MoE kernels for IQ3_XXS, IQ2_XXS, IQ2_XS and IQ2_S experts. Every lane runs the
+// FP sequence of GateUpKernel / DownKernel for each of its rows (visit_block's weights in visit_block's order, the
+// same mac chains, the same reduce_over_group), so the output is bit-identical. What changes: the grid is copied to
+// SLM once per work-group (the per-lane grid gathers from global memory were the bottleneck), ksigns is computed
+// (ksign_calc), and a sub-group handles R = 2 rows (gate/up always; down for M = 1 or even M, where R = 2 does not
+// leave half a wave idle). Kernel time vs the original kernels (card 5, cold random experts, M = 1..8): gate/up
+// IQ3_XXS +15-22%, IQ2_XXS +18-20%, IQ2_XS +25-27%, IQ2_S +2-4%; down IQ3_XXS +5-20%, IQ2_XXS +8-27%, IQ2_XS +10-34%.
+template <uint32_t WType>
+inline constexpr bool kIqMoeFast = WType == GGML_IQ3_XXS || WType == GGML_IQ2_XXS ||
+                                   WType == GGML_IQ2_XS || WType == GGML_IQ2_S;
+// IQ2_S down keeps DownKernel: the SLM copy of its 8 KiB grid costs what the faster lookups save at M = 1 and 3.
+template <uint32_t WType>
+inline constexpr bool kIqMoeFastDown = kIqMoeFast<WType> && WType != GGML_IQ2_S;
+
+template <uint32_t WType>
+inline const typename IqGrid<WType>::T* iq_grid_slm(sycl::nd_item<1> it, const DeviceLut* lut) {
+    using GT = typename IqGrid<WType>::T;
+    auto* sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<GT[IqGrid<WType>::N]>(it.get_group());
+    const GT* g = IqGrid<WType>::global(lut);
+    for (int i = static_cast<int>(it.get_local_linear_id()); i < IqGrid<WType>::N; i += WG_SG * SG) sm[i] = g[i];
+    sycl::group_barrier(it.get_group());
+    return sm;
+}
+
+template <uint32_t WType>
+inline void accumulate_moe_block_g(const uint8_t* blk, const DeviceLut* lut, const typename IqGrid<WType>::T* gridt,
+                                   const float* x, int k0, int lane, float& acc) {
+    auto visit = [&](int k, float w) { acc = mac(acc, w, x[k]); };
+    visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+}
+
+// UN (Wave-8Y, B70_IQ_MOE_UNROLL, default on): block-loop unroll. Each row keeps its own accumulator and visit
+// order, so the output bits do not depend on it. Card 5, M = 1..8 (iq3s/iq_dec.cpp): IQ3_XXS x2 1.04-1.07x,
+// IQ2_XS x4 1.10-1.14x, IQ2_S x4 1.04-1.05x; IQ2_XXS gains nothing and keeps 1.
+template <uint32_t WType>
+inline constexpr int kIqMoeGuUnroll = WType == GGML_IQ3_XXS ? 2 : (WType == GGML_IQ2_XS || WType == GGML_IQ2_S) ? 4 : 1;
+
+template <uint32_t WType, bool USE_GEGLU, int UN = 1>
+struct GateUpIqKernel {
+    static_assert(kIqMoeFast<WType>);
+    static constexpr int R = 2;
+    const uint8_t* W_gate;
+    const uint8_t* W_up;
+    const float* X;
+    const int32_t* exp_ids;
+    float* out;
+    const DeviceLut* lut;
+    size_t rb, exp_bytes_gate, exp_bytes_up;
+    size_t jobs;
+    int jobs_per_mk, top_k, FF, K, exp_lo, exp_hi;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        // Before any early return: every work-item of the group reaches the barrier.
+        const auto* gridt = iq_grid_slm<WType>(it, lut);
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int ff0 = static_cast<int>(job % static_cast<size_t>(jobs_per_mk)) * R;
+        const size_t mk = job / static_cast<size_t>(jobs_per_mk);
+        const size_t m = mk / static_cast<size_t>(top_k);
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t out_base = mk * static_cast<size_t>(FF) + static_cast<size_t>(ff0);
+        const int eid = exp_ids[mk];
+        if (eid < exp_lo || eid >= exp_hi) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) if (ff0 + r < FF) out[out_base + r] = 0.0f;
+            }
+            return;
+        }
+        const size_t le = static_cast<size_t>(eid - exp_lo);
+        const uint8_t* g[R];
+        const uint8_t* u[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const size_t ff = static_cast<size_t>(sycl::min(ff0 + r, FF - 1));
+            g[r] = W_gate + le * exp_bytes_gate + ff * rb;
+            u[r] = W_up ? W_up + le * exp_bytes_up + ff * rb
+                        : W_gate + le * exp_bytes_gate + (static_cast<size_t>(FF) + ff) * rb;
+        }
+        const float* x = X + m * static_cast<size_t>(K);
+        float ag[R], au[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            ag[r] = 0.0f;
+            au[r] = 0.0f;
+        }
+        #pragma unroll UN
+        for (int b = 0; b < K / 256; ++b) {
+            const size_t off = static_cast<size_t>(b) * block_bytes(WType);
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                accumulate_moe_block_g<WType>(g[r] + off, lut, gridt, x, b * 256, lane, ag[r]);
+                accumulate_moe_block_g<WType>(u[r] + off, lut, gridt, x, b * 256, lane, au[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float gv = sycl::reduce_over_group(sg, ag[r], sycl::plus<float>());
+            const float uv = sycl::reduce_over_group(sg, au[r], sycl::plus<float>());
+            if (lane == 0 && ff0 + r < FF) out[out_base + r] = GateUpKernel<WType, USE_GEGLU>::act_mul(gv, uv);
+        }
+    }
+};
+
+template <uint32_t WType, int R>
+struct DownIqKernel {
+    static_assert(kIqMoeFastDown<WType> && (R == 1 || R == 2));
+    const uint8_t* W;
+    const float* act;
+    const int32_t* exp_ids;
+    const float* exp_wts;
+    float* out;
+    const DeviceLut* lut;
+    size_t rb, exp_bytes;
+    size_t jobs;
+    int jobs_per_m, top_k, E, FF, exp_lo, exp_hi;
+    bool add_to_out;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto* gridt = iq_grid_slm<WType>(it, lut);
+        const auto sg = it.get_sub_group();
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const int row0 = static_cast<int>(job % static_cast<size_t>(jobs_per_m)) * R;
+        const int m = static_cast<int>(job / static_cast<size_t>(jobs_per_m));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        float sum[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+        for (int ki = 0; ki < top_k; ++ki) {
+            const size_t mk = static_cast<size_t>(m) * static_cast<size_t>(top_k) + static_cast<size_t>(ki);
+            const int eid = exp_ids[mk];
+            // Expert range is checked before exp_wts, activations, or weight loads.
+            if (eid < exp_lo || eid >= exp_hi) continue;
+            const float wt = exp_wts[mk];
+            const float* x = act + mk * static_cast<size_t>(FF);
+            const uint8_t* we = W + static_cast<size_t>(eid - exp_lo) * exp_bytes;
+            float a[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) a[r] = 0.0f;
+            for (int b = 0; b < FF / 256; ++b) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* w = we + static_cast<size_t>(sycl::min(row0 + r, E - 1)) * rb +
+                                       static_cast<size_t>(b) * block_bytes(WType);
+                    accumulate_moe_block_g<WType>(w, lut, gridt, x, b * 256, lane, a[r]);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float dot = sycl::reduce_over_group(sg, a[r], sycl::plus<float>());
+                if (lane == 0) sum[r] = mac(sum[r], wt, dot);
+            }
+        }
+        if (lane == 0) {
+            float* dst = out + static_cast<size_t>(m) * E;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (row0 + r < E) {
+                    if (add_to_out) dst[row0 + r] += sum[r];
+                    else dst[row0 + r] = sum[r];
+                }
+            }
+        }
+    }
+};
+
+inline bool iq3s_moe_fast() {
+    static const bool on = [] {
+        const char* e = std::getenv("B70_IQ3S_MOE_FAST");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+inline bool iq_moe_unroll() {
+    static const bool on = [] {
+        const char* e = std::getenv("B70_IQ_MOE_UNROLL");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+inline bool iq3s_down_odd8() {
+    static const bool on = [] {
+        const char* e = std::getenv("B70_IQ3S_DOWN_ODD8");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+inline bool iq_moe_fast() {
+    static const bool on = [] {
+        const char* e = std::getenv("B70_IQ_MOE_FAST");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// Default fast-path switch per type: B70_IQ3S_MOE_FAST for IQ3_S, B70_IQ_MOE_FAST for kIqMoeFast types.
+template <uint32_t T>
+inline bool moe_fast_default() {
+    if constexpr (T == GGML_IQ3_S) return iq3s_moe_fast();
+    else if constexpr (kIqMoeFast<T>) return iq_moe_fast();
+    else return false;
+}
+
 inline bool aligned4(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u;
 }
@@ -1862,28 +2239,83 @@ inline void gemm_typed(sycl::queue& q, const uint8_t* W, const float* X, float* 
 template <uint32_t T>
 inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint8_t* Wu,
                        const float* X, const int32_t* ids, float* out, int M, int top_k,
-                       int FF, int K, int elo, int ehi, const DeviceLut* lut) {
+                       int FF, int K, int elo, int ehi, const DeviceLut* lut,
+                       bool fast = moe_fast_default<T>()) {
     const size_t rb = row_bytes(T, K);
     const size_t ebg = rb * (Wu ? static_cast<size_t>(FF) : static_cast<size_t>(FF) * 2u);
     const size_t ebu = rb * static_cast<size_t>(FF);
+    if constexpr (kIqMoeFast<T>) {
+        if (fast) {
+            constexpr int RF = GateUpIqKernel<T, false>::R;
+            const int jpm = static_cast<int>(ceil_div_sz(static_cast<size_t>(FF), static_cast<size_t>(RF)));
+            const size_t jf = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(jpm);
+            auto run_iq = [&](auto geglu_c, auto un_c) {
+                launch_nd(q, jf, GateUpIqKernel<T, decltype(geglu_c)::value, decltype(un_c)::value>{
+                                     Wg, Wu, X, ids, out, lut, rb, ebg, ebu, jf, jpm, top_k, FF, K, elo, ehi});
+            };
+            using UnOn = std::integral_constant<int, kIqMoeGuUnroll<T>>;
+            using UnOff = std::integral_constant<int, 1>;
+            const bool un = kIqMoeGuUnroll<T> > 1 && iq_moe_unroll();
+            if (geglu) { if (un) run_iq(std::true_type{}, UnOn{}); else run_iq(std::true_type{}, UnOff{}); }
+            else { if (un) run_iq(std::false_type{}, UnOn{}); else run_iq(std::false_type{}, UnOff{}); }
+            return;
+        }
+    }
     constexpr int R = GateUpKernel<T, false>::R;
     const int jobs_per_mk = static_cast<int>(ceil_div_sz(static_cast<size_t>(FF), static_cast<size_t>(R)));
     const size_t jobs = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(jobs_per_mk);
-    if (geglu) {
-        launch_nd(q, jobs, GateUpKernel<T, true>{Wg, Wu, X, ids, out, lut, rb, ebg, ebu,
-                                                jobs, jobs_per_mk, top_k, FF, K, elo, ehi});
-    } else {
-        launch_nd(q, jobs, GateUpKernel<T, false>{Wg, Wu, X, ids, out, lut, rb, ebg, ebu,
-                                                 jobs, jobs_per_mk, top_k, FF, K, elo, ehi});
+    auto run = [&](auto geglu_c, auto fast_c) {
+        launch_nd(q, jobs, GateUpKernel<T, decltype(geglu_c)::value, decltype(fast_c)::value>{
+                               Wg, Wu, X, ids, out, lut, rb, ebg, ebu, jobs, jobs_per_mk, top_k, FF, K, elo, ehi});
+    };
+    using F = std::false_type;
+    using Tr = std::true_type;
+    if constexpr (T == GGML_IQ3_S) {
+        if (fast) {
+            if (geglu) run(Tr{}, Tr{});
+            else run(F{}, Tr{});
+            return;
+        }
     }
+    if (geglu) run(Tr{}, F{});
+    else run(F{}, F{});
 }
 
 template <uint32_t T>
 inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
                        const int32_t* ids, const float* wts, float* out, int M,
                        int top_k, int E, int FF, bool add, int elo, int ehi,
-                       const DeviceLut* lut) {
+                       const DeviceLut* lut, bool fast = moe_fast_default<T>()) {
     const size_t rb = row_bytes(T, FF);
+    if constexpr (kIqMoeFastDown<T>) {
+        if (fast) {
+            auto launch = [&](auto r_c) {
+                constexpr int RF = decltype(r_c)::value;
+                const int jpm = static_cast<int>(ceil_div_sz(static_cast<size_t>(E), static_cast<size_t>(RF)));
+                const size_t jf = static_cast<size_t>(M) * static_cast<size_t>(jpm);
+                launch_nd(q, jf, DownIqKernel<T, RF>{W, act, ids, wts, out, lut, rb, rb * static_cast<size_t>(E), jf,
+                                                     jpm, top_k, E, FF, elo, ehi, add});
+            };
+            if (M == 1 || M % 2 == 0) launch(std::integral_constant<int, 2>{});
+            else launch(std::integral_constant<int, 1>{});
+            return;
+        }
+    }
+    if constexpr (T == GGML_IQ3_S) {
+        if (fast && top_k <= DownIq3sKernel::kMaxTopK) {
+            auto launch = [&](auto kr_c) {
+                using K = DownIq3sKernelT<decltype(kr_c)::value>;
+                const int gpm = static_cast<int>(ceil_div_sz(static_cast<size_t>(E), static_cast<size_t>(K::kRows)));
+                const size_t groups = static_cast<size_t>(M) * static_cast<size_t>(gpm);
+                prof_emit(q.parallel_for(
+                    sycl::nd_range<1>(groups * static_cast<size_t>(WG_SG * SG), WG_SG * SG),
+                    K{W, act, ids, wts, out, lut, rb, rb * static_cast<size_t>(E), gpm, top_k, E, FF, elo, ehi, add}));
+            };
+            if (M >= 3 && (M & 1) && iq3s_down_odd8()) launch(std::integral_constant<int, 8>{});
+            else launch(std::integral_constant<int, 16>{});
+            return;
+        }
+    }
     constexpr int R = DownKernel<T, false>::R;
     const int jobs_per_m = static_cast<int>(ceil_div_sz(static_cast<size_t>(E), static_cast<size_t>(R)));
     const size_t jobs = static_cast<size_t>(M) * static_cast<size_t>(jobs_per_m);

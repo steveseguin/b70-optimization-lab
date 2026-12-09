@@ -64,22 +64,23 @@ inline std::string check_slots(int slots) {
     return {};
 }
 
+// InklingLegacySingle / InklingLegacyWide: the Mega-Win #62 backend retired in M9. b70_engine never dispatches them
+// (its legacy entry points exit 2); the values and their old topology rules stay only for the shared CPU test.
 enum class Backend { InklingNative, InklingNativeWide, InklingLegacySingle, InklingLegacyWide, Universal };
 
 inline const char* backend_name(Backend b) {
     switch (b) {
         case Backend::InklingNative: return "inkling2-native";
         case Backend::InklingNativeWide: return "inkling2-wide-native";
-        case Backend::InklingLegacySingle: return "inkling2-legacy-single";
-        case Backend::InklingLegacyWide: return "inkling2-legacy-wide";
+        case Backend::InklingLegacySingle: return "inkling2-retired-m9-single";
+        case Backend::InklingLegacyWide: return "inkling2-retired-m9-wide";
         default: return "b70-universal";
     }
 }
 
 // Card count and sequence count a backend runs: native single sequence on 1, 2 or 4 cards; native wide 1..32
-// sequences on one card; legacy single on 1, 2 (INK_TP2) or 4 (INK_TP4) cards; legacy wide on one card (its split
-// cards come from INK_SPLIT_CARDS, so a second --cards entry would be dropped silently). The universal backend's
-// graphs check their own card counts.
+// sequences on one card; the retired legacy values keep their old rules (single: 1, 2 or 4 cards; wide: one card).
+// The universal backend's graphs check their own card counts.
 inline std::string check_topology(Backend b, size_t ncards, int seqs) {
     if (ncards == 0) return "no card selected";
     switch (b) {
@@ -90,18 +91,17 @@ inline std::string check_topology(Backend b, size_t ncards, int seqs) {
         case Backend::InklingNativeWide:
             if (ncards != 1)
                 return "native Inkling-2 wide decoding runs on one card (got " + std::to_string(ncards) +
-                       "); --inkling2-legacy has 2-card Split+Pipe";
+                       "); use --slots 1 with --cards 0,1 / 0,1,2,3 for TP";
             if (seqs < 1 || seqs > 32)
                 return "native Inkling-2 wide decoding takes 1..32 sequences (got " + std::to_string(seqs) + ")";
             return {};
         case Backend::InklingLegacySingle:
             if (ncards != 1 && ncards != 2 && ncards != 4)
-                return "Inkling-2-Mini legacy runs on 1, 2 (TP=2) or 4 (TP=4) cards (got " + std::to_string(ncards) + ")";
+                return "retired Inkling-2-Mini legacy backend ran on 1, 2 or 4 cards (got " + std::to_string(ncards) + ")";
             return {};
         case Backend::InklingLegacyWide:
             if (ncards != 1)
-                return "Inkling-2-Mini legacy wide decoding takes one --cards entry (got " + std::to_string(ncards) +
-                       "); give Split+Pipe's other cards in INK_SPLIT_CARDS";
+                return "retired Inkling-2-Mini legacy wide backend ran on one card (got " + std::to_string(ncards) + ")";
             return {};
         default:
             return {};

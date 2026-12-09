@@ -579,6 +579,17 @@ inline void ple_compute_ngram_rows_tree(
     }
 }
 
+// Flash-decode (HD = 256) split block size. Host-safe since Wave-8Y (xe2_qsa_decode.hpp plans its rows with it).
+// Pure M-invariant split block size depending ONLY on seq_len (guarantees 0-ULP bit-exact MTP=0 == MTP=1..7 == Adapt5!)
+inline int fd256_block_size(int seq_len) noexcept {
+    if (seq_len <= 128)  return 8;   // 1..16 splits (100% M-invariant!)
+    if (seq_len <= 256)  return 16;  // 9..16 splits
+    if (seq_len <= 512)  return 32;  // 9..16 splits
+    if (seq_len <= 2048) return 64;  // 9..32 splits (full 40-Xe2-core saturation at pos=512..2048!)
+    if (seq_len <= 4096) return 128; // 17..32 splits up to 4096
+    return (seq_len + 31) / 32;      // <= 32 splits for any ctx > 4096 (100% M-invariant!)
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // -----------------------------------------------------------------------------
@@ -2194,15 +2205,7 @@ inline void launch_gqa_flash_attn_256_xmx(
 // - Dynamic Split-K across kv_len fills all 40 Xe2 cores on 1x (H=16), 2x (H=8), AND 4x TP=4 (H=4)!
 // - When n_splits == 1, writes directly to `out` in ONE single kernel launch.
 // -----------------------------------------------------------------------------
-// Pure M-invariant split block size depending ONLY on seq_len (guarantees 0-ULP bit-exact MTP=0 == MTP=1..7 == Adapt5!)
-inline int fd256_block_size(int seq_len) noexcept {
-    if (seq_len <= 128)  return 8;   // 1..16 splits (100% M-invariant!)
-    if (seq_len <= 256)  return 16;  // 9..16 splits
-    if (seq_len <= 512)  return 32;  // 9..16 splits
-    if (seq_len <= 2048) return 64;  // 9..32 splits (full 40-Xe2-core saturation at pos=512..2048!)
-    if (seq_len <= 4096) return 128; // 17..32 splits up to 4096
-    return (seq_len + 31) / 32;      // <= 32 splits for any ctx > 4096 (100% M-invariant!)
-}
+// fd256_block_size (the split size, a pure function of seq_len) is defined in the host-safe section above.
 
 // Wave-8I TREE = true (DDTree verify): row m sits at logical position pos0 + depth(m) (its split grid is the one a
 // serial decode at that position uses) and a key at logical position t >= pos0 is read from the physical slot of

@@ -13,14 +13,13 @@ if [ "${SETVARS_COMPLETED:-0}" != "1" ]; then
 fi
 set -u
 
-echo "==> [dev JIT] Building $OUT (-fsycl-targets=spir64 -DB70_NO_INKLING -Wall -Wextra)..."
+echo "==> [dev JIT] Building $OUT (-fsycl-targets=spir64 -Wall -Wextra)..."
 t0=$(date +%s)
 icpx -fsycl -O2 -std=c++20 \
   -Wall -Wextra \
   -fp-model=precise -ffp-contract=off \
   -foffload-fp32-prec-div -foffload-fp32-prec-sqrt \
   -Wno-overriding-option \
-  -DB70_NO_INKLING \
   -fsycl-targets=spir64 \
   ${B70_CFLAGS:-} \
   "$HERE/tools/b70_engine.cpp" -o "$OUT"

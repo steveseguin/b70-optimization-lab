@@ -21,6 +21,7 @@
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
+#include "../../../shared/xe2_qsa_decode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,44 @@
 #endif
 
 namespace b70 {
+
+// Wave-8Y diagnostic, off by default (B70_MOE_ROUTE_STATS=1): in verify mode, copy each MoE layer's routed expert
+// ids to the host (one sync per layer; never for speed runs) and count, per verify width M, the (row, expert) pairs
+// and how many distinct experts they name. Printed to stderr (cumulative) every 2000 layer-steps and at exit. Used to
+// size an expert-shared verify kernel.
+namespace w8y_route_stats {
+struct Stats {
+    uint64_t layers[33] = {}, pairs[33] = {}, distinct[33] = {}, total = 0;
+    ~Stats() { print(); }
+    void print() const {
+        for (int m = 2; m <= 32; ++m) {
+            if (!layers[m]) continue;
+            std::fprintf(stderr, "[B70_MOE_ROUTE_STATS] M=%d layer-steps=%llu pairs=%llu distinct=%llu (%.3f of pairs)\n", m,
+                         static_cast<unsigned long long>(layers[m]), static_cast<unsigned long long>(pairs[m]),
+                         static_cast<unsigned long long>(distinct[m]),
+                         static_cast<double>(distinct[m]) / static_cast<double>(pairs[m]));
+        }
+    }
+};
+inline Stats& stats() {
+    static Stats s;
+    return s;
+}
+inline bool on() {
+    static const bool v = env_flag("B70_MOE_ROUTE_STATS", false);
+    return v;
+}
+inline void add(const std::vector<int32_t>& ids, int M, int top_k) {
+    const int mi = M < 32 ? M : 32;
+    std::vector<int32_t> u(ids);
+    std::sort(u.begin(), u.end());
+    Stats& s = stats();
+    s.layers[mi] += 1;
+    s.pairs[mi] += static_cast<uint64_t>(M) * static_cast<uint64_t>(top_k);
+    s.distinct[mi] += static_cast<uint64_t>(std::unique(u.begin(), u.end()) - u.begin());
+    if (++s.total % 2000 == 0) s.print();  // cumulative; the last print before exit is the full count
+}
+} // namespace w8y_route_stats
 
 // ---- R3 PLE VRAM (begin) ----
 // Opt-in VRAM-resident PLE row store: --ple-vram / B70_PLE_VRAM=1 (all heads or NVMe fallback) or
@@ -3579,7 +3618,8 @@ private:
             const int v = df2_lm_slice(r).v_cnt;
             lm_rows[static_cast<size_t>(r)] = df2_mtp_widenable() ? std::max(v, ranks[r].v_count) : v;
         }
-        const int rows = std::max(prefill_mb_cap, MV_MAX);
+        // Wave-8Y: a pipelined TP prefill chunk (up to prefill_chunk_cap rows) is tapped in one trunk pass.
+        const int rows = std::max(pipelined_prefill_enabled ? prefill_chunk_cap : prefill_mb_cap, MV_MAX);
         df2 = std::make_unique<qdf2::Qwen4DFlash2>(dflash_dir, devs, rows, lm_rows, cfg.vocab_size, cfg.n_embd);
         if (df2->max_tap_layer() >= n_trunk)
             throw std::runtime_error("Qwen4Graph: DFlash-2 tap layer " + std::to_string(df2->max_tap_layer()) +
@@ -4118,8 +4158,10 @@ public:
 
 private:
     bool prefill_pipeline_available() const {
-        // DFlash-2 taps rk.d_cur per micro-batch inside the flat trunk loop; the pipelined path is not tapped.
-        if (df2 || spec_max > 0) return false;
+        // Wave-8Y: the pipelined path taps DFlash-2 per micro-batch (df2_capture_rows), so plain and DFlash-2 runs
+        // prefill through the same micro-batch schedule. It needs the drafter's tap rows to hold a whole chunk.
+        if (spec_max > 0 && !df2) return false;
+        if (df2 && df2->fcat_rows < prefill_chunk_cap) return false;
         if (!pipelined_prefill_enabled || q_copy.size() != devs.size()) return false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!active_prof && bcs_pipe.ready()) return true;
@@ -4668,7 +4710,12 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * 4.0);
-                    if (tree) {
+                    // Wave-8Y: register-resident radix select (same selected set and order; B70_QSA_FAST=0 or
+                    // B70_QSA_TOPK_FAST=0 keeps the legacy kernel).
+                    if (::b70::qsa_decode::launch_qsa_topk_fast(q, rk.d_idx_scores, rk.d_top_blocks, tree ? rk.tree.n : M,
+                                                                pos0, kpool, n_top_pool, n_pool_stride,
+                                                                tree ? &rk.tree : nullptr)) {
+                    } else if (tree) {
                         launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
                                                     pos0, kpool, n_top_pool, n_pool_stride, rk.tree);
                     } else {
@@ -4883,7 +4930,16 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (tree && do_sparse) {
+                // Wave-8Y: tiled QSA decode / verify attention (B70_QSA_FAST, default on). Each row takes the path its
+                // own position selects with the legacy M = 1 arithmetic; it returns false (legacy below) when it
+                // does not apply.
+                // The fast kernels hard-code kHD-wide heads; any other head_dim takes the legacy path.
+                const bool qsa_fast = (cfg.head_dim == ::b70::qsa_decode::kHD) && ::b70::qsa_decode::launch_qsa_decode_attn<false>(
+                    q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                    do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                    M, pos0, kpool, n_top_pool, h_loc, kv_loc, attn_scale, tree ? &rk.tree : nullptr);
+                if (qsa_fast) {
+                } else if (tree && do_sparse) {
                     launch_qsa_sparse_attn_256<false, true>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                             h_loc, kv_loc, attn_scale, rk.tree);
@@ -4918,7 +4974,13 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                if (tree && do_sparse) {
+                // The fast kernels hard-code kHD-wide heads; any other head_dim takes the legacy path.
+                const bool qsa_fast = (cfg.head_dim == ::b70::qsa_decode::kHD) && ::b70::qsa_decode::launch_qsa_decode_attn<true>(
+                    q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+                    M, pos0, kpool, n_top_pool, h_loc, kv_loc, attn_scale, tree ? &rk.tree : nullptr);
+                if (qsa_fast) {
+                } else if (tree && do_sparse) {
                     launch_qsa_sparse_attn_256<true, true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                            rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                            h_loc, kv_loc, attn_scale, rk.tree);
@@ -5582,6 +5644,12 @@ private:
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, eff_top_k,
                                      false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
                 }
+            }
+            if (vmode && M > 1 && r == 0 && w8y_route_stats::on()) {
+                std::vector<int32_t> ids(static_cast<size_t>(M) * static_cast<size_t>(eff_top_k));
+                q.memcpy(ids.data(), rk.d_exp_ids, ids.size() * sizeof(int32_t));
+                q.wait_and_throw();
+                w8y_route_stats::add(ids, M, eff_top_k);
             }
 
             const double exp_active_est = std::min<double>(
@@ -6644,8 +6712,21 @@ private:
     // Default fast path drives CCS rank threads 100% non-blocking ahead of GPU while dedicated spare-CCX
     // BCS worker threads (TPAsyncBcsEngine) execute hardware BCS D2H -> 4-core AVX-512 reduce -> H2D
     // synchronized directly on GPU via Level Zero hardware events (0.000 ms CPU stall, 0 bubble at S >= 3!).
+    // Wave-8Y: DFlash-2 tap of prefill rows [row0, row0 + n) (qdf2 capture_rank writes rows [0, n); same TapCopyK
+    // with the destination moved to row0), for one micro-batch of a pipelined chunk.
+    void df2_capture_rows(int r, sycl::queue& q, const float* d_cur, int row0, int n, int j) {
+        if (n <= 0 || row0 < 0 || row0 + n > df2->fcat_rows || j < 0 || j >= qdf2::NTAP)
+            throw std::out_of_range("Qwen4: invalid DFlash-2 tap rows");
+        float* dst = df2->rb[static_cast<size_t>(r)].fcat + static_cast<size_t>(row0) * qdf2::FCAT;
+        const size_t total = static_cast<size_t>(n) * qdf2::E;
+        constexpr size_t WG = qdf2::TapCopyK::WG;
+        const size_t nwg = (total + WG - 1) / WG;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * WG, WG), qdf2::TapCopyK{d_cur, dst, n, j}));
+    }
+
     void run_trunk_layers_pipelined_rank(int r, int M, int pos0, bool defer_ple_to_l0, bool async_ple_inflight,
-                                         const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start) {
+                                         const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start,
+                                         bool skip_df2_tap = false) {
         auto& q = devs[r].q;
         auto& qc = q_copy[r];
         auto& rk = ranks[r];
@@ -6755,6 +6836,11 @@ private:
                 r, res_hc_mb(s), lw.hc_attn, mh, true, nullptr,
                 /*skip_norm=*/skip_norm, /*reuse_xn_p=*/xn_p_ready, /*emit_cur_fp16=*/true,
                 hc_xn_mb(s), hc_inj_mb(s));
+            // DFlash-2 tap (as the flat loop): this micro-batch's attention-mix input, at its rows of the chunk.
+            if (df2 && !skip_df2_tap) {
+                const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
+                if (tj >= 0) df2_capture_rows(r, q, rk.d_cur, off_mb[s], mh, tj);
+            }
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, mh, /*save_snaps=*/false, /*wide=*/false, attn_cur_p_ready, partial_mb(s));
             } else {
@@ -6836,11 +6922,14 @@ private:
             //   B70_TP_PREFILL_Q16: -1=auto (by quality mode, below; the D2H quantization rounds partials),
             //                        0=FP32, 1=Q16 D2H+H2D, 2=Q16 D2H+FP32 H2D, 3=Q12_64 D2H+FP32 H2D (39.1% D2H)
             //   Wave-8F auto (4x P2048): lossless 2 (7,345 tok/s), balanced 1 (7,969), speed 3 (8,142).
+            //   Wave-8Y: lossless is pinned to 0 (FP32 transport) regardless of the env request.
             static const int req_q16_mode = env_int("B70_TP_PREFILL_Q16", -1);
-            const int q16_mode = (req_q16_mode >= 0) ? req_q16_mode
-                               : (quality_mode == QualityMode::Speed)    ? 3
-                               : (quality_mode == QualityMode::Balanced) ? 1
-                                                                         : 2;
+            // Wave-8Y: Lossless always moves FP32 partials (mode 0) -- any Q16/Q12 D2H rounds the target partials
+            // before later layers and DFlash-2 taps consume them, so neither auto nor the env may pick it there.
+            const int q16_mode = (quality_mode == QualityMode::Lossless) ? 0
+                               : (req_q16_mode >= 0)                       ? req_q16_mode
+                               : (quality_mode == QualityMode::Speed)      ? 3
+                                                                           : 1;
             const bool use_q12 = (q16_mode == 3) && (rk.d_partial_q16 != nullptr)
                               && ((cfg.n_embd % static_cast<int>(TP_Q12_BLK)) == 0);
             const bool use_q16 = (q16_mode == 1 || q16_mode == 2) && (rk.d_partial_q16 != nullptr)
@@ -7099,7 +7188,7 @@ private:
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
         if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available()) {
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
-                                            ple_rows, ple_already_prefetched, ple_row_start);
+                                            ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap);
             return;
         }
 
@@ -7883,39 +7972,45 @@ public:
                 }
             };
 
-            if (use_uring_mtp) {
-                run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                           nullptr, /*ple_already_prefetched=*/true,
-                                           /*async_ple_inflight=*/false, finish_ple_uring_after_l0);
-            } else if (!has_ple || last_ple_async) {
-                run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                           nullptr, /*ple_already_prefetched=*/true,
-                                           /*async_ple_inflight=*/last_ple_async, []() noexcept {});
-                ple_inflight = false;
-            } else if (defer_inflight_to_after_l0) {
-                run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                           nullptr, /*ple_already_prefetched=*/true,
-                                           /*async_ple_inflight=*/false, finish_ple_after_l0);
-            } else if (defer_ple_to_l0) {
-                run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                           nullptr, /*ple_already_prefetched=*/true,
-                                           /*async_ple_inflight=*/false, finish_ple_sync_fallback);
-            } else {
-                compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data());
-                run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                           ple_rows_buf.data(), /*ple_already_prefetched=*/false,
-                                           /*async_ple_inflight=*/false, []() noexcept {});
-            }
-
             int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
             float best_vals[MAX_MTP_DRAFT + 1]{};
             float draft_vals[MAX_MTP_DRAFT + 1]{};
             const bool relax = (delta > 0.0f) && (cur_nd > 0);
-            if (relax) {
-                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
-                                        ver_toks + 1, cur_nd, best_vals, draft_vals);
-            } else {
-                run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+            {
+                // Wave-8Y: the verify trunk + target argmax pick the kernel families M = 1 decode picks (as the
+                // DFlash-2 verify does), so MTP = 1/2/3 reproduce MTP = 0 bit for bit. Drafting and the MTP
+                // resync stay outside the scope.
+                ::b70::VerifyScope vs;
+                if (use_uring_mtp) {
+                    run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                               nullptr, /*ple_already_prefetched=*/true,
+                                               /*async_ple_inflight=*/false, finish_ple_uring_after_l0);
+                } else if (!has_ple || last_ple_async) {
+                    run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                               nullptr, /*ple_already_prefetched=*/true,
+                                               /*async_ple_inflight=*/last_ple_async, []() noexcept {});
+                    ple_inflight = false;
+                } else if (defer_inflight_to_after_l0) {
+                    run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                               nullptr, /*ple_already_prefetched=*/true,
+                                               /*async_ple_inflight=*/false, finish_ple_after_l0);
+                } else if (defer_ple_to_l0) {
+                    run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                               nullptr, /*ple_already_prefetched=*/true,
+                                               /*async_ple_inflight=*/false, finish_ple_sync_fallback);
+                } else {
+                    compute_ple_rows_window(pos0, ver_toks, M_ver_cur, ple_rows_buf.data());
+                    run_trunk_layers_rank_impl(0, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                               ple_rows_buf.data(), /*ple_already_prefetched=*/false,
+                                               /*async_ple_inflight=*/false, []() noexcept {});
+                }
+
+                if (relax) {
+                    run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                            ver_toks + 1, cur_nd, best_vals, draft_vals);
+                } else {
+                    run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                }
             }
             ple_ev_valid[0] = 0; // In-order queue synced at argmax -> Layer-0 PLE upload is guaranteed complete!
             if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
@@ -8045,20 +8140,23 @@ public:
                 if (has_ple && (!pre_dequant_ple || ple_start_row < M_ver_cur * cfg.ple_n_heads)) {
                     compute_ple_rows_window(pos0, ver_toks, M_ver_cur, local_ple_ptr);
                 }
-                run_trunk_layers_rank(r, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
-                                      local_ple_ptr, /*ple_already_prefetched=*/false,
-                                      /*async_ple_inflight=*/false, nullptr, nullptr, false,
-                                      /*ple_row_start=*/ple_start_row);
-
                 int32_t pred_toks[MAX_MTP_DRAFT + 1]{};
                 float best_vals[MAX_MTP_DRAFT + 1]{};
                 float draft_vals[MAX_MTP_DRAFT + 1]{};
                 const bool relax = (delta > 0.0f) && (cur_nd > 0);
-                if (relax) {
-                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
-                                            ver_toks + 1, cur_nd, best_vals, draft_vals);
-                } else {
-                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                {
+                    // Wave-8Y: verify under VerifyScope on this rank's thread (M = 1 kernel families), as TP = 1.
+                    ::b70::VerifyScope vs;
+                    run_trunk_layers_rank(r, ver_toks, M_ver_cur, pos0, /*save_snaps=*/(cur_nd > 0),
+                                          local_ple_ptr, /*ple_already_prefetched=*/false,
+                                          /*async_ple_inflight=*/false, nullptr, nullptr, false,
+                                          /*ple_row_start=*/ple_start_row);
+                    if (relax) {
+                        run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                                ver_toks + 1, cur_nd, best_vals, draft_vals);
+                    } else {
+                        run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
+                    }
                 }
                 if (pr) pr->add_host("mtp_verify", (now_s() - ver_t0) * 1e3);
 

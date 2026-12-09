@@ -105,6 +105,7 @@ private:
         std::array<float*, 8> boundary{};
         float *rolling[2]{};
         uint16_t *proj_parts = nullptr;
+        size_t proj_parts_elems = 0;
         float *decode_messages = nullptr;
         float *loop_messages = nullptr, *mixed = nullptr, *controlled = nullptr, *normalized = nullptr;
         float *q = nullptr, *k = nullptr, *v = nullptr, *r = nullptr, *rc = nullptr;
@@ -443,7 +444,8 @@ private:
         bs.mixed = alloc<float>(3 * cells);
         bs.controlled = alloc<float>(3 * cells);
         bs.normalized = alloc<float>(3 * cells);
-        bs.proj_parts = alloc<uint16_t>(3 * inkling_ops::projection_part_cells(max_step, block_width));
+        bs.proj_parts_elems = inkling_ops::proj_parts_elems(max_step, block_width, query_width);
+        bs.proj_parts = alloc<uint16_t>(bs.proj_parts_elems);
         auto matrix = [&](int cols) { return alloc<float>(size_t(max_step) * cols); };
         bs.q = matrix(query_width); bs.k = matrix(kv_width); bs.v = matrix(kv_width);
         bs.r = matrix(query_heads * rel_width); bs.rc = matrix(query_heads * rel_width);
@@ -821,11 +823,29 @@ private:
             add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
             if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
             const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
-            if (split) {
+            // Decide on the whole request before splitting: PE parts are only readable by the PE kernels.
+            const bool use_dense_esimd = m > 8 && m <= 32 && !std::getenv("B70_DISABLE_DENSE_ESIMD") &&
+                                         inkling_ops::pe_projection_supported(jobs, m, block_width);
+            if (use_dense_esimd) {
+                const size_t pe_stride = inkling_ops::dense_detail::pe_part_cells(m, block_width);
+                for (int i = 0; i < jobs.n; ++i) {
+                    const int plane = jobs.jobs[i].x == inputs[0] ? 0 : jobs.jobs[i].x == inputs[1] ? 1 : 2;
+                    jobs.jobs[i].parts = bs.proj_parts + size_t(plane) * pe_stride;
+                }
+                if (inputs[0] == inputs[1])
+                    inkling_ops::dense_detail::split_projection_pe(q, inputs[0], bs.proj_parts, bs.proj_parts_elems, m,
+                                                                   block_width);
+                else
+                    inkling_ops::dense_detail::split_projection_pe_inputs(q, inputs, bs.proj_parts, pe_stride,
+                                                                          bs.proj_parts_elems, m, block_width);
+            } else if (split) {
                 if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
                 else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
             }
-            inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
+            if (use_dense_esimd)
+                inkling_ops::project_attention_pe(q, jobs, m, block_width, {}, false);
+            else
+                inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
         }
         const float kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         const float attn_scale = 1.0f / std::sqrt(float(head_width));
@@ -901,7 +921,6 @@ private:
         if (const auto compact = compact_projections.find(addr); compact != compact_projections.end())
             jobs.jobs[0].compact = compact->second;
         const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
-        if (split) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
         if (m == 1 && t.type == GGML_Q8_0) {
             const auto compact = compact_projections.find(addr);
             if (compact != compact_projections.end()) {
@@ -923,7 +942,17 @@ private:
             tail.y = boundary ? bs.attn_out : nullptr;
             if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
         }
-        inkling_ops::project_attention(q, jobs, m, query_width, tail, split && m <= verify_max);
+        // Decide on the whole request (operand, tail, build mode) before splitting into the PE layout.
+        const bool use_wo_esimd = m > 8 && m <= 32 && !std::getenv("B70_DISABLE_WO_ESIMD") && plan.table &&
+                                  inkling_ops::pe_projection_supported(jobs, m, query_width, tail);
+        if (use_wo_esimd)
+            inkling_ops::dense_detail::split_projection_pe(q, bs.att, bs.proj_parts, bs.proj_parts_elems, m, query_width);
+        else if (split)
+            inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
+        if (use_wo_esimd)
+            inkling_ops::project_attention_pe(q, jobs, m, query_width, tail, false);
+        else
+            inkling_ops::project_attention(q, jobs, m, query_width, tail, split && m <= verify_max);
         return tail.w != nullptr;
     }
 
@@ -1151,6 +1180,7 @@ public:
         usable = false;
         try {
             dc.q.memset(state_block(0, slot), 0, conv_all * sizeof(float));
+            dc.q.memset(state_block(1, slot), 0, conv_all * sizeof(float));
             dc.q.wait_and_throw();
         } catch (...) {
             drain();

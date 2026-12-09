@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE single universal Xe2 SYCL/ESIMD b70_engine binary for Intel Arc Pro B70
-# combining:
-#   - b70_engine_main   : Qwen4 (qwen4exp), Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 + unified CLI/tokenizer
-#   - inkling2_single_tu: Mega-Win #62 Inkling-2-Mini (1x/TP2/TP4, DFlash2, DSpark, Vision, Cache, Split)
-#   - inkling2_wide_tu  : Mega-Win #62 Inkling-2-Mini Wide (B=1..32, Ring9, 2x Split+Pipe, -multi-bench)
-# Uses -fsycl-device-code-split=per_source so each engine's AOT device modules stay cleanly isolated.
+# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD b70_engine binary for Intel Arc Pro B70 from one TU:
+#   - b70_engine_main: Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32),
+#     Qwen4 (qwen4exp), Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 + unified CLI/tokenizer
+# M9 (2026-12-08): the two legacy Mega-Win #62 wrapper TUs (single and wide) are retired; the
+# historical sources stay under ../inkling2/ for reference only and are no longer compiled or linked here.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-/tmp/b70-engine-build/b70_engine}"
@@ -42,10 +41,6 @@ COMMON_FLAGS=(
   -Wno-overriding-option
   -fsycl-targets=intel_gpu_bmg_g31
 )
-NO_INKLING="${B70_NO_INKLING:-0}"
-if [ "$NO_INKLING" = "1" ]; then
-  COMMON_FLAGS+=(-DB70_NO_INKLING)
-fi
 LINK_JOBS="${B70_LINK_JOBS:-2}"
 
 obj_is_fresh() {
@@ -69,10 +64,10 @@ compile_tu() {
   local obj="$4"
   local hdr_roots="${5:-}"
   if obj_is_fresh "$obj" "$src" "$hdr_roots"; then
-    echo "==> [$step/3] Reusing cached $(basename "$obj")..."
+    echo "==> [$step/1] Reusing cached $(basename "$obj")..."
     return 0
   fi
-  echo "==> [$step/3] Compiling $label -> $(basename "$obj") (-Wall -Wextra, intel_gpu_bmg_g31)..."
+  echo "==> [$step/1] Compiling $label -> $(basename "$obj") (-Wall -Wextra, intel_gpu_bmg_g31)..."
   set +e
   icpx "${COMMON_FLAGS[@]}" ${B70_CFLAGS:-} -c "$src" -o "$obj" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
@@ -82,21 +77,11 @@ compile_tu() {
 }
 
 OBJ_MAIN="$OBJ_DIR/b70_engine_main.o"
-OBJ_INK_SINGLE="$OBJ_DIR/inkling2_single_tu.o"
-OBJ_INK_WIDE="$OBJ_DIR/inkling2_wide_tu.o"
-if [ "$NO_INKLING" = "1" ]; then
-  OBJ_MAIN="$OBJ_DIR/b70_engine_main_noink.o"
-fi
 
-compile_tu 1 "b70_engine.cpp (Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN" "$HERE/src $HERE/tools $HERE/../shared"
+compile_tu 1 "b70_engine.cpp (Inkling2/Qwen4/Gemma4/Qwen35/Dense + dispatch)" "$HERE/tools/b70_engine.cpp" "$OBJ_MAIN" "$HERE/src $HERE/tools $HERE/../shared"
 LINK_OBJS=("$OBJ_MAIN")
-if [ "$NO_INKLING" != "1" ]; then
-  compile_tu 2 "inkling2_single_tu.cpp (Inkling-2-Mini Mega-Win #62 single/TP/DFlash2)" "$HERE/src/inkling2_single_tu.cpp" "$OBJ_INK_SINGLE" "$HERE/../inkling2"
-  compile_tu 3 "inkling2_wide_tu.cpp (Inkling-2-Mini Mega-Win #62 wide B<=32/Split+Pipe)" "$HERE/src/inkling2_wide_tu.cpp" "$OBJ_INK_WIDE" "$HERE/../inkling2"
-  LINK_OBJS+=("$OBJ_INK_SINGLE" "$OBJ_INK_WIDE")
-fi
 
-echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS, no_inkling=$NO_INKLING)..."
+echo "==> Linking unified b70_engine -> $OUT (per_source AOT split, jobs=$LINK_JOBS)..."
 set +e
 icpx "${COMMON_FLAGS[@]}" \
   -fsycl-device-code-split=per_source \

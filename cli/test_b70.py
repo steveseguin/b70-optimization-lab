@@ -1912,8 +1912,8 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             self.assertIn("mode=balanced tp_sums=partial", r.stdout)
 
     def test_print_dispatch_routes_vision_to_the_native_graph(self):
-        # Wave-8W M7: --vision runs on the native graph (one sequence, any TP); --inkling2-legacy keeps Win #62; the
-        # native wide graph has no image encoder or prefix cache (exit 2 before anything loads).
+        # Wave-8W M7: --vision runs on the native graph (one sequence, any TP); the native wide graph has no image
+        # encoder or prefix cache (exit 2 before anything loads). M9: --inkling2-legacy is retired (exit 2).
         binary = self._engine_bin()
         with tempfile.TemporaryDirectory() as td:
             gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
@@ -1928,9 +1928,9 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("backend=inkling2-native", r.stdout)
             r = self._dispatch(binary, gguf, "--vision", mmproj, "--inkling2-legacy")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("backend=inkling2-legacy", r.stdout)
-            self.assertIn(f"vision={mmproj}", r.stdout)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertNotIn("DISPATCH", r.stdout)
+            self.assertIn("retired in M9", r.stderr)
             r = self._dispatch(binary, gguf)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("vision=none", r.stdout)
@@ -1942,8 +1942,8 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
 
     def test_print_dispatch_vision_and_cache_rules(self):
         # Wave-8W Codex fixes: option values are required, the native graph takes --vision / --cache-* at TP = 1, 2, 4,
-        # the legacy backend only on one card with one sequence, other models never, and INK_TP_HEADS is checked before
-        # a dispatch is printed (exit 2, nothing printed on stdout).
+        # other models never, and INK_TP_HEADS is checked before a dispatch is printed (exit 2, nothing printed on
+        # stdout). M9: every legacy combination exits 2 because the Mega-Win #62 backend is retired.
         binary = self._engine_bin()
         with tempfile.TemporaryDirectory() as td:
             gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
@@ -1991,11 +1991,11 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                               (["--inkling2-legacy", "--slots", "2", "--vision", mmproj], None),
                               (["--vision", mmproj], {"INK_SPLIT_PIPE": "1"}),
                               (["--cards", "0,1", "--cache-load", state], {"INK_SPLIT_PIPE": "1"})):
-                with self.subTest("legacy combination", args=args, env=env):
-                    refused(*args, env=env)
-            with self.subTest("legacy one card keeps its files; legacy TP without files still dispatches"):
-                ok("--inkling2-legacy", "--cache-load", state, want=("backend=inkling2-legacy", f"cache_load={state}"))
-                ok("--inkling2-legacy", "--cards", "0,1", want=("backend=inkling2-legacy", "vision=none"))
+                with self.subTest("retired legacy combination", args=args, env=env):
+                    refused(*args, env=env, msg="retired in M9")
+            with self.subTest("retired legacy backend: one card with files and plain TP are refused too"):
+                refused("--inkling2-legacy", "--cache-load", state, msg="retired in M9")
+                refused("--inkling2-legacy", "--cards", "0,1", msg="retired in M9")
             for value in ("bogus", "2", "FULL", " 1"):
                 with self.subTest("INK_TP_HEADS", value=value):
                     refused(env={"INK_TP_HEADS": value}, msg="INK_TP_HEADS=")
@@ -2003,6 +2003,91 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             for value in ("0", "1", "full"):
                 with self.subTest("INK_TP_HEADS ok", value=value):
                     ok("--cards", "0,1", env={"INK_TP_HEADS": value}, want=("backend=inkling2-native",))
+
+    def test_m9_retired_legacy_entry_points_exit_2_and_native_modes_dispatch(self):
+        # M9: the Mega-Win #62 TUs are no longer built in. Every old way into them exits 2 with the retirement message
+        # before anything loads; every native Inkling-2-Mini mode still reports a dispatch.
+        import subprocess
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            draft = _make_synthetic_gguf(Path(td) / "dflash2.gguf", "inkling2_draft", "DFlash2")
+            mmproj = str(Path(td) / "mmproj-BF16.gguf")
+            state = str(Path(td) / "prefix.inkn")
+            probe = self._dispatch(binary, gguf)
+            if probe.returncode == 127 and "cannot open shared object file" in probe.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({probe.stderr.strip()})")
+
+            def run(argv, env=None):
+                return subprocess.run(argv, capture_output=True, text=True, timeout=120, env=self._engine_env(env))
+
+            retired = {
+                "--inkling2-legacy": [str(binary), "--model", str(gguf), "--print-dispatch", "--inkling2-legacy"],
+                "INK_SPLIT_PIPE": [str(binary), "--model", str(gguf), "--print-dispatch"],
+                "--inkling2-single": [str(binary), "--inkling2-single", str(gguf), "0", "/dev/null", "4", "512"],
+                "--inkling2-wide": [str(binary), "--inkling2-wide", str(gguf), "0", "/dev/null", "4", "512"],
+                "-multi-bench": [str(binary), "-multi-bench", "4", "8", "512", str(gguf), "0", "/dev/null"],
+                "positional": [str(binary), str(gguf), "0", "/dev/null", "4", "512"],
+            }
+            for name, argv in retired.items():
+                with self.subTest("retired", entry=name):
+                    r = run(argv, {"INK_SPLIT_PIPE": "1"} if name == "INK_SPLIT_PIPE" else None)
+                    self.assertEqual(r.returncode, 2, f"{name}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+                    self.assertNotIn("DISPATCH", r.stdout)
+                    self.assertIn("retired in M9", r.stderr)
+            for name in ("ink_run", "ink_run_multi"):
+                with self.subTest("retired program name", name=name):
+                    link = Path(td) / name
+                    link.symlink_to(binary)
+                    r = run([str(link), str(gguf), "0", "/dev/null", "4", "512"])
+                    self.assertEqual(r.returncode, 2, f"{name}: rc={r.returncode} stderr={r.stderr!r}")
+                    self.assertIn("retired in M9", r.stderr)
+            with self.subTest("INK_SPLIT_PIPE=0 is off"):
+                r = self._dispatch(binary, gguf, extra_env={"INK_SPLIT_PIPE": "0"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("backend=inkling2-native", r.stdout)
+            native = (
+                (["--card", "0"], ("backend=inkling2-native ", "cards=0 ", "slots=1 ")),
+                (["--cards", "0,1"], ("backend=inkling2-native ", "cards=0,1 ")),
+                (["--cards", "0,1,2,3"], ("backend=inkling2-native ", "cards=0,1,2,3 ")),
+                (["--cards", "0,1", "--draft", str(draft)], ("backend=inkling2-native ", f"draft={draft} ", "spec=7 ")),
+                (["--slots", "32"], ("backend=inkling2-wide-native ", "slots=32 ")),
+                (["--wide", "--slots", "2"], ("backend=inkling2-wide-native ", "slots=2 ")),
+                (["--cards", "0,1,2,3", "--vision", mmproj], ("backend=inkling2-native ", f"vision={mmproj} ")),
+                (["--cache-save", state], ("backend=inkling2-native ", f"cache_save={state}")),
+                (["--cards", "0,1", "--cache-load", state], ("backend=inkling2-native ", f"cache_load={state} ")),
+            )
+            for args, want in native:
+                with self.subTest("native", args=args):
+                    r = self._dispatch(binary, gguf, *args)
+                    self.assertEqual(r.returncode, 0, f"{args}: {r.stderr}")
+                    for w in want:
+                        self.assertIn(w, r.stdout)
+                    self.assertNotIn("legacy", r.stdout)
+
+
+class TestM9LegacyInklingTUsRetired(unittest.TestCase):
+    # Binary-free: the build no longer compiles or links the legacy wrapper TUs, and the engine source has no way
+    # back into them.
+    ENG = Path(__file__).resolve().parent.parent / "experiments" / "own-xpu-runtime" / "b70-engine"
+
+    def test_wrapper_tus_deleted_and_build_has_one_tu(self):
+        for name in ("inkling2_single_tu.cpp", "inkling2_wide_tu.cpp", "inkling2_backend.hpp"):
+            self.assertFalse((self.ENG / "src" / name).exists(), name)
+        build = (self.ENG / "scripts" / "build.sh").read_text(encoding="utf-8")
+        for needle in ("inkling2_single_tu", "inkling2_wide_tu", "B70_NO_INKLING", "$HERE/../inkling2"):
+            self.assertNotIn(needle, build)
+        for needle in ("B70_REUSE_OBJ", "B70_LINK_JOBS", "B70_USE_NEO2644_OCLOC", "per_source"):
+            self.assertIn(needle, build)
+        self.assertEqual(build.count("compile_tu 1 "), 1)
+        self.assertNotIn("compile_tu 2 ", build)
+
+    def test_engine_source_has_no_legacy_backend_calls(self):
+        src = (self.ENG / "tools" / "b70_engine.cpp").read_text(encoding="utf-8")
+        for needle in ("inkling2_backend.hpp", "inkling2_single_main", "inkling2_wide_main", "B70_NO_INKLING",
+                       "Backend::InklingLegacy"):
+            self.assertNotIn(needle, src)
+        self.assertIn("retired in M9", src)
 
 
 if __name__ == "__main__":
