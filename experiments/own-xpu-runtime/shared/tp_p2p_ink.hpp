@@ -31,13 +31,13 @@
 // and an export holds host pages 1:1 while its FD lives. Imports are closed in release(), after every queue has drained.
 //
 // QueueFence: host wait for an in-order queue through a barrier appended to its immediate command list and a
-// host-visible event polled from this thread (falls back to queue::wait_and_throw). An exchange is always producers
-// complete -> rendezvous of every rank -> consumer submitted (no consumer is queued ahead of the rendezvous).
+// host-visible event polled from this thread (falls back to queue::wait_and_throw). Small advancing peer exchanges
+// can instead queue the Wave-9L mailbox rendezvous between producer and consumer on the same in-order queue.
 //
 // Kernels: grf_size<128>, sub-group 16, scalar registers only (no private arrays, no SLM beyond the copied expert
 // kernels' partial sums), adds and multiplies only (build with -ffp-contract=off as the rest of the engine).
 
-#include "device.hpp"
+#include "tp_allreduce.hpp"   // Wave-9L mailbox protocol (TpP2pGpuBarrier)
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_inkling_ops.hpp"
 
@@ -738,12 +738,7 @@ inline void cpu_relax() noexcept {
 // ---- Host wait for one in-order queue ----------------------------------------------------------------------------
 // wait(): returns once everything submitted so far has completed: a barrier signalling a host-visible event is
 // appended to the queue's immediate command list and the event is polled from this thread (otherwise
-// queue::wait_and_throw). The peer exchange (Inkling2Rank::exchange_at) is always: this rank's producers complete
-// (wait), every rank meets at the host rendezvous, then the consumer is submitted. Nothing that reads a peer's rows is
-// queued before every rank has arrived, so a rank that fails or aborts on any path leaves no queued reader of
-// unfinished peer rows and no queue blocked behind a host-signalled gate. (Wave-8V's INK_TP_STAGED=1 queued the
-// consumer ahead behind such a gate; withdrawn after the Codex Astra 6.2 audit: an abort could release the reader
-// before the peers' producers finished, and a failed host signal could leave drain_all() waiting on the gate.)
+// queue::wait_and_throw). On a host-barrier exchange this also drains any preceding GPU barriers and consumers.
 class QueueFence {
 public:
     QueueFence() = default;
@@ -952,6 +947,15 @@ private:
     }
 };
 
+// One work-group with one publisher/poller. Use the shared protocol verbatim and Inkling's SG16/128-GRF properties.
+struct MailboxBarrier : Props {
+    TpP2pGpuBarrier barrier;
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_linear_id() == 0) barrier();
+    }
+};
+static_assert(TP_MAX_RANKS == max_ranks);
+
 // ---- Peer mappings of the ranks' partial buffers ------------------------------------------------------------------
 class PeerMap {
 public:
@@ -961,6 +965,22 @@ public:
     ~PeerMap() { release(); }
 
     bool ready() const noexcept { return ok; }
+    bool gpu_barrier_ready() const noexcept { return inbox_ready; }
+    // This rank's sequence advances only for a submitted mailbox exchange; zero is reserved for an unset latch.
+    void gpu_barrier(sycl::queue &q, int rank, uint32_t &seq) const {
+        if (++seq == 0) ++seq;
+        q.parallel_for(sycl::nd_range<1>(16, 16), MailboxBarrier{{}, {inbox[rank], inbox[rank][rank], rank, world, seq}});
+    }
+    void copy_timeout(sycl::queue &q, int rank, uint32_t *dst) const {
+        q.memcpy(dst, inbox[rank][rank] + TpP2pGpuBarrier::timeout_slot, sizeof(*dst));
+    }
+    // At init or after all workers and queues drain. Never rewind a sequence with old signals still in the slots.
+    void clear_inboxes() {
+        for (size_t k = 0; k < inbox_queues.size(); ++k) {
+            inbox_queues[k].memset(inbox[k][k], 0, TpP2pGpuBarrier::inbox_bytes);
+            inbox_queues[k].wait_and_throw();
+        }
+    }
     size_t capacity() const noexcept { return cap; }
     // Bytes of the Level Zero allocation exported per rank (informational: the dma-buf export pins host pages 1:1).
     size_t exported_bytes(int k) const noexcept { return k >= 0 && k < max_ranks ? export_bytes[size_t(k)] : 0; }
@@ -1037,6 +1057,17 @@ public:
                 release();
                 return false;
             }
+            const char *mode = std::getenv("B70_TP_P2P_GPU_BARRIER");
+            const bool enabled = !mode || !*mode || std::string_view(mode) == "auto" || std::string_view(mode) == "1";
+            if (enabled && !QueueFence::trace_on()) {
+                try {
+                    init_inboxes(devs, zdev);
+                } catch (const std::exception &e) {
+                    release_inboxes();
+                    std::fprintf(stderr, "[inkling2] TP=%d P2P mailbox unavailable (%s)\n", world, e.what());
+                }
+            }
+            std::fprintf(stderr, "[inkling2] TP=%d P2P %s\n", world, inbox_ready ? "gpu-barrier" : "host-barrier");
         } catch (const std::exception &e) {
             return fail(std::string("exception: ") + e.what());
         }
@@ -1048,9 +1079,10 @@ public:
 #endif
     }
 
-    // Close every import (call once every queue has drained). The exports belong to the ExchangePool.
+    // The graph drains readers before release. Only the partial-buffer exports belong to the ExchangePool.
     void release() noexcept {
 #if defined(B70_HAS_L0_BCS_INTEROP)
+        release_inboxes();
         const auto &api = L0FastApi::get();
         for (int r = 0; r < max_ranks; ++r)
             for (int k = 0; k < max_ranks; ++k) {
@@ -1061,6 +1093,7 @@ public:
         zctx = {};
 #endif
         for (auto &row : srcs) row = {};
+        export_bytes = {};
         ok = false;
         cap = 0;
     }
@@ -1069,11 +1102,90 @@ private:
     int world = 0;
     size_t cap = 0;
     bool ok = false;
+    bool inbox_ready = false;
+    std::array<TpP2pGpuBarrier::View, max_ranks> inbox{};   // [sender][owner]; diagonal owns the allocation
+    std::vector<sycl::queue> inbox_queues;
     std::array<std::array<const float*, max_ranks>, max_ranks> srcs{};
     std::array<size_t, max_ranks> export_bytes{};
 #if defined(B70_HAS_L0_BCS_INTEROP)
     std::array<std::array<void*, max_ranks>, max_ranks> imported{};
     std::array<ze_context_handle_t, max_ranks> zctx{};
+    std::array<ze_ipc_mem_handle_t, max_ranks> inbox_exports{};
+    std::array<bool, max_ranks> inbox_exported{};
+    decltype(&zeMemFree) free_inbox = nullptr;
+
+    void release_inboxes() noexcept {
+        for (auto &q : inbox_queues) { try { q.wait(); } catch (...) {} }
+        const auto &api = L0FastApi::get();
+        for (int r = 0; r < max_ranks; ++r)
+            for (int k = 0; k < max_ranks; ++k)
+                if (r != k && inbox[r][k]) (void)api.close_ipc(zctx[r], inbox[r][k]);
+        for (int k = 0; k < max_ranks; ++k) {
+            if (inbox_exported[k]) (void)api.put_ipc(zctx[k], inbox_exports[k]);
+            if (inbox[k][k]) (void)free_inbox(zctx[k], inbox[k][k]);
+        }
+        inbox = {};
+        inbox_exported = {};
+        inbox_queues.clear();
+        inbox_ready = false;
+    }
+
+    void init_inboxes(const std::vector<DeviceContext> &devs, const std::array<ze_device_handle_t, max_ranks> &zdev) {
+        const auto &api = L0FastApi::get();
+        // Dedicated BOs avoid exporting a whole SYCL allocation pool for a single 4 KiB inbox.
+        void *lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!lib) throw std::runtime_error("Level Zero loader unavailable");
+        auto alloc = reinterpret_cast<decltype(&zeMemAllocDevice)>(dlsym(lib, "zeMemAllocDevice"));
+        free_inbox = reinterpret_cast<decltype(&zeMemFree)>(dlsym(lib, "zeMemFree"));
+        dlclose(lib);   // L0FastApi retains the loader
+        if (!alloc || !free_inbox || !api.put_ipc) throw std::runtime_error("incomplete Level Zero mailbox API");
+
+        const auto system_scope = [](const auto &scopes) {
+            return std::find(scopes.begin(), scopes.end(), sycl::memory_scope::system) != scopes.end();
+        };
+        for (const auto &dc : devs) {
+            if (!dc.q.is_in_order() ||
+                !system_scope(dc.dev.get_info<sycl::info::device::atomic_memory_scope_capabilities>()) ||
+                !system_scope(dc.dev.get_info<sycl::info::device::atomic_fence_scope_capabilities>()))
+                throw std::runtime_error("mailbox needs in-order queues and system-scope atomics and fences on every rank");
+            inbox_queues.push_back(dc.q);
+        }
+        for (int k = 0; k < world; ++k) {
+            ze_device_mem_alloc_desc_t desc{};
+            desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+            void *own = nullptr;
+            api.check(alloc(zctx[k], &desc, TpP2pGpuBarrier::inbox_bytes, 4096, zdev[k], &own), "allocate Inkling inbox");
+            inbox[k][k] = static_cast<uint32_t*>(own);
+            api.check(api.get_ipc(zctx[k], own, &inbox_exports[k]), "export Inkling inbox");
+            inbox_exported[k] = true;
+            for (int r = 0; r < world; ++r) {
+                if (r == k) continue;
+                void *mapped = nullptr;
+                api.check(api.open_ipc(zctx[r], zdev[r], inbox_exports[k], 0, &mapped), "import Inkling inbox");
+                inbox[r][k] = static_cast<uint32_t*>(mapped);
+            }
+        }
+
+        // NEO may cache imports by dma-buf FD. Challenge each owner through every mapping before any peer can write.
+        static std::atomic<uint32_t> next_tag{1};
+        const uint32_t first = next_tag.fetch_add(max_ranks, std::memory_order_relaxed);
+        constexpr size_t tag_slot = TpP2pGpuBarrier::timeout_slot + 1;
+        for (int k = 0; k < world; ++k) {
+            const uint32_t tag = first + k;
+            inbox_queues[k].memcpy(inbox[k][k] + tag_slot, &tag, sizeof(tag));
+            inbox_queues[k].wait_and_throw();
+        }
+        for (int r = 0; r < world; ++r)
+            for (int k = 0; k < world; ++k) {
+                if (r == k) continue;
+                uint32_t observed = 0;
+                inbox_queues[r].memcpy(&observed, inbox[r][k] + tag_slot, sizeof(observed));
+                inbox_queues[r].wait_and_throw();
+                if (observed != first + k) throw std::runtime_error("Inkling mailbox import tag mismatch");
+            }
+        clear_inboxes();
+        inbox_ready = true;
+    }
 #endif
 
     // The ordered self-test of selftest::plan (tp_p2p_ink_host.hpp) through the production reduce kernel over the

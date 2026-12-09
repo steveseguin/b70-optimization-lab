@@ -42,9 +42,13 @@ inline void st_bf4(sycl::ext::oneapi::bfloat16* base, size_t idx4, sycl::uint2 p
     std::memcpy(base + idx4 * 4u, words, sizeof(words));
 }
 
-template <int TP>
+inline sycl::float4 ld_f4(const uint16_t* base, size_t idx4) noexcept {
+    return tp_p2p_load_bf16x4(base, idx4);
+}
+
+template <int TP, class Wire>
 inline sycl::float4 tp_p2p_hc_sum4(
-    const float* s0, const float* s1, const float* s2, const float* s3, size_t i
+    const Wire* s0, const Wire* s1, const Wire* s2, const Wire* s3, size_t i
 ) noexcept {
     static_assert(TP >= 2 && TP <= 4, "TP must be 2..4");
     sycl::float4 v[TP];
@@ -70,31 +74,35 @@ inline void tp_p2p_hc_pack_bf4(sycl::float4 v, sycl::uint2& p0, sycl::uint2& p1)
                      static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
 }
 
+template <class Wire>
 inline bool tp_p2p_hc_common_can_launch(
-    int tp, const float* const* srcs, float* res_hc, const float* inject, int M, int hc, int E
+    int tp, const Wire* const* srcs, float* res_hc, const float* inject, int M, int hc, int E
 ) noexcept {
+    static_assert(std::is_same_v<Wire, float> || std::is_same_v<Wire, uint16_t>);
+    constexpr size_t src_align = 4u * sizeof(Wire);
     if (!tp_p2p_hc_fused_enabled() || tp < 2 || tp > 4 || !srcs || !res_hc || !inject ||
         M < 1 || hc != 4 || E != 2048 || (reinterpret_cast<uintptr_t>(res_hc) & 15u) != 0u) {
         return false;
     }
     for (int k = 0; k < tp; ++k) {
-        if (!srcs[k] || (reinterpret_cast<uintptr_t>(srcs[k]) & 15u) != 0u) return false;
+        if (!srcs[k] || (reinterpret_cast<uintptr_t>(srcs[k]) & (src_align - 1u)) != 0u) return false;
     }
     return true;
 }
 
 } // namespace detail
 
-template <int TP>
+template <int TP, bool P2P_BF16 = false>
 struct TpP2pHcCombineNorm2048Kernel {
     static constexpr int SG = 16;
     static constexpr int NSG = 16;
     static constexpr int WG = NSG * SG;
 
-    const float* s0;
-    const float* s1;
-    const float* s2;
-    const float* s3;
+    using Wire = std::conditional_t<P2P_BF16, uint16_t, float>;
+    const Wire* s0;
+    const Wire* s1;
+    const Wire* s2;
+    const Wire* s3;
     float* res_hc;
     const float* inject;
     const float* next_w_norm;
@@ -176,16 +184,17 @@ struct TpP2pHcCombineNorm2048Kernel {
     }
 };
 
-template <int TP>
+template <int TP, bool P2P_BF16 = false>
 struct TpP2pHcCombine2048Kernel {
     static constexpr int SG = 16;
     static constexpr int NSG = 16;
     static constexpr int WG = NSG * SG;
 
-    const float* s0;
-    const float* s1;
-    const float* s2;
-    const float* s3;
+    using Wire = std::conditional_t<P2P_BF16, uint16_t, float>;
+    const Wire* s0;
+    const Wire* s1;
+    const Wire* s2;
+    const Wire* s3;
     float* res_hc;
     const float* inject;
 
@@ -218,16 +227,17 @@ struct TpP2pHcCombine2048Kernel {
     }
 };
 
-template <int TP>
+template <int TP, bool P2P_BF16 = false>
 struct TpP2pHcCombineNormStream2048Kernel {
     static constexpr int SG = 16;
     static constexpr int NSG = 16;
     static constexpr int WG = NSG * SG;
 
-    const float* s0;
-    const float* s1;
-    const float* s2;
-    const float* s3;
+    using Wire = std::conditional_t<P2P_BF16, uint16_t, float>;
+    const Wire* s0;
+    const Wire* s1;
+    const Wire* s2;
+    const Wire* s3;
     float* res_hc;
     const float* inject;
     const float* next_w_norm;
@@ -335,8 +345,9 @@ inline bool can_launch_tp_p2p_hc_combine(
            (reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u;
 }
 
+template <class Wire>
 inline bool launch_tp_p2p_hc_combine_and_norm(
-    sycl::queue& q, int tp, const float* const* srcs,
+    sycl::queue& q, int tp, const Wire* const* srcs,
     float* res_hc, const float* inject, const float* next_w_norm, float* next_xn,
     int M, int hc, int E, float eps,
     sycl::half* next_xn_fp16 = nullptr,
@@ -350,8 +361,9 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
         return false;
     }
 
-    const float* s2 = tp >= 3 ? srcs[2] : nullptr;
-    const float* s3 = tp >= 4 ? srcs[3] : nullptr;
+    constexpr bool P2P_BF16 = std::is_same_v<Wire, uint16_t>;
+    const Wire* s2 = tp >= 3 ? srcs[2] : nullptr;
+    const Wire* s3 = tp >= 4 ? srcs[3] : nullptr;
     sycl::event ev;
     if (tp_p2p_hc_per_stream_enabled()) {
         const sycl::nd_range<1> nr(static_cast<size_t>(M) * 4u * TpP2pHcCombineNormStream2048Kernel<2>::WG,
@@ -359,15 +371,15 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNormStream2048Kernel<2>::NSG, h);
             if (tp == 2) {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<2>{
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<2, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else if (tp == 3) {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<3>{
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<3, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<4>{
+                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<4, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             }
@@ -378,15 +390,15 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNorm2048Kernel<2>::NSG, h);
             if (tp == 2) {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<2>{
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<2, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else if (tp == 3) {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<3>{
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<3, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<4>{
+                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<4, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             }
@@ -396,23 +408,25 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
     return true;
 }
 
+template <class Wire>
 inline bool launch_tp_p2p_hc_combine(
-    sycl::queue& q, int tp, const float* const* srcs,
+    sycl::queue& q, int tp, const Wire* const* srcs,
     float* res_hc, const float* inject, int M, int hc, int E,
     sycl::event* out_ev = nullptr
 ) {
     if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E)) return false;
-    const float* s2 = tp >= 3 ? srcs[2] : nullptr;
-    const float* s3 = tp >= 4 ? srcs[3] : nullptr;
+    constexpr bool P2P_BF16 = std::is_same_v<Wire, uint16_t>;
+    const Wire* s2 = tp >= 3 ? srcs[2] : nullptr;
+    const Wire* s3 = tp >= 4 ? srcs[3] : nullptr;
     const sycl::nd_range<1> nr(static_cast<size_t>(M) * TpP2pHcCombine2048Kernel<2>::WG,
                                TpP2pHcCombine2048Kernel<2>::WG);
     sycl::event ev = q.submit([&](sycl::handler& h) {
         if (tp == 2) {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<2>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<2, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
         } else if (tp == 3) {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<3>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<3, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
         } else {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<4>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+            h.parallel_for(nr, TpP2pHcCombine2048Kernel<4, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
         }
     });
     if (out_ev) *out_ev = std::move(ev);

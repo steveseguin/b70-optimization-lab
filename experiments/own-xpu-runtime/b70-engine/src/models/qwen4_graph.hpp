@@ -4055,13 +4055,14 @@ private:
             std::array<float*, TP_MAX_RANKS> bufs{};
             for (int r = 0; r < tp; ++r) bufs[static_cast<size_t>(r)] = ranks[r].p2p_partial.buf[0];
             std::string why;
-            tp_p2p_on = allreduce.init_p2p(devs, bufs, partial_elems, &why);
+            tp_p2p_on = allreduce.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/true);
             if (tp_p2p_on) {
                 std::fprintf(stderr,
                              "[b70_engine] TP=%d Direct GPU P2P AllReduce enabled (per-card contexts + Level Zero IPC "
-                             "peer import, 1 barrier, double-buffered, 0-ULP FP32; export holds %zu MiB host RAM per "
+                             "peer import, 1 barrier, double-buffered, BF16 decode transport %s; FP32 export holds %zu MiB host RAM per "
                              "card; B70_TP_P2P=0 = host path)\n",
-                             tp, (2u * partial_elems * sizeof(float)) >> 20);
+                             tp, allreduce.p2p_bf16_would_run(cfg.n_embd, devs[0].q) ? "available" : "disabled",
+                             (2u * partial_elems * sizeof(float)) >> 20);
             } else {
                 std::fprintf(stderr, "[b70_engine] TP=%d Direct GPU P2P AllReduce unavailable (%s): host AVX-512F path\n",
                              tp, why.c_str());
@@ -4083,6 +4084,24 @@ private:
                     : std::min(MAX_PREFILL_CHUNK, max_ctx);
                 std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
                 (void)forward_chunk(dummy_toks.data(), wm, true);
+                // Prefill uses XMX. The first DFlash verify otherwise loads the Layer 0
+                // ESIMD down/inject code synchronously between its norm and down kernels.
+                // Exercise only the reachable verify widths on initialized HC scratch.
+                if (spec_max > 0 && n_trunk > 0 && (hc_dim % 2048) == 0 && env_flag("B70_ESIMD_DECODE", true)) {
+                    const int widths = std::min({1 + spec_max, ::b70::verify_chunk_width(), wm, prefill_mb_cap});
+                    allreduce.run_parallel([&](int r) {
+                        auto& rk = ranks[r];
+                        const auto& hw = rk.layers[0].hc_attn;
+                        const auto& down = hw.fused_down_inject ? hw.down_inject : hw.down;
+                        if (down.type != GGML_Q8_0_P) return;
+                        ::b70::VerifyScope verify;
+                        for (int rows = 1; rows <= widths; ++rows) {
+                            launch_hc_down_inject_silu(devs[r].q, down.type, down.ptr, rk.d_hc_xn, rk.d_hc_lo,
+                                                       hw.fused_down_inject ? rk.d_hc_inject : nullptr,
+                                                       hc_lr, hc, hc_dim, rows);
+                        }
+                    });
+                }
                 for (int r = 0; r < tp; ++r) {
                     devs[r].q.wait();
                     if (r < static_cast<int>(q_copy.size())) q_copy[r].wait();
@@ -4372,9 +4391,9 @@ public:
     }
     int active_moe_top_k() const override { return has_moe ? moe_top_k() : 0; }
     const char* decode_wire_active() const override {
-        // Wave-8K: the direct GPU P2P allreduce takes every collective on rk.d_partial before the BF16 wire is
-        // considered (exact FP32 and no pack / unpack kernels), so a bf16 request is idle while P2P is on.
-        if (tp > 1 && tp_p2p_on) return "p2p-f32";
+        if (tp > 1 && tp_p2p_on) {
+            return use_p2p_bf16(cfg.n_embd, devs[0].q) ? "p2p-bf16" : "p2p-f32";
+        }
         return (tp > 1 && decode_wire_is_bf16(decode_wire_req, quality_mode)) ? "bf16" : "f32";
     }
     float active_speed_delta() const override { return speed_delta; }
@@ -4428,6 +4447,22 @@ private:
         if (valid) *valid = 1;
     }
 
+    // Ordinary decode reads argmax back on every rank before the host buffer can be reused.
+    // No-logits forwards return asynchronously and must retain the upload completion instead.
+    void upload_deferred_ple_rank(int r, size_t bytes, bool retain_upload) {
+        auto& q = devs[r].q;
+        auto* dst = ranks[r].d_ple_emb;
+        const float* src = ple_host_buf.data();
+        if (!retain_upload && !prof_for_rank(r)) {
+            if (allreduce.raw_l0_h2d_async(r, dst, src, bytes)) return;
+            if (allreduce.eventless_memcpy || devs[r].discard_events) {
+                sycl::ext::oneapi::experimental::memcpy(q, dst, src, bytes);
+                return;
+            }
+        }
+        enqueue_upload_slot(r, ple_upload_evs[r], dst, src, bytes, retain_upload ? &ple_ev_valid[r] : nullptr);
+    }
+
     template <class PreWaitFn>
     inline void prof_allreduce_rank_overlap(int r, const char* lbl, float* partial_ptr, size_t x_elems,
                                             PreWaitFn&& while_d2h_inflight) {
@@ -4471,6 +4506,13 @@ private:
         return tp_p2p_on && x_elems > 0u && x_elems <= allreduce.p2p_cap && p == ranks[r].d_partial;
     }
 
+    // Resolve the live quality and wire settings on every collective. Prefill
+    // (including its last short chunk) and explicit FP32 always bypass packing.
+    bool use_p2p_bf16(size_t count, const sycl::queue& q) const {
+        return !in_prefill_chunk && decode_wire_is_bf16(decode_wire_req, quality_mode) &&
+               allreduce.p2p_bf16_would_run(count, q);
+    }
+
     // Wave-8K direct GPU P2P allreduce of rk.d_partial (see TPAllReduce::allreduce_p2p_rank and TpP2pDoubleBuffer):
     // one barrier, then this rank's reduce kernel reads all ranks' current phase and writes its own other phase; the
     // flip makes rk.d_partial point at the sum, which the next kernels on the in-order queue read. B70_PROF=1: the
@@ -4480,24 +4522,21 @@ private:
     inline void allreduce_rank_p2p(int r, const char* lbl, size_t x_elems, int dtag, ProfAccum* pr,
                                    PreWaitFn&& while_inflight) {
         auto& rk = ranks[r];
-        float* out = nullptr;
         sycl::event ev_mark, ev_red;
         const double t0 = pr ? now_s() : 0.0;
-        if (!pr) {
-            out = allreduce.allreduce_p2p_rank(r, devs[r].q, rk.p2p_partial.phase, x_elems,
-                                               std::forward<PreWaitFn>(while_inflight), nullptr, nullptr, dtag);
-        } else {
-            out = allreduce.allreduce_p2p_rank(r, devs[r].q, rk.p2p_partial.phase, x_elems,
-                                               std::forward<PreWaitFn>(while_inflight), &ev_mark, &ev_red, dtag);
-        }
+        const bool bf16 = use_p2p_bf16(x_elems, devs[r].q);
+        float* out = allreduce.allreduce_p2p_rank(
+            r, devs[r].q, rk.p2p_partial.phase, x_elems, std::forward<PreWaitFn>(while_inflight),
+            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
         // Flip immediately after kernel submission (before any profiling allocation that could throw).
         rk.p2p_partial.flip();
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
             pr->add_host(lbl, (now_s() - t0) * 1e3);
             const double bytes = static_cast<double>(x_elems) * sizeof(float);
-            pr->add_event_detail("tp_p2p_reduce", ev_red, bytes * static_cast<double>(tp + 1));
-            pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red), bytes * static_cast<double>(tp - 1),
+            const double src_bytes = bf16 ? bytes * 0.5 : bytes;
+            pr->add_event_detail("tp_p2p_reduce", ev_red, src_bytes * tp + bytes);
+            pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red), src_bytes * (tp - 1),
                               /*count_in_busy=*/false);
         }
         if (out != rk.d_partial) throw std::logic_error("Qwen4: P2P allreduce output is not the flipped partial buffer");
@@ -4527,8 +4566,9 @@ private:
         sycl::event ev_mark, ev_red;
         const double t0 = pr ? now_s() : 0.0;
         decltype(acquire_xn_p()) xn_p{};
+        const bool bf16 = use_p2p_bf16(x_elems, q);
         bool used_fused = false;
-        auto do_reduce = [&](const float* const* srcs, float* dst) -> sycl::event {
+        auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
             xn_p = acquire_xn_p();
             out_xn_p_ready = xn_p.ready();
             sycl::event ev;
@@ -4539,7 +4579,7 @@ private:
                 used_fused = true;
                 return ev;
             }
-            sycl::event ev_f = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, x_elems);
+            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, x_elems);
             const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
                                  : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
             ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
@@ -4551,24 +4591,25 @@ private:
         float* out = allreduce.allreduce_p2p_rank_custom(
             r, q, rk.p2p_partial.phase, x_elems,
             std::forward<PreWaitFn>(while_inflight), do_reduce,
-            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag);
+            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
         rk.p2p_partial.flip();
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
             pr->add_host(lbl, (now_s() - t0) * 1e3);
             const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            const double src_bytes = bf16 ? x_bytes * 0.5 : x_bytes;
             if (used_fused) {
                 const double src_mult = tp_p2p_hc_per_stream_enabled() ? 4.0 : 1.0;
-                const double p2p_b = x_bytes * static_cast<double>(tp) * src_mult;
+                const double p2p_b = src_bytes * static_cast<double>(tp) * src_mult;
                 const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
                                      : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
                 const double hc_b = static_cast<double>(M) * 3.0 * static_cast<double>(hc_dim) * 4.0 + extra_b;
                 pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
             } else {
-                pr->add_event_detail("tp_p2p_reduce", ev_red, x_bytes * static_cast<double>(tp + 1));
+                pr->add_event_detail("tp_p2p_reduce", ev_red, src_bytes * tp + x_bytes);
             }
             pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red),
-                              x_bytes * static_cast<double>(tp - 1),
+                              src_bytes * (tp - 1),
                               /*count_in_busy=*/false);
         }
         if (out != rk.d_partial) throw std::logic_error("Qwen4: fused P2P+HC output is not the flipped partial buffer");
@@ -4589,15 +4630,16 @@ private:
         auto& q = devs[r].q;
         sycl::event ev_mark, ev_red;
         const double t0 = pr ? now_s() : 0.0;
+        const bool bf16 = use_p2p_bf16(x_elems, q);
         bool used_fused = false;
-        auto do_reduce = [&](const float* const* srcs, float* dst) -> sycl::event {
+        auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
             sycl::event ev;
             if (launch_tp_p2p_hc_combine(q, tp, srcs, rk.d_res_hc, rk.d_hc_inject,
                                          M, hc, cfg.n_embd, pr ? &ev : nullptr)) {
                 used_fused = true;
                 return ev;
             }
-            sycl::event ev_f = launch_tp_p2p_reduce_f32(q, tp, srcs, dst, x_elems);
+            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, x_elems);
             ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine(q, rk.d_res_hc, dst, rk.d_hc_inject, M, hc, cfg.n_embd);
             return ev_f;
@@ -4605,21 +4647,22 @@ private:
         float* out = allreduce.allreduce_p2p_rank_custom(
             r, q, rk.p2p_partial.phase, x_elems,
             []() noexcept {}, do_reduce,
-            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag);
+            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
         rk.p2p_partial.flip();
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
             pr->add_host(lbl, (now_s() - t0) * 1e3);
             const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            const double src_bytes = bf16 ? x_bytes * 0.5 : x_bytes;
             if (used_fused) {
-                const double p2p_b = x_bytes * static_cast<double>(tp);
+                const double p2p_b = src_bytes * static_cast<double>(tp);
                 const double hc_b = static_cast<double>(M) * 2.0 * static_cast<double>(hc_dim) * 4.0;
                 pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
             } else {
-                pr->add_event_detail("tp_p2p_reduce", ev_red, x_bytes * static_cast<double>(tp + 1));
+                pr->add_event_detail("tp_p2p_reduce", ev_red, src_bytes * tp + x_bytes);
             }
             pr->add_sync_pair(lbl, std::move(ev_mark), std::move(ev_red),
-                              x_bytes * static_cast<double>(tp - 1),
+                              src_bytes * (tp - 1),
                               /*count_in_busy=*/false);
         }
         if (out != rk.d_partial) throw std::logic_error("Qwen4: fused P2P+HC output is not the flipped partial buffer");
@@ -7308,7 +7351,7 @@ private:
 
     void run_trunk_layers_pipelined_rank(int r, int M, int pos0, bool defer_ple_to_l0, bool async_ple_inflight,
                                          const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start,
-                                         bool skip_df2_tap = false) {
+                                         bool skip_df2_tap, bool retain_ple_upload) {
         auto& q = devs[r].q;
         auto& qc = q_copy[r];
         auto& rk = ranks[r];
@@ -7481,17 +7524,10 @@ private:
                 dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched, ple_row_start);
                 allreduce.barrier.arrive("Qwen4: peer aborted after inline PLE gather");
             }
-            if (!pr && n_trunk > 1 && allreduce.raw_l0_h2d_async(r, rk.d_ple_emb, ple_host_buf.data(), ple_bytes)) {
-                return;
-            }
-            if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events) && n_trunk > 1) {
-                sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-            } else {
-                enqueue_upload_slot(r, ple_upload_evs[r], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, (n_trunk <= 1) ? &ple_ev_valid[r] : nullptr);
-                if (pr) {
-                    pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
-                    pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
-                }
+            upload_deferred_ple_rank(r, ple_bytes, retain_ple_upload);
+            if (pr) {
+                pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
+                pr->add_event("ple_host_gather", ple_upload_evs[r], static_cast<double>(ple_bytes));
             }
         };
 
@@ -7708,7 +7744,8 @@ private:
                                     const int32_t* ple_rows, bool ple_already_prefetched,
                                     bool async_ple_inflight, AfterL0Fn&& after_l0_hook,
                                     const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                                    bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false) {
+                                    bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
+                                    bool retain_ple_upload = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -7735,9 +7772,6 @@ private:
                 pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
                 pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
             }
-        } else if (has_ple && !async_ple_inflight && tp > 1 && ple_ev_valid[r]) {
-            sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
-            allreduce.barrier.arrive("Qwen4: peer aborted before PLE stage reuse");
         }
 
         const bool inline_tok = (tokens != nullptr) && (M <= 8);
@@ -7765,7 +7799,7 @@ private:
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
         if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available()) {
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
-                                            ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap);
+                                            ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap, retain_ple_upload);
             return;
         }
 
@@ -7887,6 +7921,8 @@ private:
             bool attn_hc_fused = false;
             auto get_ffn_p = [&]() { return acquire_hc_xn_p(lw.hc_ffn); };
             if (l == 0 && defer_ple_to_l0 && tp > 1 && !async_ple_inflight) {
+                const bool gpu_barrier = use_p2p_allreduce(r, rk.d_partial, x_elems) &&
+                                         allreduce.p2p_gpu_barrier_would_run(x_elems, q);
                 double ple_host_ms = 0.0;
                 auto ple_overlap = [&]() {
                     double pt0 = pr ? now_s() : 0.0;
@@ -7898,20 +7934,15 @@ private:
                 if (!attn_hc_fused) {
                     prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems, ple_overlap);
                 }
-                // For tp > 1, Layer 0 allreduce's barrier already guaranteed every rank finished its PLE slice!
-                // And Layer 0 FFN's allreduce on this same in-order queue guarantees ple_upload finishes on all ranks
-                // before Layer 0 exits (so ple_ev_valid[r] stays 0 — zero redundant barrier on the next step!).
-                if (!pr && allreduce.raw_l0_h2d_async(r, rk.d_ple_emb, ple_host_buf.data(), ple_bytes)) {
-                    // Raw L0 immediate H2D (zero SYCL/UR overhead)
-                } else if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events)) {
-                    sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-                } else {
-                    double ut0 = pr ? now_s() : 0.0;
-                    ple_upload_evs[r] = q.memcpy(rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-                    if (pr) {
-                        pr->add_host("ple_host_gather", ple_host_ms + (now_s() - ut0) * 1e3);
-                        pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
-                    }
+                // The GPU mailbox orders device producers, but the gather writes host memory.
+                if (gpu_barrier) {
+                    allreduce.barrier.arrive("Qwen4: peer aborted after Layer 0 PLE gather");
+                }
+                const double ut0 = pr ? now_s() : 0.0;
+                upload_deferred_ple_rank(r, ple_bytes, retain_ple_upload);
+                if (pr) {
+                    pr->add_host("ple_host_gather", ple_host_ms + (now_s() - ut0) * 1e3);
+                    pr->add_event("ple_host_gather", ple_upload_evs[r], static_cast<double>(ple_bytes));
                 }
             } else if (tp > 1) {
                 attn_hc_fused = try_allreduce_p2p_hc_combine_norm_rank(
@@ -7987,14 +8018,10 @@ private:
                 double pt0 = pr ? now_s() : 0.0;
                 if (r == 0) ple_pool.wait_async();
                 allreduce.barrier.arrive("Qwen4: peer aborted waiting for async PLE gather");
-                if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events) && n_trunk > 1) {
-                    sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
-                } else {
-                    enqueue_upload_slot(r, ple_upload_evs[r], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, (n_trunk <= 1) ? &ple_ev_valid[r] : nullptr);
-                    if (pr) {
-                        pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
-                        pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
-                    }
+                upload_deferred_ple_rank(r, ple_bytes, retain_ple_upload);
+                if (pr) {
+                    pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
+                    pr->add_event("ple_host_gather", ple_upload_evs[r], static_cast<double>(ple_bytes));
                 }
             }
         }
@@ -8004,10 +8031,11 @@ private:
                                const int32_t* ple_rows, bool ple_already_prefetched,
                                bool async_ple_inflight = false,
                                const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                               bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false) {
+                               bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
+                               bool retain_ple_upload = false) {
         run_trunk_layers_rank_impl(r, tokens, M, pos0, save_snaps, ple_rows, ple_already_prefetched,
                                    async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start,
-                                   skip_df2_tap);
+                                   skip_df2_tap, retain_ple_upload);
     }
 
     // Zero-copy commit/rollback of GDN + PLE recurrent states on rank r after MTP verify (M_ver tokens, k_accept kept).
@@ -8107,15 +8135,15 @@ public:
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
         const bool use_uring_l0 = has_ple && defer_ple_to_l0 && (tp == 1) && ple_uring.enabled && (M <= 8);
         bool async_ple_started = false;
+        if (has_ple) {
+            for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+        }
         if (has_ple && !use_uring_l0) {
             const int n_ple_rows = M * cfg.ple_n_heads;
             compute_ple_rows_window(pos0, tokens, M, ple_rows_buf.data());
             // On tp == 1 use async PLE pool for all M; on tp > 1 use spare-CCX async PLE pool for
             // prefill chunks (M >= 16) and keep small decode (M < 16) inline on TPWorkerPool's L3 CCX!
             if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || M >= 16)) {
-                for (int r = 0; r < tp; ++r) {
-                    sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
-                }
                 const bool use_pread_now = ple_use_pread;
                 // Wave-8J: page dedup + advice run per part in the workers (advise_ple_row_pages), not here.
                 const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;
@@ -8136,7 +8164,6 @@ public:
                 ProfAccum* pr = prof_for_rank(0);
                 const int n_ple_rows = M * cfg.ple_n_heads;
                 const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);
-                sync_upload_slot(0, ple_upload_evs[0], ple_ev_valid[0]);
                 double submit_ms = 0.0;
                 {
                     double st0 = pr ? now_s() : 0.0;
@@ -8160,13 +8187,13 @@ public:
                 run_trunk_layers_rank_impl(0, tokens, M, pos0, /*save_snaps=*/false,
                                            nullptr, /*ple_already_prefetched=*/true,
                                            /*async_ple_inflight=*/false, finish_ple_uring_l0,
-                                           nullptr, nullptr, false, 0, skip_df2_tap);
+                                           nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits);
             } else {
                 run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr,
                                       /*ple_already_prefetched=*/!async_ple_started,
                                       /*async_ple_inflight=*/async_ple_started,
-                                      nullptr, nullptr, false, 0, skip_df2_tap);
+                                      nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits);
             }
 
             // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
@@ -8346,11 +8373,9 @@ private:
         const bool defer_ple_to_l0 = has_ple && (n_trunk > 0) && !ranks[0].layers[0].is_ple;
         bool async_ple_started = false;
         if (has_ple) {
+            for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
             const int n_ple_rows = B * cfg.ple_n_heads;
             if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || B >= 16)) {
-                for (int r = 0; r < tp; ++r) {
-                    sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
-                }
                 const bool use_pread_now = ple_use_pread;
                 // Wave-8J: page dedup + advice run per part in the workers (advise_ple_row_pages), not here.
                 const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;

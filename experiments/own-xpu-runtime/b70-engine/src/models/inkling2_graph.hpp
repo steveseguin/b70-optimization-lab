@@ -395,6 +395,7 @@ class Inkling2Rank {
     size_t pooled_bytes = 0;
     int phase = 0;                           // peer reads: the phase this rank writes next (all ranks in step)
     const ink_p2p::PeerMap *peers = nullptr; // set when direct peer reads passed their self-test
+    uint32_t mailbox_seq = 0, mailbox_timeout = 0;
     ink_p2p::QueueFence fence;
     // Attention heads split across the ranks (Wave-8W, expert-sharded TP only; INK_TP_HEADS: 1 every layer (default),
     // full = the full-attention layers only, 0 = replicated). In a split layer this rank holds query heads
@@ -632,13 +633,9 @@ class Inkling2Rank {
     size_t part_stride() const {
         return size_t(batch) * width * size_t(std::max(exact_sums ? top_k + 1 : 1, heads_split ? wo_segs : 1));
     }
-    // Joins the ranks' partials of this step: sets src[k] = rank k's rows as this rank reads them and submits
-    // consume() (the reduce) once every rank's partial is complete.
-    // Peer reads: this rank's queue reaches its producers' end, one barrier, then the reduce is submitted and reads the
-    // peers' current phase (the next write to that phase is a producer submitted after the next barrier, which every
-    // rank reaches only after its queue, including this reduce, has drained). The reduce is never queued before the
-    // barrier: a rank that fails or aborts leaves no reader of unfinished rows queued and nothing waiting on the host
-    // (the withdrawn INK_TP_STAGED gate). Host staging: a byte gather into this rank's buffer.
+    // Each advancing exchange consumes this phase and writes the opposite phase next. Before reusing this
+    // phase, every rank must pass the intervening rendezvous: its arrival (GPU or host) follows the prior
+    // consumer on dc.q. The non-advancing prompt gather reads disjoint finished rows in the previous phase.
     template<class Consume> void exchange(int m, int rows, const float* (&src)[ink_p2p::max_ranks], Consume&& consume) {
         exchange_at(m, rows, 0, true, src, std::forward<Consume>(consume));
     }
@@ -659,6 +656,15 @@ class Inkling2Rank {
                 const double t2 = now_s();
                 consume();
                 fence.note(t1 - t0, t2 - t1, now_s() - t2);
+                return;
+            }
+            // Readiness includes the process setting and the in-order/scope checks for ALL ranks. Shape and
+            // advance are shared by the rank workers, even when different experts are routed to each device.
+            // Admits decode and DFlash-2 verify (m <= 8, up to 8*8*2304 = 147,456 floats exact combine);
+            // prompt prefills (m > 8) stay on the host barrier.
+            if (peers->gpu_barrier_ready() && advance && m <= 8 && size_t(rows) * size_t(width) <= 262144u && dc.q.is_in_order()) {
+                peers->gpu_barrier(dc.q, rank, mailbox_seq);
+                consume();
                 return;
             }
             fence.wait(dc.q, [this] { coll->barrier.check(); });
@@ -2309,6 +2315,7 @@ class Inkling2Rank {
     // rank's picks go to pick_host instead. before_wait runs on this rank's queue before the final wait.
     void run_step(const int32_t* tokens, int m, int position, int rows, bool keep, int32_t* ids_out,
                   bool capture_taps, const std::function<void()>& before_wait) {
+        const uint32_t initial_seq = mailbox_seq;
         keep_states = keep;
         auto* prof = profile(m);
         ScopedProfSink sink(prof, "depth mix and controls");
@@ -2367,7 +2374,12 @@ class Inkling2Rank {
             }
         }
         if (before_wait) before_wait();
+        // Check the sticky latch at the existing end-of-step drain, including steps with no logits.
+        if (mailbox_seq != initial_seq) peers->copy_timeout(dc.q, rank, &mailbox_timeout);
         dc.q.wait_and_throw();
+        if (mailbox_timeout)
+            throw std::runtime_error("Inkling P2P GPU barrier timed out on rank " + std::to_string(rank) +
+                                     " at sequence " + std::to_string(mailbox_timeout));
         if (rows && world == 1) {
             for (int i = 0; i < id_count; ++i) {
                 const int32_t k = pick_host[size_t(i)];
@@ -2546,8 +2558,7 @@ class Inkling2Graph final : public ModelGraph {
                 (void)rk->fence.init(rk->dc);
             }
             if (const char* v = std::getenv("INK_TP_STAGED"); v && *v)
-                std::fprintf(stderr, "[inkling2] INK_TP_STAGED=%s ignored: the gated exchange was withdrawn; every peer "
-                             "exchange waits for the producers, meets, then submits the reader\n", v);
+                std::fprintf(stderr, "[inkling2] INK_TP_STAGED=%s ignored: the host-signalled gate was withdrawn\n", v);
         } else {
             coll.reserve(size_t(world) * r0().part_stride() * sizeof(float));
         }
@@ -3083,6 +3094,12 @@ public:
             rk->reset_blocks();
         }
         wait_all();
+        // A failed worker can have submitted fewer mailbox generations than its peers. All queues are idle now.
+        peers.clear_inboxes();
+        for (auto& rk : ranks) {
+            rk->mailbox_seq = 0;
+            rk->mailbox_timeout = 0;
+        }
         coll.resync();
         resync_exchange();
         position = 0;

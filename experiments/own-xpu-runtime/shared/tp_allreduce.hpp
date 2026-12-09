@@ -5,6 +5,9 @@
 //   - Wave-8K (B70_TP_P2P, default on): direct GPU peer-read allreduce (TPAllReduce::init_p2p / allreduce_p2p_rank):
 //     per-card contexts, peers' partials imported by Level Zero IPC handle, 1 barrier, double-buffered, same exact
 //     tree on the card. B70_TP_P2P=0 = the host path below, unchanged.
+//   - Qwen4 TP=2/4: B70_TP_P2P_BF16=auto or 1 enables BF16 peer payloads for eligible balanced/speed
+//     decode and verify collectives on the GPU mailbox path. 0 disables packing. Lossless always uses FP32.
+//     Only the inputs are rounded (RNE); the pairwise sum and output stay FP32.
 //   - Exact 0-ULP IEEE-754 pairwise reduction tree (bit-identical across scalar, AVX2, and AVX-512F):
 //       * TP=2: p0[i] + p1[i]
 //       * TP=4: (p0[i] + p1[i]) + (p2[i] + p3[i])
@@ -1213,12 +1216,25 @@ inline void sync_event_bounded(sycl::event& ev, int poll_us = 300) {
 // s_k = rank k's partial as seen from this rank (its own buffer, or a peer's imported into this rank's context).
 // One pointer per kernel argument (direct arguments: the driver makes each allocation resident per launch).
 // Work item i < n4 sums float4 i; items n4 .. n4 + (count % 4) - 1 sum the scalar tail. All pointers 16-byte aligned.
-template <int TP>
+inline sycl::float4 tp_p2p_load_bf16x4(const uint16_t* src, size_t i) noexcept {
+    const sycl::ushort4 wire = reinterpret_cast<const sycl::ushort4*>(src)[i];
+    return (wire.convert<uint32_t>() << 16).as<sycl::float4>();
+}
+
+inline sycl::ushort4 tp_p2p_pack_bf16x4(sycl::float4 v) noexcept {
+    return sycl::ushort4{
+        tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.x())),
+        tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.y())),
+        tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.z())),
+        tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.w()))};
+}
+
+template <int TP, class Wire = float>
 struct TpP2pReduceF32Kernel {
-    const float* s0;
-    const float* s1;
-    const float* s2;
-    const float* s3;
+    const Wire* s0;
+    const Wire* s1;
+    const Wire* s2;
+    const Wire* s3;
     float* dst;
     size_t n4;
     size_t count;
@@ -1230,51 +1246,65 @@ struct TpP2pReduceF32Kernel {
         };
     }
 
-    template <class T>
-    T sum_at(const T* p0, const T* p1, const T* p2, const T* p3, size_t i) const {
-        T v[TP];
-        v[0] = p0[i];
-        v[1] = p1[i];
-        if constexpr (TP >= 3) v[2] = p2[i];
-        if constexpr (TP >= 4) v[3] = p3[i];
+    template <class Out>
+    static Out load(const Wire* p, size_t i) {
+        if constexpr (std::is_same_v<Wire, float>) {
+            return reinterpret_cast<const Out*>(p)[i];
+        } else if constexpr (std::is_same_v<Out, sycl::float4>) {
+            return tp_p2p_load_bf16x4(p, i);
+        } else {
+            return tp_bf16_to_f32(p[i]);
+        }
+    }
+
+    template <class Out>
+    Out sum_at(size_t i) const {
+        Out v[TP];
+        v[0] = load<Out>(s0, i);
+        v[1] = load<Out>(s1, i);
+        if constexpr (TP >= 3) v[2] = load<Out>(s2, i);
+        if constexpr (TP >= 4) v[3] = load<Out>(s3, i);
         return tp_p2p_tree_sum<TP>(v);
     }
 
     void operator()(sycl::nd_item<1> it) const {
         const size_t i = it.get_global_id(0);
         if (i < n4) {
-            using F4 = sycl::float4;
-            reinterpret_cast<F4*>(dst)[i] = sum_at(reinterpret_cast<const F4*>(s0), reinterpret_cast<const F4*>(s1),
-                                                   reinterpret_cast<const F4*>(s2), reinterpret_cast<const F4*>(s3), i);
-            return;
+            reinterpret_cast<sycl::float4*>(dst)[i] = sum_at<sycl::float4>(i);
+        } else {
+            const size_t e = 4u * n4 + (i - n4);
+            if (e < count) dst[e] = sum_at<float>(e);
         }
-        const size_t e = 4u * n4 + (i - n4);
-        if (e < count) dst[e] = sum_at(s0, s1, s2, s3, e);
     }
 };
 
 inline constexpr size_t TP_P2P_REDUCE_WG = 256u;
 
-// srcs[k] = rank k's partial as seen from the launching rank (k < tp); dst = the launching rank's own output buffer
-// (never one of srcs). Returns the kernel's event (only meaningful on a queue without discard_events).
-inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float* const* srcs, float* dst, size_t count) {
-    if (tp < 2 || tp > TP_MAX_RANKS) throw std::invalid_argument("launch_tp_p2p_reduce_f32: tp must be 2..4");
+// srcs[k] = rank k's partial as seen from the launching rank (k < tp); dst = the launching rank's own FP32 output.
+template <class Wire>
+inline sycl::event launch_tp_p2p_reduce(sycl::queue& q, int tp, const Wire* const* srcs, float* dst, size_t count) {
+    static_assert(std::is_same_v<Wire, float> || std::is_same_v<Wire, uint16_t>);
+    if (tp < 2 || tp > TP_MAX_RANKS) throw std::invalid_argument("launch_tp_p2p_reduce: tp must be 2..4");
     if (count == 0u) return sycl::event{};
     const size_t n4 = count / 4u;
     const size_t items = n4 + (count & 3u);
     const size_t glob = ((items + TP_P2P_REDUCE_WG - 1u) / TP_P2P_REDUCE_WG) * TP_P2P_REDUCE_WG;
     const sycl::nd_range<1> nr(glob, TP_P2P_REDUCE_WG);
-    const float* s2 = (tp >= 3) ? srcs[2] : nullptr;
-    const float* s3 = (tp >= 4) ? srcs[3] : nullptr;
+    const Wire* s2 = (tp >= 3) ? srcs[2] : nullptr;
+    const Wire* s3 = (tp >= 4) ? srcs[3] : nullptr;
     return q.submit([&](sycl::handler& h) {
         if (tp == 2) {
-            h.parallel_for(nr, TpP2pReduceF32Kernel<2>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+            h.parallel_for(nr, TpP2pReduceF32Kernel<2, Wire>{srcs[0], srcs[1], s2, s3, dst, n4, count});
         } else if (tp == 3) {
-            h.parallel_for(nr, TpP2pReduceF32Kernel<3>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+            h.parallel_for(nr, TpP2pReduceF32Kernel<3, Wire>{srcs[0], srcs[1], s2, s3, dst, n4, count});
         } else {
-            h.parallel_for(nr, TpP2pReduceF32Kernel<4>{srcs[0], srcs[1], s2, s3, dst, n4, count});
+            h.parallel_for(nr, TpP2pReduceF32Kernel<4, Wire>{srcs[0], srcs[1], s2, s3, dst, n4, count});
         }
     });
+}
+
+inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float* const* srcs, float* dst, size_t count) {
+    return launch_tp_p2p_reduce(q, tp, srcs, dst, count);
 }
 
 // One aligned posted PCIe write per destination. Only the owner polls atomically:
@@ -1283,7 +1313,11 @@ inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float*
 struct TpP2pGpuBarrier {
     static constexpr unsigned stride = 64 / sizeof(uint32_t);
     static constexpr unsigned timeout_slot = TP_MAX_RANKS * stride;
+    // Own-device packing arrival count, on a separate cache line from peer signals
+    // and the sticky timeout. The in-order queue gives each launch exclusive use.
+    static constexpr unsigned pack_arrivals_slot = timeout_slot + stride;
     static constexpr size_t inbox_bytes = 4096;
+    static_assert((pack_arrivals_slot + 1) * sizeof(uint32_t) <= inbox_bytes);
     // 262144 system-acquire polls took 40–67 ms on the two B70 driver stacks.
     // Keep a missing peer below the 5 s CCS job watchdog.
     static constexpr unsigned poll_limit = 18000000;
@@ -1319,6 +1353,47 @@ struct TpP2pGpuBarrier {
             }
         }
         sycl::atomic_fence(sycl::memory_order::acquire, system);
+    }
+};
+
+// The last packing group posts the signal. Earlier groups retire immediately:
+// no group waits for another group on the same GPU to be scheduled.
+struct TpP2pPackBf16GpuBarrier {
+    TpP2pGpuBarrier mailbox;
+    const float* src;
+    uint16_t* packed;
+    size_t count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t tid = it.get_global_linear_id();
+        const size_t n4 = count / 4;
+        for (size_t i = tid; i < n4; i += it.get_global_range(0)) {
+            const auto v = reinterpret_cast<const sycl::float4*>(src)[i];
+            reinterpret_cast<sycl::ushort4*>(packed)[i] = tp_p2p_pack_bf16x4(v);
+        }
+        if (tid < count % 4) {
+            const size_t i = n4 * 4 + tid;
+            packed[i] = tp_f32_to_bf16_rne(src[i]);
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+        if (it.get_local_linear_id() != 0) return;
+        const uint32_t groups = static_cast<uint32_t>(it.get_group_range(0));
+        if (groups > 1) {
+            // Each acq_rel RMW acquires all earlier groups' writes. The final
+            // leader carries them into the mailbox's system-scope release.
+            using Arrivals = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                              sycl::access::address_space::global_space>;
+            Arrivals arrived(mailbox.own[TpP2pGpuBarrier::pack_arrivals_slot]);
+            if (arrived.fetch_add(1u, sycl::memory_order::acq_rel) + 1u != groups) return;
+            arrived.store(0u);
+        }
+        mailbox();
     }
 };
 
@@ -1389,6 +1464,7 @@ struct TPAllReduce {
     static constexpr size_t p2p_gpu_max_elems = 65536;
     bool p2p_gpu_barrier_enabled = false;
     bool p2p_gpu_ready = false;
+    bool p2p_bf16_storage = false; // two packed phases following the mailbox in its IPC allocation
     std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_seq{};
     std::array<TpP2pGpuBarrier::View, TP_MAX_RANKS> p2p_inbox{}; // [sender][owner], diagonal owns allocation
     size_t p2p_cap = 0;                                                    // FP32 elements per phase buffer
@@ -1528,6 +1604,21 @@ struct TPAllReduce {
 
     bool has_p2p() const noexcept { return p2p_ready; }
 
+    bool p2p_gpu_barrier_would_run(size_t count, const sycl::queue& q) const {
+        return p2p_gpu_barrier_enabled && p2p_gpu_ready && !diag_on &&
+               count <= p2p_gpu_max_elems && q.is_in_order();
+    }
+
+    bool p2p_bf16_would_run(size_t count, const sycl::queue& q) const {
+        return p2p_bf16_storage && p2p_gpu_barrier_would_run(count, q);
+    }
+
+    uint16_t* p2p_bf16_phase(int reader, int owner, uint32_t phase) const noexcept {
+        auto* data = reinterpret_cast<uint16_t*>(p2p_inbox[reader][owner] +
+                                                 TpP2pGpuBarrier::inbox_bytes / sizeof(uint32_t));
+        return data + phase * p2p_gpu_max_elems;
+    }
+
 #if defined(B70_HAS_L0_BCS_INTEROP)
     void release_gpu_inboxes() noexcept {
         const auto& api = L0FastApi::get();
@@ -1580,7 +1671,9 @@ struct TPAllReduce {
             ze_device_mem_alloc_desc_t desc{};
             desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
             void* own = nullptr;
-            api.check(alloc(ctx[k], &desc, TpP2pGpuBarrier::inbox_bytes, 4096, dev[k], &own), "allocate P2P inbox");
+            const size_t bytes = TpP2pGpuBarrier::inbox_bytes +
+                                 (p2p_bf16_storage ? 2 * p2p_gpu_max_elems * sizeof(uint16_t) : 0);
+            api.check(alloc(ctx[k], &desc, bytes, 4096, dev[k], &own), "allocate P2P inbox");
             p2p_inbox[k][k] = static_cast<uint32_t*>(own);
             api.check(api.get_ipc(ctx[k], own, &p2p_inbox_export[k]), "export P2P inbox");
             p2p_inbox_export_valid[k] = true;
@@ -1617,6 +1710,7 @@ struct TPAllReduce {
     // Drain all readers before unmapping, including after a partial initialization or aborted dispatch.
     void release_p2p() noexcept {
         p2p_gpu_barrier_enabled = false;
+        p2p_bf16_storage = false;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         for (auto& q : p2p_queues) {
             try { q.wait_and_throw(); } catch (...) {}
@@ -1671,7 +1765,7 @@ struct TPAllReduce {
     // buffer itself stays in VRAM (local passes over it run at the never-exported control's speed). A shared
     // multi-card SYCL context would instead cost host RAM 1:1 for every card byte (the whole model).
     bool init_p2p(const std::vector<DeviceContext>& devs, const std::array<float*, TP_MAX_RANKS>& bufs, size_t cap,
-                  std::string* why = nullptr) {
+                  std::string* why = nullptr, bool enable_bf16_storage = false) {
         release_p2p();
         auto fail = [&](const std::string& msg) {
             release_p2p();
@@ -1787,6 +1881,10 @@ struct TPAllReduce {
                                       std::strcmp(mode, "1") == 0;
             if (p2p_gpu_barrier_enabled && !diag_on) {
                 try {
+                    const char* wire = std::getenv("B70_TP_P2P_BF16");
+                    p2p_bf16_storage = enable_bf16_storage && (tp == 2 || tp == 4) &&
+                                       (!wire || !*wire || std::strcmp(wire, "auto") == 0 ||
+                                        std::strcmp(wire, "1") == 0);
                     init_gpu_inboxes(devs, zc, zd);
                 } catch (const std::exception& e) {
                     release_gpu_inboxes();
@@ -1801,7 +1899,7 @@ struct TPAllReduce {
         std::fprintf(stderr, "[b70_engine] TP=%d P2P %s\n", tp, p2p_gpu_ready ? "gpu-barrier" : "host-barrier");
         return true;
 #else
-        (void)bufs;
+        (void)bufs; (void)enable_bf16_storage;
         return fail("built without Level Zero interop");
 #endif
     }
@@ -1809,7 +1907,8 @@ struct TPAllReduce {
     // One rank's side of the direct peer-read allreduce; all `tp` ranks call it together inside run_parallel(), each
     // with the same in_phase (the ranks' TpP2pDoubleBuffer phase). The partial is p2p_own[r][in_phase]; the sum lands
     // in p2p_own[r][in_phase ^ 1], which is returned (the caller then flips its phase).
-    // Every rank runs its host overlap callback before publishing its queued producer work. On in-order
+    // Each rank runs its own overlap callback before queuing its mailbox. The GPU mailbox does not
+    // synchronize CPU callbacks across ranks. Host consumers of shared callback results need a CPU barrier. On in-order
     // queues the mailbox also orders the previous phase's peer reads before its buffer can be overwritten.
     // Large collectives and diagnostic measurements retain the host rendezvous.
     template <class PreWaitFn, class ReduceFn>
@@ -1822,15 +1921,15 @@ struct TPAllReduce {
         ReduceFn&& reduce_fn,
         sycl::event* out_mark = nullptr,
         sycl::event* out_reduce = nullptr,
-        int diag_tag = DIAG_OTHER
+        int diag_tag = DIAG_OTHER,
+        bool allow_bf16 = false
     ) {
         if (!p2p_ready || r < 0 || r >= tp || count > p2p_cap)
             throw std::logic_error("TPAllReduce: P2P allreduce called outside its contract");
         while_inflight();
         const uint32_t ph = in_phase & 1u;
         const bool diag = diag_on;
-        const bool use_gpu_bar = p2p_gpu_barrier_enabled && p2p_gpu_ready && !diag &&
-                                 count <= p2p_gpu_max_elems && q.is_in_order();
+        const bool use_gpu_bar = p2p_gpu_barrier_would_run(count, q);
         const float* srcs[TP_MAX_RANKS]{};
         for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][ph];
         float* dst = p2p_own[r][ph ^ 1u];
@@ -1862,7 +1961,21 @@ struct TPAllReduce {
             // -> 1 is still a forward step in the signed-delta mailbox protocol.
             if (p2p_gpu_seq[r] == UINT32_MAX) p2p_gpu_seq[r] = 0;
             const uint32_t seq = ++p2p_gpu_seq[r];
-            q.single_task(TpP2pGpuBarrier{p2p_inbox[r], p2p_inbox[r][r], r, tp, seq});
+            const TpP2pGpuBarrier mailbox{p2p_inbox[r], p2p_inbox[r][r], r, tp, seq};
+            if constexpr (std::is_invocable_v<ReduceFn&, const uint16_t* const*, float*>) {
+                if (allow_bf16 && p2p_bf16_storage) {
+                    const uint16_t* peers[TP_MAX_RANKS]{};
+                    for (int k = 0; k < tp; ++k) peers[k] = p2p_bf16_phase(r, k, ph);
+                    // At most 16 groups, one float4 per work item at 16K elements.
+                    const size_t groups = std::clamp((count + 1023u) / 1024u, size_t{1}, size_t{16});
+                    q.parallel_for(sycl::nd_range<1>(groups * TP_P2P_REDUCE_WG, TP_P2P_REDUCE_WG),
+                                   TpP2pPackBf16GpuBarrier{mailbox, srcs[r], p2p_bf16_phase(r, r, ph), count});
+                    sycl::event ev_red = reduce_fn(peers, dst);
+                    if (out_reduce) *out_reduce = std::move(ev_red);
+                    return dst;
+                }
+            }
+            q.single_task(mailbox);
             sycl::event ev_red = reduce_fn(srcs, dst);
             if (out_reduce) *out_reduce = std::move(ev_red);
             return dst;
@@ -1913,14 +2026,15 @@ struct TPAllReduce {
         PreWaitFn&& while_inflight,
         sycl::event* out_mark = nullptr,
         sycl::event* out_reduce = nullptr,
-        int diag_tag = DIAG_OTHER
+        int diag_tag = DIAG_OTHER,
+        bool allow_bf16 = false
     ) {
         return allreduce_p2p_rank_custom(
             r, q, in_phase, count, std::forward<PreWaitFn>(while_inflight),
-            [&](const float* const* srcs, float* dst) {
-                return launch_tp_p2p_reduce_f32(q, tp, srcs, dst, count);
+            [&](const auto* const* srcs, float* dst) {
+                return launch_tp_p2p_reduce(q, tp, srcs, dst, count);
             },
-            out_mark, out_reduce, diag_tag);
+            out_mark, out_reduce, diag_tag, allow_bf16);
     }
 
     int64_t t3_skew_ns(uint32_t phase) const noexcept {
@@ -2798,11 +2912,7 @@ struct TpPackBf16Kernel {
         const size_t i = it.get_global_id(0);
         if (i >= n4) return;
         const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[i];
-        reinterpret_cast<sycl::ushort4*>(dst)[i] = sycl::ushort4{
-            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.x())),
-            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.y())),
-            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.z())),
-            tp_f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v.w()))};
+        reinterpret_cast<sycl::ushort4*>(dst)[i] = tp_p2p_pack_bf16x4(v);
     }
 };
 
@@ -2816,12 +2926,7 @@ struct TpUnpackBf16Kernel {
     void operator()(sycl::nd_item<1> it) const {
         const size_t i = it.get_global_id(0);
         if (i >= n4) return;
-        const sycl::ushort4 b = reinterpret_cast<const sycl::ushort4*>(src)[i];
-        reinterpret_cast<sycl::float4*>(dst)[i] = sycl::float4{
-            sycl::bit_cast<float>(static_cast<uint32_t>(b.x()) << 16),
-            sycl::bit_cast<float>(static_cast<uint32_t>(b.y()) << 16),
-            sycl::bit_cast<float>(static_cast<uint32_t>(b.z()) << 16),
-            sycl::bit_cast<float>(static_cast<uint32_t>(b.w()) << 16)};
+        reinterpret_cast<sycl::float4*>(dst)[i] = tp_p2p_load_bf16x4(src, i);
     }
 };
 
