@@ -1660,21 +1660,20 @@ def make_http_handler(
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
             req_id = self.headers.get("X-Request-Id")
-            extra_hdrs = {"X-Request-Id": req_id} if req_id else None
-
-            is_chat = (self.path == "/v1/chat/completions")
-            if is_chat:
+            if self.path == "/v1/chat/completions":
                 try:
                     _reject_structured_tools(req)
                 except ChatRequestError as exc:
                     self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}},
-                               extra_headers=extra_hdrs)
+                               extra_headers={"X-Request-Id": req_id} if req_id else None)
                     return
+            extra_hdrs = {"X-Request-Id": req_id} if req_id else None
 
             replica = pool.acquire()
             eng = replica.engine
             gen_n = 0
             try:
+                is_chat = (self.path == "/v1/chat/completions")
                 started_in_think = False
                 if is_chat:
                     messages = req.get("messages") or []
