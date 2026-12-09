@@ -164,10 +164,15 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
             if (serve_mode) {   // held apart from the snapshots (INK_SNAP=0 too): a request that starts with it continues from it
                 const auto t = std::chrono::steady_clock::now();
                 impl->held = ink_state::load_file(cache_load, g->state_geometry(), uint64_t(max_ctx));
-                std::fprintf(stderr, "[b70_engine] cache: %zu positions held from %s (%.1f MiB, counted against "
-                             "INK_SNAP_MAX_MB; %.3f s)\n", impl->held.tokens.size(), cache_load.c_str(),
-                             double(impl->held.bytes()) / double(1u << 20),
-                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+                // The explicit file is retained independently of automatic snapshot admission.
+                const size_t held_bytes = impl->held.bytes();
+                const size_t auto_cap = size_t(std::max(1, env_int("INK_SNAP_MAX_MB", 1024))) << 20;
+                const size_t auto_remaining = impl->snapshots && held_bytes < auto_cap ? auto_cap - held_bytes : 0;
+                std::fprintf(stderr, "[b70_engine] cache: %zu positions held from %s (%.1f MiB; %.3f s)"
+                             " held_bytes=%zu auto_enabled=%d auto_limit_bytes=%zu auto_remaining_bytes=%zu\n",
+                             impl->held.tokens.size(), cache_load.c_str(), double(held_bytes) / double(1u << 20),
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(),
+                             held_bytes, int(impl->snapshots), auto_cap, auto_remaining);
             } else {
                 impl->cache_load_path = cache_load;
             }

@@ -1026,7 +1026,9 @@ int main(int argc, char** argv) {
                 "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
                 "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
-                "                    served: held for every fresh prompt), INK_SNAP=0: no in-memory prompt snapshots when serving;\n"
+                "                    served: held even if INK_SNAP=0 or the file exceeds INK_SNAP_MAX_MB);\n"
+                "                    INK_SNAP=0 disables automatic snapshots only. INK_SNAP_MAX_MB (default 1024 MiB)\n"
+                "                    limits admission of automatic snapshots after counting the held file.\n"
                 "                    Inkling-2 only\n"
             );
             return 0;
