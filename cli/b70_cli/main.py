@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -337,6 +338,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
             local_tarball=Path(args.tarball) if args.tarball else None,
         )
         print(f"Installed engine plugin to {path}")
+        if args.tarball:
+            print("To serve Inkling with this local build:")
+            print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} b70 serve inkling-2-mini")
         return 0
     if not args.model:
         raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
@@ -938,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
     p_pull.add_argument("--engine-only", action="store_true", help="Install/update the Arcane engine bundle without downloading models.")
-    p_pull.add_argument("--tarball", default=None, help="Install from a local release tarball (requires --engine-only).")
+    p_pull.add_argument("--tarball", default=None, help="Stage a local release separately (requires --engine-only; select with B70_ENGINE_DIR).")
     p_pull.add_argument("--force", action="store_true", help="Re-unpack an installed engine bundle (requires --engine-only).")
     p_pull.set_defaults(func=cmd_pull)
 
