@@ -174,6 +174,26 @@ class TestCatalogAndDiscovery(unittest.TestCase):
 
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
+    def test_lfm3_concurrent_preset_uses_replicas_not_wide_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine_dir = Path(td)
+            model = _make_synthetic_gguf(engine_dir / "model.gguf", "lfm3", "LFM3")
+            entry = catalog.resolve_model(str(model))
+            cases = (
+                (planner.LaunchOptions(profile="concurrent"), 1),
+                (planner.LaunchOptions(profile="concurrent", replicas=2), 2),
+                (planner.LaunchOptions(profile="concurrent", replica_cards="0;1"), 2),
+                (planner.LaunchOptions(profile="concurrent", slots=1), 1),
+                (planner.LaunchOptions(profile="single"), 1),
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=engine_dir):
+                for opts, expected in cases:
+                    with self.subTest(opts=opts):
+                        plan = planner.build_launch_plan(entry, opts, free_cards=[0, 1])
+                        self.assertNotIn("--slots", plan.command)
+                        self.assertEqual(plan.concurrency, expected)
+                        self.assertEqual(len(plan.cards), expected)
+
     def test_parse_ctx_size(self):
         self.assertEqual(planner.parse_ctx_size("8k"), 8192)
         self.assertEqual(planner.parse_ctx_size("64k"), 65536)
