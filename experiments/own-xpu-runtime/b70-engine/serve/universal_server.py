@@ -1497,6 +1497,9 @@ class ContinuousBatchScheduler:
         self._admission_bypasses = 0
         self._contended_prefill_ticks = 0
         self._free_slots: collections.deque[int] = collections.deque(range(self.max_slots))
+        # Experimental: avoid touching cold high-ID KV slots during sparse traffic.
+        self._pack_slots = (getattr(worker, "arch", None) == "qwen4exp"
+                            and os.environ.get("B70_WIDE_PACK_SLOTS") == "1")
         self._active: dict[int, _BatchRequest] = {}
         self._stopped = False
 
@@ -1509,6 +1512,7 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_rows = 0
         self.total_wide_mtp_tokens = 0
         self.max_batch_seen = 0
+        self.max_wide_slot_id_seen = -1
         self.active_count = 0
         self.waiting_count = 0
 
@@ -1654,7 +1658,11 @@ class ContinuousBatchScheduler:
                     if req.cancel_event.is_set():
                         self._notify_cancelled(req)
                         continue
-                    slot = self._free_slots.popleft()
+                    if self._pack_slots:
+                        slot = min(self._free_slots)
+                        self._free_slots.remove(slot)
+                    else:
+                        slot = self._free_slots.popleft()
                     req.slot = slot
                     req.pos = 0
                     req.prompt_idx = 0
@@ -1728,7 +1736,9 @@ class ContinuousBatchScheduler:
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
         output_tokens = 0
+        max_slot_id = -1
         for req, row in zip(batch, rows):
+            max_slot_id = max(max_slot_id, req.slot)
             for next_tok in row:
                 if req.cancel_event.is_set():
                     self._cancel_active(req.slot)
@@ -1762,6 +1772,7 @@ class ContinuousBatchScheduler:
             self.total_wide_prefill_positions += prefill_positions
             self.total_wide_output_tokens += output_tokens
             self.max_batch_seen = max(self.max_batch_seen, len(batch))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
             if use_mtp:
                 self.total_wide_mtp_steps += 1
                 self.total_wide_mtp_rows += len(batch)
@@ -1783,6 +1794,8 @@ class ContinuousBatchScheduler:
                 "wide_mtp_rows": self.total_wide_mtp_rows,
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "max_batch_seen": self.max_batch_seen,
+                "wide_slot_packing": self._pack_slots,
+                "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
             }
 
     def close(self) -> None:

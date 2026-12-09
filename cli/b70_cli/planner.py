@@ -143,6 +143,17 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
     return False
 
 
+def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = None) -> None:
+    """Require an explicit server transport; older native workers may ignore the env var."""
+    if engine_dir is None:
+        engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
+    if not _server_supports_flag(engine_dir / "serve" / "universal_server.py", "--mtp-weights"):
+        raise ValueError(
+            f"Installed Arcane bundle at {engine_dir} does not support --mtp-weights; "
+            "select an override-capable bundle or omit --mtp-weights."
+        )
+
+
 @dataclass
 class LaunchPlan:
     model_id: str
@@ -828,9 +839,10 @@ class B70UniversalAdapter:
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         if opts.slots is not None:
             eff_slots = opts.slots
-        elif opts.profile == "concurrent":
+        elif opts.profile == "concurrent" and arch_low != "lfm3":
             eff_slots = max(1, min(32, int(opts.concurrency)))
         else:
+            # LFM3 supports parallel requests via replicas, not wide slots.
             eff_slots = 1
 
         engine_bin = engine_dir / "bin" / "b70_engine"
@@ -886,7 +898,8 @@ class B70UniversalAdapter:
             cmd.extend(["--cards", ",".join(map(str, cards))])
         if eff_mtp is not None:
             cmd.extend(["--mtp", str(eff_mtp)])
-        if mtp_weights_path is not None and _server_supports_flag(server_py, "--mtp-weights"):
+        if mtp_weights_path is not None:
+            preflight_mtp_weights_bundle(entry, engine_dir=engine_dir)
             cmd.extend(["--mtp-weights", mtp_weights_path])
         if opts.mtp_adaptive:
             cmd.append("--mtp-adaptive")

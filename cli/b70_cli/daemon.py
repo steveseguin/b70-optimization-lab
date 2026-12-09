@@ -25,6 +25,7 @@ from .planner import (
     build_launch_plan,
     parse_ctx_size,
     pick_free_port,
+    preflight_mtp_weights_bundle,
     start_worker,
     stop_worker,
     validate_mtp_weights,
@@ -327,6 +328,8 @@ class DaemonController:
         )
 
         with self.lock:
+            if opts.mtp_weights is not None:
+                preflight_mtp_weights_bundle(entry)
             self._prune_dead_locked()
             if not keep_existing:
                 for old in list(self.slots.values()):

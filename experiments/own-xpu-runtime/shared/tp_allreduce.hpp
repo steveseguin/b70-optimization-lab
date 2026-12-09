@@ -1277,6 +1277,51 @@ inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float*
     });
 }
 
+// One aligned posted PCIe write per destination. Only the owner polls atomically:
+// peer atomic operations are not required. A fast peer can publish the next
+// generation before its previous signal is read, including across uint32 wrap.
+struct TpP2pGpuBarrier {
+    static constexpr unsigned stride = 64 / sizeof(uint32_t);
+    static constexpr unsigned timeout_slot = TP_MAX_RANKS * stride;
+    static constexpr size_t inbox_bytes = 4096;
+    // 262144 system-acquire polls took 40–67 ms on the two B70 driver stacks.
+    // Keep a missing peer below the 5 s CCS job watchdog.
+    static constexpr unsigned poll_limit = 18000000;
+    using View = std::array<uint32_t*, TP_MAX_RANKS>;
+    View boxes;
+    uint32_t* own;
+    int rank, world;
+    uint32_t seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()() const {
+        constexpr auto system = sycl::memory_scope::system;
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, system,
+                                      sycl::access::address_space::global_space>;
+        Slot timeout(own[timeout_slot]);
+        if (timeout.load()) return;
+        sycl::atomic_fence(sycl::memory_order::release, system);
+#pragma unroll
+        for (int k = 0; k < TP_MAX_RANKS; ++k) {
+            if (k < world) *static_cast<volatile uint32_t*>(boxes[k] + rank * stride) = seq;
+        }
+        sycl::atomic_fence(sycl::memory_order::release, system);
+        unsigned polls = 0;
+        for (int k = 0; k < world; ++k) {
+            Slot slot(own[k * stride]);
+            while (static_cast<int32_t>(slot.load(sycl::memory_order::acquire) - seq) < 0) {
+                if (++polls == poll_limit) {
+                    timeout.store(seq);
+                    return;
+                }
+            }
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, system);
+    }
+};
+
 struct TPAllReduce {
     enum DiagTag : int {
         DIAG_OTHER = 0,
@@ -1341,6 +1386,11 @@ struct TPAllReduce {
 #endif
     // Wave-8K direct GPU peer-read allreduce (init_p2p / allreduce_p2p_rank / release_p2p).
     bool p2p_ready = false;
+    static constexpr size_t p2p_gpu_max_elems = 65536;
+    bool p2p_gpu_barrier_enabled = false;
+    bool p2p_gpu_ready = false;
+    std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_seq{};
+    std::array<TpP2pGpuBarrier::View, TP_MAX_RANKS> p2p_inbox{}; // [sender][owner], diagonal owns allocation
     size_t p2p_cap = 0;                                                    // FP32 elements per phase buffer
     std::array<std::array<float*, 2>, TP_MAX_RANKS> p2p_own{};             // [rank][phase], rank's own context
     std::array<std::array<std::array<const float*, 2>, TP_MAX_RANKS>, TP_MAX_RANKS> p2p_src{}; // [reader][owner][phase]
@@ -1348,7 +1398,11 @@ struct TPAllReduce {
     std::array<std::array<void*, TP_MAX_RANKS>, TP_MAX_RANKS> p2p_import{}; // [reader][owner] opened in reader's context
     std::array<ze_ipc_mem_handle_t, TP_MAX_RANKS> p2p_export{};             // [owner] kept open until release_p2p() to avoid NEO IPC FD-reuse aliasing
     std::array<bool, TP_MAX_RANKS> p2p_export_valid{};
-    std::vector<sycl::context> p2p_ctx; // readers' contexts, held (refcounted) until their imports are closed
+    std::array<ze_ipc_mem_handle_t, TP_MAX_RANKS> p2p_inbox_export{};
+    std::array<bool, TP_MAX_RANKS> p2p_inbox_export_valid{};
+    decltype(&zeMemFree) p2p_inbox_free = nullptr;
+    std::array<ze_context_handle_t, TP_MAX_RANKS> p2p_native_ctx{};
+    std::vector<sycl::queue> p2p_queues; // retain each queue and its context until all imports are closed
 #endif
 
     ~TPAllReduce() {
@@ -1474,18 +1528,117 @@ struct TPAllReduce {
 
     bool has_p2p() const noexcept { return p2p_ready; }
 
-    // Close every imported peer mapping. Call only when no reduce kernel is in flight (the graph waits its queues).
-    // The contexts are held in p2p_ctx, so this is also safe from ~TPAllReduce after the DeviceContexts are gone.
-    void release_p2p() noexcept {
 #if defined(B70_HAS_L0_BCS_INTEROP)
+    void release_gpu_inboxes() noexcept {
+        const auto& api = L0FastApi::get();
+        for (size_t r = 0; r < p2p_queues.size(); ++r) {
+            auto ctx = p2p_native_ctx[r];
+            for (size_t k = 0; k < p2p_queues.size(); ++k) {
+                if (r != k && p2p_inbox[r][k]) {
+                    api.close_ipc(ctx, p2p_inbox[r][k]);
+                    p2p_inbox[r][k] = nullptr;
+                }
+            }
+        }
+        for (size_t k = 0; k < p2p_queues.size(); ++k) {
+            auto ctx = p2p_native_ctx[k];
+            if (p2p_inbox_export_valid[k]) api.put_ipc(ctx, p2p_inbox_export[k]);
+            if (p2p_inbox[k][k]) p2p_inbox_free(ctx, p2p_inbox[k][k]);
+            p2p_inbox_export_valid[k] = false;
+            p2p_inbox[k][k] = nullptr;
+        }
+        p2p_gpu_ready = false;
+        p2p_gpu_seq.fill(0);
+    }
+
+    void init_gpu_inboxes(const std::vector<DeviceContext>& devs,
+                          const std::array<ze_context_handle_t, TP_MAX_RANKS>& ctx,
+                          const std::array<ze_device_handle_t, TP_MAX_RANKS>& dev) {
+        const auto& api = L0FastApi::get();
+        // The engine resolves Level Zero at runtime. Allocate a dedicated inbox BO
+        // so exporting a 4 KiB page never exports an entire SYCL USM allocation pool.
+        void* lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!lib) throw std::runtime_error("Level Zero loader unavailable");
+        auto alloc = reinterpret_cast<decltype(&zeMemAllocDevice)>(dlsym(lib, "zeMemAllocDevice"));
+        p2p_inbox_free = reinterpret_cast<decltype(&zeMemFree)>(dlsym(lib, "zeMemFree"));
+        dlclose(lib); // L0FastApi holds the loader
+        if (!alloc || !p2p_inbox_free || !api.put_ipc)
+            throw std::runtime_error("Level Zero mailbox allocation/teardown unavailable");
+
+        // A returned dma-buf FD may be reused across graph lifetimes. Read a
+        // fresh owner tag through every import before allowing peer writes.
+        static std::atomic<uint32_t> next_tag{1};
+        const uint32_t first_tag = next_tag.fetch_add(TP_MAX_RANKS, std::memory_order_relaxed);
+        for (int k = 0; k < tp; ++k) {
+            const auto supports_system = [](const auto& scopes) {
+                return std::find(scopes.begin(), scopes.end(), sycl::memory_scope::system) != scopes.end();
+            };
+            if (!devs[k].q.is_in_order() ||
+                !supports_system(devs[k].dev.get_info<sycl::info::device::atomic_memory_scope_capabilities>()) ||
+                !supports_system(devs[k].dev.get_info<sycl::info::device::atomic_fence_scope_capabilities>()))
+                throw std::runtime_error("GPU barrier needs in-order queues and system-scope atomics/fences");
+            ze_device_mem_alloc_desc_t desc{};
+            desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+            void* own = nullptr;
+            api.check(alloc(ctx[k], &desc, TpP2pGpuBarrier::inbox_bytes, 4096, dev[k], &own), "allocate P2P inbox");
+            p2p_inbox[k][k] = static_cast<uint32_t*>(own);
+            api.check(api.get_ipc(ctx[k], own, &p2p_inbox_export[k]), "export P2P inbox");
+            p2p_inbox_export_valid[k] = true;
+            for (int r = 0; r < tp; ++r) {
+                if (r == k) continue;
+                void* mapped = nullptr;
+                api.check(api.open_ipc(ctx[r], dev[r], p2p_inbox_export[k], 0, &mapped), "import P2P inbox");
+                p2p_inbox[r][k] = static_cast<uint32_t*>(mapped);
+            }
+            sycl::queue q = devs[k].q;
+            const uint32_t tag = first_tag + k;
+            q.memcpy(own, &tag, sizeof(tag));
+            q.wait_and_throw();
+        }
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue q = devs[r].q;
+            for (int k = 0; k < tp; ++k) {
+                if (r == k) continue;
+                uint32_t observed = 0;
+                q.memcpy(&observed, p2p_inbox[r][k], sizeof(observed));
+                q.wait_and_throw();
+                if (observed != first_tag + k) throw std::runtime_error("P2P mailbox import tag mismatch");
+            }
+        }
+        for (int r = 0; r < tp; ++r) {
+            sycl::queue q = devs[r].q;
+            q.memset(p2p_inbox[r][r], 0, TpP2pGpuBarrier::inbox_bytes);
+            q.wait_and_throw();
+        }
+        p2p_gpu_ready = true;
+    }
+#endif
+
+    // Drain all readers before unmapping, including after a partial initialization or aborted dispatch.
+    void release_p2p() noexcept {
+        p2p_gpu_barrier_enabled = false;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        for (auto& q : p2p_queues) {
+            try { q.wait_and_throw(); } catch (...) {}
+        }
+        if (p2p_gpu_ready) {
+            for (size_t r = 0; r < p2p_queues.size(); ++r) {
+                try {
+                    uint32_t timeout = 0;
+                    auto& q = p2p_queues[r];
+                    q.memcpy(&timeout, p2p_inbox[r][r] + TpP2pGpuBarrier::timeout_slot, sizeof(timeout));
+                    q.wait_and_throw();
+                    if (timeout) std::fprintf(stderr, "[b70_engine] P2P GPU barrier timed out: rank=%zu seq=%u\n", r, timeout);
+                } catch (...) {}
+            }
+        }
+        release_gpu_inboxes();
         const auto& api = L0FastApi::get();
         for (int r = 0; r < TP_MAX_RANKS; ++r) {
             for (int k = 0; k < TP_MAX_RANKS; ++k) {
                 void*& p = p2p_import[r][k];
-                if (p && api.close_ipc && r < static_cast<int>(p2p_ctx.size())) {
-                    try {
-                        (void)api.close_ipc(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(p2p_ctx[r]), p);
-                    } catch (...) {}
+                if (p && api.close_ipc && r < static_cast<int>(p2p_queues.size())) {
+                    (void)api.close_ipc(p2p_native_ctx[r], p);
                 }
                 p = nullptr;
             }
@@ -1498,7 +1651,7 @@ struct TPAllReduce {
             p2p_export_valid[k] = false;
             p2p_export[k] = ze_ipc_mem_handle_t{};
         }
-        p2p_ctx.clear();
+        p2p_queues.clear();
 #endif
         p2p_ready = false;
         p2p_cap = 0;
@@ -1538,7 +1691,8 @@ struct TPAllReduce {
                 if (!bufs[r]) return fail("rank " + std::to_string(r) + " has no partial buffer");
                 zc[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].ctx);
                 zd[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(devs[r].dev);
-                p2p_ctx.push_back(devs[r].ctx);
+                p2p_queues.push_back(devs[r].q);
+                p2p_native_ctx[r] = zc[r];
             }
             for (int r = 0; r < tp; ++r) {
                 for (int k = 0; k < tp; ++k) {
@@ -1628,11 +1782,23 @@ struct TPAllReduce {
                     }
                 }
             }
+            const char* mode = std::getenv("B70_TP_P2P_GPU_BARRIER");
+            p2p_gpu_barrier_enabled = !mode || !*mode || std::strcmp(mode, "auto") == 0 ||
+                                      std::strcmp(mode, "1") == 0;
+            if (p2p_gpu_barrier_enabled && !diag_on) {
+                try {
+                    init_gpu_inboxes(devs, zc, zd);
+                } catch (const std::exception& e) {
+                    release_gpu_inboxes();
+                    std::fprintf(stderr, "[b70_engine] TP=%d P2P mailbox unavailable (%s)\n", tp, e.what());
+                }
+            }
         } catch (const std::exception& e) {
             return fail(std::string("exception: ") + e.what());
         }
         p2p_cap = cap;
         p2p_ready = true;
+        std::fprintf(stderr, "[b70_engine] TP=%d P2P %s\n", tp, p2p_gpu_ready ? "gpu-barrier" : "host-barrier");
         return true;
 #else
         (void)bufs;
@@ -1643,13 +1809,9 @@ struct TPAllReduce {
     // One rank's side of the direct peer-read allreduce; all `tp` ranks call it together inside run_parallel(), each
     // with the same in_phase (the ranks' TpP2pDoubleBuffer phase). The partial is p2p_own[r][in_phase]; the sum lands
     // in p2p_own[r][in_phase ^ 1], which is returned (the caller then flips its phase).
-    //   1. while_inflight(): CPU work overlapping the producer kernels (Layer 0's PLE slice; still before the barrier,
-    //      so the barrier keeps guaranteeing every rank finished its slice);
-    //   2. wait for this rank's queue: raw zeCommandListHostSynchronize (or an appended barrier event) on the CCS
-    //      immediate list, or a profiling barrier event when out_mark is requested, else q.wait_and_throw();
-    //   3. ONE barrier: every rank's partial is complete AND every rank's previous reduce (which read the other phase
-    //      on every card) has finished, since each rank drained its in-order queue before arriving;
-    //   4. launch the reduce asynchronously on q. No second barrier, no host wait after it, no copy.
+    // Every rank runs its host overlap callback before publishing its queued producer work. On in-order
+    // queues the mailbox also orders the previous phase's peer reads before its buffer can be overwritten.
+    // Large collectives and diagnostic measurements retain the host rendezvous.
     template <class PreWaitFn, class ReduceFn>
     float* allreduce_p2p_rank_custom(
         int r,
@@ -1667,6 +1829,11 @@ struct TPAllReduce {
         while_inflight();
         const uint32_t ph = in_phase & 1u;
         const bool diag = diag_on;
+        const bool use_gpu_bar = p2p_gpu_barrier_enabled && p2p_gpu_ready && !diag &&
+                                 count <= p2p_gpu_max_elems && q.is_in_order();
+        const float* srcs[TP_MAX_RANKS]{};
+        for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][ph];
+        float* dst = p2p_own[r][ph ^ 1u];
         auto clk_ns = []() noexcept -> int64_t {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()
@@ -1685,8 +1852,20 @@ struct TPAllReduce {
 #endif
             if (discard) throw std::invalid_argument("TPAllReduce(p2p): requested events on a discard_events queue");
             *out_mark = q.ext_oneapi_submit_barrier();
-            sync_event_bounded(*out_mark, poll_us);
-            waited = true;
+            if (!use_gpu_bar) {
+                sync_event_bounded(*out_mark, poll_us);
+                waited = true;
+            }
+        }
+        if (use_gpu_bar) {
+            // Zero is the clear value of the sticky timeout word. UINT32_MAX
+            // -> 1 is still a forward step in the signed-delta mailbox protocol.
+            if (p2p_gpu_seq[r] == UINT32_MAX) p2p_gpu_seq[r] = 0;
+            const uint32_t seq = ++p2p_gpu_seq[r];
+            q.single_task(TpP2pGpuBarrier{p2p_inbox[r], p2p_inbox[r][r], r, tp, seq});
+            sycl::event ev_red = reduce_fn(srcs, dst);
+            if (out_reduce) *out_reduce = std::move(ev_red);
+            return dst;
         }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!waited && raw_l0_ready && raw_l0_enabled && &q == ccs_q_ptrs[r] && cl_ccs[r]) {
@@ -1707,9 +1886,6 @@ struct TPAllReduce {
         const int64_t t4 = diag ? clk_ns() : 0;
         const int64_t skew_ns_sample = (diag && r == 0) ? t3_skew_ns(stamp) : 0;
 
-        const float* srcs[TP_MAX_RANKS]{};
-        for (int k = 0; k < tp; ++k) srcs[k] = p2p_src[r][k][ph];
-        float* dst = p2p_own[r][ph ^ 1u];
         sycl::event ev_red = reduce_fn(srcs, dst);
         if (out_reduce) *out_reduce = std::move(ev_red);
         if (diag) {
@@ -1848,7 +2024,14 @@ struct TPAllReduce {
 
     template <class F>
     void run_parallel(F&& fn_by_rank) {
-        pool.run_all(tp, std::forward<F>(fn_by_rank), &barrier);
+        try {
+            pool.run_all(tp, std::forward<F>(fn_by_rank), &barrier);
+        } catch (...) {
+            // Workers have joined. A failed submission may have advanced only
+            // some sequences. Use the host rendezvous until the next P2P init.
+            p2p_gpu_barrier_enabled = false;
+            throw;
+        }
     }
 
     inline std::vector<PageAlignedBuffer<float>>& partials_for_phase(uint32_t phase) noexcept {

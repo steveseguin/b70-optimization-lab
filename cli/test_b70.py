@@ -123,6 +123,19 @@ class TestGGUF(unittest.TestCase):
 
 
 class TestCatalogAndDiscovery(unittest.TestCase):
+    def test_liquid_models_route_by_runtime_architecture(self):
+        with tempfile.TemporaryDirectory() as td:
+            models = Path(td)
+            for arch in ("lfm2", "lfm3"):
+                _make_synthetic_gguf(models / f"example-{arch}.gguf", arch, f"Example {arch}")
+            discovered = {entry.id: entry for entry in catalog.discover_models(extra_dirs=[models])}
+            for arch, tier, engine in (("lfm2", 2, "llama-server"), ("lfm3", 1, "b70-universal")):
+                model_id = f"example-{arch}"
+                with self.subTest(arch=arch):
+                    for entry in (discovered[model_id], catalog.resolve_model(str(models / f"{model_id}.gguf"))):
+                        self.assertEqual((entry.architecture, entry.tier, entry.engine), (arch, tier, engine))
+                        self.assertEqual(planner._select_adapter(entry).name, engine)
+
     def test_discover_pins_tier1_and_finds_tier2_gguf(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -161,6 +174,26 @@ class TestCatalogAndDiscovery(unittest.TestCase):
 
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
+    def test_lfm3_concurrent_preset_uses_replicas_not_wide_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine_dir = Path(td)
+            model = _make_synthetic_gguf(engine_dir / "model.gguf", "lfm3", "LFM3")
+            entry = catalog.resolve_model(str(model))
+            cases = (
+                (planner.LaunchOptions(profile="concurrent"), 1),
+                (planner.LaunchOptions(profile="concurrent", replicas=2), 2),
+                (planner.LaunchOptions(profile="concurrent", replica_cards="0;1"), 2),
+                (planner.LaunchOptions(profile="concurrent", slots=1), 1),
+                (planner.LaunchOptions(profile="single"), 1),
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=engine_dir):
+                for opts, expected in cases:
+                    with self.subTest(opts=opts):
+                        plan = planner.build_launch_plan(entry, opts, free_cards=[0, 1])
+                        self.assertNotIn("--slots", plan.command)
+                        self.assertEqual(plan.concurrency, expected)
+                        self.assertEqual(len(plan.cards), expected)
+
     def test_parse_ctx_size(self):
         self.assertEqual(planner.parse_ctx_size("8k"), 8192)
         self.assertEqual(planner.parse_ctx_size("64k"), 65536)
@@ -2430,7 +2463,7 @@ class TestMtpWeights(unittest.TestCase):
         self.weights = self.root / "mtp weights.safetensors"
         self.weights.touch()
 
-    def test_planner_forwards_supported_flag_and_falls_back_to_env(self):
+    def test_planner_forwards_supported_flag_and_rejects_old_bundle(self):
         server = self.root / "serve" / "universal_server.py"
         server.parent.mkdir()
         # HF cache symlinks can point at an extensionless blob.
@@ -2449,11 +2482,13 @@ class TestMtpWeights(unittest.TestCase):
                                       (str(self.root), self.root)]:
                     with self.subTest(script=script, raw=raw):
                         opts = planner.LaunchOptions(mtp_weights=raw)
+                        if not supports_flag:
+                            with self.assertRaisesRegex(ValueError, "bundle.*does not support --mtp-weights"):
+                                planner.build_launch_plan(self.entry, opts, free_cards=[0])
+                            continue
                         plan = planner.build_launch_plan(self.entry, opts, free_cards=[0])
                         self.assertEqual(plan.env["B70_MTP_WEIGHTS"], str(expected))
-                        self.assertEqual("--mtp-weights" in plan.command, supports_flag)
-                        if supports_flag:
-                            self.assertEqual(plan.command[plan.command.index("--mtp-weights") + 1], str(expected))
+                        self.assertEqual(plan.command[plan.command.index("--mtp-weights") + 1], str(expected))
             plan = planner.build_launch_plan(self.entry, planner.LaunchOptions(), free_cards=[0])
             self.assertEqual(plan.env["B70_MTP_WEIGHTS"], "inherited")
             self.assertNotIn("--mtp-weights", plan.command)
@@ -2550,6 +2585,21 @@ class TestMtpWeights(unittest.TestCase):
             doctor.assert_not_called()
 
             resolve.return_value = self.entry
+            server = self.root / "serve" / "universal_server.py"
+            server.parent.mkdir()
+            server.write_text('ap.add_argument("--mtp")', encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root):
+                for keep_existing in (False, True):
+                    with self.subTest(keep_existing=keep_existing):
+                        with self.assertRaisesRegex(ValueError, "bundle.*does not support --mtp-weights"):
+                            ctrl.load_model({"model": self.entry.id, "keep_existing": keep_existing,
+                                             "mtp_weights": str(self.weights)})
+            self.assertIs(ctrl.slots[self.entry.id], old_slot)
+            self.assertEqual(ctrl.primary_slot, self.entry.id)
+            stop.assert_not_called()
+            doctor.assert_not_called()
+
+            server.write_text('ap.add_argument("--mtp-weights")', encoding="utf-8")
             doctor.return_value.free_b70_cards = [0]
             with (
                 mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root),
