@@ -227,18 +227,26 @@ This is the single authoritative living checklist tracking our **North Star goal
 
 ---
 
-### Z. Active Priority Queue (Strict ~25–35 Min Waves)
+### Z. Completed Wave-9J (12-Min Zero-Opus Wave — Hardware-MMU `2 MiB` Paged KV Live Across ALL 4 Flagship Architectures: `Inkling 512K` on `1× B70` [`16 GiB VA`], `LFM3 256K` at `1.23 GiB` [`-5.5 GiB`!], `Gemma-4 64K` at `3.00 GiB` [`-3.5 GiB`!] + Folded PRs `#199`/`#211`!)
+| ID | Task | Status | Verified Results |
+|---|---|---|---|
+| **9J-A** | **Extend `VmmKvPool` (`shared/xe2_vmm_kv.hpp`, `B70_VMM_KV=auto\|1\|0`) to `Inkling2Graph` (`inkling2_graph.hpp`), `Gemma4Graph` (`gemma4_graph.hpp`), and `Lfm3Graph` (`lfm3_graph.hpp`)** | **DONE (Live Hardware Verified)** | Codex `high` (`5m 58s`, `W9J_BUILD_SECS=276` [`qwen4_tu.o` & `b70_engine_main.o` REUSED], `0` warnings, `0` spills, `TOTAL_NEW_GPU_FAULTS=0`): **`LFM3-1.7B-NVFP4` `--ctx 262144` (`256K`):** VRAM **`6.73 -> 1.23 GiB` (`-5.50 GiB` saved!, `5,632 MiB VA`)**, `112.07 tok/s`, **`LFM3_256K_VMM_EXACT=PASS`**; **`Gemma-4 E4B` `--ctx 65536` (`64K`):** VRAM **`6.50 -> 3.00 GiB` (`-3.50 GiB` saved!, `3,584 MiB VA`)**, `86.25 tok/s`, **`GEMMA4_E4B_64K_VMM_EXACT=PASS`** + `Wide B=4` VMM **`68/68` (`4/4 EXACT PASS`)**; **`Inkling-2-Mini` `--ctx 131072` (`128K`):** VRAM **`23.20 -> 19.20 GiB` (`-4.00 GiB` saved!)**, `105.03 tok/s`, **`INKLING_128K_VMM_EXACT=PASS`**; **`Inkling-2-Mini` `--ctx 524288` (`512K` HALF-MILLION CTX on `1× B70`!!):** **`16,384 MiB VA` reserved -> `VRAM = 16.07 GiB`**, **`INKLING_512K_VMM_EXACT=PASS`**! |
+| **9J-B** | **Folded Clean Open PRs `#199` (reject oversized single-slot prompts in `universal_server.py` + `test_wide_prompt_capacity.py`) & `#211` (Qwen4 GDN XMX prefill benchmark guide)** | **DONE (79/79 Tests PASS)** | Clean `git apply`, **`79/79` server tests PASS** in `4.03s`, closed PRs `#199` & `#211` with exact commit ref. |
+
+---
+
+### AA. Active Priority Queue (Strict ~25–35 Min Waves)
 
 #### P0 — Completed Quick CLI UX Polish (10-Min Neon Direct + Codex `high` Audit + `1m 57s` Host-TU Rebuild!)
 | ID | Task | Status | Verified Results |
 |---|---|---|---|
 | **UX-P2P** | **First-Class `--p2p auto\|off` / `--no-p2p` Toggle** (`b70_engine.cpp`, `universal_server.py`, `cli/b70_cli/main.py`, `planner.py`, `daemon.py`, `cli/test_b70.py`, `serve/test_universal_server.py`) | **DONE (Live 2-Card Verified)** | Neon direct + Codex `high` audit (`1m 41s`, all 5 findings fixed) + `1m 57s` incremental host-TU rebuild (`0` warnings, `0` spills): `--p2p auto\|off` & `--no-p2p` override `B70_TP_P2P` when set (honor env when omitted), print `p2p=auto\|off` in `--print-dispatch`, exit `2` on invalid/attached values, forward cleanly through `b70 run`/`serve`/`switch`/`load`/`daemon.py` & `universal_server.py` (with `B70_TP_P2P` fallback for older bundles). `cli` `66/66` OK, `serve` `57/57` OK; **LIVE `2× XeBit4` (Cards 0,1): default auto-P2P == `--no-p2p` 100% BIT-EXACT (`len=664`), `TOTAL_NEW_GPU_FAULTS=0`!** |
 
-#### P1 — Next High-ROI Parallel Feature Waves (Wave-9J NEXT!)
+#### P1 — Next High-ROI Milestones (`arcane-v1.2-universal` Release Ready!)
 | Tier / ID | Task | Why / Impact |
 |---|---|---|
-| **T2-2c (W9J-A)** | **Hardware-MMU `2 MiB` Paged KV for `Inkling2Graph` & `Gemma4Graph` / `Lfm3Graph` (`shared/xe2_vmm_kv.hpp`) + Qwen4 Dual-Slot `C=2` DFlash-2 (`ndiff=0`)** | Extends `-5+ GiB` 256K/1M-ctx Hardware-MMU Paged KV savings across Inkling (`1M` ctx!) & Gemma-4/LFM3, AND unlocks dual-slot `C=2` DFlash-2 fitting in less VRAM than static `C=1`! |
-| **Release v1.2 (W9J-B)** | **Build & Verify `arcane-v1.2-universal` Zero-OneAPI Release Bundle (`make-release.sh` + `manifest.json` + `cli/b70_cli/catalog.py` promotions for Gemma-4 E4B, MiniCPM5-2B, LFM3-1.7B-NVFP4, Inkling IQ2_S, Ternary-Bonsai 27B) + Close/Fold Remaining Clean PRs (`#192`, `#194`, `#196`, `#198`, `#199`, `#202`, `#205`, `#211`)** | Ships the massive `v1.1` (`326 MiB`) -> `v1.2` (`94 MiB`, `3.5×` smaller, 6 new models, `-5.8 GiB` 256K Hardware-MMU Paged KV, `25.9×` HTTP preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill)! |
+| **Release v1.2** | **Package & Publish `arcane-v1.2-universal` Zero-OneAPI Release (`make-release.sh` + `manifest.json` + `cli/b70_cli/catalog.py` promotions + refreshed LocalMaxxing official benchmarks & Twitter chart!)** | Ships the massive leap from `v1.1` (`326 MiB`) -> `v1.2` (`94 MiB`, `3.5×` smaller, 6 new small/quant models, `-3.5 to -5.8 GiB` Hardware-MMU 2 MiB Paged KV across Qwen4/Inkling/Gemma4/LFM3, `25.9×` HTTP preemption, `469–615 tok/s` batched MTP, `2.18×` XMX GDN prefill, native Inkling serve)! |
+| **T2-3 / PRs** | **Qwen4 Dual-Slot `C=2` DFlash-2 (`ndiff=0` on VMM KV) + Pageable Host-RAM Prompt Cache (`XPU_HOST_CACHE=1`, `#6767`) + Rebase Remaining Open PRs (`#192`, `#194`, `#196`, `#198`, `#202`, `#205`)** | Dual-slot DFlash-2 fitting inside static `C=1` VRAM via `VmmKvPool` + zero-VRAM host prompt cache + clean PR queue! |
 | **T2-1** | **Skip `alpha=1` INT8 Rescale + TP=4 QSA Sharding (`#6432`) + 2-V-Tile GDN Prefill (`#6433`)** *(Note: `df2_lm_head` already sharded `0.049 ms` on 4×; 131K QSA radix top-512 `13.9×` DONE in W8Y!)* | Long-context (`16K–256K`) TTFT wins on `4× B70`. |
 | **T2-2** | **Hardware-MMU 2 MiB Unified Paged KV Pool (`xe-serve` RFC `#25`, Level Zero Virtual Memory)** | `zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`: fixed slot VAs with dynamic 2 MiB physical VRAM pool (`C=2` DFlash-2 fits in less VRAM than static `C=1`). |
 | **T2-3** | **Serving Stack (`S1/S2` + `#128/#130/#136` + `xe-serve` `#25/#47` + `TensorFold` `#6767`)** | Priority prefill preemption (`29×` faster short-turn TTFT), 2-slot batched DFlash-2 (`ndiff=0`), pageable host-RAM prompt cache (`XPU_HOST_CACHE=1`, zero `malloc_host`/`mlock`), COW `1,024`-tok Tier-2 KV blocks (`9.62×` restore), `Q4DFlashIngestTracker` past `2,048` tok, live multi-turn continuation & official Qwen4 sampling defaults. |

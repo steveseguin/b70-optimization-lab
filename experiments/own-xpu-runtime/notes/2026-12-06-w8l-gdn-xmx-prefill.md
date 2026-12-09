@@ -9,7 +9,26 @@ of memory, matrix and ALU work to reach 7 ms.
 Not wired into the engine: `qwen4_graph.hpp`, `inkling2/` and `scripts/build.sh` were left alone, as the brief
 required. All runs used card 5 (`ZE_AFFINITY_MASK=5`).
 
-## Entry point
+## Benchmarking the integrated Qwen4 path (Wave-9C and later)
+
+The standalone bench below and the integrated **non-wide S=128** Qwen4 path use different switches.
+On Wave-9C+, `B70_GDN_XMX=0` by itself does **not** disable the new path in `balanced` or `speed`.
+Use a fresh worker for each row; the selectors cache their settings on first use.
+
+| FP32 chunk control for eligible plain prefill | Environment |
+|---|---|
+| Wave-9B | `B70_GDN_CHUNK=1 B70_GDN_XMX=0` |
+| Wave-9C+ | `B70_GDN_CHUNK=1 B70_GDN_XMX_PREFILL=0` |
+
+For an FP32 **step** control on Wave-9C+, set both `B70_GDN_CHUNK=0` and `B70_GDN_XMX_PREFILL=0`.
+Integrated `B70_GDN_XMX_PREFILL=1` (default) permits XMX only in `balanced`/`speed`; `=2` explicitly
+allows it in `lossless` too, subject to dispatch checks. The integrated precision values are `f16x3`
+(default), `f16`, and `bf16x3`, not the numeric values used by the standalone bench.
+The WY solve changes FP32 rounding. Don't infer cross-build token parity from matching quality labels
+or the executed variant from the aggregate `gdn_step` timer. See [#210](https://github.com/steveseguin/b70-optimization-lab/issues/210)
+for the dispatch checks and remaining native benchmark gate.
+
+## Standalone entry point (Wave-8L bench)
 
 `b70::try_launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k[, final_dst])`
 returns `false` (launches nothing) when `B70_GDN_XMX=0`, when `M < B70_GDN_XMX_MIN_M` (64), or when a 2D surface
@@ -17,7 +36,7 @@ pointer is not 64-byte aligned. It handles any `M >= 64`, including ragged tails
 non-zero initial state. The update is in place unless `final_dst` is given.
 
 Env switches:
-- `B70_GDN_XMX_PREC`: 1 = fp16 hi/lo split, default and lossless; 0 = fp16; 2 = bf16; 3 = bf16 split.
+- `B70_GDN_XMX_PREC`: 1 = fp16 hi/lo split (default; not bit-identical to the FP32 reference); 0 = fp16; 2 = bf16; 3 = bf16 split.
 - `B70_GDN_XMX_NPAIR`: 0 = auto; 4, 8 or 16.
 - `B70_GDN_XMX_SEG`: tokens per segment, default 4096.
 - `B70_GDN_XMX_FUSED`: default 0.

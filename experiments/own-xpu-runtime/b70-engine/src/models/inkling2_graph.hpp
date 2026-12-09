@@ -2,6 +2,9 @@
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
+#if defined(B70_HAS_L0_BCS_INTEROP)
+#include "../../../shared/xe2_vmm_kv.hpp"
+#endif
 #include "../../../shared/xe2_depth_mix.hpp"
 #include "../../../shared/xe2_inkling_ops.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
@@ -13,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <condition_variable>
@@ -863,6 +867,9 @@ class Inkling2Rank {
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
             const bool is_head = t->name == "output.weight";
             const bool packed_head = is_head && t->type == GGML_Q6_K;
+            auto head_bytes = [&](int rows) {
+                return packed_head ? inkling_ops::head_bytes(rows, k) : inkling_ops::dense_bytes(t->type, rows, k);
+            };
             const bool expert_tensor = t->ne[2] == experts_per_layer;
             const bool packed_expert = expert_tensor && rs[0]->official_layout;
             const bool tail = expert_tensor && packed_expert && t->type != GGML_NVFP4;
@@ -883,7 +890,7 @@ class Inkling2Rank {
                 }
                 size_t kept = bytes;
                 if (expert_tensor) kept = bytes / experts_per_layer * size_t(rs[r]->expert_count);
-                else if (is_head && rs[r]->head_sliced) kept = inkling_ops::head_bytes(rs[r]->head_rows, k);
+                else if (is_head && rs[r]->head_sliced) kept = head_bytes(rs[r]->head_rows);
                 dst[r] = rs[r]->alloc<uint8_t>(kept);
                 rs[r]->weights.emplace(t->name, dst[r]);
             }
@@ -907,15 +914,19 @@ class Inkling2Rank {
                 inkling_ops::pack_scalar_rows(t->type,t->host_ptr,n,k,high16,tile.data());
                 copy_all(0, tile.data(), bytes);
                 for (size_t r = 0; r < rs.size(); ++r) rs[r]->scalar_layout.emplace(dst[r],high16);
-            } else if (packed_head) {
+            } else if (packed_head || (is_head && rs.size() > 1)) {
                 constexpr int stripe = 2048;
+                // Packed dense rows are independently sliceable on 16-row tile boundaries.
+                static_assert(padded_vocab % (16 * ink2_tp::max_ranks) == 0);
                 PageAlignedBuffer<uint32_t> tile;
-                tile.resize(inkling_ops::head_bytes(stripe, k) / sizeof(uint32_t));
-                const size_t row_bytes = inkling_ops::head_bytes(1, k);   // packed rows are independent
+                tile.resize(head_bytes(stripe) / sizeof(uint32_t));
+                const size_t row_bytes = head_bytes(16) / 16;
+                const size_t raw_stride = ggml_row_bytes(t->type, k);
                 for (int first = 0; first < n; first += stripe) {
                     const int count = std::min(stripe, n - first);
-                    const size_t raw_stride = ggml_row_bytes(GGML_Q6_K, k);
-                    inkling_ops::pack_head(count, k, t->host_ptr + size_t(first) * raw_stride, tile.data());
+                    const auto* raw = t->host_ptr + size_t(first) * raw_stride;
+                    if (packed_head) inkling_ops::pack_head(count, k, raw, tile.data());
+                    else inkling_ops::pack_dense(t->type, count, k, raw, reinterpret_cast<uint8_t*>(tile.data()));
                     std::exception_ptr first_err;
                     try {
                         for (auto* rk : rs) {
@@ -1036,7 +1047,9 @@ class Inkling2Rank {
 
     // Optional operands are admitted on every rank or on none, so all ranks run the same kernels.
     static bool room_all(const std::vector<Inkling2Rank*>& rs, size_t bytes) {
-        return std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) { return rk->room(bytes); });
+        return std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
+            return rk->room(bytes + rk->optional_kv_headroom);
+        });
     }
 
     // Allocate optional BF16 weight operands only from memory left after the
@@ -1111,9 +1124,7 @@ class Inkling2Rank {
             const size_t bytes = (gu.nbytes + dn.nbytes) / 9 / experts_per_layer;   // one expert
             if (!std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
                     const size_t mine = bytes * size_t(rk->expert_count);
-                    const size_t free = rk->dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
-                    return free > reserve_bytes && mine <= free - reserve_bytes &&
-                           mine <= rk->memory_budget - rk->dc.total_vram_bytes; }))
+                    return rk->room(mine + rk->optional_kv_headroom); }))
                 break;
             std::vector<uint32_t*> pair(rs.size());
             for (size_t r = 0; r < rs.size(); ++r)
@@ -1188,6 +1199,139 @@ class Inkling2Rank {
         sycl::half *key = nullptr, *value = nullptr;
         int stride = 0, mask = std::numeric_limits<int>::max();
     };
+    // The repeated core has separate histories for each visit: eight logical full-attention
+    // applications (il = 5, 11, ..., 47), even though only four physical layers supply weights.
+    static constexpr int full_buffers = 2 * (applications / 6);
+    size_t optional_kv_headroom = 0;    // keep the legacy KV budget when admitting optional weight operands
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    std::unique_ptr<VmmKvPool> vmm_kv;
+    int vmm_committed_pos = 0;
+    int vmm_channels() const { return (split_layer[5] ? nkv : kv_heads) * head_width; }
+#endif
+    bool paged_history(int il) const {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        return vmm_kv && il % 6 == 5;
+#else
+        (void)il;
+        return false;
+#endif
+    }
+
+    static void init_vmm_kv(const std::vector<Inkling2Rank*>& rs) {
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool forced = mode == "1" || mode == "true" || mode == "on";
+        if (!forced && mode != "auto") {
+            std::fprintf(stderr, "[Inkling2] unknown B70_VMM_KV=%s; using static KV\n", env);
+            return;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const auto& base = *rs.front();
+        const size_t linear = (size_t(base.capacity) + 15) / 16 * 16;
+        const size_t ring = std::bit_ceil(size_t(window) + base.batch + swa_relpe::PVB);
+        const size_t slot_bytes = linear * base.vmm_channels() * sizeof(sycl::half);
+        const size_t swa_width = size_t(base.split_layer[0] ? base.nkv : kv_heads) * head_width;
+        const size_t static_bytes = full_buffers * slot_bytes +
+            (2 * applications - full_buffers) * std::min(ring, linear) * swa_width * sizeof(sycl::half);
+        if (!forced && static_bytes < (256ULL << 20)) return;
+        try {
+            for (auto* rk : rs) {
+                auto& d = rk->dc;
+                if (!d.q.is_in_order() || !vmm_supported(d.q) || !d.dev.has(sycl::aspect::ext_intel_free_memory))
+                    throw std::runtime_error("in-order Level Zero VMM and free VRAM are required");
+                const size_t reserve = std::max(reserve_bytes, d.total_mem() - d.vram_limit());
+                rk->vmm_kv = std::make_unique<VmmKvPool>(d.q, full_buffers, slot_bytes, d.vram_limit(), reserve);
+            }
+        } catch (const std::exception& e) {
+            for (auto* rk : rs) rk->vmm_kv.reset();
+            std::fprintf(stderr, "[Inkling2] VMM KV unavailable (%s); using static KV on all ranks\n", e.what());
+            return;
+        }
+        const auto& pool = *base.vmm_kv;
+        for (auto* rk : rs) rk->optional_kv_headroom = full_buffers * rk->vmm_kv->slot_va_size();
+        constexpr double mib = 1048576.0;
+        std::fprintf(stderr, "[Inkling2] VMM Paged KV active (reserved=%.2f MiB VA, physical=%.2f MiB, page=%g MiB) on rank 0\n",
+                     full_buffers * pool.slot_va_size() / mib, pool.total_physical_allocated_bytes() / mib, pool.page_size() / mib);
+#else
+        (void)rs;
+        if (forced) std::fprintf(stderr, "[Inkling2] Level Zero VMM unavailable; using static KV\n");
+#endif
+    }
+
+    // Copy disjoint, 16-half-aligned rows on the device. A compute copy also lets prefix-state
+    // transfers stage native VA through existing device USM before a pageable host memcpy.
+    struct CopyKvRows : inkling_ops::dense_detail::KernelProperties {
+        const uint16_t* src;
+        uint16_t* dst;
+        size_t src_stride, dst_stride, blocks_per_row, blocks;
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_linear_id();
+            if (i >= blocks) return;
+            const size_t row = i / blocks_per_row, block = i % blocks_per_row;
+            sycl::vec<uint16_t, 16> bits;
+            bits.load(block, src + row * src_stride);
+            bits.store(block, dst + row * dst_stride);
+        }
+    };
+    void copy_kv_rows(const uint16_t* src, uint16_t* dst, size_t rows, size_t cols, size_t src_stride, size_t dst_stride) {
+        const size_t blocks = rows * (cols / 16);
+        dc.q.parallel_for(sycl::nd_range<1>{(blocks + 63) / 64 * 64, 64},
+                          CopyKvRows{{}, src, dst, src_stride, dst_stride, cols / 16, blocks});
+    }
+
+    void ensure_vmm_kv_rank(int end_pos) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_kv || end_pos <= vmm_committed_pos) return;
+        if (end_pos > capacity) throw std::out_of_range("Inkling VMM KV exceeds context");
+        const size_t kd = size_t(vmm_channels()), row_bytes = kd * sizeof(sycl::half);
+        size_t pitch = (size_t(capacity) + 15) / 16 * 16;
+        // Choose from a fixed series of SG16-aligned pitches, each at most half the next.
+        // This holds at the final pitch even when the requested context is not a power of two.
+        const size_t min_pitch = std::max(size_t(end_pos), vmm_kv->page_size() / row_bytes);
+        while (pitch / 32 * 16 >= min_pitch) pitch = pitch / 32 * 16;
+        size_t covered = std::min(pitch, size_t(capacity));
+        for (int il = 5; il < applications; il += 6) {
+            auto& h = history[size_t(il)];
+            const int slot = 2 * (il / 6);
+            const size_t kbytes = vmm_kv->ensure_committed(slot, size_t(end_pos) * row_bytes);
+            covered = std::min(covered, kbytes / row_bytes);
+            const size_t old = size_t(h.stride);
+            if (pitch <= old) continue;
+            vmm_kv->ensure_committed(slot + 1, pitch * row_bytes);
+            auto* v = reinterpret_cast<uint16_t*>(h.value);
+            // V[channel][pitch], unlike K[position][channel], needs its rows re-spaced.
+            // Move high channels first. For each band [lo, hi), lo*pitch >= hi*old,
+            // so every destination is disjoint from every as-yet-unmoved source.
+            if (old)
+                for (size_t hi = kd; hi > 1;) {
+                    const size_t lo = (hi + 1) / 2;
+                    copy_kv_rows(v + lo * old, v + lo * pitch, hi - lo, old, old, pitch);
+                    hi = lo;
+                }
+            h.stride = int(pitch);
+        }
+        vmm_committed_pos = int(covered);
+#else
+        (void)end_pos;
+#endif
+    }
+
+    void release_vmm_kv() {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_kv) return;
+        vmm_committed_pos = 0;
+        for (int il = 5; il < applications; il += 6) history[size_t(il)].stride = 0;
+        for (int slot = 0; slot < full_buffers; ++slot) vmm_kv->release_slot(slot);
+#endif
+    }
+    size_t vmm_physical_bytes() const {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (vmm_kv) return vmm_kv->total_physical_allocated_bytes();
+#endif
+        return 0;
+    }
     struct VisitWeights {
         std::string prefix;
         const float *query = nullptr, *ffn_query = nullptr, *ffn_norm = nullptr;
@@ -1346,6 +1490,15 @@ class Inkling2Rank {
             if (wrapped) h.mask = h.stride - 1;
             // A split layer keeps this rank's KV heads only.
             const size_t kvw = size_t(split_layer[size_t(physical_of(il))] ? nkv : kv_heads) * head_width;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (paged_history(il)) {
+                const int slot = 2 * (il / 6);
+                h.key = static_cast<sycl::half*>(vmm_kv->slot_ptr(slot));
+                h.value = static_cast<sycl::half*>(vmm_kv->slot_ptr(slot + 1));
+                h.stride = 0;  // the first write establishes the transposed V pitch
+                continue;
+            }
+#endif
             h.key = alloc<sycl::half>(size_t(h.stride) * kvw);
             h.value = alloc<sycl::half>(size_t(h.stride) * kvw);
         }
@@ -1460,7 +1613,14 @@ class Inkling2Rank {
             for (int pass = 0; pass < 2; ++pass) {
                 uint16_t* rows = (pass ? vrows : krows) + size_t(f0) * kv_width;
                 uint16_t* dst = kd == kv_width ? rows : part.data();
-                if (pass == 0) {
+                if (pass == 0 && paged_history(il)) {
+                    for (int f = 0; f < pn; f += chunk) {
+                        const size_t cells = size_t(std::min(chunk, pn - f)) * size_t(kd);
+                        copy_kv_rows(reinterpret_cast<const uint16_t*>(h.key) + size_t(p0 + f0 + f) * kd,
+                                     scratch, 1, cells, cells, cells);
+                        ink_state::copy_wait(q, dst + size_t(f) * kd, scratch, cells * sizeof(uint16_t));
+                    }
+                } else if (pass == 0) {
                     ink_state::slot_runs(p0 + f0, int64_t(p0) + f0 + pn, h.mask, [&](int64_t sl, int64_t first, int64_t cnt) {
                         ink_state::copy_wait(q, dst + size_t(first) * size_t(kd),
                                              reinterpret_cast<const uint16_t*>(h.key) + size_t(sl) * size_t(kd),
@@ -1501,7 +1661,14 @@ class Inkling2Rank {
                         std::copy_n(rows + size_t(p) * kv_width + size_t(c0), kd, part.data() + size_t(p) * size_t(kd));
                     src = part.data();
                 }
-                if (pass == 0) {
+                if (pass == 0 && paged_history(il)) {
+                    for (int f = 0; f < pn; f += chunk) {
+                        const size_t cells = size_t(std::min(chunk, pn - f)) * size_t(kd);
+                        ink_state::copy_wait(q, scratch, src + size_t(f) * kd, cells * sizeof(uint16_t));
+                        copy_kv_rows(scratch, reinterpret_cast<uint16_t*>(h.key) + size_t(p0 + f0 + f) * kd,
+                                     1, cells, cells, cells);
+                    }
+                } else if (pass == 0) {
                     ink_state::slot_runs(p0 + f0, int64_t(p0) + f0 + pn, h.mask, [&](int64_t sl, int64_t first, int64_t cnt) {
                         ink_state::copy_wait(q, reinterpret_cast<uint16_t*>(h.key) + size_t(sl) * size_t(kd),
                                              src + size_t(first) * size_t(kd), size_t(cnt) * size_t(kd) * sizeof(uint16_t));
@@ -1975,7 +2142,10 @@ class Inkling2Rank {
             head_rows = padded_vocab / world;
             head_first = rank * head_rows;
             const char* replicated = std::getenv("INK_TP_REPLICATED");
-            shard = !(replicated && std::string_view(replicated) == "1");
+            // General GGUF expert kernels index the complete expert bank. Replicate the
+            // trunk on those ranks and partition the output projection by vocabulary row.
+            shard = official_layout && !(replicated && std::string_view(replicated) == "1");
+            head_sliced = !official_layout;
             exact_sums = shard && env_flag("INK_TP_EXACT", true);
             if (shard) {
                 place = ink_p2p::placement(world, exact_sums);
@@ -2429,8 +2599,6 @@ public:
         if (ctx <= 0 || ctx > context_it->second || batch <= 0)
             throw std::invalid_argument("Invalid Inkling context or prefill chunk");
         const auto model_weights = Inkling2Rank::validate_model(gg);
-        if (world > 1 && !Inkling2Rank::is_official_layout(gg))
-            throw std::invalid_argument("Inkling general GGUF currently supports one card only; TP requires the official NVFP4 layout");
         {   // the model's identity for prefix states: its tensor table (names, types, shapes, offsets) and sampled bytes
             // of every tensor's data (ink_state::sample_bytes: its size and four 256-byte windows)
             ink_state::Xxh64 id;
@@ -2461,6 +2629,7 @@ public:
             std::vector<Inkling2Rank*> rs;
             for (auto& rk : ranks) rs.push_back(rk.get());
             dump_head = r0().want_dump("result_output");
+            Inkling2Rank::init_vmm_kv(rs);
             Inkling2Rank::load_weights(rs, model_weights);
             for (auto* rk : rs) rk->init_buffers();
             for (int p = 6; p < 18; ++p) Inkling2Rank::pack_layer_controls(rs, p);
@@ -2511,9 +2680,14 @@ public:
         return sum;
     }
     size_t rank_vram_bytes(int r) const {
-        return devs.at(size_t(r)).total_vram_bytes + (size_t(r) < ranks.size() ? ranks[size_t(r)]->pooled_bytes : 0);
+        size_t bytes = devs.at(size_t(r)).total_vram_bytes;
+        if (size_t(r) < ranks.size()) {
+            const auto& rk = *ranks[size_t(r)];
+            bytes += rk.pooled_bytes + rk.vmm_physical_bytes();
+        }
+        return bytes;
     }
-    // TP > 1: "p2p" (direct peer reads), "host" (host staging) or "replicated" (INK_TP_REPLICATED=1); "none" at TP = 1.
+    // TP > 1: "p2p" or "host" for sharded experts, "replicated" for a replicated trunk.
     const char* exchange_mode() const { return exchange; }
     bool experts_sharded() const { return world > 1 && ranks[0]->shard; }
     // Expert-sharded TP with one-card slot-order sums (INK_TP_EXACT, default): outputs equal one card's, bit for bit.
@@ -2836,6 +3010,7 @@ public:
             PageAlignedBuffer<uint16_t> part;
             ink_state::DrainOnThrow drain(all_queues());   // after local / part
             for (auto& rk : ranks) {
+                rk->ensure_vmm_kv_rank(n);
                 rk->conv_from_canonical(st.conv.data(), local.data());
                 rk->block_parity = 0;
                 ink_state::copy_wait(rk->dc.q, rk->bs.conv[0], local.data(), conv_all * sizeof(float));
@@ -2902,7 +3077,10 @@ public:
     void reset() override {
         usable = false;
         wait_all();
-        for (auto& rk : ranks) rk->reset_blocks();
+        for (auto& rk : ranks) {
+            rk->release_vmm_kv();
+            rk->reset_blocks();
+        }
         wait_all();
         coll.resync();
         resync_exchange();
@@ -3344,6 +3522,7 @@ private:
         const std::function<void()> none;
         try {
             coll.run([&](int r) {
+                ranks[size_t(r)]->ensure_vmm_kv_rank(position + m);
                 ranks[size_t(r)]->run_step(tokens, m, position, rows, keep, checked_ids.data(),
                                           capture_taps, r == 0 ? inject : none);
             });

@@ -6,13 +6,19 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#if defined(B70_HAS_L0_BCS_INTEROP)
+#include "../../../shared/xe2_vmm_kv.hpp"
+#endif
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -294,7 +300,7 @@ public:
         dev = std::make_unique<DeviceContext>(gpus[card], card);
         lfm3_detail::require_in_order(dev->q);
 
-        // All weights, per-layer caches and activation buffers belong to DeviceContext.
+        // DeviceContext owns the static buffers. The optional VMM pool owns its KV pages.
         // Reserve its registry before the first USM allocation, including for constructor unwinding.
         dev->allocs.reserve(gguf.tensors.size() + 4 * static_cast<size_t>(cfg.n_layers) + 20);
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
@@ -334,6 +340,7 @@ public:
         float* shared_rope = gguf.find("rope_freqs.weight") ? upload_rope(gguf.require("rope_freqs.weight")) : nullptr;
 
         layers.resize(cfg.n_layers);
+        init_vmm_kv();
         const size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim;
         const size_t kv_sc_elems = static_cast<size_t>(max_ctx) * (kv_dim / 32);
         for (int l = 0; l < cfg.n_layers; ++l) {
@@ -385,11 +392,15 @@ public:
                 lw.swo = tensor_scale(gguf, pre + "attn_output.weight");
                 lw.s_head_gate = tensor_scale(gguf, pre + "attn_gate.weight");
                 if (!q8_kv) {
-                    lw.k_f16 = dev->alloc_dev<sycl::half>(kv_elems);
-                    lw.v_f16 = dev->alloc_dev<sycl::half>(kv_elems);
+                    if (!lw.k_f16) {
+                        lw.k_f16 = dev->alloc_dev<sycl::half>(kv_elems);
+                        lw.v_f16 = dev->alloc_dev<sycl::half>(kv_elems);
+                    }
                 } else {
-                    lw.k_q8 = dev->alloc_dev<int8_t>(kv_elems);
-                    lw.v_q8 = dev->alloc_dev<int8_t>(kv_elems);
+                    if (!lw.k_q8) {
+                        lw.k_q8 = dev->alloc_dev<int8_t>(kv_elems);
+                        lw.v_q8 = dev->alloc_dev<int8_t>(kv_elems);
+                    }
                     lw.k_sc = dev->alloc_dev<sycl::half>(kv_sc_elems);
                     lw.v_sc = dev->alloc_dev<sycl::half>(kv_sc_elems);
                 }
@@ -421,15 +432,28 @@ public:
             if (lw.conv_state) dev->q.memset(lw.conv_state, 0, sizeof(float) * 6 * cfg.n_embd);
         }
         dev->q.wait_and_throw();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (vmm_kv) {
+            vmm_committed_pos = 0;
+            for (int s = 0; s < vmm_slots; ++s) vmm_kv->release_slot(s);
+        }
+#endif
     }
 
     int current_pos() const override { return cur_pos; }
-    size_t total_vram_bytes() const override { return dev->total_vram_bytes; }
+    size_t total_vram_bytes() const override {
+        size_t bytes = dev->total_vram_bytes;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (vmm_kv) bytes += vmm_kv->total_physical_allocated_bytes();
+#endif
+        return bytes;
+    }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::invalid_argument("Invalid LFM3 chunk size");
         if (M > max_ctx - cur_pos) throw std::out_of_range("LFM3 context limit exceeded");
         validate_token_ids(tokens, M, cfg.vocab_size);
+        ensure_vmm_kv(cur_pos + M);
         run_layers(tokens, M);
         cur_pos += M;
         if (!compute_logits) return -1;
@@ -447,6 +471,76 @@ public:
 
 private:
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
+
+    void init_vmm_kv() {
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool forced = mode == "1" || mode == "true" || mode == "on";
+        if (!forced && mode != "auto") {
+            std::fprintf(stderr, "[LFM3] unknown B70_VMM_KV=%s; using static KV\n", env);
+            return;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const auto attn_layers = std::count_if(cfg.layer_kv_heads.begin(), cfg.layer_kv_heads.end(),
+                                               [](int heads) { return heads > 0; });
+        if (attn_layers > std::numeric_limits<int>::max() / 2)
+            throw std::length_error("LFM3 VMM KV slot count overflow");
+        vmm_slots = 2 * static_cast<int>(attn_layers);
+        vmm_row_bytes = static_cast<size_t>(kv_dim) * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+        const size_t scale_row = q8_kv ? static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half) : 0;
+        const size_t static_slot_bytes = (vmm_row_bytes + scale_row) * max_ctx;
+        constexpr size_t auto_threshold = 64ULL << 20;
+        if (!vmm_slots || (!forced && static_slot_bytes <= (auto_threshold - 1) / vmm_slots)) return;
+        if (!vmm_supported(dev->q) || !dev->dev.has(sycl::aspect::ext_intel_free_memory)) {
+            std::fprintf(stderr, "[LFM3] VMM KV unavailable on card %d; using static KV\n", dev->card_idx);
+            return;
+        }
+        try {
+            const size_t limit = dev->vram_limit();
+            vmm_kv = std::make_unique<VmmKvPool>(dev->q, vmm_slots, vmm_row_bytes * max_ctx,
+                                                 limit, dev->total_mem() - limit);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[LFM3] VMM KV reservation failed (%s); using static KV\n", e.what());
+            return;
+        }
+        int slot = 0;
+        for (size_t l = 0; l < layers.size(); ++l) {
+            if (cfg.layer_kv_heads[l] == 0) continue;
+            void* k = vmm_kv->slot_ptr(slot++);
+            void* v = vmm_kv->slot_ptr(slot++);
+            if (q8_kv) {
+                layers[l].k_q8 = static_cast<int8_t*>(k);
+                layers[l].v_q8 = static_cast<int8_t*>(v);
+            } else {
+                layers[l].k_f16 = static_cast<sycl::half*>(k);
+                layers[l].v_f16 = static_cast<sycl::half*>(v);
+            }
+        }
+        constexpr double mib = 1048576.0;
+        std::fprintf(stderr, "[LFM3] VMM Paged KV active (reserved=%.2f MiB VA, physical=%.2f MiB, "
+                     "page=%g MiB) on card %d\n", vmm_kv->slot_va_size() * vmm_slots / mib,
+                     vmm_kv->total_physical_allocated_bytes() / mib, vmm_kv->page_size() / mib, dev->card_idx);
+#else
+        if (forced) std::fprintf(stderr, "[LFM3] Level Zero VMM unavailable; using static KV\n");
+#endif
+    }
+
+    void ensure_vmm_kv(int end_pos) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_kv || end_pos <= vmm_committed_pos) return;
+        const size_t needed = static_cast<size_t>(end_pos) * vmm_row_bytes;
+        size_t common_end = static_cast<size_t>(max_ctx);
+        for (int s = 0; s < vmm_slots; ++s) {
+            const size_t mapped = vmm_kv->ensure_committed(s, needed);
+            common_end = std::min(common_end, mapped / vmm_row_bytes);
+        }
+        vmm_committed_pos = static_cast<int>(common_end);
+#else
+        (void)end_pos;
+#endif
+    }
 
     void validate_geometry(const GGUFFile& gguf) {
         // The shared launchers round 32-bit batch extents up to a work group.
@@ -601,6 +695,13 @@ private:
     int kv_dim = 0;
     int cur_pos = 0;
     std::unique_ptr<DeviceContext> dev;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    // Declared after dev so pages and VA are destroyed with the queue still alive.
+    std::unique_ptr<VmmKvPool> vmm_kv;
+    size_t vmm_row_bytes = 0;
+    int vmm_slots = 0;
+    int vmm_committed_pos = 0;
+#endif
     DevWeight tok_embd, lm_head;
     float lm_head_scale = 1.0f;
     float* output_norm = nullptr;

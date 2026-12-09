@@ -12,12 +12,19 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#if defined(B70_HAS_L0_BCS_INTEROP)
+#include "../../../shared/xe2_vmm_kv.hpp"
+#endif
 #include "gemma4_ple_ops.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -208,7 +215,6 @@ public:
         layers.resize(cfg.n_layers);
         for (int l = 0; l < cfg.n_layers; ++l) {
             auto& lw = layers[l];
-            std::string pre = "blk." + std::to_string(l) + ".";
             lw.is_swa     = (l < static_cast<int>(cfg.layer_is_swa.size())) ? cfg.layer_is_swa[l] : false;
             lw.has_kv     = (l < n_layer_kv_from_start);
             lw.kv_source  = l;
@@ -230,7 +236,12 @@ public:
                 }
                 lw.kv_source = src;
             }
+        }
+        init_vmm_kv();
 
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            auto& lw = layers[l];
+            std::string pre = "blk." + std::to_string(l) + ".";
             lw.attn_norm      = dev.upload_f32(gguf.require(pre + "attn_norm.weight"));
             lw.post_attn_norm = dev.upload_f32(gguf.require(pre + "post_attention_norm.weight"));
             lw.ffn_norm       = dev.upload_f32(gguf.require(pre + "ffn_norm.weight"));
@@ -314,13 +325,15 @@ public:
             if (lw.has_kv) {
                 size_t kv_elems = total_kv_pos * kv_dim;
                 if (!q8_kv) {
-                    lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
-                    lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                    if (!lw.k_f16) {
+                        lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                        lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                    }
                 } else {
                     size_t sc_elems = total_kv_pos * (kv_dim / 32);
-                    lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                    if (!lw.k_q8) lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
                     lw.k_sc = dev.alloc_dev<sycl::half>(sc_elems);
-                    lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
+                    if (!lw.v_q8) lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
                     lw.v_sc = dev.alloc_dev<sycl::half>(sc_elems);
                 }
             }
@@ -364,9 +377,25 @@ public:
     void reset() override {
         cur_pos = 0;
         wide_slot_len.fill(0);
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_groups.empty()) {
+            dev.q.wait_and_throw();
+            vmm_committed.fill(0);
+            for (const auto& entry : vmm_groups) {
+                const auto& group = entry.second;
+                for (int i = 0; i < group.slot_count(wide_slots); ++i) group.pool->release_slot(i);
+            }
+        }
+#endif
     }
     int current_pos() const override { return cur_pos; }
-    size_t total_vram_bytes() const override { return dev.total_vram_bytes; }
+    size_t total_vram_bytes() const override {
+        size_t bytes = dev.total_vram_bytes;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        for (const auto& entry : vmm_groups) bytes += entry.second.pool->total_physical_allocated_bytes();
+#endif
+        return bytes;
+    }
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
@@ -386,7 +415,8 @@ public:
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
         launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
         int32_t next_tok = 0;
-        q.memcpy(&next_tok, d_argmax, sizeof(int32_t)).wait();
+        q.memcpy(&next_tok, d_argmax, sizeof(int32_t));
+        q.wait_and_throw();
         return next_tok;
     }
 
@@ -413,12 +443,113 @@ public:
         launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
         launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
-        q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B).wait();
+        q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B);
+        q.wait_and_throw();
         for (int b = 0; b < B; ++b) wide_slot_len[slots[b]] = pos_arr[b] + 1;
         cur_pos = wide_slot_len[0];
     }
 
 private:
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    // Wide kernels index flat [slot, position, head, dim] arrays. Group layers
+    // by row size so their per-sequence VA stride matches that indexing exactly.
+    struct VmmGroup {
+        std::vector<int> owners;
+        std::unique_ptr<VmmKvPool> pool;
+        int slot_count(int sequences) const { return 2 * static_cast<int>(owners.size()) * sequences; }
+    };
+    std::map<size_t, VmmGroup> vmm_groups; // destroyed before dev
+    std::array<int, MAX_WIDE_BATCH> vmm_committed{};
+#endif
+
+    void init_vmm_kv() {
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool forced = mode == "1" || mode == "true" || mode == "on";
+        if (!forced && mode != "auto") {
+            std::fprintf(stderr, "[Gemma4] unknown B70_VMM_KV=%s; using static KV\n", env);
+            return;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        std::map<size_t, VmmGroup> groups;
+        size_t static_bytes = 0;
+        for (int l = 0; l < n_layer_kv_from_start; ++l) {
+            const Layer& lw = layers[l];
+            const size_t dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
+            const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+            const size_t scales = q8_kv ? (dim / 32) * sizeof(sycl::half) : 0;
+            static_bytes += 2 * (row + scales) * slot_ctx * wide_slots;
+            groups[row].owners.push_back(l);
+        }
+        if (!forced && static_bytes < (64ULL << 20)) return;
+        if (!dev.q.is_in_order() || !vmm_supported(dev.q) || !dev.dev.has(sycl::aspect::ext_intel_free_memory)) {
+            std::fprintf(stderr, "[Gemma4] VMM KV unavailable; using static KV\n");
+            return;
+        }
+        size_t reserved = 0, physical = 0;
+        const size_t limit = dev.vram_limit();
+        try {
+            for (auto& [row, group] : groups) {
+                const size_t stride = row * slot_ctx;
+                group.pool = std::make_unique<VmmKvPool>(dev.q, group.slot_count(wide_slots), stride,
+                                                         limit, dev.total_mem() - limit);
+                if (wide_slots > 1 && group.pool->slot_va_size() != stride) {
+                    std::fprintf(stderr, "[Gemma4] unaligned wide KV stride; using static KV\n");
+                    return;
+                }
+                reserved += group.pool->slot_va_size() * group.slot_count(wide_slots);
+                physical += group.pool->total_physical_allocated_bytes();
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Gemma4] VMM KV reservation failed (%s); using static KV\n", e.what());
+            return;
+        }
+        for (const auto& entry : groups) {
+            const auto& group = entry.second;
+            int k = 0;
+            for (int l : group.owners) {
+                auto& lw = layers[l];
+                void* k_ptr = group.pool->slot_ptr(k);
+                void* v_ptr = group.pool->slot_ptr(k + wide_slots);
+                if (q8_kv) {
+                    lw.k_q8 = static_cast<int8_t*>(k_ptr);
+                    lw.v_q8 = static_cast<int8_t*>(v_ptr);
+                } else {
+                    lw.k_f16 = static_cast<sycl::half*>(k_ptr);
+                    lw.v_f16 = static_cast<sycl::half*>(v_ptr);
+                }
+                k += 2 * wide_slots;
+            }
+        }
+        vmm_groups = std::move(groups);
+        constexpr double mib = 1048576.0;
+        std::fprintf(stderr, "[Gemma4] VMM Paged KV active (reserved=%.2f MiB VA, physical=%.2f MiB, page=%g MiB)\n",
+                     reserved / mib, physical / mib, vmm_groups.begin()->second.pool->page_size() / mib);
+#else
+        if (forced) std::fprintf(stderr, "[Gemma4] Level Zero VMM unavailable; using static KV\n");
+#endif
+    }
+
+    void ensure_vmm_kv(int slot, int end_pos) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (vmm_groups.empty() || end_pos <= vmm_committed[slot]) return;
+        size_t common_end = static_cast<size_t>(slot_ctx);
+        for (const auto& [row, group] : vmm_groups) {
+            const size_t needed = row * end_pos;
+            for (int i = slot; i < group.slot_count(wide_slots); i += wide_slots) {
+                const size_t bytes = group.pool->ensure_committed(i, needed);
+                common_end = std::min(common_end, bytes / row);
+            }
+        }
+        vmm_committed[slot] = static_cast<int>(common_end);
+#else
+        (void)slot;
+        (void)end_pos;
+#endif
+    }
+
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide) {
         auto& q = dev.q;
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
@@ -426,6 +557,11 @@ private:
         const float inv_sqrt_e = 1.0f / emb_scale;
 
         validate_token_ids(tokens, M, cfg.vocab_size);
+        if (wide) {
+            for (int m = 0; m < M; ++m) ensure_vmm_kv(slots[m], pos_arr[m] + 1);
+        } else {
+            ensure_vmm_kv(0, cur_pos + M);
+        }
         if (has_ple) {
             for (int m = 0; m < M; ++m) {
                 const int32_t tok = tokens[m];
