@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -61,6 +62,8 @@ enum GGMLType : uint32_t {
     GGML_MXFP4   = 39,
     GGML_NVFP4   = 40,
     GGML_Q2_0    = 42,
+    GGML_PQ2_0   = 142,
+    GGML_PTQ1_0  = 143,
     // Internal runtime-only repacked layouts (0 extra VRAM, never written to GGUF files)
     GGML_Q8_0_P  = 1008, // Planar Q8_0: [N, K] contiguous int8 qs followed by [N, K/32] contiguous fp16 scales
     GGML_Q4_0_P  = 1009, // Planar Q4_0: [K/16,2,N] interleaved-nibble dwords, then [K/32,N] fp16 scales
@@ -89,6 +92,8 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_I32:    return 1;
         case GGML_Q4_0:   return 32;
         case GGML_Q2_0:   return 64;
+        case GGML_PQ2_0:
+        case GGML_PTQ1_0: return 128;
         case GGML_Q5_0:   return 32;
         case GGML_Q8_0:   return 32;
         case GGML_Q8_0_P: return 32;
@@ -124,6 +129,8 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_I32:    return 4;
         case GGML_Q4_0:   return 18;
         case GGML_Q2_0:   return 18;
+        case GGML_PQ2_0:  return 34;
+        case GGML_PTQ1_0: return 28;
         case GGML_Q5_0:   return 22;
         case GGML_Q8_0:   return 34;
         case GGML_Q8_0_P: return 34;
@@ -169,6 +176,8 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_I32:    return "I32";
         case GGML_Q4_0:   return "Q4_0";
         case GGML_Q2_0:   return "Q2_0";
+        case GGML_PQ2_0:  return "PQ2_0";
+        case GGML_PTQ1_0: return "PTQ1_0";
         case GGML_Q5_0:   return "Q5_0";
         case GGML_Q8_0:   return "Q8_0";
         case GGML_Q8_0_P: return "Q8_0_P";
@@ -353,6 +362,46 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n,
             for (int j = 0; j < 64; ++j) {
                 const int q = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
                 out[j] = static_cast<float>(q - 1) * d;
+            }
+        }
+        return;
+    }
+    if (wtype == GGML_PQ2_0 || wtype == GGML_PTQ1_0) {
+        if (n < 0 || n % 128 || (n && (!src || !dst)))
+            throw std::invalid_argument("PQ2_0/PTQ1_0 dequant requires complete 128-element blocks");
+        constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+        const int nb = n / 128;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + static_cast<size_t>(b) * (wtype == GGML_PQ2_0 ? 34u : 28u);
+            float* out = dst + static_cast<size_t>(b) * 128;
+            if (wtype == GGML_PQ2_0) {
+                const float d = f16_bits_to_f32(rd_u16(blk));
+                for (int j = 0; j < 128; ++j) {
+                    const int q = (blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3;
+                    out[j] = static_cast<float>(q - 1) * d;
+                }
+            } else {
+                const float d = f16_bits_to_f32(rd_u16(blk + 26));
+                size_t j = 0;
+                constexpr size_t stages[3] = {32, 16, 8};
+                for (size_t c : stages) {
+                    for (; j + c <= 24u; j += c) {
+                        for (size_t n = 0; n < 5; ++n) {
+                            for (size_t m = 0; m < c; ++m) {
+                                const uint8_t q = static_cast<uint8_t>(blk[j + m] * pow3[n]);
+                                const int xi = (static_cast<uint16_t>(q) * 3) >> 8;
+                                *out++ = static_cast<float>(xi - 1) * d;
+                            }
+                        }
+                    }
+                }
+                for (size_t n = 0; n < 4; ++n) {
+                    for (size_t h = 0; h < 2; ++h) {
+                        const uint8_t q = static_cast<uint8_t>(blk[24 + h] * pow3[n]);
+                        const int xi = (static_cast<uint16_t>(q) * 3) >> 8;
+                        *out++ = static_cast<float>(xi - 1) * d;
+                    }
+                }
             }
         }
         return;
@@ -661,6 +710,7 @@ public:
     std::unordered_map<std::string, double> meta_f;
     std::unordered_map<std::string, std::string> meta_s;
     std::unordered_map<std::string, std::vector<int64_t>> meta_ia;
+    std::unordered_map<std::string, std::vector<std::string>> meta_sa;
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
     Qwen4MtpWeights mtp_override;
@@ -671,12 +721,14 @@ public:
     struct SingleFileOnly {};
     GGUFFile(const std::string& path, SingleFileOnly) : file(path) {
         parse_file(file, true);
+        check_prism_version_present();
     }
 
     explicit GGUFFile(const std::string& path, const std::string& extra_ple_path = "")
         : file(path) {
         parse_file(file, true);
         discover_and_load_splits(path, extra_ple_path);
+        check_prism_version_present();
         finalize_config();
     }
 
@@ -695,6 +747,25 @@ private:
     const MappedFile* cur_file_ = nullptr;
     size_t pos_ = 0;
     std::vector<int32_t> control_token_ids_;
+    bool has_prism_metadata_ = false;
+
+    void check_prism_version_present() const {
+        if (has_prism_metadata_ && !meta_i.count("prism.hadamard.version"))
+            throw std::runtime_error("missing prism.hadamard.version");
+    }
+
+    // GGUF wire types used by the Prism v1 metadata in llama.cpp PR #29077.
+    static void check_prism_field_type(const std::string& key, uint32_t type) {
+        int expected = -1;
+        if (key == "prism.hadamard.version" || key == "prism.hadamard.block_size") expected = 4;
+        else if (key == "prism.hadamard.gdn_v_grouped") expected = 7;
+        else if (key == "prism.hadamard.transform" || key == "prism.hadamard.axis" ||
+                 key == "prism.hadamard.sign_mode") expected = 8;
+        else if (key == "prism.hadamard.weight_names" || key == "prism.hadamard.inverse_weight_names" ||
+                 key == "prism.hadamard.sign_widths" || key == "prism.hadamard.sign_values") expected = 9;
+        if (expected >= 0 && type != static_cast<uint32_t>(expected))
+            throw std::runtime_error("invalid GGUF field type for " + key);
+    }
 
     template <typename T>
     T read_pod() {
@@ -741,19 +812,29 @@ private:
     void read_or_skip_array(const std::string& k, bool store_meta) {
         uint32_t at = read_pod<uint32_t>();
         uint64_t cnt = read_pod<uint64_t>();
+        const bool prism_names = k == "prism.hadamard.weight_names" || k == "prism.hadamard.inverse_weight_names";
+        const bool prism_signs = k == "prism.hadamard.sign_widths" || k == "prism.hadamard.sign_values";
+        if ((prism_names && at != 8) || (prism_signs && at != 5))
+            throw std::runtime_error("invalid GGUF array element type for " + k);
+        const size_t min_element_bytes = at == 8 ? sizeof(uint64_t) : scalar_size(at);
+        if (cnt > (cur_file_->size - pos_) / min_element_bytes)
+            throw std::runtime_error("GGUF array truncated: " + k);
         if (at == 8) {
+            const bool save_strings = store_meta && prism_names;
+            std::vector<std::string> strings;
+            if (save_strings) strings.reserve(static_cast<size_t>(cnt));
             for (uint64_t i = 0; i < cnt; ++i) {
                 uint64_t len = read_pod<uint64_t>();
                 if (len > static_cast<uint64_t>(cur_file_->size - pos_)) {
                     throw std::runtime_error("GGUF string array truncated");
                 }
+                if (save_strings) {
+                    strings.emplace_back(reinterpret_cast<const char*>(cur_file_->data + pos_), static_cast<size_t>(len));
+                }
                 pos_ += static_cast<size_t>(len);
             }
+            if (save_strings) meta_sa[k] = std::move(strings);
         } else if (store_meta && k == "tokenizer.ggml.token_type" && (at == 4 || at == 5)) {
-            size_t elem_sz = scalar_size(at);
-            if (cnt > static_cast<uint64_t>((cur_file_->size - pos_) / elem_sz)) {
-                throw std::runtime_error("GGUF token_type array truncated");
-            }
             control_token_ids_.clear();
             for (uint64_t i = 0; i < cnt; ++i) {
                 int64_t v = read_int_scalar(at);
@@ -762,18 +843,14 @@ private:
                     control_token_ids_.push_back(static_cast<int32_t>(i));
                 }
             }
-        } else if (store_meta && cnt <= 512 &&
+        } else if (store_meta && (cnt <= 512 || prism_signs) &&
                    (at == 0 || at == 1 || at == 2 || at == 3 || at == 4 || at == 5 || at == 7 || at == 10 || at == 11)) {
             std::vector<int64_t> arr;
             arr.reserve(static_cast<size_t>(cnt));
             for (uint64_t i = 0; i < cnt; ++i) arr.push_back(read_int_scalar(at));
             meta_ia[k] = std::move(arr);
         } else {
-            size_t elem_sz = scalar_size(at);
-            if (cnt > static_cast<uint64_t>((cur_file_->size - pos_) / elem_sz)) {
-                throw std::runtime_error("GGUF scalar array truncated");
-            }
-            pos_ += elem_sz * static_cast<size_t>(cnt);
+            pos_ += min_element_bytes * static_cast<size_t>(cnt);
         }
     }
 
@@ -788,12 +865,20 @@ private:
         uint64_t n_kv = read_pod<uint64_t>();
 
         uint64_t file_align = 32;
+        std::unordered_set<std::string> prism_keys;
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k = read_str();
             uint32_t t = read_pod<uint32_t>();
+            if (k.rfind("prism.hadamard.", 0) == 0) {
+                has_prism_metadata_ = true;
+                check_prism_field_type(k, t);
+                if (!prism_keys.insert(k).second) throw std::runtime_error("duplicate GGUF field: " + k);
+            }
             switch (t) {
                 case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 10: case 11: {
                     int64_t v = read_int_scalar(t);
+                    if (k == "prism.hadamard.gdn_v_grouped" && v > 1)
+                        throw std::runtime_error("invalid boolean for " + k);
                     if (k == "general.alignment") file_align = static_cast<uint64_t>(v);
                     if (is_primary || !meta_i.count(k)) meta_i[k] = v;
                     break;
@@ -814,7 +899,7 @@ private:
                     break;
                 }
                 case 9:
-                    read_or_skip_array(k, is_primary || !meta_ia.count(k));
+                    read_or_skip_array(k, is_primary || (!meta_ia.count(k) && !meta_sa.count(k)));
                     break;
                 default:
                     throw std::runtime_error("Unknown GGUF kv type: " + std::to_string(t));
@@ -965,7 +1050,11 @@ private:
 
         auto gi = [&](const std::string& suffix, int def) -> int {
             auto it = meta_i.find(p + suffix);
-            return it == meta_i.end() ? def : static_cast<int>(it->second);
+            if (it == meta_i.end()) return def;
+            if (has_prism_metadata_ && (it->second < std::numeric_limits<int>::min() ||
+                                       it->second > std::numeric_limits<int>::max()))
+                throw std::runtime_error("Prism model integer out of range: " + p + suffix);
+            return static_cast<int>(it->second);
         };
         auto gf = [&](const std::string& suffix, float def) -> float {
             auto it = meta_f.find(p + suffix);
@@ -974,6 +1063,9 @@ private:
 
         cfg.n_layers = gi("block_count", 0);
         cfg.nextn_predict_layers = gi("nextn_predict_layers", 0);
+        if (has_prism_metadata_ && (cfg.n_layers <= 0 || static_cast<size_t>(cfg.n_layers) > tensors.size() ||
+                                   cfg.nextn_predict_layers < 0 || cfg.nextn_predict_layers >= cfg.n_layers))
+            throw std::runtime_error("invalid Prism model layer counts");
         cfg.n_embd = gi("embedding_length", 0);
         cfg.n_ff = gi("feed_forward_length", 0);
         cfg.n_heads = gi("attention.head_count", 0);
@@ -1038,6 +1130,8 @@ private:
                 for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
                     cfg.layer_is_recurrent[l] = (it->second[l] != 0);
             } else {
+                if (has_prism_metadata_ && cfg.full_attn_interval <= 0)
+                    throw std::runtime_error("invalid Prism full_attention_interval");
                 for (int l = 0; l < cfg.n_layers; ++l)
                     cfg.layer_is_recurrent[l] = (l < n_trunk) && ((l + 1) % cfg.full_attn_interval != 0);
             }

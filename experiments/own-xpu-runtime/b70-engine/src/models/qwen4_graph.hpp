@@ -1453,6 +1453,7 @@ public:
     std::vector<PageAlignedBuffer<int32_t>> h_pos_stage;
     std::vector<PageAlignedBuffer<int32_t>> h_mtp_tok_stage;
     PageAlignedBuffer<int32_t> h_draft_stage;
+    PageAlignedBuffer<int32_t> h_qsa_top_blocks;  // shared pageable [prefill_mb_cap, n_top_pool]
     PageAlignedBuffer<uint32_t> h_draft_prob;     // [2][tp][DRAFT_PROB_STRIDE]: per-rank (best_id, max_logit, sum_exp)
     PageAlignedBuffer<uint32_t> argmax_pair_host; // [2][tp][ARGMAX_STRIDE]: per-rank [ids, vals] in 1 contiguous D2H!
     TPAllReduce allreduce;
@@ -3789,6 +3790,10 @@ private:
         tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled();
         tp_p2p_on = false;
         gdn_fused_on = env_flag("B70_GDN_FUSED", true);
+        if (tp > 1 && qsa_can_trigger && env_flag("B70_TP_QSA_SHARD", true) &&
+            std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); })) {
+            h_qsa_top_blocks.resize(static_cast<size_t>(prefill_mb_cap) * n_top_pool);
+        }
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
             if (wide_mtp_loaded() && !devs[r].q.is_in_order())
@@ -4812,31 +4817,59 @@ private:
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
                     launch_rope(q, rk.d_idx_q, M, idx_n_head, idx_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
                 }
-                int n_pool_stride = pl.nv_blocks;
+                const int n_pool_stride = pl.nv_blocks;
+                // Wave-9F (#6432): host allgather costs ~34 ms/step on 4x PCIe; auto-enable above 6144 pooled blocks (~24.5K ctx)
+                // where the 3x qsa_indexer GPU savings exceed host-bounce latency (override with B70_TP_QSA_SHARD_MIN_BLOCKS).
+                static const int qsa_shard_min_blocks = std::max(1, env_int("B70_TP_QSA_SHARD_MIN_BLOCKS", 6144));
+                const bool shard = h_qsa_top_blocks.data() && !tree && M >= tp * 4 &&
+                                   n_pool_stride > n_top_pool && n_pool_stride >= qsa_shard_min_blocks;
+                const int m_start = shard ? r * (M / tp) + std::min(r, M % tp) : 0;
+                const int rows = shard ? M / tp + (r < M % tp) : M;
+                const int row_pos = pos0 + m_start;
+                const float* idx_q = rk.d_idx_q + static_cast<size_t>(m_start) * idx_n_head * idx_dim;
+                int32_t* top_rows = rk.d_top_blocks + static_cast<size_t>(m_start) * n_top_pool;
                 {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * idx_dim * 2.0);
+                    ScopedProfSink _(pr, l_idx, static_cast<double>(rows) * n_pool_stride * idx_dim * 2.0);
                     if (tree) {
                         launch_qsa_score_128_tree(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_tree_pooled, rk.d_idx_scores,
                                                   pos0, kpool, n_top_pool, n_pool_stride, idx_n_head, rk.tree);
                     } else {
-                        launch_qsa_score_128(q, rk.d_idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                             M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head);
+                        launch_qsa_score_128(q, idx_q, lw.idx_k_pooled, rk.d_idx_scores,
+                                             rows, row_pos, kpool, n_top_pool, n_pool_stride, idx_n_head);
                     }
                 }
                 {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * pl.nv_blocks * 4.0);
+                    ScopedProfSink _(pr, l_idx, static_cast<double>(rows) * n_pool_stride * 4.0);
                     // Wave-8Y: register-resident radix select (same selected set and order; B70_QSA_FAST=0 or
                     // B70_QSA_TOPK_FAST=0 keeps the legacy kernel).
-                    if (::b70::qsa_decode::launch_qsa_topk_fast(q, rk.d_idx_scores, rk.d_top_blocks, tree ? rk.tree.n : M,
-                                                                pos0, kpool, n_top_pool, n_pool_stride,
+                    if (::b70::qsa_decode::launch_qsa_topk_fast(q, rk.d_idx_scores, top_rows, tree ? rk.tree.n : rows,
+                                                                row_pos, kpool, n_top_pool, n_pool_stride,
                                                                 tree ? &rk.tree : nullptr)) {
                     } else if (tree) {
                         launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
                                                     pos0, kpool, n_top_pool, n_pool_stride, rk.tree);
                     } else {
-                        launch_qsa_topk_blocks(q, rk.d_idx_scores, rk.d_top_blocks,
-                                               M, pos0, kpool, n_top_pool, n_pool_stride);
+                        launch_qsa_topk_blocks(q, rk.d_idx_scores, top_rows,
+                                               rows, row_pos, kpool, n_top_pool, n_pool_stride);
                     }
+                }
+                if (shard) {
+                    // Top-k leaves dense rows untouched when the chunk crosses the sparse threshold.
+                    const int first_sparse = std::max(0, (n_top_pool + 1) * kpool - 1 - pos0);
+                    const int first_owned = std::max(m_start, first_sparse);
+                    const int end_owned = m_start + rows;
+                    if (first_owned < end_owned) {
+                        const size_t off = static_cast<size_t>(first_owned) * n_top_pool;
+                        const size_t n = static_cast<size_t>(end_owned - first_owned) * n_top_pool;
+                        q.memcpy(h_qsa_top_blocks.data() + off, rk.d_top_blocks + off, n * sizeof(int32_t));
+                        q.wait_and_throw();
+                    }
+                    allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA top blocks");
+                    const size_t off = static_cast<size_t>(first_sparse) * n_top_pool;
+                    const size_t n = static_cast<size_t>(M - first_sparse) * n_top_pool;
+                    q.memcpy(rk.d_top_blocks + off, h_qsa_top_blocks.data() + off, n * sizeof(int32_t));
+                    q.wait_and_throw();
+                    allreduce.barrier.arrive("Qwen4: peer aborted before QSA staging reuse");
                 }
             }
         }

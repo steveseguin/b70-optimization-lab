@@ -77,6 +77,11 @@ static void test_bf16_split3() {
 static void test_ggml_geometry_and_helpers() {
     assert(b70::ggml_block_elems(b70::GGML_Q8_0) == 32 && b70::ggml_block_bytes(b70::GGML_Q8_0) == 34);
     assert(b70::ggml_block_elems(b70::GGML_Q2_0) == 64 && b70::ggml_block_bytes(b70::GGML_Q2_0) == 18 && std::string(b70::ggml_type_name(b70::GGML_Q2_0)) == "Q2_0");
+    static_assert(b70::GGML_PQ2_0 == 142 && b70::GGML_PTQ1_0 == 143);
+    assert(b70::ggml_block_elems(b70::GGML_PQ2_0) == 128 && b70::ggml_block_bytes(b70::GGML_PQ2_0) == 34);
+    assert(b70::ggml_block_elems(b70::GGML_PTQ1_0) == 128 && b70::ggml_block_bytes(b70::GGML_PTQ1_0) == 28);
+    assert(std::string(b70::ggml_type_name(b70::GGML_PQ2_0)) == "PQ2_0");
+    assert(std::string(b70::ggml_type_name(b70::GGML_PTQ1_0)) == "PTQ1_0");
     assert(b70::ggml_block_elems(b70::GGML_IQ1_S) == 256 && b70::ggml_block_bytes(b70::GGML_IQ1_S) == 50 && std::string(b70::ggml_type_name(b70::GGML_IQ1_S)) == "IQ1_S");
     assert(b70::ggml_block_elems(b70::GGML_Q4_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q4_K) == 144);
     assert(b70::ggml_block_elems(b70::GGML_Q5_K) == 256 && b70::ggml_block_bytes(b70::GGML_Q5_K) == 176);
@@ -96,6 +101,65 @@ static void test_ggml_geometry_and_helpers() {
     assert(std::fabs(b70::ue4m3_to_f32(7 << 3) - 0.5f) < 1e-6f);
     assert(b70::iq4nl_val(0) == -127.0f && b70::iq4nl_val(15) == 113.0f);
     std::printf("[PASS] GGML block geometry, NVFP4 UE4M3, and IQ4_NL LUT\n");
+}
+
+static void test_prism_ternary_dequant() {
+    auto put16 = [](uint8_t* p, uint16_t v) { p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8); };
+    std::array<uint8_t, 34> pq{};
+    put16(pq.data(), 0x3800); // 0.5
+    for (size_t i = 2; i < pq.size(); ++i) pq[i] = static_cast<uint8_t>(i * 37 + 11);
+    std::array<float, 128> got{}, expected{};
+    b70::dequant_row(b70::GGML_PQ2_0, pq.data(), got.data(), 128);
+    for (int j = 0; j < 128; ++j) {
+        const int q = (pq[2 + j / 4] >> (2 * (j % 4))) & 3;
+        expected[j] = 0.5f * static_cast<float>(q - 1);
+    }
+    for (size_t j = 0; j < got.size(); ++j)
+        assert(std::bit_cast<uint32_t>(got[j]) == std::bit_cast<uint32_t>(expected[j]));
+
+    std::array<uint8_t, 28> ptq{};
+    for (size_t i = 0; i < 26; ++i) ptq[i] = static_cast<uint8_t>(i * 53 + 7);
+    put16(ptq.data() + 26, 0xbc00); // -1
+    b70::dequant_row(b70::GGML_PTQ1_0, ptq.data(), got.data(), 128);
+    constexpr int pow3[5] = {1, 3, 9, 27, 81};
+    for (int j = 0; j < 128; ++j) {
+        int byte = 0, n = 0;
+        if (j < 80) {
+            byte = j % 16;
+            n = j / 16;
+        } else if (j < 120) {
+            const int k = j - 80;
+            byte = 16 + k % 8;
+            n = k / 8;
+        } else {
+            const int k = j - 120;
+            byte = 24 + k % 2;
+            n = k / 2;
+        }
+        const uint8_t q = static_cast<uint8_t>(ptq[byte] * pow3[n]);
+        expected[j] = -static_cast<float>(((static_cast<uint16_t>(q) * 3) >> 8) - 1);
+    }
+    for (size_t j = 0; j < got.size(); ++j)
+        assert(std::bit_cast<uint32_t>(got[j]) == std::bit_cast<uint32_t>(expected[j]));
+    // Distinct consecutive blocks catch a wrong byte stride or reused scale.
+    for (uint32_t type : {b70::GGML_PQ2_0, b70::GGML_PTQ1_0}) {
+        const size_t bytes = b70::ggml_block_bytes(type);
+        std::vector<uint8_t> blocks(bytes * 2, 0);
+        const size_t scale = type == b70::GGML_PQ2_0 ? 0 : 26;
+        put16(blocks.data() + scale, 0x8000); // -0
+        put16(blocks.data() + bytes + scale, 0x0001); // smallest positive FP16
+        std::array<float, 256> rows{};
+        b70::dequant_row(type, blocks.data(), rows.data(), 256);
+        for (size_t i = 0; i < 128; ++i) {
+            assert(std::bit_cast<uint32_t>(rows[i]) == 0u);
+            assert(rows[i + 128] == -0x1p-24f);
+        }
+    }
+    bool rejected = false;
+    try { b70::dequant_row(b70::GGML_PTQ1_0, ptq.data(), got.data(), 127); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    std::printf("[PASS] Prism PQ2_0/PTQ1_0 exact 128-element dequant layout and FP16 scales\n");
 }
 
 static void test_q20_iq1s_dequant() {
@@ -876,6 +940,33 @@ static void test_qwen4_p0_bounds_and_metadata_validation() {
         catch (const std::runtime_error&) { threw_ovf = true; }
         assert(threw_ovf);
 
+        auto reject_prism_field = [&](const std::string& key, uint32_t type,
+                                      auto write_value, const std::string& error) {
+            std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+            write_pod(buf, uint32_t(3));
+            write_pod(buf, uint64_t(0));
+            write_pod(buf, uint64_t(1));
+            write_str(buf, "prism.hadamard." + key);
+            write_pod(buf, type);
+            write_value(buf);
+            const fs::path path = dir / "prism.gguf";
+            std::ofstream os(path, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            os.close();
+            bool rejected = false;
+            try { b70::GGUFFile gf(path.string(), b70::GGUFFile::SingleFileOnly{}); }
+            catch (const std::runtime_error& e) { rejected = std::string(e.what()).find(error) != std::string::npos; }
+            assert(rejected);
+        };
+        reject_prism_field("version", 7, [&](auto& b) { write_pod(b, uint8_t(1)); }, "field type");
+        reject_prism_field("block_size", 4, [&](auto& b) { write_pod(b, uint32_t(1024)); }, "missing prism.hadamard.version");
+        reject_prism_field("gdn_v_grouped", 7, [&](auto& b) { write_pod(b, uint8_t(2)); }, "invalid boolean");
+        reject_prism_field("sign_values", 9, [&](auto& b) {
+            write_pod(b, uint32_t(4)); write_pod(b, uint64_t(0));
+        }, "element type");
+        reject_prism_field("weight_names", 9, [&](auto& b) {
+            write_pod(b, uint32_t(8)); write_pod(b, UINT64_MAX);
+        }, "array truncated");
         fs::remove_all(dir);
     }
 
@@ -5600,6 +5691,7 @@ static void test_wave8y_qsa_decode() {
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
+    test_prism_ternary_dequant();
     test_q20_iq1s_dequant();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
