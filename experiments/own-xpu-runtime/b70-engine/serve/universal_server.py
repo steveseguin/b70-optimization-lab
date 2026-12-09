@@ -1512,6 +1512,7 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_rows = 0
         self.total_wide_mtp_tokens = 0
         self.max_batch_seen = 0
+        self.max_wide_slot_id_seen = -1
         self.active_count = 0
         self.waiting_count = 0
 
@@ -1735,7 +1736,9 @@ class ContinuousBatchScheduler:
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
         output_tokens = 0
+        max_slot_id = -1
         for req, row in zip(batch, rows):
+            max_slot_id = max(max_slot_id, req.slot)
             for next_tok in row:
                 if req.cancel_event.is_set():
                     self._cancel_active(req.slot)
@@ -1769,6 +1772,7 @@ class ContinuousBatchScheduler:
             self.total_wide_prefill_positions += prefill_positions
             self.total_wide_output_tokens += output_tokens
             self.max_batch_seen = max(self.max_batch_seen, len(batch))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
             if use_mtp:
                 self.total_wide_mtp_steps += 1
                 self.total_wide_mtp_rows += len(batch)
@@ -1790,6 +1794,8 @@ class ContinuousBatchScheduler:
                 "wide_mtp_rows": self.total_wide_mtp_rows,
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "max_batch_seen": self.max_batch_seen,
+                "wide_slot_packing": self._pack_slots,
+                "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
             }
 
     def close(self) -> None:
