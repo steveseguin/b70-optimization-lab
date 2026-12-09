@@ -60,3 +60,7 @@ jobs:
             c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
           done
+      - name: Test LFM3 paged-KV reset on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_vmm_reset.py
