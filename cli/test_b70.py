@@ -1506,6 +1506,8 @@ class TestLocalMaxxingQwen4Harness(unittest.TestCase):
                 "tok_s_wall_full": rate_target * 0.98,
                 "tok_s_after_ttft_full": rate_target,
                 "tok_s_1_100_intervals_after_ttft": interval_rate,
+                "stream_done_received": True,
+                "stream_error_received": False,
                 "finish_reasons": ["length"],
             })
 
@@ -2428,7 +2430,7 @@ class TestMtpWeights(unittest.TestCase):
         self.weights = self.root / "mtp weights.safetensors"
         self.weights.touch()
 
-    def test_planner_forwards_supported_flag_and_falls_back_to_env(self):
+    def test_planner_forwards_supported_flag_and_rejects_old_bundle(self):
         server = self.root / "serve" / "universal_server.py"
         server.parent.mkdir()
         # HF cache symlinks can point at an extensionless blob.
@@ -2447,11 +2449,13 @@ class TestMtpWeights(unittest.TestCase):
                                       (str(self.root), self.root)]:
                     with self.subTest(script=script, raw=raw):
                         opts = planner.LaunchOptions(mtp_weights=raw)
+                        if not supports_flag:
+                            with self.assertRaisesRegex(ValueError, "bundle.*does not support --mtp-weights"):
+                                planner.build_launch_plan(self.entry, opts, free_cards=[0])
+                            continue
                         plan = planner.build_launch_plan(self.entry, opts, free_cards=[0])
                         self.assertEqual(plan.env["B70_MTP_WEIGHTS"], str(expected))
-                        self.assertEqual("--mtp-weights" in plan.command, supports_flag)
-                        if supports_flag:
-                            self.assertEqual(plan.command[plan.command.index("--mtp-weights") + 1], str(expected))
+                        self.assertEqual(plan.command[plan.command.index("--mtp-weights") + 1], str(expected))
             plan = planner.build_launch_plan(self.entry, planner.LaunchOptions(), free_cards=[0])
             self.assertEqual(plan.env["B70_MTP_WEIGHTS"], "inherited")
             self.assertNotIn("--mtp-weights", plan.command)
@@ -2548,6 +2552,21 @@ class TestMtpWeights(unittest.TestCase):
             doctor.assert_not_called()
 
             resolve.return_value = self.entry
+            server = self.root / "serve" / "universal_server.py"
+            server.parent.mkdir()
+            server.write_text('ap.add_argument("--mtp")', encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root):
+                for keep_existing in (False, True):
+                    with self.subTest(keep_existing=keep_existing):
+                        with self.assertRaisesRegex(ValueError, "bundle.*does not support --mtp-weights"):
+                            ctrl.load_model({"model": self.entry.id, "keep_existing": keep_existing,
+                                             "mtp_weights": str(self.weights)})
+            self.assertIs(ctrl.slots[self.entry.id], old_slot)
+            self.assertEqual(ctrl.primary_slot, self.entry.id)
+            stop.assert_not_called()
+            doctor.assert_not_called()
+
+            server.write_text('ap.add_argument("--mtp-weights")', encoding="utf-8")
             doctor.return_value.free_b70_cards = [0]
             with (
                 mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root),
