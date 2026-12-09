@@ -892,17 +892,14 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
 
 
 def _env_flag_enabled(name: str, default: bool = True) -> bool:
-    """Match C++ b70::env_flag(name, default) numeric semantics (0 / 00 / empty -> off)."""
+    """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or raw == "":
         return default
-    raw = raw.strip()
-    if not raw:
-        return default
-    try:
-        return int(raw, 10) != 0
-    except ValueError:
-        return raw.lower() not in ("false", "off", "no")
+    # Nonempty whitespace or a non-numeric prefix converts to zero.
+    # Unlike int(), atoi accepts a numeric prefix and only ASCII digits.
+    match = re.match(r"[ \t\n\r\v\f]*[+-]?([0-9]+)", raw)
+    return bool(match and match[1].lstrip("0"))
 
 
 def validate_p2p_mode(p2p: str | None) -> None:

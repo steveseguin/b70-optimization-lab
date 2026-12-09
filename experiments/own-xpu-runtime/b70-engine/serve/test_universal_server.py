@@ -1,7 +1,10 @@
 """CPU-only tests for parallel Arcane replica startup."""
 import concurrent.futures
 import contextlib
+import http.client
 import io
+import json
+import os
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -146,6 +149,58 @@ class ReplicaStartupTest(unittest.TestCase):
 
 
 class P2pArgTest(unittest.TestCase):
+    def test_health_p2p_policy_uses_native_integer_prefix(self):
+        cases = (
+            (None, "auto"),
+            ("", "auto"),
+            (" ", "off"),
+            ("0", "off"),
+            ("00", "off"),
+            ("1", "auto"),
+            (" -002tail", "auto"),
+            ("+000tail", "off"),
+            ("yes", "off"),
+            ("off", "off"),
+            ("1e2", "auto"),
+            ("+ 1", "off"),
+            ("٠١", "off"),
+        )
+        eng = server.EngineWorker.__new__(server.EngineWorker)
+        eng.__dict__.update(
+            ready=True, arch="qwen4exp", mode="lossless", kv="f16", ctx=4096,
+            tp=2, p2p=None, mtp=0, mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            spec_kind="none", dflash_spec=0, observed_spec_kind=None,
+            observed_spec_depth=None, slots=1, card_spec="0,1",
+        )
+        replica = server.ReplicaWorker(index=0, engine=eng, scheduler=None, card_spec="0,1")
+        handler = server.make_http_handler(server.ReplicaPool([replica]), None, "mock", "qwen4", ["0,1"], 0)
+
+        def get_mode():
+            with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=2)) as conn:
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.load(response)["p2p"]
+
+        with server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                for raw, expected in cases:
+                    with self.subTest(raw=raw), patch.dict(os.environ):
+                        if raw is None:
+                            os.environ.pop("B70_TP_P2P", None)
+                        else:
+                            os.environ["B70_TP_P2P"] = raw
+                        self.assertEqual(get_mode(), expected)
+                for explicit, raw in (("auto", "0"), ("off", "1")):
+                    with self.subTest(explicit=explicit), patch.dict(os.environ, {"B70_TP_P2P": raw}):
+                        eng.p2p = explicit
+                        self.assertEqual(get_mode(), explicit)
+            finally:
+                httpd.shutdown()
+                thread.join()
+
     def test_validate_and_parse_p2p_flags(self):
         server.validate_p2p_mode(None)
         server.validate_p2p_mode("auto")
