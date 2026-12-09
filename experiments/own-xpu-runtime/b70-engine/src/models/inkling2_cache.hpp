@@ -507,16 +507,21 @@ inline void copy_wait(sycl::queue& q, void* dst, const void* src, size_t bytes) 
 // uses (so it runs first and a copy never outlives its buffer).
 struct DrainOnThrow {
     std::vector<sycl::queue*> queues;
+    sycl::queue* single_queue = nullptr;
     int pending = std::uncaught_exceptions();
     DrainOnThrow() = default;
-    explicit DrainOnThrow(sycl::queue& q) : queues{&q} {}
+    explicit DrainOnThrow(sycl::queue& q) noexcept : single_queue(&q) {}
     explicit DrainOnThrow(std::vector<sycl::queue*> qs) : queues(std::move(qs)) {}
     DrainOnThrow(const DrainOnThrow&) = delete;
     DrainOnThrow& operator=(const DrainOnThrow&) = delete;
     ~DrainOnThrow() {
         if (std::uncaught_exceptions() <= pending) return;
-        for (auto* q : queues) {
-            try { q->wait(); } catch (...) {}
+        if (single_queue) {
+            try { single_queue->wait(); } catch (...) {}
+        } else {
+            for (auto* q : queues) {
+                try { q->wait(); } catch (...) {}
+            }
         }
     }
 };
