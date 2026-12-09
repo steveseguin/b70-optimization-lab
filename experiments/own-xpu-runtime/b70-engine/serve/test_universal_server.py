@@ -294,7 +294,8 @@ class WidePipe(server.EngineWorker):
 class WideMtpServingTest(unittest.TestCase):
     def setUp(self):
         self.worker = WidePipe()
-        self.sched = server.ContinuousBatchScheduler(self.worker)
+        with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0"}):
+            self.sched = server.ContinuousBatchScheduler(self.worker)
         self.addCleanup(self.sched.close)
 
     def result(self, req):
@@ -364,6 +365,8 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(replica["wide_prefill_positions"], 2)
         self.assertEqual(replica["wide_output_tokens"], 7)
         self.assertEqual(replica["max_batch_seen"], 2)
+        self.assertFalse(replica["wide_slot_packing"])
+        self.assertEqual(replica["max_wide_slot_id_seen"], 1)
 
     def test_dflash_slot_range_and_exclusions(self):
         for slots in (1, 2, 8):
