@@ -1471,6 +1471,19 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // LFM3's graph supports only one GPU and one sequence, with no wide benchmark.
+    // Reject the known-incompatible topology before reporting dispatch or loading weights.
+    if (detected_arch == "lfm3") {
+        if (cards.size() != 1 || slots != 1) {
+            std::fprintf(stderr, "ERROR: LFM3 requires exactly one GPU and one sequence slot\n");
+            return 2;
+        }
+        if (wide_bench > 0 && !serve) {
+            std::fprintf(stderr, "ERROR: architecture 'lfm3' does not support wide-batch mode\n");
+            return 2;
+        }
+    }
+
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s\n",
