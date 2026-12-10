@@ -45,13 +45,14 @@ void launch_kv_write_f16(sycl::queue&, float*, float*, sycl::half*, sycl::half*,
     for (int i = 0; i < m; ++i) writes.push_back(pos + i);
 }
 struct Qwen35Mtp {
-    static constexpr int MAX_ROWS = 64;
+    static constexpr int MAX_ROWS = 64, MAX_DRAFT = 4;
     struct {
         int n_embd=2, n_heads=2, n_kv_heads=1, head_dim=2, rope_dim=2,
             vocab=8, n_ff=4, max_ctx=256;
         float rope_theta=1, rms_eps=1;
     } t;
-    bool kv_only_resync = false;
+    bool kv_only_resync = false, fused_gu = false;
+    int draft_vocab = 8;
     float state[2]{-2,-1}, shifted[128]{};
     int32_t tokens[64]{}, pick = -1;
     int32_t *d_tok=tokens, *d_argmax=&pick;
@@ -60,16 +61,17 @@ struct Qwen35Mtp {
     float *d_emb{}, *d_cat{}, *d_x{}, *d_norm{}, *d_qfull{}, *d_q{}, *d_qgate{},
           *d_k{}, *d_v{}, *d_attn{}, *d_gate{}, *d_up{}, *d_act{}, *d_logits{};
     sycl::half *k_f16{}, *v_f16{};
-    DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown;
+    DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown, wgu;
 """ + methods + r"""
 int main() {
     sycl::queue q;
     const DevWeight w;
-    for (bool fast : {false, true}) {
+    for (bool fused : {false, true}) for (bool fast : {false, true}) {
         for (int p : {0,13,127}) {
             for (int m : {1,2,3,4,5,63,64,65,129}) {
                 Qwen35Mtp d;
                 d.kv_only_resync = fast;
+                d.fused_gu = fused;
                 std::vector<int32_t> ids(m, 3);
                 std::vector<float> rows(2*m);
                 for (int i=0; i<2*m; ++i) rows[i]=static_cast<float>(i+11);
@@ -77,7 +79,7 @@ int main() {
                 writes.clear();
                 d.resync(q, w, ids.data(), rows.data(), m, p);
                 const int chunks=(m+63)/64;
-                assert(gemms == (fast ? 3 : 8)*chunks);
+                assert(gemms == (fast ? 3 : (fused ? 7 : 8))*chunks);
                 assert(full_attn == (fast ? 0 : chunks));
                 assert(waits == 1 && writes.size() == static_cast<size_t>(m));
                 for (int i=0; i<m; ++i) assert(writes[i] == p+i);
@@ -89,15 +91,35 @@ int main() {
                     assert(d.shifted[2*i] == rows[2*(last+i)-2]);
                     assert(d.shifted[2*i+1] == rows[2*(last+i)-1]);
                 }
-                if (p+m+4 > d.t.max_ctx) continue;
+                if (p+m+5 > d.t.max_ctx) continue;
                 int32_t proposals[4]{};
                 gemms=full_attn=waits=0;
                 writes.clear();
                 d.draft(q,w,w,3,p+m,4,proposals);
-                assert(gemms == 36 && full_attn == 4 && waits == 4);
+                assert(gemms == (fused ? 32 : 36) && full_attn == 4 && waits == 4);
                 assert(writes.size() == 4);
                 for (int i=0; i<4; ++i) {
                     assert(writes[i] == p+m+i && proposals[i] == 7);
+                }
+                const int p2=p+m;
+                for (int commit=1; commit<=5; ++commit) {
+                    float verified[10]{11,12,13,14,15,16,17,18,19,20};
+                    int32_t attempted[5]{3,7,7,7,7};
+                    gemms=full_attn=waits=0;
+                    writes.clear();
+                    d.resync_after_draft(q,w,attempted,verified,commit,p2);
+                    const bool rest=commit>1;
+                    assert(gemms == (rest ? (fast ? 3 : (fused ? 7 : 8)) : 0));
+                    assert(full_attn == (rest && !fast ? 1 : 0));
+                    assert(waits == static_cast<int>(rest));
+                    assert(writes.size() == static_cast<size_t>(commit-1));
+                    for (int i=1; i<commit; ++i) {
+                        assert(writes[i-1] == p2+i);
+                        assert(d.shifted[2*(i-1)] == verified[2*(i-1)]);
+                        assert(d.shifted[2*(i-1)+1] == verified[2*(i-1)+1]);
+                    }
+                    assert(d.state[0] == verified[2*(commit-1)]);
+                    assert(d.state[1] == verified[2*(commit-1)+1]);
                 }
             }
         }
@@ -115,4 +137,4 @@ with tempfile.TemporaryDirectory() as temp:
         flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-no-pie"]
     subprocess.run([os.environ.get("CXX", "g++"), *flags, str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-    print("54 CPU resync cases passed (dispatch, positions, shifted/final hidden rows)")
+    print("108 CPU resync cases passed plus commit widths 1–5 (dispatch, positions, hidden rows)")

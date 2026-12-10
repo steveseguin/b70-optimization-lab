@@ -1660,15 +1660,24 @@ def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mt
         raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
 
 
+DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
+
+
 def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int) -> None:
-    """M9 native Inkling-2-Mini & Gemma-4: --draft <drafter.gguf> [--spec ...] and --vision <mmproj.gguf>, one sequence only."""
+    """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
+
+    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter or the
+    Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4). The depth is given once; b70_engine applies the
+    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
     if draft:
         if dflash:
             raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
         if slots != 1:
             raise ValueError(f"--draft requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no drafter")
-        if mtp > 0:
-            raise ValueError(f"--draft and --mtp {mtp} are mutually exclusive (Inkling-2 has no MTP head)")
+        if mtp < -1 or mtp > DRAFT_MTP_MAX:
+            raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
+        if spec is not None and mtp > 0:
+            raise ValueError(f"--spec {spec} and --mtp {mtp} both set the --draft depth; pass only one")
         if spec is not None and (spec < 1 or spec > 7):
             raise ValueError(f"Invalid --spec {spec}; expected 1..7 with --draft")
     if vision and slots > 1:
@@ -1905,8 +1914,8 @@ def validate_draft_arch(draft: str, arch: str) -> None:
     nextn MTP GGUF (--spec 1..4)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 DFlash-2 / Gemma-4 MTP drafter) requires an Inkling-2 model or a Gemma-4 model, but the"
-            f" engine loaded arch={arch!r} (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP drafter) requires an Inkling-2 model, Gemma-4"
+            f" model, or Qwen3.5/3.8 model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
 
 
@@ -1974,7 +1983,7 @@ class EngineWorker:
         mtp_tau: float | None = None,
         mtp_tau_cum: float | None = None,
         dflash: str = "",
-        dflash_spec: int = 7,
+        dflash_spec: int | None = None,
         mode: str = "lossless",
         speed_topk: int | None = None,
         speed_delta: float | None = None,

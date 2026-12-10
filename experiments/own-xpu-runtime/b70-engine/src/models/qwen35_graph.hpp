@@ -4,7 +4,9 @@
 //   - 3:1 Gated DeltaNet recurrent layers + Gated Full-Attention layers (FP16 & Q8_0 KV)
 //   - Dense FFN (Qwen3.5-9B, Qwen3.8-27B) OR MoE FFN (Qwen3.6-35B-A3B: 256 experts, top-8,
 //     fused or split gate/up experts + sigmoid-gated shared expert ffn_gate/up/down_shexp!)
-//   - Native 1x / 2x / 4x Tensor & Expert Parallelism via shared 0-ULP TPAllReduce
+//   - Native 1x / 2x / 4x Tensor & Expert Parallelism via shared 0-ULP TPAllReduce; Wave-13A: direct GPU P2P
+//     FP32 allreduce (TPAllReduce::init_p2p, B70_TP_P2P / --p2p, same pairwise order as the host path) and the whole
+//     trunk in ONE run_parallel per forward instead of a host round trip per collective
 //   - Xe2 XMX DPAS exact-split prefill (M >= 8)
 
 #include "model_graph.hpp"
@@ -17,6 +19,8 @@
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -99,7 +103,8 @@ public:
         bool rot_grouped = false;
         std::unordered_map<int, float*> prism_signs;
         std::unordered_set<const uint8_t*> prism_forward;
-        float* d_partial = nullptr;
+        float* d_partial = nullptr;       // with P2P: always p2p_partial.cur() (never cache it across an allreduce)
+        TpP2pDoubleBuffer p2p_partial;    // Wave-13A: two [MAX_PREFILL_CHUNK, E] phases when tp_p2p_req
 
         float* d_qfull = nullptr;
         float* d_q = nullptr;
@@ -303,6 +308,8 @@ public:
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
     TPAllReduce allreduce;
+    bool tp_p2p_req = false;   // Wave-13A: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
+    bool tp_p2p_on = false;    // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
 
     Qwen35Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())) {
@@ -589,6 +596,13 @@ public:
         }
 
         const int scratch_ff = std::max(ff_local, shexp_ff);
+        // Wave-13A: the direct GPU P2P allreduce double-buffers d_partial: +MAX_PREFILL_CHUNK * E * 4 B per card
+        // (5 MiB at 256 x 5120), and the exported 2-phase buffer holds as much host RAM (10 MiB per card; see
+        // TPAllReduce::init_p2p). B70_TP_P2P=0 / --p2p off keeps the single buffer and the host path.
+        const size_t partial_elems = static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd;
+        tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled() &&
+                     std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); });
+        tp_p2p_on = false;
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
             rk.d_tokens    = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
@@ -598,7 +612,14 @@ public:
                 const int rot_width = std::max({cfg.n_embd, cfg.n_ff, scratch_ff, qk_dim, v_dim_loc, q_dim_loc, kv_dim_loc});
                 rk.d_rot = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * static_cast<size_t>(rot_width));
             }
-            if (tp > 1) rk.d_partial = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            if (tp > 1) {
+                if (tp_p2p_req) {
+                    rk.p2p_partial.bind(devs[r].alloc_dev<float>(2u * partial_elems), partial_elems);
+                    rk.d_partial = rk.p2p_partial.cur();
+                } else {
+                    rk.d_partial = devs[r].alloc_dev<float>(partial_elems);
+                }
+            }
             rk.d_qfull     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 2 * q_dim_loc);
             rk.d_q         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
             rk.d_qgate     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
@@ -631,12 +652,52 @@ public:
                 rk.d_logits = devs[0].alloc_dev<float>(cfg.vocab_size);
             }
         }
+        if (tp_p2p_req) {
+            std::array<float*, TP_MAX_RANKS> bufs{};
+            for (int r = 0; r < tp; ++r) bufs[static_cast<size_t>(r)] = ranks[r].p2p_partial.buf[0];
+            std::string why;
+            // FP32 storage only: the BF16 transport is lossy and stays off, so P2P sums are 0-ULP vs the host path.
+            tp_p2p_on = allreduce.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/false);
+            if (tp_p2p_on) {
+                std::fprintf(stderr,
+                             "[Qwen35] TP=%d Direct GPU P2P AllReduce enabled (FP32, Level Zero IPC peer import, 1 barrier, "
+                             "double-buffered, %s; export holds %zu MiB host RAM per card; B70_TP_P2P=0 / --p2p off = host path)\n",
+                             tp, allreduce.p2p_gpu_barrier_would_run(cfg.n_embd, devs[0].q) ? "GPU mailbox barrier" : "host barrier",
+                             (2u * partial_elems * sizeof(float)) >> 20);
+            } else {
+                std::fprintf(stderr, "[Qwen35] TP=%d Direct GPU P2P AllReduce unavailable (%s): host AVX-512F path\n",
+                             tp, why.c_str());
+            }
+        } else if (tp > 1) {
+            std::fprintf(stderr, "[Qwen35] TP=%d host AVX-512F allreduce (direct GPU P2P disabled)\n", tp);
+        }
         reset();
+    }
+
+    ~Qwen35Graph() override {
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+        allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
+        if (prof_on_) {
+            prof_prefill_.report(stderr);
+            prof_decode_.report(stderr);
+        }
     }
 
     void reset() override {
         cur_pos = 0;
         mtp_h_valid_ = false;
+        // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
+        // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
+        if (tp_p2p_req) {
+            for (auto& d : devs) d.q.wait();
+            for (auto& rs : ranks) {
+                if (!rs.p2p_partial.bound()) continue;
+                rs.p2p_partial.reset();
+                rs.d_partial = rs.p2p_partial.cur();
+            }
+        }
         if (mtp_) mtp_->reset(devs[0].q);   // drafter position 0 pairs tok[0] with h = 0 (Qwen4Graph blk.40 rule)
         for (int r = 0; r < tp; ++r) {
             for (auto& lw : ranks[r].layers) {
@@ -725,6 +786,7 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_trunk(tokens, M, 0);
         const int pos0 = cur_pos;
         cur_pos += M;
@@ -732,6 +794,7 @@ public:
         mtp_h_valid_ = false;
         if (mtp_) {
             // Keep the drafter's K/V in step with every committed target row: post-output_norm rows of this chunk.
+            Qwen35ProfSpan ps(devs[0].q, active_prof_, "mtp_resync");
             launch_rmsnorm(devs[0].q, ranks[0].d_x, ranks[0].output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
             mtp_->resync(devs[0].q, ranks[0].tok_embd, tokens, d_vnorm, M, pos0);
             mtp_h_valid_ = true;
@@ -741,6 +804,7 @@ public:
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
         const float* last_x = r0.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
+        Qwen35ProfSpan lm_span(q0, active_prof_, "lm_head");
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
         invalidate_rotation(r0);
         launch_prism_gemm(q0, r0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
@@ -767,135 +831,198 @@ public:
         }
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
+        if (tp > 1 && x_elems > static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd)
+            throw std::runtime_error("Qwen35: allreduce rows exceed the partial buffer");
 
-        std::vector<float*> partial_ptrs(tp), x_ptrs(tp);
-        for (int r = 0; r < tp; ++r) {
-            partial_ptrs[r] = ranks[r].d_partial;
-            x_ptrs[r] = ranks[r].d_x;
-            devs[r].q.memcpy(ranks[r].d_tokens, tokens, sizeof(int32_t) * M);
-            if (prism_active) devs[r].q.wait_and_throw();
-            if (ptq10::is_prism_quant(ranks[r].tok_embd.type)) {
-                ptq10::launch_embed_lookup(devs[r].q, ranks[r].tok_embd.ptr, ranks[r].d_tokens,
-                                           ranks[r].d_x, M, cfg.n_embd, cfg.vocab_size, ranks[r].tok_embd.type);
+        {
+            Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
+            for (int r = 0; r < tp; ++r) {
+                devs[r].q.memcpy(ranks[r].d_tokens, tokens, sizeof(int32_t) * M);
+                if (prism_active) devs[r].q.wait_and_throw();
+                if (ptq10::is_prism_quant(ranks[r].tok_embd.type)) {
+                    ptq10::launch_embed_lookup(devs[r].q, ranks[r].tok_embd.ptr, ranks[r].d_tokens,
+                                               ranks[r].d_x, M, cfg.n_embd, cfg.vocab_size, ranks[r].tok_embd.type);
+                } else {
+                    launch_embed_lookup(devs[r].q, ranks[r].tok_embd.type, ranks[r].tok_embd.ptr,
+                                        ranks[r].d_tokens, ranks[r].d_x, M, cfg.n_embd, 1.0f);
+                }
+                if (prism_inverse_embedding) {
+                    const float* signs = ranks[r].prism_signs.empty() ? nullptr : ranks[r].prism_signs.at(cfg.n_embd);
+                    ptq10::launch_fwht(devs[r].q, ranks[r].d_x, signs, ranks[r].d_x, M, cfg.n_embd, true,
+                                       0, 0, 0, prism_block_size);
+                }
+            }
+            if (tp > 1) {
+                // tokens is caller host memory: the trunk below runs on worker threads, so finish the H2D copies here.
+                for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
+            }
+        }
+
+        // Attention / GDN half of layer l on rank r: adds into d_x (TP = 1) or writes the rank's partial (TP > 1).
+        auto attn_half = [&](int r, int l) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            const auto& lw = rk.layers[l];
+
+            launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+            invalidate_rotation(rk);
+
+            if (!lw.is_recurrent) {
+                launch_prism_gemm(q, rk, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
+                launch_prism_gemm(q, rk, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
+
+                if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
+                if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
+
+                launch_rope(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
+                launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
+
+                if (!q8_kv) {
+                    launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
+                    launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                } else {
+                    launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
+                    launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                               rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                }
+
+                launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
+                else         launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
-                launch_embed_lookup(devs[r].q, ranks[r].tok_embd.type, ranks[r].tok_embd.ptr,
-                                    ranks[r].d_tokens, ranks[r].d_x, M, cfg.n_embd, 1.0f);
+                launch_prism_gemm(q, rk, lw.wqkv.type,        lw.wqkv.ptr,        rk.d_norm, rk.d_qkv,       conv_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wgate_attn.type,  lw.wgate_attn.ptr,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.w_ssm_alpha.type, lw.w_ssm_alpha.ptr, rk.d_norm, rk.d_alpha_raw, hv_local,     cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.w_ssm_beta.type,  lw.w_ssm_beta.ptr,  rk.d_norm, rk.d_beta_raw,  hv_local,     cfg.n_embd, M);
+
+                launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, rk.d_beta, rk.d_g, M, hv_local);
+                if (snap_rows == 0) {
+                    launch_conv1d_silu_split(q, rk.d_qkv, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
+                    launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+                    launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+                    launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta, lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, S, r * hv_local);
+                } else {
+                    const size_t cd = static_cast<size_t>(conv_dim_loc), qk = static_cast<size_t>(qk_dim);
+                    const size_t vd = static_cast<size_t>(v_dim_loc), hv = static_cast<size_t>(hv_local);
+                    for (int j = 0; j < M; ++j) {
+                        const size_t uj = static_cast<size_t>(j);
+                        launch_conv1d_silu_split(q, rk.d_qkv + uj * cd, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q + uj * qk,
+                                                 rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, 1, qk_dim, v_dim_loc);
+                        if (j < snap_rows) q.memcpy(slab_conv(r, j, l), lw.conv_state, slab_conv_bytes());
+                    }
+                    launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+                    launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+                    for (int j = 0; j < M; ++j) {
+                        const size_t uj = static_cast<size_t>(j);
+                        launch_gdn_step(q, rk.d_gdn_q + uj * qk, rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, rk.d_g + uj * hv,
+                                        rk.d_beta + uj * hv, lw.ssm_state, rk.d_gdn_out + uj * vd, 1, H_k, hv_local, S, r * hv_local);
+                        if (j < snap_rows) q.memcpy(slab_ssm(r, j, l), lw.ssm_state, slab_ssm_bytes());
+                    }
+                }
+                launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
+                else         launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
-            if (prism_inverse_embedding) {
-                const float* signs = ranks[r].prism_signs.empty() ? nullptr : ranks[r].prism_signs.at(cfg.n_embd);
-                ptq10::launch_fwht(devs[r].q, ranks[r].d_x, signs, ranks[r].d_x, M, cfg.n_embd, true,
-                                   0, 0, 0, prism_block_size);
+        };
+
+        // FFN half of layer l on rank r (same output rule as attn_half).
+        auto ffn_half = [&](int r, int l) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            const auto& lw = rk.layers[l];
+
+            launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+            invalidate_rotation(rk);
+            if (lw.is_moe) {
+                int e_lo = r * exp_local;
+                int e_hi = e_lo + exp_local;
+                launch_prism_gemm(q, rk, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
+                                 false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
+                launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
+                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                               rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst_moe,
+                               M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
+
+                if (lw.has_shexp && r == 0) {
+                    int sff = lw.w_gate_shexp.N;
+                    launch_prism_gemm(q, rk, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.w_up_shexp.type,   lw.w_up_shexp.ptr,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
+                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
+                    launch_prism_gemm(q, rk, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                    launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
+                }
+            } else {
+                launch_prism_gemm(q, rk, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
+                else         launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             }
+        };
+
+        // Rank r's side of one TP collective: d_x += sum over ranks of d_partial, every element summed in the same
+        // pairwise order on both paths (P2P: tp_p2p_tree_sum on the GPU; host: reduce_sum_f32_2 / _4), so the P2P
+        // path is 0-ULP against B70_TP_P2P=0. Called by all ranks together inside run_parallel.
+        const bool p2p = tp > 1 && tp_p2p_on && x_elems <= allreduce.p2p_cap;
+        auto allreduce_rank = [&](int r) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            if (p2p) {
+                float* out = allreduce.allreduce_p2p_rank(r, q, rk.p2p_partial.phase, x_elems, []() noexcept {},
+                                                          nullptr, nullptr, TPAllReduce::DIAG_OTHER, /*allow_bf16=*/false);
+                rk.p2p_partial.flip();
+                rk.d_partial = rk.p2p_partial.cur();
+                if (out != rk.d_partial) throw std::logic_error("Qwen35: P2P allreduce output is not the flipped partial buffer");
+            } else {
+                allreduce.sum_overwrite_rank(r, q, rk.d_partial, x_elems);
+            }
+            launch_add_inplace(q, rk.d_x, rk.d_partial, x_elems);
+        };
+
+        ProfAccum* const pr = active_prof_;
+        auto layer_kind = [&](int l) { return ranks[0].layers[l].is_recurrent ? "gdn_step" : "attn"; };
+
+        if (tp == 1) {
+            for (int l = 0; l < n_trunk; ++l) {
+                {
+                    Qwen35ProfSpan ps(devs[0].q, pr, layer_kind(l));
+                    attn_half(0, l);
+                }
+                Qwen35ProfSpan ps(devs[0].q, pr, "ffn");
+                ffn_half(0, l);
+            }
+            return;
         }
 
-        for (int l = 0; l < n_trunk; ++l) {
-            for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                const auto& lw = rk.layers[l];
-
-                launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                invalidate_rotation(rk);
-
-                if (!lw.is_recurrent) {
-                    launch_prism_gemm(q, rk, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
-                    launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
-                    launch_prism_gemm(q, rk, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
-
-                    if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
-                    if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
-
-                    launch_rope(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
-                    launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
-
-                    if (!q8_kv) {
-                        launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                    rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
-                    } else {
-                        launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                   rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
-                    }
-
-                    launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
-                    if (tp == 1) launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
-                    else         launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
-                } else {
-                    launch_prism_gemm(q, rk, lw.wqkv.type,        lw.wqkv.ptr,        rk.d_norm, rk.d_qkv,       conv_dim_loc, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.wgate_attn.type,  lw.wgate_attn.ptr,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.w_ssm_alpha.type, lw.w_ssm_alpha.ptr, rk.d_norm, rk.d_alpha_raw, hv_local,     cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.w_ssm_beta.type,  lw.w_ssm_beta.ptr,  rk.d_norm, rk.d_beta_raw,  hv_local,     cfg.n_embd, M);
-
-                    launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, rk.d_beta, rk.d_g, M, hv_local);
-                    if (snap_rows == 0) {
-                        launch_conv1d_silu_split(q, rk.d_qkv, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
-                        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
-                        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-                        launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta, lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, S, r * hv_local);
-                    } else {
-                        const size_t cd = static_cast<size_t>(conv_dim_loc), qk = static_cast<size_t>(qk_dim);
-                        const size_t vd = static_cast<size_t>(v_dim_loc), hv = static_cast<size_t>(hv_local);
-                        for (int j = 0; j < M; ++j) {
-                            const size_t uj = static_cast<size_t>(j);
-                            launch_conv1d_silu_split(q, rk.d_qkv + uj * cd, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q + uj * qk,
-                                                     rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, 1, qk_dim, v_dim_loc);
-                            if (j < snap_rows) q.memcpy(slab_conv(r, j, l), lw.conv_state, slab_conv_bytes());
-                        }
-                        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
-                        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-                        for (int j = 0; j < M; ++j) {
-                            const size_t uj = static_cast<size_t>(j);
-                            launch_gdn_step(q, rk.d_gdn_q + uj * qk, rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, rk.d_g + uj * hv,
-                                            rk.d_beta + uj * hv, lw.ssm_state, rk.d_gdn_out + uj * vd, 1, H_k, hv_local, S, r * hv_local);
-                            if (j < snap_rows) q.memcpy(slab_ssm(r, j, l), lw.ssm_state, slab_ssm_bytes());
-                        }
-                    }
-                    launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
-                    if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
-                    else         launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+        // TP > 1: the whole trunk in ONE run_parallel (2 * n_trunk collectives without a host dispatch each). Verify
+        // mode is thread-local, so each worker re-enters the caller's VerifyScope (same kernels as the TP = 1 path).
+        const bool verify = ::b70::detail::verify_mode_flag();
+        allreduce.run_parallel([&](int r) {
+            ::b70::VerifyScope vs(verify);
+            ProfAccum* const rpr = (r == 0) ? pr : nullptr;   // ProfAccum is single-threaded: rank 0 records
+            auto& q = devs[r].q;
+            for (int l = 0; l < n_trunk; ++l) {
+                {
+                    Qwen35ProfSpan ps(q, rpr, layer_kind(l));
+                    attn_half(r, l);
                 }
-            }
-            if (tp > 1) allreduce.sum_and_add_residual(devs, partial_ptrs, x_ptrs, x_elems);
-
-            for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                const auto& lw = rk.layers[l];
-
-                launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                invalidate_rotation(rk);
-                if (lw.is_moe) {
-                    int e_lo = r * exp_local;
-                    int e_hi = e_lo + exp_local;
-                    launch_prism_gemm(q, rk, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
-                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
-                    float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
-                    launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
-                                   lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                                   rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst_moe,
-                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
-
-                    if (lw.has_shexp && r == 0) {
-                        int sff = lw.w_gate_shexp.N;
-                        launch_prism_gemm(q, rk, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
-                        launch_prism_gemm(q, rk, lw.w_up_shexp.type,   lw.w_up_shexp.ptr,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
-                        launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
-                        launch_prism_gemm(q, rk, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
-                        launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
-                    }
-                } else {
-                    launch_prism_gemm(q, rk, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
-                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
-                    if (tp == 1) launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
-                    else         launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
+                {
+                    Qwen35ProfSpan ps(q, rpr, "tp_allreduce");
+                    allreduce_rank(r);
                 }
+                {
+                    Qwen35ProfSpan ps(q, rpr, "ffn");
+                    ffn_half(r, l);
+                }
+                Qwen35ProfSpan ps(q, rpr, "tp_allreduce");
+                allreduce_rank(r);
             }
-            if (tp > 1) allreduce.sum_and_add_residual(devs, partial_ptrs, x_ptrs, x_elems);
-        }
+        });
     }
 
     // ---- Wave-12C: official Qwen3.5 / 3.8 nextn MTP drafting (qwen35_mtp.hpp). One sequence. The drafter runs on
@@ -914,6 +1041,7 @@ public:
         ti.n_embd = cfg.n_embd; ti.n_ff = cfg.n_ff; ti.n_heads = cfg.n_heads; ti.n_kv_heads = cfg.n_kv_heads;
         ti.head_dim = cfg.head_dim; ti.rope_dim = cfg.rope_dim; ti.vocab = cfg.vocab_size; ti.max_ctx = max_ctx;
         ti.n_trunk = n_trunk; ti.rope_theta = cfg.rope_theta; ti.rms_eps = cfg.rms_eps;
+        ti.lm_head_type = ranks[0].lm_head.type;
         mtp_ = std::make_unique<Qwen35Mtp>(devs[0], path, ti);
         d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
         d_vlogits = devs[0].alloc_dev<float>(static_cast<size_t>(Qwen35Mtp::MAX_DRAFT + 1) * cfg.vocab_size);
@@ -930,8 +1058,9 @@ public:
         mtp_k_ = k;
         mtp_h_valid_ = false;
         std::fprintf(stderr, "[Qwen35] spec=qwen35-mtp(k=%d) drafter=%s (blk.%d nextn, reuses target tok_embd + lm_head; "
-                             "drafter %.0f MiB, GDN slabs %d x %.0f MiB per card, VRAM total %.2f GiB)\n",
-                     mtp_k_, path.c_str(), n_trunk, static_cast<double>(mtp_->vram_bytes) / (1024.0 * 1024.0), slab_rows_,
+                             "%s; drafter %.0f MiB, GDN slabs %d x %.0f MiB per card, VRAM total %.2f GiB)\n",
+                     mtp_k_, path.c_str(), n_trunk, mtp_->layout_summary().c_str(),
+                     static_cast<double>(mtp_->vram_bytes) / (1024.0 * 1024.0), slab_rows_,
                      static_cast<double>(slab_row_elems() * sizeof(float)) / (1024.0 * 1024.0),
                      static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
     }
@@ -965,18 +1094,24 @@ public:
             return;
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);
+        ProfStep prof_step(this, prof_decode_, 1);
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
         int32_t toks[Qwen35Mtp::MAX_DRAFT + 1];
         toks[0] = cur_tok;
-        mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1);
+        {
+            Qwen35ProfSpan ps(q0, active_prof_, "mtp_draft");
+            mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1);
+        }
         const int M = 1 + k;
         {
             ::b70::VerifyScope vs;
             run_trunk(toks, M, k);
+            Qwen35ProfSpan ps(q0, active_prof_, "mtp_verify");   // target lm_head over the 1 + k rows (full vocab)
             launch_rmsnorm(q0, r0.d_x, r0.output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
             launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
         }
+        Qwen35ProfSpan pick_span(q0, active_prof_, "mtp_verify");
         int32_t tgt[Qwen35Mtp::MAX_DRAFT + 1];
         if (sampling_active()) {
             uint64_t abs_pos[Qwen35Mtp::MAX_DRAFT + 1];
@@ -994,6 +1129,7 @@ public:
             q0.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
             q0.wait_and_throw();
         }
+        pick_span.end();
         int acc = 0;
         while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
         int commit = acc + 1;
@@ -1018,10 +1154,15 @@ public:
         cur_pos = P + commit;
         mtp_h_valid_ = false;
         hc.on_tokens(1, toks, commit);
-        // Drafter K/V rows [P, P + commit) from the target's own rows (overwrites the speculative draft rows).
-        mtp_->resync(q0, r0.tok_embd, toks, d_vnorm, commit, P);
+        // Drafter K/V rows [P + 1, P + commit) from the target's own rows (overwrites the speculative draft rows; row
+        // P was already written by draft() from the same (cur_tok, d_h) pair, so it is not recomputed).
+        {
+            Qwen35ProfSpan ps(q0, active_prof_, "mtp_resync");
+            mtp_->resync_after_draft(q0, r0.tok_embd, toks, d_vnorm, commit, P);
+        }
         for (int r = 1; r < tp; ++r) devs[r].q.wait_and_throw();
         mtp_h_valid_ = true;
+        prof_step.tokens = commit;
         if (out_drafted) *out_drafted = k;
         if (out_accepted) *out_accepted = commit - 1;
         ++mtp_req_steps_;
@@ -1031,6 +1172,45 @@ public:
     }
 
 private:
+    // ---- Wave-13A B70_PROF=1 buckets (Gemma4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset).
+    // Decode rows: embed, gdn_step, attn, ffn, tp_allreduce (rank 0's GPU span of each collective: producer skew +
+    // barrier + reduce + residual add), lm_head, mtp_draft, mtp_verify, mtp_resync. M > 1 forwards go to prefill.
+    const bool prof_on_ = b70_prof_enabled();
+    ProfAccum prof_prefill_{"qwen35_prefill", prof_on_};
+    ProfAccum prof_decode_{"qwen35_decode", prof_on_};
+    ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_trunk and the MTP calls read it
+    struct ProfStep {
+        Qwen35Graph* g = nullptr;
+        ProfAccum* acc = nullptr;
+        int tokens = 1;
+        std::chrono::steady_clock::time_point t0{};
+        int uncaught = 0;
+        ProfStep(Qwen35Graph* gg, ProfAccum& a, int toks) : g(gg), tokens(toks) {
+            if (!a.on || gg->active_prof_) return;   // a nested forward (MTP fallback) joins the outer step
+            acc = &a;
+            gg->active_prof_ = acc;
+            uncaught = std::uncaught_exceptions();
+            t0 = std::chrono::steady_clock::now();
+        }
+        ~ProfStep() {
+            if (!acc) return;
+            g->active_prof_ = nullptr;
+            if (std::uncaught_exceptions() != uncaught) {
+                acc->pending.clear();
+                return;
+            }
+            try {
+                for (auto& d : g->devs) d.q.wait();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                acc->collect(ms, tokens);
+            } catch (...) {
+                acc->pending.clear();
+            }
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+
     size_t slab_conv_elems() const noexcept { return static_cast<size_t>(conv_dim_loc) * 3u; }
     size_t slab_ssm_elems() const noexcept { return static_cast<size_t>(hv_local) * S * S; }
     size_t slab_conv_bytes() const noexcept { return slab_conv_elems() * sizeof(float); }
