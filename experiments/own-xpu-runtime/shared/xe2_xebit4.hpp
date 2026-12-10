@@ -3576,7 +3576,7 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
         namespace es = sycl::ext::intel::esimd;
         const int wg = static_cast<int>(it.get_group(0));
         const int n0 = ROW_SPLIT ? (wg % (sff / NT)) * NT : wg * NT;
-        const int row0 = ROW_SPLIT ? wg / (sff / NT) : 0;
+        const int row0 = ROW_SPLIT ? (wg / (sff / NT)) * M_CONST : 0;
         const int tid = static_cast<int>(it.get_local_id(0));
         if (n0 >= sff) return;
 
@@ -3764,10 +3764,22 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
         // while the current one computes (load timing only; same arithmetic and order). Card-4 cold-DRAM: M = 1
         // 1.06-1.08x, M = 3 1.00x, M = 8 0.91x, hence M = 1 only.
         // Wave-9O: M=6 at sff=128 fills 96 WGs with one row per WG. Per-row arithmetic and KS reduction are unchanged.
-        if constexpr (M_CONST == 6) {
+        // Wave-9S: extend that 128-GRF row split to M=2..8 at sff=128/256. At sff=256, two rows per WG are
+        // fastest for M=6/8; every other width uses one row per WG. Card-5 40-layer cold-DRAM ABBA: 1.02-1.85x.
+        if constexpr (M_CONST >= 2 && M_CONST <= 8) {
             if (sff == 128) {
-                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 6u * 8u, 8u),
+                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * M_CONST * 8u, 8u),
                     ShexpGateUpSwigluXeBit4EsimdKernel<1, 8, 8, false, true>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+                return;
+            }
+            if (sff == 256) {
+                if constexpr (M_CONST == 6 || M_CONST == 8) {
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * (M_CONST / 2) * 8u, 8u),
+                        ShexpGateUpSwigluXeBit4EsimdKernel<2, 8, 8, false, true>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+                } else {
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * M_CONST * 8u, 8u),
+                        ShexpGateUpSwigluXeBit4EsimdKernel<1, 8, 8, false, true>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
+                }
                 return;
             }
         }

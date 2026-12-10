@@ -16,6 +16,7 @@
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
 #include "gemma4_ple_ops.hpp"
+#include "gemma4_shared_kv_ops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,8 +95,17 @@ public:
     int wide_slots = 1;
     int slot_ctx = 8192;
     bool q8_kv = false;
+    bool fuse_shared_kv_norm = false;
     bool has_moe = false;
     bool has_ple = false;
+    const bool skip_kv_shared_suffix = [] {
+        const char* env = std::getenv("B70_GEMMA4_SKIP_KV_SHARED_SUFFIX");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    const bool trim_ple_token_staging = [] {
+        const char* env = std::getenv("B70_GEMMA4_TRIM_PLE_STAGING");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     int n_layer_kv_from_start = 0;
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
@@ -163,6 +173,8 @@ public:
             throw std::runtime_error("Invalid GPU card index " + std::to_string(card));
         }
         dev = DeviceContext(gpus[card], card);
+        const char* fuse_env = std::getenv("B70_GEMMA4_FUSE_SHARED_KV_NORM");
+        fuse_shared_kv_norm = dev.q.is_in_order() && !(fuse_env && fuse_env[0] == '0' && fuse_env[1] == '\0');
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         const MappedFile* mf = &gguf.file;
@@ -354,7 +366,8 @@ public:
         d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
-        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
+        // Single-sequence calls score one row; wide calls reject B > wide_slots.
+        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
         if (has_ple) {
             h_ple_stage.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_tok  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
@@ -403,7 +416,7 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
-        run_layers(tokens, nullptr, nullptr, M, false);
+        run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         if (!compute_logits) return -1;
@@ -450,6 +463,11 @@ public:
     }
 
 private:
+    const bool stop_at_last_kv_write = [] {
+        const char* env = std::getenv("B70_GEMMA4_STOP_AT_LAST_KV_WRITE");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+
 #if defined(B70_HAS_L0_BCS_INTEROP)
     // Wide kernels index flat [slot, position, head, dim] arrays. Group layers
     // by row size so their per-sequence VA stride matches that indexing exactly.
@@ -550,7 +568,19 @@ private:
 #endif
     }
 
-    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide) {
+    // Only the block-local host decoders covered by #239's prefix parity check.
+    static bool gemma4_ple_can_decode_prefix(uint32_t type, int width) {
+        switch (type) {
+            case GGML_F32: case GGML_F16: case GGML_BF16:
+            case GGML_Q4_0: case GGML_Q8_0:
+            case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ4_XS:
+                return width > 0 && static_cast<size_t>(width) % ggml_block_elems(type) == 0;
+            default:
+                return false;
+        }
+    }
+
+    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide, bool kv_only = false) {
         auto& q = dev.q;
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
@@ -562,6 +592,11 @@ private:
         } else {
             ensure_vmm_kv(0, cur_pos + M);
         }
+        const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
+        const bool prefix_ple = has_ple && trim_ple_token_staging && !wide && kv_only &&
+            n_layer_kv_from_start < cfg.n_layers &&
+            gemma4_ple_can_decode_prefix(ple_emb_type, writer_ple_dim);
+        const int token_dim = prefix_ple ? writer_ple_dim : ple_total_dim;
         if (has_ple) {
             for (int m = 0; m < M; ++m) {
                 const int32_t tok = tokens[m];
@@ -570,8 +605,8 @@ private:
                 }
                 const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
                 dequant_row(ple_emb_type, src,
-                            h_ple_stage.data() + static_cast<size_t>(m) * ple_total_dim,
-                            ple_total_dim);
+                            h_ple_stage.data() + static_cast<size_t>(m) * token_dim,
+                            token_dim);
             }
         }
         try {
@@ -580,7 +615,7 @@ private:
                 q.memcpy(d_slots, slots, sizeof(int32_t) * M);
                 q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
             }
-            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * ple_total_dim * sizeof(float));
+            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * token_dim * sizeof(float));
             q.wait_and_throw();
         } catch (...) {
             try { q.wait(); } catch (...) {}
@@ -594,29 +629,47 @@ private:
             const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
             const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
             const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
-            prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                                      M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+            if (prefix_ple) {
+                prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                    M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
+            } else {
+                prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                    M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+            }
         }
 
-        for (int l = 0; l < cfg.n_layers; ++l) {
+        // A no-logits call only retains KV. All writers are in the prefix;
+        // the shared suffix reads KV and only updates per-call scratch.
+        const bool write_only_tail = !wide && kv_only && stop_at_last_kv_write &&
+                                     n_layer_kv_from_start < cfg.n_layers && q.is_in_order();
+        const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
+        for (int l = 0; l < layer_limit; ++l) {
             const auto& lw = layers[l];
             const auto& kv_src = layers[lw.kv_source];
+            const bool last_write_only = write_only_tail && lw.has_kv && l + 1 == layer_limit;
             const int q_dim = cfg.n_heads * lw.head_dim;
             const int kv_dim = lw.n_kv_heads * lw.head_dim;
             const float* rf = lw.is_swa ? nullptr : rope_freqs;
             const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
             launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
-            launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
+            if (!last_write_only) {
+                launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
+                launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
+            }
 
             if (lw.has_kv) {
                 launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
-                if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
-                else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+                if (fuse_shared_kv_norm && !lw.has_wv) {
+                    prof_emit(launch_gemma4_shared_kv_rmsnorm(q, d_k, d_v, lw.k_norm,
+                                                             M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
+                } else {
+                    if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
+                    else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
 
-                launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-                launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                    launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                    launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                }
             }
 
             if (wide) {
@@ -634,11 +687,15 @@ private:
                                                     d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             } else {
-                launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                if (!last_write_only)
+                    launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
                 if (lw.has_kv) {
                     launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
                     if (!q8_kv) launch_kv_write_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
                     else        launch_kv_write_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                    // No remaining reader needs this layer's query or residual;
+                    // the in-order queue still owns completion of the KV write.
+                    if (last_write_only) return;
                 }
                 if (!q8_kv) {
                     launch_gqa_attn_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,

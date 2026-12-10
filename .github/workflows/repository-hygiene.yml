@@ -27,10 +27,20 @@ jobs:
         working-directory: experiments/own-xpu-runtime/b70-engine/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Test LFM3 inline embedding on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_inline_embedding.py
+      - name: Test Gemma4 logits capacity on CPU
+        timeout-minutes: 2
+        run: python3 -B tests/test_gemma4_logits_capacity.py
       - name: Test benchmark receipt gates
         working-directory: scripts
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_bench_openai_realistic_suite test_bench_qwen4_localmaxxing
+      - name: Test Gemma4 PLE prefix staging on CPU
+        timeout-minutes: 2
+        run: python3 -B tests/test_gemma4_ple_prefix_staging.py
       - name: Test cold long-context benchmark receipts
         working-directory: scripts
         timeout-minutes: 2
@@ -39,6 +49,10 @@ jobs:
         run: python3 -B tools/check-repository-hygiene.py --event-json "$GITHUB_EVENT_PATH"
       - name: Lint Inkling2 DO-NOT-REPEAT schema
         run: python3 -B experiments/own-xpu-runtime/inkling2/scripts/lint-do-not-repeat.py
+      - name: Test LFM3 paged-KV growth on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_vmm_growth_clear.py
       - name: Test Inkling verifier cost override on CPU
         working-directory: experiments/own-xpu-runtime/b70-engine
         run: |
@@ -60,3 +74,7 @@ jobs:
             c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
           done
+      - name: Test LFM3 paged-KV reset on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_vmm_reset.py

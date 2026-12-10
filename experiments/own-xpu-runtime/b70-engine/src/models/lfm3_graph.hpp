@@ -431,6 +431,19 @@ public:
         for (const Layer& lw : layers) {
             if (lw.conv_state) dev->q.memset(lw.conv_state, 0, sizeof(float) * 6 * cfg.n_embd);
         }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        // Experimental: the pool retains a copy of dev->q. Both convolution
+        // clears above and all accesses to these mappings are ordered on it.
+        static const bool batch_vmm_reset = [] {
+            const char* flag = std::getenv("B70_LFM3_BATCH_VMM_RESET");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        if (vmm_kv && batch_vmm_reset) {
+            vmm_committed_pos = 0;  // also invalidate the prefix if unmapping throws
+            vmm_kv->release_all_slots();
+            return;
+        }
+#endif
         dev->q.wait_and_throw();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (vmm_kv) {
@@ -454,8 +467,9 @@ public:
         if (M > max_ctx - cur_pos) throw std::out_of_range("LFM3 context limit exceeded");
         validate_token_ids(tokens, M, cfg.vocab_size);
         ensure_vmm_kv(cur_pos + M);
-        run_layers(tokens, M);
-        cur_pos += M;
+        const bool inline_tokens = inline_logits_embedding && compute_logits && M <= 8;
+        run_layers(tokens, M, inline_tokens);
+        if (!inline_tokens) cur_pos += M;
         if (!compute_logits) return -1;
 
         const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
@@ -466,6 +480,7 @@ public:
         int32_t next = 0;
         dev->q.memcpy(&next, d_argmax, sizeof(next));
         dev->q.wait_and_throw();
+        if (inline_tokens) cur_pos += M;
         return next;
     }
 
@@ -531,9 +546,14 @@ private:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_kv || end_pos <= vmm_committed_pos) return;
         const size_t needed = static_cast<size_t>(end_pos) * vmm_row_bytes;
+        // Experiment: each attention layer overwrites its new K and V rows on
+        // the in-order queue before any causal attention read. Keep the pool's
+        // normal synchronous clear unless explicitly testing this LFM3 path.
+        const char* skip_clear = std::getenv("B70_LFM3_SKIP_NEW_KV_CLEAR");
+        const bool zero_new = !(skip_clear && skip_clear[0] == '1' && skip_clear[1] == '\0');
         size_t common_end = static_cast<size_t>(max_ctx);
         for (int s = 0; s < vmm_slots; ++s) {
-            const size_t mapped = vmm_kv->ensure_committed(s, needed);
+            const size_t mapped = vmm_kv->ensure_committed(s, needed, zero_new);
             common_end = std::min(common_end, mapped / vmm_row_bytes);
         }
         vmm_committed_pos = static_cast<int>(common_end);
@@ -627,11 +647,21 @@ private:
         return scale;
     }
 
-    void run_layers(const int32_t* tokens, int M) {
+    void submit_embedding(const int32_t* tokens, int M, bool inline_tokens) {
+        if (inline_tokens) {
+            InlineTokens8 captured{};
+            std::copy_n(tokens, M, captured.ids);
+            launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, nullptr, d_x, M, cfg.n_embd, 1.0f, captured);
+            return;
+        }
         dev->q.memcpy(d_tokens, tokens, sizeof(int32_t) * static_cast<size_t>(M));
         // The caller may immediately reuse its pageable input, including after a no-logits chunk.
         dev->q.wait_and_throw();
         launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, 1.0f);
+    }
+
+    void run_layers(const int32_t* tokens, int M, bool inline_tokens) {
+        submit_embedding(tokens, M, inline_tokens);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
         for (int l = 0; l < cfg.n_layers; ++l) {
@@ -694,6 +724,10 @@ private:
     int kv_heads = 0;
     int kv_dim = 0;
     int cur_pos = 0;
+    const bool inline_logits_embedding = [] {
+        const char* env = std::getenv("B70_LFM3_INLINE_LOGITS_EMBED");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
     std::unique_ptr<DeviceContext> dev;
 #if defined(B70_HAS_L0_BCS_INTEROP)
     // Declared after dev so pages and VA are destroyed with the queue still alive.
