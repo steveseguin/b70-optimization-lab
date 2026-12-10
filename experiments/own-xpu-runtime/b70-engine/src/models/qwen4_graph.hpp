@@ -22,6 +22,7 @@
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
+#include "../../../shared/xe2_host_cache.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "../../../shared/xe2_vmm_kv.hpp"
@@ -320,6 +321,74 @@ inline sycl::event launch_ple_vram_gather(sycl::queue& q, const uint64_t* bases,
         out[g] = src[static_cast<size_t>(code & ((1u << PLE_VRAM_LOCAL_BITS) - 1u)) * units16 + u];
     });
 }
+
+#if defined(B70_HAS_L0_BCS_INTEROP)
+struct VmmCopyWordsK {
+    const uint32_t* src;
+    uint32_t* dst;
+    size_t n_words;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i < n_words) dst[i] = src[i];
+    }
+};
+
+struct VmmCopyBytesK {
+    const uint8_t* src;
+    uint8_t* dst;
+    size_t n_bytes;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i < n_bytes) dst[i] = src[i];
+    }
+};
+
+// Native Level Zero VMM reservations require compute-kernel access rather than direct memcpy
+// (see shared/xe2_vmm_kv.hpp); bounce through a regular sycl::malloc_device scratch buffer.
+inline void vmm_copy_host_dev(sycl::queue& q, bool to_dev, void* vmm_ptr, void* host_ptr, size_t bytes,
+                              uint8_t* scratch_dev, size_t scratch_bytes) {
+    if (bytes == 0) return;
+    if (!scratch_dev || scratch_bytes == 0) {
+        throw std::logic_error("Qwen4: missing device scratch buffer for VMM host transfer");
+    }
+    constexpr size_t kWg = 256u;
+    for (size_t off = 0; off < bytes; off += scratch_bytes) {
+        const size_t chunk = std::min(scratch_bytes, bytes - off);
+        uint8_t* vmm_c = static_cast<uint8_t*>(vmm_ptr) + off;
+        uint8_t* host_c = static_cast<uint8_t*>(host_ptr) + off;
+        const bool word_ok =
+            (((reinterpret_cast<uintptr_t>(vmm_c) | reinterpret_cast<uintptr_t>(scratch_dev) | chunk) & 3u) == 0u);
+        auto launch_k = [&](const uint8_t* s, uint8_t* d) {
+            if (word_ok) {
+                const size_t nw = chunk / 4u;
+                const size_t glob = ((nw + kWg - 1u) / kWg) * kWg;
+                q.parallel_for(sycl::nd_range<1>(glob, kWg),
+                               VmmCopyWordsK{reinterpret_cast<const uint32_t*>(s), reinterpret_cast<uint32_t*>(d), nw});
+            } else {
+                const size_t glob = ((chunk + kWg - 1u) / kWg) * kWg;
+                q.parallel_for(sycl::nd_range<1>(glob, kWg), VmmCopyBytesK{s, d, chunk});
+            }
+        };
+        if (to_dev) {
+            q.memcpy(scratch_dev, host_c, chunk);
+            launch_k(scratch_dev, vmm_c);
+        } else {
+            launch_k(vmm_c, scratch_dev);
+            q.memcpy(host_c, scratch_dev, chunk);
+        }
+    }
+}
+#endif
 // Per owner card gather state (one per TP rank). The device pointers are allocations of that rank's DeviceContext.
 struct PleVramCard {
     std::mutex mu;                    // one gather at a time per card (callers lock owners in ascending order)
@@ -1483,6 +1552,11 @@ public:
     std::vector<std::vector<int32_t>> slot_token_history;
     std::array<int, MAX_WIDE_MTP_SLOTS> slot_active_slab{};
     std::array<bool, MAX_WIDE_MTP_SLOTS> slot_has_mtp_h{};
+    HostPrefixCache host_cache;
+    bool host_cache_serve_mode = false;
+    bool host_cache_logged = false;
+    bool host_cache_warned = false;
+    PrefillCacheStats last_prefill{};
     std::vector<int32_t> ple_rows_buf;
     PageAlignedBuffer<float> ple_host_buf;
     PLERowCache ple_cache;
@@ -2057,6 +2131,7 @@ public:
         finish_init_runtime_buffers(total_layers_to_load);
         attach_dflash();
         ple_vram_init();
+        init_host_cache();
     }
 
     bool is_recurrent_layer(int l) const {
@@ -3707,6 +3782,7 @@ public:
         finish_init_runtime_buffers(total_layers_to_load);
         attach_dflash();
         ple_vram_init();
+        init_host_cache();
     }
 
 private:
@@ -4179,6 +4255,7 @@ public:
         cur_pos = 0;
         mtp_pos = 0;
         prefill_future_tokens = 0;
+        last_prefill = {};
         for (auto& h : slot_token_history) h.clear();
         slot_active_slab.fill(0);
         slot_has_mtp_h.fill(false);
@@ -4429,7 +4506,336 @@ public:
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
+    void set_serve_mode(bool serve) override {
+        host_cache_serve_mode = serve;
+        init_host_cache();
+    }
+
+    bool supports_host_prefill() const override { return true; }
+    PrefillCacheStats last_prefill_stats() const override { return last_prefill; }
+
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        last_prefill = {};
+        if (!tokens || n == 0) return -1;
+        if (n > static_cast<size_t>(std::max(0, max_ctx - cur_pos))) {
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        }
+        validate_token_ids(tokens, static_cast<int>(n), cfg.vocab_size);
+        const int eff_chunk = std::max(1, std::min(max_chunk, prefill_chunk_cap));
+
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        if (host_cache_active() && cur_pos == 0) {
+            const HostCacheKey key = current_host_cache_key();
+            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, n, /*touch=*/true)) {
+                const double rt0 = now_s();
+                try {
+                    restore_host_snapshot(*hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                last_prefill.restore_ms = (now_s() - rt0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) next_tok = hit->next_tok;
+            }
+        }
+
+        if (restored < n) {
+            struct FutureGuard {
+                Qwen4Graph* g;
+                ~FutureGuard() { g->set_prefill_future_tokens(0); }
+            } future_guard{this};
+            size_t off = restored;
+            while (off < n) {
+                const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(eff_chunk), n - off));
+                const bool is_last = (off + static_cast<size_t>(chunk) == n);
+                const size_t rem = n - (off + static_cast<size_t>(chunk));
+                set_prefill_future_tokens(
+                    rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                        ? std::numeric_limits<int>::max()
+                        : static_cast<int>(rem));
+                next_tok = forward_chunk(tokens + off, chunk, is_last);
+                off += static_cast<size_t>(chunk);
+            }
+            if (host_cache_active()) {
+                const double kt0 = now_s();
+                if (save_host_snapshot(next_tok)) {
+                    last_prefill.keep_ms = (now_s() - kt0) * 1e3;
+                }
+            }
+        }
+
+        last_prefill.restored = restored;
+        last_prefill.evaluated = n - restored;
+        return next_tok;
+    }
+
+    void finish_request() override {
+        df2_finish_request_stats();
+        if (host_cache_active()) {
+            (void)save_host_snapshot(/*next_tok=*/-1);
+        }
+    }
+
 private:
+    bool host_cache_active() const noexcept {
+        return wide_slots == 1 && host_cache.enabled();
+    }
+
+    void init_host_cache() {
+        const HostCacheEnvConfig ec = parse_host_cache_env(wide_slots, host_cache_serve_mode);
+        if (!host_cache_warned) {
+            if (ec.invalid_flag) {
+                std::fprintf(stderr, "[Qwen4] unknown B70_HOST_CACHE=%s; using auto\n", ec.raw_flag.c_str());
+                host_cache_warned = true;
+            }
+            if (ec.invalid_mb_flag) {
+                std::fprintf(stderr, "[Qwen4] invalid B70_HOST_CACHE_MB=%s; using default 1024 MiB\n",
+                             ec.raw_mb_flag.c_str());
+                host_cache_warned = true;
+            }
+            if (ec.invalid_min_flag) {
+                std::fprintf(stderr, "[Qwen4] invalid B70_HOST_CACHE_MIN=%s; using default 16 tokens\n",
+                             ec.raw_min_flag.c_str());
+                host_cache_warned = true;
+            }
+        }
+        host_cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
+        if (host_cache.enabled() && !host_cache_logged) {
+            host_cache_logged = true;
+            std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable)\n",
+                         host_cache.max_bytes() >> 20, host_cache.min_tokens());
+        }
+    }
+
+    HostCacheKey current_host_cache_key() const noexcept {
+        HostCacheKey k{};
+        k.quality_mode = static_cast<int>(quality_mode);
+        k.q8_kv = q8_kv;
+        k.moe_top_k = has_moe ? moe_top_k() : 0;
+        k.has_df2 = (df2 != nullptr);
+        k.has_mtp = (mtp_draft > 0);
+        k.esimd_hc_up = ::b70::esimd_hc_up_enabled();
+        k.xebit4_int8 = ::b70::xebit4_int8_prefill_enabled();
+        k.bf16_wire = (tp > 1) && (tp_p2p_on ? use_p2p_bf16(cfg.n_embd, devs[0].q)
+                                              : decode_wire_is_bf16(decode_wire_req, quality_mode));
+        k.decode_wire_req = static_cast<int32_t>(decode_wire_req);
+        return k;
+    }
+
+    template <class Fn>
+    size_t visit_rank_snapshot_slices(int r, int pos, bool has_mtp_state, int df2_lo, int df2_hi,
+                                      bool capture_mode, Fn&& fn) {
+        auto& rk = ranks[static_cast<size_t>(r)];
+        const int layer_end = (has_mtp_state && rk.layers.size() > static_cast<size_t>(n_trunk))
+            ? static_cast<int>(rk.layers.size()) : n_trunk;
+        size_t off = 0;
+        auto emit = [&](void* dev_ptr, size_t bytes, bool is_vmm_kv) {
+            if (bytes == 0 || dev_ptr == nullptr) return;
+            fn(dev_ptr, off, bytes, is_vmm_kv);
+            off += bytes;
+        };
+
+        for (int l = 0; l < layer_end; ++l) {
+            const auto& lw = rk.layers[static_cast<size_t>(l)];
+            if (lw.is_recurrent) continue;
+            const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
+            const size_t kv_dim = static_cast<size_t>(kv_loc) * static_cast<size_t>(cfg.head_dim);
+            const size_t kv_elems = static_cast<size_t>(pos) * kv_dim;
+            if (!q8_kv) {
+                emit(lw.k_f16, kv_elems * sizeof(sycl::half), true);
+                emit(lw.v_f16, kv_elems * sizeof(sycl::half), true);
+            } else {
+                emit(lw.k_q8, kv_elems * sizeof(int8_t), true);
+                emit(lw.k_sc, (kv_elems / 32u) * sizeof(sycl::half), false);
+                emit(lw.v_q8, kv_elems * sizeof(int8_t), true);
+                emit(lw.v_sc, (kv_elems / 32u) * sizeof(sycl::half), false);
+            }
+            if (lw.has_qsa && qsa_can_trigger) {
+                const size_t n_pooled = static_cast<size_t>(pos / kpool);
+                if (n_pooled > 0) {
+                    emit(lw.idx_k_pooled, n_pooled * static_cast<size_t>(idx_dim) * sizeof(sycl::half), false);
+                }
+                const int n_tail = pos % kpool;
+                if (n_tail > 0) {
+                    const int tail_start = (pos / kpool) * kpool;
+                    const int s0 = tail_start % raw_ring_cap;
+                    const int part1 = std::min(n_tail, raw_ring_cap - s0);
+                    const int part2 = n_tail - part1;
+                    emit(lw.idx_k_raw_ring + static_cast<size_t>(s0) * static_cast<size_t>(idx_dim),
+                         static_cast<size_t>(part1) * static_cast<size_t>(idx_dim) * sizeof(float), false);
+                    if (part2 > 0) {
+                        emit(lw.idx_k_raw_ring,
+                             static_cast<size_t>(part2) * static_cast<size_t>(idx_dim) * sizeof(float), false);
+                    }
+                }
+            }
+        }
+
+        if (n_rec_layers > 0) {
+            const int c_slab = capture_mode ? rk.active_conv_slab : 0;
+            const int s_slab = capture_mode ? rk.active_ssm_slab  : 0;
+            emit(rk.d_conv_state_slab + static_cast<size_t>(c_slab) * conv_snap_stride,
+                 conv_snap_stride * sizeof(float), false);
+            emit(rk.d_ssm_state_slab + static_cast<size_t>(s_slab) * ssm_snap_stride,
+                 ssm_snap_stride * sizeof(float), false);
+        }
+
+        {
+            const int p_slab = capture_mode ? rk.active_ple_slab : 0;
+            const size_t ple_conv_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
+            for (int l = 0; l < n_trunk; ++l) {
+                const auto& lw = rk.layers[static_cast<size_t>(l)];
+                if (lw.is_ple && lw.ple_conv_state != nullptr) {
+                    emit(lw.ple_conv_state + static_cast<size_t>(p_slab) * static_cast<size_t>(hc_dim) * 9u,
+                         ple_conv_bytes, false);
+                }
+            }
+        }
+
+        if (has_mtp_state && rk.d_last_h != nullptr) {
+            emit(rk.d_last_h, static_cast<size_t>(hc_dim) * sizeof(float), false);
+        }
+
+        if (df2 != nullptr && df2_hi > df2_lo) {
+            const int ring_n = df2_hi - df2_lo;
+            const int s0 = df2_lo & (qdf2::RING - 1);
+            const int part1 = std::min(ring_n, qdf2::RING - s0);
+            const int part2 = ring_n - part1;
+            for (int dl = 0; dl < qdf2::NL; ++dl) {
+                const auto& L = df2->rb[static_cast<size_t>(r)].L[static_cast<size_t>(dl)];
+                emit(L.ring_k + static_cast<size_t>(s0) * qdf2::KVD,
+                     static_cast<size_t>(part1) * qdf2::KVD * sizeof(sycl::half), false);
+                if (part2 > 0) {
+                    emit(L.ring_k,
+                         static_cast<size_t>(part2) * qdf2::KVD * sizeof(sycl::half), false);
+                }
+                emit(L.ring_v + static_cast<size_t>(s0) * qdf2::KVD,
+                     static_cast<size_t>(part1) * qdf2::KVD * sizeof(sycl::half), false);
+                if (part2 > 0) {
+                    emit(L.ring_v,
+                         static_cast<size_t>(part2) * qdf2::KVD * sizeof(sycl::half), false);
+                }
+            }
+        }
+
+        return off;
+    }
+
+    void copy_slice_rank(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool is_vmm_kv) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        auto& rk = ranks[static_cast<size_t>(r)];
+        if (is_vmm_kv && rk.vmm_kv != nullptr) {
+            vmm_copy_host_dev(devs[r].q, to_dev, dev_ptr, host_ptr, bytes,
+                              reinterpret_cast<uint8_t*>(rk.d_qfull),
+                              rk.qfull_scratch_floats * sizeof(float));
+            return;
+        }
+#else
+        (void)is_vmm_kv;
+#endif
+        if (to_dev) devs[r].q.memcpy(dev_ptr, host_ptr, bytes);
+        else devs[r].q.memcpy(host_ptr, dev_ptr, bytes);
+    }
+
+    bool save_host_snapshot(int32_t next_tok) {
+        if (!host_cache_active()) return false;
+        const int pos = cur_pos;
+        if (pos < static_cast<int>(host_cache.min_tokens())) return false;
+        if (slot_token_history.empty() || slot_token_history[0].size() != static_cast<size_t>(pos)) return false;
+
+        const HostCacheKey key = current_host_cache_key();
+        const int df2_lo = df2 ? std::min(pos, std::max(df2_slots[0].valid_from, std::max(0, pos - qdf2::WIN))) : 0;
+        const int df2_hi = df2 ? pos : 0;
+
+        std::vector<size_t> rank_bytes;
+        size_t total_bytes = 0;
+        HostCacheEntry entry;
+        try {
+            rank_bytes.assign(static_cast<size_t>(tp), 0);
+            for (int r = 0; r < tp; ++r) {
+                const size_t rb = visit_rank_snapshot_slices(
+                    r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
+                    [](void*, size_t, size_t, bool) noexcept {});
+                if (rb > std::numeric_limits<size_t>::max() - total_bytes) return false;
+                rank_bytes[static_cast<size_t>(r)] = rb;
+                total_bytes += rb;
+            }
+
+            const auto& hist = slot_token_history[0];
+            if (!host_cache.prepare_slot(key, hist.data(), hist.size(), total_bytes, next_tok)) {
+                return false;
+            }
+
+            entry.key = key;
+            entry.tokens = hist;
+            entry.next_tok = next_tok;
+            entry.df2_valid_from = df2_lo;
+            entry.df2_ring_lo = df2_lo;
+            entry.df2_ring_hi = df2_hi;
+            entry.rank_blobs.resize(static_cast<size_t>(tp));
+            for (int r = 0; r < tp; ++r) {
+                entry.rank_blobs[static_cast<size_t>(r)].resize(rank_bytes[static_cast<size_t>(r)]);
+            }
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+
+        allreduce.run_parallel([&](int r) {
+            uint8_t* dst_base = entry.rank_blobs[static_cast<size_t>(r)].data();
+            visit_rank_snapshot_slices(
+                r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
+                [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                    copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
+                });
+            devs[r].q.wait_and_throw();
+        });
+
+        try {
+            return host_cache.insert(std::move(entry));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    void restore_host_snapshot(const HostCacheEntry& entry) {
+        const int pos = static_cast<int>(entry.tokens.size());
+        if (pos <= 0 || pos > max_ctx) {
+            throw std::runtime_error("Qwen4: invalid cached prefix length");
+        }
+        allreduce.run_parallel([&](int r) {
+            ensure_vmm_kv_rank(r, 0, pos);
+            auto& rk = ranks[static_cast<size_t>(r)];
+            rk.reducer_phase = 0;
+            rk.active_conv_slab = 0;
+            rk.active_ssm_slab = 0;
+            rk.active_ple_slab = 0;
+            rk.dc_used = false;
+            uint8_t* src_base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
+            visit_rank_snapshot_slices(
+                r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
+                [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                    copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
+                });
+            devs[r].q.wait_and_throw();
+        });
+
+        cur_pos = pos;
+        mtp_pos = entry.key.has_mtp ? pos : 0;
+        slot_token_history[0] = entry.tokens;
+        slot_active_slab.fill(0);
+        slot_has_mtp_h.fill(false);
+        df2_slots[0] = {};
+        df2_slots[0].valid_from = entry.df2_valid_from;
+        lk_shadow.reset();
+        lk_yield = qdf2::kLookupYieldInit;
+        lookup.clear();
+        if (lookup.enabled()) {
+            lookup.sync(slot_token_history[0].data(), pos);
+        }
+    }
+
     bool prefill_pipeline_available() const {
         // Wave-8Y: the pipelined path taps DFlash-2 per micro-batch (df2_capture_rows), so plain and DFlash-2 runs
         // prefill through the same micro-batch schedule. It needs the drafter's tap rows to hold a whole chunk.

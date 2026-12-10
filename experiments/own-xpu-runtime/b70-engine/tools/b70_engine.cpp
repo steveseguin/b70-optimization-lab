@@ -488,7 +488,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             std::printf("@@DONE %d %.2f%s\n", gen_n, ms,
                         cmd == "G2" && context_limit ? " reason=context" : "");
             std::fflush(stdout);
-            if constexpr (requires { eng.finish_request(); }) eng.finish_request();
+            if constexpr (requires { eng.finish_request(); }) {
+                try {
+                    eng.finish_request();
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[b70_engine] WARN: finish_request failed: %s\n", e.what());
+                    needs_reset = true;
+                    pending_tok = -1;
+                }
+            }
         } else {
             reply("@@ERR unknown_cmd");
         }
@@ -1593,7 +1601,7 @@ int main(int argc, char** argv) {
         auto tok = load_tokenizer();
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve);
         return run_loaded(eng, tok.get());
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

@@ -9,6 +9,7 @@
 
 #define B70_SHARED_HOST_ONLY 1
 #include "platform.hpp"
+#include "xe2_host_cache.hpp"
 #include "gguf.hpp"
 #include "safetensors.hpp"
 #include "tokenizer.hpp"
@@ -5688,6 +5689,224 @@ static void test_wave8y_qsa_decode() {
     wave8y::test_unified_update_bits();
 }
 
+static void test_wave9r_host_prefix_cache() {
+    using b70::HostCacheEntry;
+    using b70::HostCacheKey;
+    using b70::HostPrefixCache;
+    using b70::PageAlignedBuffer;
+
+    // 1. Environment parsing & restoration guard
+    {
+        struct EnvGuard {
+            const char* name;
+            std::string old_val;
+            bool had = false;
+            explicit EnvGuard(const char* n) : name(n) {
+                if (const char* v = std::getenv(n)) {
+                    had = true;
+                    old_val = v;
+                }
+            }
+            ~EnvGuard() {
+                if (had) setenv(name, old_val.c_str(), 1);
+                else unsetenv(name);
+            }
+        } g_mode("B70_HOST_CACHE"), g_mb("B70_HOST_CACHE_MB"), g_min("B70_HOST_CACHE_MIN");
+
+        unsetenv("B70_HOST_CACHE");
+        unsetenv("B70_HOST_CACHE_MB");
+        unsetenv("B70_HOST_CACHE_MIN");
+
+        auto c_auto_1 = b70::parse_host_cache_env(1, true);
+        assert(c_auto_1.enabled && c_auto_1.max_bytes == (size_t(1024) << 20) && c_auto_1.min_tokens == 16 && !c_auto_1.invalid_flag);
+        auto c_auto_cli = b70::parse_host_cache_env(1, false);
+        assert(!c_auto_cli.enabled && c_auto_cli.max_bytes == 0);
+        auto c_auto_w = b70::parse_host_cache_env(4, true);
+        assert(!c_auto_w.enabled && c_auto_w.max_bytes == 0);
+
+        setenv("B70_HOST_CACHE", "0", 1);
+        assert(!b70::parse_host_cache_env(1, true).enabled);
+        setenv("B70_HOST_CACHE", "1", 1);
+        assert(b70::parse_host_cache_env(1, false).enabled); // explicit opt-in works in CLI too
+        assert(b70::parse_host_cache_env(1, true).enabled);
+        assert(!b70::parse_host_cache_env(2, true).enabled); // single-slot only
+
+        setenv("B70_HOST_CACHE_MB", "0", 1);
+        assert(!b70::parse_host_cache_env(1, true).enabled);
+        setenv("B70_HOST_CACHE_MB", "2048", 1);
+        assert(b70::parse_host_cache_env(1, true).enabled);
+        assert(b70::parse_host_cache_env(1, true).max_bytes == (size_t(2048) << 20));
+        setenv("B70_HOST_CACHE_MB", "512M", 1);
+        auto c_bad_mb = b70::parse_host_cache_env(1, true);
+        assert(c_bad_mb.invalid_mb_flag && c_bad_mb.enabled && c_bad_mb.max_bytes == (size_t(1024) << 20));
+        setenv("B70_HOST_CACHE_MB", "9999999999999999999999999", 1);
+        auto c_ovf_mb = b70::parse_host_cache_env(1, true);
+        assert(c_ovf_mb.invalid_mb_flag && c_ovf_mb.enabled && c_ovf_mb.max_bytes == (size_t(1024) << 20));
+        unsetenv("B70_HOST_CACHE_MB");
+
+        setenv("B70_HOST_CACHE_MIN", "abc", 1);
+        auto c_bad_min = b70::parse_host_cache_env(1, true);
+        assert(c_bad_min.invalid_min_flag && c_bad_min.min_tokens == 16);
+        unsetenv("B70_HOST_CACHE_MIN");
+
+        setenv("B70_HOST_CACHE", "bogus", 1);
+        auto c_bad = b70::parse_host_cache_env(1, true);
+        assert(c_bad.invalid_flag && c_bad.enabled);
+        auto c_bad_cli = b70::parse_host_cache_env(1, false);
+        assert(c_bad_cli.invalid_flag && !c_bad_cli.enabled);
+    }
+
+    auto make_tokens = [](int base, size_t n) {
+        std::vector<int32_t> t(n);
+        for (size_t i = 0; i < n; ++i) t[i] = base + static_cast<int32_t>(i);
+        return t;
+    };
+    auto make_entry = [](const HostCacheKey& key, const std::vector<int32_t>& toks,
+                         const std::vector<size_t>& rank_sizes, int32_t next_tok, uint8_t seed) {
+        HostCacheEntry e;
+        e.key = key;
+        e.tokens = toks;
+        e.next_tok = next_tok;
+        e.rank_blobs.resize(rank_sizes.size());
+        for (size_t r = 0; r < rank_sizes.size(); ++r) {
+            e.rank_blobs[r].resize(rank_sizes[r]);
+            assert(reinterpret_cast<uintptr_t>(e.rank_blobs[r].data()) % b70::PAGE_ALIGN_BYTES == 0);
+            for (size_t i = 0; i < rank_sizes[r]; ++i) {
+                e.rank_blobs[r][i] = static_cast<uint8_t>((seed + r * 31 + i) & 0xFFu);
+            }
+        }
+        return e;
+    };
+
+    HostCacheKey k_lossless{};
+    k_lossless.quality_mode = 0;
+    k_lossless.has_df2 = true;
+
+    // 2. Prefix matching, longest-prefix selection, causal midpoint rejection, and next_tok == -1 safety
+    {
+        HostPrefixCache cache(true, 16384, 16);
+        auto t64 = make_tokens(100, 64);
+        auto t32 = std::vector<int32_t>(t64.begin(), t64.begin() + 32);
+        auto t16 = std::vector<int32_t>(t64.begin(), t64.begin() + 16);
+        auto t15 = std::vector<int32_t>(t64.begin(), t64.begin() + 15);
+
+        // Below min_tokens (15 < 16): skipped cleanly
+        assert(!cache.prepare_slot(k_lossless, t15.data(), t15.size(), 256, 55));
+        assert(!cache.insert(make_entry(k_lossless, t15, {256}, 55, 1)));
+        assert(cache.entry_count() == 0);
+
+        assert(cache.prepare_slot(k_lossless, t16.data(), t16.size(), 256, 1016));
+        assert(cache.insert(make_entry(k_lossless, t16, {128, 128}, 1016, 2)));
+        assert(cache.prepare_slot(k_lossless, t32.data(), t32.size(), 512, 1032));
+        assert(cache.insert(make_entry(k_lossless, t32, {256, 256}, 1032, 3)));
+        assert(cache.prepare_slot(k_lossless, t64.data(), t64.size(), 1024, -1));
+        assert(cache.insert(make_entry(k_lossless, t64, {512, 512}, -1, 4)));
+        assert(cache.used_bytes() == 256 + 512 + 1024);
+
+        // Prompt extending t64 -> hits longest saved prefix (64)
+        auto t80 = make_tokens(100, 80);
+        const auto* hit80 = cache.find_longest_prefix(k_lossless, t80.data(), t80.size());
+        assert(hit80 != nullptr && hit80->tokens.size() == 64 && hit80->next_tok == -1);
+        assert(hit80->rank_blobs.size() == 2 && hit80->rank_blobs[0][0] == 4);
+
+        // Prompt diverging at index 40 -> falls back to exact full snapshot 32 (never midpoint 40!)
+        auto t48_div = t80;
+        t48_div.resize(48);
+        t48_div[40] = 999999;
+        const auto* hit48 = cache.find_longest_prefix(k_lossless, t48_div.data(), t48_div.size());
+        assert(hit48 != nullptr && hit48->tokens.size() == 32);
+
+        // Exact-length query on t64 whose saved next_tok == -1 -> MUST NOT return -1; falls back to 32!
+        const auto* hit64_exact = cache.find_longest_prefix(k_lossless, t64.data(), t64.size());
+        assert(hit64_exact != nullptr && hit64_exact->tokens.size() == 32 && hit64_exact->next_tok == 1032);
+
+        // Exact-length query on t32 whose saved next_tok == 1032 -> hits 32 with eval=0!
+        const auto* hit32_exact = cache.find_longest_prefix(k_lossless, t32.data(), t32.size());
+        assert(hit32_exact != nullptr && hit32_exact->tokens.size() == 32 && hit32_exact->next_tok == 1032);
+
+        // Shorter query than shortest saved snapshot (10 < 16) -> miss (GDN causal invariant!)
+        assert(cache.find_longest_prefix(k_lossless, t64.data(), 10) == nullptr);
+
+        // Divergence inside shortest prefix -> miss
+        auto t32_bad = t32;
+        t32_bad[0] = -7;
+        assert(cache.find_longest_prefix(k_lossless, t32_bad.data(), t32_bad.size()) == nullptr);
+        t32_bad = t32;
+        t32_bad[15] = -7;
+        assert(cache.find_longest_prefix(k_lossless, t32_bad.data(), t32_bad.size()) == nullptr);
+
+        // 3. Key isolation across quality / KV / speculative / wire levers
+        HostCacheKey k_other = k_lossless;
+        k_other.quality_mode = 1;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.q8_kv = true;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.moe_top_k = 6;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.has_df2 = false;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.has_mtp = true;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.esimd_hc_up = true;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+        k_other = k_lossless;
+        k_other.bf16_wire = true;
+        assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
+
+        // Deduplication + next_tok upgrade without redundant GPU capture
+        assert(!cache.prepare_slot(k_lossless, t32.data(), t32.size(), 512, -1));
+        assert(!cache.prepare_slot(k_lossless, t64.data(), t64.size(), 1024, 1064));
+        const auto* hit64_now = cache.find_longest_prefix(k_lossless, t64.data(), t64.size());
+        assert(hit64_now != nullptr && hit64_now->tokens.size() == 64 && hit64_now->next_tok == 1064);
+    }
+
+    // 4. Strict byte-budget LRU eviction BEFORE allocation + oversize skip
+    {
+        HostPrefixCache cache(true, 1000, 16);
+        auto tA = make_tokens(1000, 16);
+        auto tB = make_tokens(2000, 16);
+        auto tC = make_tokens(3000, 16);
+        auto tD = make_tokens(4000, 16);
+
+        assert(cache.prepare_slot(k_lossless, tA.data(), tA.size(), 400, 11));
+        assert(cache.insert(make_entry(k_lossless, tA, {400}, 11, 10)));
+        assert(cache.prepare_slot(k_lossless, tB.data(), tB.size(), 400, 22));
+        assert(cache.insert(make_entry(k_lossless, tB, {400}, 22, 20)));
+        assert(cache.used_bytes() == 800 && cache.entry_count() == 2);
+
+        // Touch A -> A becomes MRU, B becomes LRU
+        assert(cache.find_longest_prefix(k_lossless, tA.data(), tA.size()) != nullptr);
+
+        // Prepare C (450 B): MUST evict LRU (B) BEFORE allocating C!
+        assert(cache.prepare_slot(k_lossless, tC.data(), tC.size(), 450, 33));
+        assert(cache.used_bytes() == 400 && cache.entry_count() == 1 && cache.evictions() == 1);
+        assert(cache.find_longest_prefix(k_lossless, tB.data(), tB.size()) == nullptr);
+        assert(cache.find_longest_prefix(k_lossless, tA.data(), tA.size()) != nullptr);
+        assert(cache.insert(make_entry(k_lossless, tC, {450}, 33, 30)));
+        assert(cache.used_bytes() == 850 && cache.entry_count() == 2);
+
+        // Oversize D (1200 > 1000): skips cleanly without evicting A or C!
+        assert(!cache.prepare_slot(k_lossless, tD.data(), tD.size(), 1200, 44));
+        assert(!cache.insert(make_entry(k_lossless, tD, {1200}, 44, 40)));
+        assert(cache.skips_oversize() == 2);
+        assert(cache.used_bytes() == 850 && cache.entry_count() == 2);
+        assert(cache.find_longest_prefix(k_lossless, tA.data(), tA.size()) != nullptr);
+        assert(cache.find_longest_prefix(k_lossless, tC.data(), tC.size()) != nullptr);
+
+        // Shrink budget on non-empty cache -> evicts LRU cleanly without unsigned underflow
+        cache.configure(true, 500, 16);
+        assert(cache.used_bytes() == 450 && cache.entry_count() == 1);
+        assert(cache.find_longest_prefix(k_lossless, tC.data(), tC.size()) != nullptr);
+    }
+
+    std::printf("[PASS] Wave-9R HostPrefixCache (4KiB pageable RAM, exact prefix & causal guard, key isolation, pre-alloc LRU, oversize skip)\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -5727,6 +5946,7 @@ int main() {
     test_wave8x_gdn_fused_plan();
     test_wave8x_codex_fixes();
     test_wave8y_qsa_decode();
+    test_wave9r_host_prefix_cache();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_fixture();

@@ -10,6 +10,13 @@
 
 namespace b70 {
 
+struct PrefillCacheStats {
+    size_t restored = 0;
+    size_t evaluated = 0;
+    double restore_ms = 0.0;
+    double keep_ms = 0.0;
+};
+
 class ModelGraph {
 public:
     virtual ~ModelGraph() = default;
@@ -22,6 +29,12 @@ public:
     // immediately before any generation/draft step; graphs with finite drafter KV windows
     // (e.g. Qwen4 DFlash-2) may skip populating drafter context rows outside that window.
     virtual void set_prefill_future_tokens(int /*n_future_tokens*/) {}
+    // Optional graph-managed prompt prefill with host-RAM prefix reuse and request-end state keep.
+    virtual void set_serve_mode(bool /*serve*/) {}
+    virtual bool supports_host_prefill() const { return false; }
+    virtual int32_t prefill_tokens(const int32_t* /*tokens*/, size_t /*n*/, int /*max_chunk*/) { return -1; }
+    virtual PrefillCacheStats last_prefill_stats() const { return {}; }
+    virtual void finish_request() {}
 
     // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
     virtual bool supports_mtp() const { return false; }

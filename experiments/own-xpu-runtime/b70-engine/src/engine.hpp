@@ -60,6 +60,7 @@ public:
     QualityMode mode = QualityMode::Lossless;
     int cur_pos = 0;
     size_t total_vram_bytes = 0;
+    PrefillCacheStats last_prefill{};
 
     std::unique_ptr<ModelGraph> graph;
 
@@ -72,7 +73,8 @@ public:
                     const std::string& dflash_dir = "", int spec_k = -1,
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
-                    DecodeWire decode_wire = DecodeWire::Auto, const std::string& mtp_weights = {})
+                    DecodeWire decode_wire = DecodeWire::Auto, const std::string& mtp_weights = {},
+                    bool serve_mode = false)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -167,6 +169,7 @@ public:
             }
         }
 
+        if (graph) graph->set_serve_mode(serve_mode);
         total_vram_bytes = graph->total_vram_bytes();
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
@@ -281,6 +284,11 @@ public:
     void reset() {
         graph->reset();
         cur_pos = 0;
+        last_prefill = {};
+    }
+
+    void finish_request() {
+        if (graph) graph->finish_request();
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
@@ -290,9 +298,16 @@ public:
     }
 
     int32_t prefill(const std::vector<int32_t>& toks) {
+        last_prefill = {};
         if (toks.empty()) return -1;
         const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
+        if (graph && graph->supports_host_prefill()) {
+            const int32_t next_tok = graph->prefill_tokens(toks.data(), toks.size(), max_chunk);
+            cur_pos = graph->current_pos();
+            last_prefill = graph->last_prefill_stats();
+            return next_tok;
+        }
         struct PrefillFutureGuard {
             ModelGraph* g;
             ~PrefillFutureGuard() { if (g) g->set_prefill_future_tokens(0); }
@@ -312,6 +327,8 @@ public:
             next_tok = forward_chunk(toks.data() + off, chunk, is_last);
             off += chunk;
         }
+        last_prefill.restored = 0;
+        last_prefill.evaluated = toks.size();
         return next_tok;
     }
 
