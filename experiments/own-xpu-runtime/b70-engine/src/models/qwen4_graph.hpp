@@ -5648,10 +5648,12 @@ private:
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
         } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
-            float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide,
+            const bool can_fuse_xebit4_qkv = !kv_only && Md <= 6 && (2 * q_dim_loc) % 32 == 0 &&
+                kv_dim_loc % 32 == 0 && cfg.n_embd % 64 == 0;
+            float* rot = (tp > 1 && can_fuse_xebit4_qkv) ? nullptr : dpas_m8_rotation(q, M, cfg.n_embd, wide,
                 {{lw.wq, 2 * q_dim_loc}, {lw.wk, kv_dim_loc}, {lw.wv, kv_dim_loc}}, nullptr, false);
             bool rot_ready = xe_reuse && Md < 8;
-            if (!rot && !kv_only && Md <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
+            if (!rot && can_fuse_xebit4_qkv) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
                 launch_xebit4_qkv_gemv_esimd(q,
                     lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,

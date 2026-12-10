@@ -27,6 +27,7 @@
 #include "../../../shared/xe2_df2_attn.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/xe2_q40p_dpas_m8.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -43,9 +44,16 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace b70::qdf2 {
+
+// The target verifies every proposal, including when lossless mode selects the drafter.
+inline bool trunk_dpas_m8_enabled(int rows) {
+    static const bool enabled = ::b70::env_flag("B70_DF2_DPAS_M8", true);
+    return enabled && rows >= 6 && rows <= 8;
+}
 
 inline constexpr int QSG = 16;               // sub-group width
 inline constexpr int KVS = 2 * KVD;          // 512: fused [k | v] row stride
@@ -2118,8 +2126,8 @@ public:
             for (int l = 0; l < NL; ++l) {
                 auto& L = b.L[static_cast<size_t>(l)];
                 cproj_conv0(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, Mb);
-                project_draft(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
-                ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
+                project_trunk(q, L.wq, b.xc, b.qb, Mb);
+                project_trunk_kv(q, L.wkv, b.xc, b.kvb, Mb);
                 {
                     float* qb = b.qb;
                     float* kvb = b.kvb;
@@ -2135,17 +2143,17 @@ public:
                 if (attn_fast_)         attn_fast(q, b, L, P0, lo, nctx, nk, Mb, scale, slot);
                 else if (attn_rh_ == 8) attn_fused<8>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale, off);
                 else                    attn_fused<ATTN_RH>(q, b, L, P0, lo, nctx, nk, span, nch, Mb, scale, off);
-                project_draft(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                project_trunk(q, L.wo, b.ah, b.ao, Mb);
                 conv_res_norm(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh, Mb, 0, eps);
 
                 cproj_conv0(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, Mb);
-                project_draft(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                project_trunk(q, L.wgu, b.xc, b.gu, Mb);
                 {
                     const size_t total = static_cast<size_t>(Mb) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
                 }
-                project_draft(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                project_trunk(q, L.wdown, b.act, b.ao, Mb);
                 if (l + 1 < NL) conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm, b.hh, Mb, 0, eps);
                 else            conv_res_norm(q, b.ao, b.dyn, L.mlp_base, b.x, b.final_norm, y1, Mb, 1, eps);
             }
@@ -2157,8 +2165,8 @@ public:
                 ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
                 ::b70::launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.attn_base, b.xc, Mb, 0, false);
-                project_draft(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, Mb);
-                ::b70::launch_gemm(q, L.wkv.type, L.wkv.ptr, b.xc, b.kvb, KVS, E, Mb);
+                project_trunk(q, L.wq, b.xc, b.qb, Mb);
+                project_trunk_kv(q, L.wkv, b.xc, b.kvb, Mb);
                 {
                     float* qb = b.qb;
                     float* kvb = b.kvb;
@@ -2190,20 +2198,20 @@ public:
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
                                                     AttnCombK{pO, pM, pL, b.ah, nch, rows_cov}));
                 }
-                project_draft(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, Mb);
+                project_trunk(q, L.wo, b.ah, b.ao, Mb);
                 conv(q, b.ao, b.dyn, L.attn_base, b.x, Mb, 1, true);
 
                 // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
                 ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
                 ::b70::launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.mlp_base, b.xc, Mb, 0, false);
-                project_draft(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, Mb);
+                project_trunk(q, L.wgu, b.xc, b.gu, Mb);
                 {
                     const size_t total = static_cast<size_t>(Mb) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
                 }
-                project_draft(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, Mb);
+                project_trunk(q, L.wdown, b.act, b.ao, Mb);
                 conv(q, b.ao, b.dyn, L.mlp_base, b.x, Mb, 1, true);
             }
 
@@ -2346,7 +2354,7 @@ public:
         return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
     }
 
-    // Batched multi-slot DFlash-2 trunk + LM head + per-row top-16 across n_act active slots (0-ULP bit-identical).
+    // Batched multi-slot DFlash-2 trunk + LM head + per-row top-16 across n_act active slots.
     void forward_topk_batch_rank(int r, sycl::queue& q, const BatchSlotDesc* items, int n_act,
                                  const ::b70::DevWeight& tok_embd, const LmSlice* lms,
                                  ::b70::ProfAccum* pr = nullptr) {
@@ -2410,8 +2418,8 @@ public:
                 auto& L = b.L[static_cast<size_t>(l)];
                 cproj_conv0_batch(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, b.batch_row_local,
                                   mbs.data(), args.row_off, n_act, m_tot);
-                project_draft_batch(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, mbs.data(), n_act, m_tot);
-                launch_kpar_runs(q, L.wkv, b.xc, b.kvb, KVS, E, mbs.data(), n_act, 8);
+                project_trunk(q, L.wq, b.xc, b.qb, m_tot, mbs.data(), n_act);
+                project_trunk_kv(q, L.wkv, b.xc, b.kvb, m_tot, mbs.data(), n_act);
                 {
                     float* qb = b.qb;
                     float* kvb = b.kvb;
@@ -2441,20 +2449,20 @@ public:
                         else                attn_fused<ATTN_RH>(q, b, L, items[j].P0, sp.lo, sp.nctx, nk, span, nch, mb, scale, ring_off, roff);
                     }
                 }
-                project_draft_batch(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wo, b.ah, b.ao, m_tot, mbs.data(), n_act);
                 conv_res_norm_batch(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh,
                                     b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
 
                 cproj_conv0_batch(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, b.batch_row_local,
                                   mbs.data(), args.row_off, n_act, m_tot);
-                project_draft_batch(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wgu, b.xc, b.gu, m_tot, mbs.data(), n_act);
                 {
                     const size_t total = static_cast<size_t>(m_tot) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG),
                                                     SiluMulK{b.gu, b.act, m_tot}));
                 }
-                project_draft_batch(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wdown, b.act, b.ao, m_tot, mbs.data(), n_act);
                 if (l + 1 < NL) {
                     conv_res_norm_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm,
                                         b.hh, b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
@@ -2469,8 +2477,8 @@ public:
                 ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, m_tot, E, eps);
                 launch_kpar_runs(q, L.attn_cproj, b.hh, b.dyn, CPROJ, E, mbs.data(), n_act, 8);
                 conv_batch(q, b.hh, b.dyn, L.attn_base, b.xc, b.batch_row_local, m_tot, 0, false);
-                project_draft_batch(q, L.wq.type, L.wq.ptr, b.xc, b.qb, QD, E, mbs.data(), n_act, m_tot);
-                launch_kpar_runs(q, L.wkv, b.xc, b.kvb, KVS, E, mbs.data(), n_act, 8);
+                project_trunk(q, L.wq, b.xc, b.qb, m_tot, mbs.data(), n_act);
+                project_trunk_kv(q, L.wkv, b.xc, b.kvb, m_tot, mbs.data(), n_act);
                 {
                     float* qb = b.qb;
                     float* kvb = b.kvb;
@@ -2515,20 +2523,20 @@ public:
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * rows_cov * HD, HD),
                                                     AttnCombK{pO, pM, pL, ah, nch, rows_cov}));
                 }
-                project_draft_batch(q, L.wo.type, L.wo.ptr, b.ah, b.ao, E, QD, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wo, b.ah, b.ao, m_tot, mbs.data(), n_act);
                 conv_batch(q, b.ao, b.dyn, L.attn_base, b.x, b.batch_row_local, m_tot, 1, true);
 
                 ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, m_tot, E, eps);
                 launch_kpar_runs(q, L.mlp_cproj, b.hh, b.dyn, CPROJ, E, mbs.data(), n_act, 8);
                 conv_batch(q, b.hh, b.dyn, L.mlp_base, b.xc, b.batch_row_local, m_tot, 0, false);
-                project_draft_batch(q, L.wgu.type, L.wgu.ptr, b.xc, b.gu, GU, E, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wgu, b.xc, b.gu, m_tot, mbs.data(), n_act);
                 {
                     const size_t total = static_cast<size_t>(m_tot) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG),
                                                     SiluMulK{b.gu, b.act, m_tot}));
                 }
-                project_draft_batch(q, L.wdown.type, L.wdown.ptr, b.act, b.ao, E, F, mbs.data(), n_act, m_tot);
+                project_trunk(q, L.wdown, b.act, b.ao, m_tot, mbs.data(), n_act);
                 conv_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.batch_row_local, m_tot, 1, true);
             }
             for (int j = 0; j < n_act; ++j) {
@@ -2784,6 +2792,32 @@ private:
                 }
             }
         }
+    }
+
+    // Test the full projection before the legacy batched path splits rows by slot.
+    void project_trunk(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
+                       int rows, const int* counts = nullptr, int n_items = 0) const {
+        if (w.type == ::b70::GGML_Q4_0_P && trunk_dpas_m8_enabled(rows)) {
+            if (auto ev = ::b70::q40p_dpas_m8::launch_q40p(q, w.ptr, x, y, w.N, w.K, rows)) {
+                ::b70::prof_emit(std::move(*ev));
+                return;
+            }
+        }
+        if (counts) project_draft_batch(q, w.type, w.ptr, x, y, w.N, w.K, counts, n_items, rows);
+        else        project_draft(q, w.type, w.ptr, x, y, w.N, w.K, rows);
+    }
+
+    // K and V are concatenated into one row-major Q8_0_P matrix in the quantized drafter.
+    void project_trunk_kv(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
+                          int rows, const int* counts = nullptr, int n_items = 0) const {
+        if (w.type == ::b70::GGML_Q8_0_P && trunk_dpas_m8_enabled(rows)) {
+            if (auto ev = ::b70::q40p_dpas_m8::launch_q80p(q, w.ptr, x, y, w.N, w.K, rows)) {
+                ::b70::prof_emit(std::move(*ev));
+                return;
+            }
+        }
+        if (counts) launch_kpar_runs(q, w, x, y, w.N, w.K, counts, n_items, 8);
+        else        ::b70::launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
     }
 
     // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.

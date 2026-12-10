@@ -705,4 +705,181 @@ private:
     }
 };
 
+// ---- Wave-15G: native 3D M-RoPE for the text model's picture rows (Qwen35Graph, B70_QWEN35_MROPE, default 1) ----
+// GGUF: qwen35.rope.dimension_sections = [11, 11, 10, 0] with rope.dimension_count = 64 (key_length 256) on
+// Qwen3.8-27B Q8_0. llama.cpp llama_model_rope_type gives QWEN35 / QWEN35MOE / QWEN3VL LLAMA_ROPE_TYPE_IMROPE
+// (interleaved) and QWEN2VL MROPE (contiguous). ggml_mrope_cache_init picks the position axis of rotary pair i from
+// sector = i % (s0 + s1 + s2 + s3):
+//   interleaved: sector % 3 == 1 && sector < 3 s1 -> h; sector % 3 == 2 && sector < 3 s2 -> w;
+//                sector % 3 == 0 && sector < 3 s0 -> t; otherwise e
+//   contiguous:  [0, s0) t, [s0, s0 + s1) h, [s0 + s1, s0 + s1 + s2) w, otherwise e
+// [11, 11, 10, 0] interleaved over 32 pairs: t = 0, 3, ..., 30 (11), h = 1, 4, ..., 31 (11), w = 2, 5, ..., 29 (10).
+// Pair i keeps its 1D frequency theta^(-2 i / rope_dim); only its position is per axis, so a row with
+// t == h == w == e rotates exactly as the 1D rope does at that position.
+inline constexpr int MROPE_AXES = 4;   // t, h, w, e (e: the fourth ggml section; Qwen3-VL leaves it empty)
+
+inline constexpr int mrope_axis(int i, int s0, int s1, int s2, int s3, bool interleaved) noexcept {
+    const int sector = i % (s0 + s1 + s2 + s3);
+    if (interleaved) {
+        if (sector % 3 == 1 && sector < 3 * s1) return 1;
+        if (sector % 3 == 2 && sector < 3 * s2) return 2;
+        if (sector % 3 == 0 && sector < 3 * s0) return 0;
+        return 3;
+    }
+    if (sector < s0) return 0;
+    if (sector < s0 + s1) return 1;
+    if (sector < s0 + s1 + s2) return 2;
+    return 3;
+}
+static_assert(mrope_axis(0, 11, 11, 10, 0, true) == 0 && mrope_axis(1, 11, 11, 10, 0, true) == 1 &&
+              mrope_axis(2, 11, 11, 10, 0, true) == 2 && mrope_axis(29, 11, 11, 10, 0, true) == 2 &&
+              mrope_axis(30, 11, 11, 10, 0, true) == 0 && mrope_axis(31, 11, 11, 10, 0, true) == 1);
+static_assert(mrope_axis(10, 16, 24, 24, 0, false) == 0 && mrope_axis(16, 16, 24, 24, 0, false) == 1 &&
+              mrope_axis(40, 16, 24, 24, 0, false) == 2);
+
+// The rope layout of the text model. Usable when the sections cover every rotary pair once with t, h and w only.
+struct MropeLayout {
+    int s[MROPE_AXES] = {0, 0, 0, 0};
+    bool interleaved = true;
+    // "" when the layout fits rope_dim, else why not.
+    std::string check(int rope_dim) const {
+        for (int v : s)
+            if (v < 0) return "negative section";
+        if (s[3] != 0) return "a fourth (e) section is not supported";
+        const int64_t sum = int64_t(s[0]) + int64_t(s[1]) + int64_t(s[2]) + int64_t(s[3]);
+        if (sum <= 0) return "no sections";
+        if (rope_dim <= 0 || rope_dim % 2 || sum != int64_t(rope_dim / 2))
+            return "sections sum " + std::to_string(sum) + " != rope_dim / 2 = " + std::to_string(rope_dim / 2);
+        for (int i = 0; i < rope_dim / 2; ++i)
+            if (mrope_axis(i, s[0], s[1], s[2], s[3], interleaved) == 3) return "pair " + std::to_string(i) + " has no axis";
+        return {};
+    }
+};
+
+// A registered picture as the position planner sees it: ids [first_id, first_id + grid_t * grid_h * grid_w), one
+// merged row each, in (t, h, w) raster order (Encoder::encode's merged-row order; grid_t = 1 for a still picture).
+struct MropePicture {
+    int32_t first_id = 0;
+    int grid_t = 1, grid_h = 0, grid_w = 0;
+};
+
+// Rope positions of a sequence with pictures, HF Qwen3-VL get_rope_index rules: a text row at sequence index s rotates
+// at p = s + delta on all axes; a picture run that starts at sequence index s0 has base = s0 + delta and its row
+// (ti, hi, wi) rotates at (base + ti, base + hi, base + wi); the text after it continues at base + max(t, h, w extent),
+// so delta += extent - rows when the run closes. A run is the longest stretch of consecutive ids of one picture; it
+// may span forward chunks (closed by the next row that does not continue it). Plain host code (no SYCL).
+class MropePlanner {
+public:
+    void reset() noexcept { *this = MropePlanner{}; }
+    // No picture row seen since reset(): text rotates at its sequence index (the unchanged 1D path).
+    bool idle() const noexcept { return delta_ == 0 && !run_open_; }
+    int delta() const noexcept { return delta_; }
+    bool run_open() const noexcept { return run_open_; }
+
+    // Plans sequence rows [seq0, seq0 + M) with token ids ids[0, M). lookup(m) returns the MropePicture of row m or
+    // nullptr for a text row. pos receives the axis-major positions pos[a * M + m] (a = t, h, w, e; e = t). Returns
+    // true when every row is text: those rows rotate at the contiguous 1D positions pos0 + m (pos0 = seq0 + delta).
+    template <class Lookup>
+    bool plan(int seq0, int M, const int32_t* ids, Lookup&& lookup, std::vector<int32_t>& pos, int& pos0) {
+        if (M <= 0 || !ids) throw std::invalid_argument("qwen35 mrope: bad rows");
+        pos.resize(size_t(MROPE_AXES) * size_t(M));
+        bool all_text = true;
+        for (int m = 0; m < M; ++m) {
+            const MropePicture* pic = lookup(m);
+            const int s = seq0 + m;
+            if (!pic) {
+                close();
+                const int p = s + delta_;
+                for (int a = 0; a < MROPE_AXES; ++a) pos[size_t(a) * M + size_t(m)] = p;
+                continue;
+            }
+            all_text = false;
+            const int32_t id = ids[m];
+            const int64_t plane = int64_t(pic->grid_h) * pic->grid_w;
+            const int64_t k = int64_t(id) - pic->first_id;
+            if (pic->grid_t < 1 || pic->grid_h < 1 || pic->grid_w < 1 || k < 0 || k >= plane * pic->grid_t)
+                throw std::out_of_range("qwen35 mrope: picture row outside its grid");
+            if (!run_open_ || run_first_id_ != pic->first_id || id != run_next_id_) {
+                close();
+                run_open_ = true;
+                run_first_id_ = pic->first_id;
+                run_base_ = s + delta_;
+                run_rows_ = 0;
+                run_extent_ = 0;
+            }
+            const int ti = int(k / plane), hi = int((k % plane) / pic->grid_w), wi = int(k % pic->grid_w);
+            pos[size_t(0) * M + size_t(m)] = run_base_ + ti;
+            pos[size_t(1) * M + size_t(m)] = run_base_ + hi;
+            pos[size_t(2) * M + size_t(m)] = run_base_ + wi;
+            pos[size_t(3) * M + size_t(m)] = run_base_ + ti;
+            run_extent_ = std::max({run_extent_, ti + 1, hi + 1, wi + 1});
+            ++run_rows_;
+            run_next_id_ = id + 1;
+        }
+        pos0 = seq0 + delta_;
+        return all_text;
+    }
+
+private:
+    void close() noexcept {
+        if (!run_open_) return;
+        delta_ += run_extent_ - run_rows_;
+        run_open_ = false;
+    }
+    int delta_ = 0;            // rope position - sequence index for the text after every closed run
+    bool run_open_ = false;
+    int32_t run_first_id_ = 0, run_next_id_ = 0;
+    int run_base_ = 0, run_rows_ = 0, run_extent_ = 0;
+};
+
+namespace detail {
+// NeoX-pair M-RoPE in place on buf [M][n_heads][head_dim] (first rope_dim dims rotated), axis-major positions
+// pos [4][M]. Same frequency and rotation arithmetic as xe2_ops launch_rope (neox, no rope factors), so a row with
+// equal axes is the 1D result.
+template <bool Interleaved>
+struct MRope : Props {
+    float* buf;
+    const int32_t* pos;
+    int M, n_heads, head_dim, rope_dim, s0, s1, s2, s3;
+    float theta;
+    void operator()(sycl::nd_item<1> it) const {
+        const int half = rope_dim / 2;
+        const int total = M * n_heads * half;
+        const int g = static_cast<int>(it.get_global_id(0));
+        if (g >= total) return;
+        const int i = g % half;
+        const int tmp = g / half;
+        const int h = tmp % n_heads;
+        const int m = tmp / n_heads;
+        const int axis = mrope_axis(i, s0, s1, s2, s3, Interleaved);
+        const int p = pos[axis * M + m];
+        const float freq = sycl::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
+        const float angle = static_cast<float>(p) * freq;
+        const float c = sycl::cos(angle);
+        const float s = sycl::sin(angle);
+        float* row = buf + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+        const float x0 = row[i], x1 = row[i + half];
+        row[i] = x0 * c - x1 * s;
+        row[i + half] = x0 * s + x1 * c;
+    }
+};
+}  // namespace detail
+
+// d_pos: device [4][M] from MropePlanner::plan, already copied (in-order queue: the copy runs first).
+inline void launch_mrope(sycl::queue& q, float* buf, const int32_t* d_pos, int M, int n_heads, int head_dim,
+                         int rope_dim, float theta, const MropeLayout& lay) {
+    if (!q.is_in_order()) throw std::invalid_argument("qwen35 mrope: queue must be in-order");
+    if (M <= 0 || n_heads <= 0 || rope_dim <= 0 || rope_dim % 2 || rope_dim > head_dim)
+        throw std::invalid_argument("qwen35 mrope: bad shape");
+    if (auto err = lay.check(rope_dim); !err.empty())
+        throw std::invalid_argument("qwen35 mrope: invalid layout (" + err + ")");
+    const size_t items = size_t(M) * size_t(n_heads) * size_t(rope_dim / 2);
+    if (lay.interleaved)
+        q.parallel_for(detail::flat_range(items), detail::MRope<true>{{}, buf, d_pos, M, n_heads, head_dim, rope_dim,
+                                                                       lay.s[0], lay.s[1], lay.s[2], lay.s[3], theta});
+    else
+        q.parallel_for(detail::flat_range(items), detail::MRope<false>{{}, buf, d_pos, M, n_heads, head_dim, rope_dim,
+                                                                        lay.s[0], lay.s[1], lay.s[2], lay.s[3], theta});
+}
+
 }  // namespace b70::q35_vision

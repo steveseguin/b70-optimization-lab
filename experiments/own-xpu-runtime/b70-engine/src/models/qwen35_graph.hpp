@@ -113,6 +113,7 @@ public:
 
         int32_t* d_tokens = nullptr;
         int32_t* d_argmax = nullptr;
+        int32_t* d_mrope_pos = nullptr;   // Wave-15G: [4][MAX_PREFILL_CHUNK] M-RoPE positions (attach_vision only)
         float* d_x = nullptr;
         float* d_norm = nullptr;
         float* d_rot = nullptr;
@@ -806,6 +807,7 @@ public:
     void reset() override {
         cur_pos = 0;
         last_prefill_had_picture_ = false;
+        mrope_.reset();
         mtp_h_valid_ = false;
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
@@ -922,6 +924,7 @@ public:
     }
     void hc_before_restore(int /*pos*/) {
         cur_pos = 0;
+        mrope_.reset();   // a host-cache prefix never holds a picture (picture prompts invalidate the cache)
         for (auto& rk : ranks) invalidate_rotation(rk);
     }
     void hc_after_restore(int pos) { cur_pos = pos; }
@@ -1004,6 +1007,13 @@ public:
             throw std::runtime_error("Qwen35: allreduce rows exceed the partial buffer");
 
         std::vector<int32_t> pic_clean;
+        // Wave-15G rope positions of these rows. Without a picture since reset() (or B70_QWEN35_MROPE=0) this stays the
+        // unchanged 1D launch_rope at cur_pos. Otherwise text rows use launch_rope at cur_pos + delta, and a chunk with
+        // picture rows uses the 3D kernel on the planned [4][M] positions. The planner state is committed on return.
+        int rope_pos0 = cur_pos;
+        bool rope3d = false;
+        bool mrope_planned = false;
+        q35_vision::MropePlanner mrope_next;
         {
             std::vector<PictureSpan> spans;
             const int32_t* lookup = tokens;
@@ -1025,6 +1035,17 @@ public:
                     spans.push_back({i, count, row->second.data});
                     i += count - 1;
                 }
+            }
+            if (mrope_on_ && (!spans.empty() || !mrope_.idle())) {
+                mrope_next = mrope_;
+                auto lookup = [&](int m) -> const q35_vision::MropePicture* {
+                    const int32_t t = tokens[m];
+                    if (t >= 0 && t < cfg.vocab_size) return nullptr;
+                    return &picture_rows.at(t).pic;   // every out-of-vocabulary row was found above
+                };
+                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0);
+                mrope_planned = true;
+                if (rope3d && spans.empty()) throw std::logic_error("Qwen35: 3D M-RoPE rows without a picture");
             }
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             try {
@@ -1048,6 +1069,15 @@ public:
                     last_prefill_had_picture_ = true;
                     hc.invalidate();
                     for (int r = 0; r < tp; ++r) write_picture_rows(r, spans);
+                }
+                if (rope3d) {
+                    if (M > MAX_PREFILL_CHUNK || mrope_host_.size() > size_t(q35_vision::MROPE_AXES) * MAX_PREFILL_CHUNK)
+                        throw std::invalid_argument("Qwen35: M-RoPE chunk exceeds MAX_PREFILL_CHUNK");
+                    // Ordinary pageable source (a member vector); the wait below runs because spans is not empty.
+                    for (int r = 0; r < tp; ++r) {
+                        if (!ranks[r].d_mrope_pos) throw std::logic_error("Qwen35: M-RoPE position buffer missing");
+                        devs[r].q.memcpy(ranks[r].d_mrope_pos, mrope_host_.data(), mrope_host_.size() * sizeof(int32_t));
+                    }
                 }
                 if (tp > 1 || !spans.empty()) {
                     for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
@@ -1076,8 +1106,13 @@ public:
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
 
-                launch_rope(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
-                launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, true, nullptr);
+                if (!rope3d) {
+                    launch_rope(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, rope_pos0, cfg.rope_theta, true, nullptr);
+                    launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, rope_pos0, cfg.rope_theta, true, nullptr);
+                } else {
+                    q35_vision::launch_mrope(q, rk.d_q, rk.d_mrope_pos, M, h_local,  cfg.head_dim, cfg.rope_dim, cfg.rope_theta, mrope_layout_);
+                    q35_vision::launch_mrope(q, rk.d_k, rk.d_mrope_pos, M, kv_local, cfg.head_dim, cfg.rope_dim, cfg.rope_theta, mrope_layout_);
+                }
 
                 if (!q8_kv) {
                     launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
@@ -1175,6 +1210,7 @@ public:
                 Qwen35ProfSpan ps(devs[0].q, pr, "ffn");
                 ffn_half(0, l);
             }
+            if (mrope_planned) mrope_ = mrope_next;
             return pic_clean;
         }
 
@@ -1202,6 +1238,7 @@ public:
                 allreduce_rank(r);
             }
         });
+        if (mrope_planned) mrope_ = mrope_next;
         return pic_clean;
     }
 
@@ -1390,8 +1427,10 @@ public:
     // ---- Wave-14B pictures (qwen35_vision.hpp): the Qwen3-VL image encoder on rank 0's card. A picture's rows are fed
     // as a fresh contiguous range of ids where the picture goes in the prompt (serve `I`, reply
     // "@@IMG <key> <rows> <first id> <seconds>[ cached]", the Inkling2Graph contract). The rows (projection_dim =
-    // n_embd floats each) live in ordinary host memory and replace the token embedding rows on every TP rank; the
-    // text positions stay 1D sequential (Phase-1: no M-RoPE for picture rows). Registered pictures survive reset() and
+    // n_embd floats each) live in ordinary host memory and replace the token embedding rows on every TP rank. Wave-15G:
+    // picture rows rotate with native 3D M-RoPE (q35_vision::MropePlanner: (t, h, w) = base + grid coordinates, the
+    // text after a picture at base + max extent, decode at cur_pos + delta); B70_QWEN35_MROPE=0, or a GGUF without
+    // usable rope.dimension_sections, keeps the Phase-1 1D sequential positions. Registered pictures survive reset() and
     // finish_request() (a prompt is encoded with I before its F), bounded by B70_QWEN35_VISION_HOST_MB (default
     // 256) MiB with least-recently-used eviction; the same key with other content is refused (image-id-collision).
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
@@ -1409,24 +1448,55 @@ public:
                 throw std::invalid_argument("B70_QWEN35_VISION_HOST_MB must be 16..65536");
             cap = size_t(v) << 20;
         }
+        // Wave-15G: interleaved M-RoPE (llama.cpp LLAMA_ROPE_TYPE_IMROPE for qwen35 / qwen35moe) from the GGUF's
+        // <arch>.rope.dimension_sections; anything unusable falls back to the Phase-1 1D positions.
+        q35_vision::MropeLayout lay;
+        lay.interleaved = true;
+        for (size_t a = 0; a < cfg.rope_sections.size() && a < size_t(q35_vision::MROPE_AXES); ++a)
+            lay.s[a] = cfg.rope_sections[a];
+        std::string why = cfg.rope_sections.empty() ? std::string("no rope.dimension_sections") : lay.check(cfg.rope_dim);
+        for (size_t a = q35_vision::MROPE_AXES; a < cfg.rope_sections.size() && why.empty(); ++a)
+            if (cfg.rope_sections[a] != 0) why = "more than 4 sections";
+        const bool mrope_req = env_flag("B70_QWEN35_MROPE", true);
+        const bool want_mrope = mrope_req && why.empty();
+        std::vector<size_t> prev_allocs(devs.size()), prev_vram(devs.size());
+        for (size_t r = 0; r < devs.size(); ++r) {
+            prev_allocs[r] = devs[r].allocs.size();
+            prev_vram[r] = devs[r].total_vram_bytes;
+        }
         auto& d = devs[0];
-        const size_t prev_allocs = d.allocs.size();
-        const size_t prev_vram = d.total_vram_bytes;
         try {
             vision_ = std::make_unique<q35_vision::Encoder>(mmproj, d, cfg.n_embd);
+            if (want_mrope)
+                for (int r = 0; r < tp; ++r)
+                    ranks[r].d_mrope_pos = devs[r].alloc_dev<int32_t>(size_t(q35_vision::MROPE_AXES) * MAX_PREFILL_CHUNK);
             d.q.wait_and_throw();
             vision_path_ = mmproj;
         } catch (...) {
-            try { d.q.wait(); } catch (...) {}
             vision_.reset();
-            while (d.allocs.size() > prev_allocs) {
-                sycl::free(d.allocs.back(), d.ctx);
-                d.allocs.pop_back();
+            for (size_t r = 0; r < devs.size(); ++r) {
+                auto& dr = devs[r];
+                try { dr.q.wait(); } catch (...) {}
+                ranks[r].d_mrope_pos = nullptr;
+                while (dr.allocs.size() > prev_allocs[r]) {
+                    sycl::free(dr.allocs.back(), dr.ctx);
+                    dr.allocs.pop_back();
+                }
+                dr.total_vram_bytes = prev_vram[r];
             }
-            d.total_vram_bytes = prev_vram;
             throw;
         }
         picture_host_cap_ = cap;
+        mrope_layout_ = lay;
+        mrope_on_ = want_mrope;
+        mrope_.reset();
+        if (mrope_on_)
+            std::fprintf(stderr, "[Qwen35] picture rows: native 3D M-RoPE (%s sections [%d, %d, %d, %d], rope_dim %d; "
+                                 "B70_QWEN35_MROPE=0 = Phase-1 1D positions)\n",
+                         lay.interleaved ? "interleaved" : "contiguous", lay.s[0], lay.s[1], lay.s[2], lay.s[3], cfg.rope_dim);
+        else
+            std::fprintf(stderr, "[Qwen35] picture rows: Phase-1 1D positions (%s)\n",
+                         mrope_req ? why.c_str() : "B70_QWEN35_MROPE=0");
     }
     bool has_vision() const { return bool(vision_); }
     size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() : 0; }
@@ -1466,6 +1536,10 @@ public:
         }
         Pic pic;
         pic.count = vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows);
+        pic.grid_w = geo.gw / q35_vision::MERGE;
+        pic.grid_h = geo.gh / q35_vision::MERGE;
+        if (pic.count != pic.grid_w * pic.grid_h)
+            throw std::logic_error("Qwen35Graph: picture rows do not match its merged grid");
         const size_t bytes = pic.rows.size() * sizeof(float);
         if (bytes > picture_host_cap_)
             throw std::invalid_argument("picture rows exceed B70_QWEN35_VISION_HOST_MB");
@@ -1486,7 +1560,8 @@ public:
         try {
             for (; id < end_id; ++id) {
                 const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
-                picture_rows.emplace(id, PictureRow{held.rows.data() + offset, end_id});
+                picture_rows.emplace(id, PictureRow{held.rows.data() + offset, end_id,
+                                                    q35_vision::MropePicture{held.first_id, 1, held.grid_h, held.grid_w}});
             }
         } catch (...) {
             while (id > held.first_id) picture_rows.erase(--id);
@@ -1514,16 +1589,23 @@ private:
         std::vector<float> rows;   // count x n_embd
         int32_t first_id = 0;
         int count = 0, w = 0, h = 0;
+        int grid_h = 0, grid_w = 0;   // merged rows per column / per row (count = grid_h * grid_w)
         uint64_t content = 0, used = 0;
     };
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
     std::string vision_path_;
     std::unordered_map<uint32_t, Pic> pics_;
-    struct PictureRow { const float* data; int32_t end_id; };
+    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; };
     struct PictureSpan { int row, count; const float* data; };
     std::unordered_map<int32_t, PictureRow> picture_rows;
     int32_t next_picture_id_ = picture_id0;
     bool last_prefill_had_picture_ = false;
+    // Wave-15G M-RoPE (attach_vision): layout from the GGUF, the committed planner state of this sequence and the host
+    // staging of one chunk's [4][M] positions (ordinary pageable memory).
+    bool mrope_on_ = false;
+    q35_vision::MropeLayout mrope_layout_;
+    q35_vision::MropePlanner mrope_;
+    std::vector<int32_t> mrope_host_;
     size_t picture_bytes_ = 0;
     size_t picture_host_cap_ = size_t(256) << 20;
     uint64_t picture_clock_ = 0;
