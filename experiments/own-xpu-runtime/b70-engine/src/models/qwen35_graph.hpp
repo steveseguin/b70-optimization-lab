@@ -12,12 +12,15 @@
 //     [gate; up] dense FFN GEMV (B70_QWEN35_FUSE_GU), DC-GDN MTP verify (one batched conv1d + gdn_step per layer on
 //     a state copy: full accept = pointer swap, partial accept = replay of the committed rows) and a vocab-sharded
 //     TP > 1 lm_head (B70_QWEN35_LM_SHARD) with a lowest-global-id greedy merge / multi-rank Philox sampler
+//   - B70_QWEN35_GDN_FUSED (default 1): one GDN core launch for S=128 decode, short verify and replay;
+//     eligible raw Q8_0 alpha/beta projections share the forward launch.
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/xe2_qwen35_gdn_fused.hpp"
 #include "ptq10_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
@@ -140,6 +143,7 @@ public:
         float* d_gdn_v = nullptr;
         float* d_gdn_out = nullptr;
         float* d_gdn_norm = nullptr;
+        uint32_t* qk_arrive = nullptr;   // [H_k], reused on this rank's in-order queue
 
         float* d_gate = nullptr;
         float* d_up = nullptr;
@@ -706,8 +710,13 @@ public:
         tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled() &&
                      std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); });
         tp_p2p_on = false;
+        const bool fuse_gdn = env_flag("B70_QWEN35_GDN_FUSED", true);
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];
+            if (fuse_gdn && qwen35_gdn::eligible(devs[r].q, S, H_k, hv_local, H_v, r * hv_local, 1)) {
+                rk.qk_arrive = devs[r].alloc_dev<uint32_t>(H_k);
+                devs[r].q.memset(rk.qk_arrive, 0, static_cast<size_t>(H_k) * sizeof(uint32_t));
+            }
             rk.d_tokens    = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
             rk.d_x         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
             rk.d_norm      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
@@ -815,6 +824,9 @@ public:
                     devs[r].q.memset(lw.conv_state, 0, static_cast<size_t>(conv_dim_loc) * 3 * sizeof(float));
                     devs[r].q.memset(lw.ssm_state,  0, static_cast<size_t>(hv_local) * S * S * sizeof(float));
                 }
+            }
+            if (ranks[r].qk_arrive) {
+                devs[r].q.memset(ranks[r].qk_arrive, 0, static_cast<size_t>(H_k) * sizeof(uint32_t));
             }
             devs[r].q.wait_and_throw();
         }
@@ -978,11 +990,9 @@ public:
     }
 
     // The 64-layer trunk on rows [cur_pos, cur_pos + M) (cur_pos is not advanced). dc_gdn (MTP verify only, Wave-13B
-    // DC-GDN): every GDN layer copies its pre-verify conv window + SSM state to conv_alt / ssm_alt, runs ONE batched
-    // conv1d + gdn_step over all M rows on the copies (both kernels keep the state in registers across a runtime row
-    // loop, so M rows in one launch == M launches of M = 1, bit for bit), and keeps the conv input / g / beta rows in
-    // rp_*. decode_step_mtp then swaps the pointers on a full accept or replays the committed rows on the untouched
-    // pre-verify state.
+    // DC-GDN): each GDN layer advances copies of the conv window and SSM state and retains the conv input,
+    // g and beta in rp_*. Full acceptance swaps the state pointers. Partial acceptance replays the committed
+    // rows on the pre-verify state.
     std::vector<int32_t> run_trunk(const int32_t* tokens, int M, bool dc_gdn) {
         if (dc_gdn && (!dc_ready_ || M > Qwen35Mtp::MAX_DRAFT + 1)) throw std::runtime_error("Qwen35: bad DC-GDN verify rows");
         const int q_dim_loc = h_local * cfg.head_dim;
@@ -1084,27 +1094,9 @@ public:
                 else         launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
-                float* g_rows    = dc_gdn ? lw.rp_g    : rk.d_g;
-                float* beta_rows = dc_gdn ? lw.rp_beta : rk.d_beta;
                 launch_prism_gemm(q, rk, lw.wqkv.type,        lw.wqkv.ptr,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
                 launch_prism_gemm(q, rk, lw.wgate_attn.type,  lw.wgate_attn.ptr,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.w_ssm_alpha.type, lw.w_ssm_alpha.ptr, rk.d_norm, rk.d_alpha_raw, hv_local,     cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.w_ssm_beta.type,  lw.w_ssm_beta.ptr,  rk.d_norm, rk.d_beta_raw,  hv_local,     cfg.n_embd, M);
-
-                launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);
-                float* conv_st = lw.conv_state;
-                float* ssm_st  = lw.ssm_state;
-                if (dc_gdn) {
-                    q.memcpy(lw.conv_alt, lw.conv_state, gdn_conv_bytes());
-                    q.memcpy(lw.ssm_alt, lw.ssm_state, gdn_ssm_bytes());
-                    conv_st = lw.conv_alt;
-                    ssm_st  = lw.ssm_alt;
-                }
-                launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
-                launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
-                launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-                launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, r * hv_local);
-                launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+                run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
                 if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                 else         launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
@@ -1361,24 +1353,17 @@ public:
         {
             // DC-GDN commit. Full accept: the *_alt copies hold the state after all M rows -> swap pointers (0 bytes).
             // Partial accept: conv_state / ssm_state still hold the pre-verify state -> replay rows [0, commit) with
-            // the same batched kernels and the same inputs (bit-identical to the verify rows and to plain decode).
+            // the saved QKV, g and beta rows. Replay needs only the resulting conv and SSM states.
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_gdn_commit");
             for (int r = 0; r < tp; ++r) {
-                auto& q = devs[r].q;
-                auto& rk = ranks[r];
-                for (auto& lw : rk.layers) {
+                for (auto& lw : ranks[r].layers) {
                     if (!lw.is_recurrent) continue;
                     if (commit == M) {
                         std::swap(lw.conv_state, lw.conv_alt);
                         std::swap(lw.ssm_state, lw.ssm_alt);
                         continue;
                     }
-                    launch_conv1d_silu_split(q, lw.rp_qkv, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v,
-                                             commit, qk_dim, v_dim_loc);
-                    launch_head_l2_norm(q, rk.d_gdn_q, commit, H_k, S, cfg.rms_eps);
-                    launch_head_l2_norm(q, rk.d_gdn_k, commit, H_k, S, cfg.rms_eps);
-                    launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, lw.rp_g, lw.rp_beta, lw.ssm_state, rk.d_gdn_out,
-                                    commit, H_k, hv_local, S, r * hv_local);
+                    run_gdn(r, lw, lw.rp_qkv, commit, GdnPass::Replay);
                 }
             }
         }
@@ -1587,6 +1572,71 @@ private:
         ProfStep(const ProfStep&) = delete;
         ProfStep& operator=(const ProfStep&) = delete;
     };
+
+    enum class GdnPass { Forward, Verify, Replay };
+
+    void run_gdn(int r, const LayerShard& lw, const float* qkv_rows, int M, GdnPass pass) {
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        const bool verify = pass == GdnPass::Verify;
+        const bool replay = pass == GdnPass::Replay;
+        const int offset = r * hv_local;
+        const bool fused = rk.qk_arrive && qwen35_gdn::eligible(q, S, H_k, hv_local, H_v, offset, M);
+        const bool project = fused && !replay && !prism_active &&
+            qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
+        float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
+        float* beta_rows = pass == GdnPass::Forward ? rk.d_beta : lw.rp_beta;
+        if (!replay && !project) {
+            launch_prism_gemm(q, rk, lw.w_ssm_alpha.type, lw.w_ssm_alpha.ptr, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
+            launch_prism_gemm(q, rk, lw.w_ssm_beta.type, lw.w_ssm_beta.ptr, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+            if (!fused)
+                launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);
+        }
+        float* conv_st = verify ? lw.conv_alt : lw.conv_state;
+        float* ssm_st = verify ? lw.ssm_alt : lw.ssm_state;
+        if (verify) {
+            q.memcpy(conv_st, lw.conv_state, gdn_conv_bytes());
+            q.memcpy(ssm_st, lw.ssm_state, gdn_ssm_bytes());
+        }
+        if (fused) {
+            qwen35_gdn::Args args{};
+            args.S = S;
+            args.hk = H_k;   // Q/K are replicated across ranks; only V heads are sharded.
+            args.hv = hv_local;
+            args.hv_total = H_v;
+            args.hv_offset = offset;
+            args.eps = cfg.rms_eps;
+            args.qkv = qkv_rows;
+            args.conv_w = lw.ssm_conv1d;
+            args.conv_state = conv_st;
+            args.ssm_state = ssm_st;
+            args.qk_arrive = rk.qk_arrive;
+            args.qk_arrive_count = static_cast<size_t>(H_k);
+            args.alpha = replay ? g_rows : rk.d_alpha_raw;
+            args.beta = replay ? beta_rows : rk.d_beta_raw;
+            if (project) {
+                args.w_alpha = lw.w_ssm_alpha.ptr;
+                args.w_beta = lw.w_ssm_beta.ptr;
+                args.x = rk.d_norm;
+                args.width = cfg.n_embd;
+            }
+            args.dt_bias = lw.ssm_dt_bias;
+            args.ssm_a = lw.ssm_a;
+            args.save_g = verify ? g_rows : nullptr;
+            args.save_beta = verify ? beta_rows : nullptr;
+            args.z = replay ? nullptr : rk.d_z;
+            args.norm = replay ? nullptr : lw.ssm_norm;
+            args.out = replay ? nullptr : rk.d_gdn_norm;
+            qwen35_gdn::launch(q, args, M, replay);
+            return;
+        }
+        launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
+        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+        launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, offset);
+        if (!replay)
+            launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+    }
 
     size_t gdn_conv_elems() const noexcept { return static_cast<size_t>(conv_dim_loc) * 3u; }
     size_t gdn_ssm_elems() const noexcept { return static_cast<size_t>(hv_local) * S * S; }
