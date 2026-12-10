@@ -27,11 +27,11 @@ std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::ve
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 
-std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv,
-                                              int num_slots) {
-    auto g = std::make_unique<Gemma4Graph>(gguf, card, ctx_limit, use_q8_kv, num_slots);
-    // Wave-12A: the official gemma4-assistant MTP drafter. b70_engine sets these from --draft / --spec / --mtp
-    // (model_factories.hpp keeps its signature so the Qwen4 / Inkling TUs do not rebuild).
+std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                              bool use_q8_kv, int num_slots) {
+    // Wave-12A: the official gemma4-assistant MTP drafter. b70_engine sets these from --draft / --spec / --mtp.
+    // Wave-13B: read (and cleared) before the target load, which needs to know whether TP > 1 keeps the drafter's
+    // shared K/V layers whole on rank 0.
     const char* draft_env = std::getenv("B70_GEMMA4_MTP_DRAFT");
     const std::string draft = (draft_env && *draft_env) ? std::string(draft_env) : std::string();
     const char* k_env = std::getenv("B70_GEMMA4_MTP_K");
@@ -40,17 +40,16 @@ std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, in
     unsetenv("B70_GEMMA4_MTP_DRAFT");
     unsetenv("B70_GEMMA4_MTP_K");
 #endif
-    if (!draft.empty()) {
-        int k = 3;
-        if (!ks.empty()) {
-            char* end = nullptr;
-            const long v = std::strtol(ks.c_str(), &end, 10);
-            if (!end || *end != '\0' || v < 0 || v > Gemma4Mtp::MAX_DRAFT)
-                throw std::invalid_argument(std::string("B70_GEMMA4_MTP_K must be 0..4 (got '") + ks + "')");
-            k = static_cast<int>(v);
-        }
-        g->attach_mtp(draft, k);
+    int k = 3;
+    if (!draft.empty() && !ks.empty()) {
+        char* end = nullptr;
+        const long v = std::strtol(ks.c_str(), &end, 10);
+        if (!end || *end != '\0' || v < 0 || v > Gemma4Mtp::MAX_DRAFT)
+            throw std::invalid_argument(std::string("B70_GEMMA4_MTP_K must be 0..4 (got '") + ks + "')");
+        k = static_cast<int>(v);
     }
+    auto g = std::make_unique<Gemma4Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, !draft.empty());
+    if (!draft.empty()) g->attach_mtp(draft, k);
     return g;
 }
 

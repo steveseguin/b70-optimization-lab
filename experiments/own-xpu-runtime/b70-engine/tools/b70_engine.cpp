@@ -1695,6 +1695,20 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Wave-13B: Gemma-4 tensor parallel (--cards a,b[,c,d]) runs one sequence on 2 or 4 cards. Model dimensions
+    // (heads, per-layer K/V heads, FFN, experts divisible by TP; no per-layer embeddings) are checked at load.
+    if (detected_arch == "gemma4" && cards.size() > 1) {
+        if (cards.size() != 2 && cards.size() != 4) {
+            std::fprintf(stderr, "ERROR: Gemma-4 tensor parallel needs 2 or 4 cards (got %zu)\n", cards.size());
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: Gemma-4 on %zu cards runs one sequence (--slots 1, no --wide-bench)\n",
+                         cards.size());
+            return 2;
+        }
+    }
+
     // Wave-12A: validate Gemma-4 + --draft <gemma4-assistant MTP gguf> BEFORE --print-dispatch so invalid
     // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 3.
     // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
@@ -1729,8 +1743,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --mtp must be 0..4 with a Gemma-4 --draft (got %d)\n", mtp_draft);
             return 2;
         }
-        if (cards.size() != 1 || slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence on one card (--slots 1, no --wide-bench)\n");
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence (--slots 1, no --wide-bench)\n");
             return 2;
         }
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);

@@ -71,6 +71,8 @@ struct Qwen35MtpTargetInfo {
     int n_trunk = 0;           // the nextn block is blk.<n_trunk>
     float rope_theta = 0.0f, rms_eps = 0.0f;
     uint32_t lm_head_type = 0; // the target's lm_head layout (the draft shortlist needs a row-major type)
+    int lm_head_rows = 0;      // Wave-13B: rows of the lm_head passed to draft() (0 = vocab; TP > 1 vocab shard of
+                               // rank 0 = rows [0, vocab / tp)): the draft argmax never reads past them
 };
 
 class Qwen35Mtp {
@@ -230,6 +232,16 @@ public:
         if (shortlist > 0 && shortlist < t.vocab && row_major_type(t.lm_head_type)) {
             const int rows = shortlist & ~255;
             if (rows >= 256) draft_vocab = rows;
+        }
+        // Wave-13B: with the target lm_head vocab-sharded over TP ranks, rank 0 holds rows [0, lm_head_rows) only.
+        // The default shortlist (81920) fits inside it; a longer one (or B70_QWEN35_MTP_SHORTLIST=0) is clamped to
+        // the shard. Drafts only change the acceptance rate, never a committed token.
+        const int head_rows = t.lm_head_rows > 0 ? t.lm_head_rows : t.vocab;
+        if (head_rows > t.vocab) fail("lm_head rows exceed the vocabulary");
+        if (draft_vocab > head_rows) {
+            std::fprintf(stderr, "[Qwen35 MTP] draft vocabulary %d clamped to rank 0's lm_head shard rows [0, %d)\n",
+                         draft_vocab, head_rows);
+            draft_vocab = head_rows;
         }
         if (draft_vocab <= 0 || draft_vocab > t.vocab) fail("bad draft vocabulary size");
 
