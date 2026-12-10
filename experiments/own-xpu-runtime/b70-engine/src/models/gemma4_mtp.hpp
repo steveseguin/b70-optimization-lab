@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -89,6 +90,105 @@ struct Gemma4MtpKvView {
     bool is_swa = false;
 };
 
+// BEGIN Wave-15K Gemma4 MTP tail kernel (experiments/own-xpu-runtime/b70-engine/tests/test_wave15k_add_norm_fuse.py
+// compiles this block verbatim)
+// Bit-exact fusion of a drafter layer tail and the RMSNorm that follows it (B70_GEMMA4_POST_FUSE):
+//   launch_rmsnorm(y, post_norm, tmp)                        tmp = rms(y) * post_norm
+//   launch_add_inplace(x, tmp)                               x = x + tmp
+//   launch_scale_by_dev_scalar(x, layer_output_scale)        x = x * s                 (HasScale)
+//   launch_rmsnorm(x, next_norm, x_norm)                     x_norm = rms(x) * next_norm
+// next_norm is the layer's ffn_norm after the attention tail, the next layer's attn_norm (or output_norm after the
+// last layer) after the FFN tail. One 256-lane work-group per row; both phases repeat launch_rmsnorm's tid-strided
+// accumulation, its SLM tree and its expressions (contraction pinned off as in the engine build). Phase 2 re-reads
+// only x elements its own lane wrote in phase 1 and reduces into its own SLM array, so no lane overwrites ssum[0]
+// while another still reads it. launch_rmsnorm's post_scale is 1.0f, an exact identity.
+template <bool HasScale>
+struct Gemma4MtpTailNormKernel {
+    static constexpr int WG = 256;
+    static constexpr int SG = 16;
+    const float *y, *post_norm, *layer_output_scale, *next_norm;
+    float *x, *x_norm;
+    int E;
+    float eps;
+    sycl::local_accessor<float, 1> ssum, ssum2;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const int m = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const size_t row = static_cast<size_t>(m) * E;
+        const float* ym = y + row;
+        float* xm = x + row;
+        float* om = x_norm + row;
+        // Phase 1: x = (x + rms(y) * post_norm) [* layer_output_scale].
+        float s = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float v = ym[i];
+            s += v * v;
+        }
+        ssum[tid] = s;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum[tid] += ssum[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv = sycl::rsqrt(ssum[0] / static_cast<float>(E) + eps);
+        const float scale = HasScale ? layer_output_scale[0] : 1.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float normed = ym[i] * inv * post_norm[i];
+            const float sum = xm[i] + normed;
+            xm[i] = HasScale ? sum * scale : sum;
+        }
+        // Phase 2: x_norm = rms(x) * next_norm.
+        float s2 = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float v = xm[i];
+            s2 += v * v;
+        }
+        ssum2[tid] = s2;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum2[tid] += ssum2[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv2 = sycl::rsqrt(ssum2[0] / static_cast<float>(E) + eps);
+        for (int i = tid; i < E; i += WG) om[i] = xm[i] * inv2 * next_norm[i];
+    }
+};
+
+// x = (x + rmsnorm(y, post_norm)) [* *layer_output_scale]; x_norm = rmsnorm(x, next_norm). Both norms use the
+// drafter's rms_eps. x_norm must not alias x or y.
+inline sycl::event launch_gemma4_mtp_tail_norm(
+    sycl::queue& q, float* x, const float* y, const float* post_norm, const float* layer_output_scale,
+    const float* next_norm, float* x_norm, int M, int E, float eps
+) {
+    if (!q.is_in_order()) throw std::invalid_argument("Gemma-4 MTP tail fusion needs an in-order queue");
+    if (M <= 0 || E <= 0 || !x || !y || !post_norm || !next_norm || !x_norm || x_norm == x || x_norm == y)
+        throw std::invalid_argument("Invalid Gemma-4 MTP fused tail");
+    return prof_emit(q.submit([&](sycl::handler& h) {
+        constexpr int wg = 256;
+        sycl::local_accessor<float, 1> ssum(wg, h), ssum2(wg, h);
+        const sycl::nd_range<1> range(static_cast<size_t>(M) * wg, wg);
+        if (layer_output_scale) {
+            h.parallel_for(range, Gemma4MtpTailNormKernel<true>{
+                y, post_norm, layer_output_scale, next_norm, x, x_norm, E, eps, ssum, ssum2});
+        } else {
+            h.parallel_for(range, Gemma4MtpTailNormKernel<false>{
+                y, post_norm, layer_output_scale, next_norm, x, x_norm, E, eps, ssum, ssum2});
+        }
+    }));
+}
+// END Wave-15K Gemma4 MTP tail kernel
+
 // What the drafter needs to know about the target (validated against the assistant GGUF).
 struct Gemma4MtpTargetInfo {
     int n_embd = 0;
@@ -129,6 +229,13 @@ public:
     int lm_rows = 0;         // scored LM-head rows (vocab, or the B70_GEMMA4_MTP_SHORTLIST prefix)
     int swa_window = 0;
     float rms_eps = 1e-6f;
+    // Wave-15K (B70_GEMMA4_POST_FUSE, default on, the target's Wave-15J switch; in-order queue): each layer's
+    // post-attention tail + ffn_norm and post-FFN tail + layer_output_scale + next attn_norm / output_norm run as one
+    // launch_gemma4_mtp_tail_norm each, 20 launches fewer per draft step (29 -> 9), 0-ULP.
+    bool post_fuse = [] {
+        const char* env = std::getenv("B70_GEMMA4_POST_FUSE");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     std::string path;
     DevWeight tok_embd;      // tied output head [n_embd x vocab]
     DevWeight pre_proj;      // [2 * n_embd_tgt -> n_embd]
@@ -451,6 +558,7 @@ public:
         s += l0.fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(l0.wgu.type)
                          : std::string(" gate/up=") + ggml_type_name(l0.wgate.type);
         s += std::string(" down=") + ggml_type_name(l0.wdown.type);
+        s += post_fuse ? " post_fuse=on" : " post_fuse=off";
         return s;
     }
 
@@ -516,6 +624,7 @@ public:
         if (k > MAX_DRAFT) throw std::invalid_argument("gemma4 MTP: draft depth > 4");
         if (P <= 0) throw std::invalid_argument("gemma4 MTP: nothing in the target KV to attend to");
         const float emb_scale = std::sqrt(static_cast<float>(n_embd_tgt));
+        const bool fused = post_fuse && q.is_in_order();   // Wave-15K (see post_fuse)
         h_pending_tok = pending_tok;
         q.memcpy(d_ids, &h_pending_tok, sizeof(int32_t));
         for (int s = 0; s < k; ++s) {
@@ -531,7 +640,8 @@ public:
                 const Layer& lw = layers[l];
                 const Gemma4MtpKvView& kv = lw.is_swa ? kv_swa : kv_full;
                 const int q_dim = n_heads * lw.head_dim;
-                launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, 1, n_embd, rms_eps);
+                // Fused: the previous layer's FFN tail already wrote d_norm = rmsnorm(d_x, attn_norm).
+                if (!fused || l == 0) launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, 1, n_embd, rms_eps);
                 launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, n_embd, 1);
                 launch_head_rmsnorm(q, d_q, lw.q_norm, 1, n_heads, lw.head_dim, rms_eps);
                 launch_rope(q, d_q, 1, n_heads, lw.head_dim, lw.rope_dim, P, lw.rope_theta, true,
@@ -547,9 +657,14 @@ public:
                                                 1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win);
                 }
                 launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);
-                launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, 1, n_embd, rms_eps);
-                launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
-                launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, 1, n_embd, rms_eps);
+                if (fused) {
+                    launch_gemma4_mtp_tail_norm(q, d_x, d_tmp, lw.post_attn_norm, nullptr, lw.ffn_norm, d_norm, 1,
+                                                n_embd, rms_eps);
+                } else {
+                    launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, 1, n_embd, rms_eps);
+                    launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
+                    launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, 1, n_embd, rms_eps);
+                }
                 if (lw.fused_gu) {
                     launch_gemm(q, lw.wgu.type, lw.wgu.ptr, d_norm, d_gate, 2 * n_ff, n_embd, 1);
                     launch_geglu(q, d_gate, d_gate + n_ff, d_act, 1, n_ff);
@@ -559,11 +674,17 @@ public:
                     launch_geglu(q, d_gate, d_up, d_act, 1, n_ff);
                 }
                 launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, n_embd, n_ff, 1);
-                launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, 1, n_embd, rms_eps);
-                launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
-                launch_scale_by_dev_scalar(q, d_x, lw.out_scale, static_cast<size_t>(n_embd));
+                if (fused) {
+                    const float* next_norm = l + 1 < N_LAYERS ? layers[l + 1].attn_norm : output_norm;
+                    launch_gemma4_mtp_tail_norm(q, d_x, d_tmp, lw.post_ffn_norm, lw.out_scale, next_norm, d_norm, 1,
+                                                n_embd, rms_eps);
+                } else {
+                    launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, 1, n_embd, rms_eps);
+                    launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
+                    launch_scale_by_dev_scalar(q, d_x, lw.out_scale, static_cast<size_t>(n_embd));
+                }
             }
-            launch_rmsnorm(q, d_x, output_norm, d_norm, 1, n_embd, rms_eps);
+            if (!fused) launch_rmsnorm(q, d_x, output_norm, d_norm, 1, n_embd, rms_eps);
             layers_span.end();
             if (shard_tp > 1) {
                 // The post_projection is enqueued behind rank 0's shard so it overlaps the other cards' shards
