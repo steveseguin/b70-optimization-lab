@@ -18,6 +18,7 @@
   #include "device.hpp"
   #include "xe2_fa2_esimd.hpp"
   #include "xe2_gdn_xmx.hpp"
+  #include "xe2_gqa_splitk.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -2680,6 +2681,11 @@ inline void launch_gqa_attn_impl(
         launch_gqa_flash_decode_256<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+        return;
+    }
+    if (launch_gqa_splitk_if_applicable<Q8_KV>(
+            q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
         return;
     }
     if (head_dim > 256)

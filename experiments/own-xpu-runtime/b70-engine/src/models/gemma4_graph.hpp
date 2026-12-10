@@ -352,6 +352,8 @@ public:
             dev.q.wait();
         }
 
+        repack_planar_weights();
+
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
@@ -756,6 +758,78 @@ private:
             } else if (lw.layer_output_scale) {
                 launch_scale_by_dev_scalar(q, d_x, lw.layer_output_scale, x_elems);
             }
+        }
+    }
+
+    void repack_planar_weights() {
+        struct TmpRepackGuard {
+            DeviceContext& ctx_dev;
+            uint8_t* ptr = nullptr;
+            size_t cap = 0;
+            ~TmpRepackGuard() {
+                if (ptr) {
+                    try { ctx_dev.q.wait(); } catch (...) {}
+                    try { sycl::free(ptr, ctx_dev.ctx); } catch (...) {}
+                    ptr = nullptr;
+                    cap = 0;
+                }
+            }
+        };
+
+        auto for_each_2d_layer_weight = [&](auto&& fn) {
+            if (has_ple) fn(ple_model_proj);
+            for (auto& lw : layers) {
+                fn(lw.wq);
+                fn(lw.wk);
+                if (lw.has_wv) fn(lw.wv);
+                fn(lw.wo);
+                fn(lw.wgate);
+                fn(lw.wup);
+                fn(lw.wdown);
+                if (has_ple) {
+                    fn(lw.ple_inp_gate);
+                    fn(lw.ple_proj);
+                }
+                if (lw.is_moe) fn(lw.w_router);
+            }
+        };
+
+        // Load-time lossless Q8_0 -> GGML_Q8_0_P (2D only; 0 B extra permanent VRAM).
+        // NEVER repack tok_embd, and only repack lm_head when untied (launch_embed_lookup expects row-major).
+        if (env_flag("B70_Q8_PLANAR", true)) {
+            TmpRepackGuard tmp{dev};
+            const size_t lim = dev.vram_limit();
+            auto rp = [&](DevWeight& w) {
+                if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
+                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || dev.total_vram_bytes > lim - w.nbytes)) return;
+                repack_q8_0_dev_weight(dev, w, tmp.ptr, tmp.cap);
+            };
+            for_each_2d_layer_weight(rp);
+            if (lm_head.ptr != tok_embd.ptr) rp(lm_head);
+        }
+
+        // Load-time lossless K-quant planar repacking (2D layers, untied lm_head, and 3D GeGLU MoE experts).
+        if (env_flag("B70_KQUANT_PLANAR", true)) {
+            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", true);
+            const bool allow_q5k = env_flag("B70_Q5K_PLANAR", false);
+            const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
+            const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
+            const int  min_moe_k = env_int("B70_MOE_PLANAR_MIN_K", 512);
+            TmpRepackGuard tmp{dev};
+            auto rpk = [&](DevWeight& w) {
+                repack_kquant_dev_weight(dev, w, tmp.ptr, tmp.cap, allow_q6k, allow_q5k, allow_q4k);
+            };
+            for_each_2d_layer_weight(rpk);
+            for (auto& lw : layers) {
+                if (!lw.is_moe) continue;
+                if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
+                if (!lw.fused_moe_gu && lw.w_up_exps.K >= min_moe_k) rpk(lw.w_up_exps);
+                if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
+                if (!lw.fused_moe_gu && lw.w_gate_exps.type != lw.w_up_exps.type) {
+                    throw std::runtime_error("Gemma4Graph: mismatched MoE gate/up weight types after planar repack");
+                }
+            }
+            if (allow_lm && lm_head.ptr != tok_embd.ptr) rpk(lm_head);
         }
     }
 };

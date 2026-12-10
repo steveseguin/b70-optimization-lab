@@ -407,6 +407,8 @@ public:
             }
         }
 
+        repack_planar_weights();
+
         d_tokens = dev->alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_argmax = dev->alloc_dev<int32_t>(1);
         d_x = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_embd));
@@ -715,6 +717,73 @@ private:
             launch_gemm(dev->q, lw.wdown.type, lw.wdown.ptr, d_act, d_op, cfg.n_embd, cfg.n_ff, M);
             lfm3_detail::launch_post_norm_residual(dev->q, d_op, lw.sdown, lw.post_ffn_norm,
                                                    d_x, M, cfg.n_embd, cfg.rms_eps);
+        }
+    }
+
+    void repack_planar_weights() {
+        struct TmpRepackGuard {
+            DeviceContext& ctx_dev;
+            uint8_t* ptr = nullptr;
+            size_t cap = 0;
+            ~TmpRepackGuard() {
+                if (ptr) {
+                    try { ctx_dev.q.wait(); } catch (...) {}
+                    try { sycl::free(ptr, ctx_dev.ctx); } catch (...) {}
+                    ptr = nullptr;
+                    cap = 0;
+                }
+            }
+        };
+
+        auto for_each_layer_weight = [&](auto&& fn) {
+            for (auto& lw : layers) {
+                fn(lw.wgate);
+                fn(lw.wup);
+                fn(lw.wdown);
+                if (lw.is_conv) {
+                    fn(lw.wconv_in);
+                    fn(lw.wconv_out);
+                } else {
+                    fn(lw.wq);
+                    fn(lw.wk);
+                    fn(lw.wv);
+                    fn(lw.wo);
+                    fn(lw.w_head_gate);
+                }
+            }
+        };
+
+        // Load-time lossless Q8_0 -> GGML_Q8_0_P (2D only; never repack tok_embd or tied lm_head).
+        if (env_flag("B70_Q8_PLANAR", true)) {
+            TmpRepackGuard tmp{*dev};
+            const size_t lim = dev->vram_limit();
+            auto rp = [&](DevWeight& w) {
+                if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
+                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || dev->total_vram_bytes > lim - w.nbytes)) return;
+                repack_q8_0_dev_weight(*dev, w, tmp.ptr, tmp.cap);
+            };
+            for_each_layer_weight(rp);
+            if (lm_head.ptr != tok_embd.ptr) rp(lm_head);
+        }
+
+        // Load-time lossless K-quant planar repacking for 2D LFM3 weights and untied lm_head.
+        if (env_flag("B70_KQUANT_PLANAR", true)) {
+            const bool allow_q6k = env_flag("B70_Q6K_PLANAR", true);
+            const bool allow_q5k = env_flag("B70_Q5K_PLANAR", false);
+            const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
+            const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
+            TmpRepackGuard tmp{*dev};
+            auto rpk = [&](DevWeight& w, bool q6k_ok) {
+                repack_kquant_dev_weight(*dev, w, tmp.ptr, tmp.cap, q6k_ok, allow_q5k, allow_q4k);
+            };
+            for_each_layer_weight([&](DevWeight& w) { rpk(w, allow_q6k); });
+            if (allow_lm && lm_head.ptr != tok_embd.ptr) {
+                // Keep Q6_K raw on 2K large-vocab heads when Q6KSmallMEsimdKernel applies unless B70_Q6K_PLANAR is set.
+                const bool fast_q6k_lm = (std::getenv("B70_Q6K_PLANAR") == nullptr) &&
+                    (lm_head.type == GGML_Q6_K) && (lm_head.K == 2048) &&
+                    (lm_head.N >= 16384 || lm_head.N == 320) && env_flag("B70_GGUF_FAST_ESIMD", true);
+                rpk(lm_head, allow_q6k && !fast_q6k_lm);
+            }
         }
     }
 

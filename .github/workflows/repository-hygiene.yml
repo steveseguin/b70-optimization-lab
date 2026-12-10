@@ -78,3 +78,9 @@ jobs:
         working-directory: experiments/own-xpu-runtime/b70-engine
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_vmm_reset.py
+      - name: Test Qwen4 host snapshot copy cleanup on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../shared tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+          "$RUNNER_TEMP/test-qwen4-host-cache-copy"

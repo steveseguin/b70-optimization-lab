@@ -4783,13 +4783,14 @@ private:
         }
 
         allreduce.run_parallel([&](int r) {
-            uint8_t* dst_base = entry.rank_blobs[static_cast<size_t>(r)].data();
-            visit_rank_snapshot_slices(
-                r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
-                [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
-                    copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
-                });
-            devs[r].q.wait_and_throw();
+            with_host_cache_copy_batch(devs[r].q, [&] {
+                uint8_t* dst_base = entry.rank_blobs[static_cast<size_t>(r)].data();
+                visit_rank_snapshot_slices(
+                    r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
+                    [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                        copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
+                    });
+            });
         });
 
         try {
@@ -4812,13 +4813,14 @@ private:
             rk.active_ssm_slab = 0;
             rk.active_ple_slab = 0;
             rk.dc_used = false;
-            uint8_t* src_base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
-            visit_rank_snapshot_slices(
-                r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
-                [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
-                    copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
-                });
-            devs[r].q.wait_and_throw();
+            with_host_cache_copy_batch(devs[r].q, [&] {
+                uint8_t* src_base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
+                visit_rank_snapshot_slices(
+                    r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
+                    [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                        copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
+                    });
+            });
         });
 
         cur_pos = pos;
