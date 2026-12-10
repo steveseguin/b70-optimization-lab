@@ -267,8 +267,10 @@ inline void launch(sycl::queue& q, const uint8_t* gu, const uint8_t* down,
                    const float* x, const int32_t* ids, const float* wts,
                    float* act, float* out, int E, int F, int experts = 128) {
     static_assert(Rows == 1 || Rows == 2);
-    if (!q.is_in_order() || E <= 0 || F <= 0 || (E % 32) || (F % 32))
-        throw std::invalid_argument("Gemma4 ESIMD MoE requires an in-order queue and Q8 block dimensions");
+    if (!q.is_in_order() || !gu || !down || !x || !ids || !wts || !act || !out ||
+        E <= 0 || F <= 0 || experts <= 0 || (E % 32) || (F % 32) ||
+        ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(down)) & 1u))
+        throw std::invalid_argument("Gemma4 ESIMD MoE requires an in-order queue, valid aligned buffers, and Q8 block dimensions");
     auto run = [&]<bool Target>() {
         prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * F / Rows, 16),
             Gemma4MoeGateUpGeGluQ8EsimdKernel<Rows, Target>{gu, x, ids, act, E, F, experts}));
