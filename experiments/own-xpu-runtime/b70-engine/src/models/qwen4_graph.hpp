@@ -24,6 +24,7 @@
 #include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_hc_dpas_m8.hpp"
+#include "../../../shared/xe2_kquant_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_q80p_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_xebit4_dpas_m8.hpp"
@@ -617,6 +618,7 @@ public:
         // MoE FFN (256x8 routed + sigmoid-gated shared expert)
         DevWeight w_router;
         bool fused_moe_gu = false;
+        bool moe_xmx_repacked = false;  // gate, optional up, and down share one layout
         DevWeight w_gate_exps;
         DevWeight w_up_exps;
         DevWeight w_down_exps;
@@ -635,6 +637,22 @@ public:
         float* mtp_enorm = nullptr;       // [E]
         float* mtp_hnorm = nullptr;       // [hc*E]
         HCWeights mtp_hc_head;
+    };
+
+    // One in-order compute queue reuses this allocation for every layer and eight-row slice.
+    struct KquantMoeStorage {
+        static constexpr int rows = 8, slots = rows * 8, emb = 2048, max_ff = 512;
+        alignas(16) float slot_out[slots * emb];
+        sycl::half px[rows * emb];
+        float sx[rows * (emb / 32)];
+        sycl::half act[slots * max_ff];
+        int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
+
+        static kquant_moe_dpas::MoeDpasScratchM8 view(KquantMoeStorage* s) {
+            return {.d_n_unique = &s->unique, .d_u_exp = s->experts, .d_u_cnt = s->counts,
+                    .d_u_tok = s->tokens, .d_u_slot = s->slot_ids, .d_px = s->px,
+                    .d_sx_t = s->sx, .d_act_hf = s->act, .d_down_slot = s->slot_out};
+        }
     };
 
     struct RankState {
@@ -723,6 +741,7 @@ public:
         int32_t* d_exp_ids = nullptr;
         float* d_exp_wts = nullptr;
         float* d_moe_act = nullptr;
+        KquantMoeStorage* kquant_moe_storage = nullptr;
 
         // LM head & MTP scratch
         float* d_logits = nullptr;        // [MAX_LOGIT_BATCH, v_count]
@@ -1070,6 +1089,8 @@ public:
     // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
+    const bool kquant_moe_enabled = env_flag("B70_KQUANT_MOE_DPAS", true);
+    bool kquant_layout_valid = true;
     const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
     const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
@@ -4359,6 +4380,98 @@ public:
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
+
+private:
+    bool kquant_moe_eligible(int r, const LayerShard& lw) const {
+        const auto& gate = lw.w_gate_exps;
+        const auto& down = lw.w_down_exps;
+        const int ff = lw.moe_ff_loc, e = cfg.n_embd, ne = lw.moe_e_hi - lw.moe_e_lo;
+        // GGUF K-quant down rows contain whole 256-value blocks. TP4 uses
+        // FF=256 with EP=2 or FF=512 with EP=4 for the 512-wide experts.
+        if (!lw.is_moe || e != KquantMoeStorage::emb || (ff != 256 && ff != KquantMoeStorage::max_ff) ||
+            lw.moe_e_lo < 0 || lw.moe_e_hi > cfg.expert_count ||
+            !kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
+                devs[r].q, gate.type, down.type, 1, cfg.expert_used_count, e, ff, e,
+                lw.moe_e_lo, lw.moe_e_hi, gate.ptr, down.ptr, ranks[r].d_cur, ranks[r].d_partial)) return false;
+
+        auto has_layout = [ne](const DevWeight& w, uint32_t type, int n, int k) {
+            const size_t row = size_t(k / 256) * kquant_moe_dpas::ggml_kquant_block_bytes(type);
+            return w.ptr && (reinterpret_cast<uintptr_t>(w.ptr) & 15u) == 0 && w.type == type &&
+                   w.K == k && w.N == n && w.n_experts == ne && w.row_bytes == row &&
+                   w.expert_bytes == size_t(n) * row && w.nbytes == size_t(ne) * w.expert_bytes;
+        };
+        return has_layout(gate, gate.type, lw.fused_moe_gu ? 2 * ff : ff, e) &&
+               (lw.fused_moe_gu || has_layout(lw.w_up_exps, gate.type, ff, e)) &&
+               has_layout(down, down.type, e, ff);
+    }
+
+    void release_kquant_moe_storage(int r) {
+        auto*& storage = ranks[r].kquant_moe_storage;
+        if (!storage) return;
+        auto& d = devs[r];
+        const auto allocation = std::find(d.allocs.begin(), d.allocs.end(), storage);
+        sycl::free(storage, d.ctx);
+        d.allocs.erase(allocation);
+        d.total_vram_bytes -= sizeof(KquantMoeStorage);
+        storage = nullptr;
+    }
+
+    // Mode changes are serialized between requests. Complete all allocations
+    // before changing any bytes so reserve/OOM failures leave the old mode usable.
+    void set_moe_quality_layout(QualityMode next) {
+        if (!kquant_layout_valid) throw std::runtime_error("Interrupted MoE weight conversion; reload Qwen4");
+        const bool pack = next != QualityMode::Lossless;
+        if (!kquant_moe_enabled || cfg.is_xebit4_hf || !has_moe || pack == (quality_mode != QualityMode::Lossless))
+            return;
+        std::vector<std::vector<LayerShard*>> changed(tp);
+        bool any = false;
+        for (int r = 0; r < tp; ++r) {
+            for (auto& lw : ranks[r].layers) {
+                if (pack ? kquant_moe_eligible(r, lw) : lw.moe_xmx_repacked) {
+                    changed[r].push_back(&lw);
+                    any = true;
+                }
+            }
+        }
+        if (!any) return;
+        if (pack) {
+            try {
+                for (int r = 0; r < tp; ++r) {
+                    if (changed[r].empty()) continue;
+                    auto& d = devs[r];
+                    d.allocs.reserve(d.allocs.size() + 1);
+                    ranks[r].kquant_moe_storage = d.alloc_dev<KquantMoeStorage>(1);
+                }
+            } catch (...) {
+                for (int r = 0; r < tp; ++r) release_kquant_moe_storage(r);
+                throw;
+            }
+        }
+        // A device failure in an in-place write can leave even one tensor in
+        // an unknown layout. Never resume inference on those bytes after reset.
+        kquant_layout_valid = false;
+        allreduce.run_parallel([&](int r) {
+            auto convert = [&](DevWeight& w) {
+                auto& q = devs[r].q;
+                const bool ok = pack
+                    ? kquant_moe_dpas::repack_kquant_to_xmx_gpu_inplace(q, w.type, w.ptr, w.n_experts, w.N, w.K)
+                    : kquant_moe_dpas::unrepack_kquant_from_xmx_gpu_inplace(q, w.type, w.ptr, w.n_experts, w.N, w.K);
+                if (!ok) throw std::runtime_error("Qwen4 MoE weight conversion failed");
+            };
+            for (LayerShard* lw : changed[r]) {
+                convert(lw->w_gate_exps);
+                if (!lw->fused_moe_gu) convert(lw->w_up_exps);
+                convert(lw->w_down_exps);
+                lw->moe_xmx_repacked = pack;
+            }
+        });
+        if (!pack) {
+            for (int r = 0; r < tp; ++r) release_kquant_moe_storage(r);
+        }
+        kquant_layout_valid = true;
+    }
+
+public:
     bool set_runtime_option(const std::string& key, int val) override {
         constexpr std::string_view hint = "wide_prefill_end_";
         if (key.starts_with(hint)) {
@@ -4433,6 +4546,7 @@ public:
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (!has_moe) return val <= 0;
             if (val > cfg.expert_used_count) return false;
+            if (val > 0 && val < cfg.expert_used_count) set_moe_quality_layout(QualityMode::Speed);
             if (val < 0) {
                 speed_topk_cfg = kSpeedTopKDefault;
                 speed_topk_explicit = false;
@@ -4448,6 +4562,7 @@ public:
         if (key == "speed_delta_milli") {
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (val < 0 || val > kSpeedDeltaMilliMax) return false;
+            if (val > 0) set_moe_quality_layout(QualityMode::Speed);
             speed_delta = static_cast<float>(val) / 1000.0f;
             speed_delta_cfg = speed_delta;
             if (val > 0) quality_mode = QualityMode::Speed;
@@ -4462,6 +4577,8 @@ public:
         if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
         if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
         if (cur_pos > 0 || wide_state_dirty) return false;
+        const QualityMode qm = static_cast<QualityMode>(mode);
+        set_moe_quality_layout(qm);
         // topk_cfg < 0 keeps the stored setting AND whether it was explicit (the CLI passes -1 when
         // --speed-topk is absent; `O mode N` always does).
         if (topk_cfg == 0) {
@@ -4472,7 +4589,6 @@ public:
             speed_topk_explicit = true;
         }
         if (delta_cfg >= 0.0f) speed_delta_cfg = delta_cfg;  // NaN fails the test and keeps the old value
-        const QualityMode qm = static_cast<QualityMode>(mode);
         speed_topk = speed_topk_for(qm);
         speed_topk_pending = false;
         speed_delta = (qm == QualityMode::Speed) ? speed_delta_cfg : 0.0f;
@@ -6752,6 +6868,7 @@ private:
         float* p_out = partial_override ? partial_override : rk.d_partial;
         ProfAccum* pr = prof_for_rank(r);
         if (lw.is_moe) {
+            if (!kquant_layout_valid) throw std::runtime_error("Interrupted MoE weight conversion; reload Qwen4");
             const int e_lo   = lw.moe_e_lo;
             const int e_hi   = lw.moe_e_hi;
             const int l_ff   = lw.moe_ff_loc;
@@ -6932,7 +7049,30 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+            if (lw.moe_xmx_repacked) {
+                // Layout determines the reader even under VerifyScope and wide prefill.
+                // The router wrote dense rows of eff_top_k pairs. Scratch rows restart at zero.
+                if (quality_mode == QualityMode::Lossless || !kquant_moe_enabled || !rk.kquant_moe_storage)
+                    throw std::logic_error("Qwen4 MoE layout does not match the active mode");
+                if (!shexp_gu_done) try_shexp_dpas_gu(nullptr);
+                const auto ws = KquantMoeStorage::view(rk.kquant_moe_storage);
+                for (int m0 = 0; m0 < M; m0 += KquantMoeStorage::rows) {
+                    const int rows = std::min(KquantMoeStorage::rows, M - m0);
+                    const size_t row = size_t(m0) * cfg.n_embd, pair = size_t(m0) * eff_top_k;
+                    const auto ev = kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
+                        q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr,
+                        lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                        rk.d_cur + row, rk.d_exp_ids + pair, rk.d_exp_wts + pair, p_out + row, ws,
+                        rows, eff_top_k, cfg.n_embd, l_ff, cfg.n_embd, false, e_lo, e_hi);
+                    if (pr) {
+                        const double experts = std::min<double>(l_exp, double(rows * eff_top_k) / l_ep_w);
+                        pr->add_event(l_gu, ev.pack, 0);
+                        pr->add_event(l_gu, ev.gate_up, experts * gu_exp_bytes);
+                        pr->add_event(l_dn, ev.down, experts * dn_exp_bytes);
+                        pr->add_event(l_dn, ev.reduce, 0);
+                    }
+                }
+            } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {

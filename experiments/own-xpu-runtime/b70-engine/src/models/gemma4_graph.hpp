@@ -151,6 +151,107 @@ inline sycl::event launch_gemma4_ple_tail_attn_norm(
 }
 // END Wave-15I PLE fusion kernels
 
+// BEGIN Wave-15J post fusion kernels (experiments/own-xpu-runtime/b70-engine/tests/test_wave15i_ple_fuse_mrope_mtp.py
+// compiles this block verbatim)
+// Bit-exact fusion of the Gemma-4 MoE layer tail (B70_GEMMA4_POST_FUSE):
+//   launch_rmsnorm(moe_out, post_ffw_norm_2, moe_n)        moe_n = rms(moe_out) * w2
+//   launch_add_inplace(dense_n, moe_n)                      v = dense_n + moe_n
+//   launch_rmsnorm(v, post_ffw_norm, norm)                  norm = rms(v) * w
+//   launch_add_inplace(x, norm)                             x = x + norm
+//   launch_scale_by_dev_scalar(x, layer_output_scale)       x = x * s           (HasScale)
+// One 256-lane work-group per row, three phases, each launch_rmsnorm's tid-strided accumulation and SLM tree with the
+// same expressions (contraction pinned off as in the engine build). v is recomputed in phase 3 from the same inputs
+// and inv2 instead of being stored, so dense_n is only read (the unfused path leaves v in dense_n, which no later
+// launch reads). Phase 2 reduces into its own SLM array, so no lane overwrites ssum[0] while another still reads it.
+template <bool HasScale>
+struct Gemma4MoeMergePostNormAddKernel {
+    static constexpr int WG = 256;
+    static constexpr int SG = 16;
+    const float *dense_n, *moe_out, *post_norm_2, *post_norm, *layer_output_scale;
+    float* x;
+    int E;
+    float eps;
+    sycl::local_accessor<float, 1> ssum, ssum2;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const int m = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const size_t row = static_cast<size_t>(m) * E;
+        const float* dm = dense_n + row;
+        const float* mm = moe_out + row;
+        float* xm = x + row;
+        // Phase 1: inv2 of rmsnorm(moe_out, post_ffw_norm_2).
+        float s = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float v = mm[i];
+            s += v * v;
+        }
+        ssum[tid] = s;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum[tid] += ssum[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv2 = sycl::rsqrt(ssum[0] / static_cast<float>(E) + eps);
+        // Phase 2: inv of rmsnorm(dense_n + moe_n, post_ffw_norm).
+        float s2 = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float moe_n = mm[i] * inv2 * post_norm_2[i];
+            const float v = dm[i] + moe_n;
+            s2 += v * v;
+        }
+        ssum2[tid] = s2;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum2[tid] += ssum2[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv = sycl::rsqrt(ssum2[0] / static_cast<float>(E) + eps);
+        // Phase 3: x = (x + v * inv * post_ffw_norm) [* layer_output_scale].
+        const float scale = HasScale ? layer_output_scale[0] : 1.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float moe_n = mm[i] * inv2 * post_norm_2[i];
+            const float v = dm[i] + moe_n;
+            const float normed = v * inv * post_norm[i];
+            const float sum = xm[i] + normed;
+            xm[i] = HasScale ? sum * scale : sum;
+        }
+    }
+};
+
+// x = (x + rmsnorm(dense_n + rmsnorm(moe_out, post_norm_2), post_norm)) [* *layer_output_scale]. Both norms use
+// cfg.rms_eps on the Gemma-4 trunk.
+inline sycl::event launch_gemma4_moe_merge_post_norm_add(
+    sycl::queue& q, float* x, const float* dense_n, const float* moe_out, const float* post_norm_2,
+    const float* post_norm, const float* layer_output_scale, int M, int E, float eps
+) {
+    if (!q.is_in_order()) throw std::invalid_argument("Gemma-4 post fusion needs an in-order queue");
+    if (M <= 0 || E <= 0 || !post_norm_2 || !post_norm) throw std::invalid_argument("Invalid Gemma-4 fused MoE tail");
+    return q.submit([&](sycl::handler& h) {
+        constexpr int wg = 256;
+        sycl::local_accessor<float, 1> ssum(wg, h), ssum2(wg, h);
+        const sycl::nd_range<1> range(static_cast<size_t>(M) * wg, wg);
+        if (layer_output_scale) {
+            h.parallel_for(range, Gemma4MoeMergePostNormAddKernel<true>{
+                dense_n, moe_out, post_norm_2, post_norm, layer_output_scale, x, E, eps, ssum, ssum2});
+        } else {
+            h.parallel_for(range, Gemma4MoeMergePostNormAddKernel<false>{
+                dense_n, moe_out, post_norm_2, post_norm, layer_output_scale, x, E, eps, ssum, ssum2});
+        }
+    });
+}
+// END Wave-15J post fusion kernels
+
 class Gemma4Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
@@ -235,6 +336,15 @@ public:
     // repeat the unfused launches' arithmetic. Saves 2 launches per layer except the last (2 * n_layers - 1).
     const bool ple_fuse = [] {
         const char* env = std::getenv("B70_GEMMA4_PLE_FUSE");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    // Wave-15J (default on; B70_GEMMA4_POST_FUSE=0 restores the unfused launches for A/B): on every Gemma-4 layer
+    // (dense, PLE and MoE; TP = 1 and TP > 1) rmsnorm(post_attention_norm) + add_inplace runs as one launch, the dense
+    // FFN tail rmsnorm(post_ffw_norm) + add_inplace [+ layer_output_scale on non-PLE layers] runs as one launch, and
+    // the MoE tail rmsnorm(post_ffw_norm_2) + merge add + rmsnorm(post_ffw_norm) + add_inplace [+ layer_output_scale]
+    // runs as one launch. 0-ULP: the kernels repeat the unfused launches' arithmetic.
+    const bool post_fuse = [] {
+        const char* env = std::getenv("B70_GEMMA4_POST_FUSE");
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
     int n_layer_kv_from_start = 0;
@@ -681,8 +791,16 @@ public:
                          n_fused_gu > 0 ? "on" : "off", n_fused_gu, cfg.n_layers, gu_type, fuse_gu_mode,
                          lm_shard ? "vocab-sharded" : (tp > 1 ? "rank 0" : "whole"), v_local);
             if (has_ple)
-                std::fprintf(stderr, "[Gemma4] Wave-15I: ple_fuse=%s (B70_GEMMA4_PLE_FUSE; -%d launches per token)\n",
+                std::fprintf(stderr, "[Gemma4] Wave-15I: ple_fuse=%s (B70_GEMMA4_PLE_FUSE; -%d launches per full-trunk "
+                                     "call)\n",
                              ple_fuse ? "on" : "off", ple_fuse ? 2 * cfg.n_layers - 1 : 0);
+            const bool post_on = post_fuse && all_queues_in_order();
+            int post_saved = 0;
+            if (post_on) {
+                for (const Layer& lw : layers) post_saved += post_fuse_launches_saved(lw);
+            }
+            std::fprintf(stderr, "[Gemma4] Wave-15J: post_fuse=%s (B70_GEMMA4_POST_FUSE; -%d launches per full-trunk "
+                                 "call per rank)\n", post_on ? "on" : "off", post_saved);
         }
 
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
@@ -1343,6 +1461,14 @@ private:
 
     PeerRank& peer(int r) { return peers[static_cast<size_t>(r - 1)]; }
     std::vector<Layer>& rank_layers(int r) { return r == 0 ? layers : peer(r).layers; }
+    // Wave-15J: launches B70_GEMMA4_POST_FUSE removes from one layer per rank (in-order queues): the post-attention
+    // rmsnorm + add (1); the dense FFN tail rmsnorm + add (1, unless the Wave-15I PLE fusion already fuses it); the MoE
+    // tail rmsnorm_2 + merge add + rmsnorm + add (3); and the layer_output_scale launch on non-PLE layers (1).
+    int post_fuse_launches_saved(const Layer& lw) const {
+        const int scale = !has_ple && lw.layer_output_scale ? 1 : 0;
+        if (lw.is_moe) return 1 + 3 + scale;
+        return 1 + (has_ple && ple_fuse && tp == 1 ? 0 : 1) + scale;
+    }
     bool all_queues_in_order() const {
         return std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); });
     }
@@ -1926,6 +2052,9 @@ private:
             // Wave-15I PLE fusions (ple_fuse). attn_norm_ready: the previous layer's fused PLE tail already wrote this
             // layer's attn_norm output to d_norm (consumed by the next layer_tile).
             const bool ple_fused = has_ple && ple_fuse && tp1 && q.is_in_order();
+            // Wave-15J post fusions (post_fuse): every layer, every rank. The layer_output_scale launch folds into the
+            // FFN tail on non-PLE layers (PLE layers apply it in the PLE tail).
+            const bool post_fused = post_fuse && q.is_in_order();
             bool attn_norm_ready = false;
 
             auto layer_tile = [&](int l, int pos0, int M, bool stage_kv) {
@@ -2026,9 +2155,17 @@ private:
                     attn_out = rk.d_partial;
                     phase("attn_post");
                 }
-                launch_rmsnorm(q, attn_out, lw.post_attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                if (post_fused) {
+                    // Wave-15J: rmsnorm(attn_out, post_attention_norm) + add_inplace(d_x) in one launch (0-ULP).
+                    prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, attn_out, lw.post_attn_norm, nullptr,
+                                                                    M, cfg.n_embd, cfg.rms_eps));
+                } else {
+                    launch_rmsnorm(q, attn_out, lw.post_attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                }
 
+                // Wave-15J: the FFN tail below also applies layer_output_scale (non-PLE layers, post_fused).
+                const float* tail_scale = post_fused && !has_ple ? lw.layer_output_scale : nullptr;
                 phase("dense_ffn");
                 if (!lw.is_moe) {
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
@@ -2041,9 +2178,10 @@ private:
                         ffn_out = rk.d_partial;
                         phase("ffn_post");
                     }
-                    if (ple_fused) {
-                        // Wave-15I: rmsnorm(ffn_out, post_ffw_norm) + add_inplace(d_x) in one launch (0-ULP).
-                        prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, ffn_out, lw.post_ffn_norm, nullptr,
+                    if (ple_fused || post_fused) {
+                        // Wave-15I / 15J: rmsnorm(ffn_out, post_ffw_norm) + add_inplace(d_x) [* layer_output_scale]
+                        // in one launch (0-ULP).
+                        prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, ffn_out, lw.post_ffn_norm, tail_scale,
                                                                         M, cfg.n_embd, cfg.rms_eps));
                     } else {
                         launch_rmsnorm(q, ffn_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
@@ -2105,13 +2243,22 @@ private:
                         moe_out = rk.d_partial + x_elems;
                         phase("moe_post");
                     }
-                    launch_rmsnorm(q, moe_out, lw.post_ffw_norm_2, rk.d_moe_out, M, cfg.n_embd, cfg.rms_eps);
+                    if (post_fused) {
+                        // Wave-15J: post_ffw_norm_2 + merge add + post_ffw_norm + residual add [* layer_output_scale]
+                        // in one launch (0-ULP).
+                        phase("moe_merge");
+                        prof_emit(launch_gemma4_moe_merge_post_norm_add(q, rk.d_x, rk.d_dense_out, moe_out,
+                                                                        lw.post_ffw_norm_2, lw.post_ffn_norm, tail_scale,
+                                                                        M, cfg.n_embd, cfg.rms_eps));
+                    } else {
+                        launch_rmsnorm(q, moe_out, lw.post_ffw_norm_2, rk.d_moe_out, M, cfg.n_embd, cfg.rms_eps);
 
-                    // Merge parallel branches -> post_ffw_norm -> residual add into d_x
-                    phase("moe_merge");
-                    launch_add_inplace(q, rk.d_dense_out, rk.d_moe_out, x_elems);
-                    launch_rmsnorm(q, rk.d_dense_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                    launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                        // Merge parallel branches -> post_ffw_norm -> residual add into d_x
+                        phase("moe_merge");
+                        launch_add_inplace(q, rk.d_dense_out, rk.d_moe_out, x_elems);
+                        launch_rmsnorm(q, rk.d_dense_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                        launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                    }
                 }
 
                 if (has_ple) {   // TP = 1 only
@@ -2132,7 +2279,7 @@ private:
                         prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
                                                               lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
                     }
-                } else if (lw.layer_output_scale) {
+                } else if (lw.layer_output_scale && !tail_scale) {
                     launch_scale_by_dev_scalar(q, rk.d_x, lw.layer_output_scale, x_elems);
                 }
                 if constexpr (Image) {
