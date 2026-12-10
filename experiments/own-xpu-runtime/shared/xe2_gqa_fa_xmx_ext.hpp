@@ -1,8 +1,9 @@
 #pragma once
 // shared/xe2_gqa_fa_xmx_ext.hpp — Extended Xe2 XMX FlashAttention for Dense/SWA GQA Prefill (M >= 32).
-// Covers BOTH:
+// Covers:
 //   - HD = 128 (swa_window >= 0, FP16 & Q8_0 KV; H_WG=4 when gqa%4==0 else H_WG=2)
 //   - HD = 256 with SWA (swa_window > 0, FP16 & Q8_0 KV; H_WG=2)
+//   - HD = 512 (swa_window >= 0, FP16 & Q8_0 KV; H_WG=1)
 //
 // Design (matches GqaFlashAttn256XmxKernel in xe2_ops.hpp, 0 B spill at grf_size<256>):
 //   - SG = 16, BQ = 8 queries/WG, BK = 32 keys/tile, D_SLICES = HD / 64 (64 dims/SG: 4 MatA + 4 MatC)
@@ -15,6 +16,7 @@
 //       * HD=128, H_WG=4 (8 SGs): 18.9 KB/WG (kv 8.4 KB + s 8.2 KB + p 2.0 KB + alpha/inv 256 B)
 //       * HD=128, H_WG=2 (4 SGs): 13.7 KB/WG (kv 8.4 KB + s 4.1 KB + p 1.0 KB + alpha/inv 128 B)
 //       * HD=256, H_WG=2 (8 SGs): 26.0 KB/WG (kv 16.6 KB + s 8.2 KB + p 1.0 KB + alpha/inv 128 B)
+//       * HD=512, H_WG=1 (8 SGs): 41.8 KB/WG (kv 33.0 KB + s 8.2 KB + p 512 B + alpha/inv 64 B)
 
 #include "device.hpp"
 
@@ -32,7 +34,7 @@ namespace detail {
 template <int KV_STRIDE, int HD, int BK, int N_THREADS>
 inline void gqa_fa_ext_stage_tile_f16(
     sycl::half* kv_tile, const sycl::half* src_f16,
-    int k0, int max_k, int kv_dim, int kvh, int tid
+    int k0, int max_k, size_t kv_dim, int kvh, int tid
 ) {
     using hf = sycl::half;
     constexpr int UNITS = HD / 4;
@@ -62,12 +64,12 @@ inline void gqa_fa_ext_stage_tile_f16(
 template <int KV_STRIDE, int HD, int BK, int N_THREADS>
 inline void gqa_fa_ext_stage_tile_q8(
     sycl::half* kv_tile, const int8_t* src_q8, const sycl::half* src_sc,
-    int k0, int max_k, int kv_dim, int kvh, int tid
+    int k0, int max_k, size_t kv_dim, int kvh, int tid
 ) {
     using hf = sycl::half;
     constexpr int UNITS = HD / 8;
     constexpr int HD_BLKS = HD / 32;
-    const int kv_blks = kv_dim >> 5;
+    const size_t kv_blks = kv_dim >> 5;
     for (int idx = tid; idx < BK * UNITS; idx += N_THREADS) {
         const int tk = idx / UNITS;
         const int d8 = (idx % UNITS) * 8;
@@ -76,12 +78,12 @@ inline void gqa_fa_ext_stage_tile_q8(
         hf h0 = static_cast<hf>(0.0f), h1 = h0, h2 = h0, h3 = h0;
         hf h4 = h0, h5 = h0, h6 = h0, h7 = h0;
         if (kt <= max_k) {
-            const size_t row = static_cast<size_t>(kt) * static_cast<size_t>(kv_dim) +
+            const size_t row = static_cast<size_t>(kt) * kv_dim +
                                static_cast<size_t>(kvh) * HD;
             uint64_t qw = 0;
             std::memcpy(&qw, __builtin_assume_aligned(src_q8 + row + d8, 8), sizeof(qw));
             const float sc = static_cast<float>(
-                src_sc[static_cast<size_t>(kt) * static_cast<size_t>(kv_blks) +
+                src_sc[static_cast<size_t>(kt) * kv_blks +
                        static_cast<size_t>(kvh) * HD_BLKS +
                        static_cast<size_t>(d8 >> 5)]);
             auto byte_at = [&](int shift) -> float {
@@ -103,17 +105,19 @@ inline void gqa_fa_ext_stage_tile_q8(
 
 template <bool Q8_KV, int HD_V, int H_WG_V>
 struct GqaFlashAttnExtXmxKernel {
-    static_assert(HD_V == 128 || HD_V == 256, "HD must be 128 or 256");
-    static_assert(H_WG_V == 2 || H_WG_V == 4, "H_WG must be 2 or 4");
+    static_assert(HD_V == 128 || HD_V == 256 || HD_V == 512, "HD must be 128, 256, or 512");
+    static_assert(H_WG_V == 1 || H_WG_V == 2 || H_WG_V == 4, "H_WG must be 1, 2, or 4");
 
     static constexpr int SG        = 16;
     static constexpr int HD        = HD_V;
     static constexpr int H_WG      = H_WG_V;
-    static constexpr int D_SLICES  = HD / 64;         // 2 (HD=128) or 4 (HD=256)
+    static constexpr int D_SLICES  = HD / 64;         // 2 (HD=128), 4 (HD=256), or 8 (HD=512)
     static constexpr int NSG       = H_WG * D_SLICES; // 4 or 8 SGs/WG
     static constexpr int BQ        = 8;               // 8 queries/WG
     static constexpr int BK        = 32;              // 32 keys/tile
-    static constexpr int KV_STRIDE = HD + 4;          // +4 halves (+2 SLM banks/row) -> 0 bank conflict across 16 rows
+    static constexpr int KV_STRIDE = HD + 4;          // +4 halves (+8 B/row) preserves 8-byte alignment and offsets SLM banks
+    static_assert(D_SLICES == 2 || D_SLICES == 4 || D_SLICES == 8, "D_SLICES must be 2, 4, or 8");
+    static_assert(NSG == 4 || NSG == 8, "NSG must be 4 or 8 SGs/WG");
     static_assert(NSG * BQ * 64 <= BK * KV_STRIDE, "kv_slm must fit Q-preload staging");
 
     const float* Q;
@@ -161,7 +165,7 @@ struct GqaFlashAttnExtXmxKernel {
         const int m0       = q_blk * BQ;
         const int qh       = h_grp * H_WG + h_sub;
         const int kvh      = qh / gqa_ratio; // uniform across all SGs in WG when gqa_ratio % H_WG == 0
-        const int kv_dim   = n_kv_heads * HD;
+        const size_t kv_dim = static_cast<size_t>(n_kv_heads) * static_cast<size_t>(HD);
         const int last_m   = (m0 + BQ - 1 < M) ? (m0 + BQ - 1) : (M - 1);
         const int q_pos_lo = pos0 + m0;
         const int min_k    = (swa_window > 0 && q_pos_lo >= swa_window) ? (q_pos_lo - swa_window + 1) : 0;
@@ -250,17 +254,24 @@ struct GqaFlashAttnExtXmxKernel {
 
             // 2c. Reduce D_SLICES + causal & SWA mask + online FP32 softmax (d_sub == 0 per head)
             if (d_sub == 0) {
-                const float* s0p = &s_slm[static_cast<size_t>(h_sub * D_SLICES + 0) * (BQ * BK)];
-                const float* s1p = &s_slm[static_cast<size_t>(h_sub * D_SLICES + 1) * (BQ * BK)];
+                const float* s_head = &s_slm[static_cast<size_t>(h_sub * D_SLICES) * (BQ * BK)];
                 hf* p_h = &p_slm[static_cast<size_t>(h_sub) * (BQ * BK)];
+                constexpr int S_STRIDE = BQ * BK;
 
                 auto reduce_s = [&](int i) -> float {
+                    const float* sp = s_head + i;
                     if constexpr (D_SLICES == 2) {
-                        return s0p[i] + s1p[i];
+                        return sp[0 * S_STRIDE] + sp[1 * S_STRIDE];
+                    } else if constexpr (D_SLICES == 4) {
+                        return (sp[0 * S_STRIDE] + sp[1 * S_STRIDE]) +
+                               (sp[2 * S_STRIDE] + sp[3 * S_STRIDE]);
                     } else {
-                        const float* s2p = &s_slm[static_cast<size_t>(h_sub * D_SLICES + 2) * (BQ * BK)];
-                        const float* s3p = &s_slm[static_cast<size_t>(h_sub * D_SLICES + 3) * (BQ * BK)];
-                        return (s0p[i] + s1p[i]) + (s2p[i] + s3p[i]);
+                        static_assert(D_SLICES == 8, "D_SLICES must be 2, 4, or 8");
+                        const float a = (sp[0 * S_STRIDE] + sp[1 * S_STRIDE]) +
+                                        (sp[2 * S_STRIDE] + sp[3 * S_STRIDE]);
+                        const float b = (sp[4 * S_STRIDE] + sp[5 * S_STRIDE]) +
+                                        (sp[6 * S_STRIDE] + sp[7 * S_STRIDE]);
+                        return a + b;
                     }
                 };
 
@@ -439,9 +450,10 @@ inline bool launch_gqa_fa_xmx_ext_if_applicable(
         return false;
     }
     const int gqa_ratio = n_heads / n_kv_heads;
-    if ((gqa_ratio % 2) != 0) return false;
-
-    const bool hd_match = (head_dim == 128) || (head_dim == 256 && swa_window > 0);
+    const bool hd_match =
+        (head_dim == 128 && (gqa_ratio % 2) == 0) ||
+        (head_dim == 256 && swa_window > 0 && (gqa_ratio % 2) == 0) ||
+        (head_dim == 512);
     if (!hd_match) return false;
 
     if constexpr (!Q8_KV) {
@@ -468,8 +480,12 @@ inline bool launch_gqa_fa_xmx_ext_if_applicable(
                 q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
                 M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
         }
-    } else {
+    } else if (head_dim == 256) {
         detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 256, 2>(
+            q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+            M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
+    } else {
+        detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 512, 1>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
     }

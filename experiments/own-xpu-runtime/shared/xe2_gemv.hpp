@@ -7419,9 +7419,10 @@ inline void launch_hc_down_inject_q8p_u4(
 // High-BW ESIMD Q8_0_P HC down(+inject) + 1/hc scale + SiLU + split (grf_size<128>, 0 B spill!)
 // M=1..2: R=2, WG_TH=8 with 256B LSC bursts; M=3..4: R=4, WG_TH=16 (1040 threads, 2x less X loads, 4x weight MLP!)
 // Wave-8C: verify-only M_CONST = 5..8 use PW = 8 partial lanes per row
-// (64 B per-thread SLM slot: p0 at +0, p1 at +32, byte offsets) and the
-// wide GRF; the K-split and the thread-order sum are unchanged, so each
-// row's bits match the M=1 instantiation. M_CONST <= 4 keeps the 32 B slot.
+// (64 B per-thread SLM slot: p0 at +0, p1 at +32, byte offsets). The
+// K-split and thread-order sum are unchanged, so each row's bits match the
+// M=1 instantiation. M_CONST <= 4 keeps the 32 B slot.
+// Wave-9W: R=2 stays at 128 GRF for every M (0 B spill), preserving one weight pass.
 template <int WG_TH, int M_CONST, int R = 2>
 struct HcDownInjectQ8PEsimdKernel {
     static_assert(M_CONST >= 1 && M_CONST <= 8, "HcDownInjectQ8PEsimdKernel: M_CONST 1..8");
@@ -7436,7 +7437,7 @@ struct HcDownInjectQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<128>
         };
     }
 
@@ -7556,7 +7557,7 @@ struct HcDownInjectBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<128>
         };
     }
 
