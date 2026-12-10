@@ -11,6 +11,7 @@
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_gemma4_moe_esimd.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "../../../shared/xe2_vmm_kv.hpp"
@@ -736,10 +737,19 @@ private:
                                  false, true, lw.down_exp_scale, d_exp_ids, d_exp_wts);
 
                 launch_rmsnorm(q, d_x, lw.pre_ffw_norm_2, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
-                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                               d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
-                               M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, 0, cfg.expert_count);
+                if (M == 1 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
+                    lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0 &&
+                    cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
+                    gemma4_moe_esimd::enabled() && q.is_in_order()) {
+                    gemma4_moe_esimd::launch<1>(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                        d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
+                        cfg.n_embd, cfg.expert_ff_len, cfg.expert_count);
+                } else {
+                    launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
+                                   lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                                   d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
+                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, 0, cfg.expert_count);
+                }
                 launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_2, d_moe_out, M, cfg.n_embd, cfg.rms_eps);
 
                 // Merge parallel branches -> post_ffw_norm -> residual add into d_x

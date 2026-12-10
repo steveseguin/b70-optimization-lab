@@ -1,0 +1,292 @@
+#pragma once
+// Raw Q8_0, single-token Gemma 4 routed FFN. Eight expert slots share one
+// ordered down reduction. The one-row gate won the cold B70 comparison.
+#include "device.hpp"
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <cstdint>
+#include <stdexcept>
+
+namespace b70::gemma4_moe_esimd {
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+
+// Strict OpenCL tanh on Xe2. The operation order and polynomial coefficients
+// follow the Intel Graphics Compiler 2.43.9 lowering of __spirv_ocl_tanh(float)
+// inside MoeGateUpActScalarKernel<Q8_0, true> on bmg_g31.
+// VC may contract scalar products across an ordinary add even with contraction
+// disabled at the C++ frontend. Keep this add as an explicit single ISA op.
+SYCL_ESIMD_FUNCTION inline float add_rounded(float a, float b) {
+#ifdef __SYCL_DEVICE_ONLY__
+    float sum;
+    asm("add (M1, 1) %0 %1 %2"
+        : "=rw"(sum) : "rw"(a), "rw"(b));
+    return sum;
+#else
+    return a + b;
+#endif
+}
+
+SYCL_ESIMD_FUNCTION inline float gelu_tanh_argument(float g) {
+    return 0.7978845608028654f * add_rounded(g, 0.044715f * g * g * g);
+}
+
+SYCL_ESIMD_FUNCTION inline float tanh_exp_polynomial(float r) {
+    float p = add_rounded(0x1.a0d2cep-13f * r, 0x1.6e879cp-10f);
+    p = add_rounded(r * p, 0x1.111210p-7f);
+    p = add_rounded(r * p, 0x1.555382p-5f);
+    p = add_rounded(r * p, 0x1.555554p-3f);
+    return add_rounded(r * p, 0.5f);
+}
+
+SYCL_ESIMD_FUNCTION inline float incumbent_tanh(float x) {
+    const uint32_t abs_bits = sycl::bit_cast<uint32_t>(x) & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) return sycl::bit_cast<float>(0x7fffffffu);
+    const float a = sycl::bit_cast<float>(abs_bits);
+    if (a < 0x1.e3cf40p-11f) return x;
+    if (a < 0x1.596a4ep-2f) {
+        const float x2 = x * x;
+        const float x3 = x2 * x;
+        const float x5 = x2 * x3;
+        const float sinh = add_rounded(add_rounded(x3 * 0x1.555556p-3f, x5 * 0x1.111112p-7f), x);
+        const float p = tanh_exp_polynomial(a);
+        const float exponential = add_rounded(add_rounded(a, a * (a * p)), 1.0f);
+        const float cosh = add_rounded(exponential * 0.25f, es::inv(exponential * 4.0f)) * 2.0f;
+        return sinh * es::inv(cosh);
+    }
+    if (a < 0x1.30fc18p+4f) {
+        const float z = x * 2.0f;
+        const float n = es::floor<float>(add_rounded(z * 0x1.715476p+0f, 0.5f));
+        float r = __builtin_fmaf(n, -0x1.62e400p-1f, z);
+        r = __builtin_fmaf(n, -0x1.7f7d1cp-20f, r);
+        const float p = tanh_exp_polynomial(r);
+        const float exponential = es::exp2(n) * add_rounded(add_rounded(r, (r * r) * p), 1.0f);
+        const float num = add_rounded(exponential, -1.0f);
+        const float den = add_rounded(exponential, 1.0f);
+        return num == den ? 1.0f : num * es::inv(den);
+    }
+    return x > 0.0f ? 1.0f : -1.0f;
+}
+
+using Acc = es::simd<float, 16>;
+using Input = es::simd<float, 32>;
+
+// Match the scalar subgroup's two signed bytes per lane and one scaled FMA.
+SYCL_ESIMD_FUNCTION inline Acc accumulate(Acc acc, es::simd<int8_t, 32> bytes,
+                                         uint16_t bits, Input x) {
+    Input weights(bytes);
+    Input products = weights * x;
+    Acc pairs = products.select<16, 2>(0) + products.select<16, 2>(1);
+    const float scale = static_cast<float>(sycl::bit_cast<sycl::half>(bits));
+    return esx::fma(pairs, Acc(scale), acc);
+}
+
+// Two adjacent 34-byte blocks occupy exactly seventeen dwords. The caller
+// selects this load for dword-aligned weights with an even block count.
+SYCL_ESIMD_FUNCTION inline void pair_dot(const uint8_t* ptr, Input x0, Input x1, Acc& acc) {
+    const auto* words = reinterpret_cast<const uint32_t*>(ptr);
+    es::simd<uint32_t, 17> raw;
+    raw.select<16, 1>(0) = es::block_load<uint32_t, 16>(words, es::properties{es::alignment<4>});
+    raw[16] = words[16];
+    auto bytes = raw.bit_cast_view<int8_t>();
+    auto halves = raw.bit_cast_view<uint16_t>();
+    acc = accumulate(acc, bytes.select<32, 1>(2).read(), halves[0], x0);
+    acc = accumulate(acc, bytes.select<32, 1>(36).read(), halves[17], x1);
+}
+
+SYCL_ESIMD_FUNCTION inline void single_dot(const uint8_t* ptr, Input x, Acc& acc) {
+    es::simd<uint16_t, 16> packed = es::block_load<uint16_t, 16>(
+        reinterpret_cast<const uint16_t*>(ptr + 2), es::properties{es::alignment<2>});
+    acc = accumulate(acc, packed.bit_cast_view<int8_t>().read(),
+                     *reinterpret_cast<const uint16_t*>(ptr), x);
+}
+
+// Eight packed blocks need one 256-byte load and one 16-byte tail.
+SYCL_ESIMD_FUNCTION inline void octet_dot(const uint8_t* ptr, const Input (&xs)[8], Acc& acc) {
+    const auto* words = reinterpret_cast<const uint32_t*>(ptr);
+    es::simd<uint32_t, 68> raw;
+    constexpr auto a4 = es::properties{es::alignment<4>};
+    raw.select<64, 1>(0) = es::block_load<uint32_t, 64>(words, a4);
+    raw.select<4, 1>(64) = es::block_load<uint32_t, 4>(words + 64, a4);
+    auto bytes = raw.bit_cast_view<int8_t>();
+    auto halves = raw.bit_cast_view<uint16_t>();
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        acc = accumulate(acc, bytes.select<32, 1>(34 * i + 2).read(), halves[17 * i], xs[i]);
+}
+
+template <int Rows, bool Target>
+struct Gemma4MoeGateUpGeGluQ8EsimdKernel {
+    const uint8_t* gu;
+    const float* x;
+    const int32_t* ids;
+    float* act;
+    int embedding, hidden, experts;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int E = Target ? 2816 : embedding, F = Target ? 704 : hidden;
+        const size_t start = it.get_global_linear_id() * Rows;
+        const size_t slot = start / F;
+        const int eid = ids[slot];
+        if (static_cast<unsigned>(eid) >= static_cast<unsigned>(experts)) {
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) act[start + r] = 0.0f;
+            return;
+        }
+        const int blocks = E / 32;
+        const size_t rb = size_t(blocks) * 34;
+        const size_t plane = size_t(F) * rb;
+        const uint8_t* gate = gu + size_t(eid) * 2 * plane + (start % F) * rb;
+        Acc g[Rows], u[Rows];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            g[r] = 0.0f;
+            u[r] = 0.0f;
+        }
+        if (Target || ((blocks & 1) == 0 && !(reinterpret_cast<uintptr_t>(gu) & 3u))) {
+            int b = 0;
+            for (; b + 8 <= blocks; b += 8) {
+                Input xs[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    xs[i] = es::block_load<float, 32>(x + (b + i) * 32);
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const uint8_t* p = gate + r * rb + size_t(b) * 34;
+                    octet_dot(p, xs, g[r]);
+                    octet_dot(p + plane, xs, u[r]);
+                }
+            }
+            for (; b < blocks; b += 2) {
+                const Input x0 = es::block_load<float, 32>(x + b * 32);
+                const Input x1 = es::block_load<float, 32>(x + b * 32 + 32);
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const uint8_t* p = gate + r * rb + size_t(b) * 34;
+                    pair_dot(p, x0, x1, g[r]);
+                    pair_dot(p + plane, x0, x1, u[r]);
+                }
+            }
+        } else {
+            for (int b = 0; b < blocks; ++b) {
+                const Input xb = es::block_load<float, 32>(x + b * 32);
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const uint8_t* p = gate + r * rb + size_t(b) * 34;
+                    single_dot(p, xb, g[r]);
+                    single_dot(p + plane, xb, u[r]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float gv = es::reduce<float>(g[r], std::plus<>{});
+            const float uv = es::reduce<float>(u[r], std::plus<>{});
+            act[start + r] = 0.5f * gv * (1.0f + incumbent_tanh(gelu_tanh_argument(gv))) * uv;
+        }
+    }
+};
+
+template <bool Target>
+struct Gemma4MoeDownQ8EsimdKernel {
+    const uint8_t* down;
+    const float* act;
+    const int32_t* ids;
+    const float* wts;
+    float* out;
+    int embedding, hidden, experts;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int E = Target ? 2816 : embedding, F = Target ? 704 : hidden;
+        es::slm_init(256);
+        const size_t row0 = it.get_group(0) * 8;
+        const int slot = it.get_local_linear_id();
+        const int blocks = F / 32;
+        const size_t rb = size_t(blocks) * 34;
+        const int eid = ids[slot];
+        const bool active = static_cast<unsigned>(eid) < static_cast<unsigned>(experts);
+        const uint8_t* base = down + (size_t(active ? eid : 0) * E + row0) * rb;
+        const float* x = act + size_t(slot) * F;
+        Acc acc[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+        if (active) {
+            if (Target || ((blocks & 1) == 0 && !(reinterpret_cast<uintptr_t>(down) & 3u))) {
+                int b = 0;
+                for (; b + 8 <= blocks; b += 8) {
+                    Input xs[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        xs[i] = es::block_load<float, 32>(x + (b + i) * 32);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        octet_dot(base + r * rb + size_t(b) * 34, xs, acc[r]);
+                }
+                for (; b < blocks; b += 2) {
+                    const Input x0 = es::block_load<float, 32>(x + b * 32);
+                    const Input x1 = es::block_load<float, 32>(x + b * 32 + 32);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        pair_dot(base + r * rb + size_t(b) * 34, x0, x1, acc[r]);
+                }
+            } else {
+                for (int b = 0; b < blocks; ++b) {
+                    const Input xb = es::block_load<float, 32>(x + b * 32);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        single_dot(base + r * rb + size_t(b) * 34, xb, acc[r]);
+                }
+            }
+        }
+        es::simd<float, 8> dots;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) dots[r] = es::reduce<float>(acc[r], std::plus<>{});
+        // Each thread writes one expert column. After the barrier it owns one row.
+        es::slm_scatter<float, 8>((es::simd<uint32_t, 8>(0, 8) + uint32_t(slot)) * 4u, dots);
+        es::barrier();
+        dots = es::slm_block_load<float, 8>(slot * 32u);
+        const auto weights = es::block_load<float, 8>(wts);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (static_cast<unsigned>(ids[j]) < static_cast<unsigned>(experts))
+                sum = __builtin_fmaf(float(weights[j]), float(dots[j]), sum);
+        }
+        out[row0 + slot] = sum;
+    }
+};
+
+template <int Rows>
+inline void launch(sycl::queue& q, const uint8_t* gu, const uint8_t* down,
+                   const float* x, const int32_t* ids, const float* wts,
+                   float* act, float* out, int E, int F, int experts = 128) {
+    static_assert(Rows == 1 || Rows == 2);
+    if (!q.is_in_order() || E <= 0 || F <= 0 || (E % 32) || (F % 32))
+        throw std::invalid_argument("Gemma4 ESIMD MoE requires an in-order queue and Q8 block dimensions");
+    auto run = [&]<bool Target>() {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * F / Rows, 16),
+            Gemma4MoeGateUpGeGluQ8EsimdKernel<Rows, Target>{gu, x, ids, act, E, F, experts}));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(E), 8),
+            Gemma4MoeDownQ8EsimdKernel<Target>{down, act, ids, wts, out, E, F, experts}));
+    };
+    if (E == 2816 && F == 704 && !((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(down)) & 3u))
+        run.template operator()<true>();
+    else
+        run.template operator()<false>();
+}
+
+inline bool enabled() {
+#if defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    return false;
+#else
+    static const bool on = env_flag("B70_GEMMA4_MOE_ESIMD", true);
+    return on;
+#endif
+}
+} // namespace b70::gemma4_moe_esimd
