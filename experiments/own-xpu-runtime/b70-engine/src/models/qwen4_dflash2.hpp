@@ -1688,6 +1688,11 @@ public:
     // B70_DF2_FUSED=0 restores the 17-launch-per-layer path for A/B parity checks. B70_DF2_ATTN_RH (8 | 16): query
     // rows per fused attention work-group (bits do not depend on it).
     bool fused = ::b70::env_flag("B70_DF2_FUSED", true);
+    // Wave-11C: TP > 1 host selector score (B70_DF2_FAST_SELECT=1 default). Rank 0 reads its hoisted gate with
+    // the top-16 copy it already waits for, then scores the merged lattice on the host with SelectorScoreK's exact
+    // FP32 operation order (no H2D of the merged top-16, no score launch, no score D2H / second wait). Needs a
+    // pageable host mirror of both Q8_0 codebooks (2 x 67.5 MB). =0 restores the device score path for A/B.
+    bool fast_select_ = false;
     int attn_rh_ = (::b70::env_int("B70_DF2_ATTN_RH", 8) == 16) ? 16 : 8;   // fused-path query rows per attention group
     // Wave-8N: shared fast DFlash-2 attention (shared/xe2_df2_attn.hpp: Q in registers, no Q / running-state SLM,
     // vector K loads, one softmax sub-group per row) on the fused path. B70_DF2_ATTN_FAST:
@@ -1860,8 +1865,12 @@ public:
             }
             if (r == 0) {
                 b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
-                b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"));
-                b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"));
+                fast_select_ = (tp > 1) && ::b70::env_flag("B70_DF2_FAST_SELECT", true);
+                b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"),
+                                               fast_select_ ? &h_cb_prev_ : nullptr);
+                b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"),
+                                               fast_select_ ? &h_cb_next_ : nullptr);
+                if (fast_select_) h_gate_.assign(static_cast<size_t>(cand_rows) * R, 0.0f);
                 b.gate = zalloc(static_cast<size_t>(cand_rows) * R);
                 b.scores = zalloc(static_cast<size_t>(cand_rows) * TOPK * TOPK);
             }
@@ -2277,7 +2286,12 @@ public:
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
         ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
+        // Wave-11C: rank 0 brings its hoisted selector gate home in the same wait (n x R floats, ~7 KiB).
+        const bool gate_home = (r == 0) && fast_select_ && b.gate_n == n;
+        if (r == 0) h_gate_n_ = 0;
+        if (gate_home) ::b70::prof_emit(q.memcpy(h_gate_.data(), b.gate, static_cast<size_t>(n) * R * sizeof(float)));
         q.wait_and_throw();
+        if (r == 0) h_gate_n_ = gate_home ? n : 0;
     }
 
     // Rank 0: selector gate (if not already hoisted) + bilinear score over the (merged) top-16 lattice, D2H, greedy walk.
@@ -2293,6 +2307,13 @@ public:
             for (size_t i = 0; i < cnt; ++i) {
                 h_ids_[i] = merged[i].id;
                 h_cands_[i] = merged[i];
+            }
+            if (fast_select_ && h_gate_n_ == n && b.gate_n == n) {
+                // Wave-11C: whole score on the host; no device work, no copies, no wait.
+                b.gate_n = 0;
+                h_gate_n_ = 0;
+                host_selector_scores(n, anchor);
+                return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
             }
             ::b70::prof_emit(q.memcpy(b.cands, h_cands_.data(), cnt * sizeof(Cand)));
         }
@@ -2688,6 +2709,7 @@ private:
             if (slot < 0 || b.proposal_slot == slot || b.proposal_slot < 0) {
                 b.proposal_slot = -1;
                 b.gate_n = 0;
+                if (r == 0) h_gate_n_ = 0;
             }
             for (const auto& layer : b.L) {
                 devs_[r].q.memset(layer.ring_k + off, 0, elems * sizeof(sycl::half));
@@ -2699,6 +2721,70 @@ private:
     std::vector<int32_t> h_ids_;
     std::vector<Cand> h_cands_;
     std::vector<float> h_scores_;
+    // Wave-11C fast select (rank 0, TP > 1 only): host Q8_0 codebooks and the gate rows read with the top-16.
+    std::vector<uint8_t> h_cb_prev_;
+    std::vector<uint8_t> h_cb_next_;
+    std::vector<float> h_gate_;
+    int h_gate_n_ = 0;
+
+    static float read_q8_0_host(const uint8_t* base, int row, int col) noexcept {
+        constexpr size_t nblk = static_cast<size_t>(R / GGUF_Q8_BLK);
+        const uint8_t* blk = base + (static_cast<size_t>(row) * nblk + static_cast<size_t>(col / GGUF_Q8_BLK)) * GGUF_Q8_BYTES;
+        const uint16_t d_bits = static_cast<uint16_t>(static_cast<uint16_t>(blk[0]) | static_cast<uint16_t>(static_cast<uint16_t>(blk[1]) << 8));
+        const float d = static_cast<float>(sycl::bit_cast<sycl::half>(d_bits));
+        return static_cast<float>(static_cast<int8_t>(blk[2 + (col % GGUF_Q8_BLK)])) * d;
+    }
+
+    // SelectorScoreK on the host, same FP32 operations in the same order per output (pred = cb_prev * gate rounded
+    // first, then acc = acc + pred * succ over r = 0..R-1, then u + acc with the same finiteness rules), so the
+    // scores are bit-identical. Contraction and reassociation are pinned off for this function.
+    void host_selector_scores(int n, int32_t anchor) {
+#if defined(__clang__)
+#pragma clang fp contract(off) reassociate(off)
+#endif
+        const uint8_t* cp = h_cb_prev_.data();
+        const uint8_t* cn = h_cb_next_.data();
+        alignas(64) float succ[R][TOPK];
+        alignas(64) float pred[R];
+        for (int s = 0; s < n; ++s) {
+            const float* gs = h_gate_.data() + static_cast<size_t>(s) * R;
+            const Cand* row = h_cands_.data() + static_cast<size_t>(s) * TOPK;
+            for (int k = 0; k < TOPK; ++k) {
+                const int32_t sid = row[k].id;
+                const bool ok = (sid >= 0 && sid < VOCAB);
+                for (int rr = 0; rr < R; ++rr) succ[rr][k] = ok ? read_q8_0_host(cn, sid, rr) : 0.0f;
+            }
+            for (int p = 0; p < TOPK; ++p) {
+                const int32_t pid = (s == 0) ? anchor : h_cands_[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(p)].id;
+                const bool pok = (pid >= 0 && pid < VOCAB);
+                for (int rr = 0; rr < R; ++rr) {
+                    const float pv = pok ? read_q8_0_host(cp, pid, rr) : 0.0f;
+                    pred[rr] = pv * gs[rr];
+                }
+                float acc[TOPK];
+                for (int k = 0; k < TOPK; ++k) acc[k] = 0.0f;
+                for (int rr = 0; rr < R; ++rr) {
+                    const float pv = pred[rr];
+                    for (int k = 0; k < TOPK; ++k) {
+                        const float prod = pv * succ[rr][k];
+                        acc[k] = acc[k] + prod;
+                    }
+                }
+                float* out = h_scores_.data() + (static_cast<size_t>(s) * TOPK + static_cast<size_t>(p)) * TOPK;
+                for (int k = 0; k < TOPK; ++k) {
+                    const int32_t sid = row[k].id;
+                    const bool ids_ok = pok && sid >= 0 && sid < VOCAB;
+                    const float u = row[k].val;
+                    float v = -std::numeric_limits<float>::infinity();
+                    if (ids_ok && is_finite_f32(u) && is_finite_f32(acc[k])) {
+                        const float sum = u + acc[k];
+                        v = is_finite_f32(sum) ? sum : -std::numeric_limits<float>::infinity();
+                    }
+                    out[k] = v;
+                }
+            }
+        }
+    }
 
     // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.
     // Split only those projections, preserving their row-wise sums. Both tiles have at least
@@ -3341,17 +3427,22 @@ private:
     }
 
     // GGUF Q8_0 codebook [VOCAB][R] quantised on the host in bounded chunks (ordinary pageable buffers).
-    static uint8_t* upload_codebook_q8(::b70::DeviceContext& d, const ::b70::SFTensorInfo& ti) {
+    // host_mirror != nullptr (Wave-11C fast select): also keep the same Q8_0 bytes in pageable host RAM.
+    static uint8_t* upload_codebook_q8(::b70::DeviceContext& d, const ::b70::SFTensorInfo& ti,
+                                       std::vector<uint8_t>* host_mirror = nullptr) {
         if (ti.shape.size() != 2 || ti.shape[0] != VOCAB || ti.shape[1] != R || ti.ggml_type != ::b70::GGML_BF16)
             throw std::runtime_error("qdf2: unexpected codebook tensor " + ti.name);
         const size_t rbytes = q8_0_row_bytes(R);
         uint8_t* dst = d.alloc_dev<uint8_t>(static_cast<size_t>(VOCAB) * rbytes);
+        if (host_mirror) host_mirror->assign(static_cast<size_t>(VOCAB) * rbytes, 0u);
         constexpr int CHUNK = 8192;
         std::vector<uint8_t> host(static_cast<size_t>(CHUNK) * rbytes);
         for (int r0 = 0; r0 < VOCAB; r0 += CHUNK) {
             const int cnt = std::min(CHUNK, VOCAB - r0);
             quantize_bf16_rows_to_q8_0_gguf(ti.host_ptr + static_cast<size_t>(r0) * R * 2u, cnt, R, host.data());
             d.q.memcpy(dst + static_cast<size_t>(r0) * rbytes, host.data(), static_cast<size_t>(cnt) * rbytes);
+            if (host_mirror)
+                std::memcpy(host_mirror->data() + static_cast<size_t>(r0) * rbytes, host.data(), static_cast<size_t>(cnt) * rbytes);
             d.q.wait_and_throw();
         }
         return dst;
