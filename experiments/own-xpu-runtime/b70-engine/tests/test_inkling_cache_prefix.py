@@ -33,6 +33,7 @@ static Geometry geometry() {
     return g;
 }
 struct Graph {
+    bool sampling_active() const { return false; } // This harness tests the greedy cache path.
     int pos = 0;
     uint64_t picture = 42;
     int current_pos() const { return pos; }
