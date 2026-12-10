@@ -454,6 +454,11 @@ public:
     }
 
 private:
+    const bool stop_at_last_kv_write = [] {
+        const char* env = std::getenv("B70_GEMMA4_STOP_AT_LAST_KV_WRITE");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+
 #if defined(B70_HAS_L0_BCS_INTEROP)
     // Wide kernels index flat [slot, position, head, dim] arrays. Group layers
     // by row size so their per-sequence VA stride matches that indexing exactly.
@@ -604,18 +609,23 @@ private:
 
         // A no-logits call only retains KV. All writers are in the prefix;
         // the shared suffix reads KV and only updates per-call scratch.
+        const bool write_only_tail = !wide && kv_only && stop_at_last_kv_write &&
+                                     n_layer_kv_from_start < cfg.n_layers && q.is_in_order();
         const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
         for (int l = 0; l < layer_limit; ++l) {
             const auto& lw = layers[l];
             const auto& kv_src = layers[lw.kv_source];
+            const bool last_write_only = write_only_tail && lw.has_kv && l + 1 == layer_limit;
             const int q_dim = cfg.n_heads * lw.head_dim;
             const int kv_dim = lw.n_kv_heads * lw.head_dim;
             const float* rf = lw.is_swa ? nullptr : rope_freqs;
             const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
             launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
-            launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
+            if (!last_write_only) {
+                launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
+                launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
+            }
 
             if (lw.has_kv) {
                 launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
@@ -641,11 +651,15 @@ private:
                                                     d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                 }
             } else {
-                launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                if (!last_write_only)
+                    launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
                 if (lw.has_kv) {
                     launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
                     if (!q8_kv) launch_kv_write_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
                     else        launch_kv_write_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                    // No remaining reader needs this layer's query or residual;
+                    // the in-order queue still owns completion of the KV write.
+                    if (last_write_only) return;
                 }
                 if (!q8_kv) {
                     launch_gqa_attn_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
