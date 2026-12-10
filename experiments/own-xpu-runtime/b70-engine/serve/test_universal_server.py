@@ -252,6 +252,7 @@ class WidePipe(server.EngineWorker):
         self.commands = []
         self.on_wm = None
         self.accept_limit = {}
+        self.cur_pos = 0
         with patch.object(server.subprocess, "Popen"):
             super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=0 if dflash_spec else 2,
                              slots=2, dflash="drafter" if dflash_spec else "", dflash_spec=dflash_spec)
@@ -280,16 +281,20 @@ class WidePipe(server.EngineWorker):
             return
         if cmd == "S":
             self.commands.append((cmd, fields[1:]))
-            self.reply = b"@@OK\n"
+            self.reply = (b"@@ERR bad_sampling reset sequence before changing sampling\n"
+                          if self.cur_pos else b"@@OK\n")
             return
         if cmd == "F":
             prefill, generate = data.decode("ascii").splitlines()
-            self.commands.append(("F", prefill.split()[1:]))
-            self.commands.append(("G", generate.split()[1:]))
-            self.reply = b"@@FED 1\n"
+            prompt = prefill.split()[1:]
+            self.commands.append(("F", prompt))
+            self.commands.append((generate.split()[0], generate.split()[1:]))
+            self.cur_pos += len(prompt)
+            self.reply = f"@@FED {len(prompt)}\n".encode()
             self.next_token = int(prefill.split()[-1]) + 1
             return
         if cmd == "R":
+            self.cur_pos = 0
             self.reply = b"@@OK\n"
             self.commands.append((cmd, []))
             return
@@ -377,6 +382,36 @@ class WideMtpServingTest(unittest.TestCase):
         if response_headers is not None:
             response_headers.update(call.args for call in h.send_header.call_args_list)
         return h.wfile.getvalue()
+
+    def test_image_chat_vision_delimiters(self):
+        pic_ids = [9002, 9003]
+        wrapped = [248053, *pic_ids, 248054]
+        markers = {"<|vision_start|>": [248053], "<|vision_end|>": [248054]}
+        tokenizer = Mock(spec=["encode", "piece_bytes"])
+        tokenizer.encode.side_effect = lambda text, parse_special: (
+            markers[text] if parse_special and text in markers else list(text.encode()))
+        tokenizer.piece_bytes.side_effect = lambda tid: bytes([tid])
+        self.worker.ctx = 8192
+        self.worker.capabilities = {"vision": "1"}
+        image = {"type": "image_url", "image_url": {"url": "test-picture"}}
+        body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 1}
+        for arch, native, expected in (("qwen35", False, wrapped), ("qwen35moe", True, wrapped),
+                                       ("inkling2", False, pic_ids)):
+            with (self.subTest(arch=arch, native=native),
+                  patch.object(server, "_register_image", return_value=pic_ids) as register,
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
+                self.worker.arch = arch
+                self.worker.native_text_chat = arch if native else ""
+                self.worker.encode_native_text_chat = lambda messages, _: (
+                    list(messages[0]["content"][0]["text"].encode()), [])
+                self.http("/v1/chat/completions", body, tokenizer=tokenizer)
+                register.assert_called_once_with(self.worker, "test-picture")
+                prompt = generate.call_args.args[0]
+                start = prompt.index(expected[0])
+                self.assertEqual(prompt[start:start + len(expected)], expected)
+                if arch == "inkling2":
+                    self.assertNotIn(248053, prompt)
+                    self.assertNotIn(248054, prompt)
 
     def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
         # Slot 0 gets two verified tokens including its stop. Slot 1 accepts only one
@@ -710,6 +745,25 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def result(self, req):
         return WideMtpServingTest.result(self, req)
+
+    def test_sampled_sequence_resets_before_first_greedy_wide_command(self):
+        sampling = server._sampling_command({"temperature": 0.7, "seed": 3})
+        for chunk, budget, wide in ((0, 3, ["WN", "WN", "WM"]), (1, 1, ["WC"])):
+            with self.subTest(chunk=chunk):
+                worker = WidePipe(caps=f"sampling=1 wide_mask=1 slot_chunk={chunk}")
+                sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64"})
+                sampled = sched.submit([10], 1, [], sampling=sampling)
+                self.assertEqual(sampled.out_queue.get(timeout=2)[0], "prefill")
+                self.assertEqual(self.result(sampled), ([11], "length"))
+                self.assertGreater(worker.cur_pos, 0)
+
+                greedy = sched.submit([20, 21], budget, [])
+                self.assertEqual(self.result(greedy), (list(range(22, 22 + budget)), "length"))
+                sched.close()  # Wait for the final telemetry update.
+                self.assertEqual([cmd for cmd, _ in worker.commands],
+                                 ["R", "S", "F", "G2", "R", "S", *wide])
+                self.assertEqual(worker.commands[5], ("S", ["reset"]))
+                self.assertEqual(sched.stats()["max_batch_seen"], 1)
 
     def test_wn_marks_only_final_prompt_and_decode_rows(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=0")

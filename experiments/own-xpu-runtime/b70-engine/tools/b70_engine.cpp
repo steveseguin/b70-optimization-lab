@@ -36,6 +36,7 @@
 #include <string_view>
 #include <type_traits>
 #include <vector>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include <unistd.h>
 #endif
@@ -342,7 +343,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
         } else if (cmd == "I") {
             // I <key> <width> <height> <rgb file>: encode a picture (8-bit RGB rows, top first; a regular file of exactly
             // width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
-            // the contiguous ids first .. first + rows - 1. key: 0 .. 2^30 - 2 with key + rows <= 2^30 - 1.
+            // the contiguous ids first .. first + rows - 1 from the reply. Keys are in [0, 2^30 - 2].
+            // Inkling also requires key + rows <= 2^30 - 1. Qwen allocates row IDs independently of the key.
             // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
             // other content under a held key: image-id-collision); nothing in the sequence changes.
             // Model-agnostic: the engine forwards to ModelGraph::add_picture; a graph without an encoder throws
@@ -1766,8 +1768,23 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Image encoder and prefix cache files exist for Inkling-2 only: another model refuses them (exit 2).
-    if (!vision_path.empty() || !cache_load.empty() || !cache_save.empty()) {
+    // Wave-14B: Qwen3.5/3.6/3.8 (arch qwen35) takes --vision <mmproj.gguf> (Qwen3-VL qwen3vl_merger encoder on the
+    // first card), one sequence only. The path is checked here, before --print-dispatch (exit 2).
+    const bool qwen35_vision = !vision_path.empty() && detected_arch == "qwen35";
+    if (qwen35_vision) {
+        struct stat vst {};
+        if (::stat(vision_path.c_str(), &vst) != 0 || !S_ISREG(vst.st_mode) ||
+            vst.st_size <= 0 || ::access(vision_path.c_str(), R_OK) != 0) {
+            std::fprintf(stderr, "ERROR: --vision %s must be a readable, non-empty regular file\n", vision_path.c_str());
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: qwen35 --vision runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+    }
+    // Image encoder and prefix cache files exist for Inkling-2 (and the qwen35 --vision above): others refuse them.
+    if ((!vision_path.empty() && !qwen35_vision) || !cache_load.empty() || !cache_save.empty()) {
         std::fprintf(stderr, "ERROR: --vision / --cache-load / --cache-save are Inkling-2 options (this model's "
                              "architecture is %s)\n", detected_arch.empty() ? "unknown" : detected_arch.c_str());
         return 2;
@@ -1853,13 +1870,14 @@ int main(int argc, char** argv) {
     if (print_dispatch) {
         const int disp_spec = !dflash_dir.empty() ? spec_k
                             : (!draft_path.empty() ? (detected_arch == "qwen35" ? qwen35_mtp_k : gemma_mtp_k) : 0);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), disp_spec,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
-                    mtp_weights.empty() ? "none" : mtp_weights.c_str());
+                    mtp_weights.empty() ? "none" : mtp_weights.c_str(),
+                    qwen35_vision ? vision_path.c_str() : "none");
         return 0;
     }
 #if defined(__linux__)
@@ -1901,6 +1919,11 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     unsetenv("B70_QWEN35_MTP_DRAFT");
     unsetenv("B70_QWEN35_MTP_K");
+    unsetenv("B70_QWEN35_VISION_PATH");
+    if (qwen35_vision) {
+        setenv("B70_QWEN35_VISION_PATH", vision_path.c_str(), 1);
+        std::fprintf(stderr, "[b70_engine] vision=qwen3vl %s\n", vision_path.c_str());
+    }
     if (!draft_path.empty() && detected_arch == "qwen35") {
         unsetenv("B70_GEMMA4_MTP_DRAFT");
         unsetenv("B70_GEMMA4_MTP_K");

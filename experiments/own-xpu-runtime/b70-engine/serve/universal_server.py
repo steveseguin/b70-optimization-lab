@@ -1874,6 +1874,18 @@ def _register_image(engine: Any, url: str) -> list[int]:
     return list(range(first, first + rows))
 
 
+def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
+    if getattr(engine, "arch", "") not in ("qwen35", "qwen35moe"):
+        return pic_ids
+    start = encode_chat_segments(tok, [("<|vision_start|>", True)], worker=engine)
+    end = encode_chat_segments(tok, [("<|vision_end|>", True)], worker=engine)
+    if len(start) != 1 or len(end) != 1:
+        raise ChatRequestError("Qwen vision requires single-token vision_start and vision_end delimiters")
+    if len(pic_ids) + 2 > engine.ctx:
+        raise ChatRequestError("Encoded picture with vision delimiters exceeds the worker context")
+    return start + pic_ids + end
+
+
 def _encode_image_segments(tok, segs, engine, images):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
@@ -1881,7 +1893,7 @@ def _encode_image_segments(tok, segs, engine, images):
     for text, special in segs:
         for fragment in marker_pattern.split(text):
             if fragment in images:
-                ids.extend(_register_image(engine, images[fragment]))
+                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment])))
                 seen.add(fragment)
             elif fragment:
                 ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine))
@@ -2311,10 +2323,13 @@ class EngineWorker:
         return [int(t) for t in parts[2:]], stops
 
     def reset(self) -> None:
-        """R: clear every sequence, and the engine's needs-reset state after a failed step."""
-        line = _exchange_line(self, b"R\n").decode("ascii", errors="replace").strip()
-        if line != "@@OK":
-            raise RuntimeError(f"b70_engine reset failed: {line!r}")
+        """Clear all sequences and restore greedy sampling for the wide scheduler."""
+        with self.lock:
+            self._write_all(b"R\n")
+            reply = self._readline_bytes().strip()
+            if reply != b"@@OK":
+                raise RuntimeError(f"b70_engine reset failed: {reply!r}")
+            self._set_sampling_locked(None)
 
     def _set_sampling_locked(self, command: bytes | None) -> None:
         if self.supports_sampling and (command is not None or self._sampling_active):
@@ -2802,6 +2817,10 @@ class ContinuousBatchScheduler:
                 plain.remove(chunk_req)
 
             try:
+                # A sampled F/G leaves a live sequence. R must succeed before
+                # S reset, and both must precede the first greedy wide command.
+                if getattr(self.worker, "_sampling_active", False):
+                    self.worker.reset()
                 # All eligible decoders share one WM, then at most one slot's prompt
                 # chunk (WC), then at most one W/WN before the next admission round.
                 if speculative:
@@ -2851,9 +2870,6 @@ class ContinuousBatchScheduler:
             req.out_queue.put(("err", exc))
 
     def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
-        if getattr(self.worker, "_sampling_active", False):
-            with self.worker.lock:
-                self.worker._set_sampling_locked(None)
         args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
                 for req in batch]
         if use_mtp:
@@ -2940,9 +2956,6 @@ class ContinuousBatchScheduler:
         return pick
 
     def _chunk_step(self, req: _BatchRequest) -> None:
-        if getattr(self.worker, "_sampling_active", False):
-            with self.worker.lock:
-                self.worker._set_sampling_locked(None)
         remaining = len(req.prompt_ids) - req.prompt_idx
         n = min(self._prefill_chunk, remaining, self.worker.ctx - req.pos)
         if n < 1:
@@ -2984,6 +2997,7 @@ class ContinuousBatchScheduler:
             self.total_wide_output_tokens += output_tokens
             self.total_wide_chunk_steps += 1
             self.total_wide_chunk_tokens += n
+            self.max_batch_seen = max(self.max_batch_seen, 1)
             self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, req.slot)
 
     def stats(self) -> dict[str, int]:
@@ -3561,8 +3575,9 @@ def make_http_handler(
                                 tok, prompt_ids, eng, tool_prompt.markers,
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
-                            prompt_ids = _splice_native_markers(tok, prompt_ids, eng, images,
-                                                                lambda url: _register_image(eng, url))
+                            prompt_ids = _splice_native_markers(
+                                tok, prompt_ids, eng, images,
+                                lambda url: _wrap_vision_ids(tok, eng, _register_image(eng, url)))
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
