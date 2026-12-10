@@ -51,7 +51,9 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         self.entry = catalog.ModelEntry(id="inkling-2-mini", name="Inkling-2-Mini", tier=1, engine="inkling2",
                                         architecture="inkling2", local_path=str(gguf))
         patches = (
-            mock.patch.dict(os.environ, {"B70_HOME": str(self.home), "B70_ENGINE_DIR": str(self.eng)}),
+            mock.patch.dict(os.environ, {"B70_HOME": str(self.home), "B70_ENGINE_DIR": str(self.eng),
+                                         "INK_TP_EXACT": "", "INK_TP_PLACE": "", "INK_TP_REPLICATED": "",
+                                         "INK_NVFP4_DPAS_NONLOSSLESS": "", "B70_INKLING_NV_COMPACT": ""}),
             mock.patch.object(planner, "find_server_python", side_effect=AssertionError("legacy server.py only")),
         )
         for p in patches:
@@ -147,6 +149,35 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
             "lossless": {"supported": True}, "balanced": {"supported": True}, "speed": {"supported": False}}}}})
         self.assertEqual(arg(self.plan(quality="balanced", gpus=1).command, "--mode"), "balanced")
         self.assert_lossless(self.plan(quality="speed", gpus=1))
+
+    def test_nonlossless_path_disabled_by_native_overrides(self):
+        for override, value, gpus in (("INK_TP_EXACT", "1", 2), ("INK_TP_EXACT", "1", 4),
+                                      ("INK_TP_REPLICATED", "1", 2), ("INK_TP_REPLICATED", "1", 4),
+                                      ("INK_TP_PLACE", "2", 2),
+                                      ("B70_INKLING_NV_COMPACT", "0", 1)):
+            for quality in ("balanced", "speed"):
+                with self.subTest(override=override, quality=quality, gpus=gpus), \
+                     mock.patch.dict(os.environ, {override: value}):
+                    plan = self.plan(quality=quality, gpus=gpus)
+                    self.assert_lossless(plan)
+                    self.assertEqual(plan.requested_quality, quality)
+                    self.assertIn(override, plan.quality_warning)
+                    self.assertEqual(plan.env[override], value)
+                    with self.assertRaisesRegex(ValueError, "strict-quality"):
+                        self.plan(quality=quality, gpus=gpus, strict_quality=True)
+
+    def test_tp_mode_does_not_require_dpas_and_exact_override_is_tp_only(self):
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "0", "INK_TP_PLACE": "1",
+                                          "INK_NVFP4_DPAS_NONLOSSLESS": "0", "B70_INKLING_NV_COMPACT": "0"}):
+            self.assertEqual(self.plan(quality="speed", gpus=2, strict_quality=True).effective_quality, "speed")
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "1"}):
+            self.assertEqual(self.plan(quality="speed", gpus=1, strict_quality=True).effective_quality, "speed")
+
+    def test_forced_dpas_cannot_be_carried_into_lossless_fallback(self):
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "1", "INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            with self.assertRaisesRegex(ValueError, "unset INK_NVFP4_DPAS_NONLOSSLESS"):
+                self.plan(quality="speed", gpus=2)
+            self.assertEqual(self.plan(quality="speed", gpus=1).effective_quality, "speed")
 
     def test_server_without_kv_flag_gets_mode_only(self):
         self.write_server(tuple(f for f in SERVER_ARGS if f != "--kv"))

@@ -192,10 +192,21 @@ def _negotiate_inkling_native_quality(
     quality = opts.quality
     if quality == "lossless":
         return quality, None
+    exact = os.environ.get("INK_TP_EXACT")
+    placement = os.environ.get("INK_TP_PLACE")
+    dpas = os.environ.get("INK_NVFP4_DPAS_NONLOSSLESS")
     if wide:
         reason = "native Inkling-2 wide decoding (--profile concurrent) has no non-lossless path"
-    elif n_cards == 1 and os.environ.get("INK_NVFP4_DPAS_NONLOSSLESS") == "0":
+    elif n_cards > 1 and os.environ.get("INK_TP_REPLICATED") == "1":
+        reason = "INK_TP_REPLICATED=1 disables sharded partial TP sums"
+    elif n_cards > 1 and exact == "1":
+        reason = "INK_TP_EXACT=1 keeps exact TP sums and prevents TP NVFP4 DPAS"
+    elif n_cards > 1 and not exact and placement not in (None, "", "0", "1"):
+        reason = "the requested INK_TP_PLACE needs exact TP sums and prevents TP NVFP4 DPAS"
+    elif n_cards == 1 and dpas == "0":
         reason = "INK_NVFP4_DPAS_NONLOSSLESS=0 disables one-card non-lossless NVFP4 DPAS"
+    elif n_cards == 1 and os.environ.get("B70_INKLING_NV_COMPACT") == "0":
+        reason = "B70_INKLING_NV_COMPACT=0 disables the compact NVFP4 path required by one-card DPAS"
     else:
         need = "tp" if n_cards > 1 else "one_card"
         if _manifest_declares_inkling_quality(manifest, quality) or inkling_engine_mode_support(engine_bin)[need]:
@@ -206,6 +217,11 @@ def _negotiate_inkling_native_quality(
         )
     if opts.strict_quality:
         raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason} (--strict-quality set).")
+    if dpas == "1":
+        # The native worker refuses this override with --mode lossless. Do not
+        # quietly change a user's environment or emit a plan that cannot start.
+        raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason}; "
+                         "unset INK_NVFP4_DPAS_NONLOSSLESS to allow lossless fallback.")
     return "lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV)."
 
 
