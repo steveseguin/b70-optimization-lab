@@ -32,6 +32,21 @@ bash experiments/own-xpu-runtime/b70-engine/scripts/build.sh experiments/own-xpu
 ```
 
 
+## Qwen4: replay a full prompt or append new tokens
+
+For direct single-slot `arcane --serve` clients, the two operations are different:
+
+| What the client is sending | Worker sequence |
+| --- | --- |
+| A fresh, identical, or growing **full prompt** | `R`, wait for `@@OK`, then `F <all prompt IDs>`, wait for `@@FED`, then `G <limit>`. |
+| More unprocessed IDs for the **same live sequence** | `F <new IDs only>`. Without `R`, `F` appends at the current position, subject to the remaining context limit. |
+
+A bare `F` is not a prefix-match or rewind request. `@@FED` means that the submitted IDs were accepted. It does not establish that they replaced the previous prompt. Do not send the full transcript again without resetting, even if the worker accepts it.
+
+[Arcane v1.5’s Qwen4 graph](https://github.com/steveseguin/b70-optimization-lab/blob/fcfd381a4cd166694fe929e71caaf9abd6d8f1d5/experiments/own-xpu-runtime/b70-engine/src/models/qwen4_graph.hpp#L4489-L4546) can match a retained prefix **after** `R` clears the live sequence. This is the in-process pageable host cache, not Inkling’s `--cache-load` / `--cache-save` file format. On builds with this cache, `B70_HOST_CACHE=auto` enables it for single-slot serving, `B70_HOST_CACHE=0` is the control, and `B70_HOST_CACHE_MB` caps its budget (default 1,024 MiB). It does not persist across worker restarts. Do not assume older binaries have the same cache support.
+
+Check `@@FED ... restored=N eval=M` for each request. A hit has `N > 0`; `N + M` should equal the submitted count. A miss evaluates the prompt normally. Budget, a compatible retained token prefix, and the model/worker settings all matter. For a first test, use one greedy worker and the same model and flags for all runs. Compare cold, identical, and growing **reset** requests, then repeat with cache disabled. With sampling, Qwen4 can reuse an eligible prefix but still evaluates at least the last prompt token and does not save a sampled next token.
+
 ## Experimental Arc B580/B570 developer build (Battlemage G21)
 
 The released Arc Pro B70 build still defaults to `intel_gpu_bmg_g31`. For kernel development on Intel's [Arc B580/B570 G21 target](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-1/ahead-of-time-compilation.html), use an installed oneAPI toolchain that advertises `intel_gpu_bmg_g21`:
