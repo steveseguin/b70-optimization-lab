@@ -779,10 +779,14 @@ public:
     // Plans sequence rows [seq0, seq0 + M) with token ids ids[0, M). lookup(m) returns the MropePicture of row m or
     // nullptr for a text row. pos receives the axis-major positions pos[a * M + m] (a = t, h, w, e; e = t). Returns
     // true when every row is text: those rows rotate at the contiguous 1D positions pos0 + m (pos0 = seq0 + delta).
+    // scalar_delta optionally records the offset after closing any previous run at each row.
+    // The 1D drafter uses that offset for image placeholders, not the picture's individual axes.
     template <class Lookup>
-    bool plan(int seq0, int M, const int32_t* ids, Lookup&& lookup, std::vector<int32_t>& pos, int& pos0) {
+    bool plan(int seq0, int M, const int32_t* ids, Lookup&& lookup, std::vector<int32_t>& pos, int& pos0,
+              std::vector<int32_t>* scalar_delta = nullptr) {
         if (M <= 0 || !ids) throw std::invalid_argument("qwen35 mrope: bad rows");
         pos.resize(size_t(MROPE_AXES) * size_t(M));
+        if (scalar_delta) scalar_delta->resize(size_t(M));
         bool all_text = true;
         for (int m = 0; m < M; ++m) {
             const MropePicture* pic = lookup(m);
@@ -790,6 +794,7 @@ public:
             if (!pic) {
                 close();
                 const int p = s + delta_;
+                if (scalar_delta) (*scalar_delta)[size_t(m)] = delta_;
                 for (int a = 0; a < MROPE_AXES; ++a) pos[size_t(a) * M + size_t(m)] = p;
                 continue;
             }
@@ -807,6 +812,7 @@ public:
                 run_rows_ = 0;
                 run_extent_ = 0;
             }
+            if (scalar_delta) (*scalar_delta)[size_t(m)] = delta_;
             const int ti = int(k / plane), hi = int((k % plane) / pic->grid_w), wi = int(k % pic->grid_w);
             pos[size_t(0) * M + size_t(m)] = run_base_ + ti;
             pos[size_t(1) * M + size_t(m)] = run_base_ + hi;

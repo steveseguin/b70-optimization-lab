@@ -936,7 +936,6 @@ public:
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
-        const int mrope_delta_before = mrope_on_ ? mrope_.delta() : 0;   // run_trunk commits the planner
         const auto pic_clean = run_trunk(tokens, M, false);
         const int pos0 = cur_pos;
         cur_pos += M;
@@ -948,7 +947,7 @@ public:
             launch_rmsnorm(devs[0].q, ranks[0].d_x, ranks[0].output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
             // Wave-14B: picture rows reach the drafter as token 0 (drafts only; every committed token is verified).
             // Wave-15I: the drafter rotates each row at the target's M-RoPE offset (null = 0: text-only, unchanged).
-            const int32_t* row_delta = mtp_rope_delta_rows(tokens, M, pos0, mrope_delta_before, !pic_clean.empty());
+            const int32_t* row_delta = mtp_rope_delta_rows(M, !pic_clean.empty());
             try {
                 mtp_->resync(devs[0].q, ranks[0].tok_embd, pic_clean.empty() ? tokens : pic_clean.data(), d_vnorm, M, pos0,
                              row_delta);
@@ -1047,7 +1046,8 @@ public:
                     if (t >= 0 && t < cfg.vocab_size) return nullptr;
                     return &picture_rows.at(t).pic;   // every out-of-vocabulary row was found above
                 };
-                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0);
+                auto* draft_delta = mtp_ && !spans.empty() ? &mtp_row_delta_ : nullptr;
+                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0, draft_delta);
                 mrope_planned = true;
                 if (rope3d && spans.empty()) throw std::logic_error("Qwen35: 3D M-RoPE rows without a picture");
             }
@@ -1314,21 +1314,14 @@ public:
         probe.plan(0, 1, &text_id, [](int) -> const q35_vision::MropePicture* { return nullptr; }, pos, pos0);
         return probe.delta();
     }
-    // Per-row drafter M-RoPE offsets of the chunk run_trunk just committed (rows [pos0, pos0 + M)), or null when every
-    // row's offset is 0. Text rows take the target's exact offset (mrope_host_ axis t minus the sequence index); a
-    // picture row keeps the offset in effect before its run closes (the drafter is 1D; picture rows draft as token 0).
-    const int32_t* mtp_rope_delta_rows(const int32_t* tokens, int M, int pos0, int delta_before, bool has_picture) {
-        if (!mrope_on_ || (!has_picture && mrope_.delta() == 0)) return nullptr;   // every text-only run
-        mtp_row_delta_.assign(static_cast<size_t>(M), mrope_.delta());   // all-text chunk: one offset after any close
-        if (has_picture) {
-            if (mrope_host_.size() != static_cast<size_t>(q35_vision::MROPE_AXES) * static_cast<size_t>(M))
-                throw std::logic_error("Qwen35: M-RoPE rows missing for the drafter");
-            int d = delta_before;
-            for (int m = 0; m < M; ++m) {
-                if (tokens[m] >= 0 && tokens[m] < cfg.vocab_size) d = mrope_host_[static_cast<size_t>(m)] - (pos0 + m);
-                mtp_row_delta_[static_cast<size_t>(m)] = d;
-            }
-        }
+    // Scalar offsets from the target's planner, including changes between adjacent picture runs.
+    // Text-only chunks use one uniform committed offset.
+    const int32_t* mtp_rope_delta_rows(int M, bool has_picture) {
+        if (!mrope_on_ || (!has_picture && mrope_.delta() == 0)) return nullptr;
+        if (!has_picture)
+            mtp_row_delta_.assign(static_cast<size_t>(M), mrope_.delta());
+        else if (mtp_row_delta_.size() != static_cast<size_t>(M))
+            throw std::logic_error("Qwen35: M-RoPE offsets missing for the drafter");
         for (const int32_t d : mtp_row_delta_)
             if (d != 0) return mtp_row_delta_.data();
         return nullptr;
