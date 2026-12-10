@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -61,6 +62,55 @@ inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes) {
 }
 
 namespace detail {
+
+// GGUFFile validates the header but skips floating-point arrays. Walk just the
+// mapped header to check the RGB transform pack_rgb implements.
+inline void validate_normalization(const GGUFFile& model) {
+    const uint8_t* next = model.file.data;
+    const uint8_t* end = next + std::min<uint64_t>(model.data_offset, model.file.size);
+    auto take = [&](uint64_t bytes) {
+        if (bytes > uint64_t(end - next))
+            throw std::invalid_argument("gemma4 vision: truncated GGUF metadata");
+        const auto* start = next;
+        next += bytes;
+        return start;
+    };
+    auto read = [&](auto value) {
+        std::memcpy(&value, take(sizeof(value)), sizeof(value));
+        return value;
+    };
+    auto string_value = [&] {
+        const auto size = read(uint64_t{});
+        return std::string_view(reinterpret_cast<const char*>(take(size)), size);
+    };
+    take(16);  // magic, version, tensor count
+    const auto fields = read(uint64_t{});
+    for (uint64_t i = 0; i < fields; ++i) {
+        const auto key = string_value();
+        const auto type = read(uint32_t{});
+        const bool array = type == 9;
+        const auto element = array ? read(uint32_t{}) : type;
+        const auto count = array ? read(uint64_t{}) : 1;
+        if (key == "clip.vision.image_mean" || key == "clip.vision.image_std") {
+            const auto fail = [&] {
+                throw std::invalid_argument("gemma4 vision: incompatible " + std::string(key));
+            };
+            if (!array || (element != 6 && element != 12) || count != 3) fail();
+            const double expected = key == "clip.vision.image_mean" ? 0.0 : 1.0;
+            for (int channel = 0; channel < 3; ++channel) {
+                const double actual = element == 6 ? read(float{}) : read(double{});
+                if (actual != expected) fail();
+            }
+        } else if (element == 8) {
+            for (uint64_t j = 0; j < count; ++j) string_value();
+        } else {
+            constexpr std::array<unsigned, 13> widths{1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+            if (element >= widths.size() || !widths[element] || count > uint64_t(end - next) / widths[element])
+                throw std::invalid_argument("gemma4 vision: invalid GGUF metadata");
+            take(count * widths[element]);
+        }
+    }
+}
 
 // Pillow RGB8 bicubic. Normalize a clipped Keys filter at each half-pixel
 // centre, widen for downsampling and round to RGB8 after each separable pass.
@@ -192,7 +242,7 @@ struct Normalize : KernelProperties {
 
 // One subgroup computes one output channel for four consecutive patches.
 // Keep the Q8_0 block's FP16 scale and 32 signed bytes intact on device.
-template<bool Quantized>
+template<GGMLType WT, bool Patch>
 struct Project : KernelProperties {
     const uint8_t* weight;
     const float *x, *bias;
@@ -200,7 +250,7 @@ struct Project : KernelProperties {
     int rows;
 
     void operator()(sycl::nd_item<1> it) const {
-        constexpr int cols = Quantized ? hidden : patch_width;
+        constexpr int cols = Patch ? patch_width : hidden;
         auto sg = it.get_sub_group();
         const int job = int(it.get_global_linear_id() / 16);
         const int lane = int(sg.get_local_linear_id());
@@ -208,11 +258,16 @@ struct Project : KernelProperties {
         float acc[4] = {};
         for (int i = lane; i < cols; i += 16) {
             float v;
-            if constexpr (Quantized) {
+            if constexpr (WT == GGML_Q8_0) {
                 const uint8_t* block = weight + (size_t(channel) * (cols / 32) + i / 32) * 34;
                 const float scale = float(*reinterpret_cast<const sycl::half*>(block));
                 v = scale * float(reinterpret_cast<const int8_t*>(block + 2)[i % 32]);
+            } else if constexpr (WT == GGML_F16) {
+                v = float(reinterpret_cast<const sycl::half*>(weight)[size_t(channel) * cols + i]);
+            } else if constexpr (WT == GGML_BF16) {
+                v = bf16_bits_to_f32(reinterpret_cast<const uint16_t*>(weight)[size_t(channel) * cols + i]);
             } else {
+                static_assert(WT == GGML_F32);
                 v = reinterpret_cast<const float*>(weight)[size_t(channel) * cols + i];
             }
 #pragma unroll
@@ -222,11 +277,33 @@ struct Project : KernelProperties {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float sum = sycl::reduce_over_group(sg, acc[j], sycl::plus<float>{});
-            if constexpr (!Quantized) sum += bias[channel];
+            if constexpr (Patch) sum += bias[channel];
             if (lane == 0 && first + j < rows) y[size_t(first + j) * hidden + channel] = sum;
         }
     }
 };
+
+template<bool Patch>
+inline void project(sycl::queue& q, sycl::nd_range<1> range, const DevWeight& w,
+                    const float* x, const float* bias, float* y, int rows) {
+    auto launch = [&]<GGMLType WT>() {
+        q.parallel_for(range, Project<WT, Patch>{{}, w.ptr, x, bias, y, rows});
+    };
+    switch (w.type) {
+        case GGML_F32:  return launch.template operator()<GGML_F32>();
+        case GGML_F16:  return launch.template operator()<GGML_F16>();
+        case GGML_BF16: return launch.template operator()<GGML_BF16>();
+        case GGML_Q8_0: return launch.template operator()<GGML_Q8_0>();
+        default: throw std::invalid_argument("gemma4 vision: unsupported projector weight type");
+    }
+}
+
+inline void validate_matrix(const TensorInfo& t, int cols) {
+    if ((t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_BF16 && t.type != GGML_Q8_0) ||
+        t.n_dims != 2 || t.ne[0] != uint64_t(cols) || t.ne[1] != hidden ||
+        t.nbytes != ggml_row_bytes(t.type, cols) * hidden)
+        throw std::invalid_argument("gemma4 vision: incompatible tensor " + t.name);
+}
 
 }  // namespace detail
 
@@ -252,12 +329,17 @@ public:
         require("clip.vision.patch_size", 16);
         require("clip.vision.embedding_length", hidden);
         require("clip.vision.projection_dim", hidden);
+        detail::validate_normalization(model);
         if (model.meta_i.count("clip.vision.projector.scale_factor")) require("clip.vision.projector.scale_factor", 3);
         if (n_embd != hidden) throw std::invalid_argument("gemma4 vision: text embedding width must be 3840");
         if (auto it = model.meta_f.find("clip.vision.attention.layer_norm_epsilon"); it != model.meta_f.end())
             rms_eps = static_cast<float>(it->second);
         if (!std::isfinite(rms_eps) || rms_eps <= 0) throw std::invalid_argument("gemma4 vision: invalid RMS epsilon");
 
+        const auto& patch_matrix = model.require("v.patch_embd.weight");
+        const auto& output_matrix = model.require("mm.input_projection.weight");
+        detail::validate_matrix(patch_matrix, patch_width);
+        detail::validate_matrix(output_matrix, hidden);
         std::vector<uint8_t> stage(size_t(8) << 20);
         // Register every allocation with the caller's rollback checkpoint without a realloc after malloc_device.
         dc.allocs.reserve(dc.allocs.size() + 12);
@@ -273,10 +355,10 @@ public:
             norm_weights[layer] = reinterpret_cast<const float*>(upload(base + ".weight", GGML_F32, {width}));
             norm_biases[layer] = reinterpret_cast<const float*>(upload(base + ".bias", GGML_F32, {width}));
         }
-        patch_weight = upload("v.patch_embd.weight", GGML_F32, {patch_width, hidden});
+        patch_weight = dc.upload_weight(patch_matrix, stage, patch_matrix.file_ptr);
         patch_bias = reinterpret_cast<const float*>(upload("v.patch_embd.bias", GGML_F32, {hidden}));
         positions = reinterpret_cast<const float*>(upload("v.position_embd.weight", GGML_F32, {hidden, max_patches, 2}));
-        output_weight = upload("mm.input_projection.weight", GGML_Q8_0, {hidden, hidden});
+        output_weight = dc.upload_weight(output_matrix, stage, output_matrix.file_ptr);
         patches = dc.alloc_dev<float>(size_t(max_patches) * patch_width);
         features = dc.alloc_dev<float>(size_t(max_patches) * hidden);
         bytes_used = dc.total_vram_bytes - bytes_before;
@@ -301,14 +383,14 @@ public:
         const sycl::nd_range<1> mat(size_t((g.rows + 3) / 4) * hidden * 16, 128);
         q.parallel_for(norm, detail::Normalize<false, false>{{}, patches, norm_weights[0], norm_biases[0], nullptr,
                                                             patch_width, g.cols, 1e-5f});
-        q.parallel_for(mat, detail::Project<false>{{}, patch_weight, patches, patch_bias, features, g.rows});
+        detail::project<true>(q, mat, patch_weight, patches, patch_bias, features, g.rows);
         q.parallel_for(norm, detail::Normalize<false, false>{{}, features, norm_weights[1], norm_biases[1], nullptr,
                                                             hidden, g.cols, 1e-5f});
         q.parallel_for(norm, detail::Normalize<false, true>{{}, features, norm_weights[2], norm_biases[2], positions,
                                                            hidden, g.cols, 1e-5f});
         q.parallel_for(norm, detail::Normalize<true, false>{{}, features, nullptr, nullptr, nullptr, hidden, g.cols, rms_eps});
         // Reuse the larger patch buffer for the projected rows.
-        q.parallel_for(mat, detail::Project<true>{{}, output_weight, features, nullptr, patches, g.rows});
+        detail::project<false>(q, mat, output_weight, features, nullptr, patches, g.rows);
         q.memcpy(result.data(), patches, result.size() * sizeof(float)).wait_and_throw();
         out.swap(result);
         seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -318,7 +400,7 @@ public:
 private:
     sycl::queue& q;
     std::array<const float*, 3> norm_weights{}, norm_biases{};
-    const uint8_t *patch_weight = nullptr, *output_weight = nullptr;
+    DevWeight patch_weight, output_weight;
     const float *patch_bias = nullptr, *positions = nullptr;
     float *patches = nullptr, *features = nullptr;
     float rms_eps = 1e-6f;

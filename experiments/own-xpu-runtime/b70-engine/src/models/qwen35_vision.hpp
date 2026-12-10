@@ -143,6 +143,7 @@ inline sycl::nd_range<1> flat_range(size_t items) { return sycl::nd_range<1>((it
 
 inline float bf16_to_f32(uint16_t u) { return sycl::bit_cast<float>(uint32_t(u) << 16); }
 inline float load_w(const uint16_t* p, size_t i) { return bf16_to_f32(p[i]); }
+inline float load_w(const sycl::half* p, size_t i) { return float(p[i]); }
 inline float load_w(const float* p, size_t i) { return p[i]; }
 
 // LayerNorm of rows of `cols` floats (one 256-thread work-group per row): mean, centred variance, then
@@ -168,7 +169,7 @@ struct LayerNorm : Props {
 
 enum Epi { EPI_BIAS, EPI_GELU_TANH, EPI_GELU_ERF, EPI_RESIDUAL };
 
-// y[t][r] = epi(sum_k W[r][k] x[t][k] + bias[r]) for tokens t < n; W row-major rows x cols (BF16 or F32).
+// y[t][r] = epi(sum_k W[r][k] x[t][k] + bias[r]) for tokens t < n; W row-major rows x cols (F16, BF16 or F32).
 // A sub-group computes R x T (row, token) sums with lanes strided over k; one sum per lane after the reduction.
 template <int EPI, class WT>
 struct Matmul : Props {
@@ -256,7 +257,7 @@ struct Rope : Props {
 // Full bidirectional attention. One sub-group: one head, NQ query rows; keys in blocks of 16 (lane = key) with an
 // online softmax, then P.V with each lane holding head dims lane + 16 j (j < ND). out: [n][C].
 struct Attention : Props {
-    static constexpr int NQ = 8, ND = (HD + SG - 1) / SG;
+    static constexpr int NQ = 2, ND = (HD + SG - 1) / SG;
     const float* qkv;
     float* out;
     int n, qgroups;
@@ -299,7 +300,7 @@ struct Attention : Props {
             for (int i = 0; i < NQ; ++i) {
                 const float si = valid ? s[i] * scale : -std::numeric_limits<float>::infinity();
                 const float mnew = sycl::max(m[i], sycl::reduce_over_group(sg, si, sycl::maximum<float>()));
-                const float alpha = sycl::exp(m[i] - mnew);
+                const float alpha = l[i] > 0.0f ? sycl::exp(m[i] - mnew) : 0.0f;
                 const float p = valid ? sycl::exp(si - mnew) : 0.0f;
                 l[i] = l[i] * alpha + sycl::reduce_over_group(sg, p, sycl::plus<float>());
                 m[i] = mnew;
@@ -342,9 +343,14 @@ struct Attention : Props {
 
 class Encoder {
 public:
+    struct Matrix {
+        const void* data;
+        uint32_t type;
+    };
+
     struct Blk {
         const float *ln1w, *ln1b, *qkvb, *ob, *ln2w, *ln2b, *upb, *downb;
-        const uint16_t *qkv, *o, *up, *down;
+        Matrix qkv, o, up, down;
     };
 
     // Loads and validates the mmproj; all weights and the largest picture's buffers go on dc's card (dc.alloc_dev:
@@ -392,17 +398,20 @@ public:
         min_tokens = std::min(max_tokens, env_tokens("B70_QWEN35_VISION_MIN_TOKENS", 1));
 
         std::vector<uint8_t> stage(size_t(8) << 20);
-        auto check = [&](const std::string& name, uint32_t type, std::initializer_list<uint64_t> shape) -> const TensorInfo& {
+        const std::initializer_list<uint32_t> weight_types{GGML_F32, GGML_F16, GGML_BF16};
+        auto check = [&](const std::string& name, std::initializer_list<uint32_t> types,
+                         std::initializer_list<uint64_t> shape) -> const TensorInfo& {
             const TensorInfo* t = g.find(name);
             if (!t) throw std::runtime_error("qwen35 vision: missing " + name);
-            if (t->type != type) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected type");
+            if (std::find(types.begin(), types.end(), t->type) == types.end())
+                throw std::runtime_error("qwen35 vision: " + name + " has an unexpected type " + std::to_string(t->type));
             if (t->n_dims != shape.size()) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected rank");
             size_t i = 0, count = 1;
             for (uint64_t ne : shape) {
                 if (t->ne[i++] != ne) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected shape");
                 count *= size_t(ne);
             }
-            if (t->nbytes != count * (type == GGML_BF16 ? 2u : 4u) || !t->host_ptr)
+            if (t->nbytes != count * ggml_block_bytes(t->type) || !t->host_ptr)
                 throw std::runtime_error("qwen35 vision: " + name + " has an unexpected size");
             return *t;
         };
@@ -417,26 +426,26 @@ public:
             return dst;
         };
         auto vec = [&](const std::string& name, uint64_t n) {
-            const auto& t = check(name, GGML_F32, {n});
+            const auto& t = check(name, {GGML_F32}, {n});
             return static_cast<const float*>(put(t.host_ptr, t.nbytes));
         };
         auto mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
-            const auto& t = check(name, GGML_BF16, {cols, rows});
-            return static_cast<const uint16_t*>(put(t.host_ptr, t.nbytes));
+            const auto& t = check(name, weight_types, {cols, rows});
+            return Matrix{put(t.host_ptr, t.nbytes), t.type};
         };
         // Patch conv: ggml (16, 16, 3, 1152) = row-major [1152][3][16][16]; both temporal slices summed (a still picture).
         {
-            const auto& t0 = check("v.patch_embd.weight", GGML_F32, {PS, PS, 3, C});
-            const auto& t1 = check("v.patch_embd.weight.1", GGML_F32, {PS, PS, 3, C});
+            const auto& t0 = check("v.patch_embd.weight", weight_types, {PS, PS, 3, C});
+            const auto& t1 = check("v.patch_embd.weight.1", weight_types, {PS, PS, 3, C});
             std::vector<float> a(size_t(C) * KP), b(size_t(C) * KP);
-            std::memcpy(a.data(), t0.host_ptr, a.size() * sizeof(float));
-            std::memcpy(b.data(), t1.host_ptr, b.size() * sizeof(float));
+            dequant_row(t0.type, t0.host_ptr, a.data(), C * KP);
+            dequant_row(t1.type, t1.host_ptr, b.data(), C * KP);
             for (size_t i = 0; i < a.size(); ++i) a[i] = a[i] + b[i];
             patch_w = static_cast<const float*>(put(a.data(), a.size() * sizeof(float)));
         }
         patch_b = vec("v.patch_embd.bias", C);
         {
-            const auto& t = check("v.position_embd.weight", GGML_F32, {C, uint64_t(GRID) * GRID});
+            const auto& t = check("v.position_embd.weight", {GGML_F32}, {C, uint64_t(GRID) * GRID});
             pos_host.resize(size_t(GRID) * GRID * C);
             std::memcpy(pos_host.data(), t.host_ptr, pos_host.size() * sizeof(float));
         }
@@ -614,7 +623,7 @@ private:
     uint64_t identity = 0;
     const float *patch_w = nullptr, *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr;
     const float *mm0b = nullptr, *mm2b = nullptr;
-    const uint16_t *mm0 = nullptr, *mm2 = nullptr;
+    Matrix mm0{}, mm2{};
     std::vector<float> pos_host;   // [48 * 48][1152], ordinary pageable RAM
     std::vector<Blk> blocks;
     float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
@@ -702,6 +711,16 @@ private:
         const int tiles = (n + K::T - 1) / K::T;
         q.parallel_for(sycl::nd_range<1>(size_t(tiles) * size_t(row_groups) * K::NSG * SG, K::NSG * SG),
                        K{{}, w, x, y, bias, rows, cols, n, row_groups});
+    }
+
+    template <int EPI>
+    void matmul(Matrix w, const float* x, float* y, const float* bias, int rows, int cols, int n) {
+        switch (w.type) {
+            case GGML_F16:  return matmul<EPI>(static_cast<const sycl::half*>(w.data), x, y, bias, rows, cols, n);
+            case GGML_BF16: return matmul<EPI>(static_cast<const uint16_t*>(w.data), x, y, bias, rows, cols, n);
+            case GGML_F32:  return matmul<EPI>(static_cast<const float*>(w.data), x, y, bias, rows, cols, n);
+            default: throw std::logic_error("qwen35 vision: invalid matrix dtype");
+        }
     }
 };
 
