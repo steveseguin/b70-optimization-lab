@@ -11,15 +11,297 @@
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "../../../shared/xe2_host_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace b70 {
+
+// ---------------------------------------------------------------------------------------------
+// Wave-10A host prefix cache glue shared by the Dense / Gemma4 / LFM3 / Qwen3.5 graphs.
+// Container, env contract, LRU and batch-error handling all live in shared/xe2_host_cache.hpp;
+// this only adds the per-graph token history, the save/restore drivers and a VMM-safe bounce.
+// Snapshots are pageable PageAlignedBuffer blobs (0 B VRAM reserved, no malloc_host, no mlock).
+// ---------------------------------------------------------------------------------------------
+#ifndef B70_OTHER_GRAPH_HOST_CACHE_GLUE
+#define B70_OTHER_GRAPH_HOST_CACHE_GLUE
+namespace hc_glue {
+
+#if defined(B70_HAS_L0_BCS_INTEROP)
+struct HcVmmCopyWordsK {
+    const uint32_t* src;
+    uint32_t* dst;
+    size_t n_words;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i < n_words) dst[i] = src[i];
+    }
+};
+struct HcVmmCopyBytesK {
+    const uint8_t* src;
+    uint8_t* dst;
+    size_t n_bytes;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i < n_bytes) dst[i] = src[i];
+    }
+};
+#endif
+
+// Native Level Zero VMM KV reservations need compute-kernel access (see shared/xe2_vmm_kv.hpp), so VMM
+// slices bounce through a regular sycl::malloc_device scratch buffer; plain allocations use q.memcpy.
+inline void copy_slice(sycl::queue& q, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm,
+                       uint8_t* scratch_dev, size_t scratch_bytes) {
+    if (bytes == 0) return;
+    if (!q.is_in_order()) throw std::invalid_argument("host cache: copy_slice requires an in-order queue");
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    if (vmm) {
+        if (!scratch_dev || scratch_bytes < 4) throw std::logic_error("host cache: missing VMM bounce scratch");
+        constexpr size_t kWg = 256u;
+        for (size_t off = 0; off < bytes; ) {
+            const size_t chunk = std::min(scratch_bytes, bytes - off);
+            uint8_t* vmm_c = static_cast<uint8_t*>(dev_ptr) + off;
+            uint8_t* host_c = host_ptr + off;
+            const bool word_ok =
+                (((reinterpret_cast<uintptr_t>(vmm_c) | reinterpret_cast<uintptr_t>(scratch_dev) | chunk) & 3u) == 0u);
+            auto launch_k = [&](const uint8_t* s, uint8_t* d) {
+                if (word_ok) {
+                    const size_t nw = chunk / 4u;
+                    q.parallel_for(sycl::nd_range<1>(((nw + kWg - 1u) / kWg) * kWg, kWg),
+                                   HcVmmCopyWordsK{reinterpret_cast<const uint32_t*>(s), reinterpret_cast<uint32_t*>(d), nw});
+                } else {
+                    q.parallel_for(sycl::nd_range<1>(((chunk + kWg - 1u) / kWg) * kWg, kWg),
+                                   HcVmmCopyBytesK{s, d, chunk});
+                }
+            };
+            if (to_dev) {
+                q.memcpy(scratch_dev, host_c, chunk);
+                launch_k(scratch_dev, vmm_c);
+            } else {
+                launch_k(vmm_c, scratch_dev);
+                q.memcpy(host_c, scratch_dev, chunk);
+            }
+            off += chunk;
+        }
+        return;
+    }
+#else
+    (void)vmm;
+    (void)scratch_dev;
+    (void)scratch_bytes;
+#endif
+    if (to_dev) q.memcpy(dev_ptr, host_ptr, bytes);
+    else q.memcpy(host_ptr, dev_ptr, bytes);
+}
+
+// Emits K/V (+ Q8_0 scales) rows [0..pos) of one linear [rows, kv_dim] cache; scales are never VMM-backed.
+template <class Emit>
+inline void emit_kv(Emit&& emit, bool q8_kv, size_t pos, size_t kv_dim, void* k_f16, void* v_f16,
+                    void* k_q8, void* k_sc, void* v_q8, void* v_sc) {
+    const size_t elems = pos * kv_dim;
+    if (!q8_kv) {
+        emit(k_f16, elems * sizeof(sycl::half), true);
+        emit(v_f16, elems * sizeof(sycl::half), true);
+    } else {
+        emit(k_q8, elems * sizeof(int8_t), true);
+        emit(k_sc, (elems / 32u) * sizeof(sycl::half), false);
+        emit(v_q8, elems * sizeof(int8_t), true);
+        emit(v_sc, (elems / 32u) * sizeof(sycl::half), false);
+    }
+}
+
+// Per-graph cache state. Token history is only recorded while the cache is active; any wide-batch call
+// clears it so a snapshot can never pair a KV prefix with the wrong tokens (causal prefix guard).
+struct GraphHostCache {
+    HostPrefixCache cache;
+    bool serve_mode = false;
+    bool logged = false;
+    bool warned = false;
+    bool hist_ok = true;
+    std::vector<int32_t> hist;
+    PrefillCacheStats last{};
+
+    bool active(int wide_slots) const noexcept { return wide_slots == 1 && cache.enabled(); }
+
+    void init(const char* tag, int wide_slots) {
+        const HostCacheEnvConfig ec = parse_host_cache_env(wide_slots, serve_mode);
+        if (!warned) {
+            if (ec.invalid_flag) std::fprintf(stderr, "[%s] unknown B70_HOST_CACHE=%s; using auto\n", tag, ec.raw_flag.c_str());
+            if (ec.invalid_mb_flag)
+                std::fprintf(stderr, "[%s] invalid B70_HOST_CACHE_MB=%s; using default 1024 MiB\n", tag, ec.raw_mb_flag.c_str());
+            if (ec.invalid_min_flag)
+                std::fprintf(stderr, "[%s] invalid B70_HOST_CACHE_MIN=%s; using default 16 tokens\n", tag, ec.raw_min_flag.c_str());
+            warned = ec.invalid_flag || ec.invalid_mb_flag || ec.invalid_min_flag;
+        }
+        cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
+        if (!cache.enabled()) hist.clear();
+        if (cache.enabled() && !logged) {
+            logged = true;
+            std::fprintf(stderr, "[%s] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable)\n",
+                         tag, cache.max_bytes() >> 20, cache.min_tokens());
+        }
+    }
+    void on_reset() noexcept { hist.clear(); hist_ok = true; }
+    void on_tokens(int wide_slots, const int32_t* t, int M) {
+        if (!active(wide_slots) || !hist_ok) return;
+        try { hist.insert(hist.end(), t, t + M); } catch (...) { hist.clear(); hist_ok = false; }
+    }
+    void invalidate() noexcept { hist.clear(); hist_ok = false; }
+};
+
+// Key fields a lossless non-Qwen4 graph can change at runtime (no MoE pruning, no drafter, no BF16 wire).
+inline HostCacheKey make_key(bool q8_kv) noexcept {
+    HostCacheKey k{};
+    k.q8_kv = q8_kv;
+    k.esimd_hc_up = ::b70::esimd_hc_up_enabled();
+    k.xebit4_int8 = ::b70::xebit4_int8_prefill_enabled();
+    return k;
+}
+
+// G must provide (public): GraphHostCache hc; int hc_wide_slots() const; int hc_max_ctx() const;
+// HostCacheKey hc_key() const; int hc_ranks() const; sycl::queue& hc_queue(int r);
+// size_t hc_visit(int r, int pos, Fn fn) with fn(void* dev, size_t off, size_t bytes, bool vmm);
+// void hc_copy(int r, bool to_dev, void* dev, uint8_t* host, size_t bytes, bool vmm);
+// void hc_before_restore(int pos); void hc_after_restore(int pos); int current_pos(); forward_chunk; reset.
+template <class G>
+bool save_snapshot(G& g, int32_t next_tok) {
+    GraphHostCache& hc = g.hc;
+    if (!hc.active(g.hc_wide_slots()) || !hc.hist_ok) return false;
+    const int pos = g.current_pos();
+    if (pos <= 0 || pos > g.hc_max_ctx() || static_cast<size_t>(pos) < hc.cache.min_tokens()) return false;
+    if (hc.hist.size() != static_cast<size_t>(pos)) return false;
+    const HostCacheKey key = g.hc_key();
+    const int nr = g.hc_ranks();
+    std::vector<size_t> rank_bytes(static_cast<size_t>(nr), 0);
+    size_t total = 0;
+    HostCacheEntry entry;
+    try {
+        for (int r = 0; r < nr; ++r) {
+            const size_t rb = g.hc_visit(r, pos, [](void*, size_t, size_t, bool) noexcept {});
+            if (rb > std::numeric_limits<size_t>::max() - total) return false;
+            rank_bytes[static_cast<size_t>(r)] = rb;
+            total += rb;
+        }
+        if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok)) return false;
+        entry.key = key;
+        entry.tokens = hc.hist;
+        entry.next_tok = next_tok;
+        entry.rank_blobs.resize(static_cast<size_t>(nr));
+        for (int r = 0; r < nr; ++r) entry.rank_blobs[static_cast<size_t>(r)].resize(rank_bytes[static_cast<size_t>(r)]);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    for (int r = 0; r < nr; ++r) {
+        with_host_cache_copy_batch(g.hc_queue(r), [&] {
+            uint8_t* base = entry.rank_blobs[static_cast<size_t>(r)].data();
+            const size_t got = g.hc_visit(r, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) {
+                g.hc_copy(r, /*to_dev=*/false, dev_ptr, base + off, bytes, vmm);
+            });
+            if (got != rank_bytes[static_cast<size_t>(r)]) throw std::logic_error("host cache: snapshot size drift");
+        });
+    }
+    try {
+        return hc.cache.insert(std::move(entry));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+template <class G>
+void restore_snapshot(G& g, const HostCacheEntry& entry) {
+    const int pos = static_cast<int>(entry.tokens.size());
+    if (pos <= 0 || pos > g.hc_max_ctx()) throw std::runtime_error("host cache: invalid cached prefix length");
+    g.hc_before_restore(pos);
+    for (int r = 0; r < g.hc_ranks(); ++r) {
+        if (static_cast<size_t>(r) >= entry.rank_blobs.size()) throw std::runtime_error("host cache: rank count drift");
+        uint8_t* base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
+        const size_t blob = entry.rank_blobs[static_cast<size_t>(r)].count;
+        if (g.hc_visit(r, pos, [](void*, size_t, size_t, bool) noexcept {}) != blob)
+            throw std::runtime_error("host cache: snapshot layout mismatch");
+        with_host_cache_copy_batch(g.hc_queue(r), [&] {
+            g.hc_visit(r, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) {
+                g.hc_copy(r, /*to_dev=*/true, dev_ptr, base + off, bytes, vmm);
+            });
+        });
+    }
+    g.hc_after_restore(pos);
+    g.hc.hist = entry.tokens;
+    g.hc.hist_ok = true;
+}
+
+// Same contract as Qwen4Graph::prefill_tokens: restore only at cur_pos == 0 from an entry whose whole
+// token list is a prefix of the prompt, evaluate the rest, keep the end state.
+template <class G>
+int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_cap) {
+    GraphHostCache& hc = g.hc;
+    hc.last = {};
+    if (!tokens || n == 0) return -1;
+    const int cur = g.current_pos();
+    if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
+        throw std::runtime_error("Context limit exceeded (" + std::to_string(g.hc_max_ctx()) + ")");
+    const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
+    size_t restored = 0;
+    int32_t next_tok = -1;
+    if (hc.active(g.hc_wide_slots()) && cur == 0) {
+        if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(g.hc_key(), tokens, n, /*touch=*/true)) {
+            const double t0 = now_s();
+            try {
+                restore_snapshot(g, *hit);
+            } catch (...) {
+                try { g.reset(); } catch (...) {}
+                throw;
+            }
+            hc.last.restore_ms = (now_s() - t0) * 1e3;
+            restored = hit->tokens.size();
+            if (restored == n) next_tok = hit->next_tok;
+        }
+    }
+    if (restored < n) {
+        struct FutureGuard {
+            G& g;
+            ~FutureGuard() { g.set_prefill_future_tokens(0); }
+        } guard{g};
+        size_t off = restored;
+        while (off < n) {
+            const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(eff_chunk), n - off));
+            const bool is_last = (off + static_cast<size_t>(chunk) == n);
+            const size_t rem = n - (off + static_cast<size_t>(chunk));
+            g.set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                            ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+            next_tok = g.forward_chunk(tokens + off, chunk, is_last);
+            off += static_cast<size_t>(chunk);
+        }
+        if (hc.active(g.hc_wide_slots())) {
+            const double t0 = now_s();
+            if (save_snapshot(g, next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+        }
+    }
+    hc.last.restored = restored;
+    hc.last.evaluated = n - restored;
+    return next_tok;
+}
+
+} // namespace hc_glue
+#endif // B70_OTHER_GRAPH_HOST_CACHE_GLUE
 
 class DenseGraph final : public ModelGraph {
 public:
@@ -326,8 +608,45 @@ public:
         }
     }
 
-    void reset() override { cur_pos = 0; }
+    void reset() override { cur_pos = 0; hc.on_reset(); }
     int current_pos() const override { return cur_pos; }
+
+    // ---- Wave-10A host prefix cache: every layer's K/V rows [0..pos) on every TP rank (FP16 or Q8_0).
+    hc_glue::GraphHostCache hc;
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Dense", wide_slots); }
+    bool supports_host_prefill() const override { return hc.active(wide_slots); }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+    }
+    void finish_request() override {
+        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+    }
+    int hc_wide_slots() const noexcept { return wide_slots; }
+    int hc_max_ctx() const noexcept { return slot_ctx; }
+    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    int hc_ranks() const noexcept { return tp; }
+    sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
+    template <class Fn>
+    size_t hc_visit(int r, int pos, Fn&& fn) {
+        size_t off = 0;
+        auto emit = [&](void* p, size_t bytes, bool vmm) {
+            if (!p || bytes == 0) return;
+            fn(p, off, bytes, vmm);
+            off += bytes;
+        };
+        const size_t kv_dim = static_cast<size_t>(kv_local) * static_cast<size_t>(cfg.head_dim);
+        for (auto& lw : ranks[static_cast<size_t>(r)].layers) {
+            hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), kv_dim, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc,
+                             lw.v_q8, lw.v_sc);
+        }
+        return off;
+    }
+    void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool /*vmm: plain alloc_dev KV*/) {
+        hc_glue::copy_slice(devs[static_cast<size_t>(r)].q, to_dev, dev_ptr, host_ptr, bytes, false, nullptr, 0);
+    }
+    void hc_before_restore(int /*pos*/) { cur_pos = 0; }
+    void hc_after_restore(int pos) { cur_pos = pos; }
     size_t total_vram_bytes() const override {
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
@@ -340,6 +659,7 @@ public:
         if (cur_pos + M > slot_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         run_layers(tokens, nullptr, nullptr, M, false);
         cur_pos += M;
+        hc.on_tokens(wide_slots, tokens, M);
         if (!compute_logits) return -1;
 
         auto& q0 = devs[0].q;
@@ -362,6 +682,7 @@ public:
             if (slots[b] < 0 || slots[b] >= wide_slots || pos_arr[b] < 0 || pos_arr[b] >= slot_ctx)
                 throw std::runtime_error("Wide slot/pos out of bounds");
         }
+        hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q0 = devs[0].q;

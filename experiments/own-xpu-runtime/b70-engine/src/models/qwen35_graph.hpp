@@ -13,6 +13,7 @@
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "ptq10_ops.hpp"
+#include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 
 #include <algorithm>
 #include <cmath>
@@ -640,9 +641,59 @@ public:
             }
             devs[r].q.wait_and_throw();
         }
+        hc.on_reset();
     }
 
     int current_pos() const override { return cur_pos; }
+
+    // ---- Wave-10A host prefix cache, per TP rank: full-attention K/V rows [0..pos) (FP16 or Q8_0), then every
+    // GDN layer's conv1d window (conv_dim_loc x 3) and SSM state matrix (hv_local x S x S). GDN state is only
+    // valid at exactly pos, which the shared full-prefix match guarantees.
+    hc_glue::GraphHostCache hc;
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
+    bool supports_host_prefill() const override { return hc.active(1); }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+    }
+    void finish_request() override {
+        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+    }
+    int hc_wide_slots() const noexcept { return 1; }
+    int hc_max_ctx() const noexcept { return max_ctx; }
+    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    int hc_ranks() const noexcept { return tp; }
+    sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
+    template <class Fn>
+    size_t hc_visit(int r, int pos, Fn&& fn) {
+        size_t off = 0;
+        auto emit = [&](void* p, size_t bytes, bool vmm) {
+            if (!p || bytes == 0) return;
+            fn(p, off, bytes, vmm);
+            off += bytes;
+        };
+        const size_t kv_dim = static_cast<size_t>(kv_local) * static_cast<size_t>(cfg.head_dim);
+        const size_t conv_bytes = static_cast<size_t>(conv_dim_loc) * 3u * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(hv_local) * static_cast<size_t>(S) * static_cast<size_t>(S) * sizeof(float);
+        for (auto& lw : ranks[static_cast<size_t>(r)].layers) {
+            if (lw.is_recurrent) {
+                emit(lw.conv_state, conv_bytes, false);
+                emit(lw.ssm_state, ssm_bytes, false);
+            } else {
+                hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), kv_dim, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc,
+                                 lw.v_q8, lw.v_sc);
+            }
+        }
+        return off;
+    }
+    void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool /*vmm: plain alloc_dev*/) {
+        hc_glue::copy_slice(devs[static_cast<size_t>(r)].q, to_dev, dev_ptr, host_ptr, bytes, false, nullptr, 0);
+    }
+    void hc_before_restore(int /*pos*/) {
+        cur_pos = 0;
+        for (auto& rk : ranks) invalidate_rotation(rk);
+    }
+    void hc_after_restore(int pos) { cur_pos = pos; }
     size_t total_vram_bytes() const override {
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
@@ -772,6 +823,7 @@ public:
         }
 
         cur_pos += M;
+        hc.on_tokens(1, tokens, M);
         if (!compute_logits) return -1;
 
         auto& q0 = devs[0].q;

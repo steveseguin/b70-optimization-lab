@@ -6,6 +6,7 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
+#include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
@@ -430,6 +431,7 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        hc.on_reset();
         for (const Layer& lw : layers) {
             if (lw.conv_state) dev->q.memset(lw.conv_state, 0, sizeof(float) * 6 * cfg.n_embd);
         }
@@ -456,6 +458,60 @@ public:
     }
 
     int current_pos() const override { return cur_pos; }
+
+    // ---- Wave-10A host prefix cache: every attention layer's K/V rows [0..pos) (full-attention AND SWA layers;
+    // both index the linear max_ctx buffer, so the whole prefix is the exact state; FP16 or Q8_0, VMM rows bounce
+    // through d_up), then every short-conv layer's 6 x n_embd conv_state window (it IS the recurrent state).
+    hc_glue::GraphHostCache hc;
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("LFM3", 1); }
+    bool supports_host_prefill() const override { return hc.active(1); }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+    }
+    void finish_request() override {
+        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+    }
+    int hc_wide_slots() const noexcept { return 1; }
+    int hc_max_ctx() const noexcept { return max_ctx; }
+    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    int hc_ranks() const noexcept { return 1; }
+    sycl::queue& hc_queue(int /*r*/) { return dev->q; }
+    template <class Fn>
+    size_t hc_visit(int /*r*/, int pos, Fn&& fn) {
+        size_t off = 0;
+        auto emit = [&](void* p, size_t bytes, bool vmm) {
+            if (!p || bytes == 0) return;
+            fn(p, off, bytes, vmm);
+            off += bytes;
+        };
+        const size_t conv_bytes = static_cast<size_t>(6) * static_cast<size_t>(cfg.n_embd) * sizeof(float);
+        for (Layer& lw : layers) {
+            if (lw.is_conv) {
+                emit(lw.conv_state, conv_bytes, false);
+            } else {
+                hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), static_cast<size_t>(kv_dim), lw.k_f16, lw.v_f16,
+                                 lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc);
+            }
+        }
+        return off;
+    }
+    void hc_copy(int /*r*/, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const bool use_vmm = vmm && vmm_kv != nullptr;
+#else
+        const bool use_vmm = false;
+        (void)vmm;
+#endif
+        hc_glue::copy_slice(dev->q, to_dev, dev_ptr, host_ptr, bytes, use_vmm, reinterpret_cast<uint8_t*>(d_up),
+                            elems(MAX_PREFILL_CHUNK, cfg.n_ff) * sizeof(float));
+    }
+    void hc_before_restore(int pos) {
+        cur_pos = 0;
+        ensure_vmm_kv(pos);
+    }
+    void hc_after_restore(int pos) { cur_pos = pos; }
+
     size_t total_vram_bytes() const override {
         size_t bytes = dev->total_vram_bytes;
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -472,6 +528,7 @@ public:
         const bool inline_tokens = inline_logits_embedding && compute_logits && M <= 8;
         run_layers(tokens, M, inline_tokens);
         if (!inline_tokens) cur_pos += M;
+        if (!inline_tokens) hc.on_tokens(1, tokens, M);
         if (!compute_logits) return -1;
 
         const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
@@ -482,7 +539,10 @@ public:
         int32_t next = 0;
         dev->q.memcpy(&next, d_argmax, sizeof(next));
         dev->q.wait_and_throw();
-        if (inline_tokens) cur_pos += M;
+        if (inline_tokens) {
+            cur_pos += M;
+            hc.on_tokens(1, tokens, M);
+        }
         return next;
     }
 

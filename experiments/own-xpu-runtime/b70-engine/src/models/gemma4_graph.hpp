@@ -18,6 +18,7 @@
 #endif
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
+#include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 
 #include <algorithm>
 #include <array>
@@ -393,6 +394,7 @@ public:
     void reset() override {
         cur_pos = 0;
         wide_slot_len.fill(0);
+        hc.on_reset();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_groups.empty()) {
             dev.q.wait_and_throw();
@@ -405,6 +407,63 @@ public:
 #endif
     }
     int current_pos() const override { return cur_pos; }
+
+    // ---- Wave-10A host prefix cache: K/V rows [0..pos) of ONLY the KV-owning layers (has_kv; shared-KV layers read
+    // layers[kv_source] and are never copied twice), each with its own n_kv_heads x head_dim (256 SWA / 512 full).
+    // SWA layers index the same linear slot_ctx buffer as full attention, so the whole prefix is saved (exact; no
+    // stale rows below the window). PLE is computed per token from tok_id + h: there is no recurrent state.
+    // VMM K/V rows bounce through d_x; Q8_0 scale buffers are plain allocations.
+    hc_glue::GraphHostCache hc;
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Gemma4", wide_slots); }
+    bool supports_host_prefill() const override { return hc.active(wide_slots); }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+    }
+    void finish_request() override {
+        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+    }
+    int hc_wide_slots() const noexcept { return wide_slots; }
+    int hc_max_ctx() const noexcept { return slot_ctx; }
+    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    int hc_ranks() const noexcept { return 1; }
+    sycl::queue& hc_queue(int /*r*/) { return dev.q; }
+    template <class Fn>
+    size_t hc_visit(int /*r*/, int pos, Fn&& fn) {
+        size_t off = 0;
+        auto emit = [&](void* p, size_t bytes, bool vmm) {
+            if (!p || bytes == 0) return;
+            fn(p, off, bytes, vmm);
+            off += bytes;
+        };
+        for (Layer& lw : layers) {
+            if (!lw.has_kv) continue;
+            const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
+            hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), kv_dim, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc,
+                             lw.v_q8, lw.v_sc);
+        }
+        return off;
+    }
+    void hc_copy(int /*r*/, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const bool use_vmm = vmm && !vmm_groups.empty();
+#else
+        const bool use_vmm = false;
+        (void)vmm;
+#endif
+        hc_glue::copy_slice(dev.q, to_dev, dev_ptr, host_ptr, bytes, use_vmm, reinterpret_cast<uint8_t*>(d_x),
+                            static_cast<size_t>(MAX_PREFILL_CHUNK) * static_cast<size_t>(cfg.n_embd) * sizeof(float));
+    }
+    void hc_before_restore(int pos) {
+        cur_pos = 0;
+        wide_slot_len[0] = 0;
+        ensure_vmm_kv(0, pos);
+    }
+    void hc_after_restore(int pos) {
+        cur_pos = pos;
+        wide_slot_len[0] = pos;
+    }
+
     size_t total_vram_bytes() const override {
         size_t bytes = dev.total_vram_bytes;
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -422,6 +481,7 @@ public:
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
+        hc.on_tokens(wide_slots, tokens, M);
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
@@ -452,6 +512,7 @@ public:
                 throw std::out_of_range("Gemma4 wide position outside valid KV prefix");
             }
         }
+        hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q = dev.q;
