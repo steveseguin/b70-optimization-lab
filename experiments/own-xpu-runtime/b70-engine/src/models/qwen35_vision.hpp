@@ -591,7 +591,21 @@ public:
         matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
         matmul<detail::EPI_BIAS>(mm2, d_ff, d_out, mm2b, proj, MC, rows);
         out.resize(size_t(rows) * size_t(proj));
-        q.memcpy(out.data(), d_out, out.size() * sizeof(float)).wait_and_throw();
+        const size_t output_bytes = out.size() * sizeof(float);
+        auto copy = q.memcpy(out.data(), d_out, output_bytes);
+        copy.wait_and_throw();
+        if (b70_prof_enabled()) {
+            try {
+                const auto start = copy.get_profiling_info<sycl::info::event_profiling::command_start>();
+                const auto end = copy.get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (end >= start) {
+                    std::fprintf(stderr, "[B70_PROF:qwen35_vision] image_d2h bytes=%zu gpu_us=%.3f\n",
+                                 output_bytes, static_cast<double>(end - start) * 1e-3);
+                }
+            } catch (...) {
+                // Timing unavailable; do not turn a successful copy into a failed image.
+            }
+        }
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         return rows;
     }

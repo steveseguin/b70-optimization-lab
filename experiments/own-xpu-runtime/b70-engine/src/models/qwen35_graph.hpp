@@ -1531,8 +1531,13 @@ private:
     void write_picture_rows(int r, const std::vector<PictureSpan>& spans) {
         const size_t E = static_cast<size_t>(cfg.n_embd);
         auto& q = devs[static_cast<size_t>(r)].q;
-        for (const auto& span : spans)
-            q.memcpy(ranks[static_cast<size_t>(r)].d_x + size_t(span.row) * E, span.data, size_t(span.count) * E * sizeof(float));
+        for (const auto& span : spans) {
+            const size_t bytes = size_t(span.count) * E * sizeof(float);
+            auto ev = q.memcpy(ranks[static_cast<size_t>(r)].d_x + size_t(span.row) * E, span.data, bytes);
+            // Match the rank-0 timeline used by the other prefill buckets.
+            if (r == 0 && active_prof_)
+                active_prof_->add_event_detail("image_h2d", ev, static_cast<double>(bytes));
+        }
     }
     // ---- Wave-13A B70_PROF=1 buckets (Gemma4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset).
     // Decode rows: embed, gdn_step, attn, ffn, tp_allreduce (rank 0's GPU span of each collective: producer skew +
