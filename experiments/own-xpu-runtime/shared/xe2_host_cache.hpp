@@ -26,6 +26,20 @@
 
 namespace b70 {
 
+// A sync submission failure can leave earlier async copies using the pageable
+// snapshot buffer. Complete those copies before the rank exits and its caller
+// can release the buffer or reset the graph. Do not replace the original error.
+template <class Queue, class Submit>
+void with_host_cache_copy_batch(Queue& q, Submit&& submit) {
+    try {
+        std::forward<Submit>(submit)();
+        q.wait_and_throw();
+    } catch (...) {
+        try { q.wait(); } catch (...) {}
+        throw;
+    }
+}
+
 // Runtime arithmetic/format fingerprint that must match exactly to avoid cross-contamination.
 struct HostCacheKey {
     int quality_mode = 0;        // QualityMode (Lossless=0, Balanced=1, Speed=2)
