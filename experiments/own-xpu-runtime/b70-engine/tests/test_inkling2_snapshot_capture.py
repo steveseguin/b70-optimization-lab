@@ -14,6 +14,8 @@ using Ids = std::vector<int32_t>;
 struct Graph {
     int pos = 0;
     int captures = 0;
+    bool sampling = false;
+    bool sampling_active() const { return sampling; }
     size_t admission = 1000;
     int current_pos() const { return pos; }
     size_t capture_bytes() const { return admission; }
@@ -58,7 +60,7 @@ struct Subject {
     int32_t feed(const Ids& ids, size_t from) {
         assert(from == static_cast<size_t>(g.pos));
         g.pos = int(ids.size());
-        return 7;
+        return g.sampling ? 5 : 7;
     }
     PRODUCTION_PREFILL
 };
@@ -116,6 +118,23 @@ int main(int argc, char** argv) {
     assert(both.prefill(longer)==7 && both.g.captures==2 && both.snap.st.tokens==longer);
     assert(both.last_prefill.restored==ids.size() && both.last_prefill.evaluated==1);
     assert(bytes(path+"/both")==original);
+
+    // Sampled requests must neither load nor retain a greedy next-token snapshot.
+    both.g.pos = 0;
+    both.g.sampling = true;
+    both.cache_load_path = path+"/never-load";
+    both.cache_save_path = path+"/never-save";
+    assert(both.prefill(longer)==5 && both.g.captures==2);
+    assert(both.last_prefill.restored==0 && both.last_prefill.evaluated==longer.size());
+    assert(both.snap.st.tokens==longer && both.snap.st.h.next==7);
+    assert(both.cache_load_path==path+"/never-load" && both.cache_save_path==path+"/never-save");
+    assert(!std::ifstream(both.cache_save_path));
+    both.g.pos = 0;
+    both.g.sampling = false;
+    both.cache_load_path.clear();
+    both.cache_save_path.clear();
+    assert(both.prefill(longer)==7 && both.g.captures==2);
+    assert(both.last_prefill.restored==longer.size() && both.last_prefill.evaluated==0);
 }
 """
 
