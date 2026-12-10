@@ -2,7 +2,7 @@
 // shared/xe2_gemv.hpp — Unified High-Bandwidth Strict-IEEE Xe2 SYCL GEMV/GEMM Core:
 //   1. Decode (M=1): Barrier-free Gemv1R (R=4 rows/SG) for Q8_0/Q4_0/Q5_0/IQ4_NL/NVFP4/F16/BF16/F32
 //      and SLM-tiled R=2 rows/SG for 256-elem superblocks (Q4_K/Q5_K/IQ4_XS/Q6_K).
-//   2. Xe2 XMX DPAS Exact-Split Prefill & Wide-Batch GEMM (M >= 8) for Q8_0 / BF16 / F16 / Q4_K / Q5_K / Q6_K:
+//   2. Xe2 XMX DPAS Exact-Split Prefill & Wide-Batch GEMM (M >= 8) for Q8_0 / BF16 / F16 / NVFP4 / Q4_K / Q5_K / Q6_K:
 //      uses sycl::ext::oneapi::experimental::matrix::joint_matrix (8x16 x 16x16 -> 8x16) with
 //      exact 3-part FP32->BF16 split (bf16_split3, matching inkling2/src/xmx_dense.hpp bit-for-bit),
 //      WG-shared double-buffered A-tile SLM, and M_TILE = 8 / 16 / 32 weight reuse.
@@ -2574,7 +2574,7 @@ inline void launch_gemv_iq4xs_mr(
 
 // -----------------------------------------------------------------------------
 // 3. Xe2 XMX DPAS Exact-Split Prefill & Wide-Batch GEMM
-//    Supports Q8_0 / BF16 / F16 (K % 32 == 0) AND Q4_K / Q5_K / Q6_K (K % 256 == 0).
+//    Supports Q8_0 / BF16 / F16 (K % 32 == 0), NVFP4 (K % 64 == 0), AND Q4_K / Q5_K / Q6_K (K % 256 == 0).
 //    Matches inkling2/src/xmx_dense.hpp exact 3-part FP32->BF16 split (a + b + c == x).
 //    Architecture:
 //      - 1-pass launch_xmx_split_x() splits X[M, K] into L2-resident P[3][Mpad][K] (bf16,
@@ -2741,7 +2741,7 @@ struct XmxExactGemmKernel {
     static constexpr int M_TILE = MT * 8;  // 8, 16, or 32 tokens per WG
     static constexpr bool HAS_DMIN = (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q4_K_P || WType == GGML_Q5_K_P);
     static constexpr bool USE_FP16 = FORCE_FP16 && xmx_wtype_uses_fp16(WType);
-    static constexpr int A_PARTS = (WType == GGML_F32) ? 3 : (USE_FP16 ? 1 : 2);
+    static constexpr int A_PARTS = (WType == GGML_F32 || (!USE_FP16 && WType == GGML_NVFP4)) ? 3 : (USE_FP16 ? 1 : 2);
     static constexpr size_t SLM_PER_SG = 128u;
 
     const uint8_t* W;
@@ -3384,6 +3384,55 @@ struct XmxExactGemmKernel {
                 ei = 0;
                 jm::joint_matrix_apply(sg, mb, [&](bf& x) { x = sycl::bit_cast<bf>(b2[ei++]); });
                 dpas_f32(st * 16, 0);
+            }
+        } else if constexpr (WType == GGML_NVFP4) {
+            // 64 elems/block (36 B): 4 UE4M3 scales + 4x8 code bytes; weight = E2M1 * UE4M3 <= 6 sig bits -> exact BF16!
+            // Paired with 3-part exact FP32->BF16 X split (A_PARTS == 3) for lossless FP32 precision.
+            const int n_blocks = K / 64;
+            const int b_begin = USE_KSPLIT ? (k_begin / 64) : 0;
+            const int b_end   = USE_KSPLIT ? (k_end   / 64) : n_blocks;
+            MatC dummy;
+            auto ue4m3_fast_x2p15 = [](uint32_t x) -> float {
+                if (x == 0x7Fu) return 0.0f;
+                const uint32_t e = (x >> 3) & 0xFu;
+                const uint32_t m = x & 0x7u;
+                if (e == 0u) return static_cast<float>(m) * 32.0f;
+                return sycl::bit_cast<float>(((e + 134u) << 23) | (m << 20));
+            };
+            auto h_to_elem = [](uint32_t h16, float d15) -> ElemT {
+                const float w = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(h16))) * d15;
+                if constexpr (USE_FP16) return static_cast<ElemT>(w);
+                else                    return sycl::bit_cast<bf>(static_cast<uint16_t>(sycl::bit_cast<uint32_t>(w) >> 16));
+            };
+            auto unpack_q32 = [&](uint32_t q, float d15, int lo_off, ElemT (&bv)[16]) {
+                const uint32_t p_lo02 = ((q << 9) & 0x0E000E00u) | ((q << 12) & 0x80008000u);
+                const uint32_t p_lo13 = ((q << 1) & 0x0E000E00u) | ((q << 4)  & 0x80008000u);
+                const uint32_t p_hi02 = ((q << 5) & 0x0E000E00u) | ((q << 8)  & 0x80008000u);
+                const uint32_t p_hi13 = ((q >> 3) & 0x0E000E00u) | ( q        & 0x80008000u);
+                bv[lo_off + 0]  = h_to_elem(p_lo02 & 0xFFFFu, d15);
+                bv[lo_off + 1]  = h_to_elem(p_lo13 & 0xFFFFu, d15);
+                bv[lo_off + 2]  = h_to_elem(p_lo02 >> 16,     d15);
+                bv[lo_off + 3]  = h_to_elem(p_lo13 >> 16,     d15);
+                bv[lo_off + 8]  = h_to_elem(p_hi02 & 0xFFFFu, d15);
+                bv[lo_off + 9]  = h_to_elem(p_hi13 & 0xFFFFu, d15);
+                bv[lo_off + 10] = h_to_elem(p_hi02 >> 16,     d15);
+                bv[lo_off + 11] = h_to_elem(p_hi13 >> 16,     d15);
+            };
+            for (int b = b_begin; b < b_end; ++b) {
+                // 36 B/block is 4B-aligned when W is 4B-aligned, never 16B-aligned: use uint32_t loads only.
+                const uint32_t* bp = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 36u);
+                const uint32_t sc_word = bp[0];
+                for (int sub = 0; sub < 4; ++sub) {
+                    const float d15 = ue4m3_fast_x2p15((sc_word >> (sub * 8)) & 0xFFu);
+                    const uint32_t q_lo = bp[1 + sub * 2];
+                    const uint32_t q_hi = bp[2 + sub * 2];
+                    ElemT bv[16];
+                    unpack_q32(q_lo, d15, 0, bv);
+                    unpack_q32(q_hi, d15, 4, bv);
+                    int ei = 0;
+                    jm::joint_matrix_apply(sg, mb, [&](ElemT& x) { x = bv[ei++]; });
+                    dpas_step(b * 64 + sub * 16, get_tot, dummy, false);
+                }
             }
         } else {
             // BF16 or F16: 16-elem K steps, vectorized 16B loads
@@ -9366,7 +9415,7 @@ inline void launch_gemm(
             constexpr uint32_t T = decltype(tag)::value;
             if (M <= 32) {
                 // High-occupancy Wide-Batch M=8..32 dispatch: ALWAYS gm=1 (reads weights ONCE!), NSG >= 2!
-                if constexpr (T == GGML_Q8_0_P || T == GGML_Q8_0 || T == GGML_Q5_K || T == GGML_F32 || T == GGML_BF16) {
+                if constexpr (T == GGML_Q8_0_P || T == GGML_Q8_0 || T == GGML_Q5_K || T == GGML_F32 || T == GGML_BF16 || T == GGML_NVFP4) {
                     const int blk_min = (T == GGML_Q5_K) ? 256 : 64;
                     if (N < 4096 && K >= 2048 && (K % (4 * blk_min) == 0)) {
                         const int ks = 4;
@@ -9398,7 +9447,7 @@ inline void launch_gemm(
         auto dispatch_xmx_small_n = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             // K-Split XMX for long-K small-N prefill & wide-batch (gm=1 for M<=32, NSG >= 2!)
-            if constexpr (T == GGML_Q8_0_P || T == GGML_Q8_0 || T == GGML_Q5_K || T == GGML_F32 || T == GGML_BF16) {
+            if constexpr (T == GGML_Q8_0_P || T == GGML_Q8_0 || T == GGML_Q5_K || T == GGML_F32 || T == GGML_BF16 || T == GGML_NVFP4) {
                 if (M >= 33 && N <= 512 && K >= 4096 && (K % 2048 == 0)) {
                     const int ks = (K >= 8192) ? 8 : 4;
                     launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
@@ -9422,7 +9471,7 @@ inline void launch_gemm(
                         return;
                     }
                 }
-                if constexpr (T == GGML_F32 || T == GGML_BF16) {
+                if constexpr (T == GGML_F32 || T == GGML_BF16 || T == GGML_NVFP4) {
                     if (M >= 33 && N <= 512 && K >= 2048 && (K % 1024 == 0)) {
                         launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, 4, bias, add_to_y);
                         return;
@@ -9462,6 +9511,13 @@ inline void launch_gemm(
             if (wtype == GGML_F16) {
                 if (N <= 512) dispatch_xmx_small_n(std::integral_constant<uint32_t, GGML_F16>{});
                 else          dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_F16>{});
+                return;
+            }
+        }
+        if (K % 64 == 0) {
+            if (wtype == GGML_NVFP4 && Md >= 17 && ((reinterpret_cast<uintptr_t>(W) & 3u) == 0u)) {
+                if (N <= 512) dispatch_xmx_small_n(std::integral_constant<uint32_t, GGML_NVFP4>{});
+                else          dispatch_xmx_wide(std::integral_constant<uint32_t, GGML_NVFP4>{});
                 return;
             }
         }

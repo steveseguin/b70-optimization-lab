@@ -19,6 +19,7 @@
   #include "xe2_fa2_esimd.hpp"
   #include "xe2_gdn_xmx.hpp"
   #include "xe2_gqa_splitk.hpp"
+  #include "xe2_qsa_score_fast.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -5960,6 +5961,12 @@ inline void launch_qsa_score_128_impl(
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
     [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled
 ) {
+    if constexpr (!TREE) {
+        if (launch_qsa_score_128_fast_if_applicable(
+                q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head)) {
+            return;
+        }
+    }
     constexpr int SG = 16;
     constexpr int D = 128;
     constexpr int N_P = D / SG; // 8
