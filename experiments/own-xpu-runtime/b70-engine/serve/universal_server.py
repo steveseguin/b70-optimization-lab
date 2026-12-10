@@ -909,9 +909,21 @@ class ToolPrompt:
     def prepare(self, req: dict, messages: list[dict], *, native: bool, arch: str) -> list[dict]:
         tools = req.get("tools")
         choice = req.get("tool_choice")
-        history = any(m.get("tool_calls") or m.get("tool_call_id") or
-                      (m.get("role") == "tool" and self.dialect not in ("none", "off")) for m in messages)
-        if tools is None and choice in (None, "none") and not history:
+        if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
+            raise ChatRequestError("Use tools and tool_choice for chat function calls")
+        history = False
+        for m in messages:
+            role = m.get("role")
+            if role == "function" or m.get("function_call") is not None:
+                raise ChatRequestError("Legacy function call history is not supported; use tool_calls and tool results")
+            calls = m.get("tool_calls")
+            if calls is not None and (role != "assistant" or not isinstance(calls, list)):
+                raise ChatRequestError("tool_calls must be a list on an assistant message")
+            if m.get("tool_call_id") is not None and role != "tool":
+                raise ChatRequestError("tool_call_id belongs on a tool message")
+            if calls or role == "tool":
+                history = True
+        if tools in (None, []) and choice in (None, "none") and not history:
             return messages
         if self.dialect in ("none", "off"):
             raise ChatRequestError("This model template has no recognized tool dialect or tool calling is off. "
@@ -947,8 +959,6 @@ class ToolPrompt:
             m = dict(msg)
             calls = m.get("tool_calls")
             if calls is not None:
-                if m.get("role") != "assistant" or not isinstance(calls, list):
-                    raise ChatRequestError("tool_calls must be a list on an assistant message")
                 rendered = []
                 mistral_calls = []
                 for call in calls:
@@ -980,12 +990,15 @@ class ToolPrompt:
                     else:
                         raise ChatRequestError("Assistant tool call history requires text or content parts")
             if m.get("role") == "tool":
+                if m.get("content") is None:
+                    raise ChatRequestError("A tool result needs content")
                 cid = m.get("tool_call_id")
-                if cid is not None and not isinstance(cid, str):
-                    raise ChatRequestError("tool_call_id must be a string")
-                name = m.get("name") or id_names.get(cid)
+                if cid is not None and (not isinstance(cid, str) or not cid):
+                    raise ChatRequestError("tool_call_id must be a nonempty string")
+                name = m.get("name")
                 if name is not None and not isinstance(name, str):
                     raise ChatRequestError("Tool result name must be a string")
+                name = name or id_names.get(cid)
                 if inkling_native:
                     m["name"] = name
                 elif self.dialect == "gemma4" and arch == "gemma4" and not isinstance(m.get("content"), list):
@@ -2346,6 +2359,45 @@ class EngineWorker:
         # Trailing field is elapsed ms
         return [int(x) for x in parts[: len(slot_pos_toks)]]
 
+    def wide_step_masked(self, entries: list[tuple[int, int, int, int]]) -> list[int]:
+        """WN (Wave-14A #128 arm A): slot:pos:tok:need rows; a row with need 0 may come back as -1."""
+        if not entries:
+            return []
+        args = " ".join(f"{slot}:{pos}:{tok}:{int(bool(need))}" for slot, pos, tok, need in entries)
+        reply = _exchange_line(self, f"WN {len(entries)} {args}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WOK":
+            raise RuntimeError(f"Unexpected masked wide-batch reply: {line!r}")
+        try:
+            float(fields[2])  # elapsed milliseconds
+            tokens = [int(t) for t in fields[1].split(",")]
+        except ValueError as exc:
+            raise RuntimeError(f"Malformed masked wide-batch reply: {line!r}") from exc
+        if len(tokens) != len(entries) or any(
+                tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(tokens, entries)):
+            raise RuntimeError(f"Invalid masked wide-batch reply: {line!r}")
+        return tokens
+
+    def wide_chunk_step(self, slot: int, pos0: int, tokens: list[int], need: bool) -> int:
+        """WC (Wave-14A #128 arm B): contiguous prompt rows [pos0, pos0 + n) of one slot; -1 unless need."""
+        if not tokens:
+            raise ValueError("WC needs at least one token")
+        toks = ",".join(str(int(t)) for t in tokens)
+        reply = _exchange_line(self, f"WC {slot} {pos0} {int(bool(need))} {toks}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WCOK":
+            raise RuntimeError(f"Unexpected slot-chunk reply: {line!r}")
+        try:
+            next_tok = int(fields[1])
+            float(fields[2])  # elapsed milliseconds
+        except ValueError as exc:
+            raise RuntimeError(f"Malformed slot-chunk reply: {line!r}") from exc
+        if next_tok < -1 or (need and next_tok < 0):
+            raise RuntimeError(f"Invalid slot-chunk reply: {line!r}")
+        return next_tok
+
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
         if not entries:
             return []
@@ -2522,6 +2574,15 @@ class ContinuousBatchScheduler:
                             and os.environ.get("B70_WIDE_PACK_SLOTS") == "1")
         self._active: dict[int, _BatchRequest] = {}
         self._stopped = False
+        # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
+        caps = getattr(worker, "capabilities", None) or {}
+        self._wide_mask = caps.get("wide_mask") == "1"
+        try:
+            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", "64"))
+        except ValueError:
+            chunk = 64
+        self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
+        self._chunk_cursor = -1
 
         # Live telemetry (updated by scheduler thread, read under _cond)
         self.total_wide_steps = 0
@@ -2531,6 +2592,8 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_steps = 0
         self.total_wide_mtp_rows = 0
         self.total_wide_mtp_tokens = 0
+        self.total_wide_chunk_steps = 0
+        self.total_wide_chunk_tokens = 0
         self.max_batch_seen = 0
         self.max_wide_slot_id_seen = -1
         self.active_count = 0
@@ -2734,13 +2797,23 @@ class ContinuousBatchScheduler:
                 else:
                     plain.append(req)
 
+            chunk_req = self._pick_chunk(plain)
+            if chunk_req is not None:
+                plain.remove(chunk_req)
+
             try:
-                # All eligible decoders share one WM, followed by at most one W
-                # before the next admission and decode round.
-                for requests, use_mtp in ((speculative, True), (self._prioritize_plain(plain), False)):
-                    batch = [req for req in requests if not req.cancel_event.is_set()]
+                # All eligible decoders share one WM, then at most one slot's prompt
+                # chunk (WC), then at most one W/WN before the next admission round.
+                if speculative:
+                    batch = [req for req in speculative if not req.cancel_event.is_set()]
                     if batch:
-                        self._step(batch, use_mtp)
+                        self._step(batch, True)
+                if chunk_req is not None and not chunk_req.cancel_event.is_set():
+                    self._chunk_step(chunk_req)
+                if plain:
+                    batch = [req for req in self._prioritize_plain(plain) if not req.cancel_event.is_set()]
+                    if batch:
+                        self._step(batch, False)
             except Exception as exc:
                 # All slots share one engine reset, including a cohort that did not run yet.
                 for slot, req in list(self._active.items()):
@@ -2799,7 +2872,13 @@ class ContinuousBatchScheduler:
                     end = min(len(req.prompt_ids), self.worker.ctx)
                     if req.pos == 0 and end > window:
                         self.worker.hint_wide_prefill_end(req.slot, end)
-            rows = [[token] for token in self.worker.wide_step(args)]
+            if self._wide_mask:
+                # A non-final prompt row's next token is discarded: need 0 lets the engine skip its head.
+                entries = [(*arg, int(req.phase != "prefill" or req.prompt_idx + 1 >= len(req.prompt_ids)))
+                           for arg, req in zip(args, batch)]
+                rows = [[token] for token in self.worker.wide_step_masked(entries)]
+            else:
+                rows = [[token] for token in self.worker.wide_step(args)]
 
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
@@ -2846,6 +2925,67 @@ class ContinuousBatchScheduler:
                 self.total_wide_mtp_rows += len(batch)
                 self.total_wide_mtp_tokens += positions
 
+    def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
+        """Round-robin one prefilling slot with >= 2 prompt tokens left for a WC chunk this tick."""
+        if self._prefill_chunk <= 0:
+            return None
+        candidates = [req for req in plain
+                      if req.phase == "prefill" and not req.cancel_event.is_set()
+                      and len(req.prompt_ids) - req.prompt_idx >= 2 and req.pos < self.worker.ctx]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda req: req.slot)
+        pick = next((req for req in candidates if req.slot > self._chunk_cursor), candidates[0])
+        self._chunk_cursor = pick.slot
+        return pick
+
+    def _chunk_step(self, req: _BatchRequest) -> None:
+        if getattr(self.worker, "_sampling_active", False):
+            with self.worker.lock:
+                self.worker._set_sampling_locked(None)
+        remaining = len(req.prompt_ids) - req.prompt_idx
+        n = min(self._prefill_chunk, remaining, self.worker.ctx - req.pos)
+        if n < 1:
+            return
+        final = req.prompt_idx + n >= len(req.prompt_ids)
+        window = getattr(self.worker, "wide_df2_prefill_window", 0)
+        if window > 0 and req.pos == 0:
+            end = min(len(req.prompt_ids), self.worker.ctx)
+            if end > window:
+                self.worker.hint_wide_prefill_end(req.slot, end)
+        tokens = req.prompt_ids[req.prompt_idx:req.prompt_idx + n]
+        next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final)
+        req.pos += n
+        req.prompt_idx += n
+        output_tokens = 0
+        if req.cancel_event.is_set():
+            self._cancel_active(req.slot)
+        elif not final:
+            if req.pos >= self.worker.ctx:
+                req.out_queue.put(("done", ("length", req.gen_count)))
+                self._release_slot(req.slot)
+        else:
+            req.phase = "decode"
+            if next_tok in req.stop_ids:
+                req.out_queue.put(("done", ("stop", req.gen_count)))
+                self._release_slot(req.slot)
+            else:
+                req.cur_tok = next_tok
+                req.gen_count += 1
+                req.out_queue.put(("tok", next_tok))
+                output_tokens = 1
+                if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += n
+            self.total_wide_prefill_positions += n
+            self.total_wide_output_tokens += output_tokens
+            self.total_wide_chunk_steps += 1
+            self.total_wide_chunk_tokens += n
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, req.slot)
+
     def stats(self) -> dict[str, int]:
         with self._cond:
             return {
@@ -2861,6 +3001,10 @@ class ContinuousBatchScheduler:
                 "wide_mtp_steps": self.total_wide_mtp_steps,
                 "wide_mtp_rows": self.total_wide_mtp_rows,
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
+                "wide_chunk_steps": self.total_wide_chunk_steps,
+                "wide_chunk_tokens": self.total_wide_chunk_tokens,
+                "wide_prefill_chunk": self._prefill_chunk,
+                "wide_mask": self._wide_mask,
                 "max_batch_seen": self.max_batch_seen,
                 "wide_slot_packing": self._pack_slots,
                 "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
@@ -3214,11 +3358,11 @@ def make_http_handler(
     card_groups: list[str],
     default_card: int,
     strict_params: bool = False,
-    tool_dialect: str = "auto",
+    tool_dialect: str | None = "auto",
     chat_template: str = "",
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
-    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else tool_dialect
+    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
     try:
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
     except (AttributeError, OSError):
@@ -3347,13 +3491,22 @@ def make_http_handler(
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
 
-            # acquire() only accounts for routing. Template formatting and
-            # helper encoding can proceed while this replica is generating.
-            replica = pool.acquire()
-            eng = replica.engine
+            replica = None
             gen_n = 0
             image_request = ExitStack()
             try:
+                is_chat = ollama or self.path == "/v1/chat/completions"
+                if is_chat:
+                    messages = req.get("messages", [])
+                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    # All replicas serve the same model and template. Validate tool
+                    # history before counting this request against a replica.
+                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
+                                                   native=bool(getattr(primary_eng, "native_text_chat", "")))
+                replica = pool.acquire()
+                eng = replica.engine
                 sampling = None
                 if getattr(eng, "supports_sampling", False):
                     sampling = _sampling_command(req)
@@ -3375,7 +3528,6 @@ def make_http_handler(
                         extra_hdrs["X-Arcane-Warning"] = (
                             f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                         )
-                is_chat = ollama or self.path == "/v1/chat/completions"
                 tool_parser = None
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
@@ -3394,11 +3546,6 @@ def make_http_handler(
                 if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
                     raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
-                    messages = req.get("messages", [])
-                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
-                        raise ChatRequestError("messages must be a list of message objects")
-                    tool_prompt = ToolPrompt(active_dialect, chat_template)
-                    messages = tool_prompt.prepare(req, messages, native=bool(native_chat), arch=eng.arch)
                     if tool_prompt.parse_calls:
                         tool_parser = ToolCallParser(active_dialect, chat_template)
                     messages, images = _mark_chat_images(messages, eng)
@@ -3407,8 +3554,6 @@ def make_http_handler(
                     if eng.arch == "lfm3" and not native_chat:
                         raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
                     if native_chat:
-                        if req.get("functions") or req.get("function_call") not in (None, "none"):
-                            raise ChatRequestError("Use tools and tool_choice for native chat function calls")
                         started_in_think = _resolve_thinking(native_chat, req, model_name)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
                         if tool_prompt.markers:
@@ -3760,7 +3905,7 @@ def make_http_handler(
             except ChatRequestError as exc:
                 try:
                     error = str(exc) if ollama else {"message": str(exc), "type": "invalid_request_error"}
-                    self._json(400, {"error": error})
+                    self._json(400, {"error": error}, extra_headers=extra_hdrs)
                 except Exception:
                     pass
             except Exception as exc:
@@ -3770,7 +3915,8 @@ def make_http_handler(
                     pass
             finally:
                 image_request.close()
-                pool.release(replica, gen_tokens=gen_n)
+                if replica is not None:
+                    pool.release(replica, gen_tokens=gen_n)
 
     return Handler
 

@@ -163,8 +163,13 @@ static bool serve_host_cache_active(const b70::NativeInklingEngine& eng) {
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d\n", eng.graph->supports_sampling() ? 1 : 0,
-                serve_host_cache_active(eng) ? 1 : 0, eng.graph->supports_vision() ? 1 : 0);
+    // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
+    // WC accepted. Older parsers ignore unknown k=v tokens.
+    const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d\n",
+                eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
+                eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
+                (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -405,12 +410,94 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if (cmd == "W" || cmd == "WM") {
+        } else if (cmd == "WC") {
+            // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
+            // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".
+            if (!eng.graph->supports_wide_batch() || eng.wide_slots <= 1 || !eng.graph->supports_slot_prefill()) {
+                reply("@@ERR no_slot_chunk");
+                continue;
+            }
+            int slot = -1, pos0 = -1, want = -1;
+            std::vector<int32_t> toks;
+            std::string err;
+            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], slot) || !b70::cli::parse_int(fields[2], pos0) ||
+                !b70::cli::parse_int(fields[3], want) || (want != 0 && want != 1)) {
+                err = "WC expects <slot> <pos0> <0|1> <tok,tok,...>";
+            } else if (slot < 0 || slot >= eng.wide_slots) {
+                err = "slot " + std::to_string(slot) + " is out of range";
+            } else {
+                std::string_view rest = fields[4];
+                while (err.empty() && !rest.empty()) {
+                    const size_t comma = rest.find(',');
+                    const std::string_view item = rest.substr(0, comma);
+                    int t = -1;
+                    if (!b70::cli::parse_int(item, t) || t < 0 || t >= vocab_limit)
+                        err = "'" + std::string(item) + "' is not a token id";
+                    else
+                        toks.push_back(t);
+                    if (comma == std::string_view::npos) break;
+                    rest.remove_prefix(comma + 1);
+                    if (rest.empty()) err = "trailing comma in token list";
+                }
+                if (err.empty() && toks.empty()) err = "empty token list";
+                if (err.empty() && (pos0 < 0 || static_cast<int64_t>(pos0) + static_cast<int64_t>(toks.size()) >
+                                                    static_cast<int64_t>(eng.max_ctx)))
+                    err = "rows exceed the context";
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                int32_t next = -1;
+                if constexpr (requires { eng.prefill_slot_chunk(slot, pos0, toks, true); }) {
+                    next = eng.prefill_slot_chunk(slot, pos0, toks, want == 1);
+                } else {
+                    next = eng.graph->prefill_slot_chunk(slot, pos0, toks.data(), static_cast<int>(toks.size()),
+                                                         want == 1);
+                }
+                if (wide_mtp_session && slot == 0) {
+                    eng.cur_pos = eng.graph->current_pos();
+                    pending_tok = next;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("@@WCOK %d %.2f\n", next, ms);
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+        } else if (cmd == "W" || cmd == "WM" || cmd == "WN") {
             // W B slot:pos:tok ... ; WM B slot:pos:tok:max_new ... . Each WM reply field is one
             // slot's comma-separated verified tokens, in request order, followed by elapsed ms.
+            // Wave-14A (#128 arm A): WN B slot:pos:tok:need ... (need 0|1) -> "@@WOK t0,t1,... <ms>", where a row
+            // with need 0 may come back as -1 (the head is skipped when no row needs logits).
             const bool speculative = cmd == "WM";
+            const bool masked = cmd == "WN";
             std::vector<int32_t> max_new;
+            std::vector<uint8_t> needs;
             std::string err;
+            if (masked) {
+                if (!eng.graph->supports_wide_batch() || eng.wide_slots <= 1) {
+                    reply("@@ERR no_wide_mask");
+                    continue;
+                }
+                for (size_t i = 2; i < fields.size(); ++i) {
+                    const auto sep = fields[i].rfind(':');
+                    int need = -1;
+                    if (sep == std::string_view::npos || !b70::cli::parse_int(fields[i].substr(sep + 1), need) ||
+                        (need != 0 && need != 1)) {
+                        err = "WN expects slot:pos:tok:need with need 0|1";
+                        break;
+                    }
+                    needs.push_back(static_cast<uint8_t>(need));
+                    fields[i] = fields[i].substr(0, sep);
+                }
+            }
             if (speculative) {
                 if (!eng.graph->supports_wide_mtp()) {
                     reply("@@ERR no_wide_mtp");
@@ -454,6 +541,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 if (speculative)
                     eng.graph->forward_wide_batch_mtp(toks.data(), slots.data(), pos_arr.data(), max_new.data(),
                                                       static_cast<int>(slots.size()), output);
+                else if (masked) {
+                    if constexpr (requires { eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next); }) {
+                        eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next);
+                    } else {
+                        // Engines without masked decode (e.g. NativeInklingEngine) keep their full decode_wide
+                        // path so per-slot reuse resets (pos == 0) still run cleanly.
+                        eng.decode_wide(toks, slots, pos_arr, out_next);
+                    }
+                }
                 else
                     eng.decode_wide(toks, slots, pos_arr, out_next);
                 if (wide_mtp_session) {
@@ -468,6 +564,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     for (const auto& row : output) {
                         for (size_t i = 0; i < row.size(); ++i) std::printf("%c%d", i ? ',' : ' ', row[i]);
                     }
+                } else if (masked) {
+                    std::printf("@@WOK ");
+                    for (size_t i = 0; i < out_next.size(); ++i) std::printf("%s%d", i ? "," : "", out_next[i]);
                 } else {
                     std::printf("@@WTOK");
                     for (int32_t nt : out_next) std::printf(" %d", nt);

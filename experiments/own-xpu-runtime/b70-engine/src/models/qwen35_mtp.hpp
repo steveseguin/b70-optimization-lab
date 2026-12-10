@@ -324,6 +324,31 @@ public:
         launch_gemm(q, wdown.type, wdown.ptr, d_act, d_x, E, t.n_ff, M, nullptr, true);
     }
 
+    // Wave-14A (PR #261): the KV half of run_block. A resync's only lasting outputs are the K/V rows (draft() rewrites
+    // d_x before reading it, and d_h comes from the target rows), so Q, attention, Wo and the FFN are skipped. The
+    // launches that remain are run_block's own, in the same order on the same inputs: k_f16/v_f16 are bit-identical.
+    void run_block_kv_only(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+        if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
+        if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
+        const int E = t.n_embd, kvd = t.n_kv_heads * t.head_dim;
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, E, 1.0f);
+        launch_mtp_eh_concat(q, d_emb, h_in, enorm, hnorm, d_cat, M, 1, E, t.rms_eps);
+        launch_gemm(q, eh_proj.type, eh_proj.ptr, d_cat, d_x, E, 2 * E, M);
+        launch_rmsnorm(q, d_x, attn_norm, d_norm, M, E, t.rms_eps);
+        launch_gemm(q, wk.type, wk.ptr, d_norm, d_k, kvd, E, M);
+        launch_gemm(q, wv.type, wv.ptr, d_norm, d_v, kvd, E, M);
+        if (k_norm) launch_head_rmsnorm(q, d_k, k_norm, M, t.n_kv_heads, t.head_dim, t.rms_eps);
+        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
+    }
+
+    // Resync rows: KV-only by default; B70_QWEN35_MTP_KV_ONLY_RESYNC=0 runs the full block for A/B checks.
+    void run_resync_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+        static const bool kv_only = env_flag("B70_QWEN35_MTP_KV_ONLY_RESYNC", true);
+        if (kv_only) run_block_kv_only(q, tok_embd, h_in, M, pos0);
+        else run_block(q, tok_embd, h_in, M, pos0);
+    }
+
     // Write drafter K/V for target rows [pos0, pos0 + M): tokens[i] paired with h[pos0 + i - 1], where row -1 is d_h
     // (the previous committed row) and rows >= 0 come from hrows ([M, E] target post-norm rows). Leaves d_h = hrows[M-1].
     void resync(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows, int M, int pos0) {
@@ -333,7 +358,7 @@ public:
             q.memcpy(d_tok, tokens + done, sizeof(int32_t) * static_cast<size_t>(sub));
             q.memcpy(d_hin, done == 0 ? d_h : hrows + static_cast<size_t>(done - 1) * E, E * sizeof(float));
             if (sub > 1) q.memcpy(d_hin + E, hrows + static_cast<size_t>(done) * E, static_cast<size_t>(sub - 1) * E * sizeof(float));
-            run_block(q, tok_embd, d_hin, sub, pos0 + done);
+            run_resync_block(q, tok_embd, d_hin, sub, pos0 + done);
             done += sub;
         }
         q.memcpy(d_h, hrows + static_cast<size_t>(M - 1) * E, E * sizeof(float));
@@ -353,7 +378,7 @@ public:
         if (rest > 0) {
             q.memcpy(d_tok, tokens + 1, sizeof(int32_t) * static_cast<size_t>(rest));
             q.memcpy(d_hin, hrows, static_cast<size_t>(rest) * E * sizeof(float));
-            run_block(q, tok_embd, d_hin, rest, P + 1);
+            run_resync_block(q, tok_embd, d_hin, rest, P + 1);
         }
         q.memcpy(d_h, hrows + static_cast<size_t>(rest) * E, E * sizeof(float));
         if (rest > 0) q.wait_and_throw();   // `tokens` is host memory owned by the caller

@@ -26,12 +26,20 @@
 //   - token_embd (tied LM head) Q6_K -> GGML_Q6_K_P (B70_GEMMA4_MTP_LM_PLANAR=0 keeps Q6_K);
 //   - B70_GEMMA4_MTP_SHORTLIST=N (0 < N < vocab, default 0 = full vocab): only token_embd rows [0, N) are uploaded and
 //     scored (draft tokens >= N are never proposed; acceptance may drop, target output cannot change).
+//
+// Wave-14A: at TP > 1 (Gemma4Graph passes its cards) the 262K-row LM head is vocab-sharded over every card
+// (B70_GEMMA4_MTP_LM_SHARD, default 1; full vocab only, no shortlist): rank r holds rows [r * v, (r + 1) * v) as
+// Q6_K_P. Per draft step rank 0 runs the 4 layers, its output_norm row (n_embd floats) goes to the other cards
+// through pageable host memory, every rank scores its shard + argmax + gathers that logit, and the host keeps the
+// lowest rank among equal maxima (= the lowest global id, exactly the whole-vocab argmax). Same draft tokens.
 
 #include "../../../shared/device.hpp"
 #include "../../../shared/gguf.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -142,8 +150,28 @@ public:
     float* d_gate = nullptr;
     float* d_up = nullptr;
     float* d_act = nullptr;
-    float* d_logits = nullptr;  // [vocab]
+    float* d_logits = nullptr;  // [lm_rows] (rank 0's [shard_v] rows when sharded)
     int32_t h_pending_tok = 0;  // pageable host source for the d_ids[0] upload (kept alive across the step)
+
+    // Wave-14A vocab-sharded LM head (shard_tp > 1). Rank 0 is this object's dev (tok_embd = its shard, d_norm its
+    // input, d_logits its scores); ranks 1.. live in shard_ranks[r] on their own cards.
+    static constexpr int MAX_SHARD_RANKS = 8;
+    struct ShardRank {
+        sycl::queue* q = nullptr;
+        DevWeight lm;                  // [shard_v x n_embd] rows of the tied head (Q6_K_P when planar)
+        const float* d_in = nullptr;   // n_embd floats: rank 0 d_norm, else d_h_in
+        float* d_h_in = nullptr;       // ranks > 0: copy of rank 0's output_norm row
+        float* d_logits = nullptr;     // [shard_v]
+        int32_t* d_pick_id = nullptr;  // [1] shard-local argmax
+        float* d_pick_val = nullptr;   // [1] its logit
+    };
+    int shard_tp = 1;
+    int shard_v = 0;
+    std::array<ShardRank, MAX_SHARD_RANKS> shard_ranks{};
+    std::vector<float> h_norm;                         // pageable staging for the n_embd-float fan-out
+    std::array<int32_t, MAX_SHARD_RANKS> h_pick_id{};  // pageable read-back of (id, val) per rank
+    std::array<float, MAX_SHARD_RANKS> h_pick_val{};
+    std::array<int32_t, MAX_DRAFT + 1> h_draft_ids{};  // pageable source of each picked draft id's d_ids upload
 
     static int64_t meta_int(const GGUFFile& g, const std::string& key, int64_t def) {
         auto it = g.meta_i.find(key);
@@ -232,7 +260,9 @@ public:
         throw std::invalid_argument("gemma4-assistant drafter: " + what);
     }
 
-    Gemma4Mtp(DeviceContext& dev, const std::string& gguf_path, const Gemma4MtpTargetInfo& tgt) : path(gguf_path) {
+    // tp_devs (optional, TP > 1): every target card, tp_devs[0] == dev; the LM head is then vocab-sharded over them.
+    Gemma4Mtp(DeviceContext& dev, const std::string& gguf_path, const Gemma4MtpTargetInfo& tgt,
+              std::vector<DeviceContext>* tp_devs = nullptr) : path(gguf_path) {
         GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
         auto arch_it = g.meta_s.find("general.architecture");
         const std::string arch = arch_it == g.meta_s.end() ? "" : arch_it->second;
@@ -294,16 +324,48 @@ public:
         lm_rows = vocab;
         const int shortlist = env_int("B70_GEMMA4_MTP_SHORTLIST", 0);
         if (shortlist >= 32 && shortlist < vocab) lm_rows = shortlist & ~31;
-        tok_embd = lm_rows < vocab ? dev.upload_weight_row_slice(te, 0, lm_rows, stage, mf)
-                                   : dev.upload_weight(te, stage, mf);
-        if (env_flag("B70_GEMMA4_MTP_LM_PLANAR", true) && tok_embd.type == GGML_Q6_K) {
+        const int tp = tp_devs ? static_cast<int>(tp_devs->size()) : 1;
+        if (tp > 1 && &(*tp_devs)[0] != &dev) fail("TP card list does not start with the drafter's card");
+        if (tp > 1 && lm_rows == vocab && tp <= MAX_SHARD_RANKS && (vocab % tp) == 0 && ((vocab / tp) % 32) == 0 &&
+            env_flag("B70_GEMMA4_MTP_LM_SHARD", false)) {
+            shard_tp = tp;
+            shard_v = vocab / tp;
+        }
+        const bool lm_planar = env_flag("B70_GEMMA4_MTP_LM_PLANAR", true);
+        auto planar_lm = [&](DeviceContext& d, DevWeight& w) {
+            if (!lm_planar || w.type != GGML_Q6_K) return;
             struct TmpFree {
                 DeviceContext& d;
                 uint8_t* p = nullptr;
                 ~TmpFree() { if (p) { try { d.q.wait(); sycl::free(p, d.ctx); } catch (...) {} } }
-            } tf{dev};
+            } tf{d};
             size_t tmp_cap = 0;
-            repack_kquant_dev_weight(dev, tok_embd, tf.p, tmp_cap, /*q6k=*/true, /*q5k=*/false, /*q4k=*/false);
+            repack_kquant_dev_weight(d, w, tf.p, tmp_cap, /*q6k=*/true, /*q5k=*/false, /*q4k=*/false);
+        };
+        if (shard_tp > 1) {
+            for (int r = 0; r < shard_tp; ++r) {
+                DeviceContext& d = (*tp_devs)[static_cast<size_t>(r)];
+                ShardRank& sr = shard_ranks[static_cast<size_t>(r)];
+                sr.q = &d.q;
+                if (!d.q.is_in_order()) fail("vocab-sharded LM head needs in-order queues");
+                sr.lm = d.upload_weight_row_slice(te, r * shard_v, shard_v, stage, mf);
+                planar_lm(d, sr.lm);
+                if (r > 0) {
+                    sr.d_h_in = d.alloc_dev<float>(static_cast<size_t>(n_embd));
+                    sr.d_logits = d.alloc_dev<float>(static_cast<size_t>(shard_v));
+                    sr.d_in = sr.d_h_in;
+                }
+                sr.d_pick_id = d.alloc_dev<int32_t>(1);
+                sr.d_pick_val = d.alloc_dev<float>(1);
+                d.q.wait_and_throw();
+            }
+            tok_embd = shard_ranks[0].lm;
+            lm_rows = shard_v;   // rank 0's scored rows (d_logits size)
+            h_norm.assign(static_cast<size_t>(n_embd), 0.0f);
+        } else {
+            tok_embd = lm_rows < vocab ? dev.upload_weight_row_slice(te, 0, lm_rows, stage, mf)
+                                       : dev.upload_weight(te, stage, mf);
+            planar_lm(dev, tok_embd);
         }
         pre_proj = up2d(pre);
         post_proj = up2d(post);
@@ -372,6 +434,10 @@ public:
         d_up = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
         d_act = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
         d_logits = dev.alloc_dev<float>(static_cast<size_t>(lm_rows));
+        if (shard_tp > 1) {
+            shard_ranks[0].d_logits = d_logits;
+            shard_ranks[0].d_in = d_norm;
+        }
         dev.q.wait_and_throw();   // every upload done before the mapping closes
     }
 
@@ -379,12 +445,65 @@ public:
     std::string layout_summary() const {
         const Layer& l0 = layers[0];
         std::string s = std::string("lm=") + ggml_type_name(tok_embd.type) + "x" + std::to_string(lm_rows) +
+                        (shard_tp > 1 ? "x" + std::to_string(shard_tp) + "(sharded)" : std::string()) +
                         " proj=" + ggml_type_name(pre_proj.type) + " q=" + ggml_type_name(l0.wq.type) +
                         " o=" + ggml_type_name(l0.wo.type);
         s += l0.fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(l0.wgu.type)
                          : std::string(" gate/up=") + ggml_type_name(l0.wgate.type);
         s += std::string(" down=") + ggml_type_name(l0.wdown.type);
         return s;
+    }
+
+    // Wave-14A: one draft step's vocab-sharded LM head. Rank 0's d_norm row (n_embd floats) goes to the other cards
+    // through pageable host memory; every rank scores its shard, takes the shard argmax (lowest id among equal
+    // maxima) and gathers that logit; the host keeps the lowest rank among equal maxima (NaN never wins), writes the
+    // global id to d_ids[s + 1] on rank 0, and (with_post) the next step's h is computed while the shards run.
+    struct Gemma4MtpPickGatherKernel {
+        const float* L;
+        const int32_t* pid;
+        float* pval;
+        size_t V;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            if (it.get_global_id(0) != 0) return;
+            const int32_t idx = pid[0];
+            const size_t clamped = (idx >= 0 && static_cast<size_t>(idx) < V) ? static_cast<size_t>(idx) : 0u;
+            pval[0] = L[clamped];
+        }
+    };
+    void shard_score(ShardRank& sr, int r) {
+        sycl::queue& rq = *sr.q;
+        launch_gemm(rq, sr.lm.type, sr.lm.ptr, sr.d_in, sr.d_logits, shard_v, n_embd, 1);
+        launch_argmax(rq, sr.d_logits, shard_v, sr.d_pick_id);
+        rq.parallel_for(sycl::nd_range<1>(16, 16),
+                        Gemma4MtpPickGatherKernel{sr.d_logits, sr.d_pick_id, sr.d_pick_val, static_cast<size_t>(shard_v)});
+        rq.memcpy(&h_pick_id[static_cast<size_t>(r)], sr.d_pick_id, sizeof(int32_t));
+        rq.memcpy(&h_pick_val[static_cast<size_t>(r)], sr.d_pick_val, sizeof(float));
+    }
+    void sharded_pick(sycl::queue& q, int s, bool with_post) {
+        if (!q.is_in_order()) throw std::runtime_error("gemma4 MTP: sharded LM head needs an in-order queue");
+        const size_t hbytes = static_cast<size_t>(n_embd) * sizeof(float);
+        sycl::event norm_out = q.memcpy(h_norm.data(), d_norm, hbytes);
+        shard_score(shard_ranks[0], 0);
+        if (with_post) launch_gemm(q, post_proj.type, post_proj.ptr, d_norm, d_h, n_embd_tgt, n_embd, 1);
+        norm_out.wait_and_throw();
+        for (int r = 1; r < shard_tp; ++r) {
+            ShardRank& sr = shard_ranks[static_cast<size_t>(r)];
+            sr.q->memcpy(sr.d_h_in, h_norm.data(), hbytes);
+            shard_score(sr, r);
+        }
+        for (int r = 0; r < shard_tp; ++r) shard_ranks[static_cast<size_t>(r)].q->wait_and_throw();
+        int best = 0;
+        for (int r = 1; r < shard_tp; ++r) {
+            const float v = h_pick_val[static_cast<size_t>(r)], bv = h_pick_val[static_cast<size_t>(best)];
+            if (v > bv || (std::isnan(bv) && !std::isnan(v))) best = r;
+        }
+        h_draft_ids[static_cast<size_t>(s + 1)] = h_pick_id[static_cast<size_t>(best)] + best * shard_v;
+        q.memcpy(d_ids + s + 1, &h_draft_ids[static_cast<size_t>(s + 1)], sizeof(int32_t));
     }
 
     // Draft k tokens after `pending_tok` (to be written by the target at position P = cur_pos) using d_h, which
@@ -446,6 +565,13 @@ public:
             }
             launch_rmsnorm(q, d_x, output_norm, d_norm, 1, n_embd, rms_eps);
             layers_span.end();
+            if (shard_tp > 1) {
+                // The post_projection is enqueued behind rank 0's shard so it overlaps the other cards' shards
+                // (inside the mtp_draft_lmhead bucket in this mode).
+                Gemma4ProfSpan _(q, pr, "mtp_draft_lmhead");
+                sharded_pick(q, s, s + 1 < k);
+                continue;
+            }
             {
                 Gemma4ProfSpan _(q, pr, "mtp_draft_lmhead");
                 launch_gemm(q, tok_embd.type, tok_embd.ptr, d_norm, d_logits, lm_rows, n_embd, 1);
