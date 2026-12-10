@@ -252,6 +252,7 @@ class WidePipe(server.EngineWorker):
         self.commands = []
         self.on_wm = None
         self.accept_limit = {}
+        self.cur_pos = 0
         with patch.object(server.subprocess, "Popen"):
             super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=0 if dflash_spec else 2,
                              slots=2, dflash="drafter" if dflash_spec else "", dflash_spec=dflash_spec)
@@ -280,16 +281,20 @@ class WidePipe(server.EngineWorker):
             return
         if cmd == "S":
             self.commands.append((cmd, fields[1:]))
-            self.reply = b"@@OK\n"
+            self.reply = (b"@@ERR bad_sampling reset sequence before changing sampling\n"
+                          if self.cur_pos else b"@@OK\n")
             return
         if cmd == "F":
             prefill, generate = data.decode("ascii").splitlines()
-            self.commands.append(("F", prefill.split()[1:]))
-            self.commands.append(("G", generate.split()[1:]))
-            self.reply = b"@@FED 1\n"
+            prompt = prefill.split()[1:]
+            self.commands.append(("F", prompt))
+            self.commands.append((generate.split()[0], generate.split()[1:]))
+            self.cur_pos += len(prompt)
+            self.reply = f"@@FED {len(prompt)}\n".encode()
             self.next_token = int(prefill.split()[-1]) + 1
             return
         if cmd == "R":
+            self.cur_pos = 0
             self.reply = b"@@OK\n"
             self.commands.append((cmd, []))
             return
@@ -710,6 +715,25 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def result(self, req):
         return WideMtpServingTest.result(self, req)
+
+    def test_sampled_sequence_resets_before_first_greedy_wide_command(self):
+        sampling = server._sampling_command({"temperature": 0.7, "seed": 3})
+        for chunk, budget, wide in ((0, 3, ["WN", "WN", "WM"]), (1, 1, ["WC"])):
+            with self.subTest(chunk=chunk):
+                worker = WidePipe(caps=f"sampling=1 wide_mask=1 slot_chunk={chunk}")
+                sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64"})
+                sampled = sched.submit([10], 1, [], sampling=sampling)
+                self.assertEqual(sampled.out_queue.get(timeout=2)[0], "prefill")
+                self.assertEqual(self.result(sampled), ([11], "length"))
+                self.assertGreater(worker.cur_pos, 0)
+
+                greedy = sched.submit([20, 21], budget, [])
+                self.assertEqual(self.result(greedy), (list(range(22, 22 + budget)), "length"))
+                sched.close()  # Wait for the final telemetry update.
+                self.assertEqual([cmd for cmd, _ in worker.commands],
+                                 ["R", "S", "F", "G2", "R", "S", *wide])
+                self.assertEqual(worker.commands[5], ("S", ["reset"]))
+                self.assertEqual(sched.stats()["max_batch_seen"], 1)
 
     def test_wn_marks_only_final_prompt_and_decode_rows(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=0")
