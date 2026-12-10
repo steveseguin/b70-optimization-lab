@@ -210,7 +210,8 @@ inline Placement placement(int tp, bool exact) { return placement_for(std::geten
 // Expert-sharded TP adds the ranks' outputs exactly in the one-card slot order unless INK_TP_EXACT=0, which adds
 // per-rank partials in the fixed tree below: fewer bytes exchanged, but FP32 association differs from one card and can
 // flip near-tied expert choices and tokens. That is lossy, so it never runs under --mode lossless: the caller must
-// ask for a non-lossless mode and then reports the mode and "tp_sums=partial" everywhere it reports its mode.
+// ask for a non-lossless mode and then reports the mode and "tp_sums=partial" everywhere it reports its mode. Since
+// Wave-15F the launcher picks partial sums itself for --mode balanced / speed on 2 or 4 cards (resolve_sum_plan below).
 inline bool exact_sums_requested() { return env_flag("INK_TP_EXACT", true); }
 inline bool replicated_requested() {
     const char *v = std::getenv("INK_TP_REPLICATED");
@@ -226,6 +227,40 @@ inline std::string sum_mode_error(bool partial_sums, bool lossless_mode) {
         return "INK_TP_EXACT=0 (partial TP sums, FP32 reassociation: can change tokens) is lossy and cannot run "
                "--mode lossless; unset INK_TP_EXACT, or pass --mode balanced or speed to accept it";
     return {};
+}
+// True when INK_TP_PLACE (value v; null or empty = unset) names a placement partial sums can run: unset, 1 (the same as
+// unset) or 0 (contiguous ranges). placement_for refuses 2 and table files without exact sums, so those keep exact sums.
+inline bool placement_admits_partial(const char *v) {
+    if (!v || !*v) return true;
+    const std::string_view s(v);
+    return s == "0" || s == "1";
+}
+// The launcher's sum-mode decision (Wave-15F), made before --print-dispatch and before a graph loads.
+//   INK_TP_EXACT set (non-empty): honoured verbatim (exact_env "0" selects partial sums on a one-sequence graph over
+//     2+ sharded cards; sum_mode_error then refuses it under --mode lossless). automatic = false.
+//   INK_TP_EXACT unset or empty: partial sums are chosen automatically only for a one-sequence graph (!wide) on 2 or 4
+//     cards, a non-lossless requested mode (the --mode / B70_MODE request, never the KV-derived mode), experts sharded
+//     (INK_TP_REPLICATED != 1) and a placement partial sums admit (placement_admits_partial). Otherwise exact sums.
+// The caller sets INK_TP_EXACT=0 for the graph only when `automatic` and only for a real launch (after the dispatch
+// is printed). Whether the experts are sharded at all also depends on the GGUF's tensor layout (the graph's
+// is_official_layout); a general layout replicates the experts and adds exactly whatever this says, and the engine
+// then reports mode=lossless with no tp_sums=partial (NativeInklingEngine::partial_sums).
+struct SumPlan {
+    bool partial = false;     // partial (lossy) TP sums
+    bool automatic = false;   // chosen by the mode, not by INK_TP_EXACT
+};
+inline SumPlan resolve_sum_plan(const char *exact_env, const char *place_env, const char *replicated_env, int world,
+                                bool wide, bool lossless_requested) {
+    const bool replicated = replicated_env && std::string_view(replicated_env) == "1";
+    if (exact_env && *exact_env)
+        return {!wide && world > 1 && !replicated && std::atoi(exact_env) == 0, false};
+    const bool partial = !wide && (world == 2 || world == 4) && !lossless_requested && !replicated &&
+                         placement_admits_partial(place_env);
+    return {partial, partial};
+}
+inline SumPlan resolve_sum_plan(int world, bool wide, bool lossless_requested) {
+    return resolve_sum_plan(std::getenv("INK_TP_EXACT"), std::getenv("INK_TP_PLACE"), std::getenv("INK_TP_REPLICATED"),
+                            world, wide, lossless_requested);
 }
 
 // ---- Attention heads (INK_TP_HEADS) -----------------------------------------------------------------------------

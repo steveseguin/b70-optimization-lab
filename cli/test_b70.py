@@ -2168,17 +2168,23 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             self.skipTest(f"SKIPPED: no b70_engine binary at {binary} (build it, or set B70_ENGINE_BIN)")
         if not override:
-            sources = [eng_root / "tools" / "b70_engine.cpp", eng_root / "tools" / "b70_cli_args.hpp"]
+            sources = [
+                eng_root / "tools" / "b70_engine.cpp",
+                eng_root / "tools" / "b70_cli_args.hpp",
+                eng_root.parent / "shared" / "tp_p2p_ink_host.hpp",
+            ]
             newest = max(p.stat().st_mtime for p in sources)
             if binary.stat().st_mtime < newest:
-                self.skipTest(f"SKIPPED: {binary} is older than tools/b70_engine.cpp or tools/b70_cli_args.hpp; rebuild "
-                              "it (or set B70_ENGINE_BIN) to check the current argument rules")
+                self.skipTest(f"SKIPPED: {binary} is older than tools/b70_engine.cpp, tools/b70_cli_args.hpp, or "
+                              "shared/tp_p2p_ink_host.hpp; rebuild it (or set B70_ENGINE_BIN) to check the current "
+                              "argument rules")
         return binary
 
     def _engine_env(self, extra=None):
         # Every environment knob the Inkling dispatch reads is cleared, so a caller's shell cannot change a verdict.
+        # B70_MODE too: since Wave-15F a non-lossless mode selects partial TP sums on 2 / 4 cards by itself.
         ink_env = ("INK_TP_EXACT", "INK_TP_REPLICATED", "INK_TP_PLACE", "INK_TP_HEADS", "INK_SPLIT_PIPE",
-                   "INK_CACHE_SAVE", "INK_CACHE_LOAD", "INK_SAVE_CACHE", "INK_LOAD_CACHE")
+                   "INK_CACHE_SAVE", "INK_CACHE_LOAD", "INK_SAVE_CACHE", "INK_LOAD_CACHE", "B70_MODE")
         env = {k: v for k, v in os.environ.items() if k not in ink_env}
         lib_dirs = [
             "/opt/intel/oneapi/compiler/latest/lib",
@@ -2232,6 +2238,142 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             r = self._dispatch(binary, gguf, "--cards", "0,1", "--mode", "balanced", extra_env={"INK_TP_EXACT": "0"})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("mode=balanced tp_sums=partial", r.stdout)
+
+    def test_print_dispatch_auto_partial_tp_sums(self):
+        # Wave-15F: with INK_TP_EXACT unset, --mode balanced / speed (or B70_MODE) on 2 or 4 cards selects partial TP sums
+        # by itself. Judged on the requested mode (never the KV-derived one), an explicit INK_TP_EXACT wins verbatim, and
+        # non-default placements, replicated experts, one card and the wide graph keep exact sums (exit 0, lossless).
+        binary = self._engine_bin()
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            probe = self._dispatch(binary, gguf, "--cards", "0,1,2,3")
+            if probe.returncode == 127 and "cannot open shared object file" in probe.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({probe.stderr.strip()})")
+            partial = (
+                (["--mode", "balanced", "--cards", "0,1,2,3"], None, "balanced"),
+                (["--mode", "balanced", "--cards", "0,1"], None, "balanced"),
+                (["--mode", "speed", "--cards", "0,1,2,3"], None, "speed"),
+                (["--cards", "0,1,2,3"], {"B70_MODE": "balanced"}, "balanced"),
+                (["--mode", "balanced", "--kv", "q8_0", "--cards", "0,1,2,3"], None, "balanced"),
+                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_EXACT": ""}, "balanced"),
+                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "0"}, "balanced"),
+                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "1"}, "balanced"),
+                (["--mode", "speed", "--cards", "0,1,2,3"], {"INK_TP_EXACT": "0"}, "speed"),
+            )
+            for args, env, mode in partial:
+                with self.subTest("partial", args=args, env=env):
+                    r = self._dispatch(binary, gguf, *args, extra_env=env)
+                    self.assertEqual(r.returncode, 0, f"{args} {env}: {r.stderr}")
+                    self.assertIn(f"mode={mode} tp_sums=partial", r.stdout)
+            exact = (
+                (["--cards", "0,1,2,3"], None),
+                (["--mode", "lossless", "--cards", "0,1,2,3"], None),
+                (["--kv", "q8_0", "--cards", "0,1,2,3"], None),
+                (["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"], None),
+                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_EXACT": "1"}),
+                (["--mode", "speed", "--cards", "0,1"], {"INK_TP_EXACT": "1"}),
+                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "2"}),
+                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": str(Path(td) / "place.txt")}),
+                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_REPLICATED": "1"}),
+                (["--mode", "balanced", "--card", "0"], None),
+                (["--mode", "balanced", "--slots", "4"], None),
+            )
+            for args, env in exact:
+                with self.subTest("exact", args=args, env=env):
+                    r = self._dispatch(binary, gguf, *args, extra_env=env)
+                    self.assertEqual(r.returncode, 0, f"{args} {env}: rc={r.returncode} stderr={r.stderr!r}")
+                    self.assertIn("mode=lossless ", r.stdout)
+                    self.assertNotIn("tp_sums=partial", r.stdout)
+            for args in (["--cards", "0,1,2,3"], ["--mode", "lossless", "--cards", "0,1"],
+                         ["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"]):
+                with self.subTest("explicit INK_TP_EXACT=0 under lossless", args=args):
+                    r = self._dispatch(binary, gguf, *args, extra_env={"INK_TP_EXACT": "0"})
+                    self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r}")
+                    self.assertNotIn("DISPATCH", r.stdout)
+                    self.assertIn("INK_TP_EXACT=0", r.stderr)
+
+    def test_inkling_sum_plan_resolver_host_only(self):
+        # The launcher's sum-mode rule (shared/tp_p2p_ink_host.hpp resolve_sum_plan), compiled host-only with g++: runs
+        # before b70_engine is rebuilt and checks the rule itself, independent of the binary.
+        import shutil
+        import subprocess
+        gxx = shutil.which("g++")
+        if not gxx:
+            self.skipTest("SKIPPED: g++ not found (host-only resolve_sum_plan check)")
+        shared = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "shared"
+        src = r"""
+#include "tp_p2p_ink_host.hpp"
+#include <cstdio>
+#include <iostream>
+#include <string>
+static const char *arg(const std::string &s) { return s == "-" ? nullptr : s == "@" ? "" : s.c_str(); }
+int main() {
+    std::string e, p, r;
+    int world, wide, lossless;
+    while (std::cin >> e >> p >> r >> world >> wide >> lossless) {
+        const auto plan = b70::ink_p2p::resolve_sum_plan(arg(e), arg(p), arg(r), world, wide != 0, lossless != 0);
+        std::printf("%d %d %d\n", plan.partial ? 1 : 0, plan.automatic ? 1 : 0,
+                    b70::ink_p2p::sum_mode_error(plan.partial, lossless != 0).empty() ? 0 : 2);
+    }
+    return 0;
+}
+"""
+        # (INK_TP_EXACT, INK_TP_PLACE, INK_TP_REPLICATED, world, wide, lossless requested) -> (partial, automatic, exit)
+        # "-" = unset, "@" = set but empty.
+        cases = [
+            (("-", "-", "-", 4, 0, 0), (1, 1, 0)),      # --mode balanced, TP 4: auto partial
+            (("-", "-", "-", 2, 0, 0), (1, 1, 0)),      # TP 2
+            (("@", "@", "@", 4, 0, 0), (1, 1, 0)),      # empty values read as unset
+            (("-", "0", "-", 2, 0, 0), (1, 1, 0)),      # contiguous placement
+            (("-", "1", "-", 2, 0, 0), (1, 1, 0)),      # 1 = default
+            (("-", "-", "-", 4, 0, 1), (0, 0, 0)),      # lossless (default, or --kv q8_0 alone): exact
+            (("1", "-", "-", 4, 0, 0), (0, 0, 0)),      # explicit INK_TP_EXACT=1 wins
+            (("0", "-", "-", 4, 0, 0), (1, 0, 0)),      # explicit INK_TP_EXACT=0, non-lossless
+            (("0", "-", "-", 4, 0, 1), (1, 0, 2)),      # explicit INK_TP_EXACT=0 under lossless: exit 2
+            (("0", "-", "-", 3, 0, 0), (1, 0, 0)),      # explicit stays verbatim (topology is checked elsewhere)
+            (("-", "2", "-", 2, 0, 0), (0, 0, 0)),      # shared-expert placement needs exact sums
+            (("-", "/tmp/t", "-", 2, 0, 0), (0, 0, 0)),  # table file needs exact sums
+            (("-", "contiguous", "-", 2, 0, 0), (0, 0, 0)),  # not a placement keyword (a file path): exact
+            (("-", "-", "1", 4, 0, 0), (0, 0, 0)),      # replicated experts: no partial sums
+            (("0", "-", "1", 4, 0, 1), (0, 0, 0)),      # replicated: INK_TP_EXACT=0 has nothing to sum, no exit 2
+            (("-", "-", "-", 1, 0, 0), (0, 0, 0)),      # one card
+            (("-", "-", "-", 3, 0, 0), (0, 0, 0)),      # TP 3 is not an Inkling topology
+            (("-", "-", "-", 1, 1, 0), (0, 0, 0)),      # wide graph
+            (("0", "-", "-", 1, 1, 1), (0, 0, 0)),      # wide graph ignores INK_TP_EXACT=0
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            cpp = Path(td) / "sum_plan.cpp"
+            exe = Path(td) / "sum_plan"
+            cpp.write_text(src, encoding="utf-8")
+            c = subprocess.run([gxx, "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{shared}", str(cpp), "-o",
+                                str(exe)], capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            stdin = "".join(" ".join(str(v) for v in inp) + "\n" for inp, _ in cases)
+            r = subprocess.run([str(exe)], input=stdin, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = [tuple(int(x) for x in line.split()) for line in r.stdout.splitlines()]
+            self.assertEqual(len(got), len(cases))
+            for (inp, want), g in zip(cases, got):
+                with self.subTest(case=inp):
+                    self.assertEqual(g, want)
+
+    def test_inkling_sum_plan_wiring_in_launcher_source(self):
+        # Source-order guard for b70_engine.cpp (valid before a rebuild): the sum plan is resolved from the pre-KV
+        # requested mode before the dispatch is printed, and INK_TP_EXACT=0 is set only after the --print-dispatch return.
+        src = (CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "tools" / "b70_engine.cpp").read_text(
+            encoding="utf-8")
+        start = src.index("if (is_inkling2_arch(detected_arch)) {")
+        block = src[start:src.index("NativeInklingEngine eng(", start)]
+        self.assertIn("ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless", block)
+        resolve = block.index("resolve_sum_plan(")
+        self.assertLess(block.index("ink_requested = mode_explicit"), resolve)
+        self.assertIn("ink_requested == b70::QualityMode::Lossless", block[resolve:resolve + 200])
+        printed = block.index("if (print_dispatch) {")
+        setenv_at = block.index('setenv("INK_TP_EXACT", "0", 1)')
+        self.assertLess(resolve, printed)
+        self.assertLess(printed, setenv_at)
+        self.assertIn("if (ink_sums.automatic) setenv(", block)
+        self.assertNotIn("partial_sums_selected(", block)
 
     def test_print_dispatch_routes_vision_to_the_native_graph(self):
         # Wave-8W M7: --vision runs on the native graph (one sequence, any TP); the native wide graph has no image
@@ -2304,7 +2446,9 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                          ["--cache-load", "-x"], ["--cards", "0", "--cache-save"]):
                 with self.subTest("missing value", args=args):
                     refused(*args, msg="needs a file path")
-            for args in (["--vision", mmproj], ["--cache-load", state], ["--cache-save", state]):
+            with self.subTest("non-VLM model --vision", args=["--vision", mmproj]):
+                refused("--vision", mmproj, model=other, msg="--vision requires Inkling-2, qwen35 or gemma4")
+            for args in (["--cache-load", state], ["--cache-save", state]):
                 with self.subTest("non-Inkling model", args=args):
                     refused(*args, model=other, msg="Inkling-2 options")
             for args, env in ((["--inkling2-legacy", "--cards", "0,1", "--vision", mmproj], None),

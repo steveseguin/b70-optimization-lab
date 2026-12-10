@@ -1702,9 +1702,14 @@ int main(int argc, char** argv) {
             return 2;
         }
         const int ink_spec = draft_path.empty() ? 0 : (spec_k < 0 ? 7 : spec_k);
-        // Partial TP sums (INK_TP_EXACT=0) are lossy: only under an explicit non-lossless --mode (or B70_MODE).
-        const bool ink_partial = !use_wide && b70::ink_p2p::partial_sums_selected(int(cards.size()));
+        // Partial TP sums are lossy: only under an explicit non-lossless --mode (or B70_MODE), judged on the mode as
+        // requested before the KV rule (Inkling runs FP16 KV, so --kv q8_0 alone never selects them). Wave-15F: with
+        // INK_TP_EXACT unset, --mode balanced / speed on 2 or 4 cards selects them by itself (default placement,
+        // sharded experts); an explicit INK_TP_EXACT is honoured verbatim (=0 under lossless still exits 2).
         const b70::QualityMode ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless;
+        const b70::ink_p2p::SumPlan ink_sums = b70::ink_p2p::resolve_sum_plan(
+            int(cards.size()), use_wide, ink_requested == b70::QualityMode::Lossless);
+        const bool ink_partial = ink_sums.partial;
         if (const std::string err = b70::ink_p2p::sum_mode_error(ink_partial, ink_requested == b70::QualityMode::Lossless);
             !err.empty()) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
@@ -1750,10 +1755,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[b70_engine] TP=%zu P2P disabled (%s); using host-staging AllReduce\n",
                          cards.size(), p2p_explicit ? "--p2p off / --no-p2p" : "B70_TP_P2P=0");
         }
+#if defined(__linux__)
+        // The graph reads INK_TP_EXACT when it loads; set only for a real launch, so --print-dispatch leaves the
+        // process environment untouched. `automatic` means INK_TP_EXACT is unset or empty (empty reads as exact), so
+        // overwriting never replaces an explicit value.
+        if (ink_sums.automatic) setenv("INK_TP_EXACT", "0", 1);
+#endif
         if (ink_partial)
-            std::fprintf(stderr, "[b70_engine] WARN: INK_TP_EXACT=0: partial TP sums (FP32 reassociation, can change "
-                                 "tokens), running --mode %s%s\n", b70::quality_mode_name(ink_mode),
-                         kv_explicit ? "; --kv ignored (FP16 KV)" : "");
+            std::fprintf(stderr, "[b70_engine] WARN: %s: partial TP sums (FP32 reassociation, can change "
+                                 "tokens), running --mode %s%s\n",
+                         ink_sums.automatic ? "--mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums)"
+                                            : "INK_TP_EXACT=0",
+                         b70::quality_mode_name(ink_mode), kv_explicit ? "; --kv ignored (FP16 KV)" : "");
         else if (quality != b70::QualityMode::Lossless || kv_explicit)
             std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
         if (draft_path.empty() && spec_k >= 0)

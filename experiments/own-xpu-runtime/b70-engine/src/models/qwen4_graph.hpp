@@ -24,6 +24,7 @@
 #include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_hc_dpas_m8.hpp"
+#include "../../../shared/xe2_xebit4_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -37,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -5250,6 +5252,41 @@ private:
         }
     }
 
+    struct DpasProjection { const DevWeight& weight; int n; };
+
+    // Select the whole sibling group before changing its operand format. The legacy
+    // XMX path can expect FP16 scratch at M=8. Each group shares one K shard and FWHT.
+    float* dpas_m8_rotation(sycl::queue& q, int M, int K, bool wide,
+                            std::initializer_list<DpasProjection> projections,
+                            const float* bias, bool add, float* direct = nullptr) const {
+        static const bool enabled = env_flag("B70_XEBIT4_DPAS_NONLOSSLESS", true);
+        if (quality_mode == QualityMode::Lossless || !enabled || wide || M < 5 || M > 8 ||
+            bias || add || cfg.had_block != 128 || K <= 0 || K % 256 != 0 || !q.is_in_order()) return nullptr;
+        for (const auto& [w, n] : projections) {
+            if (w.type != GGML_XEBIT4 || !w.ptr || w.K != K || w.N != n || n <= 0 || n % 16 != 0)
+                return nullptr;
+        }
+        // acquire_rot_f32 also serves readers: a producer of [M,K] already reserved this capacity.
+        float* rot = direct ? direct : xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * K);
+        return (reinterpret_cast<uintptr_t>(rot) & 63u) == 0 ? rot : nullptr;
+    }
+
+    // Input projections read d_cur. A decode HC producer may have filled FP32 rotation
+    // scratch already. Otherwise the first sibling fills it for the whole group.
+    static void launch_cur_projection(sycl::queue& q, const DevWeight& w, const float* cur, float* out,
+                                      int n, int k, int M, bool wide, bool reuse,
+                                      float* rot, bool& rot_ready) {
+        if (!rot) {
+            launch_gemm_normed_xmx(q, w.type, w.ptr, cur, out, n, k, M, reuse, nullptr, false, !wide);
+            return;
+        }
+        if (!rot_ready) {
+            launch_xebit4_fwht_f32(q, cur, rot, M, k, XeBit4MetaRegistry::instance().get(w.ptr, k));
+            rot_ready = true;
+        }
+        prof_emit(xebit4_dpas_m8::launch(q, w.ptr, rot, out, n, k, M));
+    }
+
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
@@ -5611,7 +5648,10 @@ private:
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
         } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
-            if (!kv_only && Md <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
+            float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide,
+                {{lw.wq, 2 * q_dim_loc}, {lw.wk, kv_dim_loc}, {lw.wv, kv_dim_loc}}, nullptr, false);
+            bool rot_ready = xe_reuse && Md < 8;
+            if (!rot && !kv_only && Md <= 6 && ((2 * q_dim_loc) % 32 == 0) && (kv_dim_loc % 32 == 0) && (cfg.n_embd % 64 == 0)) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
                 launch_xebit4_qkv_gemv_esimd(q,
                     lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
@@ -5621,15 +5661,15 @@ private:
             } else {
                 if (!kv_only) {
                     ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
-                    launch_xebit4_gemm(q, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/xe_reuse);
+                    launch_cur_projection(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide, xe_reuse, rot, rot_ready);
                 }
                 {
                     ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
-                    launch_xebit4_gemm(q, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/(!kv_only || xe_reuse));
+                    launch_cur_projection(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide, (!kv_only || xe_reuse), rot, rot_ready);
                 }
                 {
                     ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
-                    launch_xebit4_gemm(q, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, /*reuse_rot=*/true);
+                    launch_cur_projection(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide, true, rot, rot_ready);
                 }
             }
         } else {
@@ -5934,14 +5974,31 @@ private:
 
         const bool fuse_qsa_gate_fwht = (lw.wo.type == GGML_XEBIT4) && (cfg.had_block == 128) && ((q_dim_loc % 128) == 0);
         if (fuse_qsa_gate_fwht) {
+            float* rot = dpas_m8_rotation(q, M, q_dim_loc, wide, {{lw.wo, cfg.n_embd}}, nullptr, false);
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 12.0);
-                launch_xebit4_mul_sigmoid_gate_fwht(q, lw.wo.ptr, rk.d_attn, rk.d_qgate, M, q_dim_loc);
+                if (rot && Md >= 8) {
+                    // Ordinary eight-row prefill can select FP16 in the shared launcher.
+                    // Select its FP32 gate/FWHT kernel explicitly for this DPAS consumer.
+                    const auto meta = XeBit4MetaRegistry::instance().get(lw.wo.ptr, q_dim_loc);
+                    const auto* signs = xebit4_scratch_pool().get_signs(q, meta.had_seed,
+                        meta.had_k_global > 0 ? meta.had_k_global : q_dim_loc);
+                    const int blocks = q_dim_loc / 128;
+                    const int wg = xebit4_is_multi_gpu() ? 8 : 64;
+                    const int threads = ((M * blocks + wg - 1) / wg) * wg;
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(threads, wg),
+                        MulSigmoidGateFwhtEsimdKernel<false>{rk.d_attn, rk.d_qgate, signs, rot, nullptr,
+                                                            M, M, q_dim_loc, blocks, meta.had_k_off}));
+                } else {
+                    // In decode/verify the fused gate already writes the pool's FP32 rows.
+                    launch_xebit4_mul_sigmoid_gate_fwht(q, lw.wo.ptr, rk.d_attn, rk.d_qgate, M, q_dim_loc);
+                }
             }
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
                 float* p_out = partial_override ? partial_override : rk.d_partial;
-                launch_xebit4_gemm(q, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, nullptr, false, /*reuse_rot=*/true);
+                if (rot) prof_emit(xebit4_dpas_m8::launch(q, lw.wo.ptr, rot, p_out, cfg.n_embd, q_dim_loc, M));
+                else launch_xebit4_gemm(q, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, nullptr, false, /*reuse_rot=*/true);
             }
         } else {
             {
@@ -6141,28 +6198,42 @@ private:
         }
         const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
 
+        bool cur_rot_ready = cur_pack == CurPack::xebit_rotated && Md < 8;
         if (lw.fused_qkv_z) {
             ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv_z.nbytes));
-            launch_gemm_normed_xmx(q, lw.wqkv_z.type, lw.wqkv_z.ptr, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, can_reuse_cur(cur_pack, lw.wqkv_z.type), nullptr, false, !wide);
+            float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide, {{lw.wqkv_z, qkvz_stride}}, nullptr, false);
+            launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
+                                  can_reuse_cur(cur_pack, lw.wqkv_z.type), rot, cur_rot_ready);
             z_ptr = rk.d_qkvz;
             z_stride = qkvz_stride;
             z_off = conv_dim_loc;
         } else {
+            float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide,
+                                          {{lw.wqkv, conv_dim_loc}, {lw.wgate_z, v_dim_loc}}, nullptr, false);
             {
                 ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv.nbytes));
-                launch_gemm_normed_xmx(q, lw.wqkv.type, lw.wqkv.ptr, rk.d_cur, rk.d_qkvz, conv_dim_loc, cfg.n_embd, M, can_reuse_cur(cur_pack, lw.wqkv.type), nullptr, false, !wide);
+                launch_cur_projection(q, lw.wqkv, rk.d_cur, rk.d_qkvz, conv_dim_loc, cfg.n_embd, M, wide,
+                                      can_reuse_cur(cur_pack, lw.wqkv.type), rot, cur_rot_ready);
             }
             float* z_sep = rk.d_qkvz + static_cast<size_t>(M) * conv_dim_loc;
             {
                 ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wgate_z.nbytes));
-                launch_gemm_normed_xmx(q, lw.wgate_z.type, lw.wgate_z.ptr, rk.d_cur, z_sep, v_dim_loc, cfg.n_embd, M, lw.wgate_z.type == lw.wqkv.type, nullptr, false, !wide);
+                launch_cur_projection(q, lw.wgate_z, rk.d_cur, z_sep, v_dim_loc, cfg.n_embd, M, wide,
+                                      lw.wgate_z.type == lw.wqkv.type, rot, cur_rot_ready);
             }
             z_ptr = z_sep;
             z_stride = v_dim_loc;
             z_off = 0;
         }
 
-        const bool fuse_step = !wide && can_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md);
+        // With 128-wide heads the recurrence can write signed FWHT rows straight to d_gdn_norm.
+        float* out_rot = S == 128 ? dpas_m8_rotation(q, M, v_dim_loc, wide, {{lw.ssm_out, cfg.n_embd}},
+                                                     nullptr, false, rk.d_gdn_norm) : nullptr;
+        const bool xe_gdn_out = lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128;
+        const bool gdn_xe_fuse_dec = xe_gdn_out && (Md <= 7 || out_rot);
+        static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
+        const bool gdn_xe_fuse_prf = xe_gdn_out && !gdn_xe_fuse_dec && xmx_prefill_gdn;
+        const bool fuse_step = !wide && can_gdn_fused_rank(r, M, save_snaps, use_dc, gdn_xe_fuse_dec, gdn_xe_fuse_prf);
         bool fuse_ba_step = false;
         if (lw.fused_ba) {
             static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
@@ -6267,7 +6338,7 @@ private:
                 }
             }
         } else if (fuse_step) {
-            launch_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md, q_buf, k_buf, v_buf, g_buf, beta_buf,
+            launch_gdn_fused_rank(r, lw, M, save_snaps, use_dc, gdn_xe_fuse_dec, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                   z_ptr, z_stride, z_off, in_stride, fuse_ba_step);
         } else {
             {
@@ -6320,9 +6391,6 @@ private:
                     ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
                                                                    : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
                     : nullptr;
-                static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
-                const bool gdn_xe_fuse_dec = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (Md <= 7);
-                const bool gdn_xe_fuse_prf = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128) && (Md >= 8) && xmx_prefill_gdn;
                 if (M <= 8 && !gdn_xe_fuse_prf) {
                     const int8_t* xe_signs = nullptr;
                     int xe_sign_off = 0;
@@ -6402,7 +6470,15 @@ private:
         {
             ScopedProfSink _(pr, "gdn_out", static_cast<double>(lw.ssm_out.nbytes));
             float* p_out = partial_override ? partial_override : rk.d_partial;
-            if ((!wide || wide_ring) && lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128) {
+            // Other head sizes emit unrotated normalized rows. Rotate once after the recurrence.
+            if (S != 128) {
+                out_rot = dpas_m8_rotation(q, M, v_dim_loc, wide, {{lw.ssm_out, cfg.n_embd}}, nullptr, false);
+                if (out_rot) launch_xebit4_fwht_f32(q, rk.d_gdn_norm, out_rot, M, v_dim_loc,
+                                                   XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc));
+            }
+            if (out_rot) {
+                prof_emit(xebit4_dpas_m8::launch(q, lw.ssm_out.ptr, out_rot, p_out, cfg.n_embd, v_dim_loc, M));
+            } else if ((!wide || wide_ring) && xe_gdn_out) {
                 if (Md <= 7 || wide_ring) {  // the recurrence emitted FWHT-rotated rows
                     launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
                                        nullptr, false, /*reuse_rot=*/true, /*X_prerot_f32=*/rk.d_gdn_norm);
@@ -6421,22 +6497,18 @@ private:
     // Same state / replay / output contract and the same bits as the chain (0 ULP); it routes exactly where the chain
     // takes its sequential kernels: not the M >= 16 chunked prefill GDN, not the XeBit4 fp16 FWHT prefill operand.
     // B70_GDN_FUSED=0 (read at init: no plan, no counters) keeps the chain.
-    bool can_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md) const {
+    bool can_gdn_fused_rank(int r, int M, bool save_snaps, bool use_dc, bool gdn_xe_fuse_dec, bool gdn_xe_fuse_prf) const {
         const auto& rk = ranks[r];
         const auto& plan = rk.gdn_fused_plan;
         if (!gdn_fused_on || !plan.fusable() || M < 1 || M >= 16 || M > ::b70::gdn_fused::kMaxRows) return false;
         if (rk.gdn_qk_arrive_n < plan.counters_needed(1)) return false;
         if (plan.S() != S) return false;
-        static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
-        const bool xe_out = (lw.ssm_out.type == GGML_XEBIT4) && (S == 128) && (cfg.had_block == 128);
-        const bool gdn_xe_fuse_dec = xe_out && (Md <= 7);
-        const bool gdn_xe_fuse_prf = xe_out && (Md >= 8) && xmx_prefill_gdn;
         if (gdn_xe_fuse_prf || (gdn_xe_fuse_dec && M > 8)) return false;
         const bool conv_ring = save_snaps && (n_state_slabs > 1);
         return !rk.tree_active || (use_dc && rk.d_gdn_tree_S && conv_ring);
     }
 
-    void launch_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md,
+    void launch_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, bool gdn_xe_fuse_dec,
                                float* q_buf, float* k_buf, float* v_buf, float* g_buf, float* beta_buf,
                                const float* z_ptr, int z_stride, int z_off, int in_stride, bool fuse_ba_step) {
         auto& rk = ranks[r];
@@ -6470,7 +6542,7 @@ private:
                                                            : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
             : nullptr;
         a.norm_out = rk.d_gdn_norm;
-        if (lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128 && Md <= 7) {   // the chain's FWHT-rotated rows for the XeBit4 ssm_out GEMM (reuse_rot)
+        if (gdn_xe_fuse_dec) {
             const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
             a.xebit4_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
             a.xebit4_sign_off = meta_out.had_k_off;
