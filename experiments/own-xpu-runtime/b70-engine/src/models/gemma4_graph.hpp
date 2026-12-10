@@ -16,6 +16,7 @@
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
+#include "gemma4_mtp.hpp"
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
@@ -394,6 +395,7 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        mtp_h_valid_ = false;
         wide_slot_len.fill(0);
         hc.on_reset();
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -419,10 +421,20 @@ public:
     bool supports_host_prefill() const override { return hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
+        // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
+        mtp_h_valid_ = false;
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
         if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
+            std::fprintf(stderr, "[Gemma4 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
+                         mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
+                         100.0 * static_cast<double>(mtp_req_accepted_) / static_cast<double>(std::max(1LL, mtp_req_drafted_)),
+                         static_cast<double>(mtp_req_tokens_) / static_cast<double>(mtp_req_steps_));
+        }
+        mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
     }
     int hc_wide_slots() const noexcept { return wide_slots; }
     int hc_max_ctx() const noexcept { return slot_ctx; }
@@ -483,11 +495,17 @@ public:
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, M);
+        mtp_h_valid_ = false;
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
         const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+        if (mtp_) {
+            // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
+            q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+            mtp_h_valid_ = true;
+        }
         launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
         if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
@@ -515,6 +533,7 @@ public:
             }
         }
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
+        mtp_h_valid_ = false;
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q = dev.q;
@@ -528,7 +547,136 @@ public:
         cur_pos = wide_slot_len[0];
     }
 
+    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
+    // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
+    void attach_mtp(const std::string& path, int k) {
+        if (k < 0 || k > Gemma4Mtp::MAX_DRAFT)
+            throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
+        if (wide_slots != 1)
+            throw std::invalid_argument("Gemma-4 MTP drafting needs --slots 1 (got " + std::to_string(wide_slots) + ")");
+        if (!dev.q.is_in_order()) throw std::runtime_error("Gemma-4 MTP needs an in-order queue");
+        if (cfg.n_layers < 2) throw std::invalid_argument("Gemma-4 MTP: target has fewer than 2 layers");
+        auto view = [&](int l) {
+            const Layer& src = layers[layers[l].kv_source];
+            Gemma4MtpKvView v;
+            v.k_f16 = src.k_f16; v.v_f16 = src.v_f16;
+            v.k_q8 = q8_kv ? src.k_q8 : nullptr; v.k_sc = src.k_sc; v.v_q8 = src.v_q8; v.v_sc = src.v_sc;
+            v.n_kv_heads = src.n_kv_heads; v.head_dim = src.head_dim; v.is_swa = layers[l].is_swa;
+            if (q8_kv ? !(v.k_q8 && v.v_q8 && v.k_sc && v.v_sc) : !(v.k_f16 && v.v_f16))
+                throw std::runtime_error("Gemma-4 MTP: shared target KV layer " + std::to_string(l) + " has no K/V");
+            return v;
+        };
+        Gemma4MtpTargetInfo ti;
+        ti.n_embd = cfg.n_embd;
+        ti.vocab = cfg.vocab_size;
+        ti.swa_window = cfg.swa_window;
+        ti.rms_eps = cfg.rms_eps;
+        ti.swa_kv = view(cfg.n_layers - 2);
+        ti.full_kv = view(cfg.n_layers - 1);
+        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti);
+        const size_t rows = static_cast<size_t>(Gemma4Mtp::MAX_DRAFT + 1);
+        d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(cfg.vocab_size));
+        d_vids = dev.alloc_dev<int32_t>(rows);
+        dev.q.wait_and_throw();
+        mtp_k_ = k;
+        mtp_h_valid_ = false;
+        std::fprintf(stderr, "[Gemma4] spec=gemma4-mtp(k=%d) drafter=%s (assistant n_embd=%d heads=%d ff=%d, "
+                             "shared KV: SWA<-L%d full<-L%d, VRAM total %.2f GiB)\n",
+                     mtp_k_, path.c_str(), mtp_->n_embd, mtp_->n_heads, mtp_->n_ff, cfg.n_layers - 2, cfg.n_layers - 1,
+                     static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
+    int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
+    void set_spec_stats(bool on) override { spec_stats_ = on; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if ((key == "mtp" || key == "spec") && mtp_ && val >= 0 && val <= Gemma4Mtp::MAX_DRAFT) {
+            mtp_k_ = val;
+            return true;
+        }
+        return false;
+    }
+
+    // One speculative step: feed cur_tok (+ k drafts) at cur_pos, commit the target's own tokens. Greedy: exact
+    // argmax per verify row (same softcap + argmax as forward_chunk). Sampled: Philox Gumbel-Max per row at
+    // abs_pos = cur_pos + m with history + that row's draft ancestors, i.e. the same draw the plain step makes.
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.clear();
+        if (max_new <= 0) return;
+        const int P = cur_pos;
+        int k = std::min({mtp_ ? mtp_k_ : 0, max_new - 1, slot_ctx - P - 1});
+        if (!mtp_h_valid_ || P <= 0 || k <= 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
+            return;
+        }
+        validate_token_ids(&cur_tok, 1, cfg.vocab_size);
+        int32_t toks[Gemma4Mtp::MAX_DRAFT + 1];
+        toks[0] = cur_tok;
+        mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1);
+        const int M = 1 + k;
+
+        auto& q = dev.q;
+        {
+            ::b70::VerifyScope vs;
+            run_layers(toks, nullptr, nullptr, M, false, false);
+            launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+            if (cfg.final_logit_softcap > 0.0f)
+                launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        int32_t tgt[Gemma4Mtp::MAX_DRAFT + 1];
+        if (sampling_active()) {
+            uint64_t abs_pos[Gemma4Mtp::MAX_DRAFT + 1];
+            std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
+            for (int m = 0; m < M; ++m) {
+                abs_pos[m] = static_cast<uint64_t>(P + m);
+                hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
+            }
+            uint32_t picks[Gemma4Mtp::MAX_DRAFT + 1];
+            sampler::sample_rows_1rank(q, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
+                                       sampling_, abs_pos, hist, picks, &sampler_scratch_);
+            for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        } else {
+            launch_argmax_batched(q, d_vlogits, M, cfg.vocab_size, d_vids);
+            q.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
+            q.wait_and_throw();
+        }
+        int acc = 0;
+        while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
+        int commit = acc + 1;
+        if (stop_ids && !stop_ids->empty()) {
+            for (int j = 0; j < commit; ++j) {
+                if (std::find(stop_ids->begin(), stop_ids->end(), tgt[j]) != stop_ids->end()) { commit = j + 1; break; }
+            }
+        }
+        out_tokens.assign(tgt, tgt + commit);
+        // Rows [0, commit) hold cur_tok and the accepted drafts; later K/V rows are stale and get overwritten.
+        cur_pos = P + commit;
+        wide_slot_len[0] = cur_pos;
+        hc.on_tokens(wide_slots, toks, commit);
+        q.memcpy(mtp_->d_h, d_norm + static_cast<size_t>(commit - 1) * cfg.n_embd,
+                 static_cast<size_t>(cfg.n_embd) * sizeof(float));
+        mtp_h_valid_ = true;
+        if (out_drafted) *out_drafted = k;
+        if (out_accepted) *out_accepted = commit - 1;
+        ++mtp_req_steps_;
+        mtp_req_drafted_ += k;
+        mtp_req_accepted_ += commit - 1;
+        mtp_req_tokens_ += commit;
+    }
+
 private:
+    std::unique_ptr<Gemma4Mtp> mtp_;   // device buffers belong to dev (declared earlier, destroyed later)
+    int mtp_k_ = 0;
+    bool mtp_h_valid_ = false;
+    bool spec_stats_ = false;
+    long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
+    float* d_vlogits = nullptr;
+    int32_t* d_vids = nullptr;
+
     const bool stop_at_last_kv_write = [] {
         const char* env = std::getenv("B70_GEMMA4_STOP_AT_LAST_KV_WRITE");
         return !(env && env[0] == '0' && env[1] == '\0');
@@ -800,13 +948,13 @@ private:
                                  false, true, lw.down_exp_scale, d_exp_ids, d_exp_wts);
 
                 launch_rmsnorm(q, d_x, lw.pre_ffw_norm_2, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                if (M == 1 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
+                if (M >= 1 && M <= 5 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
                     lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0 &&
                     cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
                     gemma4_moe_esimd::enabled() && q.is_in_order()) {
-                    gemma4_moe_esimd::launch<1>(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                    gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
                         d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
-                        cfg.n_embd, cfg.expert_ff_len, cfg.expert_count);
+                        cfg.n_embd, cfg.expert_ff_len, M, cfg.expert_count);
                 } else {
                     launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
                                    lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,

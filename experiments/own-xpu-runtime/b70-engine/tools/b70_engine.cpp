@@ -978,6 +978,8 @@ int main(int argc, char** argv) {
     }
     // Direct GPU P2P toggle: --p2p auto|off or --no-p2p (overrides B70_TP_P2P when given; default honors B70_TP_P2P or auto).
     bool p2p_explicit = false;
+    bool spec_explicit = false;
+    bool mtp_explicit = false;
     bool p2p_enabled = b70::env_flag("B70_TP_P2P", true);
     auto parse_p2p_val = [&](const char* flag, const char* v) -> bool {
         if (std::strcmp(v, "auto") == 0) {
@@ -1027,7 +1029,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: invalid %s (use --ple-vram[=full|partial|off] or --no-ple-vram)\n", a.c_str());
             return 2;
         }
-        else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+        else if (a == "--draft") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: --draft needs a file path\n");
+                return 2;
+            }
+            draft_path = argv[++i];
+        }
         else if (a == "--vision" || a == "--cache-load" || a == "--cache-save") {
             // A file path must follow (not missing, empty, or another option): exit 2 before anything else.
             std::string& out = a == "--vision" ? vision_path : a == "--cache-load" ? cache_load : cache_save;
@@ -1044,11 +1052,19 @@ int main(int argc, char** argv) {
             }
             (a == "--mtp-weights" ? mtp_weights : dflash_dir) = argv[++i];
         }
-        else if (a == "--spec" && i + 1 < argc) int_arg(a, argv[++i], spec_k);
+        else if (a == "--spec") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --spec needs an integer\n"); return 2; }
+            int_arg(a, argv[++i], spec_k);
+            spec_explicit = true;
+        }
         else if (a == "--wide") force_wide = true;
         else if (a == "--print-dispatch") print_dispatch = true;
         else if (a == "--inkling2-legacy") return inkling2_legacy_retired("--inkling2-legacy");
-        else if (a == "--mtp" && i + 1 < argc) int_arg(a, argv[++i], mtp_draft);
+        else if (a == "--mtp") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --mtp needs an integer\n"); return 2; }
+            int_arg(a, argv[++i], mtp_draft);
+            mtp_explicit = true;
+        }
         else if (a == "--mtp-adaptive") mtp_adaptive.enabled = true;
         else if (a == "--no-mtp-adaptive") mtp_adaptive.enabled = false;
         else if (a == "--mtp-tau" && i + 1 < argc) { mtp_adaptive.tau_step = std::strtof(argv[++i], nullptr); mtp_tau_explicit = true; }
@@ -1678,13 +1694,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Wave-12A: validate Gemma-4 + --draft <gemma4-assistant MTP gguf> BEFORE --print-dispatch so invalid
+    // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 3.
+    int gemma_mtp_k = 0;
+    if (!draft_path.empty()) {
+        if (detected_arch != "gemma4") {
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4 or Inkling-2 target (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..4 with a Gemma-4 --draft (got %d)\n", spec_k);
+            return 2;
+        }
+        if (mtp_explicit && (mtp_draft < 0 || mtp_draft > 4)) {
+            std::fprintf(stderr, "ERROR: --mtp must be 0..4 with a Gemma-4 --draft (got %d)\n", mtp_draft);
+            return 2;
+        }
+        if (cards.size() != 1 || slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence on one card (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+        gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
+    }
+
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
+        const int disp_spec = !dflash_dir.empty() ? spec_k : (!draft_path.empty() ? gemma_mtp_k : 0);
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
-                    dflash_dir.empty() ? "none" : dflash_dir.c_str(), dflash_dir.empty() ? 0 : spec_k,
+                    dflash_dir.empty() ? "none" : dflash_dir.c_str(), disp_spec,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str());
         return 0;
@@ -1723,6 +1764,18 @@ int main(int argc, char** argv) {
             if (!mtp_drop_tail_explicit) mtp_adaptive.drop_tail   = true;
         }
     }
+
+    // Wave-12A: pass validated Gemma-4 MTP draft path/depth via env (always clearing stale env when omitted).
+#if defined(__linux__)
+    if (!draft_path.empty()) {
+        setenv("B70_GEMMA4_MTP_DRAFT", draft_path.c_str(), 1);
+        setenv("B70_GEMMA4_MTP_K", std::to_string(gemma_mtp_k).c_str(), 1);
+        std::fprintf(stderr, "[b70_engine] spec=gemma4-mtp(k=%d) draft=%s\n", gemma_mtp_k, draft_path.c_str());
+    } else {
+        unsetenv("B70_GEMMA4_MTP_DRAFT");
+        unsetenv("B70_GEMMA4_MTP_K");
+    }
+#endif
 
     try {
         auto tok = load_tokenizer();
