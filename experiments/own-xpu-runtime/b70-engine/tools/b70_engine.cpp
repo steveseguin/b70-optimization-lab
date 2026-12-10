@@ -1184,6 +1184,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
@@ -1696,10 +1697,27 @@ int main(int argc, char** argv) {
 
     // Wave-12A: validate Gemma-4 + --draft <gemma4-assistant MTP gguf> BEFORE --print-dispatch so invalid
     // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 3.
+    // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
     int gemma_mtp_k = 0;
-    if (!draft_path.empty()) {
+    int qwen35_mtp_k = 0;
+    if (!draft_path.empty() && detected_arch == "qwen35") {
+        if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..4 with a qwen35 MTP --draft (got %d)\n", spec_k);
+            return 2;
+        }
+        if (mtp_explicit && (mtp_draft < 0 || mtp_draft > 4)) {
+            std::fprintf(stderr, "ERROR: --mtp must be 0..4 with a qwen35 MTP --draft (got %d)\n", mtp_draft);
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: qwen35 MTP drafting runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+        qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
+        mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
+    } else if (!draft_path.empty()) {
         if (detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4 or Inkling-2 target (got %s)\n",
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, or Inkling-2 target (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
@@ -1720,7 +1738,8 @@ int main(int argc, char** argv) {
 
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
-        const int disp_spec = !dflash_dir.empty() ? spec_k : (!draft_path.empty() ? gemma_mtp_k : 0);
+        const int disp_spec = !dflash_dir.empty() ? spec_k
+                            : (!draft_path.empty() ? (detected_arch == "qwen35" ? qwen35_mtp_k : gemma_mtp_k) : 0);
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
@@ -1767,7 +1786,15 @@ int main(int argc, char** argv) {
 
     // Wave-12A: pass validated Gemma-4 MTP draft path/depth via env (always clearing stale env when omitted).
 #if defined(__linux__)
-    if (!draft_path.empty()) {
+    unsetenv("B70_QWEN35_MTP_DRAFT");
+    unsetenv("B70_QWEN35_MTP_K");
+    if (!draft_path.empty() && detected_arch == "qwen35") {
+        unsetenv("B70_GEMMA4_MTP_DRAFT");
+        unsetenv("B70_GEMMA4_MTP_K");
+        setenv("B70_QWEN35_MTP_DRAFT", draft_path.c_str(), 1);
+        setenv("B70_QWEN35_MTP_K", std::to_string(qwen35_mtp_k).c_str(), 1);
+        std::fprintf(stderr, "[b70_engine] spec=qwen35-mtp(k=%d) draft=%s\n", qwen35_mtp_k, draft_path.c_str());
+    } else if (!draft_path.empty()) {
         setenv("B70_GEMMA4_MTP_DRAFT", draft_path.c_str(), 1);
         setenv("B70_GEMMA4_MTP_K", std::to_string(gemma_mtp_k).c_str(), 1);
         std::fprintf(stderr, "[b70_engine] spec=gemma4-mtp(k=%d) draft=%s\n", gemma_mtp_k, draft_path.c_str());

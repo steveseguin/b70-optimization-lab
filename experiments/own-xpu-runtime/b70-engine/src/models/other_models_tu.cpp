@@ -56,7 +56,27 @@ std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, in
 
 std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv) {
-    return std::make_unique<Qwen35Graph>(gguf, cards, ctx_limit, use_q8_kv);
+    // Wave-12C: b70_engine sets these from --draft <mtp-Qwen3.8-*.gguf> / --spec / --mtp (signature unchanged).
+    // Read and cleared before the (slow) target load so a failed load never leaves them behind.
+    const char* draft_env = std::getenv("B70_QWEN35_MTP_DRAFT");
+    const std::string draft = (draft_env && *draft_env) ? std::string(draft_env) : std::string();
+    const char* k_env = std::getenv("B70_QWEN35_MTP_K");
+    const std::string ks = (k_env && *k_env) ? std::string(k_env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN35_MTP_DRAFT");
+    unsetenv("B70_QWEN35_MTP_K");
+#endif
+    int k = 3;
+    if (!draft.empty() && !ks.empty()) {
+        char* end = nullptr;
+        const long v = std::strtol(ks.c_str(), &end, 10);
+        if (!end || *end != '\0' || v < 0 || v > Qwen35Mtp::MAX_DRAFT)
+            throw std::invalid_argument(std::string("B70_QWEN35_MTP_K must be 0..4 (got '") + ks + "')");
+        k = static_cast<int>(v);
+    }
+    auto g = std::make_unique<Qwen35Graph>(gguf, cards, ctx_limit, use_q8_kv);
+    if (!draft.empty()) g->attach_mtp(draft, k);
+    return g;
 }
 
 void engine_set_shared_multi_gpu(const std::vector<int>& cards) {

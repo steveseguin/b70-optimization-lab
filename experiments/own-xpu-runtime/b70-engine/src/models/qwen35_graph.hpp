@@ -14,9 +14,12 @@
 #include "../../../shared/xe2_ops.hpp"
 #include "ptq10_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
+#include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <memory>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -306,7 +309,7 @@ public:
         has_moe = (cfg.expert_count > 0);
         const bool has_prism = gguf.meta_i.count("prism.hadamard.version") != 0;
         if (has_prism && tp != 1) throw std::runtime_error("prism.hadamard is only supported with TP=1");
-        n_trunk = has_prism ? cfg.n_trunk_layers() : cfg.n_layers;
+        n_trunk = cfg.n_trunk_layers();
         if (n_trunk <= 0 || n_trunk > cfg.n_layers) throw std::runtime_error("invalid Qwen35 trunk layer count");
         if (cfg.ssm_conv_kernel != 4) {
             throw std::runtime_error("Qwen35Graph requires ssm_conv_kernel == 4 (got " + std::to_string(cfg.ssm_conv_kernel) + ")");
@@ -633,6 +636,8 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        mtp_h_valid_ = false;
+        if (mtp_) mtp_->reset(devs[0].q);   // drafter position 0 pairs tok[0] with h = 0 (Qwen4Graph blk.40 rule)
         for (int r = 0; r < tp; ++r) {
             for (auto& lw : ranks[r].layers) {
                 if (lw.is_recurrent) {
@@ -655,10 +660,20 @@ public:
     bool supports_host_prefill() const override { return hc.active(1); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        // A full prefix hit returns the cached next token without a forward pass: the first generation step then
+        // runs plain (forward_chunk refreshes the drafter's h row), like Gemma4Graph.
+        mtp_h_valid_ = false;
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
         if (hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
+            std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
+                         mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
+                         100.0 * static_cast<double>(mtp_req_accepted_) / static_cast<double>(std::max(1LL, mtp_req_drafted_)),
+                         static_cast<double>(mtp_req_tokens_) / static_cast<double>(mtp_req_steps_));
+        }
+        mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
     }
     int hc_wide_slots() const noexcept { return 1; }
     int hc_max_ctx() const noexcept { return max_ctx; }
@@ -685,6 +700,14 @@ public:
                                  lw.v_q8, lw.v_sc);
             }
         }
+        if (r == 0 && mtp_) {
+            // Drafter K/V rows [0, pos) (FP16) and its h row (target row pos-1), so a restored prefix drafts as well
+            // as a recomputed one. Only acceptance depends on these; committed tokens never do.
+            const size_t mkv = static_cast<size_t>(cfg.n_kv_heads) * static_cast<size_t>(cfg.head_dim);
+            hc_glue::emit_kv(emit, false, static_cast<size_t>(pos), mkv, mtp_->k_f16, mtp_->v_f16, nullptr, nullptr,
+                             nullptr, nullptr);
+            emit(mtp_->d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float), false);
+        }
         return off;
     }
     void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool /*vmm: plain alloc_dev*/) {
@@ -702,7 +725,39 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        run_trunk(tokens, M, 0);
+        const int pos0 = cur_pos;
+        cur_pos += M;
+        hc.on_tokens(1, tokens, M);
+        mtp_h_valid_ = false;
+        if (mtp_) {
+            // Keep the drafter's K/V in step with every committed target row: post-output_norm rows of this chunk.
+            launch_rmsnorm(devs[0].q, ranks[0].d_x, ranks[0].output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
+            mtp_->resync(devs[0].q, ranks[0].tok_embd, tokens, d_vnorm, M, pos0);
+            mtp_h_valid_ = true;
+        }
+        if (!compute_logits) return -1;
 
+        auto& q0 = devs[0].q;
+        auto& r0 = ranks[0];
+        const float* last_x = r0.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
+        launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
+        invalidate_rotation(r0);
+        launch_prism_gemm(q0, r0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
+        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
+        launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
+        int32_t next_tok = 0;
+        q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
+        q0.wait_and_throw();
+        return next_tok;
+    }
+
+    // The 64-layer trunk on rows [cur_pos, cur_pos + M) (cur_pos is not advanced). snap_rows > 0 (MTP verify only)
+    // runs every GDN layer's conv1d window and recurrence one row at a time — the exact M = 1 kernels of plain
+    // decode — and copies the state after rows 0 .. snap_rows-1 into slab j, so a partial accept restores slab
+    // commit-1 with no replay.
+    void run_trunk(const int32_t* tokens, int M, int snap_rows) {
+        if (snap_rows < 0 || snap_rows > slab_rows_ || (snap_rows > 0 && snap_rows >= M)) throw std::runtime_error("Qwen35: bad GDN snapshot rows");
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type)) {
@@ -774,10 +829,29 @@ public:
                     launch_prism_gemm(q, rk, lw.w_ssm_beta.type,  lw.w_ssm_beta.ptr,  rk.d_norm, rk.d_beta_raw,  hv_local,     cfg.n_embd, M);
 
                     launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, rk.d_beta, rk.d_g, M, hv_local);
-                    launch_conv1d_silu_split(q, rk.d_qkv, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
-                    launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
-                    launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-                    launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta, lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, S, r * hv_local);
+                    if (snap_rows == 0) {
+                        launch_conv1d_silu_split(q, rk.d_qkv, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
+                        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+                        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+                        launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, rk.d_g, rk.d_beta, lw.ssm_state, rk.d_gdn_out, M, H_k, hv_local, S, r * hv_local);
+                    } else {
+                        const size_t cd = static_cast<size_t>(conv_dim_loc), qk = static_cast<size_t>(qk_dim);
+                        const size_t vd = static_cast<size_t>(v_dim_loc), hv = static_cast<size_t>(hv_local);
+                        for (int j = 0; j < M; ++j) {
+                            const size_t uj = static_cast<size_t>(j);
+                            launch_conv1d_silu_split(q, rk.d_qkv + uj * cd, lw.ssm_conv1d, lw.conv_state, rk.d_gdn_q + uj * qk,
+                                                     rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, 1, qk_dim, v_dim_loc);
+                            if (j < snap_rows) q.memcpy(slab_conv(r, j, l), lw.conv_state, slab_conv_bytes());
+                        }
+                        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+                        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+                        for (int j = 0; j < M; ++j) {
+                            const size_t uj = static_cast<size_t>(j);
+                            launch_gdn_step(q, rk.d_gdn_q + uj * qk, rk.d_gdn_k + uj * qk, rk.d_gdn_v + uj * vd, rk.d_g + uj * hv,
+                                            rk.d_beta + uj * hv, lw.ssm_state, rk.d_gdn_out + uj * vd, 1, H_k, hv_local, S, r * hv_local);
+                            if (j < snap_rows) q.memcpy(slab_ssm(r, j, l), lw.ssm_state, slab_ssm_bytes());
+                        }
+                    }
                     launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
                     if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                     else         launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
@@ -822,24 +896,165 @@ public:
             }
             if (tp > 1) allreduce.sum_and_add_residual(devs, partial_ptrs, x_ptrs, x_elems);
         }
+    }
 
-        cur_pos += M;
-        hc.on_tokens(1, tokens, M);
-        if (!compute_logits) return -1;
+    // ---- Wave-12C: official Qwen3.5 / 3.8 nextn MTP drafting (qwen35_mtp.hpp). One sequence. The drafter runs on
+    // rank 0 with the target's tok_embd + lm_head; verify runs the trunk on 1 + k rows under VerifyScope with
+    // row-by-row GDN (plain decode's M = 1 kernels) and per-row GDN state slabs, so rejecting drafts restores the
+    // recurrent state of the last committed row exactly. Full-attention K/V rows past cur_pos are simply stale.
+    void attach_mtp(const std::string& path, int k) {
+        if (k < 0 || k > Qwen35Mtp::MAX_DRAFT)
+            throw std::invalid_argument("Qwen35 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
+        if (has_moe) throw std::invalid_argument("Qwen35 MTP: only the dense qwen35 target is supported (not qwen35moe)");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type) || ptq10::is_prism_quant(ranks[0].lm_head.type))
+            throw std::invalid_argument("Qwen35 MTP: prism.hadamard targets are not supported");
+        for (auto& d : devs)
+            if (!d.q.is_in_order()) throw std::runtime_error("Qwen35 MTP needs in-order queues");
+        Qwen35MtpTargetInfo ti;
+        ti.n_embd = cfg.n_embd; ti.n_ff = cfg.n_ff; ti.n_heads = cfg.n_heads; ti.n_kv_heads = cfg.n_kv_heads;
+        ti.head_dim = cfg.head_dim; ti.rope_dim = cfg.rope_dim; ti.vocab = cfg.vocab_size; ti.max_ctx = max_ctx;
+        ti.n_trunk = n_trunk; ti.rope_theta = cfg.rope_theta; ti.rms_eps = cfg.rms_eps;
+        mtp_ = std::make_unique<Qwen35Mtp>(devs[0], path, ti);
+        d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        d_vlogits = devs[0].alloc_dev<float>(static_cast<size_t>(Qwen35Mtp::MAX_DRAFT + 1) * cfg.vocab_size);
+        d_vids = devs[0].alloc_dev<int32_t>(Qwen35Mtp::MAX_DRAFT + 1);
+        rec_idx_.assign(static_cast<size_t>(n_trunk), -1);
+        n_rec_ = 0;
+        for (int l = 0; l < n_trunk; ++l)
+            if (ranks[0].layers[static_cast<size_t>(l)].is_recurrent) rec_idx_[static_cast<size_t>(l)] = n_rec_++;
+        slab_rows_ = k;   // k drafts need states after rows 0 .. k-1
+        slab_.assign(static_cast<size_t>(tp), nullptr);
+        if (slab_rows_ > 0)
+            for (int r = 0; r < tp; ++r) slab_[static_cast<size_t>(r)] = devs[r].alloc_dev<float>(slab_row_elems() * slab_rows_);
+        for (auto& d : devs) d.q.wait_and_throw();
+        mtp_k_ = k;
+        mtp_h_valid_ = false;
+        std::fprintf(stderr, "[Qwen35] spec=qwen35-mtp(k=%d) drafter=%s (blk.%d nextn, reuses target tok_embd + lm_head; "
+                             "drafter %.0f MiB, GDN slabs %d x %.0f MiB per card, VRAM total %.2f GiB)\n",
+                     mtp_k_, path.c_str(), n_trunk, static_cast<double>(mtp_->vram_bytes) / (1024.0 * 1024.0), slab_rows_,
+                     static_cast<double>(slab_row_elems() * sizeof(float)) / (1024.0 * 1024.0),
+                     static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    }
+    bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
+    int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
+    void set_spec_stats(bool on) override { spec_stats_ = on; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        // Depth can only drop to the slab count allocated at attach time (one slab per draft row).
+        if ((key == "mtp" || key == "spec") && mtp_ && val >= 0 && val <= slab_rows_) {
+            mtp_k_ = val;
+            return true;
+        }
+        return false;
+    }
 
+    // One speculative step: cur_tok + k greedy drafts at cur_pos, commit the target's own tokens. Greedy: the same
+    // exact argmax per verify row as forward_chunk. Sampled: Philox Gumbel-Max per row at abs_pos = P + m with
+    // history + that row's draft ancestors, i.e. the same draw the plain step makes (Wave-10B sample_rows_1rank;
+    // lm_head lives whole on rank 0 for TP = 1 and TP = 2).
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.clear();
+        if (max_new <= 0) return;
+        const int P = cur_pos;
+        const int k = std::min({mtp_ ? mtp_k_ : 0, slab_rows_, max_new - 1, max_ctx - P - 1});
+        if (!mtp_h_valid_ || P <= 0 || k <= 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
+            return;
+        }
+        validate_token_ids(&cur_tok, 1, cfg.vocab_size);
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
-        const float* last_x = r0.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
-        launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
-        invalidate_rotation(r0);
-        launch_prism_gemm(q0, r0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
-        launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
-        int32_t next_tok = 0;
-        q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
-        q0.wait_and_throw();
-        return next_tok;
+        int32_t toks[Qwen35Mtp::MAX_DRAFT + 1];
+        toks[0] = cur_tok;
+        mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1);
+        const int M = 1 + k;
+        {
+            ::b70::VerifyScope vs;
+            run_trunk(toks, M, k);
+            launch_rmsnorm(q0, r0.d_x, r0.output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
+            launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+        }
+        int32_t tgt[Qwen35Mtp::MAX_DRAFT + 1];
+        if (sampling_active()) {
+            uint64_t abs_pos[Qwen35Mtp::MAX_DRAFT + 1];
+            std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
+            for (int m = 0; m < M; ++m) {
+                abs_pos[m] = static_cast<uint64_t>(P + m);   // = forward_chunk's pos_after - 1 for row m
+                hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
+            }
+            uint32_t picks[Qwen35Mtp::MAX_DRAFT + 1];
+            sampler::sample_rows_1rank(q0, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
+                                       sampling_, abs_pos, hist, picks, &sampler_scratch_);
+            for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        } else {
+            launch_argmax_batched(q0, d_vlogits, M, cfg.vocab_size, d_vids);
+            q0.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
+            q0.wait_and_throw();
+        }
+        int acc = 0;
+        while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
+        int commit = acc + 1;
+        if (stop_ids && !stop_ids->empty()) {
+            for (int j = 0; j < commit; ++j) {
+                if (std::find(stop_ids->begin(), stop_ids->end(), tgt[j]) != stop_ids->end()) { commit = j + 1; break; }
+            }
+        }
+        out_tokens.assign(tgt, tgt + commit);
+        if (commit < M) {
+            // GDN state after row commit-1 (slab commit-1); all M rows were consumed by the recurrence.
+            for (int r = 0; r < tp; ++r) {
+                auto& q = devs[r].q;
+                for (int l = 0; l < n_trunk; ++l) {
+                    const auto& lw = ranks[r].layers[static_cast<size_t>(l)];
+                    if (!lw.is_recurrent) continue;
+                    q.memcpy(lw.conv_state, slab_conv(r, commit - 1, l), slab_conv_bytes());
+                    q.memcpy(lw.ssm_state, slab_ssm(r, commit - 1, l), slab_ssm_bytes());
+                }
+            }
+        }
+        cur_pos = P + commit;
+        mtp_h_valid_ = false;
+        hc.on_tokens(1, toks, commit);
+        // Drafter K/V rows [P, P + commit) from the target's own rows (overwrites the speculative draft rows).
+        mtp_->resync(q0, r0.tok_embd, toks, d_vnorm, commit, P);
+        for (int r = 1; r < tp; ++r) devs[r].q.wait_and_throw();
+        mtp_h_valid_ = true;
+        if (out_drafted) *out_drafted = k;
+        if (out_accepted) *out_accepted = commit - 1;
+        ++mtp_req_steps_;
+        mtp_req_drafted_ += k;
+        mtp_req_accepted_ += commit - 1;
+        mtp_req_tokens_ += commit;
     }
+
+private:
+    size_t slab_conv_elems() const noexcept { return static_cast<size_t>(conv_dim_loc) * 3u; }
+    size_t slab_ssm_elems() const noexcept { return static_cast<size_t>(hv_local) * S * S; }
+    size_t slab_conv_bytes() const noexcept { return slab_conv_elems() * sizeof(float); }
+    size_t slab_ssm_bytes() const noexcept { return slab_ssm_elems() * sizeof(float); }
+    size_t slab_row_elems() const noexcept { return static_cast<size_t>(n_rec_) * (slab_conv_elems() + slab_ssm_elems()); }
+    float* slab_conv(int r, int j, int l) const {
+        const int g = rec_idx_.at(static_cast<size_t>(l));
+        return slab_.at(static_cast<size_t>(r)) + static_cast<size_t>(j) * slab_row_elems() +
+               static_cast<size_t>(g) * (slab_conv_elems() + slab_ssm_elems());
+    }
+    float* slab_ssm(int r, int j, int l) const { return slab_conv(r, j, l) + slab_conv_elems(); }
+
+    std::unique_ptr<Qwen35Mtp> mtp_;   // device buffers belong to devs[0] (declared earlier, destroyed later)
+    int mtp_k_ = 0;
+    bool mtp_h_valid_ = false;
+    bool spec_stats_ = false;
+    float* d_vnorm = nullptr;          // rank 0 [MAX_PREFILL_CHUNK, E] post-output_norm rows
+    float* d_vlogits = nullptr;        // rank 0 [MAX_DRAFT + 1, V]
+    int32_t* d_vids = nullptr;
+    std::vector<int> rec_idx_;         // trunk layer -> recurrent slot (-1 for full attention)
+    int n_rec_ = 0;
+    int slab_rows_ = 0;                // GDN state slabs per rank (= draft depth at attach)
+    std::vector<float*> slab_;         // per rank [slab_rows_][n_rec_][conv | ssm]
+    long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
 };
 
 } // namespace b70

@@ -1897,11 +1897,12 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4",)
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35")  # Wave-12C: qwen35 = official blk.N nextn MTP GGUF
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
-    """--draft is the Inkling-2 DFlash-2 drafter or the Gemma-4 gemma4-assistant MTP drafter (--spec 1..4)."""
+    """--draft is the Inkling-2 DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter or the Qwen3.5/3.8
+    nextn MTP GGUF (--spec 1..4)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
             f"--draft (Inkling-2 DFlash-2 / Gemma-4 MTP drafter) requires an Inkling-2 model or a Gemma-4 model, but the"

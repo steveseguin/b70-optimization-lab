@@ -1025,6 +1025,14 @@ private:
                     gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
                         d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
                         cfg.n_embd, cfg.expert_ff_len, M, cfg.expert_count);
+                } else if (M >= 1 && M <= 5 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
+                           lw.w_gate_exps.type == GGML_BF16 && lw.w_down_exps.type == GGML_BF16 &&
+                           cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
+                           gemma4_moe_esimd::enabled() && q.is_in_order()) {
+                    phase("moe_esimd");
+                    gemma4_moe_esimd::launch_bf16_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                        d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
+                        cfg.n_embd, cfg.expert_ff_len, M, cfg.expert_count);
                 } else {
                     phase("moe_ffn");
                     launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,

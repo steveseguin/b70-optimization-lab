@@ -549,6 +549,275 @@ struct Gemma4MoeDownQ8MultiEsimdKernel {
     }
 };
 
+// BF16 uses the same paired-product accumulation as Q8_0, without scales or
+// integer unpacking. A pair of 32-element rows is one 128-byte weight load.
+SYCL_ESIMD_FUNCTION inline Input bf16_input(es::simd<uint16_t, 32> packed) {
+    es::simd<uint32_t, 32> wide = es::simd<uint32_t, 32>(packed) << 16;
+    return wide.bit_cast_view<float>().read();
+}
+
+SYCL_ESIMD_FUNCTION inline Acc accumulate_bf16(Acc acc, Input weights, Input x) {
+    Input products = weights * x;
+    const Acc pairs = products.select<16, 2>(0) + products.select<16, 2>(1);
+    return acc + pairs;
+}
+
+SYCL_ESIMD_FUNCTION inline void pair_bf16_dot(const uint16_t* ptr, Input x0, Input x1, Acc& acc) {
+    auto raw = es::block_load<uint16_t, 64>(ptr, es::properties{es::alignment<16>});
+    acc = accumulate_bf16(acc, bf16_input(raw.select<32, 1>(0).read()), x0);
+    acc = accumulate_bf16(acc, bf16_input(raw.select<32, 1>(32).read()), x1);
+}
+
+SYCL_ESIMD_FUNCTION inline void single_bf16_dot(const uint16_t* ptr, Input x, Acc& acc) {
+    const auto raw = es::block_load<uint16_t, 32>(ptr, es::properties{es::alignment<16>});
+    acc = accumulate_bf16(acc, bf16_input(raw), x);
+}
+
+SYCL_ESIMD_FUNCTION inline void dual_pair_bf16_dot(const uint16_t* ptr, Input x00, Input x01,
+                                                   Input x10, Input x11, Acc& a0, Acc& a1) {
+    auto raw = es::block_load<uint16_t, 64>(ptr, es::properties{es::alignment<16>});
+    const Input w0 = bf16_input(raw.select<32, 1>(0).read());
+    const Input w1 = bf16_input(raw.select<32, 1>(32).read());
+    a0 = accumulate_bf16(a0, w0, x00);
+    a0 = accumulate_bf16(a0, w1, x01);
+    a1 = accumulate_bf16(a1, w0, x10);
+    a1 = accumulate_bf16(a1, w1, x11);
+}
+
+SYCL_ESIMD_FUNCTION inline void dual_single_bf16_dot(const uint16_t* ptr, Input x0, Input x1,
+                                                     Acc& a0, Acc& a1) {
+    const auto raw = es::block_load<uint16_t, 32>(ptr, es::properties{es::alignment<16>});
+    const Input w = bf16_input(raw);
+    a0 = accumulate_bf16(a0, w, x0);
+    a1 = accumulate_bf16(a1, w, x1);
+}
+
+template <int Rows>
+struct Gemma4MoeGateUpGeGluBf16MultiEsimdKernel {
+    const uint16_t* gu;
+    const float* x;
+    const int32_t* ids;
+    float* act;
+    int embedding, hidden, experts;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t index = it.get_global_linear_id();
+        const int pair = index / hidden;
+        const int f = index % hidden;
+        const int eid = ids[pair];
+        float* dst = act + index;
+        if (static_cast<unsigned>(eid) >= static_cast<unsigned>(experts)) {
+            *dst = 0.0f;
+            return;
+        }
+        for (int p = 0; p < pair; ++p)
+            if (ids[p] == eid) return;
+        const int blocks = embedding / 32;
+        const size_t rb = size_t(embedding) * 2;
+        const size_t plane = size_t(hidden) * rb;
+        const uint16_t* gate = gu + size_t(eid) * 2 * plane / 2 + size_t(f) * embedding;
+        for (int q = pair; q < Rows * 8; ++q) {
+            if (ids[q] != eid) continue;
+            const int q0 = q;
+            int q2 = q + 1;
+            while (q2 < Rows * 8 && ids[q2] != eid) ++q2;
+            const float* src0 = x + (q / 8) * embedding;
+            Acc g0 = 0.0f, u0 = 0.0f;
+            if (q2 < Rows * 8) {
+                const float* src1 = x + (q2 / 8) * embedding;
+                Acc g1 = 0.0f, u1 = 0.0f;
+                int b = 0;
+                for (; b + 2 <= blocks; b += 2) {
+                    const Input x00 = es::block_load<float, 32>(src0 + b * 32);
+                    const Input x01 = es::block_load<float, 32>(src0 + b * 32 + 32);
+                    const Input x10 = es::block_load<float, 32>(src1 + b * 32);
+                    const Input x11 = es::block_load<float, 32>(src1 + b * 32 + 32);
+                    dual_pair_bf16_dot(gate + size_t(b) * 32, x00, x01, x10, x11, g0, g1);
+                    dual_pair_bf16_dot(gate + plane / 2 + size_t(b) * 32, x00, x01, x10, x11, u0, u1);
+                }
+                if (b < blocks) {
+                    const Input xb0 = es::block_load<float, 32>(src0 + b * 32);
+                    const Input xb1 = es::block_load<float, 32>(src1 + b * 32);
+                    dual_single_bf16_dot(gate + size_t(b) * 32, xb0, xb1, g0, g1);
+                    dual_single_bf16_dot(gate + plane / 2 + size_t(b) * 32, xb0, xb1, u0, u1);
+                }
+                const float gv = es::reduce<float>(g1, std::plus<>{});
+                const float uv = es::reduce<float>(u1, std::plus<>{});
+                act[q2 * hidden + f] = 0.5f * gv * (1.0f + incumbent_tanh(gelu_tanh_argument(gv))) * uv;
+                q = q2;
+            } else {
+                int b = 0;
+                for (; b + 2 <= blocks; b += 2) {
+                    const Input x0 = es::block_load<float, 32>(src0 + b * 32);
+                    const Input x1 = es::block_load<float, 32>(src0 + b * 32 + 32);
+                    pair_bf16_dot(gate + size_t(b) * 32, x0, x1, g0);
+                    pair_bf16_dot(gate + plane / 2 + size_t(b) * 32, x0, x1, u0);
+                }
+                if (b < blocks) {
+                    const Input xb = es::block_load<float, 32>(src0 + b * 32);
+                    single_bf16_dot(gate + size_t(b) * 32, xb, g0);
+                    single_bf16_dot(gate + plane / 2 + size_t(b) * 32, xb, u0);
+                }
+            }
+            const float gv = es::reduce<float>(g0, std::plus<>{});
+            const float uv = es::reduce<float>(u0, std::plus<>{});
+            act[q0 * hidden + f] = 0.5f * gv * (1.0f + incumbent_tanh(gelu_tanh_argument(gv))) * uv;
+        }
+    }
+};
+
+template <int Rows>
+struct Gemma4MoeDownBf16MultiEsimdKernel {
+    const uint16_t* down;
+    const float* act;
+    const int32_t* ids;
+    const float* wts;
+    float* out;
+    int embedding, hidden, experts;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int pairs = Rows * 8;
+        es::slm_init(pairs * 32);
+        const size_t row0 = size_t(it.get_group(0)) * 8;
+        const int lane = it.get_local_linear_id();
+        const int blocks = hidden / 32;
+        #pragma unroll
+        for (int pair = lane; pair < pairs; pair += 8) {
+            const int eid = ids[pair];
+            const bool active = static_cast<unsigned>(eid) < static_cast<unsigned>(experts);
+            bool duplicate = false;
+            if (active) {
+                #pragma unroll
+                for (int p = 0; p < pairs; ++p) {
+                    if (p >= pair) break;
+                    duplicate |= ids[p] == eid;
+                }
+            }
+            if (duplicate) continue;
+            const uint16_t* base = down + (size_t(active ? eid : 0) * embedding + row0) * hidden;
+            for (int q = pair; q < pairs; ++q) {
+                if (active ? ids[q] != eid : q != pair) continue;
+                const int q0 = q;
+                int q2 = q + 1;
+                if (active)
+                    while (q2 < pairs && ids[q2] != eid) ++q2;
+                else
+                    q2 = pairs;
+                const float* x0 = act + size_t(q) * hidden;
+                if (q2 < pairs) {
+                    const float* x1 = act + size_t(q2) * hidden;
+                    es::simd<float, 8> dots0, dots1;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        Acc acc0 = 0.0f, acc1 = 0.0f;
+                        const uint16_t* weights = base + r * hidden;
+                        int b = 0;
+                        for (; b + 2 <= blocks; b += 2) {
+                            const Input x00 = es::block_load<float, 32>(x0 + b * 32);
+                            const Input x01 = es::block_load<float, 32>(x0 + b * 32 + 32);
+                            const Input x10 = es::block_load<float, 32>(x1 + b * 32);
+                            const Input x11 = es::block_load<float, 32>(x1 + b * 32 + 32);
+                            dual_pair_bf16_dot(weights + size_t(b) * 32, x00, x01, x10, x11, acc0, acc1);
+                        }
+                        if (b < blocks) {
+                            const Input xb0 = es::block_load<float, 32>(x0 + b * 32);
+                            const Input xb1 = es::block_load<float, 32>(x1 + b * 32);
+                            dual_single_bf16_dot(weights + size_t(b) * 32, xb0, xb1, acc0, acc1);
+                        }
+                        dots0[r] = es::reduce<float>(acc0, std::plus<>{});
+                        dots1[r] = es::reduce<float>(acc1, std::plus<>{});
+                    }
+                    es::slm_scatter<float, 8>(
+                        (es::simd<uint32_t, 8>(0, 8) + uint32_t((q0 / 8) * 64 + q0 % 8)) * 4u, dots0);
+                    es::slm_scatter<float, 8>(
+                        (es::simd<uint32_t, 8>(0, 8) + uint32_t((q2 / 8) * 64 + q2 % 8)) * 4u, dots1);
+                    q = q2;
+                } else {
+                    Acc acc[8];
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+                    if (active) {
+                        int b = 0;
+                        for (; b + 2 <= blocks; b += 2) {
+                            const Input xb0 = es::block_load<float, 32>(x0 + b * 32);
+                            const Input xb1 = es::block_load<float, 32>(x0 + b * 32 + 32);
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r)
+                                pair_bf16_dot(base + r * hidden + size_t(b) * 32, xb0, xb1, acc[r]);
+                        }
+                        if (b < blocks) {
+                            const Input xb = es::block_load<float, 32>(x0 + b * 32);
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r)
+                                single_bf16_dot(base + r * hidden + size_t(b) * 32, xb, acc[r]);
+                        }
+                    }
+                    es::simd<float, 8> dots0;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) dots0[r] = es::reduce<float>(acc[r], std::plus<>{});
+                    es::slm_scatter<float, 8>(
+                        (es::simd<uint32_t, 8>(0, 8) + uint32_t((q / 8) * 64 + q % 8)) * 4u, dots0);
+                    continue;
+                }
+            }
+        }
+        es::barrier();
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            const auto dots = es::slm_block_load<float, 8>((m * 64 + lane * 8) * 4u);
+            const auto weights = es::block_load<float, 8>(wts + m * 8);
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (static_cast<unsigned>(ids[m * 8 + j]) < static_cast<unsigned>(experts))
+                    sum = __builtin_fmaf(float(weights[j]), float(dots[j]), sum);
+            }
+            out[size_t(m) * embedding + row0 + lane] = sum;
+        }
+    }
+};
+
+template <int Rows>
+inline void launch_bf16(sycl::queue& q, const uint16_t* gu, const uint16_t* down,
+                        const float* x, const int32_t* ids, const float* wts,
+                        float* act, float* out, int E, int F, int experts = 128) {
+    static_assert(Rows >= 1 && Rows <= 5);
+    if (!q.is_in_order() || !gu || !down || !x || !ids || !wts || !act || !out ||
+        E <= 0 || F <= 0 || experts <= 0 || (E % 32) || (F % 32) ||
+        ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(down)) & 15u))
+        throw std::invalid_argument("Gemma4 BF16 ESIMD MoE requires an in-order queue, 16-byte aligned buffers, and 32-element dimensions");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(Rows) * 8 * F, 16),
+        Gemma4MoeGateUpGeGluBf16MultiEsimdKernel<Rows>{gu, x, ids, act, E, F, experts}));
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(E), 8),
+        Gemma4MoeDownBf16MultiEsimdKernel<Rows>{down, act, ids, wts, out, E, F, experts}));
+}
+
+inline void launch_bf16_m(sycl::queue& q, const uint16_t* gu, const uint16_t* down,
+                          const float* x, const int32_t* ids, const float* wts,
+                          float* act, float* out, int E, int F, int M, int experts = 128) {
+    switch (M) {
+        case 1: launch_bf16<1>(q, gu, down, x, ids, wts, act, out, E, F, experts); break;
+        case 2: launch_bf16<2>(q, gu, down, x, ids, wts, act, out, E, F, experts); break;
+        case 3: launch_bf16<3>(q, gu, down, x, ids, wts, act, out, E, F, experts); break;
+        case 4: launch_bf16<4>(q, gu, down, x, ids, wts, act, out, E, F, experts); break;
+        case 5: launch_bf16<5>(q, gu, down, x, ids, wts, act, out, E, F, experts); break;
+        default: throw std::invalid_argument("Gemma4 BF16 ESIMD MoE supports M in [1, 5]");
+    }
+}
+
+inline void launch_bf16_m(sycl::queue& q, const uint8_t* gu, const uint8_t* down,
+                          const float* x, const int32_t* ids, const float* wts,
+                          float* act, float* out, int E, int F, int M, int experts = 128) {
+    if (((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(down)) & 15u) != 0)
+        throw std::invalid_argument("Gemma4 BF16 ESIMD MoE requires 16-byte aligned weight pointers");
+    launch_bf16_m(q, reinterpret_cast<const uint16_t*>(gu), reinterpret_cast<const uint16_t*>(down),
+                  x, ids, wts, act, out, E, F, M, experts);
+}
+
 template <int Rows>
 inline void launch(sycl::queue& q, const uint8_t* gu, const uint8_t* down,
                    const float* x, const int32_t* ids, const float* wts,
