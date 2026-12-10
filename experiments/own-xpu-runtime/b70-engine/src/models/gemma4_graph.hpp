@@ -16,6 +16,7 @@
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
 #include "gemma4_ple_ops.hpp"
+#include "gemma4_shared_kv_ops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +95,7 @@ public:
     int wide_slots = 1;
     int slot_ctx = 8192;
     bool q8_kv = false;
+    bool fuse_shared_kv_norm = false;
     bool has_moe = false;
     bool has_ple = false;
     int n_layer_kv_from_start = 0;
@@ -163,6 +165,8 @@ public:
             throw std::runtime_error("Invalid GPU card index " + std::to_string(card));
         }
         dev = DeviceContext(gpus[card], card);
+        const char* fuse_env = std::getenv("B70_GEMMA4_FUSE_SHARED_KV_NORM");
+        fuse_shared_kv_norm = dev.q.is_in_order() && fuse_env && fuse_env[0] == '1' && fuse_env[1] == '\0';
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         const MappedFile* mf = &gguf.file;
@@ -612,11 +616,16 @@ private:
 
             if (lw.has_kv) {
                 launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
-                if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
-                else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+                if (fuse_shared_kv_norm && !lw.has_wv) {
+                    prof_emit(launch_gemma4_shared_kv_rmsnorm(q, d_k, d_v, lw.k_norm,
+                                                             M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
+                } else {
+                    if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
+                    else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
 
-                launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-                launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                    launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                    launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                }
             }
 
             if (wide) {
