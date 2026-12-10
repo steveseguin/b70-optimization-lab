@@ -52,6 +52,105 @@
 
 namespace b70 {
 
+// BEGIN Wave-15I PLE fusion kernels (tests/test_wave15i_ple_fuse_mrope_mtp.py compiles this block verbatim)
+// Bit-exact fusion of a layer's PLE tail and the next layer's first launch:
+//   launch_gemma4_ple_post_norm_add_scale(x, ple_out, post_norm, layer_output_scale)   (x = (x + rms(ple_out)*w) * s)
+//   launch_rmsnorm(x, next_norm, x_norm, M, E, eps)                                     (attn_norm of layer l + 1)
+// One 256-lane work-group per row. Phase 1 is Gemma4PlePostNormAddScaleKernel's body; phase 2 is launch_rmsnorm's
+// body on the row phase 1 wrote: the same tid-strided accumulation, the same SLM tree, the same expressions (the
+// engine builds with -fp-model=precise -ffp-contract=off; phase 1 also pins contraction off). Every lane of phase 2
+// re-reads only the x elements it wrote itself in phase 1, so no barrier is needed between the phases beyond the
+// reduction's own; phase 2 reduces into its own SLM array, so no lane can overwrite ssum[0] while another reads it.
+template <bool HasScale>
+struct Gemma4PleTailAttnNormKernel {
+    static constexpr int WG = 256;
+    static constexpr int SG = 16;
+    const float *ple_out, *post_norm, *layer_output_scale, *next_norm;
+    float *x, *x_norm;
+    int E;
+    float eps;
+    sycl::local_accessor<float, 1> ssum, ssum2;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const float* pm = ple_out + static_cast<size_t>(m) * E;
+        float* xm = x + static_cast<size_t>(m) * E;
+        float* om = x_norm + static_cast<size_t>(m) * E;
+        // Phase 1: x = (x + rmsnorm(ple_out) * post_norm) [* layer_output_scale].
+        float s = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float v = pm[i];
+            s += v * v;
+        }
+        ssum[tid] = s;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum[tid] += ssum[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv = sycl::rsqrt(ssum[0] / static_cast<float>(E) + eps);
+        const float scale = HasScale ? layer_output_scale[0] : 1.0f;
+        for (int i = tid; i < E; i += WG) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            const float normed = pm[i] * inv * post_norm[i];
+            const float sum = xm[i] + normed;
+            xm[i] = HasScale ? sum * scale : sum;
+        }
+        // Phase 2: x_norm = rmsnorm(x) * next_norm (launch_rmsnorm with post_scale = 1).
+        float s2 = 0.0f;
+        for (int i = tid; i < E; i += WG) {
+            const float v = xm[i];
+            s2 += v * v;
+        }
+        ssum2[tid] = s2;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum2[tid] += ssum2[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv2 = sycl::rsqrt(ssum2[0] / static_cast<float>(E) + eps);
+        for (int i = tid; i < E; i += WG) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            om[i] = xm[i] * inv2 * next_norm[i];
+        }
+    }
+};
+
+// x = (x + rmsnorm(ple_out, post_norm)) [* *layer_output_scale]; x_norm = rmsnorm(x, next_norm). The PLE tail and
+// launch_rmsnorm's eps are both cfg.rms_eps on the Gemma-4 trunk, so one eps serves both phases.
+inline sycl::event launch_gemma4_ple_tail_attn_norm(
+    sycl::queue& q, float* x, const float* ple_out, const float* post_norm, const float* layer_output_scale,
+    const float* next_norm, float* x_norm, int M, int E, float eps
+) {
+    if (!q.is_in_order()) throw std::invalid_argument("Gemma-4 PLE needs an in-order queue");
+    if (M <= 0 || E <= 0 || !next_norm || !x_norm) throw std::invalid_argument("Invalid Gemma-4 fused PLE tail");
+    return q.submit([&](sycl::handler& h) {
+        constexpr int wg = 256;
+        sycl::local_accessor<float, 1> ssum(wg, h), ssum2(wg, h);
+        const sycl::nd_range<1> range(static_cast<size_t>(M) * wg, wg);
+        if (layer_output_scale) {
+            h.parallel_for(range, Gemma4PleTailAttnNormKernel<true>{
+                ple_out, post_norm, layer_output_scale, next_norm, x, x_norm, E, eps, ssum, ssum2});
+        } else {
+            h.parallel_for(range, Gemma4PleTailAttnNormKernel<false>{
+                ple_out, post_norm, layer_output_scale, next_norm, x, x_norm, E, eps, ssum, ssum2});
+        }
+    });
+}
+// END Wave-15I PLE fusion kernels
+
 class Gemma4Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
@@ -128,6 +227,14 @@ public:
     }();
     const bool trim_ple_token_staging = [] {
         const char* env = std::getenv("B70_GEMMA4_TRIM_PLE_STAGING");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    // Wave-15I (default on; B70_GEMMA4_PLE_FUSE=0 restores the unfused launches for A/B): on PLE models (E4B / E2B,
+    // TP = 1) the dense FFN tail rmsnorm(post_ffw_norm) + add_inplace runs as one launch, and the PLE tail
+    // (post-norm + residual add + layer scale) also computes the next layer's attn_norm rmsnorm. 0-ULP: both kernels
+    // repeat the unfused launches' arithmetic. Saves 2 launches per layer except the last (2 * n_layers - 1).
+    const bool ple_fuse = [] {
+        const char* env = std::getenv("B70_GEMMA4_PLE_FUSE");
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
     int n_layer_kv_from_start = 0;
@@ -573,6 +680,9 @@ public:
                                  "(%d rows/rank)\n",
                          n_fused_gu > 0 ? "on" : "off", n_fused_gu, cfg.n_layers, gu_type, fuse_gu_mode,
                          lm_shard ? "vocab-sharded" : (tp > 1 ? "rank 0" : "whole"), v_local);
+            if (has_ple)
+                std::fprintf(stderr, "[Gemma4] Wave-15I: ple_fuse=%s (B70_GEMMA4_PLE_FUSE; -%d launches per token)\n",
+                             ple_fuse ? "on" : "off", ple_fuse ? 2 * cfg.n_layers - 1 : 0);
         }
 
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
@@ -1813,8 +1923,14 @@ private:
                         M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
                 }
             }
+            // Wave-15I PLE fusions (ple_fuse). attn_norm_ready: the previous layer's fused PLE tail already wrote this
+            // layer's attn_norm output to d_norm (consumed by the next layer_tile).
+            const bool ple_fused = has_ple && ple_fuse && tp1 && q.is_in_order();
+            bool attn_norm_ready = false;
 
             auto layer_tile = [&](int l, int pos0, int M, bool stage_kv) {
+                const bool norm_ready = attn_norm_ready;
+                attn_norm_ready = false;
                 const size_t x_elems = size_t(M) * cfg.n_embd;
                 const auto& lw = rk.layers[l];
                 const auto& kv_src = rk.layers[lw.kv_source];
@@ -1839,7 +1955,9 @@ private:
                     launch_zero_f32(q, attn_out, x_elems);
                 } else {
                     phase("attn_qkv");
-                    launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    // Wave-15I: the previous layer's fused PLE tail already wrote rmsnorm(d_x, attn_norm) to d_norm.
+                    if (!norm_ready)
+                        launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     if (!last_write_only) {
                         launch_gemm(q, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
                         launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
@@ -1923,8 +2041,14 @@ private:
                         ffn_out = rk.d_partial;
                         phase("ffn_post");
                     }
-                    launch_rmsnorm(q, ffn_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                    launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                    if (ple_fused) {
+                        // Wave-15I: rmsnorm(ffn_out, post_ffw_norm) + add_inplace(d_x) in one launch (0-ULP).
+                        prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, ffn_out, lw.post_ffn_norm, nullptr,
+                                                                        M, cfg.n_embd, cfg.rms_eps));
+                    } else {
+                        launch_rmsnorm(q, ffn_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                        launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                    }
                 } else {
                     // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1 (TP > 1: partial -> d_partial[0, M*E))
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
@@ -1996,8 +2120,18 @@ private:
                     launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, rk.d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
                     launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
                     launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, rk.d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
-                    prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
-                                                          lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
+                    // Wave-15I: also produce layer l + 1's attn_norm input when that layer runs next on this tile and
+                    // starts with it (not for picture tiles, whose d_x is reloaded per tile and layer).
+                    const bool fuse_next = ple_fused && !Image && l + 1 < layer_limit && !rk.layers[l + 1].attn_skip;
+                    if (fuse_next) {
+                        prof_emit(launch_gemma4_ple_tail_attn_norm(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
+                                                                   lw.layer_output_scale, rk.layers[l + 1].attn_norm,
+                                                                   rk.d_norm, M, cfg.n_embd, cfg.rms_eps));
+                        attn_norm_ready = true;
+                    } else {
+                        prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
+                                                              lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
+                    }
                 } else if (lw.layer_output_scale) {
                     launch_scale_by_dev_scalar(q, rk.d_x, lw.layer_output_scale, x_elems);
                 }

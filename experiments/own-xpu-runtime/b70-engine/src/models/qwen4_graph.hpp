@@ -24,6 +24,7 @@
 #include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_hc_dpas_m8.hpp"
+#include "../../../shared/xe2_q80p_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_xebit4_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
@@ -1071,6 +1072,8 @@ public:
     QualityMode quality_mode = QualityMode::Lossless;
     const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
     const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
+    const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
+    const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -5261,6 +5264,20 @@ private:
         }
     }
 
+    // Both output projections receive plain FP32 rows after gating. launch_q80p
+    // checks its queue, surface and alignment contract before submitting any work.
+    void launch_output_projection(sycl::queue& q, const DevWeight& w, const float* x, float* y,
+                                  int n, int k, int M, bool wide, const float* bias, bool add) const {
+        if (w.type == GGML_Q8_0_P && quality_mode != QualityMode::Lossless && q8p_dpas_enabled &&
+            !cfg.is_xebit4_hf && !wide && M >= 5 && M <= 8 && !bias && !add && w.N == n && w.K == k) {
+            if (auto ev = q40p_dpas_m8::launch_q80p(q, w.ptr, x, y, n, k, M)) {
+                prof_emit(std::move(*ev));
+                return;
+            }
+        }
+        launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, M, false, bias, add, !wide);
+    }
+
     struct DpasProjection { const DevWeight& weight; int n; };
 
     // Select the whole sibling group before changing its operand format. The legacy
@@ -6019,7 +6036,7 @@ private:
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
                 float* p_out = partial_override ? partial_override : rk.d_partial;
-                launch_gemm_normed_xmx(q, lw.wo.type, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, false, nullptr, false, !wide);
+                launch_output_projection(q, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide, nullptr, false);
             }
         }
     }
@@ -6498,7 +6515,7 @@ private:
                                        nullptr, false, /*reuse_rot=*/env_flag("B70_XMX_PREFILL", true));
                 }
             } else {
-                launch_gemm_normed_xmx(q, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, false, nullptr, false, !wide);
+                launch_output_projection(q, lw.ssm_out, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, wide, nullptr, false);
             }
         }
     }
@@ -6752,12 +6769,33 @@ private:
             // Consume the HC pack before another operation can reuse its scratch.
             bool shexp_gu_done = false;
             std::optional<shexp_dpas_m8::LaunchArgs> shexp_dpas;
+            std::optional<q80p_shexp_dpas_m8::LaunchArgs> q8p_shexp_dpas;
             // Select both stages before changing the activation format. The down stage reads
             // d_act and the first M floats of d_up after the routed experts have written p_out.
             auto try_shexp_dpas_gu = [&](const DevWeight* routed_rot) {
                 static const bool enabled = env_flag("B70_SHEXP_DPAS_NONLOSSLESS", true);
                 const auto& gu = lw.w_gate_shexp;
                 const auto& down = lw.w_down_shexp;
+                if (gu.type == GGML_Q8_0_P) {
+                    const bool fused = lw.fused_shexp_gu;
+                    const auto& up = lw.w_up_shexp;
+                    if (quality_mode == QualityMode::Lossless || !q8p_shexp_dpas_enabled ||
+                        cfg.is_xebit4_hf || wide || wide_mtp || !lw.has_shexp || M > prefill_mb_cap ||
+                        down.type != GGML_Q8_0_P || down.N != cfg.n_embd || gu.K != cfg.n_embd ||
+                        down.K > shexp_ff || (!fused && (up.type != GGML_Q8_0_P || !up.ptr ||
+                                                        up.K != gu.K || up.N != down.K))) return;
+
+                    const q80p_shexp_dpas_m8::LaunchArgs args{
+                        gu.ptr, fused ? nullptr : up.ptr, down.ptr, rk.d_cur, lw.w_gate_inp_shexp,
+                        reinterpret_cast<sycl::half*>(rk.d_act), rk.d_up, p_out, gu.K, down.K, M};
+                    if (!q80p_shexp_dpas_m8::can_launch(q, args) || gu.N != (fused ? 2 : 1) * down.K) return;
+
+                    ScopedProfSink _(pr, l_sgu, static_cast<double>(gu.nbytes + (fused ? 0 : up.nbytes)));
+                    prof_emit(q80p_shexp_dpas_m8::launch_gate_up(q, args));
+                    shexp_gu_done = true;
+                    q8p_shexp_dpas = args;
+                    return;
+                }
                 if (!qwen4_shexp_dpas_eligible(quality_mode, enabled, wide || wide_mtp, M, cfg.n_embd,
                                                lw.has_shexp, lw.fused_shexp_gu, gu, down) ||
                     !q.is_in_order() || M > prefill_mb_cap || down.K > shexp_ff) return;
@@ -7028,7 +7066,11 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
-                if (shexp_dpas) {
+                if (q8p_shexp_dpas) {
+                    ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                    prof_emit(q80p_shexp_dpas_m8::launch_down(q, *q8p_shexp_dpas));
+                    shexp_down_fused = true;
+                } else if (shexp_dpas) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     prof_emit(shexp_dpas_m8::launch_down(q, *shexp_dpas));
                     shexp_down_fused = true;

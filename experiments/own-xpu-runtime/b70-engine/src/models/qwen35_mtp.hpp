@@ -287,7 +287,11 @@ public:
 
     // The nextn block on M <= MAX_ROWS rows at drafter positions [pos0, pos0 + M): tokens are already in d_tok,
     // h rows at h_in ([M, E]). Leaves the block output in d_x and writes K/V rows [pos0, pos0 + M).
-    void run_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+    // Wave-15I: rope_delta is the target's M-RoPE text offset (MropePlanner::delta(), rope position - sequence index)
+    // for these rows: Q/K rotate at pos0 + rope_delta like the target's post-picture text, while the K/V rows and the
+    // causal window stay at the sequence index pos0. rope_delta = 0 (every text-only run) passes the same arguments
+    // to the same launches as before.
+    void run_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0, int rope_delta = 0) {
         if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
         if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
@@ -303,8 +307,8 @@ public:
         launch_gemm(q, wv.type, wv.ptr, d_norm, d_v, kvd, E, M);
         if (q_norm) launch_head_rmsnorm(q, d_q, q_norm, M, t.n_heads, t.head_dim, t.rms_eps);
         if (k_norm) launch_head_rmsnorm(q, d_k, k_norm, M, t.n_kv_heads, t.head_dim, t.rms_eps);
-        launch_rope(q, d_q, M, t.n_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
-        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        launch_rope(q, d_q, M, t.n_heads, t.head_dim, t.rope_dim, pos0 + rope_delta, t.rope_theta, true, nullptr);
+        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0 + rope_delta, t.rope_theta, true, nullptr);
         launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
         launch_gqa_attn_impl<false>(q, d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, M, pos0,
                                     t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0);
@@ -327,7 +331,8 @@ public:
     // Wave-14A (PR #261): the KV half of run_block. A resync's only lasting outputs are the K/V rows (draft() rewrites
     // d_x before reading it, and d_h comes from the target rows), so Q, attention, Wo and the FFN are skipped. The
     // launches that remain are run_block's own, in the same order on the same inputs: k_f16/v_f16 are bit-identical.
-    void run_block_kv_only(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+    void run_block_kv_only(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0,
+                           int rope_delta = 0) {
         if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
         if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
         const int E = t.n_embd, kvd = t.n_kv_heads * t.head_dim;
@@ -338,27 +343,40 @@ public:
         launch_gemm(q, wk.type, wk.ptr, d_norm, d_k, kvd, E, M);
         launch_gemm(q, wv.type, wv.ptr, d_norm, d_v, kvd, E, M);
         if (k_norm) launch_head_rmsnorm(q, d_k, k_norm, M, t.n_kv_heads, t.head_dim, t.rms_eps);
-        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0 + rope_delta, t.rope_theta, true, nullptr);
         launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
     }
 
     // Resync rows: KV-only by default; B70_QWEN35_MTP_KV_ONLY_RESYNC=0 runs the full block for A/B checks.
-    void run_resync_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+    void run_resync_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0,
+                          int rope_delta = 0) {
         static const bool kv_only = env_flag("B70_QWEN35_MTP_KV_ONLY_RESYNC", true);
-        if (kv_only) run_block_kv_only(q, tok_embd, h_in, M, pos0);
-        else run_block(q, tok_embd, h_in, M, pos0);
+        if (kv_only) run_block_kv_only(q, tok_embd, h_in, M, pos0, rope_delta);
+        else run_block(q, tok_embd, h_in, M, pos0, rope_delta);
+    }
+
+    // Rows of [done, done + limit) that share row_delta[done] (all of them when row_delta is null): a resync block
+    // rotates its rows at one contiguous range, so a sub-chunk ends where the target's M-RoPE offset changes.
+    static int uniform_delta_rows(const int32_t* row_delta, int done, int limit) noexcept {
+        if (!row_delta) return limit;
+        int n = 1;
+        while (n < limit && row_delta[done + n] == row_delta[done]) ++n;
+        return n;
     }
 
     // Write drafter K/V for target rows [pos0, pos0 + M): tokens[i] paired with h[pos0 + i - 1], where row -1 is d_h
     // (the previous committed row) and rows >= 0 come from hrows ([M, E] target post-norm rows). Leaves d_h = hrows[M-1].
-    void resync(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows, int M, int pos0) {
+    // row_delta (host, M entries, or null = 0 for every row) is the target's M-RoPE offset per row (Wave-15I); rows
+    // with a nonzero offset rotate at pos0 + i + row_delta[i]. Null keeps the previous sub-chunks and launches.
+    void resync(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows, int M, int pos0,
+                const int32_t* row_delta = nullptr) {
         const size_t E = static_cast<size_t>(t.n_embd);
         for (int done = 0; done < M;) {
-            const int sub = std::min(MAX_ROWS, M - done);
+            const int sub = uniform_delta_rows(row_delta, done, std::min(MAX_ROWS, M - done));
             q.memcpy(d_tok, tokens + done, sizeof(int32_t) * static_cast<size_t>(sub));
             q.memcpy(d_hin, done == 0 ? d_h : hrows + static_cast<size_t>(done - 1) * E, E * sizeof(float));
             if (sub > 1) q.memcpy(d_hin + E, hrows + static_cast<size_t>(done) * E, static_cast<size_t>(sub - 1) * E * sizeof(float));
-            run_resync_block(q, tok_embd, d_hin, sub, pos0 + done);
+            run_resync_block(q, tok_embd, d_hin, sub, pos0 + done, row_delta ? row_delta[done] : 0);
             done += sub;
         }
         q.memcpy(d_h, hrows + static_cast<size_t>(M - 1) * E, E * sizeof(float));
@@ -369,8 +387,9 @@ public:
     // draft()'s first iteration already wrote drafter row P from exactly (tokens[0], d_h), the pair resync() would
     // recompute, so only rows [P + 1, P + committed) run: tokens[i] with hrows[i - 1]. Leaves d_h = hrows[committed-1].
     // Not for prefill or after a forward_chunk (draft() has not written row P then): use resync().
+    // rope_delta: as in draft() (the committed rows are text, so they share one offset).
     void resync_after_draft(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows,
-                            int committed, int P) {
+                            int committed, int P, int rope_delta = 0) {
         if (committed < 1 || committed > MAX_DRAFT + 1 || P < 0 || P + committed > t.max_ctx)
             throw std::runtime_error("qwen35 MTP: bad decode resync range");
         const size_t E = static_cast<size_t>(t.n_embd);
@@ -378,7 +397,7 @@ public:
         if (rest > 0) {
             q.memcpy(d_tok, tokens + 1, sizeof(int32_t) * static_cast<size_t>(rest));
             q.memcpy(d_hin, hrows, static_cast<size_t>(rest) * E * sizeof(float));
-            run_resync_block(q, tok_embd, d_hin, rest, P + 1);
+            run_resync_block(q, tok_embd, d_hin, rest, P + 1, rope_delta);
         }
         q.memcpy(d_h, hrows + static_cast<size_t>(rest) * E, E * sizeof(float));
         if (rest > 0) q.wait_and_throw();   // `tokens` is host memory owned by the caller
@@ -386,14 +405,15 @@ public:
 
     // Greedy chain of k drafts from cur_tok at target position P (d_h = target row P-1). Drafter K/V rows
     // [P, P + k) are written speculatively; the caller's resync overwrites the committed ones with target h rows.
+    // rope_delta: the target's M-RoPE offset for the text rows P.. (0 without a picture since reset).
     void draft(sycl::queue& q, const DevWeight& tok_embd, const DevWeight& lm_head, int32_t cur_tok, int P, int k,
-               int32_t* out) {
+               int32_t* out, int rope_delta = 0) {
         const size_t E = static_cast<size_t>(t.n_embd);
         int32_t tok = cur_tok;
         q.memcpy(d_hin, d_h, E * sizeof(float));
         for (int i = 0; i < k; ++i) {
             q.memcpy(d_tok, &tok, sizeof(int32_t));
-            run_block(q, tok_embd, d_hin, 1, P + i);
+            run_block(q, tok_embd, d_hin, 1, P + i, rope_delta);
             launch_rmsnorm(q, d_x, head_norm, d_hin, 1, t.n_embd, t.rms_eps);   // h' feeds the next draft
             launch_gemm(q, lm_head.type, lm_head.ptr, d_hin, d_logits, draft_vocab, t.n_embd, 1);
             launch_argmax(q, d_logits, draft_vocab, d_argmax);
