@@ -8931,7 +8931,8 @@ private:
     // layers consume contiguous same-slot runs and retain their intermediate ring states.
     template<class BeforeHead, class AfterHead>
     void run_wide_target(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
-                         int B, int32_t* out_next_tokens, BeforeHead&& before_head, AfterHead&& after_head) {
+                         int B, int32_t* out_next_tokens, BeforeHead&& before_head, AfterHead&& after_head,
+                         bool skip_head = false) {
         int avg_pos = 0;
         for (int i = 0; i < B; ++i) avg_pos += pos_arr[i];
         avg_pos /= B;
@@ -8963,12 +8964,21 @@ private:
                                       async_ple_started, slots, pos_arr, /*wide=*/true);
             }
             before_head(r);
+            if (skip_head) {
+                // Wave-14A (#128 arm A): no row reads its next token. The trunk (and any blk.40 commit queued by
+                // before_head) already wrote every slot's KV/GDN/QSA/PLE state; drain the in-order queue so the
+                // PLE / token / slot uploads are complete before the host staging buffers are reused.
+                devs[r].q.wait_and_throw();
+                if (has_ple) ple_ev_valid[r] = 0;
+                if (r == 0) std::fill_n(out_next_tokens, B, int32_t{-1});
+                return;
+            }
             int32_t local_out[MAX_WIDE_SLOTS]{};
             {
                 ::b70::VerifyScope exact(wide_spec_layout());
                 run_lm_head_argmax_rank(r, false, 0, B, local_out, true);
             }
-            if (has_ple && tp == 1 && r == 0) ple_ev_valid[0] = 0; // In-order queue synced at argmax -> PLE upload complete!
+            if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0; // In-order queue synced at argmax -> PLE upload complete!
             after_head(r, local_out);
             if (r == 0) {
                 std::memcpy(out_next_tokens, local_out, sizeof(int32_t) * static_cast<size_t>(B));
@@ -9115,6 +9125,86 @@ private:
 public:
     void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
                             int B, int32_t* out_next_tokens) override {
+        forward_wide_batch_impl(tokens, slots, pos_arr, B, out_next_tokens, /*skip_head=*/false);
+    }
+
+    // Wave-14A (#128 arm A): a tick whose rows are all non-final prompt rows runs the full wide trunk (every
+    // slot's KV/GDN/QSA/PLE/MTP state advances exactly as in W) and skips hc_head + lm_head + argmax.
+    // B70_WIDE_SKIP_UNUSED_LM=0 keeps the head for A/B timing; outputs are then the W tokens.
+    bool supports_wide_mask() const override { return true; }
+    void forward_wide_batch_masked(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                                   int B, const uint8_t* needs_logits, int32_t* out_tokens) override {
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        bool any_needed = (needs_logits == nullptr);
+        for (int b = 0; !any_needed && b < B; ++b) any_needed = needs_logits[b] != 0;
+        forward_wide_batch_impl(tokens, slots, pos_arr, B, out_tokens, skip_unused && !any_needed && B > 0);
+    }
+
+    // Wave-14A (#128 arm B): rows per trunk pass of one slot's prompt chunk. The wide speculative layout already
+    // runs contiguous same-slot rows through the trunk (WM verify: recurrent layers keep one ring slab per row),
+    // so a chunk reuses exactly that shape with every row committed. Plain wide layout indexes per-row slot state
+    // through d_slots/d_pos with one row per slot, so it does not offer slot prefill.
+    int slot_chunk_rows() const noexcept {
+        return std::min(std::min(n_state_slabs, MV_MAX), std::min(MAX_WIDE_SLOTS, MAX_WIDE_MTP_SLOTS * MV_MAX));
+    }
+    bool supports_slot_prefill() const noexcept override {
+        return wide_slots > 1 && wide_spec_layout() && slot_chunk_rows() >= 2;
+    }
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
+        if (!tokens || M <= 0) throw std::invalid_argument("Qwen4 slot prefill: empty chunk");
+        if (slot < 0 || slot >= wide_slots)
+            throw std::out_of_range("Qwen4 slot prefill: slot out of bounds: " + std::to_string(slot));
+        const int max_wide_pos = std::min(slot_ctx, top_k + kpool - 1);
+        if (pos0 < 0 || M > max_wide_pos - pos0)
+            throw std::out_of_range("Qwen4 slot prefill: rows [" + std::to_string(pos0) + ", " +
+                                    std::to_string(pos0 + M) + ") exceed limit " + std::to_string(max_wide_pos));
+        if (pos0 != 0 && static_cast<size_t>(pos0) != slot_token_history[slot].size())
+            throw std::invalid_argument("Qwen4 slot prefill must continue the slot or restart at zero");
+        validate_token_ids(tokens, M, cfg.vocab_size);
+
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        const int cap = slot_chunk_rows();
+        int32_t last = -1;
+        int done = 0;
+        while (done < M) {
+            const int pos = pos0 + done;
+            // Position zero restarts the slot; keep that row on the proven 1-row W shape.
+            const int rows = (pos == 0) ? 1 : std::min(cap, M - done);
+            const bool final_rows = done + rows == M;
+            const bool want = compute_logits && final_rows;
+            last = slot_chunk_pass(slot, pos, tokens + done, rows, skip_unused && !want);
+            done += rows;
+        }
+        return compute_logits ? last : -1;
+    }
+
+private:
+    // One trunk pass of `rows` contiguous rows of `slot` starting at `pos`: WM's full-accept shape with no
+    // drafts (blk.40 KV for every row, like W's commit), followed by the same slot advance as WM.
+    int32_t slot_chunk_pass(int slot, int pos, const int32_t* toks, int rows, bool skip_head) {
+        std::array<int32_t, MAX_WIDE_SLOTS> row_slots{}, row_pos{}, predicted{};
+        for (int i = 0; i < rows; ++i) {
+            row_slots[i] = slot;
+            row_pos[i] = pos + i;
+        }
+        if (df2) prepare_wide_df2_slot(slot, pos, true);
+        if (has_ple) compute_ple_rows_window(pos, toks, rows, ple_rows_buf.data(), slot);
+        std::array<int, MAX_WIDE_MTP_SLOTS + 1> offsets{};
+        std::array<int, MAX_WIDE_MTP_SLOTS> accepted{}, drafted{};
+        offsets[0] = 0;
+        offsets[1] = rows;
+        accepted[0] = rows - 1;
+        run_wide_target(toks, row_slots.data(), row_pos.data(), rows, predicted.data(), [&](int r) {
+            commit_wide_rows_rank(r, toks, row_slots.data(), row_pos.data(), offsets.data(),
+                                  accepted.data(), drafted.data(), 1);
+        }, [](int, const int32_t*) {}, skip_head);
+        advance_wide_slots(toks, row_slots.data(), row_pos.data(), offsets.data(), accepted.data(), 1);
+        return skip_head ? -1 : predicted[rows - 1];
+    }
+
+    void forward_wide_batch_impl(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                                 int B, int32_t* out_next_tokens, bool skip_head) {
         if (!out_next_tokens) throw std::invalid_argument("Missing wide output buffer");
         validate_wide_rows(tokens, slots, pos_arr, B);
         if (df2 && wide_slots > 1)
@@ -9135,7 +9225,7 @@ public:
             // The trunk hidden is ready and plain W commits all rows. Queue blk.40
             // before the target head so its existing argmax readback drains both.
             if (commit) commit_wide_rows_rank(r, tokens, slots, pos_arr, offsets.data(), zero.data(), zero.data(), B);
-        }, [](int, const int32_t*) {});
+        }, [](int, const int32_t*) {}, skip_head);
         if (commit) {
             advance_wide_slots(tokens, slots, pos_arr, offsets.data(), zero.data(), B);
         } else {
@@ -9148,6 +9238,7 @@ public:
         }
     }
 
+public:
     void forward_wide_batch_mtp(const int32_t* cur_tokens, const int32_t* slots, const int32_t* positions,
                                 const int32_t* max_new, int B, std::vector<std::vector<int32_t>>& out_tokens,
                                 int* out_drafted = nullptr, int* out_accepted = nullptr) override {

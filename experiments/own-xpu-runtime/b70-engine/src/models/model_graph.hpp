@@ -139,6 +139,22 @@ public:
     ) {
         throw std::runtime_error("Wide-batch multi-sequence decode not implemented for this graph");
     }
+    // Wave-14A (#128 arm A): needs_logits[b] == 0 marks a row whose next token is discarded (a non-final prompt
+    // row). A graph may skip its head when no row needs logits and then writes -1 for every row. nullptr = all
+    // rows need logits. The default ignores the mask, so every graph keeps its exact W behaviour.
+    virtual bool supports_wide_mask() const { return false; }
+    virtual void forward_wide_batch_masked(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                                           int B, const uint8_t* needs_logits, int32_t* out_tokens) {
+        (void)needs_logits;
+        forward_wide_batch(tokens, slots, pos_arr, B, out_tokens);
+    }
+    // Wave-14A (#128 arm B): feed M contiguous prompt tokens [pos0, pos0 + M) to one wide slot without touching
+    // any other slot. Returns the next token after the last row when compute_logits, else -1.
+    virtual bool supports_slot_prefill() const noexcept { return false; }
+    virtual int32_t prefill_slot_chunk(int /*slot*/, int /*pos0*/, const int32_t* /*tokens*/, int /*M*/,
+                                       bool /*compute_logits*/) {
+        throw std::runtime_error("slot prefill unsupported");
+    }
     virtual bool supports_wide_mtp() const { return false; }
     // Each output row contains the verified continuation for its input slot.
     // The optional counts are totals across this call's slots.

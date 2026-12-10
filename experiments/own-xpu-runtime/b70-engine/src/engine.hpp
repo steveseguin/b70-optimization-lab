@@ -370,6 +370,30 @@ public:
         cur_pos = graph->current_pos();
     }
 
+    // Wave-14A (#128): W with a per-row logits mask (rows with need 0 may come back as -1).
+    void decode_wide_masked(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                            const std::vector<int32_t>& pos_arr, const std::vector<uint8_t>& needs_logits,
+                            std::vector<int32_t>& out_next) {
+        if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() ||
+            needs_logits.size() != tokens.size() || tokens.size() > MAX_WIDE_BATCH) {
+            throw std::invalid_argument("decode_wide_masked: invalid token, slot, position or mask vector length");
+        }
+        const int B = static_cast<int>(tokens.size());
+        out_next.resize(B);
+        graph->forward_wide_batch_masked(tokens.data(), slots.data(), pos_arr.data(), B, needs_logits.data(),
+                                         out_next.data());
+        cur_pos = graph->current_pos();
+    }
+
+    // Wave-14A (#128): M contiguous prompt tokens for one wide slot.
+    int32_t prefill_slot_chunk(int slot, int pos0, const std::vector<int32_t>& tokens, bool compute_logits) {
+        if (tokens.empty()) throw std::invalid_argument("prefill_slot_chunk: empty chunk");
+        const int32_t next = graph->prefill_slot_chunk(slot, pos0, tokens.data(), static_cast<int>(tokens.size()),
+                                                       compute_logits);
+        cur_pos = graph->current_pos();
+        return next;
+    }
+
     void decode_wide_mtp(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                          const std::vector<int32_t>& pos_arr, const std::vector<int32_t>& max_new_arr,
                          std::vector<std::vector<int32_t>>& out_tokens,

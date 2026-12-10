@@ -241,7 +241,10 @@ class P2pArgTest(unittest.TestCase):
 class WidePipe(server.EngineWorker):
     """Exercise the real READY/command/reply parser with a deterministic greedy model."""
 
-    def __init__(self, *, mtp=2, advertised=True, ctx=32, dflash_spec=0, prefill_window=0):
+    def __init__(self, *, mtp=2, advertised=True, ctx=32, dflash_spec=0, prefill_window=0, caps=None):
+        # caps: optional @@CAP tokens (e.g. "wide_mask=1 slot_chunk=1"); None = a legacy bundle without @@CAP.
+        self._cap_line = f"@@CAP g2=1 {caps}\n".encode() if caps is not None else None
+        self.on_wide = None
         flag = "" if advertised is None else f" wide_mtp={int(advertised)}"
         kind = "dflash2" if dflash_spec else "mtp"
         self.reply = (f"@@READY arch=qwen4exp ctx={ctx} eos=999 slots=2 "
@@ -254,12 +257,27 @@ class WidePipe(server.EngineWorker):
                              slots=2, dflash="drafter" if dflash_spec else "", dflash_spec=dflash_spec)
 
     def _readline_bytes(self):
+        if self._cap_line is not None:
+            line, self._cap_line = self._cap_line, None
+            return line
         reply, self.reply = self.reply, None
         return reply
 
     def _write_all(self, data):
         fields = data.decode("ascii").split()
         cmd = fields[0]
+        if cmd in ("WN", "WC") and self.on_wide:
+            override = self.on_wide(cmd)
+            if override is not None:
+                self.commands.append((cmd, fields[1:]))
+                self.reply = override
+                return
+        if cmd == "WC":
+            slot, pos0, need = int(fields[1]), int(fields[2]), int(fields[3])
+            toks = [int(t) for t in fields[4].split(",")]
+            self.commands.append((cmd, (slot, pos0, need, toks)))
+            self.reply = f"@@WCOK {toks[-1] + 1 if need else -1} 0.50\n".encode()
+            return
         if cmd == "S":
             self.commands.append((cmd, fields[1:]))
             self.reply = b"@@OK\n"
@@ -286,6 +304,12 @@ class WidePipe(server.EngineWorker):
         if cmd == "W":
             tokens = [str(tok + 1) for _, _, tok in rows]
             label = "@@WTOK"
+        elif cmd == "WN":
+            # A real engine skips the head (all -1) only when no row needs logits.
+            skip = not any(need for *_, need in rows)
+            toks = ",".join("-1" if skip else str(tok + 1) for _, _, tok, _ in rows)
+            self.reply = f"@@WOK {toks} 0.25\n".encode()
+            return
         elif cmd == "WM":
             if self.on_wm:
                 override = self.on_wm()
@@ -673,6 +697,119 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(obj["choices"][0]["text"], "AB")
         self.assertEqual(obj["choices"][0]["finish_reason"], "stop")
         self.assertEqual(obj["usage"]["completion_tokens"], 2)
+
+
+class WideMaskAndChunkTest(unittest.TestCase):
+    """Wave-14A (#128): WN zero-demand head skip, WC one-slot prompt chunks, legacy fallback."""
+
+    def scheduler(self, worker, env=None):
+        with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0", **(env or {})}):
+            sched = server.ContinuousBatchScheduler(worker)
+        self.addCleanup(sched.close)
+        return sched
+
+    def result(self, req):
+        return WideMtpServingTest.result(self, req)
+
+    def test_wn_marks_only_final_prompt_and_decode_rows(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=0")
+        sched = self.scheduler(worker)
+        self.assertEqual(self.result(sched.submit([1, 2, 3], 2, [])), ([4, 5], "length"))
+        self.assertEqual(worker.commands, [
+            ("WN", [(0, 0, 1, 0)]), ("WN", [(0, 1, 2, 0)]), ("WN", [(0, 2, 3, 1)]), ("WN", [(0, 3, 4, 1)]),
+        ])
+        self.assertTrue(sched.stats()["wide_mask"])
+        self.assertEqual(sched.stats()["wide_chunk_steps"], 0)
+
+    def test_wn_mixed_rows_keep_decoder_tokens(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1")
+        sched = self.scheduler(worker)
+        with sched._cond:
+            decode = sched.submit([10], 4, [])
+            prefill = sched.submit([20, 21, 22], 2, [])
+        self.assertEqual(self.result(decode), ([11, 12, 13, 14], "length"))
+        self.assertEqual(self.result(prefill), ([23, 24], "length"))
+        mixed = [rows for cmd, rows in worker.commands if cmd == "WN" and len(rows) == 2]
+        self.assertTrue(mixed)
+        first = mixed[0]
+        self.assertEqual(first[0][3], 1)                 # slot 0 prompt [10] is final -> need 1
+        self.assertEqual(first[1], (prefill.slot, 0, 20, 0))
+        self.assertEqual({cmd for cmd, _ in worker.commands}, {"WN"})
+
+    def test_wc_chunks_interleave_with_live_decoder(self):
+        worker = WidePipe(mtp=2, caps="wide_mask=1 slot_chunk=1")
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "3"})
+        long_prompt = list(range(100, 108))                # 8 prompt tokens
+        with sched._cond:
+            decode = sched.submit([50], 9, [])
+            prefill = sched.submit(long_prompt, 2, [])
+        self.assertEqual(self.result(decode), (list(range(51, 60)), "length"))
+        self.assertEqual(self.result(prefill), ([108, 109], "length"))
+        chunks = [rows for cmd, rows in worker.commands if cmd == "WC"]
+        # 3 + 3 rows by WC, then fewer than two prompt tokens left: the last two go through WC final / WN.
+        self.assertEqual([(s, p, len(t)) for s, p, _, t in chunks][:2], [(prefill.slot, 0, 3), (prefill.slot, 3, 3)])
+        fed = [tok for _, _, _, toks in chunks for tok in toks]
+        self.assertEqual(fed, long_prompt[:len(fed)])
+        for slot, pos0, need, toks in chunks:
+            self.assertEqual(need, int(pos0 + len(toks) == len(long_prompt)))
+        # The decoder kept moving between the prompt chunks.
+        order = [cmd for cmd, _ in worker.commands]
+        first_wc, second_wc = [i for i, cmd in enumerate(order) if cmd == "WC"][:2]
+        self.assertIn("WM", order[first_wc + 1:second_wc])
+        stats = sched.stats()
+        self.assertGreaterEqual(stats["wide_chunk_steps"], 2)
+        self.assertEqual(stats["wide_prefill_positions"], len(long_prompt) + 1)
+
+    def test_wc_final_chunk_emits_first_token_and_honours_stop(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64"})
+        self.assertEqual(self.result(sched.submit([5, 6, 7, 8], 3, [])), ([9, 10, 11], "length"))
+        self.assertEqual(worker.commands[0], ("WC", (0, 0, 1, [5, 6, 7, 8])))
+        self.assertEqual([cmd for cmd, _ in worker.commands[1:]], ["WN", "WN"])
+        stopped = sched.submit([5, 6, 7, 8], 3, [9])
+        self.assertEqual(self.result(stopped), ([], "stop"))
+
+    def test_chunk_disabled_or_unadvertised_falls_back(self):
+        cases = (
+            ({"caps": "wide_mask=1 slot_chunk=1"}, {"B70_WIDE_PREFILL_CHUNK": "0"}, {"WN"}),
+            ({"caps": "wide_mask=1 slot_chunk=0"}, {}, {"WN"}),
+            ({"caps": "sampling=0"}, {}, {"W"}),
+            ({}, {}, {"W"}),
+        )
+        for options, env, expected in cases:
+            with self.subTest(options=options, env=env):
+                worker = WidePipe(mtp=0, **options)
+                sched = self.scheduler(worker, env)
+                self.assertEqual(self.result(sched.submit([1, 2, 3, 4], 2, [])), ([5, 6], "length"))
+                self.assertEqual({cmd for cmd, _ in worker.commands}, expected)
+
+    def test_rejects_bad_wn_and_wc_replies(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
+        for reply in (b"@@WTOK 1 0.1", b"@@WOK 1,2 0.1", b"@@WOK -1 0.1", b"@@WOK 1", b"@@WOK x 0.1",
+                      b"@@ERR needs_reset"):
+            with self.subTest(reply=reply):
+                worker.on_wide = lambda _cmd, r=reply: r
+                with self.assertRaises(RuntimeError):
+                    worker.wide_step_masked([(0, 3, 10, 1)])
+        for reply in (b"@@WCOK -1 0.1", b"@@WCOK 5", b"@@WOK 5 0.1", b"@@WCOK -2 0.1", b"@@ERR no_slot_chunk"):
+            with self.subTest(reply=reply):
+                worker.on_wide = lambda _cmd, r=reply: r
+                with self.assertRaises(RuntimeError):
+                    worker.wide_chunk_step(0, 0, [1, 2], True)
+        worker.on_wide = lambda _cmd: b"@@WCOK -1 0.1\n"
+        self.assertEqual(worker.wide_chunk_step(0, 0, [1, 2], False), -1)
+        worker.on_wide = lambda _cmd: b"@@WOK -1,7 0.1\n"
+        self.assertEqual(worker.wide_step_masked([(0, 3, 10, 0), (1, 0, 6, 1)]), [-1, 7])
+
+    def test_failed_chunk_fails_all_active_slots_and_resets(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
+        worker.on_wide = lambda cmd: b"@@ERR failed WC: synthetic\n" if cmd == "WC" else None
+        sched = self.scheduler(worker)
+        with self.assertRaisesRegex(RuntimeError, "synthetic"):
+            self.result(sched.submit([1, 2, 3], 2, []))
+        self.assertIn(("R", []), worker.commands)
+        worker.on_wide = None
+        self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
 
 
 class HttpTokenizerLockTest(unittest.TestCase):

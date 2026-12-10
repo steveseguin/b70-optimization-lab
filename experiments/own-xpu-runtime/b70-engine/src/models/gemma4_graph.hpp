@@ -11,8 +11,14 @@
 //     replicated router / norms / residual, ONE FP32 allreduce per attention half and ONE per FFN half (the MoE layer
 //     packs [dense partial | MoE partial] into a single 2 * M * E collective, each branch summed before its own
 //     post-norm). Direct GPU P2P (TPAllReduce::init_p2p, B70_TP_P2P / --p2p) with the host AVX-512F path as the
-//     fallback; both sum in the same pairwise order, so P2P is 0-ULP against --p2p off. lm_head, sampler and the
-//     gemma4-assistant MTP drafter stay on rank 0 (the drafter's two shared K/V layers run whole on rank 0).
+//     fallback; both sum in the same pairwise order, so P2P is 0-ULP against --p2p off. The sampler and the
+//     gemma4-assistant MTP drafter's trunk stay on rank 0 (the drafter's two shared K/V layers run whole on rank 0).
+//   - Wave-14A: TP > 1 vocab-shards the target lm_head (B70_GEMMA4_LM_SHARD, default 1): rank r scores rows
+//     [r * v_local, (r + 1) * v_local) of the (tied) head with its own output_norm; greedy merges per-rank argmax
+//     (lowest global id among equal maxima), sampling uses sampler::sample_rows_tp. The drafter's 262K lm_head is
+//     sharded the same way (gemma4_mtp.hpp, B70_GEMMA4_MTP_LM_SHARD). Dense FFN gate + up are stacked into one
+//     [2 * ff_local, n_embd] weight (B70_GEMMA4_FUSE_GU, default 1; only where the GEMM dispatch class of N and 2N
+//     matches, so every row keeps its reduction order; =2 forces it, =0 keeps two weights).
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
@@ -77,6 +83,8 @@ public:
 
         // Dense (or parallel shared) FFN
         DevWeight wgate, wup, wdown;
+        DevWeight wgu;                      // Wave-14A: stacked [gate; up] rows [2 * n_ff, n_embd] (fused_gu)
+        bool fused_gu = false;              // wgate / wup stay empty then
 
         // Gemma 4 E4B/E2B Per-Layer Embeddings (PLE)
         DevWeight ple_inp_gate;             // blk.l.inp_gate.weight [E, E_ple]
@@ -158,6 +166,13 @@ public:
         int32_t* d_exp_ids_loc = nullptr;
         TpP2pDoubleBuffer p2p_partial;
         float* d_partial = nullptr;
+        // Wave-14A vocab-sharded lm_head (lm_shard only; same names as the rank-0 members)
+        DevWeight lm_head;
+        float* output_norm = nullptr;
+        float* d_logits = nullptr;     // [v_local]
+        float* d_vlogits = nullptr;    // [MAX_DRAFT + 1, v_local] (attach_mtp)
+        int32_t* d_pick_ids = nullptr; // [MAX_DRAFT + 1]
+        float* d_pick_vals = nullptr;  // [MAX_DRAFT + 1]
     };
     std::vector<PeerRank> peers;   // ranks 1 .. tp-1 (raw pointers into devs[r]'s allocations)
     TPAllReduce allreduce;          // declared after devs: released (destructor) while every queue is drained
@@ -167,10 +182,16 @@ public:
     size_t partial_elems = 0;       // FP32 elements per d_partial phase: (MoE ? 2 : 1) * MAX_PREFILL_CHUNK * E
 
     DevWeight tok_embd;
-    DevWeight lm_head;
+    DevWeight lm_head;               // rank 0's head: the whole vocab, or rows [0, v_local) when lm_shard
     float* output_norm = nullptr;
     float* rope_freqs = nullptr;
     std::vector<Layer> layers;
+    bool lm_tied = true;             // no output.weight: lm_head aliases tok_embd (never repacked)
+    bool lm_shard = false;           // Wave-14A B70_GEMMA4_LM_SHARD (TP > 1, vocab % TP == 0)
+    int v_local = 0;                 // lm_head rows per rank (vocab_size unless lm_shard)
+    int n_fused_gu = 0;              // Wave-14A: layers (rank 0) running one stacked gate+up GEMV
+    int32_t* d_pick_ids = nullptr;   // lm_shard greedy pick (rank 0)
+    float* d_pick_vals = nullptr;
 
     // Gemma 4 E4B/E2B Per-Layer Embeddings (PLE) host mmap + device projections
     std::unique_ptr<MappedFile> ple_owned_file;
@@ -249,9 +270,42 @@ public:
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
         tok_embd = dev.upload_weight(emb_ti, stage, mf_for(0));
         for (int r = 1; r < tp; ++r) peer(r).tok_embd = devs[r].upload_weight(emb_ti, stage, mf_for(r));
-        output_norm = dev.upload_f32(gguf.require("output_norm.weight"));
-        if (const TensorInfo* out_w = gguf.find("output.weight")) lm_head = dev.upload_weight(*out_w, stage, mf);
-        else                                                      lm_head = tok_embd;
+        const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
+        output_norm = dev.upload_f32(out_norm_ti);
+        const TensorInfo* out_w = gguf.find("output.weight");
+        lm_tied = out_w == nullptr;
+        // Wave-14A: TP > 1 vocab-shards lm_head. Tied (Gemma-4): every rank already holds the whole row-major
+        // tok_embd for its embedding lookup, so rank r's shard is a view of rows [r * v_local, (r + 1) * v_local)
+        // (0 B extra VRAM). Untied: each rank uploads only its row slice. Rows are scored by the same GEMV family
+        // as the whole head (row-local arithmetic; N stays >= 16384 at TP <= 4 for a 262K vocab).
+        const size_t tied_shard_bytes = (cfg.vocab_size % std::max(tp, 1)) == 0
+                                            ? static_cast<size_t>(cfg.vocab_size / std::max(tp, 1)) * tok_embd.row_bytes
+                                            : 0;
+        const bool tied_view_ok = tok_embd.n_experts == 1 && tok_embd.N == cfg.vocab_size && tok_embd.row_bytes > 0 &&
+                                  tok_embd.nbytes == tok_embd.row_bytes * static_cast<size_t>(cfg.vocab_size) &&
+                                  tied_shard_bytes > 0 && (tied_shard_bytes % 64u) == 0;
+        lm_shard = tp > 1 && (cfg.vocab_size % tp) == 0 && (cfg.vocab_size / tp) >= 16384 &&
+                   (out_w != nullptr || tied_view_ok) && env_flag("B70_GEMMA4_LM_SHARD", true);
+        v_local = lm_shard ? cfg.vocab_size / tp : cfg.vocab_size;
+        if (lm_shard) {
+            for (int r = 0; r < tp; ++r) {
+                DevWeight& rlm = r == 0 ? lm_head : peer(r).lm_head;
+                if (r > 0) peer(r).output_norm = devs[r].upload_f32(out_norm_ti);
+                if (out_w) {
+                    rlm = devs[r].upload_weight_row_slice(*out_w, r * v_local, v_local, stage, mf);
+                } else {
+                    rlm = r == 0 ? tok_embd : peer(r).tok_embd;
+                    rlm.ptr += static_cast<size_t>(r) * tied_shard_bytes;
+                    rlm.N = v_local;
+                    rlm.expert_bytes = tied_shard_bytes;
+                    rlm.nbytes = tied_shard_bytes;
+                }
+            }
+        } else if (out_w) {
+            lm_head = dev.upload_weight(*out_w, stage, mf);
+        } else {
+            lm_head = tok_embd;
+        }
         if (const TensorInfo* rf = gguf.find("rope_freqs.weight")) {
             rope_freqs = dev.upload_f32(*rf);
             for (int r = 1; r < tp; ++r) peer(r).rope_freqs = devs[r].upload_f32(*rf);
@@ -339,6 +393,8 @@ public:
         init_vmm_kv();
 
         int max_q_dim = 0, max_kv_dim = 0, max_ff = tp == 1 ? cfg.n_ff : 0;
+        int max_gate_ff = max_ff;   // d_gate holds [gate | up] rows for a fused_gu layer
+        const int fuse_gu_mode = env_int("B70_GEMMA4_FUSE_GU", 1);   // 0 off, 1 dispatch-class safe, 2 forced
         const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         for (int l = 0; l < cfg.n_layers; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
@@ -358,6 +414,10 @@ public:
                                          " is not divisible by TP=" + std::to_string(tp));
             }
             const int ff_loc = ff_full / tp;
+            // Wave-14A: [gate; up] rows stacked into one [2 * ff_loc, n_embd] weight -> one GEMV + fused GeGLU.
+            const bool fuse_gu = fuse_gu_mode > 0 && gate.type == up.type && fusable_gu_type(gate.type) &&
+                                 gate.host_ptr && up.host_ptr &&
+                                 (fuse_gu_mode >= 2 || fuse_gu_dispatch_safe(ff_loc));
 
             for (int r = 0; r < tp; ++r) {
             DeviceContext& d = devs[r];
@@ -400,17 +460,37 @@ public:
                 lw.has_wv = gguf.find(pre + "attn_v.weight") != nullptr;
             }
 
-            if (tp == 1) {
+            if (fuse_gu) {
+                DevWeight w;
+                w.type = gate.type;
+                w.K = static_cast<int>(gate.ne[0]);
+                w.N = 2 * ff_loc;
+                w.n_experts = 1;
+                w.row_bytes = ggml_row_bytes(gate.type, gate.ne[0]);
+                w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+                w.nbytes = w.expert_bytes;
+                w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+                const size_t half = w.row_bytes * static_cast<size_t>(ff_loc);
+                const size_t src_off = static_cast<size_t>(r) * half;   // rows [r * ff_loc, (r + 1) * ff_loc)
+                d.upload_bytes_staged(w.ptr, gate.host_ptr + src_off, half, stage, mf_r);
+                d.upload_bytes_staged(w.ptr + half, up.host_ptr + src_off, half, stage, mf_r);
+                lw.wgu = w;
+                lw.fused_gu = true;
+                lw.n_ff = ff_loc;
+                if (r == 0) ++n_fused_gu;
+            } else if (tp == 1) {
                 lw.wgate = d.upload_weight(gate, stage, mf_r);
                 lw.wup   = d.upload_weight(up, stage, mf_r);
-                lw.wdown = d.upload_weight(down, stage, mf_r);
+                lw.n_ff  = lw.wgate.N;
             } else {
                 lw.wgate = d.upload_weight_row_slice(gate, r * ff_loc, ff_loc, stage, mf_r);
                 lw.wup   = d.upload_weight_row_slice(up,   r * ff_loc, ff_loc, stage, mf_r);
-                lw.wdown = d.upload_weight_col_slice(down, r * ff_loc, ff_loc, stage, mf_r);
+                lw.n_ff  = lw.wgate.N;
             }
-            lw.n_ff  = lw.wgate.N;
-            max_ff   = std::max(max_ff, lw.n_ff);
+            lw.wdown = tp == 1 ? d.upload_weight(down, stage, mf_r)
+                               : d.upload_weight_col_slice(down, r * ff_loc, ff_loc, stage, mf_r);
+            max_ff      = std::max(max_ff, lw.n_ff);
+            max_gate_ff = std::max(max_gate_ff, lw.fused_gu ? 2 * lw.n_ff : lw.n_ff);
 
             if (has_ple) {   // TP = 1 only (validate_tp)
                 lw.ple_inp_gate = d.upload_weight(gguf.require(pre + "inp_gate.weight"), stage, mf_r);
@@ -480,13 +560,34 @@ public:
         }
 
         for (int r = 0; r < tp; ++r) repack_planar_weights(r);
+        {
+            const char* gu_type = "-";
+            for (const Layer& lw : layers) if (lw.fused_gu) { gu_type = ggml_type_name(lw.wgu.type); break; }
+            std::fprintf(stderr, "[Gemma4] Wave-14A: fuse_gu=%s (%d/%d layers, %s; B70_GEMMA4_FUSE_GU=%d) lm_head=%s "
+                                 "(%d rows/rank)\n",
+                         n_fused_gu > 0 ? "on" : "off", n_fused_gu, cfg.n_layers, gu_type, fuse_gu_mode,
+                         lm_shard ? "vocab-sharded" : (tp > 1 ? "rank 0" : "whole"), v_local);
+        }
 
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
-        // Single-sequence calls score one row; wide calls reject B > wide_slots.
-        d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
+        // Single-sequence calls score one row; wide calls reject B > wide_slots. lm_shard (TP > 1, one sequence):
+        // every rank holds only its [v_local] shard row.
+        if (lm_shard) {
+            d_logits = dev.alloc_dev<float>(static_cast<size_t>(v_local));
+            d_pick_ids = dev.alloc_dev<int32_t>(Gemma4Mtp::MAX_DRAFT + 1);
+            d_pick_vals = dev.alloc_dev<float>(Gemma4Mtp::MAX_DRAFT + 1);
+            for (int r = 1; r < tp; ++r) {
+                auto& pr = peer(r);
+                pr.d_logits = devs[r].alloc_dev<float>(static_cast<size_t>(v_local));
+                pr.d_pick_ids = devs[r].alloc_dev<int32_t>(Gemma4Mtp::MAX_DRAFT + 1);
+                pr.d_pick_vals = devs[r].alloc_dev<float>(Gemma4Mtp::MAX_DRAFT + 1);
+            }
+        } else {
+            d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
+        }
         if (has_ple) {
             h_ple_stage.resize(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
             d_ple_tok  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
@@ -513,7 +614,7 @@ public:
             rk.d_k    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
             rk.d_v    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
             rk.d_attn = d.alloc_dev<float>(chunk * max_q_dim);
-            rk.d_gate = d.alloc_dev<float>(chunk * max_ff);
+            rk.d_gate = d.alloc_dev<float>(chunk * max_gate_ff);
             rk.d_up   = d.alloc_dev<float>(chunk * max_ff);
             rk.d_act  = d.alloc_dev<float>(chunk * max_ff);
             if (has_moe) {
@@ -561,9 +662,11 @@ public:
         if (tp > 1) {
             int whole = 0;
             for (const Layer& lw : layers) whole += lw.n_heads == cfg.n_heads ? 1 : 0;
-            std::fprintf(stderr, "[Gemma4] TP=%d: %d q heads, %d experts, rank-0 lm_head; %d layer(s) whole on rank 0 "
+            std::fprintf(stderr, "[Gemma4] TP=%d: %d q heads, %d experts, lm_head %s; %d layer(s) whole on rank 0 "
                                  "(MTP shared K/V); VRAM per card:",
-                         tp, cfg.n_heads / tp, exp_local, whole);
+                         tp, cfg.n_heads / tp, exp_local,
+                         lm_shard ? (lm_tied ? "vocab-sharded (tied tok_embd view)" : "vocab-sharded") : "on rank 0",
+                         whole);
             for (const auto& d : devs)
                 std::fprintf(stderr, " %.2f", static_cast<double>(d.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
             std::fprintf(stderr, " GiB\n");
@@ -702,6 +805,33 @@ public:
             q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
             mtp_h_valid_ = true;
         }
+        if (lm_shard) {
+            // Every rank holds the same post-allreduce d_x; each norms its last row and scores its vocab shard.
+            {
+                Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+                for (int r = 0; r < tp; ++r) {
+                    auto& rq = devs[static_cast<size_t>(r)].q;
+                    if (r > 0) {
+                        auto& pr = peer(r);
+                        launch_rmsnorm(rq, pr.d_x + static_cast<size_t>(M - 1) * cfg.n_embd, pr.output_norm, pr.d_norm,
+                                       1, cfg.n_embd, cfg.rms_eps);
+                    }
+                    shard_lm_head(r, false, 1);
+                }
+            }
+            Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
+            int32_t next_tok = 0;
+            if (sampling_active()) {
+                const uint64_t pos = static_cast<uint64_t>(std::max(cur_pos - 1, 0));
+                const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
+                uint32_t tok = 0;
+                sampler::sample_rows_tp(shard_logits(false), 1, sampling_, &pos, hist, &tok, &sampler_scratch_);
+                next_tok = tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
+            } else {
+                sharded_argmax(false, 1, &next_tok);
+            }
+            return next_tok;
+        }
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
             launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
@@ -781,11 +911,14 @@ public:
         ti.rms_eps = cfg.rms_eps;
         ti.swa_kv = view(cfg.n_layers - 2);
         ti.full_kv = view(cfg.n_layers - 1);
-        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti);
+        // TP > 1: the drafter's 262K-row lm_head is vocab-sharded over every card (B70_GEMMA4_MTP_LM_SHARD).
+        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti, tp > 1 ? &devs : nullptr);
         const size_t rows = static_cast<size_t>(Gemma4Mtp::MAX_DRAFT + 1);
-        d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(cfg.vocab_size));
+        d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(v_local));
+        if (lm_shard)
+            for (int r = 1; r < tp; ++r) peer(r).d_vlogits = devs[r].alloc_dev<float>(rows * static_cast<size_t>(v_local));
         d_vids = dev.alloc_dev<int32_t>(rows);
-        dev.q.wait_and_throw();
+        for (auto& d : devs) d.q.wait_and_throw();
         mtp_k_ = k;
         mtp_h_valid_ = false;
         std::fprintf(stderr, "[Gemma4] spec=gemma4-mtp(k=%d) drafter=%s (assistant n_embd=%d heads=%d ff=%d, "
@@ -834,9 +967,20 @@ public:
             run_layers(toks, nullptr, nullptr, M, false, false);
             launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
-            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
-            if (cfg.final_logit_softcap > 0.0f)
-                launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
+            if (lm_shard) {
+                for (int r = 0; r < tp; ++r) {
+                    if (r > 0) {
+                        auto& pr = peer(r);
+                        launch_rmsnorm(devs[static_cast<size_t>(r)].q, pr.d_x, pr.output_norm, pr.d_norm, M, cfg.n_embd,
+                                       cfg.rms_eps);
+                    }
+                    shard_lm_head(r, true, M);
+                }
+            } else {
+                launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+                if (cfg.final_logit_softcap > 0.0f)
+                    launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
+            }
         }
         std::optional<Gemma4ProfSpan> sample_span;
         if (active_prof_) sample_span.emplace(q, active_prof_, "argmax_sample");
@@ -849,9 +993,15 @@ public:
                 hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
             }
             uint32_t picks[Gemma4Mtp::MAX_DRAFT + 1];
-            sampler::sample_rows_1rank(q, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
-                                       sampling_, abs_pos, hist, picks, &sampler_scratch_);
+            if (lm_shard)
+                sampler::sample_rows_tp(shard_logits(true), static_cast<uint32_t>(M), sampling_, abs_pos, hist, picks,
+                                        &sampler_scratch_);
+            else
+                sampler::sample_rows_1rank(q, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
+                                           sampling_, abs_pos, hist, picks, &sampler_scratch_);
             for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        } else if (lm_shard) {
+            sharded_argmax(true, M, tgt);
         } else {
             launch_argmax_batched(q, d_vlogits, M, cfg.vocab_size, d_vids);
             q.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
@@ -957,6 +1107,141 @@ private:
                          std::to_string(bl) + " for " + wd->name);
                 }
             }
+        }
+    }
+
+    // ---- Wave-14A fused dense gate + up ----
+    static constexpr bool fusable_gu_type(uint32_t t) noexcept {
+        return t == GGML_Q8_0 || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_BF16;
+    }
+    // launch_gemm / dispatch_gemv_mr pick their variant (K-split prefill XMX, kpar small-N GEMV, ESIMD decode, rows
+    // per sub-group) at N thresholds 512 / 1024 / 2048 / 4096 / 16384. The stacked weight is used only when N = ff
+    // and N = 2 * ff land on the same side of every threshold, so each gate / up row keeps the kernel (and the
+    // reduction order) it had as a separate weight. 2048 (R = 1 vs R = 2 rows per sub-group) is skipped: Q8_0 is
+    // repacked to Q8_0_P, whose R = 1 / R = 2 kernels map lanes to K identically (dispatch_gemv_mr notes the
+    // R-dependent lane map for Q6_K_P only). B70_GEMMA4_FUSE_GU=2 bypasses this check (needs an identity gate).
+    static constexpr bool fuse_gu_dispatch_safe(int ff) noexcept {
+        if (ff <= 0) return false;
+        const long long n1 = ff, n2 = 2LL * ff;
+        constexpr long long thresholds[] = {513, 1024, 4096, 16384};
+        for (long long t : thresholds)
+            if ((n1 >= t) != (n2 >= t)) return false;
+        return true;
+    }
+    // GeGLU over [M, 2 * n_ff] rows ([gate | up]); the exact expression of launch_geglu (0-ULP).
+    struct Gemma4FusedGegluKernel {
+        const float* gu;
+        float* out;
+        int M;
+        int n_ff;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const int g = static_cast<int>(it.get_global_id(0));
+            if (g >= M * n_ff) return;
+            const int m = g / n_ff, i = g - m * n_ff;
+            const float* row = gu + static_cast<size_t>(m) * (2u * static_cast<size_t>(n_ff));
+            float x = row[i];
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            float gelu = 0.5f * x * (1.0f + sycl::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+            out[g] = gelu * row[n_ff + i];
+        }
+    };
+    void dense_gate_up_geglu(sycl::queue& q, const Layer& lw, const float* x, float* gate, float* up, float* act,
+                             int M) const {
+        if (!lw.fused_gu) {
+            launch_gemm(q, lw.wgate.type, lw.wgate.ptr, x, gate, lw.n_ff, cfg.n_embd, M);
+            launch_gemm(q, lw.wup.type,   lw.wup.ptr,   x, up,   lw.n_ff, cfg.n_embd, M);
+            launch_geglu(q, gate, up, act, M, lw.n_ff);
+            return;
+        }
+        launch_gemm(q, lw.wgu.type, lw.wgu.ptr, x, gate, 2 * lw.n_ff, cfg.n_embd, M);
+        if (M == 1) {   // one row: [gate | up] is exactly launch_geglu's two-pointer layout
+            launch_geglu(q, gate, gate + lw.n_ff, act, 1, lw.n_ff);
+            return;
+        }
+        const int total = M * lw.n_ff;
+        const int wg = 256;
+        const int glob = ((total + wg - 1) / wg) * wg;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(glob), static_cast<size_t>(wg)),
+                                 Gemma4FusedGegluKernel{gate, act, M, lw.n_ff}));
+    }
+
+    // ---- Wave-14A vocab-sharded lm_head (lm_shard) ----
+    // Rank r's shard GEMV (+ softcap) from its d_norm rows into d_logits [1, v_local] or d_vlogits [M, v_local].
+    void shard_lm_head(int r, bool verify, int M) {
+        auto& rq = devs[static_cast<size_t>(r)].q;
+        const DevWeight& w = r == 0 ? lm_head : peer(r).lm_head;
+        const float* xn = r == 0 ? d_norm : peer(r).d_norm;
+        float* L = shard_logits_ptr(r, verify);
+        launch_gemm(rq, w.type, w.ptr, xn, L, v_local, cfg.n_embd, M);
+        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(rq, L, M * v_local, cfg.final_logit_softcap);
+    }
+    float* shard_logits_ptr(int r, bool verify) {
+        if (r == 0) return verify ? d_vlogits : d_logits;
+        auto& pr = peer(r);
+        return verify ? pr.d_vlogits : pr.d_logits;
+    }
+    std::vector<sampler::RankLogits> shard_logits(bool verify) {
+        std::vector<sampler::RankLogits> rl;
+        rl.reserve(static_cast<size_t>(tp));
+        for (int r = 0; r < tp; ++r)
+            rl.push_back(sampler::RankLogits{&devs[static_cast<size_t>(r)].q, shard_logits_ptr(r, verify),
+                                             static_cast<uint32_t>(v_local), static_cast<uint32_t>(r * v_local)});
+        return rl;
+    }
+    // Greedy over the vocab shards: each rank runs the argmax kernel on its rows (lowest id among equal maxima) and
+    // reads that logit back; the host keeps the lowest rank among equal maxima, i.e. the lowest global id, which is
+    // the full-vocabulary result. A NaN shard maximum (an all-NaN shard) never wins.
+    struct Gemma4LogitGatherKernel {
+        const float* L;
+        const int32_t* pid;
+        float* pval;
+        size_t V;
+        int B;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const int b = static_cast<int>(it.get_global_id(0));
+            if (b < B) {
+                const int32_t idx = pid[b];
+                const size_t clamped = (idx >= 0 && static_cast<size_t>(idx) < V) ? static_cast<size_t>(idx) : 0u;
+                pval[b] = L[static_cast<size_t>(b) * V + clamped];
+            }
+        }
+    };
+    void sharded_argmax(bool verify, int B, int32_t* out) {
+        if (B <= 0 || B > Gemma4Mtp::MAX_DRAFT + 1) throw std::runtime_error("Gemma4: bad sharded argmax rows");
+        if (v_local <= 0) throw std::runtime_error("Gemma4: invalid sharded vocab size");
+        if (tp > TP_MAX_RANKS) throw std::runtime_error("Gemma4: sharded argmax rank count");
+        int32_t ids[TP_MAX_RANKS][Gemma4Mtp::MAX_DRAFT + 1];
+        float vals[TP_MAX_RANKS][Gemma4Mtp::MAX_DRAFT + 1];
+        for (int r = 0; r < tp; ++r) {
+            auto& q = devs[static_cast<size_t>(r)].q;
+            if (!q.is_in_order()) throw std::runtime_error("Gemma4: sharded_argmax requires an in-order SYCL queue");
+            int32_t* pid = r == 0 ? d_pick_ids : peer(r).d_pick_ids;
+            float* pval = r == 0 ? d_pick_vals : peer(r).d_pick_vals;
+            const float* L = shard_logits_ptr(r, verify);
+            launch_argmax_batched(q, L, B, v_local, pid);
+            q.parallel_for(sycl::nd_range<1>(16, 16),
+                           Gemma4LogitGatherKernel{L, pid, pval, static_cast<size_t>(v_local), B});
+            q.memcpy(ids[r], pid, sizeof(int32_t) * static_cast<size_t>(B));
+            q.memcpy(vals[r], pval, sizeof(float) * static_cast<size_t>(B));
+        }
+        for (int r = 0; r < tp; ++r) devs[static_cast<size_t>(r)].q.wait_and_throw();
+        for (int b = 0; b < B; ++b) {
+            int best = 0;
+            for (int r = 1; r < tp; ++r) {
+                const float v = vals[r][b], bv = vals[best][b];
+                if (v > bv || (std::isnan(bv) && !std::isnan(v))) best = r;
+            }
+            out[b] = ids[best][b] + best * v_local;
         }
     }
 
@@ -1355,9 +1640,7 @@ private:
                 phase("dense_ffn");
                 if (!lw.is_moe) {
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, lw.n_ff, cfg.n_embd, M);
-                    launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   lw.n_ff, cfg.n_embd, M);
-                    launch_geglu(q, rk.d_gate, rk.d_up, rk.d_act, M, lw.n_ff);
+                    dense_gate_up_geglu(q, lw, rk.d_norm, rk.d_gate, rk.d_up, rk.d_act, M);
                     float* ffn_out = tp1 ? rk.d_tmp : rk.d_partial;
                     launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, ffn_out, cfg.n_embd, lw.n_ff, M);
                     if (!tp1) {
@@ -1371,9 +1654,7 @@ private:
                 } else {
                     // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1 (TP > 1: partial -> d_partial[0, M*E))
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, lw.n_ff, cfg.n_embd, M);
-                    launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   lw.n_ff, cfg.n_embd, M);
-                    launch_geglu(q, rk.d_gate, rk.d_up, rk.d_act, M, lw.n_ff);
+                    dense_gate_up_geglu(q, lw, rk.d_norm, rk.d_gate, rk.d_up, rk.d_act, M);
                     launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, tp1 ? rk.d_tmp : rk.d_partial, cfg.n_embd, lw.n_ff, M);
                     if (tp1) launch_rmsnorm(q, rk.d_tmp, lw.post_ffw_norm_1, rk.d_dense_out, M, cfg.n_embd, cfg.rms_eps);
 
@@ -1464,10 +1745,14 @@ private:
         });
     }
 
-    // Rank r's weights on devs[r] (rank 0: also PLE and an untied lm_head). TP slices repack like whole weights.
+    // Rank r's weights on devs[r] (rank 0: also PLE; an untied lm_head or its shard). TP slices repack like whole
+    // weights.
     void repack_planar_weights(int r) {
         DeviceContext& rdev = devs[static_cast<size_t>(r)];
         std::vector<Layer>& rlayers = rank_layers(r);
+        // Rank r's lm_head (rank 0's whole head, or its vocab shard when lm_shard; empty on ranks > 0 otherwise).
+        // A tied head is a view of tok_embd (row-major for launch_embed_lookup) and is never repacked.
+        DevWeight& rank_lm = r == 0 ? lm_head : peer(r).lm_head;
         struct TmpRepackGuard {
             DeviceContext& ctx_dev;
             uint8_t* ptr = nullptr;
@@ -1489,8 +1774,12 @@ private:
                 fn(lw.wk);
                 if (lw.has_wv) fn(lw.wv);
                 fn(lw.wo);
-                fn(lw.wgate);
-                fn(lw.wup);
+                if (lw.fused_gu) {
+                    fn(lw.wgu);
+                } else {
+                    fn(lw.wgate);
+                    fn(lw.wup);
+                }
                 fn(lw.wdown);
                 if (has_ple) {
                     fn(lw.ple_inp_gate);
@@ -1511,7 +1800,7 @@ private:
                 repack_q8_0_dev_weight(rdev, w, tmp.ptr, tmp.cap);
             };
             for_each_2d_layer_weight(rp);
-            if (r == 0 && lm_head.ptr != tok_embd.ptr) rp(lm_head);
+            if (!lm_tied && rank_lm.ptr) rp(rank_lm);
         }
 
         // Load-time lossless K-quant planar repacking (2D layers, untied lm_head, and 3D GeGLU MoE experts).
@@ -1535,7 +1824,7 @@ private:
                     throw std::runtime_error("Gemma4Graph: mismatched MoE gate/up weight types after planar repack");
                 }
             }
-            if (r == 0 && allow_lm && lm_head.ptr != tok_embd.ptr) rpk(lm_head);
+            if (allow_lm && !lm_tied && rank_lm.ptr) rpk(rank_lm);
         }
     }
 };
