@@ -3671,7 +3671,7 @@ def make_http_handler(
                     "observed_spec_kind": primary_eng.observed_spec_kind,
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
-                    "tokenizer": "native-cpu" if isinstance(tok, NativeEngineTokenizer) and tok.on_cpu_helper else tok_mode,
+                    "tokenizer": "native-cpu" if tok_mode == "native" and getattr(tok, "on_cpu_helper", False) is True else tok_mode,
                     "tool_dialect": active_dialect,
                     **phealth,
                 })
