@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -549,11 +550,29 @@ public:
         std::vector<float> cs(size_t(n) * HALF), sn(size_t(n) * HALF);
         float inv[HALF / 2];
         for (int j = 0; j < HALF / 2; ++j) inv[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(HALF));
+        // Each float angle depends on one axis coordinate, not on the patch.
+        // Keep the original conversion points and scatter in the same patch order.
+        const auto axis_trig = [&](int extent) {
+            std::vector<std::array<float, 2>> table(size_t(extent) * (HALF / 2));
+            for (int a = 0; a < extent; ++a)
+                for (int j = 0; j < HALF / 2; ++j) {
+                    const float ang = float(a) * inv[j];
+                    table[size_t(a) * (HALF / 2) + size_t(j)] = {
+                        float(std::cos(double(ang))), float(std::sin(double(ang)))
+                    };
+                }
+            return table;
+        };
+        const auto row_trig = axis_trig(geo.gh), col_trig = axis_trig(geo.gw);
         for (int p = 0; p < n; ++p)
-            for (int i = 0; i < HALF; ++i) {
-                const float ang = i < HALF / 2 ? float(py[size_t(p)]) * inv[i] : float(px[size_t(p)]) * inv[i - HALF / 2];
-                cs[size_t(p) * HALF + size_t(i)] = float(std::cos(double(ang)));
-                sn[size_t(p) * HALF + size_t(i)] = float(std::sin(double(ang)));
+            for (int j = 0; j < HALF / 2; ++j) {
+                const auto& row = row_trig[size_t(py[size_t(p)]) * (HALF / 2) + size_t(j)];
+                const auto& col = col_trig[size_t(px[size_t(p)]) * (HALF / 2) + size_t(j)];
+                const size_t off = size_t(p) * HALF + size_t(j);
+                cs[off] = row[0];
+                sn[off] = row[1];
+                cs[off + HALF / 2] = col[0];
+                sn[off + HALF / 2] = col[1];
             }
         q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
         q.memcpy(d_x, posv.data(), posv.size() * sizeof(float)).wait_and_throw();
