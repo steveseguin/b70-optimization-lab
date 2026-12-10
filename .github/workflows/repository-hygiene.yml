@@ -60,3 +60,9 @@ jobs:
             c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
           done
+      - name: Test Qwen4 host snapshot copy cleanup on CPU
+        working-directory: experiments/own-xpu-runtime/b70-engine
+        timeout-minutes: 2
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../shared tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+          "$RUNNER_TEMP/test-qwen4-host-cache-copy"
