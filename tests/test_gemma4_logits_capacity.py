@@ -27,6 +27,8 @@ CPP = r"""
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <array>
 
 struct Model {
     @LIMIT@
@@ -36,12 +38,30 @@ struct Model {
         size_t cells = 0;
         template<class T> T* alloc_dev(size_t count) { cells = count; return nullptr; }
     } dev;
+    std::array<Device, 4> devs;
+    struct Peer { float* d_logits = nullptr; };
+    std::array<Peer, 4> peers;
+    Peer& peer(int r) { return peers.at(r); }
     float* d_logits = nullptr;
     int wide_slots;
-    Model(int requested, int vocab) : cfg{vocab}, @SLOTS@ {
-        @ALLOC@
+    int tp;
+    bool lm_shard;
+    int v_local;
+    Model(int requested, int vocab, int ranks, bool shard)
+        : cfg{vocab}, @SLOTS@, tp(ranks), lm_shard(shard) {
+        @LOCAL@
+        @BRANCH@ {
+            @SHARD_ALLOC@
+            @PEER_LOOP@ {
+                auto& pr = peer(r);
+                @PEER_ALLOC@
+            }
+        } else {
+            @WHOLE_ALLOC@
+        }
     }
     void check_wide(int B) {
+        @TP_GUARD@
         @GUARD@
     }
 };
@@ -50,7 +70,7 @@ int main() {
     size_t checks = 0;
     for (const int vocab : {1, 257, 262144}) {
         for (const int requested : {-10, 0, 1, 2, 3, 4, 8, 31, 32, 63, 64, 65, 128}) {
-            Model graph(requested, vocab);
+            Model graph(requested, vocab, 1, false);
             const int expected = std::clamp(requested, 1, 64);
             assert(graph.wide_slots == expected);
             assert(graph.dev.cells == static_cast<size_t>(expected) * vocab);
@@ -67,6 +87,26 @@ int main() {
             }
         }
     }
+    for (const int vocab : {65536, 262144}) {
+        for (const int tp : {2, 4}) {
+            for (const int slots : {1, 8, 64}) {
+                for (const bool shard : {false, true}) {
+                    Model graph(slots, vocab, tp, shard);
+                    const auto expected = static_cast<size_t>(vocab / tp);
+                    assert(graph.dev.cells == (shard ? expected : static_cast<size_t>(slots) * vocab));
+                    for (int r = 1; r < tp; ++r)
+                        assert(graph.devs[r].cells == (shard ? expected : 0));
+                    for (int B : {1, slots}) {
+                        bool rejected = false;
+                        try { graph.check_wide(B); }
+                        catch (const std::runtime_error&) { rejected = true; }
+                        assert(rejected);
+                        ++checks;
+                    }
+                }
+            }
+        }
+    }
     std::cout << checks << " Gemma4 logits capacity cases passed\n";
 }
 """
@@ -80,10 +120,24 @@ def main():
     # closed if that source contract changes, rather than modeling stale bounds.
     assert re.findall(r"launch_gemm\(q, lm_head\.type, lm_head\.ptr, d_norm, d_logits, "
                       r"cfg\.vocab_size, cfg\.n_embd, ([^)]+)\);", source) == ["1", "B"]
+    shard = re.search(
+        r"(if \(lm_shard\)) \{\s*(d_logits = dev\.alloc_dev<float>\([^;]+\);)"
+        r"[^{}]*(for \(int r = 1; r < tp; \+\+r\)) \{\s*auto& pr = peer\(r\);\s*"
+        r"(pr\.d_logits = devs\[r\]\.alloc_dev<float>\([^;]+\);)[^{}]*\}"
+        r"\s*\} else \{\s*(d_logits = dev\.alloc_dev<float>\([^;]+\);)\s*\}",
+        source,
+    )
+    assert shard, "Gemma4 rank and whole-head logits allocation branches changed"
     cpp = (CPP.replace("@LIMIT@", capture(r"static constexpr int MAX_WIDE_BATCH = \d+;", source))
            .replace("@SLOTS@", capture(r"wide_slots\(std::max\(1, std::min\(num_slots, MAX_BATCH\)\)\)", source)
                         .replace("num_slots", "requested"))
-           .replace("@ALLOC@", capture(r"\bd_logits = dev\.alloc_dev<float>\([^;\n]+\);", source))
+           .replace("@LOCAL@", capture(r"\bv_local = lm_shard \? cfg\.vocab_size / tp : cfg\.vocab_size;", source))
+           .replace("@BRANCH@", shard[1])
+           .replace("@SHARD_ALLOC@", shard[2])
+           .replace("@PEER_LOOP@", shard[3])
+           .replace("@PEER_ALLOC@", shard[4])
+           .replace("@WHOLE_ALLOC@", shard[5])
+           .replace("@TP_GUARD@", capture(r'if \(tp > 1\) throw std::runtime_error\("Gemma4 wide batching[^;\n]+;', source))
            .replace("@GUARD@", capture(r'if \(B <= 0 \|\| B > wide_slots \|\| B > MAX_BATCH\) '
                                         r'throw std::runtime_error\("Invalid wide batch size"\);', source)))
     with tempfile.TemporaryDirectory() as directory:

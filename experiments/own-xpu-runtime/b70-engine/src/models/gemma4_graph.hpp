@@ -30,6 +30,7 @@
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
 #include "gemma4_mtp.hpp"
+#include "gemma4_vision.hpp"
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
@@ -245,6 +246,7 @@ public:
                 bool want_mtp_kv_rank0)
         : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv),
           dev(open_devices(cards)) {
+        if (cfg.vocab_size <= 0) throw std::invalid_argument("Gemma4 requires a positive vocabulary size");
         if (cfg.shared_kv_layers < 0 || cfg.shared_kv_layers >= cfg.n_layers) {
             throw std::runtime_error("Gemma4Graph: invalid shared_kv_layers=" + std::to_string(cfg.shared_kv_layers));
         }
@@ -387,7 +389,8 @@ public:
                 const bool whole = tp == 1 || (r == 0 && whole_on_rank0[l]);
                 lw.attn_skip = tp > 1 && r > 0 && whole_on_rank0[l];
                 lw.n_heads = whole ? cfg.n_heads : (lw.attn_skip ? 0 : cfg.n_heads / tp);
-                if (!whole) lw.n_kv_heads = lw.attn_skip ? 0 : lw.n_kv_heads / tp;
+                // The 12B global layers use multi-query attention. Every local query group needs the same KV head.
+                if (!whole) lw.n_kv_heads = lw.attn_skip ? 0 : std::max(1, lw.n_kv_heads / tp);
             }
         }
         init_vmm_kv();
@@ -441,13 +444,16 @@ public:
                 lw.wq = whole ? d.upload_weight(wq_ti, stage, mf_r)
                               : d.upload_weight_row_slice(wq_ti, r * q_loc, q_loc, stage, mf_r);
                 if (lw.has_kv) {
+                    const int full_kv_heads = l < static_cast<int>(cfg.layer_kv_heads.size())
+                                                ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
+                    const bool whole_kv = whole || full_kv_heads == 1;
                     const TensorInfo& wk_ti = gguf.require(pre + "attn_k.weight");
-                    lw.wk = whole ? d.upload_weight(wk_ti, stage, mf_r)
-                                  : d.upload_weight_row_slice(wk_ti, r * kv_loc, kv_loc, stage, mf_r);
+                    lw.wk = whole_kv ? d.upload_weight(wk_ti, stage, mf_r)
+                                     : d.upload_weight_row_slice(wk_ti, r * kv_loc, kv_loc, stage, mf_r);
                     if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
                         lw.has_wv = true;
-                        lw.wv = whole ? d.upload_weight(*wv_ti, stage, mf_r)
-                                      : d.upload_weight_row_slice(*wv_ti, r * kv_loc, kv_loc, stage, mf_r);
+                        lw.wv = whole_kv ? d.upload_weight(*wv_ti, stage, mf_r)
+                                         : d.upload_weight_row_slice(*wv_ti, r * kv_loc, kv_loc, stage, mf_r);
                     } else {
                         lw.has_wv = false;
                     }
@@ -710,16 +716,26 @@ public:
     // VMM K/V rows bounce through d_x; Q8_0 scale buffers are plain allocations.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Gemma4", wide_slots); }
-    bool supports_host_prefill() const override { return hc.active(wide_slots); }
+    bool supports_host_prefill() const override { return vision_ || hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
         // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
         mtp_h_valid_ = false;
+        hc.last = {};
+        if (n == 0) return -1;
+        if (!tokens) throw std::invalid_argument("Null Gemma4 prompt");
+        if (n > static_cast<size_t>(slot_ctx - cur_pos)) throw std::out_of_range("Gemma4 context limit exceeded");
+        // Validate the entire request before a cache restore or the first asynchronous copy.
+        if (first_non_vocab(tokens, n) != n) {
+            const int32_t next = forward_multimodal(tokens, n, max_chunk, true);
+            hc.last.evaluated = n;
+            return next;
+        }
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
-        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (hc.hist_ok && hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Gemma4 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -787,10 +803,18 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
-        if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
+        if (M <= 0 || !tokens) throw std::invalid_argument("Invalid Gemma4 chunk");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        if (first_non_vocab(tokens, static_cast<size_t>(M)) != static_cast<size_t>(M))
+            return forward_multimodal(tokens, static_cast<size_t>(M), MAX_PREFILL_CHUNK, compute_logits);
+        if (M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid text chunk size");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
+        return finish_chunk(tokens, M, M - 1, compute_logits);
+    }
+
+private:
+    int32_t finish_chunk(const int32_t* tokens, int M, int last_row, bool compute_logits) {
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, M);
@@ -798,7 +822,7 @@ public:
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
-        const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
+        const float* last_x = d_x + static_cast<size_t>(last_row) * cfg.n_embd;
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
         if (mtp_) {
             // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
@@ -813,7 +837,7 @@ public:
                     auto& rq = devs[static_cast<size_t>(r)].q;
                     if (r > 0) {
                         auto& pr = peer(r);
-                        launch_rmsnorm(rq, pr.d_x + static_cast<size_t>(M - 1) * cfg.n_embd, pr.output_norm, pr.d_norm,
+                        launch_rmsnorm(rq, pr.d_x + static_cast<size_t>(last_row) * cfg.n_embd, pr.output_norm, pr.d_norm,
                                        1, cfg.n_embd, cfg.rms_eps);
                     }
                     shard_lm_head(r, false, 1);
@@ -846,6 +870,7 @@ public:
         return next_tok;
     }
 
+public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
@@ -863,6 +888,7 @@ public:
                 throw std::out_of_range("Gemma4 wide position outside valid KV prefix");
             }
         }
+        validate_token_ids(tokens, B, cfg.vocab_size);  // each wide row is a separate sequence
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
         mtp_h_valid_ = false;
         ProfStep prof_step(this, prof_decode_, B);
@@ -881,6 +907,110 @@ public:
         q.wait_and_throw();
         for (int b = 0; b < B; ++b) wide_slot_len[slots[b]] = pos_arr[b] + 1;
         cur_pos = wide_slot_len[0];
+    }
+
+    void attach_vision(const std::string& mmproj) {
+        if (vision_) throw std::logic_error("Gemma4: an image encoder is already attached");
+        if (wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill requires --slots 1");
+        if (has_ple) throw std::invalid_argument("gemma4uv requires a Gemma4 target without per-layer embeddings");
+        if (cfg.head_dim_swa != 256 || cfg.swa_window <= 0 || cfg.vocab_size > picture_id0)
+            throw std::invalid_argument("Unsupported gemma4uv target attention or vocabulary");
+        if (!all_queues_in_order()) throw std::runtime_error("gemma4uv requires in-order queues");
+        size_t cap = picture_host_cap_;
+        if (const char* value = std::getenv("B70_GEMMA4_VISION_HOST_MB"); value && *value) {
+            char* end = nullptr;
+            const long mb = std::strtol(value, &end, 10);
+            if (*end || mb < 16 || mb > 65536) throw std::invalid_argument("B70_GEMMA4_VISION_HOST_MB must be 16..65536");
+            cap = size_t(mb) << 20;
+        }
+
+        std::array<size_t, TP_MAX_RANKS> allocations{}, bytes{};
+        std::array<float*, TP_MAX_RANKS> hidden{};
+        for (int r = 0; r < tp; ++r) {
+            allocations[r] = devs[r].allocs.size();
+            bytes[r] = devs[r].total_vram_bytes;
+        }
+        try {
+            auto encoder = std::make_unique<gemma4_vision::Encoder>(mmproj, dev, cfg.n_embd);
+            const int rows = std::min(slot_ctx, encoder->max_picture_rows());
+            for (int r = 0; r < tp; ++r) {
+                auto& rank = devs[r];
+                rank.allocs.reserve(rank.allocs.size() + 1);
+                hidden[r] = rank.alloc_dev<float>(size_t(rows) * cfg.n_embd);
+            }
+            dev.q.wait_and_throw();
+            picture_hidden_ = hidden;
+            vision_ = std::move(encoder);
+            picture_host_cap_ = cap;
+        } catch (...) {
+            for (int r = 0; r < tp; ++r) {
+                auto& d = devs[r];
+                try { d.q.wait(); } catch (...) {}
+                while (d.allocs.size() > allocations[r]) {
+                    sycl::free(d.allocs.back(), d.ctx);
+                    d.allocs.pop_back();
+                }
+                d.total_vram_bytes = bytes[r];
+            }
+            throw;
+        }
+    }
+    bool supports_vision() const override { return bool(vision_); }
+    size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() : 0; }
+    int max_picture_rows() const { return vision_ ? std::min(slot_ctx, vision_->max_picture_rows()) : 0; }
+    bool is_picture(int32_t id) const noexcept override {
+        if (id < picture_id0) return false;
+        auto p = pictures_.upper_bound(id);
+        if (p == pictures_.begin()) return false;
+        --p;
+        return id - p->first < p->second.count;
+    }
+
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!vision_) throw NoVisionError();
+        if (key < 0 || key >= picture_id0 - 1) throw std::invalid_argument("Gemma4 picture key out of range");
+        const auto geo = vision_->geometry(w, h);
+        if (geo.rows > slot_ctx) throw std::invalid_argument("Gemma4 image exceeds context");
+        const size_t bytes = size_t(geo.rows) * cfg.n_embd * sizeof(float);
+        if (bytes > picture_host_cap_) throw std::invalid_argument("Gemma4 image exceeds B70_GEMMA4_VISION_HOST_MB");
+        auto rgb = gemma4_vision::read_rgb(path, geo.rgb_bytes);
+        uint64_t hash = vision_->projector_identity();
+        for (uint8_t channel : rgb) hash = (hash ^ channel) * 0x100000001b3ULL;
+        auto response = [&](int32_t first, bool cached) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "@@IMG %d %d %d %.3f%s", key, geo.rows, first,
+                          cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
+            return std::string(msg);
+        };
+        for (auto& [first, pic] : pictures_) {
+            if (pic.key != key) continue;
+            if (pic.hash != hash || pic.w != w || pic.h != h) throw std::invalid_argument("image-id-collision");
+            reply = response(first, true);
+            pic.used = ++picture_clock_;
+            return;
+        }
+        if (geo.rows > std::numeric_limits<int32_t>::max() - next_picture_id_)
+            throw std::runtime_error("Gemma4 picture ID space exhausted");
+        Picture pic{key, w, h, geo.rows, hash, picture_clock_ + 1, {}};
+        const int count = vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows);
+        if (count != pic.count || pic.rows.size() != bytes / sizeof(float))
+            throw std::runtime_error("Gemma4 encoder returned an inconsistent row count");
+        auto message = response(next_picture_id_, false);
+        // Wait before evicting pageable rows from an earlier request. One node owns the complete
+        // range, so insertion cannot leave individually addressable partial images on failure.
+        for (auto& d : devs) d.q.wait_and_throw();
+        pictures_.emplace(next_picture_id_, std::move(pic));
+        next_picture_id_ += count;
+        ++picture_clock_;
+        picture_bytes_ += bytes;
+        while (picture_bytes_ > picture_host_cap_) {
+            auto victim = std::min_element(pictures_.begin(), pictures_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            picture_bytes_ -= victim->second.rows.size() * sizeof(float);
+            pictures_.erase(victim);
+        }
+        reply.swap(message);
     }
 
     // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
@@ -964,6 +1094,7 @@ public:
         auto& q = dev.q;
         {
             ::b70::VerifyScope vs;
+            validate_token_ids(toks, M, cfg.vocab_size);
             run_layers(toks, nullptr, nullptr, M, false, false);
             launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
@@ -1043,6 +1174,63 @@ public:
     }
 
 private:
+    static constexpr int32_t picture_id0 = int32_t(1) << 30;
+    struct Picture {
+        int key, w, h, count;
+        uint64_t hash, used;
+        std::vector<float> rows;
+    };
+    std::unique_ptr<gemma4_vision::Encoder> vision_;
+    std::map<int32_t, Picture> pictures_;  // key is the first row ID; ranges are never recycled
+    int32_t next_picture_id_ = picture_id0;
+    size_t picture_host_cap_ = size_t(256) << 20;
+    size_t picture_bytes_ = 0;
+    uint64_t picture_clock_ = 0;
+    std::array<float*, TP_MAX_RANKS> picture_hidden_{};
+
+    size_t first_non_vocab(const int32_t* tokens, size_t n) const {
+        for (size_t i = 0; i < n; ++i)
+            if (static_cast<uint32_t>(tokens[i]) >= static_cast<uint32_t>(cfg.vocab_size)) return i;
+        return n;
+    }
+    int32_t forward_multimodal(const int32_t* tokens, size_t n, int max_chunk, bool logits) {
+        struct Part { size_t offset; int count; Picture* picture; };
+        std::vector<Part> parts;
+        const size_t chunk = std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK);
+        for (size_t i = 0; i < n;) {
+            const size_t text_rows = first_non_vocab(tokens + i, std::min(n - i, chunk));
+            if (text_rows) {
+                parts.push_back({i, static_cast<int>(text_rows), nullptr});
+                i += text_rows;
+                continue;
+            }
+            const auto it = pictures_.find(tokens[i]);
+            if (it == pictures_.end()) throw std::out_of_range("Invalid Gemma4 token or image span start: " + std::to_string(tokens[i]));
+            Picture& pic = it->second;
+            if (size_t(pic.count) > n - i) throw std::invalid_argument("Incomplete Gemma4 image span");
+            for (int j = 1; j < pic.count; ++j)
+                if (tokens[i + j] != it->first + j) throw std::invalid_argument("Non-contiguous Gemma4 image span");
+            parts.push_back({i, pic.count, &pic});
+            i += pic.count;
+        }
+        // Validate every span above before committing KV, restoring a snapshot, or submitting any H2D work.
+        hc.invalidate();
+        int32_t next = -1;
+        for (const Part& part : parts) {
+            const bool last = logits && part.offset + part.count == n;
+            const auto* ids = tokens + part.offset;
+            if (!part.picture) {
+                next = forward_chunk(ids, part.count, last);
+                continue;
+            }
+            part.picture->used = ++picture_clock_;
+            ProfStep prof_step(this, prof_prefill_, part.count);
+            run_layers<true>(ids, nullptr, nullptr, part.count, false, !last && skip_kv_shared_suffix, part.picture);
+            next = finish_chunk(ids, part.count, (part.count - 1) % MAX_PREFILL_CHUNK, last);
+        }
+        return next;
+    }
+
     PeerRank& peer(int r) { return peers[static_cast<size_t>(r - 1)]; }
     std::vector<Layer>& rank_layers(int r) { return r == 0 ? layers : peer(r).layers; }
     bool all_queues_in_order() const {
@@ -1085,8 +1273,8 @@ private:
                  std::to_string(cfg.n_embd_per_layer) + "); use one card");
         for (int l = 0; l < cfg.n_layers; ++l) {
             const int kvh = (l < static_cast<int>(cfg.layer_kv_heads.size())) ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
-            if (kvh <= 0 || kvh % tp != 0) {
-                fail("needs every layer's K/V head count divisible by TP (layer " + std::to_string(l) + " has " +
+            if (kvh <= 0 || (kvh != 1 && kvh % tp != 0) || cfg.n_heads % kvh != 0) {
+                fail("needs whole query groups per rank or a single replicated K/V head (layer " + std::to_string(l) + " has " +
                      std::to_string(kvh) + ")");
             }
             const std::string pre = "blk." + std::to_string(l) + ".";
@@ -1439,6 +1627,72 @@ private:
     }
 
     // Only the block-local host decoders covered by #239's prefix parity check.
+    // Gemma4's non-causal mask applies only on SWA layers. The left edge follows the query's
+    // normal window; its right edge is the end of this one image (excluding the closing token).
+    // One SIMD16 subgroup owns one 256-dimensional query head and streams the visible KV rows.
+    template<bool Q8>
+    struct PictureSwaKernel {
+        const float* queries;
+        const sycl::half *k16, *v16, *ks, *vs;
+        const int8_t *k8, *v8;
+        float* output;
+        int heads, kv_heads, pos0, end, window;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            constexpr int hd = 256;
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int hrow = static_cast<int>(it.get_global_linear_id() / 16);
+            const int kvh = (hrow % heads) / (heads / kv_heads);
+            const int lo = sycl::max(0, pos0 + hrow / heads + 1 - window);
+            const size_t row_base = size_t(hrow) * hd + lane;
+            sycl::vec<float, 16> query, value(0.0f);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) query[j] = queries[row_base + 16 * j];
+            float peak = -std::numeric_limits<float>::infinity(), sum = 0.0f;
+            for (int t = lo; t < end; ++t) {
+                const size_t base = (size_t(t) * kv_heads + kvh) * hd + lane;
+                float dot = 0;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    size_t i = base + 16 * j;
+                    float k;
+                    if constexpr (Q8) k = float(k8[i]) * float(ks[i / 32]);
+                    else              k = float(k16[i]);
+                    dot += query[j] * k;
+                }
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                const float next_peak = sycl::fmax(peak, score);
+                const float rescale = sum > 0.0f ? sycl::exp(peak - next_peak) : 0.0f;
+                const float weight = sycl::exp(score - next_peak);
+                sum = sum * rescale + weight;
+                peak = next_peak;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    size_t i = base + 16 * j;
+                    float v;
+                    if constexpr (Q8) v = float(v8[i]) * float(vs[i / 32]);
+                    else              v = float(v16[i]);
+                    value[j] = value[j] * rescale + weight * v;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) output[row_base + 16 * j] = value[j] / sum;
+        }
+    };
+    template<bool Q8>
+    void picture_swa(sycl::queue& q, const float* queries, float* out, const Layer& kv,
+                     int rows, int heads, int pos0, int end) const {
+        const size_t lanes = size_t(rows) * heads * 16;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(lanes, 16),
+            PictureSwaKernel<Q8>{queries, kv.k_f16, kv.v_f16, kv.k_sc, kv.v_sc, kv.k_q8, kv.v_q8, out,
+                                 heads, kv.n_kv_heads, pos0, end, cfg.swa_window}));
+    }
+
     static bool gemma4_ple_can_decode_prefix(uint32_t type, int width) {
         switch (type) {
             case GGML_F32: case GGML_F16: case GGML_BF16:
@@ -1454,20 +1708,22 @@ private:
     // unchanged on the calling thread. TP > 1 runs every rank's whole trunk in ONE run_parallel: per layer one
     // collective after attn_output (summed before post_attention_norm) and one after the FFN half (summed before
     // post_ffw_norm; a MoE layer reduces [dense | MoE] partials together, each then gets its own post-norm).
-    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide, bool kv_only = false) {
-        const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
+    template<bool Image = false>
+    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int rows, bool wide,
+                    bool kv_only = false, const Picture* picture = nullptr) {
+        const int M = Image ? std::min(rows, MAX_PREFILL_CHUNK) : rows;
+        const size_t tile_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
         const float inv_sqrt_e = 1.0f / emb_scale;
         const bool tp1 = tp == 1;
         if (!tp1 && wide) throw std::logic_error("Gemma4: wide batch at TP>1");
-        if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * x_elems > partial_elems)
+        if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > partial_elems)
             throw std::runtime_error("Gemma4: allreduce rows exceed the partial buffer");
 
-        validate_token_ids(tokens, M, cfg.vocab_size);
         if (wide) {
             for (int m = 0; m < M; ++m) ensure_vmm_kv(slots[m], pos_arr[m] + 1);
         } else {
-            ensure_vmm_kv(0, cur_pos + M);
+            ensure_vmm_kv(0, cur_pos + rows);
         }
         const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
         const bool prefix_ple = has_ple && trim_ple_token_staging && !wide && kv_only &&
@@ -1488,8 +1744,14 @@ private:
         }
         // tokens is caller host memory: every rank's H2D copy finishes here, before any worker thread runs.
         try {
-            for (int r = 0; r < tp; ++r)
-                devs[r].q.memcpy(r == 0 ? d_tokens : peer(r).d_tokens, tokens, sizeof(int32_t) * M);
+            for (int r = 0; r < tp; ++r) {
+                if constexpr (Image) {
+                    // Projected embeddings already have the target scale. Only token table rows get sqrt(E).
+                    devs[r].q.memcpy(picture_hidden_[r], picture->rows.data(), picture->rows.size() * sizeof(float));
+                } else {
+                    devs[r].q.memcpy(r == 0 ? d_tokens : peer(r).d_tokens, tokens, sizeof(int32_t) * M);
+                }
+            }
             if (wide) {
                 dev.q.memcpy(d_slots, slots, sizeof(int32_t) * M);
                 dev.q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
@@ -1535,7 +1797,8 @@ private:
                 phase_span.emplace(q, pr, label);
             };
             phase("embed_ple");
-            launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
+            if constexpr (!Image)
+                launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
 
             if (has_ple) {   // TP = 1 only
                 launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
@@ -1551,10 +1814,17 @@ private:
                 }
             }
 
-            for (int l = 0; l < layer_limit; ++l) {
+            auto layer_tile = [&](int l, int pos0, int M, bool stage_kv) {
+                const size_t x_elems = size_t(M) * cfg.n_embd;
                 const auto& lw = rk.layers[l];
                 const auto& kv_src = rk.layers[lw.kv_source];
-                const bool last_write_only = write_only_tail && lw.has_kv && l + 1 == layer_limit;
+                const bool last_write_only = (Image && stage_kv) || (write_only_tail && lw.has_kv && l + 1 == layer_limit);
+                // Each SWA writer fills the entire image's KV before its first query tile runs.
+                const bool write_kv = lw.has_kv && (!Image || !lw.is_swa || stage_kv);
+                if constexpr (Image) {
+                    if (stage_kv && lw.attn_skip) return;
+                    q.memcpy(rk.d_x, picture_hidden_[r] + size_t(pos0 - cur_pos) * cfg.n_embd, x_elems * sizeof(float));
+                }
                 const int n_heads = lw.n_heads;
                 const int q_dim = n_heads * lw.head_dim;
                 const int kv_dim = lw.n_kv_heads * lw.head_dim;
@@ -1575,7 +1845,7 @@ private:
                         launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
                     }
 
-                    if (lw.has_kv) {
+                    if (write_kv) {
                         launch_gemm(q, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
                         if (fuse_shared_kv_norm && !lw.has_wv) {
                             prof_emit(launch_gemma4_shared_kv_rmsnorm(q, rk.d_k, rk.d_v, lw.k_norm,
@@ -1591,7 +1861,7 @@ private:
 
                     if (wide) {
                         launch_rope_wide(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
-                        if (lw.has_kv) {
+                        if (write_kv) {
                             launch_rope_wide(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
                             if (!q8_kv) launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
                             else        launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
@@ -1606,22 +1876,26 @@ private:
                         }
                     } else {
                         if (!last_write_only)
-                            launch_rope(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
-                        if (lw.has_kv) {
-                            launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
-                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                            launch_rope(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
+                        if (write_kv) {
+                            launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
+                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, pos0, lw.n_kv_heads, lw.head_dim);
+                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, pos0, lw.n_kv_heads, lw.head_dim);
                             // No remaining reader needs this layer's query or residual;
                             // the in-order queue still owns completion of the KV write (TP = 1 only).
                             if (last_write_only) return;
                         }
                         phase("attn_core");
-                        if (!q8_kv) {
+                        if (Image && lw.is_swa) {
+                            const int end = cur_pos + rows;
+                            if (q8_kv) picture_swa<true>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
+                            else       picture_swa<false>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
+                        } else if (!q8_kv) {
                             launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                        rk.d_attn, M, cur_pos, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                        rk.d_attn, M, pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         } else {
                             launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                                       rk.d_attn, M, cur_pos, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                       rk.d_attn, M, pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         }
                     }
 
@@ -1726,6 +2000,25 @@ private:
                                                           lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
                 } else if (lw.layer_output_scale) {
                     launch_scale_by_dev_scalar(q, rk.d_x, lw.layer_output_scale, x_elems);
+                }
+                if constexpr (Image) {
+                    if (l + 1 < layer_limit)
+                        q.memcpy(picture_hidden_[r] + size_t(pos0 - cur_pos) * cfg.n_embd, rk.d_x, x_elems * sizeof(float));
+                }
+            };
+            for (int l = 0; l < layer_limit; ++l) {
+                if constexpr (Image) {
+                    // Dense layers stay causal and can compute/write each tile in order.
+                    // SWA reads all future image keys, including keys beyond the 256-row GEMM scratch.
+                    if (rk.layers[l].is_swa && rk.layers[l].has_kv) {
+                        for (int off = 0; off < rows; off += MAX_PREFILL_CHUNK)
+                            layer_tile(l, cur_pos + off, std::min(MAX_PREFILL_CHUNK, rows - off), true);
+                        if (write_only_tail && l + 1 == layer_limit) break;
+                    }
+                    for (int off = 0; off < rows; off += MAX_PREFILL_CHUNK)
+                        layer_tile(l, cur_pos + off, std::min(MAX_PREFILL_CHUNK, rows - off), false);
+                } else {
+                    layer_tile(l, cur_pos, M, false);
                 }
             }
         };

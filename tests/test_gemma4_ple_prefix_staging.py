@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test Gemma 4 PLE mixed strides with the actual kernel body and CPU SYCL stubs."""
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -119,10 +120,21 @@ def main():
     begin = source.index("namespace b70 {")
     end = source.index("// Bit-exact fusion", begin)
     graph = (MODELS / "gemma4_graph.hpp").read_text(encoding="utf-8")
-    predicate = graph[graph.index("static bool gemma4_ple_can_decode_prefix"):graph.index("void run_layers(")]
+    pred_match = re.search(r"static bool gemma4_ple_can_decode_prefix\([^)]*\)\s*\{.*?\n    \}", graph, re.S)
+    assert pred_match, "gemma4_ple_can_decode_prefix helper not found"
+    predicate = pred_match.group(0)
     width = graph[graph.index("const int writer_ple_dim"):graph.index("if (has_ple) {", graph.index("const int writer_ple_dim"))]
     cases = TEST.replace("@PREDICATE@", predicate).replace("@WIDTH@", width)
-    assert "ple_model_proj.ptr, d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M" in graph
+    # TP moved the embedding output behind a rank alias. The projection output
+    # must still use the full PLE row stride, regardless of token staging width.
+    calls = re.findall(
+        r"\blaunch_gemm\s*\(\s*q\s*,\s*ple_model_proj\.type\s*,\s*ple_model_proj\.ptr\s*,([^;]*?)\)\s*;",
+        graph,
+    )
+    assert len(calls) == 1, "expected one Gemma PLE model projection"
+    input_row, *shape = [arg.strip() for arg in calls[0].split(",")]
+    assert input_row in ("d_x", "rk.d_x"), "PLE projection must read the embedding output"
+    assert shape == ["d_ple_proj", "ple_total_dim", "cfg.n_embd", "M"], "PLE projection must keep its full stride"
     assert "static_cast<size_t>(tok) * ple_row_bytes" in graph
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "test.cpp"

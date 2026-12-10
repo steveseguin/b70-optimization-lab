@@ -1011,6 +1011,11 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder.
+    unsetenv("B70_QWEN35_VISION_PATH");
+    unsetenv("B70_GEMMA4_VISION_PATH");
+#endif
     // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
     //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -1316,9 +1321,11 @@ int main(int argc, char** argv) {
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
-                "                  Inkling-2 native, one sequence: --vision <mmproj.gguf> (image encoder on the first card; serve\n"
-                "                    I <key> <w> <h> <rgb file> registers a picture, F prompts take its ids; INK_IMAGE_TEST=\n"
-                "                    <rgb>:<w>:<h>:<out> encodes one and stops), --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
+                "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5 or Gemma-4 12B (gemma4uv), one sequence.\n"
+                "                    The image encoder runs on the first card. In serve mode,\n"
+                "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
+                "                  Inkling-2 only: INK_IMAGE_TEST=<rgb>:<w>:<h>:<out> encodes one and stops.\n"
+                "                    --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
                 "                    served: held even if INK_SNAP=0 or the file exceeds INK_SNAP_MAX_MB);\n"
                 "                    INK_SNAP=0 disables automatic snapshots only. INK_SNAP_MAX_MB (default 1024 MiB)\n"
@@ -1768,10 +1775,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Wave-14B: Qwen3.5/3.6/3.8 (arch qwen35) takes --vision <mmproj.gguf> (Qwen3-VL qwen3vl_merger encoder on the
-    // first card), one sequence only. The path is checked here, before --print-dispatch (exit 2).
-    const bool qwen35_vision = !vision_path.empty() && detected_arch == "qwen35";
-    if (qwen35_vision) {
+    // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
+    if (!vision_path.empty()) {
+        if (detected_arch != "qwen35" && detected_arch != "gemma4") {
+            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35 or gemma4 (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
         struct stat vst {};
         if (::stat(vision_path.c_str(), &vst) != 0 || !S_ISREG(vst.st_mode) ||
             vst.st_size <= 0 || ::access(vision_path.c_str(), R_OK) != 0) {
@@ -1779,13 +1789,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: qwen35 --vision runs one sequence (--slots 1, no --wide-bench)\n");
+            std::fprintf(stderr, "ERROR: %s --vision runs one sequence (--slots 1, no --wide-bench)\n",
+                         detected_arch.c_str());
             return 2;
         }
     }
-    // Image encoder and prefix cache files exist for Inkling-2 (and the qwen35 --vision above): others refuse them.
-    if ((!vision_path.empty() && !qwen35_vision) || !cache_load.empty() || !cache_save.empty()) {
-        std::fprintf(stderr, "ERROR: --vision / --cache-load / --cache-save are Inkling-2 options (this model's "
+    if (!cache_load.empty() || !cache_save.empty()) {
+        std::fprintf(stderr, "ERROR: --cache-load / --cache-save are Inkling-2 options (this model's "
                              "architecture is %s)\n", detected_arch.empty() ? "unknown" : detected_arch.c_str());
         return 2;
     }
@@ -1877,7 +1887,7 @@ int main(int argc, char** argv) {
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), disp_spec,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
-                    qwen35_vision ? vision_path.c_str() : "none");
+                    vision_path.empty() ? "none" : vision_path.c_str());
         return 0;
     }
 #if defined(__linux__)
@@ -1919,11 +1929,6 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     unsetenv("B70_QWEN35_MTP_DRAFT");
     unsetenv("B70_QWEN35_MTP_K");
-    unsetenv("B70_QWEN35_VISION_PATH");
-    if (qwen35_vision) {
-        setenv("B70_QWEN35_VISION_PATH", vision_path.c_str(), 1);
-        std::fprintf(stderr, "[b70_engine] vision=qwen3vl %s\n", vision_path.c_str());
-    }
     if (!draft_path.empty() && detected_arch == "qwen35") {
         unsetenv("B70_GEMMA4_MTP_DRAFT");
         unsetenv("B70_GEMMA4_MTP_K");
@@ -1942,6 +1947,16 @@ int main(int argc, char** argv) {
 
     try {
         auto tok = load_tokenizer();
+#if defined(__linux__)
+        // The factory consumes the path before loading weights. Also clear it on failures before dispatch.
+        struct VisionPath {
+            const char* key;
+            ~VisionPath() { if (key) unsetenv(key); }
+        } handoff{vision_path.empty() ? nullptr : (detected_arch == "gemma4" ? "B70_GEMMA4_VISION_PATH"
+                                                                             : "B70_QWEN35_VISION_PATH")};
+        if (handoff.key && setenv(handoff.key, vision_path.c_str(), 1) != 0)
+            throw std::runtime_error("failed to pass --vision path to model factory");
+#endif
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve);

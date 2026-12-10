@@ -9,7 +9,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-import universal_server as server
+if __package__:
+    from . import universal_server as server
+else:
+    import universal_server as server
 
 
 def spawn(groups, slots=1):
@@ -412,6 +415,55 @@ class WideMtpServingTest(unittest.TestCase):
                 if arch == "inkling2":
                     self.assertNotIn(248053, prompt)
                     self.assertNotIn(248054, prompt)
+
+    def test_gemma4_image_spans_openai_and_ollama(self):
+        self.worker.arch = "gemma4"
+        self.worker.ctx = 8192
+        self.worker.capabilities = {"vision": "1"}
+        # These are the delimiter IDs in the Gemma-4 12B IT GGUF. The chat
+        # template's <|image|> placeholder (258880) is replaced in full.
+        markers = {"<|image>": 255999, "<image|>": 258882, "<|image|>": 258880}
+        tokenizer = Mock(spec=["encode", "piece_bytes"])
+        tokenizer.encode.side_effect = lambda text, parse_special: (
+            [markers[text]] if parse_special and text in markers else list(text.encode()))
+        tokenizer.piece_bytes.side_effect = lambda tid: bytes([tid]) if tid < 256 else b""
+        data = "data:image/png;base64,AQ=="
+        image = {"type": "image_url", "image_url": {"url": data}}
+        text = {"type": "text", "text": "X"}
+        first, second = [300000, 300001], [300002]
+        a, b = [255999, *first, 258882], [255999, *second, 258882]
+        for path, body, expected in (
+            ("/v1/chat/completions",
+             {"messages": [{"role": "user", "content": [image, text, image]}], "max_tokens": 1},
+             [*a, ord("X"), *b]),
+            ("/api/chat",
+             {"messages": [{"role": "user", "content": "X", "images": [data, data]}],
+              "options": {"num_predict": 1}, "stream": False},
+             [*a, *b, ord("X")]),
+        ):
+            with (self.subTest(path=path),
+                  patch.object(server, "_register_image", side_effect=[first, second]) as register,
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
+                self.http(path, body, tokenizer=tokenizer)
+                self.assertEqual([call.args for call in register.call_args_list],
+                                 [(self.worker, data), (self.worker, data)])
+                prompt = generate.call_args.args[0]
+                start = prompt.index(a[0])
+                self.assertEqual(prompt[start:start + len(expected)], expected)
+                self.assertEqual(prompt.count(255999), 2)
+                self.assertEqual(prompt.count(258882), 2)
+                self.assertNotIn(258880, prompt)
+
+    def test_gemma4_image_delimiter_errors(self):
+        self.worker.arch = "gemma4"
+        self.worker.ctx = 3
+        tokenizer = Mock(spec=["encode"])
+        tokenizer.encode.side_effect = [[255999], [258882]]
+        with self.assertRaisesRegex(server.ChatRequestError, "context"):
+            server._wrap_vision_ids(tokenizer, self.worker, [300000, 300001])
+        tokenizer.encode.side_effect = [[1, 2], [258882]]
+        with self.assertRaisesRegex(server.ChatRequestError, "single-token"):
+            server._wrap_vision_ids(tokenizer, self.worker, [300000])
 
     def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
         # Slot 0 gets two verified tokens including its stop. Slot 1 accepts only one

@@ -1875,12 +1875,17 @@ def _register_image(engine: Any, url: str) -> list[int]:
 
 
 def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
-    if getattr(engine, "arch", "") not in ("qwen35", "qwen35moe"):
+    arch = getattr(engine, "arch", "")
+    if arch == "gemma4":
+        begin, finish = "<|image>", "<image|>"
+    elif arch in ("qwen35", "qwen35moe"):
+        begin, finish = "<|vision_start|>", "<|vision_end|>"
+    else:
         return pic_ids
-    start = encode_chat_segments(tok, [("<|vision_start|>", True)], worker=engine)
-    end = encode_chat_segments(tok, [("<|vision_end|>", True)], worker=engine)
+    start = encode_chat_segments(tok, [(begin, True)], worker=engine)
+    end = encode_chat_segments(tok, [(finish, True)], worker=engine)
     if len(start) != 1 or len(end) != 1:
-        raise ChatRequestError("Qwen vision requires single-token vision_start and vision_end delimiters")
+        raise ChatRequestError(f"{arch} vision requires single-token {begin} and {finish} delimiters")
     if len(pic_ids) + 2 > engine.ctx:
         raise ChatRequestError("Encoded picture with vision delimiters exceeds the worker context")
     return start + pic_ids + end

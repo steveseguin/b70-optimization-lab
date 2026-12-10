@@ -37,9 +37,12 @@ std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::v
     const std::string draft = (draft_env && *draft_env) ? std::string(draft_env) : std::string();
     const char* k_env = std::getenv("B70_GEMMA4_MTP_K");
     const std::string ks = (k_env && *k_env) ? std::string(k_env) : std::string();
+    const char* vision_env = std::getenv("B70_GEMMA4_VISION_PATH");
+    const std::string vision_path = vision_env ? vision_env : "";
 #if defined(__linux__)
     unsetenv("B70_GEMMA4_MTP_DRAFT");
     unsetenv("B70_GEMMA4_MTP_K");
+    unsetenv("B70_GEMMA4_VISION_PATH");
 #endif
     int k = 3;
     if (!draft.empty() && !ks.empty()) {
@@ -51,6 +54,12 @@ std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::v
     }
     auto g = std::make_unique<Gemma4Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, !draft.empty());
     if (!draft.empty()) g->attach_mtp(draft, k);
+    if (!vision_path.empty()) {
+        g->attach_vision(vision_path);
+        std::fprintf(stderr, "[b70_engine] gemma4uv image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
+                     vision_path.c_str(), cards.front(), double(g->vision_vram_bytes()) / double(1u << 20),
+                     g->max_picture_rows());
+    }
     return g;
 }
 
