@@ -15,22 +15,22 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v1.2-universal",
-    "version": "v1.2-universal",
-    "asset_name": "arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v1.3-universal",
+    "version": "v1.3-universal",
+    "asset_name": "arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.2-universal/arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v1.3-universal/arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "b7e6758daafd7855a9e15c0c2e1fbab07b7ff7b604af975b820f4a0d5640a71f",
-    "asset_bytes": 46025517,
+    "asset_sha256": "dce95540de726e099718430109da76b45ba0bae04cf665d03e4ac017ba997fa9",
+    "asset_bytes": 46805763,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.2-universal/manifest.json"
+        "arcane-v1.3-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.2-universal/SHA256SUMS.txt"
+        "arcane-v1.3-universal/SHA256SUMS.txt"
     ),
 }
 

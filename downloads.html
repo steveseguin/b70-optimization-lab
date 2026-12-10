@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: single-binary Arcane v1.2-universal (43.9 MiB tarball, 94 MiB unified binary) with 2 MiB VMM Paged KV, multi-slot batched MTP/DFlash-2 (614.6 tok/s 4x C=4), 25.9x HTTP prefill preemption, Qwen4-35B-A3B, Inkling-2-Mini (512K on 1x B70), LFM3-1.7B, Gemma-4 E4B/MoE, MiniCPM5-2B, Ternary-Bonsai 27B PTQ1_0, Qwen 3.5/3.6/3.8, Llama, Phi-3/4, and b70 CLI.">
+<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: single-binary Arcane v1.3-universal (44.6 MiB tarball, 97 MiB unified binary, 0 spills) with uniform 128-GRF Qwen4 verify (442.7 Code / 480.1 Math 4x XeBit4), 0 B VRAM HostPrefixCache (7.2-12.5x multi-turn), 5.29x Gemma-4 26B & 3.53x E4B prefill + 80.0 tok/s ESIMD MoE, 12.3x LFM3-NVFP4 prefill, Inkling-2-Mini K19/L18 (-216 MiB 4x VRAM), 2 MiB VMM Paged KV, and b70 CLI.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "arcane-v1.2-universal",
+  "softwareVersion": "arcane-v1.3-universal",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.2-universal/arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.3-universal/arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -185,14 +185,14 @@ b70 ui</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Direct Prebuilt Binary Release — Arcane v1.2-universal</h2>
+    <h2 id="universal-release">2. Direct Prebuilt Binary Release — Arcane v1.3-universal</h2>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">arcane-v1.2-universal · Single-Binary Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">arcane-v1.3-universal · Single-Binary Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">Arcane Engine (<code>arcane-v1.2-universal</code>)</h3>
-          <p style="margin:0;color:var(--muted);">One 43.9 MiB tarball · ONE single unified 94 MiB <code>bin/arcane</code> binary (3.5× smaller than v1.1 · IGC 2.43.9 AOT · <code>b70_engine</code>/<code>ink_run</code> compat symlinks) · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI &amp; zero <code>llama.cpp</code></p>
+          <h3 style="margin:10px 0 4px;">Arcane Engine (<code>arcane-v1.3-universal</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 44.6 MiB tarball · ONE single unified 97 MiB <code>bin/arcane</code> binary (0 spilling kernels · IGC 2.43.9 AOT · <code>b70_engine</code>/<code>ink_run</code> compat symlinks) · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI &amp; zero <code>llama.cpp</code></p>
         </div>
       </div>
 
@@ -205,20 +205,20 @@ b70 ui</pre>
       </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.2-universal/arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v1.2-universal (.tar.gz · 43.9 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.2-universal">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.2-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.2-universal/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.3-universal/arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v1.3-universal (.tar.gz · 44.6 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.3-universal">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.3-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.3-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>b7e6758daafd7855a9e15c0c2e1fbab07b7ff7b604af975b820f4a0d5640a71f</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>dce95540de726e099718430109da76b45ba0bae04cf665d03e4ac017ba997fa9</code></p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd arcane-v1.2-universal-bmg_g31-ubuntu2404-x86_64
+tar -xzf arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd arcane-v1.3-universal-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>
