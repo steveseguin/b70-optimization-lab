@@ -18,8 +18,10 @@
   #include "device.hpp"
   #include "xe2_fa2_esimd.hpp"
   #include "xe2_gdn_xmx.hpp"
+  #include "xe2_gqa_fa_xmx_ext.hpp"
   #include "xe2_gqa_splitk.hpp"
   #include "xe2_qsa_score_fast.hpp"
+  #include "xe2_qsa_sparse_fast.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/esimd.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -2674,6 +2676,11 @@ inline void launch_gqa_attn_impl(
                                                 out, M, pos0, n_heads, n_kv_heads, scale);
             return;
         }
+    }
+    if (launch_gqa_fa_xmx_ext_if_applicable<Q8_KV>(
+            q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
+        return;
     }
     static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
     if (use_flash_dec && head_dim == 256 && swa_window == 0 &&
@@ -6575,6 +6582,13 @@ inline void launch_qsa_sparse_attn_256(
                     KType{Q, k_f16, v_f16, top_blocks, out, M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, k_slm, v_slm}
                 );
             }));
+            return;
+        }
+    }
+    if constexpr (!Q8_KV && !TREE) {
+        if (launch_qsa_sparse_attn_256_fast_if_applicable<false>(
+                q, Q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, top_blocks, out,
+                M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale)) {
             return;
         }
     }
