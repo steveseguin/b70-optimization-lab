@@ -812,6 +812,58 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
 
 
+class ToolRequestValidationTest(unittest.TestCase):
+    def assert_rejected_before_routing(self, dialect, path, fields):
+        pool = Mock()
+        pool.primary.engine = FakeEngine()
+        pool.primary.engine.arch = "qwen4exp"
+        handler = server.make_http_handler(pool, Mock(), "mock", "mock", ["0"], 0, tool_dialect=dialect)
+        h = handler.__new__(handler)
+        body = json.dumps({"stream": True, **fields}).encode()
+        h.path, h.rfile, h.wfile = path, io.BytesIO(body), io.BytesIO()
+        h.headers = {"Content-Length": str(len(body)), "X-Request-Id": "tool-test"}
+        h.send_response, h.send_header, h.end_headers = Mock(), Mock(), Mock()
+        h.do_POST()
+        h.send_response.assert_called_once_with(400)
+        h.send_header.assert_any_call("Content-Type", "application/json")
+        h.send_header.assert_any_call("X-Request-Id", "tool-test")
+        error = json.loads(h.wfile.getvalue())["error"]
+        if path == "/api/chat":
+            self.assertIsInstance(error, str)
+        else:
+            self.assertEqual(error["type"], "invalid_request_error")
+        pool.acquire.assert_not_called()
+        pool.release.assert_not_called()
+
+    def test_disabled_dialect_rejects_tool_history_without_tool_definitions(self):
+        for dialect in ("auto", "off", None):
+            for path in ("/v1/chat/completions", "/api/chat"):
+                for message in ({"role": "tool", "content": "sunny"},
+                                {"role": "assistant", "tool_calls": [
+                                    {"type": "function", "function": {"name": "weather", "arguments": {}}}]}):
+                    with self.subTest(dialect=dialect, path=path, message=message):
+                        self.assert_rejected_before_routing(dialect, path, {"messages": [message]})
+
+    def test_active_dialect_rejects_legacy_or_malformed_turns(self):
+        for fields in ({"functions": [{"name": "weather"}]}, {"function_call": "auto"},
+                       {"messages": [{"role": "function", "content": "sunny"}]},
+                       {"messages": [{"role": "assistant", "function_call": {"name": "weather"}}]},
+                       {"messages": [{"role": "assistant", "tool_calls": {}}]},
+                       {"messages": [{"role": "user", "tool_call_id": "id", "content": "hello"}]},
+                       {"messages": [{"role": "tool", "tool_call_id": [], "content": "sunny"}]},
+                       {"messages": [{"role": "tool", "tool_call_id": "id"}]}):
+            with self.subTest(fields=fields):
+                self.assert_rejected_before_routing("chatml_qwen", "/v1/chat/completions", fields)
+        self.assert_rejected_before_routing("chatml_qwen", "/api/chat", {
+            "messages": [{"role": "tool", "tool_name": [], "content": "sunny"}]})
+
+    def test_text_only_request_accepts_disabled_tool_options(self):
+        messages = [{"role": "user", "content": "hello"}]
+        req = {"tools": [], "tool_choice": "none", "functions": [], "function_call": "none"}
+        self.assertEqual(server.ToolPrompt("off", "").prepare(req, messages, native=False, arch="qwen4exp"),
+                         messages)
+
+
 class HttpTokenizerLockTest(unittest.TestCase):
     def test_helper_prepares_both_endpoints_while_worker_lock_is_held(self):
         worker = server.EngineWorker.__new__(server.EngineWorker)

@@ -909,9 +909,21 @@ class ToolPrompt:
     def prepare(self, req: dict, messages: list[dict], *, native: bool, arch: str) -> list[dict]:
         tools = req.get("tools")
         choice = req.get("tool_choice")
-        history = any(m.get("tool_calls") or m.get("tool_call_id") or
-                      (m.get("role") == "tool" and self.dialect not in ("none", "off")) for m in messages)
-        if tools is None and choice in (None, "none") and not history:
+        if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
+            raise ChatRequestError("Use tools and tool_choice for chat function calls")
+        history = False
+        for m in messages:
+            role = m.get("role")
+            if role == "function" or m.get("function_call") is not None:
+                raise ChatRequestError("Legacy function call history is not supported; use tool_calls and tool results")
+            calls = m.get("tool_calls")
+            if calls is not None and (role != "assistant" or not isinstance(calls, list)):
+                raise ChatRequestError("tool_calls must be a list on an assistant message")
+            if m.get("tool_call_id") is not None and role != "tool":
+                raise ChatRequestError("tool_call_id belongs on a tool message")
+            if calls or role == "tool":
+                history = True
+        if tools in (None, []) and choice in (None, "none") and not history:
             return messages
         if self.dialect in ("none", "off"):
             raise ChatRequestError("This model template has no recognized tool dialect or tool calling is off. "
@@ -947,8 +959,6 @@ class ToolPrompt:
             m = dict(msg)
             calls = m.get("tool_calls")
             if calls is not None:
-                if m.get("role") != "assistant" or not isinstance(calls, list):
-                    raise ChatRequestError("tool_calls must be a list on an assistant message")
                 rendered = []
                 mistral_calls = []
                 for call in calls:
@@ -980,12 +990,15 @@ class ToolPrompt:
                     else:
                         raise ChatRequestError("Assistant tool call history requires text or content parts")
             if m.get("role") == "tool":
+                if m.get("content") is None:
+                    raise ChatRequestError("A tool result needs content")
                 cid = m.get("tool_call_id")
-                if cid is not None and not isinstance(cid, str):
-                    raise ChatRequestError("tool_call_id must be a string")
-                name = m.get("name") or id_names.get(cid)
+                if cid is not None and (not isinstance(cid, str) or not cid):
+                    raise ChatRequestError("tool_call_id must be a nonempty string")
+                name = m.get("name")
                 if name is not None and not isinstance(name, str):
                     raise ChatRequestError("Tool result name must be a string")
+                name = name or id_names.get(cid)
                 if inkling_native:
                     m["name"] = name
                 elif self.dialect == "gemma4" and arch == "gemma4" and not isinstance(m.get("content"), list):
@@ -3345,11 +3358,11 @@ def make_http_handler(
     card_groups: list[str],
     default_card: int,
     strict_params: bool = False,
-    tool_dialect: str = "auto",
+    tool_dialect: str | None = "auto",
     chat_template: str = "",
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
-    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else tool_dialect
+    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
     try:
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
     except (AttributeError, OSError):
@@ -3478,13 +3491,22 @@ def make_http_handler(
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
 
-            # acquire() only accounts for routing. Template formatting and
-            # helper encoding can proceed while this replica is generating.
-            replica = pool.acquire()
-            eng = replica.engine
+            replica = None
             gen_n = 0
             image_request = ExitStack()
             try:
+                is_chat = ollama or self.path == "/v1/chat/completions"
+                if is_chat:
+                    messages = req.get("messages", [])
+                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    # All replicas serve the same model and template. Validate tool
+                    # history before counting this request against a replica.
+                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
+                                                   native=bool(getattr(primary_eng, "native_text_chat", "")))
+                replica = pool.acquire()
+                eng = replica.engine
                 sampling = None
                 if getattr(eng, "supports_sampling", False):
                     sampling = _sampling_command(req)
@@ -3506,7 +3528,6 @@ def make_http_handler(
                         extra_hdrs["X-Arcane-Warning"] = (
                             f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                         )
-                is_chat = ollama or self.path == "/v1/chat/completions"
                 tool_parser = None
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
@@ -3525,11 +3546,6 @@ def make_http_handler(
                 if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
                     raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
-                    messages = req.get("messages", [])
-                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
-                        raise ChatRequestError("messages must be a list of message objects")
-                    tool_prompt = ToolPrompt(active_dialect, chat_template)
-                    messages = tool_prompt.prepare(req, messages, native=bool(native_chat), arch=eng.arch)
                     if tool_prompt.parse_calls:
                         tool_parser = ToolCallParser(active_dialect, chat_template)
                     messages, images = _mark_chat_images(messages, eng)
@@ -3538,8 +3554,6 @@ def make_http_handler(
                     if eng.arch == "lfm3" and not native_chat:
                         raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
                     if native_chat:
-                        if req.get("functions") or req.get("function_call") not in (None, "none"):
-                            raise ChatRequestError("Use tools and tool_choice for native chat function calls")
                         started_in_think = _resolve_thinking(native_chat, req, model_name)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
                         if tool_prompt.markers:
@@ -3891,7 +3905,7 @@ def make_http_handler(
             except ChatRequestError as exc:
                 try:
                     error = str(exc) if ollama else {"message": str(exc), "type": "invalid_request_error"}
-                    self._json(400, {"error": error})
+                    self._json(400, {"error": error}, extra_headers=extra_hdrs)
                 except Exception:
                     pass
             except Exception as exc:
@@ -3901,7 +3915,8 @@ def make_http_handler(
                     pass
             finally:
                 image_request.close()
-                pool.release(replica, gen_tokens=gen_n)
+                if replica is not None:
+                    pool.release(replica, gen_tokens=gen_n)
 
     return Handler
 
