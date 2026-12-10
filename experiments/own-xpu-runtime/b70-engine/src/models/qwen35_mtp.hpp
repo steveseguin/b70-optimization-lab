@@ -1,0 +1,382 @@
+#pragma once
+// models/qwen35_mtp.hpp — Wave-12C: official Qwen3.5 / 3.8 `blk.N.nextn` MTP drafter (e.g. mtp-Qwen3.8-27B-Q8_0.gguf).
+//
+// Math (vLLM qwen3_5_mtp.py / llama.cpp nextn, same as Qwen4Graph blk.40 with hc = 1):
+//   x   = eh_proj( [ enorm(emb(tok)) , hnorm(h) ] )          concat order: embedding first, hidden second
+//   x  += attn_output( sigmoid(gate) * attn(q, k, v) )         gated full attention, Q+gate merged (2 * H * HD rows),
+//                                                              q/k head RMSNorm, the target's partial RoPE, own KV
+//   x  += ffn_down( silu(ffn_gate(n)) * ffn_up(n) ),  n = post_attention_norm(x)
+//   h'  = shared_head_norm(x);  draft = argmax(lm_head(h'))  (the TARGET's lm_head; h' feeds the next draft)
+// h for the first draft is the target's post-output_norm row (vLLM passes the target model's normed hidden states).
+// The drafter lives on TP rank 0 only and reuses the target's token embedding and lm_head (rank 0 holds both in full
+// for TP = 1 and TP = 2), so only blk.N is uploaded. Its 1-layer KV cache is FP16 and indexed like Qwen4Graph's
+// blk.40: position p holds (tok[p], h[p-1]) with h[-1] = 0. Drafts never change the target's output: every committed
+// token is the target's own argmax / Philox draw, so the drafter only sets the acceptance rate.
+//
+// Wave-13A load-time layouts and decode trims (drafter only; the target verifies every token with its own full-vocab
+// lm_head, so none of these can change target output, only the acceptance rate):
+//   - every 2D Q8_0 projection -> GGML_Q8_0_P (same int8 + fp16 scale, planar), Q4_0 -> GGML_Q4_0_P, Q6_K / Q5_K /
+//     Q4_K -> *_P; B70_QWEN35_MTP_PLANAR=0 keeps the raw GGUF layout;
+//   - ffn_gate + ffn_up -> ONE [2 * n_ff, E] weight (rows [0, n_ff) gate, [n_ff, 2 n_ff) up), one GEMV per draft
+//     row instead of two (B70_QWEN35_MTP_FUSE_GU=0 keeps two weights);
+//   - B70_QWEN35_MTP_SHORTLIST=N (default 81920 when vocab > 81920, 0 = full vocab): the draft argmax scores only
+//     the target lm_head's rows [0, N) (row-major, so no extra VRAM; only for row-major lm_head types);
+//   - resync_after_draft(): the decode resync skips drafter row P, which draft() already wrote from the identical
+//     (cur_tok, d_h) input, so a step that accepts no draft launches no drafter block at all.
+
+#include "model_graph.hpp"
+#include "../../../shared/device.hpp"
+#include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_ops.hpp"
+#include "gemma4_mtp.hpp"   // Gemma4Mtp::q40p_eligible / upload_q40p (Wave-12B Q4_0 -> Q4_0_P host repack)
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b70 {
+
+// Wave-13A B70_PROF=1 bucket: the GPU span between two in-order barriers on one queue (Gemma4ProfSpan's pattern).
+// Inert (no barrier, no event) when acc is null or off, so B70_PROF unset costs one pointer test per span.
+struct Qwen35ProfSpan {
+    sycl::queue* q = nullptr;
+    ProfAccum* acc = nullptr;
+    const char* label = nullptr;
+    sycl::event b0;
+    Qwen35ProfSpan(sycl::queue& qq, ProfAccum* a, const char* lbl) : label(lbl) {
+        if (a && a->on && qq.is_in_order()) {
+            q = &qq;
+            acc = a;
+            b0 = qq.ext_oneapi_submit_barrier();
+        }
+    }
+    void end() {
+        if (!acc) return;
+        ProfAccum* a = acc;
+        acc = nullptr;
+        a->add_sync_pair(label, b0, q->ext_oneapi_submit_barrier(), 0.0, /*count_in_busy=*/true);
+    }
+    ~Qwen35ProfSpan() {
+        try { end(); } catch (...) {}
+    }
+    Qwen35ProfSpan(const Qwen35ProfSpan&) = delete;
+    Qwen35ProfSpan& operator=(const Qwen35ProfSpan&) = delete;
+};
+
+struct Qwen35MtpTargetInfo {
+    int n_embd = 0, n_ff = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0, rope_dim = 0, vocab = 0, max_ctx = 0;
+    int n_trunk = 0;           // the nextn block is blk.<n_trunk>
+    float rope_theta = 0.0f, rms_eps = 0.0f;
+    uint32_t lm_head_type = 0; // the target's lm_head layout (the draft shortlist needs a row-major type)
+    int lm_head_rows = 0;      // Wave-13B: rows of the lm_head passed to draft() (0 = vocab; TP > 1 vocab shard of
+                               // rank 0 = rows [0, vocab / tp)): the draft argmax never reads past them
+};
+
+class Qwen35Mtp {
+public:
+    static constexpr int MAX_DRAFT = 4;
+    static constexpr int MAX_ROWS = 64;   // resync sub-chunk (prefill rows are fed in pieces of <= 64)
+
+    Qwen35MtpTargetInfo t;
+    std::string path;
+    float* enorm = nullptr;
+    float* hnorm = nullptr;
+    float* head_norm = nullptr;
+    float* attn_norm = nullptr;
+    float* ffn_norm = nullptr;
+    float* q_norm = nullptr;
+    float* k_norm = nullptr;
+    DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown;
+    DevWeight wgu;             // fused [gate; up] (fused_gu) — wgate / wup stay empty then
+    bool fused_gu = false;
+    int draft_vocab = 0;       // lm_head rows the draft argmax scores (t.vocab = full; B70_QWEN35_MTP_SHORTLIST)
+    sycl::half* k_f16 = nullptr;
+    sycl::half* v_f16 = nullptr;
+
+    // Scratch (MAX_ROWS rows). d_h = the h row for the next draft; d_hrows = target post-norm rows for a resync.
+    int32_t* d_tok = nullptr;
+    int32_t* d_argmax = nullptr;
+    float *d_emb = nullptr, *d_cat = nullptr, *d_x = nullptr, *d_norm = nullptr;
+    float *d_qfull = nullptr, *d_q = nullptr, *d_qgate = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
+    float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
+    float* d_h = nullptr;
+    float* d_hin = nullptr;    // [MAX_ROWS, E] shifted h input for a resync
+    size_t vram_bytes = 0;
+
+    [[noreturn]] static void fail(const std::string& what) {
+        throw std::invalid_argument("qwen35 MTP drafter: " + what);
+    }
+
+    // Row-major GGUF types whose rows [0, N) are a prefix of the tensor (planar *_P layouts are not: their scale
+    // planes start at N * row bytes, so a shorter N would read the wrong scales).
+    static bool row_major_type(uint32_t type) noexcept {
+        return type == GGML_F32 || type == GGML_F16 || type == GGML_BF16 || type == GGML_Q8_0 || type == GGML_Q4_0 ||
+               type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q6_K;
+    }
+
+    // In-place exact planar repack of one 2D weight (same quantized values and scales, planar layout). Types without
+    // a planar form, or shapes the repack kernels do not take, keep the GGUF layout.
+    static void repack_planar(DeviceContext& dev, DevWeight& w) {
+        struct TmpFree {
+            DeviceContext& d;
+            uint8_t* p = nullptr;
+            ~TmpFree() { if (p) { try { d.q.wait(); sycl::free(p, d.ctx); } catch (...) {} } }
+        } tf{dev};
+        size_t cap = 0;
+        if (w.type == GGML_Q8_0) repack_q8_0_dev_weight(dev, w, tf.p, cap);
+        else if (w.type == GGML_Q6_K || w.type == GGML_Q5_K || w.type == GGML_Q4_K) repack_kquant_dev_weight(dev, w, tf.p, cap);
+    }
+
+    // Rows of several same-type, same-K 2D tensors stacked into one row-major device weight (ordinary pageable stage).
+    static DevWeight upload_stacked(DeviceContext& dev, const std::vector<const TensorInfo*>& parts,
+                                    std::vector<uint8_t>& stage, const MappedFile* mf) {
+        DevWeight w;
+        w.type = parts.front()->type;
+        w.K = static_cast<int>(parts.front()->ne[0]);
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(w.type, parts.front()->ne[0]);
+        for (const TensorInfo* p : parts) {
+            if (p->type != w.type || p->n_dims != 2 || p->ne[0] != parts.front()->ne[0] ||
+                p->nbytes != w.row_bytes * static_cast<size_t>(p->ne[1]))
+                fail("stacked weights differ in type or shape");
+            w.N += static_cast<int>(p->ne[1]);
+        }
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+        w.nbytes = w.expert_bytes;
+        w.ptr = dev.alloc_dev<uint8_t>(w.nbytes);
+        size_t off = 0;
+        for (const TensorInfo* p : parts) {
+            dev.upload_bytes_staged(w.ptr + off, p->host_ptr, p->nbytes, stage, mf);
+            off += p->nbytes;
+        }
+        dev.q.wait_and_throw();
+        return w;
+    }
+
+    Qwen35Mtp(DeviceContext& dev, const std::string& gguf_path, const Qwen35MtpTargetInfo& tgt) : t(tgt), path(gguf_path) {
+        GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
+        const std::string pre = "blk." + std::to_string(t.n_trunk) + ".";
+        const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
+        auto need = [&](const std::string& name, int ne0, int ne1) -> const TensorInfo& {
+            const TensorInfo* ti = g.find(pre + name);
+            if (!ti) fail("missing tensor " + pre + name + " (is this the MTP GGUF for this target?)");
+            const bool ok = ne1 ? (ti->n_dims == 2 && ti->ne[0] == static_cast<uint64_t>(ne0) && ti->ne[1] == static_cast<uint64_t>(ne1))
+                                : (ti->n_dims == 1 && ti->ne[0] == static_cast<uint64_t>(ne0));
+            if (!ok) fail("tensor " + pre + name + " has unexpected shape");
+            return *ti;
+        };
+        const TensorInfo& en = need("nextn.enorm.weight", E, 0);
+        const TensorInfo& hn = need("nextn.hnorm.weight", E, 0);
+        const TensorInfo& sh = need("nextn.shared_head_norm.weight", E, 0);
+        const TensorInfo& eh = need("nextn.eh_proj.weight", 2 * E, E);
+        const TensorInfo& an = need("attn_norm.weight", E, 0);
+        const TensorInfo& fn = need("post_attention_norm.weight", E, 0);
+        const TensorInfo& q = need("attn_q.weight", E, 2 * qd);   // Q + gate merged, like the trunk's full-attn layers
+        const TensorInfo& k = need("attn_k.weight", E, kvd);
+        const TensorInfo& v = need("attn_v.weight", E, kvd);
+        const TensorInfo& o = need("attn_output.weight", qd, E);
+        const TensorInfo& gt = need("ffn_gate.weight", E, t.n_ff);
+        const TensorInfo& up = need("ffn_up.weight", E, t.n_ff);
+        const TensorInfo& dn = need("ffn_down.weight", t.n_ff, E);
+        const TensorInfo* qn = g.find(pre + "attn_q_norm.weight");
+        const TensorInfo* kn = g.find(pre + "attn_k_norm.weight");
+        if (qn && (qn->n_dims != 1 || qn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_q_norm shape");
+        if (kn && (kn->n_dims != 1 || kn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_k_norm shape");
+
+        const size_t before = dev.total_vram_bytes;
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+        const MappedFile* mf = &g.file;
+        // Skipped on purpose: token_embd.weight / output.weight / output_norm.weight (the target's copies are used).
+        enorm = dev.upload_f32(en);
+        hnorm = dev.upload_f32(hn);
+        head_norm = dev.upload_f32(sh);
+        attn_norm = dev.upload_f32(an);
+        ffn_norm = dev.upload_f32(fn);
+        if (qn) q_norm = dev.upload_f32(*qn);
+        if (kn) k_norm = dev.upload_f32(*kn);
+        const bool planar = env_flag("B70_QWEN35_MTP_PLANAR", true);
+        std::vector<uint8_t> pstage;   // Q4_0_P staging (pageable)
+        auto up2d = [&](const TensorInfo& ti) {
+            if (planar && Gemma4Mtp::q40p_eligible(ti)) return Gemma4Mtp::upload_q40p(dev, {&ti}, pstage);
+            DevWeight w = dev.upload_weight(ti, stage, mf);
+            if (planar) repack_planar(dev, w);
+            return w;
+        };
+        eh_proj = up2d(eh);
+        wq = up2d(q);
+        wk = up2d(k);
+        wv = up2d(v);
+        wo = up2d(o);
+        fused_gu = env_flag("B70_QWEN35_MTP_FUSE_GU", true) && gt.type == up.type && row_major_type(gt.type);
+        if (fused_gu) {
+            if (planar && Gemma4Mtp::q40p_eligible(gt) && Gemma4Mtp::q40p_eligible(up)) {
+                wgu = Gemma4Mtp::upload_q40p(dev, {&gt, &up}, pstage);
+            } else {
+                wgu = upload_stacked(dev, {&gt, &up}, stage, mf);
+                if (planar) repack_planar(dev, wgu);
+            }
+        } else {
+            wgate = up2d(gt);
+            wup = up2d(up);
+        }
+        wdown = up2d(dn);
+
+        // Draft shortlist over the target lm_head's leading rows (row-major only; the 256-row alignment keeps every
+        // GEMV tiling of the full head valid).
+        draft_vocab = t.vocab;
+        const int def_short = t.vocab > 81920 ? 81920 : 0;
+        const int shortlist = env_int("B70_QWEN35_MTP_SHORTLIST", def_short);
+        if (shortlist > 0 && shortlist < t.vocab && row_major_type(t.lm_head_type)) {
+            const int rows = shortlist & ~255;
+            if (rows >= 256) draft_vocab = rows;
+        }
+        // Wave-13B: with the target lm_head vocab-sharded over TP ranks, rank 0 holds rows [0, lm_head_rows) only.
+        // The default shortlist (81920) fits inside it; a longer one (or B70_QWEN35_MTP_SHORTLIST=0) is clamped to
+        // the shard. Drafts only change the acceptance rate, never a committed token.
+        const int head_rows = t.lm_head_rows > 0 ? t.lm_head_rows : t.vocab;
+        if (head_rows > t.vocab) fail("lm_head rows exceed the vocabulary");
+        if (draft_vocab > head_rows) {
+            std::fprintf(stderr, "[Qwen35 MTP] draft vocabulary %d clamped to rank 0's lm_head shard rows [0, %d)\n",
+                         draft_vocab, head_rows);
+            draft_vocab = head_rows;
+        }
+        if (draft_vocab <= 0 || draft_vocab > t.vocab) fail("bad draft vocabulary size");
+
+        const size_t kv_elems = static_cast<size_t>(t.max_ctx) * static_cast<size_t>(kvd);
+        k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+        v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+        const size_t R = MAX_ROWS;
+        d_tok = dev.alloc_dev<int32_t>(R);
+        d_argmax = dev.alloc_dev<int32_t>(1);
+        d_emb = dev.alloc_dev<float>(R * E);
+        d_cat = dev.alloc_dev<float>(R * 2 * E);
+        d_x = dev.alloc_dev<float>(R * E);
+        d_norm = dev.alloc_dev<float>(R * E);
+        d_qfull = dev.alloc_dev<float>(R * 2 * qd);
+        d_q = dev.alloc_dev<float>(R * qd);
+        d_qgate = dev.alloc_dev<float>(R * qd);
+        d_k = dev.alloc_dev<float>(R * kvd);
+        d_v = dev.alloc_dev<float>(R * kvd);
+        d_attn = dev.alloc_dev<float>(R * qd);
+        d_gate = dev.alloc_dev<float>(R * 2 * t.n_ff);   // [gate | up] per row when fused_gu
+        d_up = dev.alloc_dev<float>(R * t.n_ff);
+        d_act = dev.alloc_dev<float>(R * t.n_ff);
+        d_logits = dev.alloc_dev<float>(static_cast<size_t>(t.vocab));
+        d_h = dev.alloc_dev<float>(static_cast<size_t>(E));
+        d_hin = dev.alloc_dev<float>(R * E);
+        dev.q.memset(d_h, 0, static_cast<size_t>(E) * sizeof(float));
+        dev.q.wait_and_throw();
+        vram_bytes = dev.total_vram_bytes - before;
+    }
+
+    void reset(sycl::queue& q) { q.memset(d_h, 0, static_cast<size_t>(t.n_embd) * sizeof(float)); }
+
+    // Load summary for the [Qwen35] spec line.
+    std::string layout_summary() const {
+        std::string s = std::string("eh/q/o=") + ggml_type_name(eh_proj.type) + "/" + ggml_type_name(wq.type) + "/" +
+                        ggml_type_name(wo.type);
+        s += fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(wgu.type)
+                      : std::string(" gate/up=") + ggml_type_name(wgate.type) + "/" + ggml_type_name(wup.type);
+        s += std::string(" down=") + ggml_type_name(wdown.type);
+        s += " draft_vocab=" + std::to_string(draft_vocab) + "/" + std::to_string(t.vocab);
+        return s;
+    }
+
+    // The nextn block on M <= MAX_ROWS rows at drafter positions [pos0, pos0 + M): tokens are already in d_tok,
+    // h rows at h_in ([M, E]). Leaves the block output in d_x and writes K/V rows [pos0, pos0 + M).
+    void run_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+        if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
+        if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
+        const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(t.head_dim));
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, E, 1.0f);
+        launch_mtp_eh_concat(q, d_emb, h_in, enorm, hnorm, d_cat, M, 1, E, t.rms_eps);
+        launch_gemm(q, eh_proj.type, eh_proj.ptr, d_cat, d_x, E, 2 * E, M);
+
+        launch_rmsnorm(q, d_x, attn_norm, d_norm, M, E, t.rms_eps);
+        launch_gemm(q, wq.type, wq.ptr, d_norm, d_qfull, 2 * qd, E, M);
+        launch_split_q_gate(q, d_qfull, d_q, d_qgate, M, t.n_heads, t.head_dim);
+        launch_gemm(q, wk.type, wk.ptr, d_norm, d_k, kvd, E, M);
+        launch_gemm(q, wv.type, wv.ptr, d_norm, d_v, kvd, E, M);
+        if (q_norm) launch_head_rmsnorm(q, d_q, q_norm, M, t.n_heads, t.head_dim, t.rms_eps);
+        if (k_norm) launch_head_rmsnorm(q, d_k, k_norm, M, t.n_kv_heads, t.head_dim, t.rms_eps);
+        launch_rope(q, d_q, M, t.n_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
+        launch_gqa_attn_impl<false>(q, d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, M, pos0,
+                                    t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0);
+        launch_mul_sigmoid_gate(q, d_attn, d_qgate, static_cast<size_t>(M) * qd);
+        launch_gemm(q, wo.type, wo.ptr, d_attn, d_x, E, qd, M, nullptr, true);
+
+        launch_rmsnorm(q, d_x, ffn_norm, d_norm, M, E, t.rms_eps);
+        if (fused_gu) {
+            // One [2 n_ff, E] GEMV: row m = [gate_m | up_m]; launch_swiglu's fused_gate_up mode reads both halves.
+            launch_gemm(q, wgu.type, wgu.ptr, d_norm, d_gate, 2 * t.n_ff, E, M);
+            launch_swiglu(q, d_gate, nullptr, d_act, M, t.n_ff, true);
+        } else {
+            launch_gemm(q, wgate.type, wgate.ptr, d_norm, d_gate, t.n_ff, E, M);
+            launch_gemm(q, wup.type, wup.ptr, d_norm, d_up, t.n_ff, E, M);
+            launch_swiglu(q, d_gate, d_up, d_act, M, t.n_ff, false);
+        }
+        launch_gemm(q, wdown.type, wdown.ptr, d_act, d_x, E, t.n_ff, M, nullptr, true);
+    }
+
+    // Write drafter K/V for target rows [pos0, pos0 + M): tokens[i] paired with h[pos0 + i - 1], where row -1 is d_h
+    // (the previous committed row) and rows >= 0 come from hrows ([M, E] target post-norm rows). Leaves d_h = hrows[M-1].
+    void resync(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows, int M, int pos0) {
+        const size_t E = static_cast<size_t>(t.n_embd);
+        for (int done = 0; done < M;) {
+            const int sub = std::min(MAX_ROWS, M - done);
+            q.memcpy(d_tok, tokens + done, sizeof(int32_t) * static_cast<size_t>(sub));
+            q.memcpy(d_hin, done == 0 ? d_h : hrows + static_cast<size_t>(done - 1) * E, E * sizeof(float));
+            if (sub > 1) q.memcpy(d_hin + E, hrows + static_cast<size_t>(done) * E, static_cast<size_t>(sub - 1) * E * sizeof(float));
+            run_block(q, tok_embd, d_hin, sub, pos0 + done);
+            done += sub;
+        }
+        q.memcpy(d_h, hrows + static_cast<size_t>(M - 1) * E, E * sizeof(float));
+        q.wait_and_throw();   // `tokens` is host memory owned by the caller
+    }
+
+    // Decode resync after draft(cur_tok = tokens[0], P, k) and a verify that committed `committed` (1 .. 1 + k) rows.
+    // draft()'s first iteration already wrote drafter row P from exactly (tokens[0], d_h), the pair resync() would
+    // recompute, so only rows [P + 1, P + committed) run: tokens[i] with hrows[i - 1]. Leaves d_h = hrows[committed-1].
+    // Not for prefill or after a forward_chunk (draft() has not written row P then): use resync().
+    void resync_after_draft(sycl::queue& q, const DevWeight& tok_embd, const int32_t* tokens, const float* hrows,
+                            int committed, int P) {
+        if (committed < 1 || committed > MAX_DRAFT + 1 || P < 0 || P + committed > t.max_ctx)
+            throw std::runtime_error("qwen35 MTP: bad decode resync range");
+        const size_t E = static_cast<size_t>(t.n_embd);
+        const int rest = committed - 1;
+        if (rest > 0) {
+            q.memcpy(d_tok, tokens + 1, sizeof(int32_t) * static_cast<size_t>(rest));
+            q.memcpy(d_hin, hrows, static_cast<size_t>(rest) * E * sizeof(float));
+            run_block(q, tok_embd, d_hin, rest, P + 1);
+        }
+        q.memcpy(d_h, hrows + static_cast<size_t>(rest) * E, E * sizeof(float));
+        if (rest > 0) q.wait_and_throw();   // `tokens` is host memory owned by the caller
+    }
+
+    // Greedy chain of k drafts from cur_tok at target position P (d_h = target row P-1). Drafter K/V rows
+    // [P, P + k) are written speculatively; the caller's resync overwrites the committed ones with target h rows.
+    void draft(sycl::queue& q, const DevWeight& tok_embd, const DevWeight& lm_head, int32_t cur_tok, int P, int k,
+               int32_t* out) {
+        const size_t E = static_cast<size_t>(t.n_embd);
+        int32_t tok = cur_tok;
+        q.memcpy(d_hin, d_h, E * sizeof(float));
+        for (int i = 0; i < k; ++i) {
+            q.memcpy(d_tok, &tok, sizeof(int32_t));
+            run_block(q, tok_embd, d_hin, 1, P + i);
+            launch_rmsnorm(q, d_x, head_norm, d_hin, 1, t.n_embd, t.rms_eps);   // h' feeds the next draft
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_hin, d_logits, draft_vocab, t.n_embd, 1);
+            launch_argmax(q, d_logits, draft_vocab, d_argmax);
+            q.memcpy(&tok, d_argmax, sizeof(int32_t));
+            q.wait_and_throw();
+            out[i] = tok;
+        }
+    }
+};
+
+} // namespace b70

@@ -1084,6 +1084,10 @@ class Inkling2Rank {
     // complete graph fits. Preserve compact operands for small/decoding steps.
     static void load_prefill_operands(const std::vector<Inkling2Rank*>& rs, const std::vector<const TensorInfo*>& model_weights) {
         if (rs[0]->batch < 8) return;
+        // B70_INK_DEVICE_SIDECAR=0 restores the host build (D2H, CPU expand, H2D per rank). The device kernel reads
+        // each rank's own resident copy (non-expert, non-head-split weights are uploaded byte-identical to every rank).
+        const char *dev_env = std::getenv("B70_INK_DEVICE_SIDECAR");
+        const bool on_device = !(dev_env && std::string_view(dev_env) == "0");
         for (const auto* t : model_weights) {
             if (!t->name.starts_with("blk.") || t->ne[2] != 1 ||
                 (t->type != GGML_Q8_0 && t->type != GGML_Q6_K)) continue;
@@ -1093,6 +1097,15 @@ class Inkling2Rank {
             if (slice.count) continue;
             const size_t bytes = inkling_ops::projection_xmx_bytes(n,k);
             if (!room_all(rs, bytes)) break;
+            if (on_device) {
+                for (auto* rk : rs) {
+                    const auto* raw = rk->weights.at(t->name);
+                    auto* dst = rk->alloc<uint32_t>(bytes/4);
+                    inkling_ops::expand_projection_xmx_device(rk->queue(),t->type,n,k,raw,dst);
+                    rk->expanded.emplace(raw,dst);
+                }
+                continue;
+            }
             auto& q0 = rs[0]->queue();
             const auto* raw0 = rs[0]->weights.at(t->name);
             PageAlignedBuffer<uint8_t> packed;
@@ -1109,6 +1122,7 @@ class Inkling2Rank {
                 rk->expanded.emplace(rk->weights.at(t->name),dst);
             }
         }
+        if (on_device) wait_ranks(rs);
     }
 
     static void load_decode_operands(const std::vector<Inkling2Rank*>& rs, const std::vector<const TensorInfo*>& model_weights) {
@@ -1769,7 +1783,7 @@ class Inkling2Rank {
     size_t num_saved = 0;
     int query_count = 0;
     const float** decode_queries = nullptr;
-    float *decode_inv = nullptr, *decode_scores = nullptr;
+    float *decode_inv = nullptr, *decode_scores = nullptr, *decode_msg_inv = nullptr;
 
     void init_mix_tables() {
         std::vector<const float*> queries;
@@ -1786,6 +1800,7 @@ class Inkling2Rank {
         query_count = int(queries.size());
         decode_queries = alloc<const float*>(queries.size());
         decode_inv = alloc<float>(saved_boundaries.size()*batch);
+        decode_msg_inv = alloc<float>(2*size_t(batch));
         decode_scores = alloc<float>(saved_boundaries.size() * queries.size() * batch);
         queue().memcpy(decode_queries, queries.data(), queries.size() * sizeof(const float*));
         queue().wait_and_throw();
@@ -1833,12 +1848,55 @@ class Inkling2Rank {
     // A work-group computes one query on one token. Its sums are the 256-lane
     // depth-mix tree, and its two-state softmax and FMAs keep the bank order.
     // Reuses saved_boundaries' precomputed inverse RMS for `older` (bank[0]) when present.
-    template <bool HAVE_INV_A>
+    // K18 (B70_INK_K18, default 1): the 48 message groups of a token all rebuilt the same RMS of `last` (and of
+    // `older` without a saved inverse). MessageNorms builds each once per token with the identical arithmetic: the
+    // same 256-lane layout, per-lane dm::mac chain in k order, wg_sum_at tree (sg_sum, then the NSG partials in
+    // order; the SLM base only moves the slot) and 1/sqrt(sum/block_width + eps). Same inputs, same ops, so every
+    // group reads bit-identical inverses; the two reductions it drops per group are pure recomputation.
+    template <bool NEED_A>
+    struct MessageNorms {
+        const float *older, *last;
+        float *inv;   // [0, m): inverse RMS of `last`; [m, 2m): of `older` when NEED_A
+        int m;
+        sycl::local_accessor<float, 1> slm;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        static float inv_rms(sycl::nd_item<1> it, const sycl::sub_group &sg, const float *row,
+                             const sycl::local_accessor<float, 1> &slm, int at) {
+            namespace dm = depth_mix::detail;
+            constexpr int turns = block_width / depth_mix::WG;
+            const int lane = int(it.get_local_linear_id());
+            float s = 0.0f;
+#pragma unroll
+            for (int k=0; k<turns; ++k) {
+                const float v = row[lane + k * depth_mix::WG];
+                s = dm::mac(s, v, v);
+            }
+            return 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,s,slm,at)/block_width + norm_epsilon);
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const auto sg = it.get_sub_group();
+            const int t = int(it.get_group_linear_id());
+            const size_t row = size_t(t) * block_width;
+            const float ib = inv_rms(it, sg, last + row, slm, 0);
+            if (it.get_local_linear_id() == 0) inv[t] = ib;
+            if constexpr (NEED_A) {
+                const float ia = inv_rms(it, sg, older + row, slm, 48);
+                if (it.get_local_linear_id() == 0) inv[m + t] = ia;
+            }
+        }
+    };
+
+    template <bool HAVE_INV_A, bool HAVE_INV_B = false>
     struct PassMessages {
         const float *older, *last, *res_queries, *kv_queries, *inv_older;
         float *out;
         int m;
         sycl::local_accessor<float, 1> slm;
+        const float *inv_last = nullptr;
         auto get(sycl::ext::oneapi::experimental::properties_tag) const {
             return sycl::ext::oneapi::experimental::properties{
                 sycl::ext::intel::experimental::grf_size<128>,
@@ -1868,13 +1926,20 @@ class Inkling2Rank {
                 }
                 ia = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,na,slm,48)/block_width + norm_epsilon);
             }
-            float nb = 0.0f;
+            float ib;
+            if constexpr (HAVE_INV_B) {
+                ib = inv_last[t];
 #pragma unroll
-            for (int k=0; k<turns; ++k) {
-                b[k] = last[base + k * depth_mix::WG];
-                nb = dm::mac(nb, b[k], b[k]);
+                for (int k=0; k<turns; ++k) b[k] = last[base + k * depth_mix::WG];
+            } else {
+                float nb = 0.0f;
+#pragma unroll
+                for (int k=0; k<turns; ++k) {
+                    b[k] = last[base + k * depth_mix::WG];
+                    nb = dm::mac(nb, b[k], b[k]);
+                }
+                ib = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,nb,slm,0)/block_width + norm_epsilon);
             }
-            const float ib = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,nb,slm,0)/block_width + norm_epsilon);
             float sa = 0.0f, sb = 0.0f;
 #pragma unroll
             for (int k=0; k<turns; ++k) {
@@ -1907,6 +1972,29 @@ class Inkling2Rank {
             ? decode_inv + size_t(it - saved_boundaries.begin()) * size_t(batch)
             : nullptr;
         auto &q = queue();
+        static const bool k18 = [] {
+            const char *e = std::getenv("B70_INK_K18");
+            return !(e && std::string_view(e) == "0");
+        }();
+        if (k18 && m <= batch && decode_msg_inv) {
+            float *inv = decode_msg_inv;
+            prof_emit(q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<float,1> slm(64,h);
+                if (inv_a)
+                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
+                                   MessageNorms<false>{bank[0],last,inv,m,slm});
+                else
+                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
+                                   MessageNorms<true>{bank[0],last,inv,m,slm});
+            }));
+            const float *ia = inv_a ? inv_a : inv + m;
+            prof_emit(q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<float,1> slm(48,h);
+                h.parallel_for(sycl::nd_range<1>(size_t(48*m)*depth_mix::WG,depth_mix::WG),
+                               PassMessages<true,true>{bank[0],last,loop_query,loop_kv_query,ia,bs.decode_messages,m,slm,inv});
+            }));
+            return;
+        }
         prof_emit(q.submit([&](sycl::handler &h) {
             if (inv_a) {
                 sycl::local_accessor<float,1> slm(48,h);

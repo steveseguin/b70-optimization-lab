@@ -399,6 +399,48 @@ class WideMtpServingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
             server.validate_inkling_args("inkling.gguf", "", "", 7, 0, 2)
 
+    def test_draft_mtp_depth_for_qwen35_and_gemma4(self):
+        # Wave-13A: b70_engine takes --draft <mtp.gguf> with --mtp 0..4 or --spec 1..4 (gemma4 / qwen35).
+        for mtp in (-1, 0, 1, 2, 3, 4):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, mtp, 1)
+        for spec in (1, 2, 3, 4):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", spec, -1, 1)
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", spec, 0, 1)
+        with self.assertRaisesRegex(ValueError, "expected 0..4"):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, 5, 1)
+        with self.assertRaisesRegex(ValueError, "pass only one"):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", 3, 2, 1)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "Qwen4-DFlash2", None, 2, 1)
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, 2, 2)
+        server.validate_draft_arch("mtp-Qwen3.8-27B-Q8_0.gguf", "qwen35")
+        server.validate_draft_arch("gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "gemma4")
+
+    def test_draft_mtp_and_spec_reach_the_engine_command(self):
+        # The spawn path forwards --draft with --mtp (or --spec) unchanged; b70_engine validates the arch range.
+        for kwargs, flag, value in (({"mtp": 2, "dflash_spec": None}, "--mtp", "2"),
+                                    ({"mtp": -1, "dflash_spec": 3}, "--spec", "3")):
+            captured = {}
+
+            def fake_popen(cmd, **_kw):
+                captured["cmd"] = list(cmd)
+                return Mock(stdin=Mock(fileno=lambda: 0), stdout=Mock(fileno=lambda: 1), poll=lambda: None)
+
+            with (self.subTest(flag=flag),
+                  patch.object(server.subprocess, "Popen", side_effect=fake_popen),
+                  patch.object(server.EngineWorker, "_wait_until_ready", return_value=None)):
+                server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/Qwen3.8-27B-Q4_K_M.gguf", 4096, "f16",
+                                    draft="/tmp/mtp-Qwen3.8-27B-Q8_0.gguf", **kwargs)
+                cmd = captured["cmd"]
+                self.assertEqual(cmd[cmd.index("--draft") + 1], "/tmp/mtp-Qwen3.8-27B-Q8_0.gguf")
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        with (patch.object(server.subprocess, "Popen") as popen,
+              self.assertRaisesRegex(ValueError, "pass only one")):
+            server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/m.gguf", 4096, "f16",
+                                draft="/tmp/mtp.gguf", mtp=2, dflash_spec=3)
+        popen.assert_not_called()
+
     def test_dflash_wm_uses_spec_depth_and_remaining_budget(self):
         # The WM capability and --spec suffice even if the engine reports zero blk.40 depth.
         worker = WidePipe(mtp=0, dflash_spec=5)

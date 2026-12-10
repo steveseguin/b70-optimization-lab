@@ -255,32 +255,66 @@ struct GqaSplitKScratchPool {
     }
 
     float* acquire(sycl::queue& q, size_t floats) {
-        std::lock_guard<std::mutex> lock(mu);
-        Entry* found = nullptr;
-        for (auto& e : entries) {
-            if (e->dev == q.get_device() && e->ctx == q.get_context()) { found = e.get(); break; }
-        }
-        if (!found) {
-            entries.push_back(std::make_unique<Entry>(q.get_device(), q.get_context(), q));
-            found = entries.back().get();
-        }
-        if (found->cap < floats) {
-            if (found->ptr) {
-                found->queue.wait();
-                if (found->queue != q) q.wait();
-                sycl::free(found->ptr, found->ctx);
-                found->ptr = nullptr;
-                found->cap = 0;
+        // Wave-13B: allocate the full 8 MiB MAX_SCRATCH_FLOATS cap on first use so multi-card
+        // TP graphs (e.g. Gemma-4 L28/L29 rank-0 full attention) never grow/wait mid-forward,
+        // and NEVER hold `mu` across `queue.wait()` (avoids AB-BA deadlock with TpP2pGpuBarrier!).
+        constexpr size_t DEFAULT_CAP_FLOATS = 2u * 1024u * 1024u;
+        const size_t want = std::max(floats, DEFAULT_CAP_FLOATS);
+        const auto dev = q.get_device();
+        const auto ctx = q.get_context();
+        for (;;) {
+            std::optional<sycl::queue> wait_q;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                Entry* found = nullptr;
+                for (auto& e : entries) {
+                    if (e->dev == dev && e->ctx == ctx) { found = e.get(); break; }
+                }
+                if (!found) {
+                    entries.push_back(std::make_unique<Entry>(dev, ctx, q));
+                    found = entries.back().get();
+                }
+                if (found->cap >= floats && found->queue == q) {
+                    return found->ptr;
+                }
+                if (found->ptr) {
+                    // Drain prior queue outside `mu` before freeing or switching queues.
+                    wait_q.emplace(found->queue);
+                } else {
+                    found->queue = q;
+                    found->ptr = sycl::malloc_device<float>(want, q);
+                    if (!found->ptr) throw std::runtime_error("GQA Split-K scratch allocation failed");
+                    found->cap = want;
+                    return found->ptr;
+                }
             }
-            found->queue = q;
-            found->ptr = sycl::malloc_device<float>(floats, q);
-            if (!found->ptr) throw std::runtime_error("GQA Split-K scratch allocation failed");
-            found->cap = floats;
-        } else if (found->queue != q) {
-            found->queue.wait();
-            found->queue = q;
+            if (wait_q.has_value()) {
+                wait_q->wait();
+                if (*wait_q != q) q.wait();
+                std::lock_guard<std::mutex> lock(mu);
+                Entry* found = nullptr;
+                for (auto& e : entries) {
+                    if (e->dev == dev && e->ctx == ctx) { found = e.get(); break; }
+                }
+                if (!found) continue;
+                if (found->cap < floats) {
+                    if (found->ptr) {
+                        sycl::free(found->ptr, found->ctx);
+                        found->ptr = nullptr;
+                        found->cap = 0;
+                    }
+                    found->queue = q;
+                    found->ptr = sycl::malloc_device<float>(want, q);
+                    if (!found->ptr) throw std::runtime_error("GQA Split-K scratch allocation failed");
+                    found->cap = want;
+                    return found->ptr;
+                }
+                if (found->queue == *wait_q) {
+                    found->queue = q;
+                    return found->ptr;
+                }
+            }
         }
-        return found->ptr;
     }
 };
 

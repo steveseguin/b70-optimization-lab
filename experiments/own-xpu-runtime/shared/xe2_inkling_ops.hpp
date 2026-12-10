@@ -637,6 +637,49 @@ inline void expand_projection_xmx(uint32_t type,int rows,int cols,const uint8_t 
     }
 }
 
+// Word w of expand_projection_xmx's output, from the dense operand read as little-endian words (both the host and
+// the B70 are little-endian). Same layout: (tile pair, step, half) blocks of 144 words, 128 BF16 code pairs then the
+// 16 FP32 step scales; the pad half of an odd last pair is zero. An int8 code is exact in FP32 and its low 16 bits
+// are zero, so the BF16 is the high half on both paths (no rounding step exists to differ).
+inline uint32_t projection_xmx_word(int rows,int cols,const uint32_t *packed,size_t w) {
+    const int steps=cols/16, tiles=(rows+15)/16;
+    const size_t per_pair=size_t(steps)*288, pair=w/per_pair;
+    const int rem=int(w-pair*per_pair), k=rem/288, slot=rem%288, i=slot%144;
+    const size_t tile=pair*2+size_t(slot/144);
+    if (tile>=size_t(tiles)) return 0u;
+    const uint32_t *p=packed+(tile*size_t(steps)+size_t(k))*80;
+    if (i>=128) return p[64+(i-128)];
+    const int j=i/16, lane=i%16;
+    const uint32_t v=p[j/2*16+lane]>>((j%2)*16);
+    const uint32_t lo=sycl::bit_cast<uint32_t>(float(static_cast<int8_t>(uint8_t(v))));
+    const uint32_t hi=sycl::bit_cast<uint32_t>(float(static_cast<int8_t>(uint8_t(v>>8))));
+    return (lo>>16)|hi;
+}
+
+namespace dense_detail {
+struct ExpandProjectionXmx : KernelProperties {
+    const uint32_t *packed; uint32_t *dest; size_t words; int rows, cols;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t w=it.get_global_linear_id();
+        if (w<words) dest[w]=projection_xmx_word(rows,cols,packed,w);
+    }
+};
+} // namespace dense_detail
+
+// expand_projection_xmx on the card: reads the already-uploaded dense operand (Q8_0 / Q6_K, 4-byte aligned device
+// allocation) and writes the BF16 sidecar in place. No host staging, no D2H/H2D; enqueued only (in-order queue).
+inline void expand_projection_xmx_device(sycl::queue &q,uint32_t type,int rows,int cols,const uint8_t *packed,uint32_t *dest) {
+    if (!packed || !dest || (type!=GGML_Q8_0 && type!=GGML_Q6_K) || rows<=0 || cols<=0 || cols%256 ||
+        reinterpret_cast<uintptr_t>(packed)%4)
+        throw std::invalid_argument("expanded Inkling projection");
+    const size_t words=projection_xmx_bytes(rows,cols)/4;
+    constexpr size_t wg=256;
+    const dense_detail::ExpandProjectionXmx k{{},reinterpret_cast<const uint32_t*>(packed),dest,words,rows,cols};
+    ::b70::prof_emit(q.submit([&](sycl::handler &h){
+        h.parallel_for(sycl::nd_range<1>((words+wg-1)/wg*wg,wg),k);
+    }));
+}
+
 namespace dense_detail {
 // Up to four expanded jobs of one type reading the same input parts, as one launch: the 64-row blocks of job 0,
 // then job 1, ... A workgroup's block selects its job's weights, output and rows; every output element runs the
