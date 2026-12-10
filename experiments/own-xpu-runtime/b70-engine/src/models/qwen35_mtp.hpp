@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -60,12 +61,16 @@ public:
     float* d_h = nullptr;
     float* d_hin = nullptr;    // [MAX_ROWS, E] shifted h input for a resync
     size_t vram_bytes = 0;
+    bool kv_only_resync = false;
 
     [[noreturn]] static void fail(const std::string& what) {
         throw std::invalid_argument("qwen35 MTP drafter: " + what);
     }
 
     Qwen35Mtp(DeviceContext& dev, const std::string& gguf_path, const Qwen35MtpTargetInfo& tgt) : t(tgt), path(gguf_path) {
+        // Opt in until native FP16 KV and proposal-ID parity are validated.
+        const char* kv_only = std::getenv("B70_QWEN35_MTP_KV_ONLY_RESYNC");
+        kv_only_resync = kv_only && kv_only[0] == '1' && kv_only[1] == '\0';
         GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
         const std::string pre = "blk." + std::to_string(t.n_trunk) + ".";
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
@@ -145,8 +150,8 @@ public:
     void reset(sycl::queue& q) { q.memset(d_h, 0, static_cast<size_t>(t.n_embd) * sizeof(float)); }
 
     // The nextn block on M <= MAX_ROWS rows at drafter positions [pos0, pos0 + M): tokens are already in d_tok,
-    // h rows at h_in ([M, E]). Leaves the block output in d_x and writes K/V rows [pos0, pos0 + M).
-    void run_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0) {
+    // h rows at h_in ([M, E]). Always writes K/V; only the proposal path needs the block output in d_x.
+    void run_block(sycl::queue& q, const DevWeight& tok_embd, const float* h_in, int M, int pos0, bool kv_only = false) {
         if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
         if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
@@ -156,15 +161,18 @@ public:
         launch_gemm(q, eh_proj.type, eh_proj.ptr, d_cat, d_x, E, 2 * E, M);
 
         launch_rmsnorm(q, d_x, attn_norm, d_norm, M, E, t.rms_eps);
-        launch_gemm(q, wq.type, wq.ptr, d_norm, d_qfull, 2 * qd, E, M);
-        launch_split_q_gate(q, d_qfull, d_q, d_qgate, M, t.n_heads, t.head_dim);
+        if (!kv_only) {
+            launch_gemm(q, wq.type, wq.ptr, d_norm, d_qfull, 2 * qd, E, M);
+            launch_split_q_gate(q, d_qfull, d_q, d_qgate, M, t.n_heads, t.head_dim);
+        }
         launch_gemm(q, wk.type, wk.ptr, d_norm, d_k, kvd, E, M);
         launch_gemm(q, wv.type, wv.ptr, d_norm, d_v, kvd, E, M);
-        if (q_norm) launch_head_rmsnorm(q, d_q, q_norm, M, t.n_heads, t.head_dim, t.rms_eps);
+        if (!kv_only && q_norm) launch_head_rmsnorm(q, d_q, q_norm, M, t.n_heads, t.head_dim, t.rms_eps);
         if (k_norm) launch_head_rmsnorm(q, d_k, k_norm, M, t.n_kv_heads, t.head_dim, t.rms_eps);
-        launch_rope(q, d_q, M, t.n_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
+        if (!kv_only) launch_rope(q, d_q, M, t.n_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
         launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0, t.rope_theta, true, nullptr);
         launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
+        if (kv_only) return;
         launch_gqa_attn_impl<false>(q, d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, M, pos0,
                                     t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0);
         launch_mul_sigmoid_gate(q, d_attn, d_qgate, static_cast<size_t>(M) * qd);
@@ -186,7 +194,7 @@ public:
             q.memcpy(d_tok, tokens + done, sizeof(int32_t) * static_cast<size_t>(sub));
             q.memcpy(d_hin, done == 0 ? d_h : hrows + static_cast<size_t>(done - 1) * E, E * sizeof(float));
             if (sub > 1) q.memcpy(d_hin + E, hrows + static_cast<size_t>(done) * E, static_cast<size_t>(sub - 1) * E * sizeof(float));
-            run_block(q, tok_embd, d_hin, sub, pos0 + done);
+            run_block(q, tok_embd, d_hin, sub, pos0 + done, kv_only_resync);
             done += sub;
         }
         q.memcpy(d_h, hrows + static_cast<size_t>(M - 1) * E, E * sizeof(float));
