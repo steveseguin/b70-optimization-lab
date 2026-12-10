@@ -175,9 +175,9 @@ public:
     }
 
     // Returns the longest saved entry matching `key` whose ENTIRE token sequence is a prefix of
-    // `tokens[0..n)` (and if `entry.tokens.size() == n`, requires `entry.next_tok >= 0`).
+    // `tokens[0..n)`. An exact match needs a next token unless the caller will evaluate a suffix.
     const HostCacheEntry* find_longest_prefix(const HostCacheKey& key, const int32_t* tokens, size_t n,
-                                              bool touch = true) {
+                                              bool touch = true, bool allow_exact_without_next = false) {
         if (!enabled_ || !tokens || n == 0) {
             ++misses_;
             return nullptr;
@@ -187,7 +187,7 @@ public:
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             const size_t len = it->tokens.size();
             if (len <= best_len || len > n) continue;
-            if (len == n && it->next_tok < 0) continue;
+            if (len == n && it->next_tok < 0 && !allow_exact_without_next) continue;
             if (!(it->key == key)) continue;
             if (std::equal(it->tokens.begin(), it->tokens.end(), tokens)) {
                 best_it = it;

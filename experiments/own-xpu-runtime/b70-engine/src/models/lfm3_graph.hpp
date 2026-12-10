@@ -258,6 +258,7 @@ inline void launch_scale(sycl::queue& q, float* x, size_t count, float scale) {
 
 class Lfm3Graph final : public ModelGraph {
 public:
+    bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_PREFILL_CHUNK = 256;
 
     struct Layer {
@@ -535,10 +536,14 @@ public:
         launch_rmsnorm(dev->q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
         launch_gemm(dev->q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
         lfm3_detail::launch_scale(dev->q, d_logits, static_cast<size_t>(cfg.vocab_size), lm_head_scale);
-        launch_argmax(dev->q, d_logits, cfg.vocab_size, d_argmax);
         int32_t next = 0;
-        dev->q.memcpy(&next, d_argmax, sizeof(next));
-        dev->q.wait_and_throw();
+        if (sampling_active()) {
+            next = sample_last_row_1rank(dev->q, d_logits, cfg.vocab_size, inline_tokens ? cur_pos + M : cur_pos);
+        } else {
+            launch_argmax(dev->q, d_logits, cfg.vocab_size, d_argmax);
+            dev->q.memcpy(&next, d_argmax, sizeof(next));
+            dev->q.wait_and_throw();
+        }
         if (inline_tokens) {
             cur_pos += M;
             hc.on_tokens(1, tokens, M);

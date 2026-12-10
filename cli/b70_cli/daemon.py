@@ -28,6 +28,7 @@ from .planner import (
     parse_ctx_size,
     pick_free_port,
     preflight_mtp_weights_bundle,
+    serving_flags,
     start_worker,
     stop_worker,
     validate_mtp_weights,
@@ -303,6 +304,8 @@ class DaemonController:
         opts = LaunchOptions(
             quality=str(payload.get("quality") or "lossless"),
             strict_quality=bool(payload.get("strict_quality", False)),
+            tool_dialect=payload.get("tool_dialect", "auto"),
+            strict_params=payload.get("strict_params", False),
             profile=str(payload.get("profile") or "single"),
             gpus=gpus,
             cards=cards,
@@ -330,6 +333,7 @@ class DaemonController:
         )
 
         with self.lock:
+            serving_flags(entry, opts)  # Validate the replacement before stopping a loaded model.
             if opts.mtp_weights is not None:
                 preflight_mtp_weights_bundle(entry)
             self._prune_dead_locked()

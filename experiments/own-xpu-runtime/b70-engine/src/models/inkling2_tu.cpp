@@ -203,6 +203,10 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
 
 NativeInklingEngine::~NativeInklingEngine() = default;
 
+bool NativeInklingEngine::host_cache_active() const {
+    return !graph->sampling_active() && (impl->snapshots || impl->held.held());
+}
+
 void NativeInklingEngine::finish_request() {
     if (auto* g = dynamic_cast<Inkling2Graph*>(graph.get())) g->finish_request_stats(stderr);
 }
@@ -262,11 +266,13 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     };
     size_t done = 0;
     int32_t next_tok = -1;
-    if (fresh) {
-        // The whole prompt (restored prefix and evaluated suffix) must fit the context.
-        if (toks.size() > static_cast<size_t>(max_ctx))
-            throw std::invalid_argument("prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
-                                        std::to_string(max_ctx) + ")");
+    // The whole prompt (restored prefix and evaluated suffix) must fit the context.
+    if (fresh && toks.size() > static_cast<size_t>(max_ctx))
+        throw std::invalid_argument("prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
+                                    std::to_string(max_ctx) + ")");
+    // Prefix snapshots contain a greedy next token. Sampled requests evaluate their whole prompt.
+    const bool use_prefix_state = fresh && !g->sampling_active();
+    if (use_prefix_state) {
         if (!impl->cache_load_path.empty()) {   // one-shot runs: the first prompt starts from the file
             const std::string path = std::exchange(impl->cache_load_path, std::string());
             const auto t = clock::now();
@@ -301,7 +307,7 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     if (done < toks.size()) next_tok = feed(toks, done);
     cur_pos = graph->current_pos();
     std::optional<ink_state::State> saved;
-    if (fresh && !impl->cache_save_path.empty()) {
+    if (use_prefix_state && !impl->cache_save_path.empty()) {
         const auto t = clock::now();
         saved.emplace(g->capture_state(toks));
         const size_t bytes = ink_state::save_file(*saved, impl->cache_save_path);
@@ -314,7 +320,7 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     // Serving: the state after a prompt read from position 0, for a later request that starts with it. Prompts of
     // at least INK_SNAP_MIN (16) tokens whose retained copy (exact state bytes), with the held cache file, stays
     // within INK_SNAP_MAX_MB (1024) of host memory.
-    if (fresh && impl->snapshots && done < toks.size() && toks.size() >= size_t(std::max(1, env_int("INK_SNAP_MIN", 16)))) {
+    if (use_prefix_state && impl->snapshots && done < toks.size() && toks.size() >= size_t(std::max(1, env_int("INK_SNAP_MIN", 16)))) {
         const size_t want = g->capture_bytes(), kept = impl->held.held() ? impl->held.bytes() : 0;
         const size_t cap = size_t(std::max(1, env_int("INK_SNAP_MAX_MB", 1024))) << 20;
         if (want <= cap && kept <= cap - want) {

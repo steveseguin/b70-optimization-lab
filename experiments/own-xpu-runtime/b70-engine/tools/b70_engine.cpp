@@ -16,9 +16,12 @@
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../../shared/tokenizer.hpp"
 #include "../../shared/tp_p2p_ink_host.hpp"
+#include "../../shared/xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -94,9 +97,73 @@ static std::string one_line(std::string s) {
 // (an exception from a forward, prefill or reset) is answered "@@ERR failed <command>: <message>" (G after its @@TOK
 // lines, instead of @@DONE) and leaves the sequence state unknown, so F, W, WM and G answer "@@ERR needs_reset" until an R
 // succeeds. Tokenizer commands (V, E, D) never touch the engine.
+// Wave-10B sampling: strict full-string number parsing for the S command and the CLI flags.
+static bool parse_sampling_float(std::string_view s, float& out) {
+    if (s.empty() || s.find('\0') != s.npos) return false;
+    const std::string t(s);
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(t.c_str(), &end);
+    if (errno != 0 || !end || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+static bool parse_sampling_u64(std::string_view s, uint64_t& out) {
+    if (s.empty() || s.size() > 20) return false;
+    uint64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+// "S reset" or "S k=v ..." (temp, top_p, top_k, min_p, rep, rep_n, seed) on top of SamplingParams{}.
+// Updates out only on success and returns the reason for a refusal.
+static std::string parse_sampling_command(const std::vector<std::string_view>& fields, b70::sampler::SamplingParams& out) {
+    b70::sampler::SamplingParams p{};
+    if (fields.size() == 2 && fields[1] == "reset") {
+        out = p;
+        return {};
+    }
+    if (fields.size() < 2) return "S needs 'reset' or key=value pairs";
+    for (size_t i = 1; i < fields.size(); ++i) {
+        const std::string_view kv = fields[i];
+        if (kv.find('\0') != kv.npos) return "embedded NUL in sampling parameter";
+        const size_t eq = kv.find('=');
+        if (eq == std::string_view::npos || eq == 0) return "expected key=value, got '" + std::string(kv) + "'";
+        const std::string_view k = kv.substr(0, eq), v = kv.substr(eq + 1);
+        bool ok = true;
+        if (k == "temp") ok = parse_sampling_float(v, p.temperature);
+        else if (k == "top_p") ok = parse_sampling_float(v, p.top_p);
+        else if (k == "min_p") ok = parse_sampling_float(v, p.min_p);
+        else if (k == "rep") ok = parse_sampling_float(v, p.repetition_penalty);
+        else if (k == "top_k" || k == "rep_n") {
+            ok = b70::cli::parse_int(v, k == "top_k" ? p.top_k : p.repetition_last_n);
+        } else if (k == "seed") ok = parse_sampling_u64(v, p.seed);
+        else return "unknown key '" + std::string(k) + "'";
+        if (!ok) return "bad value for " + std::string(k) + ": '" + std::string(v) + "'";
+    }
+    std::string err = b70::sampler::validate_sampling_params(p);
+    if (err.empty()) out = p;
+    return err;
+}
+
+static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
+    return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
+}
+
+static bool serve_host_cache_active(const b70::NativeInklingEngine& eng) {
+    return eng.host_cache_active();
+}
+
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
-    std::printf("@@CAP g2=1\n");
+    // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d\n", eng.graph->supports_sampling() ? 1 : 0,
+                serve_host_cache_active(eng) ? 1 : 0, eng.graph->supports_vision() ? 1 : 0);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -239,6 +306,23 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 reply(eng.set_runtime_option(std::string(fields[1]), val) ? "@@OK" : "@@ERR bad_option");
             } catch (const std::exception& e) {
                 failed(e);
+            }
+        } else if (cmd == "S") {
+            // Wave-10B: sampling parameters for the following requests; a refusal keeps the previous ones.
+            if (eng.cur_pos > 0 || pending_tok >= 0) {
+                reply("@@ERR bad_sampling reset sequence before changing sampling");
+                continue;
+            }
+            b70::sampler::SamplingParams p;
+            std::string err = parse_sampling_command(fields, p);
+            if (err.empty() && b70::ModelGraph::sampling_needed(p) && !eng.graph->supports_sampling())
+                err = "graph " + eng.cfg.arch + " supports greedy only";
+            if (!err.empty()) {
+                reply("@@ERR bad_sampling " + one_line(err));
+            } else {
+                eng.graph->set_sampling(p);
+                if (!eng.graph->sampling_active()) eng.graph->sampling_history.clear();
+                reply("@@OK");
             }
         } else if (cmd == "R") {
             pending_tok = -1;
@@ -922,6 +1006,7 @@ int main(int argc, char** argv) {
 
     // Integer options: decimal digits only (exit 2 otherwise), parsed after the loop.
     std::string bad_number;
+    b70::sampler::SamplingParams cli_sampling{};   // Wave-10B --temp/--top-p/--top-k/--min-p/--repeat-*/--seed
     auto int_arg = [&](const std::string& name, const char* v, int& out) {
         if (!b70::cli::parse_int(v, out) && bad_number.empty()) bad_number = name + " " + v;
     };
@@ -1010,6 +1095,30 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: %s: --no-p2p takes no value (use --p2p auto|off or --no-p2p)\n", a.c_str());
             return 2;
         }
+        else if ((a == "--temp" || a == "--top-p" || a == "--min-p" || a == "--repeat-penalty") && i + 1 < argc) {
+            float& dst = a == "--temp" ? cli_sampling.temperature : a == "--top-p" ? cli_sampling.top_p
+                       : a == "--min-p" ? cli_sampling.min_p : cli_sampling.repetition_penalty;
+            if (!parse_sampling_float(argv[++i], dst)) {
+                std::fprintf(stderr, "ERROR: %s needs a finite number (got '%s')\n", a.c_str(), argv[i]);
+                return 2;
+            }
+        }
+        else if ((a == "--top-k" || a == "--repeat-last-n") && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            int n = 0;
+            const bool neg = !v.empty() && v[0] == '-';
+            if (!b70::cli::parse_int(neg ? v.substr(1) : v, n)) {
+                std::fprintf(stderr, "ERROR: %s needs an integer (got '%s')\n", a.c_str(), argv[i]);
+                return 2;
+            }
+            (a == "--top-k" ? cli_sampling.top_k : cli_sampling.repetition_last_n) = neg ? -n : n;
+        }
+        else if (a == "--seed" && i + 1 < argc) {
+            if (!parse_sampling_u64(argv[++i], cli_sampling.seed)) {
+                std::fprintf(stderr, "ERROR: --seed needs an unsigned 64-bit integer (got '%s')\n", argv[i]);
+                return 2;
+            }
+        }
         else if (a == "--speed-topk" && i + 1 < argc) {
             int_arg(a, argv[++i], speed_topk_cli);  // clamped to [1, expert_used_count] by the graph; 0 = every expert
             if (speed_topk_cli < 0) {
@@ -1096,6 +1205,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (const std::string reason = b70::sampler::validate_sampling_params(cli_sampling); !reason.empty()) {
+        std::fprintf(stderr, "ERROR: invalid sampling flags: %s\n", reason.c_str());
+        return 2;
+    }
     if (!bad_number.empty()) {
         std::fprintf(stderr, "ERROR: %s: expected a decimal integer\n", bad_number.c_str());
         return 2;
@@ -1271,6 +1384,14 @@ int main(int argc, char** argv) {
         // request 256 GRFs; use their 128-GRF tiles on the wide MTP track.
         if (eng.graph->supports_wide_mtp() && b70::verify_wide_grf(5, 4) > 128)
             b70::set_verify_chunk_width(std::min(4, b70::verify_chunk_width()));
+        if (b70::ModelGraph::sampling_needed(cli_sampling)) {
+            if (!eng.graph->supports_sampling()) {
+                std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
+                             eng.cfg.arch.c_str());
+                return 2;
+            }
+            eng.graph->set_sampling(cli_sampling);
+        }
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
             run_serve_loop(eng, tok);

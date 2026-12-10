@@ -12,26 +12,396 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
+import bisect
 import codecs
 import collections
 import concurrent.futures
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import hashlib
+import http.client
+import io
+import ipaddress
 import json
 import json.encoder
+import mmap
 import operator
 import os
 import queue
 import re
+import secrets
 import signal
+import socket
+import ssl
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+
+
+_TOOL_FRAMES = {
+    "chatml_qwen": ("<tool_call>", "</tool_call>"),
+    "gemma4": ("<|tool_call>", "<tool_call|>"),
+    "inkling2": ("<|content_invoke_tool_json|>", "<|end_message|>"),
+    "lfm3": ("<|tool_call_start|>", "<|tool_call_end|>"),
+    "mistral_deepseek": ("[TOOL_CALLS]", ""),
+    "generic_json": ("", ""),
+}
+_DEEPSEEK_FRAME = ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
+_DEEPSEEK_GROUP = ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>")
+
+
+def detect_tool_dialect(template: str) -> str:
+    """Use the actual template grammar, independently of model name and path."""
+    if "<|content_invoke_tool_json|>" in template or "<|message_system|>tool_declare" in template:
+        return "inkling2"
+    if "<|tool_call_start|>" in template:
+        return "lfm3"
+    if "[TOOL_CALLS]" in template or _DEEPSEEK_FRAME[0] in template:
+        return "mistral_deepseek"
+    if "<|tool_call>" in template or "<|call>" in template:
+        return "gemma4"
+    if "<tool_call>" in template or ("<|im_start|>" in template and re.search(r"\btools\b", template)):
+        return "chatml_qwen"
+    if re.search(r"(?<!\w)call:", template):
+        return "gemma4"
+    return "none"
+
+
+def _gguf_chat_template(path: Path) -> str:
+    """Walk GGUF v2/v3 metadata. Skip all weight data and avoid copying the vocabulary."""
+    scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    read_length = struct.Struct("<Q").unpack_from
+    short_words = None
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return ""
+        version, _, fields = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            return ""
+        pos = 24
+        for _ in range(fields):
+            size, = read_length(data, pos)
+            pos += 8
+            wanted = size == 23 and data[pos:pos + size] == b"tokenizer.chat_template"
+            pos += size
+            kind, = struct.unpack_from("<I", data, pos)
+            pos += 4
+            count = 1
+            if kind == 9:  # array of a scalar type or variable-length strings
+                kind, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+                wanted = False
+            if kind == 8:
+                if wanted:
+                    length, = read_length(data, pos)
+                    pos += 8
+                    if length > 4 * 1024 * 1024 or length > len(data) - pos:
+                        return ""
+                    return data[pos:pos + length].decode("utf-8")
+                # Large vocabulary/merge arrays usually contain short words.
+                # Match 256 complete length-prefixed strings in C at a time.
+                # A long word takes the same exact scalar path as small arrays.
+                while count:
+                    batch = min(count, 256)
+                    if batch == 256:
+                        if short_words is None:
+                            forms = [re.escape(struct.pack("<Q", n)) + b".{%d}" % n for n in range(101)]
+                            short_words = re.compile(b"(?:" + b"|".join(forms) + b"){256}", re.S)
+                        block = short_words.match(data, pos)
+                        if block:
+                            pos = block.end()
+                            count -= batch
+                            continue
+                    for _ in range(batch):
+                        length, = read_length(data, pos)
+                        pos += 8 + length
+                    count -= batch
+            elif kind < len(scalar_sizes) and scalar_sizes[kind]:
+                pos += count * scalar_sizes[kind]
+            else:
+                return ""
+    return ""
+
+
+def read_model_chat_template(model_path: str | Path) -> str:
+    path = Path(model_path)
+    try:
+        if path.suffix.lower() == ".gguf":
+            return _gguf_chat_template(path)
+        directory = path if path.is_dir() else path.parent
+        config = directory / "tokenizer_config.json"
+        if config.is_file():
+            template = json.loads(config.read_text(encoding="utf-8")).get("chat_template")
+            if isinstance(template, list):
+                template = {entry["name"]: entry["template"] for entry in template}
+            if isinstance(template, dict):
+                template = template.get("tool_use") or template.get("default")
+            if isinstance(template, str) and template:
+                return template
+        return (directory / "chat_template.jinja").read_text(encoding="utf-8")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, struct.error, OverflowError):
+        return ""
+
+
+def tool_markers(dialect: str, template: str = "") -> tuple[str, str]:
+    if dialect == "mistral_deepseek" and _DEEPSEEK_FRAME[0] in template:
+        return _DEEPSEEK_FRAME
+    if dialect == "gemma4" and "<|call>" in template and "<|tool_call>" not in template:
+        return "<|call>", "<call|>"
+    return _TOOL_FRAMES.get(dialect, ("", ""))
+
+
+def _xml_function_call(body: str) -> dict:
+    match = re.fullmatch(r"<function=([^<>\s]+)>\s*(.*?)\s*</function>", body, re.S)
+    if not match:
+        raise ValueError("invalid function block")
+    args = {}
+    tail = match[2]
+    while tail:
+        param = re.match(r"<parameter=([^<>\s]+)>(.*?)</parameter>\s*", tail, re.S)
+        if not param:
+            raise ValueError("invalid parameter block")
+        value = param[2].strip("\n")
+        try:
+            args[param[1]] = json.loads(value)
+        except ValueError:
+            args[param[1]] = value
+        tail = tail[param.end():]
+    return {"name": match[1], "arguments": args}
+
+
+def _gemma_function_call(body: str) -> dict:
+    match = re.fullmatch(r"call:\s*([\w.-]+)\s*(\{.*\})", body, re.S)
+    if not match:
+        raise ValueError("invalid Gemma call")
+    # Convert Gemma's delimited strings and bare dictionary keys. Leave JSON
+    # string contents untouched, even when they include commas or colons.
+    def json_token(token):
+        if token[1] is not None:
+            return json.dumps(token[1], ensure_ascii=False)
+        return token[0] if token[0].startswith('"') else json.dumps(token[0])
+
+    args = re.sub(r'<\|"\|>(.*?)<\|"\|>|"(?:\\.|[^"\\])*"|[\w.-]+(?=\s*:)',
+                  json_token, match[2], flags=re.S)
+    return {"name": match[1], "arguments": json.loads(args)}
+
+
+def _lfm_function_calls(body: str) -> list:
+    # The native form is [fn(key=literal), ...]. Interpret literals only.
+    expr = ast.parse(body, mode="eval").body
+    nodes = expr.elts if isinstance(expr, ast.List) else [expr]
+    calls = []
+    for node in nodes:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)) or node.args:
+            raise ValueError("expected a named call with keyword arguments")
+        args = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise ValueError("expanded arguments are unsupported")
+            args[keyword.arg] = ast.literal_eval(keyword.value)
+        calls.append({"name": node.func.id, "arguments": args})
+    return calls
+
+
+def _tool_call_functions(dialect: str, body: str) -> list[dict]:
+    """Decode one complete native payload; reject the whole block if any call is invalid."""
+    body = body.strip()
+    if dialect == "chatml_qwen" and body.startswith("<function="):
+        payload = _xml_function_call(body)
+    elif dialect == "gemma4" and body.startswith("call:"):
+        payload = _gemma_function_call(body)
+    elif dialect == "mistral_deepseek" and body.startswith(_DEEPSEEK_FRAME[0]):
+        functions = []
+        while body:
+            begin, end = _DEEPSEEK_FRAME
+            part, found, tail = body[len(begin):].partition(end)
+            if not body.startswith(begin) or not found:
+                raise ValueError("incomplete DeepSeek tool group")
+            functions.extend(_tool_call_functions(dialect, part))
+            body = tail.strip()
+        return functions
+    elif dialect == "mistral_deepseek" and "<｜tool▁sep｜>" in body:
+        match = re.fullmatch(r"function<｜tool▁sep｜>([\w.-]+)\s*```json\s*(.*?)\s*```", body, re.S)
+        if not match:
+            raise ValueError("invalid DeepSeek function call")
+        payload = {"name": match[1], "arguments": json.loads(match[2])}
+    else:
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            if dialect != "lfm3":
+                raise
+            payload = _lfm_function_calls(body)
+    if isinstance(payload, dict) and "tool_calls" in payload:
+        payload = payload["tool_calls"]
+    result = []
+    for item in payload if isinstance(payload, list) else [payload]:
+        fn = item.get("function", item) if isinstance(item, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            raise ValueError("tool call needs a function name")
+        args = fn.get("arguments", fn.get("args", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            raise ValueError("tool arguments must be an object")
+        result.append({"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False,
+                                                                   separators=(",", ":"), allow_nan=False)})
+    if not result:
+        raise ValueError("empty tool call list")
+    return result
+
+
+class ToolCallParser:
+    """Incremental framing shared by both HTTP response modes. Invalid frames round-trip as text."""
+
+    def __init__(self, dialect: str, template: str = ""):
+        self.dialect = dialect
+        self.count = 0
+        self.frames = {}
+        if dialect == "generic_json":
+            self.frames = {"{": "", "[": ""}
+        elif dialect in _TOOL_FRAMES:
+            self.frames = dict([tool_markers(dialect, template)])
+        if dialect == "mistral_deepseek":
+            self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
+        if dialect == "gemma4":
+            self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+        self.pending = ""
+        self.start = ""
+        self.parts = []
+        self.depth = 0
+        self.quoted = self.escaped = False
+        self.json_frame = None
+
+    @staticmethod
+    def _suffix(text: str, markers) -> int:
+        """Length of longest proper marker prefix at the end of text."""
+        size = 0
+        for marker in markers:
+            for n in range(min(len(text), len(marker) - 1), size, -1):
+                if text.endswith(marker[:n]):
+                    size = n
+                    break
+        return size
+
+    def _json_end(self, text: str) -> int | None:
+        """Find the end of one untagged JSON object/list across arbitrary chunks."""
+        for index, ch in enumerate(text):
+            if self.quoted:
+                if self.escaped:
+                    self.escaped = False
+                elif ch == "\\":
+                    self.escaped = True
+                elif ch == '"':
+                    self.quoted = False
+            elif ch == '"':
+                self.quoted = True
+            elif ch in "[{":
+                self.depth += 1
+            elif ch in "]}":
+                self.depth -= 1
+                if self.depth <= 0:
+                    return index + 1
+            elif not self.depth and not ch.isspace():
+                return index + 1  # malformed opening, release immediately
+        return None
+
+    def _inside_string(self, fragment: str) -> bool:
+        # A tagged JSON call can itself contain the literal closing tag in
+        # an argument. Only treat it as a delimiter outside quoted strings.
+        if self.json_frame is None:
+            first = fragment.lstrip()
+            if not first:
+                return False
+            self.json_frame = first[0] in "{["
+        if self.json_frame:
+            for char in fragment:
+                if self.escaped:
+                    self.escaped = False
+                elif self.quoted and char == "\\":
+                    self.escaped = True
+                elif char == '"':
+                    self.quoted = not self.quoted
+        return self.quoted
+
+    def _complete(self, end: str) -> dict:
+        prefix = self.start
+        body = "".join(self.parts)
+        self.start = ""
+        self.parts.clear()
+        try:
+            functions = _tool_call_functions(self.dialect, body if self.dialect != "generic_json" else prefix + body)
+        except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
+            return {"content": prefix + body + end}
+        calls = []
+        for fn in functions:
+            calls.append({"index": self.count, "id": "call_" + uuid.uuid4().hex,
+                          "type": "function", "function": fn})
+            self.count += 1
+        return {"tool_calls": calls}
+
+    def feed(self, text: str) -> list[dict]:
+        text, self.pending = self.pending + text, ""
+        events = []
+        while text:
+            if not self.start:
+                matches = [(text.find(m), m) for m in self.frames]
+                pos, start = min(((i, m) for i, m in matches if i >= 0), default=(-1, ""))
+                if pos < 0:
+                    keep = self._suffix(text, self.frames)
+                    if len(text) > keep:
+                        events.append({"content": text[:len(text) - keep]})
+                    self.pending = text[len(text) - keep:]
+                    break
+                if pos:
+                    events.append({"content": text[:pos]})
+                self.start = start
+                self.depth = int(self.dialect == "generic_json")
+                self.quoted = self.escaped = False
+                self.json_frame = None
+                text = text[pos + len(start):]
+                continue
+            end = self.frames[self.start]
+            if end:
+                pos = text.find(end)
+                if pos < 0:
+                    keep = self._suffix(text, (end,))
+                    fragment = text[:len(text) - keep]
+                    self._inside_string(fragment)
+                    self.parts.append(fragment)
+                    self.pending = text[len(text) - keep:]
+                    break
+                if self._inside_string(text[:pos]):
+                    self.parts.append(text[:pos + len(end)])
+                    text = text[pos + len(end):]
+                    continue
+            else:
+                pos = self._json_end(text)
+                if pos is None:
+                    self.parts.append(text)
+                    break
+            self.parts.append(text[:pos])
+            events.append(self._complete(end))
+            text = text[pos + len(end):]
+        return events
+
+    def finish(self) -> list[dict]:
+        tail = self.start + "".join(self.parts) + self.pending
+        self.parts.clear()
+        self.pending = self.start = ""
+        return [{"content": tail}] if tail else []
 
 
 class Utf8StreamDecoder:
@@ -141,7 +511,7 @@ class ThinkStreamSplitter:
 
 INKLING_MARKERS = (
     "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>",
-    "<|content_model_end_sampling|>",
+    "<|content_model_end_sampling|>", "<|content_invoke_tool_json|>",
 )
 
 
@@ -156,8 +526,9 @@ class InklingStreamSplitter:
     _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
     _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
 
-    def __init__(self) -> None:
+    def __init__(self, tool_calls: bool = False) -> None:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
+        self.tool_calls = tool_calls
         self._buf = ""
 
     def can_emit_plain_piece(self) -> bool:
@@ -166,7 +537,7 @@ class InklingStreamSplitter:
     def _route(self, text: str) -> tuple[str, str]:
         if self.kind == "think":
             return text, ""
-        if self.kind in ("text", "other", "lead"):
+        if self.kind in ("text", "other", "lead", "invoke"):
             return "", text
         return "", ""
 
@@ -194,7 +565,16 @@ class InklingStreamSplitter:
             r, t = self._route(self._buf[pos:m.start()])
             rc.append(r)
             txt.append(t)
-            self._marker(m.group(0))
+            marker = m.group(0)
+            if self.tool_calls and marker == "<|content_invoke_tool_json|>":
+                self.kind = "invoke"
+                txt.append(marker)
+            elif self.kind == "invoke" and marker != "<|end_message|>":
+                txt.append(marker)
+            else:
+                if self.kind == "invoke":
+                    txt.append(marker)
+                self._marker(marker)
             pos = m.end()
         rest = self._buf[pos:]
         pm = self._PARTIAL_RE.search(rest)
@@ -226,9 +606,9 @@ def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
     return out
 
 
-def split_inkling_output(text: str) -> tuple[str, str]:
+def split_inkling_output(text: str, tool_calls: bool = False) -> tuple[str, str]:
     """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
-    sp = InklingStreamSplitter()
+    sp = InklingStreamSplitter(tool_calls)
     r1, t1 = sp.push(text)
     r2, t2 = sp.flush()
     return r1 + r2, t1 + t2
@@ -443,6 +823,230 @@ class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
 
 
+TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
+                        "mistral_deepseek", "generic_json", "off")
+
+
+def _tool_json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _tool_function(tool: Any) -> dict:
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        raise ChatRequestError("Only function tools are supported")
+    fn = tool.get("function")
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not re.fullmatch(r"[\w.-]+", fn["name"]):
+        raise ChatRequestError("A function tool needs a valid name")
+    return fn
+
+
+def _history_arguments(fn: dict) -> dict:
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError as exc:
+            raise ChatRequestError("Tool call arguments must be a JSON object") from exc
+    if not isinstance(args, dict):
+        raise ChatRequestError("Tool call arguments must be a JSON object")
+    return args
+
+
+class ToolPrompt:
+    """Keep generated protocol delimiters separate from untrusted message and schema text."""
+
+    def __init__(self, dialect: str, template: str):
+        self.dialect = dialect
+        self.template = template
+        self.markers: dict[str, str] = {}
+        self.parse_calls = False
+        self.inkling_tools = []
+
+    def marker(self, text: str) -> str:
+        if not text:
+            return ""
+        key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
+        self.markers[key] = text
+        return key
+
+    def segments(self, segments: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+        if not self.markers:
+            return segments
+        pattern = re.compile("(" + "|".join(self.markers) + ")")
+        return [(self.markers.get(part, part), part in self.markers or special)
+                for text, special in segments for part in pattern.split(text) if part]
+
+    def gemma_value(self, value: Any, mark: Callable[[str], str]) -> str:
+        if isinstance(value, str):
+            return mark('<|"|>') + value + mark('<|"|>')
+        if isinstance(value, dict):
+            return "{" + ",".join(key + ":" + self.gemma_value(v, mark) for key, v in value.items()) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(self.gemma_value(v, mark) for v in value) + "]"
+        return _tool_json(value)
+
+    def call(self, name: str, args: dict, *, example: bool = False) -> str:
+        left, right = tool_markers(self.dialect, self.template)
+        mark = (lambda text: text) if example else self.marker
+        body = _tool_json({"name": name, "arguments": args})
+        if self.dialect == "gemma4":
+            body = "call:" + name + self.gemma_value(args, mark)
+        elif self.dialect == "lfm3":
+            body = "[" + name + "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")]"
+        elif self.dialect == "inkling2":
+            body = _tool_json({"name": name, "args": args})
+        elif left == "[TOOL_CALLS]":
+            body = "[" + body + "]"
+        elif left == "<｜tool▁call▁begin｜>":
+            body = "function" + mark("<｜tool▁sep｜>") + name + "\n```json\n" + _tool_json(args) + "\n```"
+        elif self.dialect == "chatml_qwen" and "<function=" in self.template:
+            params = "".join("\n<parameter=" + k + ">\n" + (v if isinstance(v, str) else _tool_json(v)) +
+                             "\n</parameter>" for k, v in args.items())
+            body = "\n<function=" + name + ">" + params + "\n</function>\n"
+        return mark(left) + body + mark(right)
+
+    def prepare(self, req: dict, messages: list[dict], *, native: bool, arch: str) -> list[dict]:
+        tools = req.get("tools")
+        choice = req.get("tool_choice")
+        history = any(m.get("tool_calls") or m.get("tool_call_id") or
+                      (m.get("role") == "tool" and self.dialect not in ("none", "off")) for m in messages)
+        if tools is None and choice in (None, "none") and not history:
+            return messages
+        if self.dialect in ("none", "off"):
+            raise ChatRequestError("This model template has no recognized tool dialect or tool calling is off. "
+                                   "Use --tool-dialect generic_json to enable JSON function calls.")
+        if tools is not None and not isinstance(tools, list):
+            raise ChatRequestError("tools must be a list of function definitions")
+        names = [_tool_function(t)["name"] for t in tools or []]
+        if len(set(names)) != len(names):
+            raise ChatRequestError("Tool names must be unique")
+        for tool in tools or []:
+            if not isinstance(tool["function"].get("parameters", {}), dict):
+                raise ChatRequestError("Tool parameters must be a JSON schema object")
+        if choice is None:
+            choice = "auto" if names else "none"
+        if isinstance(choice, dict):
+            name = _tool_function(choice)["name"]
+            if name not in names:
+                raise ChatRequestError("tool_choice names an undeclared function")
+            instruction = "Call the function " + name + "."
+        elif choice == "required" and names:
+            instruction = "Call at least one of the listed functions."
+        elif choice == "auto" and names:
+            instruction = "Call a listed function when needed."
+        elif choice == "none":
+            instruction = "Answer directly without calling a function."
+        else:
+            raise ChatRequestError("tool_choice must select an available function, auto, required or none")
+        self.parse_calls = bool(names) and choice != "none"
+        inkling_native = self.dialect == "inkling2" and arch in INKLING2_ARCHS
+        out = []
+        id_names = {}
+        for msg in messages:
+            m = dict(msg)
+            calls = m.get("tool_calls")
+            if calls is not None:
+                if m.get("role") != "assistant" or not isinstance(calls, list):
+                    raise ChatRequestError("tool_calls must be a list on an assistant message")
+                rendered = []
+                mistral_calls = []
+                for call in calls:
+                    fn = _tool_function(call)
+                    args = _history_arguments(fn)
+                    cid = call.get("id")
+                    if cid is not None:
+                        if not isinstance(cid, str):
+                            raise ChatRequestError("Tool call IDs must be strings")
+                        id_names[cid] = fn["name"]
+                    if self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
+                        entry = {"name": fn["name"], "arguments": args}
+                        if cid is not None:
+                            entry["id"] = cid
+                        mistral_calls.append(entry)
+                    elif not inkling_native:
+                        rendered.append(self.call(fn["name"], args))
+                if not inkling_native:
+                    m.pop("tool_calls")
+                    if mistral_calls:
+                        rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
+                    elif rendered and self.dialect == "mistral_deepseek":
+                        rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
+                    content = m.get("content") or ""
+                    if isinstance(content, list):
+                        m["content"] = [*content, {"type": "text", "text": "".join(rendered)}]
+                    elif isinstance(content, str):
+                        m["content"] = content + "".join(rendered)
+                    else:
+                        raise ChatRequestError("Assistant tool call history requires text or content parts")
+            if m.get("role") == "tool":
+                cid = m.get("tool_call_id")
+                if cid is not None and not isinstance(cid, str):
+                    raise ChatRequestError("tool_call_id must be a string")
+                name = m.get("name") or id_names.get(cid)
+                if name is not None and not isinstance(name, str):
+                    raise ChatRequestError("Tool result name must be a string")
+                if inkling_native:
+                    m["name"] = name
+                elif self.dialect == "gemma4" and arch == "gemma4" and not isinstance(m.get("content"), list):
+                    content = m.get("content")
+                    if isinstance(content, str):
+                        try:
+                            content = json.loads(content)
+                        except ValueError:
+                            pass
+                    value = content if isinstance(content, dict) else {"value": content}
+                    m = {"role": "tool", "content": self.marker("<|tool_response>") + "response:" +
+                         (name or "") + self.gemma_value(value, self.marker) + self.marker("<tool_response|>")}
+                else:
+                    # Native TC and several architecture templates accept only user/assistant turns.
+                    role = "tool" if (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen") else "user"
+                    tags = {"chatml_qwen": ("<tool_response>", "</tool_response>"),
+                            "lfm3": ("<|tool_response_start|>", "<|tool_response_end|>"),
+                            "gemma4": ("<|tool_response>", "<tool_response|>"),
+                            "mistral_deepseek": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]")}
+                    left, right = tags.get(self.dialect, ("", ""))
+                    if self.dialect == "mistral_deepseek" and "tool▁call▁begin" in self.template:
+                        left, right = "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"
+                    result = {"tool_call_id": cid, "name": name}
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        # Keep image parts intact for vision registration and place
+                        # each returned token range alongside the text it belongs to.
+                        content = [{"type": "text", "text": self.marker(left) + _tool_json(result) + "\n"},
+                                   *content, {"type": "text", "text": self.marker(right)}]
+                    else:
+                        content = self.marker(left) + _tool_json({**result, "content": content}) + self.marker(right)
+                    m = {"role": role, "content": content}
+            out.append(m)
+        if names:
+            if inkling_native:
+                self.inkling_tools = tools
+                system = instruction
+            else:
+                schemas = _tool_json(tools)
+                if self.dialect == "chatml_qwen":
+                    schemas = "<tools>\n" + schemas + "\n</tools>"
+                elif self.dialect == "gemma4":
+                    declarations = []
+                    for tool in tools:
+                        fn = tool["function"]
+                        schema = {"description": fn.get("description", ""), "parameters": fn.get("parameters", {})}
+                        declarations.append(self.marker("<|tool>") + "declaration:" + fn["name"] +
+                                            self.gemma_value(schema, self.marker) + self.marker("<tool|>"))
+                    schemas = "\n".join(declarations)
+                elif self.dialect == "mistral_deepseek" and "tool▁call▁begin" not in self.template:
+                    schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
+                system = "Available functions:\n" + schemas + "\n" + instruction
+            if self.parse_calls:
+                example_name = choice["function"]["name"] if isinstance(choice, dict) else names[0]
+                system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
+            if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+                out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
+            else:
+                out.insert(0, {"role": "system", "content": system})
+        return out
+
+
 def _non_greedy_params(req: dict[str, Any]) -> list[str]:
     requested = []
     for name, compare, neutral in (
@@ -461,6 +1065,55 @@ def _non_greedy_params(req: dict[str, Any]) -> list[str]:
     if requested and req.get("seed") is not None:
         requested.append("seed")
     return requested
+
+
+def _sampling_command(req: dict[str, Any]) -> bytes | None:
+    """Validate a capable worker's request before sending HTTP/SSE headers."""
+    def number(name: str, default: float) -> float:
+        value = req.get(name)
+        if value is None:
+            return default
+        max_float32 = float.fromhex("0x1.fffffep+127")
+        if type(value) not in (float, int) or not -max_float32 <= value <= max_float32:
+            raise ChatRequestError(f"{name} must be a finite float32 number")
+        # strtof in the native command parser rejects underflow (ERANGE).
+        if value and abs(value) < 2**-126:
+            raise ChatRequestError(f"{name} is too small for the native sampler")
+        return float(value)
+
+    def integer(name: str, default: int, low: int, high: int) -> int:
+        value = req.get(name)
+        if value is None:
+            return default
+        if type(value) is not int or not low <= value <= high:
+            raise ChatRequestError(f"{name} must be an integer between {low} and {high}")
+        return value
+
+    top_p = number("top_p", 1.0)
+    top_k = integer("top_k", 0, -1, 2**31 - 1)
+    min_p = number("min_p", 0.0)
+    rep = number("repetition_penalty", 1.0)
+    rep_n = integer("rep_n", 64, -1, 2**31 - 1)
+    rep_n = integer("repetition_last_n", rep_n, -1, 2**31 - 1)
+    if req.get("rep_n") is not None and req["rep_n"] != rep_n:
+        raise ChatRequestError("rep_n and repetition_last_n must agree")
+    seed = integer("seed", 0, 0, 2**64 - 1)
+    if not 0 < top_p <= 1:
+        raise ChatRequestError("top_p must be in (0, 1]")
+    if not 0 <= min_p < 1 or struct.unpack("f", struct.pack("f", min_p))[0] == 1.0:
+        raise ChatRequestError("min_p must be in [0, 1)")
+    if rep <= 0:
+        raise ChatRequestError("repetition_penalty must be positive")
+    filters = top_p < 1 or top_k > 0 or min_p > 0 or rep != 1
+    temp = number("temperature", 1.0 if filters else 0.0)
+    if temp < 0:
+        raise ChatRequestError("temperature must be nonnegative")
+    if temp == 0:
+        return None
+    if req.get("seed") is None:
+        seed = secrets.randbits(63)
+    return (f"S temp={temp} top_p={top_p} top_k={top_k} min_p={min_p} "
+            f"rep={rep} rep_n={rep_n} seed={seed}\n").encode("ascii")
 
 
 # Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
@@ -690,13 +1343,18 @@ def _resolve_inkling_effort(req: dict[str, Any]) -> float:
 
 
 def _format_inkling2_segments(
-    messages: list[dict[str, Any]], effort: float, tools: Any = None,
+    messages: list[dict[str, Any]], effort: float, tools: Any = None, *, tool_dialect: str = "none",
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
-    """Text turns of the Inkling-2-Mini chat_template.jinja (no generation prompt: the model writes its own
-    <|message_model|> head). Tools, tool calls and image parts are refused rather than rendered approximately."""
-    if tools:
-        raise ChatRequestError("tools are not yet supported by universal_server for Inkling-2")
+    """Inkling turns have no generation prompt. The model writes its own message head."""
     segs: list[tuple[str, bool]] = []
+    if tools:
+        if tool_dialect != "inkling2":
+            raise ChatRequestError("Inkling tool declarations require an active Inkling tool dialect")
+        specs = [{"description": fn.get("description", ""), "name": fn["name"],
+                  "parameters": fn.get("parameters", {}), "type": "function"}
+                 for fn in map(_tool_function, tools)]
+        segs += [("<|message_system|>", True), ("tool_declare", False), ("<|content_xml|>", True),
+                 (json.dumps(specs, sort_keys=True, separators=(",", ":")), False), ("<|end_message|>", True)]
     eff_txt = "0" if effort == 0.0 else repr(float(effort))
 
     def emit_effort() -> None:
@@ -712,8 +1370,9 @@ def _format_inkling2_segments(
         if not effort_emitted and role != "system":
             emit_effort()
             effort_emitted = True
-        if role == "assistant" and m.get("tool_calls"):
-            raise ChatRequestError("assistant tool_calls are not yet supported by universal_server for Inkling-2")
+        calls = m.get("tool_calls") if role == "assistant" else None
+        if calls and tool_dialect != "inkling2":
+            raise ChatRequestError("Assistant tool_calls require an active tool dialect")
         name = str(m.get("name") or "") if role in ("tool", "assistant") else ""
         if role == "tool" and not name and m.get("tool_call_id"):
             raise ChatRequestError("tool messages need a name for Inkling-2 in universal_server")
@@ -734,7 +1393,7 @@ def _format_inkling2_segments(
             pass  # The template renders no text part for a missing/null content.
         elif isinstance(content, str):
             text = content
-            if text or not (role == "assistant" and rc):
+            if text or not (role == "assistant" and (rc or calls)):
                 head("<|content_text|>")
                 segs.append((text, False))
                 segs.append(("<|end_message|>", True))
@@ -745,15 +1404,22 @@ def _format_inkling2_segments(
                 elif isinstance(part, dict) and part.get("type", "text") in ("text", "input_text"):
                     text = part.get("text") if isinstance(part.get("text"), str) else ""
                 elif isinstance(part, dict) and part.get("type") in ("image", "input_image", "image_url"):
-                    raise ChatRequestError("image input is not yet supported by universal_server for Inkling-2")
+                    raise ChatRequestError("Image parts must be prepared by a vision-enabled worker")
                 else:
                     ptype = part.get("type") if isinstance(part, dict) else type(part).__name__
                     raise ChatRequestError(f"Unsupported content part type: {ptype}")
-                head("<|content_text|>")
+                if isinstance(text, _PictureMarker) and role not in ("user", "tool"):
+                    raise ChatRequestError("This chat template accepts images only in user and tool turns")
+                head("<|content_image|>" if isinstance(text, _PictureMarker) else "<|content_text|>")
                 segs.append((text, False))
                 segs.append(("<|end_message|>", True))
         else:
             raise ChatRequestError("message content must be a string or a list of parts")
+        for call in calls or []:
+            fn = _tool_function(call)
+            segs += [("<|message_model|>", True), (fn["name"], False), ("<|content_invoke_tool_json|>", True),
+                     (_tool_json({"name": fn["name"], "args": _history_arguments(fn)}), False),
+                     ("<|end_message|>", True)]
         if role == "assistant":
             segs.append(("<|content_model_end_sampling|>", True))
     if not effort_emitted:
@@ -832,6 +1498,15 @@ def format_chat_segments(
                 segs.append((f"model\n{content}", False))
                 segs.append(("<turn|>", True))
                 segs.append(("\n", False))
+            elif role == "tool":
+                # Tool responses continue the model turn that requested them.
+                if segs[-2:] == [("<turn|>", True), ("\n", False)]:
+                    del segs[-2:]
+                segs.append((content, False))
+                segs.extend([("<turn|>", True), ("\n", False)])
+        if messages and messages[-1].get("role") == "tool":
+            del segs[-2:]
+            return segs, ["<turn|>", "<eos>"], False
         segs.append(("<|turn>", True))
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
@@ -884,10 +1559,10 @@ def format_chat_segments(
             role = str(m.get("role") or "user")
             content = _msg_text(m)
             if role in ("system", "developer"):
-                sys_txt = f"[SYSTEM_PROMPT]{content}[/SYSTEM_PROMPT]"
+                sys_txt += ("\n" if sys_txt else "") + content
             elif role == "user":
                 if sys_txt:
-                    segs.append((sys_txt, True))
+                    segs.extend([("[SYSTEM_PROMPT]", True), (sys_txt, False), ("[/SYSTEM_PROMPT]", True)])
                     sys_txt = ""
                 segs.append(("[INST]", True))
                 segs.append((content, False))
@@ -996,16 +1671,229 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int, mtp: 
         if spec < 1 or spec > 7:
             raise ValueError(f"Invalid --spec {spec}; expected 1..7 with --draft")
     if vision and slots > 1:
-        raise ValueError(f"--vision requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no vision encoder")
+        raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
 
 
-def validate_vision_arg(vision: str) -> None:
-    """HTTP image input is not routed to the engine yet: fail closed rather than load an unusable projector."""
-    if vision:
-        raise ValueError(
-            "--vision is not supported yet: universal_server.py does not route HTTP image input to the engine, "
-            "so loading the mmproj would only waste VRAM. Serve Inkling-2 text-only (omit --vision)."
-        )
+class _PictureMarker(str):
+    """An internal image position, distinguishable from text supplied by the client."""
+
+
+def _vision_enabled(engine: Any) -> bool:
+    # Pre-capability bundles supported I when started with a projector. An
+    # explicit capability always takes precedence over the launch argument.
+    caps = getattr(engine, "capabilities", {})
+    return caps["vision"] == "1" if "vision" in caps else bool(getattr(engine, "vision", ""))
+
+
+def _mark_chat_images(messages: list[dict], engine: Any) -> tuple[list[dict], dict[str, str]]:
+    images = {}
+    marked = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            marked.append(message)
+            continue
+        parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") not in ("image_url", "input_image", "image"):
+                parts.append(part)
+                continue
+            if not _vision_enabled(engine):
+                raise ChatRequestError("Image input requires a worker with vision=1")
+            url = part.get("image_url", part.get("url"))
+            if isinstance(url, dict):
+                url = url.get("url")
+            if not isinstance(url, str) or not url:
+                raise ChatRequestError("image_url must contain an image URL or local path")
+            marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+            images[marker] = url
+            parts.append({"type": "text", "text": marker})
+        marked.append({**message, "content": parts})
+    return marked, images
+
+
+_IMAGE_BYTES = 32 * 1024 * 1024
+_IMAGE_PIXELS = 16 * 1024 * 1024
+
+
+def _fetch_image(url: str) -> bytes:
+    """Fetch an uncredentialed public URL, pinning DNS results for each redirect hop."""
+    for _ in range(4):
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+            raise ChatRequestError("Expected a public HTTP(S) image URL without credentials")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        for _, _, _, _, address in addresses:
+            ip = ipaddress.ip_address(address[0])
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise ChatRequestError("Image URLs must resolve to public Internet addresses")
+        # Connect to the inspected numeric address. Never resolve the name
+        # a second time or delegate the request to a proxy.
+        last_error = None
+        for family, socktype, proto, _, address in addresses:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(10)
+                sock.connect(address)
+                break
+            except OSError as exc:
+                last_error = exc
+                sock.close()
+        else:
+            raise ChatRequestError("Could not connect to the remote image host") from last_error
+        with sock, closing(http.client.HTTPConnection(parsed.hostname, port, timeout=10)) as conn:
+            conn.sock = (ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
+                         if parsed.scheme == "https" else sock)
+            path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+            conn.request("GET", path, headers={"Accept": "image/*", "Connection": "close"})
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                    url = urljoin(url, response.getheader("Location"))
+                    continue
+                if response.status != 200:
+                    raise ChatRequestError(f"Image server returned HTTP {response.status}")
+                return response.read(_IMAGE_BYTES + 1)
+    raise ChatRequestError("Too many redirects fetching the image")
+
+
+def _read_local_image(name: str) -> bytes:
+    root = Path(os.environ.get("ARCANE_IMAGE_ROOT", ".")).resolve()
+    path = (root / name).resolve()
+    if not path.is_relative_to(root):
+        raise ChatRequestError("Local image paths must be under ARCANE_IMAGE_ROOT (default: server working directory)")
+    parts = path.relative_to(root).parts
+    if not parts:
+        raise ChatRequestError("Image path must name a regular file")
+    # Pin each directory while opening its child. A concurrent symlink swap
+    # in a writable image directory must not escape the configured root.
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        directory = os.open(root, flags | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        for part in parts[:-1]:
+            directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            stack.callback(os.close, directory)
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ChatRequestError("Image path must name a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read(_IMAGE_BYTES + 1)
+
+
+def _read_image(url: str) -> tuple[int, int, bytes]:
+    """Decode a bounded raster to packed 8-bit RGB, with P6 support on stdlib-only installs."""
+    try:
+        if url.startswith("data:"):
+            header, comma, body = url.partition(",")
+            if (not comma or not header.lower().startswith("data:image/")
+                    or not header.lower().endswith(";base64") or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3)):
+                raise ChatRequestError("Expected a base64 image data URL of at most 32 MiB")
+            data = base64.b64decode(body, validate=True)
+        else:
+            parsed = urlsplit(url)
+            if parsed.scheme in ("http", "https"):
+                data = _fetch_image(url)
+            elif not parsed.scheme or (parsed.scheme == "file" and parsed.netloc in ("", "localhost")):
+                data = _read_local_image(url2pathname(parsed.path) if parsed.scheme else url)
+            else:
+                raise ChatRequestError("Expected an image data URL, HTTP(S) URL or local image file")
+        if len(data) > _IMAGE_BYTES:
+            raise ChatRequestError("Image exceeds 32 MiB")
+        try:
+            from PIL import Image
+        except ImportError:
+            header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255(?:\r\n|\s)", data)
+            if not header:
+                raise ChatRequestError("This image format requires Pillow, or supply an 8-bit P6 PPM")
+            width, height = map(int, header.groups())
+            pixels = data[header.end():]
+            if (width < 1 or height < 1 or width * height > _IMAGE_PIXELS
+                    or len(pixels) != width * height * 3):
+                raise ChatRequestError("Invalid PPM dimensions or pixel data")
+            return width, height, pixels
+        try:
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "PPM", "GIF", "BMP", "WEBP", "TIFF")) as image:
+                width, height = image.size
+                if width * height > _IMAGE_PIXELS:
+                    raise ChatRequestError("Image exceeds 16 megapixels")
+                return width, height, image.convert("RGB").tobytes()
+        except Image.DecompressionBombError as exc:
+            raise ChatRequestError("Image exceeds 16 megapixels") from exc
+    except ChatRequestError:
+        raise
+    except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+        raise ChatRequestError("Could not read or decode the image") from exc
+
+
+def _register_image(engine: Any, url: str) -> list[int]:
+    width, height, pixels = _read_image(url)
+    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    digest.update(pixels)
+    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    # The engine opens this file itself. Keep its private pathname alive
+    # through @@IMG and unlink it even if the command or reply fails.
+    with tempfile.NamedTemporaryFile(suffix=".rgb") as rgb:
+        rgb.write(pixels)
+        rgb.flush()
+        wire = f"I {key} {width} {height} {rgb.name}\n".encode()
+        reply = _exchange_line(engine, wire).split()
+    if reply[:1] == [b"@@ERR"]:
+        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
+    if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
+        raise RuntimeError("Unexpected image encoder reply")
+    rows, first = map(int, reply[2:4])
+    if rows <= 0 or first < 0 or first + rows > 1 << 31:
+        raise RuntimeError("Invalid picture token range")
+    if rows > engine.ctx:
+        raise ChatRequestError("Encoded picture exceeds the worker context")
+    return list(range(first, first + rows))
+
+
+def _encode_image_segments(tok, segs, engine, images):
+    marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
+    ids = []
+    seen = set()
+    for text, special in segs:
+        for fragment in marker_pattern.split(text):
+            if fragment in images:
+                ids.extend(_register_image(engine, images[fragment]))
+                seen.add(fragment)
+            elif fragment:
+                ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine))
+    if len(seen) != len(images):
+        raise ChatRequestError("The chat template did not preserve every image position")
+    return ids
+
+
+def _splice_native_markers(tok, ids, engine, markers, resolve):
+    """Replace internal placeholders in TC's encoded prompt, preserving adjacent model control IDs."""
+    for marker, value in markers.items():
+        pieces = [tok.piece_bytes(tid) for tid in ids]
+        raw = b"".join(pieces)
+        needle = marker.encode("utf-8")
+        pos = raw.find(needle)
+        if pos < 0 or raw.find(needle, pos + len(needle)) >= 0:
+            raise ChatRequestError("The native chat template did not preserve a unique placeholder")
+        offsets = [0]
+        for piece in pieces:
+            offsets.append(offsets[-1] + len(piece))
+        end = pos + len(needle)
+        left = bisect.bisect_right(offsets, pos) - 1
+        right = bisect.bisect_left(offsets, end)
+        # A BPE token may straddle a placeholder boundary. Recover just the
+        # surrounding literal bytes, including any split UTF-8 characters.
+        while left > 0 and raw[offsets[left]] & 0xc0 == 0x80:
+            left -= 1
+        while right < len(ids) and offsets[right] < len(raw) and raw[offsets[right]] & 0xc0 == 0x80:
+            right += 1
+        prefix = raw[offsets[left]:pos].decode("utf-8")
+        suffix = raw[end:offsets[right]].decode("utf-8")
+        before = encode_chat_segments(tok, [(prefix, False)], worker=engine)
+        after = encode_chat_segments(tok, [(suffix, False)], worker=engine)
+        ids[left:right] = before + resolve(value) + after
+    return ids
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
@@ -1062,6 +1950,8 @@ def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
 
 class EngineWorker:
     has_g2 = False
+    supports_sampling = False
+    _sampling_active = False
 
     def __init__(
         self,
@@ -1229,7 +2119,7 @@ class EngineWorker:
             if line.startswith("@@READY"):
                 self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
-                self.supports_vision = self.capabilities.get("vision") == "1"
+                self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
                 for tok in fields[1:]:
@@ -1394,6 +2284,17 @@ class EngineWorker:
         if line != "@@OK":
             raise RuntimeError(f"b70_engine reset failed: {line!r}")
 
+    def _set_sampling_locked(self, command: bytes | None) -> None:
+        if self.supports_sampling and (command is not None or self._sampling_active):
+            # An error reply might have partially applied a change. Retry the reset
+            # before any subsequent greedy request in that case.
+            self._sampling_active = True
+            self._write_all(command or b"S reset\n")
+            reply = self._readline_bytes().strip()
+            if reply != b"@@OK":
+                raise RuntimeError(f"b70_engine sampling configuration failed: {reply!r}")
+            self._sampling_active = command is not None
+
     def _drain_request(self, f_pending: bool) -> None:
         """After a failed R or F of a pipelined R/F/G request, read the replies the engine still sends for it (F's one
         line, then G's lines up to @@DONE or @@ERR), so the next request reads its own replies."""
@@ -1455,6 +2356,7 @@ class EngineWorker:
         on_token: Callable[[int], None],
         on_flush: Callable[[], None] | None = None,
         on_prefill: Callable[[int | None], None] | None = None,
+        sampling: bytes | None = None,
     ) -> tuple[int, str]:
         if max_tokens <= 0:
             return 0, "length"
@@ -1473,11 +2375,18 @@ class EngineWorker:
         # transaction together through DONE so another request's E or TC
         # cannot consume its replies.
         with self.lock:
-            self._write_all(req_wire)
+            # R clears sequence state. Set S after R and confirm it before F
+            # so a rejected configuration can never generate a wrong answer.
+            configure = self.supports_sampling and (sampling is not None or self._sampling_active)
+            self._write_all(b"R\n" if configure else req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
             if ok != "@@OK":
-                self._drain_request(f_pending=True)
+                if not configure:
+                    self._drain_request(f_pending=True)
                 raise RuntimeError(f"b70_engine reset failed: {ok!r}")
+            if configure:
+                self._set_sampling_locked(sampling)
+                self._write_all(req_wire[2:])
             fed = self._readline_bytes().decode("ascii", errors="replace").strip()
             if not fed.startswith("@@FED"):
                 self._drain_request(f_pending=False)
@@ -1562,6 +2471,8 @@ class _BatchRequest:
     prompt_ids: list[int]
     max_tokens: int
     stop_ids: set[int]
+    sampling: bytes | None = None
+    requires_f: bool = False
     out_queue: "queue.Queue[tuple[str, Any]]" = field(default_factory=queue.Queue)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     slot: int = -1
@@ -1619,11 +2530,15 @@ class ContinuousBatchScheduler:
         max_tokens: int,
         stop_ids: list[int],
         cancel_event: threading.Event | None = None,
+        sampling: bytes | None = None,
+        requires_f: bool = False,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
             max_tokens=max(0, int(max_tokens)),
             stop_ids=set(stop_ids),
+            sampling=sampling,
+            requires_f=requires_f or sampling is not None,
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
         )
         if req.max_tokens <= 0:
@@ -1645,9 +2560,13 @@ class ContinuousBatchScheduler:
         stop_ids: list[int],
         on_token: Callable[[int], None],
         cancel_event: threading.Event | None = None,
+        sampling: bytes | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
+        requires_f: bool = False,
     ) -> tuple[int, str]:
         cancel = cancel_event if cancel_event is not None else threading.Event()
-        req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel)
+        req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
+                          sampling=sampling, requires_f=requires_f)
         gen_n = 0
         try:
             while True:
@@ -1663,6 +2582,8 @@ class ContinuousBatchScheduler:
                         raise concurrent.futures.CancelledError()
                     gen_n += 1
                     on_token(int(payload))
+                elif kind == "prefill" and on_prefill is not None:
+                    on_prefill(payload)
                 elif kind == "done":
                     finish_reason, _ = payload
                     return gen_n, finish_reason
@@ -1695,7 +2616,7 @@ class ContinuousBatchScheduler:
         if (len(self._waiting) > len(self._free_slots)
                 and self._admission_bypasses < self._MAX_ADMISSION_BYPASSES):
             shortest = min(self._waiting, key=lambda req: len(req.prompt_ids))
-            if shortest is not self._waiting[0]:
+            if shortest is not self._waiting[0] and not shortest.requires_f:
                 self._waiting.remove(shortest)
                 self._admission_bypasses += 1
                 return shortest
@@ -1720,6 +2641,7 @@ class ContinuousBatchScheduler:
 
     def _run_loop(self) -> None:
         while True:
+            single = None
             # 1. Reap any cancelled active slots before building the batch
             for s in list(self._active.keys()):
                 if self._active[s].cancel_event.is_set():
@@ -1744,6 +2666,12 @@ class ContinuousBatchScheduler:
                     return
 
                 while self._free_slots and self._waiting:
+                    # S addresses the whole engine and only F accepts picture
+                    # tokens. Drain all W/WM slots before an exclusive R/F/G.
+                    if self._waiting[0].requires_f:
+                        if not self._active:
+                            single = self._waiting.popleft()
+                        break
                     req = self._next_waiting()
                     if req.cancel_event.is_set():
                         self._notify_cancelled(req)
@@ -1761,9 +2689,12 @@ class ContinuousBatchScheduler:
                     req.phase = "prefill"
                     self._active[slot] = req
 
-                self.active_count = len(self._active)
+                self.active_count = len(self._active) + int(single is not None)
                 self.waiting_count = len(self._waiting)
 
+            if single is not None:
+                self._run_single(single)
+                continue
             if not self._active:
                 continue
 
@@ -1802,7 +2733,35 @@ class ContinuousBatchScheduler:
                     print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
                           file=sys.stderr, flush=True)
 
+    def _run_single(self, req: _BatchRequest) -> None:
+        if req.cancel_event.is_set():
+            self._notify_cancelled(req)
+            return
+        def on_token(token: int) -> None:
+            if not req.cancel_event.is_set():
+                req.out_queue.put(("tok", token))
+
+        try:
+            count, reason = self.worker.generate_with_reason(
+                req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
+                sampling=req.sampling,
+                on_prefill=lambda restored: req.out_queue.put(("prefill", restored)),
+            )
+            req.out_queue.put(("done", (reason, count)))
+        except Exception as exc:
+            # A failed native F/G marks the sequence unusable until R. Wide
+            # peers have already drained, so recovery cannot erase their KV.
+            try:
+                self.worker.reset()
+            except Exception as reset_exc:
+                print(f"[universal_server] reset after single-sequence failure failed: {reset_exc}",
+                      file=sys.stderr, flush=True)
+            req.out_queue.put(("err", exc))
+
     def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
+        if getattr(self.worker, "_sampling_active", False):
+            with self.worker.lock:
+                self.worker._set_sampling_locked(None)
         args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
                 for req in batch]
         if use_mtp:
@@ -1904,6 +2863,8 @@ class ReplicaWorker:
     in_flight: int = 0
     requests_total: int = 0
     tokens_generated: int = 0
+    # A second image request can evict this one's registered picture rows.
+    image_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def generate_with_reason(
         self,
@@ -1914,10 +2875,12 @@ class ReplicaWorker:
         cancel_event: threading.Event | None = None,
         on_flush: Callable[[], None] | None = None,
         on_prefill: Callable[[int | None], None] | None = None,
+        sampling: bytes | None = None,
+        requires_f: bool = False,
     ) -> tuple[int, str]:
         if self.scheduler is not None:
-            # Wide slots do not restore native single-slot snapshots.
-            if on_prefill is not None:
+            # W/WM cannot restore snapshots, while F reports its native receipt.
+            if sampling is None and not requires_f and on_prefill is not None:
                 on_prefill(0)
 
             def _tok_and_flush(tid: int) -> None:
@@ -1925,11 +2888,13 @@ class ReplicaWorker:
                 if on_flush is not None:
                     on_flush()
             return self.scheduler.generate_with_reason(
-                prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event
+                prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
+                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f,
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
-            prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill
+            prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill,
+            **({"sampling": sampling} if sampling is not None else {}),
         )
 
     def close(self) -> None:
@@ -2139,8 +3104,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=7,
                     help="DFlash-2 maximum drafts per step 1..7 for --dflash (Qwen4) or --draft (Inkling-2) (default 7)")
     ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF (--slots 1; not with --dflash)")
-    ap.add_argument("--vision", default="", help="Inkling-2-Mini vision mmproj GGUF (--slots 1)")
+    ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
+                    "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto",
+                    help="Function call format (auto reads the model's tokenizer chat template)")
     ap.add_argument("--strict-params", action="store_true",
                     help="Reject non-greedy sampling parameters when the engine lacks sampling support")
     ap.add_argument("--port", type=int, default=8001)
@@ -2155,8 +3123,11 @@ def make_http_handler(
     card_groups: list[str],
     default_card: int,
     strict_params: bool = False,
+    tool_dialect: str = "auto",
+    chat_template: str = "",
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
+    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else tool_dialect
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2204,6 +3175,7 @@ def make_http_handler(
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
                     "tokenizer": tok_mode,
+                    "tool_dialect": active_dialect,
                     **phealth,
                 })
                 return
@@ -2238,8 +3210,19 @@ def make_http_handler(
             replica = pool.acquire()
             eng = replica.engine
             gen_n = 0
+            image_request = ExitStack()
             try:
-                if not getattr(eng, "supports_sampling", False):
+                sampling = None
+                if getattr(eng, "supports_sampling", False):
+                    sampling = _sampling_command(req)
+                    unsupported = [p for p in _non_greedy_params(req)
+                                   if p in ("presence_penalty", "frequency_penalty")]
+                    if unsupported:
+                        issue = "unsupported sampling parameters: " + ", ".join(unsupported)
+                        if strict_params:
+                            raise ChatRequestError(issue)
+                        extra_hdrs["X-Arcane-Warning"] = issue
+                else:
                     unsupported = _non_greedy_params(req)
                     if unsupported:
                         names = ", ".join(unsupported)
@@ -2251,6 +3234,7 @@ def make_http_handler(
                             f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                         )
                 is_chat = (self.path == "/v1/chat/completions")
+                tool_parser = None
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
                 native_stops: list[int] = []
@@ -2271,19 +3255,32 @@ def make_http_handler(
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                         raise ChatRequestError("messages must be a list of message objects")
+                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    messages = tool_prompt.prepare(req, messages, native=bool(native_chat), arch=eng.arch)
+                    if tool_prompt.parse_calls:
+                        tool_parser = ToolCallParser(active_dialect, chat_template)
+                    messages, images = _mark_chat_images(messages, eng)
+                    if images:
+                        image_request.enter_context(replica.image_lock)
                     if eng.arch == "lfm3" and not native_chat:
                         raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
                     if native_chat:
-                        if (req.get("tools") or req.get("functions")
-                                or req.get("tool_choice") not in (None, "none")
-                                or req.get("function_call") not in (None, "none")):
-                            raise ChatRequestError("Structured tool calling is not supported by LFM3 native chat")
+                        if req.get("functions") or req.get("function_call") not in (None, "none"):
+                            raise ChatRequestError("Use tools and tool_choice for native chat function calls")
                         started_in_think = _resolve_thinking(native_chat, req, model_name)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
+                        if tool_prompt.markers:
+                            prompt_ids = _splice_native_markers(
+                                tok, prompt_ids, eng, tool_prompt.markers,
+                                lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
+                        if images:
+                            prompt_ids = _splice_native_markers(tok, prompt_ids, eng, images,
+                                                                lambda url: _register_image(eng, url))
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
-                            messages, _resolve_inkling_effort(req), tools=req.get("tools"),
+                            messages, _resolve_inkling_effort(req), tools=tool_prompt.inkling_tools,
+                            tool_dialect=active_dialect,
                         )
                     elif eng.arch == "qwen4exp":
                         effort = _resolve_reasoning_effort(req)
@@ -2297,7 +3294,9 @@ def make_http_handler(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking
                         )
                     if not native_chat:
-                        prompt_ids = encode_chat_segments(tok, segs, worker=eng)
+                        segs = tool_prompt.segments(segs)
+                        prompt_ids = (_encode_image_segments(tok, segs, eng, images) if images
+                                      else encode_chat_segments(tok, segs, worker=eng))
                 else:
                     prompt_str = str(req.get("prompt") or "")
                     if isinstance(tok, NativeEngineTokenizer):
@@ -2330,6 +3329,18 @@ def make_http_handler(
                         text_stops.append(ss)
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
+                if tool_parser is not None:
+                    # Native vocab exports may leave special-token pieces empty. Recover only
+                    # known control IDs, and only for requests that enabled structured output.
+                    markers = list(tool_markers(active_dialect, chat_template))
+                    if active_dialect == "gemma4":
+                        markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
+                    elif active_dialect == "mistral_deepseek":
+                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                    for marker in filter(None, markers):
+                        ids = encode_chat_segments(tok, [(marker, True)], worker=eng)
+                        if len(ids) == 1 and not tok.piece_bytes(ids[0]):
+                            marker_ids[ids[0]] = marker
                 cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
@@ -2366,6 +3377,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, filter_token if text_stops else on_token,
                             cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
+                            sampling=sampling, requires_f=is_chat and bool(images),
                         )
                     except concurrent.futures.CancelledError:
                         if matcher.matched:
@@ -2397,7 +3409,7 @@ def make_http_handler(
                     self.end_headers()
                     utf8_dec = Utf8StreamDecoder()
                     think_split: Any = (
-                        InklingStreamSplitter() if inkling_chat else ThinkStreamSplitter(started_in_think)
+                        InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
                     frame_buf: list[bytes] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
@@ -2429,7 +3441,18 @@ def make_http_handler(
                             self.wfile.flush()
                             frame_buf.clear()
 
+                    def _emit_tool_delta(delta: dict) -> None:
+                        event = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                        frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
+
                     def _emit(rc: str, txt: str) -> None:
+                        if tool_parser is not None:
+                            if rc:
+                                _emit_tool_delta({"reasoning_content": rc})
+                            for delta in tool_parser.feed(txt):
+                                _emit_tool_delta(delta)
+                            return
                         if rc and txt and is_chat:
                             frame_buf.append(
                                 sse_pre_rc
@@ -2449,7 +3472,7 @@ def make_http_handler(
                             _emit(*think_split.push(piece))
 
                     def on_tok(tid: int) -> None:
-                        if inkling_chat:
+                        if inkling_chat or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
                             if piece:
@@ -2476,6 +3499,11 @@ def make_http_handler(
                             _emit(rc, txt)
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
+                        if tool_parser is not None:
+                            for delta in tool_parser.finish():
+                                _emit_tool_delta(delta)
+                            if tool_parser.count:
+                                finish_reason = "tool_calls"
                         _flush_frames()
                         usage_obj = usage_for(gen_n)
                         if is_chat:
@@ -2496,6 +3524,14 @@ def make_http_handler(
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         cancel_ev.set()
+                    except Exception as exc:
+                        cancel_ev.set()
+                        error = {"error": {"message": str(exc), "type": "server_error"}}
+                        try:
+                            self.wfile.write(("data: " + json.dumps(error) + "\n\ndata: [DONE]\n\n").encode())
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                 else:
                     out_bytes = bytearray()
 
@@ -2508,7 +3544,7 @@ def make_http_handler(
                     if is_chat:
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         if inkling_chat:
-                            reasoning, content = split_inkling_output(full_text)
+                            reasoning, content = split_inkling_output(full_text, tool_parser is not None)
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
@@ -2520,6 +3556,15 @@ def make_http_handler(
                             else:
                                 msg["reasoning_content"] = full_text
                                 msg["content"] = ""
+                        if tool_parser is not None:
+                            deltas = tool_parser.feed(msg["content"]) + tool_parser.finish()
+                            calls = [{k: v for k, v in call.items() if k != "index"}
+                                     for delta in deltas for call in delta.get("tool_calls", [])]
+                            if calls:
+                                msg["tool_calls"] = calls
+                                prose = "".join(delta.get("content", "") for delta in deltas)
+                                msg["content"] = prose if prose.strip() else None
+                                finish_reason = "tool_calls"
                         self._json(200, {
                             "id": cid,
                             "object": "chat.completion",
@@ -2556,6 +3601,7 @@ def make_http_handler(
                 except Exception:
                     pass
             finally:
+                image_request.close()
                 pool.release(replica, gen_tokens=gen_n)
 
     return Handler
@@ -2584,7 +3630,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
-        validate_vision_arg(args.vision)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -2671,6 +3716,8 @@ def main(argv: list[str] | None = None) -> int:
             card_groups=card_groups,
             default_card=args.card,
             strict_params=args.strict_params,
+            tool_dialect=args.tool_dialect,
+            chat_template=("" if args.tool_dialect in ("off", "generic_json") else read_model_chat_template(args.model)),
         )
         srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", srv.server_close)

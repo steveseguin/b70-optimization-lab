@@ -28,6 +28,7 @@ namespace b70 {
 
 class Qwen35Graph final : public ModelGraph {
 public:
+    bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -832,6 +833,7 @@ public:
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
         invalidate_rotation(r0);
         launch_prism_gemm(q0, r0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
+        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         int32_t next_tok = 0;
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));

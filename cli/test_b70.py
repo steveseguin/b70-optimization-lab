@@ -173,6 +173,75 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             self.assertEqual(direct_moe.engine, "llama-server")
 
 
+class TestServingFlags(unittest.TestCase):
+    flags = ["--tool-dialect", "generic_json", "--strict-params"]
+
+    def test_run_plan_forwards_supported_flags_and_preserves_legacy_defaults(self):
+        parser = main.build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            entry = catalog.resolve_model(str(_make_synthetic_gguf(bundle / "model.gguf", "lfm3", "LFM3")))
+            script = bundle / "serve" / "universal_server.py"
+            script.parent.mkdir()
+            script.write_text("p.add_argument('--tool-dialect')\np.add_argument('--strict-params')\n")
+            opts = main._opts_from_args(parser.parse_args(["run", entry.id, *self.flags]))
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                plan = planner.build_launch_plan(entry, opts, free_cards=[0])
+                self.assertEqual(plan.command[-3:], self.flags)
+                script.write_text("# Older bundle mentions --tool-dialect only in a comment.\n")
+                with self.assertRaisesRegex(ValueError, "--tool-dialect"):
+                    planner.build_launch_plan(entry, opts, free_cards=[0])
+                with self.assertRaisesRegex(ValueError, "--strict-params"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(strict_params=True), free_cards=[0])
+                plan = planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=[0])
+                self.assertNotIn("--tool-dialect", plan.command)
+                self.assertNotIn("--strict-params", plan.command)
+
+    def test_foreground_detached_and_load_forward_the_same_options(self):
+        with (tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}),
+              mock.patch.object(main, "_ensure_model_present", return_value=mock.Mock(id="fixture")),
+              mock.patch("sys.stdout"), mock.patch.object(main, "_http_json", return_value={}) as http,
+              mock.patch.object(main, "run_daemon", return_value=0) as run):
+            self.assertEqual(main.main(["serve", "fixture", *self.flags]), 0)
+            initial = run.call_args.kwargs["initial_load"]
+            self.assertEqual((initial["tool_dialect"], initial["strict_params"]), ("generic_json", True))
+            with mock.patch.object(main.subprocess, "Popen") as popen:
+                popen.return_value.poll.return_value = None
+                http.return_value = {"active": {"model": "fixture", "backend": "b70-universal",
+                                                "topology": "1x", "fidelity_badge": "LOSSLESS"}}
+                self.assertEqual(main.main(["serve", "fixture", "-d", *self.flags]), 0)
+                child = popen.call_args.args[0]
+                i = child.index("--tool-dialect")
+                self.assertEqual(child[i:i + 3], self.flags)
+            for command in ("load", "switch"):
+                self.assertEqual(main.main([command, "fixture", *self.flags]), 0)
+                payload = http.call_args.kwargs["payload"]
+                self.assertEqual((payload["tool_dialect"], payload["strict_params"]), ("generic_json", True))
+            with mock.patch("sys.stderr"):
+                self.assertEqual(main.main(["serve", *self.flags]), 1)
+            run.assert_called_once()
+
+    def test_daemon_rejects_legacy_bundle_before_unloading_active_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            entry = catalog.resolve_model(str(_make_synthetic_gguf(bundle / "model.gguf", "lfm3", "LFM3")))
+            ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
+            current = mock.Mock()
+            ctrl.slots["current"] = current
+            with (mock.patch.object(daemon, "resolve_model", return_value=entry),
+                  mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle),
+                  mock.patch.object(daemon, "stop_worker") as stop,
+                  mock.patch.object(daemon, "run_doctor") as doctor):
+                for flags, error in [({"tool_dialect": "off"}, "--tool-dialect"),
+                                     ({"strict_params": True}, "--strict-params"),
+                                     ({"strict_params": "false"}, "Invalid")]:
+                    with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, error):
+                        ctrl.load_model({"model": entry.id, **flags})
+                self.assertIs(ctrl.slots["current"], current)
+                stop.assert_not_called()
+                doctor.assert_not_called()
+
+
 class TestPlannerTwoAxisPresets(unittest.TestCase):
     def test_lfm3_concurrent_preset_uses_replicas_not_wide_slots(self):
         with tempfile.TemporaryDirectory() as td:

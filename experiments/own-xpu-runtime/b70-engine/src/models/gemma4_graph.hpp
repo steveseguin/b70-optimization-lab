@@ -37,6 +37,7 @@ namespace b70 {
 
 class Gemma4Graph final : public ModelGraph {
 public:
+    bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -489,6 +490,7 @@ public:
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
         launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
         int32_t next_tok = 0;
         q.memcpy(&next_tok, d_argmax, sizeof(int32_t));

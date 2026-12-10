@@ -2687,6 +2687,10 @@ class Inkling2Graph final : public ModelGraph {
     }
 
 public:
+    bool supports_vision() const override { return vision != nullptr; }
+    // Wave-10B: one-row steps (prompt end, plain decode) and DFlash-2 / lookup checks honour sampling_active();
+    // greedy keeps the untouched softcap-argmax picks.
+    bool supports_sampling() const override { return true; }
     // One card (the single-device form) or TP over 1, 2 or 4 distinct cards; one context per card.
     Inkling2Graph(const std::string& path, const std::vector<sycl::device>& devices, int ctx, int max_step = 512)
         : gg(path), world(validate_world_size(devices.size())), capacity(ctx), batch(std::min(ctx, max_step)) {
@@ -3033,6 +3037,7 @@ public:
     ink_state::State capture_state(const std::vector<int32_t>& tokens) {
         using R = Inkling2Rank;
         if (!usable || checked_rows) throw std::logic_error("Inkling state: finish the step (accept the checked rows) first");
+        if (sampling_active()) throw std::logic_error("Inkling state: prefix states hold a greedy next token; not while sampling");
         if (position < 1 || tokens.size() != size_t(position))
             throw std::invalid_argument("Inkling state: the tokens must be the positions read");
         if (last_row < 0 || last_row >= valid_logits_rows || committed_next < 0)
@@ -3089,6 +3094,7 @@ public:
     // state without them: no drafts for the next WIN - 1 positions; the emitted tokens are the same).
     int32_t restore_state(const ink_state::State& st) {
         using R = Inkling2Rank;
+        if (sampling_active()) throw std::logic_error("Inkling state: prefix states hold a greedy next token; not while sampling");
         const auto& h = st.h;
         if (const std::string err = ink_state::header_error(h, state_geometry(), uint64_t(capacity), false); !err.empty())
             throw std::invalid_argument("Inkling state: " + err);
@@ -3589,6 +3595,40 @@ private:
         }
     }
 
+    // Wave-10B: replace the picks of logits rows [first, first + n) (softcapped in place by the head; row stride
+    // head_rows, ids head_first + j) with sampled ones. Logits row j is token m - rows + j of this step, at
+    // position + m - rows + j (position not yet advanced). A check row j is penalized over the history +
+    // tokens[1..j] (tokens[0] is the committed token already in the history), so it equals the one-row step at
+    // that position; a regular step's rows only see the history (the engine appended the whole chunk). Padded head columns are set to -inf (never live);
+    // TP ranks hand the host <= 2 KiB per row each, never a full logit gather.
+    void sample_step_rows(const int32_t* tokens, int m, int rows, int first, int n, bool is_check) {
+        if (n < 1 || n > int(checked_ids.size())) throw std::logic_error("Inkling sampling rows");
+        std::vector<sampler::RankLogits> rl;
+        rl.reserve(ranks.size());
+        for (auto& rk : ranks) {
+            const int slice = std::min(rk->head_rows, vocab - rk->head_first);
+            float* rows0 = rk->logits_buf + size_t(first) * size_t(rk->head_rows);
+            if (slice < rk->head_rows)
+                for (int i = 0; i < n; ++i)
+                    rk->dc.q.fill(rows0 + size_t(i) * size_t(rk->head_rows) + size_t(slice),
+                                  -std::numeric_limits<float>::infinity(), size_t(rk->head_rows - slice));
+            rl.push_back(sampler::RankLogits{&rk->dc.q, rows0, uint32_t(rk->head_rows), uint32_t(rk->head_first)});
+        }
+        std::vector<uint64_t> abs_pos(static_cast<size_t>(n));
+        std::vector<std::vector<int32_t>> hist(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const int row = first + i;
+            const int tok = m - rows + row;
+            abs_pos[size_t(i)] = uint64_t(position) + uint64_t(tok);
+            hist[size_t(i)] = (is_check && tok > 0) ? sampling_row_history(tokens + 1, size_t(tok))
+                                                    : sampling_row_history();
+        }
+        std::vector<uint32_t> picks(static_cast<size_t>(n));
+        sampler::sample_rows_tp(rl, uint32_t(n), sampling_, abs_pos.data(), hist, picks.data());
+        for (int i = 0; i < n; ++i)
+            checked_ids[size_t(i)] = (picks[size_t(i)] < uint32_t(vocab)) ? int32_t(picks[size_t(i)]) : 0;
+    }
+
     void step(const int32_t* tokens, int m, int rows, bool is_check) {
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
@@ -3639,6 +3679,14 @@ private:
         if (rows && world > 1) {
             merge_picks(keep ? rows : 1);
             if (dump_head) dump_assembled_head(rows);
+        }
+        if (rows && sampling_active()) [[unlikely]] {
+            try {
+                sample_step_rows(tokens, m, rows, keep ? 0 : rows - 1, keep ? rows : 1, is_check);
+            } catch (...) {
+                drain_all();
+                throw;
+            }
         }
         future_tokens = 0;
         if (df2) seen.insert(seen.end(), tokens, tokens + m);

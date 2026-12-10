@@ -28,6 +28,7 @@ from .downloader import (
 )
 from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
+    TOOL_DIALECTS,
     VALID_PROFILES,
     VALID_QUALITIES,
     LaunchOptions,
@@ -149,6 +150,9 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         help="Disable direct GPU P2P on TP>1 (alias for --p2p off).",
     )
     p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
+    p.add_argument("--tool-dialect", choices=TOOL_DIALECTS, default="auto",
+                   help="Tool call format for the Arcane worker (default: derive from the model template)")
+    p.add_argument("--strict-params", action="store_true", help="Reject unsupported sampling parameters")
     p.add_argument("--ctxkeeper", action="store_true", help="Opt-in: launch ctxkeeper proxy to extend long sessions.")
     p.add_argument("--ctxkeeper-port", type=int, default=None, help="Port for ctxkeeper proxy (default: port+100).")
     p.add_argument("--ctxkeeper-budget", type=int, default=24576, help="Live token budget for ctxkeeper (default: 24576).")
@@ -165,6 +169,8 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
     return LaunchOptions(
         quality=args.quality,
         strict_quality=args.strict_quality,
+        tool_dialect=args.tool_dialect,
+        strict_params=args.strict_params,
         profile=args.profile,
         gpus=args.gpus,
         cards=_parse_cards(args.cards),
@@ -452,6 +458,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
+    if not args.model and (args.tool_dialect != "auto" or args.strict_params):
+        raise ValueError("--tool-dialect and --strict-params apply to a model load; supply a model for serve")
     initial_load = None
     if args.model:
         entry = _ensure_model_present(args.model, yes=args.yes)
@@ -459,6 +467,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "model": entry.local_path if Path(args.model).is_file() else entry.id,
             "quality": args.quality,
             "strict_quality": args.strict_quality,
+            "tool_dialect": args.tool_dialect,
+            "strict_params": args.strict_params,
             "profile": args.profile,
             "gpus": args.gpus,
             "cards": _parse_cards(args.cards),
@@ -495,6 +505,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cmd.extend(["--quality", args.quality, "--profile", args.profile])
         if args.strict_quality:
             cmd.append("--strict-quality")
+        if args.tool_dialect != "auto":
+            cmd.extend(["--tool-dialect", args.tool_dialect])
+        if args.strict_params:
+            cmd.append("--strict-params")
         if args.gpus is not None:
             cmd.extend(["--gpus", str(args.gpus)])
         if args.cards:
@@ -581,6 +595,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "keep_existing": bool(getattr(args, "keep_existing", False)),
         "quality": args.quality,
         "strict_quality": args.strict_quality,
+        "tool_dialect": args.tool_dialect,
+        "strict_params": args.strict_params,
         "profile": args.profile,
         "gpus": args.gpus,
         "cards": _parse_cards(args.cards),

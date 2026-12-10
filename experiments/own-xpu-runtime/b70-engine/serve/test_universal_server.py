@@ -260,6 +260,17 @@ class WidePipe(server.EngineWorker):
     def _write_all(self, data):
         fields = data.decode("ascii").split()
         cmd = fields[0]
+        if cmd == "S":
+            self.commands.append((cmd, fields[1:]))
+            self.reply = b"@@OK\n"
+            return
+        if cmd == "F":
+            prefill, generate = data.decode("ascii").splitlines()
+            self.commands.append(("F", prefill.split()[1:]))
+            self.commands.append(("G", generate.split()[1:]))
+            self.reply = b"@@FED 1\n"
+            self.next_token = int(prefill.split()[-1]) + 1
+            return
         if cmd == "R":
             self.reply = b"@@OK\n"
             self.commands.append((cmd, []))
@@ -289,6 +300,9 @@ class WidePipe(server.EngineWorker):
         else:
             raise AssertionError(f"Unexpected wire command {data!r}")
         self.reply = (" ".join([label, *tokens, "0.25"]) + "\n").encode()
+
+    def _read_lines_batch(self):
+        return [f"@@TOK {self.next_token}".encode(), b"@@DONE"]
 
 
 class WideMtpServingTest(unittest.TestCase):

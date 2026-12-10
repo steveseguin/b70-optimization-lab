@@ -299,12 +299,11 @@ class InklingAuditFixesTest(unittest.TestCase):
         self.assertEqual(("".join(r for r, _ in got), "".join(t for _, t in got)), ("plan", "A"))
         self.assertEqual(server.split_inkling_output("<|message_model|>calc<|content_text|>x<|end_message|>"), ("", "x"))
 
-    def test_vision_fails_closed_before_any_launch(self):
-        with patch.object(server, "_spawn_replicas", side_effect=AssertionError("launched")), \
-                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as cm:
+    def test_vision_is_forwarded_to_engine_for_capability_negotiation(self):
+        with patch.object(server, "_spawn_replicas", side_effect=RuntimeError("mock launch")) as spawn, \
+                self.assertRaisesRegex(RuntimeError, "mock launch"):
             server.main(["--engine-bin", "b", "--model", "m", "--vision", "mm.gguf"])
-        self.assertEqual(cm.exception.code, 2)
-        self.assertIn("--vision is not supported yet", err.getvalue())
+        self.assertEqual(spawn.call_args.kwargs["vision"], "mm.gguf")
 
     def test_draft_rejected_for_non_inkling_arch(self):
         server.validate_draft_arch("d.gguf", "inkling2")

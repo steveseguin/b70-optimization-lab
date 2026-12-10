@@ -34,7 +34,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -916,6 +918,227 @@ inline sycl::event launch_local_topk(sycl::queue& q, const float* logits, uint32
         if (tiles == 1) return launch.template operator()<false, true>();
         launch.template operator()<false, false>();
     }
+}
+// ---- Wave-10B ModelGraph helper: sample M rows of vocab-sharded (TP=1/2/4) logits.
+// Each rank's logits are row-major [M][local_V] with local_V contiguous ids from vocab_offset.
+// Host traffic per row per rank: RowMax (12 B) + MassCount (16 B) + <= kMaxCand Cand (2 KiB) or
+// ScoredTok (8 B); a bisection fallback adds 16 B per probe. Penalty/bans are applied IN PLACE.
+// rows_hist[m] = tokens seen by row m in order (history, then that row's draft ancestors); the last
+// repetition_last_n of them are penalized, matching the spec=0 window at that row's position.
+// out[m] = sampled id, or kNoToken if the row has no live logit.
+struct RankLogits { sycl::queue* q; float* logits; uint32_t local_V; uint32_t vocab_offset; };
+
+template <class T>
+struct SamplerDevBuf {
+    sycl::queue* q = nullptr; T* p = nullptr;
+    SamplerDevBuf(sycl::queue& qq, size_t n) : q(&qq), p(sycl::malloc_device<T>(std::max<size_t>(1, n), qq)) {
+        if (!p) throw std::bad_alloc();
+    }
+    ~SamplerDevBuf() { if (p) sycl::free(p, *q); }
+    SamplerDevBuf(const SamplerDevBuf&) = delete;
+    SamplerDevBuf& operator=(const SamplerDevBuf&) = delete;
+};
+
+inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
+                           const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
+                           uint32_t* out) {
+    if (const auto reason = validate_sampling_params(p); !reason.empty()) throw std::invalid_argument(reason);
+    if (ranks.empty() || !M || !out || !abs_pos || rows_hist.size() < M)
+        throw std::invalid_argument("sample_rows_tp: bad arguments");
+    uint64_t vocab = 0;
+    for (const auto& r : ranks) {
+        if (!r.q || !r.logits) throw std::invalid_argument("sample_rows_tp: missing rank logits");
+        if (!r.q->is_in_order()) throw std::invalid_argument("sample_rows_tp: requires in-order queues");
+        vocab += r.local_V;
+    }
+    if (vocab > kNoToken) throw std::overflow_error("sampler vocabulary exceeds live-count capacity");
+    if (!p.is_greedy() && (p.has_top_p() || p.has_top_k()) && vocab > kMaxMassTokens)
+        throw std::overflow_error("sampler vocabulary exceeds exact integer mass capacity");
+    const size_t R = ranks.size();
+    // Declare after the buffers used by each submission group so they outlive the drain.
+    struct DrainOnException {
+        const std::vector<RankLogits>& ranks;
+        int initial_exceptions = std::uncaught_exceptions();
+        ~DrainOnException() {
+            if (std::uncaught_exceptions() > initial_exceptions) {
+                for (const auto& rank : ranks) {
+                    try { rank.q->wait(); } catch (...) {}
+                }
+            }
+        }
+    };
+
+    // 1) repetition penalty + bans (in place, every rank).
+    const bool has_ban = p.banned_tokens && p.n_banned > 0;
+    if (p.has_rep() || has_ban) {
+        uint32_t stride = 1;
+        std::vector<int32_t> hn(M, 0);
+        for (uint32_t m = 0; m < M; ++m) {
+            const size_t sz = rows_hist[m].size();
+            const size_t win = p.repetition_last_n < 0 ? sz : std::min<size_t>(sz, size_t(p.repetition_last_n));
+            hn[m] = int32_t(win);
+            stride = std::max<uint32_t>(stride, uint32_t(win));
+        }
+        std::vector<int32_t> hist(size_t(M) * stride, -1);
+        for (uint32_t m = 0; m < M; ++m) {
+            const auto& h = rows_hist[m];
+            std::copy(h.end() - hn[m], h.end(), hist.begin() + size_t(m) * stride);
+        }
+        for (const auto& r : ranks) {
+            SamplerDevBuf<int32_t> d_hist(*r.q, hist.size()), d_hn(*r.q, M), d_ban(*r.q, has_ban ? size_t(p.n_banned) : 1);
+            DrainOnException drain{ranks};
+            r.q->memcpy(d_hist.p, hist.data(), hist.size() * sizeof(int32_t));
+            r.q->memcpy(d_hn.p, hn.data(), hn.size() * sizeof(int32_t));
+            if (has_ban) r.q->memcpy(d_ban.p, p.banned_tokens, size_t(p.n_banned) * sizeof(int32_t));
+            launch_apply_rep_penalty_and_ban(*r.q, r.logits, M, r.local_V, r.vocab_offset,
+                                             d_hist.p, stride, d_hn.p, -1, nullptr, 0, nullptr,
+                                             has_ban ? d_ban.p : nullptr, has_ban ? p.n_banned : 0,
+                                             p.repetition_penalty);
+            r.q->wait_and_throw();
+        }
+    }
+
+    // 2) global row max / argmax / live count.
+    std::vector<std::vector<RowMax>> rm(R, std::vector<RowMax>(M));
+    {
+        std::vector<std::unique_ptr<SamplerDevBuf<RowMax>>> d(R);
+        DrainOnException drain{ranks};
+        for (size_t i = 0; i < R; ++i) {
+            const auto& r = ranks[i];
+            d[i] = std::make_unique<SamplerDevBuf<RowMax>>(*r.q, M);
+            launch_row_max(*r.q, r.logits, M, r.local_V, r.vocab_offset, d[i]->p);
+            r.q->memcpy(rm[i].data(), d[i]->p, sizeof(RowMax) * M);
+        }
+        for (const auto& r : ranks) r.q->wait_and_throw();
+    }
+    std::vector<RowMax> gm(M, RowMax{-std::numeric_limits<float>::infinity(), kNoToken, 0});
+    for (uint32_t m = 0; m < M; ++m)
+        for (size_t i = 0; i < R; ++i) gm[m] = merge_row_max(gm[m], rm[i][m]);
+    if (p.is_greedy()) {
+        for (uint32_t m = 0; m < M; ++m) out[m] = gm[m].argmax;
+        return;
+    }
+    const float inv_temp = 1.0f / p.temperature;
+    std::vector<float> gmax(M);
+    for (uint32_t m = 0; m < M; ++m) gmax[m] = gm[m].max;
+
+    // Per-rank scratch for the statistics kernels.
+    struct RankScratch {
+        SamplerDevBuf<float> gmax; SamplerDevBuf<uint64_t> cut, pos; SamplerDevBuf<MassCount> mass;
+        SamplerDevBuf<ScoredTok> best;
+        RankScratch(sycl::queue& q, uint32_t M)
+            : gmax(q, M), cut(q, M), pos(q, M), mass(q, M), best(q, M) {}
+    };
+    std::vector<std::unique_ptr<RankScratch>> sc(R);
+    for (size_t i = 0; i < R; ++i)
+        sc[i] = std::make_unique<RankScratch>(*ranks[i].q, M);
+    DrainOnException scratch_drain{ranks};
+    for (size_t i = 0; i < R; ++i) {
+        ranks[i].q->memcpy(sc[i]->gmax.p, gmax.data(), sizeof(float) * M);
+        ranks[i].q->memcpy(sc[i]->pos.p, abs_pos, sizeof(uint64_t) * M);
+    }
+    // Gumbel winner over all rows [m0, m0+rows) with optional per-row cuts.
+    auto gumbel_rows = [&](uint32_t m0, uint32_t rows, float min_p, const uint64_t* cuts) {
+        std::vector<std::vector<ScoredTok>> bt(R, std::vector<ScoredTok>(rows));
+        DrainOnException drain{ranks};
+        for (size_t i = 0; i < R; ++i) {
+            const auto& r = ranks[i];
+            if (cuts) r.q->memcpy(sc[i]->cut.p + m0, cuts, sizeof(uint64_t) * rows);
+            launch_sample_stats_gumbel(*r.q, r.logits + size_t(m0) * r.local_V, rows, r.local_V, r.vocab_offset,
+                                       sc[i]->gmax.p + m0, inv_temp, min_p, cuts ? sc[i]->cut.p + m0 : nullptr,
+                                       p.seed, sc[i]->pos.p + m0, true, sc[i]->mass.p + m0, sc[i]->best.p + m0);
+            r.q->memcpy(bt[i].data(), sc[i]->best.p + m0, sizeof(ScoredTok) * rows);
+        }
+        for (const auto& r : ranks) r.q->wait_and_throw();
+        for (uint32_t j = 0; j < rows; ++j) {
+            ScoredTok b{-std::numeric_limits<float>::infinity(), kNoToken};
+            for (size_t i = 0; i < R; ++i) {
+                const ScoredTok c = bt[i][j];
+                if (c.id != kNoToken && (b.id == kNoToken || scored_better(c, b))) b = c;
+            }
+            out[m0 + j] = b.id;
+        }
+    };
+    if (!p.has_top_k() && !p.has_top_p()) {
+        gumbel_rows(0, M, p.has_min_p() ? p.min_p : 0.0f, nullptr);
+        for (uint32_t m = 0; m < M; ++m) if (gm[m].argmax == kNoToken) out[m] = kNoToken;
+        return;
+    }
+    // 3) total mass (no cut, no min_p) + local top-K candidates (<= 2 KiB/row/rank).
+    std::vector<uint64_t> total(M, 0);
+    const uint32_t kc = kMaxCand;
+    std::vector<std::vector<Cand>> cand(R, std::vector<Cand>(size_t(M) * kc));
+    std::vector<std::vector<uint32_t>> cand_n(R, std::vector<uint32_t>(M));
+    {
+        std::vector<std::vector<MassCount>> mc(R, std::vector<MassCount>(M));
+        std::vector<std::unique_ptr<SamplerDevBuf<Cand>>> dc(R);
+        std::vector<std::unique_ptr<SamplerDevBuf<uint32_t>>> dn(R);
+        DrainOnException drain{ranks};
+        for (size_t i = 0; i < R; ++i) {
+            const auto& r = ranks[i];
+            dc[i] = std::make_unique<SamplerDevBuf<Cand>>(*r.q, size_t(M) * kc);
+            dn[i] = std::make_unique<SamplerDevBuf<uint32_t>>(*r.q, M);
+            launch_sample_stats_gumbel(*r.q, r.logits, M, r.local_V, r.vocab_offset, sc[i]->gmax.p, inv_temp, 0.0f,
+                                       nullptr, p.seed, sc[i]->pos.p, false, sc[i]->mass.p, sc[i]->best.p);
+            launch_local_topk(*r.q, r.logits, M, r.local_V, r.vocab_offset, kc, dc[i]->p, dn[i]->p);
+            r.q->memcpy(mc[i].data(), sc[i]->mass.p, sizeof(MassCount) * M);
+            r.q->memcpy(cand[i].data(), dc[i]->p, sizeof(Cand) * size_t(M) * kc);
+            r.q->memcpy(cand_n[i].data(), dn[i]->p, sizeof(uint32_t) * M);
+        }
+        for (const auto& r : ranks) r.q->wait_and_throw();
+        for (uint32_t m = 0; m < M; ++m)
+            for (size_t i = 0; i < R; ++i) total[m] += mc[i][m].mass;
+    }
+    const float min_p = p.has_min_p() ? p.min_p : 0.0f;
+    for (uint32_t m = 0; m < M; ++m) {
+        if (gm[m].argmax == kNoToken) { out[m] = kNoToken; continue; }
+        std::vector<std::vector<Cand>> per_rank(R);
+        for (size_t i = 0; i < R; ++i) {
+            const uint32_t n = std::min(cand_n[i][m], kc);
+            per_rank[i].assign(cand[i].begin() + size_t(m) * kc, cand[i].begin() + size_t(m) * kc + n);
+        }
+        const std::vector<Cand> merged = host_merge_tp_candidates(per_rank, kc);
+        uint32_t kept_n = 0;
+        if (host_resolve_from_candidates(merged, gm[m].live, total[m], gm[m].max, inv_temp, p, &kept_n)) {
+            ScoredTok b{-std::numeric_limits<float>::infinity(), kNoToken};
+            for (uint32_t j = 0; j < kept_n; ++j) {
+                const ScoredTok c{gumbel_score(merged[j].logit, merged[j].id, gm[m].max, inv_temp, p.seed, abs_pos[m]),
+                                  merged[j].id};
+                if (b.id == kNoToken || scored_better(c, b)) b = c;
+            }
+            out[m] = b.id;
+            continue;
+        }
+        // 4) exact bisection over the composite key (row m only; 16 B/probe/rank).
+        auto reduce = [&](uint64_t c) {
+            MassCount acc{0, 0, 0};
+            std::vector<MassCount> part(R);
+            DrainOnException drain{ranks};
+            for (size_t i = 0; i < R; ++i) {
+                const auto& r = ranks[i];
+                r.q->memcpy(sc[i]->cut.p + m, &c, sizeof(uint64_t));
+                launch_sample_stats_gumbel(*r.q, r.logits + size_t(m) * r.local_V, 1, r.local_V, r.vocab_offset,
+                                           sc[i]->gmax.p + m, inv_temp, min_p, sc[i]->cut.p + m, p.seed,
+                                           sc[i]->pos.p + m, false, sc[i]->mass.p + m, sc[i]->best.p + m);
+                r.q->memcpy(&part[i], sc[i]->mass.p + m, sizeof(MassCount));
+            }
+            for (size_t i = 0; i < R; ++i) {
+                ranks[i].q->wait_and_throw();
+                acc.mass += part[i].mass;
+                acc.count += part[i].count;
+            }
+            return acc;
+        };
+        const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr);
+        gumbel_rows(m, 1, min_p, &cut);
+    }
+}
+
+inline void sample_rows_1rank(sycl::queue& q, float* logits, uint32_t M, uint32_t V, const SamplingParams& p,
+                              const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
+                              uint32_t* out) {
+    if (!q.is_in_order()) throw std::invalid_argument("sample_rows_1rank: requires an in-order queue");
+    sample_rows_tp({RankLogits{&q, logits, V, 0}}, M, p, abs_pos, rows_hist, out);
 }
 #endif  // B70_SAMPLER_HAS_SYCL
 

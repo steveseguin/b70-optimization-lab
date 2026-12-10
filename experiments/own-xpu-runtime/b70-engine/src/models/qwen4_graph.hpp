@@ -4512,6 +4512,9 @@ public:
     }
 
     bool supports_host_prefill() const override { return true; }
+    // Wave-10B: every single-sequence target head (prefill last row, decode, MTP / DFlash-2 chain / DDTree
+    // verify) honours sampling_active(); greedy keeps the untouched argmax paths (sreq == nullptr).
+    bool supports_sampling() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return last_prefill; }
 
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
@@ -4525,9 +4528,13 @@ public:
 
         size_t restored = 0;
         int32_t next_tok = -1;
-        if (host_cache_active() && cur_pos == 0) {
+        // Wave-10B: while sampling, restore at most n - 1 tokens (the last prompt token is evaluated and sampled
+        // at abs_pos n - 1; a cached greedy next_tok is never reused) and never store a sampled next_tok.
+        const bool sampling = sampling_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (host_cache_active() && cur_pos == 0 && lookup_n > 0) {
             const HostCacheKey key = current_host_cache_key();
-            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, n, /*touch=*/true)) {
+            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
                 const double rt0 = now_s();
                 try {
                     restore_host_snapshot(*hit);
@@ -4558,7 +4565,7 @@ public:
                 next_tok = forward_chunk(tokens + off, chunk, is_last);
                 off += static_cast<size_t>(chunk);
             }
-            if (host_cache_active()) {
+            if (host_cache_active() && !sampling) {
                 const double kt0 = now_s();
                 if (save_host_snapshot(next_tok)) {
                     last_prefill.keep_ms = (now_s() - kt0) * 1e3;
@@ -4573,7 +4580,7 @@ public:
 
     void finish_request() override {
         df2_finish_request_stats();
-        if (host_cache_active()) {
+        if (host_cache_active() && !sampling_active()) {
             (void)save_host_snapshot(/*next_tok=*/-1);
         }
     }
@@ -6843,6 +6850,14 @@ private:
         }
     }
 
+    // Wave-10B target sampling request (see sample_target_rows_rank).
+    struct TargetSampleReq {
+        int rows = 0;
+        uint64_t abs_pos[MV_MAX]{};
+        std::vector<std::vector<int32_t>> hist;   // filled on rank 0 only
+    };
+    int32_t sample_picks_[MV_MAX]{};
+
     // Vocab-sharded LM head + exact global deterministic argmax for B_out rows (1 <= B_out <= MAX_LOGIT_BATCH).
     // When use_mtp_res && use_mtp_shortlist, scores the compact lossless MTP draft shortlist (80K Q6_K_P rows)
     // and maps winner index -> global vocab ID via rk.d_shortlist_map (target trunk always verifies full vocab!).
@@ -6857,7 +6872,8 @@ private:
                                          PreD2HFn&& while_gpu_runs, bool wide = false,
                                          const int32_t* draft_toks = nullptr, int n_draft = 0,
                                          float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
-                                         const DdTreePlan* draft_tree = nullptr) {
+                                         const DdTreePlan* draft_tree = nullptr,
+                                         const TargetSampleReq* sreq = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -6972,14 +6988,70 @@ private:
                 out_draft_vals[j] = dv;
             }
         }
+        if (sreq != nullptr) [[unlikely]] sample_target_rows_rank(r, use_mtp_res, B_out, *sreq, out_ids);
     }
 
     void run_lm_head_argmax_rank(int r, bool use_mtp_res, int row_offset, int B_out, int32_t* out_ids, bool wide = false,
                                  const int32_t* draft_toks = nullptr, int n_draft = 0,
                                  float* out_best_vals = nullptr, float* out_draft_vals = nullptr,
-                                 const DdTreePlan* draft_tree = nullptr) {
+                                 const DdTreePlan* draft_tree = nullptr, const TargetSampleReq* sreq = nullptr) {
         run_lm_head_argmax_rank_overlap(r, use_mtp_res, row_offset, B_out, out_ids, []() noexcept {}, wide,
-                                        draft_toks, n_draft, out_best_vals, out_draft_vals, draft_tree);
+                                        draft_toks, n_draft, out_best_vals, out_draft_vals, draft_tree, sreq);
+    }
+
+    // ---- Wave-10B target sampling. Rows of rk.d_logits (full target vocab, shard [v_start, v_start + v_count)
+    // per rank) are sampled once by rank 0 over all ranks' queues (<= 2 KiB/row/rank to the host, never a full
+    // logit gather); peers wait at one barrier and read the shared picks. Row m samples at abs_pos[m] with the
+    // penalty window hist[m] (history + that row's draft ancestors), so verify row m == the spec=0 step.
+
+    // Chain (tree == nullptr): row m sits at pos0 + m with ancestors ver_toks[1..m]; DDTree: pos0 + depth(m),
+    // ancestors = the nodes on the root -> m path (root excluded; the root token is already in the history).
+    void fill_verify_sample_req(TargetSampleReq& req, int r, int pos0, const int32_t* ver_toks, int M,
+                                const DdTreePlan* tree) const {
+        if (M < 1 || M > MV_MAX) throw std::runtime_error("Qwen4 sampling: verify rows out of range");
+        req.rows = M;
+        for (int m = 0; m < M; ++m)
+            req.abs_pos[m] = static_cast<uint64_t>(pos0 + (tree ? ddt_depth(*tree, m) : m));
+        req.hist.clear();
+        if (r != 0) return;
+        req.hist.resize(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+            int32_t anc[MV_MAX];
+            int n_anc = 0;
+            if (tree) {
+                for (int nd = m; nd > 0 && n_anc < MV_MAX; nd = ddt_parent(*tree, nd)) anc[n_anc++] = ver_toks[nd];
+                std::reverse(anc, anc + n_anc);
+            } else {
+                for (int j = 1; j <= m; ++j) anc[n_anc++] = ver_toks[j];
+            }
+            req.hist[static_cast<size_t>(m)] = sampling_row_history(anc, static_cast<size_t>(n_anc));
+        }
+    }
+
+    void sample_target_rows_rank(int r, bool use_mtp_res, int B_out, const TargetSampleReq& req, int32_t* out_ids) {
+        if (use_mtp_res || B_out != req.rows || B_out > MV_MAX) {
+            if (tp > 1) allreduce.barrier.abort();
+            throw std::runtime_error("Qwen4 sampling: request does not match the target head rows");
+        }
+        if (r == 0) {
+            try {
+                std::vector<sampler::RankLogits> rl;
+                rl.reserve(static_cast<size_t>(tp));
+                for (int k = 0; k < tp; ++k)
+                    rl.push_back(sampler::RankLogits{&devs[k].q, ranks[k].d_logits,
+                                                     static_cast<uint32_t>(ranks[k].v_count),
+                                                     static_cast<uint32_t>(ranks[k].v_start)});
+                uint32_t picks[MV_MAX];
+                sampler::sample_rows_tp(rl, static_cast<uint32_t>(B_out), sampling_, req.abs_pos, req.hist, picks);
+                for (int b = 0; b < B_out; ++b)
+                    sample_picks_[b] = picks[b] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[b]);
+            } catch (...) {
+                if (tp > 1) allreduce.barrier.abort();
+                throw;
+            }
+        }
+        if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at target sampling");
+        for (int b = 0; b < B_out; ++b) out_ids[b] = sample_picks_[b];
     }
 
     // Exact global softmax p_max + argmax over B=1 row (for Adaptive MTP draft on TP=1, TP=2, OR TP=4!).
@@ -8637,6 +8709,15 @@ public:
         }
 
         int32_t next_tok = -1;
+        // Wave-10B: the last row samples at abs_pos = cur_pos - 1 after this chunk (greedy: no request).
+        TargetSampleReq fc_req;
+        const TargetSampleReq* fc_sreq = nullptr;
+        if (compute_logits && sampling_active()) {
+            fc_req.rows = 1;
+            fc_req.abs_pos[0] = static_cast<uint64_t>(pos0 + M - 1);
+            fc_req.hist.push_back(sampling_row_history());
+            fc_sreq = &fc_req;
+        }
         PleUringGuard uring_guard{ple_uring, use_uring_l0};
         double uring_submit_ms = 0.0;
         if (use_uring_l0) {
@@ -8708,7 +8789,8 @@ public:
 
             if (compute_logits) {
                 int32_t tok_r = -1;
-                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r);
+                run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &tok_r, /*wide=*/false,
+                                        nullptr, 0, nullptr, nullptr, nullptr, fc_sreq);
                 if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0; // In-order queue synced at argmax -> PLE upload complete!
                 if (r == 0) {
                     next_tok = tok_r;
@@ -9249,7 +9331,8 @@ public:
         int32_t final_ver_toks[MAX_MTP_DRAFT + 1]{};
         int final_k_accept = 1;
         // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
-        const float delta = speed_delta;
+        // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
+        const float delta = sampling_active() ? 0.0f : speed_delta;
         int final_relaxed = 0;
 
         if (tp == 1) {
@@ -9472,6 +9555,11 @@ public:
                 if (relax) {
                     run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
+                } else if (sampling_active()) {
+                    TargetSampleReq sreq;
+                    fill_verify_sample_req(sreq, 0, pos0, ver_toks, M_ver_cur, nullptr);
+                    run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                            nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                 } else {
                     run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
                 }
@@ -9618,6 +9706,11 @@ public:
                     if (relax) {
                         run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                                 ver_toks + 1, cur_nd, best_vals, draft_vals);
+                    } else if (sampling_active()) {
+                        TargetSampleReq sreq;
+                        fill_verify_sample_req(sreq, r, pos0, ver_toks, M_ver_cur, nullptr);
+                        run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
+                                                nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                     } else {
                         run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks);
                     }
@@ -10034,7 +10127,8 @@ private:
         int final_depth = 0;
         bool final_tree = false;
         // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
-        const float delta = speed_delta;
+        // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
+        const float delta = sampling_active() ? 0.0f : speed_delta;
 
         allreduce.run_parallel([&](int r) {
             auto& q = devs[r].q;
@@ -10138,6 +10232,11 @@ private:
                 if (delta > 0.0f && nd > 0) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
+                } else if (sampling_active()) {
+                    TargetSampleReq sreq;
+                    fill_verify_sample_req(sreq, r, pos0, ver_toks, M, is_tree ? &tplan : nullptr);
+                    run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
+                                            nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                 } else {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred);
                 }

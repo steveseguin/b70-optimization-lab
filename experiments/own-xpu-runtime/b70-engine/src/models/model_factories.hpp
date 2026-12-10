@@ -101,6 +101,7 @@ public:
     };
     PrefillStats last_prefill;
 
+    bool host_cache_active() const;
     const char* kv_name() const { return "f16"; }
     int mtp_draft_count() const { return graph->mtp_draft_count(); }
     bool mtp_is_adaptive() const { return graph->mtp_is_adaptive(); }
@@ -125,9 +126,11 @@ public:
 
     void reset() {
         graph->reset();
+        graph->sampling_history.clear();
         cur_pos = 0;
     }
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
+        if (M > 0) graph->sampling_history_append(tokens, static_cast<size_t>(M));
         const int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
         cur_pos = graph->current_pos();
         return tok;
@@ -147,7 +150,10 @@ public:
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) {
+        if (max_new > 0) graph->sampling_history_append(&cur_tok, 1);
         graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        // The final prediction is the next input. Only its accepted predecessors have been fed.
+        if (out_tokens.size() > 1) graph->sampling_history_append(out_tokens.data(), out_tokens.size() - 1);
         cur_pos = graph->current_pos();
     }
     // "" or why a wide step cannot run, checked before anything changes: sizes, slots in range and distinct, tokens in

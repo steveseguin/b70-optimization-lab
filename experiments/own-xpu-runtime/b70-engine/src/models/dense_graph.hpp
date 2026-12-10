@@ -261,8 +261,12 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
     const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
     size_t restored = 0;
     int32_t next_tok = -1;
-    if (hc.active(g.hc_wide_slots()) && cur == 0) {
-        if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(g.hc_key(), tokens, n, /*touch=*/true)) {
+    // Wave-10B: while sampling, never reuse a cached greedy next_tok; restore at most n - 1 tokens so the
+    // last prompt token is evaluated and sampled at abs_pos n - 1, and never store a sampled next_tok.
+    const bool sampling = g.sampling_active();
+    const size_t lookup_n = sampling ? n - 1 : n;
+    if (hc.active(g.hc_wide_slots()) && cur == 0 && lookup_n > 0) {
+        if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(g.hc_key(), tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
             const double t0 = now_s();
             try {
                 restore_snapshot(g, *hit);
@@ -290,7 +294,7 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             next_tok = g.forward_chunk(tokens + off, chunk, is_last);
             off += static_cast<size_t>(chunk);
         }
-        if (hc.active(g.hc_wide_slots())) {
+        if (hc.active(g.hc_wide_slots()) && !sampling) {
             const double t0 = now_s();
             if (save_snapshot(g, next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
         }
@@ -305,6 +309,7 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
 
 class DenseGraph final : public ModelGraph {
 public:
+    bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -667,6 +672,7 @@ public:
         const float* last_x = r0.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
         launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
+        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         int32_t next_tok = 0;
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t)).wait();
