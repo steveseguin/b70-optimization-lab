@@ -131,12 +131,13 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
     } else {
         auto g = std::make_unique<Inkling2Graph>(path, devices, max_ctx);
         partial_sums = g->experts_sharded() && !g->sums_exact();
+        const bool dpas_active = g->nvfp4_dpas_active();
         if (partial_sums) {
             if (const std::string err = ink_p2p::sum_mode_error(true, requested == QualityMode::Lossless);
                 !err.empty())
                 throw std::invalid_argument(err);
-            mode = requested;
         }
+        if (partial_sums || dpas_active) mode = requested;
         if (g->tp_world() > 1)
             extra = std::string(" experts=") + (g->experts_sharded() ? "sharded" : "replicated") +
                     (g->experts_sharded() ? (g->sums_exact() ? " sums=exact" : " sums=partial") : "") +

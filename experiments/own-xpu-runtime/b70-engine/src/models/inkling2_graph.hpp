@@ -7,6 +7,7 @@
 #endif
 #include "../../../shared/xe2_depth_mix.hpp"
 #include "../../../shared/xe2_inkling_ops.hpp"
+#include "../../../shared/xe2_nvfp4_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_swa_relpe.hpp"
 #include "../../../shared/tp_p2p_ink.hpp"
 #include "inkling2_cache.hpp"
@@ -51,8 +52,8 @@ namespace b70 {
 //     INK_TP_EXACT=0: each rank sums its own slots and the partials are added in a fixed tree, TP=2 p0 + p1,
 //     TP=4 (p0 + p1) + (p2 + p3) (Win #62's TP arithmetic; less exchanged data, differs from one card by FP32
 //     association). Either way every rank adds the same bits in the same order, so all ranks keep identical
-//     activations, and a row's arithmetic does not depend on the step's row count (plain steps, checks and prompt
-//     steps agree bit for bit).
+//     activations. In non-lossless mode, 4..8-row compact NVFP4 calls can use FP16 DPAS, so a row's arithmetic
+//     can differ between plain decode, checks and prompt steps.
 //     The rows are read straight from the peers' memory (Level Zero IPC, B70_TP_P2P=1, default, self-tested at
 //     construction) or, with B70_TP_P2P=0 or a failed self-test, gathered through host staging; the same sum
 //     kernels run in both modes, so both give the same bits.
@@ -325,6 +326,14 @@ class Inkling2Rank {
     std::unordered_map<const uint8_t*, const uint32_t*> expanded, compact_projections;
     std::unordered_map<const uint8_t*, bool> scalar_layout;
     nvfp4::Workspace nv_ws;
+    bool nvfp4_dpas_on = false;
+    // One allocation on the first eligible step, owned and drained by DeviceContext. Down reuses nv_ws.y.
+    struct DpasStorage {
+        static constexpr int rows = nvfp4_dpas_m8::max_tokens, slots = rows * top_k;
+        alignas(16) sycl::half packed_x[rows * width], hidden[slots * expert_width];
+        int32_t groups, expert[slots], count[slots], token[slots * rows], slot[slots * rows];
+    };
+    DpasStorage* dpas_storage = nullptr;
     // NVT is retained as a diagnostic control. The compact path uses a single
     // weight copy for both decode and prefill.
     const bool compact_nv = [] {
@@ -463,8 +472,10 @@ class Inkling2Rank {
     // Room for an optional operand of `bytes` on this card, keeping the reserve.
     bool room(size_t bytes) const {
         const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
-        return free >= reserve_bytes && bytes <= free - reserve_bytes && dc.total_vram_bytes <= memory_budget &&
-               bytes <= memory_budget - dc.total_vram_bytes;
+        if (free < reserve_bytes || dc.total_vram_bytes > memory_budget) return false;
+        const size_t available = std::min(free - reserve_bytes, memory_budget - dc.total_vram_bytes);
+        const size_t pending = nvfp4_dpas_on && !dpas_storage ? sizeof(DpasStorage) : 0;
+        return pending <= available && bytes <= available - pending;
     }
 
     bool dumping() const { return dump_index.is_open(); }
@@ -512,6 +523,17 @@ class Inkling2Rank {
             inkling_ops::packed_scalar(dc.q,addr,it->second,int(t.ne[1]),int(t.ne[0]),x,m,y,expert_hidden);
         else inkling_ops::dense(dc.q,t.type,addr,int(t.ne[1]),int(t.ne[0]),x,m,y,general_lut);
     }
+    void dpas_experts(const uint8_t* gu, const uint8_t* dn, const float* gs, const float* ds,
+                      const float* x, const int32_t* ids, float* out, int m) {
+        static_assert(width == nvfp4_dpas_m8::width && expert_width == nvfp4_dpas_m8::expert_width &&
+                      top_k == nvfp4_dpas_m8::top_k);
+        if (!dpas_storage) dpas_storage = alloc<DpasStorage>(1);
+        auto* s = dpas_storage;
+        const nvfp4_dpas_m8::Workspace ws{&s->groups, s->expert, s->count, s->token, s->slot, s->packed_x, s->hidden};
+        nvfp4_dpas_m8::launch(dc.q, ws, reinterpret_cast<const uint32_t*>(gu), reinterpret_cast<const uint32_t*>(dn),
+                              gs, ds, x, ids, route_weights, nv_ws.y, out, m, expert_count, prof_emit);
+    }
+
     // The MoE block of one application. Returns true when it also applied the FFN post-convolution tail (one-token
     // steps through the fused tails); otherwise the caller runs block_convolution over `combined`.
     bool moe(int physical, const float* x, float* combined, int m,
@@ -532,6 +554,10 @@ class Inkling2Rank {
             return false;
         }
         if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds);
+        if (nvfp4_dpas_on && physical < 20 && m >= 4 && m <= 8) {
+            dpas_experts(g, d, gs, ds, x, route_ids, combined, m);
+            return false;
+        }
         if (compact_nv && physical < 20 && m == 1) {
             const bool raw = raw_scales[physical].gu && raw_scales[physical].dn;
             if (world > 1 && split_moe) {
@@ -629,7 +655,11 @@ class Inkling2Rank {
         ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, m * top_k, rank, world, m > 8,
                              place.shared > 0);
         float* part = partial_rows(m);
-        if (nv && compact_nv && m > 8) {
+        if (nvfp4_dpas_on && nv && m >= 4 && m <= 8) {
+            // assign_step mapped the global router ids to this rank's packed weight/scale order (-1 for peers).
+            // The exchange takes one weighted row per token, so reduce the local slots before publishing it.
+            dpas_experts(g, d, gsl, dsl, x, local_route_ids, part, m);
+        } else if (nv && compact_nv && m > 8) {
             inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gsl, dsl, x, local_route_ids, route_weights, grouped_hidden,
                                          part, m, raw.gu, raw.dn, group_offsets);
         } else {
@@ -2367,6 +2397,9 @@ class Inkling2Rank {
                 sum_bounds[s] = size_t(s) * inkling_ops::compact_decode::split_sum_bytes(world);
             }
         }
+        const char* dpas = std::getenv("INK_NVFP4_DPAS_NONLOSSLESS");
+        nvfp4_dpas_on = dpas && std::string_view(dpas) == "1" && official_layout && compact_nv && batch >= 4 &&
+                        (world == 1 || (shard && !exact_sums && place_mode == 0));
     }
 
     // Buffers after the weights (same order as the one-card graph so its optional operands see the same free memory).
@@ -2776,6 +2809,11 @@ class Inkling2Graph final : public ModelGraph {
         const uint32_t tag[3] = {partial ? (partial_wo ? 3u : 2u) : 1u, r.compact_nv ? 1u : 0u,
                                  partial ? uint32_t(world) : 0u};
         x.update(tag, sizeof(tag));
+        if (r.nvfp4_dpas_on) {
+            // A DPAS prefix may contain FP16 expert results. Keep the historical identity for all other states.
+            constexpr uint32_t dpas_version = 0x4d380001;  // M8, arithmetic revision 1
+            x.update(&dpas_version, sizeof(dpas_version));
+        }
         if (partial_wo) x.update(r.split_layer.data(), r.split_layer.size() * sizeof(bool));
         if (partial)
             for (const auto& rk : ranks) {
@@ -2901,6 +2939,7 @@ public:
     bool experts_sharded() const { return world > 1 && ranks[0]->shard; }
     // Expert-sharded TP with one-card slot-order sums (INK_TP_EXACT, default): outputs equal one card's, bit for bit.
     bool sums_exact() const { return world > 1 && ranks[0]->exact_sums; }
+    bool nvfp4_dpas_active() const { return !ranks.empty() && ranks[0]->nvfp4_dpas_on; }
     // Attention heads across the ranks (INK_TP_HEADS): "split" (every layer: 24 / TP query and 8 / TP KV heads per
     // card), "split-full" (the full-attention layers only) or "replicated" (also TP = 1). Exact either way.
     const char* heads_mode() const {

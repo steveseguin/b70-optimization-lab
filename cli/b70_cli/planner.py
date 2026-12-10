@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import mmap
 import os
 import signal
 import socket
@@ -145,6 +146,67 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
             if any(isinstance(arg, ast.Constant) and arg.value == flag for arg in node.args):
                 return True
     return False
+
+
+# Diagnostics an engine binary carries once it implements Inkling-2 non-lossless arithmetic. Wave-15F: partial TP
+# sums for --mode balanced|speed on 2/4 cards. Wave-15L: NVFP4 FP16 DPAS for --mode balanced|speed on one sequence.
+# A binary without them runs Inkling-2 lossless whatever --mode says (it warns "--mode/--kv ignored").
+_INK_TP_SUMS_MARKERS = (b"INK_TP_EXACT=1 keeps exact sums",)
+_INK_NVFP4_DPAS_MARKERS = (b"nvfp4_dpas=", b"INK_NVFP4_DPAS_NONLOSSLESS must be 0 or 1")
+
+
+def inkling_engine_mode_support(engine_bin: Path) -> dict[str, bool]:
+    """Which Inkling-2 non-lossless paths a bundled engine binary implements: {"tp": ..., "one_card": ...}."""
+    found = {"tp": False, "one_card": False}
+    try:
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            found["tp"] = any(image.find(m) >= 0 for m in _INK_TP_SUMS_MARKERS)
+            found["one_card"] = any(image.find(m) >= 0 for m in _INK_NVFP4_DPAS_MARKERS)
+    except (OSError, ValueError):  # unreadable, or empty (mmap of 0 bytes)
+        pass
+    return found
+
+
+def _manifest_declares_inkling_quality(manifest: dict[str, Any], quality: str) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    backends = manifest.get("backends")
+    ink = backends.get("inkling2") if isinstance(backends, dict) else None
+    ink_qualities = ink.get("qualities") if isinstance(ink, dict) else None
+    if isinstance(ink_qualities, dict):
+        info = ink_qualities.get(quality)
+        if isinstance(info, dict) and "supported" in info:
+            return info.get("supported") is True
+    top_qualities = manifest.get("qualities")
+    if isinstance(top_qualities, dict):
+        info = top_qualities.get(quality)
+        if isinstance(info, dict) and info.get("supported") is True:
+            return True
+    return False
+
+
+def _negotiate_inkling_native_quality(
+    opts: "LaunchOptions", manifest: dict[str, Any], engine_bin: Path, *, wide: bool, n_cards: int,
+) -> tuple[str, str | None]:
+    """Effective --mode for native Inkling-2 (universal_server.py) and an honest warning when it falls back."""
+    quality = opts.quality
+    if quality == "lossless":
+        return quality, None
+    if wide:
+        reason = "native Inkling-2 wide decoding (--profile concurrent) has no non-lossless path"
+    elif n_cards == 1 and os.environ.get("INK_NVFP4_DPAS_NONLOSSLESS") == "0":
+        reason = "INK_NVFP4_DPAS_NONLOSSLESS=0 disables one-card non-lossless NVFP4 DPAS"
+    else:
+        need = "tp" if n_cards > 1 else "one_card"
+        if _manifest_declares_inkling_quality(manifest, quality) or inkling_engine_mode_support(engine_bin)[need]:
+            return quality, None
+        reason = (
+            f"the bundled engine ({engine_bin.name}) predates Inkling-2 --mode {quality} on "
+            + ("TP=%d (Wave-15F partial TP sums)" % n_cards if n_cards > 1 else "one card (Wave-15L NVFP4 DPAS)")
+        )
+    if opts.strict_quality:
+        raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason} (--strict-quality set).")
+    return "lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV)."
 
 
 def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = None) -> None:
@@ -320,7 +382,15 @@ class Inkling2Adapter:
         q_info = qualities_meta.get(opts.quality, {"supported": False, "fallback": "lossless"})
         quality_warning: str | None = None
         effective_quality = opts.quality
-        if not q_info.get("supported", False):
+        unified_bin = next(
+            (b for b in (engine_dir / "bin" / "b70_engine", engine_dir / "bin" / "arcane") if b.is_file()), None
+        )
+        native_serve = unified_bin is not None and inkling_native_serve_supported(engine_dir)
+        if native_serve and opts.quality != "lossless":
+            # Wave-15F/15L: the native engine's balanced/speed arithmetic depends on the topology (partial TP sums on
+            # 2/4 cards, NVFP4 FP16 DPAS on one card, nothing on the wide worker). _plan_universal negotiates it.
+            pass
+        elif not q_info.get("supported", False):
             if opts.strict_quality:
                 raise ValueError(
                     f"Engine 'inkling2' ({manifest.get('version', 'local')}) does not yet support "
@@ -344,11 +414,8 @@ class Inkling2Adapter:
         # Pinned pre-M9 bundles (e.g. arcane-v1.1-universal) also ship bin/b70_engine + serve/universal_server.py,
         # but that universal_server.py rejects --draft and never serves Inkling, and that b70_engine still runs the
         # legacy positional serve: such bundles keep server.py. Capability comes from the bundle, never from layout.
-        unified_bin = next(
-            (b for b in (engine_dir / "bin" / "b70_engine", engine_dir / "bin" / "arcane") if b.is_file()), None
-        )
         server_py = engine_dir / "serve" / "universal_server.py"
-        if unified_bin is not None and inkling_native_serve_supported(engine_dir):
+        if native_serve and unified_bin is not None:
             return self._plan_universal(
                 entry, opts, free_cards, engine_dir, unified_bin, server_py, manifest,
                 effective_quality, quality_warning,
@@ -673,11 +740,21 @@ class Inkling2Adapter:
             # HTTP image routing is not wired in universal_server.py yet (it fails closed on --vision), so the
             # projector is not loaded: no VRAM spent on it and no vision advertised in /health.
             notes.append("vision mmproj not loaded: universal_server.py does not route image input yet (text-only)")
-        # Native Inkling-2 is lossless with FP16 KV only (quality negotiation above already fell back honestly).
+        # Native Inkling-2 always keeps FP16 KV. An explicit --quality balanced|speed is forwarded only where the
+        # bundled engine implements it for this topology; otherwise the plan falls back honestly to lossless.
+        if opts.quality != "lossless":
+            effective_quality, mode_warning = _negotiate_inkling_native_quality(
+                opts, manifest, engine_bin, wide=opts.profile == "concurrent", n_cards=len(cards))
+            if mode_warning:
+                quality_warning = "; ".join(filter(None, (quality_warning, mode_warning)))
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd += ["--p2p", p2p_opt]
-        cmd += ["--mode", "lossless", "--host", opts.host, "--port", str(opts.port)]
+        cmd += ["--mode", effective_quality]
+        if effective_quality != "lossless" and _server_supports_flag(server_py, "--kv"):
+            # universal_server.py defaults balanced/speed to Q8_0 KV; Inkling ignores it, but /health must not say q8.
+            cmd += ["--kv", "f16"]
+        cmd += ["--host", opts.host, "--port", str(opts.port)]
 
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
@@ -689,10 +766,21 @@ class Inkling2Adapter:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
 
         drafter_label = Path(draft_path).name if draft_path else "plain"
-        fidelity_badge = (
-            f"LOSSLESS | FP16 KV | IEEE precise | {drafter_label} | "
-            f"{'bit-exact 1xB70' if len(cards) == 1 or opts.profile == 'concurrent' else '0-ULP TP'}"
-        )
+        if effective_quality == "lossless":
+            fidelity_badge = (
+                f"LOSSLESS | FP16 KV | IEEE precise | {drafter_label} | "
+                f"{'bit-exact 1xB70' if len(cards) == 1 or opts.profile == 'concurrent' else '0-ULP TP'}"
+            )
+        elif len(cards) > 1:
+            fidelity_badge = (
+                f"{effective_quality.upper()} | FP16 KV | partial TP sums (can change tokens) | {drafter_label} | "
+                f"TP={len(cards)}"
+            )
+        else:
+            fidelity_badge = (
+                f"{effective_quality.upper()} | FP16 KV | NVFP4 FP16 DPAS at 4..8 rows (can change tokens) | "
+                f"{drafter_label} | 1xB70"
+            )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)

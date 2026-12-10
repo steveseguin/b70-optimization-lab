@@ -725,6 +725,43 @@ class NativeEngineTokenizer:
         target = worker if worker is not None else self.worker
         return target.encode_text(text, parse_special=parse_special)
 
+    def encode_many(
+        self,
+        items: list[tuple[str, bool]],
+        worker: "EngineWorker | None" = None,
+    ) -> list[list[int]]:
+        """Encode several (text, parse_special) pieces with ONE hold of the engine pipe (#130).
+
+        Per-piece E commands each re-acquire worker.lock. A single-slot worker holds that lock for a whole
+        generation and the wide scheduler re-takes it every step, so a chat prompt of N segments could wait behind
+        up to N other generations or step convoys before its first token. Short pieces still come from the cache."""
+        out: list[list[int] | None] = [None] * len(items)
+        misses: list[int] = []
+        for i, (text, parse_special) in enumerate(items):
+            if not text:
+                out[i] = []
+                continue
+            cached = self._short_cache.get((text, parse_special)) if len(text) <= 64 else None
+            if cached is not None:
+                out[i] = list(cached)
+            else:
+                misses.append(i)
+        if misses:
+            target = worker if worker is not None else self.worker
+            encoded = target.encode_texts([items[i] for i in misses])
+            new_short = {}
+            for i, ids in zip(misses, encoded):
+                out[i] = ids
+                if len(items[i][0]) <= 64:
+                    new_short[items[i]] = tuple(ids)
+            if new_short:
+                with self._short_cache_lock:
+                    for key, ids in new_short.items():
+                        if len(self._short_cache) >= 4096:
+                            break
+                        self._short_cache[key] = ids
+        return [ids if ids is not None else [] for ids in out]
+
     def piece_bytes(self, tid: int) -> bytes:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
@@ -1619,6 +1656,12 @@ def format_chat_prompt(
 
 def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = None) -> list[int]:
     ids: list[int] = []
+    if (worker is not None and isinstance(tok, NativeEngineTokenizer)
+            and callable(getattr(worker, "encode_texts", None))):
+        # One engine-pipe transaction for the whole prompt (#130), in segment order.
+        for part in tok.encode_many([(text, allow_special) for text, allow_special in segs if text], worker=worker):
+            ids.extend(part)
+        return ids
     for text, allow_special in segs:
         if text:
             if worker is not None and isinstance(tok, NativeEngineTokenizer):
@@ -2289,6 +2332,32 @@ class EngineWorker:
         if not parts or parts[0] != b"@@IDS":
             raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
         return [int(x) for x in parts[1:]]
+
+    def encode_texts(self, items: list[tuple[str, bool]]) -> list[list[int]]:
+        """Native E/E0 for several texts under one worker.lock hold (#130).
+
+        Each command's reply is read before the next command is written, exactly like encode_text, so a long
+        reply can never fill the stdout pipe while this side is still writing. All replies are read before any is
+        parsed, so a rejected piece cannot leave a reply behind for the next request."""
+        if not items:
+            return []
+        # Hex wires are prepared and replies parsed off-lock; only the pipe exchange is serialized.
+        wires = [f"{'E' if special else 'E0'} {text.encode('utf-8').hex()}\n".encode("ascii")
+                 for text, special in items]
+        replies: list[bytes] = []
+        with self.lock:
+            for wire in wires:
+                self._write_all(wire)
+                replies.append(self._readline_bytes())
+        out = []
+        for reply in replies:
+            if not reply.endswith(b"\n"):
+                raise RuntimeError(f"b70_engine native encode truncated: {reply!r}")
+            parts = reply.split()
+            if not parts or parts[0] != b"@@IDS":
+                raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
+            out.append([int(x) for x in parts[1:]])
+        return out
 
     def encode_native_text_chat(self, messages: list[dict[str, Any]], thinking: bool) -> tuple[list[int], list[int]]:
         fields = ["TC", str(int(thinking))]

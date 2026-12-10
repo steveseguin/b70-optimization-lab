@@ -1309,6 +1309,8 @@ int main(int argc, char** argv) {
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
+                "                    Inkling-2 always uses FP16 KV. On one sequence, balanced/speed enable FP16 NVFP4\n"
+                "                    DPAS for 4..8 rows (INK_NVFP4_DPAS_NONLOSSLESS=0 disables it).\n"
                 "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
                 "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
                 "                    but rounds the partial sums, so it is refused with lossless\n"
@@ -1715,7 +1717,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 2;
         }
-        const b70::QualityMode ink_mode = ink_partial ? ink_requested : b70::QualityMode::Lossless;
+        const char* dpas_env = std::getenv("INK_NVFP4_DPAS_NONLOSSLESS");
+        const std::string_view dpas_override = dpas_env ? dpas_env : "";
+        if (!dpas_override.empty() && dpas_override != "0" && dpas_override != "1") {
+            std::fprintf(stderr, "ERROR: INK_NVFP4_DPAS_NONLOSSLESS must be 0 or 1\n");
+            return 2;
+        }
+        if (dpas_override == "1" && ink_requested == b70::QualityMode::Lossless) {
+            std::fprintf(stderr, "ERROR: INK_NVFP4_DPAS_NONLOSSLESS=1 changes NVFP4 arithmetic and requires "
+                                 "--mode balanced or speed\n");
+            return 2;
+        }
+        const bool ink_dpas_requested = !use_wide && ink_requested != b70::QualityMode::Lossless && dpas_override != "0";
+        const b70::QualityMode ink_mode = (ink_partial || ink_dpas_requested) ? ink_requested : b70::QualityMode::Lossless;
+        // The graph additionally checks the GGUF weight layout when loading the model.
+        const char* compact_env = std::getenv("B70_INKLING_NV_COMPACT");
+        const bool ink_dpas = ink_dpas_requested && max_ctx >= 4 && (cards.size() == 1 || ink_partial) &&
+                              !(compact_env && std::string_view(compact_env) == "0");
         if (use_wide && !draft_path.empty()) {
             std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or run "
                                  "--slots 1\n");
@@ -1737,11 +1755,12 @@ int main(int argc, char** argv) {
 
         const char* p2p_str = p2p_enabled ? "auto" : "off";
         if (print_dispatch) {
-            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d mode=%s%s "
+            std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d "
+                        "mode=%s tp_sums=%s nvfp4_dpas=%s "
                         "p2p=%s vision=%s cache_load=%s cache_save=%s\n",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
-                        b70::quality_mode_name(ink_mode), ink_partial ? " tp_sums=partial" : "", p2p_str,
+                        b70::quality_mode_name(ink_mode), ink_partial ? "partial" : "exact", ink_dpas ? "on" : "off", p2p_str,
                         vision_path.empty() ? "none" : vision_path.c_str(), cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
@@ -1760,6 +1779,10 @@ int main(int argc, char** argv) {
         // process environment untouched. `automatic` means INK_TP_EXACT is unset or empty (empty reads as exact), so
         // overwriting never replaces an explicit value.
         if (ink_sums.automatic) setenv("INK_TP_EXACT", "0", 1);
+        if (ink_dpas && dpas_override.empty() && setenv("INK_NVFP4_DPAS_NONLOSSLESS", "1", 1) != 0) {
+            std::perror("setting INK_NVFP4_DPAS_NONLOSSLESS");
+            return 1;
+        }
 #endif
         if (ink_partial)
             std::fprintf(stderr, "[b70_engine] WARN: %s: partial TP sums (FP32 reassociation, can change "
@@ -1767,7 +1790,7 @@ int main(int argc, char** argv) {
                          ink_sums.automatic ? "--mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums)"
                                             : "INK_TP_EXACT=0",
                          b70::quality_mode_name(ink_mode), kv_explicit ? "; --kv ignored (FP16 KV)" : "");
-        else if (quality != b70::QualityMode::Lossless || kv_explicit)
+        else if (ink_mode == b70::QualityMode::Lossless && (quality != b70::QualityMode::Lossless || kv_explicit))
             std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
         if (draft_path.empty() && spec_k >= 0)
             std::fprintf(stderr, "[b70_engine] WARN: --spec %d needs --draft <dflash2.gguf>; ignored\n", spec_k);
@@ -1780,6 +1803,9 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             b70::NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                          ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
+            if (ink_dpas && eng.mode != b70::QualityMode::Lossless)
+                std::fprintf(stderr, "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for eligible compact NVFP4 "
+                                     "experts at 4..8 rows (can change tokens)\n", b70::quality_mode_name(eng.mode));
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {

@@ -2184,6 +2184,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
         # Every environment knob the Inkling dispatch reads is cleared, so a caller's shell cannot change a verdict.
         # B70_MODE too: since Wave-15F a non-lossless mode selects partial TP sums on 2 / 4 cards by itself.
         ink_env = ("INK_TP_EXACT", "INK_TP_REPLICATED", "INK_TP_PLACE", "INK_TP_HEADS", "INK_SPLIT_PIPE",
+                   "INK_NVFP4_DPAS_NONLOSSLESS", "B70_INKLING_NV_COMPACT",
                    "INK_CACHE_SAVE", "INK_CACHE_LOAD", "INK_SAVE_CACHE", "INK_LOAD_CACHE", "B70_MODE")
         env = {k: v for k, v in os.environ.items() if k not in ink_env}
         lib_dirs = [
@@ -2242,7 +2243,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
     def test_print_dispatch_auto_partial_tp_sums(self):
         # Wave-15F: with INK_TP_EXACT unset, --mode balanced / speed (or B70_MODE) on 2 or 4 cards selects partial TP sums
         # by itself. Judged on the requested mode (never the KV-derived one), an explicit INK_TP_EXACT wins verbatim, and
-        # non-default placements, replicated experts, one card and the wide graph keep exact sums (exit 0, lossless).
+        # non-default placements, replicated experts, one card and the wide graph keep exact sums.
         binary = self._engine_bin()
         with tempfile.TemporaryDirectory() as td:
             gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
@@ -2266,24 +2267,24 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, f"{args} {env}: {r.stderr}")
                     self.assertIn(f"mode={mode} tp_sums=partial", r.stdout)
             exact = (
-                (["--cards", "0,1,2,3"], None),
-                (["--mode", "lossless", "--cards", "0,1,2,3"], None),
-                (["--kv", "q8_0", "--cards", "0,1,2,3"], None),
-                (["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"], None),
-                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_EXACT": "1"}),
-                (["--mode", "speed", "--cards", "0,1"], {"INK_TP_EXACT": "1"}),
-                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "2"}),
-                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": str(Path(td) / "place.txt")}),
-                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_REPLICATED": "1"}),
-                (["--mode", "balanced", "--card", "0"], None),
-                (["--mode", "balanced", "--slots", "4"], None),
+                (["--cards", "0,1,2,3"], None, "lossless", "off"),
+                (["--mode", "lossless", "--cards", "0,1,2,3"], None, "lossless", "off"),
+                (["--kv", "q8_0", "--cards", "0,1,2,3"], None, "lossless", "off"),
+                (["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"], None, "lossless", "off"),
+                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_EXACT": "1"}, "balanced", "off"),
+                (["--mode", "speed", "--cards", "0,1"], {"INK_TP_EXACT": "1"}, "speed", "off"),
+                (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "2"}, "balanced", "off"),
+                (["--mode", "balanced", "--cards", "0,1"],
+                 {"INK_TP_PLACE": str(Path(td) / "place.txt")}, "balanced", "off"),
+                (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_REPLICATED": "1"}, "balanced", "off"),
+                (["--mode", "balanced", "--card", "0"], None, "balanced", "on"),
+                (["--mode", "balanced", "--slots", "4"], None, "lossless", "off"),
             )
-            for args, env in exact:
+            for args, env, mode, dpas in exact:
                 with self.subTest("exact", args=args, env=env):
                     r = self._dispatch(binary, gguf, *args, extra_env=env)
                     self.assertEqual(r.returncode, 0, f"{args} {env}: rc={r.returncode} stderr={r.stderr!r}")
-                    self.assertIn("mode=lossless ", r.stdout)
-                    self.assertNotIn("tp_sums=partial", r.stdout)
+                    self.assertIn(f"mode={mode} tp_sums=exact nvfp4_dpas={dpas}", r.stdout)
             for args in (["--cards", "0,1,2,3"], ["--mode", "lossless", "--cards", "0,1"],
                          ["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"]):
                 with self.subTest("explicit INK_TP_EXACT=0 under lossless", args=args):
@@ -2291,6 +2292,37 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r}")
                     self.assertNotIn("DISPATCH", r.stdout)
                     self.assertIn("INK_TP_EXACT=0", r.stderr)
+
+    def test_print_dispatch_nvfp4_dpas_mode_guard(self):
+        binary = self._engine_bin()
+        knob = "INK_NVFP4_DPAS_NONLOSSLESS"
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ink.gguf", "inkling2", "Inkling-2-Mini")
+            cases = (
+                (["--card", "0", "--kv", "q8_0"], {}, "lossless tp_sums=exact nvfp4_dpas=off"),
+                (["--card", "0"], {"B70_MODE": "speed", knob: ""}, "speed tp_sums=exact nvfp4_dpas=on"),
+                (["--card", "0", "--mode", "balanced"], {knob: "1"}, "balanced tp_sums=exact nvfp4_dpas=on"),
+                (["--card", "0", "--mode", "balanced", "--ctx", "3"], {}, "balanced tp_sums=exact nvfp4_dpas=off"),
+                (["--card", "0", "--mode", "balanced"], {knob: "0"}, "lossless tp_sums=exact nvfp4_dpas=off"),
+                (["--cards", "0,1", "--mode", "balanced"], {knob: "0"}, "balanced tp_sums=partial nvfp4_dpas=off"),
+                (["--cards", "0,1,2,3", "--mode", "speed"], {}, "speed tp_sums=partial nvfp4_dpas=on"),
+                (["--card", "0", "--mode", "speed"], {"B70_INKLING_NV_COMPACT": "0"}, "speed tp_sums=exact nvfp4_dpas=off"),
+                (["--wide", "--mode", "speed"], {knob: "1"}, "lossless tp_sums=exact nvfp4_dpas=off"),
+            )
+            for args, env, want in cases:
+                with self.subTest(args=args, env=env):
+                    r = self._dispatch(binary, gguf, *args, extra_env=env)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("mode=" + want, r.stdout)
+            for args in ([], ["--mode", "lossless"], ["--kv", "q8_0"], ["--mode", "lossless", "--wide"]):
+                with self.subTest(lossless=args):
+                    r = self._dispatch(binary, gguf, *args, extra_env={knob: "1"})
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn(knob + "=1", r.stderr)
+                    self.assertNotIn("DISPATCH", r.stdout)
+            r = self._dispatch(binary, gguf, "--mode", "speed", extra_env={knob: "invalid"})
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(knob, r.stderr)
 
     def test_inkling_sum_plan_resolver_host_only(self):
         # The launcher's sum-mode rule (shared/tp_p2p_ink_host.hpp resolve_sum_plan), compiled host-only with g++: runs
@@ -2372,6 +2404,7 @@ int main() {
         setenv_at = block.index('setenv("INK_TP_EXACT", "0", 1)')
         self.assertLess(resolve, printed)
         self.assertLess(printed, setenv_at)
+        self.assertLess(printed, block.index('setenv("INK_NVFP4_DPAS_NONLOSSLESS", "1", 1)'))
         self.assertIn("if (ink_sums.automatic) setenv(", block)
         self.assertNotIn("partial_sums_selected(", block)
 
