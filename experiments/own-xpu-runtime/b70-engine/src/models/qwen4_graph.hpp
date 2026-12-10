@@ -24,6 +24,7 @@
 #include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_hc_dpas_m8.hpp"
+#include "../../../shared/xe2_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_xebit4_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
@@ -55,6 +56,14 @@
 #endif
 
 namespace b70 {
+
+inline bool qwen4_shexp_dpas_eligible(QualityMode mode, bool enabled, bool wide, int m, int e,
+                                      bool has_shexp, bool fused, const DevWeight& gu, const DevWeight& down) {
+    return mode != QualityMode::Lossless && enabled && !wide && m >= 5 && m <= 8 && e == 2048 &&
+           has_shexp && fused && gu.type == GGML_XEBIT4 && down.type == GGML_XEBIT4 &&
+           gu.ptr && down.ptr && gu.K == e && down.N == e &&
+           (down.K == 128 || down.K == 256 || down.K == 512) && gu.N == 2 * down.K;
+}
 
 // Wave-8Y diagnostic, off by default (B70_MOE_ROUTE_STATS=1): in verify mode, copy each MoE layer's routed expert
 // ids to the host (one sync per layer; never for speed runs) and count, per verify width M, the (row, expert) pairs
@@ -6720,7 +6729,7 @@ private:
 
     void run_ffn_block_rank(int r, const LayerShard& lw, int M,
                             const char* prof_override = nullptr, CurPack cur_pack = CurPack::none,
-                            float* partial_override = nullptr, bool wide = false) {
+                            float* partial_override = nullptr, bool wide = false, bool wide_mtp = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         float* p_out = partial_override ? partial_override : rk.d_partial;
@@ -6742,6 +6751,49 @@ private:
             const bool vmode = ::b70::verify_mode_on();
             // Consume the HC pack before another operation can reuse its scratch.
             bool shexp_gu_done = false;
+            std::optional<shexp_dpas_m8::LaunchArgs> shexp_dpas;
+            // Select both stages before changing the activation format. The down stage reads
+            // d_act and the first M floats of d_up after the routed experts have written p_out.
+            auto try_shexp_dpas_gu = [&](const DevWeight* routed_rot) {
+                static const bool enabled = env_flag("B70_SHEXP_DPAS_NONLOSSLESS", true);
+                const auto& gu = lw.w_gate_shexp;
+                const auto& down = lw.w_down_shexp;
+                if (!qwen4_shexp_dpas_eligible(quality_mode, enabled, wide || wide_mtp, M, cfg.n_embd,
+                                               lw.has_shexp, lw.fused_shexp_gu, gu, down) ||
+                    !q.is_in_order() || M > prefill_mb_cap || down.K > shexp_ff) return;
+
+                auto& registry = XeBit4MetaRegistry::instance();
+                const auto gu_meta = registry.get(gu.ptr, gu.K);
+                const auto dn_meta = registry.get(down.ptr, down.K);
+                if (!shexp_dpas_m8::valid_sign_slice(gu_meta.had_block, gu_meta.had_k_global, gu_meta.had_k_off, gu.K) ||
+                    !shexp_dpas_m8::valid_sign_slice(dn_meta.had_block, dn_meta.had_k_global, dn_meta.had_k_off, down.K)) return;
+
+                auto& pool = xebit4_scratch_pool();
+                float* rot = pool.acquire_rot_f32(q, size_t(M) * gu.K);
+                // d_act and d_up are separate [prefill_mb_cap, >= shexp_ff] FP32 allocations.
+                // Routed MoE uses d_moe_act. The optional sigmoid vector is uploaded as FP32.
+                const shexp_dpas_m8::LaunchArgs args{
+                    gu.ptr, down.ptr, rot, rk.d_cur, lw.w_gate_inp_shexp,
+                    pool.get_signs(q, dn_meta.had_seed, dn_meta.had_k_global),
+                    reinterpret_cast<sycl::half*>(rk.d_act), rk.d_up, p_out, gu.K, down.K, M,
+                    dn_meta.had_block, dn_meta.had_k_global, dn_meta.had_k_off};
+                if (!shexp_dpas_m8::can_launch(q.is_in_order(), args)) return;
+
+                // Decode HC packs FP32; at Md=8 the HC pack can instead hold FP16.
+                // Decode routed gate/up also leaves its FP32 input in the pool until MoE down.
+                const bool hc_rot = cur_pack == CurPack::xebit_rotated && Md < 8;
+                const bool routed_computed_rot = routed_rot && !(hc_rot && lw.w_down_exps.type == GGML_XEBIT4);
+                const auto src = routed_computed_rot ? registry.get(routed_rot->ptr, gu.K)
+                                                     : XeBit4PtrMeta{cfg.had_seed, gu.K, 0, cfg.had_block};
+                const bool reuse = (routed_rot || hc_rot) && src.had_seed == gu_meta.had_seed &&
+                    src.had_block == gu_meta.had_block && src.had_k_global == gu_meta.had_k_global &&
+                    src.had_k_off == gu_meta.had_k_off;
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(gu.nbytes));
+                if (!reuse) launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, gu.K, gu_meta);
+                prof_emit(shexp_dpas_m8::launch_gate_up(q, args));
+                shexp_gu_done = true;
+                shexp_dpas = args;
+            };
             if (lw.has_shexp && !wide && Md >= 33 && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
                 const int sff = lw.fused_shexp_gu ? (lw.w_gate_shexp.N / 2) : lw.w_gate_shexp.N;
                 if (lw.w_gate_shexp.type == GGML_BF16 && (lw.fused_shexp_gu || lw.w_up_shexp.type == GGML_BF16) &&
@@ -6873,6 +6925,7 @@ private:
                                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                 }
                 // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
+                try_shexp_dpas_gu(lw.fused_moe_gu && lw.w_gate_exps.type == GGML_XEBIT4 ? &lw.w_gate_exps : nullptr);
                 if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
                     lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
                     const int sff = lw.w_gate_shexp.N / 2;
@@ -6906,6 +6959,7 @@ private:
                     }
                 }
             } else {
+                try_shexp_dpas_gu(nullptr);
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
@@ -6974,7 +7028,11 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
-                if ((!wide || vmode) && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 8 &&
+                if (shexp_dpas) {
+                    ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                    prof_emit(shexp_dpas_m8::launch_down(q, *shexp_dpas));
+                    shexp_down_fused = true;
+                } else if ((!wide || vmode) && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 8 &&
                     (sff == 512 || sff == 256 || sff == 128) && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
@@ -8002,7 +8060,7 @@ private:
         }
 
         run_mtp_hc(lw.hc_ffn, true);
-        run_ffn_block_rank(r, lw, M, "mtp_layer");
+        run_ffn_block_rank(r, lw, M, "mtp_layer", CurPack::none, nullptr, /*wide=*/false, /*wide_mtp=*/wide);
         if (tp > 1 && !tp_local_mtp) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
 
         {

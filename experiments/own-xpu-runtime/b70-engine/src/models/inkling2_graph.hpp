@@ -3476,11 +3476,12 @@ public:
             return;
         }
         auto& sp = spec;
-        if (!sp.prepared) {
-            ScopedProfSink sink(r0().profile(1), "drafter shortlist");
-            df2->prepare(seen.data(), seen.size());
-            sp.prepared = true;
-        }
+        // #134 D17 (B70_INK_D17, default 1): the shortlist is the history as it stood at this request's first decode
+        // step; record that length now and build it only before the first actual draft (prepare_shortlist), so a
+        // request that never drafts (room 0, lookup/plain-streak skips, no context room, cold restore) never
+        // prepares. B70_INK_D17=0 prepares here, as before.
+        if (!sp.prepared && sp.prep_len < 0) sp.prep_len = int64_t(seen.size());
+        if (!sp.prepared && !defer_shortlist()) prepare_shortlist(sp);
         auto is_stop = [&](int32_t t) {
             return stop_ids ? std::find(stop_ids->begin(), stop_ids->end(), t) != stop_ids->end() : false;
         };
@@ -3520,6 +3521,7 @@ public:
         std::vector<int32_t> g;
         float probs[ink_df2::MAX_DRAFT]{};
         if (drafted) {
+            if (!sp.prepared) prepare_shortlist(sp);   // D17: outside the drafter timer, as the eager path was
             ScopedProfSink sink(r0().profile(1), "drafter");
             const auto t0 = std::chrono::steady_clock::now();
             int32_t d[ink_df2::MAX_DRAFT];
@@ -3655,6 +3657,10 @@ public:
             for (int m = 1; m <= verify_max; ++m)
                 if (sp.ncheck[m]) std::fprintf(f, " %d: %.2f x%ld", m, 1e3 * sp.tcheck[m] / double(sp.ncheck[m]), sp.ncheck[m]);
             std::fprintf(f, "; accept %.3f ms per check\n", sp.checks ? 1e3 * sp.taccept / double(sp.checks) : 0.0);
+            if (!sp.prepared) std::fprintf(f, "[spec] shortlist: not prepared (no draft this request)\n");
+            else if (sp.prep.reused) std::fprintf(f, "[spec] shortlist: device map reused, %.3f ms\n", 1e3 * sp.tprep);
+            else std::fprintf(f, "[spec] shortlist: %d of %d tiles regathered in %d launches, %.3f ms\n",
+                              sp.prep.gathered_tiles, sp.prep.total_tiles, sp.prep.launches, 1e3 * sp.tprep);
         }
     }
 
@@ -3685,6 +3691,9 @@ private:
         double tcheck[verify_max + 1] = {}, taccept = 0;   // host wall seconds (INK_SPEC_TIMES report)
         long ncheck[verify_max + 1] = {};
         bool prepared = false;
+        int64_t prep_len = -1;   // D17: seen.size() at this request's first decode step (-1: none yet)
+        ink_df2::Drafter::PrepareStats prep;   // what that preparation did (INK_SPEC_TIMES report)
+        double tprep = 0;
         static uint64_t key(const int32_t* p, int n) {
             uint64_t h = 1469598103934665603ull ^ uint64_t(n);
             for (int i = 0; i < n; ++i) { h ^= uint32_t(p[i]); h *= 1099511628211ull; }
@@ -3703,6 +3712,26 @@ private:
             return std::equal(hist.begin() + st, hist.begin() + st + n, hist.end() - n) ? st : -1;
         }
     } spec;
+    static bool defer_shortlist() {
+        static const bool on = [] {
+            const char* e = std::getenv("B70_INK_D17");
+            return !(e && std::string(e) == "0");
+        }();
+        return on;
+    }
+    // The drafter shortlist from the first sp.prep_len history ids. That prefix cannot change before the request
+    // ends: seen only grows, accept() rolls back to no earlier than its check's position (>= the first decode step's
+    // length), and reset()/restore_state() clear seen and spec together. Fail closed if that ever stops holding.
+    void prepare_shortlist(SpecState& sp) {
+        if (sp.prep_len < 0 || size_t(sp.prep_len) > seen.size())
+            throw std::logic_error("Inkling DFlash-2 shortlist: the history prefix changed before preparation");
+        ScopedProfSink sink(r0().profile(1), "drafter shortlist");
+        const auto t0 = std::chrono::steady_clock::now();
+        df2->prepare(seen.data(), size_t(sp.prep_len));
+        sp.tprep = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        sp.prep = df2->last_prepare();
+        sp.prepared = true;
+    }
     std::unique_ptr<ink_df2::Drafter> df2;
     std::vector<int32_t> seen;     // DFlash-2 request history: prompt and committed tokens
     int future_tokens = 0;

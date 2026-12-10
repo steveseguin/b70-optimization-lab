@@ -503,13 +503,14 @@ struct GatherCompactQ6K {
     const uint32_t* src;
     const int32_t* ids;
     uint32_t* dst;
+    size_t tile0 = 0;   // first 16-row destination tile of this launch (D18 dirty runs; 0 for a full gather)
     INK_DF2_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const size_t gid = it.get_global_linear_id();
         constexpr int GROUPS = E / 256;
         const int l = static_cast<int>(gid % 16), s4 = static_cast<int>(gid / 16 % 4);
         const int g = static_cast<int>(gid / 64 % GROUPS);
-        const size_t tile = gid / (64 * GROUPS);
+        const size_t tile = tile0 + gid / (64 * GROUPS);
         const uint32_t* row = src + static_cast<size_t>(ids[tile * 16 + static_cast<size_t>(l)]) * HEAD_WORDS + g * 56;
         uint32_t* wp = dst + (tile * GROUPS + static_cast<size_t>(g)) * 840;
         uint32_t scales = 0;
@@ -805,6 +806,58 @@ inline int walk_lattice(const int32_t* cand, const float* scores, int n, int32_t
     return n_out;
 }
 
+// The draft shortlist of a request: the frequency-list ids (base_ids: ascending, unique, in [0, VOCAB)) and the first
+// PROMPT_IDS_CAP distinct in-vocabulary ids of ids[0, n) outside them, in ascending id order.
+inline std::vector<int32_t> shortlist_ids(const std::vector<int32_t>& base_ids, const int32_t* ids, size_t n) {
+    std::vector<int32_t> extra;
+    extra.reserve(std::min<size_t>(n, PROMPT_IDS_CAP));
+    std::vector<uint8_t> seen(VOCAB, 0);
+    for (int32_t v : base_ids) seen[static_cast<size_t>(v)] = 1;
+    for (size_t i = 0; i < n && extra.size() < static_cast<size_t>(PROMPT_IDS_CAP); ++i) {
+        const int32_t v = ids[i];
+        if (v >= 0 && v < VOCAB && !seen[static_cast<size_t>(v)]) { seen[static_cast<size_t>(v)] = 1; extra.push_back(v); }
+    }
+    std::vector<int32_t> hs;
+    hs.reserve(base_ids.size() + extra.size());
+    for (int32_t v = 0; v < VOCAB; ++v)
+        if (seen[static_cast<size_t>(v)]) hs.push_back(v);
+    return hs;
+}
+
+// #134 D18: which 16-row destination tiles of the compact head operand to regather. GatherCompactQ6K writes tile t
+// from the padded ids [16t, 16t + 16) only, at an offset that does not depend on the map's length, so a tile whose
+// ordered ids are unchanged already holds the right bytes. The device holds old_ids padded to old_vh rows with its last
+// id (old_ids empty: nothing usable); the new map is `padded` (a multiple of 16 rows). Fills `runs` with ascending,
+// disjoint [first, end) tile ranges covering every tile whose ids differ or that the old map did not hold; runs at most
+// `gap` clean tiles apart are merged and more than `max_runs` runs collapse into one span (a clean tile inside a run
+// is rewritten with identical bytes: the gather is a pure copy of the same head rows). Tiles past the new map are not
+// read and are left alone. Returns the number of tiles the runs cover.
+struct TileRun {
+    int first = 0, end = 0;
+};
+inline int dirty_tile_runs(const std::vector<int32_t>& old_ids, int old_vh, const std::vector<int32_t>& padded,
+                           std::vector<TileRun>& runs, int gap = 32, int max_runs = 8) {
+    if (padded.size() % 16 != 0 || gap < 0 || max_runs < 1 || old_vh < 0 || old_vh % 16 != 0 ||
+        (!old_ids.empty() && static_cast<size_t>(old_vh) < old_ids.size()))
+        throw std::invalid_argument("ink_df2::dirty_tile_runs geometry");
+    runs.clear();
+    const int nt = static_cast<int>(padded.size() / 16);
+    const int ot = old_ids.empty() ? 0 : old_vh / 16;
+    const auto old_at = [&](size_t i) { return i < old_ids.size() ? old_ids[i] : old_ids.back(); };
+    for (int t = 0; t < nt; ++t) {
+        bool dirty = t >= ot;
+        for (size_t r = static_cast<size_t>(t) * 16; !dirty && r < static_cast<size_t>(t + 1) * 16; ++r)
+            dirty = padded[r] != old_at(r);
+        if (!dirty) continue;
+        if (!runs.empty() && t - runs.back().end <= gap) runs.back().end = t + 1;
+        else runs.push_back({t, t + 1});
+    }
+    if (static_cast<int>(runs.size()) > max_runs) runs = {TileRun{runs.front().first, runs.back().end}};
+    int tiles = 0;
+    for (const TileRun& r : runs) tiles += r.end - r.first;
+    return tiles;
+}
+
 // What the drafter reads from the target (device pointers, owned by the target graph).
 struct Target {
     const uint8_t* token_embd = nullptr;       // GGUF Q8_0 rows [VOCAB_PAD][E]
@@ -867,35 +920,40 @@ public:
 
     // The draft shortlist: the frequency list, the request's tokens, and the last ids of the vocabulary.
     void prepare(const int32_t* ids, size_t n) {
-        std::vector<int32_t> extra;
-        extra.reserve(std::min<size_t>(n, PROMPT_IDS_CAP));
-        std::vector<uint8_t> seen(VOCAB, 0);
-        for (int32_t v : base_ids) seen[static_cast<size_t>(v)] = 1;
-        for (size_t i = 0; i < n && extra.size() < static_cast<size_t>(PROMPT_IDS_CAP); ++i) {
-            const int32_t v = ids[i];
-            if (v >= 0 && v < VOCAB && !seen[static_cast<size_t>(v)]) { seen[static_cast<size_t>(v)] = 1; extra.push_back(v); }
-        }
-        std::vector<int32_t> hs;
-        hs.reserve(base_ids.size() + extra.size());
-        for (int32_t v = 0; v < VOCAB; ++v)
-            if (seen[static_cast<size_t>(v)]) hs.push_back(v);
-        if (Vs != 0 && hs == shortlist) return;
+        std::vector<int32_t> hs = shortlist_ids(base_ids, ids, n);
+        last_prep = {};
+        if (Vs != 0 && hs == shortlist) { last_prep.reused = true; return; }
         const int next_vs = static_cast<int>(hs.size());
         const int next_vh = (next_vs + 63) / 64 * 64;
         std::vector<int32_t> padded = hs;
         padded.resize(static_cast<size_t>(next_vh), padded.back());
+        // D18 (B70_INK_D18, default 1): with a complete map on the device (Vs != 0: the last prepare finished), regather
+        // only the tiles whose padded ids changed; otherwise (first use, a failed prepare, B70_INK_D18=0) all of them.
+        std::vector<TileRun> runs;
+        last_prep.total_tiles = next_vh / 16;
+        if (Vs != 0 && repack_dirty_tiles()) last_prep.gathered_tiles = dirty_tile_runs(shortlist, Vh, padded, runs);
+        else { runs.push_back({0, next_vh / 16}); last_prep.gathered_tiles = next_vh / 16; }
         // The upload and gather can modify the device buffers before a wait fails.
         // Do not reuse the old host shortlist until both buffers are rebuilt.
         Vs = Vh = 0;
         q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t));
         q.wait_and_throw();   // a queue wait: rank queues may discard events
-        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh) / 16 * (E / 256) * 64, 64),
-                       detail::GatherCompactQ6K{tg.head, hmap, hsub});
+        for (const TileRun& r : runs)
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
+                           detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(r.first)});
         q.wait_and_throw();
+        last_prep.launches = static_cast<int>(runs.size());
         shortlist = std::move(hs);
         Vs = next_vs;
         Vh = next_vh;
     }
+    // What the last prepare() did: reused the device map, or regathered gathered_tiles of total_tiles 16-row tiles
+    // in `launches` gathers.
+    struct PrepareStats {
+        bool reused = false;
+        int gathered_tiles = 0, total_tiles = 0, launches = 0;
+    };
+    const PrepareStats& last_prepare() const { return last_prep; }
 
     void reset() { next_pos = 0; valid_from = 0; valid_to = 0; }
     int injected_to() const { return next_pos; }
@@ -1037,6 +1095,14 @@ private:
     int sel_vocab = 0;
     std::vector<int32_t> base_ids, shortlist;
     int Vs = 0, Vh = 0;
+    PrepareStats last_prep;
+    static bool repack_dirty_tiles() {
+        static const bool on = [] {
+            const char* v = std::getenv("B70_INK_D18");
+            return !(v && std::string(v) == "0");
+        }();
+        return on;
+    }
     int32_t* hmap = nullptr;
     uint32_t* hsub = nullptr;
     int next_pos = 0, valid_from = 0, valid_to = 0;
