@@ -21,12 +21,14 @@
 #include "ptq10_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
+#include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -794,6 +796,7 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        last_prefill_had_picture_ = false;
         mtp_h_valid_ = false;
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
@@ -825,16 +828,40 @@ public:
     // valid at exactly pos, which the shared full-prefix match guarantees.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
-    bool supports_host_prefill() const override { return hc.active(1); }
+    bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // A full prefix hit returns the cached next token without a forward pass: the first generation step then
         // runs plain (forward_chunk refreshes the drafter's h row), like Gemma4Graph.
         mtp_h_valid_ = false;
-        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        hc.last = {};
+        if (!tokens || n == 0) return -1;
+        if (n > static_cast<size_t>(max_ctx - cur_pos))
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        bool has_picture = false;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t t = tokens[i];
+            if (t < 0 || t >= cfg.vocab_size) {
+                if (!is_picture(t)) throw std::out_of_range("Qwen35 invalid prompt token " + std::to_string(t));
+                has_picture = true;
+            }
+        }
+        last_prefill_had_picture_ = has_picture;
+        if (!has_picture) return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+
+        hc.invalidate();
+        const size_t chunk_size = std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK);
+        int32_t next_tok = -1;
+        for (size_t off = 0; off < n;) {
+            const size_t chunk = std::min(chunk_size, n - off);
+            next_tok = forward_chunk(tokens + off, static_cast<int>(chunk), off + chunk == n);
+            off += chunk;
+        }
+        hc.last.evaluated = n;
+        return next_tok;
     }
     void finish_request() override {
-        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!last_prefill_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -894,7 +921,7 @@ public:
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
-        run_trunk(tokens, M, false);
+        const auto pic_clean = run_trunk(tokens, M, false);
         const int pos0 = cur_pos;
         cur_pos += M;
         hc.on_tokens(1, tokens, M);
@@ -903,7 +930,13 @@ public:
             // Keep the drafter's K/V in step with every committed target row: post-output_norm rows of this chunk.
             Qwen35ProfSpan ps(devs[0].q, active_prof_, "mtp_resync");
             launch_rmsnorm(devs[0].q, ranks[0].d_x, ranks[0].output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
-            mtp_->resync(devs[0].q, ranks[0].tok_embd, tokens, d_vnorm, M, pos0);
+            // Wave-14B: picture rows reach the drafter as token 0 (drafts only; every committed token is verified).
+            try {
+                mtp_->resync(devs[0].q, ranks[0].tok_embd, pic_clean.empty() ? tokens : pic_clean.data(), d_vnorm, M, pos0);
+            } catch (...) {
+                try { devs[0].q.wait(); } catch (...) {}
+                throw;
+            }
             mtp_h_valid_ = true;
         }
         if (!compute_logits) return -1;
@@ -950,41 +983,68 @@ public:
     // loop, so M rows in one launch == M launches of M = 1, bit for bit), and keeps the conv input / g / beta rows in
     // rp_*. decode_step_mtp then swaps the pointers on a full accept or replays the committed rows on the untouched
     // pre-verify state.
-    void run_trunk(const int32_t* tokens, int M, bool dc_gdn) {
+    std::vector<int32_t> run_trunk(const int32_t* tokens, int M, bool dc_gdn) {
         if (dc_gdn && (!dc_ready_ || M > Qwen35Mtp::MAX_DRAFT + 1)) throw std::runtime_error("Qwen35: bad DC-GDN verify rows");
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
-        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type)) {
-            if (!tokens) throw std::invalid_argument("missing Qwen35 input tokens");
-            for (int i = 0; i < M; ++i)
-                if (tokens[i] < 0 || tokens[i] >= cfg.vocab_size) throw std::out_of_range("Qwen35 token outside vocabulary");
-        }
+        if (!tokens) throw std::invalid_argument("missing Qwen35 input tokens");
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         if (tp > 1 && x_elems > static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd)
             throw std::runtime_error("Qwen35: allreduce rows exceed the partial buffer");
 
+        std::vector<int32_t> pic_clean;
         {
-            Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
-            for (int r = 0; r < tp; ++r) {
-                devs[r].q.memcpy(ranks[r].d_tokens, tokens, sizeof(int32_t) * M);
-                if (prism_active) devs[r].q.wait_and_throw();
-                if (ptq10::is_prism_quant(ranks[r].tok_embd.type)) {
-                    ptq10::launch_embed_lookup(devs[r].q, ranks[r].tok_embd.ptr, ranks[r].d_tokens,
-                                               ranks[r].d_x, M, cfg.n_embd, cfg.vocab_size, ranks[r].tok_embd.type);
-                } else {
-                    launch_embed_lookup(devs[r].q, ranks[r].tok_embd.type, ranks[r].tok_embd.ptr,
-                                        ranks[r].d_tokens, ranks[r].d_x, M, cfg.n_embd, 1.0f);
-                }
-                if (prism_inverse_embedding) {
-                    const float* signs = ranks[r].prism_signs.empty() ? nullptr : ranks[r].prism_signs.at(cfg.n_embd);
-                    ptq10::launch_fwht(devs[r].q, ranks[r].d_x, signs, ranks[r].d_x, M, cfg.n_embd, true,
-                                       0, 0, 0, prism_block_size);
+            std::vector<PictureSpan> spans;
+            const int32_t* lookup = tokens;
+            for (int i = 0; i < M; ++i) {
+                const int32_t t = tokens[i];
+                if (t < 0 || t >= cfg.vocab_size) {
+                    if (t < picture_id0) throw std::out_of_range("Qwen35 token outside vocabulary");
+                    const auto row = picture_rows.find(t);
+                    if (row == picture_rows.end())
+                        throw std::out_of_range("Qwen35 picture row " + std::to_string(t) + " is not loaded");
+                    if (pic_clean.empty()) {
+                        pic_clean.assign(tokens, tokens + M);
+                        lookup = pic_clean.data();
+                    }
+                    // Consecutive IDs up to end_id share this picture's contiguous row allocation.
+                    int count = 1;
+                    while (i + count < M && count < row->second.end_id - t && tokens[i + count] == t + count) ++count;
+                    std::fill_n(pic_clean.data() + i, count, 0);
+                    spans.push_back({i, count, row->second.data});
+                    i += count - 1;
                 }
             }
-            if (tp > 1) {
-                // tokens is caller host memory: the trunk below runs on worker threads, so finish the H2D copies here.
-                for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
+            Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
+            try {
+                for (int r = 0; r < tp; ++r) {
+                    devs[r].q.memcpy(ranks[r].d_tokens, lookup, sizeof(int32_t) * M);
+                    if (prism_active) devs[r].q.wait_and_throw();
+                    if (ptq10::is_prism_quant(ranks[r].tok_embd.type)) {
+                        ptq10::launch_embed_lookup(devs[r].q, ranks[r].tok_embd.ptr, ranks[r].d_tokens,
+                                                   ranks[r].d_x, M, cfg.n_embd, cfg.vocab_size, ranks[r].tok_embd.type);
+                    } else {
+                        launch_embed_lookup(devs[r].q, ranks[r].tok_embd.type, ranks[r].tok_embd.ptr,
+                                            ranks[r].d_tokens, ranks[r].d_x, M, cfg.n_embd, 1.0f);
+                    }
+                    if (prism_inverse_embedding) {
+                        const float* signs = ranks[r].prism_signs.empty() ? nullptr : ranks[r].prism_signs.at(cfg.n_embd);
+                        ptq10::launch_fwht(devs[r].q, ranks[r].d_x, signs, ranks[r].d_x, M, cfg.n_embd, true,
+                                           0, 0, 0, prism_block_size);
+                    }
+                }
+                if (!spans.empty()) {
+                    last_prefill_had_picture_ = true;
+                    hc.invalidate();
+                    for (int r = 0; r < tp; ++r) write_picture_rows(r, spans);
+                }
+                if (tp > 1 || !spans.empty()) {
+                    for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
+                }
+            } catch (...) {
+                for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+                throw;
             }
         }
 
@@ -1123,7 +1183,7 @@ public:
                 Qwen35ProfSpan ps(devs[0].q, pr, "ffn");
                 ffn_half(0, l);
             }
-            return;
+            return pic_clean;
         }
 
         // TP > 1: the whole trunk in ONE run_parallel (2 * n_trunk collectives without a host dispatch each). Verify
@@ -1150,6 +1210,7 @@ public:
                 allreduce_rank(r);
             }
         });
+        return pic_clean;
     }
 
     // ---- Wave-12C: official Qwen3.5 / 3.8 nextn MTP drafting (qwen35_mtp.hpp). One sequence. The drafter runs on
@@ -1341,7 +1402,153 @@ public:
         mtp_req_tokens_ += commit;
     }
 
+    // ---- Wave-14B pictures (qwen35_vision.hpp): the Qwen3-VL image encoder on rank 0's card. A picture's rows are fed
+    // as a fresh contiguous range of ids where the picture goes in the prompt (serve `I`, reply
+    // "@@IMG <key> <rows> <first id> <seconds>[ cached]", the Inkling2Graph contract). The rows (projection_dim =
+    // n_embd floats each) live in ordinary host memory and replace the token embedding rows on every TP rank; the
+    // text positions stay 1D sequential (Phase-1: no M-RoPE for picture rows). Registered pictures survive reset() and
+    // finish_request() (a prompt is encoded with I before its F), bounded by B70_QWEN35_VISION_HOST_MB (default
+    // 256) MiB with least-recently-used eviction; the same key with other content is refused (image-id-collision).
+    static constexpr int32_t picture_id0 = int32_t(1) << 30;
+    static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
+    void attach_vision(const std::string& mmproj) {
+        if (vision_) throw std::logic_error("Qwen35Graph: an image encoder is attached already");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
+            throw std::runtime_error("Qwen35Graph: --vision is not supported with a Prism model");
+        size_t cap = picture_host_cap_;
+        const char* mb = std::getenv("B70_QWEN35_VISION_HOST_MB");
+        if (mb && *mb) {
+            char* end = nullptr;
+            const long v = std::strtol(mb, &end, 10);
+            if (!end || *end != '\0' || v < 16 || v > 65536)
+                throw std::invalid_argument("B70_QWEN35_VISION_HOST_MB must be 16..65536");
+            cap = size_t(v) << 20;
+        }
+        auto& d = devs[0];
+        const size_t prev_allocs = d.allocs.size();
+        const size_t prev_vram = d.total_vram_bytes;
+        try {
+            vision_ = std::make_unique<q35_vision::Encoder>(mmproj, d, cfg.n_embd);
+            d.q.wait_and_throw();
+            vision_path_ = mmproj;
+        } catch (...) {
+            try { d.q.wait(); } catch (...) {}
+            vision_.reset();
+            while (d.allocs.size() > prev_allocs) {
+                sycl::free(d.allocs.back(), d.ctx);
+                d.allocs.pop_back();
+            }
+            d.total_vram_bytes = prev_vram;
+            throw;
+        }
+        picture_host_cap_ = cap;
+    }
+    bool has_vision() const { return bool(vision_); }
+    size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() : 0; }
+    int max_picture_rows() const { return vision_ ? vision_->max_picture_rows() : 0; }
+    bool supports_vision() const override { return vision_ != nullptr; }
+    bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!vision_) throw NoVisionError();
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
+        const auto geo = vision_->geometry(w, h);   // std::invalid_argument for a bad size
+        const auto rgb = q35_vision::read_rgb(path, geo.rgb_bytes);
+        uint64_t content = vision_->projector_identity() ^ (uint64_t(uint32_t(w)) << 32 | uint32_t(h));
+        {
+            size_t i = 0;
+            for (; i + 8 <= rgb.size(); i += 8) {
+                uint64_t v;
+                std::memcpy(&v, rgb.data() + i, 8);
+                content = (content ^ v) * 0x100000001b3ull;
+                content ^= content >> 29;
+            }
+            for (; i < rgb.size(); ++i) content = (content ^ rgb[i]) * 0x100000001b3ull;
+        }
+        const uint32_t ukey = uint32_t(key);
+        auto format_reply = [&](const Pic& pic, bool cached) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, pic.count, pic.first_id,
+                          cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
+            return std::string(b);
+        };
+        if (const auto it = pics_.find(ukey); it != pics_.end()) {
+            if (it->second.content != content || it->second.w != w || it->second.h != h)
+                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
+            reply = format_reply(it->second, true);
+            it->second.used = ++picture_clock_;
+            return;
+        }
+        Pic pic;
+        pic.count = vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows);
+        const size_t bytes = pic.rows.size() * sizeof(float);
+        if (bytes > picture_host_cap_)
+            throw std::invalid_argument("picture rows exceed B70_QWEN35_VISION_HOST_MB");
+        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            throw std::runtime_error("Qwen35Graph: picture ID space exhausted");
+        pic.first_id = next_picture_id_;
+        pic.w = w;
+        pic.h = h;
+        pic.content = content;
+        auto result = format_reply(pic, false);
+        for (auto& dv : devs) dv.q.wait_and_throw();
+
+        // Publish the whole row range or roll back. Eviction and accounting only follow a successful insertion.
+        const auto entry = pics_.emplace(ukey, std::move(pic)).first;
+        auto& held = entry->second;
+        const int32_t end_id = held.first_id + held.count;
+        int32_t id = held.first_id;
+        try {
+            for (; id < end_id; ++id) {
+                const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
+                picture_rows.emplace(id, PictureRow{held.rows.data() + offset, end_id});
+            }
+        } catch (...) {
+            while (id > held.first_id) picture_rows.erase(--id);
+            pics_.erase(entry);
+            throw;
+        }
+        held.used = ++picture_clock_;
+        next_picture_id_ = end_id;
+        picture_bytes_ += bytes;
+        while (picture_bytes_ > picture_host_cap_) {
+            auto lru = std::min_element(pics_.begin(), pics_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            const Pic& old = lru->second;
+            for (int i = 0; i < old.count; ++i) picture_rows.erase(old.first_id + i);
+            picture_bytes_ -= old.rows.size() * sizeof(float);
+            pics_.erase(lru);
+        }
+        reply = std::move(result);
+    }
+
 private:
+    // ---- Wave-14B picture state (see add_picture). Rows are host memory read by run_trunk's per-rank copies.
+    struct Pic {
+        std::vector<float> rows;   // count x n_embd
+        int32_t first_id = 0;
+        int count = 0, w = 0, h = 0;
+        uint64_t content = 0, used = 0;
+    };
+    std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
+    std::string vision_path_;
+    std::unordered_map<uint32_t, Pic> pics_;
+    struct PictureRow { const float* data; int32_t end_id; };
+    struct PictureSpan { int row, count; const float* data; };
+    std::unordered_map<int32_t, PictureRow> picture_rows;
+    int32_t next_picture_id_ = picture_id0;
+    bool last_prefill_had_picture_ = false;
+    size_t picture_bytes_ = 0;
+    size_t picture_host_cap_ = size_t(256) << 20;
+    uint64_t picture_clock_ = 0;
+
+    void write_picture_rows(int r, const std::vector<PictureSpan>& spans) {
+        const size_t E = static_cast<size_t>(cfg.n_embd);
+        auto& q = devs[static_cast<size_t>(r)].q;
+        for (const auto& span : spans)
+            q.memcpy(ranks[static_cast<size_t>(r)].d_x + size_t(span.row) * E, span.data, size_t(span.count) * E * sizeof(float));
+    }
     // ---- Wave-13A B70_PROF=1 buckets (Gemma4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset).
     // Decode rows: embed, gdn_step, attn, ffn, tp_allreduce (rank 0's GPU span of each collective: producer skew +
     // barrier + reduce + residual add), lm_head, mtp_draft, mtp_verify, mtp_resync. M > 1 forwards go to prefill.

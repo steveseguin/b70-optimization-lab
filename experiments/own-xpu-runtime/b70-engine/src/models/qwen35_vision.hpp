@@ -1,0 +1,689 @@
+#pragma once
+// models/qwen35_vision.hpp — Wave-14B: the Qwen3.5 / Qwen3.6 / Qwen3.8-VL image encoder for Qwen35Graph (mmproj GGUF,
+// clip.projector_type "qwen3vl_merger"): an 8-bit RGB picture -> n_merged rows of projection_dim floats that the text
+// model reads in place of token embeddings (Qwen35Graph::add_picture).
+//
+// Clean-room for b70::Qwen35Graph. The math follows the published Qwen3-VL vision tower (HF transformers
+// Qwen3VLVisionModel) and llama.cpp clip.cpp build_qwen3vl, which were read for shapes and orders:
+//   - picture: smart-resized (Keys bicubic, half-pixel centres) to multiples of patch x merge = 32 per side, at most
+//     B70_QWEN35_VISION_MAX_TOKENS (default (image_size / 32)^2 = 576) merged rows; (v / 255 - 0.5) / 0.5;
+//   - patches in 2 x 2 block-major order: patch p = ((by * gw2 + bx) * 2 + dy) * 2 + dx (gw2 = gw / 2), so the
+//     final merge is a contiguous reshape [n, 1152] -> [n / 4, 4608];
+//   - patch embedding: the two temporal conv slices summed once at load (a still picture repeats its frame), a
+//     [1152, 768] F32 matrix over (channel, ky, kx), + bias, + the 48 x 48 learned position table bilinearly
+//     interpolated with aligned corners (HF fast_pos_embed_interpolate: linspace(0, 47, g));
+//   - 27 blocks: LayerNorm (eps 1e-6) -> qkv (+bias) -> 2D vision RoPE (pairs (i, i + 36); pair i < 18 rotates by
+//     row * 10000^(-i / 18), pair i >= 18 by column * 10000^(-(i - 18) / 18)) -> full bidirectional attention
+//     (scale 1 / sqrt(72)) -> out (+bias) + residual; LayerNorm -> up (+bias) -> GELU (tanh) -> down (+bias) + residual;
+//   - merger: post LayerNorm over 1152, reshape to 4608, mm.0 (+bias) -> GELU (erf, nn.GELU) -> mm.2 (+bias).
+// No deepstack (every clip.vision.is_deepstack_layers entry must be false; no v.deepstack.* tensors).
+// Every kernel: 128 registers, sub-groups of 16. Host memory is ordinary pageable RAM (std::vector); card copies are
+// eager (copy, queue wait). Encoder buffers are sized once at attach for the largest picture allowed.
+
+#include "../../../shared/device.hpp"
+#include "../../../shared/gguf.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/sycl.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b70::q35_vision {
+
+inline constexpr int C = 1152, NH = 16, HD = 72, FF = 4304, NL = 27, PS = 16, MERGE = 2, GRID = 48;
+inline constexpr int KP = 3 * PS * PS;          // 768 values per patch
+inline constexpr int MC = C * MERGE * MERGE;    // 4608: one merged row
+inline constexpr int ALIGN = PS * MERGE;        // 32 pixels per merged row side
+inline constexpr int HALF = HD / 2;             // 36 rotary pairs per head
+inline constexpr int SG = 16, NORM_WG = 256;
+inline constexpr float EPS = 1.0e-6f;
+inline constexpr int max_tokens_limit = 4096;   // merged rows per picture at most
+
+// A picture's geometry after the smart resize: rw x rh pixels (multiples of 32), gw x gh patches, rows merged rows.
+struct Geometry {
+    int w = 0, h = 0, rw = 0, rh = 0, gw = 0, gh = 0, patches = 0, rows = 0;
+    size_t rgb_bytes = 0;
+};
+
+// HF Qwen2-VL / Qwen3-VL smart_resize with factor 32: round each side to the factor, then scale the area into
+// [min_tokens, max_tokens] x 32 x 32 keeping the aspect ratio. std::invalid_argument for an empty or extreme picture.
+inline Geometry plan_geometry(int64_t w, int64_t h, int min_tokens, int max_tokens) {
+    if (w < 1 || h < 1) throw std::invalid_argument("qwen35 vision: empty picture");
+    if (w > 16384 || h > 16384 || std::max(w, h) > 200 * std::min(w, h))
+        throw std::invalid_argument("qwen35 vision: a " + std::to_string(w) + " x " + std::to_string(h) +
+                                    " picture is too large or too elongated");
+    const double f = ALIGN;
+    const double min_px = double(min_tokens) * f * f, max_px = double(max_tokens) * f * f;
+    int64_t rh = std::max<int64_t>(ALIGN, int64_t(std::nearbyint(double(h) / f)) * ALIGN);
+    int64_t rw = std::max<int64_t>(ALIGN, int64_t(std::nearbyint(double(w) / f)) * ALIGN);
+    if (double(rh) * double(rw) > max_px) {
+        const double beta = std::sqrt(double(h) * double(w) / max_px);
+        rh = std::max<int64_t>(ALIGN, int64_t(std::floor(double(h) / beta / f)) * ALIGN);
+        rw = std::max<int64_t>(ALIGN, int64_t(std::floor(double(w) / beta / f)) * ALIGN);
+    } else if (double(rh) * double(rw) < min_px) {
+        const double beta = std::sqrt(min_px / (double(h) * double(w)));
+        rh = int64_t(std::ceil(double(h) * beta / f)) * ALIGN;
+        rw = int64_t(std::ceil(double(w) * beta / f)) * ALIGN;
+    }
+    // Rounding can leave the area one row over the cap: shrink the longer side until it fits.
+    while ((rh / ALIGN) * (rw / ALIGN) > max_tokens) (rh >= rw ? rh : rw) -= ALIGN;
+    Geometry g;
+    g.w = int(w); g.h = int(h);
+    g.rw = int(rw); g.rh = int(rh);
+    g.gw = g.rw / PS; g.gh = g.rh / PS;
+    g.patches = g.gw * g.gh;
+    g.rows = g.patches / (MERGE * MERGE);
+    g.rgb_bytes = size_t(w) * size_t(h) * 3;
+    if (g.rows < 1 || g.rows > max_tokens) throw std::invalid_argument("qwen35 vision: picture geometry out of range");
+    return g;
+}
+
+// Exactly `bytes` bytes of an RGB file (regular, opened without blocking). std::invalid_argument otherwise.
+inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) throw std::invalid_argument("cannot open " + path + ": " + std::strerror(errno));
+    struct Closer { int fd; ~Closer() { ::close(fd); } } closer{fd};
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) throw std::invalid_argument("cannot stat " + path + ": " + std::strerror(errno));
+    if (!S_ISREG(st.st_mode)) throw std::invalid_argument(path + " is not a regular file");
+    if (st.st_size < 0 || uint64_t(st.st_size) != uint64_t(bytes))
+        throw std::invalid_argument(path + " holds " + std::to_string(int64_t(st.st_size)) + " bytes, not the " +
+                                    std::to_string(bytes) + " RGB bytes of the picture");
+    std::vector<uint8_t> out(bytes);
+    for (size_t off = 0; off < bytes;) {
+        const ssize_t r = ::pread(fd, out.data() + off, std::min<size_t>(bytes - off, size_t(64) << 20), off_t(off));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) throw std::invalid_argument("cannot read " + path + ": " + std::strerror(errno));
+        if (r == 0) throw std::invalid_argument(path + " became shorter while being read");
+        off += size_t(r);
+    }
+    return out;
+}
+
+namespace detail {
+
+struct Props {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+};
+
+inline float sg_sum(sycl::sub_group sg, float v) {
+    for (int o = SG / 2; o > 0; o >>= 1) v = v + sycl::permute_group_by_xor(sg, v, o);
+    return v;
+}
+inline float wg_sum(sycl::nd_item<1> it, float v, float* slm) {
+    auto sg = it.get_sub_group();
+    v = sg_sum(sg, v);
+    if (sg.get_local_linear_id() == 0) slm[sg.get_group_linear_id()] = v;
+    sycl::group_barrier(it.get_group());
+    float t = 0.0f;
+    for (int i = 0; i < NORM_WG / SG; ++i) t = t + slm[i];
+    sycl::group_barrier(it.get_group());
+    return t;
+}
+inline sycl::nd_range<1> flat_range(size_t items) { return sycl::nd_range<1>((items + 255) / 256 * 256, 256); }
+
+inline float bf16_to_f32(uint16_t u) { return sycl::bit_cast<float>(uint32_t(u) << 16); }
+inline float load_w(const uint16_t* p, size_t i) { return bf16_to_f32(p[i]); }
+inline float load_w(const float* p, size_t i) { return p[i]; }
+
+// LayerNorm of rows of `cols` floats (one 256-thread work-group per row): mean, centred variance, then
+// (v - mean) / sqrt(var + eps) x w + b. x may be y.
+struct LayerNorm : Props {
+    const float *x, *w, *b;
+    float* y;
+    int cols;
+    sycl::local_accessor<float, 1> slm;
+    void operator()(sycl::nd_item<1> it) const {
+        const int r = int(it.get_group(0)), l = int(it.get_local_id(0));
+        const float* xr = x + size_t(r) * size_t(cols);
+        float s = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) s = s + xr[i];
+        const float mean = wg_sum(it, s, &slm[0]) / float(cols);
+        float s2 = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) { const float d = xr[i] - mean; s2 = sycl::fma(d, d, s2); }
+        const float sc = 1.0f / sycl::sqrt(wg_sum(it, s2, &slm[0]) / float(cols) + EPS);
+        float* yr = y + size_t(r) * size_t(cols);
+        for (int i = l; i < cols; i += NORM_WG) yr[i] = ((xr[i] - mean) * sc) * w[i] + b[i];
+    }
+};
+
+enum Epi { EPI_BIAS, EPI_GELU_TANH, EPI_GELU_ERF, EPI_RESIDUAL };
+
+// y[t][r] = epi(sum_k W[r][k] x[t][k] + bias[r]) for tokens t < n; W row-major rows x cols (BF16 or F32).
+// A sub-group computes R x T (row, token) sums with lanes strided over k; one sum per lane after the reduction.
+template <int EPI, class WT>
+struct Matmul : Props {
+    static constexpr int R = 4, T = 4, NSG = 4;
+    static_assert(R * T == SG, "one (row, token) sum per lane");
+    const WT* w;
+    const float* x;
+    float* y;
+    const float* bias;
+    int rows, cols, n, row_groups;
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id()), sgi = int(sg.get_group_linear_id());
+        const int g = int(it.get_group(0)), rg = g % row_groups, t0 = (g / row_groups) * T;
+        const int r0 = (rg * NSG + sgi) * R;
+        if (r0 >= rows) return;   // uniform per sub-group
+        const WT* wr[R];
+        const float* xr[T];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wr[r] = w + size_t(sycl::min(r0 + r, rows - 1)) * size_t(cols);
+#pragma unroll
+        for (int t = 0; t < T; ++t) xr[t] = x + size_t(sycl::min(t0 + t, n - 1)) * size_t(cols);
+        float acc[R][T];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
+        for (int k = lane; k < cols; k += SG) {
+            float wv[R], xv[T];
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = load_w(wr[r], size_t(k));
+#pragma unroll
+            for (int t = 0; t < T; ++t) xv[t] = xr[t][k];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int t = 0; t < T; ++t) acc[r][t] = sycl::fma(wv[r], xv[t], acc[r][t]);
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = sg_sum(sg, acc[r][t]);
+                if (lane == r * T + t) mine = v;
+            }
+        const int r = r0 + lane / T, t = t0 + lane % T;
+        if (t >= n || r >= rows) return;
+        float* out = y + size_t(t) * size_t(rows) + size_t(r);
+        const float v = mine + bias[r];
+        if constexpr (EPI == EPI_BIAS) {
+            *out = v;
+        } else if constexpr (EPI == EPI_GELU_TANH) {
+            const float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+            *out = 0.5f * v * (1.0f + sycl::tanh(u));
+        } else if constexpr (EPI == EPI_GELU_ERF) {
+            *out = 0.5f * v * (1.0f + sycl::erf(v * 0.70710678118654752440f));
+        } else {
+            *out = *out + v;
+        }
+    }
+};
+
+// 2D vision RoPE on Q and K of every (token, head): pairs (i, i + 36), angle tables cs / sn [n][36] from the host.
+struct Rope : Props {
+    float* qkv;
+    const float *cs, *sn;
+    int n;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= size_t(n) * NH * HALF) return;
+        const int p = int(i % HALF), h = int((i / HALF) % NH), t = int(i / (size_t(HALF) * NH));
+        const float c = cs[size_t(t) * HALF + p], s = sn[size_t(t) * HALF + p];
+        float* base = qkv + size_t(t) * (3 * C) + size_t(h) * HD + p;
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            float* v = base + part * C;
+            const float x0 = v[0], x1 = v[HALF];
+            v[0] = x0 * c - x1 * s;
+            v[HALF] = x0 * s + x1 * c;
+        }
+    }
+};
+
+// Full bidirectional attention. One sub-group: one head, NQ query rows; keys in blocks of 16 (lane = key) with an
+// online softmax, then P.V with each lane holding head dims lane + 16 j (j < ND). out: [n][C].
+struct Attention : Props {
+    static constexpr int NQ = 8, ND = (HD + SG - 1) / SG;
+    const float* qkv;
+    float* out;
+    int n, qgroups;
+    float scale;
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const size_t sgid = it.get_global_id(0) / SG;
+        const int h = int(sgid % NH), qg = int(sgid / NH);
+        if (qg >= qgroups) return;   // uniform per sub-group
+        const int q0 = qg * NQ;
+        constexpr size_t LD = 3 * C;
+        const float* qbase = qkv + size_t(h) * HD;
+        const float* kbase = qkv + C + size_t(h) * HD;
+        const float* vbase = qkv + 2 * C + size_t(h) * HD;
+        size_t qoff[NQ];
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) qoff[i] = size_t(sycl::min(q0 + i, n - 1)) * LD;
+        float m[NQ], l[NQ], o[NQ][ND];
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            m[i] = -std::numeric_limits<float>::infinity();
+            l[i] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < ND; ++j) o[i][j] = 0.0f;
+        }
+        for (int kb = 0; kb < n; kb += SG) {
+            const int key = kb + lane;
+            const bool valid = key < n;
+            const float* kr = kbase + size_t(sycl::min(key, n - 1)) * LD;
+            float s[NQ];
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) s[i] = 0.0f;
+            for (int d = 0; d < HD; ++d) {
+                const float kd = kr[d];
+#pragma unroll
+                for (int i = 0; i < NQ; ++i) s[i] = sycl::fma(qbase[qoff[i] + size_t(d)], kd, s[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                const float si = valid ? s[i] * scale : -std::numeric_limits<float>::infinity();
+                const float mnew = sycl::max(m[i], sycl::reduce_over_group(sg, si, sycl::maximum<float>()));
+                const float alpha = sycl::exp(m[i] - mnew);
+                const float p = valid ? sycl::exp(si - mnew) : 0.0f;
+                l[i] = l[i] * alpha + sycl::reduce_over_group(sg, p, sycl::plus<float>());
+                m[i] = mnew;
+#pragma unroll
+                for (int j = 0; j < ND; ++j) o[i][j] = o[i][j] * alpha;
+                s[i] = p;
+            }
+            const int kend = sycl::min(SG, n - kb);
+            for (int kk = 0; kk < kend; ++kk) {
+                const float* vr = vbase + size_t(kb + kk) * LD;
+                float vd[ND];
+#pragma unroll
+                for (int j = 0; j < ND; ++j) {
+                    const int d = lane + SG * j;
+                    vd[j] = d < HD ? vr[d] : 0.0f;
+                }
+#pragma unroll
+                for (int i = 0; i < NQ; ++i) {
+                    const float pk = sycl::select_from_group(sg, s[i], kk);
+#pragma unroll
+                    for (int j = 0; j < ND; ++j) o[i][j] = sycl::fma(pk, vd[j], o[i][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            if (q0 + i >= n) break;
+            const float inv = 1.0f / l[i];
+            float* orow = out + size_t(q0 + i) * C + size_t(h) * HD;
+#pragma unroll
+            for (int j = 0; j < ND; ++j) {
+                const int d = lane + SG * j;
+                if (d < HD) orow[d] = o[i][j] * inv;
+            }
+        }
+    }
+};
+
+}  // namespace detail
+
+class Encoder {
+public:
+    struct Blk {
+        const float *ln1w, *ln1b, *qkvb, *ob, *ln2w, *ln2b, *upb, *downb;
+        const uint16_t *qkv, *o, *up, *down;
+    };
+
+    // Loads and validates the mmproj; all weights and the largest picture's buffers go on dc's card (dc.alloc_dev:
+    // freed with the card context). target_embd: the text model's n_embd (must equal clip.vision.projection_dim).
+    Encoder(const std::string& path, DeviceContext& dc, int target_embd) : q(dc.q) {
+        if (!dc.q.is_in_order()) throw std::invalid_argument("qwen35 vision: queue must be in-order");
+        GGUFFile g(path, GGUFFile::SingleFileOnly{});
+        auto si = [&](const char* k) -> int64_t {
+            const auto it = g.meta_i.find(k);
+            if (it == g.meta_i.end()) throw std::runtime_error(std::string("qwen35 vision: ") + path + " lacks " + k);
+            return it->second;
+        };
+        const auto pt = g.meta_s.find("clip.projector_type");
+        if (pt == g.meta_s.end() || pt->second != "qwen3vl_merger")
+            throw std::runtime_error("qwen35 vision: " + path + " is not a Qwen3-VL image encoder (clip.projector_type "
+                                     "qwen3vl_merger)");
+        if (si("clip.has_vision_encoder") != 1)
+            throw std::runtime_error("qwen35 vision: " + path + " has no vision encoder (clip.has_vision_encoder)");
+        for (const auto& [key, value] : {std::pair<const char*, int64_t>{"clip.vision.embedding_length", C},
+                                         {"clip.vision.attention.head_count", NH},
+                                         {"clip.vision.feed_forward_length", FF}, {"clip.vision.block_count", NL},
+                                         {"clip.vision.patch_size", PS}, {"clip.vision.spatial_merge_size", MERGE}})
+            if (si(key) != value)
+                throw std::runtime_error("qwen35 vision: " + path + ": " + key + " = " + std::to_string(si(key)) +
+                                         ", this encoder computes " + std::to_string(value));
+        proj = int(si("clip.vision.projection_dim"));
+        if (proj != target_embd)
+            throw std::runtime_error("qwen35 vision: projection_dim " + std::to_string(proj) +
+                                     " does not match the text model's n_embd " + std::to_string(target_embd));
+        if (const auto it = g.meta_i.find("clip.use_gelu"); it != g.meta_i.end() && it->second != 1)
+            throw std::runtime_error("qwen35 vision: only clip.use_gelu = true is implemented");
+        if (const auto it = g.meta_f.find("clip.vision.attention.layer_norm_epsilon");
+            it != g.meta_f.end() && float(it->second) != EPS)
+            throw std::runtime_error("qwen35 vision: layer_norm_epsilon is not 1e-6");
+        if (const auto it = g.meta_ia.find("clip.vision.is_deepstack_layers"); it != g.meta_ia.end())
+            for (int64_t v : it->second)
+                if (v != 0) throw std::runtime_error("qwen35 vision: deepstack layers are not implemented");
+        for (const auto& [name, ti] : g.tensors)
+            if (name.rfind("v.deepstack", 0) == 0) throw std::runtime_error("qwen35 vision: deepstack tensors present");
+        const int64_t image_size = si("clip.vision.image_size");
+        if (image_size < ALIGN || image_size % ALIGN) throw std::runtime_error("qwen35 vision: bad image_size");
+        const int64_t gside = image_size / ALIGN;
+        const int def_max = gside > 64 ? max_tokens_limit : int(std::min<int64_t>(max_tokens_limit, gside * gside));
+        max_tokens = env_tokens("B70_QWEN35_VISION_MAX_TOKENS", def_max);
+        min_tokens = std::min(max_tokens, env_tokens("B70_QWEN35_VISION_MIN_TOKENS", 1));
+
+        std::vector<uint8_t> stage(size_t(8) << 20);
+        auto check = [&](const std::string& name, uint32_t type, std::initializer_list<uint64_t> shape) -> const TensorInfo& {
+            const TensorInfo* t = g.find(name);
+            if (!t) throw std::runtime_error("qwen35 vision: missing " + name);
+            if (t->type != type) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected type");
+            if (t->n_dims != shape.size()) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected rank");
+            size_t i = 0, count = 1;
+            for (uint64_t ne : shape) {
+                if (t->ne[i++] != ne) throw std::runtime_error("qwen35 vision: " + name + " has an unexpected shape");
+                count *= size_t(ne);
+            }
+            if (t->nbytes != count * (type == GGML_BF16 ? 2u : 4u) || !t->host_ptr)
+                throw std::runtime_error("qwen35 vision: " + name + " has an unexpected size");
+            return *t;
+        };
+        auto put = [&](const void* src, size_t bytes) -> void* {
+            auto* dst = dc.alloc_dev<uint8_t>(bytes);
+            for (size_t off = 0; off < bytes; off += stage.size()) {
+                const size_t nb = std::min(stage.size(), bytes - off);
+                std::memcpy(stage.data(), static_cast<const uint8_t*>(src) + off, nb);
+                q.memcpy(dst + off, stage.data(), nb).wait_and_throw();
+            }
+            dev_bytes += bytes;
+            return dst;
+        };
+        auto vec = [&](const std::string& name, uint64_t n) {
+            const auto& t = check(name, GGML_F32, {n});
+            return static_cast<const float*>(put(t.host_ptr, t.nbytes));
+        };
+        auto mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
+            const auto& t = check(name, GGML_BF16, {cols, rows});
+            return static_cast<const uint16_t*>(put(t.host_ptr, t.nbytes));
+        };
+        // Patch conv: ggml (16, 16, 3, 1152) = row-major [1152][3][16][16]; both temporal slices summed (a still picture).
+        {
+            const auto& t0 = check("v.patch_embd.weight", GGML_F32, {PS, PS, 3, C});
+            const auto& t1 = check("v.patch_embd.weight.1", GGML_F32, {PS, PS, 3, C});
+            std::vector<float> a(size_t(C) * KP), b(size_t(C) * KP);
+            std::memcpy(a.data(), t0.host_ptr, a.size() * sizeof(float));
+            std::memcpy(b.data(), t1.host_ptr, b.size() * sizeof(float));
+            for (size_t i = 0; i < a.size(); ++i) a[i] = a[i] + b[i];
+            patch_w = static_cast<const float*>(put(a.data(), a.size() * sizeof(float)));
+        }
+        patch_b = vec("v.patch_embd.bias", C);
+        {
+            const auto& t = check("v.position_embd.weight", GGML_F32, {C, uint64_t(GRID) * GRID});
+            pos_host.resize(size_t(GRID) * GRID * C);
+            std::memcpy(pos_host.data(), t.host_ptr, pos_host.size() * sizeof(float));
+        }
+        post_w = vec("v.post_ln.weight", C);
+        post_b = vec("v.post_ln.bias", C);
+        mm0 = mat("mm.0.weight", MC, MC);
+        mm0b = vec("mm.0.bias", MC);
+        mm2 = mat("mm.2.weight", MC, uint64_t(proj));
+        mm2b = vec("mm.2.bias", uint64_t(proj));
+        blocks.resize(NL);
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            Blk& b = blocks[size_t(l)];
+            b.ln1w = vec(p + "ln1.weight", C);
+            b.ln1b = vec(p + "ln1.bias", C);
+            b.qkv = mat(p + "attn_qkv.weight", C, 3 * C);
+            b.qkvb = vec(p + "attn_qkv.bias", 3 * C);
+            b.o = mat(p + "attn_out.weight", C, C);
+            b.ob = vec(p + "attn_out.bias", C);
+            b.ln2w = vec(p + "ln2.weight", C);
+            b.ln2b = vec(p + "ln2.bias", C);
+            b.up = mat(p + "ffn_up.weight", C, FF);
+            b.upb = vec(p + "ffn_up.bias", FF);
+            b.down = mat(p + "ffn_down.weight", FF, C);
+            b.downb = vec(p + "ffn_down.bias", C);
+        }
+        // Buffers for the largest picture allowed.
+        const size_t np = size_t(max_tokens) * MERGE * MERGE;
+        auto buf = [&](size_t count) {
+            dev_bytes += count * sizeof(float);
+            return dc.alloc_dev<float>(count);
+        };
+        d_pix = buf(np * KP);
+        d_x = buf(np * C);
+        d_xn = buf(np * C);
+        d_qkv = buf(np * 3 * C);
+        d_att = buf(np * C);
+        d_ff = buf(np * std::max(FF, C));   // FFN hidden, then the merger's [rows][4608] (np / 4 x 4608 = np x 1152)
+        d_cs = buf(np * HALF);
+        d_sn = buf(np * HALF);
+        d_out = buf(size_t(max_tokens) * size_t(proj));
+        q.wait_and_throw();
+        // Projector identity (pictures cached by content are bound to it): FNV-1a over the file's tensor bytes sample.
+        uint64_t hsh = 1469598103934665603ull;
+        auto mix = [&](const void* p, size_t n) {
+            const auto* c = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) hsh = (hsh ^ c[i]) * 1099511628211ull;
+        };
+        mix(path.data(), path.size());
+        mix(&g.file.size, sizeof(g.file.size));
+        identity = hsh;
+    }
+
+    int max_picture_rows() const { return max_tokens; }
+    int projection_dim() const { return proj; }
+    size_t device_bytes() const { return dev_bytes; }
+    double last_seconds() const { return last_s; }
+    uint64_t projector_identity() const { return identity; }
+    Geometry geometry(int w, int h) const { return plan_geometry(w, h, min_tokens, max_tokens); }
+
+    // Encode an RGB picture (w x h, rows top first, exactly w x h x 3 bytes) -> out [rows][proj] floats.
+    int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, std::vector<float>& out) {
+        const auto t_start = std::chrono::steady_clock::now();
+        const Geometry geo = geometry(w, h);
+        if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("qwen35 vision: RGB data of the wrong size");
+        const int n = geo.patches, gw2 = geo.gw / MERGE;
+        // Patch order: 2 x 2 block-major. pyx[p] = (row, column) of patch p in the patch grid.
+        std::vector<int> py(static_cast<size_t>(n)), px(static_cast<size_t>(n));
+        for (int by = 0, p = 0; by < geo.gh / MERGE; ++by)
+            for (int bx = 0; bx < gw2; ++bx)
+                for (int dy = 0; dy < MERGE; ++dy)
+                    for (int dx = 0; dx < MERGE; ++dx, ++p) {
+                        py[size_t(p)] = by * MERGE + dy;
+                        px[size_t(p)] = bx * MERGE + dx;
+                    }
+        // Resized, normalized picture -> pix [n][3][16][16].
+        std::vector<float> plane(size_t(geo.rw) * geo.rh * 3);
+        resize_bicubic(rgb, w, h, geo.rw, geo.rh, plane.data());
+        std::vector<float> pix(size_t(n) * KP);
+        for (int p = 0; p < n; ++p) {
+            float* dst = pix.data() + size_t(p) * KP;
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < PS; ++ky)
+                    for (int kx = 0; kx < PS; ++kx) {
+                        const size_t yy = size_t(py[size_t(p)] * PS + ky), xx = size_t(px[size_t(p)] * PS + kx);
+                        const float v = plane[(yy * size_t(geo.rw) + xx) * 3 + size_t(c)];
+                        dst[c * PS * PS + ky * PS + kx] = (v / 255.0f - 0.5f) / 0.5f;
+                    }
+        }
+        // Position table, bilinear with aligned corners (HF fast_pos_embed_interpolate), in patch order -> d_x.
+        std::vector<float> posv(size_t(n) * C);
+        auto lin = [](int i, int g) {
+            if (g <= 1) return 0.0f;
+            if (i == g - 1) return float(GRID - 1);
+            return float(i) * (float(GRID - 1) / float(g - 1));
+        };
+        for (int p = 0; p < n; ++p) {
+            const float fy = lin(py[size_t(p)], geo.gh), fx = lin(px[size_t(p)], geo.gw);
+            const int y0 = int(fy), x0 = int(fx);
+            const int y1 = std::min(y0 + 1, GRID - 1), x1 = std::min(x0 + 1, GRID - 1);
+            const float dy = fy - float(y0), dx = fx - float(x0);
+            const float w00 = (1.0f - dy) * (1.0f - dx), w01 = (1.0f - dy) * dx, w10 = dy * (1.0f - dx), w11 = dy * dx;
+            const float* e00 = pos_host.data() + size_t(y0 * GRID + x0) * C;
+            const float* e01 = pos_host.data() + size_t(y0 * GRID + x1) * C;
+            const float* e10 = pos_host.data() + size_t(y1 * GRID + x0) * C;
+            const float* e11 = pos_host.data() + size_t(y1 * GRID + x1) * C;
+            float* dst = posv.data() + size_t(p) * C;
+            for (int c = 0; c < C; ++c) dst[c] = ((e00[c] * w00 + e01[c] * w01) + e10[c] * w10) + e11[c] * w11;
+        }
+        // RoPE tables: pair i < 18 by the patch row, i >= 18 by the patch column; inv_freq_j = 10000^(-2j / 36).
+        std::vector<float> cs(size_t(n) * HALF), sn(size_t(n) * HALF);
+        float inv[HALF / 2];
+        for (int j = 0; j < HALF / 2; ++j) inv[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(HALF));
+        for (int p = 0; p < n; ++p)
+            for (int i = 0; i < HALF; ++i) {
+                const float ang = i < HALF / 2 ? float(py[size_t(p)]) * inv[i] : float(px[size_t(p)]) * inv[i - HALF / 2];
+                cs[size_t(p) * HALF + size_t(i)] = float(std::cos(double(ang)));
+                sn[size_t(p) * HALF + size_t(i)] = float(std::sin(double(ang)));
+            }
+        q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(d_x, posv.data(), posv.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(d_cs, cs.data(), cs.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(d_sn, sn.data(), sn.size() * sizeof(float)).wait_and_throw();
+
+        // x = pos + (patch conv + bias).
+        matmul<detail::EPI_RESIDUAL>(patch_w, d_pix, d_x, patch_b, C, KP, n);
+        const float scale = 1.0f / std::sqrt(float(HD));
+        const int qgroups = (n + detail::Attention::NQ - 1) / detail::Attention::NQ;
+        for (const Blk& b : blocks) {
+            layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C);
+            matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
+            q.parallel_for(detail::flat_range(size_t(n) * NH * HALF), detail::Rope{{}, d_qkv, d_cs, d_sn, n});
+            const size_t sgs = size_t(qgroups) * NH;
+            q.parallel_for(sycl::nd_range<1>((sgs + 3) / 4 * 4 * SG, 4 * SG),
+                           detail::Attention{{}, d_qkv, d_att, n, qgroups, scale});
+            matmul<detail::EPI_RESIDUAL>(b.o, d_att, d_x, b.ob, C, C, n);
+            layer_norm(d_x, b.ln2w, b.ln2b, d_xn, n, C);
+            matmul<detail::EPI_GELU_TANH>(b.up, d_xn, d_ff, b.upb, FF, C, n);
+            matmul<detail::EPI_RESIDUAL>(b.down, d_ff, d_x, b.downb, C, FF, n);
+        }
+        // Merger: post LayerNorm over 1152, 4 consecutive patches = one 4608 row, mm.0 -> GELU -> mm.2.
+        layer_norm(d_x, post_w, post_b, d_xn, n, C);
+        const int rows = geo.rows;
+        matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
+        matmul<detail::EPI_BIAS>(mm2, d_ff, d_out, mm2b, proj, MC, rows);
+        out.resize(size_t(rows) * size_t(proj));
+        q.memcpy(out.data(), d_out, out.size() * sizeof(float)).wait_and_throw();
+        last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        return rows;
+    }
+
+private:
+    sycl::queue& q;
+    int proj = 0, max_tokens = 0, min_tokens = 1;
+    size_t dev_bytes = 0;
+    double last_s = 0.0;
+    uint64_t identity = 0;
+    const float *patch_w = nullptr, *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr;
+    const float *mm0b = nullptr, *mm2b = nullptr;
+    const uint16_t *mm0 = nullptr, *mm2 = nullptr;
+    std::vector<float> pos_host;   // [48 * 48][1152], ordinary pageable RAM
+    std::vector<Blk> blocks;
+    float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
+    float *d_cs = nullptr, *d_sn = nullptr, *d_out = nullptr;
+
+    static int env_tokens(const char* name, int def) {
+        const char* s = std::getenv(name);
+        if (!s || !*s) return def;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (!end || *end != '\0' || v < 1 || v > max_tokens_limit)
+            throw std::invalid_argument(std::string(name) + " must be 1.." + std::to_string(max_tokens_limit));
+        return int(v);
+    }
+
+    // PIL RGB BICUBIC uses a separable Keys filter (a = -0.5), widening its support for downsampling.
+    static void resize_bicubic(const uint8_t* src, int w, int h, int ow, int oh, float* dst) {
+        if (w == ow && h == oh) {
+            std::copy_n(src, size_t(w) * size_t(h) * 3, dst);
+            return;
+        }
+        constexpr int bits = 22;  // PIL's fixed-point precision for RGB8, rounded and clipped after each pass
+        struct Taps {
+            int first;
+            std::vector<int> weights;
+        };
+        auto make_taps = [](int input, int output) {
+            const double scale = double(input) / output;
+            const double radius = std::max(1.0, scale), inv_radius = 1.0 / radius;
+            std::vector<Taps> taps(static_cast<size_t>(output));
+            std::vector<double> raw;
+            for (int i = 0; i < output; ++i) {
+                const double center = (i + 0.5) * scale;
+                auto& t = taps[i];
+                t.first = std::max(0, int(center - 2.0 * radius + 0.5));
+                const int end = std::min(input, int(center + 2.0 * radius + 0.5));
+                raw.clear();
+                double total = 0.0;
+                for (int j = t.first; j < end; ++j) {
+                    const double x = std::abs((j + 0.5 - center) * inv_radius);
+                    double weight = 0.0;
+                    if (x < 1.0) weight = ((1.5 * x - 2.5) * x) * x + 1.0;
+                    else if (x < 2.0) weight = -0.5 * (((x - 5.0) * x + 8.0) * x - 4.0);
+                    raw.push_back(weight);
+                    total += weight;
+                }
+                // Renormalize the truncated kernel at image boundaries.
+                t.weights.reserve(raw.size());
+                for (double weight : raw)
+                    t.weights.push_back(int(std::round((weight / total) * (1 << bits))));
+            }
+            return taps;
+        };
+        auto filter = [](const uint8_t* line, size_t stride, const Taps& taps, auto* pixel) {
+            constexpr int half = 1 << (bits - 1);
+            int sum[3] = {half, half, half};
+            for (size_t k = 0; k < taps.weights.size(); ++k) {
+                const uint8_t* p = line + (size_t(taps.first) + k) * stride;
+                for (int c = 0; c < 3; ++c) sum[c] += p[c] * taps.weights[k];
+            }
+            for (int c = 0; c < 3; ++c) pixel[c] = std::clamp(sum[c] >> bits, 0, 255);
+        };
+        const auto horizontal = make_taps(w, ow), vertical = make_taps(h, oh);
+        const size_t stride = size_t(ow) * 3;
+        std::vector<uint8_t> tmp(size_t(h) * stride);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < ow; ++x)
+                filter(src + size_t(y) * w * 3, 3, horizontal[x], tmp.data() + size_t(y) * stride + x * 3);
+        for (int y = 0; y < oh; ++y)
+            for (int x = 0; x < ow; ++x)
+                filter(tmp.data() + x * 3, stride, vertical[y], dst + size_t(y) * stride + x * 3);
+    }
+
+    void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int cols) {
+        q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(NORM_WG / SG), hd);
+            hd.parallel_for(sycl::nd_range<1>(size_t(n) * NORM_WG, NORM_WG), detail::LayerNorm{{}, x, w, b, y, cols, slm});
+        });
+    }
+
+    template <int EPI, class WT>
+    void matmul(const WT* w, const float* x, float* y, const float* bias, int rows, int cols, int n) {
+        using K = detail::Matmul<EPI, WT>;
+        const int row_groups = (rows + K::R * K::NSG - 1) / (K::R * K::NSG);
+        const int tiles = (n + K::T - 1) / K::T;
+        q.parallel_for(sycl::nd_range<1>(size_t(tiles) * size_t(row_groups) * K::NSG * SG, K::NSG * SG),
+                       K{{}, w, x, y, bias, rows, cols, n, row_groups});
+    }
+};
+
+}  // namespace b70::q35_vision

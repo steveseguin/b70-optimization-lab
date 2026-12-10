@@ -144,7 +144,7 @@ class SamplingTest(unittest.TestCase):
                 if kind == "done":
                     break
         kinds = [c.split()[0] for c in self.worker.commands]
-        self.assertEqual(kinds, ["W", "W", "W", "R", "S", "F", "G2", "S", "W"])
+        self.assertEqual(kinds, ["W", "W", "W", "R", "S", "F", "G2", "R", "S", "W"])
         self.assertEqual(self.worker.commands[-2], "S reset")
 
     def test_sampled_f_prefill_receipt_on_wide_replica(self):

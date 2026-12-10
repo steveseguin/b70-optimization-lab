@@ -1874,6 +1874,18 @@ def _register_image(engine: Any, url: str) -> list[int]:
     return list(range(first, first + rows))
 
 
+def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
+    if getattr(engine, "arch", "") not in ("qwen35", "qwen35moe"):
+        return pic_ids
+    start = encode_chat_segments(tok, [("<|vision_start|>", True)], worker=engine)
+    end = encode_chat_segments(tok, [("<|vision_end|>", True)], worker=engine)
+    if len(start) != 1 or len(end) != 1:
+        raise ChatRequestError("Qwen vision requires single-token vision_start and vision_end delimiters")
+    if len(pic_ids) + 2 > engine.ctx:
+        raise ChatRequestError("Encoded picture with vision delimiters exceeds the worker context")
+    return start + pic_ids + end
+
+
 def _encode_image_segments(tok, segs, engine, images):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
@@ -1881,7 +1893,7 @@ def _encode_image_segments(tok, segs, engine, images):
     for text, special in segs:
         for fragment in marker_pattern.split(text):
             if fragment in images:
-                ids.extend(_register_image(engine, images[fragment]))
+                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment])))
                 seen.add(fragment)
             elif fragment:
                 ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine))
@@ -3563,8 +3575,9 @@ def make_http_handler(
                                 tok, prompt_ids, eng, tool_prompt.markers,
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
-                            prompt_ids = _splice_native_markers(tok, prompt_ids, eng, images,
-                                                                lambda url: _register_image(eng, url))
+                            prompt_ids = _splice_native_markers(
+                                tok, prompt_ids, eng, images,
+                                lambda url: _wrap_vision_ids(tok, eng, _register_image(eng, url)))
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(

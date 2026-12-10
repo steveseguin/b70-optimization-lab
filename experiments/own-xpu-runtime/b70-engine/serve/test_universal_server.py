@@ -383,6 +383,36 @@ class WideMtpServingTest(unittest.TestCase):
             response_headers.update(call.args for call in h.send_header.call_args_list)
         return h.wfile.getvalue()
 
+    def test_image_chat_vision_delimiters(self):
+        pic_ids = [9002, 9003]
+        wrapped = [248053, *pic_ids, 248054]
+        markers = {"<|vision_start|>": [248053], "<|vision_end|>": [248054]}
+        tokenizer = Mock(spec=["encode", "piece_bytes"])
+        tokenizer.encode.side_effect = lambda text, parse_special: (
+            markers[text] if parse_special and text in markers else list(text.encode()))
+        tokenizer.piece_bytes.side_effect = lambda tid: bytes([tid])
+        self.worker.ctx = 8192
+        self.worker.capabilities = {"vision": "1"}
+        image = {"type": "image_url", "image_url": {"url": "test-picture"}}
+        body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 1}
+        for arch, native, expected in (("qwen35", False, wrapped), ("qwen35moe", True, wrapped),
+                                       ("inkling2", False, pic_ids)):
+            with (self.subTest(arch=arch, native=native),
+                  patch.object(server, "_register_image", return_value=pic_ids) as register,
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
+                self.worker.arch = arch
+                self.worker.native_text_chat = arch if native else ""
+                self.worker.encode_native_text_chat = lambda messages, _: (
+                    list(messages[0]["content"][0]["text"].encode()), [])
+                self.http("/v1/chat/completions", body, tokenizer=tokenizer)
+                register.assert_called_once_with(self.worker, "test-picture")
+                prompt = generate.call_args.args[0]
+                start = prompt.index(expected[0])
+                self.assertEqual(prompt[start:start + len(expected)], expected)
+                if arch == "inkling2":
+                    self.assertNotIn(248053, prompt)
+                    self.assertNotIn(248054, prompt)
+
     def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
         # Slot 0 gets two verified tokens including its stop. Slot 1 accepts only one
         # on the very same tick and must resume at its own position.

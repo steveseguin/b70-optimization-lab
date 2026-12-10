@@ -9,6 +9,7 @@
 #include "qwen35_graph.hpp"
 #include "lfm3_graph.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
@@ -65,6 +66,12 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
     unsetenv("B70_QWEN35_MTP_DRAFT");
     unsetenv("B70_QWEN35_MTP_K");
 #endif
+    // Wave-14B: b70_engine sets this from --vision <mmproj.gguf> (Qwen3-VL image encoder, qwen3vl_merger).
+    const char* vis_env = std::getenv("B70_QWEN35_VISION_PATH");
+    const std::string vis_path = (vis_env && *vis_env) ? std::string(vis_env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN35_VISION_PATH");
+#endif
     int k = 3;
     if (!draft.empty() && !ks.empty()) {
         char* end = nullptr;
@@ -75,6 +82,12 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
     }
     auto g = std::make_unique<Qwen35Graph>(gguf, cards, ctx_limit, use_q8_kv);
     if (!draft.empty()) g->attach_mtp(draft, k);
+    if (!vis_path.empty()) {
+        g->attach_vision(vis_path);
+        std::fprintf(stderr, "[b70_engine] Qwen3-VL image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
+                     vis_path.c_str(), cards.empty() ? -1 : cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
+                     g->max_picture_rows());
+    }
     return g;
 }
 
