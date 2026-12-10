@@ -1,0 +1,464 @@
+#pragma once
+// models/gemma4_mtp.hpp — Official Gemma-4 "gemma4-assistant" MTP drafter (e.g. gemma-4-26B-A4B-it-Q4_0-MTP.gguf /
+// F16-MTP.gguf) for Gemma4Graph. Wave-12A Track A.
+//
+// Math follows llama.cpp src/models/gemma4-assistant.cpp + common/speculative.cpp (shared-memory branch) exactly:
+//   x0   = target.token_embd[tok] * sqrt(n_embd_target)                      (target embedding, target scale)
+//   xh   = concat(x0, h)                    [2 * n_embd_target]              (embedding FIRST, then h)
+//   x    = nextn.pre_projection @ xh        [n_embd = 1024]
+//   4 x { n = rms(x, attn_norm); q = rms_head(attn_q @ n, attn_q_norm); rope(q, pos = P)
+//         a = attn(q, TARGET K/V, scale 1.0)    SWA layers -> target layer n_layer-2, full -> n_layer-1
+//         x = x + rms(attn_output @ a, post_attention_norm)
+//         x = x + rms(ffn_down @ geglu(ffn_gate @ rms(x, ffn_norm), ffn_up @ ...), post_ffw_norm)
+//         x = x * layer_output_scale }
+//   n    = rms(x, output_norm)
+//   draft token = argmax(assistant token_embd @ n)          (tied head, no softcap; argmax only)
+//   h'   = nextn.post_projection @ n        [n_embd_target]   (h for the next draft step)
+// h for the FIRST step is the target's post-output_norm hidden row that produced the pending token.
+// Every draft step uses the same position P = target cur_pos (the cell the pending token will occupy); the drafter
+// writes no K/V and sees target cells [0, P) only (SWA: the last swa_window - 1 of them, like llama's mask at P).
+//
+// Wave-12B load-time layouts (drafter only; the target verifies every token, so these never change target output):
+//   - every 2D Q4_0 projection (pre/post_projection, attn_q, attn_output, ffn_down) -> GGML_Q4_0_P (host-side,
+//     exact Q4_0 dequant: same fp16 d, same nibbles), B70_GEMMA4_MTP_PLANAR=0 keeps the raw GGUF layout;
+//   - ffn_gate + ffn_up -> ONE fused GGML_Q4_0_P [2 * n_ff, n_embd] weight (rows [0, n_ff) gate, [n_ff, 2 n_ff) up):
+//     d_norm is read once and one launch per layer is saved (B70_GEMMA4_MTP_FUSE_GU=0 keeps two weights);
+//   - token_embd (tied LM head) Q6_K -> GGML_Q6_K_P (B70_GEMMA4_MTP_LM_PLANAR=0 keeps Q6_K);
+//   - B70_GEMMA4_MTP_SHORTLIST=N (0 < N < vocab, default 0 = full vocab): only token_embd rows [0, N) are uploaded and
+//     scored (draft tokens >= N are never proposed; acceptance may drop, target output cannot change).
+
+#include "../../../shared/device.hpp"
+#include "../../../shared/gguf.hpp"
+#include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_ops.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b70 {
+
+// Wave-12B B70_PROF=1 bucket: the GPU span between two in-order barriers, so kernels that never prof_emit (GQA
+// attention, generic MoE, argmax) are counted too. Inert (no barrier, no event) when acc is null or off.
+struct Gemma4ProfSpan {
+    sycl::queue* q = nullptr;
+    ProfAccum* acc = nullptr;
+    const char* label = nullptr;
+    sycl::event b0;
+    Gemma4ProfSpan(sycl::queue& qq, ProfAccum* a, const char* lbl) : label(lbl) {
+        if (a && a->on && qq.is_in_order()) {
+            q = &qq;
+            acc = a;
+            b0 = qq.ext_oneapi_submit_barrier();
+        }
+    }
+    void end() {
+        if (!acc) return;
+        ProfAccum* a = acc;
+        acc = nullptr;
+        a->add_sync_pair(label, b0, q->ext_oneapi_submit_barrier(), 0.0, /*count_in_busy=*/true);
+    }
+    ~Gemma4ProfSpan() {
+        try { end(); } catch (...) {}
+    }
+    Gemma4ProfSpan(const Gemma4ProfSpan&) = delete;
+    Gemma4ProfSpan& operator=(const Gemma4ProfSpan&) = delete;
+};
+
+// Target K/V of one layer as the drafter reads it (static or VMM pointers; FP16 or Q8_0).
+struct Gemma4MtpKvView {
+    const sycl::half* k_f16 = nullptr;
+    const sycl::half* v_f16 = nullptr;
+    const int8_t* k_q8 = nullptr;
+    const sycl::half* k_sc = nullptr;
+    const int8_t* v_q8 = nullptr;
+    const sycl::half* v_sc = nullptr;
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    bool is_swa = false;
+};
+
+// What the drafter needs to know about the target (validated against the assistant GGUF).
+struct Gemma4MtpTargetInfo {
+    int n_embd = 0;
+    int vocab = 0;
+    int swa_window = 0;
+    float rms_eps = 1e-6f;
+    Gemma4MtpKvView swa_kv;    // target layer n_layer - 2 (resolved through its kv_source)
+    Gemma4MtpKvView full_kv;   // target layer n_layer - 1
+};
+
+class Gemma4Mtp {
+public:
+    static constexpr int MAX_DRAFT = 4;      // verify M = 1 + k <= 5 (gemma4_moe_esimd::launch<M> M = 1..5)
+    static constexpr int N_LAYERS = 4;
+
+    struct Layer {
+        bool is_swa = true;
+        int head_dim = 256;
+        int rope_dim = 256;
+        int n_kv_heads = 8;
+        float rope_theta = 10000.0f;
+        float* attn_norm = nullptr;
+        float* q_norm = nullptr;
+        float* post_attn_norm = nullptr;
+        float* ffn_norm = nullptr;
+        float* post_ffn_norm = nullptr;
+        float* out_scale = nullptr;
+        DevWeight wq, wo, wgate, wup, wdown;
+        DevWeight wgu;              // fused [gate; up] Q4_0_P (fused_gu) — wgate / wup stay empty then
+        bool fused_gu = false;
+    };
+
+    int n_embd = 0;          // assistant width (1024)
+    int n_embd_tgt = 0;      // target width (2816)
+    int n_heads = 0;
+    int n_ff = 0;
+    int vocab = 0;
+    int lm_rows = 0;         // scored LM-head rows (vocab, or the B70_GEMMA4_MTP_SHORTLIST prefix)
+    int swa_window = 0;
+    float rms_eps = 1e-6f;
+    std::string path;
+    DevWeight tok_embd;      // tied output head [n_embd x vocab]
+    DevWeight pre_proj;      // [2 * n_embd_tgt -> n_embd]
+    DevWeight post_proj;     // [n_embd -> n_embd_tgt]
+    float* output_norm = nullptr;
+    float* rope_freqs = nullptr;
+    Layer layers[N_LAYERS];
+    Gemma4MtpKvView kv_swa, kv_full;
+
+    // Device scratch (ordinary device allocations through DeviceContext, freed with it).
+    int32_t* d_ids = nullptr;   // [0] = pending token, [1..k] = drafted tokens (device-chained, one host read)
+    float* d_xh = nullptr;      // [2 * n_embd_tgt]
+    float* d_h = nullptr;       // [n_embd_tgt] recurrent h (target row, then post_projection)
+    float* d_x = nullptr;
+    float* d_norm = nullptr;
+    float* d_tmp = nullptr;
+    float* d_q = nullptr;
+    float* d_attn = nullptr;
+    float* d_gate = nullptr;
+    float* d_up = nullptr;
+    float* d_act = nullptr;
+    float* d_logits = nullptr;  // [vocab]
+    int32_t h_pending_tok = 0;  // pageable host source for the d_ids[0] upload (kept alive across the step)
+
+    static int64_t meta_int(const GGUFFile& g, const std::string& key, int64_t def) {
+        auto it = g.meta_i.find(key);
+        if (it != g.meta_i.end()) return it->second;
+        auto ia = g.meta_ia.find(key);
+        if (ia != g.meta_ia.end() && !ia->second.empty()) return ia->second.front();
+        return def;
+    }
+    static double meta_float(const GGUFFile& g, const std::string& key, double def) {
+        auto it = g.meta_f.find(key);
+        return it == g.meta_f.end() ? def : it->second;
+    }
+    static std::vector<int64_t> meta_arr(const GGUFFile& g, const std::string& key) {
+        auto ia = g.meta_ia.find(key);
+        if (ia != g.meta_ia.end()) return ia->second;
+        auto it = g.meta_i.find(key);
+        if (it != g.meta_i.end()) return {it->second};
+        return {};
+    }
+    // ---- Wave-12B: GGUF Q4_0 -> GGML_Q4_0_P (pageable host staging only; exact same dequant values) ----
+    // Q4_0 block (18 B): fp16 d, qs[16]; element j = (qs[j] & 15) - 8, element j + 16 = (qs[j] >> 4) - 8.
+    // Q4_0_P (launch_gemv_q40p_esimd): plane 1 = [K/32][2 h][2 sub][N] dwords whose byte j packs elements
+    // h*16 + sub*8 + j (low nibble) and + 4 (high nibble), offset-8 nibbles; plane 2 = [K/32][N] fp16 scales.
+    static bool q40p_eligible(const TensorInfo& ti) {
+        return ti.type == GGML_Q4_0 && ti.n_dims == 2 && ti.host_ptr && ti.ne[0] >= 256 && ti.ne[0] % 256 == 0 &&
+               ti.ne[1] >= 32 && ti.ne[1] % 32 == 0;
+    }
+    static void q40_rows_to_q40p(const TensorInfo& ti, int dst_row0, int N, uint8_t* dst) {
+        const int K = static_cast<int>(ti.ne[0]);
+        const int n_rows = static_cast<int>(ti.ne[1]);
+        const int nb = K / 32;
+        uint8_t* qs = dst;
+        uint8_t* sc = dst + static_cast<size_t>(N) * static_cast<size_t>(K / 2);
+        for (int r = 0; r < n_rows; ++r) {
+            const int gr = dst_row0 + r;
+            const uint8_t* row = ti.host_ptr + static_cast<size_t>(r) * static_cast<size_t>(nb) * 18u;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + static_cast<size_t>(b) * 18u;
+                uint8_t qv[32];
+                for (int i = 0; i < 16; ++i) {
+                    qv[i] = static_cast<uint8_t>(blk[2 + i] & 15u);
+                    qv[i + 16] = static_cast<uint8_t>(blk[2 + i] >> 4);
+                }
+                const size_t si = (static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(gr)) * 2u;
+                sc[si] = blk[0];
+                sc[si + 1] = blk[1];
+                for (int h = 0; h < 2; ++h) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const size_t qi = (static_cast<size_t>((b * 2 + h) * 2 + sub) * static_cast<size_t>(N) +
+                                           static_cast<size_t>(gr)) * 4u;
+                        for (int j = 0; j < 4; ++j) {
+                            const int base = h * 16 + sub * 8 + j;
+                            qs[qi + static_cast<size_t>(j)] = static_cast<uint8_t>(qv[base] | (qv[base + 4] << 4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // One Q4_0_P weight from one or more Q4_0 tensors with the same K, stacked by output rows.
+    static DevWeight upload_q40p(DeviceContext& dev, const std::vector<const TensorInfo*>& parts,
+                                 std::vector<uint8_t>& stage) {
+        const int K = static_cast<int>(parts.front()->ne[0]);
+        int N = 0;
+        for (const TensorInfo* t : parts) N += static_cast<int>(t->ne[1]);
+        DevWeight w;
+        w.type = GGML_Q4_0_P;
+        w.N = N;
+        w.K = K;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(w.type, static_cast<uint64_t>(K));
+        w.expert_bytes = w.row_bytes * static_cast<size_t>(N);
+        w.nbytes = w.expert_bytes;
+        if (stage.size() < w.nbytes) stage.resize(w.nbytes);
+        int row0 = 0;
+        for (const TensorInfo* t : parts) {
+            q40_rows_to_q40p(*t, row0, N, stage.data());
+            row0 += static_cast<int>(t->ne[1]);
+        }
+        w.ptr = dev.alloc_dev<uint8_t>(w.nbytes);
+        dev.q.memcpy(w.ptr, stage.data(), w.nbytes).wait();   // pageable source: wait before the stage is reused
+        return w;
+    }
+
+    [[noreturn]] static void fail(const std::string& what) {
+        throw std::invalid_argument("gemma4-assistant drafter: " + what);
+    }
+
+    Gemma4Mtp(DeviceContext& dev, const std::string& gguf_path, const Gemma4MtpTargetInfo& tgt) : path(gguf_path) {
+        GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
+        auto arch_it = g.meta_s.find("general.architecture");
+        const std::string arch = arch_it == g.meta_s.end() ? "" : arch_it->second;
+        if (arch != "gemma4-assistant") fail("general.architecture is '" + arch + "', expected 'gemma4-assistant'");
+        const std::string A = arch + ".";
+
+        const int64_t n_layer = meta_int(g, A + "block_count", -1);
+        if (n_layer != N_LAYERS) fail("block_count " + std::to_string(n_layer) + " != 4");
+        const int64_t nextn = meta_int(g, A + "nextn_predict_layers", n_layer);
+        if (nextn != n_layer) fail("nextn_predict_layers " + std::to_string(nextn) + " != block_count");
+        n_embd = static_cast<int>(meta_int(g, A + "embedding_length", -1));
+        n_embd_tgt = static_cast<int>(meta_int(g, A + "embedding_length_out", -1));
+        n_heads = static_cast<int>(meta_int(g, A + "attention.head_count", -1));
+        n_ff = static_cast<int>(meta_int(g, A + "feed_forward_length", -1));
+        swa_window = static_cast<int>(meta_int(g, A + "attention.sliding_window", tgt.swa_window));
+        rms_eps = static_cast<float>(meta_float(g, A + "attention.layer_norm_rms_epsilon", tgt.rms_eps));
+        const int key_len = static_cast<int>(meta_int(g, A + "attention.key_length", 512));
+        const int val_len = static_cast<int>(meta_int(g, A + "attention.value_length", key_len));
+        const int key_len_swa = static_cast<int>(meta_int(g, A + "attention.key_length_swa", 256));
+        const int val_len_swa = static_cast<int>(meta_int(g, A + "attention.value_length_swa", key_len_swa));
+        const int rope_dim = static_cast<int>(meta_int(g, A + "rope.dimension_count", key_len));
+        const int rope_dim_swa = static_cast<int>(meta_int(g, A + "rope.dimension_count_swa", key_len_swa));
+        const float theta = static_cast<float>(meta_float(g, A + "rope.freq_base", 1000000.0));
+        const float theta_swa = static_cast<float>(meta_float(g, A + "rope.freq_base_swa", 10000.0));
+        const std::vector<int64_t> kv_heads = meta_arr(g, A + "attention.head_count_kv");
+        const std::vector<int64_t> swa_pat = meta_arr(g, A + "attention.sliding_window_pattern");
+
+        if (n_embd <= 0 || n_heads <= 0 || n_ff <= 0) fail("missing embedding_length / head_count / feed_forward_length");
+        if (n_embd_tgt != tgt.n_embd)
+            fail("embedding_length_out " + std::to_string(n_embd_tgt) + " != target n_embd " + std::to_string(tgt.n_embd));
+        if (key_len != val_len || key_len_swa != val_len_swa) fail("key_length != value_length");
+        if (swa_window != tgt.swa_window)
+            fail("sliding_window " + std::to_string(swa_window) + " != target " + std::to_string(tgt.swa_window));
+
+        const TensorInfo& te = g.require("token_embd.weight");
+        vocab = static_cast<int>(te.ne[1]);
+        if (static_cast<int64_t>(te.ne[0]) != n_embd) fail("token_embd width != embedding_length");
+        if (vocab != tgt.vocab) fail("vocab " + std::to_string(vocab) + " != target vocab " + std::to_string(tgt.vocab));
+        const TensorInfo& pre = g.require("nextn.pre_projection.weight");
+        if (pre.ne[0] != static_cast<uint64_t>(2 * n_embd_tgt) || pre.ne[1] != static_cast<uint64_t>(n_embd))
+            fail("nextn.pre_projection.weight shape != [2 * n_embd_out, n_embd]");
+        const TensorInfo& post = g.require("nextn.post_projection.weight");
+        if (post.ne[0] != static_cast<uint64_t>(n_embd) || post.ne[1] != static_cast<uint64_t>(n_embd_tgt))
+            fail("nextn.post_projection.weight shape != [n_embd, n_embd_out]");
+
+        // Shared KV (llama-model.cpp gemma4-assistant share(): SWA -> target n_layer-2, full -> target n_layer-1).
+        kv_swa = tgt.swa_kv;
+        kv_full = tgt.full_kv;
+        if (!kv_swa.is_swa || kv_full.is_swa) fail("target layers n_layer-2 / n_layer-1 are not SWA / full attention");
+
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+        std::vector<uint8_t> pstage;   // Q4_0_P staging (pageable)
+        const MappedFile* mf = &g.file;
+        const bool planar = env_flag("B70_GEMMA4_MTP_PLANAR", true);
+        auto up2d = [&](const TensorInfo& ti) {
+            return (planar && q40p_eligible(ti)) ? upload_q40p(dev, {&ti}, pstage) : dev.upload_weight(ti, stage, mf);
+        };
+        // Shortlist: rows [0, S) of the tied head are contiguous in the GGUF, so a row slice is exact for them.
+        lm_rows = vocab;
+        const int shortlist = env_int("B70_GEMMA4_MTP_SHORTLIST", 0);
+        if (shortlist >= 32 && shortlist < vocab) lm_rows = shortlist & ~31;
+        tok_embd = lm_rows < vocab ? dev.upload_weight_row_slice(te, 0, lm_rows, stage, mf)
+                                   : dev.upload_weight(te, stage, mf);
+        if (env_flag("B70_GEMMA4_MTP_LM_PLANAR", true) && tok_embd.type == GGML_Q6_K) {
+            struct TmpFree {
+                DeviceContext& d;
+                uint8_t* p = nullptr;
+                ~TmpFree() { if (p) { try { d.q.wait(); sycl::free(p, d.ctx); } catch (...) {} } }
+            } tf{dev};
+            size_t tmp_cap = 0;
+            repack_kquant_dev_weight(dev, tok_embd, tf.p, tmp_cap, /*q6k=*/true, /*q5k=*/false, /*q4k=*/false);
+        }
+        pre_proj = up2d(pre);
+        post_proj = up2d(post);
+        output_norm = dev.upload_f32(g.require("output_norm.weight"));
+        if (const TensorInfo* rf = g.find("rope_freqs.weight")) rope_freqs = dev.upload_f32(*rf);
+        if (g.find("blk.0.attn_k.weight") || g.find("blk.0.attn_v.weight"))
+            fail("assistant carries attn_k/attn_v; expected a shared-KV drafter");
+
+        int max_q = 0;
+        for (int l = 0; l < N_LAYERS; ++l) {
+            Layer& lw = layers[l];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const TensorInfo& wq = g.require(p + "attn_q.weight");
+            if (wq.ne[0] != static_cast<uint64_t>(n_embd) || wq.ne[1] % static_cast<uint64_t>(n_heads) != 0)
+                fail(p + "attn_q.weight shape");
+            lw.head_dim = static_cast<int>(wq.ne[1] / static_cast<uint64_t>(n_heads));
+            lw.is_swa = static_cast<size_t>(l) < swa_pat.size() ? swa_pat[static_cast<size_t>(l)] != 0
+                                                                 : lw.head_dim == key_len_swa;
+            const int want_hd = lw.is_swa ? key_len_swa : key_len;
+            if (lw.head_dim != want_hd)
+                fail(p + "head_dim " + std::to_string(lw.head_dim) + " != " + std::to_string(want_hd));
+            const Gemma4MtpKvView& kv = lw.is_swa ? kv_swa : kv_full;
+            lw.n_kv_heads = kv.n_kv_heads;
+            if (static_cast<size_t>(l) < kv_heads.size() && kv_heads[static_cast<size_t>(l)] != kv.n_kv_heads)
+                fail(p + "head_count_kv " + std::to_string(kv_heads[static_cast<size_t>(l)]) +
+                     " != shared target layer's " + std::to_string(kv.n_kv_heads));
+            if (kv.head_dim != lw.head_dim) fail(p + "head_dim does not match the shared target layer");
+            if (kv.n_kv_heads <= 0 || n_heads % kv.n_kv_heads != 0) fail(p + "n_heads not a multiple of n_kv_heads");
+            lw.rope_dim = lw.is_swa ? rope_dim_swa : rope_dim;
+            lw.rope_theta = lw.is_swa ? theta_swa : theta;
+            if (!lw.is_swa && !rope_freqs) fail("full-attention layer without rope_freqs.weight");
+            max_q = std::max(max_q, n_heads * lw.head_dim);
+
+            lw.attn_norm = dev.upload_f32(g.require(p + "attn_norm.weight"));
+            lw.q_norm = dev.upload_f32(g.require(p + "attn_q_norm.weight"));
+            lw.post_attn_norm = dev.upload_f32(g.require(p + "post_attention_norm.weight"));
+            lw.ffn_norm = dev.upload_f32(g.require(p + "ffn_norm.weight"));
+            lw.post_ffn_norm = dev.upload_f32(g.require(p + "post_ffw_norm.weight"));
+            lw.out_scale = dev.upload_f32(g.require(p + "layer_output_scale.weight"));
+            lw.wq = up2d(wq);
+            lw.wo = up2d(g.require(p + "attn_output.weight"));
+            const TensorInfo& gate = g.require(p + "ffn_gate.weight");
+            if (gate.ne[1] != static_cast<uint64_t>(n_ff)) fail(p + "ffn_gate.weight rows != feed_forward_length");
+            const TensorInfo& up = g.require(p + "ffn_up.weight");
+            if (up.ne[0] != gate.ne[0] || up.ne[1] != gate.ne[1]) fail(p + "ffn_up.weight shape != ffn_gate.weight");
+            lw.fused_gu = planar && env_flag("B70_GEMMA4_MTP_FUSE_GU", true) && q40p_eligible(gate) &&
+                          q40p_eligible(up);
+            if (lw.fused_gu) {
+                lw.wgu = upload_q40p(dev, {&gate, &up}, pstage);
+            } else {
+                lw.wgate = up2d(gate);
+                lw.wup = up2d(up);
+            }
+            lw.wdown = up2d(g.require(p + "ffn_down.weight"));
+        }
+
+        d_ids = dev.alloc_dev<int32_t>(MAX_DRAFT + 1);
+        d_xh = dev.alloc_dev<float>(static_cast<size_t>(2) * n_embd_tgt);
+        d_h = dev.alloc_dev<float>(static_cast<size_t>(n_embd_tgt));
+        d_x = dev.alloc_dev<float>(static_cast<size_t>(n_embd));
+        d_norm = dev.alloc_dev<float>(static_cast<size_t>(n_embd));
+        d_tmp = dev.alloc_dev<float>(static_cast<size_t>(n_embd));
+        d_q = dev.alloc_dev<float>(static_cast<size_t>(max_q));
+        d_attn = dev.alloc_dev<float>(static_cast<size_t>(max_q));
+        d_gate = dev.alloc_dev<float>(static_cast<size_t>(2) * n_ff);   // [gate | up] when fused
+        d_up = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
+        d_act = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
+        d_logits = dev.alloc_dev<float>(static_cast<size_t>(lm_rows));
+        dev.q.wait_and_throw();   // every upload done before the mapping closes
+    }
+
+    // Load summary for the [Gemma4] spec line.
+    std::string layout_summary() const {
+        const Layer& l0 = layers[0];
+        std::string s = std::string("lm=") + ggml_type_name(tok_embd.type) + "x" + std::to_string(lm_rows) +
+                        " proj=" + ggml_type_name(pre_proj.type) + " q=" + ggml_type_name(l0.wq.type) +
+                        " o=" + ggml_type_name(l0.wo.type);
+        s += l0.fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(l0.wgu.type)
+                         : std::string(" gate/up=") + ggml_type_name(l0.wgate.type);
+        s += std::string(" down=") + ggml_type_name(l0.wdown.type);
+        return s;
+    }
+
+    // Draft k tokens after `pending_tok` (to be written by the target at position P = cur_pos) using d_h, which
+    // the caller filled with the target's post-output_norm hidden row of the token before. Writes out_drafts[0..k).
+    // One host sync. target_emb = the TARGET's token_embd (row-major, never repacked).
+    // pr (B70_PROF=1 only, else nullptr): mtp_draft_proj / mtp_draft_layers / mtp_draft_lmhead buckets.
+    void draft(sycl::queue& q, const DevWeight& target_emb, int32_t pending_tok, int P, int k, int32_t* out_drafts,
+               ProfAccum* pr = nullptr) {
+        if (k <= 0) return;
+        if (k > MAX_DRAFT) throw std::invalid_argument("gemma4 MTP: draft depth > 4");
+        if (P <= 0) throw std::invalid_argument("gemma4 MTP: nothing in the target KV to attend to");
+        const float emb_scale = std::sqrt(static_cast<float>(n_embd_tgt));
+        h_pending_tok = pending_tok;
+        q.memcpy(d_ids, &h_pending_tok, sizeof(int32_t));
+        for (int s = 0; s < k; ++s) {
+            // x0 = target.tok_embd[tok] * sqrt(n_embd_target); xh = [x0, h]
+            {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_proj");
+                launch_embed_lookup(q, target_emb.type, target_emb.ptr, d_ids + s, d_xh, 1, n_embd_tgt, emb_scale);
+                q.memcpy(d_xh + n_embd_tgt, d_h, static_cast<size_t>(n_embd_tgt) * sizeof(float));
+                launch_gemm(q, pre_proj.type, pre_proj.ptr, d_xh, d_x, n_embd, 2 * n_embd_tgt, 1);
+            }
+            Gemma4ProfSpan layers_span(q, pr, "mtp_draft_layers");
+            for (int l = 0; l < N_LAYERS; ++l) {
+                const Layer& lw = layers[l];
+                const Gemma4MtpKvView& kv = lw.is_swa ? kv_swa : kv_full;
+                const int q_dim = n_heads * lw.head_dim;
+                launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, 1, n_embd, rms_eps);
+                launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, n_embd, 1);
+                launch_head_rmsnorm(q, d_q, lw.q_norm, 1, n_heads, lw.head_dim, rms_eps);
+                launch_rope(q, d_q, 1, n_heads, lw.head_dim, lw.rope_dim, P, lw.rope_theta, true,
+                            lw.is_swa ? nullptr : rope_freqs);
+                // Row at pos0 = P - 1 reads cells [0, P); a window of swa_window - 1 gives llama's mask for a query
+                // at P (p - p0 < n_swa) over the cells that exist.
+                const int win = lw.is_swa ? swa_window - 1 : 0;
+                if (kv.k_q8) {
+                    launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn,
+                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win);
+                } else {
+                    launch_gqa_attn_impl<false>(q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn,
+                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win);
+                }
+                launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);
+                launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, 1, n_embd, rms_eps);
+                launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
+                launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, 1, n_embd, rms_eps);
+                if (lw.fused_gu) {
+                    launch_gemm(q, lw.wgu.type, lw.wgu.ptr, d_norm, d_gate, 2 * n_ff, n_embd, 1);
+                    launch_geglu(q, d_gate, d_gate + n_ff, d_act, 1, n_ff);
+                } else {
+                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, n_ff, n_embd, 1);
+                    launch_gemm(q, lw.wup.type, lw.wup.ptr, d_norm, d_up, n_ff, n_embd, 1);
+                    launch_geglu(q, d_gate, d_up, d_act, 1, n_ff);
+                }
+                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, n_embd, n_ff, 1);
+                launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, 1, n_embd, rms_eps);
+                launch_add_inplace(q, d_x, d_norm, static_cast<size_t>(n_embd));
+                launch_scale_by_dev_scalar(q, d_x, lw.out_scale, static_cast<size_t>(n_embd));
+            }
+            launch_rmsnorm(q, d_x, output_norm, d_norm, 1, n_embd, rms_eps);
+            layers_span.end();
+            {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_lmhead");
+                launch_gemm(q, tok_embd.type, tok_embd.ptr, d_norm, d_logits, lm_rows, n_embd, 1);
+                launch_argmax(q, d_logits, lm_rows, d_ids + s + 1);
+            }
+            if (s + 1 < k) {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_proj");
+                launch_gemm(q, post_proj.type, post_proj.ptr, d_norm, d_h, n_embd_tgt, n_embd, 1);
+            }
+        }
+        q.memcpy(out_drafts, d_ids + 1, static_cast<size_t>(k) * sizeof(int32_t));
+        q.wait_and_throw();
+    }
+};
+
+} // namespace b70

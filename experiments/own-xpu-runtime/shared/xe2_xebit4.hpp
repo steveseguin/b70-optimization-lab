@@ -579,15 +579,16 @@ inline bool moe_enabled() {
 }
 
 // ---------------------------------------------------------------------------
-// Cliff 2: one exact shared-expert prep + two independent 128-GRF row halves.
-// Each physical WG handles rows [0,4) or [4,M). Its per-row K loop, unpack,
+// Cliff 2: one exact shared-expert prep plus independent 128-GRF row groups.
+// Each physical WG handles at most four rows. Its per-row K loop, unpack,
 // accumulation, and ascending KS reduction are source-equivalent to M=1.
 // ---------------------------------------------------------------------------
 
-template <int M_CONST>
+template <int M_CONST, int SFF>
 struct ShexpPrepW8GKernel {
     static_assert(M_CONST >= 1 && M_CONST <= 8);
-    static constexpr int SFF = 512;
+    static_assert(SFF == 128 || SFF == 256 || SFF == 512);
+    static constexpr int N_BLKS = SFF / 128;
     static constexpr int E = 2048;
     const float* act_in;
     const int8_t* signs;
@@ -627,9 +628,9 @@ struct ShexpPrepW8GKernel {
         }
 
         // Exactly the production FWHT function and sign order. No redundant copy in E/NT WGs.
-        for (int idx = lid; idx < 4 * M_CONST; idx += 8) {
-            const int m = idx / 4;
-            const int blk = idx % 4;
+        for (int idx = lid; idx < N_BLKS * M_CONST; idx += 8) {
+            const int m = idx / N_BLKS;
+            const int blk = idx % N_BLKS;
             const int k0 = blk * 128;
             const es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + k_sign_off + k0);
             es::simd<float, 128> v = es::block_load<float, 128>(act_in + static_cast<size_t>(m) * SFF + k0, al);
@@ -652,15 +653,14 @@ struct ShexpPrepW8GKernel {
     }
 };
 
-template <int ROWS>
+template <int ROWS, int SFF>
 SYCL_ESIMD_FUNCTION inline void shexp_down_rows_w8g(
     const uint32_t* qp, const uint16_t* up, const float* dr,
     const float* act_rot, const float* gate, float* dst,
-    int first, int n0, int ks, int E
+    int first, int n0, int lt, int ks, int E
 ) {
     constexpr int NT = 16;
-    constexpr int KS = 8;
-    constexpr int SFF = 512;
+    constexpr int KS = SFF / 64;
     es::simd<float, NT> acc[ROWS];
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
@@ -730,14 +730,14 @@ SYCL_ESIMD_FUNCTION inline void shexp_down_rows_w8g(
         if (g < 3) { qw0 = qw0_n; qw1 = qw1_n; }
     }
 
-    const uint32_t base = static_cast<uint32_t>(ks * ROWS * NT * sizeof(float));
+    const uint32_t base = static_cast<uint32_t>((lt * KS + ks) * ROWS * NT * sizeof(float));
     #pragma unroll
     for (int r = 0; r < ROWS; ++r)
         es::slm_block_store<float, NT>(base + r * NT * sizeof(float), acc[r]);
     es::barrier();
     if (ks != 0) return;
     for (int t = 1; t < KS; ++t) {
-        const uint32_t to = static_cast<uint32_t>(t * ROWS * NT * sizeof(float));
+        const uint32_t to = static_cast<uint32_t>((lt * KS + t) * ROWS * NT * sizeof(float));
         #pragma unroll
         for (int r = 0; r < ROWS; ++r)
             acc[r] += es::slm_block_load<float, NT>(to + r * NT * sizeof(float));
@@ -752,9 +752,14 @@ SYCL_ESIMD_FUNCTION inline void shexp_down_rows_w8g(
     }
 }
 
-template <int M_CONST>
+template <int M_CONST, int SFF>
 struct ShexpDownW8GKernel {
-    static_assert(M_CONST >= 6 && M_CONST <= 8);
+    static_assert(M_CONST >= 1 && M_CONST <= 8);
+    static_assert(SFF == 128 || SFF == 256 || SFF == 512);
+    static constexpr int NT = 16;
+    static constexpr int KS = SFF / 64;
+    static constexpr int TPW = 8 / KS;
+    static constexpr int HALVES = M_CONST >= 5 ? 2 : 1;
     const uint32_t* qp;
     const uint16_t* up;
     const float* dr;
@@ -768,22 +773,25 @@ struct ShexpDownW8GKernel {
             sycl::ext::intel::experimental::grf_size<128>};
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        constexpr int NT = 16, KS = 8;
-        es::slm_init(KS * 4 * NT * sizeof(float));
+        es::slm_init(8 * 4 * NT * sizeof(float));
         const int wg = static_cast<int>(it.get_group(0));
-        const int n0 = (wg >> 1) * NT;
-        const int half = wg & 1;
-        const int ks = static_cast<int>(it.get_local_id(0));
-        if constexpr (M_CONST == 6) {
+        const int half = wg % HALVES;
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int lt = lid / KS;
+        const int ks = lid % KS;
+        const int n0 = (wg / HALVES) * TPW * NT + lt * NT;
+        if constexpr (M_CONST < 5) {
+            shexp_down_rows_w8g<M_CONST, SFF>(qp, up, dr, act_rot, gate, dst, 0, n0, lt, ks, E);
+        } else if constexpr (M_CONST == 5 || M_CONST == 6) {
             if (half == 0)
-                shexp_down_rows_w8g<3>(qp, up, dr, act_rot, gate, dst, 0, n0, ks, E);
+                shexp_down_rows_w8g<3, SFF>(qp, up, dr, act_rot, gate, dst, 0, n0, lt, ks, E);
             else
-                shexp_down_rows_w8g<3>(qp, up, dr, act_rot, gate, dst, 3, n0, ks, E);
+                shexp_down_rows_w8g<M_CONST - 3, SFF>(qp, up, dr, act_rot, gate, dst, 3, n0, lt, ks, E);
         } else {
             if (half == 0)
-                shexp_down_rows_w8g<4>(qp, up, dr, act_rot, gate, dst, 0, n0, ks, E);
+                shexp_down_rows_w8g<4, SFF>(qp, up, dr, act_rot, gate, dst, 0, n0, lt, ks, E);
             else
-                shexp_down_rows_w8g<M_CONST - 4>(qp, up, dr, act_rot, gate, dst, 4, n0, ks, E);
+                shexp_down_rows_w8g<M_CONST - 4, SFF>(qp, up, dr, act_rot, gate, dst, 4, n0, lt, ks, E);
         }
     }
 };
@@ -948,23 +956,31 @@ inline void launch_shexp_gu_w8g(
         ShexpGUW8GKernel<MC>{qp, up, dr, X_rot, act_out, sff, K, K / 64}));
 }
 
-// Twin of ShexpDownGateAddXeBit4EsimdKernel<M, 512> at E = 2048. Two launches on an in-order queue: the
-// prep writes act_rot / gate, the down kernel reads them (the caller checks q.is_in_order()).
+// Twin of ShexpDownGateAddXeBit4EsimdKernel<M, SFF> at E = 2048 for SFF = 128/256/512.
+// Two launches on an in-order queue: prep writes act_rot / gate, then the down kernel reads them.
 template <int MC>
 inline void launch_shexp_down_w8g(
     sycl::queue& q, const uint8_t* W, const float* act_in,
     const float* x_cur, const float* w_gate, float* dst,
     const int8_t* signs, float* act_rot, float* gate,
-    int E, int k_sign_off
+    int E, int k_sign_off, int sff
 ) {
-    prof_emit(q.parallel_for(sycl::nd_range<1>(8, 8),
-        ShexpPrepW8GKernel<MC>{act_in, signs, x_cur, w_gate, act_rot, gate, k_sign_off}));
     const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
-    const uint16_t* up = reinterpret_cast<const uint16_t*>(W + b70::xebit4_u_offset(E, 512));
-    const float* dr = reinterpret_cast<const float*>(W + b70::xebit4_d_offset(E, 512));
-    const int nw = 2 * (E / 16);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 8, 8),
-        ShexpDownW8GKernel<MC>{qp, up, dr, act_rot, gate, dst, E}));
+    auto launch_sff = [&](auto tag) {
+        constexpr int SFF = decltype(tag)::value;
+        constexpr int TPW = 8 / (SFF / 64);
+        constexpr int HALVES = MC >= 5 ? 2 : 1;
+        const uint16_t* up = reinterpret_cast<const uint16_t*>(W + b70::xebit4_u_offset(E, SFF));
+        const float* dr = reinterpret_cast<const float*>(W + b70::xebit4_d_offset(E, SFF));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(8, 8),
+            ShexpPrepW8GKernel<MC, SFF>{act_in, signs, x_cur, w_gate, act_rot, gate, k_sign_off}));
+        const int nw = HALVES * (E / (16 * TPW));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 8, 8),
+            ShexpDownW8GKernel<MC, SFF>{qp, up, dr, act_rot, gate, dst, E}));
+    };
+    if (sff == 512) launch_sff(std::integral_constant<int, 512>{});
+    else if (sff == 256) launch_sff(std::integral_constant<int, 256>{});
+    else launch_sff(std::integral_constant<int, 128>{});
 }
 
 // ---------------------------------------------------------------------------
@@ -3555,7 +3571,7 @@ struct MoeDownReduceXeBit4EsimdKernel {
     }
 };
 
-// Fused Shared-Expert Gate+Up+SwiGLU for XeBit4 (M=1..6, reuses X_rot from moe_gate_up!)
+// Fused Shared-Expert Gate+Up+SwiGLU for XeBit4 (M=1..8, reuses X_rot from moe_gate_up!)
 template <int M_CONST, int NT, int KS, bool PIPE = false, bool ROW_SPLIT = false>
 struct ShexpGateUpSwigluXeBit4EsimdKernel {
     const uint32_t* q_pack; // [K/8, 2 * sff]
@@ -3565,10 +3581,9 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
     float* act_out;         // [M_CONST, sff]
     int sff, K, n_urows;
 
-    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
+            sycl::ext::intel::experimental::grf_size<128>
         };
     }
 
@@ -3824,10 +3839,8 @@ inline void launch_xebit4_shexp_gate_up_swiglu(
     if (!reuse_rot) {
         launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
     }
-    // Wave-8C: the (NT, KS) config does not depend on M, so verify mode runs the
-    // whole block (up to 8 rows) in one launch; outside verify, chunks of <= 6.
-    const bool vmode = ::b70::verify_mode_on();
-    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
+    // Honor VerifyScope chunk width (B70_VERIFY_CHUNK) while keeping one chunk through M=8 by default.
+    const int max_ch = ::b70::verify_chunk_cap(8, ::b70::kVerifyChunkMax);
     int off = 0;
     while (off < M) {
         int rem = M - off;
@@ -5676,11 +5689,9 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
     float* dst;             // [M_CONST, E] (added in-place!)
     int E, k_sign_off;
 
-    // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there
-    // (WG = 8 threads). SLM at M_CONST = 8, SFF = 512: 0.5 + 16 + 4 KiB.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
+            sycl::ext::intel::experimental::grf_size<128>
         };
     }
 
@@ -5844,10 +5855,9 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const float* x_cur, const float* w_gate, float* dst,
     int E, int sff, int M
 ) {
-    // Wave-8B VerifyScope: verify mode never refuses M_ver = 7..8, so verify uses the same
-    // family as serial M=1 decode. Wave-8C: one chunk of up to 8 rows (see max_ch below).
+    // All M=1..8 chunks are supported (and M>8 under VerifyScope via chunking); M=7..8 use the paired 128-GRF path.
     const bool vmode = ::b70::verify_mode_on();
-    if (M <= 0 || (M > 6 && !vmode) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
+    if (M <= 0 || (M > 8 && !vmode) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, sff);
     if (meta.had_block != 128) return false;
     const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff);
@@ -5855,30 +5865,24 @@ inline bool launch_xebit4_shexp_down_gate_add_esimd(
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_down + xebit4_u_offset(E, sff));
     const float*    dr = reinterpret_cast<const float*>(W_down + xebit4_d_offset(E, sff));
     constexpr size_t wg = 8u;
-    // Wave-8C: the K-split (KS = sff/64) does not depend on M, so verify mode runs
-    // the whole block (up to 8 rows) in one launch; outside verify, <= 6 rows.
-    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
-    // Wave-8G: 6..8-row chunks at sff = 512 run one 8-thread prep (16 gate dot partials + sigmoid + FWHT once per
-    // row) and paired 128-GRF down halves; same per-row arithmetic as this kernel. Two in-order launches.
-    const bool w8g_ok = w8g_xebit4::shexp_enabled() && sff == 512 && E == 2048 && q.is_in_order();
+    const int max_ch = ::b70::verify_chunk_cap(8, ::b70::kVerifyChunkMax);
+    // M=7..8 run one exact prep plus paired 128-GRF down tiles for every TP width.
+    const bool w8g_ok = w8g_xebit4::shexp_enabled() && w_gate != nullptr && E == 2048 && q.is_in_order();
     for (int off = 0; off < M;) {
         const int ch = (M - off > max_ch) ? max_ch : (M - off);
         const float* act_c = act_in + static_cast<size_t>(off) * static_cast<size_t>(sff);
-        const float* xc_c  = x_cur  + static_cast<size_t>(off) * static_cast<size_t>(E);
+        const float* xc_c  = x_cur ? (x_cur + static_cast<size_t>(off) * static_cast<size_t>(E)) : nullptr;
         float* dst_c       = dst    + static_cast<size_t>(off) * static_cast<size_t>(E);
-        if (w8g_ok && ch >= 6 && ch <= 8) {
+        if (w8g_ok && ch >= 7) {
             auto& pool = xebit4_scratch_pool();
             float* act_rot = pool.acquire_w8g_shexp_act_rot(q, static_cast<size_t>(8 * 512));
             float* gate    = pool.acquire_w8g_shexp_gate(q, static_cast<size_t>(8));
-            if (ch == 6) {
-                w8g_xebit4::launch_shexp_down_w8g<6>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
-                                                     E, meta.had_k_off);
-            } else if (ch == 7) {
+            if (ch == 7) {
                 w8g_xebit4::launch_shexp_down_w8g<7>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
-                                                     E, meta.had_k_off);
+                                                     E, meta.had_k_off, sff);
             } else {
                 w8g_xebit4::launch_shexp_down_w8g<8>(q, W_down, act_c, xc_c, w_gate, dst_c, d_signs, act_rot, gate,
-                                                     E, meta.had_k_off);
+                                                     E, meta.had_k_off, sff);
             }
             off += ch;
             continue;

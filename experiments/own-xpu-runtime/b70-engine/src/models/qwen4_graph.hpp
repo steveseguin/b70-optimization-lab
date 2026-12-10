@@ -1072,6 +1072,7 @@ public:
     int mtp_shortlist_size = 0;
     bool tp_local_mtp = false;
     bool pipelined_prefill_enabled = false;
+    bool tp_p2p_prefill = false;  // Wave-11A: flat full-chunk TP prefill over the direct GPU P2P allreduce
     int prefill_chunk_cap = MAX_PREFILL_CHUNK;
     int prefill_mb_cap = MAX_PREFILL_CHUNK;
     int raw_ring_cap = RAW_RING;
@@ -1720,23 +1721,7 @@ public:
         mtp_shortlist_size = use_mtp_shortlist ? mtp_shortlist_req : 0;
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
-        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        if (pipelined_prefill_enabled) {
-            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
-            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
-        } else if (tp == 1 && wide_slots == 1) {
-            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
-            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
-            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            prefill_mb_cap = prefill_chunk_cap;
-        } else {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK;
-            prefill_mb_cap = MAX_PREFILL_CHUNK;
-        }
+        configure_prefill_caps();
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
         }
@@ -2868,23 +2853,7 @@ public:
 
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         tp_local_mtp = (tp > 1) && (mtp_draft > 0) && has_mtp && env_flag("B70_TP_LOCAL_MTP", true);
-        pipelined_prefill_enabled = (tp > 1) && (wide_slots == 1) && env_flag("B70_TP_PIPELINED_PREFILL", true);
-        if (pipelined_prefill_enabled) {
-            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
-            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
-            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
-        } else if (tp == 1 && wide_slots == 1) {
-            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
-            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
-            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
-            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
-            prefill_mb_cap = prefill_chunk_cap;
-        } else {
-            prefill_chunk_cap = MAX_PREFILL_CHUNK;
-            prefill_mb_cap = MAX_PREFILL_CHUNK;
-        }
+        configure_prefill_caps();
         H_k = cfg.ssm_group_count;
         H_v = cfg.ssm_time_step_rank;
         S   = cfg.ssm_state_size;
@@ -4842,6 +4811,46 @@ private:
         lookup.clear();
         if (lookup.enabled()) {
             lookup.sync(slot_token_history[0].data(), pos);
+        }
+    }
+
+    // Wave-11A: TP prefill schedule. B70_TP_P2P_PREFILL (default 1 when tp > 1, one slot, B70_TP_P2P on and
+    // B70_TP_PIPELINED_PREFILL not explicitly 1) runs each prefill chunk (B70_TP_PREFILL_CHUNK, default 2048,
+    // <= max_ctx) as ONE flat M-row trunk pass: every collective then reduces rk.d_partial, so use_p2p_allreduce()
+    // holds and the direct GPU P2P (+ fused HC combine/norm) path runs instead of the host-staged BCS micro-batch
+    // pipeline (whose sub-slice pointers always fall back to D2H -> CPU -> H2D). Scratch is sized like the TP=1
+    // flat path (prefill_mb_cap = prefill_chunk_cap); d_partial / init_p2p already take prefill_chunk_cap * E.
+    // If init_p2p fails at load the flat chunk still runs, over the host path (allreduce.init holds mb_cap * E).
+    // B70_TP_P2P_PREFILL=0 restores the legacy pipelined BCS prefill.
+    void configure_prefill_caps() {
+        const bool pipe_explicit = std::getenv("B70_TP_PIPELINED_PREFILL") != nullptr &&
+                                   env_flag("B70_TP_PIPELINED_PREFILL", false);
+        tp_p2p_prefill = (tp > 1) && (tp <= TP_MAX_RANKS) && (wide_slots == 1) && tp_p2p_env_enabled() &&
+                         !pipe_explicit && env_flag("B70_TP_P2P_PREFILL", true);
+        pipelined_prefill_enabled = !tp_p2p_prefill && (tp > 1) && (wide_slots == 1) &&
+                                    env_flag("B70_TP_PIPELINED_PREFILL", true);
+        if (tp_p2p_prefill) {
+            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+            prefill_mb_cap = prefill_chunk_cap;
+            return;
+        }
+        if (pipelined_prefill_enabled) {
+            const int req_tp = env_int("B70_TP_PREFILL_CHUNK", MAX_PREFILL_CHUNK_TP);
+            const int clamped_tp = std::max(MAX_PREFILL_CHUNK, std::min(req_tp, MAX_PREFILL_CHUNK_TP));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped_tp, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+            const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+            prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
+        } else if (tp == 1 && wide_slots == 1) {
+            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
+            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
+            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
+            prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+            prefill_mb_cap = prefill_chunk_cap;
+        } else {
+            prefill_chunk_cap = MAX_PREFILL_CHUNK;
+            prefill_mb_cap = MAX_PREFILL_CHUNK;
         }
     }
 
@@ -6820,7 +6829,7 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
-                if ((!wide || vmode) && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 6 &&
+                if ((!wide || vmode) && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 8 &&
                     (sff == 512 || sff == 256 || sff == 128) && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(

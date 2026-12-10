@@ -7,15 +7,23 @@
 //     -> per-expert ffn_down_exps.scale -> fused gate_up_exps GeGLU -> down_exps -> post_ffw_norm_2
 //     merged with parallel dense FFN (post_ffw_norm_1) -> post_ffw_norm!
 //   - Xe2 XMX DPAS exact-split prefill & Native Wide Batching (B <= 32 concurrent sequences)!
+//   - Wave-13B: tensor parallel TP = 2 / 4 (one sequence): heads, dense FFN columns and experts split over the cards,
+//     replicated router / norms / residual, ONE FP32 allreduce per attention half and ONE per FFN half (the MoE layer
+//     packs [dense partial | MoE partial] into a single 2 * M * E collective, each branch summed before its own
+//     post-norm). Direct GPU P2P (TPAllReduce::init_p2p, B70_TP_P2P / --p2p) with the host AVX-512F path as the
+//     fallback; both sum in the same pairwise order, so P2P is 0-ULP against --p2p off. lm_head, sampler and the
+//     gemma4-assistant MTP drafter stay on rank 0 (the drafter's two shared K/V layers run whole on rank 0).
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
+#include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_gemma4_moe_esimd.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "../../../shared/xe2_vmm_kv.hpp"
 #endif
+#include "gemma4_mtp.hpp"
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
@@ -23,12 +31,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -48,8 +58,10 @@ public:
         int kv_source = 0;
         int head_dim = 256;
         int rope_dim = 256;
-        int n_kv_heads = 8;
-        int n_ff = 0;
+        int n_kv_heads = 8;      // this rank's K/V heads (all of them at TP = 1 and on a rank-0 whole layer)
+        int n_heads = 0;         // this rank's query heads (cfg.n_heads at TP = 1)
+        bool attn_skip = false;  // TP > 1: the layer's attention runs whole on rank 0; this rank adds a zero partial
+        int n_ff = 0;            // this rank's dense FFN columns
         float rope_theta = 10000.0f;
 
         float* attn_norm = nullptr;
@@ -113,7 +125,47 @@ public:
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
 
-    DeviceContext dev;
+    // devs[r] = card of rank r. Rank 0 owns lm_head, the sampler, the MTP drafter, PLE and the VMM KV; its per-rank
+    // state is the plain members below, ranks 1.. live in peers (same member names, see run_layers).
+    std::vector<DeviceContext> devs;
+    DeviceContext& dev;      // devs[0]
+    int tp = 1;
+    int exp_local = 0;       // experts per rank (expert_count at TP = 1)
+
+    struct PeerRank {
+        std::vector<Layer> layers;
+        DevWeight tok_embd;
+        float* rope_freqs = nullptr;
+        int32_t* d_tokens = nullptr;
+        int32_t* d_slots = nullptr;   // never allocated: TP > 1 runs one sequence (no wide path)
+        int32_t* d_pos = nullptr;
+        float* d_x = nullptr;
+        float* d_norm = nullptr;
+        float* d_tmp = nullptr;
+        float* d_dense_out = nullptr;
+        float* d_moe_out = nullptr;
+        float* d_q = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_attn = nullptr;
+        float* d_gate = nullptr;
+        float* d_up = nullptr;
+        float* d_act = nullptr;
+        float* d_router_logits = nullptr;
+        int32_t* d_exp_ids = nullptr;
+        float* d_exp_wts = nullptr;
+        float* d_moe_act = nullptr;
+        int32_t* d_exp_ids_loc = nullptr;
+        TpP2pDoubleBuffer p2p_partial;
+        float* d_partial = nullptr;
+    };
+    std::vector<PeerRank> peers;   // ranks 1 .. tp-1 (raw pointers into devs[r]'s allocations)
+    TPAllReduce allreduce;          // declared after devs: released (destructor) while every queue is drained
+    bool tp_p2p_req = false;        // tp > 1 && B70_TP_P2P: two-phase d_partial allocated
+    bool tp_p2p_on = false;         // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
+    bool mtp_kv_rank0 = false;      // TP > 1: the drafter's shared K/V layers (and their readers) run whole on rank 0
+    size_t partial_elems = 0;       // FP32 elements per d_partial phase: (MoE ? 2 : 1) * MAX_PREFILL_CHUNK * E
+
     DevWeight tok_embd;
     DevWeight lm_head;
     float* output_norm = nullptr;
@@ -159,9 +211,19 @@ public:
     int32_t* d_exp_ids = nullptr;
     float* d_exp_wts = nullptr;
     float* d_moe_act = nullptr;
+    int32_t* d_exp_ids_loc = nullptr;   // TP > 1 (ESIMD MoE): d_exp_ids - e_lo, so foreign experts fall outside [0, E_loc)
+    TpP2pDoubleBuffer p2p_partial;      // TP > 1, P2P: two partial_elems phases
+    float* d_partial = nullptr;         // TP > 1: always p2p_partial.cur() with P2P (never cached across an allreduce)
 
     Gemma4Graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
-        : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv) {
+        : Gemma4Graph(gguf, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots, false) {}
+
+    // cards: one per TP rank (TP = cards.size()). want_mtp_kv_rank0: a gemma4-assistant drafter will be attached
+    // (TP > 1 then keeps its two shared K/V layers whole on rank 0, so the drafter needs no K/V communication).
+    Gemma4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots,
+                bool want_mtp_kv_rank0)
+        : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv),
+          dev(open_devices(cards)) {
         if (cfg.shared_kv_layers < 0 || cfg.shared_kv_layers >= cfg.n_layers) {
             throw std::runtime_error("Gemma4Graph: invalid shared_kv_layers=" + std::to_string(cfg.shared_kv_layers));
         }
@@ -170,23 +232,30 @@ public:
         has_moe = (cfg.expert_count > 0);
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         max_ctx = slot_ctx;
+        tp = static_cast<int>(devs.size());
+        exp_local = has_moe ? cfg.expert_count / tp : 0;
+        mtp_kv_rank0 = tp > 1 && want_mtp_kv_rank0;
+        if (tp > 1) validate_tp(gguf, num_slots);
 
-        auto gpus = enumerate_intel_gpus();
-        if (card < 0 || card >= static_cast<int>(gpus.size())) {
-            throw std::runtime_error("Invalid GPU card index " + std::to_string(card));
-        }
-        dev = DeviceContext(gpus[card], card);
         const char* fuse_env = std::getenv("B70_GEMMA4_FUSE_SHARED_KV_NORM");
-        fuse_shared_kv_norm = dev.q.is_in_order() && !(fuse_env && fuse_env[0] == '0' && fuse_env[1] == '\0');
+        fuse_shared_kv_norm = all_queues_in_order() && !(fuse_env && fuse_env[0] == '0' && fuse_env[1] == '\0');
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         const MappedFile* mf = &gguf.file;
+        // Like Qwen35Graph: only the last rank to read a tensor passes the mapping (TP = 1: rank 0 always does).
+        auto mf_for = [&](int r) { return r == tp - 1 ? mf : nullptr; };
 
-        tok_embd = dev.upload_weight(gguf.require("token_embd.weight"), stage, mf);
+        peers.resize(static_cast<size_t>(tp - 1));
+        const TensorInfo& emb_ti = gguf.require("token_embd.weight");
+        tok_embd = dev.upload_weight(emb_ti, stage, mf_for(0));
+        for (int r = 1; r < tp; ++r) peer(r).tok_embd = devs[r].upload_weight(emb_ti, stage, mf_for(r));
         output_norm = dev.upload_f32(gguf.require("output_norm.weight"));
         if (const TensorInfo* out_w = gguf.find("output.weight")) lm_head = dev.upload_weight(*out_w, stage, mf);
         else                                                      lm_head = tok_embd;
-        if (const TensorInfo* rf = gguf.find("rope_freqs.weight")) rope_freqs = dev.upload_f32(*rf);
+        if (const TensorInfo* rf = gguf.find("rope_freqs.weight")) {
+            rope_freqs = dev.upload_f32(*rf);
+            for (int r = 1; r < tp; ++r) peer(r).rope_freqs = devs[r].upload_f32(*rf);
+        }
 
         if (has_ple) {
             const int64_t total_dim = static_cast<int64_t>(cfg.n_layers) * cfg.n_embd_per_layer;
@@ -224,9 +293,6 @@ public:
             ple_proj_norm = dev.upload_f32(pn_ti);
         }
 
-        int max_q_dim = 0, max_kv_dim = 0, max_ff = cfg.n_ff;
-        const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
-
         layers.resize(cfg.n_layers);
         for (int l = 0; l < cfg.n_layers; ++l) {
             auto& lw = layers[l];
@@ -252,33 +318,30 @@ public:
                 lw.kv_source = src;
             }
         }
+        // TP > 1: every rank gets the layer map; heads / K/V heads / FFN columns become per-rank below. With a drafter
+        // the K/V layers it shares (and every layer reading them) run whole on rank 0 and are skipped elsewhere.
+        std::vector<char> whole_on_rank0(static_cast<size_t>(cfg.n_layers), 0);
+        if (mtp_kv_rank0 && cfg.n_layers >= 2) {
+            const int s_swa = layers[cfg.n_layers - 2].kv_source, s_full = layers[cfg.n_layers - 1].kv_source;
+            for (int l = 0; l < cfg.n_layers; ++l)
+                whole_on_rank0[l] = (layers[l].kv_source == s_swa || layers[l].kv_source == s_full) ? 1 : 0;
+        }
+        for (int r = 1; r < tp; ++r) peer(r).layers = layers;
+        for (int r = 0; r < tp; ++r) {
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                Layer& lw = rank_layers(r)[l];
+                const bool whole = tp == 1 || (r == 0 && whole_on_rank0[l]);
+                lw.attn_skip = tp > 1 && r > 0 && whole_on_rank0[l];
+                lw.n_heads = whole ? cfg.n_heads : (lw.attn_skip ? 0 : cfg.n_heads / tp);
+                if (!whole) lw.n_kv_heads = lw.attn_skip ? 0 : lw.n_kv_heads / tp;
+            }
+        }
         init_vmm_kv();
 
+        int max_q_dim = 0, max_kv_dim = 0, max_ff = tp == 1 ? cfg.n_ff : 0;
+        const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         for (int l = 0; l < cfg.n_layers; ++l) {
-            auto& lw = layers[l];
             std::string pre = "blk." + std::to_string(l) + ".";
-            lw.attn_norm      = dev.upload_f32(gguf.require(pre + "attn_norm.weight"));
-            lw.post_attn_norm = dev.upload_f32(gguf.require(pre + "post_attention_norm.weight"));
-            lw.ffn_norm       = dev.upload_f32(gguf.require(pre + "ffn_norm.weight"));
-            lw.post_ffn_norm  = dev.upload_f32(gguf.require(pre + "post_ffw_norm.weight"));
-            if (const TensorInfo* sc = gguf.find(pre + "layer_output_scale.weight")) {
-                lw.layer_output_scale = dev.upload_f32(*sc);
-            }
-
-            lw.wq = dev.upload_weight(gguf.require(pre + "attn_q.weight"), stage, mf);
-            if (lw.has_kv) {
-                lw.wk = dev.upload_weight(gguf.require(pre + "attn_k.weight"), stage, mf);
-                if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
-                    lw.has_wv = true;
-                    lw.wv = dev.upload_weight(*wv_ti, stage, mf);
-                } else {
-                    lw.has_wv = false;
-                }
-                if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = dev.upload_f32(*kn);
-            }
-            lw.wo = dev.upload_weight(gguf.require(pre + "attn_output.weight"), stage, mf);
-            if (const TensorInfo* qn = gguf.find(pre + "attn_q_norm.weight")) lw.q_norm = dev.upload_f32(*qn);
-
             const auto& gate = gguf.require(pre + "ffn_gate.weight");
             const auto& up   = gguf.require(pre + "ffn_up.weight");
             const auto& down = gguf.require(pre + "ffn_down.weight");
@@ -289,15 +352,69 @@ public:
                 down.ne[0] != gate.ne[1] || down.ne[1] != gate.ne[0]) {
                 throw std::runtime_error("FFN tensor shape mismatch at layer " + std::to_string(l));
             }
-            lw.wgate = dev.upload_weight(gate, stage, mf);
-            lw.wup   = dev.upload_weight(up, stage, mf);
-            lw.wdown = dev.upload_weight(down, stage, mf);
+            const int ff_full = static_cast<int>(gate.ne[1]);
+            if (ff_full % tp != 0) {
+                throw std::runtime_error("Gemma4Graph: layer " + std::to_string(l) + " FFN width " + std::to_string(ff_full) +
+                                         " is not divisible by TP=" + std::to_string(tp));
+            }
+            const int ff_loc = ff_full / tp;
+
+            for (int r = 0; r < tp; ++r) {
+            DeviceContext& d = devs[r];
+            const MappedFile* mf_r = mf_for(r);
+            auto& lw = rank_layers(r)[l];
+            const bool whole = lw.n_heads == cfg.n_heads;   // TP = 1, or a rank-0 whole layer
+            lw.attn_norm      = d.upload_f32(gguf.require(pre + "attn_norm.weight"));
+            lw.post_attn_norm = d.upload_f32(gguf.require(pre + "post_attention_norm.weight"));
+            lw.ffn_norm       = d.upload_f32(gguf.require(pre + "ffn_norm.weight"));
+            lw.post_ffn_norm  = d.upload_f32(gguf.require(pre + "post_ffw_norm.weight"));
+            if (const TensorInfo* sc = gguf.find(pre + "layer_output_scale.weight")) {
+                lw.layer_output_scale = d.upload_f32(*sc);
+            }
+
+            if (!lw.attn_skip) {
+                // Rank r: query heads [r*h, (r+1)*h), K/V heads [r*kvh, (r+1)*kvh) (GQA groups stay whole), and the
+                // matching attn_output input columns (its partial sum is reduced before post_attention_norm).
+                const int q_loc = lw.n_heads * lw.head_dim, kv_loc = lw.n_kv_heads * lw.head_dim;
+                const TensorInfo& wq_ti = gguf.require(pre + "attn_q.weight");
+                const TensorInfo& wo_ti = gguf.require(pre + "attn_output.weight");
+                lw.wq = whole ? d.upload_weight(wq_ti, stage, mf_r)
+                              : d.upload_weight_row_slice(wq_ti, r * q_loc, q_loc, stage, mf_r);
+                if (lw.has_kv) {
+                    const TensorInfo& wk_ti = gguf.require(pre + "attn_k.weight");
+                    lw.wk = whole ? d.upload_weight(wk_ti, stage, mf_r)
+                                  : d.upload_weight_row_slice(wk_ti, r * kv_loc, kv_loc, stage, mf_r);
+                    if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
+                        lw.has_wv = true;
+                        lw.wv = whole ? d.upload_weight(*wv_ti, stage, mf_r)
+                                      : d.upload_weight_row_slice(*wv_ti, r * kv_loc, kv_loc, stage, mf_r);
+                    } else {
+                        lw.has_wv = false;
+                    }
+                    if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = d.upload_f32(*kn);
+                }
+                lw.wo = whole ? d.upload_weight(wo_ti, stage, mf_r)
+                              : d.upload_weight_col_slice(wo_ti, r * q_loc, q_loc, stage, mf_r);
+                if (const TensorInfo* qn = gguf.find(pre + "attn_q_norm.weight")) lw.q_norm = d.upload_f32(*qn);
+            } else if (lw.has_kv) {
+                lw.has_wv = gguf.find(pre + "attn_v.weight") != nullptr;
+            }
+
+            if (tp == 1) {
+                lw.wgate = d.upload_weight(gate, stage, mf_r);
+                lw.wup   = d.upload_weight(up, stage, mf_r);
+                lw.wdown = d.upload_weight(down, stage, mf_r);
+            } else {
+                lw.wgate = d.upload_weight_row_slice(gate, r * ff_loc, ff_loc, stage, mf_r);
+                lw.wup   = d.upload_weight_row_slice(up,   r * ff_loc, ff_loc, stage, mf_r);
+                lw.wdown = d.upload_weight_col_slice(down, r * ff_loc, ff_loc, stage, mf_r);
+            }
             lw.n_ff  = lw.wgate.N;
             max_ff   = std::max(max_ff, lw.n_ff);
 
-            if (has_ple) {
-                lw.ple_inp_gate = dev.upload_weight(gguf.require(pre + "inp_gate.weight"), stage, mf);
-                lw.ple_proj     = dev.upload_weight(gguf.require(pre + "proj.weight"), stage, mf);
+            if (has_ple) {   // TP = 1 only (validate_tp)
+                lw.ple_inp_gate = d.upload_weight(gguf.require(pre + "inp_gate.weight"), stage, mf_r);
+                lw.ple_proj     = d.upload_weight(gguf.require(pre + "proj.weight"), stage, mf_r);
                 const auto& post_norm = gguf.require(pre + "post_norm.weight");
                 if (lw.ple_inp_gate.K != cfg.n_embd || lw.ple_inp_gate.N != cfg.n_embd_per_layer ||
                     lw.ple_proj.K != cfg.n_embd_per_layer || lw.ple_proj.N != cfg.n_embd ||
@@ -305,72 +422,69 @@ public:
                     post_norm.ne[1] != 1 || post_norm.ne[2] != 1 || post_norm.ne[3] != 1) {
                     throw std::runtime_error("PLE tensor shape mismatch at layer " + std::to_string(l));
                 }
-                lw.ple_post_norm = dev.upload_f32(post_norm);
+                lw.ple_post_norm = d.upload_f32(post_norm);
             }
 
             if (has_moe) {
                 if (const TensorInfo* r_ti = gguf.find(pre + "ffn_gate_inp.weight")) {
+                    // Router, its scales and the norms are replicated (every rank routes identically); experts
+                    // [r*E_loc, (r+1)*E_loc) live on rank r.
+                    auto upload_exps = [&](const TensorInfo& ti) {
+                        return tp == 1 ? d.upload_weight(ti, stage, mf_r)
+                                       : d.upload_weight_expert_slice(ti, r * exp_local, exp_local, stage, mf_r);
+                    };
                     lw.is_moe = true;
-                    lw.w_router = dev.upload_weight(*r_ti, stage, mf);
-                    if (const TensorInfo* rs = gguf.find(pre + "ffn_gate_inp.scale"))  lw.router_scale = dev.upload_f32(*rs);
-                    if (const TensorInfo* ds = gguf.find(pre + "ffn_down_exps.scale")) lw.down_exp_scale = dev.upload_f32(*ds);
-                    lw.pre_ffw_norm_2  = dev.upload_f32(gguf.require(pre + "pre_ffw_norm_2.weight"));
-                    lw.post_ffw_norm_1 = dev.upload_f32(gguf.require(pre + "post_ffw_norm_1.weight"));
-                    lw.post_ffw_norm_2 = dev.upload_f32(gguf.require(pre + "post_ffw_norm_2.weight"));
+                    lw.w_router = d.upload_weight(*r_ti, stage, mf_r);
+                    if (const TensorInfo* rs = gguf.find(pre + "ffn_gate_inp.scale"))  lw.router_scale = d.upload_f32(*rs);
+                    if (const TensorInfo* ds = gguf.find(pre + "ffn_down_exps.scale")) lw.down_exp_scale = d.upload_f32(*ds);
+                    lw.pre_ffw_norm_2  = d.upload_f32(gguf.require(pre + "pre_ffw_norm_2.weight"));
+                    lw.post_ffw_norm_1 = d.upload_f32(gguf.require(pre + "post_ffw_norm_1.weight"));
+                    lw.post_ffw_norm_2 = d.upload_f32(gguf.require(pre + "post_ffw_norm_2.weight"));
                     if (const TensorInfo* gu = gguf.find(pre + "ffn_gate_up_exps.weight")) {
                         lw.fused_moe_gu = true;
-                        lw.w_gate_exps = dev.upload_weight(*gu, stage, mf);
+                        lw.w_gate_exps = upload_exps(*gu);
                     } else {
                         lw.fused_moe_gu = false;
-                        lw.w_gate_exps = dev.upload_weight(gguf.require(pre + "ffn_gate_exps.weight"), stage, mf);
-                        lw.w_up_exps   = dev.upload_weight(gguf.require(pre + "ffn_up_exps.weight"), stage, mf);
+                        lw.w_gate_exps = upload_exps(gguf.require(pre + "ffn_gate_exps.weight"));
+                        lw.w_up_exps   = upload_exps(gguf.require(pre + "ffn_up_exps.weight"));
                         if (lw.w_gate_exps.type != lw.w_up_exps.type || lw.w_gate_exps.N != lw.w_up_exps.N || lw.w_gate_exps.K != lw.w_up_exps.K) {
                             throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape at layer " + std::to_string(l));
                         }
                     }
-                    lw.w_down_exps = dev.upload_weight(gguf.require(pre + "ffn_down_exps.weight"), stage, mf);
+                    lw.w_down_exps = upload_exps(gguf.require(pre + "ffn_down_exps.weight"));
                 }
             }
 
-            int q_dim = cfg.n_heads * lw.head_dim;
+            int q_dim = lw.n_heads * lw.head_dim;
             int kv_dim = lw.n_kv_heads * lw.head_dim;
             max_q_dim = std::max(max_q_dim, q_dim);
             max_kv_dim = std::max(max_kv_dim, kv_dim);
 
-            if (lw.has_kv) {
+            if (lw.has_kv && !lw.attn_skip) {
                 size_t kv_elems = total_kv_pos * kv_dim;
                 if (!q8_kv) {
                     if (!lw.k_f16) {
-                        lw.k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
-                        lw.v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+                        lw.k_f16 = d.alloc_dev<sycl::half>(kv_elems);
+                        lw.v_f16 = d.alloc_dev<sycl::half>(kv_elems);
                     }
                 } else {
                     size_t sc_elems = total_kv_pos * (kv_dim / 32);
-                    if (!lw.k_q8) lw.k_q8 = dev.alloc_dev<int8_t>(kv_elems);
-                    lw.k_sc = dev.alloc_dev<sycl::half>(sc_elems);
-                    if (!lw.v_q8) lw.v_q8 = dev.alloc_dev<int8_t>(kv_elems);
-                    lw.v_sc = dev.alloc_dev<sycl::half>(sc_elems);
+                    if (!lw.k_q8) lw.k_q8 = d.alloc_dev<int8_t>(kv_elems);
+                    lw.k_sc = d.alloc_dev<sycl::half>(sc_elems);
+                    if (!lw.v_q8) lw.v_q8 = d.alloc_dev<int8_t>(kv_elems);
+                    lw.v_sc = d.alloc_dev<sycl::half>(sc_elems);
                 }
             }
-            dev.q.wait();
+            d.q.wait();
+            }
         }
 
-        repack_planar_weights();
+        for (int r = 0; r < tp; ++r) repack_planar_weights(r);
 
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
-        d_x      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-        d_norm   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-        d_tmp    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-        d_q      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_q_dim);
-        d_k      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
-        d_v      = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_kv_dim);
-        d_attn   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_q_dim);
-        d_gate   = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
-        d_up     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
-        d_act    = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * max_ff);
         // Single-sequence calls score one row; wide calls reject B > wide_slots.
         d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
         if (has_ple) {
@@ -381,21 +495,98 @@ public:
             d_ple_act  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd_per_layer);
             d_ple_tmp  = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd_per_layer);
         }
-        if (has_moe) {
-            d_dense_out     = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-            d_moe_out       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-            d_router_logits = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
-            d_exp_ids       = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-            d_exp_wts       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-            d_moe_act       = dev.alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
+
+        // TP > 1: the direct GPU P2P allreduce double-buffers d_partial (2 * partial_elems per card; the MoE layer's
+        // packed [dense | MoE] collective needs 2 * MAX_PREFILL_CHUNK * E per phase = 5.5 MiB at E = 2816).
+        // B70_TP_P2P=0 / --p2p off keeps one buffer and the host AVX-512F path.
+        partial_elems = static_cast<size_t>(has_moe ? 2 : 1) * MAX_PREFILL_CHUNK * cfg.n_embd;
+        tp_p2p_req = tp > 1 && tp_p2p_env_enabled() && all_queues_in_order();
+        tp_p2p_on = false;
+        if (tp > 1) allreduce.init(tp, partial_elems);
+        auto alloc_rank = [&](auto& rk, DeviceContext& d) {
+            const size_t chunk = MAX_PREFILL_CHUNK;
+            if (!rk.d_tokens) rk.d_tokens = d.alloc_dev<int32_t>(chunk);
+            rk.d_x    = d.alloc_dev<float>(chunk * cfg.n_embd);
+            rk.d_norm = d.alloc_dev<float>(chunk * cfg.n_embd);
+            rk.d_tmp  = d.alloc_dev<float>(chunk * cfg.n_embd);
+            rk.d_q    = d.alloc_dev<float>(chunk * max_q_dim);
+            rk.d_k    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
+            rk.d_v    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
+            rk.d_attn = d.alloc_dev<float>(chunk * max_q_dim);
+            rk.d_gate = d.alloc_dev<float>(chunk * max_ff);
+            rk.d_up   = d.alloc_dev<float>(chunk * max_ff);
+            rk.d_act  = d.alloc_dev<float>(chunk * max_ff);
+            if (has_moe) {
+                rk.d_dense_out     = d.alloc_dev<float>(chunk * cfg.n_embd);
+                rk.d_moe_out       = d.alloc_dev<float>(chunk * cfg.n_embd);
+                rk.d_router_logits = d.alloc_dev<float>(chunk * cfg.expert_count);
+                rk.d_exp_ids       = d.alloc_dev<int32_t>(chunk * cfg.expert_used_count);
+                rk.d_exp_wts       = d.alloc_dev<float>(chunk * cfg.expert_used_count);
+                rk.d_moe_act       = d.alloc_dev<float>(chunk * cfg.expert_used_count * cfg.expert_ff_len);
+                if (tp > 1) rk.d_exp_ids_loc = d.alloc_dev<int32_t>(chunk * cfg.expert_used_count);
+            }
+            if (tp > 1) {
+                if (tp_p2p_req) {
+                    rk.p2p_partial.bind(d.alloc_dev<float>(2u * partial_elems), partial_elems);
+                    rk.d_partial = rk.p2p_partial.cur();
+                } else {
+                    rk.d_partial = d.alloc_dev<float>(partial_elems);
+                }
+            }
+        };
+        alloc_rank(*this, dev);
+        for (int r = 1; r < tp; ++r) alloc_rank(peer(r), devs[r]);
+        for (auto& d : devs) d.q.wait();
+
+        if (tp_p2p_req) {
+            std::array<float*, TP_MAX_RANKS> bufs{};
+            bufs[0] = p2p_partial.buf[0];
+            for (int r = 1; r < tp; ++r) bufs[static_cast<size_t>(r)] = peer(r).p2p_partial.buf[0];
+            std::string why;
+            // FP32 storage only: the BF16 transport is lossy and stays off, so P2P sums are 0-ULP vs the host path.
+            tp_p2p_on = allreduce.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/false);
+            if (tp_p2p_on) {
+                std::fprintf(stderr,
+                             "[Gemma4] TP=%d Direct GPU P2P AllReduce enabled (FP32, Level Zero IPC peer import, "
+                             "double-buffered, %s; export holds %zu MiB host RAM per card; B70_TP_P2P=0 / --p2p off = host path)\n",
+                             tp, allreduce.p2p_gpu_barrier_would_run(cfg.n_embd, dev.q) ? "GPU mailbox barrier" : "host barrier",
+                             (2u * partial_elems * sizeof(float)) >> 20);
+            } else {
+                std::fprintf(stderr, "[Gemma4] TP=%d Direct GPU P2P AllReduce unavailable (%s): host AVX-512F path\n",
+                             tp, why.c_str());
+            }
+        } else if (tp > 1) {
+            std::fprintf(stderr, "[Gemma4] TP=%d host AVX-512F allreduce (direct GPU P2P disabled)\n", tp);
         }
-        dev.q.wait();
+        if (tp > 1) {
+            int whole = 0;
+            for (const Layer& lw : layers) whole += lw.n_heads == cfg.n_heads ? 1 : 0;
+            std::fprintf(stderr, "[Gemma4] TP=%d: %d q heads, %d experts, rank-0 lm_head; %d layer(s) whole on rank 0 "
+                                 "(MTP shared K/V); VRAM per card:",
+                         tp, cfg.n_heads / tp, exp_local, whole);
+            for (const auto& d : devs)
+                std::fprintf(stderr, " %.2f", static_cast<double>(d.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+            std::fprintf(stderr, " GiB\n");
+        }
     }
 
     void reset() override {
         cur_pos = 0;
+        mtp_h_valid_ = false;
         wide_slot_len.fill(0);
         hc.on_reset();
+        // TP > 1: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
+        // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
+        if (tp_p2p_req) {
+            for (auto& d : devs) d.q.wait();
+            auto rewind = [](auto& rk) {
+                if (!rk.p2p_partial.bound()) return;
+                rk.p2p_partial.reset();
+                rk.d_partial = rk.p2p_partial.cur();
+            };
+            rewind(*this);
+            for (auto& pr : peers) rewind(pr);
+        }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_groups.empty()) {
             dev.q.wait_and_throw();
@@ -419,33 +610,48 @@ public:
     bool supports_host_prefill() const override { return hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
+        // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
+        mtp_h_valid_ = false;
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
         if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
+            std::fprintf(stderr, "[Gemma4 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
+                         mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
+                         100.0 * static_cast<double>(mtp_req_accepted_) / static_cast<double>(std::max(1LL, mtp_req_drafted_)),
+                         static_cast<double>(mtp_req_tokens_) / static_cast<double>(mtp_req_steps_));
+        }
+        mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
     }
     int hc_wide_slots() const noexcept { return wide_slots; }
     int hc_max_ctx() const noexcept { return slot_ctx; }
     HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
-    int hc_ranks() const noexcept { return 1; }
-    sycl::queue& hc_queue(int /*r*/) { return dev.q; }
+    int hc_ranks() const noexcept { return tp; }
+    sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
+    // Rank r's own K/V slices (its kv heads; rank 0 also the whole drafter-shared layers; skipped layers emit none).
     template <class Fn>
-    size_t hc_visit(int /*r*/, int pos, Fn&& fn) {
+    size_t hc_visit(int r, int pos, Fn&& fn) {
         size_t off = 0;
         auto emit = [&](void* p, size_t bytes, bool vmm) {
             if (!p || bytes == 0) return;
             fn(p, off, bytes, vmm);
             off += bytes;
         };
-        for (Layer& lw : layers) {
-            if (!lw.has_kv) continue;
+        for (Layer& lw : rank_layers(r)) {
+            if (!lw.has_kv || lw.attn_skip) continue;
             const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
             hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), kv_dim, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc,
                              lw.v_q8, lw.v_sc);
         }
         return off;
     }
-    void hc_copy(int /*r*/, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm) {
+    void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm) {
+        if (r > 0) {   // TP > 1 ranks hold static K/V (no VMM)
+            hc_glue::copy_slice(devs[static_cast<size_t>(r)].q, to_dev, dev_ptr, host_ptr, bytes, false, nullptr, 0);
+            return;
+        }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         const bool use_vmm = vmm && !vmm_groups.empty();
 #else
@@ -466,30 +672,42 @@ public:
     }
 
     size_t total_vram_bytes() const override {
-        size_t bytes = dev.total_vram_bytes;
+        size_t bytes = 0;
+        for (const auto& d : devs) bytes += d.total_vram_bytes;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         for (const auto& entry : vmm_groups) bytes += entry.second.pool->total_physical_allocated_bytes();
 #endif
         return bytes;
     }
-    bool supports_wide_batch() const override { return true; }
+    bool supports_wide_batch() const override { return tp == 1; }
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, M);
+        mtp_h_valid_ = false;
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
         const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
-        launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        if (mtp_) {
+            // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
+            q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+            mtp_h_valid_ = true;
+        }
+        {
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
+            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
         if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
         int32_t next_tok = 0;
@@ -501,6 +719,7 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        if (tp > 1) throw std::runtime_error("Gemma4 wide batching runs on one card (TP=" + std::to_string(tp) + ")");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
         std::array<bool, MAX_WIDE_BATCH> seen{};
@@ -515,12 +734,18 @@ public:
             }
         }
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
+        mtp_h_valid_ = false;
+        ProfStep prof_step(this, prof_decode_, B);
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q = dev.q;
         launch_rmsnorm(q, d_x, output_norm, d_norm, B, cfg.n_embd, cfg.rms_eps);
-        launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
-        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
+        {
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
+            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
         launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
         q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B);
         q.wait_and_throw();
@@ -528,7 +753,297 @@ public:
         cur_pos = wide_slot_len[0];
     }
 
+    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
+    // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
+    void attach_mtp(const std::string& path, int k) {
+        if (k < 0 || k > Gemma4Mtp::MAX_DRAFT)
+            throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
+        if (wide_slots != 1)
+            throw std::invalid_argument("Gemma-4 MTP drafting needs --slots 1 (got " + std::to_string(wide_slots) + ")");
+        if (!all_queues_in_order()) throw std::runtime_error("Gemma-4 MTP needs an in-order queue");
+        if (tp > 1 && !mtp_kv_rank0)
+            throw std::invalid_argument("Gemma-4 MTP at TP>1: the graph was loaded without rank-0 whole drafter K/V layers");
+        if (cfg.n_layers < 2) throw std::invalid_argument("Gemma-4 MTP: target has fewer than 2 layers");
+        auto view = [&](int l) {
+            const Layer& src = layers[layers[l].kv_source];
+            Gemma4MtpKvView v;
+            v.k_f16 = src.k_f16; v.v_f16 = src.v_f16;
+            v.k_q8 = q8_kv ? src.k_q8 : nullptr; v.k_sc = src.k_sc; v.v_q8 = src.v_q8; v.v_sc = src.v_sc;
+            v.n_kv_heads = src.n_kv_heads; v.head_dim = src.head_dim; v.is_swa = layers[l].is_swa;
+            if (q8_kv ? !(v.k_q8 && v.v_q8 && v.k_sc && v.v_sc) : !(v.k_f16 && v.v_f16))
+                throw std::runtime_error("Gemma-4 MTP: shared target KV layer " + std::to_string(l) + " has no K/V");
+            return v;
+        };
+        Gemma4MtpTargetInfo ti;
+        ti.n_embd = cfg.n_embd;
+        ti.vocab = cfg.vocab_size;
+        ti.swa_window = cfg.swa_window;
+        ti.rms_eps = cfg.rms_eps;
+        ti.swa_kv = view(cfg.n_layers - 2);
+        ti.full_kv = view(cfg.n_layers - 1);
+        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti);
+        const size_t rows = static_cast<size_t>(Gemma4Mtp::MAX_DRAFT + 1);
+        d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(cfg.vocab_size));
+        d_vids = dev.alloc_dev<int32_t>(rows);
+        dev.q.wait_and_throw();
+        mtp_k_ = k;
+        mtp_h_valid_ = false;
+        std::fprintf(stderr, "[Gemma4] spec=gemma4-mtp(k=%d) drafter=%s (assistant n_embd=%d heads=%d ff=%d, "
+                             "shared KV: SWA<-L%d full<-L%d, VRAM total %.2f GiB across %d card(s)) layout: %s\n",
+                     mtp_k_, path.c_str(), mtp_->n_embd, mtp_->n_heads, mtp_->n_ff, cfg.n_layers - 2, cfg.n_layers - 1,
+                     static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0), tp,
+                     mtp_->layout_summary().c_str());
+    }
+    bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
+    int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
+    void set_spec_stats(bool on) override { spec_stats_ = on; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if ((key == "mtp" || key == "spec") && mtp_ && val >= 0 && val <= Gemma4Mtp::MAX_DRAFT) {
+            mtp_k_ = val;
+            return true;
+        }
+        return false;
+    }
+
+    // One speculative step: feed cur_tok (+ k drafts) at cur_pos, commit the target's own tokens. Greedy: exact
+    // argmax per verify row (same softcap + argmax as forward_chunk). Sampled: Philox Gumbel-Max per row at
+    // abs_pos = cur_pos + m with history + that row's draft ancestors, i.e. the same draw the plain step makes.
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.clear();
+        if (max_new <= 0) return;
+        const int P = cur_pos;
+        int k = std::min({mtp_ ? mtp_k_ : 0, max_new - 1, slot_ctx - P - 1});
+        if (!mtp_h_valid_ || P <= 0 || k <= 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));   // its own decode prof step
+            if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
+            return;
+        }
+        validate_token_ids(&cur_tok, 1, cfg.vocab_size);
+        int32_t toks[Gemma4Mtp::MAX_DRAFT + 1];
+        toks[0] = cur_tok;
+        ProfStep prof_step(this, prof_decode_, 1);
+        mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1, active_prof_);
+        const int M = 1 + k;
+
+        auto& q = dev.q;
+        {
+            ::b70::VerifyScope vs;
+            run_layers(toks, nullptr, nullptr, M, false, false);
+            launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+            if (cfg.final_logit_softcap > 0.0f)
+                launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        std::optional<Gemma4ProfSpan> sample_span;
+        if (active_prof_) sample_span.emplace(q, active_prof_, "argmax_sample");
+        int32_t tgt[Gemma4Mtp::MAX_DRAFT + 1];
+        if (sampling_active()) {
+            uint64_t abs_pos[Gemma4Mtp::MAX_DRAFT + 1];
+            std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
+            for (int m = 0; m < M; ++m) {
+                abs_pos[m] = static_cast<uint64_t>(P + m);
+                hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
+            }
+            uint32_t picks[Gemma4Mtp::MAX_DRAFT + 1];
+            sampler::sample_rows_1rank(q, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
+                                       sampling_, abs_pos, hist, picks, &sampler_scratch_);
+            for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        } else {
+            launch_argmax_batched(q, d_vlogits, M, cfg.vocab_size, d_vids);
+            q.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
+            q.wait_and_throw();
+        }
+        int acc = 0;
+        while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
+        int commit = acc + 1;
+        if (stop_ids && !stop_ids->empty()) {
+            for (int j = 0; j < commit; ++j) {
+                if (std::find(stop_ids->begin(), stop_ids->end(), tgt[j]) != stop_ids->end()) { commit = j + 1; break; }
+            }
+        }
+        out_tokens.assign(tgt, tgt + commit);
+        prof_step.tokens = commit;
+        // Rows [0, commit) hold cur_tok and the accepted drafts; later K/V rows are stale and get overwritten.
+        cur_pos = P + commit;
+        wide_slot_len[0] = cur_pos;
+        hc.on_tokens(wide_slots, toks, commit);
+        q.memcpy(mtp_->d_h, d_norm + static_cast<size_t>(commit - 1) * cfg.n_embd,
+                 static_cast<size_t>(cfg.n_embd) * sizeof(float));
+        mtp_h_valid_ = true;
+        if (out_drafted) *out_drafted = k;
+        if (out_accepted) *out_accepted = commit - 1;
+        ++mtp_req_steps_;
+        mtp_req_drafted_ += k;
+        mtp_req_accepted_ += commit - 1;
+        mtp_req_tokens_ += commit;
+    }
+
+    ~Gemma4Graph() override {
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+        allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
+        if (!prof_on_) return;
+        prof_prefill_.report(stderr);
+        prof_decode_.report(stderr);
+    }
+
 private:
+    PeerRank& peer(int r) { return peers[static_cast<size_t>(r - 1)]; }
+    std::vector<Layer>& rank_layers(int r) { return r == 0 ? layers : peer(r).layers; }
+    bool all_queues_in_order() const {
+        return std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); });
+    }
+
+    // Member-initialiser helper: opens one DeviceContext per rank (devs is declared before dev).
+    DeviceContext& open_devices(const std::vector<int>& cards) {
+        if (cards.empty()) throw std::invalid_argument("Gemma4Graph: no GPU card given");
+        const auto gpus = enumerate_intel_gpus();
+        devs.reserve(cards.size());
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const int c = cards[i];
+            if (c < 0 || c >= static_cast<int>(gpus.size())) {
+                throw std::runtime_error("Invalid GPU card index " + std::to_string(c));
+            }
+            if (std::find(cards.begin(), cards.begin() + static_cast<std::ptrdiff_t>(i), c) != cards.begin() + static_cast<std::ptrdiff_t>(i)) {
+                throw std::invalid_argument("Gemma4Graph: GPU card " + std::to_string(c) + " listed twice");
+            }
+            devs.emplace_back(gpus[c], c);
+        }
+        return devs.front();
+    }
+
+    // TP > 1 preconditions, checked before any weight upload so a bad topology fails in seconds.
+    void validate_tp(const GGUFFile& gguf, int num_slots) const {
+        auto fail = [&](const std::string& why) {
+            throw std::invalid_argument("Gemma4Graph: TP=" + std::to_string(tp) + " " + why);
+        };
+        if (tp > TP_MAX_RANKS) fail("exceeds the " + std::to_string(TP_MAX_RANKS) + "-rank allreduce");
+        if (num_slots != 1) fail("runs one sequence (--slots 1, got " + std::to_string(num_slots) + ")");
+        if (cfg.n_heads % tp != 0) fail("needs n_heads divisible by TP (n_heads=" + std::to_string(cfg.n_heads) + ")");
+        const int h_loc = cfg.n_heads / tp;
+        const int ff_loc = cfg.n_ff / tp;
+        if (cfg.n_ff % tp != 0) fail("needs n_ff divisible by TP (n_ff=" + std::to_string(cfg.n_ff) + ")");
+        if (cfg.expert_count > 0 && cfg.expert_count % tp != 0)
+            fail("needs expert_count divisible by TP (expert_count=" + std::to_string(cfg.expert_count) + ")");
+        if (cfg.n_embd_per_layer > 0)
+            fail("does not support per-layer embeddings yet (E2B/E4B, n_embd_per_layer=" +
+                 std::to_string(cfg.n_embd_per_layer) + "); use one card");
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const int kvh = (l < static_cast<int>(cfg.layer_kv_heads.size())) ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
+            if (kvh <= 0 || kvh % tp != 0) {
+                fail("needs every layer's K/V head count divisible by TP (layer " + std::to_string(l) + " has " +
+                     std::to_string(kvh) + ")");
+            }
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            if (const TensorInfo* wo = gguf.find(pre + "attn_output.weight")) {
+                const int hd = (l < static_cast<int>(cfg.layer_is_swa.size()) && cfg.layer_is_swa[l])
+                                   ? cfg.head_dim_swa : cfg.head_dim;
+                const int q_loc = h_loc * hd;
+                const int bl = static_cast<int>(ggml_block_elems(wo->type));
+                if (bl > 1 && (q_loc % bl) != 0) {
+                    fail("column slice q_loc=" + std::to_string(q_loc) + " is not aligned to quant block " +
+                         std::to_string(bl) + " for " + wo->name);
+                }
+            }
+            if (const TensorInfo* wd = gguf.find(pre + "ffn_down.weight")) {
+                const int bl = static_cast<int>(ggml_block_elems(wd->type));
+                if (bl > 1 && (ff_loc % bl) != 0) {
+                    fail("column slice ff_loc=" + std::to_string(ff_loc) + " is not aligned to quant block " +
+                         std::to_string(bl) + " for " + wd->name);
+                }
+            }
+        }
+    }
+
+    struct Gemma4RebaseExpertIdsKernel {
+        const int32_t* ids;
+        int32_t* out;
+        int n;
+        int e_lo;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const int i = static_cast<int>(it.get_global_id(0));
+            if (i < n) out[i] = ids[i] - e_lo;
+        }
+    };
+
+    struct Gemma4ZeroF32Kernel {
+        float* out;
+        size_t n;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_id(0);
+            if (i < n) out[i] = 0.0f;
+        }
+    };
+
+    static void launch_zero_f32(sycl::queue& q, float* out, size_t n) {
+        if (n == 0) return;
+        const size_t wg = 256;
+        const size_t glob = ((n + wg - 1u) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(glob, wg), Gemma4ZeroF32Kernel{out, n});
+    }
+
+    // TP > 1 ESIMD MoE: global expert ids -> this rank's local ids (foreign experts go negative, i.e. outside the
+    // kernel's unsigned [0, E_loc) range, and contribute nothing).
+    static void launch_rebase_expert_ids(sycl::queue& q, const int32_t* ids, int32_t* out, int n, int e_lo) {
+        if (n <= 0) return;
+        if (!q.is_in_order()) throw std::runtime_error("Gemma4Graph: launch_rebase_expert_ids requires an in-order queue");
+        const size_t wg = 16;
+        const size_t glob = ((static_cast<size_t>(n) + wg - 1u) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(glob, wg), Gemma4RebaseExpertIdsKernel{ids, out, n, e_lo});
+    }
+
+    // ---- Wave-12B B70_PROF=1 buckets (Qwen4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset) ----
+    const bool prof_on_ = b70_prof_enabled();
+    ProfAccum prof_prefill_{"gemma4_prefill", prof_on_};
+    ProfAccum prof_decode_{"gemma4_decode", prof_on_};
+    ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_layers and the drafter read it
+    struct ProfStep {
+        Gemma4Graph* g = nullptr;
+        ProfAccum* acc = nullptr;
+        int tokens = 1;
+        std::chrono::steady_clock::time_point t0{};
+        ProfStep(Gemma4Graph* gg, ProfAccum& a, int toks) : g(gg), tokens(toks) {
+            if (!a.on || gg->active_prof_) return;   // a nested forward (MTP fallback) joins the outer step
+            acc = &a;
+            gg->active_prof_ = acc;
+            t0 = std::chrono::steady_clock::now();
+        }
+        ~ProfStep() {
+            if (!acc) return;
+            g->active_prof_ = nullptr;
+            try {
+                g->dev.q.wait();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                acc->collect(ms, tokens);
+            } catch (...) {}
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+
+    std::unique_ptr<Gemma4Mtp> mtp_;   // device buffers belong to dev (declared earlier, destroyed later)
+    int mtp_k_ = 0;
+    bool mtp_h_valid_ = false;
+    bool spec_stats_ = false;
+    long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
+    float* d_vlogits = nullptr;
+    int32_t* d_vids = nullptr;
+
     const bool stop_at_last_kv_write = [] {
         const char* env = std::getenv("B70_GEMMA4_STOP_AT_LAST_KV_WRITE");
         return !(env && env[0] == '0' && env[1] == '\0');
@@ -547,6 +1062,10 @@ private:
 #endif
 
     void init_vmm_kv() {
+        if (tp > 1) {   // paged K/V is rank-0 only; TP > 1 runs static per-rank K/V slices
+            std::fprintf(stderr, "[Gemma4] TP=%d: static per-rank KV (VMM paged KV is single-card only)\n", tp);
+            return;
+        }
         const char* env = std::getenv("B70_VMM_KV");
         std::string mode = env && *env ? env : "auto";
         for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -646,11 +1165,18 @@ private:
         }
     }
 
+    // The trunk on rows [cur_pos, cur_pos + M) (cur_pos is not advanced). TP = 1 runs the single-card sequence
+    // unchanged on the calling thread. TP > 1 runs every rank's whole trunk in ONE run_parallel: per layer one
+    // collective after attn_output (summed before post_attention_norm) and one after the FFN half (summed before
+    // post_ffw_norm; a MoE layer reduces [dense | MoE] partials together, each then gets its own post-norm).
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide, bool kv_only = false) {
-        auto& q = dev.q;
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
         const float inv_sqrt_e = 1.0f / emb_scale;
+        const bool tp1 = tp == 1;
+        if (!tp1 && wide) throw std::logic_error("Gemma4: wide batch at TP>1");
+        if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * x_elems > partial_elems)
+            throw std::runtime_error("Gemma4: allreduce rows exceed the partial buffer");
 
         validate_token_ids(tokens, M, cfg.vocab_size);
         if (wide) {
@@ -675,166 +1201,273 @@ private:
                             token_dim);
             }
         }
+        // tokens is caller host memory: every rank's H2D copy finishes here, before any worker thread runs.
         try {
-            q.memcpy(d_tokens, tokens, sizeof(int32_t) * M);
+            for (int r = 0; r < tp; ++r)
+                devs[r].q.memcpy(r == 0 ? d_tokens : peer(r).d_tokens, tokens, sizeof(int32_t) * M);
             if (wide) {
-                q.memcpy(d_slots, slots, sizeof(int32_t) * M);
-                q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
+                dev.q.memcpy(d_slots, slots, sizeof(int32_t) * M);
+                dev.q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
             }
-            if (has_ple) q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * token_dim * sizeof(float));
-            q.wait_and_throw();
+            if (has_ple) dev.q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * token_dim * sizeof(float));
+            for (auto& d : devs) d.q.wait_and_throw();
         } catch (...) {
-            try { q.wait(); } catch (...) {}
-            throw;
-        }
-
-        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, emb_scale);
-
-        if (has_ple) {
-            launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
-            const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
-            const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
-            const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
-            if (prefix_ple) {
-                prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                    M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
-            } else {
-                prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                    M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+            for (auto& d : devs) {
+                try { d.q.wait(); } catch (...) {}
             }
+            throw;
         }
 
         // A no-logits call only retains KV. All writers are in the prefix;
         // the shared suffix reads KV and only updates per-call scratch.
-        const bool write_only_tail = !wide && kv_only && stop_at_last_kv_write &&
-                                     n_layer_kv_from_start < cfg.n_layers && q.is_in_order();
+        const bool write_only_tail = tp1 && !wide && kv_only && stop_at_last_kv_write &&
+                                     n_layer_kv_from_start < cfg.n_layers && dev.q.is_in_order();
         const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
-        for (int l = 0; l < layer_limit; ++l) {
-            const auto& lw = layers[l];
-            const auto& kv_src = layers[lw.kv_source];
-            const bool last_write_only = write_only_tail && lw.has_kv && l + 1 == layer_limit;
-            const int q_dim = cfg.n_heads * lw.head_dim;
-            const int kv_dim = lw.n_kv_heads * lw.head_dim;
-            const float* rf = lw.is_swa ? nullptr : rope_freqs;
-            const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
-            launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            if (!last_write_only) {
-                launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
-                launch_head_rmsnorm(q, d_q, lw.q_norm, M, cfg.n_heads, lw.head_dim, cfg.rms_eps);
-            }
-
-            if (lw.has_kv) {
-                launch_gemm(q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
-                if (fuse_shared_kv_norm && !lw.has_wv) {
-                    prof_emit(launch_gemma4_shared_kv_rmsnorm(q, d_k, d_v, lw.k_norm,
-                                                             M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
-                } else {
-                    if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, d_norm, d_v, kv_dim, cfg.n_embd, M);
-                    else           q.memcpy(d_v, d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
-
-                    launch_head_rmsnorm(q, d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-                    launch_head_rmsnorm(q, d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-                }
-            }
-
-            if (wide) {
-                launch_rope_wide(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
-                if (lw.has_kv) {
-                    launch_rope_wide(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, d_pos, lw.rope_theta, true, rf);
-                    if (!q8_kv) launch_kv_write_wide_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                    else        launch_kv_write_wide_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                }
-                if (!q8_kv) {
-                    launch_gqa_attn_wide_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                     d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
-                } else {
-                    launch_gqa_attn_wide_impl<true>(q, d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                                    d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
-                }
+        // Rank r's side of one TP collective over `count` floats of its d_partial: afterwards rk.d_partial holds the
+        // sum over ranks, every element added in the same pairwise order on both paths (P2P: tp_p2p_tree_sum on the
+        // GPU; host: reduce_sum_f32_2 / _4), so P2P is 0-ULP against B70_TP_P2P=0. All ranks call it together.
+        auto allreduce_rank = [&](auto& rk, int r, sycl::queue& q, size_t count) {
+            if (tp_p2p_on && count <= allreduce.p2p_cap) {
+                float* out = allreduce.allreduce_p2p_rank(r, q, rk.p2p_partial.phase, count, []() noexcept {},
+                                                          nullptr, nullptr, TPAllReduce::DIAG_OTHER, /*allow_bf16=*/false);
+                rk.p2p_partial.flip();
+                rk.d_partial = rk.p2p_partial.cur();
+                if (out != rk.d_partial) throw std::logic_error("Gemma4: P2P allreduce output is not the flipped partial buffer");
             } else {
-                if (!last_write_only)
-                    launch_rope(q, d_q, M, cfg.n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
-                if (lw.has_kv) {
-                    launch_rope(q, d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
-                    if (!q8_kv) launch_kv_write_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    else        launch_kv_write_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
-                    // No remaining reader needs this layer's query or residual;
-                    // the in-order queue still owns completion of the KV write.
-                    if (last_write_only) return;
-                }
-                if (!q8_kv) {
-                    launch_gqa_attn_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                allreduce.sum_overwrite_rank(r, q, rk.d_partial, count);
+            }
+        };
+
+        // One rank's trunk. rk is *this for rank 0 (its members are rank 0's buffers) or a PeerRank (same names).
+        auto body = [&](auto& rk, int r, ProfAccum* const pr) {
+            auto& q = devs[static_cast<size_t>(r)].q;
+            // B70_PROF=1 phase spans (one live span at a time; inert when pr is null, i.e. off or rank > 0).
+            std::optional<Gemma4ProfSpan> phase_span;
+            auto phase = [&](const char* label) {
+                if (!pr) return;
+                phase_span.reset();
+                phase_span.emplace(q, pr, label);
+            };
+            phase("embed_ple");
+            launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
+
+            if (has_ple) {   // TP = 1 only
+                launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
+                const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
+                const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
+                const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
+                if (prefix_ple) {
+                    prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                        M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
                 } else {
-                    launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                               d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                    prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                        M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
                 }
             }
 
-            launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, cfg.n_embd, q_dim, M);
-            launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            launch_add_inplace(q, d_x, d_norm, x_elems);
+            for (int l = 0; l < layer_limit; ++l) {
+                const auto& lw = rk.layers[l];
+                const auto& kv_src = rk.layers[lw.kv_source];
+                const bool last_write_only = write_only_tail && lw.has_kv && l + 1 == layer_limit;
+                const int n_heads = lw.n_heads;
+                const int q_dim = n_heads * lw.head_dim;
+                const int kv_dim = lw.n_kv_heads * lw.head_dim;
+                const float* rf = lw.is_swa ? nullptr : rk.rope_freqs;
+                const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
-            if (!lw.is_moe) {
-                launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, lw.n_ff, cfg.n_embd, M);
-                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   lw.n_ff, cfg.n_embd, M);
-                launch_geglu(q, d_gate, d_up, d_act, M, lw.n_ff);
-                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, lw.n_ff, M);
-                launch_rmsnorm(q, d_tmp, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_add_inplace(q, d_x, d_norm, x_elems);
-            } else {
-                // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1
-                launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, lw.n_ff, cfg.n_embd, M);
-                launch_gemm(q, lw.wup.type,   lw.wup.ptr,   d_norm, d_up,   lw.n_ff, cfg.n_embd, M);
-                launch_geglu(q, d_gate, d_up, d_act, M, lw.n_ff);
-                launch_gemm(q, lw.wdown.type, lw.wdown.ptr, d_act, d_tmp, cfg.n_embd, lw.n_ff, M);
-                launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_1, d_dense_out, M, cfg.n_embd, cfg.rms_eps);
-
-                // Parallel Branch 2: Gemma 4 MoE Router + 128-Expert Top-8 GeGLU -> post_ffw_norm_2
-                launch_rmsnorm(q, d_x, lw.router_scale, d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
-                launch_gemm(q, lw.w_router.type, lw.w_router.ptr, d_norm, d_router_logits, cfg.expert_count, cfg.n_embd, M);
-                launch_moe_route(q, d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                 false, true, lw.down_exp_scale, d_exp_ids, d_exp_wts);
-
-                launch_rmsnorm(q, d_x, lw.pre_ffw_norm_2, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                if (M == 1 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
-                    lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0 &&
-                    cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
-                    gemma4_moe_esimd::enabled() && q.is_in_order()) {
-                    gemma4_moe_esimd::launch<1>(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
-                        d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
-                        cfg.n_embd, cfg.expert_ff_len, cfg.expert_count);
+                float* attn_out = tp1 ? rk.d_tmp : rk.d_partial;
+                if (lw.attn_skip) {
+                    // TP > 1: this layer's attention runs whole on rank 0 (drafter-shared K/V); add nothing.
+                    // Write zeros on CCS (same compute engine as TpP2pGpuBarrier) rather than copy/fill.
+                    phase("attn_out");
+                    launch_zero_f32(q, attn_out, x_elems);
                 } else {
-                    launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
-                                   lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                                   d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
-                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, 0, cfg.expert_count);
+                    phase("attn_qkv");
+                    launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    if (!last_write_only) {
+                        launch_gemm(q, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
+                        launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
+                    }
+
+                    if (lw.has_kv) {
+                        launch_gemm(q, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
+                        if (fuse_shared_kv_norm && !lw.has_wv) {
+                            prof_emit(launch_gemma4_shared_kv_rmsnorm(q, rk.d_k, rk.d_v, lw.k_norm,
+                                                                     M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
+                        } else {
+                            if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim, cfg.n_embd, M);
+                            else           q.memcpy(rk.d_v, rk.d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+
+                            launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                            launch_head_rmsnorm(q, rk.d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                        }
+                    }
+
+                    if (wide) {
+                        launch_rope_wide(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
+                        if (lw.has_kv) {
+                            launch_rope_wide(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
+                            if (!q8_kv) launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                            else        launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                        }
+                        phase("attn_core");
+                        if (!q8_kv) {
+                            launch_gqa_attn_wide_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                             rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                        } else {
+                            launch_gqa_attn_wide_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                            rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                        }
+                    } else {
+                        if (!last_write_only)
+                            launch_rope(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                        if (lw.has_kv) {
+                            launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, cur_pos, lw.rope_theta, true, rf);
+                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, cur_pos, lw.n_kv_heads, lw.head_dim);
+                            // No remaining reader needs this layer's query or residual;
+                            // the in-order queue still owns completion of the KV write (TP = 1 only).
+                            if (last_write_only) return;
+                        }
+                        phase("attn_core");
+                        if (!q8_kv) {
+                            launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                        rk.d_attn, M, cur_pos, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                        } else {
+                            launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                       rk.d_attn, M, cur_pos, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                        }
+                    }
+
+                    phase("attn_out");
+                    launch_gemm(q, lw.wo.type, lw.wo.ptr, rk.d_attn, attn_out, cfg.n_embd, q_dim, M);
                 }
-                launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_2, d_moe_out, M, cfg.n_embd, cfg.rms_eps);
+                if (!tp1) {
+                    phase("tp_allreduce");
+                    allreduce_rank(rk, r, q, x_elems);
+                    attn_out = rk.d_partial;
+                    phase("attn_post");
+                }
+                launch_rmsnorm(q, attn_out, lw.post_attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
 
-                // Merge parallel branches -> post_ffw_norm -> residual add into d_x
-                launch_add_inplace(q, d_dense_out, d_moe_out, x_elems);
-                launch_rmsnorm(q, d_dense_out, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-                launch_add_inplace(q, d_x, d_norm, x_elems);
-            }
+                phase("dense_ffn");
+                if (!lw.is_moe) {
+                    launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, lw.n_ff, cfg.n_embd, M);
+                    launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   lw.n_ff, cfg.n_embd, M);
+                    launch_geglu(q, rk.d_gate, rk.d_up, rk.d_act, M, lw.n_ff);
+                    float* ffn_out = tp1 ? rk.d_tmp : rk.d_partial;
+                    launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, ffn_out, cfg.n_embd, lw.n_ff, M);
+                    if (!tp1) {
+                        phase("tp_allreduce");
+                        allreduce_rank(rk, r, q, x_elems);
+                        ffn_out = rk.d_partial;
+                        phase("ffn_post");
+                    }
+                    launch_rmsnorm(q, ffn_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                } else {
+                    // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1 (TP > 1: partial -> d_partial[0, M*E))
+                    launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, lw.n_ff, cfg.n_embd, M);
+                    launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   lw.n_ff, cfg.n_embd, M);
+                    launch_geglu(q, rk.d_gate, rk.d_up, rk.d_act, M, lw.n_ff);
+                    launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, tp1 ? rk.d_tmp : rk.d_partial, cfg.n_embd, lw.n_ff, M);
+                    if (tp1) launch_rmsnorm(q, rk.d_tmp, lw.post_ffw_norm_1, rk.d_dense_out, M, cfg.n_embd, cfg.rms_eps);
 
-            if (has_ple) {
-                const float* ple_l = d_ple_all + static_cast<size_t>(l) * M * cfg.n_embd_per_layer;
-                launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
-                launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
-                launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
-                prof_emit(launch_gemma4_ple_post_norm_add_scale(q, d_x, d_tmp, lw.ple_post_norm,
-                                                      lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
-            } else if (lw.layer_output_scale) {
-                launch_scale_by_dev_scalar(q, d_x, lw.layer_output_scale, x_elems);
+                    // Parallel Branch 2: Gemma 4 MoE Router + 128-Expert Top-8 GeGLU -> post_ffw_norm_2. The router is
+                    // replicated, so every rank picks the same experts; rank r runs those in [e_lo, e_hi) and
+                    // writes its partial to d_partial[M*E, 2*M*E) (TP > 1).
+                    phase("moe_router");
+                    launch_rmsnorm(q, rk.d_x, lw.router_scale, rk.d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
+                    launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
+                                     false, true, lw.down_exp_scale, rk.d_exp_ids, rk.d_exp_wts);
+
+                    launch_rmsnorm(q, rk.d_x, lw.pre_ffw_norm_2, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    float* moe_out = tp1 ? rk.d_tmp : rk.d_partial + x_elems;
+                    const int e_lo = r * exp_local, e_hi = e_lo + exp_local;   // TP = 1: [0, expert_count)
+                    const bool esimd_m = M >= 1 && M <= 5 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
+                                         cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
+                                         gemma4_moe_esimd::enabled() && q.is_in_order();
+                    const bool esimd_q8 = esimd_m && lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0;
+                    const bool esimd_bf16 = esimd_m && !esimd_q8 &&
+                                            lw.w_gate_exps.type == GGML_BF16 && lw.w_down_exps.type == GGML_BF16;
+                    if (esimd_q8 || esimd_bf16) {
+                        phase("moe_esimd");
+                        const int32_t* ids = rk.d_exp_ids;
+                        if (!tp1) {
+                            launch_rebase_expert_ids(q, rk.d_exp_ids, rk.d_exp_ids_loc, M * cfg.expert_used_count, e_lo);
+                            ids = rk.d_exp_ids_loc;
+                        }
+                        if (esimd_q8) {
+                            gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                                rk.d_norm, ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
+                                cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                        } else {
+                            gemma4_moe_esimd::launch_bf16_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                                rk.d_norm, ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
+                                cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                        }
+                    } else {
+                        phase("moe_ffn");
+                        launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
+                                       lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                                       rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
+                                       M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, e_lo, e_hi);
+                    }
+                    if (!tp1) {
+                        // ONE collective for both branches; each is summed before its own (non-linear) post-norm.
+                        phase("tp_allreduce");
+                        allreduce_rank(rk, r, q, 2 * x_elems);
+                        launch_rmsnorm(q, rk.d_partial, lw.post_ffw_norm_1, rk.d_dense_out, M, cfg.n_embd, cfg.rms_eps);
+                        moe_out = rk.d_partial + x_elems;
+                        phase("moe_post");
+                    }
+                    launch_rmsnorm(q, moe_out, lw.post_ffw_norm_2, rk.d_moe_out, M, cfg.n_embd, cfg.rms_eps);
+
+                    // Merge parallel branches -> post_ffw_norm -> residual add into d_x
+                    phase("moe_merge");
+                    launch_add_inplace(q, rk.d_dense_out, rk.d_moe_out, x_elems);
+                    launch_rmsnorm(q, rk.d_dense_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                    launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
+                }
+
+                if (has_ple) {   // TP = 1 only
+                    phase("ple");
+                    const float* ple_l = d_ple_all + static_cast<size_t>(l) * M * cfg.n_embd_per_layer;
+                    launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, rk.d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
+                    launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
+                    launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, rk.d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
+                    prof_emit(launch_gemma4_ple_post_norm_add_scale(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
+                                                          lw.layer_output_scale, M, cfg.n_embd, cfg.rms_eps));
+                } else if (lw.layer_output_scale) {
+                    launch_scale_by_dev_scalar(q, rk.d_x, lw.layer_output_scale, x_elems);
+                }
             }
+        };
+
+        ProfAccum* const pr = active_prof_;
+        if (tp1) {
+            body(*this, 0, pr);
+            return;
         }
+        // TP > 1: the whole trunk in ONE run_parallel (2 collectives per layer, no host dispatch each). Verify mode is
+        // thread-local, so each worker re-enters the caller's VerifyScope (same kernels as the TP = 1 path).
+        const bool verify = ::b70::detail::verify_mode_flag();
+        allreduce.run_parallel([&](int r) {
+            ::b70::VerifyScope vs(verify);
+            if (r == 0) body(*this, 0, pr);   // ProfAccum is single-threaded: rank 0 records
+            else        body(peer(r), r, nullptr);
+        });
     }
 
-    void repack_planar_weights() {
+    // Rank r's weights on devs[r] (rank 0: also PLE and an untied lm_head). TP slices repack like whole weights.
+    void repack_planar_weights(int r) {
+        DeviceContext& rdev = devs[static_cast<size_t>(r)];
+        std::vector<Layer>& rlayers = rank_layers(r);
         struct TmpRepackGuard {
             DeviceContext& ctx_dev;
             uint8_t* ptr = nullptr;
@@ -850,8 +1483,8 @@ private:
         };
 
         auto for_each_2d_layer_weight = [&](auto&& fn) {
-            if (has_ple) fn(ple_model_proj);
-            for (auto& lw : layers) {
+            if (has_ple && r == 0) fn(ple_model_proj);
+            for (auto& lw : rlayers) {
                 fn(lw.wq);
                 fn(lw.wk);
                 if (lw.has_wv) fn(lw.wv);
@@ -870,15 +1503,15 @@ private:
         // Load-time lossless Q8_0 -> GGML_Q8_0_P (2D only; 0 B extra permanent VRAM).
         // NEVER repack tok_embd, and only repack lm_head when untied (launch_embed_lookup expects row-major).
         if (env_flag("B70_Q8_PLANAR", true)) {
-            TmpRepackGuard tmp{dev};
-            const size_t lim = dev.vram_limit();
+            TmpRepackGuard tmp{rdev};
+            const size_t lim = rdev.vram_limit();
             auto rp = [&](DevWeight& w) {
                 if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
-                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || dev.total_vram_bytes > lim - w.nbytes)) return;
-                repack_q8_0_dev_weight(dev, w, tmp.ptr, tmp.cap);
+                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || rdev.total_vram_bytes > lim - w.nbytes)) return;
+                repack_q8_0_dev_weight(rdev, w, tmp.ptr, tmp.cap);
             };
             for_each_2d_layer_weight(rp);
-            if (lm_head.ptr != tok_embd.ptr) rp(lm_head);
+            if (r == 0 && lm_head.ptr != tok_embd.ptr) rp(lm_head);
         }
 
         // Load-time lossless K-quant planar repacking (2D layers, untied lm_head, and 3D GeGLU MoE experts).
@@ -888,12 +1521,12 @@ private:
             const bool allow_q4k = env_flag("B70_Q4K_PLANAR", false);
             const bool allow_lm  = env_flag("B70_LM_HEAD_PLANAR", true);
             const int  min_moe_k = env_int("B70_MOE_PLANAR_MIN_K", 512);
-            TmpRepackGuard tmp{dev};
+            TmpRepackGuard tmp{rdev};
             auto rpk = [&](DevWeight& w) {
-                repack_kquant_dev_weight(dev, w, tmp.ptr, tmp.cap, allow_q6k, allow_q5k, allow_q4k);
+                repack_kquant_dev_weight(rdev, w, tmp.ptr, tmp.cap, allow_q6k, allow_q5k, allow_q4k);
             };
             for_each_2d_layer_weight(rpk);
-            for (auto& lw : layers) {
+            for (auto& lw : rlayers) {
                 if (!lw.is_moe) continue;
                 if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
                 if (!lw.fused_moe_gu && lw.w_up_exps.K >= min_moe_k) rpk(lw.w_up_exps);
@@ -902,7 +1535,7 @@ private:
                     throw std::runtime_error("Gemma4Graph: mismatched MoE gate/up weight types after planar repack");
                 }
             }
-            if (allow_lm && lm_head.ptr != tok_embd.ptr) rpk(lm_head);
+            if (r == 0 && allow_lm && lm_head.ptr != tok_embd.ptr) rpk(lm_head);
         }
     }
 };

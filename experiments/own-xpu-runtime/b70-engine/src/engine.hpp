@@ -127,10 +127,8 @@ public:
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "lfm3") {
                 graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "gemma4") {
-                if (cards.size() != 1) {
-                    throw std::runtime_error("gemma4 currently runs on 1 card (got " + std::to_string(cards.size()) + ")");
-                }
-                graph = make_gemma4_graph(gguf, cards[0], max_ctx, q8_kv, wide_slots);
+                // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
+                graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "qwen4exp") {

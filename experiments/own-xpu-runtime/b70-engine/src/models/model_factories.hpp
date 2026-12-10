@@ -42,8 +42,9 @@ bool qwen4_ple_vram_requested();
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots);
-std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv,
-                                              int num_slots);
+// Wave-13B: one card per TP rank (TP = cards.size(); TP > 1 needs one slot and dims divisible by TP).
+std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                              bool use_q8_kv, int num_slots);
 std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv);
 // The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
