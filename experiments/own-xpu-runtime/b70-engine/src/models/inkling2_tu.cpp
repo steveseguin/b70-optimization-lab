@@ -212,25 +212,13 @@ void NativeInklingEngine::finish_request() {
 }
 
 bool NativeInklingEngine::is_picture(int32_t id) const {
-    const auto* g = ink(graph);
-    return g && g->is_picture(id);
+    return graph && graph->is_picture(id);
 }
 
 void NativeInklingEngine::add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
-    auto* g = ink(graph);
-    if (!g || !g->has_vision()) throw std::invalid_argument("no image encoder (start with --vision <mmproj.gguf>)");
-    const auto geo = ink_vision::check_image_geometry(w, h, g->max_picture_rows());
-    if (key < 0 || !Inkling2Graph::picture_key_fits(uint64_t(key), geo.rows))
-        throw std::invalid_argument("key " + std::to_string(key) + " with " + std::to_string(geo.rows) +
-                                    " rows: keys are 0.." + std::to_string(Inkling2Graph::picture_span - 1) +
-                                    " with key + rows <= " + std::to_string(Inkling2Graph::picture_span));
-    const auto rgb = ink_vision::read_rgb_file(path, geo.rgb_bytes);
-    bool cached = false;
-    const int rows = g->add_picture(uint32_t(key), rgb.data(), rgb.size(), w, h, &cached);
-    char b[160];
-    std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, rows, Inkling2Graph::picture_id(uint32_t(key), 0),
-                  cached ? 0.0 : g->last_picture_seconds(), cached ? " cached" : "");
-    reply = b;
+    // The wide graph (no encoder) and a one-sequence graph without --vision keep the bad-request answer.
+    if (!graph->supports_vision()) throw std::invalid_argument("no image encoder (start with --vision <mmproj.gguf>)");
+    graph->add_picture(key, w, h, path, reply);
 }
 
 int NativeInklingEngine::image_test(const std::string& spec) {

@@ -42,6 +42,16 @@ DASHBOARD_HTML = r"""<!doctype html>
   .kpi span { font:700 10px var(--mono); text-transform:uppercase; color:var(--muted); }
   #chat-out { border:2px solid var(--ink); background:#14120e; color:#f6f1e5; padding:12px; min-height:140px; max-height:320px; overflow-y:auto; white-space:pre-wrap; font:12.5px/1.5 var(--mono); margin-top:10px; }
   .status-line { font:12px var(--mono); color:var(--muted); margin-top:6px; min-height:18px; }
+  details, fieldset { margin:12px 0; padding:8px 10px; border:1px solid #d6d0c2; }
+  summary, legend { font-weight:700; }
+  summary { cursor:pointer; }
+  details > .form-row { margin-top:10px; }
+  fieldset:disabled input { color:var(--muted); background:var(--paper); }
+  .capabilities { display:flex; flex-wrap:wrap; gap:5px; margin:8px 0; }
+  .capabilities .badge { text-transform:none; }
+  input, select, fieldset { min-width:0; }
+  [hidden] { display:none !important; }
+  @media (max-width:480px) { .grid-2 { grid-template-columns:minmax(0,1fr); } }
 </style>
 </head>
 <body>
@@ -64,6 +74,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     <section class="panel">
       <h2>Load / Switch Model</h2>
+      <form id="launch-form">
       <div class="form-row">
         <label style="grid-column:1 / -1;">Model
           <select id="f-model"></select>
@@ -89,14 +100,47 @@ DASHBOARD_HTML = r"""<!doctype html>
           <input id="f-slot" placeholder="e.g. fast">
         </label>
       </div>
+      <details>
+        <summary>Engine settings</summary>
+        <div class="form-row">
+          <label>KV precision
+            <select id="f-kv"><option value="">Quality preset</option><option>f16</option><option>q8_0</option></select>
+          </label>
+          <label>Context (tokens)<input id="f-ctx" type="number" min="1" placeholder="Profile default"></label>
+          <label>Batch slots<input id="f-slots" type="number" min="1" max="32" placeholder="Profile default"></label>
+          <label>GPU P2P
+            <select id="f-p2p"><option value="">Engine default</option><option>auto</option><option>off</option></select>
+          </label>
+          <label>Tool dialect
+            <select id="f-tool_dialect">
+              <option>auto</option><option>chatml_qwen</option><option>gemma4</option><option>inkling2</option>
+              <option>lfm3</option><option>mistral_deepseek</option><option>generic_json</option><option>off</option>
+            </select>
+          </label>
+          <label>Host cache (MB)<input id="f-host_cache_mb" type="number" min="0" placeholder="Engine default"></label>
+          <label>Drafter
+            <select id="f-drafter"><option value="auto">Model default</option><option value="off">Off</option>
+              <option value="dflash">DFlash</option><option value="mtp">MTP</option></select>
+          </label>
+          <label data-drafter="dflash" hidden>DFlash path<input id="f-dflash" placeholder="Drafter directory or GGUF" disabled required></label>
+          <label data-drafter="dflash" hidden>DFlash depth<input id="f-dflash_spec" type="number" min="1" max="7" placeholder="7" disabled></label>
+          <label data-drafter="mtp" hidden>MTP depth<input id="f-mtp" type="number" min="1" max="7" value="1" disabled required></label>
+          <label data-drafter="mtp" hidden>MTP weights<input id="f-mtp_weights" placeholder="Optional path on host" disabled></label>
+        </div>
+      </details>
       <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:10px;font:12px var(--mono);">
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="f-keep"> Keep existing slots (multi-card)</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="f-ctxk"> Enable ctxkeeper (+ctx)</label>
       </div>
+      <div id="ctxkeeper-options" class="form-row" hidden>
+        <label>ctxkeeper budget (tokens)<input id="f-ctxkeeper_budget" type="number" min="1" placeholder="24576" disabled></label>
+        <label>ctxkeeper recipe<select id="f-ctxkeeper_recipe" disabled><option>agent</option><option>qwen</option></select></label>
+      </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="btn-load" type="button">Load / Switch</button>
+        <button id="btn-load" type="submit">Load / Switch</button>
         <button id="btn-unload-all" type="button" class="ghost">Unload All</button>
       </div>
+      </form>
       <div class="status-line" id="load-status"></div>
     </section>
   </div>
@@ -114,20 +158,37 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div class="grid-2">
     <section class="panel">
       <h2>Quick Chat Test (/v1/chat/completions)</h2>
+      <form id="chat-form">
       <div class="form-row">
         <label>Target Model
-          <input id="c-model" placeholder="auto active model">
+          <input id="c-model" list="chat-targets" placeholder="Active model"><datalist id="chat-targets"></datalist>
         </label>
         <label>Max Tokens
-          <input id="c-max" type="number" value="192">
+          <input id="c-max" type="number" min="1" value="192" required>
         </label>
+      </div>
+      <strong>Engine capabilities</strong>
+      <div class="capabilities" id="engine-capabilities" aria-live="polite">Waiting for engine health.</div>
+      <div id="sampling-help" title="Load a model to check sampling support.">
+        <fieldset id="sampling-controls" disabled aria-describedby="sampling-status">
+          <legend>Sampling</legend>
+          <div class="form-row">
+            <label>Temperature<input id="c-temperature" name="temperature" type="number" min="0" step="any" value="0"></label>
+            <label>Top P<input id="c-top_p" name="top_p" type="number" min="0" max="1" step="any" placeholder="1"></label>
+            <label>Min P<input id="c-min_p" name="min_p" type="number" min="0" max="1" step="any" placeholder="0"></label>
+            <label>Repetition penalty<input id="c-repetition_penalty" name="repetition_penalty" type="number" min="0" step="any" placeholder="1"></label>
+            <label>Seed<input id="c-seed" name="seed" type="number" min="0" max="9007199254740991" placeholder="Random"></label>
+          </div>
+          <span class="status-line" id="sampling-status">Waiting for engine health.</span>
+        </fieldset>
       </div>
       <textarea id="c-prompt" rows="2" style="width:100%;" placeholder="Ask anything...">Write a one-sentence summary of Intel Arc Pro B70.</textarea>
       <div style="display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap;">
-        <button id="btn-chat" type="button">Send Prompt</button>
+        <button id="btn-chat" type="submit">Send Prompt</button>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="c-plusctx"> Route via +ctx (ctxkeeper)</label>
         <span class="status-line" id="chat-status" style="margin:0;"></span>
       </div>
+      </form>
       <div id="chat-out">Ready.</div>
     </section>
 
@@ -142,13 +203,82 @@ DASHBOARD_HTML = r"""<!doctype html>
 </main>
 <script>
 const $ = id => document.getElementById(id);
+let activeSlot = '';
+let slotRevision = '';
+let healthKey = null;
+let healthRequest;
+let nextHealthCheck = 0;
+
+function showEngineHealth(health, status) {
+  const caps = health?.capabilities || {};
+  const badges = $('engine-capabilities');
+  badges.replaceChildren();
+  const fields = [
+    ['Sampling', caps.sampling], ['Vision', caps.vision], ['Host cache', caps.host_cache],
+    ['G2', caps.g2], ['Tool dialect', health?.tool_dialect ?? caps.tool_dialect],
+    ['Context', health?.max_context ?? health?.ctx ?? caps.ctx], ['Slots', health?.slots ?? caps.slots],
+    ['KV', health?.kv ?? caps.kv], ['Mode', health?.mode ?? caps.mode], ['P2P', health?.p2p ?? caps.p2p],
+  ];
+  if (health) {
+    for (const [label, value] of fields) {
+      const el = document.createElement('span');
+      el.className = value === true ? 'badge ok' : 'badge';
+      const display = typeof value === 'boolean' ? (value ? 'on' : 'off') : (value ?? 'unknown');
+      el.textContent = label + ' · ' + display;
+      badges.appendChild(el);
+    }
+  } else {
+    badges.textContent = status;
+  }
+  const enabled = caps.sampling === true;
+  const legacySampler = [false, 0, '0'].includes(caps.sampling);
+  const hint = enabled ? 'Temperature 0 uses greedy decoding.'
+    : status || (legacySampler ? 'Legacy engine (sampling=0). Chat uses greedy decoding.'
+                               : 'This engine has not advertised sampling support.');
+  $('sampling-controls').disabled = !enabled;
+  $('sampling-help').title = hint;
+  $('sampling-status').textContent = hint;
+}
+
+async function refreshEngineHealth() {
+  const target = $('c-model').value.trim().replace(/\+ctx$/, '');
+  const key = JSON.stringify([slotRevision, target]);
+  if (healthKey === key && (healthRequest || Date.now() < nextHealthCheck)) return;
+  if (healthKey !== key) {
+    if (healthRequest) healthRequest.abort();
+    healthRequest = undefined;
+    healthKey = key;
+    showEngineHealth(null, activeSlot ? 'Checking engine health…' : 'Load a model to see its capabilities.');
+  }
+  if (!activeSlot) return;
+  const request = new AbortController();
+  healthRequest = request;
+  try {
+    const r = await fetch(target ? '/health?model=' + encodeURIComponent(target) : '/health',
+                          {signal:request.signal, cache:'no-store'});
+    if (!r.ok) throw Error('HTTP ' + r.status);
+    const h = await r.json();
+    if (healthRequest !== request) return;
+    if (h.status === 'idle') showEngineHealth(null, 'Load a model to see its capabilities.');
+    else showEngineHealth(h, '');
+  } catch (error) {
+    if (healthRequest === request) showEngineHealth(null, 'Engine health unavailable (' + error.message + ').');
+  } finally {
+    if (healthRequest === request) {
+      healthRequest = undefined;
+      nextHealthCheck = Date.now() + 5000;
+    }
+  }
+}
+
+$('c-model').addEventListener('input', refreshEngineHealth);
 
 async function loadCatalog() {
   try {
     const r = await fetch('/admin/catalog');
     const data = await r.json();
     const sel = $('f-model');
-    sel.innerHTML = '';
+    sel.replaceChildren();
     for (const m of (data.models || [])) {
       const opt = document.createElement('option');
       opt.value = m.id;
@@ -158,26 +288,55 @@ async function loadCatalog() {
   } catch (_) {}
 }
 
+function element(tag, text, className) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (className) el.className = className;
+  return el;
+}
+
+function tableRow(values) {
+  const row = document.createElement('tr');
+  for (const value of values) {
+    const cell = row.insertCell();
+    cell.append(value);
+  }
+  return row;
+}
+
 function render(st) {
   const d = st.daemon || {};
   $('hdr-meta').textContent = `pid=${d.pid || '?'} · :${d.port || '?'} · uptime=${d.uptime_s || 0}s · auto_switch=${d.auto_switch}`;
   const slots = st.slots || (st.active ? [st.active] : []);
+  const primary = st.active || slots[0];
+  activeSlot = primary?.slot || primary?.model || '';
+  const revision = JSON.stringify([activeSlot, slots.map(s => [s.slot, s.model, s.pid])]);
+  if (revision !== slotRevision) {
+    slotRevision = revision;
+    $('c-model').placeholder = activeSlot || 'Active model';
+    const targets = [...new Set(slots.flatMap(s => [s.slot, s.model]).filter(Boolean))];
+    $('chat-targets').replaceChildren(...targets.map(name => new Option(name, name)));
+  }
+  refreshEngineHealth();
   $('slot-count').textContent = `${slots.length} active`;
   const box = $('slots-box');
   if (!slots.length) {
-    box.innerHTML = '<p style="color:var(--muted);margin:0;">Idle — load a model on the right.</p>';
+    box.textContent = 'Idle — load a model to get started.';
   } else {
-    box.innerHTML = slots.map(s => `
-      <div class="slot-card">
-        <div class="slot-head">
-          <strong>${s.slot || s.model} <span class="badge ok">T${s.tier} ${s.backend}</span></strong>
-          <button class="sm ghost" onclick="unloadSlot('${s.slot || s.model}')">Unload</button>
-        </div>
-        <div class="slot-meta">${s.topology} · ctx=${s.ctx} · c=${s.concurrency} · pid=${s.pid} · in_flight=${s.in_flight || 0}</div>
-        <div class="slot-meta"><strong>Fidelity:</strong> [${s.fidelity_badge}]</div>
-        ${s.ctxkeeper_url ? `<div class="slot-meta"><strong>ctxkeeper:</strong> ${s.ctxkeeper_url}/v1 (inline: <code>${s.model}+ctx</code>)</div>` : ''}
-      </div>`).join('');
-    if (!$('c-model').value && slots[0]) $('c-model').placeholder = slots[0].model;
+    box.replaceChildren(...slots.map(s => {
+      const name = s.slot || s.model;
+      const card = element('div', '', 'slot-card');
+      const head = element('div', '', 'slot-head');
+      const title = element('strong', name + ' ');
+      title.append(element('span', `T${s.tier} ${s.backend}`, 'badge ok'));
+      const unload = element('button', 'Unload', 'sm ghost');
+      unload.addEventListener('click', () => unloadSlot(name));
+      head.append(title, unload);
+      card.append(head, element('div', `${s.topology} · ctx=${s.ctx} · c=${s.concurrency} · pid=${s.pid} · in_flight=${s.in_flight || 0}`, 'slot-meta'),
+                  element('div', 'Fidelity · ' + s.fidelity_badge, 'slot-meta'));
+      if (s.ctxkeeper_url) card.append(element('div', `ctxkeeper · ${s.ctxkeeper_url}/v1 (${name}+ctx)`, 'slot-meta'));
+      return card;
+    }));
   }
 
   const m = st.metrics || {};
@@ -189,29 +348,20 @@ function render(st) {
   const gpus = (st.hardware || {}).gpus || [];
   const free = gpus.filter(g => g.is_b70 && !g.busy).length;
   $('gpu-summary').textContent = `${gpus.length} GPUs (${free} free)`;
-  $('gpu-rows').innerHTML = gpus.map(g => `
-    <tr>
-      <td>[${g.index}]</td>
-      <td>${g.pci_slot}</td>
-      <td><span class="badge ${g.busy ? 'busy' : 'ok'}">${g.busy ? 'BUSY' : 'FREE'}</span></td>
-      <td>${g.pkg_temp_c != null ? g.pkg_temp_c.toFixed(1) : '—'}</td>
-      <td>${g.vram_temp_c != null ? g.vram_temp_c.toFixed(1) : '—'}</td>
-      <td>${g.power_w != null ? g.power_w.toFixed(1) + 'W' : '—'}</td>
-      <td>${g.act_freq_mhz != null ? g.act_freq_mhz + 'MHz' : '—'}</td>
-      <td>${(g.owner || '').slice(0, 36)}</td>
-    </tr>`).join('');
+  $('gpu-rows').replaceChildren(...gpus.map(g => tableRow([
+    `[${g.index}]`, g.pci_slot,
+    element('span', g.busy ? 'BUSY' : 'FREE', g.busy ? 'badge busy' : 'badge ok'),
+    g.pkg_temp_c?.toFixed(1) ?? '—', g.vram_temp_c?.toFixed(1) ?? '—',
+    g.power_w != null ? g.power_w.toFixed(1) + 'W' : '—',
+    g.act_freq_mhz != null ? g.act_freq_mhz + 'MHz' : '—', (g.owner || '').slice(0, 36)
+  ])));
 
   const rec = m.recent || [];
   if (rec.length) {
-    $('req-rows').innerHTML = rec.map(r => `
-      <tr>
-        <td>${r.ts}</td>
-        <td>${r.model}${r.ctxkeeper ? ' <strong>[+ctx]</strong>' : ''}</td>
-        <td>${r.completion_tokens}</td>
-        <td>${r.tok_s != null ? r.tok_s.toFixed(1) : '—'}</td>
-        <td>${r.ttft_ms != null ? r.ttft_ms.toFixed(0) + 'ms' : '—'}</td>
-        <td>${r.status}</td>
-      </tr>`).join('');
+    $('req-rows').replaceChildren(...rec.map(r => tableRow([
+      r.ts, r.model + (r.ctxkeeper ? ' [+ctx]' : ''), r.completion_tokens,
+      r.tok_s?.toFixed(1) ?? '—', r.ttft_ms != null ? r.ttft_ms.toFixed(0) + 'ms' : '—', r.status
+    ])));
   }
 }
 
@@ -235,7 +385,29 @@ function unloadSlot(slot) {
   return submitUnload({slot}, `Unloading ${slot}...`, `Unloaded ${slot}.`);
 }
 
-$('btn-load').addEventListener('click', async () => {
+$('f-ctxk').addEventListener('change', () => {
+  const enabled = $('f-ctxk').checked;
+  $('ctxkeeper-options').hidden = !enabled;
+  $('f-ctxkeeper_budget').disabled = !enabled;
+  $('f-ctxkeeper_recipe').disabled = !enabled;
+});
+
+$('f-drafter').addEventListener('change', () => {
+  for (const row of document.querySelectorAll('[data-drafter]')) {
+    const enabled = row.dataset.drafter === $('f-drafter').value;
+    row.hidden = !enabled;
+    row.querySelector('input').disabled = !enabled;
+  }
+});
+
+$('f-quality').addEventListener('change', () => { $('f-kv').value = ''; });
+$('f-kv').addEventListener('change', () => {
+  if ($('f-kv').value === 'f16') $('f-quality').value = 'lossless';
+  if ($('f-kv').value === 'q8_0' && $('f-quality').value === 'lossless') $('f-quality').value = 'balanced';
+});
+
+$('launch-form').addEventListener('submit', async event => {
+  event.preventDefault();
   const cardsRaw = $('f-cards').value.trim();
   const payload = {
     model: $('f-model').value,
@@ -244,6 +416,16 @@ $('btn-load').addEventListener('click', async () => {
     keep_existing: $('f-keep').checked,
     ctxkeeper: $('f-ctxk').checked,
   };
+  const drafter = $('f-drafter').value;
+  if (drafter !== 'auto') payload.use_drafter = drafter !== 'off';
+  for (const field of ['kv', 'p2p', 'tool_dialect', 'ctx', 'slots', 'host_cache_mb', 'dflash', 'dflash_spec',
+                       'mtp', 'mtp_weights', 'ctxkeeper_budget', 'ctxkeeper_recipe']) {
+    const input = $('f-' + field);
+    if (!input.disabled && input.value.trim() !== '') {
+      payload[field] = input.type === 'number' ? input.valueAsNumber : input.value.trim();
+    }
+  }
+  if (payload.profile === 'concurrent' && payload.ctx !== undefined) payload.ctx_per_session = payload.ctx;
   if (cardsRaw) payload.cards = cardsRaw.split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n));
   if ($('f-slot').value.trim()) payload.slot = $('f-slot').value.trim();
   $('load-status').textContent = `Loading ${payload.model}...`;
@@ -258,9 +440,18 @@ $('btn-unload-all').addEventListener('click', () =>
   submitUnload({all:true}, 'Unloading all...', 'All slots unloaded.')
 );
 
-$('btn-chat').addEventListener('click', async () => {
-  const baseModel = $('c-model').value.trim() || $('c-model').placeholder || 'inkling-2-mini';
-  const model = $('c-plusctx').checked ? `${baseModel}+ctx` : baseModel;
+$('chat-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const baseModel = $('c-model').value.trim() || activeSlot;
+  if (!baseModel) { $('chat-status').textContent = 'Select a model first.'; return; }
+  const model = $('c-plusctx').checked && !baseModel.endsWith('+ctx') ? `${baseModel}+ctx` : baseModel;
+  const payload = {model, messages:[{role:'user', content:$('c-prompt').value}],
+                   max_tokens:$('c-max').valueAsNumber, stream:true};
+  if (!$('sampling-controls').disabled) {
+    for (const input of $('sampling-controls').querySelectorAll('input')) {
+      if (input.value !== '') payload[input.name] = input.valueAsNumber;
+    }
+  }
   $('chat-out').textContent = '';
   $('chat-status').textContent = `Streaming from ${model}...`;
   const t0 = performance.now();
@@ -268,7 +459,7 @@ $('btn-chat').addEventListener('click', async () => {
     const r = await fetch('/v1/chat/completions', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model, messages:[{role:'user', content:$('c-prompt').value}], max_tokens:parseInt($('c-max').value,10)||192, temperature:0, stream:true}),
+      body:JSON.stringify(payload),
     });
     if (!r.ok) { $('chat-out').textContent = await r.text(); $('chat-status').textContent = `HTTP ${r.status}`; return; }
     const reader = r.body.getReader();
@@ -308,7 +499,13 @@ $('btn-chat').addEventListener('click', async () => {
 loadCatalog();
 const es = new EventSource('/admin/stats?stream=1');
 es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (_) {} };
-es.onerror = () => { $('hdr-meta').textContent = 'Reconnecting to /admin/stats...'; };
+es.onerror = () => {
+  $('hdr-meta').textContent = 'Reconnecting to /admin/stats...';
+  if (healthRequest) healthRequest.abort();
+  healthRequest = undefined;
+  healthKey = null;
+  showEngineHealth(null, 'Waiting for the daemon to reconnect.');
+};
 </script>
 </body>
 </html>

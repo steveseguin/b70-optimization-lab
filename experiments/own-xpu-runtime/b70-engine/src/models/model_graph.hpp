@@ -13,6 +13,12 @@
 
 namespace b70 {
 
+// Wave-10C: ModelGraph::add_picture's default (no image encoder attached). The serve loop answers it with
+// "@@ERR no_vision"; every other add_picture failure is a bad request (std::invalid_argument) or a failure.
+struct NoVisionError : std::runtime_error {
+    NoVisionError() : std::runtime_error("vision encoder not loaded") {}
+};
+
 struct PrefillCacheStats {
     size_t restored = 0;
     size_t evaluated = 0;
@@ -29,6 +35,13 @@ public:
     // A graph returns true only once its logits paths honour sampling_active(); others refuse non-greedy S.
     virtual bool supports_sampling() const { return false; }
     virtual bool supports_vision() const { return false; }
+    // Wave-10C model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file (w x h, rows
+    // top first) with the graph's image encoder and register its rows; `reply` gets the "@@IMG ..." line. A graph
+    // with an encoder overrides both; prompt ids >= vocab are accepted only where is_picture() says so.
+    virtual void add_picture(int /*key*/, int /*w*/, int /*h*/, const std::string& /*rgb_path*/, std::string& /*reply*/) {
+        throw NoVisionError();
+    }
+    virtual bool is_picture(int32_t /*tok*/) const noexcept { return false; }
     virtual void set_sampling(const sampler::SamplingParams& p) {
         sampling_ = p;
         sampling_.banned_tokens = nullptr;   // not owned; the serve protocol carries no ban list
@@ -146,9 +159,15 @@ protected:
         const uint64_t pos = static_cast<uint64_t>(std::max(pos_after - 1, 0));
         const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
         uint32_t tok = 0;
-        sampler::sample_rows_1rank(q, logits, 1, static_cast<uint32_t>(vocab), sampling_, &pos, hist, &tok);
+        sampler::sample_rows_1rank(q, logits, 1, static_cast<uint32_t>(vocab), sampling_, &pos, hist, &tok,
+                                   &sampler_scratch_);
         return tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
     }
+    // Wave-10C: grow-only device scratch for every sampled step of this graph (no per-step malloc/free). Each rank
+    // entry holds a queue handle, so destruction after the derived graph's queues is safe; a graph may call
+    // release_sampler_scratch() earlier (e.g. before tearing down its own device state).
+    sampler::SamplerScratch sampler_scratch_;
+    void release_sampler_scratch() noexcept { sampler_scratch_.release(); }
 #endif
 };
 

@@ -34,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #if defined(__linux__)
 #include <unistd.h>
@@ -339,35 +340,40 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             // the contiguous ids first .. first + rows - 1. key: 0 .. 2^30 - 2 with key + rows <= 2^30 - 1.
             // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
             // other content under a held key: image-id-collision); nothing in the sequence changes.
-            if constexpr (requires(Engine& e, std::string& out) { e.add_picture(0, 0, 0, std::string(), out); }) {
-                int key = 0, w = 0, h = 0;
-                if (fields.size() != 5 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
-                    !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
-                    reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
+            // Model-agnostic: the engine forwards to ModelGraph::add_picture; a graph without an encoder throws
+            // NoVisionError ("@@ERR no_vision"). A UniversalEngine graph without an encoder answers no_vision before
+            // the fields are parsed (as before Wave-10C); the native Inkling engine keeps its bad-request answers.
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                if (!eng.graph->supports_vision()) {
+                    reply("@@ERR no_vision");
                     continue;
                 }
-                try {
-                    std::string out;
-                    eng.add_picture(key, w, h, std::string(fields[4]), out);
-                    reply(out);
-                } catch (const std::invalid_argument& e) {
-                    reply("@@ERR bad_request I: " + one_line(e.what()));
-                } catch (const std::exception& e) {
-                    reply("@@ERR failed I: " + one_line(e.what()));
-                }
-            } else {
+            }
+            int key = 0, w = 0, h = 0;
+            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+                !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
+                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
+                continue;
+            }
+            try {
+                std::string out;
+                eng.add_picture(key, w, h, std::string(fields[4]), out);
+                reply(out);
+            } catch (const b70::NoVisionError&) {
                 reply("@@ERR no_vision");
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_request I: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                reply("@@ERR failed I: " + one_line(e.what()));
             }
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
-            // An engine with registered pictures (I) also takes their ids in a prompt.
-            constexpr bool pictures = requires(Engine& e) { e.is_picture(int32_t{}); };
-            std::string err =
-                b70::cli::parse_token_fields(fields, 1, pictures ? std::numeric_limits<int>::max() : vocab_limit, toks);
-            if constexpr (pictures)
-                for (size_t i = 0; err.empty() && i < toks.size(); ++i)
-                    if (toks[i] >= vocab_limit && !eng.is_picture(toks[i]))
-                        err = "token " + std::to_string(toks[i]) + " is outside the vocabulary";
+            // Ids of pictures registered with I (ModelGraph::is_picture) are taken in a prompt; any other id >= vocab is
+            // refused with parse_token_fields' own message.
+            std::string err = b70::cli::parse_token_fields(fields, 1, std::numeric_limits<int>::max(), toks);
+            for (size_t i = 0; err.empty() && i < toks.size(); ++i)
+                if (toks[i] >= vocab_limit && !eng.is_picture(toks[i]))
+                    err = "token " + std::to_string(toks[i]) + " is outside the vocabulary";
             if (err.empty() && toks.size() > static_cast<size_t>(std::max(0, eng.max_ctx - eng.cur_pos)))
                 err = "prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
                       std::to_string(eng.max_ctx - eng.cur_pos) + " positions left)";

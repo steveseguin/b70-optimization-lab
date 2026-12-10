@@ -7042,7 +7042,8 @@ private:
                                                      static_cast<uint32_t>(ranks[k].v_count),
                                                      static_cast<uint32_t>(ranks[k].v_start)});
                 uint32_t picks[MV_MAX];
-                sampler::sample_rows_tp(rl, static_cast<uint32_t>(B_out), sampling_, req.abs_pos, req.hist, picks);
+                sampler::sample_rows_tp(rl, static_cast<uint32_t>(B_out), sampling_, req.abs_pos, req.hist, picks,
+                                        &sampler_scratch_);
                 for (int b = 0; b < B_out; ++b)
                     sample_picks_[b] = picks[b] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[b]);
             } catch (...) {

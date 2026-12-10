@@ -37,6 +37,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -939,9 +940,98 @@ struct SamplerDevBuf {
     SamplerDevBuf& operator=(const SamplerDevBuf&) = delete;
 };
 
+// Wave-10C: grow-only device scratch for sample_rows_tp, one RankScratch per rank queue, so steady-state
+// sampled decode does no sycl::malloc_device / sycl::free. A buffer grows (queue drained first, then the old
+// block freed) only when a call needs more elements than it holds; buffers are never shrunk. Each RankScratch
+// holds a copy of its queue (a reference-counted handle), so its context outlives the buffers whatever order
+// the owner's members are destroyed in; teardown drains the queue (exceptions swallowed) before freeing.
+template <class T>
+struct SamplerGrowBuf {
+    T* p = nullptr;
+    size_t cap = 0;
+    T* get(sycl::queue& q, size_t n) {
+        n = std::max<size_t>(1, n);
+        if (n <= cap) return p;
+        constexpr size_t kMaxElems = std::min<size_t>((std::numeric_limits<size_t>::max() >> 1) + 1u,
+                                                      std::numeric_limits<size_t>::max() / sizeof(T));
+        if (n > kMaxElems) throw std::bad_alloc();
+        const size_t want = std::bit_ceil(n);
+        if (want > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+        if (p) {
+            q.wait();
+            sycl::free(p, q);
+            p = nullptr;
+            cap = 0;
+        }
+        p = sycl::malloc_device<T>(want, q);
+        if (!p) throw std::bad_alloc();
+        cap = want;
+        return p;
+    }
+    void release(sycl::queue& q) noexcept {
+        if (p) {
+            try { sycl::free(p, q); } catch (...) {}
+        }
+        p = nullptr;
+        cap = 0;
+    }
+};
+
+struct RankScratch {
+    explicit RankScratch(const sycl::queue& qq) : q(qq) {}
+    ~RankScratch() {
+        try { q.wait(); } catch (...) {}
+        hist.release(q); hn.release(q); ban.release(q); rm.release(q); gmax.release(q); cut.release(q);
+        pos.release(q); mass.release(q); best.release(q); cand.release(q); cand_n.release(q);
+    }
+    RankScratch(const RankScratch&) = delete;
+    RankScratch& operator=(const RankScratch&) = delete;
+    size_t device_bytes() const noexcept {
+        return hist.cap * sizeof(int32_t) + hn.cap * sizeof(int32_t) + ban.cap * sizeof(int32_t) +
+               rm.cap * sizeof(RowMax) + gmax.cap * sizeof(float) + cut.cap * sizeof(uint64_t) +
+               pos.cap * sizeof(uint64_t) + mass.cap * sizeof(MassCount) + best.cap * sizeof(ScoredTok) +
+               cand.cap * sizeof(Cand) + cand_n.cap * sizeof(uint32_t);
+    }
+    sycl::queue q;
+    SamplerGrowBuf<int32_t> hist, hn, ban;
+    SamplerGrowBuf<RowMax> rm;
+    SamplerGrowBuf<float> gmax;
+    SamplerGrowBuf<uint64_t> cut, pos;
+    SamplerGrowBuf<MassCount> mass;
+    SamplerGrowBuf<ScoredTok> best;
+    SamplerGrowBuf<Cand> cand;
+    SamplerGrowBuf<uint32_t> cand_n;
+};
+
+// Per-owner (e.g. per ModelGraph) scratch: rank i's buffers live on ranks[i]'s queue. sample_rows_tp holds mu
+// for the whole call, so concurrent callers sharing one SamplerScratch serialize instead of racing.
+struct SamplerScratch {
+    std::mutex mu;
+    std::vector<std::unique_ptr<RankScratch>> ranks;
+    // Caller holds mu. A different queue at index i replaces that rank's scratch (old one drained and freed).
+    RankScratch& rank(size_t i, const sycl::queue& q) {
+        if (ranks.size() <= i) ranks.resize(i + 1);
+        if (!ranks[i] || ranks[i]->q != q) {
+            ranks[i].reset();
+            ranks[i] = std::make_unique<RankScratch>(q);
+        }
+        return *ranks[i];
+    }
+    void release() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        ranks.clear();
+    }
+    size_t device_bytes() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        size_t b = 0;
+        for (const auto& r : ranks) if (r) b += r->device_bytes();
+        return b;
+    }
+};
+
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                           uint32_t* out) {
+                           uint32_t* out, SamplerScratch* scratch = nullptr) {
     if (const auto reason = validate_sampling_params(p); !reason.empty()) throw std::invalid_argument(reason);
     if (ranks.empty() || !M || !out || !abs_pos || rows_hist.size() < M)
         throw std::invalid_argument("sample_rows_tp: bad arguments");
@@ -955,6 +1045,13 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     if (!p.is_greedy() && (p.has_top_p() || p.has_top_k()) && vocab > kMaxMassTokens)
         throw std::overflow_error("sampler vocabulary exceeds exact integer mass capacity");
     const size_t R = ranks.size();
+    // Device scratch: the caller's persistent grow-only pool, or a call-local one (freed on return after a drain).
+    // Declared before every DrainOnException so the buffers outlive the drains.
+    SamplerScratch local_scratch;
+    SamplerScratch& pool = scratch ? *scratch : local_scratch;
+    std::unique_lock<std::mutex> pool_lock(pool.mu);
+    std::vector<RankScratch*> sc(R);
+    for (size_t i = 0; i < R; ++i) sc[i] = &pool.rank(i, *ranks[i].q);
     // Declare after the buffers used by each submission group so they outlive the drain.
     struct DrainOnException {
         const std::vector<RankLogits>& ranks;
@@ -984,15 +1081,18 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             const auto& h = rows_hist[m];
             std::copy(h.end() - hn[m], h.end(), hist.begin() + size_t(m) * stride);
         }
-        for (const auto& r : ranks) {
-            SamplerDevBuf<int32_t> d_hist(*r.q, hist.size()), d_hn(*r.q, M), d_ban(*r.q, has_ban ? size_t(p.n_banned) : 1);
+        for (size_t i = 0; i < R; ++i) {
+            const auto& r = ranks[i];
+            int32_t* d_hist = sc[i]->hist.get(*r.q, hist.size());
+            int32_t* d_hn = sc[i]->hn.get(*r.q, M);
+            int32_t* d_ban = sc[i]->ban.get(*r.q, has_ban ? size_t(p.n_banned) : 1);
             DrainOnException drain{ranks};
-            r.q->memcpy(d_hist.p, hist.data(), hist.size() * sizeof(int32_t));
-            r.q->memcpy(d_hn.p, hn.data(), hn.size() * sizeof(int32_t));
-            if (has_ban) r.q->memcpy(d_ban.p, p.banned_tokens, size_t(p.n_banned) * sizeof(int32_t));
+            r.q->memcpy(d_hist, hist.data(), hist.size() * sizeof(int32_t));
+            r.q->memcpy(d_hn, hn.data(), hn.size() * sizeof(int32_t));
+            if (has_ban) r.q->memcpy(d_ban, p.banned_tokens, size_t(p.n_banned) * sizeof(int32_t));
             launch_apply_rep_penalty_and_ban(*r.q, r.logits, M, r.local_V, r.vocab_offset,
-                                             d_hist.p, stride, d_hn.p, -1, nullptr, 0, nullptr,
-                                             has_ban ? d_ban.p : nullptr, has_ban ? p.n_banned : 0,
+                                             d_hist, stride, d_hn, -1, nullptr, 0, nullptr,
+                                             has_ban ? d_ban : nullptr, has_ban ? p.n_banned : 0,
                                              p.repetition_penalty);
             r.q->wait_and_throw();
         }
@@ -1001,13 +1101,12 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     // 2) global row max / argmax / live count.
     std::vector<std::vector<RowMax>> rm(R, std::vector<RowMax>(M));
     {
-        std::vector<std::unique_ptr<SamplerDevBuf<RowMax>>> d(R);
         DrainOnException drain{ranks};
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
-            d[i] = std::make_unique<SamplerDevBuf<RowMax>>(*r.q, M);
-            launch_row_max(*r.q, r.logits, M, r.local_V, r.vocab_offset, d[i]->p);
-            r.q->memcpy(rm[i].data(), d[i]->p, sizeof(RowMax) * M);
+            RowMax* d = sc[i]->rm.get(*r.q, M);
+            launch_row_max(*r.q, r.logits, M, r.local_V, r.vocab_offset, d);
+            r.q->memcpy(rm[i].data(), d, sizeof(RowMax) * M);
         }
         for (const auto& r : ranks) r.q->wait_and_throw();
     }
@@ -1022,16 +1121,12 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     std::vector<float> gmax(M);
     for (uint32_t m = 0; m < M; ++m) gmax[m] = gm[m].max;
 
-    // Per-rank scratch for the statistics kernels.
-    struct RankScratch {
-        SamplerDevBuf<float> gmax; SamplerDevBuf<uint64_t> cut, pos; SamplerDevBuf<MassCount> mass;
-        SamplerDevBuf<ScoredTok> best;
-        RankScratch(sycl::queue& q, uint32_t M)
-            : gmax(q, M), cut(q, M), pos(q, M), mass(q, M), best(q, M) {}
-    };
-    std::vector<std::unique_ptr<RankScratch>> sc(R);
-    for (size_t i = 0; i < R; ++i)
-        sc[i] = std::make_unique<RankScratch>(*ranks[i].q, M);
+    // Per-rank scratch for the statistics kernels (sized once here; pointers stay fixed for the rest of the call).
+    for (size_t i = 0; i < R; ++i) {
+        sycl::queue& q = *ranks[i].q;
+        sc[i]->gmax.get(q, M); sc[i]->cut.get(q, M); sc[i]->pos.get(q, M);
+        sc[i]->mass.get(q, M); sc[i]->best.get(q, M);
+    }
     DrainOnException scratch_drain{ranks};
     for (size_t i = 0; i < R; ++i) {
         ranks[i].q->memcpy(sc[i]->gmax.p, gmax.data(), sizeof(float) * M);
@@ -1071,19 +1166,17 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     std::vector<std::vector<uint32_t>> cand_n(R, std::vector<uint32_t>(M));
     {
         std::vector<std::vector<MassCount>> mc(R, std::vector<MassCount>(M));
-        std::vector<std::unique_ptr<SamplerDevBuf<Cand>>> dc(R);
-        std::vector<std::unique_ptr<SamplerDevBuf<uint32_t>>> dn(R);
         DrainOnException drain{ranks};
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
-            dc[i] = std::make_unique<SamplerDevBuf<Cand>>(*r.q, size_t(M) * kc);
-            dn[i] = std::make_unique<SamplerDevBuf<uint32_t>>(*r.q, M);
+            Cand* dc = sc[i]->cand.get(*r.q, size_t(M) * kc);
+            uint32_t* dn = sc[i]->cand_n.get(*r.q, M);
             launch_sample_stats_gumbel(*r.q, r.logits, M, r.local_V, r.vocab_offset, sc[i]->gmax.p, inv_temp, 0.0f,
                                        nullptr, p.seed, sc[i]->pos.p, false, sc[i]->mass.p, sc[i]->best.p);
-            launch_local_topk(*r.q, r.logits, M, r.local_V, r.vocab_offset, kc, dc[i]->p, dn[i]->p);
+            launch_local_topk(*r.q, r.logits, M, r.local_V, r.vocab_offset, kc, dc, dn);
             r.q->memcpy(mc[i].data(), sc[i]->mass.p, sizeof(MassCount) * M);
-            r.q->memcpy(cand[i].data(), dc[i]->p, sizeof(Cand) * size_t(M) * kc);
-            r.q->memcpy(cand_n[i].data(), dn[i]->p, sizeof(uint32_t) * M);
+            r.q->memcpy(cand[i].data(), dc, sizeof(Cand) * size_t(M) * kc);
+            r.q->memcpy(cand_n[i].data(), dn, sizeof(uint32_t) * M);
         }
         for (const auto& r : ranks) r.q->wait_and_throw();
         for (uint32_t m = 0; m < M; ++m)
@@ -1136,9 +1229,9 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
 
 inline void sample_rows_1rank(sycl::queue& q, float* logits, uint32_t M, uint32_t V, const SamplingParams& p,
                               const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                              uint32_t* out) {
+                              uint32_t* out, SamplerScratch* scratch = nullptr) {
     if (!q.is_in_order()) throw std::invalid_argument("sample_rows_1rank: requires an in-order queue");
-    sample_rows_tp({RankLogits{&q, logits, V, 0}}, M, p, abs_pos, rows_hist, out);
+    sample_rows_tp({RankLogits{&q, logits, V, 0}}, M, p, abs_pos, rows_hist, out, scratch);
 }
 #endif  // B70_SAMPLER_HAS_SYCL
 

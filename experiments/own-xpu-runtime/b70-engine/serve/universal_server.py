@@ -19,6 +19,7 @@ import codecs
 import collections
 import concurrent.futures
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import io
@@ -2050,6 +2051,7 @@ class EngineWorker:
             proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
 
         self.cmd = cmd
+        self.model_path = gguf
         self.card_spec = card_spec
         self._rx_buf = bytearray()
         self.lock = threading.Lock()
@@ -3115,6 +3117,77 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _ollama_chat_request(body: dict) -> dict:
+    options = body.get("options", {})
+    if not isinstance(options, dict):
+        raise ChatRequestError("options must be an object")
+    stream = body.get("stream", True)
+    if not isinstance(stream, bool):
+        raise ChatRequestError("stream must be a boolean")
+    req = {"stream": stream}
+    for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
+        if name in options:
+            req[name] = options[name]
+    for name, target in (("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "repetition_last_n"),
+                         ("num_predict", "max_tokens")):
+        if name in options:
+            req[target] = options[name]
+    if "max_tokens" in req and (type(req["max_tokens"]) is not int or req["max_tokens"] < -2):
+        raise ChatRequestError("num_predict must be an integer greater than or equal to -2")
+    if req.get("seed") == -1:
+        req.pop("seed")  # Ollama's random seed convention
+    messages = body.get("messages", [])
+    if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+        raise ChatRequestError("messages must be a list of message objects")
+    converted = []
+    for msg in messages:
+        msg = dict(msg)
+        if msg.get("role") == "assistant" and "thinking" in msg:
+            msg["reasoning_content"] = msg["thinking"]
+        if msg.get("role") == "tool" and "tool_name" in msg:
+            msg["name"] = msg["tool_name"]
+        if isinstance(msg.get("tool_calls"), list):
+            msg["tool_calls"] = [
+                {"type": "function", **call} if isinstance(call, dict) else call
+                for call in msg["tool_calls"]
+            ]
+        if msg.get("images"):
+            images = msg["images"]
+            if not isinstance(images, list) or any(not isinstance(data, str) for data in images):
+                raise ChatRequestError("images must be a list of base64 strings")
+            parts = []
+            for data in images:
+                url = data if data.startswith("data:image/") else "data:image/unknown;base64," + data
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+            text = msg.get("content", "")
+            if text:
+                parts.append({"type": "text", "text": text})
+            msg["content"] = parts
+        converted.append(msg)
+    req["messages"] = converted
+    if body.get("tools") is not None and body["tools"] != []:
+        req["tools"] = body["tools"]
+    return req
+
+
+def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict | None = None) -> dict:
+    message = {"role": "assistant", "content": msg.get("content") or ""}
+    if msg.get("reasoning_content"):
+        message["thinking"] = msg["reasoning_content"]
+    if msg.get("tool_calls"):
+        message["tool_calls"] = [
+            {"function": {"name": call["function"]["name"], "arguments": _history_arguments(call["function"])}}
+            for call in msg["tool_calls"]
+        ]
+    event = {"model": model, "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+             "message": message, "done": finish is not None}
+    if finish is not None:
+        event["done_reason"] = "length" if finish == "length" else "stop"
+        event["prompt_eval_count"] = usage["prompt_tokens"]
+        event["eval_count"] = usage["completion_tokens"]
+    return event
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -3128,6 +3201,10 @@ def make_http_handler(
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
     active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else tool_dialect
+    try:
+        modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
+    except (AttributeError, OSError):
+        modified_at = datetime.now(timezone.utc)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3135,6 +3212,16 @@ def make_http_handler(
 
         def log_message(self, *a):
             pass
+
+        def end_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.end_headers()
 
         def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
             raw = (json.dumps(obj) + "\n").encode("utf-8")
@@ -3149,6 +3236,16 @@ def make_http_handler(
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            if self.path == "/api/version":
+                self._json(200, {"version": "0.5.0-arcane"})
+                return
+            if self.path == "/api/tags":
+                self._json(200, {"models": [{
+                    "name": model_name, "model": model_name,
+                    "modified_at": modified_at.isoformat().replace("+00:00", "Z"), "size": 0, "digest": "",
+                    "details": {"family": primary_eng.arch, "format": "gguf"},
+                }]})
+                return
             if self.path == "/health":
                 phealth = pool.health_summary()
                 cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
@@ -3193,12 +3290,39 @@ def make_http_handler(
             self._json(404, {"error": {"message": "Not found"}})
 
         def do_POST(self) -> None:
-            if self.path not in ("/v1/chat/completions", "/v1/completions"):
+            ollama = self.path in ("/api/chat", "/api/show")
+            if not ollama and self.path not in ("/v1/chat/completions", "/v1/completions"):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ChatRequestError("Content-Length must be nonnegative")
+                req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if not isinstance(req, dict):
+                    raise ChatRequestError("Request must be a JSON object")
+                if ollama:
+                    requested = req.get("model", req.get("name", model_name))
+                    if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
+                        self._json(404, {"error": f"model '{requested}' not found"})
+                        return
+                    if self.path == "/api/show":
+                        caps = ["completion"]
+                        if active_dialect not in ("none", "off"):
+                            caps.append("tools")
+                        if pool.health_summary()["capabilities"]["vision"]:
+                            caps.append("vision")
+                        parameters = f"num_ctx {primary_eng.ctx}"
+                        self._json(200, {"modelfile": f"FROM {model_name}\nPARAMETER {parameters}",
+                                         "parameters": parameters, "template": chat_template,
+                                         "details": {"family": primary_eng.arch, "format": "gguf"},
+                                         "capabilities": caps})
+                        return
+                    req = _ollama_chat_request(req)
+                max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._json(400, {"error": str(exc) if ollama else {"message": str(exc)}})
+                return
             stream = bool(req.get("stream", False))
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
@@ -3233,7 +3357,7 @@ def make_http_handler(
                         extra_hdrs["X-Arcane-Warning"] = (
                             f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                         )
-                is_chat = (self.path == "/v1/chat/completions")
+                is_chat = ollama or self.path == "/v1/chat/completions"
                 tool_parser = None
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
@@ -3309,6 +3433,8 @@ def make_http_handler(
                 # Legacy single-slot workers may lack a native ctx field; do not
                 # enforce the requested launch value as an observed capacity.
                 known_context = replica.scheduler is not None or getattr(eng, "has_native_ctx", False)
+                if ollama and max_tokens < 0:
+                    max_tokens = max(0, eng.ctx - len(prompt_ids))
                 if known_context and len(prompt_ids) > eng.ctx:
                     raise ChatRequestError(
                         f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
@@ -3401,7 +3527,7 @@ def make_http_handler(
 
                 if stream:
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     for name, value in extra_hdrs.items():
                         self.send_header(name, value)
@@ -3412,6 +3538,7 @@ def make_http_handler(
                         InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
                     frame_buf: list[bytes] = []
+                    ollama_calls: list[dict] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
                     _enc_str = json.encoder.encode_basestring
@@ -3442,6 +3569,12 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
+                        if ollama:
+                            if "tool_calls" in delta:
+                                ollama_calls.extend(delta["tool_calls"])
+                            else:
+                                frame_buf.append((json.dumps(_ollama_event(model_name, delta)) + "\n").encode())
+                            return
                         event = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
@@ -3452,6 +3585,10 @@ def make_http_handler(
                                 _emit_tool_delta({"reasoning_content": rc})
                             for delta in tool_parser.feed(txt):
                                 _emit_tool_delta(delta)
+                            return
+                        if ollama:
+                            if rc or txt:
+                                _emit_tool_delta({"reasoning_content": rc, "content": txt})
                             return
                         if rc and txt and is_chat:
                             frame_buf.append(
@@ -3480,7 +3617,8 @@ def make_http_handler(
                                 _emit(rc, txt)
                             return
                         if (
-                            think_split.can_emit_plain_piece()
+                            not ollama
+                            and think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
                             and 0 <= tid < piece_json_len
@@ -3506,6 +3644,11 @@ def make_http_handler(
                                 finish_reason = "tool_calls"
                         _flush_frames()
                         usage_obj = usage_for(gen_n)
+                        if ollama:
+                            event = _ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj)
+                            self.wfile.write((json.dumps(event) + "\n").encode())
+                            self.wfile.flush()
+                            return
                         if is_chat:
                             end_ev: dict[str, Any] = {
                                 "id": cid, "object": "chat.completion.chunk", "created": created,
@@ -3528,7 +3671,10 @@ def make_http_handler(
                         cancel_ev.set()
                         error = {"error": {"message": str(exc), "type": "server_error"}}
                         try:
-                            self.wfile.write(("data: " + json.dumps(error) + "\n\ndata: [DONE]\n\n").encode())
+                            if ollama:
+                                self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
+                            else:
+                                self.wfile.write(("data: " + json.dumps(error) + "\n\ndata: [DONE]\n\n").encode())
                             self.wfile.flush()
                         except OSError:
                             pass
@@ -3565,6 +3711,9 @@ def make_http_handler(
                                 prose = "".join(delta.get("content", "") for delta in deltas)
                                 msg["content"] = prose if prose.strip() else None
                                 finish_reason = "tool_calls"
+                        if ollama:
+                            self._json(200, _ollama_event(model_name, msg, finish_reason, usage_obj), extra_hdrs)
+                            return
                         self._json(200, {
                             "id": cid,
                             "object": "chat.completion",
@@ -3592,12 +3741,13 @@ def make_http_handler(
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 try:
-                    self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    error = str(exc) if ollama else {"message": str(exc), "type": "invalid_request_error"}
+                    self._json(400, {"error": error})
                 except Exception:
                     pass
             except Exception as exc:
                 try:
-                    self._json(500, {"error": {"message": str(exc)}})
+                    self._json(500, {"error": str(exc) if ollama else {"message": str(exc)}})
                 except Exception:
                     pass
             finally:
@@ -3717,7 +3867,7 @@ def main(argv: list[str] | None = None) -> int:
             default_card=args.card,
             strict_params=args.strict_params,
             tool_dialect=args.tool_dialect,
-            chat_template=("" if args.tool_dialect in ("off", "generic_json") else read_model_chat_template(args.model)),
+            chat_template=read_model_chat_template(args.model),
         )
         srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", srv.server_close)

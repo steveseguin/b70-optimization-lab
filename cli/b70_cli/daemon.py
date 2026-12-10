@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .dashboard import DASHBOARD_HTML
@@ -23,7 +24,9 @@ from .downloader import pull_model
 from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
     LaunchOptions,
+    LaunchPlan,
     WorkerHandle,
+    _server_supports_flag,
     build_launch_plan,
     parse_ctx_size,
     pick_free_port,
@@ -46,6 +49,69 @@ class ManagedSlot:
     name: str
     handle: WorkerHandle
     in_flight: int = 0
+
+
+class SlotBusyError(RuntimeError):
+    """A requested slot cannot be replaced while it is serving a completion."""
+
+
+def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch: str) -> None:
+    """Apply explicit dashboard overrides to this worker's private launch plan."""
+    kv = payload.get("kv")
+    if kv is not None:
+        if plan.backend == "inkling2":
+            actual = "f16"
+        else:
+            flag = "-ctk" if plan.backend == "llama-server" else "--kv"
+            actual = plan.command[plan.command.index(flag) + 1]
+            if actual == "q8":
+                actual = "q8_0"
+        if kv != actual:
+            raise ValueError(f"{plan.backend} uses {actual} KV at {plan.effective_quality} quality")
+
+    if payload.get("host_cache_mb") is not None:
+        mb = payload["host_cache_mb"]
+        if type(mb) is not int or mb < 0:
+            raise ValueError("host_cache_mb must be a nonnegative integer")
+        plan.env["B70_HOST_CACHE_MB"] = str(mb)
+
+    path = payload.get("dflash")
+    depth = payload.get("dflash_spec")
+    if path is None and depth is None:
+        return
+    cmd = plan.command
+    if len(cmd) < 2 or Path(cmd[1]).name != "universal_server.py":
+        raise ValueError("DFlash controls require the native universal server")
+    flag = "--draft" if plan.backend == "inkling2" else "--dflash"
+    if flag == "--dflash" and arch.lower() != "qwen4exp":
+        raise ValueError("DFlash requires Inkling-2 or qwen4exp")
+    if (plan.env.get("B70_MTP_WEIGHTS") or "--mtp-weights" in cmd
+            or ("--mtp" in cmd and int(cmd[cmd.index("--mtp") + 1]) > 0)):
+        raise ValueError("DFlash cannot be combined with MTP")
+    slots = int(cmd[cmd.index("--slots") + 1]) if "--slots" in cmd else 1
+    if slots > (1 if flag == "--draft" else 8):
+        raise ValueError("Selected slot count is unsupported with DFlash")
+    if path is not None:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("dflash must be a local drafter path")
+        draft = Path(path).expanduser().resolve()
+        if not (draft.is_file() if flag == "--draft" else draft.is_dir()):
+            raise ValueError(f"Invalid {flag} path: {draft}")
+        if not _server_supports_flag(Path(cmd[1]), flag):
+            raise ValueError(f"Installed Arcane bundle does not support {flag}")
+        if flag in cmd:
+            cmd[cmd.index(flag) + 1] = str(draft)
+        else:
+            cmd.extend([flag, str(draft)])
+    if depth is not None:
+        if type(depth) is not int or not 1 <= depth <= 7 or flag not in cmd:
+            raise ValueError("dflash_spec requires a DFlash drafter and a depth of 1..7")
+        if "--spec" in cmd:
+            cmd[cmd.index("--spec") + 1] = str(depth)
+        elif _server_supports_flag(Path(cmd[1]), "--dflash-spec"):
+            cmd.extend(["--dflash-spec", str(depth)])
+        else:
+            raise ValueError("Installed Arcane bundle does not support --dflash-spec")
 
 
 class DaemonController:
@@ -104,13 +170,16 @@ class DaemonController:
             "uptime_s": round(time.time() - w.started_at, 1),
         }
 
-    def begin_request(self, slot_name: str | None = None) -> None:
-        with self.metrics_lock:
-            self.requests_active += 1
-        if slot_name:
-            with self.lock:
-                if slot_name in self.slots:
-                    self.slots[slot_name].in_flight += 1
+    def begin_request(self, slot: ManagedSlot) -> bool:
+        # Check object identity under the replacement lock: a switch might have
+        # won the race between routing this request and reserving its worker.
+        with self.lock:
+            if self.slots.get(slot.name) is not slot:
+                return False
+            slot.in_flight += 1
+            with self.metrics_lock:
+                self.requests_active += 1
+            return True
 
     def finish_request(
         self,
@@ -122,12 +191,11 @@ class DaemonController:
         wall_s: float,
         via_ctxkeeper: bool,
         status_code: int,
-        slot_name: str | None = None,
+        slot: ManagedSlot | None = None,
     ) -> None:
-        if slot_name:
+        if slot is not None:
             with self.lock:
-                if slot_name in self.slots:
-                    self.slots[slot_name].in_flight = max(0, self.slots[slot_name].in_flight - 1)
+                slot.in_flight = max(0, slot.in_flight - 1)
         with self.metrics_lock:
             self.requests_active = max(0, self.requests_active - 1)
             self.requests_total += 1
@@ -141,7 +209,7 @@ class DaemonController:
             self.recent_requests.appendleft({
                 "ts": time.strftime("%H:%M:%S"),
                 "model": model,
-                "slot": slot_name,
+                "slot": slot.name if slot else None,
                 "status": status_code,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -202,7 +270,7 @@ class DaemonController:
         st["timestamp"] = time.time()
         return st
 
-    def route_slot(self, requested_model: str | None) -> ManagedSlot | None:
+    def route_slot(self, requested_model: str | None, *, ollama: bool = False) -> ManagedSlot | None:
         """Select best loaded slot by exact slot/model match (least-busy tie-break), else primary slot."""
         with self.lock:
             self._prune_dead_locked()
@@ -212,7 +280,7 @@ class DaemonController:
                 return self.slots.get(self.primary_slot) if self.primary_slot else next(iter(self.slots.values()))
 
             req = requested_model.strip()
-            req_base = req.removesuffix("-chat")
+            req_base = req if ollama else req.removesuffix("-chat")
             # 1. Exact slot name match
             if req in self.slots:
                 return self.slots[req]
@@ -225,6 +293,14 @@ class DaemonController:
             ]
             if cands:
                 return min(cands, key=lambda s: s.in_flight)
+            if ollama:
+                base = req.removesuffix(":latest")
+                for slot in self.slots.values():
+                    if slot.name.removesuffix(":latest") == base:
+                        return slot
+                cands = [s for s in self.slots.values() if s.handle.plan.model_id.removesuffix(":latest") == base]
+                if cands:
+                    return min(cands, key=lambda s: s.in_flight)
             # 3. Single-slot convenience fallback
             if len(self.slots) == 1:
                 return next(iter(self.slots.values()))
@@ -260,6 +336,29 @@ class DaemonController:
                     })
         return {"object": "list", "data": items}
 
+    def ollama_tags(self) -> dict[str, Any]:
+        """List each Ollama-capable worker under its model ID and public slot alias."""
+        with self.lock:
+            self._prune_dead_locked()
+            slots = list(self.slots.values())
+        models = {}
+        for slot in slots:
+            conn = http.client.HTTPConnection("127.0.0.1", slot.handle.plan.port, timeout=3)
+            try:
+                conn.request("GET", "/api/tags")
+                with conn.getresponse() as resp:
+                    if resp.status in (404, 405, 501):  # OpenAI-only worker
+                        continue
+                    if resp.status != 200:
+                        raise OSError(f"Slot {slot.name} returned HTTP {resp.status} for /api/tags")
+                    entries = json.load(resp)["models"]
+                if entries:
+                    for name in (slot.name, slot.handle.plan.model_id):
+                        models.setdefault(name, {**entries[0], "name": name, "model": name})
+            finally:
+                conn.close()
+        return {"models": list(models.values())}
+
     def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
@@ -279,6 +378,8 @@ class DaemonController:
         gpus_raw = payload.get("gpus")
         gpus = int(gpus_raw) if gpus_raw is not None else None
         ctx = parse_ctx_size(payload.get("ctx"))
+        if ctx is not None and ctx < 1:
+            raise ValueError("ctx must be a positive token count")
         ctx_per_sess = parse_ctx_size(payload.get("ctx_per_session")) or 8192
 
         ck_enabled = bool(payload.get("ctxkeeper", False))
@@ -301,8 +402,11 @@ class DaemonController:
         p2p_val = str(p2p_raw) if p2p_raw is not None else None
         if p2p_val is not None and p2p_val not in ("auto", "off"):
             raise ValueError(f"Invalid --p2p {p2p_val!r}; expected auto or off")
+        kv = payload.get("kv")
+        if kv is not None and kv not in ("f16", "q8_0"):
+            raise ValueError("kv must be f16 or q8_0")
         opts = LaunchOptions(
-            quality=str(payload.get("quality") or "lossless"),
+            quality=str(payload.get("quality") or ("balanced" if kv == "q8_0" else "lossless")),
             strict_quality=bool(payload.get("strict_quality", False)),
             tool_dialect=payload.get("tool_dialect", "auto"),
             strict_params=payload.get("strict_params", False),
@@ -331,12 +435,35 @@ class DaemonController:
             replica_cards=str(replica_cards_raw) if replica_cards_raw else None,
             p2p=p2p_val,
         )
+        if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
+            raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
+        if opts.mtp not in (None, 0) and (entry.architecture or "").lower() != "qwen4exp":
+            raise ValueError("MTP requires a qwen4exp model")
 
         with self.lock:
             serving_flags(entry, opts)  # Validate the replacement before stopping a loaded model.
             if opts.mtp_weights is not None:
                 preflight_mtp_weights_bundle(entry)
             self._prune_dead_locked()
+            replacing = [s for s in self.slots.values() if not keep_existing or s.name == slot_name]
+            busy = [s.name for s in replacing if s.in_flight]
+            if busy:
+                raise SlotBusyError(f"Wait for active requests to drain on: {', '.join(busy)}")
+            released_cards = {c for s in replacing for c in s.handle.plan.cards}
+            retained_cards = {c for s in self.slots.values() if keep_existing and s.name != slot_name
+                              for c in s.handle.plan.cards}
+            available = (set(run_doctor().free_b70_cards) | released_cards) - retained_cards
+            plan = build_launch_plan(entry, opts, free_cards=sorted(available))
+            try:
+                if opts.mtp not in (None, 0) and plan.backend != "b70-universal":
+                    raise ValueError("MTP requires a native Arcane qwen4exp model")
+                if retained_cards.intersection(plan.cards):
+                    raise ValueError("Selected cards are in use by another loaded slot")
+                _configure_dashboard_launch(plan, payload, entry.architecture or "")
+            except ValueError:
+                for filename in plan.temp_files:
+                    Path(filename).unlink(missing_ok=True)
+                raise
             if not keep_existing:
                 for old in list(self.slots.values()):
                     stop_worker(old.handle)
@@ -347,12 +474,6 @@ class DaemonController:
                 stop_worker(self.slots.pop(slot_name).handle)
                 time.sleep(0.3)
 
-            # Avoid cards already claimed by other loaded slots
-            used_cards = {c for s in self.slots.values() for c in s.handle.plan.cards}
-            doc = run_doctor()
-            free_cards = [c for c in doc.free_b70_cards if c not in used_cards]
-
-            plan = build_launch_plan(entry, opts, free_cards=free_cards)
             if plan.quality_warning:
                 print(f"[b70d] WARNING: {plan.quality_warning}", file=sys.stderr, flush=True)
             print(
@@ -401,7 +522,7 @@ class DaemonController:
         self.unload_model(unload_all=True)
 
 
-def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None) -> tuple[bool, bytes | None, str]:
+def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None, *, ollama: bool = False) -> tuple[bool, bytes | None, str]:
     """Detect per-request ctxkeeper opt-in via model '+ctx' suffix or X-B70-CtxKeeper: 1 header."""
     want_ck = (header_val or "").strip().lower() in ("1", "true", "yes", "on")
     req_model = ""
@@ -413,7 +534,7 @@ def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None) -> tuple
         return want_ck, body, req_model
     if not isinstance(obj, dict):
         return want_ck, body, req_model
-    m = str(obj.get("model") or "")
+    m = str(obj.get("model") or (obj.get("name") if ollama else "") or "")
     req_model = m
     if m.endswith("+ctx"):
         want_ck = True
@@ -432,7 +553,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
         def parse_request(self) -> bool:
             if not super().parse_request():
                 return False
-            if expected_key is None or (self.command == "GET" and self.path == "/health"):
+            if expected_key is None or self.command == "OPTIONS" or (self.command == "GET" and self.path == "/health"):
                 return True
             credentials = self.headers.get_all("Authorization", [])
             if len(credentials) == 1:
@@ -446,7 +567,23 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
         def log_message(self, fmt: str, *args) -> None:
             pass
 
+        def end_headers(self) -> None:
+            # The browser inference API is cross-origin. Model management is same-origin.
+            path = getattr(self, "path", "")
+            if path.startswith(("/v1/", "/api/")) or path.partition("?")[0] == "/health":
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send_json(self, code: int, obj: Any) -> None:
+            if self.path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
+                obj = {"error": obj["error"]["message"]}
             raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
             self.send_response(code)
             if code == 401:
@@ -486,15 +623,23 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
-        def _proxy(self, method: str, body: bytes | None = None, slot_override: ManagedSlot | None = None) -> None:
-            is_completion = method == "POST" and self.path in ("/v1/chat/completions", "/v1/completions")
+        def _proxy(self, method: str, body: bytes | None = None, slot_override: ManagedSlot | None = None,
+                   upstream_path: str | None = None) -> None:
+            is_completion = method == "POST" and self.path in ("/v1/chat/completions", "/v1/completions", "/api/chat")
+            ollama = self.path.startswith("/api/")
+            model_route = is_completion or (method == "POST" and self.path == "/api/show")
             want_ck, body, req_model = (
-                _parse_ctxkeeper_intent(body, self.headers.get("X-B70-CtxKeeper"))
-                if is_completion
+                _parse_ctxkeeper_intent(body, self.headers.get("X-B70-CtxKeeper"), ollama=ollama)
+                if model_route
                 else (False, body, "")
             )
 
-            slot = slot_override or ctrl.route_slot(req_model if is_completion else None)
+            if slot_override:
+                slot = slot_override
+            elif ollama:
+                slot = ctrl.route_slot(req_model, ollama=True)
+            else:
+                slot = ctrl.route_slot(req_model if model_route else None)
 
             # Optional auto-switch when requested model isn't currently loaded
             if is_completion and req_model and slot is None and ctrl.auto_switch:
@@ -531,7 +676,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             active_model = worker.plan.model_id
 
             # Rewrite slot alias -> actual upstream model_id if user targeted a custom alias
-            if is_completion and body and req_model and req_model == slot.name and slot.name != active_model:
+            alias = req_model == slot.name or (ollama and req_model.removesuffix(":latest") == slot.name.removesuffix(":latest"))
+            if model_route and body and alias and req_model != active_model:
                 try:
                     obj = json.loads(body.decode("utf-8"))
                     obj["model"] = active_model
@@ -562,10 +708,12 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             prompt_toks = 0
             comp_toks = 0
             resp_status = 502
-            if is_completion:
-                ctrl.begin_request(slot.name)
+            if is_completion and ctrl.begin_request(slot) is False:
+                self._send_json(409, {"error": "The requested slot changed during routing"})
+                return
 
             conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
+            headers_sent = False
             try:
                 fwd_headers = {}
                 for k, v in self.headers.items():
@@ -577,7 +725,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     fwd_headers[k] = v
                 if body is not None:
                     fwd_headers["Content-Length"] = str(len(body))
-                conn.request(method, self.path, body=body, headers=fwd_headers)
+                conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
                 resp = conn.getresponse()
                 resp_status = resp.status
 
@@ -587,7 +735,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 has_cl = False
                 for k, v in resp.getheaders():
                     kl = k.lower()
-                    if kl in hop:
+                    if kl in hop or kl.startswith("access-control-"):
                         continue
                     if kl == "content-type":
                         ct = v.lower()
@@ -600,10 +748,26 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("X-B70-CtxKeeper-Active", "1")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                headers_sent = True
 
                 is_sse = "text/event-stream" in ct
-                if is_sse or not has_cl:
-                    # A sized read can wait for 4 KiB or EOF, hiding flushed SSE events.
+                is_ndjson = "application/x-ndjson" in ct
+                if is_ndjson:
+                    for line in resp:
+                        if first_byte_t is None and line.strip():
+                            first_byte_t = time.perf_counter()
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                        if is_completion:
+                            try:
+                                event = json.loads(line)
+                                if event.get("done"):
+                                    prompt_toks = int(event.get("prompt_eval_count") or 0)
+                                    comp_toks = int(event.get("eval_count") or 0)
+                            except (ValueError, TypeError, AttributeError):
+                                pass
+                elif is_sse or not has_cl:
+                    # A sized read can hide flushed events until 4 KiB or EOF.
                     read_chunk = resp.read1 if is_sse else resp.read
                     marker = b"data: {"
                     tail = b""
@@ -613,12 +777,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                             break
                         if first_byte_t is None and chunk.strip():
                             first_byte_t = time.perf_counter()
-                        if is_completion:
+                        if is_completion and is_sse:
                             scan = tail + chunk
                             sse_chunks += scan.count(marker)
-                            if is_sse:
-                                # Keep enough bytes to count a marker split across reads.
-                                tail = scan[-(len(marker) - 1):]
+                            # Keep enough bytes to count a marker split across reads.
+                            tail = scan[-(len(marker) - 1):]
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 else:
@@ -637,12 +800,13 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         try:
                             j = json.loads(buf.decode("utf-8"))
                             usage = j.get("usage") or {}
-                            prompt_toks = int(usage.get("prompt_tokens") or 0)
-                            comp_toks = int(usage.get("completion_tokens") or 0)
+                            prompt_toks = int(usage.get("prompt_tokens") or j.get("prompt_eval_count") or 0)
+                            comp_toks = int(usage.get("completion_tokens") or j.get("eval_count") or 0)
                         except Exception:
                             pass
             except Exception as exc:
-                self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
+                if not headers_sent:
+                    self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
             finally:
                 conn.close()
                 if is_completion:
@@ -661,7 +825,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         wall_s=wall_s,
                         via_ctxkeeper=via_ck,
                         status_code=resp_status,
-                        slot_name=slot.name,
+                        slot=slot,
                     )
 
         def do_GET(self) -> None:
@@ -684,6 +848,23 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             if self.path == "/v1/models":
                 self._send_json(200, ctrl.openai_models_list())
                 return
+            if self.path == "/api/version":
+                self._send_json(200, {"version": "0.5.0-arcane"})
+                return
+            if self.path == "/api/tags":
+                try:
+                    self._send_json(200, ctrl.ollama_tags())
+                except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+                    self._send_json(502, {"error": f"Could not read worker /api/tags: {exc}"})
+                return
+            if self.path.startswith("/health?"):
+                model = parse_qs(urlsplit(self.path).query).get("model", [""])[0]
+                slot = ctrl.route_slot(model)
+                if slot is None:
+                    self._send_json(404, {"error": "No matching loaded slot"})
+                else:
+                    self._proxy("GET", slot_override=slot, upstream_path="/health")
+                return
             if self.path == "/health":
                 st = ctrl.status()
                 if st["active"]:
@@ -702,6 +883,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self._send_json(200, res)
                 except FileNotFoundError as exc:
                     self._send_json(404, {"error": str(exc)})
+                except SlotBusyError as exc:
+                    self._send_json(409, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return

@@ -298,6 +298,14 @@ public:
         return tok;
     }
 
+    // Wave-10C pictures, forwarded to the graph (ModelGraph::add_picture / is_picture): any architecture whose graph
+    // carries an image encoder serves `I` and takes its picture ids in prompts with no serve-loop change.
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        if (!graph) throw NoVisionError();
+        graph->add_picture(key, w, h, path, reply);
+    }
+    bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
+
     int32_t prefill(const std::vector<int32_t>& toks) {
         last_prefill = {};
         if (toks.empty()) return -1;

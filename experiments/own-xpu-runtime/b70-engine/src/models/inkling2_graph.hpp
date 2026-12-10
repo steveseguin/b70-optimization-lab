@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <condition_variable>
@@ -2849,7 +2850,25 @@ public:
     size_t vision_vram_bytes() const { return vision ? vision->device_bytes() : 0; }
     int max_picture_rows() const { return vision ? vision->max_picture_rows() : 0; }
     double last_picture_seconds() const { return vision ? vision->last_seconds() : 0.0; }
-    bool is_picture(int32_t id) const { return id >= picture_id0 && picture_rows.count(id); }
+    bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id); }
+    // ModelGraph::add_picture (serve I): key/geometry checks, then the file (regular, exactly w x h x 3 bytes) is read,
+    // encoded and registered; reply "@@IMG <key> <rows> <first id> <seconds>[ cached]". std::invalid_argument for a
+    // bad request (no encoder included).
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!has_vision()) throw std::invalid_argument("no image encoder (start with --vision <mmproj.gguf>)");
+        const auto geo = ink_vision::check_image_geometry(w, h, max_picture_rows());
+        if (key < 0 || !picture_key_fits(uint64_t(key), geo.rows))
+            throw std::invalid_argument("key " + std::to_string(key) + " with " + std::to_string(geo.rows) +
+                                        " rows: keys are 0.." + std::to_string(picture_span - 1) +
+                                        " with key + rows <= " + std::to_string(picture_span));
+        const auto rgb = ink_vision::read_rgb_file(path, geo.rgb_bytes);
+        bool cached = false;
+        const int rows = add_picture(uint32_t(key), rgb.data(), rgb.size(), w, h, &cached);
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, rows, picture_id(uint32_t(key), 0),
+                      cached ? 0.0 : last_picture_seconds(), cached ? " cached" : "");
+        reply = b;
+    }
     // The digest of the row a picture id stands for now (nullopt: not registered).
     std::optional<uint64_t> picture_digest(int32_t id) const {
         const auto it = picture_digests.find(id);
@@ -3624,7 +3643,7 @@ private:
                                                     : sampling_row_history();
         }
         std::vector<uint32_t> picks(static_cast<size_t>(n));
-        sampler::sample_rows_tp(rl, uint32_t(n), sampling_, abs_pos.data(), hist, picks.data());
+        sampler::sample_rows_tp(rl, uint32_t(n), sampling_, abs_pos.data(), hist, picks.data(), &sampler_scratch_);
         for (int i = 0; i < n; ++i)
             checked_ids[size_t(i)] = (picks[size_t(i)] < uint32_t(vocab)) ? int32_t(picks[size_t(i)]) : 0;
     }
