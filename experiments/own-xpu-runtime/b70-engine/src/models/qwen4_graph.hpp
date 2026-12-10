@@ -21,6 +21,7 @@
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
+#include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
@@ -1109,6 +1110,7 @@ public:
     int v_dim_loc = 4096;
     int conv_dim_loc = 8192;
     bool gdn_shard_qk = false;
+    bool gdn_fuse_ba = true;
     bool gdn_fused_on = false;   // Wave-8X: B70_GDN_FUSED (default 1), read once at init
 
     int idx_n_head = 4;
@@ -3977,6 +3979,7 @@ private:
         tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled();
         tp_p2p_on = false;
         gdn_fused_on = env_flag("B70_GDN_FUSED", true);
+        gdn_fuse_ba = env_flag("B70_GDN_FUSE_BA", true);
         if (tp > 1 && qsa_can_trigger && env_flag("B70_TP_QSA_SHARD", true) &&
             std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); })) {
             h_qsa_top_blocks.resize(static_cast<size_t>(prefill_mb_cap) * n_top_pool);
@@ -6111,6 +6114,8 @@ private:
             z_off = 0;
         }
 
+        const bool fuse_step = !wide && can_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md);
+        bool fuse_ba_step = false;
         if (lw.fused_ba) {
             static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
             static const bool esimd_decode_on = env_flag("B70_ESIMD_DECODE", true);
@@ -6125,9 +6130,15 @@ private:
             const bool can_fuse_ba_bf16_xmx = (!wide) && xmx_prefill_on && (Md >= 33) &&
                 (lw.w_ba.type == GGML_BF16) && (2 * hv_local >= 16) && (cfg.n_embd % 256 == 0);
             if (can_fuse_ba) {
-                ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
-                launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
-                                            beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type);
+                // The plan already checked uniform V-head ownership. Only replace the Q8_0_P
+                // BA reduction on the sequential step path, with its original dispatch threshold.
+                fuse_ba_step = gdn_fuse_ba && fuse_step && S == 128 && lw.w_ba.type == GGML_Q8_0_P &&
+                               cfg.n_embd > 0 && q.is_in_order();
+                if (!fuse_ba_step) {
+                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
+                    launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
+                                                beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type);
+                }
             } else if (can_fuse_ba_bf16_xmx) {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes) + static_cast<double>(M) * hv_local * 16.0);
                 launch_gdn_beta_alpha_xmx(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
@@ -6207,8 +6218,10 @@ private:
                         M, hv_local, S, cfg.rms_eps);
                 }
             }
-        } else if (!try_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                       z_ptr, z_stride, z_off, in_stride)) {
+        } else if (fuse_step) {
+            launch_gdn_fused_rank(r, lw, M, save_snaps, use_dc, Md, q_buf, k_buf, v_buf, g_buf, beta_buf,
+                                  z_ptr, z_stride, z_off, in_stride, fuse_ba_step);
+        } else {
             {
                 double conv_bytes = static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M + (conv_ring && M > 1 ? 3.0 * (M - 1) : 0.0)) * 4.0;
                 ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
@@ -6360,10 +6373,8 @@ private:
     // Same state / replay / output contract and the same bits as the chain (0 ULP); it routes exactly where the chain
     // takes its sequential kernels: not the M >= 16 chunked prefill GDN, not the XeBit4 fp16 FWHT prefill operand.
     // B70_GDN_FUSED=0 (read at init: no plan, no counters) keeps the chain.
-    bool try_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md,
-                            float* q_buf, float* k_buf, float* v_buf, const float* g_buf, const float* beta_buf,
-                            const float* z_ptr, int z_stride, int z_off, int in_stride) {
-        auto& rk = ranks[r];
+    bool can_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md) const {
+        const auto& rk = ranks[r];
         const auto& plan = rk.gdn_fused_plan;
         if (!gdn_fused_on || !plan.fusable() || M < 1 || M >= 16 || M > ::b70::gdn_fused::kMaxRows) return false;
         if (rk.gdn_qk_arrive_n < plan.counters_needed(1)) return false;
@@ -6374,7 +6385,15 @@ private:
         const bool gdn_xe_fuse_prf = xe_out && (Md >= 8) && xmx_prefill_gdn;
         if (gdn_xe_fuse_prf || (gdn_xe_fuse_dec && M > 8)) return false;
         const bool conv_ring = save_snaps && (n_state_slabs > 1);
-        if (rk.tree_active && !(use_dc && rk.d_gdn_tree_S && conv_ring)) return false;   // the chain raises the error
+        return !rk.tree_active || (use_dc && rk.d_gdn_tree_S && conv_ring);
+    }
+
+    void launch_gdn_fused_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool use_dc, int Md,
+                               float* q_buf, float* k_buf, float* v_buf, float* g_buf, float* beta_buf,
+                               const float* z_ptr, int z_stride, int z_off, int in_stride, bool fuse_ba_step) {
+        auto& rk = ranks[r];
+        const auto& plan = rk.gdn_fused_plan;
+        const bool conv_ring = save_snaps && (n_state_slabs > 1);
         const bool ssm_ring = save_snaps && !use_dc && (n_ssm_slabs > 1);
         auto& q = devs[r].q;
         ProfAccum* pr = prof_for_rank(r);
@@ -6403,7 +6422,7 @@ private:
                                                            : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
             : nullptr;
         a.norm_out = rk.d_gdn_norm;
-        if (gdn_xe_fuse_dec && M <= 8) {   // the chain's FWHT-rotated rows for the XeBit4 ssm_out GEMM (reuse_rot)
+        if (lw.ssm_out.type == GGML_XEBIT4 && S == 128 && cfg.had_block == 128 && Md <= 7) {   // the chain's FWHT-rotated rows for the XeBit4 ssm_out GEMM (reuse_rot)
             const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
             a.xebit4_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
             a.xebit4_sign_off = meta_out.had_k_off;
@@ -6422,15 +6441,19 @@ private:
         const double bytes = (ssm_ring ? static_cast<double>(1 + M) * ssm_state_bytes : 2.0 * ssm_state_bytes) +
                              static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M) * 4.0 +
                              static_cast<double>(M) * v_dim_loc * 8.0;
-        ScopedProfSink _(pr, "gdn_fused", bytes);
-        if (rk.tree_active) {
+        ScopedProfSink _(pr, "gdn_fused", bytes + (fuse_ba_step ? static_cast<double>(lw.w_ba.nbytes) : 0.0));
+        if (fuse_ba_step) {
+            // DC (including DDTree) replays these per-layer rows on partial acceptance.
+            launch_gdn_fused_ba_step(q, plan, a, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, cfg.n_embd,
+                                     use_dc ? beta_buf : nullptr, use_dc ? g_buf : nullptr,
+                                     rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree);
+        } else if (rk.tree_active) {
             if (S == 128) ::b70::gdn_fused::launch_step_tree<128>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
             else          ::b70::gdn_fused::launch_step_tree<64>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
         } else {
             if (S == 128) ::b70::gdn_fused::launch_step<128>(q, plan, a);
             else          ::b70::gdn_fused::launch_step<64>(q, plan, a);
         }
-        return true;
     }
 
     // Wave-8X: one fused launch for the wide (continuous batching) GDN chain: conv1d (per-slot, fresh slots from zero),
