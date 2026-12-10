@@ -776,6 +776,13 @@ public:
     int delta() const noexcept { return delta_; }
     bool run_open() const noexcept { return run_open_; }
 
+    // For a nonempty chunk the caller already validated as all text.
+    // The scalar base suffices for 1D RoPE, with no axis-major staging buffer.
+    int plan_text(int seq0) noexcept {
+        close();
+        return seq0 + delta_;
+    }
+
     // Plans sequence rows [seq0, seq0 + M) with token ids ids[0, M). lookup(m) returns the MropePicture of row m or
     // nullptr for a text row. pos receives the axis-major positions pos[a * M + m] (a = t, h, w, e; e = t). Returns
     // true when every row is text: those rows rotate at the contiguous 1D positions pos0 + m (pos0 = seq0 + delta).

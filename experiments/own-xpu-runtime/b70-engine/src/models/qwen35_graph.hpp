@@ -1032,20 +1032,27 @@ public:
                     int count = 1;
                     while (i + count < M && count < row->second.end_id - t && tokens[i + count] == t + count) ++count;
                     std::fill_n(pic_clean.data() + i, count, 0);
-                    spans.push_back({i, count, row->second.data});
+                    spans.push_back({i, count, row->second.data, &row->second.pic});
                     i += count - 1;
                 }
             }
             if (mrope_on_ && (!spans.empty() || !mrope_.idle())) {
                 mrope_next = mrope_;
-                auto lookup = [&](int m) -> const q35_vision::MropePicture* {
-                    const int32_t t = tokens[m];
-                    if (t >= 0 && t < cfg.vocab_size) return nullptr;
-                    return &picture_rows.at(t).pic;   // every out-of-vocabulary row was found above
-                };
-                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0);
+                if (spans.empty()) {
+                    // The validated token scan already proved this chunk is all text.
+                    rope_pos0 = mrope_next.plan_text(cur_pos);
+                } else {
+                    // plan() visits rows in ascending order. Reuse the same validated picture
+                    // runs as the embedding copies, rather than hashing every picture row again.
+                    size_t next_span = 0;
+                    auto picture_at = [&](int m) -> const q35_vision::MropePicture* {
+                        while (next_span < spans.size() && m >= spans[next_span].row + spans[next_span].count)
+                            ++next_span;
+                        return next_span < spans.size() && m >= spans[next_span].row ? spans[next_span].pic : nullptr;
+                    };
+                    rope3d = !mrope_next.plan(cur_pos, M, tokens, picture_at, mrope_host_, rope_pos0);
+                }
                 mrope_planned = true;
-                if (rope3d && spans.empty()) throw std::logic_error("Qwen35: 3D M-RoPE rows without a picture");
             }
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             try {
@@ -1596,7 +1603,7 @@ private:
     std::string vision_path_;
     std::unordered_map<uint32_t, Pic> pics_;
     struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; };
-    struct PictureSpan { int row, count; const float* data; };
+    struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; };
     std::unordered_map<int32_t, PictureRow> picture_rows;
     int32_t next_picture_id_ = picture_id0;
     bool last_prefill_had_picture_ = false;
