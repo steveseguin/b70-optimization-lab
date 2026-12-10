@@ -18,6 +18,7 @@ import concurrent.futures
 from contextlib import ExitStack
 import json
 import json.encoder
+import operator
 import os
 import queue
 import re
@@ -440,6 +441,26 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
 
 class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
+
+
+def _non_greedy_params(req: dict[str, Any]) -> list[str]:
+    requested = []
+    for name, compare, neutral in (
+        ("temperature", operator.gt, 0), ("top_p", operator.lt, 1),
+        ("top_k", operator.gt, 0), ("min_p", operator.gt, 0),
+        ("repetition_penalty", operator.ne, 1), ("presence_penalty", operator.ne, 0),
+        ("frequency_penalty", operator.ne, 0),
+    ):
+        value = req.get(name)
+        if value is None:
+            continue
+        if type(value) not in (int, float):
+            raise ChatRequestError(f"{name} must be a number")
+        if compare(value, neutral):
+            requested.append(name)
+    if requested and req.get("seed") is not None:
+        requested.append("seed")
+    return requested
 
 
 # Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
@@ -1025,6 +1046,20 @@ class WideMtpUnavailable(RuntimeError):
     """The engine rejected WM before advancing any slot."""
 
 
+_BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
+
+
+def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
+    return {**caps, **{name: caps.get(name) == "1" for name in _BOOLEAN_CAPABILITIES}}
+
+
+def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
+    """Own the shared engine pipes from the first command byte through its one-line reply."""
+    with worker.lock:
+        worker._write_all(command)
+        return worker._readline_bytes()
+
+
 class EngineWorker:
     has_g2 = False
 
@@ -1178,17 +1213,26 @@ class EngineWorker:
             raise
 
     def _wait_until_ready(self) -> None:
+        self.capabilities: dict[str, str] = {}
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
                 raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
             line = raw_line.decode("utf-8", errors="replace").strip()
-            if line == "@@CAP g2=1":
-                self.has_g2 = True
+            fields = line.split()
+            if fields and fields[0] == "@@CAP":
+                for field in fields[1:]:
+                    key, sep, value = field.partition("=")
+                    if key and sep:
+                        self.capabilities[key] = value
                 continue
             if line.startswith("@@READY"):
+                self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
+                self.supports_sampling = self.capabilities.get("sampling") == "1"
+                self.supports_vision = self.capabilities.get("vision") == "1"
+                self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
-                for tok in line.split()[1:]:
+                for tok in fields[1:]:
                     if "=" in tok:
                         k, v = tok.split("=", 1)
                         if k == "arch":
@@ -1301,9 +1345,7 @@ class EngineWorker:
         command = f"{cmd} {hx}\n".encode("ascii")
         # Native tokenization shares R/F/G and W/WM stdin/stdout. Keep each
         # command and reply atomic, but prepare the wire and unpack IDs off-lock.
-        with self.lock:
-            self._write_all(command)
-            reply = self._readline_bytes()
+        reply = _exchange_line(self, command)
         parts = reply.split()
         if not parts or parts[0] != b"@@IDS":
             raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
@@ -1339,9 +1381,7 @@ class EngineWorker:
                     content = "<think>" + reasoning + "</think>" + content
             fields.append(role + ":" + content.encode("utf-8").hex())
         command = (" ".join(fields) + "\n").encode("ascii")
-        with self.lock:
-            self._write_all(command)
-            reply = self._readline_bytes()
+        reply = _exchange_line(self, command)
         parts = reply.split()
         if len(parts) < 3 or parts[0] != b"@@CHAT":
             raise RuntimeError(f"b70_engine native text chat encode failed: {reply!r}")
@@ -1350,11 +1390,9 @@ class EngineWorker:
 
     def reset(self) -> None:
         """R: clear every sequence, and the engine's needs-reset state after a failed step."""
-        with self.lock:
-            self._write_all(b"R\n")
-            line = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if line != "@@OK":
-                raise RuntimeError(f"b70_engine reset failed: {line!r}")
+        line = _exchange_line(self, b"R\n").decode("ascii", errors="replace").strip()
+        if line != "@@OK":
+            raise RuntimeError(f"b70_engine reset failed: {line!r}")
 
     def _drain_request(self, f_pending: bool) -> None:
         """After a failed R or F of a pipelined R/F/G request, read the replies the engine still sends for it (F's one
@@ -1370,9 +1408,7 @@ class EngineWorker:
 
     def hint_wide_prefill_end(self, slot: int, end: int) -> None:
         """Let the DFlash-2 graph skip prompt taps older than its attention window."""
-        with self.lock:
-            self._write_all(f"O wide_prefill_end_{slot} {end}\n".encode("ascii"))
-            reply = self._readline_bytes().strip()
+        reply = _exchange_line(self, f"O wide_prefill_end_{slot} {end}\n".encode("ascii")).strip()
         if reply != b"@@OK":
             raise RuntimeError(f"Unexpected wide prefill hint reply: {reply!r}")
 
@@ -1380,24 +1416,22 @@ class EngineWorker:
         if not slot_pos_toks:
             return []
         tup_s = " ".join(f"{s}:{p}:{t}" for s, p, t in slot_pos_toks)
-        with self.lock:
-            self._write_all(f"W {len(slot_pos_toks)} {tup_s}\n".encode("ascii"))
-            line = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if not line.startswith("@@WTOK"):
-                raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
-            parts = line.split()[1:]
-            if len(parts) < len(slot_pos_toks):
-                raise RuntimeError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
-            # Trailing field is elapsed ms
-            return [int(x) for x in parts[: len(slot_pos_toks)]]
+        reply = _exchange_line(self, f"W {len(slot_pos_toks)} {tup_s}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        if not line.startswith("@@WTOK"):
+            raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
+        parts = line.split()[1:]
+        if len(parts) < len(slot_pos_toks):
+            raise RuntimeError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
+        # Trailing field is elapsed ms
+        return [int(x) for x in parts[: len(slot_pos_toks)]]
 
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
         if not entries:
             return []
         args = " ".join(f"{slot}:{pos}:{tok}:{cap}" for slot, pos, tok, cap in entries)
-        with self.lock:
-            self._write_all(f"WM {len(entries)} {args}\n".encode("ascii"))
-            line = self._readline_bytes().decode("ascii", errors="replace").strip()
+        reply = _exchange_line(self, f"WM {len(entries)} {args}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
         if line in ("@@ERR no_wide_mtp", "@@ERR unknown_cmd"):
             self.wide_mtp = False
             raise WideMtpUnavailable(line)
@@ -1435,6 +1469,9 @@ class EngineWorker:
             + (f" {stop_s}" if stop_s else "")
             + "\n"
         ).encode("ascii")
+        # The engine has one untagged reply stream. Keep this entire R/F/G
+        # transaction together through DONE so another request's E or TC
+        # cannot consume its replies.
         with self.lock:
             self._write_all(req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
@@ -1931,17 +1968,23 @@ class ReplicaPool:
             replica.tokens_generated += max(0, gen_tokens)
 
     def health_summary(self) -> dict[str, Any]:
+        # A routed request can land on any replica. Advertise shared values
+        # here and retain each worker's full advertisement in replica_status.
+        raw_caps = [getattr(r.engine, "capabilities", {}) for r in self.replicas]
+        common_caps = {k: v for k, v in raw_caps[0].items()
+                       if all(caps.get(k) == v for caps in raw_caps[1:])}
         with self.lock:
             rep_status = []
             total_in_flight = 0
             total_slots = 0
-            for r in self.replicas:
+            for r, caps in zip(self.replicas, raw_caps):
                 total_in_flight += r.in_flight
                 total_slots += r.engine.slots
                 st: dict[str, Any] = {
                     "index": r.index,
                     "cards": r.card_spec,
                     "ready": r.engine.ready,
+                    "capabilities": _health_capabilities(caps),
                     "slots": r.engine.slots,
                     "in_flight": r.in_flight,
                     "requests_total": r.requests_total,
@@ -1952,6 +1995,7 @@ class ReplicaPool:
                     st.update(r.scheduler.stats())
                 rep_status.append(st)
         return {
+            "capabilities": _health_capabilities(common_caps),
             "replicas": len(self.replicas),
             "total_slots": total_slots,
             "in_flight": total_in_flight,
@@ -2097,6 +2141,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF (--slots 1; not with --dflash)")
     ap.add_argument("--vision", default="", help="Inkling-2-Mini vision mmproj GGUF (--slots 1)")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--strict-params", action="store_true",
+                    help="Reject non-greedy sampling parameters when the engine lacks sampling support")
     ap.add_argument("--port", type=int, default=8001)
     return ap
 
@@ -2108,6 +2154,7 @@ def make_http_handler(
     model_name: str,
     card_groups: list[str],
     default_card: int,
+    strict_params: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
 
@@ -2184,7 +2231,7 @@ def make_http_handler(
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
             req_id = self.headers.get("X-Request-Id")
-            extra_hdrs = {"X-Request-Id": req_id} if req_id else None
+            extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
 
             # acquire() only accounts for routing. Template formatting and
             # helper encoding can proceed while this replica is generating.
@@ -2192,16 +2239,38 @@ def make_http_handler(
             eng = replica.engine
             gen_n = 0
             try:
-                if (getattr(eng, "dflash", "") and eng.slots > 1
-                        and req.get("temperature") not in (None, 0)):
-                    raise ChatRequestError("Multi-slot Qwen4 DFlash-2 supports greedy decoding only. Set temperature to 0.")
+                if not getattr(eng, "supports_sampling", False):
+                    unsupported = _non_greedy_params(req)
+                    if unsupported:
+                        names = ", ".join(unsupported)
+                        if strict_params:
+                            raise ChatRequestError(
+                                f"This engine build does not support non-greedy sampling (sampling=0): {names}"
+                            )
+                        extra_hdrs["X-Arcane-Warning"] = (
+                            f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
+                        )
                 is_chat = (self.path == "/v1/chat/completions")
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
+                # Reject malformed stops before a native tokenizer would have
+                # to wait for the shared engine pipe.
+                text_stops = req.get("stop")
+                if text_stops is None:
+                    text_stops = []
+                elif isinstance(text_stops, str):
+                    text_stops = [text_stops]
+                if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
+                    raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+                extra_ids = req.get("stop_token_ids", [])
+                if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
+                    raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
-                    messages = req.get("messages") or []
+                    messages = req.get("messages", [])
+                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                        raise ChatRequestError("messages must be a list of message objects")
                     if eng.arch == "lfm3" and not native_chat:
                         raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
                     if native_chat:
@@ -2209,8 +2278,6 @@ def make_http_handler(
                                 or req.get("tool_choice") not in (None, "none")
                                 or req.get("function_call") not in (None, "none")):
                             raise ChatRequestError("Structured tool calling is not supported by LFM3 native chat")
-                        if not isinstance(messages, list):
-                            raise ChatRequestError("Native chat messages must be a list")
                         started_in_think = _resolve_thinking(native_chat, req, model_name)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
                         stop_strs = []
@@ -2249,16 +2316,6 @@ def make_http_handler(
                         f"effective context of {eng.ctx} tokens."
                     )
 
-                text_stops = req.get("stop")
-                if text_stops is None:
-                    text_stops = []
-                elif isinstance(text_stops, str):
-                    text_stops = [text_stops]
-                if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
-                    raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
-                extra_ids = req.get("stop_token_ids", [])
-                if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
-                    raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 stop_ids = [*extra_ids, *native_stops]
                 if eng.eos_id >= 0:
                     stop_ids.append(eng.eos_id)
@@ -2334,8 +2391,8 @@ def make_http_handler(
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
-                    if req_id:
-                        self.send_header("X-Request-Id", req_id)
+                    for name, value in extra_hdrs.items():
+                        self.send_header(name, value)
                     self.send_header("Connection", "close")
                     self.end_headers()
                     utf8_dec = Utf8StreamDecoder()
@@ -2613,6 +2670,7 @@ def main(argv: list[str] | None = None) -> int:
             model_name=args.model_name,
             card_groups=card_groups,
             default_card=args.card,
+            strict_params=args.strict_params,
         )
         srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", srv.server_close)

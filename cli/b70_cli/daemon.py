@@ -3,10 +3,12 @@ inline model+ctx ctxkeeper routing, live /admin/stats SSE telemetry, and built-i
 from __future__ import annotations
 
 import collections
+import hmac
 import http.client
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -417,9 +419,25 @@ def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None) -> tuple
     return want_ck, body, req_model
 
 
-def make_handler(ctrl: DaemonController):
+def make_handler(ctrl: DaemonController, api_key: str | None = None):
+    expected_key = api_key.encode() if api_key else None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if expected_key is None or (self.command == "GET" and self.path == "/health"):
+                return True
+            credentials = self.headers.get_all("Authorization", [])
+            if len(credentials) == 1:
+                scheme, _, token = credentials[0].partition(" ")
+                if scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected_key):
+                    return True
+            self._send_json(401, {"error": {"message": "A valid bearer token is required.",
+                                            "type": "authentication_error"}})
+            return False
 
         def log_message(self, fmt: str, *args) -> None:
             pass
@@ -427,6 +445,8 @@ def make_handler(ctrl: DaemonController):
         def _send_json(self, code: int, obj: Any) -> None:
             raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
             self.send_response(code)
+            if code == 401:
+                self.send_header("WWW-Authenticate", "Bearer")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
@@ -546,6 +566,8 @@ def make_handler(ctrl: DaemonController):
                 fwd_headers = {}
                 for k, v in self.headers.items():
                     kl = k.lower()
+                    if kl == "authorization" and expected_key is not None:
+                        continue
                     if kl in ("host", "connection", "transfer-encoding", "content-length", "x-b70-ctxkeeper"):
                         continue
                     fwd_headers[k] = v
@@ -713,14 +735,36 @@ def make_handler(ctrl: DaemonController):
     return Handler
 
 
+def daemon_api_key(api_key: str | None = None) -> str:
+    return (api_key or "").strip() or os.environ.get("B70_API_KEY", "").strip()
+
+
+def daemon_bind_allowed(host: str, api_key: str, allow_unauthenticated: bool) -> bool:
+    if host in {"127.0.0.1", "localhost", "::1"} or api_key or allow_unauthenticated:
+        return True
+    print(f"b70d: binding to {host!r} requires --api-key or B70_API_KEY. "
+          "Use --allow-unauthenticated to explicitly allow access without a key.", file=sys.stderr)
+    return False
+
+
+class _IPv6HTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def run_daemon(
     host: str = "127.0.0.1",
     port: int = 8001,
     initial_load: dict[str, Any] | None = None,
     auto_switch: bool = False,
+    api_key: str | None = None,
+    allow_unauthenticated: bool = False,
 ) -> int:
+    key = daemon_api_key(api_key)
+    if not daemon_bind_allowed(host, key, allow_unauthenticated):
+        return 2
     ctrl = DaemonController(host=host, port=port, auto_switch=auto_switch)
-    server = ThreadingHTTPServer((host, port), make_handler(ctrl))
+    server_type = _IPv6HTTPServer if ":" in host else ThreadingHTTPServer
+    server = server_type((host, port), make_handler(ctrl, key))
     server.daemon_threads = True
 
     state_file = daemon_state_path()

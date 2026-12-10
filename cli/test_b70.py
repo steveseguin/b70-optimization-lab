@@ -723,7 +723,8 @@ class TestConfigAndTop(unittest.TestCase):
 
             child = popen.call_args.args[0]
             self.assertEqual(child[child.index("--port") + 1], "8017")
-            http.assert_called_once_with("http://127.0.0.1:8017/admin/status", timeout=2.0)
+            http.assert_called_once_with("http://127.0.0.1:8017/admin/status", timeout=2.0,
+                                         api_key=daemon.daemon_api_key())
 
     def test_serve_rejects_invalid_saved_port_without_launching(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}):

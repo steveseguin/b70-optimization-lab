@@ -17,7 +17,7 @@ from typing import Any
 from . import __version__
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
-from .daemon import daemon_state_path, run_daemon
+from .daemon import daemon_api_key, daemon_bind_allowed, daemon_state_path, run_daemon
 from .gguf import read_gguf_meta, split_shard_total_bytes
 from .tokenizer import GGUFTokenizer
 from .downloader import (
@@ -52,26 +52,35 @@ def _parse_cards(raw: str | None) -> list[int] | None:
     return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
 
 
+def _daemon_base_url(host: str, port: int) -> str:
+    if host in ("0.0.0.0", ""):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
 def _daemon_url(port: int | None = None, host: str = "127.0.0.1") -> str:
     if port is not None:
-        return f"http://{host}:{port}"
+        return _daemon_base_url(host, port)
     sf = daemon_state_path()
     if sf.is_file():
         try:
             st = json.loads(sf.read_text(encoding="utf-8"))
-            h = st.get("host", "127.0.0.1")
-            if h in ("0.0.0.0", "::", ""):
-                h = "127.0.0.1"
-            return f"http://{h}:{st['port']}"
+            return _daemon_base_url(st.get("host", "127.0.0.1"), st["port"])
         except Exception:
             pass
-    return f"http://{host}:8001"
+    return _daemon_base_url(host, 8001)
 
 
-def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 30.0,
+               *, api_key: str | None = None) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    key = daemon_api_key(api_key)
+    if key:
+        req.add_unredirected_header("Authorization", f"Bearer {key}")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -431,6 +440,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    key = daemon_api_key(args.api_key)
+    if not daemon_bind_allowed(args.host, key, args.allow_unauthenticated):
+        return 2
     if args.port is None:
         port = load_config()["default_port"]
         if type(port) is not int or not 1 <= port <= 65535:
@@ -476,6 +488,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         log_dir.mkdir(parents=True, exist_ok=True)
         dlog = log_dir / "b70d.log"
         cmd = [sys.executable, "-m", "b70_cli.main", "serve", "--host", args.host, "--port", str(args.port)]
+        if args.allow_unauthenticated:
+            cmd.append("--allow-unauthenticated")
         if args.model:
             cmd.append(args.model)
         cmd.extend(["--quality", args.quality, "--profile", args.profile])
@@ -522,19 +536,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.append("--yes")
 
         env = dict(os.environ)
+        if key:
+            env["B70_API_KEY"] = key
         cli_root = str(Path(__file__).resolve().parents[1])
         env["PYTHONPATH"] = cli_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         fh = dlog.open("ab")
         proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         fh.close()
 
-        url = f"http://127.0.0.1:{args.port}/admin/status"
+        url = f"{_daemon_base_url(args.host, args.port)}/admin/status"
         deadline = time.time() + 300.0
         while time.time() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"Daemon exited early (rc={proc.returncode}). See {dlog}")
             try:
-                st = _http_json(url, timeout=2.0)
+                st = _http_json(url, timeout=2.0, api_key=key)
                 if not args.model or st.get("active"):
                     print(f"b70d running (pid={proc.pid}) at http://{args.host}:{args.port} (log: {dlog})")
                     if st.get("active"):
@@ -552,6 +568,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         initial_load=initial_load,
         auto_switch=args.auto_switch,
+        api_key=key,
+        allow_unauthenticated=args.allow_unauthenticated,
     )
 
 
@@ -985,12 +1003,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser(
         "serve",
+        aliases=["daemon"],
         help="Start the local OpenAI + /admin control daemon.",
         epilog="Without --port, use the saved default_port (8001 if not configured).",
     )
     p_srv.add_argument("model", nargs="?", default=None, help="Optional initial model to load at startup.")
     _add_launch_args(p_srv)
     p_srv.add_argument("--auto-switch", action="store_true", help="Auto-swap models on OpenAI /v1/* requests.")
+    p_srv.add_argument("--api-key", help="Require this bearer token on API and control routes (or set B70_API_KEY).")
+    p_srv.add_argument("--allow-unauthenticated", action="store_true",
+                       help="Allow a non-loopback bind without a bearer token.")
     p_srv.add_argument("-d", "--daemon", action="store_true", help="Run detached in the background.")
     p_srv.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_srv.set_defaults(func=cmd_serve, port=None)

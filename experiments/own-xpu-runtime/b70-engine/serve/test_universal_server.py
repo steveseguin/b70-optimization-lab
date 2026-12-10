@@ -310,7 +310,8 @@ class WideMtpServingTest(unittest.TestCase):
             self.assertEqual(kind, "tok")
             tokens.append(value)
 
-    def http(self, path, body=None, *, pieces=None, tokenizer=None, status=200):
+    def http(self, path, body=None, *, pieces=None, tokenizer=None, status=200,
+             strict_params=False, response_headers=None):
         class Tokenizer:
             def encode(self, text, parse_special=True):
                 return [999] if text.startswith("<|") else list(text.encode())
@@ -319,12 +320,14 @@ class WideMtpServingTest(unittest.TestCase):
                 return (pieces or {}).get(tid, bytes([tid]))
 
         pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.worker, self.sched)])
-        handler = server.make_http_handler(pool, tokenizer or Tokenizer(), "mock", "fake-model", ["0"], 0)
+        handler = server.make_http_handler(pool, tokenizer or Tokenizer(), "mock", "fake-model", ["0"], 0,
+                                           strict_params=strict_params)
         h = handler.__new__(handler)
         h.path = path
         h.wfile = io.BytesIO()
         h.send_response = Mock()
-        h.send_header = h.end_headers = Mock()
+        h.send_header = Mock()
+        h.end_headers = Mock()
         if body is None:
             h.do_GET()
         else:
@@ -333,6 +336,8 @@ class WideMtpServingTest(unittest.TestCase):
             h.headers = {"Content-Length": str(len(raw))}
             h.do_POST()
         h.send_response.assert_called_once_with(status)
+        if response_headers is not None:
+            response_headers.update(call.args for call in h.send_header.call_args_list)
         return h.wfile.getvalue()
 
     def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
@@ -410,7 +415,7 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(worker.commands[0], ("O", ["wide_prefill_end_0", "3"]))
         self.assertEqual([cmd for cmd, _ in worker.commands], ["O", "W", "W", "W"])
 
-    def test_wide_dflash_rejects_sampling_before_tokenization(self):
+    def test_strict_wide_dflash_rejects_sampling_before_tokenization(self):
         self.sched.close()
         self.worker = WidePipe(mtp=3, dflash_spec=3)
         self.sched = server.ContinuousBatchScheduler(self.worker)
@@ -421,12 +426,71 @@ class WideMtpServingTest(unittest.TestCase):
             ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "stream": True}),
         ):
             with self.subTest(path=path):
-                raw = self.http(path, dict(body, temperature=0.7), tokenizer=tokenizer, status=400)
-                self.assertIn("temperature to 0", json.loads(raw)["error"]["message"])
+                raw = self.http(path, dict(body, temperature=0.7, top_p=0.95, seed=0),
+                                tokenizer=tokenizer, status=400, strict_params=True)
+                error = json.loads(raw)["error"]
+                self.assertEqual(error["type"], "invalid_request_error")
+                self.assertIn("temperature, top_p, seed", error["message"])
         tokenizer.encode.assert_not_called()
         self.assertEqual(self.worker.commands, [])
-        raw = self.http("/v1/completions", {"prompt": "@", "temperature": 0, "max_tokens": 3})
+        headers = {}
+        raw = self.http("/v1/completions", {"prompt": "@", "temperature": 0.7, "max_tokens": 3},
+                        response_headers=headers)
+        self.assertIn("X-Arcane-Warning", headers)
         self.assertEqual(json.loads(raw)["choices"][0]["text"], "ABC")
+
+    def test_sampling_warnings_for_json_and_sse_on_both_endpoints(self):
+        params = dict(temperature=0.7, top_p=0.95, top_k=40, min_p=0.1,
+                      repetition_penalty=1.01, presence_penalty=-0.1, frequency_penalty=0.2, seed=0)
+        warning = "non-greedy sampling parameters ignored (engine sampling=0): " + ", ".join(params)
+        tokenizer = Mock(spec=["encode", "piece_bytes"])
+        tokenizer.encode.return_value = [65]
+        tokenizer.piece_bytes.return_value = b"B"
+        for path, prompt in (
+            ("/v1/completions", {"prompt": "A"}),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "A"}]}),
+        ):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    headers = {}
+                    raw = self.http(path, dict(prompt, **params, stream=stream, max_tokens=1),
+                                    response_headers=headers, tokenizer=tokenizer)
+                    self.assertEqual(headers.get("X-Arcane-Warning"), warning)
+                    if stream:
+                        self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
+                    else:
+                        self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 1)
+
+    def test_no_warning_for_neutral_params_or_sampling_capable_worker(self):
+        neutral = dict(temperature=0, top_p=1, top_k=0, min_p=0, repetition_penalty=1,
+                       presence_penalty=0, frequency_penalty=0, seed=17)
+        for supports_sampling, params in ((False, neutral), (True, dict(temperature=0.7, seed=3))):
+            with self.subTest(supports_sampling=supports_sampling):
+                with patch.object(self.worker, "_readline_bytes", side_effect=[
+                    f"@@CAP sampling={int(supports_sampling)}\n".encode(),
+                    b"@@READY arch=qwen4exp wide_mtp=1\n",
+                ]):
+                    self.worker._wait_until_ready()
+                headers = {}
+                raw = self.http("/v1/completions", dict(prompt="@", max_tokens=1, **params),
+                                strict_params=True, response_headers=headers)
+                self.assertNotIn("X-Arcane-Warning", headers)
+                self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
+
+    def test_each_non_greedy_setting_triggers_independently(self):
+        for name, value in (("temperature", 0.1), ("top_p", 0.5), ("top_k", 1),
+                            ("min_p", 0.2), ("repetition_penalty", 0.9),
+                            ("presence_penalty", -1), ("frequency_penalty", 1)):
+            with self.subTest(name=name):
+                self.assertEqual(server._non_greedy_params({name: value}), [name])
+                self.assertEqual(server._non_greedy_params({name: value, "seed": 0}), [name, "seed"])
+        self.assertEqual(server._non_greedy_params({"temperature": None, "seed": 0}), [])
+
+    def test_strict_params_flag_is_opt_in(self):
+        parser = server.build_arg_parser()
+        required = ["--engine-bin", "engine", "--model", "model"]
+        self.assertFalse(parser.parse_args(required).strict_params)
+        self.assertTrue(parser.parse_args([*required, "--strict-params"]).strict_params)
 
     def test_stop_in_middle_of_verified_row_drops_suffix_and_reuses_slot(self):
         with self.sched._cond:
