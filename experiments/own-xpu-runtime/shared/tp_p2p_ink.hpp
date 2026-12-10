@@ -727,6 +727,192 @@ inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, floa
     else { if (tail) go.template operator()<4, true>(); else go.template operator()<4, false>(); }
 }
 
+// ---- Head-split output projection with partial sums (Wave-15E, INK_TP_EXACT=0 only) --------------------------------
+// Lossy (FP32 association, as the partial MoE sums it runs beside): each rank adds its own segments' sums locally,
+// v_r = 0 + s_g0 + s_g0+1 + .. (ascending g, rank r's segments; rank 0's partial is the one-card prefix), and exchanges
+// ONE row per token instead of 12 / TP; the ranks' partials are then joined in the fixed tree of reduce_rows
+// (TP=2 p0 + p1, TP=4 (p0 + p1) + (p2 + p3)), so every rank holds the same bits. Peer bytes of the fold: (TP - 1) rows
+// per token instead of 12 (TP - 1) / TP (TP=4: 3 instead of 9, TP=2: 1 instead of 6). WoSegs and WoFold (exact sums,
+// the lossless default) are separate kernels and stay unchanged.
+// WoSegsLocal: WoSegs's per-segment arithmetic (CompactProjectionRows::segment, the same DPAS chains and block-scale
+// FMAs, the same dispatch per row count), then the segments of a (row tile, token tile) group, one per sub-group, are
+// added through local memory: [segs][RC NG][16] floats (TP=2 prompt steps: 6 x 32 x 16 x 4 B = 12 KiB).
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#endif
+template<int RC, int NG, bool Parts> struct WoSegsLocal : Props {
+    const uint32_t *w;    // [wo_tiles][segs][wo_group_words] (pack_projection_decode of the rank's columns)
+    const float *x;       // [m][cols] the rank's attention rows (cols = segs * 256); Parts: unused
+    const uint16_t *parts;   // Parts: split_projection_input(x, m, cols)
+    float *out;           // [m][2304]: this rank's partial
+    sycl::local_accessor<float, 1> slm;   // [segs][RC * NG][16]
+    int m, segs;
+    void operator()(sycl::nd_item<1> it) const {
+        namespace nv = nvfp4::detail;
+        namespace dd = inkling_ops::dense_detail;
+        using A = typename nv::DV<RC>::A;
+        using C = typename nv::DV<RC>::C;
+        constexpr int per = RC * NG;
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id()), g = int(sg.get_group_linear_id());
+        const int grp = int(it.get_group_linear_id()), tile = grp % wo_tiles, t0 = grp / wo_tiles * per;
+        const int cols = segs * 256;
+        const uint32_t *wp = w + (size_t(tile) * size_t(segs) + size_t(g)) * wo_group_words;
+        const dd::DenseWords4 sc = dd::weight_block<dd::DenseWords4>(wp + 1024, lane);
+        C sum[NG];
+#pragma unroll
+        for (int n = 0; n < NG; ++n) sum[n] = nv::c_zero<RC>();
+#pragma unroll 1
+        for (int blk = 0; blk < 8; ++blk) {
+            const b70nv_uint8 codes = dd::weight_block<b70nv_uint8>(wp + blk * 128, lane);
+            C c[NG];
+#pragma unroll
+            for (int n = 0; n < NG; ++n) c[n] = nv::c_zero<RC>();
+            auto step = [&]<int H>() {
+                const b70nv_int8 b = dd::decode_b<false, H>(codes, dd::DenseWords4{});
+#pragma unroll
+                for (int n = 0; n < NG; ++n) {
+                    const int tn = t0 + n * RC;
+                    if (tn >= m) continue;
+                    A a0{}, a1{}, a2{};
+                    if constexpr (Parts) {
+                        static_assert(RC == 8, "WoSegsLocal parts: eight-row tiles");
+                        const uint16_t *pt = parts + (size_t(tn / 8) * size_t(cols / 16) + size_t(g * 16 + blk * 2 + H)) * 384;
+                        a0 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt, lane));
+                        a1 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt + 128, lane));
+                        a2 = sycl::bit_cast<b70nv_short8>(nv::block_read8(pt + 256, lane));
+                    } else {
+                        const int k = g * 256 + blk * 32 + H * 16 + lane;
+#pragma unroll
+                        for (int r = 0; r < RC; ++r) {
+                            uint16_t x0 = 0, x1 = 0, x2 = 0;
+                            if (tn + r < m) nv::split3(x[size_t(tn + r) * size_t(cols) + size_t(k)], x0, x1, x2);
+                            nv::a_set<RC>(a0, r, short(x0));
+                            nv::a_set<RC>(a1, r, short(x1));
+                            nv::a_set<RC>(a2, r, short(x2));
+                        }
+                    }
+                    c[n] = nv::dpas<RC>(a0, b, c[n]);
+                    c[n] = nv::dpas<RC>(a1, b, c[n]);
+                    c[n] = nv::dpas<RC>(a2, b, c[n]);
+                }
+            };
+            step.template operator()<0>();
+            step.template operator()<1>();
+            const uint16_t bits = uint16_t(sc[blk / 2] >> (16 * (blk % 2)));
+            const float d = float(sycl::bit_cast<sycl::half>(bits));
+#pragma unroll
+            for (int n = 0; n < NG; ++n) {
+                if constexpr (RC == 1) sum[n] = sycl::fma(d, c[n], sum[n]);
+                else {
+#pragma unroll
+                    for (int r = 0; r < RC; ++r) sum[n][r] = sycl::fma(d, c[n][r], sum[n][r]);
+                }
+            }
+        }
+        // Every sub-group (segment) leaves its sums in local memory; the group's rows are then shared out over the
+        // sub-groups (row j by sub-group j % segs), each adding the segments in ascending order from 0.
+#pragma unroll
+        for (int n = 0; n < NG; ++n)
+#pragma unroll
+            for (int r = 0; r < RC; ++r) slm[(size_t(g) * per + size_t(n * RC + r)) * 16 + size_t(lane)] = nv::c_get<RC>(sum[n], r);
+        sycl::group_barrier(it.get_group());
+        const size_t row = size_t(tile) * 16 + size_t(lane);
+#pragma unroll 1
+        for (int j = g; j < per; j += segs) {
+            const int t = t0 + j;
+            if (t >= m) break;
+            float v = 0.0f;
+#pragma unroll 1
+            for (int k = 0; k < segs; ++k) v += slm[(size_t(k) * per + size_t(j)) * 16 + size_t(lane)];
+            out[size_t(t) * width + row] = v;
+        }
+    }
+};
+#if !defined(__SYCL_DEVICE_ONLY__)
+#pragma clang diagnostic pop
+#endif
+// out[t][2304] = this rank's partial of row t (its segments added in ascending order). Same arguments and the same
+// per-row-count dispatch as wo_segments.
+inline void wo_partial(sycl::queue &q, const uint32_t *w, const float *x, uint16_t *parts, float *out, int m, int segs) {
+    if (!w || !x || !out || m < 1 || segs < 1 || segs > 12 || 12 % segs || (m > 8 && !parts))
+        throw std::invalid_argument("Inkling TP head-split output projection (partial)");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp head wo");
+    const int cols = segs * 256;
+    auto run = [&]<int RC, int NG, bool P>() {
+        const size_t groups = size_t(wo_tiles) * size_t((m + RC * NG - 1) / (RC * NG));
+        prof_emit(q.submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(size_t(segs) * RC * NG * 16), h);
+            h.parallel_for(sycl::nd_range<1>(groups * size_t(segs) * 16, size_t(segs) * 16),
+                           WoSegsLocal<RC, NG, P>{{}, w, x, parts, out, slm, m, segs});
+        }));
+    };
+    static const bool split_checks = [] {
+        const char *v = std::getenv("INK_TP_WO_SPLIT");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (m == 1) run.template operator()<1, 1, false>();
+    else if (m <= 8 && parts && split_checks) {
+        inkling_ops::split_projection_input(q, x, parts, m, cols);
+        run.template operator()<8, 1, true>();
+    } else if (m == 2) run.template operator()<2, 1, false>();
+    else if (m <= 4) run.template operator()<4, 1, false>();
+    else if (m <= 8) run.template operator()<8, 1, false>();
+    else {
+        inkling_ops::split_projection_input(q, x, parts, m, cols);
+        run.template operator()<8, 4, true>();
+    }
+}
+// The fixed tree over the ranks' partial rows (reduce_rows' tree); Tail: one-token steps through the one-card fused
+// post-convolution tail (ProjectionTail::store), otherwise out[t][2304].
+template<int TP, bool Tail> struct WoReduce : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    inkling_ops::ProjectionTail tail;
+    int m;
+    void operator()(sycl::nd_item<1> it) const {
+        const int i = int(it.get_global_linear_id()), t = i / (width / 4), c = i % (width / 4) * 4;
+        if (t >= m) return;
+        const size_t at = size_t(t) * width + size_t(c);
+        f4 v;
+        if constexpr (TP == 2) {
+            const f4 a = load4(s0 + at), b = load4(s1 + at);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = tree_sum<2>(a[k], b[k], 0.0f, 0.0f);
+        } else {
+            const f4 a = load4(s0 + at), b = load4(s1 + at), cc = load4(s2 + at), d = load4(s3 + at);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = tree_sum<4>(a[k], b[k], cc[k], d[k]);
+        }
+        if constexpr (Tail) {
+            tail.store(c, v[0]);
+            tail.store(c + 1, v[1]);
+            tail.store(c + 2, v[2]);
+            tail.store(c + 3, v[3]);
+        } else {
+            *reinterpret_cast<f4 *>(out + at) = v;
+        }
+    }
+};
+// src[k]: rank k's partial rows [m][2304] (wo_partial). tail / out as wo_fold.
+inline void wo_reduce(sycl::queue &q, int tp, const float *const *src, int m, float *out,
+                      const inkling_ops::ProjectionTail *tail) {
+    check_src(tp, src, "Inkling TP head-split reduce");
+    if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state)) || (!tail && !out))
+        throw std::invalid_argument("Inkling TP head-split reduce");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp head fold");
+    const size_t n = size_t(m) * (width / 4);
+    const sycl::nd_range<1> range((n + 63) / 64 * 64, 64);
+    const inkling_ops::ProjectionTail t = tail ? *tail : inkling_ops::ProjectionTail{};
+    auto go = [&]<int TP, bool T>() {
+        prof_emit(q.parallel_for(range, WoReduce<TP, T>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
+                                                      TP == 4 ? src[3] : nullptr, out, t, m}));
+    };
+    if (tp == 2) { if (tail) go.template operator()<2, true>(); else go.template operator()<2, false>(); }
+    else { if (tail) go.template operator()<4, true>(); else go.template operator()<4, false>(); }
+}
+
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) && !defined(__SYCL_DEVICE_ONLY__)
     __builtin_ia32_pause();

@@ -23,6 +23,7 @@
 #include "../../../shared/xe2_gdn_fused.hpp"
 #include "../../../shared/xe2_gdn_ba_fused.hpp"
 #include "../../../shared/xe2_gdn_xmx.hpp"
+#include "../../../shared/xe2_hc_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
 #include "../../../shared/xe2_qsa_decode.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -658,6 +659,8 @@ public:
         float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_hc_lo_inj = nullptr;     // [MAX_PREFILL_CHUNK, hc_lr + hc]
         float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
+        uint32_t* d_hc_dpas_cnt = nullptr; // one arrival counter per 16 output columns
+        float* d_hc_dpas_part = nullptr;   // [column tile, K split, 8 rows, 16 columns]
         float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
         float* d_hc_gate = nullptr;       // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_cur = nullptr;           // [MAX_PREFILL_CHUNK, E]
@@ -1055,6 +1058,8 @@ public:
     // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
+    const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
+    const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -3951,6 +3956,12 @@ private:
         reset();
     }
 
+    void clear_hc_dpas_counters(int r) {
+        // A plain H2D copy clears counters without a compute kernel, including during lossless resets.
+        static constexpr uint32_t zeros[hc_dpas_m8::counter_count]{};
+        devs[r].q.memcpy(ranks[r].d_hc_dpas_cnt, zeros, sizeof(zeros));
+    }
+
     void finish_init_runtime_buffers(int total_layers_to_load) {
         const int q_dim_loc  = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
@@ -4035,6 +4046,12 @@ private:
             rk.d_hc_xn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc_dim);
             rk.d_hc_lo_inj  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (hc_lr + hc));
             rk.d_hc_lo      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_lr);
+            if (hc_dpas_enabled && devs[r].q.is_in_order() && hc == hc_dpas_m8::streams &&
+                hc_lr == hc_dpas_m8::low_rank && cfg.n_embd == hc_dpas_m8::embedding && hc_dim == hc_dpas_m8::dimension) {
+                rk.d_hc_dpas_cnt = devs[r].alloc_dev<uint32_t>(hc_dpas_m8::counter_count);
+                rk.d_hc_dpas_part = devs[r].alloc_dev<float>(hc_dpas_m8::partial_count(hc_dpas_bf16));
+                clear_hc_dpas_counters(r);
+            }
             rk.d_hc_inject  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc);
             rk.d_hc_gate    = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_dim);
             rk.d_cur        = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * cfg.n_embd);
@@ -4298,6 +4315,7 @@ public:
                 // conv-state writer before every reader has read the old taps. Clear all counters (same in-order queue).
                 devs[r].q.memset(ranks[r].d_gdn_qk_arrive, 0, ranks[r].gdn_qk_arrive_n * sizeof(uint32_t));
             }
+            if (ranks[r].d_hc_dpas_cnt) clear_hc_dpas_counters(r);
             for (auto& lw : ranks[r].layers) {
                 if (lw.is_ple && lw.ple_conv_state) {
                     devs[r].q.memset(lw.ple_conv_state, 0, slabs_to_zero * hc_dim * 9 * sizeof(float));
@@ -5236,7 +5254,7 @@ private:
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
                          float* xn_override = nullptr, float* inj_override = nullptr,
-                         bool wide = false) {
+                         bool wide = false, bool wide_mtp = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         float* hc_xn  = xn_override  ? xn_override  : rk.d_hc_xn;
@@ -5267,6 +5285,37 @@ private:
             ScopedProfSink _(pr, l_norm, static_cast<double>(M) * hc_dim * 8.0 + static_cast<double>(hc_dim) * 4.0);
             launch_hc_grouped_rmsnorm(q, x_hc, hw.norm, hc_xn, M, hc, cfg.n_embd, cfg.rms_eps);
             reuse_xn_p = false;
+        }
+        const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
+        // Scratch exists only for in-order ranks with the kernel's HC geometry.
+        // Test the live quality mode and the actual row count, including inside VerifyScope.
+        const DevWeight& down = hw.fused_down_inject ? hw.down_inject : hw.down;
+        const auto surface_aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+        if (quality_mode != QualityMode::Lossless && !wide && !wide_mtp && M >= 5 && M <= 8 &&
+            rk.d_hc_dpas_cnt && (!want_inject || hw.fused_down_inject) &&
+            down.type == GGML_Q8_0_P && down.K == hc_dim && down.N == hc_lr + (hw.fused_down_inject ? hc : 0) &&
+            hw.up.type == GGML_Q8_0_P && hw.up.N == hc_dim && hw.up.K == hc_lr &&
+            surface_aligned(down.ptr) && surface_aligned(hc_xn) && surface_aligned(hw.up.ptr) && surface_aligned(rk.d_hc_lo)) {
+            {
+                ScopedProfSink _(pr, l_di, static_cast<double>(down.nbytes));
+                prof_emit(hc_dpas_m8::launch_down(q, down.ptr, hc_xn, rk.d_hc_lo, want_inject ? hc_inj : nullptr,
+                                                  rk.d_hc_dpas_part, rk.d_hc_dpas_cnt, down.N, M, hc_dpas_bf16));
+            }
+            ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
+            prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
+            // Match the existing decode FWHT policy. At Md=8 an XMX consumer can need FP16
+            // rotation, so leave packing to it. A rotated return here always denotes ready FP32.
+            if (want_xe_rot && Md <= 6) {
+                static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
+                const int fuse = fuse_hc >= 0 ? fuse_hc : (xebit4_is_multi_gpu() ? 0 : 2);
+                if (fuse >= (Md == 1 ? 2 : 1)) {
+                    float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+                    launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, cfg.n_embd,
+                                           XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
+                    return CurPack::xebit_rotated;
+                }
+            }
+            return CurPack::none;
         }
         if (want_inject && hw.fused_down_inject) {
             const bool di_bf16_ok = (hw.down_inject.type == GGML_BF16 && (hc_dim % 512 == 0));
@@ -5342,7 +5391,6 @@ private:
                 }));
             }
         }
-        const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
         const bool can_fuse_up = (Md <= 8) && (hc == 4) &&
             (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
@@ -7857,7 +7905,12 @@ private:
             }
         }
 
-        run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_attn, M, true, "mtp_layer");
+        // Wide MTP uses the serial HC fallback policy. Exclude these rows from nonlossless DPAS.
+        auto run_mtp_hc = [&](const HCWeights& hw, bool skip_norm) {
+            run_hc_mix_rank(r, rk.d_mtp_res_hc, hw, M, true, "mtp_layer", skip_norm,
+                            false, false, nullptr, nullptr, /*wide=*/false, /*wide_mtp=*/wide);
+        };
+        run_mtp_hc(lw.hc_attn, false);
         if (!compute_last_logit) {
             run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, /*kv_only=*/true);
             return;
@@ -7874,7 +7927,7 @@ private:
                                             lw.hc_ffn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps);
         }
 
-        run_hc_mix_rank(r, rk.d_mtp_res_hc, lw.hc_ffn, M, true, "mtp_layer", /*skip_norm=*/true);
+        run_mtp_hc(lw.hc_ffn, true);
         run_ffn_block_rank(r, lw, M, "mtp_layer");
         if (tp > 1 && !tp_local_mtp) prof_allreduce_rank(r, "tp_allreduce_moe", rk.d_partial, x_elems);
 

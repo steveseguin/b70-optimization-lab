@@ -418,7 +418,9 @@ class Inkling2Rank {
     // [head0, head0 + nh) and KV heads [kvh0, kvh0 + nkv): its rows of attn_q / attn_gate / attn_k / attn_v / attn_rel /
     // attn_sink_proj / attn_{k,v}_conv_proj, its KV caches, and wo_segs 256-column segments of attn_output's input (a
     // compact Q8_0 operand of its columns, ink_p2p::wo_segments). The segment sums are exchanged and every rank adds all
-    // twelve in the one-card order (ink_p2p::wo_fold), so the outputs stay those of one card, bit for bit.
+    // twelve in the one-card order (ink_p2p::wo_fold), so the outputs stay those of one card, bit for bit. Partial sums
+    // (INK_TP_EXACT=0, lossy): each rank adds its own segments first and one row per token is exchanged
+    // (ink_p2p::wo_partial + wo_reduce, the fixed tree); the exchanged buffer keeps its exact-sum size.
     bool heads_split = false;
     std::array<bool, 24> split_layer{};
     int nh = 24, nkv = 8, head0 = 0, kvh0 = 0, wo_segs = 12;
@@ -2144,10 +2146,19 @@ class Inkling2Rank {
                 tail.y = boundary || dumping() ? bs.attn_out : nullptr;
                 if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
             }
+            const float* src[ink_p2p::max_ranks]{};
+            if (!exact_sums) {
+                // Partial sums (INK_TP_EXACT=0, lossy, beside the partial MoE sums): this rank's segments added
+                // locally into one row per token, then the ranks' rows joined in the fixed tree (ink_p2p::wo_partial /
+                // wo_reduce): 1 exchanged row per token instead of wo_segs.
+                ink_p2p::wo_partial(q, reinterpret_cast<const uint32_t*>(weights.at(key)), bs.att, bs.proj_parts,
+                                    partial_rows(m), m, wo_segs);
+                exchange(m, m, src, [&] { ink_p2p::wo_reduce(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr); });
+                return m == 1;
+            }
             const int rows = wo_segs * m;
             ink_p2p::wo_segments(q, reinterpret_cast<const uint32_t*>(weights.at(key)), bs.att, bs.proj_parts,
                                  partial_rows(rows), m, wo_segs);
-            const float* src[ink_p2p::max_ranks]{};
             exchange(m, rows, src, [&] { ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr); });
             return m == 1;
         }
@@ -2759,8 +2770,13 @@ class Inkling2Graph final : public ModelGraph {
         const auto& r = *ranks[0];
         const bool partial = r.shard && !r.exact_sums;
         ink_state::Xxh64 x(0x494e4b41524954ull);   // "INKARIT"
-        const uint32_t tag[3] = {partial ? 2u : 1u, r.compact_nv ? 1u : 0u, partial ? uint32_t(world) : 0u};
+        // Partial sums with split heads also add the output projection in partials (Wave-15E, ink_p2p::wo_partial):
+        // tag 3 and the split layers, so a state from the older partial form (exact wo fold, tag 2) is not restored.
+        const bool partial_wo = partial && r.heads_split;
+        const uint32_t tag[3] = {partial ? (partial_wo ? 3u : 2u) : 1u, r.compact_nv ? 1u : 0u,
+                                 partial ? uint32_t(world) : 0u};
         x.update(tag, sizeof(tag));
+        if (partial_wo) x.update(r.split_layer.data(), r.split_layer.size() * sizeof(bool));
         if (partial)
             for (const auto& rk : ranks) {
                 x.update(&rk->place_mode, sizeof(rk->place_mode));
