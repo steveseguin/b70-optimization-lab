@@ -68,6 +68,7 @@ struct Graph : Base {
     struct { int n_embd = 2; } cfg;
     Pool* vmm_kv;
     int vmm_slots, cur_pos = 17, vmm_committed_pos = 23;
+    struct { void on_reset() {} } hc;
     Graph(Device& d, Pool* p, int n) : dev(&d), vmm_kv(p), vmm_slots(n) {}
 RESET
 };

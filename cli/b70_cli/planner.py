@@ -36,6 +36,8 @@ from .hardware import (
 
 VALID_QUALITIES = ("lossless", "balanced", "speed")
 VALID_PROFILES = ("single", "concurrent", "long-ctx")
+TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
+                 "mistral_deepseek", "generic_json", "off")
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -92,6 +94,8 @@ class LaunchOptions:
     replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
     p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
     mtp_weights: str | None = None   # Optional blk.40 MTP weights override path (GGUF / safetensors / HF dir)
+    tool_dialect: str = "auto"
+    strict_params: bool = False
 
 
 def normalize_mtp_weights(raw: str | None) -> str | None:
@@ -152,6 +156,29 @@ def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = No
             f"Installed Arcane bundle at {engine_dir} does not support --mtp-weights; "
             "select an override-capable bundle or omit --mtp-weights."
         )
+
+
+def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
+    if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
+        raise ValueError("Invalid tool dialect or strict_params setting")
+    flags = [] if opts.tool_dialect == "auto" else ["--tool-dialect", opts.tool_dialect]
+    if opts.strict_params:
+        flags.append("--strict-params")
+    if not flags:
+        return []
+    backend = _select_adapter(entry).name
+    if backend == "b70-universal":
+        bundle = find_installed_universal_engine() or install_universal_release(entry.release)
+    elif backend == "inkling2":
+        bundle = find_installed_inkling2_engine() or install_inkling2_release(entry.release)
+        if not inkling_native_serve_supported(bundle):
+            raise ValueError("Tool and sampling flags require a native Arcane serving bundle")
+    else:
+        raise ValueError("Tool and sampling flags require an Arcane serving bundle")
+    for flag in flags:
+        if flag.startswith("--") and not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
+            raise ValueError(f"Installed Arcane bundle does not support {flag}")
+    return flags
 
 
 @dataclass
@@ -1117,7 +1144,10 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
     if free_cards is None:
         gpus = detect_intel_gpus()
         free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
-    return _select_adapter(entry).plan(entry, opts, free_cards)
+    flags = serving_flags(entry, opts)
+    plan = _select_adapter(entry).plan(entry, opts, free_cards)
+    plan.command.extend(flags)
+    return plan
 
 
 def start_worker(plan: LaunchPlan, wait_ready_s: float = 300.0) -> WorkerHandle:

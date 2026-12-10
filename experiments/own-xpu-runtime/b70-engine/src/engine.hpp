@@ -283,6 +283,7 @@ public:
 
     void reset() {
         graph->reset();
+        graph->sampling_history.clear();
         cur_pos = 0;
         last_prefill = {};
     }
@@ -297,9 +298,21 @@ public:
         return tok;
     }
 
+    // Wave-10C pictures, forwarded to the graph (ModelGraph::add_picture / is_picture): any architecture whose graph
+    // carries an image encoder serves `I` and takes its picture ids in prompts with no serve-loop change.
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        if (!graph) throw NoVisionError();
+        graph->add_picture(key, w, h, path, reply);
+    }
+    bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
+
     int32_t prefill(const std::vector<int32_t>& toks) {
         last_prefill = {};
         if (toks.empty()) return -1;
+        if (graph && graph->sampling_active()) {
+            if (graph->current_pos() == 0) graph->sampling_history.clear();
+            graph->sampling_history_append(toks.data(), toks.size());
+        }
         const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
         const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
         if (graph && graph->supports_host_prefill()) {
@@ -333,13 +346,17 @@ public:
     }
 
     int32_t decode_step(int32_t tok) {
+        graph->sampling_history_append(&tok, 1);
         return forward_chunk(&tok, 1, true);
     }
 
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) {
+        graph->sampling_history_append(&cur_tok, 1);
         graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+        // Every emitted token but the last (the next cur_tok) is already committed to the sequence.
+        if (out_tokens.size() > 1) graph->sampling_history_append(out_tokens.data(), out_tokens.size() - 1);
         cur_pos = graph->current_pos();
     }
 

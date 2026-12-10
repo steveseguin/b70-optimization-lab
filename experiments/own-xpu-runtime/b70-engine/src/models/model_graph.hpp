@@ -2,6 +2,9 @@
 // models/model_graph.hpp — Thin common interface implemented by every architecture graph
 // (single-sequence prefill/decode + optional wide-batch B<=32 multi-sequence decode).
 
+#include "../../../shared/xe2_sampler.hpp"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -9,6 +12,12 @@
 #include <vector>
 
 namespace b70 {
+
+// Wave-10C: ModelGraph::add_picture's default (no image encoder attached). The serve loop answers it with
+// "@@ERR no_vision"; every other add_picture failure is a bad request (std::invalid_argument) or a failure.
+struct NoVisionError : std::runtime_error {
+    NoVisionError() : std::runtime_error("vision encoder not loaded") {}
+};
 
 struct PrefillCacheStats {
     size_t restored = 0;
@@ -20,6 +29,51 @@ struct PrefillCacheStats {
 class ModelGraph {
 public:
     virtual ~ModelGraph() = default;
+
+    // ---- Wave-10B sampling (shared/xe2_sampler.hpp). Default SamplingParams{} = greedy: every graph keeps
+    // its exact argmax path unless sampling_active() (temperature > 0, repetition penalty or bans).
+    // A graph returns true only once its logits paths honour sampling_active(); others refuse non-greedy S.
+    virtual bool supports_sampling() const { return false; }
+    virtual bool supports_vision() const { return false; }
+    // Wave-10C model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file (w x h, rows
+    // top first) with the graph's image encoder and register its rows; `reply` gets the "@@IMG ..." line. A graph
+    // with an encoder overrides both; prompt ids >= vocab are accepted only where is_picture() says so.
+    virtual void add_picture(int /*key*/, int /*w*/, int /*h*/, const std::string& /*rgb_path*/, std::string& /*reply*/) {
+        throw NoVisionError();
+    }
+    virtual bool is_picture(int32_t /*tok*/) const noexcept { return false; }
+    virtual void set_sampling(const sampler::SamplingParams& p) {
+        sampling_ = p;
+        sampling_.banned_tokens = nullptr;   // not owned; the serve protocol carries no ban list
+        sampling_.n_banned = 0;
+    }
+    virtual const sampler::SamplingParams& get_sampling() const { return sampling_; }
+    static bool sampling_needed(const sampler::SamplingParams& p) noexcept {
+        return !p.is_greedy() || p.has_rep() || (p.banned_tokens && p.n_banned > 0);
+    }
+    bool sampling_active() const noexcept { return sampling_needed(sampling_); }
+    // Tokens fed to the model in this sequence (prompt + committed generation), maintained by
+    // UniversalEngine only while sampling_active(); the repetition window is its tail.
+    std::vector<int32_t> sampling_history;
+    void sampling_history_append(const int32_t* t, size_t n) {
+        if (!sampling_active() || !t || !n) return;
+        sampling_history.insert(sampling_history.end(), t, t + n);
+        const int32_t last_n = sampling_.repetition_last_n;
+        if (last_n >= 0 && sampling_history.size() > 2 * static_cast<size_t>(last_n) + 4096)
+            sampling_history.erase(sampling_history.begin(),
+                                   sampling_history.end() - static_cast<std::ptrdiff_t>(last_n));
+    }
+    // Penalty window for one verify row: history tail + that row's draft ancestors (in order).
+    std::vector<int32_t> sampling_row_history(const int32_t* anc = nullptr, size_t n_anc = 0) const {
+        std::vector<int32_t> h;
+        if (!sampling_.has_rep()) return h;
+        const int32_t last_n = sampling_.repetition_last_n;
+        const size_t keep = last_n < 0 ? sampling_history.size()
+                                       : std::min(sampling_history.size(), static_cast<size_t>(last_n));
+        h.assign(sampling_history.end() - static_cast<std::ptrdiff_t>(keep), sampling_history.end());
+        if (anc && n_anc) h.insert(h.end(), anc, anc + n_anc);
+        return h;
+    }
     virtual void reset() = 0;
     virtual int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) = 0;
     virtual int current_pos() const = 0;
@@ -95,6 +149,26 @@ public:
     ) {
         throw std::runtime_error("Wide-batch MTP not implemented for this graph");
     }
+
+protected:
+    sampler::SamplingParams sampling_{};
+#if defined(B70_SAMPLER_HAS_SYCL)
+    // Non-greedy pick for one full-vocab logits row on one queue (logits are penalized in place).
+    // pos_after = sequence length after this row's token, so the row samples at abs_pos = pos_after - 1.
+    int32_t sample_last_row_1rank(sycl::queue& q, float* logits, int vocab, int pos_after) {
+        const uint64_t pos = static_cast<uint64_t>(std::max(pos_after - 1, 0));
+        const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
+        uint32_t tok = 0;
+        sampler::sample_rows_1rank(q, logits, 1, static_cast<uint32_t>(vocab), sampling_, &pos, hist, &tok,
+                                   &sampler_scratch_);
+        return tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
+    }
+    // Wave-10C: grow-only device scratch for every sampled step of this graph (no per-step malloc/free). Each rank
+    // entry holds a queue handle, so destruction after the derived graph's queues is safe; a graph may call
+    // release_sampler_scratch() earlier (e.g. before tearing down its own device state).
+    sampler::SamplerScratch sampler_scratch_;
+    void release_sampler_scratch() noexcept { sampler_scratch_.release(); }
+#endif
 };
 
 } // namespace b70

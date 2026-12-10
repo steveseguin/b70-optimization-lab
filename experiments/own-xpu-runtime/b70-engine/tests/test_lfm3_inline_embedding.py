@@ -74,8 +74,11 @@ struct Graph : Base {
     float x[MAX_PREFILL_CHUNK]{}, *d_x = x, *d_norm = x, *output_norm = x, *d_logits = x;
     int32_t *d_tokens = backing, *d_argmax = &argmax;
     Device d, *dev = &d;
+    struct { void on_tokens(int, const int32_t*, int) {} } hc;
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
+    bool sampling_active() const { return false; }
+    int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
     void run_layers(const int32_t* tokens, int m, bool inline_tokens) {
         submit_embedding(tokens, m, inline_tokens);
     }

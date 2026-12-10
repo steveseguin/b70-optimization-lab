@@ -22,6 +22,7 @@
 #include "tp_p2p_ink_host.hpp"
 #include "../b70-engine/tools/b70_cli_args.hpp"
 #include "xe2_inkling_ops.hpp"
+#include "xe2_sampler.hpp"
 #include "../b70-engine/src/models/inkling2_vision.hpp"   // includes inkling2_cache.hpp
 
 #include <sys/stat.h>
@@ -5907,6 +5908,338 @@ static void test_wave9r_host_prefix_cache() {
     std::printf("[PASS] Wave-9R HostPrefixCache (4KiB pageable RAM, exact prefix & causal guard, key isolation, pre-alloc LRU, oversize skip)\n");
 }
 
+
+// ============================================================================
+// Wave-10A Track A: universal deterministic sampler (xe2_sampler.hpp)
+// ============================================================================
+namespace wave10a_sampler {
+namespace S = b70::sampler;
+
+static std::vector<float> toy_logits(const std::vector<uint32_t>& ctx, uint32_t V) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t t : ctx) { h ^= t; h *= 1099511628211ull; }
+    std::mt19937_64 rng(h);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    std::vector<float> v(V);
+    for (auto& x : v) x = nd(rng);
+    return v;
+}
+
+// Independent double-precision reference of the filtered distribution p~.
+static std::vector<double> ref_probs(const std::vector<float>& row, const S::SamplingParams& p) {
+    const uint32_t V = uint32_t(row.size());
+    std::vector<uint32_t> ord;
+    for (uint32_t i = 0; i < V; ++i) if (std::isfinite(row[i])) ord.push_back(i);
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+    std::vector<double> out(V, 0.0);
+    if (ord.empty()) return out;
+    const double mx = row[ord[0]], T = p.temperature;
+    std::vector<double> w(ord.size());
+    double tot = 0;
+    for (size_t j = 0; j < ord.size(); ++j) { w[j] = std::exp((row[ord[j]] - mx) / T); tot += w[j]; }
+    size_t n = ord.size();
+    if (p.top_k > 0) n = std::min<size_t>(n, size_t(p.top_k));
+    if (p.top_p < 1.0f) { double c = 0; size_t j = 0; for (; j < ord.size(); ++j) { c += w[j]; if (c >= p.top_p * tot) break; } n = std::min(n, j + 1); }
+    if (p.min_p > 0.0f) { size_t j = 0; while (j < ord.size() && w[j] >= p.min_p) ++j; n = std::min(n, std::max<size_t>(j, 1)); }
+    double kt = 0; for (size_t j = 0; j < n; ++j) kt += w[j];
+    for (size_t j = 0; j < n; ++j) out[ord[j]] = w[j] / kt;
+    return out;
+}
+
+static void test_philox_and_gumbel() {
+    // Random123 known-answer vectors for philox4x32-10.
+    auto a = S::philox4x32_10(0, 0, 0, 0, 0, 0);
+    assert(a.v[0] == 0x6627e8d5u && a.v[1] == 0xe169c58du && a.v[2] == 0xbc57ac4cu && a.v[3] == 0x9b00dbd8u);
+    auto b = S::philox4x32_10(~0u, ~0u, ~0u, ~0u, ~0u, ~0u);
+    assert(b.v[0] == 0x408f276du && b.v[1] == 0x41c83b0eu && b.v[2] == 0xa20bc7c6u && b.v[3] == 0x6d5451fdu);
+    auto c = S::philox4x32_10(0x243f6a88u, 0x85a308d3u, 0x13198a2eu, 0x03707344u, 0xa4093822u, 0x299f31d0u);
+    assert(c.v[0] == 0xd16cfe09u && c.v[1] == 0x94fdccebu && c.v[2] == 0x5001e420u && c.v[3] == 0x24126ea1u);
+    // Open-interval edges (the brief's 24-bit+0.5 formula would give 1.0f here).
+    assert(S::uniform_from_bits(0u) > 0.0f && S::uniform_from_bits(0xFFFFFFFFu) < 1.0f);
+    assert(std::isfinite(S::gumbel_from_uniform(S::uniform_from_bits(0u))));
+    assert(std::isfinite(S::gumbel_from_uniform(S::uniform_from_bits(0xFFFFFFFFu))));
+    // Determinism + 100k finiteness + uniformity (10-bin chi2, df=9, crit(0.001)=27.88).
+    std::array<uint32_t, 10> bins{};
+    double mean = 0;
+    for (uint32_t i = 0; i < 100000; ++i) {
+        const float u = S::philox_uniform_open01(0x1234567890ABCDEFull, 1000 + i / 37, i % 37 * 7919u);
+        assert(u == S::philox_uniform_open01(0x1234567890ABCDEFull, 1000 + i / 37, i % 37 * 7919u));
+        assert(u > 0.0f && u < 1.0f);
+        const float g = S::gumbel_from_uniform(u);
+        assert(std::isfinite(g));
+        mean += u;
+        ++bins[std::min<uint32_t>(9, uint32_t(u * 10.0f))];
+    }
+    mean /= 100000.0;
+    assert(std::fabs(mean - 0.5) < 0.005);
+    double chi = 0; for (auto n : bins) chi += (double(n) - 10000.0) * (double(n) - 10000.0) / 10000.0;
+    assert(chi < 27.88);
+    // det_logf / det_expf accuracy vs libm.
+    for (int i = 1; i < 20000; ++i) {
+        const float x = float(i) * 0.00087f;
+        assert(std::fabs(S::det_logf(x) - std::log(x)) <= 2e-6f * std::max(1.0f, std::fabs(std::log(x))));
+        const float y = -float(i) * 0.004f;
+        const float ref = std::exp(y);
+        assert(std::fabs(S::det_expf(y) - ref) <= 4e-7f * ref + 1e-37f);
+    }
+    assert(S::det_expf(0.0f) == 1.0f && S::det_expf(-INFINITY) == 0.0f && S::det_expf(NAN) == 0.0f);
+    // Order key: L desc, id asc; -0 == +0; round trip.
+    assert(S::order_key(2.0f, 9) < S::order_key(1.0f, 0));
+    assert(S::order_key(1.0f, 3) < S::order_key(1.0f, 4));
+    assert(S::order_key(-0.0f, 5) == S::order_key(0.0f, 5));
+    assert(S::order_key(-1.5f, 0) > S::order_key(-1.0f, 0));
+    for (float L : {3.25f, -7.0f, 0.0f, 1e30f, -1e-30f}) assert(S::key_logit(S::order_key(L, 1)) == L);
+    assert(S::scored_better(1.0f, 5, 0.5f, 1) && S::scored_better(1.0f, 2, 1.0f, 3) && !S::scored_better(1.0f, 3, 1.0f, 2));
+    std::printf("  [w10a] philox KAT + 100k gumbel finite + det log/exp OK\n");
+}
+
+static void test_params_and_filters() {
+    S::SamplingParams p;
+    assert(p.is_greedy() && !p.has_post_filters() && S::validate_sampling_params(p).empty());
+    p.temperature = -1.0f; assert(!S::validate_sampling_params(p).empty());
+    p.temperature = NAN; assert(!S::validate_sampling_params(p).empty());
+    p.temperature = INFINITY; assert(!S::validate_sampling_params(p).empty());
+    p.temperature = 0.7f; assert(S::validate_sampling_params(p).empty());
+    p.top_p = 0.0f; assert(!S::validate_sampling_params(p).empty());
+    p.top_p = 1.5f; assert(!S::validate_sampling_params(p).empty());
+    p.top_p = 0.9f; assert(S::validate_sampling_params(p).empty() && p.has_post_filters());
+    p.min_p = 1.0f; assert(!S::validate_sampling_params(p).empty());
+    p.min_p = -0.1f; assert(!S::validate_sampling_params(p).empty());
+    p.min_p = 0.05f; p.repetition_penalty = 0.0f; assert(!S::validate_sampling_params(p).empty());
+    p.repetition_penalty = NAN; assert(!S::validate_sampling_params(p).empty());
+    p.repetition_penalty = 1.1f; assert(S::validate_sampling_params(p).empty());
+    S::SamplingParams q; q.temperature = 1.0f; const int32_t ban[1] = {3}; q.banned_tokens = ban; q.n_banned = 1;
+    assert(q.has_post_filters());
+
+    // Repetition penalty: pos divides, neg multiplies, duplicates once, window + ancestors, shards agree.
+    std::vector<float> row = {2.0f, -2.0f, 4.0f, 0.0f, 1.0f, -1.0f, 3.0f, 5.0f};
+    const int32_t hist[6] = {7, 0, 1, 1, 0, 6};      // last_n=5 -> {0,1,1,0,6}
+    const int32_t anc[3] = {2, 0, -1};
+    const int32_t bans[2] = {4, 4};
+    std::vector<float> full = row;
+    S::apply_rep_penalty_and_ban_cpu(full.data(), 8, 0, hist, 6, 5, anc, 3, bans, 2, 2.0f);
+    assert(full[0] == 1.0f && full[1] == -4.0f && full[2] == 2.0f && full[6] == 1.5f);
+    assert(full[7] == 5.0f && full[3] == 0.0f && full[5] == -1.0f && std::isinf(full[4]) && full[4] < 0);
+    std::vector<float> sh = row;
+    S::apply_rep_penalty_and_ban_cpu(sh.data(), 3, 0, hist, 6, 5, anc, 3, bans, 2, 2.0f);
+    S::apply_rep_penalty_and_ban_cpu(sh.data() + 3, 5, 3, hist, 6, 5, anc, 3, bans, 2, 2.0f);
+    for (int i = 0; i < 8; ++i) assert(std::memcmp(&sh[i], &full[i], 4) == 0);
+    // last_n = -1 -> whole history (7 penalized too)
+    std::vector<float> all = row;
+    S::apply_rep_penalty_and_ban_cpu(all.data(), 8, 0, hist, 6, -1, nullptr, 0, nullptr, 0, 2.0f);
+    assert(all[7] == 2.5f && all[0] == 1.0f);
+
+    // Greedy: argmax, ties -> lowest id, banned skipped.
+    std::vector<float> g = {1.0f, 3.0f, 3.0f, -INFINITY, 2.0f};
+    S::SamplingParams gp;
+    assert(S::sample_cpu_reference(g.data(), 5, gp, 0) == 1);
+    for (uint32_t tp : {2u, 4u}) assert(S::sample_tp_reference(S::split_shards(g.data(), 5, tp), gp, 0) == 1);
+    std::vector<float> dead(4, -INFINITY);
+    assert(S::sample_cpu_reference(dead.data(), 4, gp, 0) == S::kNoToken);
+    uint32_t kept = 12;
+    assert(!S::host_resolve_from_candidates({}, 0, 0, -INFINITY, 1.0f, gp, &kept) && kept == 0);
+    const float special[] = {NAN, INFINITY, -INFINITY, -0.0f};
+    for (float temp : {0.0f, 0.6f, 1.5f}) {
+        S::SamplingParams edge;
+        edge.temperature = temp;
+        edge.top_p = 0.9f;
+        assert(S::sample_cpu_reference(special, 3, edge, 7) == S::kNoToken);
+        assert(S::sample_tp_reference(S::split_shards(special, 4, 4), edge, 7) == 3);
+        assert(S::sample_cpu_reference(nullptr, 0, edge, 7) == S::kNoToken);
+    }
+    bool rejected = false;
+    try { (void)S::split_shards(special, 4, 0); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { S::validate_shard({special, 1, S::kNoToken}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    rejected = false;
+    try { S::validate_sampler_extent(UINT32_MAX, UINT32_MAX, sizeof(float)); }
+    catch (const std::overflow_error&) { rejected = true; }
+    assert(rejected);
+    assert(S::spec_accept_gumbel_tree(nullptr, nullptr, 0, nullptr).emitted.empty());
+
+    // top_k=1 == greedy for any seed; min_p kills far tokens; top_p tiny keeps only the max.
+    std::vector<float> r = {0.5f, 2.0f, 1.9f, -3.0f, 1.0f, 1.95f};
+    for (uint64_t seed = 0; seed < 200; ++seed) {
+        S::SamplingParams a; a.temperature = 1.0f; a.seed = seed; a.top_k = 1;
+        assert(S::sample_cpu_reference(r.data(), 6, a, seed * 3) == 1);
+        S::SamplingParams b; b.temperature = 1.0f; b.seed = seed; b.min_p = 0.5f;   // keeps L >= 2 + ln .5
+        const uint32_t t = S::sample_cpu_reference(r.data(), 6, b, 7);
+        assert(t == 1 || t == 2 || t == 5);
+        S::SamplingParams c; c.temperature = 1.0f; c.seed = seed; c.top_p = 0.01f;
+        assert(S::sample_cpu_reference(r.data(), 6, c, 9) == 1);
+        S::SamplingParams d; d.temperature = 1.0f; d.seed = seed; d.top_k = 3;
+        const uint32_t u = S::sample_cpu_reference(r.data(), 6, d, 11);
+        assert(u == 1 || u == 2 || u == 5);
+    }
+    std::printf("  [w10a] params validation + rep penalty/ban + greedy/top_k/top_p/min_p OK\n");
+}
+
+static void test_tp_identity() {
+    std::mt19937_64 rng(0xA11CE);
+    std::uniform_real_distribution<float> U(0.0f, 1.0f);
+    std::normal_distribution<float> N(0.0f, 1.0f);
+    const uint32_t Vs[4] = {37, 100, 257, 1000};
+    uint32_t n_bisect = 0, n_host = 0, n_minp = 0, n_all = 0, cases = 0;
+    for (int ci = 0; ci < 360; ++ci) {
+        const uint32_t V = Vs[ci % 4];
+        std::vector<float> row(V);
+        const int kind = (ci / 4) % 5;
+        for (uint32_t i = 0; i < V; ++i) {
+            switch (kind) {
+                case 0: row[i] = N(rng) * 3.0f; break;                               // random
+                case 1: row[i] = N(rng) * 0.5f + (i == V / 3 ? 12.0f : 0.0f); break; // peaked
+                case 2: row[i] = N(rng) * 0.01f; break;                              // flat tail
+                case 3: row[i] = float(int(U(rng) * 4.0f)); break;                   // exact ties
+                default: row[i] = (U(rng) < 0.1f) ? -INFINITY : N(rng) * 2.0f; break; // banned holes
+            }
+        }
+        S::SamplingParams p;
+        p.seed = rng();
+        const int pk = ci % 7;
+        p.temperature = (pk == 6) ? 0.0f : 0.3f + U(rng) * 1.5f;
+        if (pk == 0 || pk == 3 || pk == 5) p.top_p = 0.5f + U(rng) * 0.49f;
+        if (pk == 1 || pk == 3) p.top_k = 1 + int(U(rng) * float(V));
+        if (pk == 2 || pk == 5) p.min_p = U(rng) * 0.2f;
+        if (pk == 4) { p.top_p = 0.95f; p.top_k = 40; p.min_p = 0.02f; }
+        const uint64_t pos = rng() >> 20;
+        S::SampleTrace tr1;
+        const uint32_t t1 = S::sample_tp_reference(S::split_shards(row.data(), V, 1), p, pos, 256, &tr1);
+        assert(t1 != S::kNoToken);
+        for (uint32_t kc : {256u, 16u}) {
+            for (uint32_t tp : {1u, 2u, 4u}) {
+                S::SampleTrace tr;
+                const uint32_t t = S::sample_tp_reference(S::split_shards(row.data(), V, tp), p, pos, kc, &tr);
+                assert(t == t1);
+                if (tp == 1 && kc == 16) {
+                    if (tr.path == S::SamplePath::Bisection) ++n_bisect;
+                    if (tr.path == S::SamplePath::HostCandidates) ++n_host;
+                    if (tr.path == S::SamplePath::MinPOnly) ++n_minp;
+                    if (tr.path == S::SamplePath::GumbelAll) ++n_all;
+                }
+                if (!p.is_greedy() && (p.has_top_k() || p.has_top_p())) {
+                    S::SampleTrace tb;
+                    const uint32_t tbis = S::sample_tp_reference(S::split_shards(row.data(), V, tp), p, pos, kc, &tb, true);
+                    assert(tbis == t1 && tb.path == S::SamplePath::Bisection);
+                    if (tr.path == S::SamplePath::HostCandidates) assert(tb.kept_n == tr.kept_n);
+                }
+            }
+        }
+        // Sampled token must be inside the independent reference's kept set.
+        if (!p.is_greedy()) assert(ref_probs(row, p)[t1] > 0.0);
+        ++cases;
+    }
+    assert(cases >= 300 && n_bisect > 10 && n_host > 10 && n_minp > 5);
+    std::printf("  [w10a] TP=1==2==4 exact on %u cases (kc 256/16, forced bisection agrees; paths host=%u bisect=%u minp=%u all=%u)\n",
+                cases, n_host, n_bisect, n_minp, n_all);
+}
+
+static void test_chi_squared() {
+    const std::vector<float> row = {3.0f, 2.6f, 2.5f, 2.2f, 2.0f, 1.8f, 1.5f, 1.4f, 1.0f, 0.7f, 0.5f, 0.2f, -0.5f, -1.0f, -2.0f, -4.0f};
+    S::SamplingParams p; p.temperature = 0.7f; p.top_p = 0.9f; p.min_p = 0.05f;
+    const std::vector<double> pr = ref_probs(row, p);
+    std::vector<uint32_t> cnt(16, 0);
+    const uint32_t n = 20000;
+    for (uint32_t s = 0; s < n; ++s) {
+        p.seed = 0x9E3779B97F4A7C15ull * (s + 1);
+        const uint32_t t = S::sample_tp_reference(S::split_shards(row.data(), 16, 1 + (s % 3 == 0) * 3), p, 4242, 256);
+        ++cnt[t];
+    }
+    double chi = 0; int kept = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (pr[i] == 0.0) { assert(cnt[i] == 0); continue; }
+        ++kept;
+        const double e = pr[i] * n;
+        chi += (cnt[i] - e) * (cnt[i] - e) / e;
+    }
+    static const double crit[16] = {0, 10.83, 13.82, 16.27, 18.47, 20.52, 22.46, 24.32, 26.12, 27.88, 29.59, 31.26, 32.91, 34.53, 36.12, 37.70};
+    assert(kept >= 3);
+    std::printf("  [w10a] chi2 = %.2f (df=%d, crit@0.001 = %.2f)\n", chi, kept - 1, crit[kept - 1]);
+    assert(chi < crit[kept - 1]);
+}
+
+static void test_spec_chain_and_tree() {
+    const uint32_t V = 24;
+    S::SamplingParams p; p.temperature = 0.9f; p.top_p = 0.95f; p.top_k = 12; p.seed = 777;
+    auto pick = [&](const std::vector<uint32_t>& ctx) {
+        const auto lg = toy_logits(ctx, V);
+        return S::sample_tp_reference(S::split_shards(lg.data(), V, 2), p, ctx.size(), 256);
+    };
+    const std::vector<uint32_t> prompt = {1, 5, 9};
+    const size_t N = 48;
+    std::vector<uint32_t> base = prompt;
+    while (base.size() < prompt.size() + N) base.push_back(pick(base));
+    std::mt19937_64 rng(99);
+    // Chain
+    std::vector<uint32_t> ch = prompt;
+    uint32_t acc_total = 0;
+    while (ch.size() < prompt.size() + N) {
+        std::vector<uint32_t> draft, ctx = ch;
+        for (int j = 0; j < 4; ++j) { uint32_t d = (rng() % 10 < 7) ? pick(ctx) : uint32_t(rng() % V); draft.push_back(d); ctx.push_back(d); }
+        std::vector<uint32_t> win; ctx = ch;
+        for (int j = 0; j <= 4; ++j) { win.push_back(pick(ctx)); if (j < 4) ctx.push_back(draft[j]); }
+        const auto r = S::spec_accept_gumbel_chain(draft.data(), 4, win.data());
+        acc_total += r.n_accepted;
+        for (uint32_t j = 0; j < r.n_accepted; ++j) ch.push_back(draft[j]);
+        ch.push_back(r.bonus);
+    }
+    ch.resize(base.size());
+    assert(ch == base && acc_total > 0);
+    // Tree (DDTree-like, depth 3, branching 3)
+    std::vector<uint32_t> tr = prompt;
+    while (tr.size() < prompt.size() + N) {
+        std::vector<int32_t> parent = {-1};
+        std::vector<uint32_t> tok = {0};
+        std::vector<std::vector<uint32_t>> path = {{}};
+        for (uint32_t node = 0; node < parent.size(); ++node) {
+            if (path[node].size() >= 3) continue;
+            std::vector<uint32_t> ctx = tr; ctx.insert(ctx.end(), path[node].begin(), path[node].end());
+            std::vector<uint32_t> kids;
+            if (rng() % 10 < 6) kids.push_back(pick(ctx));
+            while (kids.size() < 3) { const uint32_t t = uint32_t(rng() % V); if (std::find(kids.begin(), kids.end(), t) == kids.end()) kids.push_back(t); }
+            for (uint32_t t : kids) { parent.push_back(int32_t(node)); tok.push_back(t); auto pp = path[node]; pp.push_back(t); path.push_back(pp); }
+        }
+        std::vector<uint32_t> win(parent.size());
+        for (size_t i = 0; i < parent.size(); ++i) { std::vector<uint32_t> ctx = tr; ctx.insert(ctx.end(), path[i].begin(), path[i].end()); win[i] = pick(ctx); }
+        const auto r = S::spec_accept_gumbel_tree(parent.data(), tok.data(), uint32_t(parent.size()), win.data());
+        for (uint32_t nd : r.nodes) tr.push_back(tok[nd]);
+        tr.push_back(r.emitted.back());
+        assert(r.emitted.size() == r.nodes.size() + 1);
+    }
+    tr.resize(base.size());
+    assert(tr == base);
+    // Multi-branch acceptance probability == sum_{c in children} p~(c), within 3 sigma.
+    const std::vector<uint32_t> ctx = {4, 4, 2};
+    const auto lg = toy_logits(ctx, V);
+    const auto pr = ref_probs(lg, p);
+    std::vector<uint32_t> ord(V); for (uint32_t i = 0; i < V; ++i) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return pr[a] > pr[b]; });
+    const std::vector<uint32_t> children = {ord[0], ord[2], ord[5]};
+    double analytic = 0; for (uint32_t c : children) analytic += pr[c];
+    const uint32_t n = 20000; uint32_t hits = 0;
+    for (uint32_t s = 0; s < n; ++s) {
+        S::SamplingParams q = p; q.seed = 0xC0FFEEull + 7919ull * s;
+        const uint32_t w = S::sample_tp_reference(S::split_shards(lg.data(), V, 4), q, ctx.size(), 256);
+        hits += std::find(children.begin(), children.end(), w) != children.end();
+    }
+    const double emp = double(hits) / n, sig = std::sqrt(analytic * (1 - analytic) / n);
+    std::printf("  [w10a] spec=0==chain==DDTree; accept emp %.4f vs analytic %.4f (3sig %.4f)\n", emp, analytic, 3 * sig);
+    assert(std::fabs(emp - analytic) <= 3 * sig + 1e-3);
+}
+
+static void run_all() {
+    test_philox_and_gumbel();
+    test_params_and_filters();
+    test_tp_identity();
+    test_chi_squared();
+    test_spec_chain_and_tree();
+    std::printf("  [w10a] xe2_sampler.hpp: ALL OK\n");
+}
+}  // namespace wave10a_sampler
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -5951,6 +6284,7 @@ int main() {
     test_ple_sharded_bf16_mapping();
     test_tiktoken_model_fixture();
     test_tiktoken_model_loader();
+    wave10a_sampler::run_all();
     std::printf("ALL SHARED CPU UNIT TESTS PASSED!\n");
     return 0;
 }
