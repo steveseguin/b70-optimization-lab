@@ -1656,12 +1656,12 @@ def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mt
         raise ValueError(f"--dflash requires --slots 1..8 (got {slots})")
     if mtp > 0:
         raise ValueError(f"--dflash and --mtp {mtp} are mutually exclusive (DFlash-2 replaces blk.40 MTP)")
-    if dflash_spec < 1 or dflash_spec > 7:
+    if dflash_spec is not None and (dflash_spec < 1 or dflash_spec > 7):
         raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
 
 
-def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int, mtp: int, slots: int) -> None:
-    """M9 native Inkling-2-Mini: --draft <dflash2.gguf> [--spec 1..7] and --vision <mmproj.gguf>, one sequence only."""
+def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int) -> None:
+    """M9 native Inkling-2-Mini & Gemma-4: --draft <drafter.gguf> [--spec ...] and --vision <mmproj.gguf>, one sequence only."""
     if draft:
         if dflash:
             raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
@@ -1669,7 +1669,7 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int, mtp: 
             raise ValueError(f"--draft requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no drafter")
         if mtp > 0:
             raise ValueError(f"--draft and --mtp {mtp} are mutually exclusive (Inkling-2 has no MTP head)")
-        if spec < 1 or spec > 7:
+        if spec is not None and (spec < 1 or spec > 7):
             raise ValueError(f"Invalid --spec {spec}; expected 1..7 with --draft")
     if vision and slots > 1:
         raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
@@ -1897,12 +1897,15 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4",)
+
+
 def validate_draft_arch(draft: str, arch: str) -> None:
-    """--draft is the Inkling-2 DFlash-2 drafter: refuse it for any other loaded architecture."""
-    if draft and arch not in INKLING2_ARCHS:
+    """--draft is the Inkling-2 DFlash-2 drafter or the Gemma-4 gemma4-assistant MTP drafter (--spec 1..4)."""
+    if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 DFlash-2 drafter) requires an Inkling-2 model, but the engine loaded arch={arch!r}"
-            " (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 DFlash-2 / Gemma-4 MTP drafter) requires an Inkling-2 model or a Gemma-4 model, but the"
+            f" engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
 
 
@@ -2019,9 +2022,11 @@ class EngineWorker:
         if slots > 1:
             extra.extend(["--slots", str(slots)])
         if dflash:
-            extra.extend(["--dflash", dflash, "--spec", str(dflash_spec)])
+            extra.extend(["--dflash", dflash, "--spec", str(7 if dflash_spec is None else dflash_spec)])
         if draft:
-            extra.extend(["--draft", draft, "--spec", str(dflash_spec)])
+            extra.extend(["--draft", draft])
+            if dflash_spec is not None:
+                extra.extend(["--spec", str(dflash_spec)])
         if vision:
             extra.extend(["--vision", vision])
 
@@ -2075,7 +2080,7 @@ class EngineWorker:
         self.dflash = dflash
         self.draft = draft
         self.vision = vision
-        self.dflash_spec = dflash_spec if (dflash or draft) else 0
+        self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.spec_kind = "dflash2" if (dflash or draft) else ("mtp" if mtp > 0 else "none")
         # Compatibility fields can fall back to requested settings. Keep native evidence separate.
         self.observed_spec_kind: str | None = None
@@ -2144,6 +2149,8 @@ class EngineWorker:
                             self.mtp = int(v)
                             # @@READY uses mtp= for the effective depth of either draft method.
                             self.observed_spec_depth = self.mtp
+                            if self.draft and not self.dflash_spec:
+                                self.dflash_spec = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
                         elif k == "native_text_chat" and v in ("lfm3", "minicpm5"):
@@ -3103,9 +3110,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
-    ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=7,
-                    help="DFlash-2 maximum drafts per step 1..7 for --dflash (Qwen4) or --draft (Inkling-2) (default 7)")
-    ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF (--slots 1; not with --dflash)")
+    ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
+                    help="Maximum drafts per step (1..7 for Qwen4 --dflash / Inkling-2 --draft; 1..4 for Gemma-4 --draft, default auto)")
+    ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF, or the Gemma-4 gemma4-assistant "
+                    "MTP GGUF with --spec 1..4 (--slots 1; not with --dflash)")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
     ap.add_argument("--host", default="127.0.0.1")

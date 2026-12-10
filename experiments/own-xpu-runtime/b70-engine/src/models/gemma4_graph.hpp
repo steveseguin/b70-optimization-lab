@@ -24,12 +24,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -491,6 +493,7 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
@@ -506,8 +509,12 @@ public:
             q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
             mtp_h_valid_ = true;
         }
-        launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        {
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
+            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
         if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
         int32_t next_tok = 0;
@@ -534,12 +541,17 @@ public:
         }
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
         mtp_h_valid_ = false;
+        ProfStep prof_step(this, prof_decode_, B);
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q = dev.q;
         launch_rmsnorm(q, d_x, output_norm, d_norm, B, cfg.n_embd, cfg.rms_eps);
-        launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
-        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
+        {
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
+            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
+        }
+        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
         launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
         q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B);
         q.wait_and_throw();
@@ -581,9 +593,10 @@ public:
         mtp_k_ = k;
         mtp_h_valid_ = false;
         std::fprintf(stderr, "[Gemma4] spec=gemma4-mtp(k=%d) drafter=%s (assistant n_embd=%d heads=%d ff=%d, "
-                             "shared KV: SWA<-L%d full<-L%d, VRAM total %.2f GiB)\n",
+                             "shared KV: SWA<-L%d full<-L%d, VRAM total %.2f GiB) layout: %s\n",
                      mtp_k_, path.c_str(), mtp_->n_embd, mtp_->n_heads, mtp_->n_ff, cfg.n_layers - 2, cfg.n_layers - 1,
-                     static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+                     static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     mtp_->layout_summary().c_str());
     }
     bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
     int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
@@ -608,14 +621,15 @@ public:
         const int P = cur_pos;
         int k = std::min({mtp_ ? mtp_k_ : 0, max_new - 1, slot_ctx - P - 1});
         if (!mtp_h_valid_ || P <= 0 || k <= 0) {
-            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));   // its own decode prof step
             if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
             return;
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);
         int32_t toks[Gemma4Mtp::MAX_DRAFT + 1];
         toks[0] = cur_tok;
-        mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1);
+        ProfStep prof_step(this, prof_decode_, 1);
+        mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1, active_prof_);
         const int M = 1 + k;
 
         auto& q = dev.q;
@@ -623,10 +637,13 @@ public:
             ::b70::VerifyScope vs;
             run_layers(toks, nullptr, nullptr, M, false, false);
             launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
             launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
             if (cfg.final_logit_softcap > 0.0f)
                 launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
         }
+        std::optional<Gemma4ProfSpan> sample_span;
+        if (active_prof_) sample_span.emplace(q, active_prof_, "argmax_sample");
         int32_t tgt[Gemma4Mtp::MAX_DRAFT + 1];
         if (sampling_active()) {
             uint64_t abs_pos[Gemma4Mtp::MAX_DRAFT + 1];
@@ -653,6 +670,7 @@ public:
             }
         }
         out_tokens.assign(tgt, tgt + commit);
+        prof_step.tokens = commit;
         // Rows [0, commit) hold cur_tok and the accepted drafts; later K/V rows are stale and get overwritten.
         cur_pos = P + commit;
         wide_slot_len[0] = cur_pos;
@@ -668,7 +686,43 @@ public:
         mtp_req_tokens_ += commit;
     }
 
+    ~Gemma4Graph() override {
+        if (!prof_on_) return;
+        try { dev.q.wait(); } catch (...) {}
+        prof_prefill_.report(stderr);
+        prof_decode_.report(stderr);
+    }
+
 private:
+    // ---- Wave-12B B70_PROF=1 buckets (Qwen4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset) ----
+    const bool prof_on_ = b70_prof_enabled();
+    ProfAccum prof_prefill_{"gemma4_prefill", prof_on_};
+    ProfAccum prof_decode_{"gemma4_decode", prof_on_};
+    ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_layers and the drafter read it
+    struct ProfStep {
+        Gemma4Graph* g = nullptr;
+        ProfAccum* acc = nullptr;
+        int tokens = 1;
+        std::chrono::steady_clock::time_point t0{};
+        ProfStep(Gemma4Graph* gg, ProfAccum& a, int toks) : g(gg), tokens(toks) {
+            if (!a.on || gg->active_prof_) return;   // a nested forward (MTP fallback) joins the outer step
+            acc = &a;
+            gg->active_prof_ = acc;
+            t0 = std::chrono::steady_clock::now();
+        }
+        ~ProfStep() {
+            if (!acc) return;
+            g->active_prof_ = nullptr;
+            try {
+                g->dev.q.wait();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                acc->collect(ms, tokens);
+            } catch (...) {}
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+
     std::unique_ptr<Gemma4Mtp> mtp_;   // device buffers belong to dev (declared earlier, destroyed later)
     int mtp_k_ = 0;
     bool mtp_h_valid_ = false;
@@ -836,6 +890,15 @@ private:
             throw;
         }
 
+        // B70_PROF=1 phase spans (one live span at a time; inert when active_prof_ is null).
+        ProfAccum* const pr = active_prof_;
+        std::optional<Gemma4ProfSpan> phase_span;
+        auto phase = [&](const char* label) {
+            if (!pr) return;
+            phase_span.reset();
+            phase_span.emplace(q, pr, label);
+        };
+        phase("embed_ple");
         launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, emb_scale);
 
         if (has_ple) {
@@ -866,6 +929,7 @@ private:
             const float* rf = lw.is_swa ? nullptr : rope_freqs;
             const int swa_win = lw.is_swa ? cfg.swa_window : 0;
 
+            phase("attn_qkv");
             launch_rmsnorm(q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             if (!last_write_only) {
                 launch_gemm(q, lw.wq.type, lw.wq.ptr, d_norm, d_q, q_dim, cfg.n_embd, M);
@@ -893,6 +957,7 @@ private:
                     if (!q8_kv) launch_kv_write_wide_f16(q, d_k, d_v, kv_src.k_f16, kv_src.v_f16, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
                     else        launch_kv_write_wide_q8(q, d_k, d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, d_slots, d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
                 }
+                phase("attn_core");
                 if (!q8_kv) {
                     launch_gqa_attn_wide_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                      d_attn, M, d_slots, d_pos, slot_ctx, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
@@ -911,6 +976,7 @@ private:
                     // the in-order queue still owns completion of the KV write.
                     if (last_write_only) return;
                 }
+                phase("attn_core");
                 if (!q8_kv) {
                     launch_gqa_attn_impl<false>(q, d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 d_attn, M, cur_pos, cfg.n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
@@ -920,10 +986,12 @@ private:
                 }
             }
 
+            phase("attn_out");
             launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, cfg.n_embd, q_dim, M);
             launch_rmsnorm(q, d_tmp, lw.post_attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             launch_add_inplace(q, d_x, d_norm, x_elems);
 
+            phase("dense_ffn");
             if (!lw.is_moe) {
                 launch_rmsnorm(q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
                 launch_gemm(q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, lw.n_ff, cfg.n_embd, M);
@@ -942,6 +1010,7 @@ private:
                 launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_1, d_dense_out, M, cfg.n_embd, cfg.rms_eps);
 
                 // Parallel Branch 2: Gemma 4 MoE Router + 128-Expert Top-8 GeGLU -> post_ffw_norm_2
+                phase("moe_router");
                 launch_rmsnorm(q, d_x, lw.router_scale, d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
                 launch_gemm(q, lw.w_router.type, lw.w_router.ptr, d_norm, d_router_logits, cfg.expert_count, cfg.n_embd, M);
                 launch_moe_route(q, d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
@@ -952,10 +1021,12 @@ private:
                     lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0 &&
                     cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
                     gemma4_moe_esimd::enabled() && q.is_in_order()) {
+                    phase("moe_esimd");
                     gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
                         d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
                         cfg.n_embd, cfg.expert_ff_len, M, cfg.expert_count);
                 } else {
+                    phase("moe_ffn");
                     launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
                                    lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                    d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_tmp,
@@ -964,12 +1035,14 @@ private:
                 launch_rmsnorm(q, d_tmp, lw.post_ffw_norm_2, d_moe_out, M, cfg.n_embd, cfg.rms_eps);
 
                 // Merge parallel branches -> post_ffw_norm -> residual add into d_x
+                phase("moe_merge");
                 launch_add_inplace(q, d_dense_out, d_moe_out, x_elems);
                 launch_rmsnorm(q, d_dense_out, lw.post_ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
                 launch_add_inplace(q, d_x, d_norm, x_elems);
             }
 
             if (has_ple) {
+                phase("ple");
                 const float* ple_l = d_ple_all + static_cast<size_t>(l) * M * cfg.n_embd_per_layer;
                 launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
                 launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
