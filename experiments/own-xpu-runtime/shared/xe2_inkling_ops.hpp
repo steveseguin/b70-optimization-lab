@@ -638,23 +638,45 @@ inline void expand_projection_xmx(uint32_t type,int rows,int cols,const uint8_t 
 }
 
 namespace dense_detail {
+// Up to four expanded jobs of one type reading the same input parts, as one launch: the 64-row blocks of job 0,
+// then job 1, ... A workgroup's block selects its job's weights, output and rows; every output element runs the
+// unchanged single-job arithmetic (bit-identical), only the launch count changes.
+struct ProjectionGroup {
+    static constexpr int max_jobs = 4;
+    const uint32_t *w[max_jobs]{};
+    float *y[max_jobs]{};
+    int rows[max_jobs]{}, blocks[max_jobs]{};
+    int n = 0, total = 0;
+    void select(int &block, const uint32_t *&wj, float *&yj, int &rowsj) const {
+        wj = w[0]; yj = y[0]; rowsj = rows[0];
+        #pragma unroll
+        for (int i = 0; i + 1 < max_jobs; ++i) {
+            if (i + 1 >= n || block < blocks[i]) break;
+            block -= blocks[i];
+            wj = w[i + 1]; yj = y[i + 1]; rowsj = rows[i + 1];
+        }
+    }
+};
 // Neighboring subgroups reuse one pair of BF16 weight tiles across 32 tokens.
 // Each subgroup maintains two independent 8x16 DPAS chains. Fold each 256-K
 // group before starting the next, with no private arrays indexed at runtime.
-template<bool Q6> struct ProjectionWide : KernelProperties {
+template<bool Q6, bool Grouped=false> struct ProjectionWide : KernelProperties {
     const uint32_t *w;
     const uint16_t *p;
     float *y;
     int rows, cols, m;
+    ProjectionGroup grp;   // Grouped: the jobs (w, y, rows unused)
     void operator()(sycl::nd_item<1> it) const {
         namespace nv=nvfp4::detail;
         const auto sg=it.get_sub_group();
         const int lane=sg.get_local_linear_id(), s=sg.get_group_linear_id();
         const int gm=(m+31)/32, group=it.get_group_linear_id();
-        const int t=(group%gm*4+s%4)*8, n=(group/gm*2+s/4)*32;
+        const uint32_t *wj=w; float *y=this->y; int rows=this->rows, block=group/gm;
+        if constexpr (Grouped) grp.select(block,wj,y,rows);
+        const int t=(group%gm*4+s%4)*8, n=(block*2+s/4)*32;
         if (t>=m || n>=rows) return;
         const uint16_t *pa=p+size_t(t)*3*cols;
-        const uint32_t *wp=w+size_t(n/32)*(cols/16)*288;
+        const uint32_t *wp=wj+size_t(n/32)*(cols/16)*288;
         b70nv_float8 total0{},total1{};
         for (int g=0;g<cols/256;++g) {
             b70nv_float8 sum0{},sum1{},c0{},c1{};
@@ -696,16 +718,23 @@ template<bool Q6>
 inline void expanded_prefill(sycl::queue &q,const uint32_t *expanded,const ProjectionJob &j,int m,int cols) {
     const size_t groups=size_t((m+31)/32)*((j.rows+63)/64);
     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups*128,128),
-        ProjectionWide<Q6>{{},expanded,j.parts,j.y,j.rows,cols,m}));
+        ProjectionWide<Q6>{{},expanded,j.parts,j.y,j.rows,cols,m,{}}));
+}
+template<bool Q6>
+inline void expanded_prefill_group(sycl::queue &q,const ProjectionGroup &g,const uint16_t *parts,int m,int cols) {
+    const size_t groups=size_t((m+31)/32)*size_t(g.total);
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups*128,128),
+        ProjectionWide<Q6,true>{{},g.w[0],parts,g.y[0],g.rows[0],cols,m,g}));
 }
 // A 64-token by 64-feature workgroup shares four consecutive K steps of
 // unscaled BF16 weights across eight DPAS token tiles. Alternate SLM buffers
 // let the group stage the next weights while consuming the current group.
-template<bool Q6> struct ProjectionTile : KernelProperties {
+template<bool Q6, bool Grouped=false> struct ProjectionTile : KernelProperties {
     const uint32_t *weights;
     const uint16_t *parts;
     float *y;
     int rows,cols,m;
+    ProjectionGroup grp;   // Grouped: the jobs (weights, y, rows unused)
     sycl::local_accessor<uint32_t,1> local;
     void operator()(sycl::nd_item<1> it) const {
         namespace nv=nvfp4::detail;
@@ -714,8 +743,11 @@ template<bool Q6> struct ProjectionTile : KernelProperties {
         const auto sg=it.get_sub_group();
         const int lane=sg.get_local_linear_id(), sub=sg.get_group_linear_id();
         const int mt=sub%SM, nt=sub/SM;
-        const int ng=(rows+SR*32-1)/(SR*32),gid=it.get_group_linear_id();
-        const int t=(gid/ng*SM+mt)*8,n=(gid%ng*SR+nt)*32;
+        const uint32_t *weights=this->weights; float *y=this->y; int rows=this->rows;
+        const int ng=Grouped ? grp.total : (rows+SR*32-1)/(SR*32),gid=it.get_group_linear_id();
+        int block=gid%ng;
+        if constexpr (Grouped) grp.select(block,weights,y,rows);   // one job per workgroup: barriers stay uniform
+        const int t=(gid/ng*SM+mt)*8,n=(block*SR+nt)*32;
         const int wb=mt/KC, kk=mt%KC, steps=cols/16;
         const int safe_n=sycl::min(n,(rows-1)/32*32), safe_t=sycl::min(t,(m-1)/8*8);
         const uint16_t *pa=parts+size_t(safe_t)*cols*3;
@@ -784,8 +816,26 @@ inline void tiled_prefill(sycl::queue &q,const uint32_t *w,const ProjectionJob &
     ::b70::prof_emit(q.submit([&](sycl::handler &h) {
         sycl::local_accessor<uint32_t,1> slm(2*SR*SM*144,h);
         h.parallel_for(sycl::nd_range<1>(groups*SM*SR*16,SM*SR*16),
-            ProjectionTile<Q6>{{},w,j.parts,j.y,j.rows,cols,m,slm});
+            ProjectionTile<Q6>{{},w,j.parts,j.y,j.rows,cols,m,{},slm});
     }));
+}
+template<bool Q6>
+inline void tiled_prefill_group(sycl::queue &q,const ProjectionGroup &g,const uint16_t *parts,int m,int cols) {
+    constexpr int SM=8, SR=2;
+    const size_t groups=size_t((m+SM*8-1)/(SM*8))*size_t(g.total);
+    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t,1> slm(2*SR*SM*144,h);
+        h.parallel_for(sycl::nd_range<1>(groups*SM*SR*16,SM*SR*16),
+            ProjectionTile<Q6,true>{{},g.w[0],parts,g.y[0],g.rows[0],cols,m,g,slm});
+    }));
+}
+// B70_INK_PAIR_PROJ=0: one launch per expanded prompt projection (the grouped launch is the default).
+inline bool group_projections_enabled() {
+    static const bool on = [] {
+        const char *v = std::getenv("B70_INK_PAIR_PROJ");
+        return !v || std::string_view(v) != "0";
+    }();
+    return on;
 }
 } // namespace dense_detail
 
@@ -1849,7 +1899,7 @@ inline void project_attention_impl(sycl::queue &q, const ProjectionList &list, i
     if (list.n < 0 || list.n > 8) throw std::invalid_argument("Inkling projection list");
     // PE parts are part-major; no other kernel reads them. Reject the request before any submission.
     if (pe_layout && !pe_projection_supported(list, m, cols, tail)) throw std::invalid_argument("Inkling PE projection request");
-    ProjectionList decode{}, compact{}, checks{}, wide{};
+    ProjectionList decode{}, compact{}, checks{}, wide{}, xmx{};
     int tiles=0, compact_tiles=0;
     for (int i=0; i<list.n; ++i) {
         const auto &job=list.jobs[i];
@@ -1865,6 +1915,9 @@ inline void project_attention_impl(sycl::queue &q, const ProjectionList &list, i
             } else dense_detail::decode_projections<12,false>(q,o,(job.rows+15)/16);
         } else if (!dense_detail::xmx_type(job.type) || (m>1 && m<8)) {
             dense(q,job.type,job.weight,job.rows,cols,job.x,m,job.y);
+        } else if (m>=8 && job.expanded && dense_detail::group_projections_enabled() &&
+                   (job.type==GGML_Q8_0 || job.type==GGML_Q6_K) && job.rows<=1536) {
+            xmx.jobs[xmx.n++]=job;   // launched below, grouped by (input parts, type) for TP/smaller projections (rows<=1536)
         } else if (m>=8 && job.expanded) {
             auto run=[&]<bool Q6>() {
                 if (m>=512) dense_detail::tiled_prefill<Q6>(q,job.expanded,job,m,cols);
@@ -1893,6 +1946,30 @@ inline void project_attention_impl(sycl::queue &q, const ProjectionList &list, i
             else if (job.type==GGML_Q6_K) run.template operator()<GGML_Q6_K>();
             else run.template operator()<GGML_BF16>();
         }
+    }
+    // Expanded prompt projections sharing input parts and type: one launch per group of up to four (attn_q,
+    // attn_gate, ... on plane 0). A lone job keeps its single-job launch.
+    bool done[8]{};
+    for (int i=0; i<xmx.n; ++i) {
+        if (done[i]) continue;
+        const auto &a=xmx.jobs[i];
+        dense_detail::ProjectionGroup g{};
+        for (int k=i; k<xmx.n && g.n<dense_detail::ProjectionGroup::max_jobs; ++k) {
+            const auto &b=xmx.jobs[k];
+            if (done[k] || b.parts!=a.parts || b.type!=a.type) continue;
+            done[k]=true;
+            g.w[g.n]=b.expanded; g.y[g.n]=b.y; g.rows[g.n]=b.rows; g.blocks[g.n]=(b.rows+63)/64;
+            g.total+=g.blocks[g.n++];
+        }
+        auto run=[&]<bool Q6>() {
+            if (g.n==1) {
+                if (m>=512) dense_detail::tiled_prefill<Q6>(q,a.expanded,a,m,cols);
+                else dense_detail::expanded_prefill<Q6>(q,a.expanded,a,m,cols);
+            } else if (m>=512) dense_detail::tiled_prefill_group<Q6>(q,g,a.parts,m,cols);
+            else dense_detail::expanded_prefill_group<Q6>(q,g,a.parts,m,cols);
+        };
+        if (a.type==GGML_Q8_0) run.template operator()<false>();
+        else run.template operator()<true>();
     }
     if (wide.n) {
         if (pe_layout && tail.wide_rows)

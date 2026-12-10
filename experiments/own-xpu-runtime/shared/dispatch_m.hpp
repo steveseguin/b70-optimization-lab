@@ -31,11 +31,11 @@
 // the A/B control for `b70_engine --verify-census` (spec test V4).
 //
 // verify_wide_grf(): the M_CONST = 5..8 instantiations that only verify mode
-// reaches carry 8 rows of accumulators/activations. They compile in the large
-// register file (B70_VERIFY_WIDE_GRF, default 256) so they keep 0 B spill;
-// the M <= 4 instantiations keep their existing 128-GRF codegen byte-for-byte.
-// A 256-GRF kernel may use at most 32 threads per work-group on Xe2, so every
-// launcher that reaches a wide instantiation keeps WG_TH <= 32.
+// reaches carry up to 8 rows of accumulators/activations. Wave-9Y verified on
+// bmg_g31 .ze_info that all 18 verify_wide_grf ESIMD kernels compile with 0 B
+// spill/private/scratch at 128-GRF (default 128), eliminating Xe2 128<->256
+// GRF repartition drains (+1.7% 1x / +2.3% 4x Qwen4 XeBit4 DF2, 0-ULP exact);
+// pass -DB70_VERIFY_WIDE_GRF=256 to restore the wide register file if needed.
 
 #include <atomic>
 #include <cstdint>
@@ -43,7 +43,7 @@
 #include <cstring>
 
 #ifndef B70_VERIFY_WIDE_GRF
-#define B70_VERIFY_WIDE_GRF 256
+#define B70_VERIFY_WIDE_GRF 128
 #endif
 static_assert(B70_VERIFY_WIDE_GRF == 128 || B70_VERIFY_WIDE_GRF == 256,
               "B70_VERIFY_WIDE_GRF must be 128 or 256");

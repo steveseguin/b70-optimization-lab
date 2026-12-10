@@ -339,6 +339,21 @@ class Inkling2Rank {
         constexpr const char* local[] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"};
         return per_block ? local[j] : legacy[j];
     }
+    // blk.<6..17>.<controller stem><down|gain|forget>.weight: the twelve controller tensors of a looped layer.
+    bool deferred_controller(const std::string& name) const {
+        const bool per_block = gg.meta_i.contains("inkling2_loop.embedding_length");
+        for (int p = 6; p < 18; ++p) {
+            const std::string prefix = "blk." + std::to_string(p) + ".";
+            if (!name.starts_with(prefix)) continue;
+            for (int j = 0; j < 4; ++j) {
+                const std::string base = prefix + controller_stem(per_block, j);
+                for (const char* suffix : {"down.weight", "gain.weight", "forget.weight"})
+                    if (name == base + suffix) return true;
+            }
+            return false;
+        }
+        return false;
+    }
     int32_t* group_offsets = nullptr;
     uint16_t *grouped_hidden = nullptr;
     struct RawScales { const uint32_t *gu = nullptr, *dn = nullptr; };
@@ -865,6 +880,12 @@ class Inkling2Rank {
         for (const auto* t : ordered) {
             if (rs[0]->head_slice(t->name).count) {   // split attention tensor: every rank its own part
                 load_split(rs, *t);
+                t->file_ptr->release_pages(t->host_ptr, t->nbytes);
+                continue;
+            }
+            // F32 controller coefficients: pack_layer_controls allocates and uploads them once, as the packed
+            // halfwords (half the bytes) when the whole layer certifies, else as the original F32 rows.
+            if (t->type == GGML_F32 && rs[0]->deferred_controller(t->name)) {
                 t->file_ptr->release_pages(t->host_ptr, t->nbytes);
                 continue;
             }
@@ -1432,17 +1453,53 @@ class Inkling2Rank {
                 tensors.push_back(std::move(target));
             }
         }
+        // A tensor load_weights deferred (null slot) is allocated here: packed halfwords only when the whole layer
+        // certifies, else its original F32 rows (the same bytes the generic loader uploads).
+        auto slot = [](VisitWeights &w, int which, int j) -> const void *& {
+            return which == 0 ? w.down[j] : which == 1 ? w.gain[j] : w.forget[j];
+        };
         if (!exact_all) {
+            PageAlignedBuffer<uint8_t> stage;
+            for (int j = 0; j < 4; ++j) {
+                const std::string base = w0.prefix + controller_stem(per_block, j);
+                constexpr std::array<std::pair<const char*, int>, 3> specs{{{"down.weight", 0}, {"gain.weight", 1}, {"forget.weight", 2}}};
+                for (const auto& [suffix, which] : specs) {
+                    if (slot(rs[0]->visit_weights[p], which, j)) continue;   // loaded as F32 by load_weights
+                    const auto &ti = gg.require(base + suffix);
+                    if (stage.count < ti.nbytes) stage.resize(ti.nbytes);
+                    std::memcpy(stage.data(), ti.host_ptr, ti.nbytes);
+                    ti.file_ptr->release_pages(ti.host_ptr, ti.nbytes);
+                    for (auto* rk : rs) {
+                        auto *device = rk->alloc<uint8_t>(ti.nbytes);
+                        rk->weights.emplace(base + suffix, device);
+                        slot(rk->visit_weights[p], which, j) = device;
+                        try {
+                            rk->queue().memcpy(device, stage.data(), ti.nbytes);
+                            rk->queue().wait_and_throw();
+                        } catch (...) {
+                            try { rk->queue().wait(); } catch (...) {}
+                            throw;
+                        }
+                    }
+                }
+            }
             for (auto* rk : rs) rk->visit_weights[p].packed_control = false;
             return;
         }
         // Keep staging alive until the last copy completes. A queue exception
         // during submission is drained before unwinding the pageable buffers.
         for (auto* rk : rs) {
-            const auto &w = rk->visit_weights[p];
+            auto &w = rk->visit_weights[p];
+            const std::string base_prefix = w.prefix;
             try {
                 for (const auto &t : tensors) {
-                    const void *device = t.which == 0 ? w.down[t.j] : t.which == 1 ? w.gain[t.j] : w.forget[t.j];
+                    const void *&device = slot(w, t.which, t.j);
+                    if (!device) {
+                        auto *packed = rk->alloc<uint32_t>(t.words.count);
+                        rk->weights.emplace(base_prefix + controller_stem(per_block, t.j) + t.suffix,
+                                            reinterpret_cast<const uint8_t*>(packed));
+                        device = packed;
+                    }
                     rk->queue().memcpy(const_cast<void*>(device),t.words.data(),t.words.count*sizeof(uint32_t));
                 }
             } catch (...) {
@@ -1557,9 +1614,14 @@ class Inkling2Rank {
             w.kconv = get("attn_k_conv"); w.vconv = get("attn_v_conv");
             w.aconv = get("attn_post_conv"); w.fconv = get("ffn_post_conv");
             if (p >= 6 && p < 18) {
+                // Deferred F32 controllers (load_weights) stay null here; pack_layer_controls allocates them.
+                auto ctl = [&](const std::string &name) -> const void* {
+                    const auto it = weights.find(w.prefix + name + ".weight");
+                    return it == weights.end() ? nullptr : it->second;
+                };
                 for (int j = 0; j < 4; ++j) {
                     const std::string name(controller_stem(per_block, j));
-                    w.down[j] = get(name+"down"); w.gain[j] = get(name+"gain"); w.forget[j] = get(name+"forget");
+                    w.down[j] = ctl(name+"down"); w.gain[j] = ctl(name+"gain"); w.forget[j] = ctl(name+"forget");
                 }
             }
         }
