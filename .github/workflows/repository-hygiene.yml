@@ -27,6 +27,12 @@ jobs:
         working-directory: arcane/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Test Arcane vision pipe timing on CPU
+        timeout-minutes: 2
+        run: |
+          python3 -B -m unittest -v \
+            arcane.tests.test_vision_bench_smoke.VisionBenchPipeAndHttpTests.test_pipe_wall_latency_includes_stages_before_generate \
+            arcane.tests.test_vision_bench_smoke.VisionBenchPipeAndHttpTests.test_mock_pipe_protocol_clean_shutdown_prof_and_xmx_parity
       - name: Test LFM3 inline embedding on CPU
         working-directory: arcane
         timeout-minutes: 2
