@@ -1295,13 +1295,10 @@ class NativeTokenizerSidecar:
 
     @property
     def active(self):
-        if self.proc is None:
-            return False
-        with self.lock:
-            if self.proc is not None and self.proc.poll() is not None:
-                self._close_locked()
-                return False
-            return self.proc is not None
+        # Health reports a liveness snapshot, not tokenizer-pipe availability.
+        # Encoding or shutdown owns pipe cleanup and may hold the lock for seconds.
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     @staticmethod
     def _wait(sel, fd, event, deadline):
@@ -3222,10 +3219,12 @@ def _uniform_video(frames: list[tuple[int, int, bytes]]) -> _DecodedVideo:
     if not frames:
         raise ChatRequestError("A video needs at least one frame")
     width, height = frames[0][0], frames[0][1]
-    out = bytearray()
-    for w, h, pixels in frames:
-        out += pixels if (w, h) == (width, height) else _resize_rgb(w, h, pixels, width, height)
-    return _DecodedVideo(len(frames), width, height, bytes(out))
+    # Join directly into immutable bytes instead of building a second full clip.
+    pixels = b"".join(
+        rgb if (w, h) == (width, height) else _resize_rgb(w, h, rgb, width, height)
+        for w, h, rgb in frames
+    )
+    return _DecodedVideo(len(frames), width, height, pixels)
 
 
 def _decode_source(source: Any) -> tuple[int, int, bytes] | _DecodedVideo:
@@ -3670,16 +3669,14 @@ class EngineWorker:
         """Fail closed when --lookup K>0 was asked for but the engine never confirmed it.
 
         Pre-Wave-16F b70_engine builds ignore an unknown --lookup and serve plain decode; the request must
-        not silently degrade. Accept either @@CAP lookup=1 or @@READY spec=lookup mtp=K."""
+        not silently degrade. @@CAP advertises support; @@READY confirms the active mode and depth."""
         want = getattr(self, "lookup", None)
         if not want or want <= 0:
-            return
-        if self.capabilities.get("lookup") == "1":
             return
         if self.observed_spec_kind == "lookup" and self.observed_spec_depth == want:
             return
         raise RuntimeError(
-            f"b70_engine did not confirm --lookup {want} (no @@CAP lookup=1 and @@READY reported "
+            f"b70_engine did not confirm --lookup {want} (@@READY reported "
             f"spec={self.observed_spec_kind!r} mtp={self.observed_spec_depth!r}); rebuild b70_engine with "
             "prompt-lookup support or drop --lookup")
 

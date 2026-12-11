@@ -721,6 +721,13 @@ class NativeVideoAudioTest(unittest.TestCase):
         self.assertEqual(server._health_capabilities({"video": "1"})["video"], True)
         self.assertNotIn("video", server._health_capabilities({"vision": "1"}))
 
+    def test_uniform_video_retains_rgb_order_without_resize(self):
+        frames = [bytes((i, i + 1, i + 2)) * 4 for i in (1, 8, 20)]
+        with patch.object(server, "_resize_rgb", side_effect=AssertionError("unexpected resize")):
+            video = server._uniform_video([(2, 2, frame) for frame in frames])
+        self.assertEqual(video, (3, 2, 2, frames[0] + frames[1] + frames[2]))
+        self.assertIsInstance(video[3], bytes)
+
     def test_uniform_video_resize_without_pillow(self):
         red, blue = bytes((255, 0, 0)), bytes((0, 0, 255))
         with patch.dict(sys.modules, {"PIL": None}):

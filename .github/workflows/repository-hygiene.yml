@@ -23,14 +23,32 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70_local_engine
+      - name: Test b70 native lookup and topology planning
+        working-directory: cli
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting
       - name: Test Arcane serving regressions
         working-directory: arcane/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Test native vision and managed helper planning
+        working-directory: cli
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_w16n_vision_cli
+      - name: Test Arcane vision pipe timing on CPU
+        timeout-minutes: 2
+        run: |
+          python3 -B -m unittest -v \
+            arcane.tests.test_vision_bench_smoke.VisionBenchPipeAndHttpTests.test_pipe_wall_latency_includes_stages_before_generate \
+            arcane.tests.test_vision_bench_smoke.VisionBenchPipeAndHttpTests.test_mock_pipe_protocol_clean_shutdown_prof_and_xmx_parity
       - name: Test LFM3 inline embedding on CPU
         working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_inline_embedding.py
+      - name: Test disabled PromptLookup history on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_lookup_disabled_history.py
       - name: Test Gemma4 logits capacity on CPU
         timeout-minutes: 2
         run: python3 -B tests/test_gemma4_logits_capacity.py

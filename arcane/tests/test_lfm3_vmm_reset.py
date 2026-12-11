@@ -72,6 +72,7 @@ struct Graph : Base {
     struct { void on_reset() {} } hc;
     std::vector<int32_t> lookup_hist_;
     struct { void clear() {} } lookup_;
+    bool seq_had_picture_ = true;  // Wave-16P picture state; reset() must clear it.
     Graph(Device& d, Pool* p, int n) : dev(&d), vmm_kv(p), vmm_slots(n) {}
 RESET
 };
@@ -97,6 +98,7 @@ int main(int argc, char**) {
         bool threw = false;
         try { graph.reset(); } catch (const std::exception&) { threw = true; }
         assert(graph.cur_pos == 0);
+        assert(!graph.seq_had_picture_);
         assert(dev.q.clears == 2);
         assert(threw == (scenario == 3 || scenario == 4 || scenario == 6));
         size_t drained = 0, old_waits = 1;

@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,26 @@ TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
 NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3"})
+
+
+def _engine_supports_embedded_mtp(engine_bin: Path) -> bool:
+    """Keep the Wave-16D marker probe bounded, even for large AOT engines."""
+    marker = b"embedded-nextn"
+    overlap = len(marker) - 1
+    try:
+        # Missing, unreadable, and empty test-stub behavior is unchanged.
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return True
+        with engine_bin.open("rb") as fh:
+            tail = b""
+            while chunk := fh.read(1024 * 1024):
+                data = tail + chunk
+                if marker in data:
+                    return True
+                tail = data[-overlap:]
+            return False
+    except OSError:
+        return True
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -449,6 +470,9 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
             raise ValueError("Tool, sampling, and multimodal helper flags require a native Arcane serving bundle")
     else:
         raise ValueError("Tool, sampling, and multimodal helper flags require an Arcane serving bundle")
+    if vhelper and not opts.use_vision and urlsplit(vhelper).scheme not in ("http", "https"):
+        if "--vision-helper-card" not in check_flags:
+            check_flags.append("--vision-helper-card")
     for flag in check_flags:
         if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}")
@@ -481,6 +505,14 @@ class LaunchPlan:
     temp_files: list[str] = field(default_factory=list)
     ctxkeeper_command: list[str] | None = None
     ctxkeeper_port: int | None = None
+    vision_helper_card: int | None = None
+
+    @property
+    def reserved_cards(self) -> set[int]:
+        cards = set(self.cards)
+        if self.vision_helper_card is not None:
+            cards.add(self.vision_helper_card)
+        return cards
 
 
 @dataclass
@@ -1235,17 +1267,9 @@ class B70UniversalAdapter:
         # Wave-16D: a Qwen3.5-family GGUF with its own nextn MTP block (Ornith-1.5 blk.40) self-speculates out of the
         # box on one-sequence launches when the engine bundle supports embedded nextn MTP (Wave-16C+, identified by
         # "embedded-nextn" in non-empty real binaries; 0-byte unit-test stubs default true).
-        engine_has_embedded_mtp = True
-        if engine_bin.is_file():
-            try:
-                sz = engine_bin.stat().st_size
-                if sz > 0:
-                    engine_has_embedded_mtp = (b"embedded-nextn" in engine_bin.read_bytes())
-            except OSError:
-                pass
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
-                and engine_has_embedded_mtp
-                and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1):
+                and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
+                and _engine_supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = engine_dir / "bin" / "tokhelper"
         on_card = engine_dir / "scripts" / "on-card.sh"
@@ -1582,6 +1606,24 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
         free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
     flags = serving_flags(entry, opts)
     plan = _select_adapter(entry).plan(entry, opts, free_cards)
+    try:
+        helper = (opts.vision_helper or "").strip()
+        if helper and "--vision" not in plan.command and urlsplit(helper).scheme not in ("http", "https"):
+            helper_card = opts.vision_helper_card
+            if helper_card is None:
+                choices = set(free_cards) - set(plan.cards)
+                if not choices:
+                    raise ValueError(
+                        "No free B70 card for the managed --vision-helper; "
+                        "supply a helper URL or an explicit --vision-helper-card"
+                    )
+                helper_card = min(choices)
+                flags.extend(["--vision-helper-card", str(helper_card)])
+            plan.vision_helper_card = helper_card
+    except ValueError:
+        for filename in plan.temp_files:
+            Path(filename).unlink(missing_ok=True)
+        raise
     plan.command.extend(flags)
     return plan
 

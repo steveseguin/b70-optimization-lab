@@ -1381,7 +1381,7 @@ struct TpP2pPackBf16GpuBarrier {
             const size_t i = n4 * 4 + tid;
             packed[i] = tp_f32_to_bf16_rne(src[i]);
         }
-        sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
         if (it.get_local_linear_id() != 0) return;
         const uint32_t groups = static_cast<uint32_t>(it.get_group_range(0));
         if (groups > 1) {
@@ -1640,6 +1640,7 @@ struct TPAllReduce {
             p2p_inbox[k][k] = nullptr;
         }
         p2p_gpu_ready = false;
+        p2p_bf16_storage = false;
         p2p_gpu_seq.fill(0);
         p2p_gpu_warmed.fill(false);
     }

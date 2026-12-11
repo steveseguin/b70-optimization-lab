@@ -9,7 +9,7 @@ Generates deterministic synthetic multimodal benchmarks at three resolutions:
 
 Supports two benchmark execution backends:
   1. Direct `b70_engine --serve` pipe (`I` -> `@@IMG`, `R`/`F`/`G`, `Q` -> `@@BYE`)
-     measuring cold/warm encode latency, TTFT, decode tok/s, seq4 burst throughput,
+     measuring cold/warm encode latency, image-to-first-token wall time, decode tok/s, seq4 burst throughput,
      `B70_PROF=1` stage splits, and `B70_VIT_XMX=0` vs `1` parity & speedup.
   2. OpenAI HTTP `/v1/chat/completions` against `universal_server.py`, supporting
      single/multi-replica parallel throughput (`ThreadPoolExecutor`) and hybrid
@@ -1375,7 +1375,8 @@ class EnginePipeClient:
             return pre + vis + body + post
         return vis + self.encode_text("\n" + user_prompt, parse_special=False)
 
-    def prefill_and_generate(self, prompt_ids: list[int], max_tokens: int = 128) -> dict[str, Any]:
+    def prefill_and_generate(self, prompt_ids: list[int], max_tokens: int = 128,
+                             *, image_start: float | None = None) -> dict[str, Any]:
         self.reset()
         t_prefill0 = time.perf_counter()
         self._write_all(("F " + " ".join(str(t) for t in prompt_ids) + "\n").encode("ascii"))
@@ -1388,7 +1389,7 @@ class EnginePipeClient:
 
         g_cmd = "G2" if self.has_g2 else "G"
         t_gen0 = time.perf_counter()
-        first_tok_ms: float | None = None
+        first_tok_at: float | None = None
         self._write_all(f"{g_cmd} {max_tokens}\n".encode("ascii"))
         gen_ids: list[int] = []
         done_ms = 0.0
@@ -1396,8 +1397,8 @@ class EnginePipeClient:
         while True:
             line = self._readline_str()
             if line.startswith("@@TOK "):
-                if first_tok_ms is None:
-                    first_tok_ms = (time.perf_counter() - t_gen0) * 1000.0
+                if first_tok_at is None:
+                    first_tok_at = time.perf_counter()
                 gen_ids.append(int(line.split()[1]))
             elif line.startswith("@@EOS "):
                 saw_eos = True
@@ -1409,7 +1410,9 @@ class EnginePipeClient:
             else:
                 raise RuntimeError(f"Unexpected G reply line: {line!r}")
 
-        wall_gen_ms = (time.perf_counter() - t_gen0) * 1000.0
+        done_at = time.perf_counter()
+        wall_gen_ms = (done_at - t_gen0) * 1000.0
+        first_tok_ms = (first_tok_at - t_gen0) * 1000.0 if first_tok_at is not None else None
         decode_ms = done_ms if done_ms > 0.0 else wall_gen_ms
         decode_tok_s = (len(gen_ids) / (decode_ms / 1000.0)) if decode_ms > 0 and gen_ids else 0.0
         return {
@@ -1419,8 +1422,15 @@ class EnginePipeClient:
             "saw_eos": saw_eos,
             "prefill_ms": round(engine_prefill_ms, 3),
             "wall_prefill_ms": round(wall_prefill_ms, 3),
-            "first_token_overhead_ms": round(first_tok_ms or 0.0, 3),
-            "prefill_ttft_ms": round(engine_prefill_ms + (first_tok_ms or 0.0), 3),
+            "first_token_overhead_ms": round(first_tok_ms, 3) if first_tok_ms is not None else None,
+            "prefill_ttft_ms": round(engine_prefill_ms + first_tok_ms, 3) if first_tok_ms is not None else None,
+            "cold_image_ttft_wall_ms": (
+                round((first_tok_at - image_start) * 1000.0, 3)
+                if first_tok_at is not None and image_start is not None else None
+            ),
+            "cold_image_turn_wall_ms": (
+                round((done_at - image_start) * 1000.0, 3) if image_start is not None else None
+            ),
             "decode_ms": round(decode_ms, 3),
             "decode_tok_s": round(decode_tok_s, 2),
         }
@@ -1584,11 +1594,12 @@ def run_pipe_suite(
     try:
         for idx, case in enumerate(cases):
             key = _make_key(case.case_id, 1000 + idx)
+            image_start = time.perf_counter()
             cold = client.register_image(key, case.width, case.height, case.rgb_path)
-            warm = client.register_image(key, case.width, case.height, case.rgb_path)
-
             prompt_ids = client.build_chat_prompt_ids(cold["ids"], case.prompt)
-            turn = client.prefill_and_generate(prompt_ids, max_tokens=max_tokens)
+            turn = client.prefill_and_generate(prompt_ids, max_tokens=max_tokens, image_start=image_start)
+            # Probe cache reuse separately so it cannot contaminate the cold timing.
+            warm = client.register_image(key, case.width, case.height, case.rgb_path)
             text = client.decode_tokens(turn["generated_ids"])
             qual = _eval_case_quality(case, text)
 
@@ -1622,7 +1633,12 @@ def run_pipe_suite(
             seq_enc_sum_ms = sum(burst_cold_ms)
             seq_enc_ms = seq_enc_sum_ms if seq_enc_sum_ms > 0 else burst_enc_wall_ms
             seq4_img_per_s = round(seq_burst * 1000.0 / seq_enc_ms, 2) if seq_enc_ms > 0 else 0.0
-            total_turn_ms = round(encode_cold_ms + turn["prefill_ttft_ms"] + turn["decode_ms"], 3)
+            # Compatibility with existing receipts: this is a stage sum, not wall time.
+            post_image_ttft_ms = turn["prefill_ttft_ms"]
+            total_turn_ms = (
+                round(encode_cold_ms + post_image_ttft_ms + turn["decode_ms"], 3)
+                if post_image_ttft_ms is not None else None
+            )
 
             results.append({
                 "model_label": model_label,
@@ -1636,7 +1652,9 @@ def run_pipe_suite(
                 "encode_warm_ms": warm["engine_encode_ms"],
                 "encode_warm_cached": warm["cached"],
                 "encode_img_per_s": encode_img_per_s,
-                "prefill_ttft_ms": turn["prefill_ttft_ms"],
+                "prefill_ttft_ms": post_image_ttft_ms,
+                "cold_image_ttft_wall_ms": turn["cold_image_ttft_wall_ms"] if not cold["cached"] else None,
+                "cold_image_turn_wall_ms": turn["cold_image_turn_wall_ms"] if not cold["cached"] else None,
                 "decode_ms": turn["decode_ms"],
                 "decode_tok_s": turn["decode_tok_s"],
                 "total_turn_ms": total_turn_ms,
@@ -1693,7 +1711,8 @@ def compare_xmx_vs_simt(simt_res: dict[str, Any], xmx_res: dict[str, Any]) -> li
         if mismatch_idx is None and len(ids_s) != len(ids_x):
             mismatch_idx = min(len(ids_s), len(ids_x))
         vit_speedup = round(rs["encode_cold_ms"] / rx["encode_cold_ms"], 2) if rx["encode_cold_ms"] > 0 else None
-        ttft_speedup = round(rs["prefill_ttft_ms"] / rx["prefill_ttft_ms"], 2) if rx["prefill_ttft_ms"] > 0 else None
+        simt_ttft, xmx_ttft = rs["prefill_ttft_ms"], rx["prefill_ttft_ms"]
+        ttft_speedup = round(simt_ttft / xmx_ttft, 2) if simt_ttft is not None and xmx_ttft else None
         rx["xmx_token_parity"] = parity
         rx["vit_speedup_vs_simt"] = vit_speedup
         comparisons.append({
@@ -1863,8 +1882,8 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
     lines = [
         f"## Arcane Vision Benchmark Summary (`{report.get('mode', 'unknown')}`)",
         "",
-        "| Model | Variant | Res | Cold ViT (ms) | Warm ViT (ms) | img/s | TTFT (ms) | Decode tok/s | Seq4 img/s | Par img/s | OCR / QA | UI Hit |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Variant | Res | Cold ViT (ms) | Warm ViT (ms) | img/s | Post-image pipe TTFT (ms) | Cold image → first token, wall (ms) | Decode tok/s | Seq4 img/s | Par img/s | OCR / QA | UI Hit |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     def _fmt(v: Any, suffix: str = "") -> str:
         if v is None:
@@ -1881,13 +1900,14 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         lines.append(
             f"| {r.get('model_label', '-')} | {r.get('variant', '-')} | {r.get('resolution_id', '-')} | "
             f"{_fmt(r.get('encode_cold_ms'))} | {_fmt(r.get('encode_warm_ms'))} | {_fmt(r.get('encode_img_per_s'))} | "
-            f"{_fmt(r.get('prefill_ttft_ms'))} | {_fmt(r.get('decode_tok_s'))} | {_fmt(r.get('seq4_img_per_s'))} | "
+            f"{_fmt(r.get('prefill_ttft_ms'))} | {_fmt(r.get('cold_image_ttft_wall_ms'))} | "
+            f"{_fmt(r.get('decode_tok_s'))} | {_fmt(r.get('seq4_img_per_s'))} | "
             f"{_fmt(r.get('parallel_img_per_s'))} | {qa_str} | {ui_str} |"
         )
     comps = report.get("comparisons") or []
     if comps:
         lines.extend(["", "### XMX vs SIMT Parity & Speedup", "",
-                      "| Model | Res | Token Parity | SIMT (ms) | XMX (ms) | ViT Speedup | TTFT Speedup |",
+                      "| Model | Res | Token Parity | SIMT (ms) | XMX (ms) | ViT Speedup | Post-image pipe TTFT Speedup |",
                       "|---|---|---|---:|---:|---:|---:|"])
         for c in comps:
             lines.append(

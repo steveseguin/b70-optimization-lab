@@ -45,7 +45,7 @@ B70_UNIVERSAL_MOE_ARCHS = frozenset({
 B70_UNIVERSAL_LFM_ARCHS = frozenset({"lfm3", "lfm2", "lfm2moe"})
 B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "qwen35", "minicpm5"}
 B70_UNIVERSAL_TP_ARCHS = frozenset({
-    "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite",
+    "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite", "minicpm5",
 })
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 

@@ -273,3 +273,64 @@ class Wave16dOrnithEmbeddedMtpTests(unittest.TestCase):
     def test_dense_qwen35_with_embedded_nextn(self):
         dense = _write_qwen35_gguf(self.root / "dense.gguf", "qwen35", nextn=1, blocks=65, experts=0)
         self.assertEqual(self.mtp_of(self.plan_cli("run", path=dense)), "2")
+
+    def _engine_binary(self, contents):
+        engine = self.root / "bin" / "b70_engine"
+        engine.parent.mkdir(exist_ok=True)
+        engine.write_bytes(contents)
+        return engine
+
+    def test_ineligible_plans_never_read_engine_bytes(self):
+        engine = self._engine_binary(b"embedded-nextn")
+        plain = _write_qwen35_gguf(self.root / "plain-read.gguf", "qwen35moe", nextn=0, blocks=40)
+        lfm = self.root / "lfm-read.gguf"
+        _make_synthetic_gguf(lfm, "lfm2", "lfm2")
+        draft = self.root / "draft-read.gguf"
+        draft.touch()
+        orig_open = Path.open
+
+        def no_engine_open(path, *args, **kwargs):
+            if path == engine:
+                self.fail("a plan that cannot auto-enable MTP read the engine binary")
+            return orig_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", no_engine_open):
+            for path, args, depth in (
+                (None, ("run", "--mtp", "0"), "0"),
+                (None, ("run", "--no-drafter"), None),
+                (None, ("serve", "--slots", "4"), None),
+                (None, ("serve", "--draft", str(draft)), None),
+                (plain, ("run",), None),
+                (lfm, ("run",), None),
+            ):
+                with self.subTest(path=path, argv=args):
+                    self.assertEqual(self.mtp_of(self.plan_cli(*args, path=path)), depth)
+
+    def test_engine_marker_search_is_bounded_and_crosses_chunks(self):
+        chunk_bytes = 1024 * 1024
+        engine = self._engine_binary(b"x" * (chunk_bytes - 4) + b"embedded-nextn" + b"x" * (3 * chunk_bytes))
+        reads = []
+        orig_open = Path.open
+
+        def instrument_open(path, *args, **kwargs):
+            if path != engine:
+                return orig_open(path, *args, **kwargs)
+            handle = orig_open(path, *args, **kwargs)
+            real_read = handle.read
+
+            def bounded_read(size=-1):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, chunk_bytes)
+                reads.append(size)
+                return real_read(size)
+
+            handle.read = bounded_read
+            return handle
+
+        with mock.patch.object(Path, "open", instrument_open):
+            self.assertEqual(self.mtp_of(self.plan_cli("run")), "2")
+        self.assertEqual(len(reads), 2)
+
+    def test_nonempty_engine_without_marker_keeps_plain_decode(self):
+        self._engine_binary(b"x" * (1024 * 1024) + b"embedded-next")
+        self.assertIsNone(self.mtp_of(self.plan_cli("run")))

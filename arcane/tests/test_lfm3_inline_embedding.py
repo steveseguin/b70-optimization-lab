@@ -23,6 +23,7 @@ cpp = r"""
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -40,6 +41,8 @@ struct Queue {
         pending.emplace_back([=] { std::memcpy(dst, src, bytes); });
         return *this;
     }
+    // Wave-16P picture-row copies only run with an attached vision encoder.
+    Queue& memcpy(float*, const float*, size_t) { throw std::logic_error("unexpected picture copy"); }
     void wait_and_throw() {
         if (++waits == error_at) {
             pending.clear();
@@ -82,7 +85,15 @@ struct Graph : Base {
     struct { void on_tokens(int, const int32_t*, int) {} } hc;
     bool in_prefill_ = false;
     QualityMode quality_mode_ = QualityMode::Lossless;
+    int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
+    // Wave-16P picture state read by the extracted methods; this fixture is text-only.
+    struct Pic { size_t offset = 0; int32_t first_id = 0; int count = 0; };
+    bool vision_ = false, seq_had_picture_ = false;
+    float* picture_slab_ = nullptr;
+    std::map<int32_t, uint32_t> picture_index_;
+    const Pic* find_picture(int32_t) const noexcept { return nullptr; }
+    bool is_picture(int32_t id) const noexcept { return find_picture(id) != nullptr; }
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
@@ -92,7 +103,9 @@ struct Graph : Base {
         submit_embedding(tokens, m, inline_tokens);
     }
 """ + source[flag_start:flag_end] + "\n" + method("    void submit_embedding(") + \
-    "\n" + method("    void commit_tokens(") + "\n" + method("    void forward_rows(") + \
+    "\n" + method("    void submit_token_embedding(") + \
+    "\n" + method("    void append_lookup_history(") + "\n" + method("    void commit_tokens(") + \
+    "\n" + method("    void forward_rows(") + \
     "\n" + method("    int32_t forward_chunk(") + r"""
 };
 int main(int argc, char** argv) {
@@ -107,6 +120,7 @@ int main(int argc, char** argv) {
         const auto expected = tokens;
         assert(g.forward_chunk(tokens.data(), m, logits) == (logits ? 17 : -1));
         assert(g.cur_pos == m && g.grown_to == m);
+        assert(g.lookup_hist_.empty());
         assert(g.d.q.uploads == !inlined && g.d.q.reads == logits);
         assert(g.d.q.waits == (!inlined + logits));
         if (!logits) {

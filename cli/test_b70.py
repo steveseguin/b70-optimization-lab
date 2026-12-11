@@ -2817,6 +2817,7 @@ class TestMtpWeights(unittest.TestCase):
         ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
         old_slot = daemon.ManagedSlot(name=self.entry.id, handle=mock.Mock())
         old_slot.handle.plan.cards = [1]
+        old_slot.handle.plan.reserved_cards = {1}
         ctrl.slots[self.entry.id] = old_slot
         ctrl.primary_slot = self.entry.id
         invalid_file = self.root / "weights.txt"
@@ -2898,6 +2899,27 @@ class TestPromptLookupRouting(unittest.TestCase):
     def test_minicpm5_routes_to_universal(self):
         self.assertIn("minicpm5", catalog.B70_UNIVERSAL_ARCHS)
         self.assertEqual(self._entry("minicpm5").engine, "b70-universal")
+
+    def test_minicpm5_preserves_explicit_tp_cards(self):
+        entry = self._entry("minicpm5")
+        self.assertEqual(self._plan(entry).cards, [0])
+        for kwargs, expected in (
+            ({"cards": [1, 3]}, [1, 3]),
+            ({"gpus": 2}, [0, 1]),
+        ):
+            with self.subTest(**kwargs):
+                plan = self._plan(entry, lookup=5, **kwargs)
+                self.assertEqual(plan.cards, expected)
+                self.assertEqual(plan.command[plan.command.index("--cards") + 1], ",".join(map(str, expected)))
+                self.assertEqual(plan.command[plan.command.index("--lookup") + 1], "5")
+                self.assertIn("TP=2", plan.topology_label)
+
+    def test_minicpm5_tp_replicas_and_lfm_stays_single_card(self):
+        plan = self._plan(self._entry("minicpm5"), replicas=2, replica_cards="0,1;2,3")
+        self.assertEqual(plan.cards, [0, 1, 2, 3])
+        self.assertEqual(plan.command[plan.command.index("--replica-cards") + 1], "0,1;2,3")
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            self._plan(self._entry("lfm3"), replicas=2, replica_cards="0,1;2,3")
 
     def test_lookup_plans_on_supported_archs(self):
         for arch in ("deepseek2", "glm4moelite", "minicpm5", "lfm3", "llama"):

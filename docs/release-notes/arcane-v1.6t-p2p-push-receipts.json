@@ -1,0 +1,150 @@
+{
+  "wave": "Wave-16T",
+  "timestamp_utc": "2026-12-11T21:55:13.821317+00:00",
+  "feature": "TpP2pPushF32GpuBarrier posted-write PCIe P2P PUSH AllReduce",
+  "total_new_gpu_faults": 0,
+  "lanes": {
+    "qwen4_xebit4_4x_df2": {
+      "label": "4x Qwen4-35B-A3B XeBit4 + DFlash-2 (Lossless)",
+      "schedule": [
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "max_tokens": 224,
+      "zero_ulp_exact": true,
+      "mean_push0_tok_s": 435.95,
+      "mean_push1_tok_s": 200.22,
+      "delta_pct": -54.07,
+      "prompts": {
+        "code": {
+          "tokens": 224,
+          "push0_tok_s": 355.35,
+          "push1_tok_s": 176.91,
+          "delta_pct": -50.22,
+          "zero_ulp_exact": true
+        },
+        "math": {
+          "tokens": 224,
+          "push0_tok_s": 602.25,
+          "push1_tok_s": 253.11,
+          "delta_pct": -57.97,
+          "zero_ulp_exact": true
+        },
+        "prose": {
+          "tokens": 224,
+          "push0_tok_s": 350.25,
+          "push1_tok_s": 170.63,
+          "delta_pct": -51.28,
+          "zero_ulp_exact": true
+        }
+      }
+    },
+    "qwen4_xebit4_2x_df2": {
+      "label": "2x Qwen4-35B-A3B XeBit4 + DFlash-2 (Lossless)",
+      "schedule": [
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "max_tokens": 224,
+      "zero_ulp_exact": true,
+      "mean_push0_tok_s": 379.94,
+      "mean_push1_tok_s": 378.54,
+      "delta_pct": -0.37,
+      "prompts": {
+        "code": {
+          "tokens": 224,
+          "push0_tok_s": 331.25,
+          "push1_tok_s": 328.75,
+          "delta_pct": -0.75,
+          "zero_ulp_exact": true
+        },
+        "math": {
+          "tokens": 224,
+          "push0_tok_s": 500.19,
+          "push1_tok_s": 499.75,
+          "delta_pct": -0.09,
+          "zero_ulp_exact": true
+        },
+        "prose": {
+          "tokens": 224,
+          "push0_tok_s": 308.38,
+          "push1_tok_s": 307.12,
+          "delta_pct": -0.41,
+          "zero_ulp_exact": true
+        }
+      }
+    },
+    "qwen38_27b_4x_mtp": {
+      "label": "4x Qwen3.8-27B Q4_K_M + MTP (Lossless)",
+      "schedule": [
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "max_tokens": 160,
+      "zero_ulp_exact": true,
+      "mean_push0_tok_s": 122.62,
+      "mean_push1_tok_s": 121.67,
+      "delta_pct": -0.78,
+      "prompts": {
+        "code": {
+          "tokens": 160,
+          "push0_tok_s": 111.43,
+          "push1_tok_s": 110.56,
+          "delta_pct": -0.78,
+          "zero_ulp_exact": true
+        },
+        "math": {
+          "tokens": 160,
+          "push0_tok_s": 133.82,
+          "push1_tok_s": 132.78,
+          "delta_pct": -0.78,
+          "zero_ulp_exact": true
+        }
+      }
+    },
+    "ornith_35b_2x_mtp": {
+      "label": "2x Ornith-1.5-35B-A3B Q4_K_M + MTP (Lossless)",
+      "schedule": [
+        "0",
+        "1"
+      ],
+      "max_tokens": 128,
+      "zero_ulp_exact": true,
+      "mean_push0_tok_s": 213.03,
+      "mean_push1_tok_s": 212.58,
+      "delta_pct": -0.21,
+      "prompts": {
+        "code": {
+          "tokens": 128,
+          "push0_tok_s": 204.71,
+          "push1_tok_s": 204.09,
+          "delta_pct": -0.3,
+          "zero_ulp_exact": true
+        },
+        "math": {
+          "tokens": 128,
+          "push0_tok_s": 221.34,
+          "push1_tok_s": 221.07,
+          "delta_pct": -0.12,
+          "zero_ulp_exact": true
+        }
+      }
+    }
+  },
+  "prof_4x_qwen4_xebit4": {
+    "push_0": {
+      "decode_tok_s": 201.82,
+      "prof_lines": []
+    },
+    "push_1": {
+      "decode_tok_s": 123.03,
+      "prof_lines": []
+    }
+  }
+}

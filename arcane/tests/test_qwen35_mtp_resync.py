@@ -32,6 +32,7 @@ struct queue {
 }
 
 struct DevWeight { int type = 0; void* ptr = nullptr; };
+namespace ptq10 { inline bool is_prism_quant(int) { return false; } }
 #define MOCK(name) template<class... T> void name(T...) {}
 MOCK(launch_embed_lookup)
 MOCK(launch_mtp_eh_concat)
@@ -68,6 +69,10 @@ struct Qwen35Mtp {
           *d_k{}, *d_v{}, *d_attn{}, *d_gate{}, *d_up{}, *d_act{}, *d_logits{};
     sycl::half *k_f16{}, *v_f16{};
     DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown, wgu;
+    static void fail(const char* m) { throw std::runtime_error(m); }
+    void lookup_tok_embd(sycl::queue& q, const DevWeight& tok_embd, int M) {
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, t.n_embd, 1.0f);
+    }
     void run_moe_ffn(sycl::queue&, int) { assert(false && "dense resync dispatched a routed FFN"); }
 """ + methods + r"""
 int main(int argc, char** argv) {

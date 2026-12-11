@@ -407,6 +407,7 @@ inline bool env_flag(const char* name, bool def) {
     return e ? !(e[0] == '0' && e[1] == '\0') : def;
 }
 struct DevWeight { uint32_t type = 0; const uint8_t* ptr = nullptr; };
+namespace ptq10 { inline bool is_prism_quant(uint32_t) { return false; } }
 struct Rec { std::string op; int M; int pos; float tag; };
 std::vector<Rec> trace;
 float* g_q = nullptr;
@@ -444,8 +445,13 @@ constexpr int E = 4;
 struct Mtp {
     static constexpr int MAX_DRAFT = 4;
     static constexpr int MAX_ROWS = 64;
-    struct { int n_embd = E, n_ff = 8, n_heads = 2, n_kv_heads = 1, head_dim = 4, rope_dim = 4, vocab = 100,
+    struct { bool is_moe = false; int n_embd = E, n_ff = 8, n_heads = 2, n_kv_heads = 1, head_dim = 4, rope_dim = 4, vocab = 100,
              max_ctx = 4096; float rope_theta = 1.0e6f, rms_eps = 1.0e-6f; } t;
+    static void fail(const char* m) { throw std::runtime_error(m); }
+    void lookup_tok_embd(sycl::queue& q, const DevWeight& tok_embd, int M) {
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, t.n_embd, 1.0f);
+    }
+    void run_moe_ffn(sycl::queue&, int) {}
     float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *q_norm = nullptr, *k_norm = nullptr;
     DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown, wgu;
