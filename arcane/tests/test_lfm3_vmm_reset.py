@@ -70,7 +70,8 @@ struct Graph : Base {
     int vmm_slots, cur_pos = 17, vmm_committed_pos = 23;
     int d_conv() const noexcept { return 6; }
     struct { void on_reset() {} } hc;
-    std::vector<int32_t> lookup_hist_;
+    bool seq_had_picture_ = true;
+    std::vector<int32_t> lookup_hist_{42};
     struct { void clear() {} } lookup_;
     Graph(Device& d, Pool* p, int n) : dev(&d), vmm_kv(p), vmm_slots(n) {}
 RESET
@@ -96,7 +97,7 @@ int main(int argc, char**) {
         Graph graph(dev, disabled ? nullptr : &pool, int(original.size()));
         bool threw = false;
         try { graph.reset(); } catch (const std::exception&) { threw = true; }
-        assert(graph.cur_pos == 0);
+        assert(graph.cur_pos == 0 && !graph.seq_had_picture_ && graph.lookup_hist_.empty());
         assert(dev.q.clears == 2);
         assert(threw == (scenario == 3 || scenario == 4 || scenario == 6));
         size_t drained = 0, old_waits = 1;
