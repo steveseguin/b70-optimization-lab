@@ -1618,6 +1618,7 @@ public:
     std::array<bool, MAX_WIDE_MTP_SLOTS> slot_has_mtp_h{};
     HostPrefixCache host_cache;
     bool host_cache_serve_mode = false;
+    bool host_cache_prompt_only = false;
     bool host_cache_logged = false;
     bool host_cache_warned = false;
     PrefillCacheStats last_prefill{};
@@ -4764,7 +4765,7 @@ public:
 
     void finish_request() override {
         df2_finish_request_stats();
-        if (host_cache_active() && !sampling_active()) {
+        if (host_cache_active() && !sampling_active() && !host_cache_prompt_only) {
             (void)save_host_snapshot(/*next_tok=*/-1);
         }
     }
@@ -4792,11 +4793,13 @@ private:
                 host_cache_warned = true;
             }
         }
+        host_cache_prompt_only = ec.prompt_only;
         host_cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
         if (host_cache.enabled() && !host_cache_logged) {
             host_cache_logged = true;
-            std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable)\n",
-                         host_cache.max_bytes() >> 20, host_cache.min_tokens());
+            std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable%s)\n",
+                         host_cache.max_bytes() >> 20, host_cache.min_tokens(),
+                         host_cache_prompt_only ? ", prompt-only" : "");
         }
     }
 

@@ -68,6 +68,7 @@ struct HostCacheEntry {
 
 struct HostCacheEnvConfig {
     bool enabled = false;
+    bool prompt_only = false;
     size_t max_bytes = 0;
     size_t min_tokens = 16;
     bool invalid_flag = false;
@@ -137,6 +138,10 @@ inline HostCacheEnvConfig parse_host_cache_env(int wide_slots, bool serve_mode =
         }
     }
     cfg.min_tokens = min_tok;
+    // #285 comparison arm: keep prompt capture/restore, skip Qwen4's final snapshot.
+    if (const char* prompt_only = std::getenv("B70_QWEN4_HOST_CACHE_PROMPT_ONLY")) {
+        cfg.prompt_only = prompt_only[0] == '1' && prompt_only[1] == '\0';
+    }
     return cfg;
 }
 
