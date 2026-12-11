@@ -102,6 +102,25 @@ class PagesStaging(unittest.TestCase):
             self.assertEqual((destination / rel).read_bytes(), (self.root / rel).read_bytes())
         self.assertTrue((destination / ".nojekyll").exists())
 
+    def test_manifest_stages_canonical_legacy_archive_without_copying_the_tree(self):
+        archive = "archive/own-xpu-runtime-legacy"
+        proof = f"{archive}/packet/receipt.json"
+        self.put("index.html", "Index")
+        self.put("packages/demo/package.json", json.dumps({
+            "dependencies": [archive, proof], "historical_note": "archive/unrelated.txt",
+        }))
+        self.put(f"{archive}/README.md", "Archived engine")
+        self.put(proof, '{"tokens":32}')
+        self.put(f"{archive}/unlinked.txt", "Unlinked")
+        self.put("archive/unrelated.txt", "Unrelated")
+        rc, report, output = self.run_cli(100000)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual((output / proof).read_bytes(), b'{"tokens":32}')
+        self.assertTrue((output / archive / "README.md").is_file())
+        self.assertFalse((output / archive / "unlinked.txt").exists())
+        self.assertFalse((output / "archive/unrelated.txt").exists())
+
     def test_missing_html_asset_fails_even_if_markdown_warns(self):
         self.put("index.html", '<img src="missing.png"><a href="guide.md">Guide</a>')
         self.put("guide.md", "[Missing history](old.md)")

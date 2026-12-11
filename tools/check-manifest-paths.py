@@ -23,7 +23,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("experiments", "results", "repro", "packages", "patches", "data", "scripts", "tools",
        "configs", "families", "notes", "docs", "benchmarks", "models", "claims", "audits")
-PATH_RE = re.compile(r"^(?:%s)/[\w./\-\[\]=,()+]+$" % "|".join(TOP))
+# The archived own-runtime is still referenced by public package manifests.
+# Only explicit claims under this canonical archive root enter Pages staging.
+PATH_TAIL = r"[\w./\-\[\]=,()+]+"
+PATH_RE = re.compile(
+    rf"(?:(?:{'|'.join(TOP)})/{PATH_TAIL}|archive/own-xpu-runtime-legacy(?:/{PATH_TAIL})?)\Z"
+)
 
 
 def walk(node, src, out):

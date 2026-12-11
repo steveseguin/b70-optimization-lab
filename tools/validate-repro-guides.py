@@ -49,7 +49,7 @@ PACKAGE_COMMANDS = {"preflight", "launch", "health", "benchmark", "stop"}
 NONPORTABLE_COMMAND_PATH = re.compile(r"(?:file://|/(?:home|mnt|media)/)")
 REPOSITORY_COMMAND_PATH = re.compile(
     r"(?<![A-Za-z0-9_./-])"
-    r"((?:repro|scripts|tools|patches|experiments|results|data|docs|packages)/"
+    r"((?:repro|scripts|tools|patches|experiments|results|data|docs|packages|archive/own-xpu-runtime-legacy)/"
     r"[A-Za-z0-9_./+:-]+)"
 )
 SCRIPT_RELATIVE_PATHS = (

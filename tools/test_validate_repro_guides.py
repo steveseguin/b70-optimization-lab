@@ -209,6 +209,23 @@ class ReproGuideValidationTest(unittest.TestCase):
                 [],
             )
 
+    def test_entrypoint_closure_checks_canonical_archived_commands(self) -> None:
+        legacy = "archive/own-xpu-runtime-legacy/inkling2"
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            entry = repo / legacy / "serve/server.py"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("pass\n")
+            commands = {"launch": f"python3 {legacy}/serve/server.py"}
+            errors = MODULE._validate_package_entrypoint_closure(
+                repo, "packages/example/package.json", commands, set()
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("must be declared in dependencies", errors[0])
+            self.assertEqual(MODULE._validate_package_entrypoint_closure(
+                repo, "packages/example/package.json", commands, {legacy}
+            ), [])
+
     def test_entrypoint_closure_rejects_missing_called_helper(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)

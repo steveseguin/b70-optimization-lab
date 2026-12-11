@@ -84,14 +84,14 @@
   "dependencies": [
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp2-b70",
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70",
-    "experiments/own-xpu-runtime",
+    "archive/own-xpu-runtime-legacy",
     "experiments/qwen38-flash-next-ud-iq3xxs-b70",
     "results/qwen38-flash-next-ud-iq3xxs-b70",
     "notes/2026-10-19-own-runtime-packet165-two-card-result.md"
   ],
   "evidence": [
     "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261019.json",
-    "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/identity.json",
+    "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/identity.json",
     "notes/2026-10-19-own-runtime-packet165-two-card-result.md",
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/manifests/build-validation.json"
   ],
@@ -123,7 +123,7 @@
       {
         "label": "Fresh load 1 (two-card)",
         "status": "lab observation; full-output quality pending",
-        "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-a/bracket-summary.json",
+        "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-a/bracket-summary.json",
         "decode_tok_s": 58.631652925994246,
         "prefill_tok_s": 75.9725323173476,
         "prefill_input_tokens": 512,
@@ -134,7 +134,7 @@
       {
         "label": "Fresh load 2 (two-card)",
         "status": "lab observation; full-output quality pending",
-        "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-b/bracket-summary.json",
+        "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-b/bracket-summary.json",
         "decode_tok_s": 58.55650230474334,
         "prefill_tok_s": 75.88433122243367,
         "prefill_input_tokens": 512,

@@ -5,8 +5,10 @@
 #include "xe2_mla_attn.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -46,6 +48,8 @@ class MlaMoeGraph final : public ModelGraph {
         std::vector<Layer> layers;
         int32_t *tokens = nullptr, *ids = nullptr;
         float *x = nullptr, *norm = nullptr, *partial = nullptr, *logits = nullptr;
+        TpP2pDoubleBuffer p2p_partial;
+        uint16_t* host_wire = nullptr;  // device-side staging for the BF16 host transport
         float *qa = nullptr, *q_raw = nullptr, *q_absorbed = nullptr, *kv = nullptr;
         float *o_lat = nullptr, *o_v = nullptr, *attn_scratch = nullptr;
         float *gate = nullptr, *up = nullptr, *act = nullptr;
@@ -56,13 +60,15 @@ class MlaMoeGraph final : public ModelGraph {
     int tp, max_ctx, heads = 0, cur_pos = 0;
     const bool q8_kv;
     QualityMode quality_mode_ = QualityMode::Lossless;
+    DecodeWire decode_wire_ = DecodeWire::Auto;
+    bool in_prefill = false;
     int speed_topk_ = kSpeedTopKDefault;
     bool layouts_valid = true;
     mla::YarnRopeConfig yarn;
     size_t scratch_floats = 0;
     std::vector<DeviceContext> devs;
     std::vector<Rank> ranks;
-    TPAllReduce tp_comm;
+    TPAllReduce tp_comm;  // destroyed before the rank buffers and their device contexts
     const uint8_t* restore_blob = nullptr;
 
     static void load_layer(DeviceContext&, const GGUFFile&, Layer&, int il, int r, int tp,
@@ -97,13 +103,14 @@ class MlaMoeGraph final : public ModelGraph {
             throw std::invalid_argument("MLA: model dimensions exceed kernel index range");
     }
 
-    void allocate_rank(DeviceContext& d, Rank& rk) {
+    void allocate_rank(DeviceContext& d, Rank& rk, size_t partial_elems, bool request_p2p) {
         const size_t rows = std::min(max_ctx, chunk_limit);
         auto floats = [&](size_t width) { return d.alloc_dev<float>(rows * width); };
         rk.tokens = d.alloc_dev<int32_t>(rows);
         rk.x = floats(cfg.n_embd);
         rk.norm = floats(cfg.n_embd);
-        rk.partial = floats(cfg.n_embd);
+        rk.partial = d.alloc_dev<float>((request_p2p ? 2u : 1u) * partial_elems);
+        if (request_p2p) rk.p2p_partial.bind(rk.partial, partial_elems);
         if (cfg.q_lora_rank) rk.qa = floats(cfg.q_lora_rank);
         rk.q_raw = floats(heads * cfg.key_length_mla);
         auto check_a64 = [](const void* p) {
@@ -183,13 +190,16 @@ public:
             check_reserve(d);
         }
         ranks.resize(tp);
+        const bool request_p2p = tp > 1 && tp_p2p_env_enabled();
+        // Both phases start on a 64-byte boundary, including for short context limits.
+        const size_t partial_elems = (size_t(std::min(chunk_limit, max_ctx)) * cfg.n_embd + 15u) & ~size_t{15};
         std::vector<uint8_t> stage(16u << 20);
         for (int r = 0; r < tp; ++r) {
             auto& d = devs[r];
             auto& rk = ranks[r];
             load_io(d, gguf, rk, r, tp, stage);
             rk.layers.resize(cfg.n_trunk_layers());
-            allocate_rank(d, rk);
+            allocate_rank(d, rk, partial_elems, request_p2p);
             check_reserve(d);
             for (int il = 0; il < cfg.n_trunk_layers(); ++il) {
                 load_layer(d, gguf, rk.layers[il], il, r, tp, stage);
@@ -197,12 +207,45 @@ public:
                 check_reserve(d);
             }
         }
-        if (tp > 1) tp_comm.init(tp, size_t(std::min(chunk_limit, max_ctx)) * cfg.n_embd);
+        if (tp > 1) {
+            tp_comm.init(tp, partial_elems);
+            const bool raw_l0 = tp_comm.init_l0(devs);
+            std::string why;
+            std::array<float*, TP_MAX_RANKS> bufs{};
+            for (int r = 0; r < tp; ++r) bufs[r] = ranks[r].partial;
+            if (request_p2p && tp_comm.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/true)) {
+                std::fprintf(stderr, "[MLA-MoE] TP=%d Direct GPU P2P AllReduce enabled (%s barrier at decode)\n",
+                             tp, tp_comm.p2p_gpu_barrier_would_run(cfg.n_embd, devs[0].q) ? "GPU mailbox" : "host");
+            } else {
+                for (int r = 0; r < tp; ++r)
+                    if (host_bf16_shape()) ranks[r].host_wire = devs[r].alloc_dev<uint16_t>(cfg.n_embd);
+                std::fprintf(stderr, "[MLA-MoE] TP=%d Direct GPU P2P AllReduce %s (%s), %s host staging\n", tp,
+                             request_p2p ? "unavailable" : "disabled", request_p2p ? why.c_str() : "B70_TP_P2P=0",
+                             raw_l0 ? "raw Level Zero" : "SYCL");
+            }
+        }
         if (q8_kv) set_quality_mode(int(QualityMode::Balanced), -1, 0);
         hc.init("MLA-MoE", 1);
     }
 
+    ~MlaMoeGraph() override {
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+    }
+
 private:
+    bool host_bf16_shape() const {
+        const size_t count = size_t(cfg.n_embd);
+        return count >= TP_BF16_WIRE_MIN_ELEMS && count % 16 == 0 && count <= tp_comm.bf16_cap;
+    }
+
+    bool decode_uses_bf16() const {
+        if (tp == 1 || !decode_wire_is_bf16(decode_wire_, quality_mode_)) return false;
+        return tp_comm.has_p2p() ? tp_comm.p2p_bf16_would_run(cfg.n_embd, devs[0].q)
+                                 : ranks[0].host_wire != nullptr;
+    }
+
     static void set_layout(sycl::queue& q, DenseWeight& w, bool pack) {
         namespace dpas = dense_kquant_iq4xs_dpas;
         if (pack == w.packed || !dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K)) return;
@@ -232,6 +275,7 @@ public:
         if (!layouts_valid) throw std::runtime_error("MLA: dense weight layout is invalid");
         if (cur_pos || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
         const auto next = static_cast<QualityMode>(mode);
+        if (!decode_wire_allowed(decode_wire_, next)) return false;
         // Raw weights use GemvMR for single-token decode and still support XMX prefill.
         static const bool dense_dpas = env_flag("B70_MLA_DENSE_DPAS", false);
         const bool pack = next != QualityMode::Lossless;
@@ -258,14 +302,74 @@ public:
             ? std::min(speed_topk_, cfg.expert_used_count) : cfg.expert_used_count;
     }
     bool set_runtime_option(const std::string& key, int val) override {
+        if (key == "decode_wire") {
+            if (cur_pos || val < 0 || val > 2) return false;
+            const auto wire = static_cast<DecodeWire>(val);
+            if (!decode_wire_allowed(wire, quality_mode_)) return false;
+            decode_wire_ = wire;
+            return true;
+        }
         if (key != "speed_topk" || val < 0 || val > cfg.expert_count) return false;
         const auto next = val > 0 && val < cfg.expert_used_count ? QualityMode::Speed : quality_mode_;
         return set_quality_mode(int(next), val, 0);
+    }
+    const char* decode_wire_active() const override {
+        if (tp_comm.has_p2p()) return decode_uses_bf16() ? "p2p-bf16" : "p2p-f32";
+        return decode_uses_bf16() ? "bf16" : "f32";
     }
 
 private:
     static void require_launch(bool launched, const char* operation) {
         if (!launched) throw std::runtime_error(std::string("MLA rejected ") + operation);
+    }
+
+    // Keep the shared reducer's vector loads, scalar tail and exact rank-pair order.
+    // Only the destination epilogue changes: x += sum, with no intermediate store.
+    template<int TP, class Wire>
+    struct P2pResidual : TpP2pReduceF32Kernel<TP, Wire> {
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_linear_id();
+            if (i < this->n4) {
+                reinterpret_cast<sycl::float4*>(this->dst)[i] += this->template sum_at<sycl::float4>(i);
+            } else {
+                const size_t e = 4u * this->n4 + (i - this->n4);
+                if (e < this->count) this->dst[e] += this->template sum_at<float>(e);
+            }
+        }
+    };
+
+    template<class Wire>
+    sycl::event reduce_into_x(sycl::queue& q, const Wire* const* src, float* x, size_t count) const {
+        const size_t n4 = count / 4, items = n4 + count % 4;
+        constexpr size_t wg = TP_P2P_REDUCE_WG;
+        const sycl::nd_range<1> range(((items + wg - 1) / wg) * wg, wg);
+        if (tp == 2)
+            return q.parallel_for(range, P2pResidual<2, Wire>{{src[0], src[1], nullptr, nullptr, x, n4, count}});
+        return q.parallel_for(range, P2pResidual<4, Wire>{{src[0], src[1], src[2], src[3], x, n4, count}});
+    }
+
+    void sum_and_add_residual_rank(int r, size_t count, bool bf16) {
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        if (tp_comm.has_p2p()) {
+            tp_comm.allreduce_p2p_rank_custom(r, q, rk.p2p_partial.phase, count, []() noexcept {},
+                [&](const auto* const* peers, float*) { return reduce_into_x(q, peers, rk.x, count); },
+                nullptr, nullptr, TPAllReduce::DIAG_OTHER, bf16);
+            // Peers may still be reading the producer's phase on their own queues.
+            rk.p2p_partial.flip();
+            rk.partial = rk.p2p_partial.cur();
+        } else if (bf16) {
+            auto* wire = rk.host_wire;
+            auto* x = rk.x;
+            launch_tp_pack_bf16(q, rk.partial, wire, count);
+            tp_comm.allreduce_sum_bf16_rank(r, q, wire, count, []() noexcept {});
+            q.parallel_for(sycl::range<1>(count / 4), [=](sycl::id<1> i) {
+                reinterpret_cast<sycl::float4*>(x)[i[0]] += tp_p2p_load_bf16x4(wire, i[0]);
+            });
+        } else {
+            tp_comm.sum_overwrite_rank(r, q, rk.partial, count);
+            launch_add_inplace(q, rk.x, rk.partial, count);
+        }
     }
 
     void attention(sycl::queue& q, Rank& rk, const Layer& l, int M, int pos0) const {
@@ -292,19 +396,24 @@ private:
             require_launch(mla::launch_mla_absorbed_decode(q, rk.q_absorbed + head_offset * kv_width,
                            fmt, l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat + head_offset * latent,
                            step, pos0 + off, heads, latent, rope, cfg.mla_attn_scale, kv_width, scale_width,
-                           rk.attn_scratch, scratch_floats, quality_mode_ != QualityMode::Lossless), "latent attention");
+                           rk.attn_scratch, scratch_floats,
+                           quality_mode_ != QualityMode::Lossless && (step >= 2 || pos0 + off >= 2048)),
+                           "latent attention");
             off += step;
         }
         require_launch(mla::launch_mla_head_gemv(q, l.wv_b_q8, l.wv_b, rk.o_lat, rk.o_v, M, heads,
                        value, latent, heads * latent, latent, heads * value, value), "value projection");
-        project(q, l.wo, rk.o_v, rk.partial, M);
+        project(q, l.wo, rk.o_v, tp == 1 ? rk.x : rk.partial, M, tp == 1);
     }
 
-    void ffn(int r, const Layer& l, int M) {
+    void ffn(int r, const Layer& l, int M, bool bf16) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         launch_rmsnorm(q, rk.x, l.ffn_norm, rk.norm, M, cfg.n_embd, cfg.rms_eps);
         const bool routed = l.router.ptr != nullptr;
+        // In lossless mode keep x + (routed + shared) parenthesized as before.
+        const bool direct = tp == 1 && !(routed && l.wgate.ptr && quality_mode_ == QualityMode::Lossless);
+        float* out = direct ? rk.x : rk.partial;
         if (routed) {
             const int top = active_moe_top_k(), local = cfg.expert_count / tp;
             project(q, l.router, rk.norm, rk.router_logits, M);
@@ -316,8 +425,8 @@ private:
                 const size_t row = size_t(off) * cfg.n_embd, pair = size_t(off) * top;
                 launch_moe_ffn(q, l.gate_exps.type, l.down_exps.type, false, l.gate_exps.ptr,
                                l.fused_gu ? nullptr : l.up_exps.ptr, l.down_exps.ptr,
-                               rk.norm + row, rk.ids + pair, rk.wts + pair, rk.moe_act, rk.partial + row,
-                               n, top, cfg.expert_ff_len, cfg.n_embd, false, r * local, (r + 1) * local,
+                               rk.norm + row, rk.ids + pair, rk.wts + pair, rk.moe_act, out + row,
+                               n, top, cfg.expert_ff_len, cfg.n_embd, direct, r * local, (r + 1) * local,
                                cfg.expert_count, quality_mode_ == QualityMode::Lossless);
                 off += n;
             }
@@ -326,9 +435,11 @@ private:
             project(q, l.wgate, rk.norm, rk.gate, M);
             project(q, l.wup, rk.norm, rk.up, M);
             launch_swiglu(q, rk.gate, rk.up, rk.act, M, l.wgate.N);
-            // The shared expert's TP shard contributes directly to the same FFN partial.
-            project(q, l.wdown, rk.act, rk.partial, M, routed);
+            project(q, l.wdown, rk.act, out, M, routed || direct);
         }
+        const size_t count = size_t(M) * cfg.n_embd;
+        if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
+        else if (!direct) launch_add_inplace(q, rk.x, out, count);
     }
 
 public:
@@ -342,6 +453,13 @@ public:
         return bytes;
     }
     void reset() override {
+        if (tp_comm.has_p2p()) {
+            for (auto& d : devs) d.q.wait_and_throw();
+            for (auto& rk : ranks) {
+                rk.p2p_partial.reset();
+                rk.partial = rk.p2p_partial.cur();
+            }
+        }
         cur_pos = 0;
         restore_blob = nullptr;
         hc.on_reset();
@@ -354,6 +472,7 @@ public:
             if (tokens[m] < 0 || tokens[m] >= cfg.vocab_size) throw std::out_of_range("MLA token outside vocabulary");
         const bool verify = verify_mode_on() || quality_mode_ == QualityMode::Lossless;
         const size_t count = size_t(M) * cfg.n_embd;
+        const bool bf16 = !in_prefill && M == 1 && compute_logits && cur_pos > 0 && decode_uses_bf16();
         tp_comm.run_parallel([&](int r) {
             VerifyScope scope(verify);
             auto& q = devs[r].q;
@@ -366,15 +485,10 @@ public:
             }
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, M <= 8 ? nullptr : rk.tokens,
                                 rk.x, M, cfg.n_embd, 1.0f, in);
-            auto add_residual = [&] {
-                if (tp > 1) tp_comm.sum_overwrite_rank(r, q, rk.partial, count);
-                launch_add_inplace(q, rk.x, rk.partial, count);
-            };
             for (const auto& l : rk.layers) {
                 attention(q, rk, l, M, cur_pos);
-                add_residual();
-                ffn(r, l, M);
-                add_residual();
+                if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
+                ffn(r, l, M, bf16);
             }
             if (compute_logits) {
                 launch_rmsnorm(q, rk.x + size_t(M - 1) * cfg.n_embd, rk.output_norm, rk.norm, 1, cfg.n_embd, cfg.rms_eps);
@@ -405,9 +519,15 @@ public:
     // Only one copy of the replicated latent cache goes into the host LRU.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("MLA-MoE", 1); }
-    bool supports_host_prefill() const override { return hc.active(1); }
+    bool supports_host_prefill() const override { return tp > 1 || hc.active(1); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        // The final one-row prefill chunk has the same shape as decode, but uses FP32.
+        struct RestoreFlag {
+            bool& flag;
+            bool previous;
+            ~RestoreFlag() { flag = previous; }
+        } restore{in_prefill, std::exchange(in_prefill, true)};
         return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_limit);
     }
     void finish_request() override {
@@ -421,6 +541,8 @@ public:
         auto key = hc_glue::make_key(q8_kv);
         key.quality_mode = int(quality_mode_);
         key.moe_top_k = active_moe_top_k();
+        key.decode_wire_req = static_cast<int32_t>(decode_wire_);
+        key.bf16_wire = decode_uses_bf16();
         return key;
     }
     template<class Fn>
