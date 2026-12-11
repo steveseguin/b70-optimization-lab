@@ -5366,13 +5366,18 @@ private:
     inline bool try_allreduce_p2p_hc_combine_norm_rank(
         int r, const char* lbl, size_t x_elems, int M,
         const float* next_w_norm, AcquireXnFn&& acquire_xn_p, bool& out_xn_p_ready,
-        PreWaitFn&& while_inflight
+        PreWaitFn&& while_inflight, int row0 = 0, int rows = 0
     ) {
         auto& rk = ranks[r];
+        if (rows == 0) rows = M;
+        float* res = rk.d_res_hc + static_cast<size_t>(row0) * hc_dim;
+        const float* inj = rk.d_hc_inject + static_cast<size_t>(row0) * hc;
+        const size_t offset = static_cast<size_t>(row0) * cfg.n_embd;
+        float* xn = rk.d_hc_xn + static_cast<size_t>(row0) * hc_dim;
         if (tp <= 1 || !use_p2p_allreduce(r, rk.d_partial, x_elems) ||
             x_elems != static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd) ||
-            !can_launch_tp_p2p_hc_combine_and_norm(tp, rk.d_res_hc, rk.d_hc_inject, next_w_norm, rk.d_hc_xn,
-                                                   M, hc, cfg.n_embd)) {
+            !can_launch_tp_p2p_hc_combine_and_norm(tp, res, inj, next_w_norm, xn,
+                                                   rows, hc, cfg.n_embd)) {
             return false;
         }
         const int dtag = (lbl && std::strstr(lbl, "moe")) ? TPAllReduce::DIAG_MOE
@@ -5388,20 +5393,25 @@ private:
         auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
             xn_p = acquire_xn_p();
             out_xn_p_ready = xn_p.ready();
+            decltype(srcs[0] + offset) slice[TP_MAX_RANKS]{};
+            if (offset) {
+                for (int k = 0; k < tp; ++k) slice[k] = srcs[k] + offset;
+                srcs = slice;
+            }
             sycl::event ev;
-            if (launch_tp_p2p_hc_combine_and_norm(q, tp, srcs, rk.d_res_hc, rk.d_hc_inject,
-                                                  next_w_norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+            if (launch_tp_p2p_hc_combine_and_norm(q, tp, srcs, res, inj,
+                                                  next_w_norm, xn, rows, hc, cfg.n_embd, cfg.rms_eps,
                                                   xn_p.fp16, xn_p.bf16, xn_p.bf16_plane,
                                                   pr ? &ev : nullptr)) {
                 used_fused = true;
                 return ev;
             }
-            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, x_elems);
-            const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
-                                 : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-            ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
-            launch_hc_post_combine_and_norm(q, rk.d_res_hc, dst, rk.d_hc_inject,
-                                            next_w_norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, static_cast<size_t>(rows) * cfg.n_embd);
+            const double extra_b = xn_p.bf16 ? (static_cast<double>(rows) * hc_dim * 4.0)
+                                 : (xn_p.fp16 ? (static_cast<double>(rows) * hc_dim * 2.0) : 0.0);
+            ScopedProfSink _(pr, "hc_combine", static_cast<double>(rows) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+            launch_hc_post_combine_and_norm(q, res, dst, inj,
+                                            next_w_norm, xn, rows, hc, cfg.n_embd, cfg.rms_eps,
                                             xn_p.fp16, xn_p.bf16, xn_p.bf16_plane);
             return ev_f;
         };
@@ -5413,14 +5423,14 @@ private:
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
             pr->add_host(lbl, (now_s() - t0) * 1e3);
-            const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            const double x_bytes = static_cast<double>(rows) * cfg.n_embd * sizeof(float);
             const double src_bytes = bf16 ? x_bytes * 0.5 : x_bytes;
             if (used_fused) {
                 const double src_mult = tp_p2p_hc_per_stream_enabled() ? 4.0 : 1.0;
                 const double p2p_b = src_bytes * static_cast<double>(tp) * src_mult;
-                const double extra_b = xn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
-                                     : (xn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                const double hc_b = static_cast<double>(M) * 3.0 * static_cast<double>(hc_dim) * 4.0 + extra_b;
+                const double extra_b = xn_p.bf16 ? (static_cast<double>(rows) * hc_dim * 4.0)
+                                     : (xn_p.fp16 ? (static_cast<double>(rows) * hc_dim * 2.0) : 0.0);
+                const double hc_b = static_cast<double>(rows) * 3.0 * static_cast<double>(hc_dim) * 4.0 + extra_b;
                 pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
             } else {
                 pr->add_event_detail("tp_p2p_reduce", ev_red, src_bytes * tp + x_bytes);
@@ -5435,12 +5445,16 @@ private:
 
     template <class PreWaitFn>
     inline bool try_allreduce_p2p_hc_combine_rank_overlap(
-        int r, const char* lbl, size_t x_elems, int M, PreWaitFn&& while_inflight
+        int r, const char* lbl, size_t x_elems, int M, PreWaitFn&& while_inflight, int row0 = 0, int rows = 0
     ) {
         auto& rk = ranks[r];
+        if (rows == 0) rows = M;
+        float* res = rk.d_res_hc + static_cast<size_t>(row0) * hc_dim;
+        const float* inj = rk.d_hc_inject + static_cast<size_t>(row0) * hc;
+        const size_t offset = static_cast<size_t>(row0) * cfg.n_embd;
         if (tp <= 1 || !use_p2p_allreduce(r, rk.d_partial, x_elems) ||
             x_elems != static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd) ||
-            !can_launch_tp_p2p_hc_combine(tp, rk.d_res_hc, rk.d_hc_inject, M, hc, cfg.n_embd)) {
+            !can_launch_tp_p2p_hc_combine(tp, res, inj, rows, hc, cfg.n_embd)) {
             return false;
         }
         const int dtag = (lbl && std::strstr(lbl, "moe")) ? TPAllReduce::DIAG_MOE
@@ -5453,15 +5467,20 @@ private:
         const bool bf16 = use_p2p_bf16(x_elems, q);
         bool used_fused = false;
         auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
+            decltype(srcs[0] + offset) slice[TP_MAX_RANKS]{};
+            if (offset) {
+                for (int k = 0; k < tp; ++k) slice[k] = srcs[k] + offset;
+                srcs = slice;
+            }
             sycl::event ev;
-            if (launch_tp_p2p_hc_combine(q, tp, srcs, rk.d_res_hc, rk.d_hc_inject,
-                                         M, hc, cfg.n_embd, pr ? &ev : nullptr)) {
+            if (launch_tp_p2p_hc_combine(q, tp, srcs, res, inj,
+                                         rows, hc, cfg.n_embd, pr ? &ev : nullptr)) {
                 used_fused = true;
                 return ev;
             }
-            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, x_elems);
-            ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-            launch_hc_post_combine(q, rk.d_res_hc, dst, rk.d_hc_inject, M, hc, cfg.n_embd);
+            sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, static_cast<size_t>(rows) * cfg.n_embd);
+            ScopedProfSink _(pr, "hc_combine", static_cast<double>(rows) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_post_combine(q, res, dst, inj, rows, hc, cfg.n_embd);
             return ev_f;
         };
         float* out = allreduce.allreduce_p2p_rank_custom(
@@ -5472,11 +5491,11 @@ private:
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
             pr->add_host(lbl, (now_s() - t0) * 1e3);
-            const double x_bytes = static_cast<double>(x_elems) * sizeof(float);
+            const double x_bytes = static_cast<double>(rows) * cfg.n_embd * sizeof(float);
             const double src_bytes = bf16 ? x_bytes * 0.5 : x_bytes;
             if (used_fused) {
                 const double p2p_b = src_bytes * static_cast<double>(tp);
-                const double hc_b = static_cast<double>(M) * 2.0 * static_cast<double>(hc_dim) * 4.0;
+                const double hc_b = static_cast<double>(rows) * 2.0 * static_cast<double>(hc_dim) * 4.0;
                 pr->add_event_detail("tp_p2p_hc_fused", ev_red, p2p_b + hc_b);
             } else {
                 pr->add_event_detail("tp_p2p_reduce", ev_red, src_bytes * tp + x_bytes);
@@ -5661,9 +5680,11 @@ private:
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
                          float* xn_override = nullptr, float* inj_override = nullptr,
-                         bool wide = false, bool wide_mtp = false) {
+                         bool wide = false, bool wide_mtp = false, float* cur_override = nullptr,
+                         int full_rows = 0) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
+        float* cur_out = cur_override ? cur_override : rk.d_cur;
         float* hc_xn  = xn_override  ? xn_override  : rk.d_hc_xn;
         float* hc_inj = inj_override ? inj_override : rk.d_hc_inject;
         ProfAccum* pr = prof_for_rank(r);
@@ -5724,15 +5745,36 @@ private:
             }
             if (rot && hc_up_fwht_dpas) {
                 const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
-                ::b70::prof_emit(hc_dpas_m8::launch_up_fwht(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, rk.d_cur, rot, M));
+                ::b70::prof_emit(hc_dpas_m8::launch_up_fwht(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, cur_out, rot, M));
             } else {
-                ::b70::prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
+                ::b70::prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, M, hc_dpas_bf16));
                 if (rot)
-                    launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, cfg.n_embd,
+                    launch_xebit4_fwht_f32(q, cur_out, rot, M, cfg.n_embd,
                                            XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
             }
             return rot ? CurPack::xebit_rotated : CurPack::none;
         }
+        auto down_xmx = [&](const DevWeight& weight, float* inject, bool emit_lo) {
+            if (!full_rows) {
+                launch_hc_down_inject_silu_xmx(q, weight.type, weight.ptr, hc_xn, rk.d_hc_lo, inject,
+                                               hc_lr, hc, hc_dim, M, reuse_xn_p, emit_lo, !wide);
+                return;
+            }
+            // Match launch_hc_down_inject_silu_xmx for the unsliced prefill (full_rows >= 128,
+            // K = 8192). Using M here changes the split-K sum at 256 and 1024 rows.
+            const int splits = weight.type == GGML_BF16 ? 8 : (full_rows >= 1024 ? 2 : (full_rows >= 256 ? 4 : 8));
+            auto launch = [&]<uint32_t T>() {
+                launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(
+                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, splits, reuse_xn_p, emit_lo);
+            };
+            switch (weight.type) {
+                case GGML_Q8_0_P: launch.template operator()<GGML_Q8_0_P>(); break;
+                case GGML_Q8_0:   launch.template operator()<GGML_Q8_0>(); break;
+                case GGML_BF16:   launch.template operator()<GGML_BF16>(); break;
+                case GGML_Q5_K:   launch.template operator()<GGML_Q5_K>(); break;
+                default: throw std::logic_error("Qwen4: unsupported sharded HC down weight");
+            }
+        };
         if (want_inject && hw.fused_down_inject) {
             const bool di_bf16_ok = (hw.down_inject.type == GGML_BF16 && (hc_dim % 512 == 0));
             const bool di_type_ok =
@@ -5748,8 +5790,7 @@ private:
                                            rk.d_hc_lo, hc_inj, hc_lr, hc, hc_dim, M);
             } else if (can_fuse_di_xmx) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
-                launch_hc_down_inject_silu_xmx(q, hw.down_inject.type, hw.down_inject.ptr, hc_xn,
-                                               rk.d_hc_lo, hc_inj, hc_lr, hc, hc_dim, M, reuse_xn_p, want_up_p1, !wide);
+                down_xmx(hw.down_inject, hc_inj, want_up_p1);
                 up_p1_ready = want_up_p1;
             } else {
                 {
@@ -5777,8 +5818,7 @@ private:
             } else if (can_fuse_d_xmx) {
                 const bool emit_p1 = want_up_p1 && !want_inject;
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
-                launch_hc_down_inject_silu_xmx(q, hw.down.type, hw.down.ptr, hc_xn,
-                                               rk.d_hc_lo, nullptr, hc_lr, hc, hc_dim, M, reuse_xn_p, emit_p1, !wide);
+                down_xmx(hw.down, nullptr, emit_p1);
                 up_p1_ready = emit_p1;
             } else {
                 {
@@ -5813,11 +5853,11 @@ private:
         if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
             if (want_xe_rot && hw.up.type == GGML_Q8_0_P && hc_lr == 256 && Md <= 6) {
-                if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, cfg.n_embd, M, cfg.had_seed)) {
+                if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, M, cfg.had_seed)) {
                     return CurPack::xebit_rotated;
                 }
             }
-            launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, cfg.n_embd, hc_lr, M);
+            launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, hc_lr, M);
             return CurPack::none;
         } else {
             if (!wide && up_p1_ready && hc == 4 && xmx_prefill_on && cfg.n_embd >= hc_lr) {
@@ -5825,7 +5865,7 @@ private:
                     bool cur_p_ok = false;
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
-                    if (try_launch_esimd_xmx_hc_up_pre_mean_bf16(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
+                    if (try_launch_esimd_xmx_hc_up_pre_mean_bf16(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
                                                                  cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok)) {
                         return cur_p_ok ? CurPack::xmx_bf16 : CurPack::none;
                     }
@@ -5838,7 +5878,7 @@ private:
                         ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                    static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0 +
                                                    static_cast<double>(M) * cfg.n_embd * 2.0);
-                        if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
+                        if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
                                                                      cfg.n_embd, hc_lr, M, cfg.had_seed)) {
                             return CurPack::xebit_rotated;
                         }
@@ -5847,7 +5887,7 @@ private:
                     bool cur_p16_ok = false;
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
-                    if (try_launch_esimd_xmx_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, hc_xn, rk.d_cur,
+                    if (try_launch_esimd_xmx_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
                                                             cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p16_ok)) {
                         return cur_p16_ok ? CurPack::xmx_fp16 : CurPack::none;
                     }
@@ -5865,7 +5905,7 @@ private:
             if (want_xe_rot && (hc == 4) && xmx_prefill_on && Md >= 8) {
                 const int mpad_xe = xebit4_xmx_mpad(M);
                 ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0 + static_cast<double>(M) * cfg.n_embd * 2.0);
-                launch_xebit4_hc_pre_gated_mean_fwht_f16(q, hc_xn, rk.d_hc_gate, rk.d_cur, M, mpad_xe, cfg.n_embd, cfg.had_seed);
+                launch_xebit4_hc_pre_gated_mean_fwht_f16(q, hc_xn, rk.d_hc_gate, cur_out, M, mpad_xe, cfg.n_embd, cfg.had_seed);
                 return CurPack::xebit_rotated;
             }
             sycl::half* cur_p16 = nullptr;
@@ -5878,7 +5918,7 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0 + (cur_p16 ? static_cast<double>(M) * cfg.n_embd * 2.0 : 0.0));
-                launch_hc_pre_gated_mean(q, hc_xn, rk.d_hc_gate, rk.d_cur, M, hc, cfg.n_embd, cur_p16);
+                launch_hc_pre_gated_mean(q, hc_xn, rk.d_hc_gate, cur_out, M, hc, cfg.n_embd, cur_p16);
             }
             return cur_p16 ? CurPack::xmx_fp16 : CurPack::none;
         }
@@ -8974,6 +9014,89 @@ private:
         }
     }
 
+    // Inspect immutable layer metadata on every rank so that all workers take the same collectives.
+    // Native XeBit4 HC weights have their own M-dependent GEMM dispatch. On XeBit4, asymmetric
+    // shared-expert placement can also select a different HC-up/FWHT producer on different ranks.
+    bool can_shard_flat_hc(int M) const {
+        for (const auto& rk : ranks) {
+            for (int l = 0; l < n_trunk; ++l) {
+                const auto& lw = rk.layers[l];
+                if (cfg.is_xebit4_hf && lw.has_shexp != ranks[0].layers[l].has_shexp) return false;
+                for (const HCWeights* hw : {&lw.hc_attn, &lw.hc_ffn}) {
+                    const auto& down = hw->fused_down_inject ? hw->down_inject : hw->down;
+                    if (down.type == GGML_XEBIT4 || hw->up.type == GGML_XEBIT4 || hw->inject.type == GGML_XEBIT4 ||
+                        !can_launch_tp_p2p_hc_combine_and_norm(tp, rk.d_res_hc, rk.d_hc_inject,
+                                                               hw->norm, rk.d_hc_xn, M, hc, cfg.n_embd))
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void gather_hc_rows_rank(int r, float* dst, int M, int first, int rows, int width) {
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        const size_t count = static_cast<size_t>(rows) * width;
+        auto gather = [&](const float* const* srcs, float*) {
+            return launch_tp_p2p_hc_allgather(q, tp, srcs, dst, M, first, rows, width);
+        };
+        ProfAccum* pr = prof_for_rank(r);
+        sycl::event mark, done;
+        allreduce.allreduce_p2p_rank_custom(r, q, rk.p2p_partial.phase, count, [] {}, gather,
+                                            pr ? &mark : nullptr, pr ? &done : nullptr);
+        // The rendezvous retired every reader of the opposite phase. Producers may reuse it
+        // while peers gather this phase; their next rendezvous retires these gather reads.
+        rk.p2p_partial.flip();
+        rk.d_partial = rk.p2p_partial.cur();
+        if (pr) pr->add_sync_pair("tp_hc_allgather", std::move(mark), std::move(done), count * sizeof(float));
+    }
+
+    // PLE convolution uses neighbouring rows and carries state across chunks. The output head
+    // and MTP also consume raw four-stream rows. Restore them through the existing IPC phases.
+    void gather_hc_residual_rank(int r, int M, int row0, int rows) {
+        auto& rk = ranks[r];
+        const int max_rows = static_cast<int>(allreduce.p2p_cap / hc_dim);
+        for (int first = 0; first < M; first += max_rows) {
+            const int count = std::min(M - first, max_rows);
+            const int begin = std::max(row0, first);
+            const int end = std::min(row0 + rows, first + count);
+            float* dst = rk.d_res_hc + static_cast<size_t>(first) * hc_dim;
+            if (begin < end) {
+                const size_t offset = static_cast<size_t>(begin - first) * hc_dim;
+                const size_t bytes = static_cast<size_t>(end - begin) * hc_dim * sizeof(float);
+                ScopedProfSink profile(prof_for_rank(r), "hc_residual_stage", 2.0 * bytes);
+                prof_emit(devs[r].q.memcpy(rk.d_partial + offset, dst + offset, bytes));
+            }
+            gather_hc_rows_rank(r, dst, M, first, count, hc_dim);
+        }
+    }
+
+    // Consumers such as shared-expert gate/up select their arithmetic from CurPack.
+    // Recreate the full producer layout after gathering the FP32 rows.
+    CurPack repack_gathered_hc_cur(int r, int M, CurPack pack) {
+        if (pack == CurPack::none || (pack == CurPack::xmx_bf16 && M % 32 != 0)) return CurPack::none;
+        auto& q = devs[r].q;
+        const float* cur = ranks[r].d_cur;
+        ScopedProfSink profile(prof_for_rank(r), "hc_cur_pack",
+                               static_cast<double>(M) * cfg.n_embd * (pack == CurPack::xmx_bf16 ? 8.0 : 6.0));
+        if (pack == CurPack::xebit_rotated) {
+            const int padded = xebit4_xmx_mpad(M);
+            auto* rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(padded) * cfg.n_embd);
+            launch_xebit4_fwht_f16(q, cur, rot, M, padded, cfg.n_embd,
+                                   XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
+        } else {
+            const int padded = (M + 31) / 32 * 32;
+            const size_t plane = static_cast<size_t>(padded) * cfg.n_embd;
+            sycl::ext::oneapi::bfloat16* packed = nullptr;
+            float* sx = nullptr;
+            xmx_scratch_pool().acquire(q, pack == CurPack::xmx_fp16 ? plane : 2 * plane, 0, packed, sx);
+            if (pack == CurPack::xmx_fp16) launch_xmx_split_x<1>(q, cur, packed, nullptr, M, padded, cfg.n_embd);
+            else launch_xmx_split_x<2>(q, cur, packed, nullptr, M, padded, cfg.n_embd);
+        }
+        return pack;
+    }
+
     // Run 40 trunk layers on rank r (called concurrently by all `tp` ranks inside allreduce.run_parallel()).
     // Overlaps PLE gather/dequant with Layer 0 GPU compute whenever n_trunk > 1 and Layer 0 is not itself a PLE layer:
     //   - On tp == 1: runs `after_l0_hook()`, async `ple_pool`, or parallel `ple_pool` after Layer 0 is submitted!
@@ -8981,13 +9104,13 @@ private:
     //     waiting for async `ple_pool` / running disjoint PLE slices when GPU P2P mailbox barrier is active (or
     //     overlaps PLE slices inside Layer 0 `tp_allreduce_moe` on host-barrier / host-allreduce fallbacks)!
     // If `tokens == nullptr`, assumes `rk.d_tokens[0..M-1]` is ALREADY populated on GPU.
-    template <class AfterL0Fn>
+    template <class AfterL0Fn, class AfterInitFn = std::nullptr_t>
     void run_trunk_layers_rank_impl(int r, const int32_t* tokens, int M, int pos0, bool save_snaps,
                                     const int32_t* ple_rows, bool ple_already_prefetched,
                                     bool async_ple_inflight, AfterL0Fn&& after_l0_hook,
                                     const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
                                     bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
-                                    bool retain_ple_upload = false) {
+                                    bool retain_ple_upload = false, AfterInitFn after_init_hook = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -9033,13 +9156,31 @@ private:
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr,
                                 inline_tok ? nullptr : rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f, it8);
         }
+        static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
+        const bool pipeline = M >= 2 && !wide && !save_snaps &&
+            (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available();
+        static const bool sp_hc_enabled = env_flag("B70_TP_SP_HC", true);
+        const bool sp_hc_active = sp_hc_enabled && !pipeline && !wide && !save_snaps && !rk.tree_active &&
+            tp > 1 && M >= 64 * tp && cfg.n_embd == 2048 && hc == 4 &&
+            use_p2p_allreduce(r, rk.d_partial, x_elems) && !tp_p2p_hc_per_stream_enabled() && can_shard_flat_hc(M);
+        const int sp_m0 = sp_hc_active ? tp_hc_row_boundary(M, tp, r) : 0;
+        const int sp_m = sp_hc_active ? tp_hc_row_boundary(M, tp, r + 1) - sp_m0 : M;
+        const size_t x_offset = static_cast<size_t>(sp_m0) * cfg.n_embd;
+        float* res = rk.d_res_hc + static_cast<size_t>(sp_m0) * hc_dim;
+        float* xn = rk.d_hc_xn + static_cast<size_t>(sp_m0) * hc_dim;
+        float* inj = rk.d_hc_inject + static_cast<size_t>(sp_m0) * hc;
         {
-            ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * (hc_dim + cfg.n_embd) * 4.0);
-            launch_hc_init(q, rk.d_emb, rk.d_res_hc, M, hc, cfg.n_embd);
+            const bool full_init = sp_hc_active && rk.layers[0].is_ple;
+            const int init_rows = full_init ? M : sp_m;
+            ScopedProfSink _(pr, "embed_init", static_cast<double>(init_rows) * (hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_init(q, full_init ? rk.d_emb : rk.d_emb + x_offset, full_init ? rk.d_res_hc : res,
+                           init_rows, hc, cfg.n_embd);
+        }
+        if constexpr (!std::is_same_v<AfterInitFn, std::nullptr_t>) {
+            if (r == 0) after_init_hook();
         }
 
-        static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
-        if (M >= 2 && !wide && !save_snaps && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available()) {
+        if (pipeline) {
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
                                             ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap, retain_ple_upload);
             return;
@@ -9056,16 +9197,16 @@ private:
         };
         auto acquire_hc_xn_p = [&](const HCWeights& next_hw) -> HcXnScratchFlat {
             HcXnScratchFlat out;
-            if (wide || M < 33 || cfg.n_embd != 2048) return out;
+            if (wide || sp_m < 33 || cfg.n_embd != 2048) return out;
             const uint32_t wt = next_hw.fused_down_inject ? next_hw.down_inject.type : next_hw.down.type;
             if (wt == GGML_Q8_0_P || wt == GGML_Q8_0) {
-                const size_t mpad32 = static_cast<size_t>(((M + 31) / 32) * 32);
+                const size_t mpad32 = static_cast<size_t>(((sp_m + 31) / 32) * 32);
                 sycl::ext::oneapi::bfloat16* dP = nullptr;
                 float* dSX = nullptr;
                 xmx_scratch_pool().acquire(q, mpad32 * static_cast<size_t>(hc_dim), 0, dP, dSX);
                 out.fp16 = reinterpret_cast<sycl::half*>(dP);
             } else if (wt == GGML_BF16 && ((M % 32) == 0)) {
-                const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(hc_dim);
+                const size_t plane = static_cast<size_t>(sp_m) * static_cast<size_t>(hc_dim);
                 sycl::ext::oneapi::bfloat16* dP = nullptr;
                 float* dSX = nullptr;
                 xmx_scratch_pool().acquire(q, 2u * plane, 0, dP, dSX);
@@ -9074,10 +9215,20 @@ private:
             }
             return out;
         };
+        auto mix = [&](const HCWeights& weights, bool norm_done, bool packed_xn, bool emit_cur) {
+            const CurPack pack = run_hc_mix_rank(r, res, weights, sp_m, true, nullptr, norm_done, packed_xn,
+                                                 emit_cur, xn, inj, wide, false,
+                                                 sp_hc_active ? rk.d_partial + x_offset : nullptr,
+                                                 sp_hc_active ? M : 0);
+            if (!sp_hc_active) return pack;
+            gather_hc_rows_rank(r, rk.d_cur, M, 0, M, cfg.n_embd);
+            return repack_gathered_hc_cur(r, M, pack);
+        };
         for (int l = 0; l < n_trunk; ++l) {
             const auto& lw = rk.layers[l];
 
             if (lw.is_ple) {
+                if (sp_hc_active && l > 0) gather_hc_residual_rank(r, M, sp_m0, sp_m);
                 {
                     ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
                     launch_gemm(q, lw.ple_key, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M, nullptr, false, false, wide);
@@ -9131,7 +9282,7 @@ private:
                 attn_xn_p_ready = false;
             }
 
-            const CurPack attn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_attn, M, true, nullptr, attn_norm_done, attn_xn_p_ready, decode_hc, nullptr, nullptr, wide);
+            const CurPack attn_cur_p_ready = mix(lw.hc_attn, attn_norm_done, attn_xn_p_ready, decode_hc);
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
@@ -9164,7 +9315,7 @@ private:
             auto get_ffn_p = [&]() { return acquire_hc_xn_p(lw.hc_ffn); };
             if (tp > 1) {
                 attn_hc_fused = try_allreduce_p2p_hc_combine_norm_rank(
-                    r, "tp_allreduce_attn", x_elems, M, lw.hc_ffn.norm, get_ffn_p, ffn_xn_p_ready, []() noexcept {});
+                    r, "tp_allreduce_attn", x_elems, M, lw.hc_ffn.norm, get_ffn_p, ffn_xn_p_ready, []() noexcept {}, sp_m0, sp_m);
                 if (!attn_hc_fused) {
                     prof_allreduce_rank(r, "tp_allreduce_attn", rk.d_partial, x_elems);
                 }
@@ -9173,15 +9324,15 @@ private:
             if (!attn_hc_fused) {
                 const HcXnScratchFlat ffn_p = get_ffn_p();
                 ffn_xn_p_ready = ffn_p.ready();
-                const double extra_b = ffn_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
-                                     : (ffn_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
-                launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
-                                                lw.hc_ffn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+                const double extra_b = ffn_p.bf16 ? (static_cast<double>(sp_m) * hc_dim * 4.0)
+                                     : (ffn_p.fp16 ? (static_cast<double>(sp_m) * hc_dim * 2.0) : 0.0);
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                launch_hc_post_combine_and_norm(q, res, rk.d_partial + x_offset, inj,
+                                                lw.hc_ffn.norm, xn, sp_m, hc, cfg.n_embd, cfg.rms_eps,
                                                 ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane);
             }
 
-            const CurPack ffn_cur_p_ready = run_hc_mix_rank(r, rk.d_res_hc, lw.hc_ffn, M, true, nullptr, true, ffn_xn_p_ready, decode_hc && lw.has_shexp, nullptr, nullptr, wide);
+            const CurPack ffn_cur_p_ready = mix(lw.hc_ffn, true, ffn_xn_p_ready, decode_hc && lw.has_shexp);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
 
             const bool defer_l0_inline_tp = (l == 0) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
@@ -9198,26 +9349,26 @@ private:
                 if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
                     auto get_next_p = [&]() { return acquire_hc_xn_p(rk.layers[l + 1].hc_attn); };
                     const bool moe_hc_fused = (tp > 1) && try_allreduce_p2p_hc_combine_norm_rank(
-                        r, "tp_allreduce_moe", x_elems, M, rk.layers[l + 1].hc_attn.norm, get_next_p, attn_xn_p_ready, on_overlap);
+                        r, "tp_allreduce_moe", x_elems, M, rk.layers[l + 1].hc_attn.norm, get_next_p, attn_xn_p_ready, on_overlap, sp_m0, sp_m);
                     if (!moe_hc_fused) {
                         if (tp > 1) prof_allreduce_rank_overlap(r, "tp_allreduce_moe", rk.d_partial, x_elems, on_overlap);
                         const HcXnScratchFlat next_p = get_next_p();
                         attn_xn_p_ready = next_p.ready();
-                        const double extra_b = next_p.bf16 ? (static_cast<double>(M) * hc_dim * 4.0)
-                                             : (next_p.fp16 ? (static_cast<double>(M) * hc_dim * 2.0) : 0.0);
-                        ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
-                        launch_hc_post_combine_and_norm(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject,
-                                                        rk.layers[l + 1].hc_attn.norm, rk.d_hc_xn, M, hc, cfg.n_embd, cfg.rms_eps,
+                        const double extra_b = next_p.bf16 ? (static_cast<double>(sp_m) * hc_dim * 4.0)
+                                             : (next_p.fp16 ? (static_cast<double>(sp_m) * hc_dim * 2.0) : 0.0);
+                        ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (3.0 * hc_dim + cfg.n_embd) * 4.0 + extra_b);
+                        launch_hc_post_combine_and_norm(q, res, rk.d_partial + x_offset, inj,
+                                                        rk.layers[l + 1].hc_attn.norm, xn, sp_m, hc, cfg.n_embd, cfg.rms_eps,
                                                         next_p.fp16, next_p.bf16, next_p.bf16_plane);
                     }
                     attn_norm_done = true;
                 } else {
                     const bool moe_hc_fused = (tp > 1) && try_allreduce_p2p_hc_combine_rank_overlap(
-                        r, "tp_allreduce_moe", x_elems, M, on_overlap);
+                        r, "tp_allreduce_moe", x_elems, M, on_overlap, sp_m0, sp_m);
                     if (!moe_hc_fused) {
                         if (tp > 1) prof_allreduce_rank_overlap(r, "tp_allreduce_moe", rk.d_partial, x_elems, on_overlap);
-                        ScopedProfSink _(pr, "hc_combine", static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                        launch_hc_post_combine(q, rk.d_res_hc, rk.d_partial, rk.d_hc_inject, M, hc, cfg.n_embd);
+                        ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+                        launch_hc_post_combine(q, res, rk.d_partial + x_offset, inj, sp_m, hc, cfg.n_embd);
                     }
                     attn_xn_p_ready = false;
                 }
@@ -9286,6 +9437,7 @@ private:
                 }
             }
         }
+        if (sp_hc_active) gather_hc_residual_rank(r, M, sp_m0, sp_m);
     }
 
     void run_trunk_layers_rank(int r, const int32_t* tokens, int M, int pos0, bool save_snaps,
@@ -10994,15 +11146,15 @@ private:
                 }
                 if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_ptr);
                 else compute_ple_rows_window(pos0, ver_toks, M, ple_ptr);
-            } else if (use_uring_df2 && nd > 0 && !use_lookup) {
-                // Drafted rows 1..nd: only rank 0 touches ple_rows_buf / ple_uring (other ranks proceed directly
-                // into Layer 0 and synchronize at Layer-0 end before reading ple_host_buf).
-                if (r == 0) {
-                    if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_rows_buf.data());
-                    else compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
-                    ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
-                }
             }
+            static const bool defer_ple_submit = env_flag("B70_DF2_DEFER_PLE_SUBMIT", true);
+            const bool submit_suffix = use_uring_df2 && r == 0 && nd > 0 && !use_lookup;
+            auto submit_draft_ple = [&]() {
+                if (is_tree) compute_ple_rows_tree(pos0, ver_toks, tmeta, M, ple_rows_buf.data());
+                else compute_ple_rows_window(pos0, ver_toks, M, ple_rows_buf.data());
+                ple_uring.submit_range(this, ple_rows_buf.data(), cfg.ple_n_heads, M * cfg.ple_n_heads);
+            };
+            if (submit_suffix && !defer_ple_submit) submit_draft_ple();
             int32_t pred[MV_MAX]{};
             float best_vals[MV_MAX]{};
             float draft_vals[MV_MAX]{};
@@ -11028,10 +11180,13 @@ private:
                         if (tp > 1) ple_uring.finish_pending(this);
                         else finish_tp1_uring_ple_l0(ple_bytes, true);
                     };
+                    // A drafted suffix implies save_snaps, so verify stays flat. Rank 0
+                    // submits before its L0 finish hook; peers upload after the L0 barrier.
                     run_trunk_layers_rank_impl(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0),
                                                nullptr, /*ple_already_prefetched=*/true,
                                                /*async_ple_inflight=*/false, finish_ple_uring_l0,
-                                               nullptr, nullptr, false, 0, false, /*retain_ple_upload=*/(tp > 1));
+                                               nullptr, nullptr, false, 0, false, /*retain_ple_upload=*/(tp > 1),
+                                               [&] { if (defer_ple_submit && submit_suffix) submit_draft_ple(); });
                 } else {
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,
                                           /*ple_already_prefetched=*/false, /*async_ple_inflight=*/false);

@@ -1461,15 +1461,16 @@ struct ProjectionPEInputs : KernelProperties {
         ProjectionPE{{}, j == 0 ? x0 : j == 1 ? x1 : x2, p + j * stride, cols, m, mp}.at(g % per);
     }
 };
-// Elements of one PE part set ([part][step][token][lane]) for m live tokens (m <= 16 pads to 16, else to 32).
-constexpr size_t pe_part_cells(int m, int cols) { return 3 * size_t(cols) * (m <= 16 ? 16 : 32); }
+// Both the splitter and the ESIMD block reads use this padded token pitch.
+constexpr int pe_token_pitch(int m) { return m <= 8 ? 8 : m <= 16 ? 16 : 32; }
+constexpr size_t pe_part_cells(int m, int cols) { return 3 * size_t(cols) * pe_token_pitch(m); }
 inline bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 // capacity: uint16_t elements available at p (proj_parts_elems for the wide engine's scratch).
 inline void split_projection_pe(sycl::queue& q, const float* x, uint16_t* p, size_t capacity, int m, int cols) {
-    if (m <= 8 || m > 32 || (cols != 2304 && cols != 3072) || !x || !p || !aligned16(p) ||
+    if (m < 2 || m > 32 || (cols != 2304 && cols != 3072) || !x || !p || !aligned16(p) ||
         pe_part_cells(m, cols) > capacity)
         throw std::invalid_argument("Inkling PE projection split");
-    const int mp = m <= 16 ? 16 : 32;
+    const int mp = pe_token_pitch(m);
     const size_t cells = pe_part_cells(m, cols);
     prof_emit(q.parallel_for(sycl::nd_range<1>((cells + 127) / 128 * 128, 128), ProjectionPE{{}, x, p, cols, m, mp}));
 }
@@ -1477,9 +1478,9 @@ inline void split_projection_pe(sycl::queue& q, const float* x, uint16_t* p, siz
 // plane must end inside capacity.
 inline void split_projection_pe_inputs(sycl::queue& q, const float* const (&x)[3], uint16_t* p, size_t stride,
                                        size_t capacity, int m, int cols) {
-    if (m <= 8 || m > 32 || (cols != 2304 && cols != 3072) || !p || !x[0] || !x[1] || !x[2] || !aligned16(p))
+    if (m < 2 || m > 32 || (cols != 2304 && cols != 3072) || !p || !x[0] || !x[1] || !x[2] || !aligned16(p))
         throw std::invalid_argument("Inkling PE multi-input projection split");
-    const int mp = m <= 16 ? 16 : 32;
+    const int mp = pe_token_pitch(m);
     const size_t per = pe_part_cells(m, cols);
     if (stride < per || stride % 8 || per > capacity || stride > (capacity - per) / 2)
         throw std::invalid_argument("Inkling PE multi-input projection stride");
@@ -1530,7 +1531,7 @@ SYCL_ESIMD_FUNCTION inline es::simd<float, 16> mac16(const es::simd<float, 16>& 
 
 template<int NT>
 struct WideWOESIMDK {
-    static_assert(NT == 2 || NT == 4, "wide WO supports MP=16 and MP=32");
+    static_assert(NT == 1 || NT == 2 || NT == 4, "WO token tile count");
     static constexpr int MP = 8 * NT;
     const uint32_t* W;
     const uint16_t* P;
@@ -1590,6 +1591,19 @@ struct WideWOESIMDK {
                 es::slm_block_store<float, 128>((gi * NT + m) * 128 * sizeof(float), g.template select<128, 1>(128 * m));
         }
         es::barrier();
+        auto fold = [](int tk) SYCL_ESIMD_FUNCTION {
+            const int tt = tk >> 3, t = tk & 7;
+            es::simd<float, 16> value = 0.0f;
+#pragma unroll
+            for (int q = 0; q < NG; ++q)
+                value = value + es::slm_block_load<float, 16>((q * NT + tt) * 128 * sizeof(float) + t * 64);
+            return value;
+        };
+        if constexpr (NT == 1) {
+            // Verify rows belong to one sequence. Its causal convolution consumes the projected rows in order.
+            if (lid < M) es::block_store<float, 16>(tail.y + size_t(lid) * ROWS + r16 * 16, fold(lid), al);
+            return;
+        }
         es::simd<uint32_t, 16> o3(0u, 12u), o4(0u, 16u);
         const float* wp = tail.w + size_t(r16) * 64;
         es::simd<float, 16> w0 = es::gather<float, 16>(wp, o4);
@@ -1600,11 +1614,7 @@ struct WideWOESIMDK {
         // positive scale, so zmask is always 0 and the XOR is the identity.
         const uint32_t zmask = static_cast<uint32_t>(tail.scale < -1e30f);
         for (int tk = lid; tk < M; tk += NG) {
-            const int tt = tk >> 3, t = tk & 7;
-            es::simd<float, 16> value = 0.0f;
-#pragma unroll
-            for (int q = 0; q < NG; ++q)
-                value = value + es::slm_block_load<float, 16>((q * NT + tt) * 128 * sizeof(float) + t * 64);
+            es::simd<float, 16> value = fold(tk);
             const uint8_t* row = tail.wide_rows + size_t(tk) * 16;
             const int slot = row_int(row, 0), par = row_int(row, 8);
             const size_t base = (size_t(par) * tail.wide_slots + slot) * tail.wide_st_slot + tail.wide_st_app;
@@ -1635,41 +1645,44 @@ struct WideWOESIMDK {
     }
 };
 
-// Everything WideWOESIMDK relies on. INK_NO_FMA builds route WO through the incumbent compact_wide, whose state MACs
-// carry the established contraction guard; this kernel's four MACs do not.
+// The single-tile verify kernel only writes the projection. Wider launches fuse the independent slots' state MACs.
 inline bool wo_esimd_supported(const ProjectionList& jobs, int m, const ProjectionTail& tail) {
+    if (jobs.n != 1 || m < 2 || m > 32) return false;
+    const auto& j = jobs.jobs[0];
+    if (j.type != GGML_Q8_0 || j.rows != wo_esimd_detail::ROWS || !j.compact || !j.parts ||
+        !aligned16(j.compact) || !aligned16(j.parts)) return false;
+    if (m <= 8) return !tail.wide_rows && !tail.w && j.y && aligned16(j.y);
 #ifdef INK_NO_FMA
-    (void)jobs; (void)m; (void)tail;
     return false;
 #else
-    if (jobs.n != 1 || m <= 8 || m > 32) return false;
-    const auto& j = jobs.jobs[0];
-    return j.type == GGML_Q8_0 && j.rows == wo_esimd_detail::ROWS && j.compact && j.parts && aligned16(j.compact) &&
-           aligned16(j.parts) && tail.wide_rows && tail.w && tail.wide_states && (tail.y || tail.out) &&
+    return tail.wide_rows && tail.w && tail.wide_states && (tail.y || tail.out) &&
            (!tail.out || tail.residual) && aligned16(tail.y) && aligned16(tail.out) && aligned16(tail.residual) &&
            std::isfinite(tail.scale) && tail.scale > 0.0f;
 #endif
 }
 
-inline void compact_wide_wo_esimd(sycl::queue& q, const ProjectionList& jobs, int m, const ProjectionTail& tail,
+inline void compact_wide_wo_esimd(sycl::queue& q, const ProjectionList& jobs, int m, ProjectionTail tail,
                                   int first_row_block = 0, int row_blocks = wo_esimd_detail::NRB) {
     using namespace wo_esimd_detail;
     if (!wo_esimd_supported(jobs, m, tail)) throw std::invalid_argument("Inkling WO ESIMD job");
     if (first_row_block < 0 || first_row_block >= NRB || row_blocks < 1 || row_blocks > NRB - first_row_block)
         throw std::invalid_argument("Inkling WO ESIMD row blocks");
     const auto& j = jobs.jobs[0];
+    if (m <= 8) tail.y = j.y;
     auto run = [&]<int NT>() {
         // first_row_block/row_blocks exist for the bounded one-work-group canary. Production uses all 144 blocks.
         prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(row_blocks) * NG, NG),
                                  WideWOESIMDK<NT>{j.compact, j.parts, tail, m, first_row_block}));
     };
-    if (m <= 16) run.template operator()<2>();
+    if (m <= 8) run.template operator()<1>();
+    else if (m <= 16) run.template operator()<2>();
     else run.template operator()<4>();
 }
 
 template<int NG, int NT, int TS>
 struct WideDenseESIMDK {
-    static_assert((NG == 9 || NG == 12) && NT == 2 && (TS == 1 || TS == 2), "wide dense schedule");
+    static_assert((NG == 9 || NG == 12) && ((NT == 1 && TS == 1) || (NT == 2 && (TS == 1 || TS == 2))),
+                  "wide dense schedule");
     static constexpr int NTT = NT * TS, MP = 8 * NTT;
     RowsJobs jobs;
     int M, r0;
@@ -1787,7 +1800,7 @@ inline bool compact_dense_esimd_supported(const ProjectionList& jobs) {
 
 inline void compact_wide_dense_esimd(sycl::queue& q, const ProjectionList& jobs, int m, int cols,
                                      int first_row_block = 0, int row_blocks = 0) {
-    if (m <= 8 || m > 32 || (cols != 2304 && cols != 3072) || !compact_dense_esimd_supported(jobs))
+    if (m < 2 || m > 32 || (cols != 2304 && cols != 3072) || !compact_dense_esimd_supported(jobs))
         throw std::invalid_argument("Inkling dense ESIMD job");
     int end = 0;
     for (int i = 0; i < jobs.n; ++i) {
@@ -1815,10 +1828,12 @@ inline void compact_wide_dense_esimd(sycl::queue& q, const ProjectionList& jobs,
                                  }(), m, first_row_block}));
     };
     if (cols == 2304) {
-        if (m <= 16) run.template operator()<9, 2, 1>();
+        if (m <= 8) run.template operator()<9, 1, 1>();
+        else if (m <= 16) run.template operator()<9, 2, 1>();
         else run.template operator()<9, 2, 2>();
     } else {
-        if (m <= 16) run.template operator()<12, 2, 1>();
+        if (m <= 8) run.template operator()<12, 1, 1>();
+        else if (m <= 16) run.template operator()<12, 2, 1>();
         else run.template operator()<12, 2, 2>();
     }
 }
@@ -1914,10 +1929,9 @@ inline size_t proj_parts_elems(int max_batch, int dense_cols, int wo_cols) {
     }
     return n;
 }
-// The whole PE request (project_attention_pe) is servable by the PE ESIMD kernels: the WO kernel when the tail carries
-// wide rows, otherwise the dense kernel. Callers check this before splitting into the PE layout.
+// Check the whole request before splitting: only the ESIMD kernels consume the PE layout.
 inline bool pe_projection_supported(const ProjectionList& list, int m, int cols, const ProjectionTail& tail = {}) {
-    if (m <= 8 || m > 32 || (cols != 2304 && cols != 3072) || list.n < 1 || list.n > 8) return false;
+    if (m < 2 || m > 32 || (cols != 2304 && cols != 3072) || list.n < 1 || list.n > 8) return false;
     if (tail.wide_rows) return cols == 3072 && dense_detail::wo_esimd_supported(list, m, tail);
     return dense_detail::compact_dense_esimd_supported(list);
 }
@@ -1941,7 +1955,14 @@ inline void project_attention_impl(sycl::queue &q, const ProjectionList &list, i
                                    ProjectionTail tail, bool split_checks, bool pe_layout) {
     if (list.n < 0 || list.n > 8) throw std::invalid_argument("Inkling projection list");
     // PE parts are part-major; no other kernel reads them. Reject the request before any submission.
-    if (pe_layout && !pe_projection_supported(list, m, cols, tail)) throw std::invalid_argument("Inkling PE projection request");
+    if (pe_layout) {
+        if (!pe_projection_supported(list, m, cols, tail)) throw std::invalid_argument("Inkling PE projection request");
+        if (cols == 3072 && dense_detail::wo_esimd_supported(list, m, tail))
+            dense_detail::compact_wide_wo_esimd(q, list, m, tail);
+        else
+            dense_detail::compact_wide_dense_esimd(q, list, m, cols);
+        return;
+    }
     ProjectionList decode{}, compact{}, checks{}, wide{}, xmx{};
     int tiles=0, compact_tiles=0;
     for (int i=0; i<list.n; ++i) {
@@ -2014,14 +2035,7 @@ inline void project_attention_impl(sycl::queue &q, const ProjectionList &list, i
         if (a.type==GGML_Q8_0) run.template operator()<false>();
         else run.template operator()<true>();
     }
-    if (wide.n) {
-        if (pe_layout && tail.wide_rows)
-            dense_detail::compact_wide_wo_esimd(q, wide, m, tail);
-        else if (pe_layout)
-            dense_detail::compact_wide_dense_esimd(q, wide, m, cols);
-        else
-            dense_detail::compact_wide(q, wide, m, cols, tail);
-    }
+    if (wide.n) dense_detail::compact_wide(q, wide, m, cols, tail);
     if (checks.n) dense_detail::compact_rows(q,checks,m,cols,split_checks);
     if (compact.n) dense_detail::grouped_input_decode(q,compact,compact_tiles);
     if (decode.n) {

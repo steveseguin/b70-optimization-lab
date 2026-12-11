@@ -21,7 +21,7 @@ using hf = sycl::half;
 
 inline constexpr int width = 2304, expert_width = 1152, top_k = 8, max_tokens = 8;
 
-// Borrowed from the rank's device context. Each DPAS group holds up to eight slots.
+// Borrowed from the rank's device context. Capacities assume RC=8; each launch packs at its own RC stride.
 struct Workspace {
     int32_t* d_n_unique = nullptr;  // [1]
     int32_t* d_u_exp    = nullptr;  // [64] local expert index 0..ne-1
@@ -54,7 +54,9 @@ ESIMD_INLINE es::simd<T, N> load_stream_cached(const T* p) SYCL_ESIMD_FUNCTION {
 }
 
 // The first K/32 workgroups pad/pack X; the last groups the local routing slots.
+template <int RC>
 struct FusedDedupPackXNvf4 {
+    static_assert(RC == 4 || RC == 8);
     static constexpr int WG = 128;
     const int32_t* exp_ids;
     const float* X;
@@ -77,13 +79,14 @@ struct FusedDedupPackXNvf4 {
         const int tid = static_cast<int>(it.get_local_id(0));
         if (wg < steps / 2) {
             const int m = tid >> 4;
+            if (m >= RC) return;
             const int j = tid & 15;
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int step = wg * 2 + s;
                 const float v = (m < M) ? X[static_cast<size_t>(m) * width + size_t(step) * 16 + j] : 0.0f;
                 const hf h = static_cast<hf>(sycl::clamp(v, -65504.0f, 65504.0f));
-                ws.d_px_f16[(static_cast<size_t>(step) * 8u + m) * 16u + j] = h;
+                ws.d_px_f16[(static_cast<size_t>(step) * RC + m) * 16u + j] = h;
             }
             return;
         }
@@ -117,7 +120,7 @@ struct FusedDedupPackXNvf4 {
         const int e = tid;
         const uint32_t lo = (e < local_experts) ? mlo[e] : 0u;
         const uint32_t hi = (e < local_experts) ? mhi[e] : 0u;
-        const int groups = (sycl::popcount(lo) + sycl::popcount(hi) + 7) / 8;
+        const int groups = (sycl::popcount(lo) + sycl::popcount(hi) + RC - 1) / RC;
         const int u_ex = sycl::exclusive_scan_over_group(sg, groups, sycl::plus<int32_t>());
         if (lane == 15) sg_uniq_sum[sg_id] = u_ex + groups;
         it.barrier(sycl::access::fence_space::local_space);
@@ -135,21 +138,21 @@ struct FusedDedupPackXNvf4 {
             while (t0) {
                 const int j = sycl::ctz(t0);
                 t0 &= (t0 - 1u);
-                ws.d_u_tok[size_t(u) * 8 + c]  = j / top_k;
-                ws.d_u_slot[size_t(u) * 8 + c] = j;
+                ws.d_u_tok[size_t(u) * RC + c]  = j / top_k;
+                ws.d_u_slot[size_t(u) * RC + c] = j;
                 ++c;
             }
             uint32_t t1 = hi;
             while (t1) {
                 const int j = 32 + sycl::ctz(t1);
                 t1 &= (t1 - 1u);
-                ws.d_u_tok[size_t(u) * 8 + c]  = j / top_k;
-                ws.d_u_slot[size_t(u) * 8 + c] = j;
+                ws.d_u_tok[size_t(u) * RC + c]  = j / top_k;
+                ws.d_u_slot[size_t(u) * RC + c] = j;
                 ++c;
             }
             for (int g = 0; g < groups; ++g) {
                 ws.d_u_exp[u + g] = e;
-                ws.d_u_cnt[u + g] = sycl::min(8, c - g * 8);
+                ws.d_u_cnt[u + g] = sycl::min(RC, c - g * RC);
             }
         }
         if (tid == 0) ws.d_n_unique[0] = sg_uniq_sum[8];
@@ -300,7 +303,10 @@ ESIMD_INLINE es::simd<float, 16> situ_eval_16(
     return a * u;
 }
 
+template <int RC>
 struct EsimdNvf4GateUpDpasKernel {
+    static_assert(RC == 4 || RC == 8);
+    static constexpr uint32_t tile_bytes = RC * 16 * sizeof(float);
     static constexpr int WG_TH = 3;
     const uint32_t* W_gu;
     const hf* P_x_f16;
@@ -324,7 +330,7 @@ struct EsimdNvf4GateUpDpasKernel {
         const int u    = static_cast<int>(it.get_group(1));
         if (u >= d_n_unique[0]) return;
 
-        es::slm_init<static_cast<uint32_t>(WG_TH) * 2u * 512u>();
+        es::slm_init<WG_TH * 2 * tile_bytes>();
 
         const int tid   = static_cast<int>(it.get_local_id(1));
         const int le    = d_u_exp[u];
@@ -341,8 +347,8 @@ struct EsimdNvf4GateUpDpasKernel {
         const uint32_t* desc = we + code_words;
         const uint32_t* pay = we + ((code_words + static_cast<size_t>(nblk) * nseg + 15u) & ~size_t(15));
 
-        es::simd<float, 128> tot_g = 0.0f;
-        es::simd<float, 128> tot_u = 0.0f;
+        es::simd<float, RC * 16> tot_g = 0.0f;
+        es::simd<float, RC * 16> tot_u = 0.0f;
 
         for (int sgm = tid; sgm < nseg; sgm += WG_TH) {
             const int k0 = sgm * 16;
@@ -359,14 +365,14 @@ struct EsimdNvf4GateUpDpasKernel {
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int k = kp + i;
-                    const es::simd<hf, 128> a = es::block_load<hf, 128>(P_x_f16 + static_cast<size_t>(k) * 128u);
+                    const es::simd<hf, RC * 16> a = es::block_load<hf, RC * 16>(P_x_f16 + static_cast<size_t>(k) * RC * 16);
                     const es::simd<hf, 16> dg = scale_hf_from_u8((sc_g >> (8u * i)) & 0xFFu);
                     const es::simd<hf, 16> du = scale_hf_from_u8((sc_u >> (8u * i)) & 0xFFu);
                     es::simd<hf, 256> bw;
                     unpack_nvfp4_vnni_f16(cwg.template select<32, 1>(i * 32), dg, bw);
-                    tot_g = xmx::dpas<8, 8, float>(tot_g, bw, a);
+                    tot_g = xmx::dpas<8, RC, float>(tot_g, bw, a);
                     unpack_nvfp4_vnni_f16(cwu.template select<32, 1>(i * 32), du, bw);
-                    tot_u = xmx::dpas<8, 8, float>(tot_u, bw, a);
+                    tot_u = xmx::dpas<8, RC, float>(tot_u, bw, a);
                 }
             }
         }
@@ -375,21 +381,23 @@ struct EsimdNvf4GateUpDpasKernel {
         const bool has_sc = (gs != nullptr);
         const float sv = has_sc ? gs[le] : 1.0f;
 
-        constexpr uint32_t SLM_HALF = static_cast<uint32_t>(WG_TH) * 512u;
-        const uint32_t base = static_cast<uint32_t>(tid) * 512u;
-        es::slm_block_store<float, 64>(base + 0u,              tot_g.template select<64, 1>(0));
-        es::slm_block_store<float, 64>(base + 256u,            tot_g.template select<64, 1>(64));
-        es::slm_block_store<float, 64>(SLM_HALF + base + 0u,   tot_u.template select<64, 1>(0));
-        es::slm_block_store<float, 64>(SLM_HALF + base + 256u, tot_u.template select<64, 1>(64));
+        constexpr uint32_t SLM_HALF = WG_TH * tile_bytes;
+        const uint32_t base = static_cast<uint32_t>(tid) * tile_bytes;
+        es::slm_block_store<float, 64>(base, tot_g.template select<64, 1>(0));
+        es::slm_block_store<float, 64>(SLM_HALF + base, tot_u.template select<64, 1>(0));
+        if constexpr (RC == 8) {
+            es::slm_block_store<float, 64>(base + 256u, tot_g.template select<64, 1>(64));
+            es::slm_block_store<float, 64>(SLM_HALF + base + 256u, tot_u.template select<64, 1>(64));
+        }
         es::barrier();
         for (int c = tid; c < cnt; c += WG_TH) {
-            const int m    = d_u_tok[size_t(u) * 8 + c];
-            const int slot = d_u_slot[size_t(u) * 8 + c];
+            const int m    = d_u_tok[size_t(u) * RC + c];
+            const int slot = d_u_slot[size_t(u) * RC + c];
             es::simd<float, 16> sg = es::slm_block_load<float, 16>(static_cast<uint32_t>(m * 64));
             es::simd<float, 16> su = es::slm_block_load<float, 16>(SLM_HALF + static_cast<uint32_t>(m * 64));
             #pragma unroll
             for (int t = 1; t < WG_TH; ++t) {
-                const uint32_t ro = static_cast<uint32_t>(t * 512 + m * 64);
+                const uint32_t ro = static_cast<uint32_t>(t * tile_bytes + m * 64);
                 sg += es::slm_block_load<float, 16>(ro);
                 su += es::slm_block_load<float, 16>(SLM_HALF + ro);
             }
@@ -404,8 +412,10 @@ struct EsimdNvf4GateUpDpasKernel {
 };
 
 
-template <int N_TILES, int WG_TH>
+template <int N_TILES, int WG_TH, int RC>
 struct EsimdNvf4DownDpasKernel {
+    static_assert(RC == 4 || RC == 8);
+    static constexpr uint32_t tile_bytes = RC * 16 * sizeof(float);
     static_assert((N_TILES == 2 && WG_TH == 1) || (N_TILES == 1 && WG_TH == 5));
     const uint32_t* W_dn;
     const hf* act_hf;
@@ -427,7 +437,7 @@ struct EsimdNvf4DownDpasKernel {
         const int u = static_cast<int>(it.get_group(0));
         if (u >= d_n_unique[0]) return;
         if constexpr (WG_TH > 1) {
-            es::slm_init<static_cast<uint32_t>(WG_TH * N_TILES) * 512u>();
+            es::slm_init<WG_TH * N_TILES * tile_bytes>();
         }
         const int wg_n  = static_cast<int>(it.get_group(1));
         const int tid   = static_cast<int>(it.get_local_id(1));
@@ -437,16 +447,16 @@ struct EsimdNvf4DownDpasKernel {
         const int nseg  = (steps + 15) / 16;
         const int nblk  = E / 16;
 
-        int slots[8];
+        int slots[RC];
         #pragma unroll
-        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[size_t(u) * 8 + c] : 0;
+        for (int c = 0; c < RC; ++c) slots[c] = (c < cnt) ? d_u_slot[size_t(u) * RC + c] : 0;
 
         const uint32_t* we = W_dn + static_cast<size_t>(le) * estride_dw;
         const size_t code_words = static_cast<size_t>(nblk) * steps * 32u;
         const uint32_t* desc = we + code_words;
         const uint32_t* pay = we + ((code_words + static_cast<size_t>(nblk) * nseg + 15u) & ~size_t(15));
 
-        es::simd<float, 128> acc[N_TILES];
+        es::simd<float, RC * 16> acc[N_TILES];
         #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) acc[nt] = 0.0f;
 
@@ -459,7 +469,7 @@ struct EsimdNvf4DownDpasKernel {
                 load_compact_scales_seg(desc, pay, wg_n * N_TILES + nt, sgm, nseg, ns, s0[nt], s1[nt], s2[nt], s3[nt]);
             for (int pass = 0; pass < ns / 4; ++pass) {
                 const int kp = k0 + pass * 4;
-                es::simd<hf, 128> a0 = hf(0.0f), a1 = hf(0.0f), a2 = hf(0.0f), a3 = hf(0.0f);
+                es::simd<hf, RC * 16> a0 = hf(0.0f), a1 = hf(0.0f), a2 = hf(0.0f), a3 = hf(0.0f);
                 for (int c = 0; c < cnt; ++c) {
                     es::simd<hf, 64> xc = es::block_load<hf, 64>(act_hf + static_cast<size_t>(slots[c]) * FF + size_t(kp) * 16);
                     a0.template select<16, 1>(c * 16) = xc.template select<16, 1>(0);
@@ -474,13 +484,13 @@ struct EsimdNvf4DownDpasKernel {
                     es::simd<uint32_t, 128> cw = load_stream_cached<uint32_t, 128>(we + (static_cast<size_t>(bi) * steps + kp) * 32u);
                     es::simd<hf, 256> bw;
                     unpack_nvfp4_vnni_f16(cw.template select<32, 1>(0),  scale_hf_from_u8(sc & 0xFFu), bw);
-                    acc[nt] = xmx::dpas<8, 8, float>(acc[nt], bw, a0);
+                    acc[nt] = xmx::dpas<8, RC, float>(acc[nt], bw, a0);
                     unpack_nvfp4_vnni_f16(cw.template select<32, 1>(32), scale_hf_from_u8((sc >> 8u) & 0xFFu), bw);
-                    acc[nt] = xmx::dpas<8, 8, float>(acc[nt], bw, a1);
+                    acc[nt] = xmx::dpas<8, RC, float>(acc[nt], bw, a1);
                     unpack_nvfp4_vnni_f16(cw.template select<32, 1>(64), scale_hf_from_u8((sc >> 16u) & 0xFFu), bw);
-                    acc[nt] = xmx::dpas<8, 8, float>(acc[nt], bw, a2);
+                    acc[nt] = xmx::dpas<8, RC, float>(acc[nt], bw, a2);
                     unpack_nvfp4_vnni_f16(cw.template select<32, 1>(96), scale_hf_from_u8((sc >> 24u) & 0xFFu), bw);
-                    acc[nt] = xmx::dpas<8, 8, float>(acc[nt], bw, a3);
+                    acc[nt] = xmx::dpas<8, RC, float>(acc[nt], bw, a3);
                 }
             }
         }
@@ -499,19 +509,20 @@ struct EsimdNvf4DownDpasKernel {
         } else {
             #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                const uint32_t rbase = static_cast<uint32_t>((nt * WG_TH + tid) * 512u);
-                es::slm_block_store<float, 64>(rbase + 0u,   acc[nt].template select<64, 1>(0));
-                es::slm_block_store<float, 64>(rbase + 256u, acc[nt].template select<64, 1>(64));
+                const uint32_t rbase = static_cast<uint32_t>((nt * WG_TH + tid) * tile_bytes);
+                es::slm_block_store<float, 64>(rbase, acc[nt].template select<64, 1>(0));
+                if constexpr (RC == 8)
+                    es::slm_block_store<float, 64>(rbase + 256u, acc[nt].template select<64, 1>(64));
             }
             es::barrier();
             const int total_tasks = cnt * N_TILES;
             for (int task = tid; task < total_tasks; task += WG_TH) {
                 const int c = task / N_TILES, nt = task % N_TILES;
                 const int n0 = (wg_n * N_TILES + nt) * 16;
-                es::simd<float, 16> sum = es::slm_block_load<float, 16>(static_cast<uint32_t>(nt * WG_TH * 512 + c * 64));
+                es::simd<float, 16> sum = es::slm_block_load<float, 16>(static_cast<uint32_t>(nt * WG_TH * tile_bytes + c * 64));
                 #pragma unroll
                 for (int t = 1; t < WG_TH; ++t) {
-                    sum += es::slm_block_load<float, 16>(static_cast<uint32_t>((nt * WG_TH + t) * 512 + c * 64));
+                    sum += es::slm_block_load<float, 16>(static_cast<uint32_t>((nt * WG_TH + t) * tile_bytes + c * 64));
                 }
                 sum *= 256.0f;
                 es::block_store<float, 16>(down_slot + static_cast<size_t>(slots[c]) * E + n0, sum);
@@ -568,25 +579,29 @@ inline void launch(sycl::queue& q, const Workspace& ws, const uint32_t* W_gu, co
         throw std::invalid_argument("Inkling NVFP4 DPAS requires 1..8 tokens and 32/64/128 local experts");
     constexpr size_t gu_stride = size_t(2 * expert_width) * (width / 64) * 9;
     constexpr size_t dn_stride = size_t(width) * (expert_width / 64) * 9;
-    constexpr size_t wg = FusedDedupPackXNvf4::WG;
-    constexpr size_t gu_wg = EsimdNvf4GateUpDpasKernel::WG_TH;
     const size_t slots = size_t(m) * top_k;
-    record(q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<1>((width / 32 + 1) * wg, wg),
-                       FusedDedupPackXNvf4{ids, x, m, local_experts, ws, {wg, h}, {wg, h}, {9, h}});
-    }));
-    record(q.parallel_for(sycl::nd_range<2>({expert_width / 16, slots * gu_wg}, {1, gu_wg}),
-                          EsimdNvf4GateUpDpasKernel{W_gu, ws.d_px_f16, gs, ws.d_n_unique, ws.d_u_exp,
-                                                  ws.d_u_cnt, ws.d_u_tok, ws.d_u_slot, ws.d_act_hf,
-                                                  gu_stride, expert_width, width}));
-    auto down = [&]<int nt, int wg_th>() {
-        record(q.parallel_for(sycl::nd_range<2>({slots, width / (16 * nt) * wg_th}, {1, wg_th}),
-                              EsimdNvf4DownDpasKernel<nt, wg_th>{W_dn, ws.d_act_hf, ws.d_n_unique,
-                                                               ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
-                                                               down_slot, dn_stride, width, expert_width}));
+    auto project = [&]<int RC>() {
+        constexpr size_t wg = FusedDedupPackXNvf4<RC>::WG;
+        constexpr size_t gu_wg = EsimdNvf4GateUpDpasKernel<RC>::WG_TH;
+        record(q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>((width / 32 + 1) * wg, wg),
+                           FusedDedupPackXNvf4<RC>{ids, x, m, local_experts, ws, {wg, h}, {wg, h}, {9, h}});
+        }));
+        record(q.parallel_for(sycl::nd_range<2>({expert_width / 16, slots * gu_wg}, {1, gu_wg}),
+                              EsimdNvf4GateUpDpasKernel<RC>{W_gu, ws.d_px_f16, gs, ws.d_n_unique, ws.d_u_exp,
+                                                           ws.d_u_cnt, ws.d_u_tok, ws.d_u_slot, ws.d_act_hf,
+                                                           gu_stride, expert_width, width}));
+        auto down = [&]<int nt, int wg_th>() {
+            record(q.parallel_for(sycl::nd_range<2>({slots, width / (16 * nt) * wg_th}, {1, wg_th}),
+                                  EsimdNvf4DownDpasKernel<nt, wg_th, RC>{W_dn, ws.d_act_hf, ws.d_n_unique,
+                                                                       ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
+                                                                       down_slot, dn_stride, width, expert_width}));
+        };
+        if (local_experts == 128) down.template operator()<2, 1>();
+        else down.template operator()<1, 5>();
     };
-    if (local_experts == 128) down.template operator()<2, 1>();
-    else down.template operator()<1, 5>();
+    if (m <= 4) project.template operator()<4>();
+    else project.template operator()<8>();
     if (out) {
         record(q.parallel_for(sycl::nd_range<2>({size_t(m), width / 32}, {1, 1}),
                               EsimdNvf4SlotReduceKernel{down_slot, ids, route_weights, ds, out, local_experts}));

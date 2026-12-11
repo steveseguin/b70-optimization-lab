@@ -92,6 +92,72 @@ inline bool tp_p2p_hc_common_can_launch(
 
 } // namespace detail
 
+// The last rank owns the partial 32-row tile, including when M is not divisible by TP.
+inline int tp_hc_row_boundary(int M, int tp, int rank) noexcept {
+    return rank == tp ? M : ((M / 32) * rank / tp) * 32;
+}
+
+template <int TP>
+struct TpP2pAllGatherF32Kernel {
+    const sycl::float4* s0 = nullptr;
+    const sycl::float4* s1 = nullptr;
+    const sycl::float4* s2 = nullptr;
+    const sycl::float4* s3 = nullptr;
+    size_t b1 = 0;
+    size_t b2 = 0;
+    size_t b3 = 0;
+    sycl::float4* dst = nullptr;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        const sycl::float4* owner = (i >= b1) ? s1 : s0;
+        if constexpr (TP >= 3) {
+            if (i >= b2) owner = s2;
+        }
+        if constexpr (TP >= 4) {
+            if (i >= b3) owner = s3;
+        }
+        dst[i] = owner[i];
+    }
+};
+
+// All phase pointers and dst start at row 'first' of this gather window.
+// Both supported row widths (2048 and 8192 floats) contain whole groups of 256 float4s.
+inline sycl::event launch_tp_p2p_hc_allgather(sycl::queue& q, int tp, const float* const* srcs,
+                                              float* dst, int M, int first, int rows, int width) {
+    auto bound4 = [&](int k) -> size_t {
+        const int boundary = std::clamp(tp_hc_row_boundary(M, tp, k) - first, 0, rows);
+        return static_cast<size_t>(boundary) * static_cast<size_t>(width / 4);
+    };
+    auto launch = [&]<int TP>() {
+        TpP2pAllGatherF32Kernel<TP> kernel{};
+        kernel.dst = reinterpret_cast<sycl::float4*>(dst);
+        kernel.s0  = reinterpret_cast<const sycl::float4*>(srcs[0]);
+        kernel.s1  = reinterpret_cast<const sycl::float4*>(srcs[1]);
+        kernel.b1  = bound4(1);
+        if constexpr (TP >= 3) {
+            kernel.s2 = reinterpret_cast<const sycl::float4*>(srcs[2]);
+            kernel.b2 = bound4(2);
+        }
+        if constexpr (TP >= 4) {
+            kernel.s3 = reinterpret_cast<const sycl::float4*>(srcs[3]);
+            kernel.b3 = bound4(3);
+        }
+        return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(width / 4), 256), kernel);
+    };
+    if (tp == 2) return launch.template operator()<2>();
+    if (tp == 3) return launch.template operator()<3>();
+    if (tp == 4) return launch.template operator()<4>();
+    throw std::logic_error("Qwen4: unsupported HC allgather topology");
+}
+
 template <int TP, bool P2P_BF16 = false>
 struct TpP2pHcCombineNorm2048Kernel {
     static constexpr int SG = 16;

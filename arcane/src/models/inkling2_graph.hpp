@@ -77,7 +77,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
 //     INK_TP_EXACT=0: each rank sums its own slots and the partials are added in a fixed tree, TP=2 p0 + p1,
 //     TP=4 (p0 + p1) + (p2 + p3) (Win #62's TP arithmetic; less exchanged data, differs from one card by FP32
 //     association). Either way every rank adds the same bits in the same order, so all ranks keep identical
-//     activations. In non-lossless mode, 4..8-row compact NVFP4 calls can use FP16 DPAS, so a row's arithmetic
+//     activations. In non-lossless mode, 2..8-row compact NVFP4 calls can use FP16 DPAS, so a row's arithmetic
 //     can differ between plain decode, checks and prompt steps.
 //     The rows are read straight from the peers' memory (Level Zero IPC, B70_TP_P2P=1, default, self-tested at
 //     construction) or, with B70_TP_P2P=0 or a failed self-test, gathered through host staging; the same sum
@@ -351,7 +351,9 @@ class Inkling2Rank {
     std::unordered_map<const uint8_t*, const uint32_t*> expanded, compact_projections;
     std::unordered_map<const uint8_t*, bool> scalar_layout;
     nvfp4::Workspace nv_ws;
+    const int min_dpas_m = std::clamp(env_int("B70_INK_DPAS_MIN_M", 2), 2, 8);
     bool nvfp4_dpas_on = false;
+    bool verify_dense_esimd = false;
     // One allocation on the first eligible step, owned and drained by DeviceContext. Down reuses nv_ws.y.
     struct DpasStorage {
         static constexpr int rows = nvfp4_dpas_m8::max_tokens, slots = rows * top_k;
@@ -582,7 +584,7 @@ class Inkling2Rank {
             return false;
         }
         if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds);
-        if (nvfp4_dpas_on && physical < 20 && m >= 4 && m <= 8) {
+        if (nvfp4_dpas_on && physical < 20 && m >= min_dpas_m && m <= 8) {
             dpas_experts(g, d, gs, ds, x, route_ids, combined, m);
             return false;
         }
@@ -685,7 +687,7 @@ class Inkling2Rank {
         ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, m * top_k, rank, world, m > 8,
                              place.shared > 0);
         float* part = partial_rows(m);
-        if (nvfp4_dpas_on && nv && m >= 4 && m <= 8) {
+        if (nvfp4_dpas_on && nv && m >= min_dpas_m && m <= 8) {
             // assign_step mapped the global router ids to this rank's packed weight/scale order (-1 for peers).
             // The exchange takes one weighted row per token, so reduce the local slots before publishing it.
             dpas_experts(g, d, gsl, dsl, x, local_route_ids, part, m);
@@ -1450,6 +1452,7 @@ class Inkling2Rank {
         std::array<float*, 8> boundary{};
         float *rolling[2]{}, *conv[2]{};
         uint16_t *proj_parts = nullptr;
+        size_t proj_parts_elems = 0;
         float *decode_messages = nullptr;
         float *loop_messages = nullptr, *mixed = nullptr, *controlled = nullptr, *normalized = nullptr;
         float *q = nullptr, *k = nullptr, *v = nullptr, *r = nullptr, *rc = nullptr;
@@ -1602,7 +1605,11 @@ class Inkling2Rank {
         bs.mixed = alloc<float>(3 * cells);
         bs.controlled = alloc<float>(3 * cells);
         bs.normalized = alloc<float>(3 * cells);
-        bs.proj_parts = alloc<uint16_t>(3 * inkling_ops::projection_part_cells(max_step, block_width));
+        // At M=2..8 each input uses 3 * 8 * cols halves in either split layout. Three block-width
+        // inputs also cover the single wider WO input. Give the PE splitters the actual allocation bound.
+        static_assert(3 * block_width >= query_width);
+        bs.proj_parts_elems = 3 * inkling_ops::projection_part_cells(max_step, block_width);
+        bs.proj_parts = alloc<uint16_t>(bs.proj_parts_elems);
         auto matrix = [&](int cols) { return alloc<float>(size_t(max_step) * cols); };
         bs.q = matrix(query_width); bs.k = matrix(kv_width); bs.v = matrix(kv_width);
         bs.r = matrix(query_heads * rel_width); bs.rc = matrix(query_heads * rel_width);
@@ -2115,6 +2122,20 @@ class Inkling2Rank {
         depth_mix::launch_rmsnorm(queue(), norm);
     }
 
+    bool project_verify_esimd(const inkling_ops::ProjectionList& jobs, int m, int cols,
+                              const float* const (&inputs)[3]) {
+        if (!verify_dense_esimd || m < 2 || m > verify_max || !inkling_ops::pe_projection_supported(jobs, m, cols))
+            return false;
+        namespace pe = inkling_ops::dense_detail;
+        if (inputs[0] == inputs[1])
+            pe::split_projection_pe(queue(), inputs[0], bs.proj_parts, bs.proj_parts_elems, m, cols);
+        else
+            pe::split_projection_pe_inputs(queue(), inputs, bs.proj_parts, pe::pe_part_cells(m, cols),
+                                           bs.proj_parts_elems, m, cols);
+        inkling_ops::project_attention_pe(queue(), jobs, m, cols);
+        return true;
+    }
+
     bool attention_product(int il, int m, int pos, const VisitWeights &w, const float *const (&inputs)[3],
                            const float *residual, bool boundary) {
         const bool full = il % 6 == 5;
@@ -2154,12 +2175,14 @@ class Inkling2Rank {
             add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
             if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
             // Prompt steps and checks (2..verify_max rows) read split input planes.
-            const bool split = jobs.n && m > 1 && (m <= verify_max || needs_parts(jobs, m));
-            if (split) {
-                if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
-                else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
+            if (!project_verify_esimd(jobs, m, block_width, inputs)) {
+                const bool split = jobs.n && m > 1 && (m <= verify_max || needs_parts(jobs, m));
+                if (split) {
+                    if (inputs[0] == inputs[1]) inkling_ops::split_projection_input(q, inputs[0], bs.proj_parts, m, block_width);
+                    else inkling_ops::split_projection_inputs(q, inputs, bs.proj_parts, stride, m, block_width);
+                }
+                inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
             }
-            inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
         }
         auto &h = history[il];
         swa_relpe::PrepArgs prep{};
@@ -2249,6 +2272,7 @@ class Inkling2Rank {
         if (m > 1 && m <= compact_rows_max) {
             const auto compact=compact_projections.find(addr);
             if (compact!=compact_projections.end()) jobs.jobs[0].compact=compact->second;
+            if (project_verify_esimd(jobs, m, query_width, {bs.att, bs.att, bs.att})) return false;
         }
         const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
         if (split) inkling_ops::split_projection_input(q, bs.att, bs.proj_parts, m, query_width);
@@ -2437,7 +2461,7 @@ class Inkling2Rank {
             }
         }
         const char* dpas = std::getenv("INK_NVFP4_DPAS_NONLOSSLESS");
-        nvfp4_dpas_on = dpas && std::string_view(dpas) == "1" && official_layout && compact_nv && batch >= 4 &&
+        nvfp4_dpas_on = dpas && std::string_view(dpas) == "1" && official_layout && compact_nv && batch >= min_dpas_m &&
                         (world == 1 || (shard && !exact_sums && place_mode == 0));
     }
 
@@ -2674,6 +2698,8 @@ class Inkling2Graph final : public ModelGraph {
     ink_p2p::PeerMap peers;              // expert-sharded TP: peer mappings of the partial sums (closed before devs go)
     const char* exchange = "none";       // expert-sharded TP: "p2p" or "host"; "replicated" for INK_TP_REPLICATED=1
     std::vector<std::unique_ptr<Inkling2Rank>> ranks;
+    // Only rank zero drafts. A lookup can reach accept() without calling the drafter.
+    ProfAccum draft_prof{"inkling-draft"}, accept_prof{"inkling-accept"};
     int world, capacity, batch, position = 0;
     bool usable = true;
     bool dump_head = false;
@@ -2850,8 +2876,9 @@ class Inkling2Graph final : public ModelGraph {
         x.update(tag, sizeof(tag));
         if (r.nvfp4_dpas_on) {
             // A DPAS prefix may contain FP16 expert results. Keep the historical identity for all other states.
-            constexpr uint32_t dpas_version = 0x4d380001;  // M8, arithmetic revision 1
+            constexpr uint32_t dpas_version = 0x4d380002;  // RC4/RC8 with a configurable first FP16 row count
             x.update(&dpas_version, sizeof(dpas_version));
+            x.update(&r.min_dpas_m, sizeof(r.min_dpas_m));
         }
         if (partial_wo) x.update(r.split_layer.data(), r.split_layer.size() * sizeof(bool));
         if (partial)
@@ -2911,7 +2938,14 @@ public:
             for (int r = 0; r < world; ++r)
                 ranks.push_back(std::unique_ptr<Inkling2Rank>(
                     new Inkling2Rank(gg, devs[size_t(r)], r, world, &coll, ctx, batch, r == 0)));
-            for (auto& rk : ranks) rk->pictures = &picture_rows;
+            // NG=9/12 exceeds the legacy multi-GPU ESIMD work-group limit. Check every selected device once.
+            // Default false: 129/129 0-ULP bit-exact, but extra Split8K PE decomposition launch costs ~0.7% on 1x M=2..5.
+            const bool verify_esimd = env_flag("B70_INK_VERIFY_DENSE_ESIMD", false) &&
+                (world == 1 || std::all_of(devices.begin(), devices.end(), l0_driver_at_least_neo_26_44));
+            for (auto& rk : ranks) {
+                rk->verify_dense_esimd = verify_esimd;
+                rk->pictures = &picture_rows;
+            }
             std::vector<Inkling2Rank*> rs;
             for (auto& rk : ranks) rs.push_back(rk.get());
             dump_head = r0().want_dump("result_output");
@@ -2948,6 +2982,8 @@ public:
     ~Inkling2Graph() override {
         try { finish_request_stats(stderr); } catch (...) {}
         drain_all();
+        draft_prof.report(stderr);
+        accept_prof.report(stderr);
         df2.reset();
         peers.release();   // close the peer imports after the drain, while every context is alive
         ranks.clear();
@@ -3405,6 +3441,8 @@ public:
         fed_pictures.clear();
         tap_lo = tap_hi = 0;
         draft_cold_until = 0;
+        draft_prof.pending.clear();
+        accept_prof.pending.clear();
         if (df2) df2->reset();
         finish_request_stats(stderr);
         spec = SpecState{};
@@ -3434,17 +3472,22 @@ public:
         const int m = checked_rows;
         const int pos0 = position - m;
         usable = false;
+        using Clock = std::chrono::steady_clock;
+        const auto start = df2 && accept_prof.on ? Clock::now() : Clock::time_point{};
         if (k < m)
             for (auto& rk : ranks)
                 rk->dc.q.memcpy(rk->bs.conv[rk->block_parity], rk->conv_tok + size_t(k - 1) * conv_all,
                                 conv_all * sizeof(float));
         if (df2) {
-            ScopedProfSink sink(r0().profile(1), "drafter context");
+            ScopedProfSink sink(&accept_prof, "drafter context");
             df2->inject(r0().taps, pos0, k);
             ring_put(pos0, k, r0().taps);
         }
         wait_all();
-        if (df2) taps_written(pos0, pos0 + k);
+        if (df2) {
+            taps_written(pos0, pos0 + k);
+            if (accept_prof.on) accept_prof.collect(std::chrono::duration<double, std::milli>(Clock::now() - start).count(), k);
+        }
         if (k < m) {
             position -= m - k;
             if (df2) seen.resize(size_t(position));
@@ -3600,12 +3643,15 @@ public:
         float probs[ink_df2::MAX_DRAFT]{};
         if (drafted) {
             if (!sp.prepared) prepare_shortlist(sp);   // D17: outside the drafter timer, as the eager path was
-            ScopedProfSink sink(r0().profile(1), "drafter");
+            ScopedProfSink sink(&draft_prof, "drafter");
             const auto t0 = std::chrono::steady_clock::now();
             int32_t d[ink_df2::MAX_DRAFT];
             const int n = df2->draft(position, cur_tok, std::min(spec_max, room), d, probs);
             g.assign(d, d + n);
-            sp.tdraft += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            sp.tdraft += std::chrono::duration<double>(elapsed).count();
+            // draft() has already waited for the host guesses. Count this invocation at its own boundary.
+            if (draft_prof.on) draft_prof.collect(std::chrono::duration<double, std::milli>(elapsed).count(), n);
         }
         if (int(g.size()) > room) g.resize(size_t(std::max(0, room)));
         // Keep the count of guesses (the drafter's, lookup's, or the drafter's agreeing prefix continued by lookup's)
@@ -3803,10 +3849,14 @@ private:
     void prepare_shortlist(SpecState& sp) {
         if (sp.prep_len < 0 || size_t(sp.prep_len) > seen.size())
             throw std::logic_error("Inkling DFlash-2 shortlist: the history prefix changed before preparation");
-        ScopedProfSink sink(r0().profile(1), "drafter shortlist");
         const auto t0 = std::chrono::steady_clock::now();
         df2->prepare(seen.data(), size_t(sp.prep_len));
         sp.tprep = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        // prepare() waits for its uploads and gathers internally. Amortize this setup over actual draft calls.
+        if (draft_prof.on) {
+            draft_prof.add_host("drafter shortlist", sp.tprep * 1000.0);
+            draft_prof.wall_ms += sp.tprep * 1000.0;
+        }
         sp.prep = df2->last_prepare();
         sp.prepared = true;
     }
