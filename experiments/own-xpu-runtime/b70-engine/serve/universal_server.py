@@ -4134,6 +4134,7 @@ def make_http_handler(
                 req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 if not isinstance(req, dict):
                     raise ChatRequestError("Request must be a JSON object")
+                fmt = req.get("format" if ollama else "response_format")
                 if ollama:
                     requested = req.get("model", req.get("name", model_name))
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
@@ -4156,14 +4157,7 @@ def make_http_handler(
                                          "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
                                          "capabilities": caps})
                         return
-                    fmt = req.get("format")
-                    if fmt is not None and fmt != "":
-                        raise ChatRequestError("Structured Ollama output is not supported; omit format for text output")
                     req = _ollama_chat_request(req)
-                else:
-                    fmt = req.get("response_format")
-                    if fmt is not None and fmt != {"type": "text"}:
-                        raise ChatRequestError("Structured response_format is not supported; use type text or omit it")
                 max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
             except (ValueError, TypeError, OverflowError) as exc:
                 self._json(400, {"error": str(exc) if ollama else {"message": str(exc)}})
@@ -4178,6 +4172,11 @@ def make_http_handler(
             gen_n = 0
             image_request = ExitStack()
             try:
+                if ollama:
+                    if fmt is not None and fmt != "":
+                        raise ChatRequestError("Structured Ollama output is not supported; omit format for text output")
+                elif fmt is not None and fmt != {"type": "text"}:
+                    raise ChatRequestError("Structured response_format is not supported; use type text or omit it")
                 is_chat = ollama or self.path == "/v1/chat/completions"
                 if is_chat:
                     messages = req.get("messages", [])

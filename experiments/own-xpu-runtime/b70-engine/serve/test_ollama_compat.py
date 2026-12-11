@@ -31,10 +31,12 @@ class OllamaCompatTests(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         return engine
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, *, request_id=None):
+        headers = {"Content-Type": "application/json", "Origin": "http://localhost:3000"}
+        if request_id is not None:
+            headers["X-Request-Id"] = request_id
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
-            conn.request(method, path, json.dumps(payload) if payload is not None else None,
-                         {"Content-Type": "application/json", "Origin": "http://localhost:3000"})
+            conn.request(method, path, json.dumps(payload) if payload is not None else None, headers)
             with conn.getresponse() as resp:
                 return resp.status, resp.headers, resp.read()
 
@@ -174,11 +176,17 @@ class OllamaCompatTests(unittest.TestCase):
             for stream in (False, True):
                 with self.subTest(path=path, setting=setting, stream=stream):
                     status, headers, raw = self.request("POST", path, {
-                        "model": "fixture", key: value, "stream": stream, **setting})
+                        "model": "fixture", key: value, "stream": stream, **setting}, request_id="format-test")
                     self.assertEqual(status, 400, raw)
                     self.assertEqual(headers.get_content_type(), "application/json")
+                    self.assertEqual(headers["X-Request-Id"], "format-test")
                     err = json.loads(raw)["error"]
-                    self.assertIn(field, err if isinstance(err, str) else err["message"])
+                    if path == "/api/chat":
+                        self.assertIsInstance(err, str)
+                        self.assertIn(field, err)
+                    else:
+                        self.assertEqual(err["type"], "invalid_request_error")
+                        self.assertIn(field, err["message"])
         self.assertEqual(self.pool.primary.requests_total, 0)
 
     def test_text_output_controls_keep_existing_behavior(self):
